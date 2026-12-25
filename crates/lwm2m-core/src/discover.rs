@@ -46,7 +46,8 @@ pub struct Link {
     /// the answer to a Bootstrap-Discover.
     pub server_uri: Option<String>,
     /// The notification attributes. Those of the resource a Discover is for include the ones set
-    /// above it. The others are only those set at the path itself.
+    /// above it, and so may those of the instance a Discover is for: LwM2M Core 1.2, section
+    /// 6.3.2, asks for that. The others are only those set at the path itself.
     pub attributes: Attributes,
 }
 
@@ -65,22 +66,20 @@ impl Link {
     }
 }
 
-/// Writes the payload, in CoRE Link Format. `root` is the client's alternate path, if it has one.
+/// Writes the payload, in CoRE Link Format.
+///
+/// The links are the paths of LwM2M, as in the specification's examples, also when the client has
+/// an alternate path: the specification does not say, and Leshan refuses an answer whose links
+/// start with it.
 ///
 /// A threshold or a step that is not a finite number is left out.
-pub fn encode(root: Option<&AlternatePath>, links: &[Link]) -> String {
+pub fn encode(links: &[Link]) -> String {
     let mut out = String::new();
     for link in links {
         if !out.is_empty() {
             out.push(',');
         }
-        out.push('<');
-        match (root, link.path) {
-            (Some(root), Path::Root) => out.push_str(root.as_str()),
-            (Some(root), path) => put(&mut out, format_args!("{}{path}", root.as_str())),
-            (None, path) => put(&mut out, format_args!("{path}")),
-        }
-        out.push('>');
+        put(&mut out, format_args!("<{}>", link.path));
         if let Some(version) = link.enabler_version {
             put(&mut out, format_args!(";{ENABLER_VERSION}={version}"));
         }
@@ -116,22 +115,22 @@ pub fn encode(root: Option<&AlternatePath>, links: &[Link]) -> String {
     out
 }
 
-/// Reads the payload. `root` is as for [`encode`].
+/// Reads the payload. `root` is the client's alternate path, if it has one: links are read with it
+/// in front, and without.
 ///
-/// The links are in the payload's order. Those that are not of something of LwM2M under `root`
-/// are left out, and so are attributes with a name that is not known. The memory used is at most
-/// a fixed multiple of the payload's length, so limit that.
+/// The links are in the payload's order. Those that are not of something of LwM2M are left out,
+/// and so are attributes with a name that is not known. The memory used is at most a fixed
+/// multiple of the payload's length, so limit that.
 pub fn decode(root: Option<&AlternatePath>, text: &str) -> Result<Vec<Link>, ParseLinksError> {
     let prefix = root.map_or("", AlternatePath::as_str);
     let mut found = Vec::new();
     for link in links::parse(text)? {
-        let Some(path) = link.target.strip_prefix(prefix) else {
-            continue;
-        };
+        let path = link.target.strip_prefix(prefix).unwrap_or(link.target);
         // Some of the specification's own examples end in a slash.
         let path = match path {
             "" if root.is_some() => "/",
             "/" => path,
+            "//" => continue,
             _ => path.strip_suffix('/').unwrap_or(path),
         };
         let Ok(path) = path.parse() else {
@@ -206,7 +205,7 @@ mod tests {
         second.attributes.less_than = Some(45.0);
         let first = Link::new(Path::ResourceInstance(3, 0, 7, 0));
         assert_eq!(links, [resource, first, second]);
-        assert_eq!(encode(None, &links), text);
+        assert_eq!(encode(&links), text);
     }
 
     #[test]
@@ -220,6 +219,18 @@ mod tests {
         assert_eq!(links[0].attributes.max_period, Some(60));
         assert_eq!(links[2].dimension, Some(2));
         assert_eq!(links[3].attributes.less_than, Some(42.2));
+    }
+
+    #[test]
+    fn an_answer_of_leshan_reads_back_the_same() {
+        let text = "</3303>;ver=1.1,</3303/0>,</3303/0/5700>;gt=100000000;lt=-10.5;st=0.0001,</3303/0/5701>";
+        let links = decode(None, text).unwrap();
+        assert_eq!(links.len(), 4);
+        assert_eq!(links[0].version, Some(Version(1, 1)));
+        assert_eq!(links[2].attributes.greater_than, Some(1e8));
+        assert_eq!(links[2].attributes.less_than, Some(-10.5));
+        assert_eq!(links[2].attributes.step, Some(0.0001));
+        assert_eq!(encode(&links), text);
     }
 
     #[test]
@@ -243,7 +254,7 @@ mod tests {
         let uri = links[1].server_uri.as_deref();
         assert_eq!(uri, Some("coaps://server_1.example.com"));
         assert_eq!(links[6].version, Some(Version(1, 9)));
-        assert_eq!(decode(None, &encode(None, &links)).unwrap(), links);
+        assert_eq!(decode(None, &encode(&links)).unwrap(), links);
     }
 
     #[test]
@@ -259,29 +270,31 @@ mod tests {
             max_evaluation_period: Some(4),
         };
         link.server_uri = Some("a\"b\\c,d;e>é".into());
-        let text = encode(None, core::slice::from_ref(&link));
+        let text = encode(core::slice::from_ref(&link));
         assert_eq!(decode(None, &text).unwrap(), [link]);
     }
 
     #[test]
-    fn links_are_under_the_alternate_path() {
+    fn links_are_read_with_the_alternate_path_and_without() {
         let root: AlternatePath = "/lwm2m".parse().unwrap();
         let text = "</lwm2m>;lwm2m=1.1,</lwm2m/3>,</lwm2m/3/0>";
         let links = decode(Some(&root), text).unwrap();
         let expected = [Path::Root, Path::Object(3), Path::Instance(3, 0)];
         assert_eq!(paths(&links), expected);
-        assert_eq!(encode(Some(&root), &links), text);
-        assert_eq!(decode(Some(&root), "</3/0>,</lwm2m2/3>"), Ok(Vec::new()));
+        let text = "</>;lwm2m=1.1,</3>,</3/0>";
+        assert_eq!(encode(&links), text);
+        assert_eq!(decode(Some(&root), text).unwrap(), links);
+        assert_eq!(decode(Some(&root), "</lwm2m2/3>,</a/3>"), Ok(Vec::new()));
     }
 
     #[test]
     fn what_is_not_of_lwm2m_is_left_out() {
-        let text = "</sensors>;pmin=x,</3/0/0/0/0>,</3/0//>,<>,</3/0>;obs;pmin=\"5\"";
+        let text = "</sensors>;pmin=x,</3/0/0/0/0>,</3/0//>,<//>,<>,</3/0>;obs;pmin=\"5\"";
         let links = decode(None, text).unwrap();
         assert_eq!(paths(&links), [Path::Instance(3, 0)]);
         assert_eq!(links[0].attributes.min_period, Some(5));
         assert_eq!(decode(None, ""), Ok(Vec::new()));
-        assert_eq!(encode(None, &[]), "");
+        assert_eq!(encode(&[]), "");
     }
 
     #[test]
@@ -289,7 +302,7 @@ mod tests {
         let mut link = Link::new(Path::Resource(3, 0, 9));
         link.attributes.greater_than = Some(f64::NAN);
         link.attributes.step = Some(f64::INFINITY);
-        assert_eq!(encode(None, &[link]), "</3/0/9>");
+        assert_eq!(encode(&[link]), "</3/0/9>");
     }
 
     #[test]

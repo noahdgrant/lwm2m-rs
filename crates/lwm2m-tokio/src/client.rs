@@ -1,18 +1,9 @@
-use std::{fmt, future::Future, io, pin::Pin, sync::Arc, time::Duration};
+use std::{fmt, future::Future, io, mem, pin::Pin, sync::Arc, time::Duration};
 
-use lwm2m_client::{Config, Event, Failure, RegistrationError, Request};
-use lwm2m_core::{
-    coap::{MessageClass, Packet, ResponseType},
-    exchange::SendError,
-    links::ObjectLinks,
-    registration::{Register, Update},
-};
+use lwm2m_client::{Answer, Config, Error, Event, Failure, Objects, RegistrationError, Ticket};
+use lwm2m_core::registration::{Register, Update};
 use tokio::{
-    sync::{
-        broadcast,
-        mpsc::{self, error::TrySendError},
-        oneshot,
-    },
+    sync::{broadcast, mpsc, oneshot},
     time::Instant,
 };
 
@@ -20,9 +11,6 @@ use crate::{
     Closed, Connection, Connector,
     runtime::{COMMAND_CAPACITY, Clock, EVENT_CAPACITY, MAX_DATAGRAM, OsRandom, ask, tell},
 };
-
-/// How many of the server's requests may wait for the application.
-const REQUEST_CAPACITY: usize = 64;
 
 /// The specifications' values, except that the client never gives up on registering.
 ///
@@ -40,7 +28,6 @@ pub fn default_client_config() -> Config {
 #[non_exhaustive]
 pub enum ClientEvent {
     /// The client says so. [`Client::instant`] turns the time in it into an [`Instant`].
-    /// It is never an [`Event::Request`]: those go to [`Client::requests`].
     Client(Event),
     /// There is no connection to the server: one could not be made, such as when the server's
     /// name could not be resolved, or the one there was has failed. The client tries again when
@@ -56,8 +43,6 @@ pub enum ClientError {
     Closed,
     /// The registration cannot be sent, and stays as it was.
     Registration(RegistrationError),
-    /// The response cannot be sent.
-    Response(SendError),
     /// The De-register failed. The server may keep the registration until its lifetime ends.
     Deregister(Failure),
     /// The client was told to register while it was deregistering.
@@ -69,7 +54,6 @@ impl fmt::Display for ClientError {
         match self {
             Self::Closed => Closed.fmt(f),
             Self::Registration(error) => write!(f, "the registration cannot be sent: {error}"),
-            Self::Response(error) => write!(f, "the response cannot be sent: {error}"),
             Self::Deregister(failure) => write!(f, "deregistering failed: {failure:?}"),
             Self::CalledOff => f.write_str("the client registers again"),
         }
@@ -84,35 +68,55 @@ impl From<Closed> for ClientError {
     }
 }
 
-enum Command {
+type Machine = lwm2m_client::Client<OsRandom>;
+
+/// Something to do with the client and the application's objects, `O`.
+type Action<O> = Box<dyn FnOnce(&mut Machine, &mut O, Duration) + Send>;
+
+enum Command<O> {
     Register,
     Update,
     Change(Update, oneshot::Sender<Result<(), RegistrationError>>),
-    SetObjects(ObjectLinks, oneshot::Sender<Result<(), RegistrationError>>),
+    Do(Action<O>),
     Deregister(Deregistered),
     IsRegistered(oneshot::Sender<bool>),
     Reconnect,
-    Requests(mpsc::Sender<Request>),
-    Respond(Request, Packet, oneshot::Sender<Result<(), SendError>>),
-    Acknowledge(Request),
 }
 
 type Deregistered = oneshot::Sender<Result<(), ClientError>>;
 
-/// A handle to a client that a [`ClientDriver`] runs.
+/// A handle to a client that a [`ClientDriver`] runs, with the objects `O`.
+///
+/// The driver has the objects, and gives them the server's requests. The application gets to them
+/// with [`with_objects`](Self::with_objects), and answers what they have put off with
+/// [`answer`](Self::answer).
 ///
 /// The methods with an answer from the driver wait until it runs: [`change`](Self::change),
-/// [`set_objects`](Self::set_objects), [`deregister`](Self::deregister),
-/// [`is_registered`](Self::is_registered) and [`respond`](Self::respond). Spawn it before you
-/// await one, or that never ends.
-#[derive(Clone, Debug)]
-pub struct Client {
-    commands: mpsc::Sender<Command>,
+/// [`with_objects`](Self::with_objects), [`deregister`](Self::deregister) and
+/// [`is_registered`](Self::is_registered). Spawn it before you await one, or that never ends.
+pub struct Client<O> {
+    commands: mpsc::Sender<Command<O>>,
     events: broadcast::WeakSender<ClientEvent>,
     clock: Clock,
 }
 
-impl Client {
+impl<O> Clone for Client<O> {
+    fn clone(&self) -> Self {
+        Self {
+            commands: self.commands.clone(),
+            events: self.events.clone(),
+            clock: self.clock,
+        }
+    }
+}
+
+impl<O> fmt::Debug for Client<O> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client").finish_non_exhaustive()
+    }
+}
+
+impl<O: Objects> Client<O> {
     /// A client with [`default_client_config`]. [`lwm2m_client::Client::new`] says what
     /// `parameters` and `objects` should have.
     ///
@@ -120,8 +124,8 @@ impl Client {
     pub fn new<C: Connector>(
         connector: C,
         parameters: Register,
-        objects: ObjectLinks,
-    ) -> Result<(Self, ClientDriver<C>), RegistrationError> {
+        objects: O,
+    ) -> Result<(Self, ClientDriver<C, O>), RegistrationError> {
         Self::with_config(connector, parameters, objects, default_client_config())
     }
 
@@ -130,10 +134,10 @@ impl Client {
     pub fn with_config<C: Connector>(
         connector: C,
         parameters: Register,
-        objects: ObjectLinks,
+        mut objects: O,
         config: Config,
-    ) -> Result<(Self, ClientDriver<C>), RegistrationError> {
-        let machine = lwm2m_client::Client::new(parameters, objects, config, OsRandom)?;
+    ) -> Result<(Self, ClientDriver<C, O>), RegistrationError> {
+        let machine = Machine::new(parameters, &mut objects, config, OsRandom)?;
         let clock = Clock::new();
         let (commands, received) = mpsc::channel(COMMAND_CAPACITY);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
@@ -144,11 +148,12 @@ impl Client {
         };
         let driver = ClientDriver {
             client: machine,
+            objects,
             connector: Arc::new(connector),
             link: Link::Down,
+            disabled: false,
             commands: received,
             events,
-            requests: None,
             deregistering: Vec::new(),
             clock,
         };
@@ -177,17 +182,50 @@ impl Client {
     }
 
     /// Changes the parameters, and tells the server if the client is registered.
+    ///
+    /// Change the lifetime in the Server object, with [`with_objects`](Self::with_objects), and not
+    /// here: the client takes it from there.
     pub async fn change(&self, change: Update) -> Result<(), ClientError> {
         ask(&self.commands, |reply| Command::Change(change, reply))
             .await?
             .map_err(ClientError::Registration)
     }
 
-    /// Replaces the objects, and tells the server if the client is registered.
-    pub async fn set_objects(&self, objects: ObjectLinks) -> Result<(), ClientError> {
-        ask(&self.commands, |reply| Command::SetObjects(objects, reply))
-            .await?
-            .map_err(ClientError::Registration)
+    /// Has the driver do something with the objects, such as change them or look at them, and
+    /// returns what that gives. If there are other instances or another lifetime afterwards, the
+    /// server is told ([`lwm2m_client::Client::objects_changed`]).
+    ///
+    /// The driver does nothing else until `action` returns, so it should not take long. A panic in
+    /// it ends the driver.
+    pub async fn with_objects<T: Send + 'static>(
+        &self,
+        action: impl FnOnce(&mut O) -> T + Send + 'static,
+    ) -> Result<T, Closed> {
+        ask(&self.commands, |reply| {
+            Command::Do(Box::new(move |client, objects, now| {
+                let result = action(objects);
+                client.objects_changed(objects, now);
+                let _ = reply.send(result);
+            }))
+        })
+        .await
+    }
+
+    /// Answers the request that an object took this ticket for
+    /// ([`lwm2m_client::Request::later`]). Nothing is sent when the client does not wait for the
+    /// answer any more.
+    ///
+    /// Change the objects as the answer says before this, with
+    /// [`with_objects`](Self::with_objects).
+    pub async fn answer<T: Answer + Send + 'static>(
+        &self,
+        ticket: Ticket<T>,
+        result: Result<T, Error>,
+    ) -> Result<(), Closed> {
+        let answer = move |client: &mut Machine, objects: &mut O, now| {
+            client.answer(ticket, result, objects, now);
+        };
+        tell(&self.commands, Command::Do(Box::new(answer))).await
     }
 
     /// Ends the registration, and waits until that is done. When the server does not answer that
@@ -208,35 +246,6 @@ impl Client {
     /// The client does this by itself before it tries again after the server did not answer.
     pub async fn reconnect(&self) -> Result<(), Closed> {
         tell(&self.commands, Command::Reconnect).await
-    }
-
-    /// The server's requests from now on, each to be answered with [`respond`](Self::respond).
-    ///
-    /// There is one receiver at a time: a new one ends the one before. While there is none, the
-    /// driver answers each request with 4.04. When the receiver is slow and 64 requests wait in
-    /// it, the driver answers the next ones with 5.03.
-    ///
-    /// To miss none, call this before [`register`](Self::register). It does not wait for the
-    /// driver to run.
-    pub async fn requests(&self) -> Result<mpsc::Receiver<Request>, Closed> {
-        let (requests, received) = mpsc::channel(REQUEST_CAPACITY);
-        tell(&self.commands, Command::Requests(requests)).await?;
-        Ok(received)
-    }
-
-    /// Answers a request of the server, with its token. The answer to a request from an earlier
-    /// connection is dropped.
-    pub async fn respond(&self, request: &Request, response: Packet) -> Result<(), ClientError> {
-        let command = |reply| Command::Respond(request.clone(), response, reply);
-        ask(&self.commands, command)
-            .await?
-            .map_err(ClientError::Response)
-    }
-
-    /// Tells the server its request arrived, when the response will take a while, so that it does
-    /// not send the request again.
-    pub async fn acknowledge(&self, request: &Request) -> Result<(), Closed> {
-        tell(&self.commands, Command::Acknowledge(request.clone())).await
     }
 
     /// When a time in an event of this client is.
@@ -276,19 +285,21 @@ impl<C: Connection> Link<C> {
 
 /// Does the work of a [`Client`], while [`run`](Self::run) is polled.
 #[must_use = "the client does nothing until its driver runs"]
-pub struct ClientDriver<C: Connector> {
-    client: lwm2m_client::Client<OsRandom>,
+pub struct ClientDriver<C: Connector, O> {
+    client: Machine,
+    objects: O,
     connector: Arc<C>,
     link: Link<C::Connection>,
-    commands: mpsc::Receiver<Command>,
+    /// Whether the server disabled itself, and the connection is to be closed.
+    disabled: bool,
+    commands: mpsc::Receiver<Command<O>>,
     events: broadcast::Sender<ClientEvent>,
-    requests: Option<mpsc::Sender<Request>>,
     /// Who waits for the end of the registration.
     deregistering: Vec<Deregistered>,
     clock: Clock,
 }
 
-impl<C: Connector> ClientDriver<C> {
+impl<C: Connector, O: Objects> ClientDriver<C, O> {
     /// Runs the client until every [`Client`] handle is dropped. Dropping the future stops it at
     /// once. Neither ends the registration: [`Client::deregister`] does.
     ///
@@ -307,6 +318,9 @@ impl<C: Connector> ClientDriver<C> {
                     Link::Connecting(_) => {}
                 }
             }
+            if mem::take(&mut self.disabled) {
+                self.link = Link::Down;
+            }
 
             tokio::select! {
                 command = self.commands.recv() => match command {
@@ -322,7 +336,7 @@ impl<C: Connector> ClientDriver<C> {
                         }
                         Incoming::Datagram(length) => {
                             let datagram = buffer.get(..length).unwrap_or_default();
-                            self.client.receive(datagram, now);
+                            self.client.receive(datagram, &mut self.objects, now);
                         }
                         Incoming::Failed(error) => {
                             let ended = matches!(self.link, Link::Up(_));
@@ -343,7 +357,7 @@ impl<C: Connector> ClientDriver<C> {
             // Also when datagrams come without a break.
             let now = self.clock.now();
             if self.client.poll_timeout().is_some_and(|at| at <= now) {
-                self.client.handle_timeout(now);
+                self.client.handle_timeout(&mut self.objects, now);
             }
         }
     }
@@ -356,10 +370,6 @@ impl<C: Connector> ClientDriver<C> {
     fn publish(&mut self) {
         while let Some(event) = self.client.poll_event() {
             match &event {
-                Event::Request(request) => {
-                    self.pass_on(request);
-                    continue;
-                }
                 // The server may have another address by now.
                 Event::RegisterFailed { failure, .. } | Event::RegistrationLost(failure)
                     if matches!(failure, Failure::TimedOut | Failure::Expired)
@@ -367,6 +377,7 @@ impl<C: Connector> ClientDriver<C> {
                 {
                     self.link = Link::Down;
                 }
+                Event::Disabled { .. } => self.disabled = true,
                 Event::Deregistered => self.deregistered(Ok(())),
                 Event::DeregisterFailed(failure) => {
                     self.deregistered(Err(ClientError::Deregister(*failure)));
@@ -378,23 +389,6 @@ impl<C: Connector> ClientDriver<C> {
         }
     }
 
-    /// Gives a request to the application, or answers it when that does not take it.
-    fn pass_on(&mut self, request: &Request) {
-        let code = match &self.requests {
-            None => ResponseType::NotFound,
-            Some(requests) => match requests.try_send(request.clone()) {
-                Ok(()) => return,
-                Err(TrySendError::Full(_)) => ResponseType::ServiceUnavailable,
-                Err(TrySendError::Closed(_)) => ResponseType::NotFound,
-            },
-        };
-        let mut response = Packet::new();
-        response.header.code = MessageClass::Response(code);
-        // It fails when too many responses wait to be acknowledged. Then the server gets none, as
-        // if this one were lost.
-        let _ = self.client.respond(request, response);
-    }
-
     fn deregistered(&mut self, result: Result<(), ClientError>) {
         for reply in self.deregistering.drain(..) {
             let _ = reply.send(result);
@@ -402,7 +396,7 @@ impl<C: Connector> ClientDriver<C> {
     }
 
     /// An answer that nobody waits for any more is dropped.
-    fn handle(&mut self, command: Command) {
+    fn handle(&mut self, command: Command<O>) {
         let now = self.clock.now();
         match command {
             Command::Register => {
@@ -413,9 +407,7 @@ impl<C: Connector> ClientDriver<C> {
             Command::Change(change, reply) => {
                 let _ = reply.send(self.client.change(&change, now));
             }
-            Command::SetObjects(objects, reply) => {
-                let _ = reply.send(self.client.set_objects(objects, now));
-            }
+            Command::Do(action) => action(&mut self.client, &mut self.objects, now),
             Command::Deregister(reply) => {
                 self.deregistering.retain(|waiting| !waiting.is_closed());
                 self.deregistering.push(reply);
@@ -425,11 +417,6 @@ impl<C: Connector> ClientDriver<C> {
                 let _ = reply.send(self.client.is_registered());
             }
             Command::Reconnect => self.connect(),
-            Command::Requests(requests) => self.requests = Some(requests),
-            Command::Respond(request, response, reply) => {
-                let _ = reply.send(self.client.respond(&request, response));
-            }
-            Command::Acknowledge(request) => self.client.acknowledge(&request),
         }
     }
 }

@@ -1,6 +1,60 @@
 //! The LwM2M client: what runs on a device.
 //!
-//! [`Client`] registers with a server, and keeps the registration alive.
+//! [`Client`] registers with a server, keeps the registration alive, and answers the server's
+//! requests. What the device has is in its [`Objects`], each of which is an [`Object`].
+//!
+//! ```
+//! use core::time::Duration;
+//!
+//! use lwm2m_client::{
+//!     Client, Config, Contents, Definition, Error, Object, Request, Resource,
+//!     objects::{Device, Server},
+//! };
+//! use lwm2m_core::{data::ValueType, registration::Register};
+//!
+//! /// An IPSO Temperature (3303) with its Sensor Value (5700).
+//! struct Temperature {
+//!     celsius: f64,
+//! }
+//!
+//! const TEMPERATURE: Definition<'static> =
+//!     Definition::new(3303, &[Resource::read(5700, ValueType::Float).mandatory()]);
+//!
+//! impl Object for Temperature {
+//!     fn definition(&self) -> Definition<'_> {
+//!         TEMPERATURE
+//!     }
+//!
+//!     fn read(
+//!         &mut self,
+//!         _instance: u16,
+//!         _resource: u16,
+//!         _request: &mut Request<Contents>,
+//!     ) -> Result<Contents, Error> {
+//!         Ok(self.celsius.into())
+//!     }
+//! }
+//!
+//! let mut objects = (
+//!     Server::new(1, 300),
+//!     Device::default(),
+//!     Temperature { celsius: 21.5 },
+//! );
+//! // Use the device's cryptographically secure source here.
+//! let random = |bytes: &mut [u8]| bytes.fill(4);
+//! let parameters = Register::new("my-device", 300);
+//! let mut client = Client::new(parameters, &mut objects, Config::default(), random)?;
+//!
+//! let now = Duration::ZERO;
+//! client.register(now);
+//! while let Some(datagram) = client.poll_transmit(now) {
+//!     // Send it to the server, and give what comes back to `client.receive`.
+//! #   assert!(!datagram.is_empty());
+//! }
+//! // The application has its objects to itself between the calls.
+//! objects.2.celsius = 22.0;
+//! # Ok::<(), lwm2m_client::RegistrationError>(())
+//! ```
 //!
 //! It does no I/O and needs only `alloc`, as [`lwm2m_core`] does.
 
@@ -9,5 +63,11 @@
 extern crate alloc;
 
 mod client;
+mod dispatch;
+mod later;
+mod object;
+pub mod objects;
 
-pub use client::{Client, Config, Event, Failure, RegistrationError, Request, Retry};
+pub use client::{Client, Config, Event, Failure, RegistrationError, Retry};
+pub use later::{Answer, Request, Ticket};
+pub use object::{Contents, Definition, Error, Object, Objects, Operations, Resource, Values};

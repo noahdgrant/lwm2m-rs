@@ -1,0 +1,559 @@
+//! How an application describes its objects, and answers for them.
+
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, btree_map},
+    vec::Vec,
+};
+
+use lwm2m_core::{
+    arguments::Arguments,
+    data::{Value, ValueType},
+    links::Version,
+};
+
+use crate::later::Request;
+
+/// An object of the device: its instances, and what their resources do.
+///
+/// The client asks the object only for what its [`definition`](Self::definition) allows, and
+/// answers the server itself for the rest: it checks paths, operations and the types of values,
+/// reads and writes the data formats, and answers a Discover. So an object with one sensor is
+///
+/// ```
+/// use lwm2m_client::{Contents, Definition, Error, Object, Request, Resource};
+/// use lwm2m_core::data::ValueType;
+///
+/// const TEMPERATURE: Definition<'static> =
+///     Definition::new(3303, &[Resource::read(5700, ValueType::Float).mandatory()]);
+///
+/// struct Temperature {
+///     celsius: f64,
+/// }
+///
+/// impl Object for Temperature {
+///     fn definition(&self) -> Definition<'_> {
+///         TEMPERATURE
+///     }
+///
+///     fn read(
+///         &mut self,
+///         _instance: u16,
+///         _resource: u16,
+///         _request: &mut Request<Contents>,
+///     ) -> Result<Contents, Error> {
+///         Ok(self.celsius.into())
+///     }
+/// }
+/// ```
+///
+/// Each operation gets the [`Request`] it is for, with which an object that has no answer yet can
+/// give it later.
+///
+/// Security (0) and OSCORE (21) can be objects like any other, but no server gets to them.
+pub trait Object {
+    /// What the object is. It has to be the same each time.
+    fn definition(&self) -> Definition<'_>;
+
+    /// The IDs of the instances there are now, which is instance 0 unless this says otherwise.
+    ///
+    /// The server is told when they change, once the client knows: see
+    /// [`Client::objects_changed`](crate::Client::objects_changed).
+    fn instances(&self) -> Vec<u16> {
+        Vec::from([0])
+    }
+
+    /// Whether an instance has this resource of the definition, which it does unless this says
+    /// otherwise. An optional one may come and go.
+    fn has(&self, _instance: u16, _resource: u16) -> bool {
+        true
+    }
+
+    /// What the resource holds now. It has to be of the type that the definition says, or the
+    /// server gets 5.00.
+    ///
+    /// The client also calls this for a multiple-instance resource that can be written and not
+    /// read, to add to what it holds. The server does not see that.
+    ///
+    /// When the server reads a whole instance or object, a resource that is
+    /// [`Error::NotFound`] is left out. Any other error is the answer to the whole Read.
+    ///
+    /// The client reads the lifetime of the Server object (1) for itself, and does not wait for
+    /// that.
+    fn read(
+        &mut self,
+        instance: u16,
+        resource: u16,
+        request: &mut Request<Contents>,
+    ) -> Result<Contents, Error>;
+
+    /// The IDs of the instances of a multiple-instance resource, for a Discover. This reads
+    /// the resource unless there is a cheaper way. A later answer is what the resource holds.
+    fn resource_instances(
+        &mut self,
+        instance: u16,
+        resource: u16,
+        request: &mut Request<Contents>,
+    ) -> Result<Vec<u16>, Error> {
+        match self.read(instance, resource, request)? {
+            Contents::Multiple(values) => Ok(values.into_keys().collect()),
+            Contents::Single(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// Changes some resources of an instance, and leaves the others as they are.
+    ///
+    /// The definition allows all of `values` to be written, and they have the types it says. What
+    /// a multiple-instance resource holds is all it is to hold from now on.
+    ///
+    /// When one of them cannot be taken, change none, and return why. That goes for each: they may
+    /// be of optional resources that [`has`](Self::has) says the instance does not have. Then it
+    /// is to have them. If `has` still says no after this returned `Ok`, the server gets 5.00.
+    ///
+    /// Unless [`replace`](Self::replace) says otherwise, this also does what is left of a Write
+    /// that replaces the instance.
+    ///
+    /// The values are whole in memory, also a firmware image that is written to a resource. The
+    /// server gets 4.13 for more than [`Params::max_request_body`], which is 64 KiB by default. It
+    /// may be sending several such bodies at a time, up to [`Params::max_transfers`].
+    ///
+    /// [`Params::max_request_body`]: lwm2m_core::blockwise::Params::max_request_body
+    /// [`Params::max_transfers`]: lwm2m_core::blockwise::Params::max_transfers
+    fn write(
+        &mut self,
+        _instance: u16,
+        _values: Values,
+        _request: &mut Request,
+    ) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
+
+    /// Replaces an instance (LwM2M Core 1.1, section 6.3.3). It is a [`write`](Self::write), after
+    /// which the instance has none of the optional resources that can be written and are not in
+    /// `values`. The mandatory ones stay as they are.
+    ///
+    /// Unless this says otherwise it is a `write` when there is nothing to clear, and refused with
+    /// 4.05 when there is: an optional resource that can be written, that [`has`](Self::has) says
+    /// is there, and that is not in `values`. An object that can clear those has a `replace` of
+    /// its own.
+    fn replace(
+        &mut self,
+        instance: u16,
+        values: Values,
+        request: &mut Request,
+    ) -> Result<(), Error> {
+        let left = self.definition().resources.iter().any(|resource| {
+            let optional = resource.is_writable() && !resource.mandatory;
+            optional && !values.contains_key(&resource.id) && self.has(instance, resource.id)
+        });
+        if left {
+            return Err(Error::NotAllowed);
+        }
+        self.write(instance, values, request)
+    }
+
+    /// Does what an executable resource is for.
+    ///
+    /// The answer to the server is only sent after this returns. What ends the client, such as a
+    /// reboot, is for the application to do once it got
+    /// [`Event::Executed`](crate::Event::Executed), and has sent all there is to send.
+    fn execute(
+        &mut self,
+        _instance: u16,
+        _resource: u16,
+        _arguments: &Arguments,
+        _request: &mut Request,
+    ) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
+
+    /// Makes new instances, with these IDs and values. It is nearly always one.
+    ///
+    /// Make all of them or none: when one cannot be made, make no other, and return why (LwM2M
+    /// Core 1.1, section 6.3.6).
+    ///
+    /// No ID is in use, or is of a Create that waits for a later answer. The ID is 0 when the
+    /// object has at most one instance. All mandatory resources that can be written are in the
+    /// values. Those that can only be read are for the object to set.
+    ///
+    /// The object has to limit how many instances it takes.
+    fn create(
+        &mut self,
+        _instances: BTreeMap<u16, Values>,
+        _request: &mut Request,
+    ) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
+
+    /// Removes an instance. The client never asks for this of Device (3).
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
+}
+
+/// Values for the resources of an instance, by the resource's ID.
+pub type Values = BTreeMap<u16, Contents>;
+
+/// Why an object does not do what it is asked, or not yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+    /// There is no answer yet. The object has taken a [`Ticket`](crate::Ticket) for it with
+    /// [`Request::later`].
+    ///
+    /// Without a ticket, or as the later answer itself, it is an [`Internal`](Self::Internal)
+    /// error.
+    Later,
+    /// 4.00: the values or the arguments are not ones the object takes.
+    BadRequest,
+    /// 4.01: this server ([`Request::server`]) may not do this. It is also the answer when the instances of a
+    /// multiple-instance resource cannot be changed.
+    Unauthorized,
+    /// 4.04: there is no such thing now.
+    NotFound,
+    /// 4.05: the object does not do this.
+    NotAllowed,
+    /// 5.00: it did not work.
+    Internal,
+    /// 5.03: it cannot be done now, and may be later. For what the object has begun, there is
+    /// [`Later`](Self::Later).
+    Unavailable,
+}
+
+/// What an [`Object`] is.
+///
+/// It can be a constant, or be put together at run time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Definition<'a> {
+    /// The object's ID. It may not be 65535.
+    pub id: u16,
+    /// The object's version, which the server is told unless it is 1.0.
+    pub version: Version,
+    /// Whether there may be other instances than 0.
+    pub multiple: bool,
+    /// The resources it has or may have. Leave out the optional ones it never has.
+    pub resources: &'a [Resource],
+}
+
+/// A resource of a [`Definition`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Resource {
+    /// The resource's ID. It may not be 65535.
+    pub id: u16,
+    /// What a server can do with it.
+    pub operations: Operations,
+    /// The type of its values. `None` if it can only be executed.
+    pub value_type: Option<ValueType>,
+    /// Whether it has instances of its own.
+    pub multiple: bool,
+    /// Whether each instance of the object has it. A Create that lacks a mandatory resource which
+    /// can be written is refused.
+    pub mandatory: bool,
+}
+
+/// What a server can do with a [`Resource`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Operations {
+    /// Read it.
+    Read,
+    /// Write it.
+    Write,
+    /// Read it and write it.
+    ReadWrite,
+    /// Execute it.
+    Execute,
+}
+
+impl<'a> Definition<'a> {
+    /// An object in version 1.0 that has only instance 0.
+    pub const fn new(id: u16, resources: &'a [Resource]) -> Self {
+        Self {
+            id,
+            version: Version(1, 0),
+            multiple: false,
+            resources,
+        }
+    }
+
+    /// The same, in another version.
+    pub const fn with_version(mut self, version: Version) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// The same, but that may have any instances.
+    pub const fn multiple(mut self) -> Self {
+        self.multiple = true;
+        self
+    }
+}
+
+impl Resource {
+    /// An optional resource with one value that can be read.
+    pub const fn read(id: u16, value_type: ValueType) -> Self {
+        Self::new(id, Operations::Read, Some(value_type))
+    }
+
+    /// An optional resource with one value that can be written, but not read.
+    pub const fn write(id: u16, value_type: ValueType) -> Self {
+        Self::new(id, Operations::Write, Some(value_type))
+    }
+
+    /// An optional resource with one value that can be read and written.
+    pub const fn read_write(id: u16, value_type: ValueType) -> Self {
+        Self::new(id, Operations::ReadWrite, Some(value_type))
+    }
+
+    /// An optional resource that can be executed.
+    pub const fn execute(id: u16) -> Self {
+        Self::new(id, Operations::Execute, None)
+    }
+
+    /// The same, but mandatory.
+    pub const fn mandatory(mut self) -> Self {
+        self.mandatory = true;
+        self
+    }
+
+    /// The same, but with instances of its own.
+    pub const fn multiple(mut self) -> Self {
+        self.multiple = true;
+        self
+    }
+
+    const fn new(id: u16, operations: Operations, value_type: Option<ValueType>) -> Self {
+        Self {
+            id,
+            operations,
+            value_type,
+            multiple: false,
+            mandatory: false,
+        }
+    }
+
+    pub(crate) fn is_readable(&self) -> bool {
+        matches!(self.operations, Operations::Read | Operations::ReadWrite)
+    }
+
+    pub(crate) fn is_writable(&self) -> bool {
+        matches!(self.operations, Operations::Write | Operations::ReadWrite)
+    }
+
+    /// What the resource holds, in its type, unless it cannot hold this.
+    pub(crate) fn fit(&self, contents: Contents) -> Option<Contents> {
+        let value_type = self.value_type?;
+        match contents {
+            Contents::Single(value) if !self.multiple => {
+                convert(value, value_type).map(Contents::Single)
+            }
+            Contents::Multiple(values) if self.multiple => {
+                let values = values.into_iter();
+                let values = values.map(|(id, value)| Some((id, convert(value, value_type)?)));
+                values.collect::<Option<_>>().map(Contents::Multiple)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The value in this type, if it is of it or is the same number in it.
+fn convert(value: Value, to: ValueType) -> Option<Value> {
+    if value.value_type() == Some(to) {
+        return Some(value);
+    }
+    let number = match value {
+        Value::Integer(number) => i128::from(number),
+        Value::Unsigned(number) => i128::from(number),
+        _ => return None,
+    };
+    /// Up to here an `f64` has every whole number.
+    const EXACT: i128 = 1 << f64::MANTISSA_DIGITS;
+    match to {
+        ValueType::Integer => number.try_into().ok().map(Value::Integer),
+        ValueType::Unsigned => number.try_into().ok().map(Value::Unsigned),
+        ValueType::Time => number.try_into().ok().map(Value::Time),
+        ValueType::Float if (-EXACT..=EXACT).contains(&number) => Some(Value::Float(number as f64)),
+        _ => None,
+    }
+}
+
+/// What a resource holds.
+///
+/// It is made from a [`Value`] or what makes one, such as `21.5.into()`, and for a
+/// multiple-instance resource by collecting IDs with values.
+///
+/// A whole number, of [`Value::Integer`] or [`Value::Unsigned`], may be given for a resource of
+/// any type of number or a time, if that can hold it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Contents {
+    /// The value of a single-instance resource.
+    Single(Value),
+    /// The values of the instances of a multiple-instance resource, by ID. There may be none.
+    Multiple(BTreeMap<u16, Value>),
+}
+
+impl<T: Into<Value>> From<T> for Contents {
+    fn from(value: T) -> Self {
+        Self::Single(value.into())
+    }
+}
+
+impl<T: Into<Value>> FromIterator<(u16, T)> for Contents {
+    fn from_iter<I: IntoIterator<Item = (u16, T)>>(values: I) -> Self {
+        let values = values.into_iter().map(|(id, value)| (id, value.into()));
+        Self::Multiple(values.collect())
+    }
+}
+
+impl Contents {
+    /// Adds a value at an instance, or `None` when there is one already or this is not multiple.
+    pub(crate) fn add(&mut self, id: u16, value: Value) -> Option<()> {
+        match self {
+            Self::Single(_) => None,
+            Self::Multiple(values) => match values.entry(id) {
+                btree_map::Entry::Vacant(entry) => {
+                    entry.insert(value);
+                    Some(())
+                }
+                btree_map::Entry::Occupied(_) => None,
+            },
+        }
+    }
+}
+
+/// The objects of a device.
+///
+/// It is a tuple of up to 12 objects, or an array or a `Vec` of one type of object. That type can
+/// be `Box<dyn Object>` or `&mut dyn Object`, for any number of different ones. When two have the
+/// same ID, the first counts.
+///
+/// The client borrows them for each call, so that the application can use them in between.
+pub trait Objects {
+    /// The object at this index. They count from 0, with no gap.
+    fn get(&mut self, index: usize) -> Option<&mut dyn Object>;
+}
+
+impl<T: Object> Objects for [T] {
+    fn get(&mut self, index: usize) -> Option<&mut dyn Object> {
+        self.get_mut(index).map(|object| object as &mut dyn Object)
+    }
+}
+
+impl<T: Object, const N: usize> Objects for [T; N] {
+    fn get(&mut self, index: usize) -> Option<&mut dyn Object> {
+        Objects::get(self.as_mut_slice(), index)
+    }
+}
+
+impl<T: Object> Objects for Vec<T> {
+    fn get(&mut self, index: usize) -> Option<&mut dyn Object> {
+        Objects::get(self.as_mut_slice(), index)
+    }
+}
+
+impl<T: Objects + ?Sized> Objects for &mut T {
+    fn get(&mut self, index: usize) -> Option<&mut dyn Object> {
+        (**self).get(index)
+    }
+}
+
+impl<T: Objects + ?Sized> Objects for Box<T> {
+    fn get(&mut self, index: usize) -> Option<&mut dyn Object> {
+        (**self).get(index)
+    }
+}
+
+macro_rules! objects_for_tuples {
+    ($($name:ident $index:tt)+) => {
+        objects_for_tuples!(@shorter [] $($name $index)+);
+    };
+    (@shorter [$($name:ident $index:tt)*]) => {};
+    (@shorter [$($name:ident $index:tt)*] $next:ident $next_index:tt $($rest:tt)*) => {
+        impl<$($name: Object,)* $next: Object> Objects for ($($name,)* $next,) {
+            fn get(&mut self, index: usize) -> Option<&mut dyn Object> {
+                match index {
+                    $($index => Some(&mut self.$index),)*
+                    $next_index => Some(&mut self.$next_index),
+                    _ => None,
+                }
+            }
+        }
+        objects_for_tuples!(@shorter [$($name $index)* $next $next_index] $($rest)*);
+    };
+}
+
+objects_for_tuples!(A 0 B 1 C 2 D 3 E 4 F 5 G 6 H 7 I 8 J 9 K 10 L 11);
+
+/// All of the trait, so that none of its defaults hide what the object behind does.
+macro_rules! object_behind {
+    ($pointer:ty) => {
+        impl<T: Object + ?Sized> Object for $pointer {
+            fn definition(&self) -> Definition<'_> {
+                (**self).definition()
+            }
+            fn instances(&self) -> Vec<u16> {
+                (**self).instances()
+            }
+            fn has(&self, instance: u16, resource: u16) -> bool {
+                (**self).has(instance, resource)
+            }
+            fn read(
+                &mut self,
+                instance: u16,
+                resource: u16,
+                request: &mut Request<Contents>,
+            ) -> Result<Contents, Error> {
+                (**self).read(instance, resource, request)
+            }
+            fn resource_instances(
+                &mut self,
+                instance: u16,
+                resource: u16,
+                request: &mut Request<Contents>,
+            ) -> Result<Vec<u16>, Error> {
+                (**self).resource_instances(instance, resource, request)
+            }
+            fn write(
+                &mut self,
+                instance: u16,
+                values: Values,
+                request: &mut Request,
+            ) -> Result<(), Error> {
+                (**self).write(instance, values, request)
+            }
+            fn replace(
+                &mut self,
+                instance: u16,
+                values: Values,
+                request: &mut Request,
+            ) -> Result<(), Error> {
+                (**self).replace(instance, values, request)
+            }
+            fn execute(
+                &mut self,
+                instance: u16,
+                resource: u16,
+                arguments: &Arguments,
+                request: &mut Request,
+            ) -> Result<(), Error> {
+                (**self).execute(instance, resource, arguments, request)
+            }
+            fn create(
+                &mut self,
+                instances: BTreeMap<u16, Values>,
+                request: &mut Request,
+            ) -> Result<(), Error> {
+                (**self).create(instances, request)
+            }
+            fn delete(&mut self, instance: u16, request: &mut Request) -> Result<(), Error> {
+                (**self).delete(instance, request)
+            }
+        }
+    };
+}
+
+object_behind!(&mut T);
+object_behind!(Box<T>);

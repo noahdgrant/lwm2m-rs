@@ -1,0 +1,1121 @@
+//! Does what the server's requests ask of the objects (LwM2M Core 1.1, section 6.3, and LwM2M
+//! Transport 1.1, section 6.4.4).
+
+use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
+
+use lwm2m_core::{
+    arguments::Arguments,
+    attributes::{AttributeChanges, Attributes},
+    coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
+    data::{DataFormat, DecodeError, EncodeError, Node, Value, ValueType},
+    discover::{self, Link},
+    links::{AlternatePath, ObjectId, ObjectLink, ObjectLinks, Version},
+    path::Path,
+    registration::ProtocolVersion,
+};
+
+use crate::{
+    Event,
+    later::{Request, TicketId},
+    object::{Contents, Error, Object, Objects, Operations, Resource, Values},
+};
+
+/// The objects no server gets to: Security and OSCORE.
+const HIDDEN_OBJECTS: [u16; 2] = [0, 21];
+
+const DEVICE: u16 = 3;
+
+/// The ID nothing may have.
+const RESERVED_ID: u16 = u16::MAX;
+
+/// The Content-Format of CoRE Link Format.
+const LINK_FORMAT: u16 = 40;
+
+/// The formats a client need not support, and this one does (LwM2M Core 1.1, section 7.4).
+const OPTIONAL_FORMATS: [DataFormat; 4] = [
+    DataFormat::SenmlCbor,
+    DataFormat::SenmlJson,
+    DataFormat::Cbor,
+    DataFormat::Tlv,
+];
+
+/// What became of a request.
+pub(crate) enum Outcome {
+    /// It is answered with this, and these happened.
+    Answered(Packet, Vec<Event>),
+    /// An object has no answer yet.
+    Later(Later),
+}
+
+/// The answer of an object that is still to come.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Later {
+    pub(crate) id: TicketId,
+    pub(crate) then: Then,
+}
+
+/// What to do with the answer.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Then {
+    /// It is what this resource holds. Handle the request again with it.
+    Read(Place),
+    /// It says whether this is done.
+    Conclude(Box<Done>),
+}
+
+/// An instance and a resource of the object that a request is about.
+type Place = (u16, u16);
+
+/// What a request came to.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Done {
+    response: Packet,
+    events: Vec<Event>,
+    /// The resources that a Write brings about, and were not there.
+    new: Vec<Path>,
+}
+
+impl Done {
+    fn new(response: Packet, events: Vec<Event>) -> Self {
+        Self {
+            response,
+            events,
+            new: Vec::new(),
+        }
+    }
+
+    /// Whether this creates the instance.
+    pub(crate) fn creates(&self, path: Path) -> bool {
+        self.events.contains(&Event::Created(path))
+    }
+}
+
+/// What the objects are asked for one request.
+pub(crate) struct Asking<'a> {
+    pub(crate) server: u16,
+    /// The ticket of the next question. There is none when no more requests may wait.
+    pub(crate) next: Option<&'a mut TicketId>,
+    /// What the objects answered later, if that is all there is to know. These are not asked
+    /// again.
+    pub(crate) read: &'a BTreeMap<Place, Result<Contents, Error>>,
+    /// Whether another request that waits creates the instance.
+    pub(crate) reserved: &'a dyn Fn(Path) -> bool,
+}
+
+impl Asking<'_> {
+    /// Asks an object.
+    fn ask<T, A>(
+        &mut self,
+        question: impl FnOnce(&mut Request<T>) -> Result<A, Error>,
+    ) -> Result<A, NoAnswer> {
+        let id = self.next.as_deref_mut().map(|next| {
+            let id = *next;
+            next.number = next.number.wrapping_add(1);
+            id
+        });
+        let mut request = Request::new(self.server, id);
+        question(&mut request).map_err(|error| match (error, id) {
+            (Error::Later, Some(id)) if !request.is_untouched() => NoAnswer::Later(id),
+            _ => NoAnswer::Refused(error),
+        })
+    }
+
+    /// Asks an object to do something, which then comes to `done`.
+    fn conclude(
+        &mut self,
+        done: Done,
+        action: impl FnOnce(&mut Request) -> Result<(), Error>,
+    ) -> Answer {
+        match self.ask(action) {
+            Ok(()) => Ok(done),
+            Err(none) => Err(none.then(Then::Conclude(Box::new(done)))),
+        }
+    }
+}
+
+/// Why an object does not answer.
+enum NoAnswer {
+    Later(TicketId),
+    Refused(Error),
+}
+
+impl NoAnswer {
+    /// What that does to the request. `then` is what to do with a later answer.
+    fn then(self, then: Then) -> Refusal {
+        match self {
+            Self::Later(id) => Refusal::Later(Later { id, then }),
+            Self::Refused(error) => error.into(),
+        }
+    }
+}
+
+/// Why a request is not done.
+#[derive(Debug, PartialEq)]
+enum Refusal {
+    Later(Later),
+    Code(ResponseType),
+}
+
+use Refusal::Code;
+
+impl From<Error> for Refusal {
+    fn from(error: Error) -> Self {
+        Code(match error {
+            Error::BadRequest => ResponseType::BadRequest,
+            Error::Unauthorized => ResponseType::Unauthorized,
+            Error::NotFound => ResponseType::NotFound,
+            Error::NotAllowed => ResponseType::MethodNotAllowed,
+            // Later without a ticket is an error of the object's.
+            Error::Internal | Error::Later => ResponseType::InternalServerError,
+            Error::Unavailable => ResponseType::ServiceUnavailable,
+        })
+    }
+}
+
+type Answer = Result<Done, Refusal>;
+
+/// How a Write changes what is there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Replace,
+    /// It leaves what the request does not have.
+    Partial,
+}
+
+/// Answers one server's requests, and keeps the attributes it wrote.
+pub(crate) struct Dispatcher {
+    root: Option<AlternatePath>,
+    version: ProtocolVersion,
+    /// By the path they were set at. None is empty.
+    attributes: BTreeMap<Path, Attributes>,
+    max_attributes: usize,
+}
+
+impl Dispatcher {
+    pub(crate) fn new(
+        root: Option<AlternatePath>,
+        version: ProtocolVersion,
+        max_attributes: usize,
+    ) -> Self {
+        Self {
+            root,
+            version,
+            attributes: BTreeMap::new(),
+            max_attributes,
+        }
+    }
+
+    /// The links of a Register.
+    pub(crate) fn links(&self, objects: &mut dyn Objects) -> ObjectLinks {
+        let mut links = ObjectLinks::default();
+        if let Some(root) = &self.root {
+            links = links.with_alternate_path(root.clone());
+        }
+        // LwM2M 1.0 has TLV and none of the others, and its clients all have it.
+        if self.version != ProtocolVersion::V1_0 {
+            links.content_formats = OPTIONAL_FORMATS.map(DataFormat::content_format).into();
+        }
+        let mut seen = Vec::from(HIDDEN_OBJECTS);
+        let mut index = 0;
+        while let Some(object) = objects.get(index) {
+            index += 1;
+            let definition = object.definition();
+            let (id, version) = (definition.id, definition.version);
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            let instances = instances(object);
+            let version = (version != Version(1, 0)).then_some(version);
+            if version.is_some() || instances.is_empty() {
+                let id = ObjectId::Object(id);
+                links.objects.push(ObjectLink { id, version });
+            }
+            links.objects.extend(instances.iter().map(|instance| {
+                let id = ObjectId::Instance(id, *instance);
+                ObjectLink { id, version: None }
+            }));
+        }
+        links
+    }
+
+    /// Forgets the attributes of what is not in `links`, so that a new instance with the ID of an
+    /// old one does not have them.
+    pub(crate) fn forget_missing(&mut self, links: &ObjectLinks) {
+        self.attributes.retain(|path, _| match path {
+            Path::Root | Path::Object(_) => true,
+            path => {
+                let mut listed = links.objects.iter();
+                listed.any(|link| {
+                    matches!(link.id, ObjectId::Instance(..)) && Path::from(link.id).contains(path)
+                })
+            }
+        });
+    }
+
+    /// Has the objects do what a request asks. Its payload may be gone afterwards, unless the
+    /// request is to be handled again.
+    pub(crate) fn handle(
+        &mut self,
+        request: &mut Packet,
+        asking: &mut Asking<'_>,
+        objects: &mut dyn Objects,
+    ) -> Outcome {
+        match self.answer(request, asking, objects) {
+            Ok(done) => self.settle(done, objects),
+            Err(Refusal::Later(later)) => Outcome::Later(later),
+            Err(Code(code)) => Outcome::Answered(response(code), Vec::new()),
+        }
+    }
+
+    /// Ends a request that an object said yes to.
+    pub(crate) fn settle(&mut self, done: Done, objects: &mut dyn Objects) -> Outcome {
+        let missing = |path: &Path| match *path {
+            Path::Resource(object, instance, id) => {
+                let target = Target::find(objects, object, Some(instance));
+                // The instance may be gone since.
+                target.is_ok_and(|target| !target.object.has(instance, id))
+            }
+            _ => false,
+        };
+        if done.new.iter().any(missing) {
+            let failed = response(ResponseType::InternalServerError);
+            return Outcome::Answered(failed, Vec::new());
+        }
+        for event in &done.events {
+            if let Event::Deleted(path) = event {
+                self.attributes.retain(|of, _| !path.contains(of));
+            }
+        }
+        Outcome::Answered(done.response, done.events)
+    }
+
+    /// The answer to a request that an object refuses later.
+    pub(crate) fn refuse(error: Error) -> Packet {
+        response(match error.into() {
+            Code(code) => code,
+            Refusal::Later(_) => ResponseType::InternalServerError,
+        })
+    }
+
+    fn answer(
+        &mut self,
+        request: &mut Packet,
+        asking: &mut Asking<'_>,
+        objects: &mut dyn Objects,
+    ) -> Answer {
+        let path = self.path(request)?;
+        if let Some(object) = object_id(&path)
+            && HIDDEN_OBJECTS.contains(&object)
+        {
+            return Err(Code(ResponseType::Unauthorized));
+        }
+        check_options(request)?;
+        let MessageClass::Request(method) = request.header.code else {
+            return Err(Code(ResponseType::MethodNotAllowed));
+        };
+        match method {
+            RequestType::Get => match number(request, CoapOption::Accept)? {
+                Some(LINK_FORMAT) => self.discover(path, asking, objects),
+                accept => self.read(path, accept, asking, objects),
+            },
+            RequestType::Put => {
+                let has_format = number(request, CoapOption::ContentFormat)?.is_some();
+                let has_query = request.get_option(CoapOption::UriQuery).is_some();
+                match (has_format, has_query) {
+                    (true, false) => self.write(path, Mode::Replace, request, asking, objects),
+                    (false, true) => self.write_attributes(path, request, asking, objects),
+                    // Neither, or no telling which.
+                    _ => Err(Code(ResponseType::BadRequest)),
+                }
+            }
+            RequestType::Post => {
+                if let Path::Object(object) = path {
+                    return self.create(object, request, asking, objects);
+                }
+                if let Path::Resource(object, instance, id) = path {
+                    let target = Target::find(objects, object, Some(instance))?;
+                    if target.resource(id)?.operations == Operations::Execute {
+                        return execute(target, instance, id, request, asking);
+                    }
+                    // It is an Execute, as a Write has a format (LwM2M Transport 1.1, table
+                    // 6.4.4.-1).
+                    if number(request, CoapOption::ContentFormat)?.is_none() {
+                        return Err(Code(ResponseType::MethodNotAllowed));
+                    }
+                }
+                self.write(path, Mode::Partial, request, asking, objects)
+            }
+            RequestType::Delete => delete(path, asking, objects),
+            _ => Err(Code(ResponseType::MethodNotAllowed)),
+        }
+    }
+
+    /// What the request is about, which has to be under the alternate path.
+    fn path(&self, request: &Packet) -> Result<Path, Refusal> {
+        const NOT_FOUND: Refusal = Code(ResponseType::NotFound);
+        let segments = request.get_option(CoapOption::UriPath);
+        let mut segments = segments
+            .into_iter()
+            .flatten()
+            .map(|segment| core::str::from_utf8(segment).unwrap_or("?"));
+        if let Some(root) = &self.root {
+            let mut root = root.as_str().split('/').skip(1);
+            if !root.all(|expected| segments.next() == Some(expected)) {
+                return Err(NOT_FOUND);
+            }
+        }
+        Path::from_segments(segments).map_err(|_| NOT_FOUND)
+    }
+
+    fn read(
+        &self,
+        path: Path,
+        accept: Option<u16>,
+        asking: &mut Asking<'_>,
+        objects: &mut dyn Objects,
+    ) -> Answer {
+        let (object, instance) = match path {
+            Path::Root => return Err(Code(ResponseType::MethodNotAllowed)),
+            Path::Object(object) => (object, None),
+            Path::Instance(object, instance)
+            | Path::Resource(object, instance, _)
+            | Path::ResourceInstance(object, instance, ..) => (object, Some(instance)),
+        };
+        let mut target = Target::find(objects, object, instance)?;
+        let resource = match path {
+            Path::Resource(_, instance, id) | Path::ResourceInstance(_, instance, id, _) => {
+                let resource = target.resource(id)?;
+                let of_instance = matches!(path, Path::ResourceInstance(..));
+                if !resource.is_readable() || (of_instance && !resource.multiple) {
+                    return Err(Code(ResponseType::MethodNotAllowed));
+                }
+                if !target.object.has(instance, id) {
+                    return Err(Code(ResponseType::NotFound));
+                }
+                // The type of the one value there is.
+                let single = of_instance || !resource.multiple;
+                Some((resource, resource.value_type.filter(|_| single)))
+            }
+            _ => None,
+        };
+        let format = self.format(accept, resource.and_then(|(_, value_type)| value_type))?;
+
+        let mut nodes = Vec::new();
+        match (path, resource) {
+            (Path::Resource(_, instance, _), Some((resource, _))) => {
+                target.read_into(instance, &resource, asking, &mut nodes)?;
+            }
+            (Path::ResourceInstance(_, instance, ..), Some((resource, _))) => {
+                target.read_into(instance, &resource, asking, &mut nodes)?;
+                nodes.retain(|node| node.path == path);
+                if nodes.is_empty() {
+                    return Err(Code(ResponseType::NotFound));
+                }
+            }
+            (Path::Instance(_, instance), _) => {
+                target.read_instance(instance, asking, &mut nodes)?;
+            }
+            _ => {
+                for instance in instances(target.object) {
+                    target.read_instance(instance, asking, &mut nodes)?;
+                }
+                // SenML has no way to say that an instance is there and empty.
+                if format != DataFormat::Tlv {
+                    nodes.retain(|node| !matches!(node.path, Path::Instance(..)));
+                }
+            }
+        }
+        let payload = format.encode(path, self.root.as_ref(), &nodes);
+        let payload = payload.map_err(|error| {
+            Code(match error {
+                // Such as a number that is not finite, which only some formats have.
+                EncodeError::Value(_) if accept.is_some() => ResponseType::NotAcceptable,
+                _ => ResponseType::InternalServerError,
+            })
+        })?;
+        let content = content(format.content_format(), payload);
+        Ok(Done::new(content, Vec::new()))
+    }
+
+    /// The format to answer in. `single` is the type of the value when there is exactly one.
+    fn format(
+        &self,
+        accept: Option<u16>,
+        single: Option<ValueType>,
+    ) -> Result<DataFormat, Refusal> {
+        let Some(accept) = accept else {
+            return Ok(match single {
+                Some(ValueType::Opaque) => DataFormat::Opaque,
+                Some(_) => DataFormat::Text,
+                None if self.version == ProtocolVersion::V1_0 => DataFormat::Tlv,
+                None => DataFormat::SenmlCbor,
+            });
+        };
+        DataFormat::from_content_format(accept)
+            .filter(|format| match format {
+                DataFormat::Text | DataFormat::Cbor => single.is_some(),
+                DataFormat::Opaque => single == Some(ValueType::Opaque),
+                _ => true,
+            })
+            .ok_or(Code(ResponseType::NotAcceptable))
+    }
+
+    fn discover(&self, path: Path, asking: &mut Asking<'_>, objects: &mut dyn Objects) -> Answer {
+        let mut links = Vec::new();
+        match path {
+            Path::Root | Path::ResourceInstance(..) => {
+                return Err(Code(ResponseType::MethodNotAllowed));
+            }
+            Path::Object(object) => {
+                let mut target = Target::find(objects, object, None)?;
+                let mut link = self.link(path);
+                let version = target.object.definition().version;
+                link.version = (version != Version(1, 0)).then_some(version);
+                links.push(link);
+                for instance in instances(target.object) {
+                    self.discover_instance(&mut target, instance, asking, &mut links)?;
+                }
+            }
+            Path::Instance(object, instance) => {
+                let mut target = Target::find(objects, object, Some(instance))?;
+                self.discover_instance(&mut target, instance, asking, &mut links)?;
+            }
+            Path::Resource(object, instance, id) => {
+                let mut target = Target::find(objects, object, Some(instance))?;
+                let resource = target.resource(id)?;
+                if !target.object.has(instance, id) {
+                    return Err(Code(ResponseType::NotFound));
+                }
+                let mut link = self.link(path);
+                // Of this one also those that are set above it.
+                for above in [Path::Instance(object, instance), Path::Object(object)] {
+                    link.attributes = link.attributes.or(self.attributes_of(&above));
+                }
+                if resource.multiple {
+                    let ids = target.resource_instances(instance, id, asking)?;
+                    link.dimension = u16::try_from(ids.len()).ok();
+                    links.push(link);
+                    links.extend(ids.into_iter().map(|resource_instance| {
+                        self.link(Path::ResourceInstance(
+                            object,
+                            instance,
+                            id,
+                            resource_instance,
+                        ))
+                    }));
+                } else {
+                    links.push(link);
+                }
+            }
+        }
+        let payload = discover::encode(&links).into_bytes();
+        Ok(Done::new(content(LINK_FORMAT, payload), Vec::new()))
+    }
+
+    fn discover_instance(
+        &self,
+        target: &mut Target<'_>,
+        instance: u16,
+        asking: &mut Asking<'_>,
+        links: &mut Vec<Link>,
+    ) -> Result<(), Refusal> {
+        links.push(self.link(Path::Instance(target.id, instance)));
+        for resource in target.resources.clone() {
+            if !target.object.has(instance, resource.id) {
+                continue;
+            }
+            let mut link = self.link(Path::Resource(target.id, instance, resource.id));
+            if resource.multiple {
+                let ids = target.resource_instances(instance, resource.id, asking)?;
+                link.dimension = u16::try_from(ids.len()).ok();
+            }
+            links.push(link);
+        }
+        Ok(())
+    }
+
+    /// The link of a path, with the attributes set there.
+    fn link(&self, path: Path) -> Link {
+        let mut link = Link::new(path);
+        link.attributes = self.attributes_of(&path);
+        link
+    }
+
+    fn attributes_of(&self, path: &Path) -> Attributes {
+        self.attributes.get(path).copied().unwrap_or_default()
+    }
+
+    fn write_attributes(
+        &mut self,
+        path: Path,
+        request: &Packet,
+        asking: &mut Asking<'_>,
+        objects: &mut dyn Objects,
+    ) -> Answer {
+        let (object, instance) = match path {
+            Path::Root => return Err(Code(ResponseType::MethodNotAllowed)),
+            Path::Object(object) => (object, None),
+            Path::Instance(object, instance)
+            | Path::Resource(object, instance, _)
+            | Path::ResourceInstance(object, instance, ..) => (object, Some(instance)),
+        };
+        let mut target = Target::find(objects, object, instance)?;
+        let mut numeric = true;
+        if let Path::Resource(_, instance, id) | Path::ResourceInstance(_, instance, id, _) = path {
+            let resource = target.resource(id)?;
+            if !target.object.has(instance, id) {
+                return Err(Code(ResponseType::NotFound));
+            }
+            if !resource.is_readable() {
+                return Err(Code(ResponseType::MethodNotAllowed));
+            }
+            if let Path::ResourceInstance(.., resource_instance) = path {
+                if !resource.multiple {
+                    return Err(Code(ResponseType::MethodNotAllowed));
+                }
+                let ids = target.resource_instances(instance, id, asking)?;
+                if !ids.contains(&resource_instance) {
+                    return Err(Code(ResponseType::NotFound));
+                }
+            }
+            numeric = matches!(
+                resource.value_type,
+                Some(ValueType::Integer | ValueType::Unsigned | ValueType::Float | ValueType::Time)
+            );
+        }
+        let changes = AttributeChanges::read(request).ok();
+        // The thresholds are for numbers, and what is not one is as an object is here.
+        let level = if numeric { path } else { Path::Object(object) };
+        let changes = changes.filter(|changes| changes.allowed_at(&level));
+        let changes = changes.ok_or(Code(ResponseType::BadRequest))?;
+
+        let mut attributes = self.attributes_of(&path);
+        attributes.apply(&changes);
+        if attributes == Attributes::default() {
+            self.attributes.remove(&path);
+        } else if self.attributes.len() < self.max_attributes || self.attributes.contains_key(&path)
+        {
+            self.attributes.insert(path, attributes);
+        } else {
+            return Err(Code(ResponseType::InternalServerError));
+        }
+        Ok(Done::new(response(ResponseType::Changed), Vec::new()))
+    }
+
+    fn write(
+        &self,
+        path: Path,
+        mode: Mode,
+        request: &mut Packet,
+        asking: &mut Asking<'_>,
+        objects: &mut dyn Objects,
+    ) -> Answer {
+        let (object, instance, id) = match path {
+            Path::Root | Path::Object(_) => return Err(Code(ResponseType::MethodNotAllowed)),
+            Path::Instance(object, instance) => (object, instance, None),
+            Path::Resource(object, instance, id)
+            | Path::ResourceInstance(object, instance, id, _) => (object, instance, Some(id)),
+        };
+        let mut target = Target::find(objects, object, Some(instance))?;
+        if let Some(id) = id {
+            let resource = target.resource(id)?;
+            let of_instance = matches!(path, Path::ResourceInstance(..));
+            if !resource.is_writable() || (of_instance && !resource.multiple) {
+                return Err(Code(ResponseType::MethodNotAllowed));
+            }
+        }
+        let nodes = self.decode(path, request, &target.resources)?;
+        let mut values = match gather(nodes, &target.resources)?.pop_first() {
+            Some((_, values)) => values,
+            None => Values::new(),
+        };
+        if let Some(id) = id
+            && values.is_empty()
+        {
+            // An empty payload is a resource with no instances, or else not a value.
+            let multiple = target.resource(id)?.multiple && matches!(path, Path::Resource(..));
+            if !multiple {
+                return Err(Code(ResponseType::BadRequest));
+            }
+            values.insert(id, Contents::Multiple(BTreeMap::new()));
+        }
+        for id in values.keys() {
+            if !target.resource(*id)?.is_writable() {
+                return Err(Code(ResponseType::MethodNotAllowed));
+            }
+        }
+        if let Path::ResourceInstance(_, instance, id, resource_instance) = path {
+            let ids = target.resource_instances(instance, id, asking)?;
+            if !ids.contains(&resource_instance) {
+                return Err(Code(ResponseType::NotFound));
+            }
+        }
+        if mode == Mode::Partial || matches!(path, Path::ResourceInstance(..)) {
+            target.merge(instance, &mut values, asking)?;
+        }
+        check_object_links(&values, objects)?;
+        // The values are read, and may be large.
+        request.payload = Vec::new();
+
+        let target = Target::find(objects, object, Some(instance))?;
+        let mut done = Done::new(
+            response(ResponseType::Changed),
+            [Event::Written(path)].into(),
+        );
+        done.new = values
+            .iter()
+            .filter(|(id, contents)| {
+                let nothing = matches!(contents, Contents::Multiple(values) if values.is_empty());
+                !nothing && !target.object.has(instance, **id)
+            })
+            .map(|(id, _)| Path::Resource(object, instance, *id))
+            .collect();
+        if id.is_none() && mode == Mode::Replace {
+            asking.conclude(done, |request| {
+                target.object.replace(instance, values, request)
+            })
+        } else if values.is_empty() {
+            Ok(done)
+        } else {
+            asking.conclude(done, |request| {
+                target.object.write(instance, values, request)
+            })
+        }
+    }
+
+    fn create(
+        &self,
+        object: u16,
+        request: &mut Packet,
+        asking: &mut Asking<'_>,
+        objects: &mut dyn Objects,
+    ) -> Answer {
+        const BAD_REQUEST: Refusal = Code(ResponseType::BadRequest);
+        let target = Target::find(objects, object, None)?;
+        let there = instances(target.object);
+        let taken = |id: u16| {
+            there.binary_search(&id).is_ok() || (asking.reserved)(Path::Instance(object, id))
+        };
+        let multiple = target.object.definition().multiple;
+        let free = (0..RESERVED_ID).find(|id| !taken(*id));
+        let free = free.ok_or(BAD_REQUEST)?;
+
+        let path = Path::Object(object);
+        let decoded = self.decode(path, request, &target.resources);
+        // Whether the client chooses the ID, and has to say which.
+        let (nodes, assigned) = match decoded {
+            Ok(nodes) if nodes.is_empty() => (nodes, true),
+            Ok(nodes) => (nodes, false),
+            Err(DecodeFailure::NoInstance) => {
+                let path = Path::Instance(object, free);
+                (self.decode(path, request, &target.resources)?, true)
+            }
+            Err(failure) => return Err(failure.into()),
+        };
+        let mut new = gather(nodes, &target.resources)?;
+        if assigned {
+            new.entry(free).or_default();
+        }
+        for (instance, values) in &mut new {
+            if taken(*instance) || !(multiple || *instance == 0) {
+                return Err(BAD_REQUEST);
+            }
+            let writable = |id| target.resource(id).is_ok_and(|found| found.is_writable());
+            values.retain(|id, _| writable(*id));
+            let missing = target.resources.iter().any(|resource| {
+                resource.mandatory && resource.is_writable() && !values.contains_key(&resource.id)
+            });
+            if missing {
+                return Err(BAD_REQUEST);
+            }
+        }
+        for values in new.values() {
+            check_object_links(values, objects)?;
+        }
+
+        let mut created = response(ResponseType::Created);
+        if assigned {
+            let root = self.root.as_ref().map_or("", AlternatePath::as_str);
+            let root = root.split('/').skip(1).map(Into::into);
+            let ids = [object, free].map(|id| alloc::format!("{id}"));
+            for segment in root.chain(ids) {
+                created.add_option(CoapOption::LocationPath, segment.into_bytes());
+            }
+        }
+        let events = new.keys();
+        let events = events.map(|instance| Event::Created(Path::Instance(object, *instance)));
+        let done = Done::new(created, events.collect());
+        // The values are read, and may be large.
+        request.payload = Vec::new();
+        let target = Target::find(objects, object, None)?;
+        asking.conclude(done, |request| target.object.create(new, request))
+    }
+
+    /// Reads the values in the request.
+    fn decode(
+        &self,
+        base: Path,
+        request: &Packet,
+        resources: &[Resource],
+    ) -> Result<Vec<Node>, DecodeFailure> {
+        let refuse = |code| DecodeFailure::Refused(Code(code));
+        let format = number(request, CoapOption::ContentFormat).map_err(DecodeFailure::Refused)?;
+        let format = format.ok_or(refuse(ResponseType::BadRequest))?;
+        let format = DataFormat::from_content_format(format)
+            .ok_or(refuse(ResponseType::UnsupportedContentFormat))?;
+        let value_type = |_, id| {
+            let resource = resources.iter().find(|resource| resource.id == id)?;
+            resource.value_type
+        };
+        format
+            .decode(base, self.root.as_ref(), &request.payload, value_type)
+            .map_err(|error| match error {
+                DecodeError::NoInstance => DecodeFailure::NoInstance,
+                _ => refuse(ResponseType::BadRequest),
+            })
+    }
+}
+
+enum DecodeFailure {
+    /// The values are of an instance that the payload does not say the ID of.
+    NoInstance,
+    Refused(Refusal),
+}
+
+impl From<DecodeFailure> for Refusal {
+    fn from(failure: DecodeFailure) -> Self {
+        match failure {
+            DecodeFailure::NoInstance => Code(ResponseType::BadRequest),
+            DecodeFailure::Refused(refusal) => refusal,
+        }
+    }
+}
+
+/// An object that a request is about.
+struct Target<'a> {
+    id: u16,
+    object: &'a mut dyn Object,
+    resources: Vec<Resource>,
+}
+
+impl<'a> Target<'a> {
+    /// The object with this ID, which has to have the instance.
+    fn find(objects: &'a mut dyn Objects, id: u16, instance: Option<u16>) -> Result<Self, Refusal> {
+        const NOT_FOUND: Refusal = Code(ResponseType::NotFound);
+        let mut index = 0;
+        while objects.get(index).ok_or(NOT_FOUND)?.definition().id != id {
+            index += 1;
+        }
+        let object = objects.get(index).ok_or(NOT_FOUND)?;
+        if instance.is_some_and(|instance| !object.instances().contains(&instance)) {
+            return Err(NOT_FOUND);
+        }
+        let resources = object.definition().resources.to_vec();
+        Ok(Self {
+            id,
+            object,
+            resources,
+        })
+    }
+
+    fn resource(&self, id: u16) -> Result<Resource, Refusal> {
+        let mut resources = self.resources.iter();
+        let resource = resources.find(|resource| resource.id == id);
+        resource.copied().ok_or(Code(ResponseType::NotFound))
+    }
+
+    /// Reads the resources of an instance that can be read and are there.
+    fn read_instance(
+        &mut self,
+        instance: u16,
+        asking: &mut Asking<'_>,
+        nodes: &mut Vec<Node>,
+    ) -> Result<(), Refusal> {
+        let before = nodes.len();
+        for resource in self.resources.clone() {
+            if resource.is_readable() && self.object.has(instance, resource.id) {
+                match self.read_into(instance, &resource, asking, nodes) {
+                    Err(Code(ResponseType::NotFound)) => {}
+                    result => result?,
+                }
+            }
+        }
+        if nodes.len() == before {
+            let path = Path::Instance(self.id, instance);
+            nodes.push(Node::new(path, Value::Empty));
+        }
+        Ok(())
+    }
+
+    fn read_into(
+        &mut self,
+        instance: u16,
+        resource: &Resource,
+        asking: &mut Asking<'_>,
+        nodes: &mut Vec<Node>,
+    ) -> Result<(), Refusal> {
+        let path = Path::Resource(self.id, instance, resource.id);
+        match self.contents(instance, resource, asking)? {
+            Contents::Single(value) => nodes.push(Node::new(path, value)),
+            Contents::Multiple(values) if values.is_empty() => {
+                nodes.push(Node::new(path, Value::Empty));
+            }
+            Contents::Multiple(values) => nodes.extend(values.into_iter().map(|(id, value)| {
+                let path = Path::ResourceInstance(self.id, instance, resource.id, id);
+                Node::new(path, value)
+            })),
+        }
+        Ok(())
+    }
+
+    fn contents(
+        &mut self,
+        instance: u16,
+        resource: &Resource,
+        asking: &mut Asking<'_>,
+    ) -> Result<Contents, Refusal> {
+        let of = (instance, resource.id);
+        let contents = match asking.read.get(&of) {
+            Some(answered) => answered.clone()?,
+            None => {
+                let object = &mut self.object;
+                let read = asking.ask(|request| object.read(instance, resource.id, request));
+                read.map_err(|none| none.then(Then::Read(of)))?
+            }
+        };
+        let fitting = resource.fit(contents);
+        fitting.ok_or(Code(ResponseType::InternalServerError))
+    }
+
+    /// The IDs of the instances of a resource, which has none when it is not found.
+    fn resource_instances(
+        &mut self,
+        instance: u16,
+        id: u16,
+        asking: &mut Asking<'_>,
+    ) -> Result<Vec<u16>, Refusal> {
+        let ids = match asking.read.get(&(instance, id)) {
+            Some(Ok(Contents::Multiple(values))) => Ok(values.keys().copied().collect()),
+            Some(Ok(Contents::Single(_))) => Ok(Vec::new()),
+            Some(Err(error)) => Err((*error).into()),
+            None => {
+                let object = &mut self.object;
+                let ids = asking.ask(|request| object.resource_instances(instance, id, request));
+                ids.map_err(|none| none.then(Then::Read((instance, id))))
+            }
+        };
+        match ids {
+            Err(Code(ResponseType::NotFound)) => Ok(Vec::new()),
+            ids => ids,
+        }
+    }
+
+    /// Adds to the multiple-instance resources what they hold and `values` does not replace.
+    fn merge(
+        &mut self,
+        instance: u16,
+        values: &mut Values,
+        asking: &mut Asking<'_>,
+    ) -> Result<(), Refusal> {
+        for (id, contents) in values {
+            let Contents::Multiple(new) = contents else {
+                continue;
+            };
+            let resource = self.resource(*id)?;
+            if !self.object.has(instance, *id) {
+                continue;
+            }
+            let held = match self.contents(instance, &resource, asking) {
+                Err(Code(ResponseType::NotFound)) => continue,
+                held => held?,
+            };
+            if let Contents::Multiple(mut held) = held {
+                held.append(new);
+                *new = held;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn delete(path: Path, asking: &mut Asking<'_>, objects: &mut dyn Objects) -> Answer {
+    // The Device object has to stay (LwM2M Core 1.1, section 6.3.7).
+    let Path::Instance(object, instance) = path else {
+        return Err(Code(ResponseType::MethodNotAllowed));
+    };
+    let target = Target::find(objects, object, Some(instance))?;
+    if object == DEVICE {
+        return Err(Code(ResponseType::MethodNotAllowed));
+    }
+    let events = [Event::Deleted(path)].into();
+    let done = Done::new(response(ResponseType::Deleted), events);
+    asking.conclude(done, |request| target.object.delete(instance, request))
+}
+
+fn execute(
+    target: Target<'_>,
+    instance: u16,
+    id: u16,
+    request: &Packet,
+    asking: &mut Asking<'_>,
+) -> Answer {
+    if !target.object.has(instance, id) {
+        return Err(Code(ResponseType::NotFound));
+    }
+    let format = number(request, CoapOption::ContentFormat)?;
+    let arguments = match format.and_then(DataFormat::from_content_format) {
+        _ if request.payload.is_empty() => Some(Arguments::new()),
+        // Which arguments a SenML payload has, the specification does not say.
+        Some(DataFormat::Text) => parse_arguments(&request.payload),
+        None if format.is_none() => parse_arguments(&request.payload),
+        _ => None,
+    };
+    let arguments = arguments.ok_or(Code(ResponseType::BadRequest))?;
+    let path = Path::Resource(target.id, instance, id);
+    let events = [Event::Executed(path)].into();
+    let done = Done::new(response(ResponseType::Changed), events);
+    asking.conclude(done, |request| {
+        target.object.execute(instance, id, &arguments, request)
+    })
+}
+
+fn parse_arguments(payload: &[u8]) -> Option<Arguments> {
+    core::str::from_utf8(payload).ok()?.parse().ok()
+}
+
+/// The IDs of an object's instances, each once and in order.
+fn instances(object: &dyn Object) -> Vec<u16> {
+    let mut instances = object.instances();
+    instances.sort_unstable();
+    instances.dedup();
+    instances
+}
+
+/// Puts the values of a payload together, by instance and resource, without those of resources
+/// the object does not have (LwM2M Core 1.1, section 6.3.3).
+fn gather(nodes: Vec<Node>, resources: &[Resource]) -> Result<BTreeMap<u16, Values>, Refusal> {
+    let mut instances = BTreeMap::<u16, Values>::new();
+    for node in nodes {
+        let (instance, id, resource_instance) = match node.path {
+            Path::Instance(_, instance) => {
+                instances.entry(instance).or_default();
+                continue;
+            }
+            Path::Resource(_, instance, id) => (instance, id, None),
+            Path::ResourceInstance(_, instance, id, of) => (instance, id, Some(of)),
+            Path::Root | Path::Object(_) => return Err(Code(ResponseType::BadRequest)),
+        };
+        let values = instances.entry(instance).or_default();
+        let Some(resource) = resources.iter().find(|resource| resource.id == id) else {
+            continue;
+        };
+        let added = match (resource_instance, node.value) {
+            // It may come beside values, which it takes nothing from.
+            (None, Value::Empty) if resource.multiple => {
+                values
+                    .entry(id)
+                    .or_insert_with(|| Contents::Multiple(BTreeMap::new()));
+                true
+            }
+            (None, value) if !resource.multiple && value != Value::Empty => {
+                values.insert(id, Contents::Single(value)).is_none()
+            }
+            (Some(of), value) if resource.multiple => values
+                .entry(id)
+                .or_insert_with(|| Contents::Multiple(BTreeMap::new()))
+                .add(of, value)
+                .is_some(),
+            _ => false,
+        };
+        // It is there twice, or is multiple and should not be, or the other way round.
+        if !added {
+            return Err(Code(ResponseType::BadRequest));
+        }
+    }
+    Ok(instances)
+}
+
+/// Checks that object links are to what is there, or to nothing (LwM2M Core 1.1, section 6.3.3).
+fn check_object_links(values: &Values, objects: &mut dyn Objects) -> Result<(), Refusal> {
+    let values = values.values().flat_map(|contents| {
+        let (single, multiple) = match contents {
+            Contents::Single(value) => (Some(value), None),
+            Contents::Multiple(values) => (None, Some(values.values())),
+        };
+        single.into_iter().chain(multiple.into_iter().flatten())
+    });
+    for value in values {
+        let (object, instance) = match value {
+            Value::ObjectLink(RESERVED_ID, RESERVED_ID) => continue,
+            Value::ObjectLink(object, RESERVED_ID) => (*object, None),
+            Value::ObjectLink(object, instance) => (*object, Some(*instance)),
+            _ => continue,
+        };
+        if Target::find(objects, object, instance).is_err() {
+            return Err(Code(ResponseType::BadRequest));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses options that have to be understood, and are not (RFC 7252, sections 5.4.1 and
+/// 5.10.2).
+fn check_options(request: &Packet) -> Result<(), Refusal> {
+    for (option, _) in request.options() {
+        match CoapOption::from(*option) {
+            CoapOption::ProxyUri | CoapOption::ProxyScheme => {
+                return Err(Code(ResponseType::ProxyingNotSupported));
+            }
+            CoapOption::UriHost
+            | CoapOption::UriPort
+            | CoapOption::UriPath
+            | CoapOption::UriQuery
+            | CoapOption::Accept => {}
+            // The odd ones are critical.
+            _ if option % 2 == 1 => return Err(Code(ResponseType::BadOption)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The value of an option that is there at most once, and is a number of up to two bytes.
+fn number(request: &Packet, option: CoapOption) -> Result<Option<u16>, Refusal> {
+    let mut values = request.get_option(option).into_iter().flatten();
+    match (values.next().map(Vec::as_slice), values.next()) {
+        (None, _) => Ok(None),
+        (Some([]), None) => Ok(Some(0)),
+        (Some([low]), None) => Ok(Some(u16::from(*low))),
+        (Some([high, low]), None) => Ok(Some(u16::from_be_bytes([*high, *low]))),
+        _ => Err(Code(ResponseType::BadOption)),
+    }
+}
+
+fn object_id(path: &Path) -> Option<u16> {
+    match *path {
+        Path::Root => None,
+        Path::Object(object)
+        | Path::Instance(object, _)
+        | Path::Resource(object, ..)
+        | Path::ResourceInstance(object, ..) => Some(object),
+    }
+}
+
+pub(crate) fn response(code: ResponseType) -> Packet {
+    let mut response = Packet::new();
+    response.header.code = MessageClass::Response(code);
+    response
+}
+
+fn content(format: u16, payload: Vec<u8>) -> Packet {
+    let mut content = response(ResponseType::Content);
+    let format = match format.to_be_bytes() {
+        [0, 0] => Vec::new(),
+        [0, low] => Vec::from([low]),
+        bytes => bytes.into(),
+    };
+    content.add_option(CoapOption::ContentFormat, format);
+    content.payload = payload;
+    content
+}
