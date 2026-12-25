@@ -32,6 +32,9 @@
 //!   client waits [`idle_timeout`](lwm2m_core::blockwise::Params::idle_timeout) for the next block,
 //!   which is 247 seconds by default. The server has to send the package from the start again, and
 //!   any other may send one.
+//! - An application that drops a client without [`close`](crate::Client::close) leaves the object
+//!   waiting, and it refuses the packages of others. A server gets it out of that when it cancels the
+//!   update, with an empty Package.
 //! - When the server begins again, so does the object: the next piece has the offset 0.
 //! - A block that is not the next is refused with 4.08 (Request Entity Incomplete), and changes
 //!   nothing. So the pieces are always in order, with none left out or there twice.
@@ -60,7 +63,7 @@
 //! Most should have `embassy-boot` check the signature too, with its feature `ed25519-dalek` or
 //! `ed25519-salty`. Then the task installs with `verify_and_mark_updated`, which takes the public
 //! key, the signature and the length of the firmware, and has the bootloader take it only when the
-//! signature is right. When it is not, the result is [`Failure::IntegrityCheckFailed`]. The
+//! signature is right. The signature is of the SHA-512 digest of the firmware, and not of its bytes. When it is not, the result is [`Failure::IntegrityCheckFailed`]. The
 //! signature can be the last 64 bytes of the package, which are then no part of that length. Without
 //! those features there is only `mark_updated`, which checks nothing, and with them it does not
 //! exist.

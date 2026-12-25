@@ -7,8 +7,9 @@ use std::time::Duration;
 use lwm2m_client::{
     Client, Config, Contents, Definition, Error, Event, Object, Objects, Piece, Request, Resource,
     Values,
+    endpoint::{self, Endpoint, Transmit},
     firmware::{Failure, Firmware, FirmwareUpdate, Progress, Protocol, State, UpdateResult, Work},
-    objects::{Device, Server},
+    objects::{Credentials, Device, Security, SecurityAccount, Server},
 };
 use lwm2m_core::{
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
@@ -536,6 +537,39 @@ fn a_transfer_ends_with_a_registration_that_the_server_has_lost() {
     assert_eq!(peer.code(block(&image, OPAQUE, 1), &mut objects), "4.08");
     peer.push(&image, OPAQUE, &mut objects);
     assert_eq!(objects.2.state(), State::Downloaded);
+}
+
+#[test]
+fn a_transfer_ends_with_the_deregistration() {
+    // The server answers, or refuses, or only acknowledges it, late.
+    for answer in [
+        Some(ResponseType::Deleted),
+        Some(ResponseType::InternalServerError),
+        None,
+    ] {
+        let mut objects = objects();
+        let mut peer = Peer::new(&mut objects);
+        peer.code(block(&image(500), OPAQUE, 0), &mut objects);
+        peer.client.deregister(NOW);
+        if let Some(code) = answer {
+            respond(&mut peer, code, &mut objects, NOW);
+        } else {
+            let deregister = peer.sent(NOW).expect("a De-register");
+            let mut now = NOW + Duration::from_secs(1);
+            peer.acknowledge(&deregister, &mut objects, now);
+            while objects.2.state() == State::Downloading {
+                now = peer.client.poll_timeout().expect("a timeout").max(now);
+                assert!(now < NOW + Duration::from_secs(200), "{now:?}");
+                peer.client.handle_timeout(&mut objects, now);
+            }
+        }
+        let events = peer.events();
+        let is_over =
+            |event: &Event| matches!(event, Event::Deregistered | Event::DeregisterFailed(_));
+        assert!(events.iter().any(is_over), "{answer:?}: {events:?}");
+        assert_eq!(objects.2.state(), State::Idle, "{answer:?}");
+        assert_eq!(objects.2.firmware.discards, 1, "{answer:?}");
+    }
 }
 
 #[test]
@@ -1162,4 +1196,139 @@ fn values_in_pieces_count_as_transfers() {
     assert_eq!(peer.code(first, &mut objects), "2.31");
     let second = block_to("/33000/0/0", &body, OPAQUE, 0);
     assert_eq!(peer.code(second, &mut objects), "4.13");
+}
+
+/// A device with two servers, which both observe the State and the Update Result.
+struct Several {
+    endpoint: Endpoint<fn(&mut [u8])>,
+    objects: (Security, Server, Device, FirmwareUpdate<Flash>),
+    peers: Vec<endpoint::Peer>,
+    message_id: u16,
+}
+
+impl Several {
+    fn new() -> Self {
+        let update = FirmwareUpdate::new(Flash::new()).with_pull([Protocol::Https]);
+        let mut objects = (
+            Security::default(),
+            Server::default(),
+            Device::default(),
+            update,
+        );
+        for id in [1, 2] {
+            let account = SecurityAccount::server(id, "coap://localhost", Credentials::None);
+            objects.0.accounts.insert(id, account);
+            let account = Server::new(id, 300).accounts.remove(&0).unwrap();
+            objects.1.accounts.insert(id, account);
+        }
+        let parameters = Register::new("dev", 300);
+        let count = count as fn(&mut [u8]);
+        let endpoint = Endpoint::new(parameters, endpoint::Config::default(), count).unwrap();
+        let mut several = Self {
+            endpoint,
+            objects,
+            peers: Vec::new(),
+            message_id: 0,
+        };
+        (several.endpoint).start(&mut several.objects, NOW).unwrap();
+        several.told();
+        assert_eq!(several.peers.len(), 2);
+        for server in [1, 2] {
+            for uri in ["/5/0/3", "/5/0/5"] {
+                let mut observe = request(RequestType::Get, uri);
+                observe.add_option(CoapOption::Observe, Vec::new());
+                observe.add_option(CoapOption::Accept, number(TEXT.into()));
+                several.give(server, observe);
+            }
+        }
+        several.told();
+        several
+    }
+
+    fn give(&mut self, server: u16, mut request: Packet) {
+        self.message_id += 1;
+        request.header.message_id = self.message_id;
+        // It says what is observed: 1 and 2 of the first server, and 3 and 4 of the second.
+        request.set_token(self.message_id.to_be_bytes().to_vec());
+        let mut peers = self.peers.iter();
+        let peer = peers.find(|peer| peer.short_server_id() == Some(server));
+        self.receive(*peer.unwrap(), &request);
+    }
+
+    fn receive(&mut self, peer: endpoint::Peer, packet: &Packet) {
+        let datagram = packet.to_bytes().unwrap();
+        (self.endpoint).receive(peer, &datagram, &mut self.objects, NOW);
+    }
+
+    /// Accepts all that the device sends, and gives the values that each server was notified of,
+    /// the State first.
+    fn told(&mut self) -> [String; 2] {
+        let mut told = [const { String::new() }; 4];
+        while let Some(transmit) = self.endpoint.poll_transmit(NOW) {
+            let Transmit::Datagram(peer, datagram) = transmit else {
+                panic!("{transmit:?}");
+            };
+            if !self.peers.contains(&peer) {
+                self.peers.push(peer);
+                (self.endpoint).connected(peer, &mut self.objects, NOW);
+                continue;
+            }
+            let packet = Packet::from_bytes(&datagram).unwrap();
+            let mut answer = Packet::new();
+            answer.header.set_type(MessageType::Acknowledgement);
+            answer.header.message_id = packet.header.message_id;
+            answer.header.code = MessageClass::Empty;
+            if let MessageClass::Request(_) = packet.header.code {
+                answer.header.code = MessageClass::Response(ResponseType::Created);
+                answer.set_token(packet.get_token().to_vec());
+                answer.add_option(CoapOption::LocationPath, b"rd".to_vec());
+            } else if packet.header.get_type() == MessageType::Acknowledgement {
+                continue;
+            } else {
+                let token = <[u8; 2]>::try_from(packet.get_token()).unwrap();
+                let index = usize::from(u16::from_be_bytes(token) - 1);
+                told[index] += str::from_utf8(&packet.payload).unwrap();
+            }
+            self.receive(peer, &answer);
+        }
+        let [state, result, others, theirs] = told;
+        [format!("{state} {result}"), format!("{others} {theirs}")]
+    }
+}
+
+#[test]
+fn each_server_is_told_whatever_one_of_them_does() {
+    let mut several = Several::new();
+    let body = image(100);
+    let uri = |uri: &str| put("/5/0/1", TEXT, uri.as_bytes());
+    let cancel = || put("/5/0/0", OPAQUE, &[]);
+    let update = || request(RequestType::Post, "/5/0/2");
+    use Progress::Failed;
+    // The State and the Update Result, as far as they change.
+    for (what, request, next, expected) in [
+        ("a first block", block(&body, OPAQUE, 0), None, "1 "),
+        ("the last block", block(&body, OPAQUE, 1), None, "2 "),
+        ("a cancel", cancel(), None, "0 "),
+        ("a small package", put("/5/0/0", OPAQUE, &[1]), None, "2 "),
+        (
+            "an update that fails",
+            update(),
+            Some(Failed(Failure::UpdateFailed)),
+            " 8",
+        ),
+        ("an update", update(), None, "0 1"),
+        (
+            "a small package that does not fit",
+            put("/5/0/0", OPAQUE, &[1]),
+            Some(Failed(Failure::NoSpace)),
+            " 2",
+        ),
+        ("a URI", uri("https://host/a"), None, "2 0"),
+        ("an empty URI", uri(""), None, "0 "),
+        ("a URI of no use", uri("ftp://host/a"), None, " 9"),
+    ] {
+        several.objects.3.firmware.next = next;
+        several.give(1, request);
+        assert_eq!(several.told(), [expected; 2], "{what}");
+    }
 }

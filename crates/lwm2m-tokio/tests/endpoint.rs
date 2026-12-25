@@ -23,8 +23,8 @@ use lwm2m_server::{
     bootstrap::{Account, Config as BootstrapConfig, Configuration, Event as BootstrapEvent},
 };
 use lwm2m_tokio::{
-    AccountConnector, BootstrapServer, ClientError, Endpoint, EndpointDriver, EndpointEvent,
-    Server, UdpPeer, UdpServer,
+    AccountConnector, BootstrapServer, Client, ClientError, Endpoint, EndpointDriver,
+    EndpointEvent, Server, UdpConnector, UdpPeer, UdpServer,
 };
 use tokio::sync::{broadcast::Receiver, mpsc, watch};
 
@@ -529,4 +529,31 @@ async fn a_push_ends_when_its_server_goes_away_or_the_endpoint_ends() {
     let update = driver.await.unwrap().3;
     assert_eq!((update.state(), update.result()), is_lost);
     lost.abort();
+}
+
+#[tokio::test]
+async fn a_push_ends_when_the_driver_of_a_client_does() {
+    let mut server = TestServer::new(true).await;
+    let (stores, mut stored) = mpsc::unbounded_channel();
+    let objects = (
+        ServerObject::new(1, 300),
+        Device::default(),
+        FirmwareUpdate::new(Slot(stores)),
+    );
+    let connector = UdpConnector::new(&server.address.to_string()).unwrap();
+    let (client, driver) = Client::new(connector, Register::new("device", 300), objects).unwrap();
+    let driver = tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    let id = server.registered().await;
+    let package = Path::Resource(5, 0, 0);
+    let node = Node::new(package, Value::Opaque(vec![7; 5000]));
+    let handle = server.server.clone();
+    let push = tokio::spawn(async move { handle.write(id, package, vec![node]).await });
+    stored.recv().await.unwrap();
+    drop(client);
+    let update = driver.await.unwrap().2;
+    assert_eq!(update.state(), State::Idle);
+    let lost = UpdateResult::Failed(UpdateFailure::ConnectionLost);
+    assert_eq!(update.result(), lost);
+    push.abort();
 }

@@ -155,6 +155,10 @@ pub trait Object {
     /// one value has to refuse the first piece of the second.
     ///
     /// An object that passes this on to another one has to pass on `write_ended` too.
+    ///
+    /// The servers that observe something else of the instance are told when the first and the last
+    /// piece change it. For a change with any other piece, such as of a progress, call
+    /// [`values_changed`](crate::Client::values_changed).
     #[cfg(feature = "firmware-update")]
     fn write_piece(
         &mut self,

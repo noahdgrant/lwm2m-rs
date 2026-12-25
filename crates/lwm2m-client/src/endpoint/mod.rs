@@ -1081,7 +1081,7 @@ impl<R: Random + Clone> Endpoint<R> {
     /// that stay of what that changes.
     fn let_go(&mut self, server: &mut Server<R>, objects: &mut dyn Objects, now: Duration) {
         server.client.let_go(objects);
-        for path in server.client.take_changed(objects) {
+        for path in server.client.take_touched(objects) {
             self.tell_changed(server.peer, path, objects, now);
         }
     }
@@ -1252,7 +1252,7 @@ impl<R: Random + Clone> Endpoint<R> {
         let mut index = 0;
         while let Some(server) = self.servers.get_mut(index) {
             let peer = server.peer;
-            let changed = server.client.take_changed(objects);
+            let changed = server.client.take_touched(objects);
             if !changed.is_empty() {
                 happened = true;
                 for path in changed {
@@ -1331,15 +1331,15 @@ impl<R: Random + Clone> Endpoint<R> {
         objects: &mut dyn Objects,
         now: Duration,
     ) {
-        let (path, executed) = match *event {
-            crate::Event::Written(path)
-            | crate::Event::Created(path)
-            | crate::Event::Deleted(path) => (path, None),
-            crate::Event::Executed(Path::Resource(object, instance, resource)) => {
-                let executed = (object == SERVER).then_some((instance, resource));
-                (Path::Instance(object, instance), executed)
+        // Of the values they know already.
+        if event.touched().is_none() {
+            return;
+        }
+        let executed = match *event {
+            crate::Event::Executed(Path::Resource(SERVER, instance, resource)) => {
+                Some((instance, resource))
             }
-            _ => return,
+            _ => None,
         };
         for other in self.servers.iter_mut().filter(|other| other.peer != peer) {
             if let Some((instance, resource)) = executed
@@ -1347,7 +1347,6 @@ impl<R: Random + Clone> Endpoint<R> {
             {
                 other.client.executed(resource, objects, now);
             }
-            other.client.values_changed(path, objects, now);
             other.client.objects_changed(objects, now);
         }
     }

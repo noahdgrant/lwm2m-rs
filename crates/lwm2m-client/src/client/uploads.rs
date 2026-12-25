@@ -22,9 +22,6 @@ pub(super) struct Uploads {
     known: Vec<Upload>,
     /// The resources of those that ended when there was no object at hand to be told.
     lost: Vec<Place>,
-    /// The instances that may have changed with no event that says so, for the clients of other
-    /// servers. Each is there once, so there is no more than the objects have.
-    changed: Vec<Path>,
 }
 
 /// A value that comes in pieces.
@@ -141,7 +138,7 @@ impl<R: Random> Client<R> {
                 );
                 if offset == 0 {
                     // What is beside it may say that a value is on its way.
-                    self.changed_beside(place);
+                    self.touched(Path::Instance(place.0, place.1));
                 }
             }
             Event::PiecesEnded(transfer) => {
@@ -185,19 +182,6 @@ impl<R: Random> Client<R> {
             }
             index += 1;
         }
-        self.changed_beside((object, instance, resource));
-    }
-
-    fn changed_beside(&mut self, (object, instance, _): Place) {
-        let path = Path::Instance(object, instance);
-        self.changed(path);
-        if !self.uploads.changed.contains(&path) {
-            self.uploads.changed.push(path);
-        }
-    }
-
-    /// Takes what the clients of other servers are to be told of.
-    pub(super) fn take_changed_beside(&mut self) -> Vec<Path> {
-        mem::take(&mut self.uploads.changed)
+        self.touched(Path::Instance(object, instance));
     }
 }

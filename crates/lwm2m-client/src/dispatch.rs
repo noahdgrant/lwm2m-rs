@@ -122,6 +122,11 @@ impl Done {
         }
     }
 
+    /// What this changes.
+    pub(crate) fn touched(&self) -> impl Iterator<Item = Path> {
+        self.events.iter().filter_map(Event::touched)
+    }
+
     /// Whether this creates the instance.
     pub(crate) fn creates(&self, path: Path) -> bool {
         self.events.contains(&Event::Created(path))
@@ -138,6 +143,9 @@ pub(crate) struct Asking<'a> {
     pub(crate) read: &'a BTreeMap<Place, Result<Contents, Error>>,
     /// Whether another request that waits creates the instance.
     pub(crate) reserved: &'a dyn Fn(Path) -> bool,
+    /// What the objects were asked to change. They may have changed something there also when they
+    /// refused, or answer later.
+    pub(crate) touched: Vec<Path>,
 }
 
 impl Asking<'_> {
@@ -164,6 +172,7 @@ impl Asking<'_> {
         done: Done,
         action: impl FnOnce(&mut Request) -> Result<(), Error>,
     ) -> Answer {
+        self.touched.extend(done.touched());
         match self.ask(action) {
             Ok(()) => Ok(done),
             Err(none) => Err(none.then(Then::Conclude(Box::new(done)))),
@@ -793,6 +802,7 @@ impl Dispatcher {
             let result = target.and_then(|target| {
                 let new = target.brought(instance, &values);
                 let mut request = Request::new(asking.server, None);
+                asking.touched.push(Path::Instance(object, instance));
                 target.object.write(instance, values, &mut request)?;
                 Ok(new)
             });

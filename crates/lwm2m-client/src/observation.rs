@@ -724,6 +724,7 @@ impl Observations {
             next: Some(context.next_ticket),
             read: &read,
             reserved: &|_| false,
+            touched: Vec::new(),
         };
         let (path, format) = (observation.path, observation.format);
         let nodes = (context.dispatcher).read_again(path, format, &mut asking, context.objects);

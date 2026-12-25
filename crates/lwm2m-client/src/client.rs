@@ -262,6 +262,19 @@ pub enum Event {
     SendFailed(Failure),
 }
 
+impl Event {
+    /// What the server had an object change, if it is about that.
+    pub(crate) fn touched(&self) -> Option<Path> {
+        match *self {
+            Self::Written(path)
+            | Self::Executed(path)
+            | Self::Created(path)
+            | Self::Deleted(path) => Some(path),
+            _ => None,
+        }
+    }
+}
+
 /// Why a Register, an Update, a De-register or a Send failed.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -447,6 +460,9 @@ struct Sending {
     respond_by: Option<Duration>,
 }
 
+/// How many paths [`Client::touched`] keeps apart. With more it is all of them.
+const MAX_TOUCHED: usize = 16;
+
 /// A client's registration with one server, and its answers to that server's requests.
 ///
 /// The objects are the application's: it lends them to each call that may need them. A device with
@@ -454,8 +470,13 @@ struct Sending {
 /// [`Endpoint`](crate::endpoint::Endpoint) runs them, and an application can also do that itself. Each has an instance of the
 /// Server object of its own, which [`Config::server_instance`] names. What a server changes, its
 /// own client knows of. The others do not: call [`objects_changed`](Self::objects_changed) of each
-/// on [`Event::Written`], [`Event::Created`] and [`Event::Deleted`]. An object can ask which server
-/// it is with [`Request::server`].
+/// on [`Event::Written`], [`Event::Created`] and [`Event::Deleted`], and
+/// [`values_changed`](Self::values_changed) on these and [`Event::Executed`], with the instance, as
+/// one resource may change another. An object can ask which server it is with [`Request::server`].
+///
+/// When the objects go on without a client, end it with [`close`](Self::close), and do not only drop
+/// it. Otherwise an object that takes a value in pieces, such as Firmware Update, may wait for the
+/// rest of it for ever.
 ///
 /// It is a state machine. The caller gives it each datagram from the server and the time, and
 /// after each call takes what it has to give until there is no more:
@@ -558,6 +579,9 @@ pub struct Client<R> {
     sending: Option<Sending>,
     #[cfg(feature = "firmware-update")]
     uploads: uploads::Uploads,
+    /// Where the server may have changed something, for the clients of other servers. Without an
+    /// [`Endpoint`](crate::endpoint::Endpoint) nobody takes it, so it has a limit.
+    touched: Vec<Path>,
     events: VecDeque<Event>,
     /// The datagrams that were still to be sent when the server disabled itself.
     last: VecDeque<Vec<u8>>,
@@ -629,6 +653,7 @@ impl<R: Random> Client<R> {
             sending: None,
             #[cfg(feature = "firmware-update")]
             uploads: uploads::Uploads::default(),
+            touched: Vec::new(),
             events: VecDeque::new(),
             last: VecDeque::new(),
         };
@@ -765,6 +790,26 @@ impl<R: Random> Client<R> {
         }
     }
 
+    /// Notes that the server had an object do something here, which may have changed what is beside
+    /// it in the instance too.
+    fn touched(&mut self, path: Path) {
+        let path = match path {
+            Path::Resource(object, instance, _) | Path::ResourceInstance(object, instance, ..) => {
+                Path::Instance(object, instance)
+            }
+            _ => path,
+        };
+        self.changed(path);
+        if self.touched.contains(&path) || self.touched.contains(&Path::Root) {
+            return;
+        }
+        if self.touched.len() == MAX_TOUCHED {
+            self.touched = [Path::Root].into();
+        } else {
+            self.touched.push(path);
+        }
+    }
+
     /// Notes that what is at this path, above it or below it may have changed.
     fn changed(&mut self, path: Path) {
         self.observations.changed(path);
@@ -883,7 +928,10 @@ impl<R: Random> Client<R> {
                         self.conclude(&waiting.request, reply, false, objects, now);
                     }
                 }
-                (_, Answered::Done(Err(error)) | Answered::Read(Err(error))) => {
+                (then, Answered::Done(Err(error)) | Answered::Read(Err(error))) => {
+                    if let Then::Conclude(done) = then {
+                        done.touched().for_each(|path| self.touched(path));
+                    }
                     let _ = self.respond(&waiting.request, Dispatcher::refuse(error));
                 }
                 // The type of the ticket excludes these.
@@ -947,19 +995,14 @@ impl<R: Random> Client<R> {
         let _ = objects;
     }
 
-    /// Tells the objects of the values that were lost, and takes the paths whose values may have
-    /// changed with no event that says so. The clients of other servers do not know of these.
-    pub(crate) fn take_changed(&mut self, objects: &mut dyn Objects) -> Vec<Path> {
+    /// Tells the objects of the values that were lost, and takes the paths where the server may have
+    /// changed something. The clients of other servers do not know of these.
+    pub(crate) fn take_touched(&mut self, objects: &mut dyn Objects) -> Vec<Path> {
         #[cfg(feature = "firmware-update")]
-        {
-            self.end_lost_uploads(objects);
-            self.take_changed_beside()
-        }
+        self.end_lost_uploads(objects);
         #[cfg(not(feature = "firmware-update"))]
-        {
-            let _ = objects;
-            Vec::new()
-        }
+        let _ = objects;
+        mem::take(&mut self.touched)
     }
 
     /// Whether the server has accepted a Register, and nothing says it has ended.
@@ -1411,8 +1454,13 @@ impl<R: Random> Client<R> {
                 let mut waiting = waiting.iter().map(|waiting| &waiting.later.then);
                 waiting.any(|then| matches!(then, Then::Conclude(done) if done.creates(path)))
             },
+            touched: Vec::new(),
         };
-        match question(&mut self.dispatcher, &mut request, &mut asking, objects) {
+        let outcome = question(&mut self.dispatcher, &mut request, &mut asking, objects);
+        for path in asking.touched {
+            self.touched(path);
+        }
+        match outcome {
             Outcome::Answered(reply) => self.conclude(&request, reply, told, objects, now),
             Outcome::Later(later) => {
                 if !acknowledged {
@@ -1449,16 +1497,8 @@ impl<R: Random> Client<R> {
             None => drop(self.respond(request, reply.response)),
         }
         for event in reply.events {
-            match event {
-                // It may change what is beside it.
-                Event::Written(Path::Resource(object, instance, _))
-                | Event::Executed(Path::Resource(object, instance, _)) => {
-                    self.changed(Path::Instance(object, instance));
-                }
-                Event::Written(path) | Event::Created(path) | Event::Deleted(path) => {
-                    self.changed(path);
-                }
-                _ => {}
+            if let Some(path) = event.touched() {
+                self.touched(path);
             }
             let executed = match event {
                 Event::Executed(Path::Resource(SERVER, instance, resource))

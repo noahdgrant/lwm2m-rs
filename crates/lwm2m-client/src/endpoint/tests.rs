@@ -19,7 +19,7 @@ use lwm2m_core::{
 
 use super::*;
 use crate::{
-    Contents, Definition, Object, Request, Resource,
+    Contents, Definition, Object, Request, Resource, Values,
     objects::{Credentials, Security, SecurityAccount, Server as ServerObject, ServerInstance},
 };
 
@@ -54,6 +54,8 @@ fn count(bytes: &mut [u8]) {
 #[derive(Default)]
 struct Slow {
     ticket: Option<Ticket<Contents>>,
+    action: Option<Ticket>,
+    changes: i64,
     /// Which server is writing the value that comes in pieces.
     writer: Option<u16>,
     /// The servers whose values did not come to their end.
@@ -67,6 +69,15 @@ const SLOW: Definition<'static> = Definition::new(
         Resource::read(0, lwm2m_core::data::ValueType::Integer),
         // Whether there is a writer.
         Resource::read(1, lwm2m_core::data::ValueType::Boolean),
+        // How often something was done to one of those below.
+        Resource::read(3, lwm2m_core::data::ValueType::Integer),
+        Resource::write(4, lwm2m_core::data::ValueType::Integer),
+        Resource::read_write(5, lwm2m_core::data::ValueType::Integer).multiple(),
+        Resource::execute(6),
+        // It is refused, but only once something has changed.
+        Resource::write(7, lwm2m_core::data::ValueType::Integer),
+        // It is answered later.
+        Resource::write(8, lwm2m_core::data::ValueType::Integer),
         #[cfg(feature = "firmware-update")]
         Resource::write(2, lwm2m_core::data::ValueType::Opaque).in_pieces(),
     ],
@@ -86,8 +97,37 @@ impl Object for Slow {
         if resource == 1 {
             return Ok(self.writer.is_some().into());
         }
+        if resource == 3 {
+            return Ok(self.changes.into());
+        }
+        if resource == 5 {
+            return Ok([(0, self.changes)].into_iter().collect());
+        }
         self.ticket = Some(request.later()?);
         Err(Error::Later)
+    }
+
+    fn write(&mut self, _: u16, values: Values, request: &mut Request) -> Result<(), Error> {
+        self.changes += 1;
+        if values.contains_key(&8) {
+            self.action = Some(request.later()?);
+            return Err(Error::Later);
+        }
+        match values.contains_key(&7) {
+            true => Err(Error::Internal),
+            false => Ok(()),
+        }
+    }
+
+    fn execute(
+        &mut self,
+        _: u16,
+        _: u16,
+        _: &lwm2m_core::arguments::Arguments,
+        _: &mut Request,
+    ) -> Result<(), Error> {
+        self.changes += 1;
+        Ok(())
     }
 
     #[cfg(feature = "firmware-update")]
@@ -409,6 +449,40 @@ impl World {
         let log = mem::take(&mut self.log).into_iter();
         let bootstraps = log.filter(|(_, what)| what == "bootstrap");
         bootstraps.map(|(at, _)| at).collect()
+    }
+
+    fn request(&mut self, method: RequestType, path: &str) -> Packet {
+        let mut request = Packet::new();
+        self.next_id.set(self.next_id.get() + 1);
+        request.header.message_id = self.next_id.get();
+        request.header.set_type(MessageType::Confirmable);
+        request.header.code = MessageClass::Request(method);
+        request.set_token(self.next_id.get().to_be_bytes().to_vec());
+        for segment in path.split('/').skip(1) {
+            request.add_option(CoapOption::UriPath, segment.into());
+        }
+        request
+    }
+
+    /// Has a server observe a resource.
+    fn observe(&mut self, server: u16, path: &str) {
+        let mut observe = self.request(RequestType::Get, path);
+        observe.add_option(CoapOption::Observe, Vec::new());
+        self.receive(self.peer(server), &observe);
+        self.settle();
+    }
+
+    /// How many notifications a server got since the last call for any.
+    fn notifications<const N: usize>(&mut self, servers: [u16; N]) -> [usize; N] {
+        let answered = mem::take(&mut self.answered);
+        servers.map(|server| {
+            let told = answered.iter().filter(|(id, packet)| {
+                *id == server
+                    && packet.header.get_type() != MessageType::Acknowledgement
+                    && packet.get_option(CoapOption::Observe).is_some()
+            });
+            told.count()
+        })
     }
 
     fn is_registered(&self, id: u16) -> bool {
@@ -1953,6 +2027,46 @@ fn a_registration_that_cannot_be_sent_is_an_error_from_the_start() {
     assert!(Endpoint::new(parameters, Config::default(), count).is_err());
 }
 
+#[test]
+fn every_server_is_told_of_what_an_operation_changes_beside_it() {
+    let mut world = World::new()
+        .server(1, Accept, any)
+        .server(2, Accept, any)
+        .start();
+    world.observe(1, "/9/0/3");
+    world.observe(2, "/9/0/3");
+    world.notifications([]);
+    let one = |path: &str| vec![Node::new(path.parse().unwrap(), 1.into())];
+    for (method, path, nodes) in [
+        (RequestType::Put, "/9/0/4", one("/9/0/4")),
+        (RequestType::Put, "/9/0/5/0", one("/9/0/5/0")),
+        (RequestType::Post, "/9/0", one("/9/0/4")),
+        (RequestType::Post, "/9/0/6", Vec::new()),
+        (RequestType::Put, "/9/0/7", one("/9/0/7")),
+        (RequestType::Put, "/9/0/8", one("/9/0/8")),
+    ] {
+        let before = world.objects.3.changes;
+        world.ask(world.peer(1), method, path, &nodes);
+        world.settle();
+        assert_eq!(world.objects.3.changes, before + 1, "{path}");
+        assert_eq!(world.notifications([1, 2]), [1, 1], "{path}");
+    }
+    // And of what has changed by the time that it is answered, whatever that says.
+    for answer in [Ok(()), Err(Error::Internal)] {
+        if world.objects.3.action.is_none() {
+            let nodes = one("/9/0/8");
+            world.ask(world.peer(1), RequestType::Put, "/9/0/8", &nodes);
+            world.settle();
+            world.notifications([]);
+        }
+        let ticket = world.objects.3.action.take().unwrap();
+        world.objects.3.changes += 1;
+        (world.endpoint).answer(ticket, answer, &mut world.objects, world.now);
+        world.settle();
+        assert_eq!(world.notifications([1, 2]), [1, 1]);
+    }
+}
+
 /// Values that come in pieces, whose server goes away before the last one.
 #[cfg(feature = "firmware-update")]
 mod pieces {
@@ -1966,36 +2080,24 @@ mod pieces {
             .server(1, Accept, any)
             .server(2, Accept, any)
             .start();
-        let mut observe = world.request(RequestType::Get, "/9/0/1");
-        observe.add_option(CoapOption::Observe, Vec::new());
-        world.receive(world.peer(2), &observe);
-        world.settle();
+        world.observe(2, "/9/0/1");
         assert_eq!(world.write(1, 0), ResponseType::Continue);
         assert_eq!(world.write(2, 0), ResponseType::MethodNotAllowed);
-        assert_eq!(world.notifications(), 1);
+        assert_eq!(world.notifications([2]), [1]);
         world
     }
 
     impl World {
-        fn request(&mut self, method: RequestType, path: &str) -> Packet {
-            let mut request = Packet::new();
-            self.next_id.set(self.next_id.get() + 1);
-            request.header.message_id = self.next_id.get();
-            request.header.set_type(MessageType::Confirmable);
-            request.header.code = MessageClass::Request(method);
-            request.set_token(self.next_id.get().to_be_bytes().to_vec());
-            for segment in path.split('/').skip(1) {
-                request.add_option(CoapOption::UriPath, segment.into());
-            }
-            request
-        }
-
         /// Has a server write a block of 16 bytes, with more to come.
         fn write(&mut self, server: u16, block: u8) -> ResponseType {
+            self.write_block(server, block, true)
+        }
+
+        fn write_block(&mut self, server: u16, block: u8, more: bool) -> ResponseType {
             let mut request = self.request(RequestType::Put, VALUE);
             let format = OptionValueU16(DataFormat::Opaque.content_format());
             request.add_option_as(CoapOption::ContentFormat, format);
-            request.add_option(CoapOption::Block1, vec![block << 4 | 1 << 3]);
+            request.add_option(CoapOption::Block1, vec![block << 4 | u8::from(more) << 3]);
             request.payload = vec![block; 16];
             self.receive(self.peer(server), &request);
             self.settle();
@@ -2006,17 +2108,6 @@ mod pieces {
                 MessageClass::Response(code) => code,
                 other => panic!("{other:?}"),
             }
-        }
-
-        /// How many notifications server 2 got since this was called last.
-        fn notifications(&mut self) -> usize {
-            let answered = mem::take(&mut self.answered).into_iter();
-            let told = answered.filter(|(id, packet)| {
-                *id == 2
-                    && packet.header.get_type() != MessageType::Acknowledgement
-                    && packet.get_option(CoapOption::Observe).is_some()
-            });
-            told.count()
         }
 
         fn bootstrap(&mut self) {
@@ -2072,10 +2163,18 @@ mod pieces {
             assert_eq!(world.objects.3.ended, [1], "{way}");
             // The last way ends the observation too.
             let expected = usize::from(index < 5);
-            assert_eq!(world.notifications(), expected, "{way}");
+            assert_eq!(world.notifications([2]), [expected], "{way}");
             assert_eq!(world.write(2, 0), ResponseType::Continue, "{way}");
             assert_eq!(world.write(2, 1), ResponseType::Continue, "{way}");
         }
+    }
+
+    #[test]
+    fn the_other_servers_are_told_of_what_the_last_piece_changes() {
+        let mut world = writing();
+        assert_eq!(world.write_block(1, 1, false), ResponseType::Changed);
+        assert_eq!(world.objects.3.writer, None);
+        assert_eq!(world.notifications([2]), [1]);
     }
 
     #[test]
