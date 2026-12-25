@@ -192,6 +192,7 @@ DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), with the cryptography
 - Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap. Observe, Send and Queue Mode are tested from its client to our server.
 - With unit tests of the protocol crates. They read no clock, so each test sets the time itself, and does not wait.
 - `lwm2m-embassy` on a computer, against our server, with two network stacks of Embassy and a time that the test sets.
+- With random input to the protocol crates, on each change the same: no payload, parameter or message may make them panic, stay behind their timers, or take more memory than their limits allow. That does not cover `lwm2m-embassy`, or `lwm2m-tokio` and its DTLS.
 
 It has not been run on a microcontroller. The protocol crates, `lwm2m-embassy` and its example are built for one, a Cortex-M4F, on each change.
 

@@ -43,7 +43,7 @@ fn account() -> Account {
 }
 
 /// What each endpoint of these tests gets.
-fn provide(_: &Address, request: &BootstrapRequest) -> Result<Configuration, Refusal> {
+fn provide(from: &Address, request: &BootstrapRequest) -> Result<Configuration, Refusal> {
     let new = Configuration::new;
     match request.endpoint.as_deref() {
         Some("dev") => Ok(new().delete(SECURITY).delete(SERVER).server(&account())),
@@ -53,7 +53,8 @@ fn provide(_: &Address, request: &BootstrapRequest) -> Result<Configuration, Ref
             .server(&account())),
         Some("cbor") => Ok(new().server(&account()).with_format(DataFormat::SenmlCbor)),
         Some("nothing") => Ok(new()),
-        Some("bad") => Ok(new().delete(SERVER).delete(Path::Resource(1, 0, 0))),
+        Some("only at home") if *from == HOME => Ok(new().delete(SERVER)),
+        Some("bad" | "only at home") => Ok(new().delete(SERVER).delete(Path::Resource(1, 0, 0))),
         Some("banned") => Err(Refusal::Forbidden),
         _ => Err(Refusal::UnknownEndpoint),
     }
@@ -468,6 +469,18 @@ fn an_endpoint_that_asks_from_another_address_starts_over_there() {
 }
 
 #[test]
+fn the_address_an_endpoint_leaves_is_forgotten_as_soon_as_any_other() {
+    let mut server = server();
+    Peer::new(HOME).bootstrap(&mut server, &["ep=dev"], START);
+    Peer::new(2).bootstrap(&mut server, &["ep=dev"], START);
+    assert!(server.peers.contains_key(&HOME));
+    // Not only once what was sent to it has timed out too.
+    let lifetime = Params::default().exchange.exchange_lifetime();
+    server.handle_timeout(START + lifetime);
+    assert!(!server.peers.contains_key(&HOME));
+}
+
+#[test]
 fn an_endpoint_that_starts_over_elsewhere_is_not_forgotten_when_there_is_no_room() {
     let mut server = server_with(Config {
         max_idle: 1,
@@ -623,4 +636,56 @@ fn the_client_of_this_workspace_ends_up_with_the_configuration() {
 fn a_client_without_the_instance_that_is_to_be_deleted_is_configured_all_the_same() {
     let (security, _) = configure("absent", ProtocolVersion::V1_1, None);
     assert!(security.accounts.contains_key(&7));
+}
+
+#[test]
+fn a_client_that_asks_again_and_cannot_be_configured_then_has_no_session() {
+    let mut server = server();
+    let mut peer = Peer::new(HOME);
+    peer.bootstrap(&mut server, &["ep=dev"], START);
+    events(&mut server);
+
+    let answer = peer.bootstrap(&mut server, &["ep=bad"], START);
+    assert_eq!(answer, ("5.00".into(), None));
+    let path = Path::Resource(1, 0, 0);
+    let expected = [
+        Event::Abandoned {
+            address: HOME,
+            endpoint: String::from("dev"),
+        },
+        Event::Failed {
+            address: HOME,
+            endpoint: String::from("bad"),
+            step: Step::Delete(path),
+            error: RequestError::Path(path),
+        },
+    ];
+    assert_eq!(events(&mut server), expected);
+    assert_eq!(server.sessions(), 0);
+}
+
+#[test]
+fn an_endpoint_that_cannot_be_configured_elsewhere_keeps_its_session() {
+    let mut server = server();
+    let mut home = Peer::new(HOME);
+    let query = ["ep=only at home"];
+    let asked = home.bootstrap(&mut server, &query, START).1.unwrap();
+    let mut elsewhere = Peer::new(2);
+    let answer = elsewhere.bootstrap(&mut server, &query, START);
+    assert_eq!(answer, ("5.00".into(), None));
+    let failed = events(&mut server);
+    assert!(
+        matches!(
+            failed[..],
+            [Event::Started { .. }, Event::Failed { address: 2, .. }]
+        ),
+        "{failed:?}"
+    );
+
+    let finish = home.answer(&mut server, &asked, ResponseType::Deleted, START);
+    home.answer(&mut server, &finish.unwrap(), ResponseType::Changed, START);
+    assert_eq!(events(&mut server), [finished("only at home")]);
+    // Nothing of either address is kept for good.
+    server.handle_timeout(START + Duration::from_secs(1000));
+    assert!(server.peers.is_empty());
 }

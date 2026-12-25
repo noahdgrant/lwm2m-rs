@@ -829,6 +829,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lwm2m-fuzz"
+version = "0.1.0"
+dependencies = [
+ "lwm2m-client",
+ "lwm2m-core",
+ "lwm2m-server",
+ "peak_alloc",
+]
+
+[[package]]
 name = "lwm2m-interop"
 version = "0.1.0"
 dependencies = [
@@ -1008,6 +1018,12 @@ dependencies = [
  "primeorder",
  "sha2",
 ]
+
+[[package]]
+name = "peak_alloc"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccc90935a8dd139fdf341762773687a1e361d3f54b396a55d9dd1f7001e484bb"
 
 [[package]]
 name = "pem-rfc7468"

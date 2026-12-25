@@ -179,7 +179,8 @@ pub enum Event<A> {
         error: RequestError,
     },
     /// A client asked for its configuration again before it had all of it, from this address or
-    /// another. It starts from the beginning.
+    /// another, and no more of the former one is sent. It starts from the beginning, or a
+    /// [`Failed`](Self::Failed) follows when the new one cannot be sent.
     Abandoned {
         /// Where the client was.
         address: A,
@@ -226,7 +227,7 @@ struct Peer {
 /// a client answers 4.00 when there is nothing to delete, and does not say that this is why.
 ///
 /// An endpoint is configured once at a time. When it asks again, as after a restart, what was under
-/// way ends, also when that was at another address.
+/// way ends. When that was at another address, it ends only if the new configuration can be sent.
 ///
 /// It is a state machine as [`Server`](crate::Server) is, and `A` is the address of a client as
 /// there: over a secure transport it has the client's identity, and something new with each session
@@ -469,12 +470,23 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         }
     }
 
+    /// Ends the session at an address, if there is one, because its client starts over.
+    fn abandon(&mut self, address: &A) {
+        if let Some(session) = self.end(address) {
+            self.events.push_back(Event::Abandoned {
+                address: address.clone(),
+                endpoint: session.endpoint,
+            });
+        }
+    }
+
     /// Takes a Bootstrap-Request (LwM2M Core 1.1, section 6.1.7.1).
     fn handle_bootstrap(&mut self, address: &A, packet: &Packet, now: Duration) {
         let (endpoint, encoded) = match self.configuration(address, packet) {
             Ok(accepted) => accepted,
             Err(refused) => return self.respond(address, packet, refused),
         };
+        self.abandon(address);
         let steps = match encoded {
             Ok(steps) => steps,
             Err((step, error)) => {
@@ -494,13 +506,8 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             }
         };
         let elsewhere = self.sessions.get(&endpoint).cloned();
-        for former in [Some(address), elsewhere.as_ref()].into_iter().flatten() {
-            if let Some(session) = self.end(former) {
-                self.events.push_back(Event::Abandoned {
-                    address: former.clone(),
-                    endpoint: session.endpoint,
-                });
-            }
+        if let Some(former) = &elsewhere {
+            self.abandon(former);
         }
         self.respond(address, packet, response(ResponseType::Changed));
         self.events.push_back(Event::Started {

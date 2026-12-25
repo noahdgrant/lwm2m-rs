@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "tests/interop"]
+members = ["crates/*", "tests/fuzz", "tests/interop"]
 exclude = ["examples"]
 
 [workspace.package]
@@ -32,3 +32,9 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# What scripts/fuzz.sh runs: fast, with the checks of a debug build.
+[profile.fuzz]
+inherits = "release"
+overflow-checks = true
+debug-assertions = true

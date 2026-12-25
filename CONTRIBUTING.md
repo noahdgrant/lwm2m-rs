@@ -8,9 +8,19 @@ Ask questions in [Discussions](https://github.com/noahdgrant/lwm2m-rs/discussion
 scripts/check.sh
 scripts/interop.sh
 scripts/example.sh
+scripts/fuzz.sh
 ```
 
 Together they run every check CI does, except the build with the oldest supported Rust and `scripts/publish.sh --dry-run`, which builds the packages for crates.io. The first needs [rustup](https://rustup.rs), which installs the toolchain the repository pins, and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny). The second tests the client and the server against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan), which it downloads. It needs Linux and Java 17 or later, and is skipped without Java. The third builds the example for a microcontroller, and says how large it is.
+
+The fourth gives random input to everything that reads the network: the data formats, the links, the parameters, the block-wise transfers, the client and the server. It needs nothing but Rust, takes a minute or two, and tries the same input each time. After a change to one of these, let it try other input for longer, and name the targets to run only those:
+
+```sh
+scripts/fuzz.sh --minutes 240
+scripts/fuzz.sh data client --minutes 30
+```
+
+When it finds something it prints the command that does the same again, such as `scripts/fuzz.sh client --seed 583`, which also says all that happened. The seed holds only until [tests/fuzz](tests/fuzz) or its randomness changes, so write a test of what it found beside the code. The targets and what they check are described there.
 
 ## Send a change
 

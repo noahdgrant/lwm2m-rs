@@ -1,0 +1,23 @@
+[package]
+name = "lwm2m-fuzz"
+description = "Random input for what reads the network"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "fuzz"
+path = "src/main.rs"
+
+[dependencies]
+lwm2m-core.workspace = true
+lwm2m-client.workspace = true
+lwm2m-server.workspace = true
+# Counts the memory in use. An allocator takes `unsafe`, which this repository has none of.
+peak_alloc = "0.3"
+
+[lints]
+workspace = true
