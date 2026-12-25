@@ -1,5 +1,10 @@
 //! A client that a server observes, over a network that delays and loses messages, for many random
 //! courses of events. A simple model of the attributes says what the server has to get, and when.
+//! In the runs with room for a long history it also says which values of before must not be missing.
+//!
+//! It does not cover the default periods and resource 6 changing, instances that come and go, objects
+//! that fail, a limit of observations, which of the stored values the limit drops, or a server that
+//! never fetches a large notification.
 //!
 //! Each run is given by its number alone. `SIMULATION_RUNS=5000` has that many, and
 //! `SIMULATION_RUNS=17..18` only the one that failed.
@@ -11,11 +16,16 @@ use std::{
 };
 
 use lwm2m_client::{
-    Client, Config, Contents, Definition, Error, Object, Request, Resource, Ticket, objects::Server,
+    Client, Config, Contents, Definition, Error, Event, Object, Request, Resource, Ticket,
+    objects::Server,
 };
 use lwm2m_core::{
-    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
-    data::{DataFormat, Value, ValueType},
+    blockwise::BlockSize,
+    coap::{
+        CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType,
+        option_value::OptionValueU32,
+    },
+    data::{DataFormat, DecodeOptions, Value, ValueType},
     observe::{self, Action, Order},
     path::Path,
     registration::Register,
@@ -71,7 +81,23 @@ const QUIET: Duration = Duration::from_secs(600);
 /// The same when the network had none before either.
 const CALM_QUIET: Duration = Duration::from_secs(100);
 
+/// A limit of stored notifications that no run reaches.
+const ROOM: usize = 100_000;
+
+/// How far apart the times of a value may be that is one and the same: they are in 256ths of a
+/// second, and no two are the same.
+const SAME_TIME: Duration = Duration::from_millis(100);
+
+/// What a token of the server is for. It has the number of the registration, one of these, and
+/// two bytes that tell it from others.
+const OBSERVES: u8 = 0;
+const FETCHES: u8 = 1;
+const DOES: u8 = 2;
+
 type Values = BTreeMap<Path, f64>;
+
+/// What each value was, and since when.
+type Past = BTreeMap<Path, Vec<(Duration, f64)>>;
 
 /// Values of before, each with how long ago it was so.
 type History = Vec<(Duration, Path, f64)>;
@@ -217,6 +243,15 @@ enum Next {
     WriteAttributes,
     ObserveAgain,
     Reconnect,
+    /// The server does not want one of the observations any more, and says so or only rejects the
+    /// next notification.
+    Cancel(usize, bool),
+    /// It wants it again.
+    Observe(usize),
+    /// The server disables itself.
+    Disable,
+    Deregister,
+    Register,
     /// The server asks again if there is no answer to the request with this ID.
     Ask(u16),
 }
@@ -230,7 +265,31 @@ struct Asked {
 #[derive(Clone)]
 enum What {
     Observe(usize),
-    Attributes(String, Vec<(&'static str, Option<f64>)>),
+    /// The next block of what this message starts.
+    Fetch(usize, Message),
+    Other,
+}
+
+/// Where attributes are written, and which.
+type Written = (String, Vec<(&'static str, Option<f64>)>);
+
+/// A message of the client: whether it is an acknowledgement, and its ID.
+type Message = (bool, u16);
+
+/// A large notification that the server fetches.
+struct Fetching {
+    message: Message,
+    first: Packet,
+    sent_at: Duration,
+    /// Whether the client has sent the last block, which may be lost.
+    last_sent: bool,
+}
+
+/// A report that the server has to get, and between which times it may have been made.
+struct Expected {
+    after: Duration,
+    until: Duration,
+    values: Values,
 }
 
 /// An observation, as the server has it and as the model says it has to be.
@@ -238,14 +297,29 @@ struct Watch {
     leaves: Vec<Path>,
     path: Path,
     format: Option<DataFormat>,
+    /// Whether the server wants it now, and how often it began to, which is part of the token.
+    wanted: bool,
+    times_wanted: u8,
     /// What the server has, from this registration.
-    got: Option<(Order, Values)>,
+    got: Option<Values>,
+    order: Order,
+    newest: Option<Message>,
+    fetching: Vec<Fetching>,
     /// What the client last sent, and when. `None` until it has answered.
     sent: Option<(Duration, Values)>,
     /// The least time until it may send again, by all attributes there were since.
     min_period: Duration,
     /// Since when each value is one that the server has to know of.
     owed: BTreeMap<Path, Duration>,
+    /// What the client last reported or stored, as long as it goes on with the observation.
+    reported: Option<Values>,
+    /// Whether that was in a message that is not to be acknowledged.
+    unconfirmed: bool,
+    /// Whether the client answered it since it registered.
+    observed: bool,
+    /// The reports that the server has to get in the end, and those that it got.
+    expected: Vec<Expected>,
+    received: Vec<(Duration, Values)>,
 }
 
 type RandomSource = Box<dyn FnMut(&mut [u8])>;
@@ -263,18 +337,30 @@ struct World {
     /// Whether to check when notifications come: nothing is lost, and nobody reconnects.
     calm: bool,
     max_stored: usize,
+    /// Whether to check that nothing that is to be stored is missing.
+    complete: bool,
+    /// How long one turn may take.
+    turn: Duration,
     attributes: Attributes,
     attributes_since: Duration,
     watches: Vec<Watch>,
     /// Counts the registrations, which are part of the tokens.
     registration: u8,
     registered_by: Option<u16>,
+    /// Whether that registration was to end since, so that nothing can be observed.
+    leaving: bool,
     message_id: u16,
     asked: BTreeMap<u16, Asked>,
+    /// The attributes that it writes, by the ID of the request, until the client has them.
+    written: BTreeMap<u16, Written>,
     /// The messages of the client that were seen, and whether each is an acknowledgement.
-    seen: BTreeSet<(bool, u16)>,
+    seen: BTreeSet<Message>,
+    /// When each notification was sent, and what the values were.
+    snapshots: BTreeMap<Message, (Duration, Values)>,
+    /// Those that the server has.
+    taken: BTreeSet<Message>,
     /// What each value was, and since when.
-    past: BTreeMap<Path, Vec<(Duration, f64)>>,
+    past: Past,
     /// What happened, if it is to be told.
     course: Option<Vec<String>>,
 }
@@ -291,8 +377,7 @@ impl World {
         let calm = dice.percent(50);
         let mut config = Config::default();
         config.confirm_every = seconds(dice.pick(&[0.0, 0.0, 7.0, 20.0, 60.0]));
-        // With more, a notification may take more than one block.
-        config.max_stored_notifications = dice.pick(&[0, 1, 3, 5]);
+        config.max_stored_notifications = dice.pick(&[0, 1, 3, 5, ROOM, ROOM, ROOM]);
         config.transfers.exchange.nstart = dice.pick(&[1, 1, 1, 2]);
         config.max_waiting = 64;
         config.retry.sequence_count = u32::MAX;
@@ -305,6 +390,17 @@ impl World {
         } else {
             BTreeSet::new()
         };
+        let small_blocks = slow.is_empty() && dice.percent(50);
+        if small_blocks {
+            // A long history in the smallest would take longer than the end of the run.
+            let sizes = [BlockSize::B256, BlockSize::B64];
+            let sizes = if max_stored == ROOM {
+                &sizes[..1]
+            } else {
+                &sizes
+            };
+            config.transfers.block_size = dice.pick(sizes);
+        }
         let values: Values = LEAVES.map(|leaf| (leaf, dice.below(50) as f64)).into();
         let past = values.iter();
         let past = past.map(|(leaf, value)| (*leaf, vec![(Duration::ZERO, *value)]));
@@ -315,7 +411,11 @@ impl World {
             asked: vec![],
         };
         let mut objects = (Server::new(1, 0), meters);
-        objects.0.accounts.get_mut(&0).unwrap().store_notifications = dice.percent(80);
+        let stores = dice.percent(80);
+        let account = objects.0.accounts.get_mut(&0).unwrap();
+        account.store_notifications = stores;
+        account.disable_timeout = Some(20);
+        let complete = stores && max_stored == ROOM && objects.1.slow.is_empty();
 
         let mut watches = vec![];
         for (path, format) in OBSERVED {
@@ -328,10 +428,20 @@ impl World {
                     leaves,
                     path,
                     format,
+                    wanted: true,
+                    times_wanted: 0,
                     got: None,
+                    order: Order::default(),
+                    newest: None,
+                    fetching: vec![],
                     sent: None,
                     min_period: Duration::ZERO,
                     owed: BTreeMap::new(),
+                    reported: None,
+                    unconfirmed: false,
+                    observed: false,
+                    expected: vec![],
+                    received: vec![],
                 });
             }
         }
@@ -349,14 +459,22 @@ impl World {
             count: 0,
             calm,
             max_stored,
+            complete,
+            // An acknowledgement, or the 3 seconds after a message that is not to be acknowledged
+            // (RFC 7641, section 4.5.1), and with small blocks a history of several of them.
+            turn: seconds(if small_blocks { 40.0 } else { 3.0 }),
             attributes: Attributes::default(),
             attributes_since: Duration::ZERO,
             watches,
             registration: 0,
             registered_by: None,
+            leaving: false,
             message_id: 0,
             asked: BTreeMap::new(),
+            written: BTreeMap::new(),
             seen: BTreeSet::new(),
+            snapshots: BTreeMap::new(),
+            taken: BTreeSet::new(),
             past,
             course: tell.then(Vec::new),
         };
@@ -396,10 +514,30 @@ impl World {
             let at = length - self.dice.up_to(2 * LATER);
             self.after(at, Next::ObserveAgain);
         }
-        if !self.calm {
+        if !self.watches.is_empty() {
             for _ in 0..self.dice.below(3) {
+                let index = self.dice.below(self.watches.len() as u64) as usize;
+                let at = self.dice.up_to(length);
+                let says_so = self.dice.percent(50);
+                self.after(at, Next::Cancel(index, says_so));
+                let again = at + self.dice.up_to(seconds(20.0));
+                self.after(again, Next::Observe(index));
+            }
+        }
+        if !self.calm {
+            for _ in 0..self.dice.below(4) {
                 let at = self.dice.up_to(length);
                 self.after(at, Next::Reconnect);
+            }
+            if self.dice.percent(30) {
+                let at = self.dice.up_to(length);
+                self.after(at, Next::Disable);
+            }
+            if self.dice.percent(20) {
+                let at = self.dice.up_to(length);
+                self.after(at, Next::Deregister);
+                let again = at + self.dice.up_to(seconds(20.0));
+                self.after(again, Next::Register);
             }
         }
     }
@@ -419,7 +557,12 @@ impl World {
         self.settle()?;
         let last = |next: &BTreeMap<_, _>| next.last_key_value().map(|((at, _), _)| *at);
         let changes_end = last(&self.next).unwrap_or(self.now);
-        let end = changes_end + if self.calm { CALM_QUIET } else { QUIET };
+        let end = changes_end
+            + if self.calm && self.turn < seconds(10.0) {
+                CALM_QUIET
+            } else {
+                QUIET
+            };
         let mut at_once = 0;
         while self.now < end {
             let planned = self.next.first_key_value().map(|((at, _), _)| *at);
@@ -461,16 +604,19 @@ impl World {
                 let leaf = self.dice.pick(&LEAVES);
                 let value = self.dice.below(100) as f64 / 2.0;
                 self.note(|| format!("{leaf} is {value}"));
-                self.objects.1.values.insert(leaf, value);
-                self.past.get_mut(&leaf).unwrap().push((now, value));
+                if self.objects.1.values.insert(leaf, value) != Some(value) {
+                    self.past.get_mut(&leaf).unwrap().push((now, value));
+                }
                 self.look_for_owed();
                 (self.client).values_changed(leaf, &mut self.objects, now);
             }
             Next::WriteAttributes => self.write_attributes(),
             Next::ObserveAgain => {
                 if self.registered_by.is_some() && !self.watches.is_empty() {
-                    let index = self.dice.below(self.watches.len() as u64);
-                    self.observe(usize::try_from(index).unwrap());
+                    let index = self.dice.below(self.watches.len() as u64) as usize;
+                    if self.watches[index].wanted {
+                        self.observe(index);
+                    }
                 }
             }
             Next::Reconnect => {
@@ -481,9 +627,61 @@ impl World {
                     !matches!(next, Next::ToClient(_) | Next::ToServer(_) | Next::Ask(_))
                 });
                 self.registered_by = None;
-                self.asked.clear();
                 self.seen.clear();
+                self.snapshots.clear();
+                self.taken.clear();
                 self.forget_observations();
+            }
+            Next::Cancel(index, says_so) => {
+                let token = self.watches[index].token(self.registration, index);
+                let mut asked = self.asked.values();
+                let awaited = asked.any(|asked| asked.packet.get_token() == token);
+                if awaited || self.watches[index].newest.is_none() {
+                    // An answer to this that comes after that to the next Observe would take its
+                    // place, and be rejected.
+                    return Ok(());
+                }
+                self.note(|| format!("the server cancels {index}, and says so: {says_so}"));
+                let watch = &mut self.watches[index];
+                let uri = watch.path.to_string();
+                watch.wanted = false;
+                watch.forget();
+                watch.drop_history();
+                if says_so && self.registered_by.is_some() {
+                    self.ask(What::Other, RequestType::Get, &uri, token);
+                    let asked = self.asked.get_mut(&self.message_id).unwrap();
+                    observe::set_action(&mut asked.packet, Action::Deregister);
+                    if let Some(format) = self.watches[index].format {
+                        accept(&mut asked.packet, format);
+                    }
+                }
+            }
+            Next::Observe(index) => {
+                let watch = &mut self.watches[index];
+                if !watch.wanted {
+                    watch.wanted = true;
+                    watch.times_wanted += 1;
+                    if self.registered_by.is_some() {
+                        self.observe(index);
+                    }
+                }
+            }
+            Next::Disable => {
+                if self.registered_by.is_some() {
+                    self.note(|| "the server disables itself".into());
+                    let token = self.new_token(DOES);
+                    self.ask(What::Other, RequestType::Post, "/1/0/4", token);
+                }
+            }
+            Next::Deregister => {
+                self.note(|| "the device deregisters".into());
+                self.client.deregister(now);
+                self.leaving = true;
+                self.watches.iter_mut().for_each(Watch::drop_history);
+            }
+            Next::Register => {
+                self.note(|| "the device registers".into());
+                self.client.register(now);
             }
             Next::Ask(id) => {
                 if let Some(asked) = self.asked.get(&id) {
@@ -512,7 +710,24 @@ impl World {
         }
         while let Some(event) = self.client.poll_event() {
             self.note(|| format!("{event:?}"));
+            self.leaving |= event == Event::Executed(Path::Resource(1, 0, 4));
+            if let Event::ObservationEnded(path) = event {
+                // The server rejected a message of it, such as the answer to a request to observe
+                // from before a new registration.
+                let ended = self.watches.iter_mut().filter(|watch| watch.path == path);
+                ended.for_each(Watch::drop_history);
+            }
+            if event == Event::Registered {
+                self.leaving = false;
+                for watch in &mut self.watches {
+                    if !std::mem::take(&mut watch.observed) {
+                        // The server passed it over on the registration before.
+                        watch.drop_history();
+                    }
+                }
+            }
         }
+        self.expect_stored();
         for (ticket, contents) in std::mem::take(&mut self.objects.1.asked) {
             let wait = self.dice.up_to(LATER);
             self.after(wait, Next::Answer(ticket, contents));
@@ -521,11 +736,8 @@ impl World {
     }
 
     fn forget_observations(&mut self) {
-        for watch in &mut self.watches {
-            watch.got = None;
-            watch.sent = None;
-            watch.owed.clear();
-        }
+        self.asked.clear();
+        self.watches.iter_mut().for_each(Watch::forget);
     }
 
     // The server.
@@ -535,9 +747,16 @@ impl World {
         reply.header.set_type(kind);
         reply.header.code = code;
         reply.header.message_id = to.header.message_id;
-        if code == MessageClass::Response(ResponseType::Created) {
+        if code != MessageClass::Empty {
             reply.set_token(to.get_token().to_vec());
+            if let Some(block) = to.get_first_option(CoapOption::Block1) {
+                reply.add_option(CoapOption::Block1, block.clone());
+            }
+        }
+        if code == MessageClass::Response(ResponseType::Created) {
             reply.add_option(CoapOption::LocationPath, b"rd".to_vec());
+            let number = self.registration.to_string().into_bytes();
+            reply.add_option(CoapOption::LocationPath, number);
         }
         self.transmit(Next::ToClient(reply.to_bytes().unwrap()));
     }
@@ -545,19 +764,32 @@ impl World {
     fn serve(&mut self, packet: &Packet) -> Result<(), Fault> {
         let id = packet.header.message_id;
         match packet.header.code {
+            MessageClass::Request(RequestType::Post) if goes_on(packet) => {
+                let next = MessageClass::Response(ResponseType::Continue);
+                self.reply(MessageType::Acknowledgement, packet, next);
+            }
             MessageClass::Request(RequestType::Post) => {
-                let created = MessageClass::Response(ResponseType::Created);
-                self.reply(MessageType::Acknowledgement, packet, created);
                 if self.registered_by.replace(id) != Some(id) {
                     self.note(|| "the server has a registration".into());
                     self.registration += 1;
-                    self.asked.clear();
-                    for watch in &mut self.watches {
-                        watch.got = None;
-                    }
+                    self.forget_observations();
                     for index in 0..self.watches.len() {
-                        self.observe(index);
+                        if self.watches[index].wanted {
+                            self.observe(index);
+                        }
                     }
+                }
+                let created = MessageClass::Response(ResponseType::Created);
+                self.reply(MessageType::Acknowledgement, packet, created);
+            }
+            MessageClass::Request(RequestType::Delete) => {
+                let deleted = MessageClass::Response(ResponseType::Deleted);
+                self.reply(MessageType::Acknowledgement, packet, deleted);
+                let path = packet.get_option(CoapOption::UriPath).unwrap();
+                let is_last = path.back() == Some(&self.registration.to_string().into_bytes());
+                if is_last && self.registered_by.take().is_some() {
+                    self.note(|| "the server has no registration".into());
+                    self.forget_observations();
                 }
             }
             MessageClass::Request(other) => return Err(format!("a request with {other:?}")),
@@ -578,14 +810,33 @@ impl World {
 
     fn take_response(&mut self, packet: &Packet, code: ResponseType) -> Result<(), Fault> {
         let token = packet.get_token();
-        let known = token[0] == self.registration;
         let confirmable = packet.header.get_type() == MessageType::Confirmable;
-        let index = usize::from(token[1]);
-        if token.len() == 3 || !known {
-            // An answer to attributes, or of a registration before.
-            self.asked
-                .retain(|_, asked| asked.packet.get_token() != token);
-            if confirmable || !known {
+        if self.taken.contains(&message(packet)) {
+            // It is not the answer to a request that came after it.
+            if confirmable {
+                self.reply(MessageType::Acknowledgement, packet, MessageClass::Empty);
+            }
+            return Ok(());
+        }
+        let mut asked = None;
+        self.asked.retain(|_, one| {
+            let answered = one.packet.get_token() == token;
+            if answered {
+                asked = Some(one.what.clone());
+            }
+            !answered
+        });
+        let index = usize::from(token[2]);
+        let known = self.registered_by.is_some()
+            && token[1] == OBSERVES
+            && self.watches[index].wanted
+            && token == self.watches[index].token(self.registration, index);
+        if !known {
+            if let Some(What::Fetch(index, message)) = asked {
+                return self.take_block(index, message, packet);
+            }
+            // An answer to something else, or of a registration or an observation before.
+            if packet.header.get_type() != MessageType::Acknowledgement {
                 self.reply(MessageType::Reset, packet, MessageClass::Empty);
             }
             return Ok(());
@@ -593,18 +844,99 @@ impl World {
         if confirmable {
             self.reply(MessageType::Acknowledgement, packet, MessageClass::Empty);
         }
-        self.asked
-            .retain(|_, asked| asked.packet.get_token() != token);
         let Some(sequence) = observe::sequence(packet) else {
+            if self.leaving {
+                return Ok(());
+            }
             return Err(format!("observation {index} is answered with {code:?}"));
         };
+        let message = message(packet);
+        self.taken.insert(message);
         let watch = &mut self.watches[index];
-        let (values, _) = watch.values(packet)?;
-        let (order, got) = watch.got.get_or_insert_default();
-        if order.accept(sequence, self.now) {
-            *got = values;
+        if watch.order.accept(sequence, self.now) {
+            watch.newest = Some(message);
+        }
+        if has_more(packet) {
+            watch.fetching.push(Fetching {
+                message,
+                first: packet.clone(),
+                sent_at: self.snapshots[&message].0,
+                last_sent: false,
+            });
+            self.fetch(index, message);
+            return Ok(());
+        }
+        self.take_whole(index, message, packet)
+    }
+
+    /// Asks for the next block.
+    fn fetch(&mut self, index: usize, message: Message) {
+        if self.loss > 0 && self.dice.percent(5) {
+            // The connection ends half-way.
+            let at = self.dice.up_to(2 * DELAY);
+            self.after(at, Next::Reconnect);
+        }
+        let watch = &self.watches[index];
+        let fetching = watch.fetching.iter().find(|one| one.message == message);
+        let first = &fetching.unwrap().first;
+        let size = block(first) & 7;
+        let num = first.payload.len() >> (size + 4);
+        let option = u32::try_from(num << 4).unwrap() | size;
+        let uri = watch.path.to_string();
+        let format = watch.format;
+        let token = self.new_token(FETCHES);
+        self.ask(What::Fetch(index, message), RequestType::Get, &uri, token);
+        let packet = &mut self.asked.get_mut(&self.message_id).unwrap().packet;
+        if let Some(format) = format {
+            accept(packet, format);
+        }
+        packet.add_option_as(CoapOption::Block2, OptionValueU32(option));
+    }
+
+    fn take_block(&mut self, index: usize, message: Message, packet: &Packet) -> Result<(), Fault> {
+        let watch = &mut self.watches[index];
+        let mut all = watch.fetching.iter();
+        let Some(at) = all.position(|one| one.message == message) else {
+            return Ok(());
+        };
+        let first = &mut watch.fetching[at].first;
+        let same = |option| packet.get_first_option(option) == first.get_first_option(option);
+        if packet.header.get_code() != "2.05" || !same(CoapOption::ETag) {
+            // The client has no more of it. It has to send it again.
+            watch.fetching.remove(at);
+            return Ok(());
+        }
+        first.payload.extend(&packet.payload);
+        if has_more(packet) {
+            self.fetch(index, message);
+            return Ok(());
+        }
+        let whole = watch.fetching.remove(at).first;
+        self.take_whole(index, message, &whole)
+    }
+
+    /// The server has all of a notification.
+    fn take_whole(&mut self, index: usize, message: Message, packet: &Packet) -> Result<(), Fault> {
+        let (sent_at, _) = self.snapshots[&message];
+        let (values, history) = self.check_content(index, message, packet)?;
+        self.note(|| format!("{index} has {values:?} after {history:?}"));
+        let watch = &mut self.watches[index];
+        let mut before: BTreeMap<Duration, Values> = BTreeMap::new();
+        for (ago, leaf, value) in history {
+            let at = sent_at.saturating_sub(ago);
+            before.entry(at).or_default().insert(leaf, value);
+        }
+        watch.received.extend(before);
+        watch.received.push((sent_at, values.clone()));
+        if watch.newest == Some(message) {
+            watch.got = Some(values);
         }
         Ok(())
+    }
+
+    fn new_token(&self, what: u8) -> Vec<u8> {
+        let [high, low] = (self.message_id + 1).to_be_bytes();
+        vec![self.registration, what, high, low]
     }
 
     fn ask(&mut self, what: What, method: RequestType, uri: &str, token: Vec<u8>) {
@@ -624,8 +956,7 @@ impl World {
         if let What::Observe(index) = what {
             observe::set_action(&mut packet, Action::Register);
             if let Some(format) = self.watches[index].format {
-                let accept = format.content_format().to_be_bytes()[1];
-                packet.add_option(CoapOption::Accept, vec![accept]);
+                accept(&mut packet, format);
             }
         }
         self.asked.insert(self.message_id, Asked { packet, what });
@@ -635,7 +966,7 @@ impl World {
     fn observe(&mut self, index: usize) {
         let uri = self.watches[index].path.to_string();
         self.note(|| format!("the server observes {uri} as {index}"));
-        let token = vec![self.registration, index as u8];
+        let token = self.watches[index].token(self.registration, index);
         let asked_already = (self.asked.values()).any(|asked| asked.packet.get_token() == token);
         if !asked_already {
             self.ask(What::Observe(index), RequestType::Get, &uri, token);
@@ -667,14 +998,9 @@ impl World {
         });
         let uri = format!("{level}?{}", query.collect::<Vec<_>>().join("&"));
         self.note(|| format!("the server writes {uri}"));
-        let id = (self.message_id + 1).to_be_bytes();
-        let token = vec![self.registration, id[0], id[1]];
-        self.ask(
-            What::Attributes(level, written),
-            RequestType::Put,
-            &uri,
-            token,
-        );
+        self.written.insert(self.message_id + 1, (level, written));
+        let token = self.new_token(DOES);
+        self.ask(What::Other, RequestType::Put, &uri, token);
     }
 
     // The model.
@@ -703,11 +1029,9 @@ impl World {
         if !self.calm || self.registered_by.is_none() {
             return Ok(());
         }
-        // One turn is until the acknowledgement, or the 3 seconds after a message that is not to
-        // be acknowledged (RFC 7641, section 4.5.1). Others may be ahead by that and by an answer
-        // that had to wait.
+        // Others may be ahead, and an answer that had to wait.
         let turns = u32::try_from(self.watches.len()).unwrap() + 2;
-        let mut patience = turns * seconds(3.0);
+        let mut patience = turns * self.turn;
         if !self.objects.1.slow.is_empty() {
             // Several resources of one path are asked one after another.
             patience += 8 * LATER;
@@ -734,43 +1058,133 @@ impl World {
         Ok(())
     }
 
+    /// Notes the reports that the client stores while it is not registered, of the observations
+    /// whose attributes leave no doubt when that is.
+    fn expect_stored(&mut self) {
+        if !self.complete || self.client.is_registered() {
+            return;
+        }
+        for watch in &mut self.watches {
+            let at_once = watch.leaves.iter().all(|leaf| {
+                self.attributes.min_period(*leaf) == Duration::ZERO
+                    && self.attributes.min_evaluation(*leaf) == Duration::ZERO
+                    && self.attributes.max_period(*leaf).is_none()
+                    && ["gt", "lt", "st"].map(|name| self.attributes.of(*leaf, name)) == [None; 3]
+            });
+            let Some(reported) = watch.reported.as_mut().filter(|_| at_once) else {
+                continue;
+            };
+            let values = &self.objects.1.values;
+            let is_reported =
+                |leaf: &Path| (self.attributes).reports(*leaf, reported[leaf], values[leaf]);
+            if watch.leaves.iter().any(is_reported) {
+                *reported = values_of(&watch.leaves, values);
+                let values = reported.clone();
+                watch.expect(values, &self.past, self.now);
+                watch.unconfirmed = false;
+            }
+        }
+    }
+
     /// Checks a message of the client, the first time it is sent.
     fn check_sent(&mut self, packet: &Packet) -> Result<(), Fault> {
-        let id = packet.header.message_id;
         let MessageClass::Response(code) = packet.header.code else {
             return Ok(());
         };
-        let acknowledges = packet.header.get_type() == MessageType::Acknowledgement;
+        let message = message(packet);
+        let (acknowledges, id) = message;
         let token = packet.get_token();
-        if token[0] != self.registration || !self.seen.insert((acknowledges, id)) {
+        if !self.seen.insert(message) {
             return Ok(());
         }
-        if token.len() == 3 {
-            if let Some(asked) = self.asked.get(&id)
-                && let What::Attributes(level, written) = asked.what.clone()
-                && code == ResponseType::Changed
-            {
-                for (name, value) in written {
-                    self.attributes.0.insert((level.clone(), name), value);
+        // The client has them even if the server has begun another registration.
+        if code == ResponseType::Changed
+            && let Some((level, written)) = self.written.remove(&id)
+        {
+            self.note(|| format!("the client has {level} {written:?}"));
+            for (name, value) in written {
+                self.attributes.0.insert((level.clone(), name), value);
+            }
+            self.attributes_since = self.now;
+            self.look_for_owed();
+        }
+        if token[0] != self.registration {
+            return Ok(());
+        }
+        if token[1] != OBSERVES {
+            match self.asked.get(&id).map(|asked| asked.what.clone()) {
+                Some(What::Fetch(index, of)) if !has_more(packet) => {
+                    let mut all = self.watches[index].fetching.iter_mut();
+                    if let Some(fetching) = all.find(|one| one.message == of) {
+                        let tag =
+                            |packet: &Packet| packet.get_first_option(CoapOption::ETag).cloned();
+                        fetching.last_sent |= tag(&fetching.first) == tag(packet);
+                    }
                 }
-                self.attributes_since = self.now;
-                self.look_for_owed();
+                _ => {}
             }
             return Ok(());
         }
-        let index = usize::from(token[1]);
+        let index = usize::from(token[2]);
+        let watch = &self.watches[index];
+        let current = watch.wanted && token == watch.token(self.registration, index);
+        // Without a number it is the answer to a Read, as there is no registration any more.
+        if !current || observe::sequence(packet).is_none() {
+            return Ok(());
+        }
         let slow = !self.objects.1.slow.is_empty();
+        let mut values = values_of(&watch.leaves, &self.objects.1.values);
+        self.snapshots.insert(message, (self.now, values.clone()));
+        let large = has_more(packet);
+        if !large {
+            let (held, history) = self.check_content(index, message, packet)?;
+            self.note(|| format!("{index} gets {held:?} after {history:?}"));
+            values = held;
+        } else {
+            self.note(|| format!("{index} gets the first block with {values:?}"));
+        }
         let watch = &mut self.watches[index];
-        let (values, history) = watch.values(packet)?;
+        if let Some((at, _)) = watch.sent
+            && !acknowledges
+            && !slow
+            && self.now < at + watch.min_period
+        {
+            return Err(format!("{index} gets {values:?} before pmin is over"));
+        }
+        if self.complete
+            && watch.format.is_some()
+            && packet.header.get_type() == MessageType::Confirmable
+            // It may only say again what it said before.
+            && (watch.unconfirmed || watch.reported.as_ref() != Some(&values))
+        {
+            watch.expect(values.clone(), &self.past, self.now);
+        }
+        watch.unconfirmed = packet.header.get_type() == MessageType::NonConfirmable;
+        watch.observed = true;
+        watch.reported = watch.format.and(Some(values.clone()));
+        watch.sent = Some((self.now, values));
+        watch.owed.clear();
+        watch.min_period = Duration::MAX;
+        self.look_for_owed();
+        Ok(())
+    }
+
+    /// Checks what a notification says, which has all its blocks here.
+    fn check_content(
+        &self,
+        index: usize,
+        message: Message,
+        packet: &Packet,
+    ) -> Result<(Values, History), Fault> {
+        let (sent_at, newest) = &self.snapshots[&message];
+        let (values, history) = self.watches[index].values(packet)?;
         let shown = || format!("{index} gets {values:?} after {history:?}");
-        if !slow {
-            for (leaf, value) in &values {
-                if self.objects.1.values[leaf] != *value {
-                    return Err(shown() + ", which is not the newest");
-                }
+        if self.objects.1.slow.is_empty() {
+            if values != *newest {
+                return Err(shown() + ", which is not the newest");
             }
             for (ago, leaf, value) in &history {
-                let at = (self.now - *ago).as_secs_f64();
+                let at = (*sent_at - *ago).as_secs_f64();
                 let was = &self.past[leaf];
                 // It is in whole 256ths of a second.
                 let was_so = was.iter().enumerate().any(|(index, (since, was))| {
@@ -790,19 +1204,7 @@ impl World {
         if times.len() > self.max_stored + 1 || (self.max_stored == 0 && !times.is_empty()) {
             return Err(shown() + ", more than is to be stored");
         }
-        if let Some((at, _)) = watch.sent
-            && !acknowledges
-            && !slow
-            && self.now < at + watch.min_period
-        {
-            return Err(shown() + ", before pmin is over");
-        }
-        watch.sent = Some((self.now, values.clone()));
-        watch.owed.clear();
-        watch.min_period = Duration::MAX;
-        self.note(shown);
-        self.look_for_owed();
-        Ok(())
+        Ok((values, history))
     }
 
     /// Checks that the server has all it has to have.
@@ -811,7 +1213,7 @@ impl World {
             return Err("the client is not registered in the end".into());
         }
         for (index, watch) in self.watches.iter().enumerate() {
-            let Some((_, got)) = &watch.got else {
+            let Some(got) = &watch.got else {
                 return Err(format!("observation {index} is not made in the end"));
             };
             for leaf in &watch.leaves {
@@ -820,6 +1222,24 @@ impl World {
                     return Err(format!(
                         "observation {index} has {} for {leaf} in the end, which is {value}",
                         got[leaf]
+                    ));
+                }
+            }
+            // The last may still be on its way.
+            let expected = watch
+                .expected
+                .iter()
+                .filter(|one| one.until + self.turn <= self.now);
+            for one in expected {
+                let is_it = |(when, received): &(Duration, Values)| {
+                    let times = one.after.saturating_sub(SAME_TIME)..=one.until + SAME_TIME;
+                    *received == one.values && times.contains(when)
+                };
+                if !watch.received.iter().any(is_it) {
+                    return Err(format!(
+                        "observation {index} never got {:?} of {:.3}",
+                        one.values,
+                        one.until.as_secs_f64()
                     ));
                 }
             }
@@ -833,7 +1253,74 @@ fn was_until(past: &[(Duration, f64)], index: usize) -> Option<f64> {
     past.get(index + 1).map(|(until, _)| until.as_secs_f64())
 }
 
+fn values_of(leaves: &[Path], values: &Values) -> Values {
+    leaves.iter().map(|leaf| (*leaf, values[leaf])).collect()
+}
+
+fn message(packet: &Packet) -> Message {
+    let acknowledges = packet.header.get_type() == MessageType::Acknowledgement;
+    (acknowledges, packet.header.message_id)
+}
+
+fn block(packet: &Packet) -> u32 {
+    let block = packet.get_first_option_as::<OptionValueU32>(CoapOption::Block2);
+    block.map_or(0, |block| block.unwrap().0)
+}
+
+/// Whether there is another block after this one.
+fn has_more(packet: &Packet) -> bool {
+    block(packet) & 8 != 0
+}
+
+/// Whether a request has more blocks after this one.
+fn goes_on(packet: &Packet) -> bool {
+    let block = packet.get_first_option_as::<OptionValueU32>(CoapOption::Block1);
+    block.is_some_and(|block| block.unwrap().0 & 8 != 0)
+}
+
+fn accept(packet: &mut Packet, format: DataFormat) {
+    let format = format.content_format().to_be_bytes()[1];
+    packet.add_option(CoapOption::Accept, vec![format]);
+}
+
 impl Watch {
+    /// The token that the server observes with now.
+    fn token(&self, registration: u8, index: usize) -> Vec<u8> {
+        vec![registration, OBSERVES, index as u8, self.times_wanted]
+    }
+
+    /// The server has no observation any more.
+    fn forget(&mut self) {
+        self.got = None;
+        self.order = Order::default();
+        self.newest = None;
+        self.sent = None;
+        self.owed.clear();
+        for fetching in self.fetching.drain(..) {
+            if fetching.last_sent {
+                // Nothing tells the client that the last block did not arrive.
+                self.expected.retain(|one| one.until > fetching.sent_at);
+            }
+        }
+    }
+
+    /// Notes that the client reports these values, which are those of now. It may have stored them
+    /// before, when the server did not acknowledge, and then says them again.
+    fn expect(&mut self, values: Values, past: &Past, now: Duration) {
+        let since = self.leaves.iter().filter_map(|leaf| past[leaf].last());
+        self.expected.push(Expected {
+            after: since.map(|(since, _)| *since).max().unwrap_or(now),
+            until: now,
+            values,
+        });
+    }
+
+    /// The client need not keep what the server has not got.
+    fn drop_history(&mut self) {
+        self.reported = None;
+        self.expected.clear();
+    }
+
     /// The values of now in a notification, and those before, each with how long ago it was so.
     fn values(&self, packet: &Packet) -> Result<(Values, History), Fault> {
         let format = self.format.unwrap_or(DataFormat::Text);
@@ -843,7 +1330,7 @@ impl Watch {
         }
         let types = |_, _| Some(ValueType::Float);
         let nodes = format
-            .decode(self.path, None, &packet.payload, types)
+            .decode(self.path, &packet.payload, DecodeOptions::default(), types)
             .map_err(|error| format!("a notification cannot be read: {error:?}"))?;
         let mut values = Values::new();
         let mut history = vec![];
@@ -889,11 +1376,13 @@ fn the_server_gets_what_it_has_to_whatever_happens() {
     let mut world = World::new(*first, true);
     let _ = world.run();
     let course = world.course.unwrap();
+    // One run alone is told in full.
+    let length = if runs().count() == 1 { usize::MAX } else { 60 };
     let faults: Vec<_> = faults.into_iter().map(|(_, fault)| fault).collect();
     panic!(
         "{} runs failed:\n{}\n\nThe first ended with:\n{}",
         faults.len(),
         faults.join("\n"),
-        course[course.len().saturating_sub(60)..].join("\n")
+        course[course.len().saturating_sub(length)..].join("\n")
     );
 }

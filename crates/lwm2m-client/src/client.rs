@@ -20,7 +20,7 @@ use crate::{
     dispatch::{self, Asking, Dispatcher, Later, Outcome, Reading, Reply, Then},
     later::{Answer, Answered, Request, Ticket, TicketId},
     object::{Contents, Error, Objects},
-    observation::{Answers, Context, Defaults, Limits, Observations},
+    observation::{Answers, Context, Defaults, Limits, Observations, Sent},
 };
 
 /// The Server object, and those of its resources that the client acts on.
@@ -204,12 +204,20 @@ pub enum Event {
     ///
     /// There is none when the registration ends, which ends all observations.
     ObservationEnded(Path),
-    /// The server acknowledged a notification.
+    /// The server has a notification: it acknowledged it, and of one that is larger than a block it
+    /// has also asked for the last block. The answer that starts an observation counts as one when
+    /// it is confirmable or larger than a block.
+    ///
+    /// There is none for a notification that is not confirmable
+    /// ([`Config::confirm_every`]). That the last block arrived nothing says: when the connection
+    /// ends just then, the server may miss it.
     #[non_exhaustive]
     Notified {
         /// What it observes.
         path: Path,
-        /// When the values that it has now were read. It has all that were stored before, too.
+        /// When the values that it has now were read. It has all that were stored before, too,
+        /// except what was dropped: past [`Config::max_stored_notifications`], or because the
+        /// server did not fetch it.
         at: Duration,
     },
 }
@@ -898,10 +906,11 @@ impl<R: Random> Client<R> {
                 true
             }
             blockwise::Event::Acknowledged(id) => {
-                let known = self.observations.acknowledged(id, now);
-                let event = known.map(|(path, at)| Event::Notified { path, at });
-                self.events.extend(event);
-                known.is_some()
+                (self.observations).acknowledged(id, now, &mut self.events)
+            }
+            blockwise::Event::Fetched(ref token) => {
+                self.observations.fetched(token, &mut self.events);
+                true
             }
             blockwise::Event::Rejected(id) => {
                 let ended = self.observations.rejected(id);
@@ -1066,9 +1075,13 @@ impl<R: Random> Client<R> {
             && accepted
         {
             let confirmable = request.header.get_type() == MessageType::Confirmable;
-            let message = id.map(|id| (id, confirmable));
+            let sent = Sent::new(
+                now,
+                id.map(|id| (id, confirmable)),
+                self.transfers.is_kept(&observer),
+            );
             let path = reading.path;
-            (self.observations).add(observer, reading, message, told, &self.dispatcher, now);
+            (self.observations).add(observer, reading, id, sent, told, &self.dispatcher);
             self.events.push_back(Event::Observed(path));
         }
     }

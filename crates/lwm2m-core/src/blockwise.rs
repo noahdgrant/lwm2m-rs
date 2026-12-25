@@ -144,6 +144,9 @@ pub enum Event {
         /// Whether it was the last, so that the observation has ended. If not, it goes on.
         last: bool,
     },
+    /// The peer has asked for the last block of a large response or notification, with this token,
+    /// and is sent it. Nothing tells whether that block arrives: a peer that misses it asks again.
+    Fetched(Vec<u8>),
 }
 
 /// Why a transfer cannot go on.
@@ -619,7 +622,11 @@ struct Upload {
 /// A response the peer fetches in blocks.
 struct Kept {
     key: Key,
+    /// Of the request that it answers.
+    token: Vec<u8>,
     response: Packet,
+    /// When the peer last asked for a block of it.
+    asked_at: Option<Duration>,
     /// `None` until the time is known.
     expires: Option<Duration>,
 }
@@ -763,7 +770,7 @@ impl Transfers {
     /// acknowledgement, which has none.
     ///
     /// The ID is that of the first block of a large response. The rest is kept for the peer to
-    /// ask for, and nothing tells whether it does.
+    /// ask for, and [`Event::Fetched`] tells when it has asked for the last of it.
     ///
     /// A large response with no ETag option is given one, made from its body, so that the peer
     /// does not join blocks of two responses.
@@ -793,7 +800,7 @@ impl Transfers {
         if let Some(index) = asked {
             self.asked.remove(index);
         }
-        self.keep(key, more.then_some(response));
+        self.keep(key, request.get_token(), more.then_some(response));
         Ok(id)
     }
 
@@ -822,7 +829,11 @@ impl Transfers {
         self.skip_ids();
         let id = self.exchanges.send(message)?;
         self.hidden.retain(|hidden| *hidden != id);
-        self.keep(observer.key.clone(), more.then_some(response));
+        self.keep(
+            observer.key.clone(),
+            &observer.token,
+            more.then_some(response),
+        );
         Ok(id)
     }
 
@@ -831,6 +842,12 @@ impl Transfers {
     /// fetched it all has the peer start again.
     pub fn is_kept(&self, observer: &Observer) -> bool {
         self.kept.iter().any(|kept| kept.key == observer.key)
+    }
+
+    /// When the peer last asked for a block of what [is kept](Self::is_kept) for this observer.
+    pub fn fetched_at(&self, observer: &Observer) -> Option<Duration> {
+        let kept = self.kept.iter().find(|kept| kept.key == observer.key)?;
+        kept.asked_at
     }
 
     /// Where the record of a request is that depends on how it came.
@@ -848,7 +865,7 @@ impl Transfers {
 
     /// Keeps the response that the peer is to fetch the rest of, in place of any for the same
     /// request.
-    fn keep(&mut self, key: Key, response: Option<Packet>) {
+    fn keep(&mut self, key: Key, token: &[u8], response: Option<Packet>) {
         self.kept.retain(|kept| kept.key != key);
         if let Some(response) = response
             && self.params.max_transfers > 0
@@ -858,7 +875,9 @@ impl Transfers {
             }
             self.kept.push_back(Kept {
                 key,
+                token: token.to_vec(),
                 response,
+                asked_at: None,
                 expires: None,
             });
         }
@@ -1557,8 +1576,11 @@ impl Transfers {
         };
         let (message, more) = message.unwrap_or_else(|| (bare(ResponseType::BadRequest), true));
         if more {
+            kept.asked_at = Some(now);
             kept.expires = Some(now.saturating_add(self.params.idle_timeout));
             self.kept.push_back(kept);
+        } else {
+            self.events.push_back(Event::Fetched(kept.token));
         }
         Some(message)
     }
@@ -2718,7 +2740,7 @@ mod tests {
         }
         assert_eq!(whole, body(150));
         assert!(!server.is_kept(&observer));
-        assert_eq!(events(&mut server), []);
+        assert_eq!(events(&mut server), [Event::Fetched(b"icon".to_vec())]);
     }
 
     #[test]
