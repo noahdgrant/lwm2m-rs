@@ -1,6 +1,10 @@
 # What cargo-deny checks in every dependency (scripts/check.sh).
 [licenses]
 allow = ["MIT", "Apache-2.0"]
+exceptions = [
+  # The Unicode tables of Tokio's macros. It is permissive, and none of it is in what is built.
+  { crate = "unicode-ident", allow = ["Unicode-3.0"] },
+]
 
 [bans]
 multiple-versions = "allow"

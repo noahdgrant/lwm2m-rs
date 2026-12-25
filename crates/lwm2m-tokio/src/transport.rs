@@ -1,0 +1,65 @@
+//! What carries the datagrams.
+
+use std::{fmt::Debug, future::Future, io};
+
+/// Makes a client's connections to its server.
+pub trait Connector: Send + Sync + 'static {
+    /// What it makes.
+    type Connection: Connection;
+
+    /// Makes a new connection, with nothing left of the one before: it finds the server's address
+    /// again, and a secure transport does its handshake.
+    ///
+    /// It has to end, with an error if the server does not answer. The client then tries again
+    /// when it next has something to send, which its retransmissions and
+    /// [`Retry`](lwm2m_client::Retry) space out.
+    fn connect(&self) -> impl Future<Output = io::Result<Self::Connection>> + Send;
+}
+
+/// A client's connection to its server. Dropping it closes it.
+///
+/// Over a secure transport it is one security context. When that ends the connection does too, and
+/// the client registers again on the next (LwM2M Transport 1.1, section 6.4.3).
+pub trait Connection: Send + 'static {
+    /// Waits for the next datagram, puts it in `buffer` and returns its length.
+    ///
+    /// An error ends the connection. One that the next datagram may not have, such as that nobody
+    /// listens at the server's port yet, is not to be returned.
+    ///
+    /// The future is dropped and made again often, which must lose nothing. It is always polled
+    /// while the connection is in use, so a transport with timers of its own runs them here.
+    fn receive(&mut self, buffer: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
+
+    /// Sends a datagram. If it fails the datagram is lost, as any can be.
+    fn send(&mut self, datagram: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+/// Carries a server's datagrams, from and to all its clients.
+pub trait ServerTransport: Send + 'static {
+    /// Where a datagram came from. An answer goes back there.
+    ///
+    /// Over a secure transport it has the identity of the client, which
+    /// [`Access`](lwm2m_server::Access) checks, and something that is new with each session, as
+    /// [`lwm2m_server::Server`] says.
+    type Peer: Clone + Debug + Ord + Send + Sync + 'static;
+
+    /// Waits for the next datagram, puts it in `buffer`, and returns its length and where it came
+    /// from.
+    ///
+    /// An error does not stop the server, which calls this again. What concerns one client alone,
+    /// such as a handshake that failed, is not an error.
+    ///
+    /// The future is dropped and made again often, which must lose nothing. A transport with
+    /// timers of its own runs them here.
+    fn receive(
+        &mut self,
+        buffer: &mut [u8],
+    ) -> impl Future<Output = io::Result<(usize, Self::Peer)>> + Send;
+
+    /// Sends a datagram. If it fails the datagram is lost, as any can be.
+    fn send(
+        &mut self,
+        to: &Self::Peer,
+        datagram: &[u8],
+    ) -> impl Future<Output = io::Result<()>> + Send;
+}
