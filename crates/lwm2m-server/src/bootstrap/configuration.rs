@@ -8,7 +8,7 @@ use lwm2m_core::{
     path::Path,
 };
 
-use super::Step;
+use super::{Encoded, Step};
 use crate::{
     RequestError,
     request::{message, set_number},
@@ -102,10 +102,7 @@ impl Configuration {
     }
 
     /// The requests that do this, with no tokens yet.
-    pub(super) fn encode(
-        &self,
-        preferred: Option<DataFormat>,
-    ) -> Result<Vec<(Step, Packet)>, (Step, RequestError)> {
+    pub(super) fn encode(&self, preferred: Option<DataFormat>) -> Encoded {
         let format = self.format.or(preferred).unwrap_or(DataFormat::Tlv);
         self.parts
             .iter()

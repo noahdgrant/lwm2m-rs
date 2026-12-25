@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 
-use lwm2m_server::bootstrap::{Config, Event, Provider};
+use lwm2m_server::bootstrap::{Access, Config, Event, Provider};
 use tokio::sync::broadcast;
 
 use crate::{
@@ -36,8 +36,8 @@ use crate::{
 /// # }
 /// ```
 #[must_use = "the server does nothing until it runs"]
-pub struct BootstrapServer<T: ServerTransport, P> {
-    server: lwm2m_server::bootstrap::BootstrapServer<T::Peer, OsRandom, P>,
+pub struct BootstrapServer<T: ServerTransport, P, C = <T as ServerTransport>::Access> {
+    server: lwm2m_server::bootstrap::BootstrapServer<T::Peer, OsRandom, P, C>,
     transport: T,
     events: broadcast::Sender<Event<T::Peer>>,
     clock: Clock,
@@ -46,9 +46,24 @@ pub struct BootstrapServer<T: ServerTransport, P> {
 impl<T: ServerTransport, P: Provider<T::Peer>> BootstrapServer<T, P> {
     /// A server that configures devices as `provider` says. It does nothing else while the provider
     /// runs, so that may not block or take long.
+    ///
+    /// Over DTLS a device gets the configuration of the endpoint whose name is its identity, and no
+    /// other: `provider` is asked for that one. Over UDP it gets that of the name it sends
+    /// ([`AllowAll`](lwm2m_server::AllowAll)).
     pub fn new(transport: T, config: Config, provider: P) -> Self {
+        Self::with_access(transport, config, provider, T::Access::default())
+    }
+}
+
+impl<T: ServerTransport, P: Provider<T::Peer>, C: Access<T::Peer>> BootstrapServer<T, P, C> {
+    /// A server where `access` says which endpoint a device is, such as from a table of the
+    /// identities.
+    pub fn with_access(transport: T, config: Config, provider: P, access: C) -> Self {
+        let server = lwm2m_server::bootstrap::BootstrapServer::with_access(
+            config, OsRandom, provider, access,
+        );
         Self {
-            server: lwm2m_server::bootstrap::BootstrapServer::new(config, OsRandom, provider),
+            server,
             transport,
             events: broadcast::channel(EVENT_CAPACITY).0,
             clock: Clock::new(),

@@ -3,21 +3,31 @@ use std::{fmt, io};
 use lwm2m_client::objects::{Credentials, SecurityAccount};
 
 use crate::{Connection, Connector, UdpConnection, UdpConnector};
+#[cfg(feature = "dtls")]
+use crate::{DtlsConnection, DtlsConnector, PreSharedKey};
 
 /// The port of a `coap` URI that has none (RFC 7252, section 6.1).
 const COAP_PORT: u16 = 5683;
+
+/// The port of a `coaps` URI that has none (RFC 7252, section 6.2).
+#[cfg(feature = "dtls")]
+const COAPS_PORT: u16 = 5684;
 
 /// Connects a client to a server that the device has an account of: an instance of the
 /// [`Security`](lwm2m_client::objects::Security) object, which says where the server is and with
 /// what credentials.
 ///
-/// It takes `coap` URIs with [`Credentials::None`].
+/// It takes `coap` URIs with [`Credentials::None`], and with the feature `dtls` also `coaps` URIs
+/// with [`Credentials::PreSharedKey`]. A URI without security never goes with a key, nor the other
+/// way round.
 #[derive(Debug)]
 pub struct AccountConnector(Kind);
 
 #[derive(Debug)]
 enum Kind {
     Udp(UdpConnector),
+    #[cfg(feature = "dtls")]
+    Dtls(DtlsConnector),
 }
 
 impl AccountConnector {
@@ -37,6 +47,13 @@ impl AccountConnector {
             Credentials::None if scheme.eq_ignore_ascii_case("coap") => {
                 let server = with_port(authority, COAP_PORT);
                 Kind::Udp(UdpConnector::new(&server).map_err(|_| unsupported())?)
+            }
+            #[cfg(feature = "dtls")]
+            Credentials::PreSharedKey { identity, key } if scheme.eq_ignore_ascii_case("coaps") => {
+                let server = with_port(authority, COAPS_PORT);
+                let key = PreSharedKey::new(key.clone()).map_err(|_| unsupported())?;
+                let connector = DtlsConnector::new(&server, identity.clone(), key);
+                Kind::Dtls(connector.map_err(|_| unsupported())?)
             }
             _ => return Err(unsupported()),
         };
@@ -59,9 +76,11 @@ impl Connector for AccountConnector {
     type Connection = AccountConnection;
 
     async fn connect(&self) -> io::Result<AccountConnection> {
-        match &self.0 {
-            Kind::Udp(connector) => Ok(AccountConnection(Carrier::Udp(connector.connect().await?))),
-        }
+        Ok(AccountConnection(match &self.0 {
+            Kind::Udp(connector) => Carrier::Udp(connector.connect().await?),
+            #[cfg(feature = "dtls")]
+            Kind::Dtls(connector) => Carrier::Dtls(Box::new(connector.connect().await?)),
+        }))
     }
 }
 
@@ -72,18 +91,24 @@ pub struct AccountConnection(Carrier);
 #[derive(Debug)]
 enum Carrier {
     Udp(UdpConnection),
+    #[cfg(feature = "dtls")]
+    Dtls(Box<DtlsConnection>),
 }
 
 impl Connection for AccountConnection {
     async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match &mut self.0 {
             Carrier::Udp(connection) => connection.receive(buffer).await,
+            #[cfg(feature = "dtls")]
+            Carrier::Dtls(connection) => connection.receive(buffer).await,
         }
     }
 
     async fn send(&mut self, datagram: &[u8]) -> io::Result<()> {
         match &mut self.0 {
             Carrier::Udp(connection) => connection.send(datagram).await,
+            #[cfg(feature = "dtls")]
+            Carrier::Dtls(connection) => connection.send(datagram).await,
         }
     }
 }
@@ -114,6 +139,13 @@ mod tests {
 
     fn is_supported(uri: &str, credentials: Credentials) -> bool {
         AccountConnector::new(&SecurityAccount::server(1, uri, credentials)).is_ok()
+    }
+
+    fn pre_shared_key(identity: &[u8], length: usize) -> Credentials {
+        Credentials::PreSharedKey {
+            identity: identity.to_vec(),
+            key: vec![1; length],
+        }
     }
 
     #[test]
@@ -148,10 +180,33 @@ mod tests {
         ] {
             assert!(!is_supported(uri, Credentials::None), "{uri}");
         }
-        let key = Credentials::PreSharedKey {
-            identity: b"dev".to_vec(),
-            key: b"key".to_vec(),
-        };
-        assert!(!is_supported("coap://localhost", key));
+        assert!(!is_supported(
+            "coap://localhost",
+            pre_shared_key(b"dev", 16)
+        ));
+    }
+
+    #[test]
+    fn an_account_with_a_key_is_supported_when_its_uri_is_secure() {
+        for uri in [
+            "coaps://localhost",
+            "COAPS://127.0.0.1:1234/",
+            "coaps://[::1]",
+        ] {
+            let supported = is_supported(uri, pre_shared_key(b"dev", 16));
+            assert_eq!(supported, cfg!(feature = "dtls"), "{uri}");
+        }
+        for (uri, credentials) in [
+            ("coaps://localhost/rd", pre_shared_key(b"dev", 16)),
+            ("coaps+tcp://localhost", pre_shared_key(b"dev", 16)),
+            ("coaps://localhost", pre_shared_key(b"", 16)),
+            ("coaps://localhost", pre_shared_key(b"dev", 0)),
+            ("coaps://localhost", pre_shared_key(b"dev", 1000)),
+        ] {
+            assert!(
+                !is_supported(uri, credentials.clone()),
+                "{uri} {credentials:?}"
+            );
+        }
     }
 }

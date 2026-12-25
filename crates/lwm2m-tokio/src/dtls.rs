@@ -9,8 +9,8 @@ mod sessions;
 
 use std::fmt;
 
-use lwm2m_core::registration::Register;
-use lwm2m_server::{Access, Refusal, Registration};
+use lwm2m_core::{bootstrap::BootstrapRequest, registration::Register};
+use lwm2m_server::{Access, Refusal, Registration, bootstrap};
 
 pub use client::{DtlsConnection, DtlsConnector};
 pub use server::{DtlsConfig, DtlsPeer, DtlsServer};
@@ -80,22 +80,35 @@ impl From<InvalidServer> for DtlsError {
     }
 }
 
-/// Lets a client register under the name that is its identity, and no other. A client that sends
-/// no name gets that one.
+/// Lets a client register and be bootstrapped under the name that is its identity, and no other. A
+/// client that sends no name gets that one.
 ///
-/// It is what [`Server::new`](crate::Server::new) uses for a [`DtlsServer`]. The specification
-/// also allows a table that says which name an identity has (LwM2M Transport 1.1, section 5.2.6):
-/// for that, implement [`Access`] with [`DtlsPeer::identity`].
+/// It is what [`Server::new`](crate::Server::new) and
+/// [`BootstrapServer::new`](crate::BootstrapServer::new) use for a [`DtlsServer`]. The
+/// specification also allows a table that says which name an identity has (LwM2M Transport 1.1,
+/// section 5.2.6): for that, implement [`Access`] or [`bootstrap::Access`] with
+/// [`DtlsPeer::identity`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EndpointIsIdentity;
 
+/// The name of a client that sent this one, if it is its identity.
+fn name_of(from: &DtlsPeer, sent: Option<&str>) -> Result<String, Refusal> {
+    let identity = str::from_utf8(from.identity()).map_err(|_| Refusal::UnknownEndpoint)?;
+    match sent {
+        Some(name) if name != identity => Err(Refusal::UnknownEndpoint),
+        _ => Ok(identity.to_owned()),
+    }
+}
+
+impl bootstrap::Access<DtlsPeer> for EndpointIsIdentity {
+    fn endpoint(&mut self, from: &DtlsPeer, request: &BootstrapRequest) -> Result<String, Refusal> {
+        name_of(from, request.endpoint.as_deref())
+    }
+}
+
 impl Access<DtlsPeer> for EndpointIsIdentity {
     fn register(&mut self, from: &DtlsPeer, parameters: &Register) -> Result<String, Refusal> {
-        let identity = str::from_utf8(from.identity()).map_err(|_| Refusal::UnknownEndpoint)?;
-        match &parameters.endpoint {
-            Some(name) if name != identity => Err(Refusal::UnknownEndpoint),
-            _ => Ok(identity.to_owned()),
-        }
+        name_of(from, parameters.endpoint.as_deref())
     }
 
     fn owns(&mut self, from: &DtlsPeer, registration: &Registration<DtlsPeer>) -> bool {

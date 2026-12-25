@@ -30,6 +30,14 @@ nix = { version = "0.32", features = ["net", "socket", "uio"] }
 tokio = { version = "1.44", features = ["signal", "test-util"] }
 
 [[example]]
+name = "bootstrap_client"
+required-features = ["dtls"]
+
+[[example]]
+name = "bootstrap_server"
+required-features = ["dtls"]
+
+[[example]]
 name = "client"
 required-features = ["dtls"]
 

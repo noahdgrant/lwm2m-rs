@@ -26,10 +26,44 @@ use lwm2m_core::{
 pub use configuration::{Account, Configuration, Credentials};
 
 use crate::{
-    Refusal, RequestError,
+    AllowAll, Refusal, RequestError,
     request::{Expected, message},
     server::{TOKEN_LENGTH, check_options, response, take_due},
 };
+
+/// Says which endpoint a client is, as [`Access`](crate::Access) does for a client that registers.
+///
+/// A name proves nothing: any client can send any name, and gets the keys that are in the
+/// configuration of that endpoint. Over a secure transport the name has to be checked against the
+/// identity that the transport authenticated (LwM2M Transport 1.1, section 5.2.6). For that, make
+/// the identity a part of the server's address type `A`, so that it is in `from`.
+///
+/// A closure that takes the same is one, such as one that looks the identity up in a table.
+pub trait Access<A> {
+    /// Gives the endpoint name of the client that sent this Bootstrap-Request, or refuses it.
+    ///
+    /// `request` has the name the client sent. It may be left out when the identity says it.
+    fn endpoint(&mut self, from: &A, request: &BootstrapRequest) -> Result<String, Refusal>;
+}
+
+impl<A, F> Access<A> for F
+where
+    F: FnMut(&A, &BootstrapRequest) -> Result<String, Refusal>,
+{
+    fn endpoint(&mut self, from: &A, request: &BootstrapRequest) -> Result<String, Refusal> {
+        self(from, request)
+    }
+}
+
+/// Every client is the endpoint it says it is, and one that does not say is refused.
+///
+/// Over plain `coap` there is nothing else to go by. Anyone who knows a name then gets the
+/// configuration of that endpoint, and can end a bootstrap of it that is under way.
+impl<A> Access<A> for AllowAll {
+    fn endpoint(&mut self, _: &A, request: &BootstrapRequest) -> Result<String, Refusal> {
+        request.endpoint.clone().ok_or(Refusal::UnknownEndpoint)
+    }
+}
 
 /// Gives each client its configuration.
 ///
@@ -37,15 +71,11 @@ use crate::{
 pub trait Provider<A> {
     /// The configuration for the client that sent this Bootstrap-Request, or why it gets none.
     ///
-    /// An endpoint name proves nothing: any client can send any name, and gets the keys that are in
-    /// the configuration. Over a secure transport the name has to be checked against the identity
-    /// that the transport authenticated (LwM2M Transport 1.1, section 5.2.6). For that, make the
-    /// identity a part of the server's address type `A`, so that it is in `from`.
+    /// The endpoint name in `request` is the one that the server's [`Access`] gave, also when the
+    /// client sent none. Give only what is for that endpoint.
     ///
-    /// Over plain `coap` anyone on the path can also read those keys, and send the client to a
+    /// Over plain `coap` anyone on the path can read the keys in it, and send the client to a
     /// server of their own (LwM2M Core 1.1, section 6.1.5).
-    ///
-    /// The name may be left out when the identity says it.
     fn configuration(
         &mut self,
         from: &A,
@@ -124,15 +154,15 @@ pub enum Event<A> {
     Started {
         /// Where the client is.
         address: A,
-        /// The name it sent.
-        endpoint: Option<String>,
+        /// Its name.
+        endpoint: String,
     },
     /// The client has its configuration, and found it consistent.
     Finished {
         /// Where the client is.
         address: A,
-        /// The name it sent.
-        endpoint: Option<String>,
+        /// Its name.
+        endpoint: String,
     },
     /// The client did not take its configuration. No more is sent to it, and it asks again if it
     /// wants to. There was no [`Started`](Self::Started) when the configuration cannot be sent at
@@ -140,27 +170,30 @@ pub enum Event<A> {
     Failed {
         /// Where the client is.
         address: A,
-        /// The name it sent.
-        endpoint: Option<String>,
+        /// Its name.
+        endpoint: String,
         /// What went wrong.
         step: Step,
         /// Why. A client answers [`Step::Finish`] with 4.06 when what it now has is not consistent
         /// (LwM2M Core 1.1, section 6.1.6, and LwM2M Transport 1.1, table 6.4.2.-1).
         error: RequestError,
     },
-    /// A client at this address asked for its configuration again before it had all of it. It
-    /// starts from the beginning.
+    /// A client asked for its configuration again before it had all of it, from this address or
+    /// another. It starts from the beginning.
     Abandoned {
-        /// Where the client is.
+        /// Where the client was.
         address: A,
-        /// The name it had sent before.
-        endpoint: Option<String>,
+        /// The name it had.
+        endpoint: String,
     },
 }
 
+/// The requests of a configuration, or the one that cannot be sent.
+type Encoded = Result<Vec<(Step, Packet)>, (Step, RequestError)>;
+
 /// A client that is being configured.
 struct Session {
-    endpoint: Option<String>,
+    endpoint: String,
     /// What is still to be sent, the next first.
     steps: VecDeque<(Step, Packet)>,
     /// What was sent and is not answered.
@@ -192,19 +225,23 @@ struct Peer {
 /// (LwM2M Core 1.1, section 6.1.3.3). The first that the client refuses ends it, but for a delete:
 /// a client answers 4.00 when there is nothing to delete, and does not say that this is why.
 ///
+/// An endpoint is configured once at a time. When it asks again, as after a restart, what was under
+/// way ends, also when that was at another address.
+///
 /// It is a state machine as [`Server`](crate::Server) is, and `A` is the address of a client as
 /// there: over a secure transport it has the client's identity, and something new with each session
 /// of that transport.
 ///
 /// It sends no Bootstrap-Read or Bootstrap-Discover, and does not start a bootstrap by itself: only
 /// a client does.
-pub struct BootstrapServer<A, R, P> {
+pub struct BootstrapServer<A, R, P, C = AllowAll> {
     config: Config,
     random: R,
     provider: P,
+    access: C,
     peers: BTreeMap<A, Peer>,
-    /// How many peers have a session.
-    sessions: usize,
+    /// The peers that have a session, by the name of the endpoint.
+    sessions: BTreeMap<String, A>,
     /// The peers with no session, the oldest first.
     idle: BTreeSet<(Duration, A)>,
     timers: BTreeSet<(Duration, A)>,
@@ -214,14 +251,23 @@ pub struct BootstrapServer<A, R, P> {
 }
 
 impl<A: Clone + Ord, R: Random, P: Provider<A>> BootstrapServer<A, R, P> {
-    /// A server that configures clients as `provider` says.
+    /// A server that configures clients as `provider` says, and takes each for the endpoint it says
+    /// it is: see [`AllowAll`]. That is for plain `coap` only.
     pub fn new(config: Config, random: R, provider: P) -> Self {
+        Self::with_access(config, random, provider, AllowAll)
+    }
+}
+
+impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A, R, P, C> {
+    /// A server where `access` says which endpoint a client is.
+    pub fn with_access(config: Config, random: R, provider: P, access: C) -> Self {
         Self {
             config,
             random,
             provider,
+            access,
             peers: BTreeMap::new(),
-            sessions: 0,
+            sessions: BTreeMap::new(),
             idle: BTreeSet::new(),
             timers: BTreeSet::new(),
             ready: VecDeque::new(),
@@ -231,7 +277,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>> BootstrapServer<A, R, P> {
 
     /// How many clients are being configured.
     pub fn sessions(&self) -> usize {
-        self.sessions
+        self.sessions.len()
     }
 
     /// Takes a datagram that came from this address.
@@ -425,12 +471,11 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>> BootstrapServer<A, R, P> {
 
     /// Takes a Bootstrap-Request (LwM2M Core 1.1, section 6.1.7.1).
     fn handle_bootstrap(&mut self, address: &A, packet: &Packet, now: Duration) {
-        let (request, configuration) = match self.configuration(address, packet) {
+        let (endpoint, encoded) = match self.configuration(address, packet) {
             Ok(accepted) => accepted,
             Err(refused) => return self.respond(address, packet, refused),
         };
-        let endpoint = request.endpoint;
-        let steps = match configuration.encode(request.preferred_format) {
+        let steps = match encoded {
             Ok(steps) => steps,
             Err((step, error)) => {
                 let address = address.clone();
@@ -448,11 +493,15 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>> BootstrapServer<A, R, P> {
                 return;
             }
         };
-        if let Some(former) = self.end(address) {
-            self.events.push_back(Event::Abandoned {
-                address: address.clone(),
-                endpoint: former.endpoint,
-            });
+        let elsewhere = self.sessions.get(&endpoint).cloned();
+        for former in [Some(address.clone()), elsewhere].into_iter().flatten() {
+            if let Some(session) = self.end(&former) {
+                self.settle(&former, now);
+                self.events.push_back(Event::Abandoned {
+                    address: former,
+                    endpoint: session.endpoint,
+                });
+            }
         }
         self.respond(address, packet, response(ResponseType::Changed));
         self.events.push_back(Event::Started {
@@ -466,12 +515,10 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>> BootstrapServer<A, R, P> {
         self.send_next(address, endpoint, steps, now);
     }
 
-    fn configuration(
-        &mut self,
-        address: &A,
-        packet: &Packet,
-    ) -> Result<(BootstrapRequest, Configuration), Packet> {
-        let request = BootstrapRequest::read(packet).map_err(|error| {
+    /// Which endpoint the client is and the requests that configure it, or the answer when it is
+    /// refused.
+    fn configuration(&mut self, address: &A, packet: &Packet) -> Result<(String, Encoded), Packet> {
+        let mut request = BootstrapRequest::read(packet).map_err(|error| {
             let mut refused = response(match error {
                 ParameterError::UnsupportedFormat => ResponseType::UnsupportedContentFormat,
                 _ => ResponseType::BadRequest,
@@ -479,17 +526,21 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>> BootstrapServer<A, R, P> {
             refused.payload = error.to_string().into_bytes();
             refused
         })?;
-        if self.sent(address).is_none() && self.sessions >= self.config.max_sessions {
-            return Err(response(ResponseType::ServiceUnavailable));
-        }
-        let configuration = self.provider.configuration(address, &request);
-        let configuration = configuration.map_err(|refusal| {
+        let refuse = |refusal| {
             response(match refusal {
                 Refusal::UnknownEndpoint => ResponseType::BadRequest,
                 Refusal::Forbidden => ResponseType::Forbidden,
             })
-        })?;
-        Ok((request, configuration))
+        };
+        let endpoint = self.access.endpoint(address, &request).map_err(refuse)?;
+        let is_new = self.sent(address).is_none() && !self.sessions.contains_key(&endpoint);
+        if is_new && self.sessions.len() >= self.config.max_sessions {
+            return Err(response(ResponseType::ServiceUnavailable));
+        }
+        request.endpoint = Some(endpoint.clone());
+        let configuration = self.provider.configuration(address, &request);
+        let configuration = configuration.map_err(refuse)?;
+        Ok((endpoint, configuration.encode(request.preferred_format)))
     }
 
     fn handle_response(&mut self, address: &A, response: Packet, now: Duration) {
@@ -532,7 +583,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>> BootstrapServer<A, R, P> {
     fn send_next(
         &mut self,
         address: &A,
-        endpoint: Option<String>,
+        endpoint: String,
         mut steps: VecDeque<(Step, Packet)>,
         now: Duration,
     ) {
@@ -554,12 +605,12 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>> BootstrapServer<A, R, P> {
                     token: token.to_vec(),
                     expires,
                 };
+                self.sessions.insert(endpoint.clone(), address.clone());
                 peer.session = Some(Session {
                     endpoint,
                     steps,
                     sent,
                 });
-                self.sessions += 1;
             }
             Err(error) => self.events.push_back(Event::Failed {
                 address: address.clone(),
@@ -586,7 +637,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>> BootstrapServer<A, R, P> {
         let peer = self.peers.get_mut(address)?;
         let session = peer.session.take()?;
         peer.transfers.forget(&session.sent.token);
-        self.sessions -= 1;
+        self.sessions.remove(&session.endpoint);
         Some(session)
     }
 }
