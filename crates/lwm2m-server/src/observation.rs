@@ -39,6 +39,25 @@ impl Observe {
     ///
     /// As for [`Request::read_composite`](crate::Request::read_composite), what the device does not
     /// have is left out of the values, and not every device takes it.
+    ///
+    /// A device keeps one large answer to all composite operations at a time (RFC 7959, section
+    /// 2.4). So of several large ones, also those of
+    /// [`Request::read_composite`](crate::Request::read_composite), each is asked for by itself,
+    /// and again from the start when the device begins another meanwhile. What this means for a
+    /// device with more than one composite observation, also when one was stopped and the device
+    /// may not know:
+    ///
+    /// - When large notifications come faster than they can be had, some end with
+    ///   [`Failure::Changed`](lwm2m_core::blockwise::Failure::Changed) in
+    ///   [`RequestError::Transfer`](crate::RequestError::Transfer).
+    /// - From a device that sends no ETag option, large values are given 3 seconds late with the
+    ///   default [`Config`](crate::Config). Until then a notification that was delayed, or lost
+    ///   and sent again once, tells that the values are of two answers. If it does not come by
+    ///   then, nothing can tell, and strings or opaque values may be put together from both. One
+    ///   composite observation with all the paths does not have this.
+    ///
+    /// When it is stopped and its paths do not fit in one block, the device is told with the
+    /// answer to its next notification.
     pub fn composite(paths: impl Into<Vec<Path>>) -> Self {
         Self::of(Target::Composite(paths.into()))
     }
@@ -81,10 +100,6 @@ impl Observe {
             request = request.with_timeout(timeout);
         }
         request
-    }
-
-    fn is_same_target(&self, other: &Self) -> bool {
-        (&self.target, self.format) == (&other.target, other.format)
     }
 }
 
@@ -187,12 +202,22 @@ impl Observations {
         Some((*id, self.all.get(id)?))
     }
 
-    /// The one of a device for the same as this.
-    pub fn same(&self, device: &RegistrationId, what: &Observe) -> Option<ObservationId> {
+    /// Another one of a device than `not`, for the same as this and in the same format, which
+    /// `expected` has as it is asked for.
+    pub fn same(
+        &self,
+        device: &RegistrationId,
+        what: &Observe,
+        expected: &Expected,
+        not: Option<ObservationId>,
+    ) -> Option<ObservationId> {
         let mut ids = self.by_device.get(device)?.iter();
         let same = |id: &&_| {
             let observation = self.all.get(*id);
-            observation.is_some_and(|observation| observation.what.is_same_target(what))
+            Some(**id) != not
+                && observation.is_some_and(|observation| {
+                    observation.what.target == what.target && observation.expected == *expected
+                })
         };
         ids.find(same).copied()
     }

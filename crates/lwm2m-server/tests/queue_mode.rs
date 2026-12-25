@@ -8,6 +8,7 @@ use common::{Address, Device, START, TestServer, content, events, seconds, serve
 use lwm2m_core::{
     blockwise::{Params, Transfers},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
+    data::DataFormat,
     data::{Node, Value},
     observe::{self, Action},
     path::Path,
@@ -724,4 +725,28 @@ fn a_device_that_sleeps_has_a_limited_number_of_requests() {
     }
     let result = server.send(&id, &Request::read(MODEL), NIGHT);
     assert_eq!(result, Err(RequestError::TooManyRequests));
+}
+
+#[test]
+fn two_observations_that_are_the_same_once_the_device_wakes_are_made_once() {
+    let (mut server, mut device, id) = asleep();
+    let what = Observe::composite([BATTERY]);
+    let first = server.observe(&id, &what, NIGHT).unwrap();
+    let json = what.with_format(DataFormat::SenmlJson);
+    let second = server.observe(&id, &json, NIGHT).unwrap();
+    // It has only SenML JSON now, which the first is then in too.
+    device.send(RequestType::Post, &format!("/rd/{id}"), "</>;ct=110,</3/0>");
+    let asked = device.asked(&mut server, MORNING);
+    let mut answer = content(110, r#"[{"n":"/3/0/9","v":80}]"#);
+    observe::set_sequence(&mut answer, 1);
+    device.respond(&mut server, &asked, answer, MORNING);
+    let mut ended = Vec::new();
+    for event in events(&mut server) {
+        if let Event::Observed { id, result } = event {
+            ended.push((id, result.err()));
+        }
+    }
+    ended.sort_by_key(|(id, _)| *id);
+    let same = RequestError::AlreadyObserved(second);
+    assert_eq!(ended, [(first, Some(same)), (second, None)]);
 }

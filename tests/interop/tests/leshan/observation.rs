@@ -116,6 +116,43 @@ async fn we_observe_several_values_of_leshans_client_at_once() {
     }
 }
 
+/// The client keeps one large answer to all composite operations, and sends no ETag option.
+#[tokio::test]
+async fn two_large_composite_observations_of_leshans_client_are_not_mixed() {
+    const OFFSET: Path = Path::Resource(3, 0, 14);
+    const ZONE: Path = Path::Resource(3, 0, 15);
+    let network = Network::new();
+    let (server, mut events) = our_server("127.0.0.1").await;
+    let _leshan = LeshanClient::start(&network, URL, NAME, &["-v"]);
+    registered(&server, &mut events).await;
+
+    let text = |letter: &str| Node::new(TEXT, Value::String(letter.repeat(5000)));
+    server.write(NAME, TEXT, [text("a")]).await.unwrap();
+    let mut observed = Vec::new();
+    for other in [OFFSET, ZONE] {
+        let (first, notifications) = server
+            .observe(NAME, Observe::composite([TEXT, other]))
+            .await
+            .unwrap();
+        assert!(first.contains(&text("a")));
+        assert!(first.iter().any(|node| node.path == other));
+        observed.push((other, notifications));
+    }
+    for letter in ["b", "c", "d"] {
+        // The client notifies of both at once.
+        server.write(NAME, TEXT, [text(letter)]).await.unwrap();
+        for (other, notifications) in &mut observed {
+            let nodes = values(notifications).await;
+            assert_eq!(nodes.len(), 2);
+            assert!(nodes.contains(&text(letter)));
+            assert!(nodes.iter().any(|node| node.path == *other));
+        }
+    }
+    // A large answer to a request is not mixed with them either.
+    let read = server.read_composite(NAME, [TEXT]).await.unwrap();
+    assert_eq!(read, [text("d")]);
+}
+
 #[tokio::test]
 async fn leshans_client_sends_us_values() {
     let network = Network::new();

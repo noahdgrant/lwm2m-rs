@@ -524,8 +524,12 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         if self.requests.count(device) >= self.config.max_requests {
             return Err(RequestError::TooManyRequests);
         }
+        // It is made again when it is sent, as the registration may be another by then.
+        let encoded = request.encode(registration);
         if let Some(what) = observe {
-            if let Some(same) = self.observations.same(device, what) {
+            if let Ok((_, expected)) = &encoded
+                && let Some(same) = self.observations.same(device, what, expected, None)
+            {
                 return Err(RequestError::AlreadyObserved(same));
             }
             if self.observations.count(device) >= self.config.max_observations
@@ -534,8 +538,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 return Err(RequestError::TooManyObservations);
             }
         }
-        // It is made again when it is sent, as the registration may be another by then.
-        let (_, expected) = request.encode(registration)?;
+        let (_, expected) = encoded?;
         let mut token = [0; TOKEN_LENGTH];
         self.random.fill(&mut token);
         if observe.is_some() && self.observations.by_token(&token).is_some() {
@@ -983,7 +986,17 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             packet.set_token(pending.token.clone());
             if pending.observes {
                 observe::set_action(&mut packet, Action::Register);
-                self.observations.set_expected(ObservationId(id), expected);
+                let own = ObservationId(id);
+                self.observations.set_expected(own, expected);
+                // Two that differed when they were made may be the same now.
+                let same = self.observations.get(own).and_then(|observation| {
+                    let what = &observation.what;
+                    self.observations.same(&device, what, &expected, Some(own))
+                });
+                if let Some(same) = same {
+                    self.finish(id, Err(RequestError::AlreadyObserved(same)));
+                    continue;
+                }
             }
             // The formats that the device lists may be others since the request was made.
             pending.expected = expected;

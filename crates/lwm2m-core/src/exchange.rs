@@ -72,7 +72,7 @@ impl Default for Params {
 
 impl Params {
     /// The most that `ack_random_percent` adds to `ack_timeout`.
-    fn ack_random(&self) -> Duration {
+    pub(crate) fn ack_random(&self) -> Duration {
         self.ack_timeout.saturating_mul(self.ack_random_percent) / 100
     }
 
@@ -171,7 +171,9 @@ pub enum SendError {
     /// [`Params::max_outstanding`] is reached.
     Full,
     /// Another large request to the same URI, whatever its method, is being sent in blocks, which
-    /// the peer may not tell from this one. Only [`Transfers`](crate::blockwise::Transfers) has it.
+    /// the peer may not tell from this one. Or this is a FETCH, and another to the same URI is
+    /// under way: the peer may not tell apart the requests for the rest of their responses. Only
+    /// [`Transfers`](crate::blockwise::Transfers) has it.
     InProgress,
 }
 
@@ -184,7 +186,7 @@ impl fmt::Display for SendError {
             Self::TooLarge => "too large for a datagram",
             Self::Answered => "the request was already answered",
             Self::Full => "too many messages are outstanding",
-            Self::InProgress => "a large request to the same URI is being sent",
+            Self::InProgress => "another request to the same URI is under way",
         })
     }
 }
@@ -712,7 +714,7 @@ impl Exchanges {
 
 /// How many options a message has, or `None` when it is malformed (RFC 7252, section 3). Nothing is
 /// allocated.
-fn count_options(datagram: &[u8]) -> Option<usize> {
+pub(crate) fn count_options(datagram: &[u8]) -> Option<usize> {
     let (&[first, ..], rest) = datagram.split_first_chunk::<4>()?;
     let token_length = usize::from(first & 0xF);
     if token_length > 8 {

@@ -928,3 +928,92 @@ fn the_application_can_refuse_a_send() {
         assert_eq!(result, (code.to_owned(), sent));
     }
 }
+
+#[test]
+fn two_large_answers_of_a_device_that_keeps_one_are_not_mixed() {
+    const PATHS: [Path; 2] = [Path::Resource(500, 0, 1), Path::Resource(600, 0, 1)];
+    const LETTERS: [char; 2] = ['a', 'b'];
+    let text = |index: usize| LETTERS[index].to_string().repeat(1500);
+    let body = |index: usize| {
+        let (path, text) = (PATHS[index], text(index));
+        format!(r#"[{{"n":"{path}","vs":"{text}"}}]"#).into_bytes()
+    };
+    // A part of a body, with nothing to say of which.
+    let block = |body: &[u8], num: u8| {
+        let more = num == 0;
+        let part = if more { &body[..1024] } else { &body[1024..] };
+        let mut packet = content(110, part);
+        packet.add_option(CoapOption::Block2, vec![num << 4 | u8::from(more) << 3 | 6]);
+        packet
+    };
+
+    let (mut server, mut device, id) = registered(Config::default());
+    let observations = PATHS.map(|path| {
+        let what = Observe::composite([path]).with_format(DataFormat::SenmlJson);
+        let observation = server.observe(&id, &what, START).unwrap();
+        let request = device.asked(&mut server, START);
+        let mut first = content(110, format!(r#"[{{"n":"{path}","vs":""}}]"#));
+        observe::set_sequence(&mut first, 1);
+        device.respond(&mut server, &request, first, START);
+        (observation, request)
+    });
+    events(&mut server);
+
+    // It begins both, so that it has only the second when it is asked for the rest.
+    for (index, (_, request)) in observations.iter().enumerate() {
+        let mut first = block(&body(index), 0);
+        observe::set_sequence(&mut first, 2);
+        first.set_token(request.get_token().to_vec());
+        first.header.set_type(MessageType::Confirmable);
+        first.header.message_id = 0x5550 + index as u16;
+        server.receive(1, &first.to_bytes().unwrap(), START);
+    }
+    let mut kept = body(1);
+    while let Some((_, datagram)) = server.poll_transmit(START) {
+        let request = Packet::from_bytes(&datagram).unwrap();
+        if request.header.code != MessageClass::Request(RequestType::Fetch) {
+            continue;
+        }
+        let later = request.get_option(CoapOption::Block2).is_some();
+        if !later {
+            let asked =
+                |path: &Path| request.payload == format!(r#"[{{"n":"{path}"}}]"#).as_bytes();
+            kept = body(PATHS.iter().position(asked).unwrap());
+        }
+        let mut answer = block(&kept, u8::from(later));
+        answer.set_token(request.get_token().to_vec());
+        answer.header.set_type(MessageType::Acknowledgement);
+        answer.header.message_id = request.header.message_id;
+        server.receive(1, &answer.to_bytes().unwrap(), START);
+    }
+    assert_eq!(events(&mut server), []);
+    server.handle_timeout(START + seconds(3));
+
+    let events = events(&mut server);
+    assert_eq!(events.len(), 2);
+    for (index, event) in events.into_iter().enumerate() {
+        let Event::Notified {
+            id,
+            result: Ok(answer),
+        } = event
+        else {
+            panic!("{event:?}");
+        };
+        assert_eq!(id, observations[index].0);
+        let expected = Node::new(PATHS[index], Value::String(text(index)));
+        assert_eq!(answer.content, Content::Nodes(vec![expected]));
+    }
+}
+
+#[test]
+fn the_format_that_is_used_tells_whether_values_are_observed_already() {
+    let (mut server, _, id) = registered(Config::default());
+    let what = Observe::composite([BATTERY]);
+    let first = server.observe(&id, &what, START).unwrap();
+    // The one it is without.
+    let explicit = what.clone().with_format(DataFormat::SenmlCbor);
+    let again = server.observe(&id, &explicit, START);
+    assert_eq!(again, Err(RequestError::AlreadyObserved(first)));
+    let other = what.with_format(DataFormat::SenmlJson);
+    server.observe(&id, &other, START).unwrap();
+}

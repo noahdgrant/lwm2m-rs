@@ -140,7 +140,11 @@ impl Request {
     /// (LwM2M Core 1.1, section 6.3.8). [`Path::Root`] stands for all objects.
     ///
     /// The answer has [`Content::Nodes`]. It leaves out what the device does not have or does not
-    /// let the server read, so look at their paths.
+    /// let the server read, and may have what was not asked for, so look at their paths.
+    ///
+    /// Only one is sent at a time, also with composite observations: the next waits for the
+    /// answer. A large one may take longer when the device has any of those: see
+    /// [`Observe::composite`](crate::Observe::composite).
     ///
     /// Not every device takes it: it is not in LwM2M 1.0, and a device of 1.1 need not have it.
     /// One that does not refuses it, which is [`RequestError::Refused`].
@@ -150,7 +154,8 @@ impl Request {
 
     /// Writes `nodes`, which may be of different objects, with one request (LwM2M Core 1.1, section
     /// 6.3.9). Each is a resource or a resource instance. The device writes all of them or none.
-    /// What `nodes` does not have stays as it is, also the other instances of a resource.
+    /// What `nodes` does not have stays as it is, also the other instances of a resource. Give each
+    /// path once: which of two values counts is for the device to say.
     ///
     /// Not every device takes it, as for [`read_composite`](Self::read_composite).
     pub fn write_composite(nodes: impl Into<Vec<Node>>) -> Self {
@@ -517,8 +522,8 @@ pub enum RequestError {
     /// [`Config::max_observations`](crate::Config::max_observations) or
     /// [`Config::max_all_observations`](crate::Config::max_all_observations) is reached.
     TooManyObservations,
-    /// The device is observed at the same path, or the same list of them, and in the same format. That may be done only once
-    /// at a time (RFC 7641, section 3.1).
+    /// The device is observed at the same path, or the same list of them, and in the same format.
+    /// That may be done only once at a time (RFC 7641, section 3.1).
     AlreadyObserved(ObservationId),
     /// The operation is not for what this path is of, or the path has an ID of 65535, which
     /// nothing has.
@@ -635,7 +640,7 @@ pub(crate) fn succeeded(response: &Packet) -> bool {
 }
 
 /// What the answer to a request is when it succeeds.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Expected {
     /// Those at a path, in the format that was asked for, if one was.
     Nodes(Path, Option<DataFormat>),

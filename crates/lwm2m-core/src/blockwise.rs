@@ -13,6 +13,14 @@
 //! response, whole and in order: a late one is ignored, and so is the rest of a large one when a
 //! newer one comes. The one that is observed sends each with [`Transfers::notify`], which keeps the
 //! rest of a large one for the peer to fetch.
+//!
+//! A peer keeps one large response for each URI (RFC 7959, section 2.4), and the answers to two
+//! FETCH requests to one URI are of different things. So there is one such request at a time. When
+//! the peer begins a large notification of another observation meanwhile, what was fetched may be
+//! of both, and is asked for again from the start, up to 3 times. After that it is
+//! [`Failure::Changed`]. If the blocks have no ETag option, the response is kept back for as long
+//! as a notification that is lost and sent again once may take, 3 seconds by default. One that
+//! comes later than that, or never, leaves no sign that the response is of both.
 
 use alloc::{
     collections::{LinkedList, VecDeque},
@@ -359,7 +367,28 @@ struct Outgoing {
     observation: Option<Vec<u8>>,
     /// Whether it is a notification that is fetched, and not a request of the caller.
     notification: bool,
+    /// The body of a FETCH whose response comes in blocks, to ask for it again.
+    body: Vec<u8>,
+    /// The Observe option of the first response, which one asked for again does not have.
+    sequence: Option<LinkedList<Vec<u8>>>,
+    /// How many times it was asked for again from the start.
+    repeats: u8,
+    /// It is to be asked for again, and has not been.
+    waiting: bool,
+    /// Nobody wants the response any more, but until it comes the peer may still begin it, so no
+    /// other FETCH may be sent.
+    abandoned: bool,
+    /// The peer sent the first block of another response since the request was sent, so the next
+    /// blocks may be of that.
+    suspect: bool,
+    /// Every block so far has an ETag option.
+    tagged: bool,
+    /// The whole response, until `expires`, while it may still turn out to be of two.
+    settling: Option<Packet>,
 }
+
+/// How many times a response is asked for again from the start.
+const MAX_REPEATS: u8 = 3;
 
 /// A request that observes, while notifications of it may come.
 ///
@@ -424,7 +453,48 @@ impl Outgoing {
             expires: None,
             observation: None,
             notification: false,
+            body: Vec::new(),
+            sequence: None,
+            repeats: 0,
+            waiting: false,
+            abandoned: false,
+            suspect: false,
+            tagged: true,
+            settling: None,
         }
+    }
+
+    /// Whether the peer may be at work on it, so that no other FETCH to the resource may be sent.
+    fn is_fetching(&self) -> bool {
+        is_fetch(&self.request) && !self.waiting && self.settling.is_none()
+    }
+
+    /// Whether only this layer waits for what the peer owes.
+    fn owed(&self) -> bool {
+        self.repeats > 0 || self.midway()
+    }
+
+    /// Goes back to the start. The rest is as the caller asked, but it does not observe.
+    fn start_again(&mut self, token: Vec<u8>, params: &Params) {
+        let response = self.settling.take().or(self.response.take());
+        self.response = None;
+        if self.sequence.is_none() {
+            let sequence =
+                response.and_then(|first| first.get_option(CoapOption::Observe).cloned());
+            self.sequence = sequence;
+        }
+        let known = self.token().to_vec();
+        self.request = without(&self.request, &[CoapOption::Observe, REQUEST_TAG]);
+        self.request.set_token(token);
+        self.request.payload = self.body.clone();
+        self.observation = Some(known);
+        self.offset = 0;
+        self.size = params.block_size;
+        self.repeats += 1;
+        self.due = true;
+        self.waiting = true;
+        self.suspect = false;
+        self.tagged = true;
     }
 
     /// The token the caller knows it by.
@@ -572,6 +642,7 @@ impl Outgoing {
         {
             return Next::Fail(Failure::Invalid);
         }
+        self.tagged &= response.get_first_option(CoapOption::ETag).is_some();
         let size = received.saturating_add(response.payload.len());
         let announced = size_option(&response, CoapOption::Size2).unwrap_or(0);
         if (block.more || received > 0) && size > params.max_body
@@ -591,12 +662,20 @@ impl Outgoing {
         }
         if received == 0 {
             self.size = params.block_size;
-            self.request.payload = Vec::new();
+            let body = core::mem::take(&mut self.request.payload);
+            // That of a notification has it already.
+            if is_fetch(&self.request) && !body.is_empty() {
+                self.body = body;
+            }
         }
         self.size = self.size.min(block.size);
         self.response = Some(whole_response);
         Next::Block
     }
+}
+
+fn is_fetch(request: &Packet) -> bool {
+    request.header.code == MessageClass::Request(RequestType::Fetch)
 }
 
 /// The message without what tells of blocks.
@@ -679,6 +758,16 @@ pub struct Transfers {
     next_tag: u32,
     /// Tells the token of the next notification fetched in blocks from that of the observation.
     next_fetch: u32,
+    /// Whether the datagram being received begins a response that the peer may have mixed up with
+    /// another under way.
+    collided: bool,
+    /// The FETCH requests that the peer began a large response to in the last
+    /// [`settling_time`](Self::settling_time), by token, and when.
+    begun: Vec<(Vec<u8>, Duration)>,
+    /// A FETCH was given up since the last datagram, which the peer may still answer.
+    dropped: bool,
+    /// An observation made with a FETCH was given up here, and the peer may not know.
+    stray: bool,
     events: VecDeque<Event>,
 }
 
@@ -698,6 +787,10 @@ impl Transfers {
             hidden: VecDeque::new(),
             next_tag: seed,
             next_fetch: 0,
+            collided: false,
+            begun: Vec::new(),
+            dropped: false,
+            stray: false,
             events: VecDeque::new(),
         }
     }
@@ -745,6 +838,13 @@ impl Transfers {
                 return Err(SendError::InProgress);
             }
             self.tag(&mut outgoing.request);
+        }
+        if is_fetch(&outgoing.request)
+            && self.requests.iter().any(|request| {
+                (request.waiting || request.is_fetching()) && request.resource == outgoing.resource
+            })
+        {
+            return Err(SendError::InProgress);
         }
         let message = outgoing
             .message(self.params.negotiate_early)
@@ -917,21 +1017,37 @@ impl Transfers {
         for cancel in self.cancels.drain(..) {
             self.exchanges.forget(cancel.request.get_token());
         }
+        let exchanges = &mut self.exchanges;
+        self.requests.retain(|request| {
+            if request.abandoned {
+                exchanges.forget(request.request.get_token());
+            }
+            !request.abandoned
+        });
     }
 
     /// Gives up on the request with this token: no more of it is sent, and a response to it is
     /// rejected. If it observes, the observation ends once the peer sends a notification and that
     /// is rejected.
     pub fn forget(&mut self, token: &[u8]) {
+        self.stray |= self.observations.iter().any(|observation| {
+            observation.token() == token && !observation.ending && is_fetch(&observation.request)
+        });
+        self.end_token(token);
+    }
+
+    fn end_token(&mut self, token: &[u8]) {
         self.exchanges.forget(token);
         self.cancels
             .retain(|cancel| cancel.request.get_token() != token);
         self.observations
             .retain(|observation| observation.token() != token);
         let exchanges = &mut self.exchanges;
+        let dropped = &mut self.dropped;
         self.requests.retain(|request| {
             let other = request.token() != token;
             if !other {
+                *dropped |= request.is_fetching();
                 // That of the blocks may be another.
                 exchanges.forget(request.request.get_token());
             }
@@ -969,7 +1085,7 @@ impl Transfers {
         let index = self.observation(token)?;
         let mut observation = self.observations.remove(index);
         observation.interrupted = self.is_used(token);
-        self.forget(token);
+        self.end_token(token);
         Some(observation)
     }
 
@@ -999,6 +1115,10 @@ impl Transfers {
         limit: impl Fn(&Packet) -> usize,
     ) -> bool {
         self.drop_idle(now);
+        if core::mem::take(&mut self.dropped) {
+            self.note_begun(Vec::new(), now);
+        }
+        self.collided = self.collide(datagram, now);
         let answers = self.exchanges.receive(datagram, now);
         self.take_events(now, &limit);
         self.send_due();
@@ -1015,10 +1135,15 @@ impl Transfers {
             .into_iter()
             .partition(|request| request.expires.is_some_and(|expires| expires <= now));
         self.requests = requests;
-        for request in idle {
+        for mut request in idle {
+            if let Some(response) = request.settling.take() {
+                self.deliver(&request, response);
+                continue;
+            }
             self.exchanges.forget(request.request.get_token());
             self.fail(request, None, Event::TimedOut);
         }
+        self.send_due();
     }
 
     /// When to call [`handle_timeout`](Self::handle_timeout), if nothing happens before.
@@ -1046,7 +1171,7 @@ impl Transfers {
         for request in &mut self.requests {
             // A confirmable message is timed by its retransmissions until it is acknowledged.
             let confirmable = request.request.header.get_type() == MessageType::Confirmable;
-            if !confirmable && !request.due && request.midway() {
+            if !confirmable && !request.due && request.owed() {
                 request.expires.get_or_insert(expires);
             }
         }
@@ -1098,6 +1223,7 @@ impl Transfers {
     }
 
     fn send_cancel(&mut self, request: Packet, repeats: u8) {
+        let is_fetch = is_fetch(&request);
         // One too large for a message is not sent.
         if request.payload.len() <= self.params.block_size.bytes() {
             self.skip_ids();
@@ -1108,8 +1234,10 @@ impl Transfers {
                     request,
                     repeats,
                 });
+                return;
             }
         }
+        self.stray |= is_fetch;
     }
 
     /// A token for the blocks of a notification. It is that of the observation with some bits
@@ -1139,7 +1267,133 @@ impl Transfers {
     fn is_uploading(&self, resource: &Options) -> bool {
         self.requests
             .iter()
-            .any(|request| request.uploads() && request.resource == *resource)
+            .any(|request| !request.waiting && request.uploads() && request.resource == *resource)
+    }
+
+    /// Whether a request that is due has to wait for another to the same resource.
+    fn is_blocked(&self, request: &Outgoing) -> bool {
+        request.waiting
+            && (request.uploads() && self.is_uploading(&request.resource)
+                || self
+                    .requests
+                    .iter()
+                    .any(|other| other.is_fetching() && other.resource == request.resource))
+    }
+
+    /// Whether the peer may at any time send a notification that it does not tell from the
+    /// response to this request: one of another observation made with a FETCH to the resource, or
+    /// of one that it may not know has ended.
+    fn is_shared(&self, request: &Outgoing) -> bool {
+        is_fetch(&request.request)
+            && (self.stray
+                || self.cancels.iter().any(|cancel| is_fetch(&cancel.request))
+                || self.observations.iter().any(|observation| {
+                    is_fetch(&observation.request)
+                        && observation.token() != request.token()
+                        && resource(&observation.request) == request.resource
+                }))
+    }
+
+    /// Looks whether a datagram begins a large response that no request under way is for: a
+    /// notification, or the answer to a request that ends an observation. The peer may have
+    /// dropped the one it kept for a FETCH to the same resource (RFC 7959, section 2.4), and which
+    /// of the two it has now cannot be told, as datagrams can overtake each other. So each such
+    /// request under way starts again. Gives whether there is one.
+    fn collide(&mut self, datagram: &[u8], now: Duration) -> bool {
+        let requests = self.requests.iter().map(|request| &request.request);
+        let observations = self.observations.iter().map(|other| &other.request);
+        if !requests.chain(observations).any(is_fetch)
+            // Before it is parsed, as the exchanges do.
+            || exchange::count_options(datagram)
+                .is_none_or(|count| count > self.params.exchange.max_options)
+        {
+            return false;
+        }
+        let Ok(response) = Packet::from_bytes(datagram) else {
+            return false;
+        };
+        let token = response.get_token().to_vec();
+        let is_response = matches!(u8::from(response.header.code) >> 5, 2..=5);
+        if !is_response || self.outgoing(&token).is_some() {
+            return false;
+        }
+        let more = match Block::read(&response, CoapOption::Block2) {
+            Ok(None) => false,
+            Ok(Some(block)) if block.num == 0 => block.more,
+            _ => return false,
+        };
+        let observations = self.observations.iter().map(|other| &other.request);
+        let cancels = self.cancels.iter().map(|cancel| &cancel.request);
+        let request = observations.chain(cancels).find(|r| r.get_token() == token);
+        if request.is_some_and(|request| !is_fetch(request)) {
+            return false;
+        }
+        // `None` for one that was forgotten here, but not yet by the peer.
+        let of = request.map(resource);
+        let is_known = request.is_some();
+        let hit = self.requests.iter().filter(|request| {
+            is_fetch(&request.request)
+                && !request.waiting
+                && request.token() != token
+                && of.as_ref().is_none_or(|of| *of == request.resource)
+                && (more || response.payload.len() > request.size.bytes())
+        });
+        let hit: Vec<_> = hit.map(|r| r.request.get_token().to_vec()).collect();
+        for token in &hit {
+            let Some(index) = self.outgoing(token) else {
+                continue;
+            };
+            let mut request = self.requests.remove(index);
+            if request.response.is_none() && request.settling.is_none() {
+                request.suspect = true;
+                self.requests.push(request);
+            } else {
+                self.ask_again(request, now);
+            }
+        }
+        if !more {
+            return !hit.is_empty();
+        }
+        let of = if is_known { token } else { Vec::new() };
+        self.note_begun(of.clone(), now);
+        // One that was dropped since, such as for a newer one, is not among the requests.
+        !hit.is_empty() || self.begun.iter().any(|(other, _)| *other != of)
+    }
+
+    /// Notes that the peer began a large response to the FETCH with this token, or to one that is
+    /// not known, which is empty.
+    fn note_begun(&mut self, token: Vec<u8>, now: Duration) {
+        let time = self.settling_time();
+        self.begun
+            .retain(|(other, at)| *other != token && now < at.saturating_add(time));
+        self.begun.push((token, now));
+    }
+
+    /// How long a sign that the peer has mixed two responses up may take to come: one that was
+    /// lost and sent again once is here by then.
+    fn settling_time(&self) -> Duration {
+        let exchange = &self.params.exchange;
+        exchange.ack_timeout.saturating_add(exchange.ack_random())
+    }
+
+    /// Asks for a response again from the start, once no other request is in the way. The request
+    /// is not among the others any more.
+    fn ask_again(&mut self, mut request: Outgoing, now: Duration) {
+        self.exchanges.forget(request.request.get_token());
+        if request.repeats >= MAX_REPEATS {
+            let failure = Failure::Changed;
+            self.fail(request, Some(failure), |id| Event::Failed(id, failure));
+            return;
+        }
+        // Another token, so that a late answer to what was sent is not taken for the new one.
+        let known = request.token().to_vec();
+        let token = self.fetch_token(&known);
+        request.start_again(token, &self.params);
+        if request.uploads() {
+            self.tag(&mut request.request);
+        }
+        request.expires = Some(now.saturating_add(self.params.idle_timeout));
+        self.requests.push(request);
     }
 
     /// Keeps the IDs of the requests under way from being given to another message.
@@ -1154,7 +1408,11 @@ impl Transfers {
 
     /// Sends the next block of each transfer that waits to go on, while there is room.
     fn send_due(&mut self) {
-        while let Some(index) = self.requests.iter().position(|request| request.due) {
+        while let Some(index) = self
+            .requests
+            .iter()
+            .position(|request| request.due && !self.is_blocked(request))
+        {
             self.skip_ids();
             let mut request = self.requests.remove(index);
             let sent = match request.message(self.params.negotiate_early) {
@@ -1165,6 +1423,9 @@ impl Transfers {
                 Ok(id) => {
                     request.message_id = id;
                     request.due = false;
+                    if core::mem::take(&mut request.waiting) {
+                        request.expires = None;
+                    }
                     self.requests.push(request);
                     self.hide(id);
                 }
@@ -1218,8 +1479,12 @@ impl Transfers {
     /// Ends the request that sent the message with this ID, if one did, with an event that has the
     /// ID the caller knows, if any.
     fn end(&mut self, message_id: u16, event: impl Fn(u16) -> Event) {
-        self.cancels
-            .retain(|cancel| cancel.message_id != message_id);
+        let stray = &mut self.stray;
+        self.cancels.retain(|cancel| {
+            let ended = cancel.message_id == message_id;
+            *stray |= ended && is_fetch(&cancel.request);
+            !ended
+        });
         let index = self
             .requests
             .iter()
@@ -1237,6 +1502,10 @@ impl Transfers {
     /// to observe does not.
     fn fail(&mut self, request: Outgoing, failure: Option<Failure>, event: impl Fn(u16) -> Event) {
         let token = request.token().to_vec();
+        self.dropped |= request.is_fetching();
+        if request.abandoned {
+            return;
+        }
         if request.notification {
             let last = self.is_ending(&token);
             if last {
@@ -1265,7 +1534,7 @@ impl Transfers {
         }
         let mut requests = self.requests.iter_mut();
         let id = match requests.find(|request| request.message_id == message_id) {
-            Some(request) if request.midway() => {
+            Some(request) if request.owed() => {
                 request.expires = Some(now.saturating_add(self.params.idle_timeout));
                 return;
             }
@@ -1290,21 +1559,37 @@ impl Transfers {
         {
             return;
         }
+        // The peer may still begin the response to one that was asked for again.
+        let is_asked =
+            |older: &Outgoing| older.repeats > 0 && older.is_fetching() && older.response.is_none();
         // It takes the place of what is still being fetched.
         let token = response.get_token();
         let older = self.requests.iter().position(|r| r.token() == token);
         let older = older.map(|index| self.requests.remove(index));
         if let Some(older) = &older {
-            self.exchanges.forget(older.request.get_token());
+            self.dropped |= older.is_fetching();
+            if !is_asked(older) {
+                self.exchanges.forget(older.request.get_token());
+            }
         }
         let Some(observation) = self.observations.get(index) else {
             return;
         };
         let mut request = observation.request.clone();
-        request.payload = Vec::new();
+        let body = core::mem::take(&mut request.payload);
         let mut fetch = Outgoing::new(request, self.params.block_size);
+        if is_fetch(&fetch.request) {
+            fetch.body = body;
+        }
+        fetch.suspect = self.collided || older.as_ref().is_some_and(is_asked);
         fetch.notification = older.as_ref().is_none_or(|older| older.notification);
-        fetch.id = older.map_or(0, |older| older.id);
+        fetch.id = older.as_ref().map_or(0, |older| older.id);
+        if let Some(mut older) = older.filter(is_asked) {
+            // Known by the token it was sent with, as the other has the observation's.
+            older.observation = None;
+            older.abandoned = true;
+            self.requests.push(older);
+        }
         self.go_on(fetch, response, now);
     }
 
@@ -1325,6 +1610,10 @@ impl Transfers {
         }
         if let Some(index) = self.outgoing(response.get_token()) {
             let request = self.requests.remove(index);
+            if request.abandoned {
+                self.dropped = true;
+                return;
+            }
             self.go_on(request, response, now);
         }
     }
@@ -1349,7 +1638,8 @@ impl Transfers {
                     }
                     self.tag(&mut request.request);
                 }
-                if request.response.is_some() && !was_fetched {
+                let begins = request.response.is_some() && !was_fetched;
+                if begins {
                     self.start(&request, sequence, now);
                     let token = request.request.get_token().to_vec();
                     if self.observation(&token).is_some() {
@@ -1358,34 +1648,52 @@ impl Transfers {
                         request.observation = Some(token);
                     }
                 }
+                if begins && is_fetch(&request.request) {
+                    self.note_begun(request.token().to_vec(), now);
+                }
+                if begins && request.suspect && is_fetch(&request.request) {
+                    self.ask_again(request, now);
+                    return;
+                }
                 request.due = true;
                 request.expires = None;
                 self.requests.push(request);
             }
             Next::Response(mut response) => {
-                if !was_fetched {
+                if !was_fetched && request.repeats == 0 {
                     self.start(&request, sequence, now);
-                } else if !succeeded(&response) || self.is_ending(request.token()) {
+                } else if !succeeded(&response) {
                     // An error may be to the request for a block, not to the one that observes.
-                    if request.notification
-                        && !succeeded(&response)
-                        && first_code != Some(response.header.code)
-                    {
+                    if request.notification && first_code != Some(response.header.code) {
                         self.fail(request, Some(Failure::Changed), Event::Rejected);
                         return;
                     }
-                    self.forget(request.token());
+                } else if let Some(sequence) = &request.sequence {
+                    response.set_option(CoapOption::Observe, sequence.clone());
                 }
-                response.set_token(request.token().to_vec());
-                self.events.push_back(if request.notification {
-                    Event::Notification(response)
-                } else {
-                    Event::Response(response)
-                });
+                if was_fetched
+                    && succeeded(&response)
+                    && !request.tagged
+                    && self.is_shared(&request)
+                {
+                    // Nothing in it tells whether it is all of one. The other notification that
+                    // would may be late, or lost and then sent again.
+                    request.expires = Some(now.saturating_add(self.settling_time()));
+                    request.settling = Some(response);
+                    self.requests.push(request);
+                    return;
+                }
+                self.deliver(&request, response);
+            }
+            Next::Fail(Failure::Changed | Failure::Invalid)
+                if (was_fetched || request.repeats > 0) && self.is_shared(&request) =>
+            {
+                self.ask_again(request, now);
             }
             Next::Fail(failure) => {
                 // The last notification may fail with its first block.
                 if !was_fetched
+                    && request.repeats == 0
                     && request.notification
                     && sequence.is_none()
                     && let Some(index) = self.observation(request.token())
@@ -1396,6 +1704,20 @@ impl Transfers {
                 self.fail(request, Some(failure), |id| Event::Failed(id, failure));
             }
         }
+    }
+
+    /// Hands over the whole response to a request, which is not among the others any more.
+    fn deliver(&mut self, request: &Outgoing, mut response: Packet) {
+        let later = request.observation.is_some();
+        if later && (!succeeded(&response) || self.is_ending(request.token())) {
+            self.end_token(request.token());
+        }
+        response.set_token(request.token().to_vec());
+        self.events.push_back(if request.notification {
+            Event::Notification(response)
+        } else {
+            Event::Response(response)
+        });
     }
 
     /// Notes that the response to a request has come, or its first block, with this sequence
@@ -1414,7 +1736,7 @@ impl Transfers {
             (None, Some(observation)) if request.notification && request.response.is_some() => {
                 observation.ending = true;
             }
-            _ => self.forget(token),
+            _ => self.end_token(token),
         }
     }
 
@@ -3354,6 +3676,221 @@ mod tests {
 
         receive(&mut client, &notification(2, 1, vec![2]));
         assert_eq!(notified(&mut client), [[2]]);
+    }
+
+    /// A client with two observations of the same resource made with a FETCH, `a` and `b`.
+    fn fetches() -> Transfers {
+        let mut client = transfers(BlockSize::B64);
+        for token in [b"a", b"b"] {
+            let mut fetch = request(RequestType::Fetch, "", token.to_vec());
+            fetch.set_token(token.to_vec());
+            observe::set_action(&mut fetch, Action::Register);
+            client.send(fetch).unwrap();
+            let sent = only(&mut client);
+            let mut first = notification(1, 0, token.to_vec());
+            first.set_token(vec![]);
+            answer(&mut client, &sent, first);
+            answered(&mut client);
+        }
+        client
+    }
+
+    /// The first block of a large notification with no ETag option, of one of the two.
+    fn begins(client: &mut Transfers, of: u8, sequence: u32, id: u16) {
+        let mut first = notification(sequence, id, vec![of; 64]);
+        first.set_token(vec![of]);
+        receive(client, &with(first, CoapOption::Block2, 0, true, 64));
+    }
+
+    /// What was sent, but for acknowledgements.
+    fn requested(client: &mut Transfers, now: Duration) -> Vec<Packet> {
+        let mut packets = sent(client, now);
+        packets.retain(|packet| packet.header.code != MessageClass::Empty);
+        packets
+    }
+
+    /// Answers a FETCH, or a request for the rest of a large response, with a part of a body of
+    /// 73 times the byte.
+    fn serve(client: &mut Transfers, to: &Packet, of: u8) {
+        let block = Block::read(to, CoapOption::Block2).unwrap();
+        let first = block.is_none_or(|block| block.num == 0);
+        let part = response(ResponseType::Content, vec![of; if first { 64 } else { 9 }]);
+        let num = u32::from(!first);
+        answer(client, to, with(part, CoapOption::Block2, num, first, 64));
+    }
+
+    /// The first bytes and the lengths of the notifications that came, by token.
+    fn values(client: &mut Transfers) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let value = |event| match event {
+            Event::Notification(packet) | Event::Response(packet) => {
+                assert!(observe::sequence(&packet).is_some());
+                (packet.get_token().to_vec(), packet.payload)
+            }
+            other => panic!("{other:?}"),
+        };
+        events(client).into_iter().map(value).collect()
+    }
+
+    #[test]
+    fn two_large_notifications_of_one_uri_are_fetched_one_after_the_other() {
+        let mut client = fetches();
+        begins(&mut client, b'a', 2, 1);
+        assert_eq!(show(&requested(&mut client, START)[0]), "Fetch 2:1/0/64");
+        begins(&mut client, b'b', 2, 2);
+        // The block that was asked for may be of either.
+        for of in *b"ab" {
+            let whole = requested(&mut client, START);
+            assert_eq!(whole.len(), 1);
+            assert_eq!(
+                (show(&whole[0]), &whole[0].payload),
+                ("Fetch".into(), &vec![of])
+            );
+            assert_eq!(whole[0].get_option(CoapOption::Observe), None);
+            serve(&mut client, &whole[0], of);
+            let rest = requested(&mut client, START);
+            assert_eq!(show(&rest[0]), "Fetch 2:1/0/64");
+            serve(&mut client, &rest[0], of);
+        }
+        // Not before a late sign that they are mixed would have come.
+        assert_eq!(values(&mut client), []);
+        assert_eq!(client.poll_timeout(), Some(START + Duration::from_secs(3)));
+        client.handle_timeout(START + Duration::from_secs(3));
+        let whole = b"ab".map(|of| (vec![of], vec![of; 73]));
+        assert_eq!(values(&mut client), whole);
+        assert!(client.requests.is_empty());
+    }
+
+    #[test]
+    fn a_large_notification_that_is_told_of_late_undoes_a_mixed_one() {
+        let mut client = fetches();
+        begins(&mut client, b'a', 2, 1);
+        let rest = requested(&mut client, START).remove(0);
+        // The peer has begun the other, but that datagram is late.
+        serve(&mut client, &rest, b'b');
+        assert_eq!(values(&mut client), []);
+        begins(&mut client, b'b', 2, 2);
+        for of in *b"ab" {
+            for _ in 0..2 {
+                let asked = requested(&mut client, START).remove(0);
+                serve(&mut client, &asked, of);
+            }
+        }
+        client.handle_timeout(START + Duration::from_secs(3));
+        let whole = b"ab".map(|of| (vec![of], vec![of; 73]));
+        assert_eq!(values(&mut client), whole);
+    }
+
+    #[test]
+    fn a_response_with_an_etag_in_each_block_is_given_at_once() {
+        let mut client = fetches();
+        let mut first = first_block(2, 1, b'a');
+        first.set_token(b"a".to_vec());
+        receive(&mut client, &first);
+        let rest = requested(&mut client, START).remove(0);
+        answer(&mut client, &rest, last_block(b'a'));
+        assert_eq!(values(&mut client), [(vec![b'a'], vec![b'a'; 73])]);
+    }
+
+    #[test]
+    fn a_response_that_is_always_mixed_up_is_lost() {
+        let mut client = fetches();
+        begins(&mut client, b'a', 2, 1);
+        for id in 2..5 {
+            begins(&mut client, b'b', u32::from(id), id);
+            // That of `a` goes first, as it has waited longer.
+            let asked = requested(&mut client, START).pop().unwrap();
+            assert_eq!(asked.payload, b"a");
+            serve(&mut client, &asked, b'a');
+        }
+        assert!(events(&mut client).is_empty());
+        begins(&mut client, b'b', 5, 5);
+        let lost = Event::NotificationLost {
+            token: b"a".to_vec(),
+            failure: Some(Failure::Changed),
+            last: false,
+        };
+        assert_eq!(events(&mut client), [lost]);
+        // The other is fetched now.
+        for _ in 0..2 {
+            let asked = requested(&mut client, START).pop().unwrap();
+            serve(&mut client, &asked, b'b');
+        }
+        client.handle_timeout(START + Duration::from_secs(3));
+        assert_eq!(values(&mut client), [(vec![b'b'], vec![b'b'; 73])]);
+    }
+
+    #[test]
+    fn a_response_that_is_asked_for_again_in_vain_times_out() {
+        let mut client = fetches();
+        begins(&mut client, b'a', 2, 1);
+        begins(&mut client, b'b', 2, 2);
+        let asked = requested(&mut client, START).pop().unwrap();
+        receive(
+            &mut client,
+            &empty(MessageType::Acknowledgement, asked.header.message_id),
+        );
+        // The answer to that never comes.
+        client.handle_timeout(START + IDLE);
+        let lost = |token: &[u8]| Event::NotificationLost {
+            token: token.to_vec(),
+            failure: None,
+            last: false,
+        };
+        assert_eq!(events(&mut client), [lost(b"b"), lost(b"a")]);
+        assert!(client.requests.is_empty());
+        assert_eq!(client.poll_timeout(), None);
+    }
+
+    #[test]
+    fn a_fetch_waits_for_another_to_the_same_uri() {
+        let mut client = transfers(BlockSize::B64);
+        let fetch = |token: u8| {
+            let mut fetch = request(RequestType::Fetch, "", vec![token]);
+            fetch.set_token(vec![token]);
+            fetch
+        };
+        client.send(fetch(b'a')).unwrap();
+        assert_eq!(client.send(fetch(b'b')), Err(SendError::InProgress));
+        let asked = only(&mut client);
+        serve(&mut client, &asked, b'a');
+        assert_eq!(client.send(fetch(b'b')), Err(SendError::InProgress));
+        let rest = only(&mut client);
+        serve(&mut client, &rest, b'a');
+        // Nothing else can be in it, as nothing is observed.
+        assert_eq!(answered(&mut client).payload, [b'a'; 73]);
+        client.send(fetch(b'b')).unwrap();
+    }
+
+    #[test]
+    fn a_first_value_that_is_asked_for_again_still_observes() {
+        let mut client = fetches();
+        client.forget(b"b");
+        let mut fetch = request(RequestType::Fetch, "", b"b".to_vec());
+        fetch.set_token(b"b".to_vec());
+        observe::set_action(&mut fetch, Action::Register);
+        client.send(fetch).unwrap();
+        let asked = only(&mut client);
+        // Before the first answer.
+        begins(&mut client, b'a', 2, 1);
+        let mut first = response(ResponseType::Content, vec![b'b'; 64]);
+        observe::set_sequence(&mut first, 7);
+        answer(
+            &mut client,
+            &asked,
+            with(first, CoapOption::Block2, 0, true, 64),
+        );
+        for of in *b"ab" {
+            for _ in 0..2 {
+                let asked = requested(&mut client, START).remove(0);
+                assert_eq!(asked.get_option(CoapOption::Observe), None);
+                serve(&mut client, &asked, of);
+            }
+        }
+        client.handle_timeout(START + Duration::from_secs(3));
+        let whole = b"ab".map(|of| (vec![of], vec![of; 73]));
+        assert_eq!(values(&mut client), whole);
+        begins(&mut client, b'b', 8, 9);
+        assert_eq!(requested(&mut client, START).len(), 1);
     }
 
     #[test]
