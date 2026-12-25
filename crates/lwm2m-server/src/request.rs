@@ -143,7 +143,11 @@ impl Request {
     /// let the server read, and may have what was not asked for, so look at their paths.
     ///
     /// Only one is sent at a time, also with composite observations: the next waits for the
-    /// answer. A large one may take longer when the device has any of those: see
+    /// answer, and so do the requests behind it.
+    ///
+    /// When the device has a composite observation and sends no ETag option, a large answer is
+    /// given 3 seconds late. In rare cases a string or an opaque value in it can be put together
+    /// from two answers all the same, with no error: see
     /// [`Observe::composite`](crate::Observe::composite).
     ///
     /// Not every device takes it: it is not in LwM2M 1.0, and a device of 1.1 need not have it.

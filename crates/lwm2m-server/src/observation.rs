@@ -43,9 +43,9 @@ impl Observe {
     /// A device keeps one large answer to all composite operations at a time (RFC 7959, section
     /// 2.4). So of several large ones, also those of
     /// [`Request::read_composite`](crate::Request::read_composite), each is asked for by itself,
-    /// and again from the start when the device begins another meanwhile. What this means for a
-    /// device with more than one composite observation, also when one was stopped and the device
-    /// may not know:
+    /// and again from the start when the device begins another meanwhile. What this means when
+    /// a device has several composite observations, or one and is sent a composite read. One that
+    /// was stopped counts as long as the device may not know:
     ///
     /// - When large notifications come faster than they can be had, some end with
     ///   [`Failure::Changed`](lwm2m_core::blockwise::Failure::Changed) in
@@ -53,8 +53,12 @@ impl Observe {
     /// - From a device that sends no ETag option, large values are given 3 seconds late with the
     ///   default [`Config`](crate::Config). Until then a notification that was delayed, or lost
     ///   and sent again once, tells that the values are of two answers. If it does not come by
-    ///   then, nothing can tell, and strings or opaque values may be put together from both. One
-    ///   composite observation with all the paths does not have this.
+    ///   then, nothing can tell, and a string or an opaque value may be put together from both,
+    ///   with no error. The same goes when a large answer to the start or the end of an observation
+    ///   is lost. One composite observation with all the paths, and no composite reads, does not have
+    ///   this.
+    /// - While one is kept back so, a newer one can take its place, and of several newer ones only
+    ///   the last is given.
     ///
     /// When it is stopped and its paths do not fit in one block, the device is told with the
     /// answer to its next notification.

@@ -1,7 +1,8 @@
 //! Two peers with block-wise transfers over a simulated link that loses, repeats, delays and
-//! reorders datagrams, one with a peer that keeps a single response, and one that is sent anything. The seeds are fixed, so each run is
-//! the same. `SEEDS=10000 cargo test --release --test blockwise -- --nocapture` tries more than
-//! are kept, and prints what became of the requests.
+//! reorders datagrams, one with a peer that keeps a single response, and one that is sent
+//! anything. The seeds are fixed, so each run is the same. `SEEDS=10000 cargo test --release
+//! --test blockwise -- --nocapture` tries more than are kept, and prints what became of the
+//! requests.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -651,7 +652,8 @@ struct Forgetful {
     kept: Vec<u8>,
     answers: BTreeMap<u16, Packet>,
     sequence: u32,
-    observers: HashSet<u8>,
+    /// The token of the request that observes each letter.
+    observers: BTreeMap<u8, Vec<u8>>,
 }
 
 impl Forgetful {
@@ -687,7 +689,7 @@ impl Forgetful {
         let mut packet = self.begin(letter, length);
         self.sequence += 1;
         observe::set_sequence(&mut packet, self.sequence);
-        packet.set_token(vec![letter]);
+        packet.set_token(self.observers[&letter].clone());
         packet.header.message_id = 0x8000 | self.sequence as u16;
         packet
     }
@@ -701,10 +703,17 @@ impl Forgetful {
         let mut answer = match block {
             Some(block) => self.block(usize::from(block[0] >> 4)),
             None if observe::action(request) == Some(Action::Register) => {
-                self.observers.insert(request.payload[0]);
+                let token = request.get_token().to_vec();
+                self.observers.insert(request.payload[0], token);
                 self.notify(request.payload[0], length)
             }
-            None => self.begin(request.payload[0], length),
+            None => {
+                if observe::action(request) == Some(Action::Deregister) {
+                    let token = request.get_token();
+                    self.observers.retain(|_, observer| observer != token);
+                }
+                self.begin(request.payload[0], length)
+            }
         };
         answer.header.set_type(MessageType::Acknowledgement);
         answer.header.message_id = id;
@@ -732,6 +741,7 @@ fn answers_of_a_peer_that_keeps_one_are_never_mixed() {
         let mut count = 0;
         let mut steps = 0;
         let mut asked = vec![b'a', b'b', b'c'];
+        let mut observed: Vec<Vec<u8>> = Vec::new();
         let mut changes = 20;
         loop {
             steps += 1;
@@ -740,12 +750,17 @@ fn answers_of_a_peer_that_keeps_one_are_never_mixed() {
             if let Some(letter) = asked.last().copied() {
                 let mut fetch = Packet::new();
                 fetch.header.code = MessageClass::Request(RequestType::Fetch);
-                fetch.set_token(vec![letter]);
+                count += 1;
+                fetch.set_token(vec![letter, (count >> 8) as u8, count as u8, 0]);
                 fetch.payload = vec![letter];
                 if letter != b'c' {
                     observe::set_action(&mut fetch, Action::Register);
                 }
+                let token = fetch.get_token().to_vec();
                 if client.send(fetch).is_ok() {
+                    if letter != b'c' {
+                        observed.push(token);
+                    }
                     asked.pop();
                 }
             }
@@ -772,9 +787,16 @@ fn answers_of_a_peer_that_keeps_one_are_never_mixed() {
                     _ => lost += 1,
                 }
             }
-            if peer.observers.len() == 2 && changes > 0 && rng.percent(20) {
+            if seed % 2 == 0 && changes > 0 && !observed.is_empty() && rng.percent(2) {
+                // It is stopped, and made again.
+                let token = observed.remove(0);
+                client.cancel(&token);
+                asked.push(token[0]);
+            }
+            let letters: Vec<_> = peer.observers.keys().copied().collect();
+            if !letters.is_empty() && changes > 0 && rng.percent(20) {
                 changes -= 1;
-                let packet = peer.notify(rng.pick(b"ab"), rng.pick(&[10, 70, 130, 190]));
+                let packet = peer.notify(rng.pick(&letters), rng.pick(&[10, 70, 130, 190]));
                 count += 1;
                 // It may be lost, and then come again.
                 let late = now + rng.millis(2900);
@@ -787,7 +809,10 @@ fn answers_of_a_peer_that_keeps_one_are_never_mixed() {
             }
             let arrives = network.keys().next().map(|(at, _)| *at);
             let Some(next) = arrives.into_iter().chain(client.poll_timeout()).min() else {
-                break;
+                if asked.iter().all(|letter| *letter == b'c') {
+                    break;
+                }
+                continue;
             };
             now = now.max(next);
             if arrives.is_some_and(|at| at <= now) {
@@ -800,7 +825,10 @@ fn answers_of_a_peer_that_keeps_one_are_never_mixed() {
                 if packet.header.code == MessageClass::Request(RequestType::Fetch) {
                     let answer = peer.answer(&packet, rng.pick(&[10, 70, 130, 190]));
                     count += 1;
-                    if !rng.percent(10) {
+                    // When observations are stopped and made again, these can be lost with no other
+                    // sign that the peer has another body.
+                    let arrives = seed % 2 == 0 && observe::action(&packet).is_some();
+                    if arrives || !rng.percent(10) {
                         let at = now + rng.millis(300);
                         network.insert((at, count), (false, answer.to_bytes().unwrap()));
                     }
@@ -809,7 +837,6 @@ fn answers_of_a_peer_that_keeps_one_are_never_mixed() {
                 client.handle_timeout(now);
             }
         }
-        assert!(asked.iter().all(|letter| *letter == b'c'), "seed {seed}");
     }
     assert!(large > 500 && values > large, "{values} {large}");
     assert!(lost < values / 10, "{lost} of {values}");

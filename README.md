@@ -185,7 +185,7 @@ The client comes with the Security, Server and Device objects. You write the oth
 - DTLS with raw public keys or certificates.
 - DTLS Connection ID. A client whose address changes, as behind a NAT, needs a new handshake.
 - The cipher suite TLS_PSK_WITH_AES_128_CBC_SHA256, which LwM2M 1.1 asks of a server. A client that has no other cannot connect.
-- Telling two large composite answers apart in every case. A device keeps one at a time, so the server asks for each by itself. If the device sends no ETag option and a notification is lost or more than 3 seconds late, a string can be put together from two answers: see `Observe::composite`.
+- Telling two large composite answers apart in every case. A device keeps one at a time, so the server asks for each by itself. If the device sends no ETag option and an answer or notification is lost, or more than 3 seconds late, a string can be put together from two answers: see `Observe::composite`.
 - CoAP over TCP, SMS and non-IP transports, and OSCORE.
 
 DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), with the cryptography of the RustCrypto crates. No independent audit of `dimpl` is known.
