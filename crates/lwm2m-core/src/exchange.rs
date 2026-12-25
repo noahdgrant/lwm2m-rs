@@ -901,10 +901,12 @@ mod tests {
         let mut exchanges = exchanges();
         let id = exchanges.send(request(b"a")).unwrap();
         sent(&mut exchanges, START);
-        exchanges.receive(&header(ACK, id), START);
+        assert!(exchanges.receive(&header(ACK, id), START));
+        assert!(!exchanges.receive(&header(ACK, id), START));
         let separate = response(MessageType::Confirmable, 9, b"a");
-        for _ in 0..2 {
-            exchanges.receive(&bytes(&separate), START);
+        for is_first in [true, false] {
+            // The repeated one can be an old copy, so it does not tell who sent it.
+            assert_eq!(exchanges.receive(&bytes(&separate), START), is_first);
             assert_eq!(sent(&mut exchanges, START), [header(ACK, 9)]);
         }
         assert_eq!(
@@ -1007,7 +1009,8 @@ mod tests {
         let datagram = sent(&mut exchanges, START).remove(0);
         let packet = Packet::from_bytes(&datagram).unwrap();
         assert_eq!(packet, response(MessageType::Confirmable, id, b"a"));
-        exchanges.receive(&header(ACK, id), START);
+        // It is of no request that was sent.
+        assert!(!exchanges.receive(&header(ACK, id), START));
         assert_eq!(events(&mut exchanges)[1..], [Event::Acknowledged(id)]);
     }
 

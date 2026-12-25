@@ -4,6 +4,8 @@ use alloc::{
 };
 use core::time::Duration;
 
+use lwm2m_core::blockwise::Transfers;
+
 use crate::{RegistrationId, Request, request::Expected};
 
 /// What the server calls a request to a device. No other request to any device of the server has
@@ -129,14 +131,22 @@ impl Requests {
         }
     }
 
-    /// Notes that a datagram went to a device, which may be one of the transmissions of a request.
-    pub fn note_sent(&mut self, device: &RegistrationId, datagram: &[u8], now: Duration) {
+    /// Notes that a datagram of these transfers went to a device. It may be one of the
+    /// transmissions of a request, or ask for the rest of its response.
+    pub fn note_sent(
+        &mut self,
+        device: &RegistrationId,
+        datagram: &[u8],
+        transfers: &Transfers,
+        now: Duration,
+    ) {
         let Some((&[first, code, ..], rest)) = datagram.split_first_chunk::<4>() else {
             return;
         };
         // RFC 7252, section 3.
         let token = rest.get(..usize::from(first & 0xF)).unwrap_or_default();
         if (1..32).contains(&code)
+            && let Some(token) = transfers.token_of(token)
             && let Some(id) = self.by_token(device, token)
             && let Some(pending) = self.all.get_mut(&id)
             && let Stage::Sent { last_sent, .. } = &mut pending.stage
