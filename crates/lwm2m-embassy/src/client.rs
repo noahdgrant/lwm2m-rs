@@ -1,0 +1,414 @@
+use alloc::{collections::VecDeque, vec::Vec};
+use core::{
+    cell::RefCell,
+    future::{Future, pending, poll_fn},
+    pin::pin,
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
+
+use embassy_futures::{poll_once, select::select4};
+use embassy_net::{
+    IpAddress, IpEndpoint, Stack,
+    udp::{PacketMetadata, UdpSocket},
+};
+use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
+use embassy_time::Timer;
+use lwm2m_client::{Answer, Config, Error, Event, Objects, RegistrationError, Ticket};
+use lwm2m_core::{
+    random::Random,
+    registration::{Register, Update},
+};
+
+use crate::time::{instant, now};
+
+/// How many events wait for [`Client::next_event`].
+const EVENT_CAPACITY: usize = 16;
+
+/// How many datagrams the socket holds, each way.
+const DATAGRAMS: usize = 4;
+
+/// The specifications' values, except that the client never gives up on registering, and keeps
+/// less than [`Config::default`] does.
+///
+/// It waits 15 minutes after each 5 attempts, in place of 24 hours, and goes on for ever. The
+/// server can make it hold 2 bodies of 4 KiB at a time, and it remembers the answers to the last
+/// 8 messages of the server. A Write that is larger, or has more than 32 values, is refused with
+/// 4.13 (Request Entity Too Large).
+pub fn default_client_config() -> Config {
+    let mut config = Config::default();
+    config.retry.sequence_delay = Duration::from_secs(15 * 60);
+    config.retry.sequence_count = u32::MAX;
+    config.transfers.max_body = 4 * 1024;
+    config.transfers.max_request_body = 4 * 1024;
+    config.transfers.max_transfers = 2;
+    config.transfers.exchange.max_outstanding = 8;
+    config.transfers.exchange.max_remembered = 8;
+    config.max_attributes = 16;
+    config.max_values = 32;
+    config
+}
+
+/// The memory of a socket: twice `N` bytes each way, and `N` for the datagram that is read.
+///
+/// `N` is the longest datagram that can be sent or received. A longer one is lost. The default has
+/// room for a block of 1024 bytes and its options: with a smaller one, make
+/// [`block_size`](lwm2m_core::blockwise::Params::block_size) smaller too.
+///
+/// A `static` is the place for them, such as in a `ConstStaticCell` of `static_cell`. That way they
+/// are never on the stack, and as they are all zeros they take no flash.
+pub struct Buffers<const N: usize = 1280> {
+    received: [[u8; N]; 2],
+    sent: [[u8; N]; 2],
+    datagram: [u8; N],
+}
+
+impl<const N: usize> Buffers<N> {
+    /// Empty ones.
+    pub const fn new() -> Self {
+        Self {
+            received: [[0; N]; 2],
+            sent: [[0; N]; 2],
+            datagram: [0; N],
+        }
+    }
+}
+
+impl<const N: usize> Default for Buffers<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct State<O, R> {
+    client: lwm2m_client::Client<R>,
+    objects: O,
+    /// The oldest first, at most [`EVENT_CAPACITY`].
+    events: VecDeque<Event>,
+    /// The device's address, while it has one and the link is up.
+    address: Option<IpAddress>,
+    /// The last one it had, since [`Client::run`] was called.
+    last_address: Option<IpAddress>,
+    /// Whether the client waits to register again after an attempt that had no network.
+    failed_offline: bool,
+    /// The tasks that wait for an event, each once.
+    listeners: Vec<Waker>,
+}
+
+impl<O, R: Random> State<O, R> {
+    /// Takes note of the device's address, or that it has none now.
+    fn network(&mut self, address: Option<IpAddress>, now: Duration) {
+        if address == self.address {
+            return;
+        }
+        self.address = address;
+        if address.is_none() {
+            return;
+        }
+        if address == self.last_address && self.client.is_registered() {
+            // The server may have given up on a request to the device in the meantime.
+            self.client.update(now);
+        } else {
+            // Without a registration this sends again what was on its way.
+            self.client.reconnected(now);
+        }
+        self.last_address = address;
+        if self.failed_offline {
+            self.failed_offline = false;
+            self.client.register(now);
+        }
+    }
+
+    /// Takes the events from the client, and wakes who waits for one.
+    fn collect(&mut self) {
+        while let Some(event) = self.client.poll_event() {
+            let retries =
+                matches!(&event, Event::RegisterFailed { retry_at, .. } if retry_at.is_some());
+            self.failed_offline = retries && self.address.is_none();
+            if self.events.len() == EVENT_CAPACITY {
+                self.events.pop_front();
+            }
+            self.events.push_back(event);
+            // All of them, as one that is woken may be dropped before it takes the event.
+            self.listeners.drain(..).for_each(Waker::wake);
+        }
+    }
+
+    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Event> {
+        if let Some(event) = self.events.pop_front() {
+            return Poll::Ready(event);
+        }
+        let waker = cx.waker();
+        if !self.listeners.iter().any(|other| other.will_wake(waker)) {
+            self.listeners.push(waker.clone());
+        }
+        Poll::Pending
+    }
+}
+
+/// A client and its objects, `O`. [`run`](Self::run) does its work, and the other methods tell it
+/// what to do from other tasks.
+///
+/// It stays in one executor, as [`Stack`] does. What runs elsewhere, such as in an interrupt, has
+/// to tell a task of that executor.
+///
+/// The client does nothing else while a method of an object runs, and neither does the executor,
+/// so none may take long. An object that needs time takes a ticket
+/// ([`lwm2m_client::Request::later`]) and has a task do the work, which then calls
+/// [`answer`](Self::answer).
+pub struct Client<O, R> {
+    state: RefCell<State<O, R>>,
+    /// Tells [`run`](Self::run) that there may be something to do.
+    changed: Signal<NoopRawMutex, ()>,
+}
+
+impl<O: Objects, R: Random> Client<O, R> {
+    /// A client that is not registered yet. [`lwm2m_client::Client::new`] says what `parameters`
+    /// and `objects` should have. Start from [`default_client_config`] for `config`: with
+    /// [`Config::default`] the client gives up after 5 attempts, and the server can make it hold
+    /// more than most microcontrollers have.
+    ///
+    /// `random` is the device's cryptographically secure source, such as its hardware one.
+    pub fn new(
+        parameters: Register,
+        mut objects: O,
+        config: Config,
+        random: R,
+    ) -> Result<Self, RegistrationError> {
+        let client = lwm2m_client::Client::new(parameters, &mut objects, config, random)?;
+        Ok(Self {
+            state: RefCell::new(State {
+                client,
+                objects,
+                events: VecDeque::new(),
+                address: None,
+                last_address: None,
+                failed_offline: false,
+                listeners: Vec::new(),
+            }),
+            changed: Signal::new(),
+        })
+    }
+
+    /// Runs the client with the server at this address, over CoAP without security.
+    ///
+    /// It never returns, and may be dropped at any time, which stops the client without telling
+    /// the server. Run it again to go on, also with another server: a client that was registered
+    /// registers again. Run it once at a time.
+    ///
+    /// The network may come and go. When the device has another address the client registers again,
+    /// and when it is back with the same one it sends an Update. While an earlier Update waits for
+    /// its answer there is no new one: that one is sent again when it is due, or given up, at most
+    /// 93 seconds after it was first sent by default. Without a network the client goes on as if
+    /// its datagrams were lost. An attempt to register that fails meanwhile is made again once
+    /// there is one.
+    ///
+    /// Nothing is ever sent to a server whose address is of a protocol that is off in this crate's
+    /// [features](crate#features), even if it is on in `embassy-net`.
+    ///
+    /// It waits for changes of the link and of the configuration of `stack`, which has room for one
+    /// task that does: another that waits at the same time, such as with
+    /// [`Stack::wait_config_up`], keeps the processor busy until it is done.
+    ///
+    /// # Panics
+    ///
+    /// When `stack` has no room for another socket.
+    pub async fn run<const N: usize>(
+        &self,
+        stack: Stack<'_>,
+        server: impl Into<IpEndpoint>,
+        buffers: &mut Buffers<N>,
+    ) -> ! {
+        let server = server.into();
+        let Buffers {
+            received,
+            sent,
+            datagram,
+        } = buffers;
+        let mut received_metadata = [PacketMetadata::EMPTY; DATAGRAMS];
+        let mut sent_metadata = [PacketMetadata::EMPTY; DATAGRAMS];
+        let mut socket = UdpSocket::new(
+            stack,
+            &mut received_metadata,
+            received.as_flattened_mut(),
+            &mut sent_metadata,
+            sent.as_flattened_mut(),
+        );
+        let bound = socket.bind(0);
+        debug_assert!(bound.is_ok(), "a new socket can be bound to a free port");
+        {
+            let mut state = self.state.borrow_mut();
+            state.address = None;
+            state.last_address = None;
+        }
+
+        loop {
+            let address = own_address(&stack, &server);
+            let timeout = self.work(&socket, &server, address, datagram);
+            select4(
+                socket.wait_recv_ready(),
+                self.changed.wait(),
+                until(timeout),
+                until_changed(&stack, &server, address),
+            )
+            .await;
+        }
+    }
+
+    /// Does all that there is to do now. Returns when there is more, if nothing happens before.
+    fn work(
+        &self,
+        socket: &UdpSocket<'_>,
+        server: &IpEndpoint,
+        address: Option<IpAddress>,
+        buffer: &mut [u8],
+    ) -> Option<Duration> {
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        state.network(address, now());
+        while let Poll::Ready(received) = poll_once(socket.recv_from(buffer)) {
+            if let Ok((length, from)) = received
+                && from.endpoint == *server
+            {
+                let datagram = buffer.get(..length).unwrap_or_default();
+                state.client.receive(datagram, &mut state.objects, now());
+            }
+        }
+        if state.client.poll_timeout().is_some_and(|at| at <= now()) {
+            state.client.handle_timeout(&mut state.objects, now());
+        }
+        while let Some(datagram) = state.client.poll_transmit(now()) {
+            if address.is_some() {
+                // One that there is no room for is lost, as it may be on its way. Waiting for room
+                // would let the server make the client hold more and more answers.
+                let _ = poll_once(socket.send_to(&datagram, *server));
+            }
+        }
+        state.collect();
+        state.client.poll_timeout()
+    }
+
+    /// Has the client do something, and the task that runs it look at what comes of that.
+    fn tell<T>(
+        &self,
+        action: impl FnOnce(&mut lwm2m_client::Client<R>, &mut O, Duration) -> T,
+    ) -> T {
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        let result = action(&mut state.client, &mut state.objects, now());
+        state.collect();
+        self.changed.signal(());
+        result
+    }
+
+    /// Registers now, and from then on keeps the client registered. The events say what comes of
+    /// it.
+    pub fn register(&self) {
+        self.tell(|client, _, now| client.register(now));
+        // This is the attempt that it stands for.
+        self.state.borrow_mut().failed_offline = false;
+    }
+
+    /// Sends an Update even if nothing changed. Does nothing when the client is not registered.
+    pub fn update(&self) {
+        self.tell(|client, _, now| client.update(now));
+    }
+
+    /// Changes the parameters, and tells the server if the client is registered.
+    ///
+    /// Change the lifetime in the Server object, with [`with_objects`](Self::with_objects), and not
+    /// here: the client takes it from there.
+    pub fn change(&self, change: &Update) -> Result<(), RegistrationError> {
+        self.tell(|client, _, now| client.change(change, now))
+    }
+
+    /// Does something with the objects, such as change them or look at them, and returns what that
+    /// gives. If there are other instances or another lifetime afterwards, the server is told
+    /// ([`lwm2m_client::Client::objects_changed`]).
+    ///
+    /// # Panics
+    ///
+    /// When `action` calls a method of this client.
+    pub fn with_objects<T>(&self, action: impl FnOnce(&mut O) -> T) -> T {
+        self.tell(|client, objects, now| {
+            let result = action(objects);
+            client.objects_changed(objects, now);
+            result
+        })
+    }
+
+    /// Answers the request that an object took this ticket for
+    /// ([`lwm2m_client::Request::later`]). Nothing is sent when the client does not wait for the
+    /// answer any more.
+    ///
+    /// Change the objects as the answer says before this, with
+    /// [`with_objects`](Self::with_objects).
+    pub fn answer<T: Answer>(&self, ticket: Ticket<T>, result: Result<T, Error>) {
+        self.tell(|client, objects, now| client.answer(ticket, result, objects, now));
+    }
+
+    /// Ends the registration. [`Event::Deregistered`] or [`Event::DeregisterFailed`] says when that
+    /// is done, also when there was none. When the server does not answer that takes as long as all
+    /// transmissions, at most 93 seconds by default. Go on with [`run`](Self::run) until then.
+    pub fn deregister(&self) {
+        self.tell(|client, _, now| client.deregister(now));
+    }
+
+    /// Whether the server has accepted a Register, and nothing says it has ended.
+    pub fn is_registered(&self) -> bool {
+        self.state.borrow().client.is_registered()
+    }
+
+    /// Waits for what happens next. [`instant`] gives the times in it.
+    ///
+    /// 16 events wait for this. After that each new one takes the place of the oldest. Any number
+    /// of tasks may wait, and one of them gets each event.
+    pub async fn next_event(&self) -> Event {
+        poll_fn(|cx| self.state.borrow_mut().poll_event(cx)).await
+    }
+}
+
+async fn until(time: Option<Duration>) {
+    match time {
+        Some(time) => Timer::at(instant(time)).await,
+        None => pending().await,
+    }
+}
+
+/// The address the device reaches the server from, if the network is up.
+fn own_address(stack: &Stack<'_>, server: &IpEndpoint) -> Option<IpAddress> {
+    if !stack.is_link_up() {
+        return None;
+    }
+    match server.addr {
+        #[cfg(feature = "proto-ipv4")]
+        IpAddress::Ipv4(_) => {
+            let config = stack.config_v4()?;
+            Some(config.address.address().into())
+        }
+        #[cfg(feature = "proto-ipv6")]
+        IpAddress::Ipv6(_) => {
+            let config = stack.config_v6()?;
+            Some(config.address.address().into())
+        }
+        // Something else may turn on the protocol in embassy-net, and not here.
+        #[allow(unreachable_patterns)]
+        _ => None,
+    }
+}
+
+/// Waits until [`own_address`] is not this one.
+async fn until_changed(stack: &Stack<'_>, server: &IpEndpoint, address: Option<IpAddress>) {
+    poll_fn(|cx| {
+        if own_address(stack, server) != address {
+            return Poll::Ready(());
+        }
+        // The stack wakes who waits for one change at each, and has no way to wait for any.
+        if stack.is_link_up() {
+            pin!(stack.wait_link_down()).poll(cx)
+        } else {
+            pin!(stack.wait_link_up()).poll(cx)
+        }
+    })
+    .await;
+}

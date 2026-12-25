@@ -1,0 +1,6 @@
+# The advisories that do not count for the example (scripts/check.sh). The rest of what cargo-deny
+# checks is in the deny.toml of the repository.
+[advisories]
+ignore = [
+  { id = "RUSTSEC-2026-0110", reason = "bare-metal is not maintained, which is no vulnerability. Every release of cortex-m that Embassy can use needs it" },
+]

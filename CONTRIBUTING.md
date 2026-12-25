@@ -7,9 +7,10 @@ Ask questions in [Discussions](https://github.com/noahdgrant/lwm2m-rs/discussion
 ```sh
 scripts/check.sh
 scripts/interop.sh
+scripts/example.sh
 ```
 
-Together they run every check CI does, except the build with the oldest supported Rust and `scripts/publish.sh --dry-run`, which builds the packages for crates.io. The first needs [rustup](https://rustup.rs), which installs the toolchain the repository pins, and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny). The second tests the client and the server against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan), which it downloads. It needs Linux and Java 17 or later, and is skipped without Java.
+Together they run every check CI does, except the build with the oldest supported Rust and `scripts/publish.sh --dry-run`, which builds the packages for crates.io. The first needs [rustup](https://rustup.rs), which installs the toolchain the repository pins, and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny). The second tests the client and the server against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan), which it downloads. It needs Linux and Java 17 or later, and is skipped without Java. The third builds the example for a microcontroller, and says how large it is.
 
 ## Send a change
 

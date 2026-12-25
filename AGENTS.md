@@ -1,13 +1,13 @@
 # lwm2m-rs
 
 - **Crates**: the [README](README.md#crates) says what each holds.
-- **Checks**: `scripts/check.sh`, and `scripts/interop.sh` for the tests against Leshan (`tests/interop`).
+- **Checks**: `scripts/check.sh`, `scripts/interop.sh` for the tests against Leshan (`tests/interop`), and `scripts/example.sh` for the microcontroller example.
 - **Publish**: only a person runs `scripts/publish.sh`. `--dry-run` uploads nothing.
 - **Commits and PRs**: Conventional Commits titles. Every PR needs an issue first, which the PR closes.
 
 ## Rules
 
-- Only `lwm2m-tokio` does I/O or reads a clock. The other crates take bytes and the time from the caller, and build with `no_std` and `alloc`.
+- Only `lwm2m-tokio` and `lwm2m-embassy` do I/O or read a clock. The other crates take bytes and the time from the caller, and build with `no_std` and `alloc`, as `lwm2m-embassy` does.
 - No C: no dependency that builds or links it (`deny.toml`).
 - Bytes from the network never panic, and never make memory grow without a limit.
 - Behaviour the specification sets cites its section, such as `RFC 7252, section 4.2`.

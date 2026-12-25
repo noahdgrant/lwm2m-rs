@@ -17,12 +17,14 @@ all-features = true
 [dependencies]
 lwm2m-client = { workspace = true, optional = true }
 lwm2m-core.workspace = true
+lwm2m-embassy = { workspace = true, optional = true }
 lwm2m-server = { workspace = true, optional = true }
 lwm2m-tokio = { workspace = true, optional = true }
 
 [features]
 default = ["client", "server", "tokio", "dtls"]
 client = ["dep:lwm2m-client"]
+embassy = ["client", "dep:lwm2m-embassy"]
 server = ["dep:lwm2m-server"]
 tokio = ["client", "server", "dep:lwm2m-tokio"]
 # coaps, with `tokio`.
