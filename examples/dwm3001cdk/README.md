@@ -18,7 +18,11 @@ cd examples/dwm3001cdk
 cargo run --release
 ```
 
-And in another terminal, once the interface is there, a server:
+This writes the flash of the board that the probe is on. With only one probe connected probe-rs takes that one, whatever board it belongs to, so look first that it is this one. With several, name it: `probe-rs list` shows them, and `cargo run --release -- --probe VID:PID:SERIAL` takes one.
+
+The first start also writes to the chip's UICR, which keeps its settings when the flash is written again, where that is still erased: that P0.18 is the reset pin, and on chips of build code B or later that debugging stays allowed (`APPROTECT` is `HwDisabled`). It does not turn `APPROTECT` on. Embassy does this in `embassy_nrf::init`.
+
+And in another terminal, in the root of the repository and once the interface is there, a server:
 
 ```sh
 cargo run -p lwm2m-tokio --example server coap://192.168.77.1:5683
@@ -52,15 +56,15 @@ This is what it took on the board, with the `soak` feature, which measures it. T
 | The most heap with the server of this repository | 14.0 KiB | 7.7 KiB |
 | The same, with values of 4,000 bytes read and written in blocks | 20.0 KiB | |
 | The most heap found with a server that means harm | 34.1 KiB | 43 KiB |
-| The most stack below the task that runs the client | 8.2 KiB | 8.3 KiB |
+| The most stack below the task that runs the client | 8.3 KiB | 8.3 KiB |
 
 The server that means harm sent random requests at the limits for 11 minutes, to a build with a heap of 48 KiB and without the large value. That is much less than was tried in the emulator, where random requests did use up a heap of 48 KiB, though not one of 64 KiB. The 56 KiB here is between the two, and is no guarantee.
 
-The stack was at most 13.0 KiB in all, with interrupts, and at least 45 KiB is there for it.
+The stack was at most 13.1 KiB in all, with interrupts, and at least 45 KiB is there for it.
 
 ## What has run on the board
 
-With the server of this repository and with [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18:
+With the server of this repository and with [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18, always with the `soak` feature:
 
 - Registration, Read, Write, Discover, Observe with notifications, and Send. With Leshan in TLV, SenML JSON and SenML CBOR.
 - Values of 4,000 bytes written and read in blocks, and of 2,900 bytes with Leshan.
@@ -68,6 +72,6 @@ With the server of this repository and with [Eclipse Leshan](https://github.com/
 - A server that starts again and has forgotten the board: the next Send or Update is refused, and the board registers again.
 - A link that is lost for 20 seconds and returns: the registration goes on. The board's USB was switched off for that in its registers. The cable was not pulled.
 
-It then ran for an hour with the `soak` feature and the server of this repository, which made eight requests every 10 seconds, with 4,000 bytes in blocks among them. All 2,976 were answered, each within 19 ms, and all 372 Sends arrived. The board took another address three times and registered again each time. There was no fault and no reset, and the heap at the end was what it had been an hour before.
+It then ran for an hour with the `soak` feature and the server of this repository, which made eight requests every 10 seconds, with 4,000 bytes in blocks among them. All 2,976 were answered, the slowest after 73 ms, and all 372 Sends arrived. The board took another address three times and registered again each time. There was no fault and no reset, and the heap did not grow: its lowest reading was 6,464 bytes in each 20 minutes, and its most 20,432 bytes after the first minute and 20,448 at the end.
 
-It has not run for days, over any network but USB, or with a computer that is not Linux. It has no bootstrap, so that has not run on a microcontroller.
+It has not run without the `soak` feature, for days, over any network but USB, or with a computer that is not Linux. It has no bootstrap, so that has not run on a microcontroller.
