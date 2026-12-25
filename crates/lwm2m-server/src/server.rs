@@ -61,11 +61,11 @@ pub struct Config {
     /// default. It has to be at least [`max_objects_size`](Self::max_objects_size) for that to
     /// count, and it is also the most that a client can send values in ([`Event::Sent`]).
     ///
-    /// [`max_body`](blockwise::Params::max_body) limits the answers of devices. A registered device
-    /// can make the server hold one for each request to it that is under way, and one for each
-    /// observation while a large notification of it is received. So it is up to
-    /// [`max_requests`](Self::max_requests) and [`max_observations`](Self::max_observations)
-    /// together, which is 8 MiB by default.
+    /// [`max_response_body`](blockwise::Params::max_response_body) limits the answers of
+    /// devices. A registered device can make the server hold one for each request to it that is
+    /// under way, and one for each observation while a large notification of it is received. So it
+    /// is up to [`max_requests`](Self::max_requests) and
+    /// [`max_observations`](Self::max_observations) together, which is 8 MiB by default.
     pub transfers: blockwise::Params,
     /// How long after its lifetime a registration ends, for an Update that is late.
     pub grace: Duration,
@@ -77,7 +77,7 @@ pub struct Config {
     /// a registration that ends is one too. Each is forgotten anyway after
     /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime): it is only
     /// remembered to recognise a message that is repeated.
-    pub max_unregistered: usize,
+    pub max_unregistered_addresses: usize,
     /// How large the list of objects of one registration may be, in bytes as it is sent. A larger
     /// one is answered 4.13. Each of the other parameters is at most 255 bytes.
     pub max_objects_size: usize,
@@ -123,7 +123,7 @@ impl Default for Config {
             transfers,
             grace: transfers.exchange.max_transmit_wait(),
             max_registrations: 10_000,
-            max_unregistered: 1_000,
+            max_unregistered_addresses: 1_000,
             max_objects_size: 4096,
             request_timeout: Duration::from_secs(120),
             max_requests: 64,
@@ -544,7 +544,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         self.random.fill(&mut token);
         if observe.is_some() && self.observations.by_token(&token).is_some() {
             // The source of randomness is broken.
-            return Err(RequestError::Send(SendError::TokenInUse));
+            return Err(RequestError::NotSent(SendError::TokenInUse));
         }
         let limit = request.timeout();
         let timeout = limit.or((!asleep).then_some(self.config.request_timeout));
@@ -719,7 +719,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     }
 
     fn add_peer(&mut self, address: A, now: Duration) {
-        while self.forgetting.len() >= self.config.max_unregistered.max(1) {
+        while self.forgetting.len() >= self.config.max_unregistered_addresses.max(1) {
             let Some((_, oldest)) = self.forgetting.pop_first() else {
                 break;
             };
@@ -1000,7 +1000,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 // It is tried again when one of those that were sent ends.
                 Err(SendError::Full | SendError::InProgress) => break,
                 Err(error) => {
-                    self.finish(id, Err(RequestError::Send(error)));
+                    self.finish(id, Err(RequestError::NotSent(error)));
                 }
             }
         }
@@ -1713,7 +1713,7 @@ mod tests {
         }
         assert!(now > START + seconds(300) + Config::default().grace);
 
-        let account = objects::Account::new(2, 300);
+        let account = objects::ServerInstance::new(2, 300);
         objects.0.accounts.insert(1, account);
         client.objects_changed(&mut objects, now);
         assert_eq!(run(&mut client, &mut objects, now).1, [Event::Updated(id)]);
@@ -2187,7 +2187,7 @@ mod tests {
     #[test]
     fn a_flood_of_addresses_is_forgotten_and_evicts_no_client() {
         let config = Config {
-            max_unregistered: 10,
+            max_unregistered_addresses: 10,
             ..Config::default()
         };
         let mut server = server_with(config.clone());

@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, collections::HashMap, time::Duration};
 
 use lwm2m_client::{
     Client, Config, Contents, Definition, Error, Event, Object, Request, Resource, Ticket, Values,
-    objects::{Account, Device, Server},
+    objects::{Device, Server, ServerInstance},
 };
 use lwm2m_core::{
     arguments::Arguments,
@@ -276,9 +276,9 @@ struct Sim {
     /// The requests that observe, by token.
     observed: HashMap<Vec<u8>, Packet>,
     locations: usize,
-    max_attributes: usize,
+    max_attribute_paths: usize,
     max_values: usize,
-    max_waiting: usize,
+    max_waiting_requests: usize,
     /// The most memory for the values that are kept for observations.
     observations_limit: usize,
     started: usize,
@@ -296,11 +296,11 @@ fn run(case: &mut Case) {
     config.retry.sequence_count = rng.below(3) as u32;
     config.server_instance = rng.below(3) as u16;
     config.alternate_path = rng.maybe(20, Rng::alternate_path);
-    config.max_attributes = rng.below(6);
-    config.max_waiting = rng.below(5);
+    config.max_attribute_paths = rng.below(6);
+    config.max_waiting_requests = rng.below(5);
     config.max_values = rng.pick(&[10, 100]);
-    let (max_attributes, max_values) = (config.max_attributes, config.max_values);
-    let max_waiting = config.max_waiting;
+    let (max_attribute_paths, max_values) = (config.max_attribute_paths, config.max_values);
+    let max_waiting_requests = config.max_waiting_requests;
     config.max_observations = rng.below(5);
     config.max_stored_notifications = rng.below(4);
     config.awake_time = Duration::from_secs(rng.pick(&[0, 5, 93]));
@@ -316,7 +316,7 @@ fn run(case: &mut Case) {
     parameters.queue_mode |= rng.percent(40);
     let mut servers = Server::default();
     for instance in 0..2 {
-        let mut account = Account::new(101, 300);
+        let mut account = ServerInstance::new(101, 300);
         account.mute_send = rng.pick(&[None, Some(true), Some(false), Some(false), Some(false)]);
         servers.accounts.insert(instance, account);
     }
@@ -357,9 +357,9 @@ fn run(case: &mut Case) {
         observed: HashMap::new(),
         observations_limit,
         locations: 0,
-        max_attributes,
+        max_attribute_paths,
         max_values,
-        max_waiting,
+        max_waiting_requests,
         started,
     };
     case.note(|| format!("{quality:?} {transfers:?} {peer_params:?} {:?}", sim.root));
@@ -943,7 +943,10 @@ impl Sim {
             self.exchange(case);
         }
         let written = case.counted("attributes written") - before;
-        assert!(written <= self.max_attributes as u64, "too many attributes");
+        assert!(
+            written <= self.max_attribute_paths as u64,
+            "too many attributes"
+        );
         if written > 0 {
             case.count("attributes at the limit");
         }
@@ -959,7 +962,7 @@ impl Sim {
         }
         let End { client, objects } = &mut self.end;
         let waiting = std::mem::take(&mut objects.2.actions);
-        assert!(waiting.len() <= self.max_waiting, "too many wait");
+        assert!(waiting.len() <= self.max_waiting_requests, "too many wait");
         if !waiting.is_empty() {
             case.count("waiting at the limit");
         }

@@ -38,39 +38,39 @@ enum Command<A> {
     ByEndpoint(String, oneshot::Sender<Option<Registration<A>>>),
     ById(RegistrationId, oneshot::Sender<Option<Registration<A>>>),
     Remove(RegistrationId, oneshot::Sender<Option<Registration<A>>>),
-    Send(Device, Request, Answered),
-    Observe(Device, Observe, Observed),
+    Send(DeviceId, Request, Answered),
+    Observe(DeviceId, Observe, Observed),
 }
 
 /// Which device a request goes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Device {
+pub enum DeviceId {
     /// The one that is registered under this name when the request is made.
     Endpoint(String),
     /// The one with this registration. A new registration of the same device is another.
     Registration(RegistrationId),
 }
 
-impl From<&str> for Device {
+impl From<&str> for DeviceId {
     fn from(endpoint: &str) -> Self {
         Self::Endpoint(endpoint.to_owned())
     }
 }
 
-impl From<String> for Device {
+impl From<String> for DeviceId {
     fn from(endpoint: String) -> Self {
         Self::Endpoint(endpoint)
     }
 }
 
-impl From<&String> for Device {
+impl From<&String> for DeviceId {
     fn from(endpoint: &String) -> Self {
         Self::Endpoint(endpoint.clone())
     }
 }
 
-impl From<RegistrationId> for Device {
+impl From<RegistrationId> for DeviceId {
     fn from(id: RegistrationId) -> Self {
         Self::Registration(id)
     }
@@ -276,7 +276,7 @@ impl<A: Clone + Ord> Server<A> {
     /// or may still.
     pub async fn send(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         request: Request,
     ) -> Result<Answer, ServerError> {
         self.wait_for(|reply| Command::Send(device.into(), request, reply))
@@ -324,7 +324,7 @@ impl<A: Clone + Ord> Server<A> {
     /// Dropping the future or the [`Notifications`] ends the observation, and the device is told.
     pub async fn observe(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         what: impl Into<Observe>,
     ) -> Result<(Vec<Node>, Notifications), ServerError> {
         self.wait_for(|reply| Command::Observe(device.into(), what.into(), reply))
@@ -334,7 +334,7 @@ impl<A: Clone + Ord> Server<A> {
     /// Reads an object, an instance, a resource or a resource instance: see [`Request::read`].
     pub async fn read(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         path: Path,
     ) -> Result<Vec<Node>, ServerError> {
         let answer = self.send(device, Request::read(path)).await?;
@@ -344,7 +344,7 @@ impl<A: Clone + Ord> Server<A> {
     /// Asks what there is at a path and below it, and its attributes: see [`Request::discover`].
     pub async fn discover(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         path: Path,
     ) -> Result<Vec<Link>, ServerError> {
         let answer = self.send(device, Request::discover(path)).await?;
@@ -357,7 +357,7 @@ impl<A: Clone + Ord> Server<A> {
     /// Replaces what is at a path: see [`Request::write`].
     pub async fn write(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         path: Path,
         nodes: impl Into<Vec<Node>>,
     ) -> Result<(), ServerError> {
@@ -365,21 +365,22 @@ impl<A: Clone + Ord> Server<A> {
         Ok(())
     }
 
-    /// Writes to some resources of an instance: see [`Request::update`].
-    pub async fn update(
+    /// Writes to some resources of an instance, and keeps the others: see [`Request::partial_update`].
+    pub async fn partial_update(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         instance: Path,
         nodes: impl Into<Vec<Node>>,
     ) -> Result<(), ServerError> {
-        self.send(device, Request::update(instance, nodes)).await?;
+        self.send(device, Request::partial_update(instance, nodes))
+            .await?;
         Ok(())
     }
 
     /// Sets and unsets notification attributes: see [`Request::write_attributes`].
     pub async fn write_attributes(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         path: Path,
         changes: AttributeChanges,
     ) -> Result<(), ServerError> {
@@ -388,12 +389,14 @@ impl<A: Clone + Ord> Server<A> {
         Ok(())
     }
 
-    /// Executes a resource. The arguments are empty for none: see [`Request::execute`].
+    /// Executes a resource. The arguments are text or an
+    /// [`Arguments`](lwm2m_core::arguments::Arguments), and empty for none: see
+    /// [`Request::execute`].
     pub async fn execute(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         resource: Path,
-        arguments: &str,
+        arguments: impl Into<String>,
     ) -> Result<(), ServerError> {
         self.send(device, Request::execute(resource, arguments))
             .await?;
@@ -404,7 +407,7 @@ impl<A: Clone + Ord> Server<A> {
     /// pick the ID, [`send`](Self::send) a [`Request::create_unnumbered`].
     pub async fn create(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         object: u16,
         nodes: impl Into<Vec<Node>>,
     ) -> Result<(), ServerError> {
@@ -415,7 +418,7 @@ impl<A: Clone + Ord> Server<A> {
     /// Deletes an instance.
     pub async fn delete(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         instance: Path,
     ) -> Result<(), ServerError> {
         self.send(device, Request::delete(instance)).await?;
@@ -584,11 +587,11 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
 
 fn find<A: Clone + Ord, P: Access<A>>(
     server: &lwm2m_server::Server<A, OsRandom, P>,
-    device: Device,
+    device: DeviceId,
 ) -> Result<RegistrationId, RequestError> {
     let id = match device {
-        Device::Endpoint(endpoint) => server.by_endpoint(&endpoint).map(|known| known.id),
-        Device::Registration(id) => Some(id),
+        DeviceId::Endpoint(endpoint) => server.by_endpoint(&endpoint).map(|known| known.id),
+        DeviceId::Registration(id) => Some(id),
     };
     id.ok_or(RequestError::NotRegistered)
 }

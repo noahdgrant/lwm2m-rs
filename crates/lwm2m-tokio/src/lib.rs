@@ -105,7 +105,7 @@ pub use dtls::{
 };
 pub use observation::{NOTIFICATION_CAPACITY, Notification, Notifications};
 pub use runtime::{Closed, EVENT_CAPACITY};
-pub use server::{Device, Server, ServerDriver, ServerError};
+pub use server::{DeviceId, Server, ServerDriver, ServerError};
 pub use transport::{Connection, Connector, ServerTransport};
 pub use udp::{InvalidServer, UdpConnection, UdpConnector, UdpPeer, UdpServer};
 

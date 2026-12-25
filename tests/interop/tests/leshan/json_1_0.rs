@@ -2,7 +2,7 @@
 
 use lwm2m_client::{
     Event as ClientEvent,
-    objects::{Account, Device, Server as ServerObject},
+    objects::{Device, Server as ServerObject, ServerInstance},
 };
 use lwm2m_core::{
     data::{DataFormat, Node, Value, ValueType},
@@ -161,7 +161,7 @@ async fn our_client_of_1_0_takes_and_gives_what_leshan_asks_for() {
         let written = ask("PUT", "/1/0", &query, Some(&update)).await;
         assert_eq!(written["status"], "CHANGED(204)", "{format}");
         let account = client.with_objects(|(server, _)| server.accounts[&0].clone());
-        let mut expected = Account::new(1, lifetime);
+        let mut expected = ServerInstance::new(1, lifetime);
         expected.store_notifications = true;
         assert_eq!(account.await.unwrap(), expected, "{format}");
 

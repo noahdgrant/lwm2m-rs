@@ -159,7 +159,7 @@ fn each_operation_is_sent_and_answered_as_the_specification_has_it() {
             Content::Done,
         ),
         (
-            Request::update(DEVICE, nodes).with_format(DataFormat::Tlv),
+            Request::partial_update(DEVICE, nodes).with_format(DataFormat::Tlv),
             changed(),
             "Post /3/0 ct=11542",
             Content::Done,
@@ -370,10 +370,15 @@ fn a_write_is_in_a_format_the_device_has() {
         (
             V1_1,
             "11543 11542",
-            Request::update(DEVICE, one.clone()),
+            Request::partial_update(DEVICE, one.clone()),
             11542,
         ),
-        (V1_1, "11542 110", Request::update(DEVICE, one.clone()), 110),
+        (
+            V1_1,
+            "11542 110",
+            Request::partial_update(DEVICE, one.clone()),
+            110,
+        ),
         // SenML has no empty instance.
         (V1_1, "110 11542", Request::create(5, one_object), 11542),
         (
@@ -421,7 +426,7 @@ fn what_cannot_be_sent_is_refused_at_once() {
         ),
         // It would execute the resource.
         (
-            Request::update(MANUFACTURER, nodes.clone()),
+            Request::partial_update(MANUFACTURER, nodes.clone()),
             RequestError::Path(MANUFACTURER),
         ),
         (Request::execute(DEVICE, ""), RequestError::Path(DEVICE)),
@@ -948,7 +953,7 @@ fn large_values_are_read_and_written_in_blocks() {
 #[test]
 fn an_answer_that_is_too_large_is_given_up() {
     let mut config = Config::default();
-    config.transfers.max_body = 4000;
+    config.transfers.max_response_body = 4000;
     let mut world = registered(config);
     let request = Request::read(Path::Resource(5, 0, 0));
     let (_, result) = run(&mut world, &request, content(42, vec![0; 5000]));

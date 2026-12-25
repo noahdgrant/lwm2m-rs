@@ -98,15 +98,15 @@ pub struct Config {
     /// How much the bootstrap server may write in one session, in bytes: the payloads, and 64 for
     /// each instance in them, also when it is deleted again. A Bootstrap-Write past it is refused
     /// with 4.13. The default is 64 KiB.
-    pub max_configuration: usize,
+    pub max_configuration_size: usize,
     /// How many values the bootstrap server may write in one session, also those that are deleted
     /// again, and those of resources that the object does not have. A Bootstrap-Write past it is
     /// refused with 4.13. The default is 10,000.
     ///
     /// It limits the memory that the session takes together with
-    /// [`max_configuration`](Self::max_configuration), as a value can come in two bytes. For a
-    /// heap of 64 KiB, 64 is a good limit, with a `max_configuration` of 2 KiB: the account of a
-    /// server is some 20 values, and small when it has no certificates.
+    /// [`max_configuration_size`](Self::max_configuration_size), as a value can come in two
+    /// bytes. For a heap of 64 KiB, 64 is a good limit, with a `max_configuration_size` of 2 KiB:
+    /// the account of a server is some 20 values, and small when it has no certificates.
     pub max_values: usize,
 }
 
@@ -116,7 +116,7 @@ impl Default for Config {
             transfers: blockwise::Params::default(),
             version: ProtocolVersion::V1_1,
             retry: Retry::default(),
-            max_configuration: 64 * 1024,
+            max_configuration_size: 64 * 1024,
             max_values: 10_000,
         }
     }
@@ -525,7 +525,7 @@ impl<R: Random> Bootstrap<R> {
                 self.account,
                 self.config.version,
                 self.parameters.preferred_format,
-                self.config.max_configuration,
+                self.config.max_configuration_size,
                 self.config.max_values,
             );
             self.state = State::Configuring(session, self.unfinished_at(now));

@@ -379,7 +379,7 @@ impl World {
         config.confirm_every = seconds(dice.pick(&[0.0, 0.0, 7.0, 20.0, 60.0]));
         config.max_stored_notifications = dice.pick(&[0, 1, 3, 5, ROOM, ROOM, ROOM]);
         config.transfers.exchange.nstart = dice.pick(&[1, 1, 1, 2]);
-        config.max_waiting = 64;
+        config.max_waiting_requests = 64;
         config.retry.sequence_count = u32::MAX;
         config.retry.timer = seconds(5.0);
         config.retry.sequence_delay = seconds(60.0);

@@ -109,7 +109,7 @@ fn run(case: &mut Case) {
     let mut config = Config::default();
     config.transfers = params(rng);
     config.max_registrations = 1 + rng.below(8);
-    config.max_unregistered = rng.below(8);
+    config.max_unregistered_addresses = rng.below(8);
     config.max_values = rng.pick(&[20, 100]);
     config.max_objects_size = rng.pick(&[100, 2048]);
     config.max_requests = 1 + rng.below(6);
@@ -365,7 +365,7 @@ impl Sim {
             0..4 => Request::read(path),
             4 | 5 => Request::discover(path),
             6 => Request::write(path, rng.nodes(path, 4)),
-            7 => Request::update(instance, rng.nodes(instance, 4)),
+            7 => Request::partial_update(instance, rng.nodes(instance, 4)),
             8 => Request::write_attributes(path, attribute_changes(rng)),
             9 | 10 => Request::execute(rng.below_path(instance, 3), argument_text(rng)),
             11 => {
@@ -606,8 +606,10 @@ impl Sim {
         assert!(self.server.registrations().len() <= self.config.max_registrations);
         assert!(self.observed.len() <= self.config.max_all_observations);
         // The peers of the server, and the devices themselves.
-        let peers = self.config.max_unregistered.max(1) + self.config.max_registrations + DEVICES;
-        let observations = self.config.max_all_observations * self.config.transfers.max_body;
+        let peers =
+            self.config.max_unregistered_addresses.max(1) + self.config.max_registrations + DEVICES;
+        let observations =
+            self.config.max_all_observations * self.config.transfers.max_response_body;
         let limit =
             peers * 40 * 1024 + 4 * transfers_limit(&self.config.transfers) + 2 * observations;
         case.check_memory("memory", memory().saturating_sub(self.started), limit);

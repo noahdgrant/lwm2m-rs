@@ -101,8 +101,8 @@ impl<T> Request<T> {
     /// the answer, and the ticket answers nothing.
     ///
     /// It is [`Error::Unavailable`] when as many requests wait as the client allows
-    /// ([`Config::max_waiting`](crate::Config::max_waiting)), so call it before the work begins,
-    /// with a `?`. There is one ticket for each request.
+    /// ([`Config::max_waiting_requests`](crate::Config::max_waiting_requests)), so call it before
+    /// the work begins, with a `?`. There is one ticket for each request.
     pub fn later(&mut self) -> Result<Ticket<T>, Error> {
         let id = self.id.take().ok_or(Error::Unavailable)?;
         Ok(Ticket {

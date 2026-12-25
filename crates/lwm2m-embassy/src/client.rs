@@ -52,12 +52,12 @@ pub fn default_client_config() -> Config {
     let mut config = Config::default();
     config.retry.sequence_delay = Duration::from_secs(15 * 60);
     config.retry.sequence_count = u32::MAX;
-    config.transfers.max_body = 1024;
+    config.transfers.max_response_body = 1024;
     config.transfers.max_request_body = 4 * 1024;
     config.transfers.max_transfers = 2;
     config.transfers.exchange.max_outstanding = 8;
     config.transfers.exchange.max_remembered = 8;
-    config.max_attributes = 16;
+    config.max_attribute_paths = 16;
     config.max_values = 32;
     config.max_observations = 8;
     config.max_stored_notifications = 4;

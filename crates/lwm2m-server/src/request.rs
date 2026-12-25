@@ -91,14 +91,15 @@ impl Request {
     /// have is gone after it. See [`with_format`](Self::with_format).
     ///
     /// A device of LwM2M 1.0 has no paths of resource instances (LwM2M 1.0.2, section 5.4.3): to
-    /// write some and keep the others, use [`update`](Self::update).
+    /// write some and keep the others, use [`partial_update`](Self::partial_update).
     pub fn write(path: Path, nodes: impl Into<Vec<Node>>) -> Self {
         Self::new(Operation::Write(path, nodes.into()))
     }
 
-    /// Writes `nodes` to an instance, and leaves its other resources as they are. Of a resource
-    /// with instances, those that `nodes` does not have stay too.
-    pub fn update(instance: Path, nodes: impl Into<Vec<Node>>) -> Self {
+    /// Writes `nodes` to an instance, and leaves its other resources as they are: the Partial Update
+    /// of a Write (LwM2M Core 1.1, section 6.3.3). Of a resource with instances, those that
+    /// `nodes` does not have stay too.
+    pub fn partial_update(instance: Path, nodes: impl Into<Vec<Node>>) -> Self {
         Self::new(Operation::Update(instance, nodes.into()))
     }
 
@@ -109,7 +110,8 @@ impl Request {
 
     /// Executes a resource. The arguments are empty for none, or as LwM2M Core 1.1, section
     /// 6.3.5, has them: digits with commas between, each with a value if it needs one, such as
-    /// `0='https://example.com',1`.
+    /// `0='https://example.com',1`. [`Arguments`](lwm2m_core::arguments::Arguments) makes such
+    /// text.
     pub fn execute(resource: Path, arguments: impl Into<String>) -> Self {
         Self::new(Operation::Execute(resource, arguments.into()))
     }
@@ -452,7 +454,7 @@ pub enum RequestError {
     /// A Write-Attributes that changes nothing.
     NoAttributes,
     /// The message cannot be sent.
-    Send(SendError),
+    NotSent(SendError),
     /// There was no answer in time. The device may have acted on the request, or may still.
     TimedOut,
     /// The device is in Queue Mode and slept until the time of the request was over. It was not
@@ -525,7 +527,7 @@ impl fmt::Display for RequestError {
             Self::Arguments => f.write_str("the arguments are malformed"),
             Self::Attributes(error) => error.fmt(f),
             Self::NoAttributes => f.write_str("there are no attributes to write"),
-            Self::Send(error) => error.fmt(f),
+            Self::NotSent(error) => error.fmt(f),
             Self::Asleep => f.write_str("the device slept, and the request was not sent"),
             Self::TimedOut => f.write_str("the device did not answer in time"),
             Self::Rejected => f.write_str("the device rejected the message"),

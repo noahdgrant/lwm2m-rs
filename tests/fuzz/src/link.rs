@@ -235,7 +235,7 @@ pub fn params(rng: &mut Rng) -> Params {
         BlockSize::B1024,
     ]);
     params.negotiate_early = rng.percent(30);
-    params.max_body = rng.pick(&[2048, 8192]);
+    params.max_response_body = rng.pick(&[2048, 8192]);
     params.max_request_body = rng.pick(&[2048, 8192]);
     params.max_transfers = 1 + rng.below(4);
     params.idle_timeout = Duration::from_secs(rng.pick(&[10, 247]));
@@ -249,7 +249,7 @@ pub fn params(rng: &mut Rng) -> Params {
 /// The most memory that one peer can have transfers with these limits hold, twice over: what is
 /// received and what is kept for it to fetch, and the messages.
 pub fn transfers_limit(params: &Params) -> usize {
-    let bodies = params.max_transfers * (params.max_request_body + params.max_body);
+    let bodies = params.max_transfers * (params.max_request_body + params.max_response_body);
     let messages = params.exchange.max_outstanding + params.exchange.max_remembered;
     2 * bodies + 2 * messages * Packet::MAX_SIZE
 }
@@ -258,7 +258,7 @@ pub fn transfers_limit(params: &Params) -> usize {
 /// its options, which take some 300 bytes each, and a body that it completes.
 pub fn receive_limit(params: &Params, length: usize) -> usize {
     let options = 2 * params.exchange.max_options * 320;
-    options + 2 * (params.max_body + params.max_request_body) + 8 * length + 8192
+    options + 2 * (params.max_response_body + params.max_request_body) + 8 * length + 8192
 }
 
 /// Where the time begins. The caller may count from anything.

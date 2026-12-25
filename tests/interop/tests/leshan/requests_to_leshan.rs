@@ -200,7 +200,7 @@ async fn leshan_takes_and_gives_an_instance_in_each_format() {
 
         // Some resources, where the others and the other resource instances stay.
         let update = [integer(42), text(string(9), "new")];
-        let updated = Request::update(INSTANCE, update.clone());
+        let updated = Request::partial_update(INSTANCE, update.clone());
         assert_eq!(device.send(updated, format).await, Content::Done);
         let mut expected = all.clone();
         expected.retain(|node| node.path != string(300) && node.path != update[0].path);

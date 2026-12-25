@@ -484,7 +484,7 @@ fn the_address_an_endpoint_leaves_is_forgotten_as_soon_as_any_other() {
 #[test]
 fn an_endpoint_that_starts_over_elsewhere_is_not_forgotten_when_there_is_no_room() {
     let mut server = server_with(Config {
-        max_idle: 1,
+        max_unregistered_addresses: 1,
         ..Config::default()
     });
     Peer::new(HOME).bootstrap(&mut server, &["ep=dev"], START);
@@ -521,7 +521,7 @@ fn a_client_gets_only_what_is_for_the_endpoint_that_it_is() {
 fn past_the_limit_a_client_is_told_to_come_back_and_no_session_is_lost() {
     let mut server = server_with(Config {
         max_sessions: 2,
-        max_idle: 3,
+        max_unregistered_addresses: 3,
         ..Config::default()
     });
     let mut asked = Vec::new();

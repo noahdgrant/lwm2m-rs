@@ -110,7 +110,7 @@ pub struct Config {
     /// When there is one more, the oldest is forgotten. Each is forgotten anyway after
     /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime): it is only
     /// remembered to recognise a message that is repeated.
-    pub max_idle: usize,
+    pub max_unregistered_addresses: usize,
     /// How long a client may take for each request before the session fails.
     pub request_timeout: Duration,
 }
@@ -120,13 +120,13 @@ impl Default for Config {
     /// and requests of at most 4 KiB, as clients send little.
     fn default() -> Self {
         let mut transfers = blockwise::Params::default();
-        transfers.max_body = 4096;
+        transfers.max_response_body = 4096;
         transfers.max_request_body = 4096;
         transfers.max_transfers = 1;
         Self {
             transfers,
             max_sessions: 1_000,
-            max_idle: 1_000,
+            max_unregistered_addresses: 1_000,
             request_timeout: Duration::from_secs(120),
         }
     }
@@ -376,7 +376,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         let lifetime = self.config.transfers.exchange.exchange_lifetime();
         let at = now.saturating_add(lifetime);
         peer.forget_at = Some(at);
-        while self.idle.len() >= self.config.max_idle.max(1) {
+        while self.idle.len() >= self.config.max_unregistered_addresses.max(1) {
             let Some((_, oldest)) = self.idle.pop_first() else {
                 break;
             };
@@ -630,7 +630,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
                 address: address.clone(),
                 endpoint,
                 step,
-                error: RequestError::Send(error),
+                error: RequestError::NotSent(error),
             }),
         }
     }

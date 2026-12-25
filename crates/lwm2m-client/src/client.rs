@@ -66,13 +66,13 @@ pub struct Config {
     pub alternate_path: Option<AlternatePath>,
     /// At how many paths the server may set attributes. A Write-Attributes past it is refused
     /// with 5.00. The default is 64.
-    pub max_attributes: usize,
+    pub max_attribute_paths: usize,
     /// How many requests may wait for a later answer of an object. An object that wants to answer
     /// one more later is told that it cannot ([`Request::later`]). The default is 4.
     ///
     /// The client's own reads of what the server observes are not counted. There is one at a time
     /// for each observation.
-    pub max_waiting: usize,
+    pub max_waiting_requests: usize,
     /// How many values a Write or a Create may have, also those of resources that the object does
     /// not have. One past it is refused with 4.13. The default is 10,000.
     ///
@@ -132,8 +132,8 @@ impl Default for Config {
             retry: Retry::default(),
             server_instance: 0,
             alternate_path: None,
-            max_attributes: 64,
-            max_waiting: 4,
+            max_attribute_paths: 64,
+            max_waiting_requests: 4,
             max_values: 10_000,
             max_observations: 32,
             max_stored_notifications: 16,
@@ -533,7 +533,7 @@ pub struct Client<R> {
     next_ticket: TicketId,
     /// The oldest first.
     waiting: Vec<Waiting>,
-    max_waiting: usize,
+    max_waiting_requests: usize,
     observations: Observations,
     /// How long to wait for a response once the request is acknowledged, and how long before
     /// the lifetime ends an Update is sent.
@@ -570,7 +570,7 @@ impl<R: Random> Client<R> {
         let dispatcher = Dispatcher::new(
             root,
             parameters.version,
-            config.max_attributes,
+            config.max_attribute_paths,
             config.max_values,
         );
         let wanted = Registration {
@@ -607,7 +607,7 @@ impl<R: Random> Client<R> {
             dispatcher,
             next_ticket,
             waiting: Vec::new(),
-            max_waiting: config.max_waiting,
+            max_waiting_requests: config.max_waiting_requests,
             observations,
             patience,
             awake_time: config.awake_time,
@@ -1289,7 +1289,7 @@ impl<R: Random> Client<R> {
         let waiting = &self.waiting;
         let mut asking = Asking {
             server: self.server_instance,
-            next: (waiting.len() < self.max_waiting).then_some(&mut self.next_ticket),
+            next: (waiting.len() < self.max_waiting_requests).then_some(&mut self.next_ticket),
             read: &read,
             reserved: &|path| {
                 let mut waiting = waiting.iter().map(|waiting| &waiting.later.then);

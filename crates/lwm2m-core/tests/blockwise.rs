@@ -553,7 +553,7 @@ fn no_message_causes_a_panic_or_a_body_over_the_limit() {
     for seed in 1..=seeds(40) {
         let mut rng = Rng::new(seed);
         let mut params = Params::default();
-        params.max_body = 200;
+        params.max_response_body = 200;
         params.max_request_body = 100;
         params.block_size = rng.pick(&[BlockSize::B16, BlockSize::B64]);
         let mut transfers = Transfers::new(params, rng.below(1 << 32) as u32);

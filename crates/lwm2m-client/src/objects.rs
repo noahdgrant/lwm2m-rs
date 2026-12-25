@@ -59,7 +59,7 @@ pub struct SecurityAccount {
     pub is_bootstrap: bool,
     /// The credentials for it.
     pub credentials: Credentials,
-    /// The number the device knows the server by, which is that in the [`Account`] for it. A
+    /// The number the device knows the server by, which is that in the [`ServerInstance`] for it. A
     /// bootstrap server has none.
     pub short_server_id: Option<u16>,
     /// For how many seconds a bootstrap waits before it begins (Client Hold Off Time).
@@ -307,7 +307,7 @@ impl Object for Security {
 #[non_exhaustive]
 pub struct Server {
     /// Each server, by its instance ID.
-    pub accounts: BTreeMap<u16, Account>,
+    pub accounts: BTreeMap<u16, ServerInstance>,
     /// Whether a server can have the device bootstrap (Bootstrap-Request Trigger, 9). The device
     /// needs the account of a bootstrap server for it.
     pub can_bootstrap: bool,
@@ -316,7 +316,7 @@ pub struct Server {
 /// One server, as an instance of the [`Server`] object.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Account {
+pub struct ServerInstance {
     /// The number the device knows the server by, from 1 to 65534.
     pub short_server_id: u16,
     /// For how many seconds a registration lasts without an Update.
@@ -341,7 +341,7 @@ pub struct Account {
     pub bootstrap_on_failure: Option<bool>,
 }
 
-impl Account {
+impl ServerInstance {
     /// A server that the device is reached from over UDP, with the specification's defaults.
     pub fn new(short_server_id: u16, lifetime: u32) -> Self {
         Self {
@@ -456,20 +456,25 @@ const SERVER: Definition<'static> = Definition::new(
 .configurable();
 
 impl Server {
-    /// One server, as instance 0. The arguments are those of [`Account::new`].
+    /// One server, as instance 0. The arguments are those of [`ServerInstance::new`].
     pub fn new(short_server_id: u16, lifetime: u32) -> Self {
-        let account = Account::new(short_server_id, lifetime);
+        let account = ServerInstance::new(short_server_id, lifetime);
         Self {
             accounts: BTreeMap::from([(0, account)]),
             can_bootstrap: false,
         }
     }
 
-    fn configured(&self, changes: &BTreeMap<u16, Change>) -> Option<BTreeMap<u16, Account>> {
-        configured(&self.accounts, changes, Account::values, Account::read)
+    fn configured(&self, changes: &BTreeMap<u16, Change>) -> Option<BTreeMap<u16, ServerInstance>> {
+        configured(
+            &self.accounts,
+            changes,
+            ServerInstance::values,
+            ServerInstance::read,
+        )
     }
 
-    fn account(&mut self, instance: u16) -> Result<&mut Account, Error> {
+    fn account(&mut self, instance: u16) -> Result<&mut ServerInstance, Error> {
         self.accounts.get_mut(&instance).ok_or(Error::NotFound)
     }
 }
@@ -527,7 +532,7 @@ impl Object for Server {
         _request: &mut Request,
     ) -> Result<(), Error> {
         let account = self.account(instance)?;
-        let mut new = Account {
+        let mut new = ServerInstance {
             default_min_period: None,
             default_max_period: None,
             disable_timeout: None,

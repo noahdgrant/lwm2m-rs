@@ -162,7 +162,7 @@ impl World {
         let mut config = Config::default();
         config.max_requests = MAX_REQUESTS;
         config.max_observations = MAX_OBSERVATIONS;
-        config.max_unregistered = 2;
+        config.max_unregistered_addresses = 2;
         Self {
             server: server_with(config.clone()),
             config,

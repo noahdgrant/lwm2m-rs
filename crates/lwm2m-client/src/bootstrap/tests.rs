@@ -8,7 +8,7 @@ use lwm2m_core::{
 use super::*;
 use crate::{
     Contents, Definition, Error, Object, Request, Resource, Values,
-    objects::{Account, Credentials, Device, Security, SecurityAccount, Server},
+    objects::{Credentials, Device, Security, SecurityAccount, Server, ServerInstance},
 };
 
 const START: Duration = Duration::from_secs(1000);
@@ -368,7 +368,7 @@ fn a_device_from_the_factory_gets_a_server_to_register_with() {
     let account = SecurityAccount::server(101, URI, credentials);
     assert_eq!(setup.security.accounts[&1], account);
     assert!(setup.security.accounts[&0].is_bootstrap);
-    assert_eq!(setup.server.accounts[&1], Account::new(101, 600));
+    assert_eq!(setup.server.accounts[&1], ServerInstance::new(101, 600));
     assert!(!setup.bootstrap.is_active());
 }
 
@@ -608,7 +608,10 @@ fn the_server_object_of_a_deleted_account_goes_with_it() {
     for id in [5, 6] {
         let account = SecurityAccount::server(id, URI, Credentials::None);
         setup.security.accounts.insert(id, account);
-        setup.server.accounts.insert(id + 10, Account::new(id, 60));
+        setup
+            .server
+            .accounts
+            .insert(id + 10, ServerInstance::new(id, 60));
     }
     let mut setup = setup.accepted();
     assert_eq!(setup.delete("/0/5"), ResponseType::Deleted);
@@ -644,11 +647,11 @@ fn a_resource_is_written_where_it_is_and_where_it_is_not() {
         assert_eq!(setup.write_in(tlv, &path, &[node]), ResponseType::Changed);
     }
     assert_eq!(setup.finish(), ResponseType::Changed);
-    let mut expected = Account::new(7, 86400);
+    let mut expected = ServerInstance::new(7, 86400);
     expected.disable_timeout = Some(9);
     assert_eq!(setup.server.accounts[&0], expected);
     assert_eq!(setup.security.accounts[&1].short_server_id, Some(7));
-    assert_eq!(setup.server.accounts[&2], Account::new(8, 600));
+    assert_eq!(setup.server.accounts[&2], ServerInstance::new(8, 600));
     let Event::Finished { changes, .. } = setup.event() else {
         panic!("it is finished")
     };
@@ -677,8 +680,8 @@ fn several_instances_are_written_at_once_and_each_is_replaced() {
     let nodes = [security(1, 101), security(2, 102)].concat();
     assert_eq!(setup.write("/0", &nodes), ResponseType::Changed);
     assert_eq!(setup.finish(), ResponseType::Changed);
-    assert_eq!(setup.server.accounts[&0], Account::new(101, 600));
-    let mut second = Account::new(102, 600);
+    assert_eq!(setup.server.accounts[&0], ServerInstance::new(101, 600));
+    let mut second = ServerInstance::new(102, 600);
     second.bootstrap_on_failure = Some(false);
     assert_eq!(setup.server.accounts[&1], second);
 }
@@ -724,7 +727,7 @@ fn a_write_that_cannot_be_done_is_refused_and_leaves_no_trace() {
 #[test]
 fn how_much_can_be_written_is_limited() {
     let config = Config {
-        max_configuration: 200,
+        max_configuration_size: 200,
         ..Config::default()
     };
     let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
