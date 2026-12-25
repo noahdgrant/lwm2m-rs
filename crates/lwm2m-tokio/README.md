@@ -4,14 +4,18 @@ Runs a Lightweight M2M (LwM2M) client and server on Tokio: the sockets, the time
 
 [`lwm2m`](https://crates.io/crates/lwm2m) re-exports this crate with those it needs, and its README has a client and a server over UDP. This is both over DTLS, in one program:
 
+<!-- x-release-please-start-version -->
+
 ```toml
 [dependencies]
-lwm2m-client = "0.1"
-lwm2m-core = "0.1"
-lwm2m-server = "0.1"
-lwm2m-tokio = "0.1"
+lwm2m-client = "0.1.0"
+lwm2m-core = "0.1.0"
+lwm2m-server = "0.1.0"
+lwm2m-tokio = "0.1.0"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
+
+<!-- x-release-please-end -->
 
 ```rust
 use lwm2m_client::objects::{Device, Server as ServerObject};
