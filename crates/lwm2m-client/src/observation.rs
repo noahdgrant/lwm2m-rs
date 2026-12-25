@@ -1,11 +1,29 @@
 //! What the server observes, and when it is notified (RFC 7641, and LwM2M Core 1.1, sections
 //! 5.1.2 and 6.4).
+//!
+//! # Turns
+//!
+//! A *report* is what an observation held when the conditions for a notification were met. It is
+//! sent, or, when the server is out of reach, stored to be sent later. Each observation has its
+//! last report, which the conditions count from, and whether the server is known to have it. The
+//! reports before that one which the server is not known to have are its history, with a limit.
+//! So whatever becomes of the history, the last report and that it is owed are never lost.
+//!
+//! Two things make an observation want to send, each at its time:
+//!
+//! - A new report: a change once its `pmin` is over, or `pmax`. This can be stored instead.
+//! - A repetition: the server is not known to have the last report, or the history. This only
+//!   waits for its turn. To store it would change nothing.
+//!
+//! Few messages may be outstanding, so the observations take turns, and the one that was sent
+//! least recently is first. Values are read when it is its turn. When an object says them later,
+//! they are kept until the next turn if this one is over by then.
 
 use alloc::{
     collections::{BTreeMap, VecDeque},
     vec::Vec,
 };
-use core::time::Duration;
+use core::{mem, time::Duration};
 
 use lwm2m_core::{
     attributes::Attributes,
@@ -65,6 +83,7 @@ pub(crate) struct Defaults {
 /// What it takes to look at the objects and to notify.
 pub(crate) struct Context<'a> {
     pub(crate) now: Duration,
+    pub(crate) registered: bool,
     pub(crate) server: u16,
     pub(crate) dispatcher: &'a Dispatcher,
     pub(crate) transfers: &'a mut Transfers,
@@ -74,7 +93,7 @@ pub(crate) struct Context<'a> {
 }
 
 /// What an object said later, by instance and resource.
-type Answers = BTreeMap<(u16, u16), Result<Contents, Error>>;
+pub(crate) type Answers = BTreeMap<(u16, u16), Result<Contents, Error>>;
 
 /// A look at the objects that waits for one of them.
 struct Look {
@@ -84,9 +103,19 @@ struct Look {
     expires: Duration,
 }
 
-/// A message to the server that has the values.
+/// What was reported, or would have been if the server could be reached.
+struct Report {
+    /// Counts those of an observation.
+    number: u64,
+    at: Duration,
+    nodes: Vec<Node>,
+}
+
+/// The last message to the server that has values.
 struct Sent {
     at: Duration,
+    /// The number of the last report in it. It has all that were owed before, too.
+    report: u64,
     /// Its ID, until it is acknowledged if it is to be.
     id: Option<u16>,
     /// Until when nothing more is sent, once it is acknowledged.
@@ -96,10 +125,11 @@ struct Sent {
 impl Sent {
     /// What was sent now, in the message with this ID, and whether that is confirmable. Without
     /// one it went in an acknowledgement.
-    fn new(at: Duration, message: Option<(u16, bool)>) -> Self {
+    fn new(at: Duration, report: u64, message: Option<(u16, bool)>) -> Self {
         let spaced = message.is_some_and(|(_, confirmable)| !confirmable);
         Self {
             at,
+            report,
             id: message.and_then(|(id, confirmable)| confirmable.then_some(id)),
             until: at.saturating_add(if spaced { SPACING } else { Duration::ZERO }),
         }
@@ -111,7 +141,7 @@ struct Link {
     observer: Observer,
     /// The IDs of the last messages.
     recent: VecDeque<u16>,
-    outstanding: Option<Sent>,
+    sent: Sent,
     /// When the server last showed that it still observes.
     confirmed_at: Duration,
     /// Whether the last notification was not confirmable, so that it may have been lost.
@@ -121,9 +151,11 @@ struct Link {
 struct Observation {
     path: Path,
     format: DataFormat,
-    /// What the server was told last, or would have been, and when.
-    nodes: Vec<Node>,
-    at: Duration,
+    last: Report,
+    /// Whether the server has the last report, as far as is known.
+    known: bool,
+    /// The reports before it that the server is not known to have, the oldest first.
+    stored: VecDeque<Report>,
     /// `None` when the registration it was made on has ended. It is kept then for what it
     /// stores, until the server observes the same again.
     link: Option<Link>,
@@ -132,21 +164,23 @@ struct Observation {
     /// Whether it may have changed since the last look, and when that was.
     told: bool,
     looked_at: Duration,
-    /// When to look again, after an object could not say what it holds.
+    /// Nothing is done before this, such as after an object could not say what it holds.
     not_before: Duration,
     look: Option<Look>,
-    /// What has changed so that the server is to be told as soon as its `pmin` allows.
-    owed: Option<Path>,
+    /// What an object said later, when the turn to send it was over.
+    fresh: Option<Vec<Node>>,
+    /// What has changed so that it is to be reported as soon as its `pmin` allows.
+    change: Option<Path>,
     periods: Periods,
-    /// What the server is not known to have got, the oldest first.
-    stored: VecDeque<(Duration, Vec<Node>)>,
 }
 
 /// The times that the attributes give an observation.
 #[derive(Clone, Copy, Default)]
 struct Periods {
-    /// The `pmin` of what is owed.
+    /// The `pmin` of the change that is to be reported.
     min: Duration,
+    /// The least `pmin` of all that is observed.
+    least_min: Duration,
     /// The least `pmax` of all that is observed.
     max: Option<Duration>,
     min_evaluation: Duration,
@@ -160,13 +194,16 @@ impl Periods {
         let least = |a: Option<Duration>, b: Option<Duration>| a.into_iter().chain(b).min();
         let mut periods = Self::default();
         let mut min_evaluation = None;
+        let mut least_min = None;
         let own = nodes.is_empty().then_some(path);
         for path in own.into_iter().chain(nodes.iter().map(|node| node.path)) {
             let attributes = dispatcher.applying(&path);
             let max = attributes.max_period.or(defaults.max_period);
             // One that is 0, or less than `pmin`, is ignored.
             let max = max.filter(|max| *max > 0).map(seconds);
-            let max = max.filter(|max| *max >= min_period(&attributes, defaults));
+            let min = min_period(&attributes, defaults);
+            let max = max.filter(|max| *max >= min);
+            least_min = least(least_min, Some(min));
             periods.max = least(periods.max, max);
 
             let min = attributes
@@ -180,6 +217,7 @@ impl Periods {
             periods.max_evaluation = least(periods.max_evaluation, max.filter(|_| fit));
         }
         periods.min_evaluation = min_evaluation.unwrap_or_default();
+        periods.least_min = least_min.unwrap_or_default();
         periods
     }
 }
@@ -200,6 +238,9 @@ pub(crate) struct Observations {
     /// Of the last notification of any of them.
     sequence: u32,
     list: Vec<Observation>,
+    /// The messages still to be acknowledged whose observation is over, by ID, and when they were
+    /// sent. They take up turns until then.
+    adrift: Vec<(u16, Duration)>,
 }
 
 impl Observations {
@@ -214,6 +255,7 @@ impl Observations {
             revision: 0,
             sequence: 0,
             list: Vec::new(),
+            adrift: Vec::new(),
         }
     }
 
@@ -240,85 +282,113 @@ impl Observations {
             self.revision = dispatcher.revision();
             for observation in &mut self.list {
                 observation.take_periods(dispatcher, defaults);
+                // What was held back may be to be reported now.
+                observation.told = true;
             }
         }
     }
 
     /// Makes the answer to a request to observe the first notification, if there is room for one
-    /// more. Otherwise the answer is that to a Read (RFC 7641, section 4.1).
+    /// more. Otherwise the answer is that to a Read (RFC 7641, section 4.1). Returns whether there
+    /// is, and the path of the observation that had the token and is over.
     pub(crate) fn accept(
         &mut self,
         observer: &Observer,
         reading: &Reading,
         dispatcher: &Dispatcher,
         response: &mut Packet,
-    ) -> bool {
+    ) -> (bool, Option<Path>) {
         // The server has one for each token, and is not to have two of the same (RFC 7641, sections
         // 4.1 and 3.1).
         let with_token = |link: &Link| link.observer.token() == observer.token();
+        let mut ended = None;
+        let adrift = &mut self.adrift;
         self.list.retain_mut(|other| {
+            let over = other.link.as_ref().is_some_and(with_token);
             if other.is_of(reading) {
                 // What it stores is for the one in its place.
-                other.link = None;
+                adrift.extend(other.unlink());
+                return true;
             }
-            !other.link.as_ref().is_some_and(with_token)
+            if over {
+                adrift.extend(other.unlink());
+                ended = Some(other.path);
+            }
+            !over
         });
         let others = |list: &[Observation]| list.iter().filter(|o| !o.is_of(reading)).count();
         while others(&self.list) >= self.limits.observations {
             let unused = |other: &Observation| other.link.is_none() && !other.is_of(reading);
             let Some(unused) = self.list.iter().position(unused) else {
-                return false;
+                return (false, ended);
             };
             self.list.remove(unused);
         }
         let periods = Periods::of(reading.path, &reading.nodes, dispatcher, self.defaults);
         self.mark(response, periods.max);
-        true
+        (true, ended)
     }
 
     /// Adds the observation whose answer was [`accept`](Self::accept)ed and sent. If that went in a
-    /// message of its own, this is its ID, and whether it is confirmable.
+    /// message of its own, this is its ID, and whether it is confirmable. `told` is whether the
+    /// values may have changed since they were read.
     pub(crate) fn add(
         &mut self,
         observer: Observer,
         reading: Reading,
         message: Option<(u16, bool)>,
+        told: bool,
         dispatcher: &Dispatcher,
         now: Duration,
     ) {
         let before = self.list.iter().position(|other| other.is_of(&reading));
-        let before = before.map(|before| self.list.remove(before).stored);
-        let stored = before.unwrap_or_default();
+        let before = before.map(|before| self.list.remove(before));
+        let number = before.as_ref().map_or(0, |before| before.last.number + 1);
         let link = Link {
             observer,
             recent: message.map(|(id, _)| id).into_iter().collect(),
-            outstanding: Some(Sent::new(now, message)),
+            sent: Sent::new(now, number, message),
             confirmed_at: now,
             unconfirmed: false,
         };
         let mut observation = Observation {
             path: reading.path,
             format: reading.format,
-            nodes: reading.nodes,
-            at: now,
+            last: Report {
+                number,
+                at: now,
+                nodes: reading.nodes,
+            },
+            known: link.sent.id.is_none(),
+            stored: VecDeque::new(),
             link: Some(link),
             passed_over: false,
-            told: false,
+            told,
             looked_at: now,
-            // What is stored does not follow the answer at once (RFC 7641, section 4.5.1). Leshan
-            // would take it for the answer.
-            not_before: if stored.is_empty() {
-                Duration::ZERO
-            } else {
-                now.saturating_add(SPACING)
-            },
+            not_before: Duration::ZERO,
             look: None,
-            owed: (!stored.is_empty()).then_some(reading.path),
+            fresh: None,
+            change: None,
             periods: Periods::default(),
-            stored,
         };
         observation.take_periods(dispatcher, self.defaults);
         self.list.push(observation);
+
+        let Some(before) = before else {
+            return;
+        };
+        let index = self.list.len() - 1;
+        let last = (!before.known).then_some(before.last);
+        for report in before.stored.into_iter().chain(last) {
+            self.store(index, report, dispatcher);
+        }
+        if let Some(observation) = self.list.get_mut(index)
+            && !observation.stored.is_empty()
+        {
+            // What is stored does not follow the answer at once (RFC 7641, section 4.5.1). Leshan
+            // would take it for the answer.
+            observation.not_before = now.saturating_add(SPACING);
+        }
     }
 
     /// Ends the observation made with this token, if there is one. Returns its path.
@@ -335,45 +405,53 @@ impl Observations {
     fn remove(&mut self, wanted: impl Fn(&Link) -> bool) -> Option<Path> {
         let wanted = |observation: &Observation| observation.link.as_ref().is_some_and(&wanted);
         let index = self.list.iter().position(wanted)?;
-        Some(self.list.remove(index).path)
+        let mut observation = self.list.remove(index);
+        self.adrift.extend(observation.unlink());
+        Some(observation.path)
     }
 
     /// The server acknowledged a message. Returns what it has got by that, and when that was so.
-    pub(crate) fn acknowledged(
-        &mut self,
-        id: u16,
-        dispatcher: &Dispatcher,
-        now: Duration,
-    ) -> Option<(Path, Duration)> {
-        let defaults = self.defaults;
+    pub(crate) fn acknowledged(&mut self, id: u16, now: Duration) -> Option<(Path, Duration)> {
         let observation = self.list.iter_mut().find(|o| o.waits_for(id))?;
         let link = observation.link.as_mut()?;
-        let sent = link.outstanding.as_mut()?;
-        sent.id = None;
+        link.sent.id = None;
         link.confirmed_at = now;
-        let at = sent.at;
-        observation.stored.retain(|(stored, _)| *stored > at);
-        if !observation.stored.is_empty() {
-            observation.owed = Some(observation.path);
-            observation.take_periods(dispatcher, defaults);
-        }
+        let Sent { at, report, .. } = link.sent;
+        observation.stored.retain(|stored| stored.number > report);
+        observation.known |= observation.last.number <= report;
         Some((observation.path, at))
     }
 
-    /// Whether this message is one that the server never acknowledged. It ends the observation,
-    /// which the server does not know of.
-    pub(crate) fn is_waiting_for(&self, id: u16) -> bool {
-        self.list
-            .iter()
-            .any(|observation| observation.waits_for(id))
+    /// Takes that a message was never acknowledged. Returns whether that is one of an observation,
+    /// which it ends, and the server does not know.
+    pub(crate) fn timed_out(&mut self, id: u16) -> bool {
+        let observation = self.list.iter_mut().find(|o| o.waits_for(id));
+        let link = observation.and_then(|observation| observation.link.as_mut());
+        link.map(|link| link.sent.id = None).is_some()
+    }
+
+    /// Takes that a message is not on its way any more. Returns whether it was one of an
+    /// observation that is over.
+    pub(crate) fn settled(&mut self, id: u16) -> bool {
+        let index = self.adrift.iter().position(|(adrift, _)| *adrift == id);
+        index.map(|index| self.adrift.remove(index)).is_some()
+    }
+
+    /// Notes that the messages before are of a connection that is no more.
+    pub(crate) fn disconnected(&mut self) {
+        for observation in &mut self.list {
+            observation.unlink();
+        }
+        self.adrift.clear();
     }
 
     /// Notes that the registration is over, and with it what the server observes. If it is to be
     /// told later, the observations go on without it.
     pub(crate) fn suspend(&mut self) {
-        let store = self.defaults.store;
+        let store = self.defaults.store && self.limits.stored > 0;
+        let adrift = &mut self.adrift;
         self.list.retain_mut(|observation| {
-            observation.link = None;
+            adrift.extend(observation.unlink());
             store && observation.has_times() && !observation.passed_over
         });
     }
@@ -385,7 +463,9 @@ impl Observations {
         }
     }
 
+    /// Drops all observations, and what they store.
     pub(crate) fn clear(&mut self) {
+        self.suspend();
         self.list.clear();
     }
 
@@ -397,32 +477,42 @@ impl Observations {
     }
 
     /// Looks at what is due, and notifies the server if it is to know.
-    pub(crate) fn report(&mut self, registered: bool, context: &mut Context<'_>) {
+    pub(crate) fn report(&mut self, context: &mut Context<'_>) {
         // Each once: whatever is due again at once is so at the next call.
         let mut due: Vec<_> = (self.list.iter())
-            .filter_map(|o| {
-                Some((
-                    self.due(o, registered, context.transfers)?,
-                    o.path,
-                    o.format,
-                ))
-            })
-            .filter(|(at, ..)| *at <= context.now)
+            .filter(|o| self.is_due(o, context))
+            .map(|o| (o.link.as_ref().map(|link| link.sent.at), o.path, o.format))
             .collect();
-        due.sort_by_key(|(at, ..)| *at);
+        // Who was sent least recently is first, so that each has a turn.
+        due.sort_by_key(|(sent_at, ..)| *sent_at);
         for (_, path, format) in due {
-            let found = self
-                .list
-                .iter()
-                .position(|o| (o.path, o.format) == (path, format));
+            let mut list = self.list.iter();
+            let found = list.position(|o| (o.path, o.format) == (path, format));
             // One before it may have taken the turn of this one.
             if let Some(index) = found
                 && let Some(observation) = self.list.get(index)
-                && let Some(at) = self.due(observation, registered, context.transfers)
-                && at <= context.now
+                && self.is_due(observation, context)
             {
-                self.look(index, registered, context);
+                self.take_turn(index, context);
             }
+        }
+    }
+
+    fn is_due(&self, observation: &Observation, context: &Context<'_>) -> bool {
+        let due = self.due(observation, context.registered, context.transfers);
+        due.is_some_and(|at| at <= context.now)
+    }
+
+    fn take_turn(&mut self, index: usize, context: &mut Context<'_>) {
+        let Some(observation) = self.list.get(index) else {
+            return;
+        };
+        let can_act = observation.not_before <= context.now;
+        let can_act = can_act && self.way(observation, context).is_some();
+        let fresh = self.list.get_mut(index).map(|o| &mut o.fresh);
+        match fresh.filter(|_| can_act).and_then(Option::take) {
+            Some(nodes) => self.act(index, nodes, context),
+            None => self.look(index, context),
         }
     }
 
@@ -431,7 +521,6 @@ impl Observations {
         &mut self,
         ticket: TicketId,
         result: Result<Contents, Error>,
-        registered: bool,
         context: &mut Context<'_>,
     ) {
         for index in 0..self.list.len() {
@@ -440,7 +529,7 @@ impl Observations {
                 && look.ticket == ticket
             {
                 look.read.insert(look.place, result);
-                return self.look(index, registered, context);
+                return self.look(index, context);
             }
         }
     }
@@ -455,39 +544,47 @@ impl Observations {
         if registered && observation.link.is_none() {
             return None;
         }
+        let act = self.act_at(observation, registered, transfers);
         if let Some(look) = &observation.look {
-            return Some(look.expires);
+            // What an earlier look has found does not wait for this one.
+            let act = act.filter(|_| observation.fresh.is_some());
+            let act = act.map(|at| at.max(observation.not_before));
+            return earliest([Some(look.expires), act]);
         }
-        let ready = [
-            self.ready(observation, transfers),
-            self.out_of_reach(observation),
-        ];
-        let ready = ready.into_iter().flatten().min();
-        let report = observation.report_at(&self.limits).zip(ready);
-        let report = report.map(|(report, ready)| report.max(ready));
-        let due = [report, observation.look_at()]
-            .into_iter()
-            .flatten()
-            .min()?;
+        let due = earliest([act, observation.look_at()])?;
         Some(due.max(observation.not_before))
+    }
+
+    /// When to send or store what is observed.
+    fn act_at(
+        &self,
+        observation: &Observation,
+        registered: bool,
+        transfers: &Transfers,
+    ) -> Option<Duration> {
+        let ready = self.ready(observation, transfers);
+        let possible = earliest([ready, self.out_of_reach(observation, registered)]);
+        let report = observation.report_at().zip(possible);
+        let repeat = observation.repeat_at(&self.limits).zip(ready);
+        earliest([report, repeat].map(|both| both.map(|(due, can)| due.max(can))))
     }
 
     /// From when on another notification can be sent (RFC 7641, section 4.5.1). `None` when that
     /// is for the server to say.
     fn ready(&self, observation: &Observation, transfers: &Transfers) -> Option<Duration> {
         let own = observation.link.as_ref()?;
-        let release = |link: &Link| match &link.outstanding {
-            None => Some(Duration::ZERO),
-            Some(sent) if sent.id.is_some() => None,
+        let release = |link: &Link| match &link.sent {
+            sent if sent.id.is_some() => None,
             // A large one is on its way until the server has fetched it.
-            Some(sent) if transfers.is_kept(&link.observer) => {
+            sent if transfers.is_kept(&link.observer) => {
                 Some(sent.at.saturating_add(self.limits.patience))
             }
-            Some(sent) => Some(sent.until),
+            sent => Some(sent.until),
         };
         let links = self.list.iter().filter_map(|other| other.link.as_ref());
         let mut releases: Vec<_> = links
             .map(|link| release(link).unwrap_or(Duration::MAX))
+            .chain(self.adrift.iter().map(|_| Duration::MAX))
             .collect();
         releases.sort_unstable();
         // Once this one is over, few enough are left.
@@ -499,31 +596,40 @@ impl Observations {
 
     /// From when on to store, as the server does not acknowledge what it is sent. `None` when it
     /// does, or nothing is to be stored.
-    fn out_of_reach(&self, observation: &Observation) -> Option<Duration> {
-        if !self.defaults.store || self.limits.stored == 0 || !observation.has_times() {
+    fn out_of_reach(&self, observation: &Observation, registered: bool) -> Option<Duration> {
+        if !self.stores(observation) {
             return None;
         }
         if observation.link.is_none() {
-            return Some(Duration::ZERO);
+            return (!registered).then_some(Duration::ZERO);
         }
         let sent = self.list.iter().filter_map(|other| {
-            let sent = other.link.as_ref()?.outstanding.as_ref()?;
+            let sent = &other.link.as_ref()?.sent;
             sent.id.map(|_| sent.at)
         });
+        let sent = sent.chain(self.adrift.iter().map(|(_, at)| *at));
         Some(sent.min()?.saturating_add(self.limits.grace))
+    }
+
+    /// Whether what this one reports is stored when the server is out of reach.
+    fn stores(&self, observation: &Observation) -> bool {
+        self.defaults.store && self.limits.stored > 0 && observation.has_times()
     }
 
     fn way(&self, observation: &Observation, context: &Context<'_>) -> Option<Way> {
         let reached = |at: Option<Duration>| at.is_some_and(|at| at <= context.now);
-        if reached(self.ready(observation, context.transfers)) {
+        let report = reached(observation.report_at());
+        let repeat = reached(observation.repeat_at(&self.limits));
+        if (report || repeat) && reached(self.ready(observation, context.transfers)) {
             Some(Way::Send)
         } else {
-            reached(self.out_of_reach(observation)).then_some(Way::Store)
+            let out_of_reach = self.out_of_reach(observation, context.registered);
+            (report && reached(out_of_reach)).then_some(Way::Store)
         }
     }
 
     /// Reads what is observed, or goes on with that, and reports it if it is time.
-    fn look(&mut self, index: usize, registered: bool, context: &mut Context<'_>) {
+    fn look(&mut self, index: usize, context: &mut Context<'_>) {
         let now = context.now;
         let Some(observation) = self.list.get_mut(index) else {
             return;
@@ -537,6 +643,7 @@ impl Observations {
                 (Answers::new(), expires)
             }
         };
+        let waited = !read.is_empty();
         let mut asking = Asking {
             server: context.server,
             next: Some(context.next_ticket),
@@ -568,82 +675,104 @@ impl Observations {
         };
         observation.looked_at = now;
         observation.compare(&nodes, context.dispatcher, self.defaults);
+        observation.fresh = None;
 
         let Some(observation) = self.list.get(index) else {
             return;
         };
-        let due = observation.report_at(&self.limits);
-        if due.is_none_or(|due| due > now) || (registered && observation.link.is_none()) {
-            return;
+        if self.way(observation, context).is_some() {
+            return self.act(index, nodes, context);
         }
-        match self.way(observation, context) {
+        // Others had the turn while an object took its time. It would take it again at the next.
+        let wanted = [observation.report_at(), observation.repeat_at(&self.limits)];
+        if waited
+            && earliest(wanted).is_some_and(|at| at <= now)
+            && let Some(observation) = self.list.get_mut(index)
+        {
+            observation.fresh = Some(nodes);
+        }
+    }
+
+    /// Sends or stores these values, as it is time.
+    fn act(&mut self, index: usize, nodes: Vec<Node>, context: &mut Context<'_>) {
+        let way = self.list.get(index).and_then(|o| self.way(o, context));
+        match way {
             Some(Way::Send) => self.send(index, nodes, context),
-            Some(Way::Store) => {
-                self.store(index, now, nodes.clone());
-                self.note(index, nodes, context);
-            }
+            Some(Way::Store) => drop(self.note(index, nodes, false, context)),
             None => {}
         }
     }
 
-    /// Notes what was reported.
-    fn note(&mut self, index: usize, nodes: Vec<Node>, context: &Context<'_>) {
-        if let Some(observation) = self.list.get_mut(index) {
-            observation.nodes = nodes;
-            observation.at = context.now;
-            observation.owed = None;
-            observation.take_periods(context.dispatcher, self.defaults);
+    /// Takes these values for the last report, and stores the one before if the server is not
+    /// known to have it. Returns the number of the new one.
+    fn note(
+        &mut self,
+        index: usize,
+        nodes: Vec<Node>,
+        known: bool,
+        context: &Context<'_>,
+    ) -> Option<u64> {
+        let observation = self.list.get_mut(index)?;
+        let number = observation.last.number + 1;
+        let report = Report {
+            number,
+            at: context.now,
+            nodes,
+        };
+        let before = mem::replace(&mut observation.last, report);
+        let was_known = mem::replace(&mut observation.known, known);
+        observation.change = None;
+        observation.take_periods(context.dispatcher, self.defaults);
+        if !was_known {
+            self.store(index, before, context.dispatcher);
         }
+        Some(number)
     }
 
-    /// Keeps values until the server is known to have them. The oldest make room for them.
-    fn store(&mut self, index: usize, at: Duration, nodes: Vec<Node>) {
-        let limit = self.limits.stored;
-        if limit == 0 {
+    /// Keeps a report until the server is known to have it, if it is to be kept. The oldest make
+    /// room for it.
+    fn store(&mut self, index: usize, report: Report, dispatcher: &Dispatcher) {
+        let kept = self.list.get(index).is_some_and(|observation| {
+            self.stores(observation) && observation.can_hold(&report.nodes, dispatcher)
+        });
+        if !kept {
             return;
         }
-        while self.list.iter().map(|o| o.stored.len()).sum::<usize>() >= limit {
+        while self.list.iter().map(|o| o.stored.len()).sum::<usize>() >= self.limits.stored {
             let with = self.list.iter_mut().filter(|o| !o.stored.is_empty());
-            let oldest = with.min_by_key(|o| o.stored.front().map(|(at, _)| *at));
+            let oldest = with.min_by_key(|o| o.stored.front().map(|report| report.at));
             oldest.and_then(|observation| observation.stored.pop_front());
         }
         if let Some(observation) = self.list.get_mut(index) {
-            observation.stored.push_back((at, nodes));
+            observation.stored.push_back(report);
         }
     }
 
-    /// Notifies the server of these values, and of those stored.
+    /// Notifies the server of these values, and of the reports that it is not known to have.
     fn send(&mut self, index: usize, nodes: Vec<Node>, context: &mut Context<'_>) {
         let now = context.now;
-        let store = self.defaults.store;
-        let confirm_every = self.limits.confirm_every.min(LONGEST_UNCONFIRMED);
-        let Some(observation) = self.list.get_mut(index) else {
+        let dispatcher = context.dispatcher;
+        let Some(observation) = self.list.get(index) else {
             return;
         };
-        let content = |nodes: &[Node]| {
-            context
-                .dispatcher
-                .content(observation.path, observation.format, nodes)
-        };
-        let mut message = Err(());
-        if !observation.stored.is_empty() {
-            message = content(&observation.with_stored(&nodes, now)).map_err(drop);
-            if message.is_err() {
-                // It has something that the format cannot hold.
-                observation.stored.clear();
-            }
+        let content =
+            |nodes: &[Node]| dispatcher.content(observation.path, observation.format, nodes);
+        let mut message = None;
+        if self.stores(observation) {
+            let history = observation.history(&nodes, dispatcher, now);
+            message = history.and_then(|history| content(&history).ok());
         }
-        let Ok(mut message) = message.or_else(|()| content(&nodes)) else {
+        let Some(mut message) = message.or_else(|| content(&nodes).ok()) else {
             // RFC 7641, section 4.2.
             return self.end(index, ResponseType::NotAcceptable, context);
         };
         let Some(link) = &observation.link else {
             return;
         };
-        let confirm = !observation.stored.is_empty()
-            || link.confirmed_at.saturating_add(confirm_every) <= now;
+        let owed = !observation.known || !observation.stored.is_empty();
+        let confirm = owed || link.confirm_at(&self.limits) <= now;
         let observer = link.observer.clone();
-        let (max_period, has_times) = (observation.periods.max, observation.has_times());
+        let max_period = observation.periods.max;
         message.header.set_type(if confirm {
             MessageType::Confirmable
         } else {
@@ -664,18 +793,15 @@ impl Observations {
                 return;
             }
         };
-        if confirm && store && has_times {
-            self.store(index, now, nodes.clone());
-        }
-        self.note(index, nodes, context);
+        let number = self.note(index, nodes, !confirm, context);
         let link = self.list.get_mut(index).and_then(|o| o.link.as_mut());
-        if let Some(link) = link {
+        if let Some((link, number)) = link.zip(number) {
             if link.recent.len() >= MAX_RECENT {
                 link.recent.pop_front();
             }
             link.recent.push_back(id);
             link.unconfirmed = !confirm;
-            link.outstanding = Some(Sent::new(now, Some((id, confirm))));
+            link.sent = Sent::new(now, number, Some((id, confirm)));
         }
     }
 
@@ -693,12 +819,16 @@ impl Observations {
 
     /// Ends an observation, and tells the server why (RFC 7641, section 4.2).
     fn end(&mut self, index: usize, code: ResponseType, context: &mut Context<'_>) {
-        let observation = self.list.remove(index);
-        if let Some(link) = observation.link {
+        let mut observation = self.list.remove(index);
+        let observer = observation.link.as_ref().map(|link| link.observer.clone());
+        self.adrift.extend(observation.unlink());
+        if let Some(observer) = observer {
             // If it cannot be sent, the server gets no more notifications and that is all.
             let mut last = dispatch::response(code);
             last.header.set_type(MessageType::Confirmable);
-            let _ = context.transfers.notify(&link.observer, last);
+            if let Ok(id) = context.transfers.notify(&observer, last) {
+                self.adrift.push((id, context.now));
+            }
             let ended = Event::ObservationEnded(observation.path);
             context.events.push_back(ended);
         }
@@ -711,11 +841,16 @@ impl Observation {
     }
 
     fn waits_for(&self, id: u16) -> bool {
-        let sent = self
-            .link
+        self.link
             .as_ref()
-            .and_then(|link| link.outstanding.as_ref());
-        sent.is_some_and(|sent| sent.id == Some(id))
+            .is_some_and(|link| link.sent.id == Some(id))
+    }
+
+    /// Ends the server's side of it. Returns the message that is still to be acknowledged, and when
+    /// that was sent.
+    fn unlink(&mut self) -> Option<(u16, Duration)> {
+        let sent = self.link.take()?.sent;
+        sent.id.map(|id| (id, sent.at))
     }
 
     /// Whether the format can say when a value was so. A value that cannot say it is old is no
@@ -731,25 +866,30 @@ impl Observation {
     }
 
     /// When the conditions for a notification are met (LwM2M Core 1.1, section 5.1.2).
-    fn report_at(&self, limits: &Limits) -> Option<Duration> {
-        let owed = self.owed.map(|_| self.periods.min);
-        let unconfirmed = self.link.as_ref().filter(|link| link.unconfirmed);
-        let confirm = unconfirmed.map(|link| {
-            let every = limits.confirm_every.min(LONGEST_UNCONFIRMED);
-            link.confirmed_at.saturating_add(every)
-        });
-        let periods = [owed, self.periods.max].into_iter().flatten().min();
-        let report = periods.map(|period| self.at.saturating_add(period));
-        [report, confirm].into_iter().flatten().min()
+    fn report_at(&self) -> Option<Duration> {
+        let change = self.change.map(|_| self.periods.min);
+        let period = earliest([change, self.periods.max])?;
+        Some(self.last.at.saturating_add(period))
+    }
+
+    /// When to tell the server again what it may not have got. `None` when it has all, or that is
+    /// on its way.
+    fn repeat_at(&self, limits: &Limits) -> Option<Duration> {
+        let link = self.link.as_ref().filter(|link| link.sent.id.is_none())?;
+        // This is a notification too (LwM2M Core 1.1, table 5.1.2.-2).
+        let allowed = link.sent.at.saturating_add(self.periods.least_min);
+        if !self.known || !self.stored.is_empty() {
+            Some(allowed)
+        } else {
+            let confirm = link.unconfirmed.then(|| link.confirm_at(limits))?;
+            Some(allowed.max(confirm))
+        }
     }
 
     /// When to look whether something has changed.
     fn look_at(&self) -> Option<Duration> {
         let told = self.told.then_some(self.periods.min_evaluation);
-        let wait = [told, self.periods.max_evaluation]
-            .into_iter()
-            .flatten()
-            .min()?;
+        let wait = earliest([told, self.periods.max_evaluation])?;
         Some(self.looked_at.saturating_add(wait))
     }
 
@@ -763,54 +903,81 @@ impl Observation {
         }
         let changed = new.iter().enumerate().filter_map(|(index, node)| {
             let attributes = dispatcher.applying(&node.path);
-            let changed = at(&self.nodes, index, node.path)
+            let changed = at(&self.last.nodes, index, node.path)
                 .is_none_or(|old| is_reported(old, &node.value, &attributes));
             changed.then_some((node.path, attributes))
         });
-        let gone = self.nodes.iter().enumerate().filter_map(|(index, node)| {
-            let gone = at(new, index, node.path).is_none();
-            gone.then(|| (node.path, dispatcher.applying(&node.path)))
-        });
+        let gone = self
+            .last
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                let gone = at(new, index, node.path).is_none();
+                gone.then(|| (node.path, dispatcher.applying(&node.path)))
+            });
         let first = changed
             .chain(gone)
             .map(|(path, attributes)| (min_period(&attributes, defaults), path))
             .min();
         if let Some((period, path)) = first
-            && (self.owed.is_none() || period < self.periods.min)
+            && (self.change.is_none() || period < self.periods.min)
         {
-            self.owed = Some(path);
+            self.change = Some(path);
             self.periods.min = period;
         }
     }
 
     /// Takes the periods from the attributes as they are now.
     fn take_periods(&mut self, dispatcher: &Dispatcher, defaults: Defaults) {
-        let owed = self.owed.map(|path| dispatcher.applying(&path));
-        let owed = owed.map(|attributes| min_period(&attributes, defaults));
+        let change = self.change.map(|path| dispatcher.applying(&path));
+        let change = change.map(|attributes| min_period(&attributes, defaults));
         self.periods = Periods {
-            min: owed.unwrap_or_default(),
-            ..Periods::of(self.path, &self.nodes, dispatcher, defaults)
+            min: change.unwrap_or_default(),
+            ..Periods::of(self.path, &self.last.nodes, dispatcher, defaults)
         };
     }
 
-    /// The values stored, each with how long ago it was so, and then those of now.
-    fn with_stored(&self, nodes: &[Node], now: Duration) -> Vec<Node> {
+    fn can_hold(&self, nodes: &[Node], dispatcher: &Dispatcher) -> bool {
+        (dispatcher.content(self.path, self.format, nodes)).is_ok()
+    }
+
+    /// The reports that the server is not known to have, each with how long ago it was so, and then
+    /// these values, of now. `None` when there are no such reports.
+    fn history(&self, nodes: &[Node], dispatcher: &Dispatcher, now: Duration) -> Option<Vec<Node>> {
+        let last = Some(&self.last).filter(|last| {
+            // Those stored were checked.
+            !self.known && self.can_hold(&last.nodes, dispatcher)
+        });
+        let reports: Vec<_> = self.stored.iter().chain(last).collect();
         // In whole 256ths of a second, which a float has exactly and in 8 decimals. Leshan refuses
         // a time with more than 9. No two are of the same time, which would make them two values of
         // one resource at once.
-        let mut times: Vec<u128> = Vec::with_capacity(self.stored.len());
-        for (at, _) in self.stored.iter().rev() {
-            let ago = now.saturating_sub(*at).as_nanos() * 256 / 1_000_000_000;
+        let mut times: Vec<u128> = Vec::with_capacity(reports.len());
+        for report in reports.iter().rev() {
+            let ago = now.saturating_sub(report.at).as_nanos() * 256 / 1_000_000_000;
             let later = times.last().copied().unwrap_or(0);
             times.push(ago.max(later + 1));
         }
-        let stored = self.stored.iter().zip(times.into_iter().rev());
-        let stored = stored.flat_map(|((_, nodes), ago)| {
+        let timed = reports.iter().zip(times.into_iter().rev());
+        let timed = timed.flat_map(|(report, ago)| {
             let time = -(ago as f64) / 256.0;
-            nodes.iter().map(move |node| node.clone().with_time(time))
+            (report.nodes.iter()).map(move |node| node.clone().with_time(time))
         });
-        stored.chain(nodes.iter().cloned()).collect()
+        (!reports.is_empty()).then(|| timed.chain(nodes.iter().cloned()).collect())
     }
+}
+
+impl Link {
+    /// When the next notification has to be confirmable (RFC 7641, section 4.5).
+    fn confirm_at(&self, limits: &Limits) -> Duration {
+        let every = limits.confirm_every.min(LONGEST_UNCONFIRMED);
+        self.confirmed_at.saturating_add(every)
+    }
+}
+
+fn earliest<const N: usize>(times: [Option<Duration>; N]) -> Option<Duration> {
+    times.into_iter().flatten().min()
 }
 
 fn min_period(attributes: &Attributes, defaults: Defaults) -> Duration {
