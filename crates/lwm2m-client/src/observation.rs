@@ -133,6 +133,8 @@ pub(crate) struct Sent {
     /// Whether there is no more of it to fetch, or it does not matter: one that is not confirmable
     /// may be lost as well.
     whole: bool,
+    /// Whether to say so once the server has it.
+    is_awaited: bool,
     /// Until when nothing more is sent, once it is acknowledged.
     until: Duration,
 }
@@ -148,6 +150,7 @@ impl Sent {
             has_history: false,
             id: message.and_then(|(id, confirmable)| confirmable.then_some(id)),
             whole: !large || spaced,
+            is_awaited: !spaced && (message.is_some() || large),
             until: at.saturating_add(if spaced { SPACING } else { Duration::ZERO }),
         }
     }
@@ -940,9 +943,9 @@ impl Observation {
         } = link.sent;
         self.stored
             .retain(|stored| stored.number > report || !has_history);
-        // One that is not confirmable counts as known when it is sent.
-        if !self.known || self.last.number > report {
-            self.known |= self.last.number <= report;
+        self.known |= self.last.number <= report;
+        // Once for each message.
+        if mem::take(&mut link.sent.is_awaited) {
             let path = self.path;
             events.push_back(Event::Notified { path, at });
         }

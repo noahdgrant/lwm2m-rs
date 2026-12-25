@@ -33,6 +33,10 @@ async fn lwm2m(stack: Stack<'static>, server: IpEndpoint, random: fn(&mut [u8]))
 }
 ```
 
+When a value changes, say so with `client.values_changed(path)`. Without that, a server that observes it is notified only when an attribute, such as `pmax`, has the client look. `client.send_values` sends values that the server did not ask for.
+
+At most 16 events wait for `next_event`, and then each new one takes the place of the oldest. There is one for each notification that the server has, so take them all the time, as above.
+
 There is an [example for an STM32 Nucleo board](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/stm32-nucleo), which says how much flash and RAM it takes. It builds, but neither it nor this crate has been run on a microcontroller yet. The tests run on a computer.
 
 There is no DTLS and no bootstrap in this crate yet. So everything is sent in the clear, and anyone on the network can read and forge it.
