@@ -22,6 +22,9 @@ pub(super) struct Uploads {
     known: Vec<Upload>,
     /// The resources of those that ended when there was no object at hand to be told.
     lost: Vec<Place>,
+    /// The instances that may have changed with no event that says so, for the clients of other
+    /// servers. Each is there once, so there is no more than the objects have.
+    changed: Vec<Path>,
 }
 
 /// A value that comes in pieces.
@@ -43,7 +46,7 @@ impl<R: Random> Client<R> {
         objects: &mut dyn Objects,
         now: Duration,
     ) {
-        // The same server may begin again with this one.
+        // Any server may begin again with this one.
         self.end_lost_uploads(objects);
         let dispatcher = &self.dispatcher;
         self.transfers.receive_as(datagram, now, |request| {
@@ -138,7 +141,7 @@ impl<R: Random> Client<R> {
                 );
                 if offset == 0 {
                     // What is beside it may say that a value is on its way.
-                    self.changed(Path::Instance(place.0, place.1));
+                    self.changed_beside(place);
                 }
             }
             Event::PiecesEnded(transfer) => {
@@ -152,7 +155,8 @@ impl<R: Random> Client<R> {
         }
     }
 
-    /// Notes that the values on their way do not come any more, for when the connection ends.
+    /// Notes that the values on their way do not come any more, for when the connection or the
+    /// registration ends. What the server still sends of them is refused.
     pub(super) fn lose_uploads(&mut self) {
         for upload in self.uploads.known.drain(..) {
             if self.transfers.is_receiving(upload.transfer) {
@@ -181,6 +185,19 @@ impl<R: Random> Client<R> {
             }
             index += 1;
         }
-        self.changed(Path::Instance(object, instance));
+        self.changed_beside((object, instance, resource));
+    }
+
+    fn changed_beside(&mut self, (object, instance, _): Place) {
+        let path = Path::Instance(object, instance);
+        self.changed(path);
+        if !self.uploads.changed.contains(&path) {
+            self.uploads.changed.push(path);
+        }
+    }
+
+    /// Takes what the clients of other servers are to be told of.
+    pub(super) fn take_changed_beside(&mut self) -> Vec<Path> {
+        mem::take(&mut self.uploads.changed)
     }
 }

@@ -27,10 +27,11 @@
 //! SenML, it has to fit in the largest Write that the client takes
 //! ([`max_request_body`](lwm2m_core::blockwise::Params::max_request_body)), and then it is one piece.
 //!
-//! - When the server stops half-way, or the connection to it ends, the result is
-//!   [`Failure::ConnectionLost`]. The client waits
-//!   [`idle_timeout`](lwm2m_core::blockwise::Params::idle_timeout) for the next block, which is 247
-//!   seconds by default. The server has to send the package from the start again.
+//! - When the server stops half-way, or the connection to it or the registration ends, or the
+//!   [client is closed](crate::Client::close), the result is [`Failure::ConnectionLost`]. The
+//!   client waits [`idle_timeout`](lwm2m_core::blockwise::Params::idle_timeout) for the next block,
+//!   which is 247 seconds by default. The server has to send the package from the start again, and
+//!   any other may send one.
 //! - When the server begins again, so does the object: the next piece has the offset 0.
 //! - A block that is not the next is refused with 4.08 (Request Entity Incomplete), and changes
 //!   nothing. So the pieces are always in order, with none left out or there twice.
@@ -51,12 +52,22 @@
 //!
 //! With `embassy-boot` that is a task with the `FirmwareUpdater`. The
 //! [`alignment`](Firmware::alignment) is the `WRITE_SIZE` of the flash, and the task fills up the
-//! last piece to that. For a piece with the offset 0 it first calls `prepare_update`, which erases
-//! what is left of another package. Then it writes each piece with `write_firmware`, and installs
-//! with `mark_updated` and a restart. The new firmware calls `mark_booted` when it works, and makes the
-//! object with [`UpdateResult::Success`]. There is a
+//! last piece to that. It writes each piece with `write_firmware`, which erases a sector before it
+//! writes to it. As the `FirmwareUpdater` remembers which one that was, the task makes a new one for
+//! a piece with the offset 0. It installs as below, and restarts. The new firmware calls
+//! `mark_booted` when it works, and makes the object with [`UpdateResult::Success`].
+//!
+//! Most should have `embassy-boot` check the signature too, with its feature `ed25519-dalek` or
+//! `ed25519-salty`. Then the task installs with `verify_and_mark_updated`, which takes the public
+//! key, the signature and the length of the firmware, and has the bootloader take it only when the
+//! signature is right. When it is not, the result is [`Failure::IntegrityCheckFailed`]. The
+//! signature can be the last 64 bytes of the package, which are then no part of that length. Without
+//! those features there is only `mark_updated`, which checks nothing, and with them it does not
+//! exist.
+//!
+//! There is a
 //! [test](https://github.com/noahdgrant/lwm2m-rs/blob/main/crates/lwm2m-embassy/tests/firmware.rs)
-//! that does this but for the restart.
+//! that does this but for the signature and the restart.
 //!
 //! # Install, and after a restart
 //!
@@ -187,7 +198,7 @@ pub trait Firmware {
     /// Of the last piece it is done when the package is whole and may be installed: when it was
     /// stored safely, and its signature is right. [`Failure::NoSpace`] can be told from the first,
     /// if the server says how large the package is ([`Piece::size`]). Do not take that for true: a
-    /// server can send more.
+    /// server can send more, or end sooner.
     fn store(&mut self, piece: Piece, work: Work) -> Progress;
 
     /// Of how many bytes a piece has to be a multiple, such as what the flash can write at once.
@@ -363,6 +374,8 @@ struct Pending {
 /// A package that a server writes.
 struct Push {
     server: u16,
+    /// Whether it comes in several messages, of which the last ones may not come.
+    in_pieces: bool,
     /// How many bytes came.
     received: usize,
     /// The last of them, which are too few to be stored.
@@ -470,7 +483,8 @@ impl<F: Firmware> FirmwareUpdate<F> {
     /// When it returns a ticket, the server waits: give both to
     /// [`Client::answer`](crate::Client::answer). When it does not, call
     /// [`Client::values_changed`](crate::Client::values_changed) with `/5/0`, for the servers that
-    /// observe the state. Work that the object does not wait for any more changes nothing.
+    /// observe the state. With more than one server call that in both cases, as the one that waited
+    /// may be gone. Work that the object does not wait for any more changes nothing.
     ///
     /// An install that fails leaves the package where it is, so that the server can try again, and
     /// the result is [`Failure::UpdateFailed`]. Only with [`Failure::IntegrityCheckFailed`] is it
@@ -599,7 +613,12 @@ impl<F: Firmware> FirmwareUpdate<F> {
         }
     }
 
-    fn receive(&mut self, mut piece: Piece, request: &mut Request) -> Result<(), Error> {
+    fn receive(
+        &mut self,
+        mut piece: Piece,
+        in_pieces: bool,
+        request: &mut Request,
+    ) -> Result<(), Error> {
         let server = request.server();
         if piece.offset == 0 && self.push.is_none() {
             if !self.takes_push {
@@ -615,6 +634,7 @@ impl<F: Firmware> FirmwareUpdate<F> {
             self.uri.clear();
             self.push = Some(Push {
                 server,
+                in_pieces,
                 received: 0,
                 left: Vec::new(),
             });
@@ -748,7 +768,7 @@ impl<F: Firmware> Object for FirmwareUpdate<F> {
                     bytes,
                     is_last: true,
                 };
-                self.receive(piece, request)
+                self.receive(piece, false, request)
             }
             (PACKAGE_URI, Contents::Single(Value::String(uri))) if uri.is_empty() => self.cancel(),
             (PACKAGE_URI, Contents::Single(Value::String(uri))) => self.pull(uri),
@@ -763,11 +783,12 @@ impl<F: Firmware> Object for FirmwareUpdate<F> {
         piece: Piece,
         request: &mut Request,
     ) -> Result<(), Error> {
-        self.receive(piece, request)
+        self.receive(piece, true, request)
     }
 
     fn write_ended(&mut self, _instance: u16, _resource: u16, server: u16) {
-        if self.push.as_ref().is_some_and(|push| push.server == server) {
+        let is_of = |push: &Push| push.in_pieces && push.server == server;
+        if self.push.as_ref().is_some_and(is_of) {
             self.abandon(UpdateResult::Failed(Failure::ConnectionLost));
         }
     }

@@ -506,6 +506,91 @@ fn a_transfer_ends_in_the_moment_that_the_registration_does() {
     assert_eq!(objects.2.firmware.discards, 1);
 }
 
+/// Answers the request that the client sends next.
+fn respond(peer: &mut Peer, code: ResponseType, objects: &mut dyn Objects, now: Duration) {
+    let request = peer.sent(now).expect("a request");
+    let mut response = Packet::new();
+    response.header.set_type(MessageType::Acknowledgement);
+    response.header.message_id = request.header.message_id;
+    response.header.code = MessageClass::Response(code);
+    response.set_token(request.get_token().to_vec());
+    let datagram = response.to_bytes().unwrap();
+    peer.client.receive(&datagram, objects, now);
+}
+
+#[test]
+fn a_transfer_ends_with_a_registration_that_the_server_has_lost() {
+    let mut objects = objects();
+    let mut peer = Peer::new(&mut objects);
+    let image = image(500);
+    peer.code(block(&image, OPAQUE, 0), &mut objects);
+    peer.client.update(NOW);
+    respond(&mut peer, ResponseType::NotFound, &mut objects, NOW);
+    let lost = UpdateResult::Failed(Failure::ConnectionLost);
+    assert_eq!(objects.2.state(), State::Idle);
+    assert_eq!(objects.2.result(), lost);
+    assert_eq!(objects.2.firmware.discards, 1);
+    peer.events();
+    peer.accept_registration(&mut objects);
+    // It does not go on where it was.
+    assert_eq!(peer.code(block(&image, OPAQUE, 1), &mut objects), "4.08");
+    peer.push(&image, OPAQUE, &mut objects);
+    assert_eq!(objects.2.state(), State::Downloaded);
+}
+
+#[test]
+fn a_transfer_ends_with_its_client_and_another_begins_at_once() {
+    let mut objects = objects();
+    let mut first = Peer::new(&mut objects);
+    let image = image(500);
+    first.code(block(&image, OPAQUE, 0), &mut objects);
+    first.client.close(&mut objects);
+    assert_eq!(objects.2.state(), State::Idle);
+    assert_eq!(
+        objects.2.result(),
+        UpdateResult::Failed(Failure::ConnectionLost)
+    );
+    let mut second = Peer::new(&mut objects);
+    second.push(&image, OPAQUE, &mut objects);
+    // The package is whole, so there is nothing more to lose.
+    second.client.close(&mut objects);
+    assert_eq!(objects.2.state(), State::Downloaded);
+}
+
+#[test]
+fn a_piece_that_is_being_stored_when_its_client_goes_away_is_waited_for() {
+    let mut objects = objects();
+    let mut first = Peer::new(&mut objects);
+    let image = image(500);
+    objects.2.firmware.next = Some(Progress::Later);
+    first.begin(block(&image, OPAQUE, 0), &mut objects);
+    first.client.close(&mut objects);
+    assert_eq!(objects.2.state(), State::Idle);
+    let mut second = Peer::new(&mut objects);
+    assert_eq!(second.code(block(&image, OPAQUE, 0), &mut objects), "5.03");
+    second.finish(Ok(()), &mut objects);
+    second.push(&image, OPAQUE, &mut objects);
+    assert_eq!(objects.2.firmware.stored, image);
+}
+
+#[test]
+fn a_transfer_that_ends_leaves_a_package_of_one_message_alone() {
+    let mut objects = objects();
+    let mut peer = Peer::new(&mut objects);
+    peer.code(block(&image(500), OPAQUE, 0), &mut objects);
+    // Another server cancels it, and this one writes a small package, which takes a while to store.
+    let mut other = Peer::new(&mut objects);
+    other.code(put("/5/0/0", OPAQUE, &[]), &mut objects);
+    objects.2.firmware.next = Some(Progress::Later);
+    peer.begin(put("/5/0/0", OPAQUE, &[7; 10]), &mut objects);
+    peer.client.disconnected(NOW);
+    peer.client.handle_timeout(&mut objects, NOW);
+    assert_eq!(objects.2.state(), State::Downloading);
+    peer.finish(Ok(()), &mut objects);
+    assert_eq!(objects.2.state(), State::Downloaded);
+    assert_eq!(objects.2.firmware.stored, [7; 10]);
+}
+
 #[test]
 fn a_whole_package_outlives_its_connection() {
     let mut objects = objects();
@@ -690,6 +775,22 @@ fn an_install_that_fails_leaves_the_package_unless_it_is_broken() {
         assert_eq!(peer.state(&mut objects), state);
         assert_eq!(objects.2.firmware.discards, discards);
     }
+}
+
+#[test]
+fn an_update_that_is_tried_again_has_no_result_until_it_is_over() {
+    let mut objects = objects();
+    let mut peer = Peer::new(&mut objects);
+    peer.push(&image(100), OPAQUE, &mut objects);
+    objects.2.firmware.next = Some(Progress::Failed(Failure::UpdateFailed));
+    peer.update(&mut objects);
+    assert_eq!(peer.state(&mut objects), is("2", "8"));
+    objects.2.firmware.next = Some(Progress::Later);
+    assert_eq!(peer.update(&mut objects), "2.04");
+    assert_eq!(peer.state(&mut objects), is("3", "0"));
+    peer.finish(Ok(()), &mut objects);
+    assert_eq!(peer.state(&mut objects), is("0", "1"));
+    assert_eq!(objects.2.firmware.installs, 2);
 }
 
 #[test]
@@ -921,6 +1022,26 @@ fn a_server_that_observes_the_state_is_told_of_each_change() {
     assert_eq!(told(&mut peer, &mut objects), "1");
     peer.finish(Ok(()), &mut objects);
     assert_eq!(told(&mut peer, &mut objects), "2");
+
+    // Also of what no request of the server has changed.
+    peer.give(put("/5/0/0", OPAQUE, &[]), &mut objects);
+    assert_eq!(told(&mut peer, &mut objects), "0");
+    peer.give(block(&body, OPAQUE, 0), &mut objects);
+    assert_eq!(told(&mut peer, &mut objects), "1");
+    let idle = NOW + Config::default().transfers.idle_timeout;
+    let mut now = NOW;
+    while objects.2.state() == State::Downloading {
+        now = peer.client.poll_timeout().expect("a timeout").max(now);
+        assert!(now <= idle, "{now:?}");
+        peer.client.handle_timeout(&mut objects, now);
+        if now < idle {
+            // The Update of the registration is due before.
+            respond(&mut peer, ResponseType::Changed, &mut objects, now);
+        }
+    }
+    let mut sent = std::iter::from_fn(|| peer.sent(now));
+    let told = sent.find(|packet| packet.get_option(CoapOption::Observe).is_some());
+    assert_eq!(told.expect("a notification").payload, b"0");
 }
 
 #[test]

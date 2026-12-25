@@ -740,9 +740,12 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
         self.tell(|endpoint, objects, now| endpoint.answer(ticket, result, objects, now));
     }
 
-    /// Ends the endpoint, and gives back its objects. The servers are not told.
+    /// Ends the endpoint, and gives back its objects. The servers are not told, but the objects are of
+    /// what does not come any more ([`lwm2m_client::endpoint::Endpoint::close`]).
     pub fn into_objects(self) -> O {
-        self.state.into_inner().objects
+        let mut state = self.state.into_inner();
+        state.endpoint.close(&mut state.objects);
+        state.objects
     }
 
     /// Waits for what happens next. [`instant`](crate::instant) gives the times in it.

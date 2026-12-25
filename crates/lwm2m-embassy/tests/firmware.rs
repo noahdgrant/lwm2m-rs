@@ -3,26 +3,38 @@
 
 mod common;
 
-use std::{cell::RefCell, convert::Infallible, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    convert::Infallible,
+    future::{pending, ready},
+    rc::Rc,
+};
 
-use common::{PORT, Random, SERVER, World, count, now};
+use common::{
+    BOOTSTRAP_PORT, LIFETIME, OtherServer, PORT, Provisioning, Random, SERVER, World, account,
+    count, now,
+};
 use embassy_boot::{FirmwareUpdater, FirmwareUpdaterConfig, State as BootState};
-use embassy_net::IpAddress;
+use embassy_futures::select::select;
+use embassy_net::{IpAddress, Ipv4Address};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::Timer;
 use embedded_storage_async::nor_flash::{ErrorType, NorFlash, ReadNorFlash};
 use lwm2m_client::{
     Event, Piece,
     firmware::{Failure, Firmware, FirmwareUpdate, Progress, State, UpdateResult, Work},
-    objects::{Device, Server},
+    objects::{Credentials, Device, Security, SecurityAccount, Server},
 };
 use lwm2m_core::{
     data::{Node, Value},
     path::Path,
     registration::Register,
 };
-use lwm2m_embassy::{Buffers, Client, default_client_config};
-use lwm2m_server::{Content, Request};
+use lwm2m_embassy::{
+    Buffers, Client, Endpoint, EndpointBuffers, coap_server, default_client_config,
+    default_endpoint_config,
+};
+use lwm2m_server::{Content, Request, bootstrap::Configuration};
 
 const PACKAGE: Path = Path::Resource(5, 0, 0);
 const UPDATE: Path = Path::Resource(5, 0, 2);
@@ -120,32 +132,41 @@ async fn flash(
     package: Flash,
     state: Flash,
 ) {
-    let mut aligned = [0; WORD];
-    let config = FirmwareUpdaterConfig {
-        dfu: package,
-        state,
+    let config = || FirmwareUpdaterConfig {
+        dfu: package.clone(),
+        state: state.clone(),
     };
-    let mut updater = FirmwareUpdater::new(config, &mut aligned);
+    let mut aligned = [0; WORD];
+    let mut updater = FirmwareUpdater::new(config(), &mut aligned);
     updater.mark_booted().await.unwrap();
+    let mut job = jobs.wait().await;
     loop {
-        match jobs.wait().await {
-            Job::Store(mut piece, work) => {
-                if piece.offset == 0 {
-                    updater.prepare_update().await.unwrap();
+        // Each package has its own, which has erased nothing yet.
+        let mut aligned = [0; WORD];
+        let mut updater = FirmwareUpdater::new(config(), &mut aligned);
+        loop {
+            match job {
+                Job::Store(mut piece, work) => {
+                    let padded = piece.bytes.len().next_multiple_of(WORD);
+                    piece.bytes.resize(padded, 0xff);
+                    let written = updater.write_firmware(piece.offset, &piece.bytes).await;
+                    let result = written.map_err(|_| Failure::UpdateFailed);
+                    let answer =
+                        client.with_objects(|(_, _, update)| update.finished(work, result));
+                    match answer {
+                        Some((ticket, answer)) => client.answer(ticket, answer),
+                        None => client.values_changed(Path::Instance(5, 0)),
+                    }
                 }
-                let padded = piece.bytes.len().next_multiple_of(WORD);
-                piece.bytes.resize(padded, 0xff);
-                let written = updater.write_firmware(piece.offset, &piece.bytes).await;
-                let result = written.map_err(|_| Failure::UpdateFailed);
-                let answer = client.with_objects(|(_, _, update)| update.finished(work, result));
-                match answer {
-                    Some((ticket, answer)) => client.answer(ticket, answer),
-                    None => client.values_changed(Path::Instance(5, 0)),
+                Job::Install(_work) => {
+                    // With a signature, it is `verify_and_mark_updated` here.
+                    updater.mark_updated().await.unwrap();
+                    // A device deregisters and restarts here.
                 }
             }
-            Job::Install(_work) => {
-                updater.mark_updated().await.unwrap();
-                // A device deregisters and restarts here.
+            job = jobs.wait().await;
+            if matches!(&job, Job::Store(piece, _) if piece.offset == 0) {
+                break;
             }
         }
     }
@@ -279,4 +300,180 @@ fn a_package_that_is_too_large_is_refused() {
     assert!(refused.is_err(), "{refused:?}");
     let failed = UpdateResult::Failed(Failure::NoSpace);
     assert_eq!(device.state(), (State::Idle, failed));
+}
+
+/// Forgets what it is given. The first server that writes hears nothing any more after its second
+/// piece.
+struct Cut {
+    deaf: Option<Rc<Cell<bool>>>,
+    stored: usize,
+}
+
+impl Firmware for Cut {
+    fn store(&mut self, piece: Piece, _work: Work) -> Progress {
+        if piece.offset > 0
+            && let Some(deaf) = self.deaf.take()
+        {
+            deaf.set(true);
+        }
+        self.stored = piece.offset + piece.bytes.len();
+        Progress::Done
+    }
+
+    fn install(&mut self, _work: Work) -> Progress {
+        Progress::Done
+    }
+}
+
+const LOST: (State, UpdateResult) = (State::Idle, UpdateResult::Failed(Failure::ConnectionLost));
+
+fn state(update: &FirmwareUpdate<Cut>) -> (State, UpdateResult) {
+    (update.state(), update.result())
+}
+
+fn cut(server: &OtherServer) -> FirmwareUpdate<Cut> {
+    FirmwareUpdate::new(Cut {
+        deaf: Some(Rc::clone(&server.deaf)),
+        stored: 0,
+    })
+}
+
+fn begin_push(server: &OtherServer, image: &[u8]) {
+    let device = server.registration().unwrap().id;
+    let node = Node::new(PACKAGE, Value::Opaque(image.into()));
+    let request = Request::write(PACKAGE, vec![node]);
+    let mut requests = server.server.borrow_mut();
+    requests.send(&device, &request, now()).unwrap();
+    server.poke.signal(());
+}
+
+/// A world without a client, and its server.
+fn world() -> (World, OtherServer) {
+    let mut world = World::new();
+    world.stop_client();
+    let server = OtherServer {
+        server: Rc::clone(&world.server),
+        deaf: Rc::clone(&world.deaf),
+        poke: Rc::clone(&world.poke),
+    };
+    (world, server)
+}
+
+type Several = (Security, Server, Device, FirmwareUpdate<Cut>);
+
+/// Runs an endpoint until the signal, and then gives its objects.
+#[expect(clippy::type_complexity)]
+fn run_endpoint(
+    world: &mut World,
+    objects: Several,
+) -> (
+    Rc<Endpoint<Several, Random, 3>>,
+    Rc<Signal<NoopRawMutex, ()>>,
+    Rc<RefCell<Option<Several>>>,
+) {
+    let parameters = Register::new("device", LIFETIME);
+    let config = default_endpoint_config();
+    let endpoint = Endpoint::new(parameters, objects, config, count as Random);
+    let endpoint = Rc::new(endpoint.unwrap());
+    let (stop, objects) = (Rc::new(Signal::new()), Rc::new(RefCell::new(None)));
+    let (runs, stack) = (Rc::clone(&endpoint), world.device);
+    let (stops, to) = (Rc::clone(&stop), Rc::clone(&objects));
+    world.spawn(async move {
+        let mut buffers = EndpointBuffers::<3>::new();
+        let address = |objects: &Several, instance: u16| {
+            let (host, port) = coap_server(objects.0.accounts.get(&instance)?)?;
+            Some((host.parse::<Ipv4Address>().unwrap(), port).into())
+        };
+        let store = |_: &_, _: &_, _| ready(Ok::<_, ()>(()));
+        select(runs.run(stack, &mut buffers, address, store), stops.wait()).await;
+        let endpoint = Rc::try_unwrap(runs).ok().expect("the only one");
+        to.replace(Some(endpoint.into_objects()));
+        // Another wake of the task may be on its way.
+        pending::<()>().await;
+    });
+    (endpoint, stop, objects)
+}
+
+#[test]
+fn a_push_ends_when_a_bootstrap_takes_its_server_away_or_the_endpoint_ends() {
+    let (mut world, first) = world();
+    let second = OtherServer::start(&mut world, PORT + 1);
+    let _provisioning = Provisioning::start(&mut world, || {
+        let configuration = Configuration::new().delete(Path::Root);
+        Ok(configuration.server(&account(2, PORT + 1)))
+    });
+    let uri = |port| format!("coap://{SERVER}:{port}");
+    let bootstrap = SecurityAccount::bootstrap(uri(BOOTSTRAP_PORT), Credentials::None);
+    let mut accounts = Security::new(bootstrap);
+    let account = SecurityAccount::server(1, uri(PORT), Credentials::None);
+    accounts.accounts.insert(1, account);
+    let objects = (
+        accounts,
+        Server::new(1, LIFETIME),
+        Device::default(),
+        cut(&first),
+    );
+    let (endpoint, stop, objects) = run_endpoint(&mut world, objects);
+    endpoint.start().unwrap();
+    world.until(1, |_| endpoint.is_registered(1));
+
+    let image = image(20_000);
+    begin_push(&first, &image);
+    world.until(1, |_| first.deaf.get());
+    let is_loading = (State::Downloading, UpdateResult::Initial);
+    let of_endpoint = || endpoint.with_objects(|objects| state(&objects.3));
+    assert_eq!(of_endpoint(), is_loading);
+    endpoint.bootstrap().unwrap();
+    world.until(5, |_| endpoint.is_registered(2));
+    assert_eq!(of_endpoint(), LOST);
+
+    // The next push, by another server, does not wait.
+    begin_push(&second, &image);
+    world.until(1, |_| of_endpoint().0 == State::Downloaded);
+    assert_eq!(
+        endpoint.with_objects(|objects| objects.3.firmware.stored),
+        20_000
+    );
+
+    // One more, and the endpoint ends in the middle of it.
+    begin_push(&second, &[]);
+    world.until(1, |_| of_endpoint().0 == State::Idle);
+    let deaf = Rc::clone(&second.deaf);
+    endpoint.with_objects(|objects| objects.3.firmware.deaf = Some(deaf));
+    begin_push(&second, &image);
+    world.until(1, |_| second.deaf.get());
+    assert_eq!(of_endpoint(), is_loading);
+    drop(endpoint);
+    stop.signal(());
+    world.until(1, |_| objects.borrow().is_some());
+    assert_eq!(state(&objects.take().unwrap().3), LOST);
+}
+
+#[test]
+fn a_push_ends_with_its_client() {
+    let (mut world, server) = world();
+    let objects = (Server::new(1, LIFETIME), Device::default(), cut(&server));
+    let ended = Rc::new(RefCell::new(None));
+    let (to, deaf) = (Rc::clone(&ended), Rc::clone(&server.deaf));
+    let stop = Rc::new(Signal::<NoopRawMutex, ()>::new());
+    let (stops, stack) = (Rc::clone(&stop), world.device);
+    world.spawn(async move {
+        let parameters = Register::new("device", LIFETIME);
+        let config = default_client_config();
+        let client = Client::new(parameters, objects, config, count as Random).unwrap();
+        client.register();
+        let mut buffers = Buffers::<1280>::new();
+        let run = client.run(stack, (SERVER, PORT), &mut buffers);
+        select(run, stops.wait()).await;
+        let before = client.with_objects(|objects| state(&objects.2));
+        to.replace(Some((before, state(&client.into_objects().2))));
+        pending::<()>().await;
+    });
+    world.until(1, |_| server.registration().is_some());
+    begin_push(&server, &image(20_000));
+    world.until(1, |_| deaf.get());
+    stop.signal(());
+    world.until(1, |_| ended.borrow().is_some());
+    let is_loading = (State::Downloading, UpdateResult::Initial);
+    assert_eq!(ended.take(), Some((is_loading, LOST)));
 }

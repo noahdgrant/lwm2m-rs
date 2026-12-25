@@ -554,7 +554,10 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
             tokio::select! {
                 command = self.commands.recv() => match command {
                     Some(command) => self.handle(command),
-                    None => return self.objects,
+                    None => {
+                        self.client.close(&mut self.objects);
+                        return self.objects;
+                    }
                 },
                 incoming = self.link.next(&mut buffer) => {
                     let now = self.clock.now();

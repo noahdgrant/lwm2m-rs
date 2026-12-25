@@ -452,6 +452,7 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                             let stored = stored(&mut self.storing).await;
                             self.finish_store(stored);
                         }
+                        self.endpoint.close(&mut self.objects);
                         return self.objects;
                     }
                 },

@@ -3,6 +3,9 @@
 //!
 //! The application takes its time to store what a bootstrap changes, and may fail to.
 //!
+//! The servers also write a value in pieces, which only one of them can at a time. When one goes away
+//! before the last piece, the object has to be told, or no other could.
+//!
 //! It checks that the device never goes round without a pause, and how many bootstraps there are in
 //! any ten days. That does not follow the rules by which the endpoint has a bootstrap wait longer
 //! and shorter. It is only what must not be exceeded, whatever those rules are.
@@ -15,14 +18,14 @@ use std::{
 };
 
 use lwm2m_client::{
-    Event as ClientEvent,
+    Contents, Definition, Error, Event as ClientEvent, Object, Piece, Request, Resource,
     bootstrap::{self, Inconsistency},
     endpoint::{Config, Endpoint, Event, Peer, Transmit},
     objects::{Credentials, Device, Security, SecurityAccount, Server, ServerInstance},
 };
 use lwm2m_core::{
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
-    data::{DataFormat, Node, Value},
+    data::{DataFormat, Node, Value, ValueType},
     path::Path,
     random::Random,
     registration::Register,
@@ -62,6 +65,9 @@ pub const TARGET: Target = Target {
         "slept",
         "nothing more to do",
         "timeouts",
+        "written in pieces",
+        "pieces that ended",
+        "refused, as another writes",
     ],
 };
 
@@ -92,9 +98,67 @@ impl Random for Shared {
     }
 }
 
+/// An object with a value that comes in pieces, from one server at a time.
+#[derive(Debug, Default)]
+struct Large {
+    /// The instance of the Server object of who writes it, and where the next piece begins.
+    writer: Option<(u16, usize)>,
+    whole: u64,
+    ended: u64,
+    refused: u64,
+}
+
+const LARGE: u16 = 33000;
+
+impl Object for Large {
+    fn definition(&self) -> Definition<'_> {
+        const RESOURCES: &[Resource] = &[Resource::write(0, ValueType::Opaque).in_pieces()];
+        Definition::new(LARGE, RESOURCES)
+    }
+
+    fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+        unreachable!("nothing of it can be read")
+    }
+
+    fn write_piece(
+        &mut self,
+        _instance: u16,
+        _resource: u16,
+        piece: Piece,
+        request: &mut Request,
+    ) -> Result<(), Error> {
+        let server = request.server();
+        match self.writer {
+            Some((writer, next)) if writer == server => assert_eq!(piece.offset, next),
+            Some(_) => {
+                self.refused += 1;
+                return Err(Error::NotAllowed);
+            }
+            None => assert_eq!(piece.offset, 0, "there is none before it"),
+        }
+        self.writer = Some((server, piece.offset + piece.bytes.len()));
+        if piece.is_last {
+            self.writer = None;
+            self.whole += 1;
+        }
+        Ok(())
+    }
+
+    fn write_ended(&mut self, _instance: u16, _resource: u16, server: u16) {
+        // It is also told of one that it has refused.
+        if self
+            .writer
+            .take_if(|(writer, _)| *writer == server)
+            .is_some()
+        {
+            self.ended += 1;
+        }
+    }
+}
+
 struct End {
     endpoint: Endpoint<Shared>,
-    objects: (Security, Server, Device),
+    objects: (Security, Server, Device, Large),
 }
 
 /// How the servers are in a case of more than ten days. Each has its limit for the bootstraps that
@@ -370,7 +434,12 @@ fn run(case: &mut Case) {
     let mut parameters = Register::new("device", 300);
     parameters.queue_mode = rng.percent(40);
 
-    let mut objects = (Security::default(), Server::default(), Device::default());
+    let mut objects = (
+        Security::default(),
+        Server::default(),
+        Device::default(),
+        Large::default(),
+    );
     objects.1.can_bootstrap = style.map_or(rng.percent(70), |style| style == Style::Eager);
     if style.is_some() || rng.percent(85) {
         let account = SecurityAccount::bootstrap(uri(0), Credentials::None);
@@ -445,7 +514,25 @@ fn run(case: &mut Case) {
             }
         }
     }
-    sim.finish(case);
+    if case.rng.percent(80) {
+        sim.finish(case);
+    }
+    let End {
+        endpoint,
+        mut objects,
+    } = sim.device;
+    endpoint.close(&mut objects);
+    let large = objects.3;
+    assert_eq!(large.writer, None, "an object still waits");
+    for (what, times) in [
+        ("written in pieces", large.whole),
+        ("pieces that ended", large.ended),
+        ("refused, as another writes", large.refused),
+    ] {
+        if times > 0 {
+            case.count(what);
+        }
+    }
 }
 
 impl Sim {
@@ -488,7 +575,8 @@ impl Sim {
                 let id = rng.below(5) as u16;
                 self.answers.insert(id, answers(rng));
             }
-            8..12 => self.request(case),
+            8..11 => self.request(case),
+            11 => self.write_block(case),
             12..26 => {
                 // Mostly what is on its way arrives first.
                 if rng.percent(80) {
@@ -671,6 +759,37 @@ impl Sim {
         self.send(case, index, &mut request);
     }
 
+    /// A server writes the next block of the large value, or one that is not the next.
+    fn write_block(&mut self, case: &mut Case) {
+        let rng = &mut case.rng;
+        let connected: Vec<_> = (0..self.peers.len())
+            .filter(|index| self.connected.contains(&self.peers[*index]))
+            .collect();
+        if connected.is_empty() {
+            return;
+        }
+        let mut index = rng.pick(&connected);
+        let writer = self.device.objects.3.writer;
+        let next = writer.map_or(0, |(_, next)| next / 16);
+        if let Some((writer, _)) = writer
+            && rng.percent(70)
+        {
+            // Mostly the one that has begun.
+            let accounts = &self.device.objects.1.accounts;
+            let id = accounts.get(&writer).map(|account| account.short_server_id);
+            let is_writer = |index: &&usize| self.peers[**index].short_server_id() == id;
+            index = *connected.iter().find(is_writer).unwrap_or(&index);
+        }
+        let block = rng.pick(&[0, next, next, next, next, next + 1]) as u16;
+        let more = u16::from(rng.percent(80));
+        let mut request = rng.request(RequestType::Put, Path::Resource(LARGE, 0, 0));
+        request.payload = vec![7; 16];
+        let format = DataFormat::Opaque.content_format();
+        set(&mut request, CoapOption::ContentFormat, format);
+        set(&mut request, CoapOption::Block1, block << 4 | more << 3);
+        self.send(case, index, &mut request);
+    }
+
     fn write(
         &mut self,
         case: &mut Case,
@@ -826,6 +945,16 @@ impl Sim {
         }
         let ids = endpoint.servers().map(|server| server.short_server_id);
         let ids: Vec<_> = ids.collect();
+        if let Some((writer, _)) = self.device.objects.3.writer {
+            let mut servers = endpoint.servers();
+            let server = servers.find(|server| server.server_instance == writer);
+            let server = server.expect("an object waits for a server that is gone");
+            let peers = endpoint.peers().filter_map(|peer| peer.short_server_id());
+            assert!(
+                peers.into_iter().any(|id| id == server.short_server_id),
+                "an object waits for a server without a connection"
+            );
+        }
         let is_registered = |id: &u16| {
             let client = endpoint.client(*id).expect("the client of a server");
             client.is_registered()

@@ -465,7 +465,20 @@ fn run(case: &mut Case) {
     for _ in 0..steps {
         sim.step(case);
     }
-    sim.finish(case);
+    if case.rng.percent(80) {
+        return sim.finish(case);
+    }
+    // The objects go on without it.
+    let End {
+        client,
+        mut objects,
+    } = sim.end;
+    client.close(&mut objects);
+    let mut uploads = objects.2.uploads.values();
+    assert!(
+        uploads.all(|(_, is_whole)| *is_whole),
+        "an object still waits"
+    );
 }
 
 impl Sim {

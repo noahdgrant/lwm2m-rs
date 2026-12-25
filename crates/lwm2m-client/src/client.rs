@@ -928,6 +928,40 @@ impl<R: Random> Client<R> {
         }
     }
 
+    /// Ends the client for good, when the objects go on without it, such as with another client.
+    ///
+    /// The server is not told, for which there is [`deregister`](Self::deregister). The objects are
+    /// told of the values that the server was writing and that do not come any more
+    /// (`Object::write_ended`, with the feature `firmware-update`). Without this, an object could
+    /// wait for them forever, and refuse those of another server meanwhile.
+    pub fn close(mut self, objects: &mut dyn Objects) {
+        self.let_go(objects);
+    }
+
+    /// Tells the objects that this client is done with them. It must not get them again.
+    pub(crate) fn let_go(&mut self, objects: &mut dyn Objects) {
+        self.forget_requests();
+        #[cfg(feature = "firmware-update")]
+        self.end_lost_uploads(objects);
+        #[cfg(not(feature = "firmware-update"))]
+        let _ = objects;
+    }
+
+    /// Tells the objects of the values that were lost, and takes the paths whose values may have
+    /// changed with no event that says so. The clients of other servers do not know of these.
+    pub(crate) fn take_changed(&mut self, objects: &mut dyn Objects) -> Vec<Path> {
+        #[cfg(feature = "firmware-update")]
+        {
+            self.end_lost_uploads(objects);
+            self.take_changed_beside()
+        }
+        #[cfg(not(feature = "firmware-update"))]
+        {
+            let _ = objects;
+            Vec::new()
+        }
+    }
+
     /// Whether the server has accepted a Register, and nothing says it has ended.
     pub fn is_registered(&self) -> bool {
         matches!(self.state, State::Registered(_))
@@ -1121,6 +1155,8 @@ impl<R: Random> Client<R> {
 
     /// Notifies the server of what it is to know now.
     fn report(&mut self, objects: &mut dyn Objects, now: Duration) {
+        #[cfg(feature = "firmware-update")]
+        self.end_lost_uploads(objects);
         if self.observations.is_empty() {
             return;
         }
@@ -1559,7 +1595,7 @@ impl<R: Random> Client<R> {
                     return self.disabled(timeout, now);
                 }
                 self.state = State::Idle;
-                self.waiting.clear();
+                self.forget_requests();
                 self.events.push_back(match expect(ResponseType::Deleted) {
                     // The server has no registration to end.
                     Ok(_)
@@ -1575,9 +1611,7 @@ impl<R: Random> Client<R> {
 
     fn disabled(&mut self, timeout: Duration, now: Duration) {
         let until = now.saturating_add(timeout);
-        #[cfg(feature = "firmware-update")]
-        self.lose_uploads();
-        self.waiting.clear();
+        self.forget_requests();
         self.attempts = Attempts::first();
         // Such as the acknowledgement of the server's answer to the De-register.
         while let Some(datagram) = self.transfers.poll_transmit(now) {
@@ -1595,7 +1629,7 @@ impl<R: Random> Client<R> {
         {
             return self.disabled(timeout, now);
         }
-        self.waiting.clear();
+        self.forget_requests();
         self.state = State::Idle;
         self.events.push_back(Event::DeregisterFailed(failure));
     }
@@ -1650,7 +1684,7 @@ impl<R: Random> Client<R> {
 
     fn send_register(&mut self, leaving: Option<Duration>, now: Duration) {
         // Nothing is answered until the client is registered.
-        self.waiting.clear();
+        self.forget_requests();
         self.observations.suspend();
         self.drop_sending(Failure::Unregistered);
         self.state = State::Registering { leaving };
@@ -1715,13 +1749,18 @@ impl<R: Random> Client<R> {
         }
     }
 
-    /// Forgets the messages of the connection there was.
-    fn drop_connection(&mut self) {
+    /// Forgets what the server has asked and is not done, as it does not wait for that any more.
+    fn forget_requests(&mut self) {
         #[cfg(feature = "firmware-update")]
         self.lose_uploads();
+        self.waiting.clear();
+    }
+
+    /// Forgets the messages of the connection there was.
+    fn drop_connection(&mut self) {
+        self.forget_requests();
         self.transfers = new_transfers(self.params, &mut self.random);
         self.last.clear();
-        self.waiting.clear();
         self.observations.disconnected();
         self.pending = None;
         self.drop_sending(Failure::Disconnected);

@@ -54,11 +54,22 @@ fn count(bytes: &mut [u8]) {
 #[derive(Default)]
 struct Slow {
     ticket: Option<Ticket<Contents>>,
+    /// Which server is writing the value that comes in pieces.
+    writer: Option<u16>,
+    /// The servers whose values did not come to their end.
+    #[cfg(feature = "firmware-update")]
+    ended: Vec<u16>,
 }
 
 const SLOW: Definition<'static> = Definition::new(
     9,
-    &[Resource::read(0, lwm2m_core::data::ValueType::Integer)],
+    &[
+        Resource::read(0, lwm2m_core::data::ValueType::Integer),
+        // Whether there is a writer.
+        Resource::read(1, lwm2m_core::data::ValueType::Boolean),
+        #[cfg(feature = "firmware-update")]
+        Resource::write(2, lwm2m_core::data::ValueType::Opaque).in_pieces(),
+    ],
 );
 
 impl Object for Slow {
@@ -66,9 +77,42 @@ impl Object for Slow {
         SLOW
     }
 
-    fn read(&mut self, _: u16, _: u16, request: &mut Request<Contents>) -> Result<Contents, Error> {
+    fn read(
+        &mut self,
+        _: u16,
+        resource: u16,
+        request: &mut Request<Contents>,
+    ) -> Result<Contents, Error> {
+        if resource == 1 {
+            return Ok(self.writer.is_some().into());
+        }
         self.ticket = Some(request.later()?);
         Err(Error::Later)
+    }
+
+    #[cfg(feature = "firmware-update")]
+    fn write_piece(
+        &mut self,
+        _: u16,
+        _: u16,
+        piece: crate::Piece,
+        request: &mut Request,
+    ) -> Result<(), Error> {
+        let expected = (piece.offset > 0).then_some(request.server());
+        if self.writer != expected {
+            return Err(Error::NotAllowed);
+        }
+        self.writer = (!piece.is_last).then_some(request.server());
+        Ok(())
+    }
+
+    #[cfg(feature = "firmware-update")]
+    fn write_ended(&mut self, _: u16, _: u16, server: u16) {
+        // It is also told of the one that it has refused.
+        if self.writer == Some(server) {
+            self.writer = None;
+            self.ended.push(server);
+        }
     }
 }
 
@@ -87,6 +131,8 @@ struct World {
     log: Vec<(u64, String)>,
     seen: BTreeSet<(Peer, u16)>,
     connected: BTreeMap<Peer, Option<u16>>,
+    /// What the servers got that is no request, by their IDs.
+    answered: Vec<(u16, Packet)>,
     next_id: Cell<u16>,
     events: Vec<Event>,
     /// Whether the test says when the changes of a bootstrap are stored, and those that are not.
@@ -122,6 +168,7 @@ impl World {
             log: Vec::new(),
             seen: BTreeSet::new(),
             connected: BTreeMap::new(),
+            answered: Vec::new(),
             next_id: Cell::new(1000),
             events: Vec::new(),
             stores_later: false,
@@ -241,10 +288,19 @@ impl World {
 
     /// Does what a server does with a message.
     fn serve(&mut self, peer: Peer, packet: &Packet) {
+        let id = self.connected[&peer].unwrap_or(0);
         let MessageClass::Request(method) = packet.header.code else {
+            self.answered.push((id, packet.clone()));
+            if packet.header.get_type() == MessageType::Confirmable {
+                let mut acknowledgement = Packet::new();
+                let header = &mut acknowledgement.header;
+                header.set_type(MessageType::Acknowledgement);
+                header.code = MessageClass::Empty;
+                header.message_id = packet.header.message_id;
+                self.receive(peer, &acknowledgement);
+            }
             return;
         };
-        let id = self.connected[&peer].unwrap_or(0);
         let path = packet.get_option(CoapOption::UriPath).unwrap();
         let path: Vec<_> = path
             .iter()
@@ -1859,7 +1915,188 @@ fn the_device_sleeps_when_all_servers_let_it() {
 }
 
 #[test]
+fn the_device_wakes_for_a_large_write_of_the_bootstrap_server_that_has_stopped() {
+    let mut config = Config::default();
+    config.bootstrap.retry.timer = Duration::from_secs(MINUTE);
+    config.bootstrap.transfers.idle_timeout = Duration::from_secs(50);
+    let mut world = World::with(config);
+    world.answers.insert(0, Nothing);
+    let mut world = world.start();
+    let peer = *world.connected.keys().next().unwrap();
+    let mut request = Packet::new();
+    request.header.message_id = 1;
+    request.header.set_type(MessageType::Confirmable);
+    request.header.code = MessageClass::Request(RequestType::Put);
+    request.add_option(CoapOption::UriPath, "0".into());
+    let format = OptionValueU16(DataFormat::SenmlCbor.content_format());
+    request.add_option_as(CoapOption::ContentFormat, format);
+    // The first 16 bytes, and more to come.
+    request.add_option(CoapOption::Block1, vec![1 << 3]);
+    request.payload = vec![0; 16];
+    world.receive(peer, &request);
+    assert_eq!(world.answer(peer), ResponseType::Continue);
+    // It refuses the request once that is sent again.
+    world.answers.insert(0, BUSY);
+    while world.endpoint.may_sleep().is_none() {
+        world.now = world.endpoint.poll_timeout().unwrap();
+        (world.endpoint).handle_timeout(&mut world.objects, world.now);
+        world.settle();
+    }
+    let until = Some(Duration::from_secs(50));
+    assert_eq!(world.endpoint.may_sleep().unwrap().until, until);
+    assert_eq!(world.endpoint.poll_timeout(), until);
+}
+
+#[test]
 fn a_registration_that_cannot_be_sent_is_an_error_from_the_start() {
     let parameters = Register::new("x".repeat(2000), 300);
     assert!(Endpoint::new(parameters, Config::default(), count).is_err());
+}
+
+/// Values that come in pieces, whose server goes away before the last one.
+#[cfg(feature = "firmware-update")]
+mod pieces {
+    use super::*;
+
+    const VALUE: &str = "/9/0/2";
+
+    /// One where server 1 has begun to write, and server 2 observes whether anybody does.
+    fn writing() -> World {
+        let mut world = World::new()
+            .server(1, Accept, any)
+            .server(2, Accept, any)
+            .start();
+        let mut observe = world.request(RequestType::Get, "/9/0/1");
+        observe.add_option(CoapOption::Observe, Vec::new());
+        world.receive(world.peer(2), &observe);
+        world.settle();
+        assert_eq!(world.write(1, 0), ResponseType::Continue);
+        assert_eq!(world.write(2, 0), ResponseType::MethodNotAllowed);
+        assert_eq!(world.notifications(), 1);
+        world
+    }
+
+    impl World {
+        fn request(&mut self, method: RequestType, path: &str) -> Packet {
+            let mut request = Packet::new();
+            self.next_id.set(self.next_id.get() + 1);
+            request.header.message_id = self.next_id.get();
+            request.header.set_type(MessageType::Confirmable);
+            request.header.code = MessageClass::Request(method);
+            request.set_token(self.next_id.get().to_be_bytes().to_vec());
+            for segment in path.split('/').skip(1) {
+                request.add_option(CoapOption::UriPath, segment.into());
+            }
+            request
+        }
+
+        /// Has a server write a block of 16 bytes, with more to come.
+        fn write(&mut self, server: u16, block: u8) -> ResponseType {
+            let mut request = self.request(RequestType::Put, VALUE);
+            let format = OptionValueU16(DataFormat::Opaque.content_format());
+            request.add_option_as(CoapOption::ContentFormat, format);
+            request.add_option(CoapOption::Block1, vec![block << 4 | 1 << 3]);
+            request.payload = vec![block; 16];
+            self.receive(self.peer(server), &request);
+            self.settle();
+            let token = request.get_token();
+            let mut answered = self.answered.iter();
+            let answer = answered.find(|(id, packet)| *id == server && packet.get_token() == token);
+            match answer.expect("an answer").1.header.code {
+                MessageClass::Response(code) => code,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// How many notifications server 2 got since this was called last.
+        fn notifications(&mut self) -> usize {
+            let answered = mem::take(&mut self.answered).into_iter();
+            let told = answered.filter(|(id, packet)| {
+                *id == 2
+                    && packet.header.get_type() != MessageType::Acknowledgement
+                    && packet.get_option(CoapOption::Observe).is_some()
+            });
+            told.count()
+        }
+
+        fn bootstrap(&mut self) {
+            (self.endpoint)
+                .bootstrap(&mut self.objects, self.now)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_value_ends_with_its_server_and_the_next_server_begins_at_once() {
+        type Way = (&'static str, fn(&mut World));
+        let ways: [Way; 6] = [
+            ("the connection ends", |world| {
+                let peer = world.peer(1);
+                world.connected.remove(&peer);
+                (world.endpoint).disconnected(peer, &mut world.objects, world.now);
+            }),
+            ("the registration is lost", |world| {
+                world.answers.insert(1, Refuse(ResponseType::NotFound));
+                world.endpoint.update(&mut world.objects, world.now);
+                let sent = world.endpoint.poll_transmit(world.now);
+                let Some(Transmit::Datagram(peer, update)) = sent else {
+                    panic!("{sent:?}");
+                };
+                world.serve(peer, &Packet::from_bytes(&update).unwrap());
+            }),
+            ("a bootstrap takes the account away", |world| {
+                world.delete("/0/1");
+                world.delete("/1/1");
+                world.bootstrap();
+            }),
+            ("a bootstrap takes it away, and nobody answers", |world| {
+                world.answers.insert(1, Nothing);
+                world.delete("/0/1");
+                world.delete("/1/1");
+                world.bootstrap();
+            }),
+            ("a bootstrap replaces the account", |world| {
+                world.configure(&[(1, &[])]);
+                world.bootstrap();
+            }),
+            ("the endpoint starts again", |world| {
+                (world.endpoint)
+                    .start(&mut world.objects, world.now)
+                    .unwrap();
+            }),
+        ];
+        for (index, (way, goes_away)) in ways.into_iter().enumerate() {
+            let mut world = writing();
+            goes_away(&mut world);
+            world.settle();
+            assert_eq!(world.objects.3.ended, [1], "{way}");
+            // The last way ends the observation too.
+            let expected = usize::from(index < 5);
+            assert_eq!(world.notifications(), expected, "{way}");
+            assert_eq!(world.write(2, 0), ResponseType::Continue, "{way}");
+            assert_eq!(world.write(2, 1), ResponseType::Continue, "{way}");
+        }
+    }
+
+    #[test]
+    fn a_value_ends_when_the_endpoint_deregisters() {
+        let mut world = writing();
+        world.endpoint.deregister(&mut world.objects, world.now);
+        // Before any server has answered.
+        assert_eq!(world.objects.3.ended, [1]);
+        world.settle();
+        let mut world = world.start();
+        assert_eq!(world.write(2, 0), ResponseType::Continue);
+    }
+
+    #[test]
+    fn a_value_ends_when_the_endpoint_does() {
+        let World {
+            endpoint,
+            mut objects,
+            ..
+        } = writing();
+        endpoint.close(&mut objects);
+        assert_eq!(objects.3.ended, [1]);
+    }
 }

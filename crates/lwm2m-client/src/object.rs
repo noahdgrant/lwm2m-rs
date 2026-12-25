@@ -153,6 +153,8 @@ pub trait Object {
     /// Another server may write at the same time, also to the same resource. [`Request::server`]
     /// tells them apart, and there is one transfer at a time for each. An object that has room for
     /// one value has to refuse the first piece of the second.
+    ///
+    /// An object that passes this on to another one has to pass on `write_ended` too.
     #[cfg(feature = "firmware-update")]
     fn write_piece(
         &mut self,
@@ -166,8 +168,9 @@ pub trait Object {
 
     /// Says that no more comes of a value that this `server` was writing with
     /// [`write_piece`](Self::write_piece), and that it is not whole. The server stopped, or began
-    /// again, or its connection ended, or it was refused a piece, also by this object, or it was
-    /// told that an answer took too long.
+    /// again, or its connection or its registration ended, or it was refused a piece, also by this
+    /// object, or it was told that an answer took too long, or the [client was
+    /// closed](crate::Client::close).
     #[cfg(feature = "firmware-update")]
     fn write_ended(&mut self, _instance: u16, _resource: u16, _server: u16) {}
 

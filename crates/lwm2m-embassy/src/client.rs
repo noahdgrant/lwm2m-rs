@@ -477,12 +477,15 @@ impl<O: Objects, R: Random> Client<O, R> {
         self.state().client.is_registered()
     }
 
-    /// Ends the client, and gives back its objects. The server is not told.
+    /// Ends the client, and gives back its objects. The server is not told, but the objects are of
+    /// what does not come any more ([`lwm2m_client::Client::close`]).
     ///
     /// It is for a [`Bootstrap`](crate::Bootstrap), which changes them. Make a client for each
     /// server that there is then.
     pub fn into_objects(self) -> O {
-        self.state.into_inner().objects
+        let mut state = self.state.into_inner();
+        state.client.close(&mut state.objects);
+        state.objects
     }
 
     /// Waits for what happens next. [`instant`] gives the times in it.
