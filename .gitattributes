@@ -1,0 +1,2 @@
+# A list of modules: when two branches each add one, both stay.
+/tests/interop/tests/leshan/main.rs merge=union
