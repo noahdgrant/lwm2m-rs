@@ -5,8 +5,8 @@
 mod bootstrap;
 mod connectivity;
 mod dtls;
-mod firmware;
 mod embassy;
+mod firmware;
 mod json_1_0;
 mod notifications;
 mod observation;

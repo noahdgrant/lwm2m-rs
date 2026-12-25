@@ -52,7 +52,7 @@ cargo run -p lwm2m-tokio --example server coaps://192.168.77.1:5684 my-device 00
 
 The key exchange and the nonces draw from the random number generator of the chip, with its bias correction on.
 
-`soak` and `dtls` together only fit into the flash with `CARGO_PROFILE_RELEASE_OPT_LEVEL=z`, where they take 466 KiB.
+`soak` and `dtls` together only fit into the flash with `CARGO_PROFILE_RELEASE_OPT_LEVEL=z`, where they take 468 KiB.
 
 ## Size
 
@@ -61,7 +61,7 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
 | | Flash | RAM that is set aside |
 |---|---|---|
 | With the client | 359 KiB | 78 KiB |
-| With the client and DTLS (`--features dtls`) | 449 KiB | 86 KiB |
+| With the client and DTLS (`--features dtls`) | 451 KiB | 102 KiB |
 | Only the network (`--no-default-features`) | 27 KiB | 14 KiB |
 
 Of the RAM, 56 KiB is the heap, and 80 KiB with DTLS, as a handshake can take 15 KiB of it when someone forges datagrams. The README of the [STM32 example](../stm32-nucleo#with-dtls) says what DTLS takes of the heap and the stack, in an emulator. The rest of the chip's 128 KiB is for the stack.
@@ -79,7 +79,7 @@ This is what it took on the board, with the `soak` feature, which measures it. T
 
 The server that means harm sent random requests at the limits for 11 minutes, to a build with a heap of 48 KiB and without the large value. That is much less than was tried in the emulator, where random requests did use up a heap of 48 KiB, though not one of 64 KiB. The 56 KiB here is between the two, and is no guarantee.
 
-The stack was at most 13.1 KiB in all, with interrupts, and at least 45 KiB is there for it.
+The stack was at most 13.1 KiB in all, with interrupts, and at least 45 KiB is there for it. With DTLS 25 KiB is, and that has not run on the board.
 
 ## What has run on the board
 
