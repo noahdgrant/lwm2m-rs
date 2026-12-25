@@ -24,6 +24,8 @@ const MAX_REQUESTS: usize = 5;
 const MAX_OBSERVATIONS: usize = 2;
 /// The size of the blocks of large notifications.
 const BLOCK: usize = 1024;
+/// The device that answers with one more notification when it is told to stop.
+const STUBBORN: Number = 0;
 /// The object that is read of the first device. Each device has another, which says whom a request
 /// is for.
 const FIRST_OBJECT: u16 = 1000;
@@ -92,6 +94,10 @@ enum Kind {
     /// A large value with no sequence number.
     LargeLast,
     LargeError,
+    /// Large, and the first block is of no use.
+    Unusable,
+    /// The same with no sequence number.
+    UnusableLast,
 }
 
 struct World {
@@ -121,6 +127,10 @@ struct World {
     put_together: usize,
     /// How many could not be had whole.
     lost: usize,
+    /// The messages that told a device to stop, by their token.
+    cancels: BTreeMap<Vec<u8>, BTreeSet<u16>>,
+    /// The most there were with one token.
+    most_cancels: usize,
     sequence: u32,
     message_id: u16,
 }
@@ -146,6 +156,8 @@ impl World {
             notified: 0,
             put_together: 0,
             lost: 0,
+            cancels: BTreeMap::new(),
+            most_cancels: 0,
             sequence: 0,
             message_id: 0,
         }
@@ -412,7 +424,10 @@ impl World {
         if kind != Kind::Small {
             packet = large(&path, self.sequence);
         }
-        if matches!(kind, Kind::LargeLast | Kind::LargeError) {
+        if matches!(
+            kind,
+            Kind::LargeLast | Kind::LargeError | Kind::UnusableLast
+        ) {
             packet.clear_option(CoapOption::Observe);
         }
         if kind == Kind::LargeError {
@@ -426,6 +441,15 @@ impl World {
                 packet.payload.truncate(BLOCK);
                 packet.add_option(CoapOption::Block2, vec![0b1110]);
             }
+            if matches!(kind, Kind::Unusable | Kind::UnusableLast) {
+                if confirmable {
+                    // More than the server takes.
+                    packet.add_option(CoapOption::Size2, vec![1, 0x11, 0x70]);
+                } else {
+                    // Less than the option for blocks says.
+                    packet.payload.truncate(BLOCK / 2);
+                }
+            }
         }
         packet.header.message_id = self.message_id;
         if confirmable {
@@ -433,6 +457,8 @@ impl World {
         } else {
             packet.header.set_type(MessageType::NonConfirmable);
         }
+
+        let is_final = observe::sequence(&packet).is_none();
 
         // How many values the application gets now, and how many are lost.
         let mut values = 0..=0;
@@ -445,9 +471,10 @@ impl World {
                 values = valid.into()..=1;
             } else if valid {
                 observed.fetching = true;
-                observed.ending = matches!(kind, Kind::LargeLast | Kind::LargeError);
+                observed.ending = is_final;
                 // The other that has the address is not asked for the rest.
-                lost = usize::from(current != Some(observed.device));
+                let unusable = matches!(kind, Kind::Unusable | Kind::UnusableLast);
+                lost = usize::from(unusable || current != Some(observed.device));
             }
         }
         let before = (self.notified, self.lost);
@@ -547,6 +574,22 @@ impl World {
             answer.set_token(packet.get_token().to_vec());
             answer.header.set_type(MessageType::Acknowledgement);
             answer.header.message_id = packet.header.message_id;
+            if observe::action(&packet) == Some(Action::Deregister) {
+                let sent = self.cancels.entry(packet.get_token().to_vec()).or_default();
+                sent.insert(packet.header.message_id);
+                assert!(sent.len() <= 4, "it is told to stop for ever");
+                self.most_cancels = self.most_cancels.max(sent.len());
+                if self.places.get(&to) == Some(&STUBBORN) {
+                    self.message_id += 1;
+                    self.sequence += 1;
+                    observe::set_sequence(&mut answer, self.sequence);
+                    answer.header.set_type(MessageType::NonConfirmable);
+                    answer.header.message_id = self.message_id;
+                    self.server
+                        .receive(to, &answer.to_bytes().unwrap(), self.now);
+                    continue;
+                }
+            }
             let answer = answer.to_bytes().unwrap();
             let (from, answer) = match rng.below(8) {
                 0..=2 => (to, answer),
@@ -679,6 +722,7 @@ fn the_server_agrees_with_a_simple_model() {
     let mut notified = 0;
     let mut put_together = 0;
     let mut lost = 0;
+    let mut most_cancels = 0;
     for seed in 1..=60 {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
         let mut world = World::new();
@@ -719,10 +763,12 @@ fn the_server_agrees_with_a_simple_model() {
                     // Most of those that began long ago are not wanted any more.
                     let count = world.notifying.len();
                     let index = count.saturating_sub(1 + rng.below(4));
-                    let kind = match rng.below(6) {
+                    let kind = match rng.below(8) {
                         0..=2 => Kind::Small,
                         3 => Kind::Large,
                         4 => Kind::LargeLast,
+                        5 => Kind::Unusable,
+                        6 => Kind::UnusableLast,
                         _ => Kind::LargeError,
                     };
                     let (confirmable, late) = (rng.below(2) == 0, rng.below(3) == 0);
@@ -744,6 +790,7 @@ fn the_server_agrees_with_a_simple_model() {
         notified += world.notified;
         put_together += world.put_together;
         lost += world.lost;
+        most_cancels = most_cancels.max(world.most_cancels);
 
         // Once all have gone, nothing is left to do.
         let left: Vec<_> = world.registered().map(|known| known.id).collect();
@@ -758,6 +805,7 @@ fn the_server_agrees_with_a_simple_model() {
     }
     // The case that the docs have does happen here.
     assert!(astray > 0);
+    assert_eq!(most_cancels, 4);
     assert!(notified > 50, "{notified}");
     assert!(put_together > 5, "{put_together}");
     assert!(lost > 10, "{lost}");

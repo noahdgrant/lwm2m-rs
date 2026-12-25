@@ -349,15 +349,15 @@ fn what_cannot_be_read_does_not_end_an_observation() {
     let what = Observe::new(Path::Object(3));
     server.observe(&id, &what, START).unwrap();
     let request = device.asked(&mut server, START);
-    let mut old_json = content(11543, "{}");
-    observe::set_sequence(&mut old_json, 1);
-    device.transfers.respond(&request, old_json).unwrap();
+    let mut unknown = content(65000, "{}");
+    observe::set_sequence(&mut unknown, 1);
+    device.transfers.respond(&request, unknown).unwrap();
     let cancel = device.asked(&mut server, START);
     assert_eq!(observe::action(&cancel), Some(Action::Deregister));
     let [Event::Observed { result, .. }] = &events(&mut server)[..] else {
         panic!("it is not answered");
     };
-    let format = Unreadable::Format(Some(11543));
+    let format = Unreadable::Format(Some(65000));
     assert!(matches!(result, Err(RequestError::Unreadable { reason, .. }) if *reason == format));
     server.observe(&id, &what, START).unwrap();
 }
@@ -549,6 +549,35 @@ fn a_last_notification_that_is_large_ends_the_observation() {
             }
             other => panic!("{other:?}"),
         }
+        server.observe(&id, &PACKAGE.into(), START).unwrap();
+    }
+}
+
+#[test]
+fn a_last_notification_whose_first_block_is_no_use_ends_the_observation() {
+    let mut too_large = first_block(content(42, ""));
+    // 70,000 bytes.
+    too_large.add_option(CoapOption::Size2, vec![1, 0x11, 0x70]);
+    let mut invalid = first_block(response(ResponseType::NotFound));
+    invalid.payload.truncate(100);
+    for (last, failure) in [(too_large, Failure::TooLarge), (invalid, Failure::Invalid)] {
+        let (mut server, _, id, _, request) = package_observed();
+        // As it is, with the options that say how large it is.
+        let mut last = last;
+        last.set_token(request.get_token().to_vec());
+        last.header.set_type(MessageType::NonConfirmable);
+        last.header.message_id = 0x3333;
+        server.receive(1, &last.to_bytes().unwrap(), START);
+        let events = events(&mut server);
+        let [
+            Event::Notified { result, .. },
+            Event::ObservationEnded { reason, .. },
+        ] = &events[..]
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!(*result, Err(RequestError::Transfer(failure)));
+        assert_eq!(*reason, ObservationEnd::Stopped);
         server.observe(&id, &PACKAGE.into(), START).unwrap();
     }
 }

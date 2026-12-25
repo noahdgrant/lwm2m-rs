@@ -1302,6 +1302,15 @@ impl Transfers {
                 });
             }
             Next::Fail(failure) => {
+                // The last notification may fail with its first block.
+                if !was_fetched
+                    && request.notification
+                    && sequence.is_none()
+                    && let Some(index) = self.observation(request.token())
+                    && let Some(observation) = self.observations.get_mut(index)
+                {
+                    observation.ending = true;
+                }
                 self.fail(request, Some(failure), |id| Event::Failed(id, failure));
             }
         }
@@ -3313,6 +3322,32 @@ mod tests {
             assert_eq!(events(&mut client), [lost]);
             receive(&mut client, &notification(3, 2, vec![3]));
             assert_eq!(notified(&mut client), [[3]]);
+        }
+    }
+
+    #[test]
+    fn a_first_block_that_is_no_use_ends_the_observation_only_when_it_is_the_last() {
+        // Its size is over the limit, or it is shorter than its option says.
+        let mut too_large = first_block(2, 1, 2);
+        set_size_option(&mut too_large, CoapOption::Size2, 70_000);
+        let mut invalid = first_block(2, 1, 2);
+        invalid.payload.truncate(10);
+        for (block, failure) in [(too_large, Failure::TooLarge), (invalid, Failure::Invalid)] {
+            let mut value = block.clone();
+            value.clear_option(CoapOption::Observe);
+            let mut error = value.clone();
+            error.header.code = MessageClass::Response(ResponseType::NotFound);
+            for (notification, last) in [(block, false), (value, true), (error, true)] {
+                let mut client = observes();
+                receive(&mut client, &notification);
+                let lost = Event::NotificationLost {
+                    token: b"status".to_vec(),
+                    failure: Some(failure),
+                    last,
+                };
+                assert_eq!(events(&mut client), [lost]);
+                assert_eq!(client.observations.is_empty(), last);
+            }
         }
     }
 
