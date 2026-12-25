@@ -30,7 +30,7 @@ pub struct ObjectLink {
     pub version: Option<Version>,
 }
 
-/// What an [`ObjectLink`] is of.
+/// What an [`ObjectLink`] is of. No ID may be 65535, as for a [`Path`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ObjectId {
     /// An object, which may have no instance.
@@ -49,6 +49,7 @@ pub struct AlternatePath(String);
 
 /// The text is not what it should be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ParseLinksError {
     /// It is not CoRE Link Format.
     Format,
@@ -96,18 +97,19 @@ impl AlternatePath {
 impl FromStr for AlternatePath {
     type Err = ParseLinksError;
 
-    /// Takes a path with a leading `/`, whose segments are not empty and hold only what a URI
-    /// allows unescaped. No segment may be a number (LwM2M Transport 1.1, section 6.4.1).
+    /// Takes a path with a leading `/` and no empty segment. No segment may be a number
+    /// (LwM2M Transport 1.1, section 6.4.1), and percent-encoding is not supported.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let segments = text
             .strip_prefix('/')
             .ok_or(ParseLinksError::AlternatePath)?;
-        let unreserved = |byte: u8| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte);
+        let allowed =
+            |byte: u8| byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&byte);
         let number = |segment: &str| segment.bytes().all(|byte| byte.is_ascii_digit());
         // An empty segment counts as a number.
         let valid = segments
             .split('/')
-            .all(|segment| !number(segment) && segment.bytes().all(unreserved));
+            .all(|segment| !number(segment) && segment.bytes().all(allowed));
         valid
             .then(|| Self(text.to_owned()))
             .ok_or(ParseLinksError::AlternatePath)
@@ -123,16 +125,18 @@ impl From<ObjectId> for Path {
     }
 }
 
+/// A decimal number with no sign, which `from_str` takes.
+fn number<T: FromStr>(text: &str) -> Option<T> {
+    text.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
 impl FromStr for Version {
     type Err = ParseLinksError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let number = |text: &str| {
-            text.bytes()
-                .all(|byte| byte.is_ascii_digit())
-                .then(|| text.parse().ok())
-                .flatten()
-        };
         text.split_once('.')
             .and_then(|(major, minor)| Some(Self(number(major)?, number(minor)?)))
             .ok_or(ParseLinksError::Version)
@@ -166,11 +170,16 @@ impl FromStr for ObjectLinks {
         }
 
         let mut found = Self::default();
-        // The root may be listed after the objects under it.
-        let root = links.iter().find(|link| {
+        // The root may be listed after the objects under it, and need not have its type when
+        // it is `/`, as in the example of LwM2M Core 1.1, section 6.2.1.
+        let has_type = |link: &&Link<'_>| {
             link.attribute("rt")
                 .is_some_and(|types| types.split(' ').any(|name| name == RESOURCE_TYPE))
-        });
+        };
+        let root = links
+            .iter()
+            .find(has_type)
+            .or_else(|| links.iter().find(|link| link.target == "/"));
         if let Some(root) = root {
             if root.target != "/" {
                 found.alternate_path = Some(root.target.parse()?);
@@ -178,7 +187,7 @@ impl FromStr for ObjectLinks {
             if let Some(formats) = root.attribute("ct") {
                 found.content_formats = formats
                     .split(' ')
-                    .map(|format| format.parse().map_err(|_| ParseLinksError::ContentFormat))
+                    .map(|format| number(format).ok_or(ParseLinksError::ContentFormat))
                     .collect::<Result<_, _>>()?;
             }
         }
@@ -290,7 +299,7 @@ impl<'a> Scanner<'a> {
             } else if self.eat('"') {
                 self.quoted()?
             } else {
-                self.until(|c| matches!(c, ';' | ',' | '"' | '<' | '>' | ' '))
+                self.until(|c| matches!(c, ';' | ',' | '"' | '\\' | ' '))
                     .to_owned()
             };
             attributes.push((name, value));
@@ -362,6 +371,27 @@ mod tests {
     }
 
     #[test]
+    fn the_root_needs_no_type() {
+        // The example of LwM2M Core 1.1.1, section 6.2.1.
+        let text =
+            "</>;ct=110, </1/0>,</1/1>,</2/0>,</2/1>,</2/2>,</2/3>,</2/4>,</3/0>,</4/0>,</5>";
+        let links: ObjectLinks = text.parse().unwrap();
+        assert_eq!(links.content_formats, [110]);
+        assert_eq!(links.alternate_path(), None);
+        assert_eq!(links.objects.len(), 10);
+        // The typed link is the root when there is both.
+        let links: ObjectLinks = "</>;ct=110,</a>;rt=oma.lwm2m;ct=60,</a/3>".parse().unwrap();
+        assert_eq!(links.content_formats, [60]);
+        assert_eq!(links.objects, [object(3, None)]);
+    }
+
+    #[test]
+    fn an_attribute_nobody_knows_may_hold_any_token() {
+        let links: ObjectLinks = "</3>;x=a<b=c>d;ver=1.1".parse().unwrap();
+        assert_eq!(links.objects, [object(3, Some(Version(1, 1)))]);
+    }
+
+    #[test]
     fn a_space_may_follow_a_comma() {
         let links: ObjectLinks = "</1/0>, </5>".parse().unwrap();
         assert_eq!(links.objects, [instance(1, 0), object(5, None)]);
@@ -404,6 +434,7 @@ mod tests {
             ("</3>;ver", Version),
             ("</>;rt=\"oma.lwm2m\";ct=\"60  110\"", ContentFormat),
             ("</>;rt=\"oma.lwm2m\";ct=65536", ContentFormat),
+            ("</>;ct=+60", ContentFormat),
             ("</a/>;rt=\"oma.lwm2m\"", AlternatePath),
             ("</a b>;rt=\"oma.lwm2m\"", AlternatePath),
             ("</1>;rt=\"oma.lwm2m\"", AlternatePath),
