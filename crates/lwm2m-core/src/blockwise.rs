@@ -1021,6 +1021,12 @@ impl Transfers {
         }
     }
 
+    /// Whether no message waits to be sent, or to be acknowledged. The rest of a large body may still
+    /// be to come, or to be fetched.
+    pub fn is_idle(&self) -> bool {
+        self.exchanges.is_idle()
+    }
+
     /// When to call [`handle_timeout`](Self::handle_timeout), if nothing happens before.
     pub fn poll_timeout(&self) -> Option<Duration> {
         let uploads = self.uploads.iter().filter_map(|upload| upload.expires);

@@ -73,7 +73,8 @@ impl LeshanServer {
     /// Waits for an event about a client, and returns its data. The events before it are gone.
     ///
     /// They are `REGISTRATION`, `UPDATED`, `DEREGISTRATION`, which is also for a lifetime that
-    /// ended, `AWAKE`, `SLEEPING`, `NOTIFICATION` and `SEND`.
+    /// ended, `AWAKE`, `SLEEPING`, `NOTIFICATION`, `SEND`, and `REQUEST_RESPONSE` for a request that
+    /// waited for a client to wake.
     pub async fn event(&mut self, name: &str, endpoint: &str) -> Value {
         let what = format!("the event {name} of {endpoint}");
         soon(&what, self.next_event(name, endpoint)).await

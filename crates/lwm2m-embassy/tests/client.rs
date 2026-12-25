@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::rc::Rc;
+use std::{cell::Cell, future::pending, rc::Rc};
 
 use common::{DEVICE, LIFETIME, PORT, World, address, now};
 use embassy_futures::poll_once;
@@ -18,6 +18,7 @@ use lwm2m_core::{
     coap::{MessageClass, ResponseType},
     data::{DataFormat, Node, Value},
     path::Path,
+    registration::Update,
 };
 use lwm2m_embassy::instant;
 use lwm2m_server::{
@@ -93,6 +94,72 @@ fn a_server_gets_the_values_that_the_client_sends() {
         _ => None,
     });
     assert_eq!(got.as_deref(), Some(&nodes[..]));
+}
+
+#[test]
+fn a_device_in_queue_mode_sleeps_and_the_server_waits_for_it() {
+    let mut world = World::registered();
+    let mut change = Update::default();
+    change.queue_mode = Some(true);
+    world.client.change(&change).unwrap();
+    assert_eq!(world.until_event(1), Event::Updated);
+
+    let slept = Rc::new(Cell::new(None));
+    let (client, until) = (Rc::clone(&world.client), Rc::clone(&slept));
+    world.spawn(async move {
+        until.set(Some(client.may_sleep().await));
+        pending::<()>().await
+    });
+    // Half the time is over, and then it begins again.
+    world.pass(50);
+    let off = Node::new(ON, Value::Boolean(false));
+    assert_eq!(world.ask(&Request::read(ON)), Content::Nodes(vec![off]));
+    world.pass(92);
+    assert_eq!(slept.get(), None);
+    world.pass(2);
+    let until = slept.get().expect("it may sleep").expect("it has to wake");
+    assert!(world.registration().unwrap().is_asleep());
+
+    // The radio is off, and the server waits.
+    world.plug(false);
+    world.send(&Request::read(ON));
+    let client_runs = world.client_runs;
+    world.pass((until - Instant::now()).as_secs() - 1);
+    assert_eq!(world.client_runs, client_runs, "it woke for nothing");
+    assert_eq!(world.result(), None);
+
+    // It wakes, and the network takes a while to come back.
+    world.client.update();
+    let (client, until) = (Rc::clone(&world.client), Rc::clone(&slept));
+    slept.set(None);
+    world.spawn(async move {
+        until.set(Some(client.may_sleep().await));
+        pending::<()>().await
+    });
+    world.pass(20);
+    assert_eq!(slept.get(), None);
+    world.plug(true);
+    assert_eq!(world.until_event(30), Event::Updated);
+    world.until(1, |world| world.answer().is_some());
+    world.pass(91);
+    assert_eq!(slept.get(), None);
+    world.pass(3);
+    assert!(slept.get().is_some());
+
+    // This time it does not come back. The device does not stay awake for it for ever.
+    world.plug(false);
+    world.client.update();
+    let (client, until) = (Rc::clone(&world.client), Rc::clone(&slept));
+    slept.set(None);
+    world.spawn(async move {
+        until.set(Some(client.may_sleep().await));
+        pending::<()>().await
+    });
+    world.pass(90);
+    assert_eq!(slept.get(), None);
+    world.pass(100);
+    let until = slept.get().expect("it may sleep").expect("it tries again");
+    assert!(until > Instant::now());
 }
 
 #[test]

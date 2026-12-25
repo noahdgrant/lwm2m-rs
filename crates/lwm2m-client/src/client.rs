@@ -101,12 +101,33 @@ pub struct Config {
     /// as this has passed since the last confirmation, as it may have been lost. More than 24 hours
     /// counts as 24 hours (RFC 7641, section 4.5).
     pub confirm_every: Duration,
+    /// How long a device in Queue Mode stays awake after its last message to or from the server
+    /// ([`Client::may_sleep`]). The default is what is recommended, `MAX_TRANSMIT_WAIT` (LwM2M
+    /// Transport 1.1, section 6.5), which is 93 seconds.
+    ///
+    /// With less the device saves power, but a server that goes by the recommendation takes it to be
+    /// awake when it is not, and what it sends then is lost. So change both, and have this one longer
+    /// than the server's by the time that a message takes to arrive: the server counts from when it
+    /// got the last one.
+    pub awake_time: Duration,
+}
+
+/// When a device may sleep: see [`Client::may_sleep`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Sleep {
+    /// From when on, if nothing happens before.
+    pub from: Duration,
+    /// When it has to be awake again, and call [`Client::handle_timeout`]. It is after `from`. `None`
+    /// when the client has nothing to do until the application calls it.
+    pub until: Option<Duration>,
 }
 
 impl Default for Config {
     fn default() -> Self {
+        let transfers = blockwise::Params::default();
         Self {
-            transfers: blockwise::Params::default(),
+            transfers,
             retry: Retry::default(),
             server_instance: 0,
             alternate_path: None,
@@ -116,6 +137,7 @@ impl Default for Config {
             max_observations: 32,
             max_stored_notifications: 16,
             confirm_every: Duration::ZERO,
+            awake_time: transfers.exchange.max_transmit_wait(),
         }
     }
 }
@@ -457,6 +479,30 @@ struct Sending {
 /// [`Event::ObservationEnded`]. But it is not told that the one it does expect is over, and gets
 /// nothing more until it observes again. That is rare.
 ///
+/// # Queue Mode
+///
+/// A device that is not always there says so when it registers, with [`Register::queue_mode`]. The
+/// server then keeps its requests until it hears from the device (LwM2M Transport 1.1, section 6.5).
+/// The client says when the device may sleep, and until when ([`may_sleep`](Self::may_sleep)). To
+/// sleep is for the application to do: to turn off the radio, the processor, or both.
+///
+/// When it wakes, call [`handle_timeout`](Self::handle_timeout). The time given has to have gone on
+/// by as much as the device slept. The client then sends what is due, such as an Update, and
+/// registers again if the lifetime is over. A device that wakes for something else, and wants what
+/// the server has kept for it, sends an [`update`](Self::update). A notification or a Send does as
+/// well.
+///
+/// The network may have given its address to another meanwhile. Over DTLS, or when the client has to
+/// register from the new address, that takes a new connection: see
+/// [`reconnected`](Self::reconnected).
+///
+/// The lifetime decides how long it can sleep: an Update is sent some 93 seconds before its end, or
+/// at half of it when it is short. With one below some 3 minutes the device never sleeps. `pmax`
+/// wakes it too.
+///
+/// A device with several servers has a client for each. It may sleep once it may by all of them, and
+/// has to wake at the earliest [`Sleep::until`].
+///
 /// # Send
 ///
 /// The client can also send values that the server did not ask for, with
@@ -477,6 +523,9 @@ pub struct Client<R> {
     /// How long to wait for a response once the request is acknowledged, and how long before
     /// the lifetime ends an Update is sent.
     patience: Duration,
+    awake_time: Duration,
+    /// When the last datagram was sent or received.
+    active_at: Duration,
     /// What the server should know.
     wanted: Registration,
     state: State,
@@ -546,6 +595,8 @@ impl<R: Random> Client<R> {
             max_waiting: config.max_waiting,
             observations,
             patience,
+            awake_time: config.awake_time,
+            active_at: Duration::ZERO,
             wanted,
             state: State::Idle,
             pending: None,
@@ -631,8 +682,13 @@ impl<R: Random> Client<R> {
         }
     }
 
-    /// Sends an Update even if nothing changed. Does nothing when the client is not registered.
+    /// Sends an Update even if nothing changed. Does nothing when the client is not registered, or
+    /// while an Update that says the same waits for its answer.
     pub fn update(&mut self, now: Duration) {
+        let is_wanted = |pending: &Pending| pending.registration == self.wanted;
+        if self.pending.as_ref().is_some_and(is_wanted) {
+            return;
+        }
         if let State::Registered(registered) = &mut self.state {
             registered.refresh = true;
         }
@@ -850,6 +906,7 @@ impl<R: Random> Client<R> {
         if matches!(self.state, State::Disabled(_)) {
             return;
         }
+        self.active_at = now;
         self.transfers.receive(datagram, now);
         self.handle_transfers(objects, now);
         self.look_at(objects);
@@ -920,8 +977,49 @@ impl<R: Random> Client<R> {
             .min()
     }
 
+    /// When the device may sleep, and until when, if nothing happens before. Ask again after each
+    /// call, once [`poll_transmit`](Self::poll_transmit) has no more.
+    ///
+    /// A client that is registered in [Queue Mode](#queue-mode) may sleep [`Config::awake_time`]
+    /// after its last message to or from the server. One that is not registered, and is not about
+    /// to be, may do so at once, in Queue Mode or not: it waits to try again, or the server disabled
+    /// itself, or it does nothing at all.
+    ///
+    /// It is `None`
+    /// - when the client is registered and not in Queue Mode,
+    /// - while there is something to be sent, acknowledged or answered, by the server or by an
+    ///   object that answers [later](Request::later),
+    /// - and when it would have to wake before it may sleep.
+    pub fn may_sleep(&self) -> Option<Sleep> {
+        let (is_done, stay) = match &self.state {
+            State::Registered(registered) => {
+                let is_done = registered.known.parameters.queue_mode
+                    && self.pending.is_none()
+                    && self.sending.is_none()
+                    && self.transfers.is_idle();
+                (is_done, self.awake_time)
+            }
+            // Nothing more is sent or received by then.
+            State::Disabled(_) => (self.last.is_empty(), Duration::ZERO),
+            State::Idle | State::Retrying(_) => (self.transfers.is_idle(), Duration::ZERO),
+            State::Registering { .. } | State::Deregistering { .. } => return None,
+        };
+        if !is_done || !self.waiting.is_empty() || self.observations.is_looking() {
+            return None;
+        }
+        let from = self.active_at.saturating_add(stay);
+        let until = self.poll_timeout();
+        (until.is_none_or(|until| from < until)).then_some(Sleep { from, until })
+    }
+
     /// The next datagram to send now.
     pub fn poll_transmit(&mut self, now: Duration) -> Option<Vec<u8>> {
+        let datagram = self.next_datagram(now)?;
+        self.active_at = now;
+        Some(datagram)
+    }
+
+    fn next_datagram(&mut self, now: Duration) -> Option<Vec<u8>> {
         if let Some(datagram) = self.last.pop_front() {
             return Some(datagram);
         }
