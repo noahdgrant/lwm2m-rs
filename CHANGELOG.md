@@ -16,6 +16,7 @@ The first release.
 - Queue Mode in the server: requests wait for a device that sleeps.
 - Bootstrap over UDP and DTLS, as a client and as a bootstrap server.
 - DTLS 1.2 with pre-shared keys, on Tokio.
+- The client on a microcontroller with Embassy, over UDP.
 - The Security, Server and Device objects for the client.
 
 [0.1.0]: https://github.com/noahdgrant/lwm2m-rs/releases/tag/v0.1.0

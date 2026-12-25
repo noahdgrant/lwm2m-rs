@@ -1,0 +1,310 @@
+//! The client on a network stack, against the server on another.
+
+mod common;
+
+use std::rc::Rc;
+
+use common::{DEVICE, LIFETIME, PORT, World, address};
+use embassy_futures::poll_once;
+use embassy_net::{
+    ConfigV4, IpAddress, Ipv4Address,
+    udp::{PacketMetadata, UdpSocket},
+};
+#[cfg(feature = "proto-ipv6")]
+use embassy_net::{ConfigV6, Ipv6Address, Ipv6Cidr, StaticConfigV6};
+use embassy_time::Instant;
+use lwm2m_client::{Event, Failure};
+use lwm2m_core::{
+    coap::{MessageClass, ResponseType},
+    data::{Node, Value},
+    path::Path,
+};
+use lwm2m_embassy::instant;
+use lwm2m_server::{Content, Request, RequestError};
+
+const ON: Path = Path::Resource(3311, 0, 5850);
+const BRIGHTNESS: Path = Path::Resource(3311, 0, 5700);
+
+#[test]
+fn it_registers_and_its_objects_answer_the_server() {
+    let mut world = World::registered();
+    assert!(world.client.is_registered());
+    let registration = world.registration().unwrap();
+    assert_eq!(registration.address.addr, IpAddress::Ipv4(DEVICE));
+
+    let on = Node::new(ON, Value::Boolean(true));
+    let written = world.ask(&Request::write(ON, vec![on.clone()]));
+    assert_eq!(written, Content::Done);
+    assert_eq!(world.events(), [Event::Written(ON)]);
+    assert!(world.client.with_objects(|(_, light)| light.on));
+    assert_eq!(world.ask(&Request::read(ON)), Content::Nodes(vec![on]));
+}
+
+#[test]
+fn an_object_answers_later_from_another_task() {
+    let mut world = World::registered();
+    world.send(&Request::read(BRIGHTNESS));
+    world.pass(3);
+    assert_eq!(world.answer(), None);
+
+    let ticket = world.client.with_objects(|(_, light)| light.asked.take());
+    world.client.answer(ticket.unwrap(), Ok(0.5.into()));
+    let mut answer = None;
+    world.until(1, |world| {
+        answer = world.answer();
+        answer.is_some()
+    });
+    let half = Node::new(BRIGHTNESS, Value::Float(0.5));
+    assert_eq!(answer, Some(Content::Nodes(vec![half])));
+}
+
+#[test]
+fn it_stays_registered_and_sleeps_in_between() {
+    let mut world = World::registered();
+    let id = world.registration().unwrap().id;
+    // Embassy still wakes the task once for the timer of the Register.
+    world.pass(10);
+    let runs = world.client_runs;
+    world.pass(100);
+    assert_eq!(world.client_runs, runs, "there was nothing to do");
+    assert_eq!(world.until_event(LIFETIME.into()), Event::Updated);
+    world.pass(1000);
+    assert_eq!(world.registration().unwrap().id, id);
+}
+
+#[test]
+fn a_lifetime_that_the_application_changes_is_told_to_the_server() {
+    let mut world = World::registered();
+    world.client.with_objects(|(server, _)| {
+        server.accounts.get_mut(&0).unwrap().lifetime = 600;
+    });
+    assert_eq!(world.until_event(1), Event::Updated);
+    assert_eq!(world.registration().unwrap().parameters.lifetime, 600);
+}
+
+#[test]
+fn a_link_that_comes_back_keeps_the_registration() {
+    let mut world = World::registered();
+    let before = world.registration().unwrap();
+    world.plug(false);
+    world.pass(30);
+    assert!(world.client.is_registered());
+    world.plug(true);
+    assert_eq!(world.until_event(1), Event::Updated);
+    let after = world.registration().unwrap();
+    assert_eq!((after.id, after.address), (before.id, before.address));
+}
+
+#[test]
+fn a_new_address_registers_again() {
+    let mut world = World::registered();
+    let before = world.registration().unwrap().id;
+    let other = Ipv4Address::new(10, 0, 0, 77);
+    world.device.set_config_v4(ConfigV4::Static(address(other)));
+    assert_eq!(world.until_event(1), Event::Registered);
+    let after = world.registration().unwrap();
+    assert_ne!(after.id, before);
+    assert_eq!(after.address.addr, IpAddress::Ipv4(other));
+}
+
+#[test]
+fn it_waits_for_a_network_to_register() {
+    let mut world = World::new();
+    world.device.set_config_v4(ConfigV4::None);
+    world.listen();
+    world.client.register();
+    world.pass(10);
+    assert_eq!(world.events(), []);
+    world
+        .device
+        .set_config_v4(ConfigV4::Static(address(DEVICE)));
+    assert_eq!(world.until_event(1), Event::Registered);
+}
+
+#[test]
+fn an_attempt_without_a_network_is_made_again_when_there_is_one() {
+    let mut world = World::new();
+    world.listen();
+    world.plug(false);
+    world.client.register();
+    let failed = world.until_event(100);
+    let Event::RegisterFailed { failure, retry_at } = failed else {
+        panic!("{failed:?}");
+    };
+    assert_eq!(failure, Failure::TimedOut);
+    assert!(instant(retry_at.unwrap()) > Instant::now() + embassy_time::Duration::from_secs(50));
+    world.plug(true);
+    assert_eq!(world.until_event(1), Event::Registered);
+}
+
+#[test]
+fn a_server_that_is_silent_is_tried_again_when_the_client_says() {
+    let mut world = World::new();
+    world.listen();
+    world.deaf.set(true);
+    world.client.register();
+    let failed = world.until_event(100);
+    let Event::RegisterFailed { retry_at, .. } = failed else {
+        panic!("{failed:?}");
+    };
+    // A link that comes and goes does not make it sooner.
+    world.plug(false);
+    world.pass(1);
+    world.plug(true);
+    world.deaf.set(false);
+    assert_eq!(world.until_event(100), Event::Registered);
+    assert!(Instant::now() >= instant(retry_at.unwrap()));
+}
+
+#[test]
+fn it_deregisters() {
+    let mut world = World::registered();
+    world.client.deregister();
+    assert_eq!(world.until_event(1), Event::Deregistered);
+    assert!(!world.client.is_registered());
+    assert!(world.registration().is_none());
+}
+
+#[test]
+fn deregistering_without_a_network_ends() {
+    let mut world = World::registered();
+    world.plug(false);
+    world.client.deregister();
+    let timed_out = Event::DeregisterFailed(Failure::TimedOut);
+    assert_eq!(world.until_event(100), timed_out);
+}
+
+#[test]
+fn it_registers_again_when_it_is_run_again() {
+    let mut world = World::registered();
+    let before = world.registration().unwrap();
+    world.stop_client();
+    world.pass(10);
+    world.run_client();
+    assert_eq!(world.until_event(1), Event::Registered);
+    let after = world.registration().unwrap();
+    assert_ne!((after.id, after.address), (before.id, before.address));
+}
+
+#[test]
+fn datagrams_of_others_and_those_that_are_too_long_are_dropped() {
+    let mut world = World::registered();
+    let device = world.registration().unwrap().address;
+    let stack = world.server_stack;
+    world.spawn(async move {
+        let (mut rx, mut tx) = ([0; 64], [0; 4096]);
+        let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 1], [PacketMetadata::EMPTY; 4]);
+        let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
+        socket.bind(PORT + 1).unwrap();
+        // A PUT of 1 to the light.
+        let write = b"\x41\x03\x00\x01\x01\xb43311\x010\x045850\x10\xff1";
+        socket.send_to(write, device).await.unwrap();
+        socket.send_to(&[0; 1400], device).await.unwrap();
+        socket.flush().await;
+    });
+    world.pass(5);
+    let off = Node::new(ON, Value::Boolean(false));
+    assert_eq!(world.ask(&Request::read(ON)), Content::Nodes(vec![off]));
+    assert_eq!(world.events(), []);
+}
+
+#[test]
+fn the_oldest_events_are_lost_when_none_takes_them() {
+    let mut world = World::new();
+    world.client.register();
+    world.until(1, |world| world.client.is_registered());
+    for _ in 0..16 {
+        world.client.update();
+        world.pass(1);
+    }
+    for _ in 0..16 {
+        let event = poll_once(world.client.next_event());
+        assert_eq!(event, std::task::Poll::Ready(Event::Updated));
+    }
+    assert!(poll_once(world.client.next_event()).is_pending());
+}
+
+#[test]
+fn tasks_that_wait_together_sleep_and_one_gets_each_event() {
+    let mut world = World::registered();
+    world.listen();
+    world.listen();
+    world.settle();
+
+    world.client.update();
+    assert_eq!(world.until_event(1), Event::Updated);
+    world.client.deregister();
+    assert_eq!(world.until_event(1), Event::Deregistered);
+    assert_eq!(world.events(), []);
+}
+
+#[test]
+fn a_write_of_more_small_values_than_a_small_heap_has_room_for_is_refused() {
+    let mut world = World::registered();
+    let light = Path::Instance(3311, 0);
+    for (count, refused) in [(32, false), (33, true)] {
+        // Each of them takes 4 bytes, and most are of resources that the object does not have.
+        let values: Vec<_> = (5850 - count + 1..=5850)
+            .map(|id| Node::new(Path::Resource(3311, 0, id), Value::Boolean(true)))
+            .collect();
+        world.send(&Request::write(light, values));
+        let mut result = None;
+        world.until(1, |world| {
+            result = world.result();
+            result.is_some()
+        });
+        let too_large = matches!(
+            result.unwrap(),
+            Err(RequestError::Refused { code, .. })
+                if code == MessageClass::Response(ResponseType::RequestEntityTooLarge)
+        );
+        assert_eq!(too_large, refused, "{count} values");
+    }
+    assert!(world.client.is_registered());
+}
+
+#[test]
+#[should_panic(expected = "no method of an object")]
+fn an_object_that_calls_a_method_of_its_client_panics() {
+    let mut world = World::registered();
+    let client = Rc::clone(&world.client);
+    let call = move || {
+        client.is_registered();
+    };
+    world
+        .client
+        .with_objects(|(_, light)| light.on_write = Some(Box::new(call)));
+    let on = Node::new(ON, Value::Boolean(true));
+    world.ask(&Request::write(ON, vec![on]));
+}
+
+#[test]
+#[cfg(feature = "proto-ipv6")]
+fn it_registers_over_ipv6_and_again_with_a_new_address() {
+    let address = |last| Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, last);
+    let config = |last| {
+        ConfigV6::Static(StaticConfigV6 {
+            address: Ipv6Cidr::new(address(last), 64),
+            gateway: None,
+            dns_servers: Default::default(),
+        })
+    };
+    let mut world = World::new();
+    world.server_stack.set_config_v6(config(1));
+    world.server_address = address(1).into();
+    world.run_client();
+    world.listen();
+    world.client.register();
+    // It has no address of that kind yet, only one for IPv4.
+    world.pass(1);
+    assert_eq!(world.registration(), None);
+
+    for last in [2, 77] {
+        world.device.set_config_v6(config(last));
+        assert_eq!(world.until_event(10), Event::Registered);
+        let registration = world.registration().unwrap();
+        assert_eq!(registration.address.addr, IpAddress::Ipv6(address(last)));
+    }
+    let on = Node::new(ON, Value::Boolean(false));
+    assert_eq!(world.ask(&Request::read(ON)), Content::Nodes(vec![on]));
+}

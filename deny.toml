@@ -9,6 +9,9 @@ exceptions = [
   { crate = "curve25519-dalek", allow = ["BSD-3-Clause"] },
   { crate = "subtle", allow = ["BSD-3-Clause"] },
   { crate = "x25519-dalek", allow = ["BSD-3-Clause"] },
+  # The network stack of Embassy. This licence asks for nothing, not even to be named.
+  { crate = "smoltcp", allow = ["0BSD"] },
+  { crate = "managed", allow = ["0BSD"] },
 ]
 
 [bans]

@@ -1,0 +1,40 @@
+# lwm2m-embassy
+
+Runs a Lightweight M2M (LwM2M) client on a microcontroller with [Embassy](https://embassy.dev): the UDP socket and the timers. It is `no_std` with `alloc`, so it needs a heap.
+
+It registers with a server, answers its requests from the objects you give it, and registers again when the device has a new address.
+
+```rust,no_run
+use embassy_futures::join::join;
+use embassy_net::{IpEndpoint, Stack};
+use lwm2m_client::objects::{Device, Server};
+use lwm2m_core::registration::Register;
+use lwm2m_embassy::{Buffers, Client, default_client_config};
+
+/// `random` fills a slice from the hardware's random number generator.
+async fn lwm2m(stack: Stack<'static>, server: IpEndpoint, random: fn(&mut [u8])) {
+    let client = Client::new(
+        Register::new("my-device", 300),
+        (Server::new(1, 300), Device::default()),
+        default_client_config(),
+        random,
+    )
+    .expect("the registration can be sent");
+    client.register();
+
+    let mut buffers: Buffers = Buffers::new();
+    let application = async {
+        loop {
+            let _event = client.next_event().await;
+            // Show whether `client.is_registered()`, or do what the server wrote.
+        }
+    };
+    join(client.run(stack, server, &mut buffers), application).await;
+}
+```
+
+There is an [example for an STM32 Nucleo board](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/stm32-nucleo), which says how much flash and RAM it takes. It builds, but neither it nor this crate has been run on a microcontroller yet. The tests run on a computer.
+
+There is no DTLS and no bootstrap in this crate yet. So everything is sent in the clear, and anyone on the network can read and forge it.
+
+What is supported, what is not and how it is tested is in the [README of the repository](https://github.com/noahdgrant/lwm2m-rs#what-is-supported). The oldest supported Rust is 1.89. The license is [MIT](https://github.com/noahdgrant/lwm2m-rs/blob/main/LICENSE).

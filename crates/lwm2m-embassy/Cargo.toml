@@ -1,0 +1,42 @@
+[package]
+name = "lwm2m-embassy"
+description = "LwM2M client for microcontrollers on Embassy: UDP sockets and timers. no_std."
+keywords = ["lwm2m", "coap", "iot", "embassy", "no-std"]
+categories = ["embedded", "network-programming", "asynchronous", "no-std"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+include.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["medium-ethernet", "proto-ipv4"]
+# These turn on the feature of embassy-net with the same name. It does not build without a
+# medium and a protocol.
+medium-ethernet = ["embassy-net/medium-ethernet"]
+proto-ipv4 = ["embassy-net/proto-ipv4"]
+proto-ipv6 = ["embassy-net/proto-ipv6"]
+
+[dependencies]
+embassy-futures = "0.1.2"
+# 0.9 needs a newer Rust than the workspace's rust-version.
+embassy-net = { version = "0.8.0", features = ["udp"] }
+# The one of embassy-net.
+embassy-sync = "0.7.2"
+embassy-time = "0.5.0"
+lwm2m-client.workspace = true
+lwm2m-core.workspace = true
+
+[dev-dependencies]
+critical-section = { version = "1.2.0", features = ["std"] }
+embassy-net-driver-channel = "0.4.0"
+embassy-time = { version = "0.5.0", features = ["generic-queue-64", "mock-driver"] }
+lwm2m-server.workspace = true
+
+[lints]
+workspace = true

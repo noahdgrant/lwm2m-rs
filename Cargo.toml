@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "tests/interop"]
+exclude = ["examples"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,6 +17,7 @@ include = ["/src", "/tests", "/examples", "/README.md", "/LICENSE"]
 [workspace.dependencies]
 lwm2m-core = { version = "0.1.0", path = "crates/lwm2m-core" }
 lwm2m-client = { version = "0.1.0", path = "crates/lwm2m-client" }
+lwm2m-embassy = { version = "0.1.0", path = "crates/lwm2m-embassy" }
 lwm2m-server = { version = "0.1.0", path = "crates/lwm2m-server" }
 lwm2m-tokio = { version = "0.1.0", path = "crates/lwm2m-tokio", default-features = false }
 # Without their default features these build with no_std.

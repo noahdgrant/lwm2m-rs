@@ -1,0 +1,35 @@
+# A workspace of its own, as its dependencies are of no use to the crates.
+[workspace]
+
+[package]
+name = "stm32-nucleo"
+description = "The LwM2M client on an STM32 Nucleo-F429ZI"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[features]
+default = ["client"]
+# Without it there is only the network, which shows what the client takes.
+client = ["dep:embassy-futures", "dep:embedded-alloc", "dep:lwm2m-client", "dep:lwm2m-core", "dep:lwm2m-embassy"]
+
+[dependencies]
+cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7.5"
+embassy-executor = { version = "0.10.0", features = ["executor-thread", "platform-cortex-m"] }
+embassy-futures = { version = "0.1.2", optional = true }
+embassy-net = { version = "0.8.0", features = ["dhcpv4", "medium-ethernet", "udp"] }
+embassy-stm32 = { version = "0.6.0", features = ["memory-x", "stm32f429zi", "time-driver-any"] }
+embassy-time = "0.5.0"
+embedded-alloc = { version = "0.7.0", default-features = false, features = ["llff"], optional = true }
+lwm2m-client = { path = "../../crates/lwm2m-client", optional = true }
+lwm2m-core = { path = "../../crates/lwm2m-core", optional = true }
+lwm2m-embassy = { path = "../../crates/lwm2m-embassy", optional = true }
+static_cell = "2.1.1"
+
+[profile.release]
+codegen-units = 1
+debug = 2 # Not in what is flashed.
+lto = "fat"
+opt-level = "s"

@@ -2,7 +2,7 @@
 
 Lightweight M2M (LwM2M) is a protocol of OMA SpecWorks to manage IoT devices and read their data, built on CoAP. A device runs a client, which registers with a server, and the server then reads, writes and executes what the device has.
 
-This is a client and a server for it in Rust, as libraries. No dependency compiles C code. The protocol crates need no operating system (`no_std` with `alloc`), and `lwm2m-tokio` runs them on Tokio.
+This is a client and a server for it in Rust, as libraries. No dependency compiles C code. The protocol crates need no operating system (`no_std` with `alloc`), `lwm2m-tokio` runs them on Tokio, and `lwm2m-embassy` runs the client on a microcontroller with Embassy.
 
 It is new. The API can change until 1.0.
 
@@ -152,6 +152,8 @@ cargo run -p lwm2m-tokio --example bootstrap_server 'coaps://[::]:5784' coaps://
 cargo run -p lwm2m-tokio --example bootstrap_client coaps://localhost:5784 my-device 0f0e0d0c0b0a09080706050403020100
 ```
 
+For a microcontroller there is an example for an [STM32 Nucleo board](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/stm32-nucleo), which says how much flash and RAM it takes. The [README of `lwm2m-embassy`](https://github.com/noahdgrant/lwm2m-rs/blob/main/crates/lwm2m-embassy/README.md) shows how to use the crate.
+
 ## What is supported
 
 | | Client | Server |
@@ -168,11 +170,13 @@ cargo run -p lwm2m-tokio --example bootstrap_client coaps://localhost:5784 my-de
 | Block-wise transfers | Yes | Yes |
 | UDP over IPv4 and IPv6 | Yes | Yes |
 | DTLS 1.2 with pre-shared keys | Yes | Yes |
+| On a microcontroller with Embassy | Yes, over UDP without bootstrap | No |
 
 The client comes with the Security, Server and Device objects. You write the others, as in the example above. A device with several servers runs a client for each.
 
 ### What is not
 
+- DTLS and bootstrap in `lwm2m-embassy`. So there everything is sent in the clear.
 - LwM2M 1.2. A client that registers as 1.2 is refused.
 - Composite operations.
 - Queue Mode in the client. Its registration can say that it uses it, but it does not act on it.
@@ -187,25 +191,27 @@ DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), with the cryptography
 
 - Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap. Observe, Send and Queue Mode are tested from its client to our server.
 - With unit tests of the protocol crates. They read no clock, so each test sets the time itself, and does not wait.
+- `lwm2m-embassy` on a computer, against our server, with two network stacks of Embassy and a time that the test sets.
 
-It has not been run on a microcontroller. The protocol crates are built for one, a Cortex-M4F, on each change.
+It has not been run on a microcontroller. The protocol crates, `lwm2m-embassy` and its example are built for one, a Cortex-M4F, on each change.
 
 ## Crates
 
 | Crate | What it holds | `no_std` |
 |---|---|---|
-| [`lwm2m`](https://docs.rs/lwm2m) | The one to depend on: re-exports the others | With only `client` or `server` on |
+| [`lwm2m`](https://docs.rs/lwm2m) | The one to depend on: re-exports the others | With `client`, `server` or `embassy` on, and not `tokio` |
 | [`lwm2m-core`](https://docs.rs/lwm2m-core) | What client and server share: CoAP exchanges, paths, data formats | Yes |
 | [`lwm2m-client`](https://docs.rs/lwm2m-client) | The client: bootstrap, registration, and the objects of a device | Yes |
 | [`lwm2m-server`](https://docs.rs/lwm2m-server) | The server: the device registry, requests to devices and observations, and a bootstrap server | Yes |
+| [`lwm2m-embassy`](https://docs.rs/lwm2m-embassy) | Sockets and timers for the client on a microcontroller, on Embassy | Yes |
 | [`lwm2m-tokio`](https://docs.rs/lwm2m-tokio) | Sockets, DTLS and timers for both, on Tokio | No |
 
-Only `lwm2m-tokio` does I/O. The others are state machines: they take the bytes received and the time, and give back the bytes to send.
+Only `lwm2m-tokio` and `lwm2m-embassy` do I/O. The others are state machines: they take the bytes received and the time, and give back the bytes to send.
 
-`lwm2m` has a feature for each of the others, `client`, `server` and `tokio`, and `dtls`. All are on by default. For a device without an operating system:
+`lwm2m` has a feature for each of the others, `client`, `server`, `tokio` and `embassy`, and `dtls`. All but `embassy` are on by default. For a device without an operating system, with `client` in place of `embassy` when it does not run Embassy:
 
 ```toml
-lwm2m = { version = "0.1", default-features = false, features = ["client"] }
+lwm2m = { version = "0.1", default-features = false, features = ["embassy"] }
 ```
 
 The oldest supported Rust is 1.89.
