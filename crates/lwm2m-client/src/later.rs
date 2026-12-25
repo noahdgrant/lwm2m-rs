@@ -72,7 +72,9 @@ use crate::object::{Contents, Error};
 /// The client stops waiting after 93 seconds by default, when the server gets 5.03, and when the
 /// registration or the connection ends. The object is not told, and need not know: the ticket then
 /// answers nothing, and never another request. What the work changed stays, and is for the
-/// application to undo if it has to.
+/// application to undo if it has to. No server is told of it either: when the work may end after
+/// the client has stopped waiting, call
+/// [`Client::values_changed`](crate::Client::values_changed) too, with what it changed.
 #[derive(Debug)]
 pub struct Request<T = ()> {
     server: u16,

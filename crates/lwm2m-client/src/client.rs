@@ -475,12 +475,18 @@ const MAX_TOUCHED: usize = 16;
 ///
 /// The objects are the application's: it lends them to each call that may need them. A device with
 /// more than one server has a client for each, with the same objects: an
-/// [`Endpoint`](crate::endpoint::Endpoint) runs them, and an application can also do that itself. Each has an instance of the
-/// Server object of its own, which [`Config::server_instance`] names. What a server changes, its
-/// own client knows of. The others do not: call [`objects_changed`](Self::objects_changed) of each
-/// on [`Event::Written`], [`Event::Created`] and [`Event::Deleted`], and
-/// [`values_changed`](Self::values_changed) on these and [`Event::Executed`], with the instance, as
-/// one resource may change another. An object can ask which server it is with [`Request::server`].
+/// [`Endpoint`](crate::endpoint::Endpoint) runs them, and an application can also do that itself.
+/// Each has an instance of the Server object of its own, which [`Config::server_instance`] names.
+/// What a server changes, its own client knows of. The others do not: call
+/// [`objects_changed`](Self::objects_changed) of each on [`Event::Written`], [`Event::Created`] and
+/// [`Event::Deleted`], and [`values_changed`](Self::values_changed) on these and
+/// [`Event::Executed`], with the instance, as one resource may change another. An object can ask
+/// which server it is with [`Request::server`].
+///
+/// The events do not tell of each change. There is none when an operation is refused after it has
+/// changed something, when the first piece of a value comes, and when the rest of one does not
+/// come any more. An object that changes something then has to tell the application, which calls
+/// [`values_changed`](Self::values_changed) of the others. An `Endpoint` needs none of this.
 ///
 /// When the objects go on without a client, end it with [`close`](Self::close), and do not only drop
 /// it. Otherwise an object that takes a value in pieces, such as Firmware Update, may wait for the
@@ -792,8 +798,20 @@ impl<R: Random> Client<R> {
     /// so for each call, so do not call this for a value that is read to answer a ticket: that
     /// would never end.
     pub fn values_changed(&mut self, path: Path, objects: &mut dyn Objects, now: Duration) {
+        self.paths_changed(&[path], objects, now);
+    }
+
+    /// The same for several paths, with one look at each observation.
+    pub(crate) fn paths_changed(
+        &mut self,
+        paths: &[Path],
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) {
         if !self.observations.is_empty() || !self.waiting.is_empty() {
-            self.changed(path);
+            for path in paths {
+                self.changed(*path);
+            }
             self.report(objects, now);
         }
     }
