@@ -1,12 +1,18 @@
 [package]
 name = "lwm2m"
-description = "Lightweight M2M (LwM2M) client and server in Rust"
+description = "Lightweight M2M (LwM2M) client and server, over UDP and DTLS. No C dependencies."
+keywords = ["lwm2m", "coap", "iot", "dtls", "no-std"]
+categories = ["embedded", "network-programming", "asynchronous", "no-std"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+include.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 lwm2m-client = { workspace = true, optional = true }
@@ -21,6 +27,10 @@ server = ["dep:lwm2m-server"]
 tokio = ["client", "server", "dep:lwm2m-tokio"]
 # coaps, with `tokio`.
 dtls = ["lwm2m-tokio?/dtls"]
+
+[dev-dependencies]
+# For the example in the README.
+tokio = { version = "1.44", features = ["macros", "rt", "time"] }
 
 [lints]
 workspace = true

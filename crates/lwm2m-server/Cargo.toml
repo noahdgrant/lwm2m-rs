@@ -1,12 +1,18 @@
 [package]
 name = "lwm2m-server"
-description = "LwM2M server: device registry and requests, no I/O"
+description = "LwM2M server as a state machine: device registry, requests, observations and bootstrap. no_std, no I/O."
+keywords = ["lwm2m", "coap", "iot", "device-management", "no-std"]
+categories = ["network-programming", "no-std"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+include.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 lwm2m-core.workspace = true

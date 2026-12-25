@@ -1,0 +1,56 @@
+# lwm2m-tokio
+
+Runs a Lightweight M2M (LwM2M) client and server on Tokio: the sockets, the timers, and DTLS 1.2 with pre-shared keys.
+
+[`lwm2m`](https://crates.io/crates/lwm2m) re-exports this crate with those it needs, and its README has a client and a server over UDP. This is both over DTLS, in one program:
+
+```toml
+[dependencies]
+lwm2m-client = "0.1"
+lwm2m-core = "0.1"
+lwm2m-server = "0.1"
+lwm2m-tokio = "0.1"
+tokio = { version = "1", features = ["macros", "rt"] }
+```
+
+```rust
+use lwm2m_client::objects::{Device, Server as ServerObject};
+use lwm2m_core::{path::Path, registration::Register};
+use lwm2m_server::{Config, Event};
+use lwm2m_tokio::{Client, DtlsConnector, DtlsServer, PreSharedKey, Server};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Give each device a random key of its own.
+    let key = PreSharedKey::new([7; 16])?;
+
+    let known = key.clone();
+    let keys = move |identity: &[u8]| (identity == b"my-device").then(|| known.clone());
+    let transport = DtlsServer::bind("127.0.0.1:0", keys).await?;
+    let address = transport.local_addr()?;
+    let (server, driver) = Server::new(transport, Config::default());
+    let mut events = server.events()?;
+    tokio::spawn(driver.run());
+
+    let mut device = Device::default();
+    device.manufacturer = Some("Example".into());
+    // The endpoint name has to be the identity of the key.
+    let connector = DtlsConnector::new(&address.to_string(), "my-device", key)?;
+    let objects = (ServerObject::new(1, 300), device);
+    let (client, driver) = Client::new(connector, Register::new("my-device", 300), objects)?;
+    tokio::spawn(driver.run());
+    client.register().await?;
+
+    let Event::Registered { id, .. } = events.recv().await? else {
+        return Err("not a registration".into());
+    };
+    for node in server.read(id, Path::Resource(3, 0, 0)).await? {
+        println!("{} = {:?}", node.path, node.value);
+    }
+    Ok(())
+}
+```
+
+The feature `dtls` is on by default. DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), of which no independent audit is known. The crate's documentation says more on security and on limits.
+
+What is supported, what is not and how it is tested is in the [README of the repository](https://github.com/noahdgrant/lwm2m-rs#what-is-supported). The oldest supported Rust is 1.89. The license is [MIT](https://github.com/noahdgrant/lwm2m-rs/blob/main/LICENSE).

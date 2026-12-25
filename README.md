@@ -1,63 +1,217 @@
 # lwm2m-rs
 
-A [Lightweight M2M](https://omaspecworks.org/what-is-oma-specworks/iot/lightweight-m2m-lwm2m/) (LwM2M) client and server in Rust, with no C dependencies.
+Lightweight M2M (LwM2M) is a protocol of OMA SpecWorks to manage IoT devices and read their data, built on CoAP. A device runs a client, which registers with a server, and the server then reads, writes and executes what the device has.
 
-> **Status:** just started, and not usable yet. The [milestones](https://github.com/noahdgrant/lwm2m-rs/milestones) say what comes when.
+This is a client and a server for it in Rust, as libraries. No dependency compiles C code. The protocol crates need no operating system (`no_std` with `alloc`), and `lwm2m-tokio` runs them on Tokio.
 
-## Goals
+It is new. The API can change until 1.0.
 
-- A client and a server, as libraries, built on the same protocol code.
-- LwM2M 1.1 first, compatible with 1.0.
-- A client that runs on microcontrollers: `no_std` with `alloc`.
-- Rust all the way down, DTLS included.
-- Tested in both directions against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan).
+## Start
 
-## Crates
+```toml
+[dependencies]
+lwm2m = "0.1"
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+```
 
-| Crate | What it holds | `no_std` |
-|---|---|---|
-| [`lwm2m`](crates/lwm2m) | The one to depend on: re-exports the others | With only `client` or `server` on |
-| [`lwm2m-core`](crates/lwm2m-core) | What client and server share: CoAP exchanges, paths, data formats | Yes |
-| [`lwm2m-client`](crates/lwm2m-client) | The client: bootstrap, registration, and the objects of a device | Yes |
-| [`lwm2m-server`](crates/lwm2m-server) | The server: the device registry, requests to devices and observations, and a bootstrap server | Yes |
-| [`lwm2m-tokio`](crates/lwm2m-tokio) | Sockets, DTLS and timers for both, on Tokio | No |
+### A server
 
-Only `lwm2m-tokio` does I/O. The others are state machines: they take the bytes received and the time, and give back the bytes to send.
+It waits for devices, and reads the Device object of each one that registers.
 
-## Try it
+```rust,no_run
+use lwm2m::{
+    core::path::Path,
+    server::{Config, Event},
+    tokio::{Server, UdpServer},
+};
 
-A server that observes the Device object of each device that registers, and a client with a sensor and a light that registers with it over UDP until Ctrl-C:
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let transport = UdpServer::bind("[::]:5683").await?;
+    let (server, driver) = Server::new(transport, Config::default());
+    let mut events = server.events()?;
+    // The driver does the work, so it has to run.
+    tokio::spawn(driver.run());
+
+    loop {
+        if let Event::Registered { id, .. } = events.recv().await? {
+            println!("{id} registered");
+            match server.read(id, Path::Instance(3, 0)).await {
+                Ok(nodes) => {
+                    for node in nodes {
+                        println!("{} = {:?}", node.path, node.value);
+                    }
+                }
+                Err(error) => println!("{error}"),
+            }
+        }
+    }
+}
+```
+
+### A client
+
+It has the Server and Device objects that every device has, and a temperature of its own.
+
+```rust,no_run
+use std::time::Duration;
+
+use lwm2m::{
+    client::{
+        Contents, Definition, Error, Object, Request, Resource,
+        objects::{Device, Server},
+    },
+    core::{data::ValueType, registration::Register},
+    tokio::{Client, UdpConnector},
+};
+
+/// The IPSO Temperature object (3303), with its Sensor Value (5700).
+struct Temperature {
+    celsius: f64,
+}
+
+const TEMPERATURE: Definition<'static> =
+    Definition::new(3303, &[Resource::read(5700, ValueType::Float).mandatory()]);
+
+impl Object for Temperature {
+    fn definition(&self) -> Definition<'_> {
+        TEMPERATURE
+    }
+
+    fn read(
+        &mut self,
+        _instance: u16,
+        _resource: u16,
+        _request: &mut Request<Contents>,
+    ) -> Result<Contents, Error> {
+        Ok(self.celsius.into())
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut device = Device::default();
+    device.manufacturer = Some("Example".into());
+    // 300 is the lifetime of the registration in seconds. The client renews it in time.
+    let objects = (Server::new(1, 300), device, Temperature { celsius: 20.0 });
+    let connector = UdpConnector::new("localhost:5683")?;
+    let (client, driver) = Client::new(connector, Register::new("my-device", 300), objects)?;
+    tokio::spawn(driver.run());
+    client.register().await?;
+
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Read your sensor here.
+        client
+            .with_objects(|(_, _, temperature)| temperature.celsius += 0.1)
+            .await?;
+    }
+}
+```
+
+Start the server first, and then the client in another terminal. The client prints nothing. The server prints this, with another ID:
+
+```text
+Wx-Y0HsxzIPN3wcZ registered
+/3/0/0 = String("Example")
+/3/0/11/0 = Integer(0)
+/3/0/16 = String("U")
+```
+
+This is plain UDP, which anyone on the network can read and forge. Use DTLS outside of a test: `DtlsServer` and `DtlsConnector` take the place of `UdpServer` and `UdpConnector`. The [README of `lwm2m-tokio`](https://github.com/noahdgrant/lwm2m-rs/blob/main/crates/lwm2m-tokio/README.md) shows how.
+
+### More examples
+
+With a clone of the repository, these run a server that observes each device, and a client with a sensor and a light:
 
 ```sh
 cargo run -p lwm2m-tokio --example server
 cargo run -p lwm2m-tokio --example client
 ```
 
-With that server running, a bootstrap server, and a client that gets from it which server to register with:
+The server prints the values of the Device object, and then `the device does not notify any more`: the client answers the first read, but does not have Observe yet.
 
-```sh
-cargo run -p lwm2m-tokio --example bootstrap_server
-cargo run -p lwm2m-tokio --example bootstrap_client
-```
-
-The server and the client over DTLS, with a pre-shared key:
+The same over DTLS, with a pre-shared key:
 
 ```sh
 cargo run -p lwm2m-tokio --example server 'coaps://[::]:5684' my-device 000102030405060708090a0b0c0d0e0f
 cargo run -p lwm2m-tokio --example client coaps://localhost:5684 my-device 300 000102030405060708090a0b0c0d0e0f
 ```
 
-And a client that has only a key for its bootstrap server, and gets from it the one for that server:
+With the first of those servers running, a bootstrap server, and a client that gets from it which server to register with:
+
+```sh
+cargo run -p lwm2m-tokio --example bootstrap_server
+cargo run -p lwm2m-tokio --example bootstrap_client
+```
+
+With the DTLS server running, a client that has only a key for its bootstrap server, and gets from it the one for that server:
 
 ```sh
 cargo run -p lwm2m-tokio --example bootstrap_server 'coaps://[::]:5784' coaps://localhost:5684 my-device 0f0e0d0c0b0a09080706050403020100 000102030405060708090a0b0c0d0e0f
 cargo run -p lwm2m-tokio --example bootstrap_client coaps://localhost:5784 my-device 0f0e0d0c0b0a09080706050403020100
 ```
 
-## Contributing
+## What is supported
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+| | Client | Server |
+|---|---|---|
+| LwM2M 1.0 and 1.1 | Yes | Yes |
+| Register, Update, Deregister | Yes | Yes |
+| Read, Write, Execute, Create, Delete, Discover, Write-Attributes | Yes | Yes |
+| Observe and Notify | No | Yes |
+| Send | No | Yes |
+| Bootstrap, over UDP and DTLS | Yes | Yes |
+| Text, opaque, CBOR, TLV, SenML JSON and SenML CBOR | Yes | Yes |
+| The JSON of LwM2M 1.0 | Yes | Yes |
+| Block-wise transfers | Yes | Yes |
+| UDP over IPv4 and IPv6 | Yes | Yes |
+| DTLS 1.2 with pre-shared keys | Yes | Yes |
 
-## License
+The client comes with the Security, Server and Device objects. You write the others, as in the example above. A device with several servers runs a client for each.
 
-[MIT](LICENSE)
+### What is not
+
+- LwM2M 1.2. A client that registers as 1.2 is refused.
+- Composite operations.
+- Queue Mode. The registration can say that a client uses it, but neither side acts on it.
+- DTLS with raw public keys or certificates.
+- DTLS Connection ID. A client whose address changes, as behind a NAT, needs a new handshake.
+- The cipher suite TLS_PSK_WITH_AES_128_CBC_SHA256, which LwM2M 1.1 asks of a server. A client that has no other cannot connect.
+- CoAP over TCP, SMS and non-IP transports, and OSCORE.
+
+DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), with the cryptography of the RustCrypto crates. No independent audit of `dimpl` is known.
+
+## How it is tested
+
+- Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap. Observe and Send are tested from its client to our server.
+- With unit tests of the protocol crates. They read no clock, so each test sets the time itself, and does not wait.
+
+It has not been run on a microcontroller. The protocol crates are built for one, a Cortex-M4F, on each change.
+
+## Crates
+
+| Crate | What it holds | `no_std` |
+|---|---|---|
+| [`lwm2m`](https://docs.rs/lwm2m) | The one to depend on: re-exports the others | With only `client` or `server` on |
+| [`lwm2m-core`](https://docs.rs/lwm2m-core) | What client and server share: CoAP exchanges, paths, data formats | Yes |
+| [`lwm2m-client`](https://docs.rs/lwm2m-client) | The client: bootstrap, registration, and the objects of a device | Yes |
+| [`lwm2m-server`](https://docs.rs/lwm2m-server) | The server: the device registry, requests to devices and observations, and a bootstrap server | Yes |
+| [`lwm2m-tokio`](https://docs.rs/lwm2m-tokio) | Sockets, DTLS and timers for both, on Tokio | No |
+
+Only `lwm2m-tokio` does I/O. The others are state machines: they take the bytes received and the time, and give back the bytes to send.
+
+`lwm2m` has a feature for each of the others, `client`, `server` and `tokio`, and `dtls`. All are on by default. For a device without an operating system:
+
+```toml
+lwm2m = { version = "0.1", default-features = false, features = ["client"] }
+```
+
+The oldest supported Rust is 1.89.
+
+## More
+
+- [Changes](https://github.com/noahdgrant/lwm2m-rs/blob/main/CHANGELOG.md)
+- [Contributing](https://github.com/noahdgrant/lwm2m-rs/blob/main/CONTRIBUTING.md)
+- [How to report a vulnerability](https://github.com/noahdgrant/lwm2m-rs/blob/main/SECURITY.md)
+- [License: MIT](https://github.com/noahdgrant/lwm2m-rs/blob/main/LICENSE)

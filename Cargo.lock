@@ -529,24 +529,25 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lwm2m"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lwm2m-client",
  "lwm2m-core",
  "lwm2m-server",
  "lwm2m-tokio",
+ "tokio",
 ]
 
 [[package]]
 name = "lwm2m-client"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lwm2m-core",
 ]
 
 [[package]]
 name = "lwm2m-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "base64",
  "coap-lite",
@@ -556,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "lwm2m-interop"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lwm2m-client",
  "lwm2m-core",
@@ -569,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "lwm2m-server"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "lwm2m-client",
  "lwm2m-core",
@@ -577,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "lwm2m-tokio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "dimpl",
  "getrandom",

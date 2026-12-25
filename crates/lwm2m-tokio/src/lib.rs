@@ -31,6 +31,9 @@
 //! # }
 //! ```
 //!
+//! The state machines are in [`lwm2m_client`] and [`lwm2m_server`], and what they share in
+//! [`lwm2m_core`]. [`lwm2m`](https://docs.rs/lwm2m) has all of them in one crate.
+//!
 //! # Bootstrap
 //!
 //! [`Bootstrap`] asks a bootstrap server for the servers to register with, and
@@ -75,6 +78,8 @@
 //!
 //! [`max_all_observations`]: lwm2m_server::Config::max_all_observations
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 mod account;
 mod bootstrap;
 mod bootstrap_server;
@@ -103,3 +108,8 @@ pub use runtime::{Closed, EVENT_CAPACITY};
 pub use server::{Device, Server, ServerDriver, ServerError};
 pub use transport::{Connection, Connector, ServerTransport};
 pub use udp::{InvalidServer, UdpConnection, UdpConnector, UdpPeer, UdpServer};
+
+/// Compiles and runs the example in the README.
+#[cfg(all(doctest, feature = "dtls"))]
+#[doc = include_str!("../README.md")]
+struct Readme;

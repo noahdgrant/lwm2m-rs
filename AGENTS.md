@@ -2,6 +2,7 @@
 
 - **Crates**: the [README](README.md#crates) says what each holds.
 - **Checks**: `scripts/check.sh`, and `scripts/interop.sh` for the tests against Leshan (`tests/interop`).
+- **Publish**: only a person runs `scripts/publish.sh`. `--dry-run` uploads nothing.
 - **Commits and PRs**: Conventional Commits titles. Every PR needs an issue first, which the PR closes.
 
 ## Rules
