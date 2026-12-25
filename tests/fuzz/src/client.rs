@@ -53,6 +53,7 @@ pub const TARGET: Target = Target {
         "values sent",
         "values taken",
         "values not taken",
+        "slept",
         "disabled",
         "refused",
         "timeouts",
@@ -302,6 +303,7 @@ fn run(case: &mut Case) {
     let max_waiting = config.max_waiting;
     config.max_observations = rng.below(5);
     config.max_stored_notifications = rng.below(4);
+    config.awake_time = Duration::from_secs(rng.pick(&[0, 5, 93]));
     config.confirm_every = Duration::from_secs(rng.pick(&[0, 0, 100]));
     // Each has the values it was sent, those to send, and those that are stored.
     let copies = config.max_observations * (config.max_stored_notifications + 2);
@@ -311,6 +313,7 @@ fn run(case: &mut Case) {
         parameters.version = ProtocolVersion::V1_0;
     }
     parameters.apply(&update(rng));
+    parameters.queue_mode |= rng.percent(40);
     let mut servers = Server::default();
     for instance in 0..2 {
         let mut account = Account::new(101, 300);
@@ -381,6 +384,7 @@ impl Sim {
             }
             7 if rng.percent(30) => self.act(case),
             7 if rng.percent(40) => self.send_values(case),
+            7 if rng.percent(40) => self.sleep(case),
             7 => {
                 let path = self.path(rng);
                 let End { client, objects } = &mut self.end;
@@ -447,6 +451,27 @@ impl Sim {
             9 => client.disconnected(now),
             _ => self.reconnect(rng.next() as u32),
         }
+    }
+
+    /// The device sleeps as long as it may, if it may. Nothing arrives, and the client does not miss
+    /// a time at which it had something to send.
+    fn sleep(&mut self, case: &mut Case) {
+        let Some(sleep) = self.end.client.may_sleep() else {
+            return;
+        };
+        case.note(|| format!("it sleeps: {sleep:?}"));
+        assert!(sleep.until.is_none_or(|until| until > sleep.from));
+        self.link = Link::new(self.link.quality);
+        let from = sleep.from.max(self.now);
+        let until = sleep.until.unwrap_or(from + Duration::from_secs(100_000));
+        assert!(until > self.now, "what is due was not done");
+        for now in [from.max(until - Duration::from_nanos(1)), until] {
+            assert_eq!(self.end.client.poll_transmit(self.now), None);
+            self.now = now;
+            let End { client, objects } = &mut self.end;
+            client.handle_timeout(objects, now);
+        }
+        case.count("slept");
     }
 
     /// Sends values that the server did not ask for.
