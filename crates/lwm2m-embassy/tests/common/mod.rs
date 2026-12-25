@@ -1,6 +1,8 @@
 //! A device and a server, each with a network stack of its own, and a cable between them. The time
 //! is the test's.
 
+#![allow(dead_code)] // Not every test uses all of it.
+
 use std::{
     cell::{Cell, RefCell},
     pin::Pin,
@@ -32,7 +34,7 @@ use lwm2m_embassy::{Buffers, Client, default_client_config, instant};
 use lwm2m_server::{Answer, Registration, RequestError};
 
 const MTU: usize = 1514;
-const SERVER: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
+pub const SERVER: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
 pub const DEVICE: Ipv4Address = Ipv4Address::new(10, 0, 0, 2);
 pub const LIFETIME: u32 = 300;
 pub const PORT: u16 = 5683;
@@ -42,7 +44,7 @@ pub type TestServer = lwm2m_server::Server<IpEndpoint, Random>;
 pub type TestClient = Client<(Server, Light), Random>;
 
 /// Not random, but different each time.
-fn count(bytes: &mut [u8]) {
+pub fn count(bytes: &mut [u8]) {
     thread_local!(static NEXT: Cell<u64> = const { Cell::new(1) });
     let next = NEXT.replace(NEXT.get() + 1).to_be_bytes();
     for (byte, next) in bytes.iter_mut().rev().zip(next.iter().rev().cycle()) {

@@ -55,8 +55,10 @@ At most 16 events wait for `next_event`, and then each new one takes the place o
 
 With `queue_mode` in the registration, `client.may_sleep()` waits until the device may sleep and says until when. The server keeps its requests meanwhile.
 
+`Bootstrap` has a bootstrap server configure the device, for one that does not know its servers, or whose server tells it to do that again. The application stores what changed before the bootstrap server is told that the device has it. The [documentation of `Bootstrap`](https://docs.rs/lwm2m-embassy/latest/lwm2m_embassy/struct.Bootstrap.html) has a device that does all of this. One that does not use it has none of it in its flash.
+
 There is an [example for an STM32 Nucleo board](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/stm32-nucleo), which says how much flash and RAM it takes. It builds, but neither it nor this crate has been run on a microcontroller yet. The tests run on a computer.
 
-There is no DTLS and no bootstrap in this crate yet. So everything is sent in the clear, and anyone on the network can read and forge it.
+There is no DTLS in this crate yet. So everything is sent in the clear, also the keys that a bootstrap server gives, and anyone on the network can read and forge it.
 
 What is supported, what is not and how it is tested is in the [README of the repository](https://github.com/noahdgrant/lwm2m-rs#what-is-supported). The oldest supported Rust is 1.89. The license is [MIT](https://github.com/noahdgrant/lwm2m-rs/blob/main/LICENSE).

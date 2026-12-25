@@ -2,7 +2,8 @@
 //! [Embassy](https://embassy.dev).
 //!
 //! [`Client`] registers with a server and answers its requests with the application's objects. It
-//! goes on through a lost link, and registers again when the device has a new address.
+//! goes on through a lost link, and registers again when the device has a new address. [`Bootstrap`]
+//! gets the servers from a bootstrap server, for a device that does not know them.
 //!
 //! ```no_run
 //! use embassy_futures::join::join;
@@ -48,8 +49,8 @@
 //!
 //! There is no DTLS yet, so everything is sent in the clear and neither end knows who the other
 //! is. A datagram that comes from another address than the server's is dropped, but the address of a
-//! datagram can be forged. There is no bootstrap here either: [`lwm2m_client::bootstrap`] has the
-//! state machine for it.
+//! datagram can be forged. That goes for a [`Bootstrap`] too: the keys that a bootstrap server gives
+//! are sent in the clear.
 //!
 //! # Features
 //!
@@ -63,9 +64,13 @@
 
 extern crate alloc;
 
+mod bootstrap;
 mod client;
 mod time;
 
+pub use bootstrap::{
+    Bootstrap, BootstrapError, Bootstrapped, coap_server, default_bootstrap_config,
+};
 pub use client::{Buffers, Client, default_client_config};
 pub use time::instant;
 

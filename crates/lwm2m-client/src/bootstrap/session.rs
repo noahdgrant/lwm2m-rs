@@ -14,7 +14,7 @@ use lwm2m_core::{
 };
 
 use super::{
-    Changes, Inconsistency, ServerAccount,
+    Changes, INSTANCE_SIZE, Inconsistency, ServerAccount,
     view::{ACCESS_CONTROL, ACCOUNT_TIMEOUT, OSCORE, SECURITY, SERVER, View, find},
 };
 use crate::{
@@ -22,8 +22,12 @@ use crate::{
     object::{Contents, Objects, Resource},
 };
 
-/// What an instance is counted as, besides the payload it came in.
-const INSTANCE_SIZE: usize = 64;
+/// How much a bootstrap server can write: see [`Config`](super::Config).
+pub(super) struct Limits {
+    pub size: usize,
+    pub values: usize,
+    pub stored: usize,
+}
 
 pub(super) struct Session {
     /// The instance of the Security object that the bootstrap server is in.
@@ -36,6 +40,7 @@ pub(super) struct Session {
     /// [`Config::max_configuration_size`](super::Config) counts it.
     size: usize,
     max_size: usize,
+    max_stored: usize,
     /// How many values may still be written.
     values_left: usize,
     /// Whether the server wrote access rights that this device cannot take.
@@ -72,8 +77,7 @@ impl Session {
         account: u16,
         version: ProtocolVersion,
         format: Option<DataFormat>,
-        max_size: usize,
-        max_values: usize,
+        limits: Limits,
     ) -> Self {
         let default = match version {
             ProtocolVersion::V1_0 => DataFormat::Tlv,
@@ -85,8 +89,9 @@ impl Session {
             format: format.unwrap_or(default),
             changes: Changes::default(),
             size: 0,
-            max_size,
-            values_left: max_values,
+            max_size: limits.size,
+            max_stored: limits.stored,
+            values_left: limits.values,
             lost_access_rights: false,
         }
     }
@@ -261,6 +266,14 @@ impl Session {
             if nodes.len() == before && format == DataFormat::Tlv {
                 nodes.push(Node::new(Path::Instance(object, instance), Value::Empty));
             }
+        }
+        // The server may have written it, and JSON makes six bytes of one.
+        let text = nodes.iter().map(|node| match &node.value {
+            Value::String(text) => escaped_len(text),
+            _ => 0,
+        });
+        if text.sum::<usize>() > self.max_size {
+            return Err(ResponseType::InternalServerError);
         }
         // The names are those of the specification also when the device has an alternate path
         // (LwM2M Transport 1.1, section 6.4.1).
@@ -438,6 +451,9 @@ impl Session {
         if self.lost_access_rights && servers.len() > 1 {
             return Err(Inconsistency::AccessControl);
         }
+        if stored_size(&mut view) > self.max_stored {
+            return Err(Inconsistency::TooLarge);
+        }
         for (id, changes) in changes.objects() {
             if !find(objects, *id).is_some_and(|object| object.accepts(changes)) {
                 return Err(Inconsistency::Object(*id));
@@ -473,6 +489,48 @@ impl Session {
             }
         }
     }
+}
+
+/// How long a text is in JSON at most (RFC 8259, section 7).
+fn escaped_len(text: &str) -> usize {
+    let len = |byte| match byte {
+        0..0x20 => 6,
+        b'"' | b'\\' => 2,
+        _ => 1,
+    };
+    text.bytes().map(len).sum()
+}
+
+/// How much the objects hold of what a bootstrap server can write: see
+/// [`Config::max_stored_size`](super::Config).
+fn stored_size(view: &mut View<'_>) -> usize {
+    let len = |value: &Value| match value {
+        Value::String(text) => text.len(),
+        Value::Opaque(bytes) => bytes.len(),
+        _ => 0,
+    };
+    let mut size: usize = 0;
+    for object in view.objects() {
+        let resources = view.definition(object, |definition| {
+            let resources = definition.configurable.then_some(definition.resources);
+            resources.unwrap_or_default().to_vec()
+        });
+        let resources = resources.unwrap_or_default();
+        if resources.is_empty() {
+            continue;
+        }
+        for instance in view.instances(object) {
+            size = size.saturating_add(INSTANCE_SIZE);
+            for resource in &resources {
+                size = size.saturating_add(match view.contents(object, instance, resource) {
+                    Some(Contents::Single(value)) => len(&value),
+                    Some(Contents::Multiple(values)) => values.values().map(len).sum(),
+                    None => 0,
+                });
+            }
+        }
+    }
+    size
 }
 
 /// The servers to register with, once each has the two instances that it takes.

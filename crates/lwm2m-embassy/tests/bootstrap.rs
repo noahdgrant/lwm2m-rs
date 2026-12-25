@@ -1,0 +1,605 @@
+//! Devices that get their servers from a bootstrap server, on another network stack.
+
+mod common;
+
+use std::{
+    cell::{Cell, RefCell},
+    convert::Infallible,
+    rc::Rc,
+};
+
+use common::{DEVICE, LIFETIME, PORT, Random, SERVER, World, address, count, now};
+use embassy_futures::select::select;
+use embassy_net::{
+    ConfigV4, IpEndpoint, Ipv4Address,
+    udp::{PacketMetadata, UdpSocket},
+};
+use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
+use embassy_time::{Duration, Instant, Timer};
+use lwm2m_client::{
+    Event as ClientEvent,
+    bootstrap::{self, Failure, Inconsistency},
+    objects::{Credentials, Device, Security, SecurityAccount, Server},
+};
+use lwm2m_core::{
+    bootstrap::BootstrapRequest,
+    data::{Node, Value},
+    path::Path,
+    registration::Register,
+    status::StatusCode,
+};
+use lwm2m_embassy::{
+    Bootstrap, BootstrapError, Bootstrapped, Buffers, Client, coap_server,
+    default_bootstrap_config, default_client_config, instant,
+};
+use lwm2m_server::{
+    Content, Refusal, Request, RequestError,
+    bootstrap::{Account, BootstrapServer, Config, Configuration, Event, Provider, Step},
+};
+
+const BOOTSTRAP_PORT: u16 = 5783;
+const TRIGGER: Path = Path::Resource(1, 0, 9);
+
+type Objects = (Security, Server, Device);
+type Ended<E> = Result<Bootstrapped, BootstrapError<E>>;
+
+/// One whose client does not run, as each test has a device of its own.
+fn world() -> World {
+    let mut world = World::new();
+    world.stop_client();
+    world
+}
+
+fn objects() -> Objects {
+    let uri = format!("coap://{SERVER}:{BOOTSTRAP_PORT}");
+    let account = SecurityAccount::bootstrap(uri, Credentials::None);
+    let security = Security::new(account);
+    (security, Server::default(), Device::default())
+}
+
+/// One server, which is the one of the [`World`].
+fn configuration() -> Configuration {
+    let uri = format!("coap://{SERVER}:{PORT}");
+    let mut account = Account::new(7, uri, Credentials::None);
+    account.lifetime = LIFETIME;
+    Configuration::new().delete(Path::Root).server(&account)
+}
+
+fn endpoint(account: &SecurityAccount) -> IpEndpoint {
+    let (host, port) = coap_server(account).unwrap();
+    (host.parse::<Ipv4Address>().unwrap(), port).into()
+}
+
+fn device() -> Bootstrap<Random> {
+    let parameters = BootstrapRequest::new("device");
+    Bootstrap::new(parameters, default_bootstrap_config(), count as Random).unwrap()
+}
+
+async fn stored(_: &Bootstrapped, _: &Objects) -> Result<(), Infallible> {
+    Ok(())
+}
+
+/// A bootstrap server on the stack of the other server.
+#[derive(Clone, Default)]
+struct Provisioning {
+    events: Rc<RefCell<Vec<Event<IpEndpoint>>>>,
+    /// Who asked, and when.
+    asked: Rc<RefCell<Vec<(IpEndpoint, Instant)>>>,
+    /// How many more datagrams it gets. The others are lost.
+    hears: Rc<Cell<Option<usize>>>,
+}
+
+impl Provisioning {
+    fn start(world: &mut World, mut configuration: impl FnMut() -> Answer + 'static) -> Self {
+        Self::start_at(world, BOOTSTRAP_PORT, move |_| configuration())
+    }
+
+    fn start_at(
+        world: &mut World,
+        port: u16,
+        mut configuration: impl FnMut(usize) -> Answer + 'static,
+    ) -> Self {
+        let this = Self::default();
+        let asked = Rc::clone(&this.asked);
+        let provider = move |from: &IpEndpoint, _: &BootstrapRequest| {
+            let mut asked = asked.borrow_mut();
+            asked.push((*from, Instant::now()));
+            configuration(asked.len())
+        };
+        let (stack, served) = (world.server_stack, this.clone());
+        world.spawn(async move { served.serve(stack, port, provider).await });
+        this
+    }
+
+    async fn serve(
+        self,
+        stack: embassy_net::Stack<'static>,
+        port: u16,
+        provider: impl Provider<IpEndpoint>,
+    ) {
+        let mut server = BootstrapServer::new(Config::default(), count as Random, provider);
+        let (mut rx, mut tx) = ([0; 4096], [0; 4096]);
+        let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 8], [PacketMetadata::EMPTY; 8]);
+        let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
+        socket.bind(port).unwrap();
+        let mut buffer = [0; 2048];
+        loop {
+            while let Some((to, datagram)) = server.poll_transmit(now()) {
+                socket.send_to(&datagram, to).await.unwrap();
+            }
+            self.events
+                .borrow_mut()
+                .extend(std::iter::from_fn(|| server.poll_event()));
+            let timer = Timer::at(server.poll_timeout().map_or(Instant::MAX, instant));
+            let received = select(socket.recv_from(&mut buffer), timer).await;
+            if let embassy_futures::select::Either::First(received) = received {
+                let (length, from) = received.unwrap();
+                let left = self.hears.get();
+                self.hears.set(left.map(|left| left.saturating_sub(1)));
+                if left != Some(0) {
+                    server.receive(from.endpoint, &buffer[..length], now());
+                }
+            }
+            server.handle_timeout(now());
+        }
+    }
+
+    fn has_finished(&self) -> bool {
+        let events = self.events.borrow();
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Finished { .. }))
+    }
+}
+
+type Answer = Result<Configuration, Refusal>;
+
+/// What a task has when it is done.
+type Slot<T> = Rc<RefCell<Option<T>>>;
+
+/// Runs a bootstrap once.
+fn run(world: &mut World) -> Slot<(Ended<Infallible>, Objects)> {
+    let slot = Slot::default();
+    let (done, stack) = (Rc::clone(&slot), world.device);
+    world.spawn(async move {
+        let mut objects = objects();
+        let mut buffers = Buffers::<1280>::new();
+        let server = endpoint(&objects.0.accounts[&0]);
+        let mut device = device();
+        let run = device.run(stack, server, &mut buffers, &mut objects, stored);
+        let ended = run.await;
+        *done.borrow_mut() = Some((ended, objects));
+        std::future::pending().await
+    });
+    slot
+}
+
+#[track_caller]
+fn wait<T>(world: &mut World, seconds: u64, slot: &Slot<T>) -> T {
+    world.until(seconds, |_| slot.borrow().is_some());
+    slot.take().unwrap()
+}
+
+#[test]
+fn a_device_with_only_its_bootstrap_server_is_configured_and_registers() {
+    let mut world = world();
+    let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
+    let flash: Slot<(Bootstrapped, Objects)> = Slot::default();
+    let written = Rc::new(Signal::<NoopRawMutex, ()>::new());
+    let (to, wait_for, stack) = (Rc::clone(&flash), Rc::clone(&written), world.device);
+    world.spawn(async move {
+        let mut objects = objects();
+        let mut buffers = Buffers::<1280>::new();
+        let server = endpoint(&objects.0.accounts[&0]);
+        let store = async |done: &Bootstrapped, objects: &Objects| {
+            *to.borrow_mut() = Some((done.clone(), objects.clone()));
+            wait_for.wait().await;
+            Ok::<_, Infallible>(())
+        };
+        let mut device = device();
+        let run = device.run(stack, server, &mut buffers, &mut objects, store);
+        let done = run.await.unwrap();
+
+        assert_eq!(bootstrap::servers(&mut objects), done.servers);
+        let account = &done.servers[0];
+        let server = endpoint(&objects.0.accounts[&account.security_instance]);
+        let lifetime = objects.1.accounts[&account.server_instance].lifetime;
+        let mut config = default_client_config();
+        config.server_instance = account.server_instance;
+        let parameters = Register::new("device", lifetime);
+        let client = Client::new(parameters, objects, config, count as Random).unwrap();
+        client.register();
+        client.run(stack, server, &mut buffers).await
+    });
+
+    let (done, mut objects) = wait(&mut world, 5, &flash);
+    assert_eq!(done.servers[0].short_server_id, 7);
+    assert!(done.changes.of(0).is_some() && done.changes.of(1).is_some());
+    assert_eq!(done.account_timeout, None);
+    // What is stored is what the device has from now on.
+    assert_eq!(bootstrap::servers(&mut objects), done.servers);
+    // The flash is slow, and the server waits until it is done.
+    world.pass(8);
+    assert!(!provisioning.has_finished());
+    written.signal(());
+    world.until(1, |_| provisioning.has_finished());
+    world.until(7, |world| world.registration().is_some());
+    let registration = world.registration().unwrap();
+    assert_eq!(registration.parameters.lifetime, LIFETIME);
+}
+
+#[test]
+fn the_last_answer_is_sent_again_when_it_is_lost() {
+    let mut world = world();
+    let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
+    // The Bootstrap-Request, and the answers to the delete and the two writes.
+    provisioning.hears.set(Some(4));
+    let ended = run(&mut world);
+    world.pass(1);
+    assert!(!provisioning.has_finished());
+    provisioning.hears.set(None);
+    let (ended, _) = wait(&mut world, 5, &ended);
+    ended.unwrap();
+    assert!(provisioning.has_finished());
+}
+
+#[test]
+fn an_attempt_that_failed_is_made_again_in_time_over_a_new_socket_and_to_another_address() {
+    let mut world = world();
+    let refuses = |_| Err(Refusal::UnknownEndpoint);
+    let first = Provisioning::start_at(&mut world, BOOTSTRAP_PORT, refuses);
+    let answers = |asked| match asked {
+        1 => Err(Refusal::UnknownEndpoint),
+        _ => Ok(configuration()),
+    };
+    let second = Provisioning::start_at(&mut world, BOOTSTRAP_PORT + 1, answers);
+    let failures = Rc::new(RefCell::new(Vec::new()));
+    let ended: Slot<Objects> = Slot::default();
+    let (failed, done, stack) = (Rc::clone(&failures), Rc::clone(&ended), world.device);
+    world.spawn(async move {
+        let mut objects = objects();
+        let mut buffers = Buffers::<1280>::new();
+        let mut device = device();
+        for port in [BOOTSTRAP_PORT, BOOTSTRAP_PORT + 1, BOOTSTRAP_PORT + 1] {
+            let server = (SERVER, port);
+            let run = device.run(stack, server, &mut buffers, &mut objects, stored);
+            if let Err(error) = run.await {
+                assert!(bootstrap::servers(&mut objects).is_empty());
+                failed.borrow_mut().push(error);
+            }
+        }
+        *done.borrow_mut() = Some(objects);
+        std::future::pending().await
+    });
+    let mut objects = wait(&mut world, 200, &ended);
+    assert_eq!(bootstrap::servers(&mut objects).len(), 1);
+
+    let failures = failures.take();
+    let retries: Vec<Instant> = (failures.iter())
+        .map(|failure| match failure {
+            BootstrapError::Failed {
+                failure: Failure::Refused { code, .. },
+                inconsistency: None,
+                retry_at,
+                ..
+            } if *code == StatusCode::BAD_REQUEST => retry_at.unwrap(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let (first, second) = (first.asked.take(), second.asked.take());
+    let ([first], [second, third]) = (&first[..], &second[..]) else {
+        panic!("{first:?} {second:?}");
+    };
+    // The specification leaves the time open. By default it is a minute, and then two.
+    let waited = |from: Instant, to: Instant| (to - from).as_secs();
+    assert_eq!(waited(first.1, second.1), 60);
+    assert_eq!(waited(second.1, third.1), 120);
+    assert_eq!(retries.len(), 2);
+    assert!(second.1 >= retries[0] && third.1 >= retries[1]);
+    assert!(first.0 != second.0 && second.0 != third.0);
+}
+
+#[test]
+fn a_wait_that_is_dropped_goes_on_in_the_next_run() {
+    let mut world = world();
+    let provisioning = Provisioning::start(&mut world, || Err(Refusal::Forbidden));
+    let stack = world.device;
+    world.spawn(async move {
+        let mut objects = objects();
+        let mut buffers = Buffers::<1280>::new();
+        let mut device = device();
+        let server = (SERVER, BOOTSTRAP_PORT);
+        loop {
+            let run = device.run(stack, server, &mut buffers, &mut objects, stored);
+            select(run, Timer::after_secs(7)).await;
+        }
+    });
+    world.pass(59);
+    assert_eq!(provisioning.asked.borrow().len(), 1);
+    world.pass(3);
+    assert_eq!(provisioning.asked.borrow().len(), 2);
+}
+
+#[test]
+fn a_server_has_the_device_bootstrap_again() {
+    let mut world = world();
+    let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
+    let stack = world.device;
+    let ended: Slot<Bootstrapped> = Slot::default();
+    let done = Rc::clone(&ended);
+    world.spawn(async move {
+        let mut objects = objects();
+        objects.1 = Server::new(3, 86_400);
+        objects.1.can_bootstrap = true;
+        let uri = format!("coap://{SERVER}:{PORT}");
+        let account = SecurityAccount::server(3, uri, Credentials::None);
+        objects.0.accounts.insert(1, account);
+        let mut buffers = Buffers::<1280>::new();
+        loop {
+            let server = bootstrap::servers(&mut objects).swap_remove(0);
+            let lifetime = objects.1.accounts[&server.server_instance].lifetime;
+            let mut config = default_client_config();
+            config.server_instance = server.server_instance;
+            let parameters = Register::new("device", lifetime);
+            let client = Client::new(parameters, objects, config, count as Random).unwrap();
+            client.register();
+            let triggered = async {
+                while client.next_event().await != ClientEvent::Executed(TRIGGER) {}
+                Timer::after_secs(5).await;
+            };
+            select(client.run(stack, (SERVER, PORT), &mut buffers), triggered).await;
+            objects = client.into_objects();
+            let server = (SERVER, BOOTSTRAP_PORT);
+            let mut device = device();
+            let run = device.run(stack, server, &mut buffers, &mut objects, stored);
+            *done.borrow_mut() = Some(run.await.unwrap());
+        }
+    });
+    world.until(1, |world| world.registration().is_some());
+    let before = world.registration().unwrap();
+    assert_eq!(before.parameters.lifetime, 86_400);
+
+    let answer = world.ask(&Request::execute(TRIGGER, ""));
+    assert_eq!(answer, Content::Done);
+    let done = wait(&mut world, 15, &ended);
+    assert_eq!(done.servers[0].short_server_id, 7);
+    assert!(provisioning.has_finished());
+    world.until(1, |world| {
+        world.registration().unwrap().parameters.lifetime == LIFETIME
+    });
+    assert_ne!(world.registration().unwrap().id, before.id);
+}
+
+#[test]
+fn it_waits_for_a_network() {
+    let mut world = world();
+    let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
+    world.device.set_config_v4(ConfigV4::None);
+    let ended = run(&mut world);
+    world.pass(1000);
+    assert!(ended.borrow().is_none());
+    world
+        .device
+        .set_config_v4(ConfigV4::Static(address(DEVICE)));
+    let (ended, _) = wait(&mut world, 6, &ended);
+    ended.unwrap();
+    assert!(provisioning.has_finished());
+}
+
+#[test]
+fn a_request_is_made_again_after_the_network_was_away_or_from_a_new_address() {
+    for other in [None, Some(Ipv4Address::new(10, 0, 0, 77))] {
+        let mut world = world();
+        let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
+        provisioning.hears.set(Some(0));
+        let ended = run(&mut world);
+        world.pass(20);
+        world.plug(false);
+        // The attempt would have failed by then.
+        world.pass(200);
+        assert!(ended.borrow().is_none());
+        provisioning.hears.set(None);
+        if let Some(other) = other {
+            world.device.set_config_v4(ConfigV4::Static(address(other)));
+        }
+        world.plug(true);
+        let (ended, _) = wait(&mut world, 6, &ended);
+        ended.unwrap();
+        let asked = provisioning.asked.borrow();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0.addr, other.unwrap_or(DEVICE).into());
+    }
+}
+
+#[test]
+fn a_new_address_ends_an_attempt_that_the_server_had_begun() {
+    let mut world = world();
+    let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
+    provisioning.hears.set(Some(2));
+    let ended = run(&mut world);
+    world.pass(1);
+    assert_eq!(provisioning.asked.borrow().len(), 1);
+    // The same one goes on with it.
+    world.plug(false);
+    world.pass(1);
+    world.plug(true);
+    world.pass(1);
+    assert!(ended.borrow().is_none());
+
+    let other = Ipv4Address::new(10, 0, 0, 77);
+    world.device.set_config_v4(ConfigV4::Static(address(other)));
+    let (ended, mut after) = wait(&mut world, 1, &ended);
+    let Err(BootstrapError::Failed {
+        failure, retry_at, ..
+    }) = ended
+    else {
+        panic!("{ended:?}");
+    };
+    assert_eq!(failure, Failure::Disconnected);
+    assert!(retry_at.unwrap() > Instant::now() + Duration::from_secs(50));
+    assert_eq!(after.0, objects().0);
+    assert!(bootstrap::servers(&mut after).is_empty());
+}
+
+#[test]
+fn it_says_what_was_wrong_with_the_configuration() {
+    let mut world = world();
+    let provisioning = Provisioning::start(&mut world, || Ok(Configuration::new()));
+    let ended = run(&mut world);
+    let (ended, after) = wait(&mut world, 300, &ended);
+    let Err(BootstrapError::Failed {
+        failure,
+        inconsistency,
+        ..
+    }) = ended
+    else {
+        panic!("{ended:?}");
+    };
+    assert_eq!(failure, Failure::Unfinished);
+    assert_eq!(inconsistency, Some(Inconsistency::NoServer));
+    assert_eq!(after.0, objects().0);
+    assert!(!provisioning.has_finished());
+}
+
+#[test]
+fn a_server_is_not_told_that_changes_are_stored_when_they_are_not() {
+    let mut world = world();
+    let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
+    let ended: Slot<Ended<&str>> = Slot::default();
+    let (done, stack) = (Rc::clone(&ended), world.device);
+    world.spawn(async move {
+        let mut objects = objects();
+        let mut buffers = Buffers::<1280>::new();
+        let server = (SERVER, BOOTSTRAP_PORT);
+        let store = async |_: &Bootstrapped, _: &Objects| Err("the flash is worn out");
+        let mut device = device();
+        let run = device.run(stack, server, &mut buffers, &mut objects, store);
+        let ended = run.await;
+        *done.borrow_mut() = Some(ended);
+        std::future::pending().await
+    });
+    let ended = wait(&mut world, 1, &ended);
+    let error = BootstrapError::NotStored("the flash is worn out");
+    assert_eq!(ended, Err(error));
+    world.pass(200);
+    let events = provisioning.events.borrow();
+    let last = events.last();
+    assert!(
+        matches!(
+            last,
+            Some(Event::Failed {
+                step: Step::Finish,
+                ..
+            })
+        ),
+        "{last:?}"
+    );
+}
+
+#[test]
+fn a_device_without_an_account_of_a_bootstrap_server_does_nothing() {
+    let mut world = world();
+    let ended: Slot<Ended<Infallible>> = Slot::default();
+    let (done, stack) = (Rc::clone(&ended), world.device);
+    world.spawn(async move {
+        let mut objects: Objects = Default::default();
+        let mut buffers = Buffers::<1280>::new();
+        let server = (SERVER, BOOTSTRAP_PORT);
+        let mut device = device();
+        let run = device.run(stack, server, &mut buffers, &mut objects, stored);
+        let ended = run.await;
+        *done.borrow_mut() = Some(ended);
+        std::future::pending().await
+    });
+    assert_eq!(wait(&mut world, 1, &ended), Err(BootstrapError::NoAccount));
+}
+
+#[test]
+fn a_configuration_of_more_than_a_small_heap_has_room_for_is_refused() {
+    // Most of the values are of resources that the object does not have.
+    let values = |count: u16| {
+        let path = |id| Path::Resource(1, 5, 100 + id);
+        let nodes = (0..count).map(move |id| Node::new(path(id), Value::Boolean(true)));
+        Configuration::new().write(Path::Instance(1, 5), nodes)
+    };
+    let bytes = |length| {
+        let long = Node::new(Path::Resource(1, 5, 100), Value::Opaque(vec![1; length]));
+        Configuration::new().write(Path::Instance(1, 5), [long])
+    };
+    for (configuration, refused) in [
+        (values(64), false),
+        (values(65), true),
+        (bytes(1900), false),
+        (bytes(2000), true),
+    ] {
+        let mut world = world();
+        let provisioning = Provisioning::start(&mut world, move || Ok(configuration.clone()));
+        let _ended = run(&mut world);
+        world.pass(2);
+        let events = provisioning.events.borrow();
+        let Some(Event::Failed { step, error, .. }) = events.last() else {
+            panic!("{events:?}");
+        };
+        let too_large = matches!(
+            error,
+            RequestError::Refused { code, .. } if *code == StatusCode::REQUEST_ENTITY_TOO_LARGE
+        );
+        // The rest is refused at the end, as there is no server in it.
+        assert_eq!(*step == Step::Finish, !refused, "{error:?}");
+        assert_eq!(too_large, refused, "{error:?}");
+    }
+}
+
+#[test]
+fn a_run_that_is_dropped_while_the_server_configures_the_device_is_a_failed_attempt() {
+    let mut world = world();
+    let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
+    provisioning.hears.set(Some(2));
+    let ended: Slot<Ended<Infallible>> = Slot::default();
+    let (done, stack) = (Rc::clone(&ended), world.device);
+    let hears = Rc::clone(&provisioning.hears);
+    world.spawn(async move {
+        let mut objects = objects();
+        let mut buffers = Buffers::<1280>::new();
+        let server = (SERVER, BOOTSTRAP_PORT);
+        let mut device = device();
+        let run = device.run(stack, server, &mut buffers, &mut objects, stored);
+        select(run, Timer::after_secs(1)).await;
+        assert_eq!(objects.0.accounts.len(), 1);
+        hears.set(None);
+        let run = device.run(stack, server, &mut buffers, &mut objects, stored);
+        let ended = run.await;
+        *done.borrow_mut() = Some(ended);
+        std::future::pending().await
+    });
+    wait(&mut world, 67, &ended).unwrap();
+    let asked = provisioning.asked.borrow();
+    assert_eq!(asked.len(), 2);
+    assert!(asked[1].1 - asked[0].1 >= Duration::from_secs(60));
+}
+
+#[test]
+fn datagrams_of_others_are_dropped() {
+    let mut world = world();
+    let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
+    // The device has all of it. The server does not know, and has not said that it is done.
+    provisioning.hears.set(Some(3));
+    let ended = run(&mut world);
+    world.pass(1);
+    let (device, stack) = (provisioning.asked.borrow()[0].0, world.server_stack);
+    world.spawn(async move {
+        let (mut rx, mut tx) = ([0; 64], [0; 64]);
+        let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 1], [PacketMetadata::EMPTY; 1]);
+        let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
+        socket.bind(BOOTSTRAP_PORT + 1).unwrap();
+        // A Bootstrap-Finish.
+        let finish = b"\x40\x02\x77\x77\xb2bs";
+        socket.send_to(finish, device).await.unwrap();
+        socket.flush().await;
+    });
+    world.pass(6);
+    assert!(ended.borrow().is_none());
+    provisioning.hears.set(None);
+    let (ended, _) = wait(&mut world, 20, &ended);
+    ended.unwrap();
+}

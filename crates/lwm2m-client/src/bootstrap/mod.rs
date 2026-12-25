@@ -69,12 +69,13 @@ use lwm2m_core::{
 };
 
 pub use changes::{Change, Changes};
+pub(crate) use view::BOOTSTRAP_SERVER;
 
 use crate::{
     Retry,
     attempts::Attempts,
     bootstrap::{
-        session::{Answer, Session},
+        session::{Answer, Limits, Session},
         view::{HOLD_OFF, OSCORE, SECURITY, View, find},
     },
     client::{new_transfers, status},
@@ -83,6 +84,9 @@ use crate::{
 };
 
 const TOKEN_LENGTH: usize = 8;
+
+/// What an instance is counted as, besides what is in it.
+const INSTANCE_SIZE: usize = 64;
 
 /// How a bootstrap goes. The default has the values the specifications give, where they do: start
 /// from it, and set the fields that differ.
@@ -98,6 +102,9 @@ pub struct Config {
     /// How much the bootstrap server may write in one session, in bytes: the payloads, and 64 for
     /// each instance in them, also when it is deleted again. A Bootstrap-Write past it is refused
     /// with 4.13. The default is 64 KiB.
+    ///
+    /// The answer to a Bootstrap-Read has no more text than this either, counted as it is in JSON:
+    /// with more it is 5.00.
     pub max_configuration_size: usize,
     /// How many values the bootstrap server may write in one session, also those that are deleted
     /// again, and those of resources that the object does not have. A Bootstrap-Write past it is
@@ -108,6 +115,13 @@ pub struct Config {
     /// bytes. For a heap of 64 KiB, 64 is a good limit, with a `max_configuration_size` of 2 KiB:
     /// the account of a server is some 20 values, and small when it has no certificates.
     pub max_values: usize,
+    /// How much the objects may hold once a bootstrap is done, in bytes: the text and the bytes of
+    /// what a bootstrap server can write, such as keys, and 64 for each instance. With more the
+    /// configuration is refused as [`Inconsistency::TooLarge`]. The default is 256 KiB.
+    ///
+    /// The other limits are for one session, and each can add to what is there. This one also counts
+    /// what the device had from before.
+    pub max_stored_size: usize,
 }
 
 impl Default for Config {
@@ -118,6 +132,7 @@ impl Default for Config {
             retry: Retry::default(),
             max_configuration_size: 64 * 1024,
             max_values: 10_000,
+            max_stored_size: 256 * 1024,
         }
     }
 }
@@ -210,6 +225,8 @@ pub enum Inconsistency {
     /// This object does not take what is written to it: see
     /// [`Object::accepts`](crate::Object::accepts).
     Object(u16),
+    /// The objects would hold more than [`Config::max_stored_size`].
+    TooLarge,
 }
 
 /// The device has no account of a bootstrap server, or no Security object to have it in.
@@ -525,8 +542,11 @@ impl<R: Random> Bootstrap<R> {
                 self.account,
                 self.config.version,
                 self.parameters.preferred_format,
-                self.config.max_configuration_size,
-                self.config.max_values,
+                Limits {
+                    size: self.config.max_configuration_size,
+                    values: self.config.max_values,
+                    stored: self.config.max_stored_size,
+                },
             );
             self.state = State::Configuring(session, self.unfinished_at(now));
             self.events.push_back(Event::Started);

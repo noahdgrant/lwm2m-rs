@@ -13,6 +13,8 @@ LWM2M_SERVER=192.168.1.10 cargo run --release
 
 The board gets its own address with DHCP.
 
+With `--features bootstrap`, `LWM2M_SERVER` is the address of a bootstrap server on port 5783, which gives the board the server to register with. That one has to be at an IPv4 address, not a name, and without a key. The board keeps it in memory only, and asks again after each reset.
+
 ## Size
 
 What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
@@ -20,6 +22,7 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
 | | Flash | RAM that is set aside |
 |---|---|---|
 | With the client | 351 KiB | 85 KiB |
+| With bootstrap too (`--features bootstrap`) | 398 KiB | 86 KiB |
 | Only the network (`--no-default-features`) | 24 KiB | 13 KiB |
 
 Of the RAM, 64 KiB is the heap and 6 KiB the socket's buffers. The rest of the board's 192 KiB is for the stack.
@@ -38,4 +41,17 @@ A third program, with the client alone, had a server do such things at random, 1
 
 Each observation keeps a copy of the values that it reports. The Device object takes no text of more than 64 bytes from a server for that reason. An object of your own should limit what a server can write to it too: without that limit, two strings of 4,000 bytes in the Device object, observed twice, used up the heap of 64 KiB.
 
-The stack was at most 8.3 KiB deeper than that of the task that runs the client. Interrupts, and objects with many resources, take more.
+A bootstrap has the heap for itself here, as there is no client yet. Measured in the same way, with the limits of `default_bootstrap_config`:
+
+| | Heap |
+|---|---|
+| The bootstrap server is about to configure the board | 2.5 KiB |
+| The most while it gives the board one server with a pre-shared key | 6.8 KiB |
+| After that | 3.4 KiB |
+| The most that was found with a bootstrap server that means harm | 29.3 KiB |
+
+For the last one, a program had such a server do 100 things at random, 1,000 times: fill the accounts up to the limit in several bootstraps, write many small instances or a few large values, leave a Write unfinished, read and discover all of it, send nested or malformed JSON and CBOR, and finish with accounts that are consistent and with some that are not. It ended with a heap of 48 KiB too, in 400 of those runs, and not with one of 32 KiB. This is no guarantee either.
+
+Two limits came of it. The accounts may take 4 KiB in all, whatever number of bootstraps they came in: without that, 15 bootstraps used 68 KiB. And a Bootstrap-Read is refused when its answer has more than 2 KiB of text, as JSON takes six bytes for some characters of one: without that, and with two answers kept, one bootstrap used 74 KiB. A client that runs meanwhile, for another server, takes its own share.
+
+The stack was at most 8.3 KiB deeper than that of the task that runs the client, without a bootstrap. Interrupts, and objects with many resources, take more.

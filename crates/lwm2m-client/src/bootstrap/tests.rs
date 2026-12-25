@@ -745,6 +745,66 @@ fn how_much_can_be_written_is_limited() {
 }
 
 #[test]
+fn how_much_text_can_be_read_is_limited() {
+    let config = Config {
+        max_configuration_size: 600,
+        ..Config::default()
+    };
+    let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    let mut setup = Setup::with(config, account).accepted();
+    // JSON has each of these as six bytes.
+    for (count, expected) in [
+        (100, ResponseType::Content),
+        (101, ResponseType::InternalServerError),
+    ] {
+        let binding = Path::Resource(1, 0, 7);
+        let text = Node::new(binding, "\u{1}".repeat(count).into());
+        let written = setup.write("/1/0/7", &[text]);
+        assert_eq!(written, ResponseType::Changed);
+        let read = setup.get("/1/0", DataFormat::SenmlJson.content_format());
+        assert_eq!(code(&read), expected);
+    }
+}
+
+#[test]
+fn how_much_is_left_by_one_bootstrap_after_another_is_limited() {
+    // The bootstrap server's URI, and that of the server with its identity and key. The Server
+    // object has the binding.
+    let bootstrap = 64 + BOOTSTRAP_URI.len();
+    let server = 64 + URI.len() + "me".len() + "SECRET".len() + 64 + "U".len();
+    for (limit, fits) in [(bootstrap + server, true), (bootstrap + server - 1, false)] {
+        let config = Config {
+            max_stored_size: limit,
+            ..Config::default()
+        };
+        let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+        let mut setup = Setup::with(config, account).accepted();
+        setup.write_server(1, 101);
+        if !fits {
+            setup.refused_as(Inconsistency::TooLarge);
+            assert_eq!(setup.security.accounts.len(), 1);
+            continue;
+        }
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        assert!(matches!(setup.event(), Event::Finished { .. }));
+
+        // The next one adds to it, unless it takes the place of what is there.
+        let mut setup = setup.accepted();
+        let binding = |text: &str| Node::new(Path::Resource(1, 1, 7), text.into());
+        let longer = setup.write("/1/1/7", &[binding("UQ")]);
+        assert_eq!(longer, ResponseType::Changed);
+        setup.refused_as(Inconsistency::TooLarge);
+        let as_before = setup.write("/1/1/7", &[binding("U")]);
+        assert_eq!(as_before, ResponseType::Changed);
+        setup.write_server(2, 102);
+        setup.refused_as(Inconsistency::TooLarge);
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        assert_eq!(setup.security.accounts.len(), 2);
+    }
+}
+
+#[test]
 fn how_many_values_can_be_written_is_limited() {
     let config = Config {
         max_values: 10,

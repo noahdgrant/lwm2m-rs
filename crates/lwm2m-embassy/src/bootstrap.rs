@@ -1,0 +1,472 @@
+use alloc::vec::Vec;
+use core::{fmt, task::Poll, time::Duration};
+
+use embassy_futures::{
+    poll_once,
+    select::{select, select3},
+};
+use embassy_net::{
+    IpEndpoint, Stack,
+    udp::{PacketMetadata, UdpSocket},
+};
+use embassy_time::{Instant, Timer};
+use lwm2m_client::{
+    Objects,
+    bootstrap::{self, Changes, Config, Event, Failure, Inconsistency, ServerAccount},
+    objects::{Credentials, SecurityAccount},
+};
+use lwm2m_core::{bootstrap::BootstrapRequest, random::Random, registration::ParameterError};
+
+use crate::{
+    client::{Buffers, DATAGRAMS, default_client_config, own_address, until, until_changed},
+    time::{instant, now},
+};
+
+/// For how long the last answer is sent again if it was lost. The bootstrap server sends its
+/// request again after at most 3 seconds (RFC 7252, section 4.8), and after twice that the next
+/// time.
+const LINGER: embassy_time::Duration = embassy_time::Duration::from_secs(5);
+
+/// The port of a `coap` URI that has none (RFC 7252, section 6.1).
+const COAP_PORT: u16 = 5683;
+
+/// The specifications' values, except that the device never gives up, and keeps less than
+/// [`Config::default`] does.
+///
+/// It tries again as a client with [`default_client_config`] does. The bootstrap server can write 64
+/// values and 2 KiB in all, where each instance counts as 64 bytes more. What is past that is
+/// refused with 4.13 (Request Entity Too Large). It can send one body in blocks at a time, and the
+/// answers to its last 8 messages are remembered.
+///
+/// After a bootstrap the accounts may take 4 KiB in all, those the device had from before included.
+/// A configuration with more is refused with 4.06 (Not Acceptable). Without that, a server that has
+/// the device bootstrap again and again could have it keep more each time.
+///
+/// The account of a server is some 20 values, so this is enough for two or three servers with
+/// pre-shared keys. Make `max_values`, `max_configuration_size`, `transfers.max_request_body` and
+/// `max_stored_size` larger for more, for certificates, or for other objects that the bootstrap
+/// server is to write.
+pub fn default_bootstrap_config() -> Config {
+    const MAX_CONFIGURATION: usize = 2 * 1024;
+    let client = default_client_config();
+    let mut config = Config::default();
+    config.retry = client.retry;
+    config.transfers = client.transfers;
+    config.transfers.max_request_body = MAX_CONFIGURATION;
+    // The bootstrap server waits for each answer.
+    config.transfers.max_transfers = 1;
+    config.max_configuration_size = MAX_CONFIGURATION;
+    config.max_values = 64;
+    config.max_stored_size = 4 * 1024;
+    config
+}
+
+/// Why a [`Bootstrap::run`] ended with nothing. `E` is the error of the application's storage.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum BootstrapError<E> {
+    /// The objects have no account of a bootstrap server.
+    NoAccount,
+    /// The attempt failed. The objects are as they were.
+    #[non_exhaustive]
+    Failed {
+        /// Why.
+        failure: Failure,
+        /// What was wrong with the configuration when the bootstrap server last said that it was
+        /// done, if it did. It was told, and did not correct that.
+        inconsistency: Option<Inconsistency>,
+        /// When the next attempt is, which the next [`Bootstrap::run`] waits for. `None` when this
+        /// was the last that [`Config::retry`] allows: the next run then starts over at once.
+        retry_at: Option<Instant>,
+    },
+    /// The application did not store the changes. The objects have them already, and the bootstrap
+    /// server was not told.
+    NotStored(E),
+}
+
+impl<E: fmt::Display> fmt::Display for BootstrapError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoAccount => f.write_str("the device has no account of a bootstrap server"),
+            Self::Failed { failure, .. } => write!(f, "the bootstrap failed: {failure:?}"),
+            Self::NotStored(error) => write!(f, "the changes were not stored: {error}"),
+        }
+    }
+}
+
+impl<E: fmt::Debug + fmt::Display> core::error::Error for BootstrapError<E> {}
+
+/// What a bootstrap came to. The objects have it already.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Bootstrapped {
+    /// What changed.
+    pub changes: Changes,
+    /// The servers to register with, at least one.
+    pub servers: Vec<ServerAccount>,
+    /// How long the account of the bootstrap server may be kept from now on. The application has to
+    /// call [`purge_account`](lwm2m_client::bootstrap::purge_account) then, also when the device has
+    /// restarted since: store when that is with the changes. `None` when it stays.
+    pub account_timeout: Option<Duration>,
+}
+
+/// Has a bootstrap server configure a device: see [`lwm2m_client::bootstrap`], which says when a
+/// device does that.
+///
+/// There is no DTLS in this crate yet. So the keys that a bootstrap server gives are sent in the
+/// clear, and anyone on the path can read them, or send the device to a server of their own.
+///
+/// This device bootstraps when it has no server, and when its server tells it to. It has one server
+/// at a time, and addresses that need no name server.
+///
+/// ```no_run
+/// use core::{convert::Infallible, net::IpAddr};
+///
+/// use embassy_futures::select::select;
+/// use embassy_net::{IpEndpoint, Stack};
+/// use embassy_time::{Duration, Timer};
+/// use lwm2m_client::{
+///     Event, bootstrap,
+///     objects::{Credentials, Device, Security, SecurityAccount, Server},
+/// };
+/// use lwm2m_core::{bootstrap::BootstrapRequest, path::Path, registration::Register};
+/// use lwm2m_embassy::{
+///     Bootstrap, BootstrapError, Bootstrapped, Buffers, Client, coap_server,
+///     default_bootstrap_config, default_client_config,
+/// };
+///
+/// type Objects = (Security, Server, Device);
+///
+/// async fn store(done: &Bootstrapped, objects: &Objects) -> Result<(), Infallible> {
+///     // Write `done.changes`, or all of `objects.0` and `objects.1`, to the flash here.
+///     Ok(())
+/// }
+///
+/// fn address(account: &SecurityAccount) -> Option<IpEndpoint> {
+///     let (host, port) = coap_server(account)?;
+///     // A name is for `Stack::dns_query`.
+///     match host.parse().ok()? {
+///         IpAddr::V4(address) => Some((address, port).into()),
+///         IpAddr::V6(_) => None,
+///     }
+/// }
+///
+/// /// `random` fills a slice from the hardware's random number generator.
+/// async fn lwm2m(stack: Stack<'static>, random: fn(&mut [u8])) -> Option<()> {
+///     // From the factory. When the device has stored accounts, it starts with those.
+///     let account = SecurityAccount::bootstrap("coap://192.0.2.1", Credentials::None);
+///     let bootstrap_server = address(&account)?;
+///     let mut objects = (Security::new(account), Server::default(), Device::default());
+///     objects.1.can_bootstrap = true;
+///
+///     let parameters = BootstrapRequest::new("my-device");
+///     let mut bootstrap = Bootstrap::new(parameters, default_bootstrap_config(), random).ok()?;
+///     let mut buffers: Buffers = Buffers::new();
+///     let mut wanted = false;
+///     loop {
+///         if wanted || bootstrap::servers(&mut objects).is_empty() {
+///             let run = bootstrap.run(stack, bootstrap_server, &mut buffers, &mut objects, store);
+///             if let Err(BootstrapError::NoAccount) = run.await {
+///                 return None;
+///             }
+///         }
+///         let Some(server) = bootstrap::servers(&mut objects).into_iter().next() else {
+///             // It failed. The next run waits until it is time to try again.
+///             continue;
+///         };
+///         let server_address = address(&objects.0.accounts[&server.security_instance])?;
+///         let lifetime = objects.1.accounts[&server.server_instance].lifetime;
+///         let mut config = default_client_config();
+///         config.server_instance = server.server_instance;
+///
+///         let parameters = Register::new("my-device", lifetime);
+///         let client = Client::new(parameters, objects, config, random).ok()?;
+///         client.register();
+///         let triggered = async {
+///             // Bootstrap-Request Trigger, resource 9 of the Server object.
+///             while !matches!(client.next_event().await, Event::Executed(Path::Resource(1, _, 9))) {}
+///             // The answer is still on its way, and is sent again if it is lost.
+///             Timer::after(Duration::from_secs(5)).await;
+///         };
+///         select(client.run(stack, server_address, &mut buffers), triggered).await;
+///         objects = client.into_objects();
+///         wanted = true;
+///     }
+/// }
+/// ```
+pub struct Bootstrap<R> {
+    machine: bootstrap::Bootstrap<R>,
+}
+
+impl<R: Random> Bootstrap<R> {
+    /// One that has not run. An error says that the parameters cannot be sent.
+    ///
+    /// Start from [`default_bootstrap_config`] for `config`: with [`Config::default`] the bootstrap
+    /// server can make the device hold more than most microcontrollers have.
+    ///
+    /// `random` is the device's cryptographically secure source, such as its hardware one.
+    pub fn new(
+        parameters: BootstrapRequest,
+        config: Config,
+        random: R,
+    ) -> Result<Self, ParameterError> {
+        let machine = bootstrap::Bootstrap::new(parameters, config, random)?;
+        Ok(Self { machine })
+    }
+
+    /// Makes one attempt to bootstrap with the server at this address, over CoAP without security,
+    /// and says how it ended.
+    ///
+    /// Run it again after [`BootstrapError::Failed`], with the same objects. It waits until the time
+    /// that said, and tries again with a new socket. In between the application can do something
+    /// else, or ask for the address of the server again. That wait counts on when the future is
+    /// dropped, so that a device does not ask too often. After any other end, or when the last
+    /// attempt has failed, the next run starts over. To start over before that, make a new `Bootstrap`.
+    ///
+    /// Once the bootstrap server has said that it is done, `store` gets what changed and the objects
+    /// as they are now, and has to store what the device needs after a restart. The server is told
+    /// only when that is done, and takes the bootstrap as failed if it is not. This then goes on for
+    /// 5 seconds, to answer again if the answer was lost.
+    ///
+    /// Until `store` is called the objects have nothing of what the server wrote, also when the
+    /// future is dropped. From then on they have all of it.
+    ///
+    /// The network may come and go. An attempt begins once there is one, however long that takes,
+    /// and when the device gets another address meanwhile it asks again from there. When the server
+    /// had begun to configure the device, that attempt has failed. As for
+    /// [`Client::run`](crate::Client::run), nothing is sent to a server whose address is of a
+    /// protocol that is off in this crate's [features](crate#features), and `stack` has room for one
+    /// task that waits for its changes. The two can have the same `buffers`, one after the other.
+    ///
+    /// # Panics
+    ///
+    /// When `stack` has no room for another socket.
+    pub async fn run<O: Objects, E, const N: usize>(
+        &mut self,
+        stack: Stack<'_>,
+        server: impl Into<IpEndpoint>,
+        buffers: &mut Buffers<N>,
+        objects: &mut O,
+        store: impl AsyncFnOnce(&Bootstrapped, &O) -> Result<(), E>,
+    ) -> Result<Bootstrapped, BootstrapError<E>> {
+        let machine = &mut self.machine;
+        // What is left of a run that was dropped. If the server had begun, that attempt failed.
+        machine.reconnected(now());
+        while machine.poll_event().is_some() {}
+        if !machine.is_active() {
+            let started = machine.start(objects, now());
+            started.map_err(|_| BootstrapError::NoAccount)?;
+        }
+
+        let server = server.into();
+        let Buffers {
+            received,
+            sent,
+            datagram,
+        } = buffers;
+        let mut received_metadata = [PacketMetadata::EMPTY; DATAGRAMS];
+        let mut sent_metadata = [PacketMetadata::EMPTY; DATAGRAMS];
+        let mut socket = UdpSocket::new(
+            stack,
+            &mut received_metadata,
+            received.as_flattened_mut(),
+            &mut sent_metadata,
+            sent.as_flattened_mut(),
+        );
+        let bound = socket.bind(0);
+        debug_assert!(bound.is_ok(), "a new socket can be bound to a free port");
+
+        let mut address = None;
+        let mut last_address = None;
+        // Whether the server configures the device.
+        let mut configuring = false;
+        let mut inconsistency = None;
+        let done = 'attempt: loop {
+            let own = own_address(&stack, &server);
+            if own != address {
+                address = own;
+                if own.is_some() {
+                    if last_address.is_some() && (!configuring || own != last_address) {
+                        machine.reconnected(now());
+                    }
+                    last_address = own;
+                }
+            }
+            if address.is_none() && !configuring {
+                // The time of a request that is not sent does not begin.
+                until_changed(&stack, &server, address).await;
+                continue;
+            }
+
+            receive(machine, &socket, &server, datagram, objects);
+            if machine.poll_timeout().is_some_and(|at| at <= now()) {
+                machine.handle_timeout(objects, now());
+            }
+            while let Some(event) = machine.poll_event() {
+                match event {
+                    Event::Started => configuring = true,
+                    Event::Inconsistent(what) => inconsistency = Some(what),
+                    Event::Finished {
+                        changes,
+                        servers,
+                        account_timeout,
+                        ..
+                    } => {
+                        break 'attempt Bootstrapped {
+                            changes,
+                            servers,
+                            account_timeout,
+                        };
+                    }
+                    Event::Failed {
+                        failure, retry_at, ..
+                    } => {
+                        return Err(BootstrapError::Failed {
+                            failure,
+                            inconsistency,
+                            retry_at: retry_at.map(instant),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            transmit(machine, &socket, &server, address.is_some());
+            select3(
+                socket.wait_recv_ready(),
+                until(machine.poll_timeout()),
+                until_changed(&stack, &server, address),
+            )
+            .await;
+        };
+
+        let stored = store(&done, objects).await;
+        stored.map_err(BootstrapError::NotStored)?;
+        let end = Instant::now() + LINGER;
+        while Instant::now() < end {
+            // The server has no more rights, so nothing gets to any object.
+            receive(machine, &socket, &server, datagram, objects);
+            let is_up = own_address(&stack, &server).is_some();
+            transmit(machine, &socket, &server, is_up);
+            select(socket.wait_recv_ready(), Timer::at(end)).await;
+        }
+        Ok(done)
+    }
+}
+
+/// Takes the datagrams there are.
+fn receive<R: Random>(
+    machine: &mut bootstrap::Bootstrap<R>,
+    socket: &UdpSocket<'_>,
+    server: &IpEndpoint,
+    buffer: &mut [u8],
+    objects: &mut dyn Objects,
+) {
+    while let Poll::Ready(received) = poll_once(socket.recv_from(buffer)) {
+        if let Ok((length, from)) = received
+            && from.endpoint == *server
+        {
+            let datagram = buffer.get(..length).unwrap_or_default();
+            machine.receive(datagram, objects, now());
+        }
+    }
+}
+
+/// Sends what there is to send. One that there is no network or no room for is lost, as it may be
+/// on its way.
+fn transmit<R: Random>(
+    machine: &mut bootstrap::Bootstrap<R>,
+    socket: &UdpSocket<'_>,
+    server: &IpEndpoint,
+    is_up: bool,
+) {
+    while let Some(datagram) = machine.poll_transmit(now()) {
+        if is_up {
+            let _ = poll_once(socket.send_to(&datagram, *server));
+        }
+    }
+}
+
+/// The host and the port of a server that the device has an account of, for
+/// [`Client::run`](crate::Client::run) and [`Bootstrap::run`].
+///
+/// The host is an address, or a name to ask a name server for. An IPv6 address has no brackets.
+///
+/// `None` when the server cannot be reached with this crate: the URI is malformed or not of `coap`,
+/// or there are credentials. Do not connect to it in another way then, as that would be without the
+/// security that the account asks for.
+pub fn coap_server(account: &SecurityAccount) -> Option<(&str, u16)> {
+    let (scheme, rest) = account.uri.split_once("://")?;
+    if account.credentials != Credentials::None || !scheme.eq_ignore_ascii_case("coap") {
+        return None;
+    }
+    // An empty path is the same as none.
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.contains(['/', '?', '#', '@', '%']) {
+        return None;
+    }
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(rest) => {
+            let (host, port) = rest.split_once(']')?;
+            host.parse::<core::net::Ipv6Addr>().ok()?;
+            let port = match port {
+                "" => port,
+                _ => port.strip_prefix(':')?,
+            };
+            (host, port)
+        }
+        None => authority.split_once(':').unwrap_or((authority, "")),
+    };
+    let port = match port {
+        "" => COAP_PORT,
+        // The parser of numbers takes a sign.
+        _ if !port.bytes().all(|byte| byte.is_ascii_digit()) => return None,
+        _ => port.parse().ok().filter(|port| *port != 0)?,
+    };
+    (!host.is_empty()).then_some((host, port))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+
+    #[test]
+    fn a_uri_says_where_a_server_is() {
+        for (uri, expected) in [
+            ("coap://192.0.2.1", Some(("192.0.2.1", 5683))),
+            ("COAP://example.com:1234/", Some(("example.com", 1234))),
+            ("coap://example.com:", Some(("example.com", 5683))),
+            ("coap://[2001:db8::1]", Some(("2001:db8::1", 5683))),
+            ("coap://[2001:db8::1]:1234", Some(("2001:db8::1", 1234))),
+            ("coaps://192.0.2.1", None),
+            ("192.0.2.1", None),
+            ("coap://", None),
+            ("coap://:5683", None),
+            ("coap://192.0.2.1:0", None),
+            ("coap://192.0.2.1:+1", None),
+            ("coap://192.0.2.1:65536", None),
+            ("coap://192.0.2.1/rd", None),
+            ("coap://me@192.0.2.1", None),
+            ("coap://2001:db8::1", None),
+            ("coap://[2001:db8::1", None),
+            ("coap://[2001:db8::1]1234", None),
+            ("coap://[example.com]", None),
+        ] {
+            let account = SecurityAccount::server(1, uri, Credentials::None);
+            assert_eq!(coap_server(&account), expected, "{uri}");
+        }
+    }
+
+    #[test]
+    fn a_server_with_a_key_is_not_reached_without_it() {
+        let key = Credentials::PreSharedKey {
+            identity: vec![1],
+            key: vec![2; 16],
+        };
+        for uri in ["coap://192.0.2.1", "coaps://192.0.2.1"] {
+            let account = SecurityAccount::server(1, uri, key.clone());
+            assert_eq!(coap_server(&account), None);
+        }
+    }
+}

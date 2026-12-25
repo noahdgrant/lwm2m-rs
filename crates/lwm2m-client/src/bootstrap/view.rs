@@ -26,7 +26,7 @@ const OSCORE_LINK: u16 = 17;
 const OWN_SHORT_SERVER_ID: u16 = 0;
 
 /// What an object is told of who asks. No instance of the Server object has this ID.
-const BOOTSTRAP_SERVER: u16 = u16::MAX;
+pub(crate) const BOOTSTRAP_SERVER: u16 = u16::MAX;
 
 pub(super) fn find(objects: &mut dyn Objects, id: u16) -> Option<&mut dyn Object> {
     let mut index = 0;
