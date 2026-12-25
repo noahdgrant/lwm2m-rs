@@ -4,17 +4,19 @@ use std::{collections::VecDeque, io, sync::Mutex, time::Duration};
 
 use lwm2m_client::{
     Event as Said, Failure,
-    objects::{Device, Server as ServerObject},
+    objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{
     coap::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
     },
+    data::{DataFormat, Node},
+    path::Path,
     registration::Register,
 };
 use lwm2m_server::{AllowAll, Config, Event};
 use lwm2m_tokio::{
-    Client, ClientError, ClientEvent, Connection, Connector, Server, ServerTransport,
+    Client, ClientError, ClientEvent, Connection, Connector, Endpoint, Server, ServerTransport,
 };
 use tokio::{
     sync::{broadcast, mpsc},
@@ -180,6 +182,84 @@ async fn a_registered_client_that_cannot_reconnect_registers_again() {
     next_server.accept().await;
     let event = events.recv().await.unwrap();
     assert!(is_registered(&event), "{event:?}");
+}
+
+impl ServerEnd {
+    /// Takes what is sent, and answers nothing until then. Answers the next request with 2.04, and
+    /// gives its path.
+    async fn answer_from(&mut self, from: Instant) -> Vec<u8> {
+        loop {
+            let request = Packet::from_bytes(&self.sent.recv().await.unwrap()).unwrap();
+            if Instant::now() < from {
+                continue;
+            }
+            let mut changed = Packet::new();
+            changed.header.set_type(MessageType::Acknowledgement);
+            changed.header.code = MessageClass::Response(ResponseType::Changed);
+            changed.header.message_id = request.header.message_id;
+            changed.set_token(request.get_token().to_vec());
+            self.received.send(changed.to_bytes().unwrap()).unwrap();
+            let path = request.get_first_option(CoapOption::UriPath).unwrap();
+            return path.clone();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_that_was_lost_is_given_up_for_an_update() {
+    let nodes = || vec![Node::new(Path::Resource(1, 0, 1), 300.into())];
+    let registered = Instant::now();
+    // The Update is due 93 seconds before the lifetime ends.
+    let (sends_at, back) = (Duration::from_secs(205), Duration::from_secs(214));
+
+    let (first, mut server) = pipe();
+    let (client, mut events) = start([Some(first)]).await;
+    server.accept().await;
+    wait_for(&mut events, is_registered).await;
+    let unmute = |objects: &mut Objects| {
+        objects.0.accounts.get_mut(&0).unwrap().mute_send = Some(false);
+    };
+    client.with_objects(unmute).await.unwrap();
+    tokio::time::sleep_until(registered + sends_at).await;
+    let (sent, answered) = tokio::join!(
+        client.send_values(nodes(), DataFormat::SenmlCbor),
+        server.answer_from(registered + back)
+    );
+    assert_eq!(sent, Err(ClientError::Send(Failure::GivenUp)));
+    assert_eq!(answered, b"rd");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_of_an_endpoint_that_was_lost_is_given_up_for_an_update() {
+    let mut objects = (
+        Security::default(),
+        ServerObject::new(1, 300),
+        Device::default(),
+    );
+    let account = SecurityAccount::server(1, "coap://192.0.2.1", Credentials::None);
+    objects.0.accounts.insert(0, account);
+    objects.1.accounts.get_mut(&0).unwrap().mute_send = Some(false);
+    let (first, mut server) = pipe();
+    let pipes = Mutex::new(VecDeque::from([Some(first)]));
+    let connect = move |_: &(Security, ServerObject, Device), _| {
+        let pipes = std::mem::take(&mut *pipes.lock().unwrap());
+        io::Result::Ok(Script(Mutex::new(pipes)))
+    };
+    let parameters = Register::new("device", 300);
+    let config = lwm2m_client::endpoint::Config::default();
+    let (endpoint, driver) = Endpoint::new(connect, parameters, objects, config).unwrap();
+    tokio::spawn(driver.run());
+    let registered = Instant::now();
+    endpoint.start().await.unwrap();
+    server.accept().await;
+    tokio::time::sleep_until(registered + Duration::from_secs(205)).await;
+    let nodes = vec![Node::new(Path::Resource(1, 0, 1), 300.into())];
+    let (sent, answered) = tokio::join!(
+        endpoint.send_values(1, nodes, DataFormat::SenmlCbor),
+        server.answer_from(registered + Duration::from_secs(214))
+    );
+    assert_eq!(sent, Err(ClientError::Send(Failure::GivenUp)));
+    assert_eq!(answered, b"rd");
 }
 
 /// Accepts each Register, and then ends the connection.

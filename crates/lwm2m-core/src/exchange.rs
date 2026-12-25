@@ -292,6 +292,7 @@ struct Outgoing {
 struct InFlight {
     message: Outgoing,
     first_sent: Duration,
+    last_sent: Duration,
     timeout: Duration,
     deadline: Duration,
     retransmits: u32,
@@ -596,6 +597,7 @@ impl Exchanges {
                 (self.params).deadline(sent.first_sent, now, sent.timeout, sent.retransmits);
             if elapsed <= self.params.max_transmit_span() {
                 self.ready.push_back(sent.message.datagram.clone());
+                sent.last_sent = now;
             }
         }
         for id in given_up {
@@ -610,6 +612,14 @@ impl Exchanges {
     /// the peer to acknowledge others (RFC 7252, section 4.7).
     pub fn has_room(&self) -> bool {
         self.waiting.len() + self.in_flight.len() < self.params.nstart.max(1)
+    }
+
+    /// When the request with this token was last sent, while it waits for its acknowledgement.
+    #[doc(hidden)]
+    pub fn last_sent(&self, token: &[u8]) -> Option<Duration> {
+        let mut in_flight = self.in_flight.iter();
+        let sent = in_flight.find(|sent| sent.message.request.as_deref() == Some(token));
+        sent.map(|sent| sent.last_sent)
     }
 
     /// Whether no message waits to be sent, or to be acknowledged.
@@ -658,6 +668,7 @@ impl Exchanges {
         self.in_flight.push(InFlight {
             message,
             first_sent: now,
+            last_sent: now,
             timeout,
             deadline: self.params.deadline(now, now, timeout, 0),
             retransmits: 0,
@@ -1733,6 +1744,22 @@ mod tests {
         let mut exchanges = exchanges();
         exchanges.receive(&[0x40, 0x1F, 0, 5], START);
         assert!(matches!(events(&mut exchanges)[..], [Event::Request(_)]));
+    }
+
+    #[test]
+    fn a_request_is_last_sent_when_it_is_sent_again_and_never_once_acknowledged() {
+        let mut exchanges = exchanges();
+        let id = exchanges.send(request(b"a")).unwrap();
+        exchanges.send(request(b"b")).unwrap();
+        assert_eq!(exchanges.last_sent(b"a"), None);
+        sent(&mut exchanges, START);
+        assert_eq!(exchanges.last_sent(b"a"), Some(START));
+        assert_eq!(exchanges.last_sent(b"b"), None);
+        let again = exchanges.poll_timeout().unwrap();
+        exchanges.handle_timeout(again);
+        assert_eq!(exchanges.last_sent(b"a"), Some(again));
+        exchanges.receive(&header(ACK, id), again);
+        assert_eq!(exchanges.last_sent(b"a"), None);
     }
 
     #[test]

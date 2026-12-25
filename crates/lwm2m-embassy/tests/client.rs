@@ -97,6 +97,28 @@ fn a_server_gets_the_values_that_the_client_sends() {
 }
 
 #[test]
+fn a_send_that_was_lost_with_the_link_is_given_up_for_an_update() {
+    let mut world = World::registered();
+    world.client.with_objects(|(server, _)| {
+        server.accounts.get_mut(&0).unwrap().mute_send = Some(false);
+    });
+    // The Update is due 93 seconds before the lifetime ends.
+    world.pass(205);
+    world.deaf.set(true);
+    let nodes = [Node::new(ON, Value::Boolean(true))];
+    let sent = world.client.send_values(&nodes, DataFormat::SenmlCbor);
+    assert_eq!(sent, Ok(()));
+    world.pass(9);
+    world.deaf.set(false);
+    let given_up = Event::SendFailed(Failure::GivenUp);
+    assert_eq!(world.until_event(12), given_up);
+    assert_eq!(world.until_event(12), Event::Updated);
+    let sent = world.client.send_values(&nodes, DataFormat::SenmlCbor);
+    assert_eq!(sent, Ok(()));
+    assert_eq!(world.until_event(12), Event::Sent);
+}
+
+#[test]
 fn a_device_in_queue_mode_sleeps_and_the_server_waits_for_it() {
     let mut world = World::registered();
     let mut change = Update::default();

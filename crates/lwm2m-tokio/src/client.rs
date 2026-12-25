@@ -335,7 +335,7 @@ impl<O: Objects> Client<O> {
 
     /// Sends values that the server did not ask for, and waits until it has taken them
     /// ([`lwm2m_client::Client::send_values`]). When the server does not answer that is an error
-    /// in the end.
+    /// in the end, and it is [`Failure::GivenUp`] when an Update could not wait for that.
     ///
     /// It fails at once with [`SendValuesError::NotRegistered`] until there is an
     /// [`Event::Registered`], which [`register`](Self::register) does not wait for. So a device that
