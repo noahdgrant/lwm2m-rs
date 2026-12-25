@@ -49,11 +49,11 @@ With bootstrap the board has an `Endpoint`, with a client for each server. Its h
 | Registered with both servers | 8.6 KiB |
 | The most while both read, write and observe, and are sent values | 14.4 KiB |
 | The most while it bootstraps again meanwhile, and makes a copy of the objects to store | 21.7 KiB |
-| The most that was found when all three mean harm | 106.7 KiB |
+| The most that was found when all three mean harm | 110.2 KiB |
 
-For the last one, both servers did what the one above did, while the bootstrap server had many small instances written, read them again and again, and left a Write without its end. All padded their requests with options that nobody knows. They did so at random, 200 steps in each course, and then all at once. A heap of 112 KiB ran out of memory in three courses, as it is in pieces before it is full. One of 128 KiB, which the example has, was enough for all of the 1,300 that were run with it, those three included. That is no guarantee either.
+For the last one, both servers did what the one above did, while the bootstrap server had many small instances written, read them again and again, and left a Write without its end. All padded their requests with options that nobody knows. They did so at random, 200 or 400 steps in each course, and then all at once. A heap of 112 KiB ran out of memory in three courses, as it is in pieces before it is full. One of 128 KiB, which the example has, was enough for all of the 4,100 that were run with it, those three included. That is no guarantee either.
 
-No single limit makes up that figure. It is the bodies in blocks, the last answers and the copies of what is observed, for each server. This is what 100 of those courses took at most with other limits:
+No single limit makes up that figure. It is the bodies in blocks, the last answers and the copies of what is observed, for each server. This is what 100 courses of 200 steps took at most with other limits:
 
 | | Heap |
 |---|---|
@@ -65,6 +65,8 @@ No single limit makes up that figure. It is the bodies in blocks, the last answe
 | `client.max_observations` 4, and not 8 | 99.4 KiB |
 | All four, with `client.max_values` 16, `client.max_stored_notifications` 1 and `max_outstanding` 4 | 86.0 KiB |
 | The same, with 2 observations and 2 answers remembered | 77.1 KiB |
+
+What one limit saves depends on the courses. In another 100, `max_transfers` 1 saved 14.2 KiB and not 6.4 KiB, and a `max_request_body` of 2 KiB saved nothing.
 
 Smaller blocks do not help: with 512 bytes the most was 120 KiB, as more answers are then kept to be fetched in blocks.
 
