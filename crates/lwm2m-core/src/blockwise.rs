@@ -9,7 +9,10 @@
 //! to the last of them is the answer to the request. A large response is fetched with several
 //! requests, each answered with a part of it (Block2), and is kept until the peer has it all.
 //!
-//! A response with no request to answer, given to [`Transfers::send`], is not split.
+//! Observe (RFC 7641) is not supported yet. A response with no request to answer, given to
+//! [`Transfers::send`], is not split. The blocks after the first of the response to a GET with an
+//! Observe option are asked for with the token of that GET, which RFC 7959, section 3.4, does not
+//! allow.
 
 use alloc::{
     collections::{LinkedList, VecDeque},
@@ -129,7 +132,8 @@ pub enum Failure {
     /// The response is larger than [`Params::max_body`], or the body has more blocks than can
     /// be numbered.
     TooLarge,
-    /// What the peer sends changed between two blocks. Asking again may work.
+    /// The response changed between two blocks, or the peer no longer has the rest of it. Asking
+    /// again may work.
     Changed,
     /// The peer did not answer with the block it was asked for.
     Invalid,
@@ -190,29 +194,67 @@ impl Block {
     }
 }
 
-/// The code, and the options, that every request of one transfer has the same.
-type Key = (u8, Vec<(u16, LinkedList<Vec<u8>>)>);
+/// Request-Tag (RFC 9175, section 3.2), which coap-lite has no name for. It tells the blocks of
+/// one request from those of another to the same resource.
+const REQUEST_TAG: CoapOption = CoapOption::Unknown(292);
 
-/// What tells one transfer with a peer from another (RFC 7959, sections 2.4 and 2.5). Besides
-/// the method and the URI it has options such as Accept, and any this does not know.
-fn key(request: &Packet) -> Key {
-    let options = request.options().filter(|(number, values)| {
-        let same = !matches!(
-            CoapOption::from(**number),
-            // These may be left out of the requests after the first.
-            CoapOption::Block1
-                | CoapOption::Block2
-                | CoapOption::Observe
-                | CoapOption::ContentFormat
-                | CoapOption::IfMatch
-                | CoapOption::IfNoneMatch
-                | CoapOption::ETag
-        );
-        // Not those marked NoCacheKey, such as Size1 (RFC 7252, section 5.4.6).
-        same && **number & 0x1e != 0x1c && !values.is_empty()
-    });
-    let options = options.map(|(number, values)| (*number, values.clone()));
-    (request.header.code.into(), options.collect())
+type Options = Vec<(u16, LinkedList<Vec<u8>>)>;
+
+fn options(packet: &Packet, wanted: impl Fn(CoapOption) -> bool) -> Options {
+    packet
+        .options()
+        .filter(|(number, values)| wanted(CoapOption::from(**number)) && !values.is_empty())
+        .map(|(number, values)| (*number, values.clone()))
+        .collect()
+}
+
+/// What tells one transfer with a peer from another (RFC 7959, sections 2.4 and 2.5, and RFC
+/// 9175, section 3.3): what every request of it has the same.
+#[derive(Clone, PartialEq)]
+struct Key {
+    code: u8,
+    /// The URI, options such as Accept, and any this does not know.
+    options: Options,
+    tag: Options,
+}
+
+impl Key {
+    fn of(request: &Packet) -> Self {
+        let same = |option| {
+            !matches!(
+                option,
+                // These may be left out of the requests after the first.
+                CoapOption::Block1
+                    | CoapOption::Block2
+                    | CoapOption::Observe
+                    | CoapOption::ContentFormat
+                    | CoapOption::IfMatch
+                    | CoapOption::IfNoneMatch
+                    | CoapOption::ETag
+            )
+            // Not those marked NoCacheKey, such as Size1 (RFC 7252, section 5.4.6).
+            && u16::from(option) & 0x1e != 0x1c
+        };
+        Self {
+            code: request.header.code.into(),
+            options: options(request, |option| same(option) && option != REQUEST_TAG),
+            tag: options(request, |option| option == REQUEST_TAG),
+        }
+    }
+
+    fn differs_only_in_tag(&self, other: &Self) -> bool {
+        self.code == other.code && self.options == other.options
+    }
+}
+
+/// The options of the URI.
+fn resource(request: &Packet) -> Options {
+    options(request, |option| {
+        matches!(
+            option,
+            CoapOption::UriHost | CoapOption::UriPort | CoapOption::UriPath | CoapOption::UriQuery
+        )
+    })
 }
 
 /// The message with no payload and without some options.
@@ -228,6 +270,14 @@ fn without(packet: &Packet, dropped: &[CoapOption]) -> Packet {
     }
     copy
 }
+
+/// The options of a request that tell of its blocks.
+const OF_REQUEST_BLOCKS: [CoapOption; 4] = [
+    CoapOption::Block1,
+    CoapOption::Block2,
+    CoapOption::Size1,
+    REQUEST_TAG,
+];
 
 /// The block of `size` at `offset`, and whether more follow.
 fn cut(body: &[u8], offset: usize, size: BlockSize) -> (Vec<u8>, bool) {
@@ -268,7 +318,7 @@ struct Outgoing {
     id: u16,
     /// The ID of its last message.
     message_id: u16,
-    key: Key,
+    resource: Options,
     /// With the whole body, until the response comes in blocks.
     request: Packet,
     /// Where the block of the request sent last starts.
@@ -381,10 +431,19 @@ impl Outgoing {
             Err(_) => return Next::Fail(Failure::Invalid),
         };
         if let Some(first) = &self.response {
-            if !succeeded(&response) {
-                return Next::Response(whole(response));
-            }
-            if response.header.code != first.header.code
+            let code = response.header.code;
+            if !succeeded(&response) && (code != first.header.code || block.is_none()) {
+                let gone = [
+                    ResponseType::BadRequest,
+                    ResponseType::RequestEntityIncomplete,
+                ];
+                if succeeded(first) && gone.map(MessageClass::Response).contains(&code) {
+                    // The request was good, so it is the block that cannot be had.
+                    return Next::Fail(Failure::Changed);
+                }
+                // An answer of its own, not a part of the first.
+                self.response = None;
+            } else if code != first.header.code
                 || differs(first, &response, CoapOption::ETag)
                 || differs(first, &response, CoapOption::ContentFormat)
             {
@@ -450,7 +509,8 @@ struct Upload {
     key: Key,
     /// The first block, with all the blocks so far as its payload.
     request: Packet,
-    expires: Duration,
+    /// `None` until the time is known.
+    expires: Option<Duration>,
 }
 
 /// A response the peer fetches in blocks.
@@ -461,10 +521,13 @@ struct Kept {
     expires: Option<Duration>,
 }
 
-/// The block options of a request given to the caller, which its response depends on.
+/// What was taken from a request given to the caller, which its response depends on.
 struct Asked {
     id: u16,
     token: Vec<u8>,
+    key: Key,
+    /// Where the last block of the request starts.
+    offset: usize,
     block1: Option<Block>,
     block2: Option<Block>,
 }
@@ -483,11 +546,14 @@ pub struct Transfers {
     /// The last IDs of messages the caller does not know of, as many as `max_remembered`. An
     /// event about one that is not of a request under way is not for the caller.
     hidden: VecDeque<u16>,
+    /// The Request-Tag of the next request sent in blocks.
+    next_tag: u32,
     events: VecDeque<Event>,
 }
 
 impl Transfers {
-    /// With no message sent or received. For `seed` see [`Exchanges::new`].
+    /// With no message sent or received. For `seed` see [`Exchanges::new`]. The Request-Tag
+    /// options are counted from it too, so that they are not the same after each restart.
     pub fn new(params: Params, seed: u32) -> Self {
         Self {
             params,
@@ -497,6 +563,7 @@ impl Transfers {
             kept: VecDeque::new(),
             asked: VecDeque::new(),
             hidden: VecDeque::new(),
+            next_tag: seed,
             events: VecDeque::new(),
         }
     }
@@ -504,8 +571,7 @@ impl Transfers {
     /// Sends a request, or a response with no request to answer, such as a notification.
     /// Returns the message ID it was given, which the events about it carry.
     ///
-    /// Every message of a transfer has the token of the request. Its Block1, Block2 and Size1
-    /// options are replaced.
+    /// Its Block1, Block2, Size1 and Request-Tag options are replaced.
     ///
     /// A transfer that stops halfway ends with [`Event::TimedOut`]. A request the peer has whole
     /// may still never be answered: [`Event::Acknowledged`] says so of a confirmable one. Give up
@@ -524,15 +590,12 @@ impl Transfers {
             return Err(SendError::Full);
         }
         let body = core::mem::take(&mut packet.payload);
-        let mut request = without(
-            &packet,
-            &[CoapOption::Block1, CoapOption::Block2, CoapOption::Size1],
-        );
+        let mut request = without(&packet, &OF_REQUEST_BLOCKS);
         request.payload = body;
         let mut outgoing = Outgoing {
             id: 0,
             message_id: 0,
-            key: key(&request),
+            resource: resource(&request),
             offset: 0,
             size: self.params.block_size,
             request,
@@ -545,9 +608,10 @@ impl Transfers {
             if Block::at(last, false, outgoing.size).is_none() {
                 return Err(SendError::TooLarge);
             }
-            if self.is_uploading(&outgoing.key) {
+            if self.is_uploading(&outgoing.resource) {
                 return Err(SendError::InProgress);
             }
+            self.tag(&mut outgoing.request);
         }
         let message = outgoing
             .message(self.params.negotiate_early)
@@ -567,8 +631,8 @@ impl Transfers {
     /// The ID is that of the first block of a large response. The rest is kept for the peer to
     /// ask for, and nothing tells whether it does.
     ///
-    /// A large response with code 2.05 (Content) and no ETag option is given one, made from its
-    /// body.
+    /// A large response with no ETag option is given one, made from its body, so that the peer
+    /// does not join blocks of two responses.
     pub fn respond(
         &mut self,
         request: &Packet,
@@ -577,9 +641,10 @@ impl Transfers {
         let asked = self.asked.iter().position(|asked| {
             asked.id == request.header.message_id && asked.token == request.get_token()
         });
-        let (block1, block2) = asked
-            .and_then(|index| self.asked.get(index))
-            .map_or((None, None), |asked| (asked.block1, asked.block2));
+        let (key, block1, block2) = match asked.and_then(|index| self.asked.get(index)) {
+            Some(asked) => (asked.key.clone(), asked.block1, asked.block2),
+            None => (Key::of(request), None, None),
+        };
 
         let body = core::mem::take(&mut response.payload);
         let mut response = without(
@@ -595,13 +660,9 @@ impl Transfers {
         };
         let length = response.payload.len();
         let blocks = length > size.bytes() || offset > 0;
-        let content = MessageClass::Response(ResponseType::Content);
-        if blocks && response.header.code == content {
-            let tagged = response.get_first_option(CoapOption::ETag).is_some();
-            if !tagged {
-                let tag = fingerprint(&response.payload).to_be_bytes();
-                response.add_option(CoapOption::ETag, tag.to_vec());
-            }
+        if blocks && response.get_first_option(CoapOption::ETag).is_none() {
+            let tag = fingerprint(&response.payload).to_be_bytes();
+            response.add_option(CoapOption::ETag, tag.to_vec());
         }
 
         let (mut message, more) = if !blocks {
@@ -623,7 +684,6 @@ impl Transfers {
         if let Some(index) = asked {
             self.asked.remove(index);
         }
-        let key = key(request);
         self.kept.retain(|kept| kept.key != key);
         if more && self.params.max_transfers > 0 {
             if self.kept.len() >= self.params.max_transfers {
@@ -642,6 +702,29 @@ impl Transfers {
     /// does not send the request again.
     pub fn acknowledge(&mut self, request: &Packet) {
         self.exchanges.acknowledge(request);
+    }
+
+    /// Forgets that a request arrived, for one that is not answered now but may be when the peer
+    /// sends it again: the repeated one is another [`Event::Request`]. Of one that came in blocks
+    /// the peer has to send only the last again.
+    pub fn ignore(&mut self, request: &Packet) {
+        self.exchanges.ignore(request);
+        let index = self.asked.iter().position(|asked| {
+            asked.id == request.header.message_id && asked.token == request.get_token()
+        });
+        let Some(asked) = index.and_then(|index| self.asked.remove(index)) else {
+            return;
+        };
+        let restarted = self.uploads.iter().any(|upload| upload.key == asked.key);
+        if asked.offset > 0 && !restarted && self.uploads.len() < self.params.max_transfers {
+            let mut request = request.clone();
+            request.payload.truncate(asked.offset);
+            self.uploads.push(Upload {
+                key: asked.key,
+                request,
+                expires: None,
+            });
+        }
     }
 
     /// Gives up on the request with this token: no more of it is sent, and a response to it is
@@ -678,7 +761,7 @@ impl Transfers {
 
     /// When to call [`handle_timeout`](Self::handle_timeout), if nothing happens before.
     pub fn poll_timeout(&self) -> Option<Duration> {
-        let uploads = self.uploads.iter().map(|upload| upload.expires);
+        let uploads = self.uploads.iter().filter_map(|upload| upload.expires);
         let kept = self.kept.iter().filter_map(|kept| kept.expires);
         let requests = self.requests.iter().filter_map(|request| request.expires);
         uploads
@@ -694,6 +777,9 @@ impl Transfers {
         let expires = now.saturating_add(self.params.idle_timeout);
         for kept in &mut self.kept {
             kept.expires.get_or_insert(expires);
+        }
+        for upload in &mut self.uploads {
+            upload.expires.get_or_insert(expires);
         }
         for request in &mut self.requests {
             // A confirmable message is timed by its retransmissions until it is acknowledged.
@@ -716,10 +802,17 @@ impl Transfers {
             .position(|request| request.request.get_token() == token)
     }
 
-    fn is_uploading(&self, key: &Key) -> bool {
+    fn tag(&mut self, request: &mut Packet) {
+        request.add_option(REQUEST_TAG, self.next_tag.to_be_bytes().to_vec());
+        self.next_tag = self.next_tag.wrapping_add(1);
+    }
+
+    /// Whether another large request to the resource is under way. The Request-Tag option keeps
+    /// them apart only at a peer that heeds it.
+    fn is_uploading(&self, resource: &Options) -> bool {
         self.requests
             .iter()
-            .any(|request| request.uploads() && request.key == *key)
+            .any(|request| request.uploads() && request.resource == *resource)
     }
 
     /// Keeps the IDs of the requests under way from being given to another message.
@@ -762,9 +855,9 @@ impl Transfers {
     }
 
     fn drop_idle(&mut self, now: Duration) {
-        self.uploads.retain(|upload| upload.expires > now);
-        self.kept
-            .retain(|kept| kept.expires.is_none_or(|expires| expires > now));
+        let live = |expires: Option<Duration>| expires.is_none_or(|expires| expires > now);
+        self.uploads.retain(|upload| live(upload.expires));
+        self.kept.retain(|kept| live(kept.expires));
     }
 
     fn take_events(&mut self, now: Duration) {
@@ -832,14 +925,15 @@ impl Transfers {
         let rejected = whole_if_error(&response);
         match request.receive(response, &self.params) {
             Next::Block => {
-                // One sent whole that now has to go in blocks may be in the way of another.
-                if !was_uploading
-                    && request.uploads()
-                    && self.is_uploading(&request.key)
-                    && let Some(rejected) = rejected
-                {
-                    self.events.push_back(Event::Response(rejected));
-                    return;
+                if !was_uploading && request.uploads() {
+                    // One sent whole that now has to go in blocks may be in the way of another.
+                    if self.is_uploading(&request.resource)
+                        && let Some(rejected) = rejected
+                    {
+                        self.events.push_back(Event::Response(rejected));
+                        return;
+                    }
+                    self.tag(&mut request.request);
                 }
                 request.due = true;
                 request.expires = None;
@@ -867,7 +961,9 @@ impl Transfers {
             }
         };
         let later = block2.filter(|block| block.num > 0);
-        let packet = match (block1, later) {
+        let key = Key::of(&packet);
+        let offset = block1.map_or(0, Block::offset);
+        let mut packet = match (block1, later) {
             (None, None) => packet,
             (Some(_), Some(_)) => return self.reply(&packet, bare(ResponseType::BadRequest)),
             (Some(block), None) => match self.receive_upload(packet, block, now) {
@@ -887,7 +983,7 @@ impl Transfers {
                 packet
             }
         };
-        if block1.is_some() || block2.is_some() {
+        if block1.is_some() || block2.is_some() || !key.tag.is_empty() {
             let (id, token) = (packet.header.message_id, packet.get_token().to_vec());
             self.asked
                 .retain(|asked| asked.id != id || asked.token != token);
@@ -897,16 +993,14 @@ impl Transfers {
             self.asked.push_back(Asked {
                 id,
                 token,
+                key,
+                offset,
                 block1: block1.map(|block| self.limited(block)),
                 block2,
             });
         }
-        let mut packet = packet;
         let body = core::mem::take(&mut packet.payload);
-        let mut request = without(
-            &packet,
-            &[CoapOption::Block1, CoapOption::Block2, CoapOption::Size1],
-        );
+        let mut request = without(&packet, &OF_REQUEST_BLOCKS);
         request.payload = body;
         self.events.push_back(Event::Request(request));
     }
@@ -921,7 +1015,7 @@ impl Transfers {
 
     /// Takes a block of a request. Returns the request once it is whole.
     fn receive_upload(&mut self, packet: Packet, block: Block, now: Duration) -> Option<Packet> {
-        let key = key(&packet);
+        let key = Key::of(&packet);
         let index = self.uploads.iter().position(|upload| upload.key == key);
         // Put back when the block is one that goes on with it.
         let upload = index.map(|index| self.uploads.swap_remove(index));
@@ -929,8 +1023,13 @@ impl Transfers {
             self.reply(&packet, bare(ResponseType::BadRequest));
             return None;
         }
-        // The first block starts again whatever there was (RFC 7959, section 2.5).
         let upload = upload.filter(|_| block.num > 0);
+        if block.num == 0 {
+            // The first block starts again whatever there was (RFC 7959, section 2.5). One with
+            // another Request-Tag was most likely given up.
+            self.uploads
+                .retain(|upload| !upload.key.differs_only_in_tag(&key));
+        }
         let received = upload
             .as_ref()
             .map_or(0, |upload| upload.request.payload.len());
@@ -976,14 +1075,14 @@ impl Transfers {
         self.uploads.push(Upload {
             key,
             request,
-            expires: now.saturating_add(self.params.idle_timeout),
+            expires: Some(now.saturating_add(self.params.idle_timeout)),
         });
         None
     }
 
     /// The block asked for of a response kept, which is dropped after its last.
     fn next_kept(&mut self, request: &Packet, block: Block, now: Duration) -> Option<Packet> {
-        let key = key(request);
+        let key = Key::of(request);
         let index = self.kept.iter().position(|kept| kept.key == key)?;
         let mut kept = self.kept.remove(index)?;
         let size = block.size.min(self.params.block_size);
@@ -1706,6 +1805,9 @@ mod tests {
         client.send(put(b"1", 20)).unwrap();
         assert_eq!(client.send(put(b"1", 5)), Err(SendError::TokenInUse));
         assert_eq!(client.send(put(b"2", 20)), Err(SendError::InProgress));
+        let mut post = put(b"2", 20);
+        post.header.code = MessageClass::Request(RequestType::Post);
+        assert_eq!(client.send(post), Err(SendError::InProgress));
         client.send(put(b"2", 5)).unwrap();
         client.forget(b"1");
         client.send(put(b"3", 20)).unwrap();
@@ -1729,6 +1831,205 @@ mod tests {
             assert_eq!(events(&mut client), [Event::Failed(id, Failure::Changed)]);
             assert!(client.requests.is_empty());
         }
+    }
+
+    #[test]
+    fn a_large_error_response_is_whole() {
+        let mut pair = Pair::new(params(BlockSize::B16), params(BlockSize::B16));
+        let get = request(RequestType::Get, "a", vec![]);
+        pair.client.send(get).unwrap();
+        let happened = pair.run(|_| response(ResponseType::BadRequest, body(40)));
+        let [Event::Response(error)] = &happened[..] else {
+            panic!("{happened:?}");
+        };
+        assert_eq!((show(error), &error.payload), ("4.00".into(), &body(40)));
+    }
+
+    #[test]
+    fn an_error_halfway_is_the_response_and_fetched_whole() {
+        let mut client = transfers(BlockSize::B16);
+        client.send(request(RequestType::Get, "a", vec![])).unwrap();
+        let get = only(&mut client);
+        let content = response(ResponseType::Content, body(16));
+        let content = with(content, CoapOption::Block2, 0, true, 16);
+        answer(&mut client, &get, content);
+        let error = response(ResponseType::InternalServerError, vec![1; 16]);
+        let error = with(error, CoapOption::Block2, 0, true, 16);
+        let get = only(&mut client);
+        answer(&mut client, &get, error);
+        let get = only(&mut client);
+        assert_eq!(show(&get), "Get 2:1/0/16");
+        let error = response(ResponseType::InternalServerError, vec![2; 4]);
+        let error = with(error, CoapOption::Block2, 1, false, 16);
+        answer(&mut client, &get, error);
+        let error = answered(&mut client);
+        assert_eq!(show(&error), "5.00");
+        assert_eq!(error.payload, [&[1; 16][..], &[2; 4]].concat());
+    }
+
+    #[test]
+    fn a_response_whose_rest_the_peer_no_longer_has_is_changed() {
+        for (method, code) in [
+            // It is shorter now, or was dropped.
+            (RequestType::Get, ResponseType::BadRequest),
+            (RequestType::Post, ResponseType::RequestEntityIncomplete),
+        ] {
+            let mut pair = Pair::new(params(BlockSize::B16), params(BlockSize::B16));
+            let id = pair.client.send(request(method, "a", vec![])).unwrap();
+            receive(&mut pair.server, &only(&mut pair.client));
+            let asked = asked(&mut pair.server);
+            let content = response(ResponseType::Content, body(40));
+            pair.server.respond(&asked, content).unwrap();
+            receive(&mut pair.client, &only(&mut pair.server));
+            pair.server.kept.clear();
+            let happened = pair.run(|_| response(ResponseType::Content, body(4)));
+            assert_eq!(happened, [Event::Failed(id, Failure::Changed)], "{code:?}");
+            assert!(pair.log.contains(&bare(code).header.get_code()));
+        }
+    }
+
+    #[test]
+    fn two_large_responses_to_one_path_are_not_joined() {
+        let mut pair = Pair::new(params(BlockSize::B16), params(BlockSize::B16));
+        for token in [1, 2] {
+            let mut post = request(RequestType::Post, "a", vec![]);
+            post.set_token(vec![token]);
+            pair.client.send(post).unwrap();
+        }
+        let happened = pair.run(|post| {
+            let token = post.get_token()[0];
+            response(ResponseType::Changed, vec![token; 40])
+        });
+        assert_eq!(happened.len(), 2);
+        let mut whole = 0;
+        for event in happened {
+            match event {
+                Event::Response(response) => {
+                    assert_eq!(response.payload, [response.get_token()[0]; 40]);
+                    whole += 1;
+                }
+                Event::Failed(_, Failure::Changed) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(whole > 0);
+    }
+
+    #[test]
+    fn a_late_block_of_a_forgotten_request_is_not_joined_to_the_next() {
+        let (mut client, mut server) = (transfers(BlockSize::B16), transfers(BlockSize::B16));
+        client
+            .send(request(RequestType::Put, "a", vec![b'A'; 32]))
+            .unwrap();
+        receive(&mut server, &only(&mut client));
+        receive(&mut client, &only(&mut server));
+        let late = only(&mut client);
+        client.forget(b"a");
+        client
+            .send(request(RequestType::Put, "a", vec![b'B'; 32]))
+            .unwrap();
+        receive(&mut server, &only(&mut client));
+        let next = only(&mut server);
+        // The one given up holds no memory.
+        assert_eq!(server.uploads.len(), 1);
+        receive(&mut server, &late);
+        assert_eq!(show(&only(&mut server)), "4.08");
+        receive(&mut client, &next);
+        receive(&mut server, &only(&mut client));
+        assert_eq!(asked(&mut server).payload, [b'B'; 32]);
+    }
+
+    #[test]
+    fn a_request_in_blocks_has_a_tag_of_its_own_in_every_message() {
+        let mut tags = vec![];
+        let mut client = transfers(BlockSize::B16);
+        for _ in 0..2 {
+            let mut post = request(RequestType::Post, "a", body(20));
+            // Not the caller's.
+            post.add_option(REQUEST_TAG, vec![1]);
+            client.send(post).unwrap();
+            let mut messages = vec![];
+            let created = response(ResponseType::Created, body(16));
+            for answer_with in [
+                bare(ResponseType::Continue),
+                with(created.clone(), CoapOption::Block2, 0, true, 16),
+                with(created, CoapOption::Block2, 1, false, 16),
+            ] {
+                let message = only(&mut client);
+                answer(&mut client, &message, answer_with);
+                messages.push(message);
+            }
+            answered(&mut client);
+            assert_eq!(show(&messages[2]), "Post 2:1/0/16");
+            let tag = messages[0].get_option(REQUEST_TAG).unwrap();
+            assert_eq!(tag.len(), 1);
+            assert!(
+                messages
+                    .iter()
+                    .all(|m| m.get_option(REQUEST_TAG) == Some(tag))
+            );
+            tags.push(tag.clone());
+        }
+        assert_ne!(tags[0], tags[1]);
+
+        // One sent whole needs none, until it has to go in blocks.
+        client
+            .send(request(RequestType::Put, "a", body(16)))
+            .unwrap();
+        assert_eq!(only(&mut client).get_option(REQUEST_TAG), None);
+        let mut client = transfers(BlockSize::B64);
+        client
+            .send(request(RequestType::Put, "a", body(40)))
+            .unwrap();
+        let message = only(&mut client);
+        let refusal = bare(ResponseType::RequestEntityTooLarge);
+        let refusal = with(refusal, CoapOption::Block1, 0, true, 16);
+        answer(&mut client, &message, refusal);
+        assert!(only(&mut client).get_option(REQUEST_TAG).is_some());
+    }
+
+    #[test]
+    fn the_last_block_of_an_ignored_request_brings_it_again() {
+        let mut server = transfers(BlockSize::B16);
+        let put = |num, more| {
+            let mut put = request(RequestType::Put, "a", vec![num as u8; 16]);
+            put.add_option(REQUEST_TAG, vec![9]);
+            with(put, CoapOption::Block1, num, more, 16)
+        };
+        ask(&mut server, put(0, true), 1);
+        for _ in 0..2 {
+            let mut last = put(1, false);
+            last.header.message_id = 2;
+            receive(&mut server, &last);
+            let whole = asked(&mut server);
+            assert_eq!(whole.payload, [[0; 16], [1; 16]].concat());
+            assert_eq!(whole.get_option(REQUEST_TAG), None);
+            server.ignore(&whole);
+            assert!(sent(&mut server, START).is_empty());
+            assert_eq!(server.poll_timeout(), Some(START + IDLE));
+        }
+    }
+
+    #[test]
+    fn a_reset_for_an_earlier_block_does_not_end_the_request() {
+        let mut client = transfers(BlockSize::B16);
+        let mut put = request(RequestType::Put, "a", body(20));
+        put.header.set_type(MessageType::NonConfirmable);
+        let id = client.send(put).unwrap();
+        only(&mut client);
+        let reply = |code, id| {
+            let mut reply = bare(code);
+            reply.header.set_type(MessageType::NonConfirmable);
+            reply.header.message_id = id;
+            reply.set_token(b"a".to_vec());
+            reply
+        };
+        receive(&mut client, &reply(ResponseType::Continue, 1));
+        only(&mut client);
+        receive(&mut client, &empty(MessageType::Reset, id));
+        assert!(events(&mut client).is_empty());
+        receive(&mut client, &reply(ResponseType::Changed, 2));
+        assert_eq!(show(&answered(&mut client)), "2.04");
     }
 
     #[test]
