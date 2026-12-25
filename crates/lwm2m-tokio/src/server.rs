@@ -513,10 +513,6 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
 
     /// An answer that nobody waits for any more is dropped.
     fn handle(&mut self, command: Command<T::Peer>) {
-        if let Command::Observe(..) = command {
-            // One of the same that was just dropped would be in the way.
-            self.forget_abandoned();
-        }
         let server = &mut self.server;
         match command {
             Command::Registrations(reply) => {
@@ -534,8 +530,22 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
             Command::Send(.., reply) if reply.is_closed() => {}
             Command::Observe(.., reply) if reply.is_closed() => {}
             Command::Observe(device, what, reply) => {
-                let result = find(server, device)
-                    .and_then(|id| server.observe(&id, &what, self.clock.now()));
+                let now = self.clock.now();
+                let device = find(server, device);
+                let mut result = device
+                    .clone()
+                    .and_then(|id| server.observe(&id, &what, now));
+                if let Err(
+                    RequestError::AlreadyObserved(_)
+                    | RequestError::TooManyObservations
+                    | RequestError::TooManyRequests,
+                ) = result
+                {
+                    // One that was just dropped may be in the way. This looks at all of them, so
+                    // only when it can help.
+                    self.forget_abandoned();
+                    result = device.and_then(|id| self.server.observe(&id, &what, now));
+                }
                 match result {
                     Ok(id) => self.observers.add(id, reply),
                     Err(error) => {
