@@ -10,30 +10,51 @@ use lwm2m_core::{coap::MessageClass, data::DataFormat, path::Path};
 use crate::{RegistrationId, Request, RequestId, request::Expected};
 
 /// What to observe: an object, an instance, a resource or a resource instance (LwM2M Core 1.1,
-/// section 6.4.1).
+/// section 6.4.1), or [several](Self::composite) of them at once.
 ///
 /// When a device notifies is for its attributes to say: see
 /// [`Request::write_attributes`](crate::Request::write_attributes).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Observe {
-    path: Path,
+    target: Target,
     format: Option<DataFormat>,
     timeout: Option<Duration>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Target {
+    Path(Path),
+    Composite(Vec<Path>),
 }
 
 impl Observe {
     /// Observes what is at a path.
     pub fn new(path: Path) -> Self {
+        Self::of(Target::Path(path))
+    }
+
+    /// Observes what is at each of these paths, which may be in different objects, as one
+    /// observation (LwM2M Core 1.1, section 6.4.4). When any of it changes as its attributes say,
+    /// the device sends all of it.
+    ///
+    /// As for [`Request::read_composite`](crate::Request::read_composite), what the device does not
+    /// have is left out of the values, and not every device takes it.
+    pub fn composite(paths: impl Into<Vec<Path>>) -> Self {
+        Self::of(Target::Composite(paths.into()))
+    }
+
+    fn of(target: Target) -> Self {
         Self {
-            path,
+            target,
             format: None,
             timeout: None,
         }
     }
 
     /// The format of the values. Without it the device picks one, as for
-    /// [`Request::read`](crate::Request::read). Only the SenML formats can say when a value was
-    /// so.
+    /// [`Request::read`](crate::Request::read), or it is as
+    /// [`Request::with_format`](crate::Request::with_format) says for a composite operation. Only
+    /// the SenML formats can say when a value was so.
     pub fn with_format(mut self, format: DataFormat) -> Self {
         self.format = Some(format);
         self
@@ -49,7 +70,10 @@ impl Observe {
 
     /// The same without the Observe option.
     pub(crate) fn as_read(&self) -> Request {
-        let mut request = Request::read(self.path);
+        let mut request = match &self.target {
+            Target::Path(path) => Request::read(*path),
+            Target::Composite(paths) => Request::read_composite(paths.as_slice()),
+        };
         if let Some(format) = self.format {
             request = request.with_format(format);
         }
@@ -60,7 +84,7 @@ impl Observe {
     }
 
     fn is_same_target(&self, other: &Self) -> bool {
-        (self.path, self.format) == (other.path, other.format)
+        (&self.target, self.format) == (&other.target, other.format)
     }
 }
 
@@ -171,6 +195,12 @@ impl Observations {
             observation.is_some_and(|observation| observation.what.is_same_target(what))
         };
         ids.find(same).copied()
+    }
+
+    pub fn set_expected(&mut self, id: ObservationId, expected: Expected) {
+        if let Some(observation) = self.all.get_mut(&id) {
+            observation.expected = expected;
+        }
     }
 
     pub fn get(&self, id: ObservationId) -> Option<&Observation> {

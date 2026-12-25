@@ -6,7 +6,10 @@ use lwm2m_interop::{LeshanClient, Network, soon};
 use lwm2m_server::{Event, ObservationEnd, Observe};
 use lwm2m_tokio::{Notification, Notifications};
 
-use crate::ours::{NAME, next, our_server, registered};
+use crate::{
+    ours::{NAME, next, our_server, registered},
+    test_object::sorted,
+};
 
 const URL: &str = "coap://127.0.0.1:5683";
 /// The demo notifies of it every few seconds.
@@ -73,6 +76,44 @@ async fn we_observe_leshans_client() {
         }
     };
     assert_eq!(end().await, ObservationEnd::NotRegistered);
+}
+
+#[tokio::test]
+async fn we_observe_several_values_of_leshans_client_at_once() {
+    const OFFSET: Path = Path::Resource(3, 0, 14);
+    let network = Network::new();
+    let (server, mut events) = our_server("127.0.0.1").await;
+    let mut leshan = LeshanClient::start(&network, URL, NAME, &["-v"]);
+    registered(&server, &mut events).await;
+    let nodes = |zone: &str, text: &str| {
+        let node = |path, text: &str| Node::new(path, Value::String(text.into()));
+        vec![node(OFFSET, zone), node(TEXT, text)]
+    };
+    for format in [DataFormat::SenmlJson, DataFormat::SenmlCbor] {
+        let mut last = nodes("+01:00", "short");
+        server.write_composite(NAME, last.clone()).await.unwrap();
+        let what = Observe::composite([OFFSET, TEXT]).with_format(format);
+        let (first, mut both) = server.observe(NAME, what).await.unwrap();
+        assert_eq!(sorted(first), last);
+
+        // Each comes with the other, also in blocks.
+        let long = "long".repeat(1000);
+        for (index, new) in [
+            (0, nodes("+02:00", "short")),
+            (1, nodes("+02:00", &long)),
+            (0, nodes("+03:00", &long)),
+        ] {
+            last.clone_from(&new);
+            let changed = new[index].clone();
+            server
+                .write(NAME, changed.path, [changed.clone()])
+                .await
+                .unwrap();
+            assert_eq!(sorted(values(&mut both).await), last);
+        }
+        drop(both);
+        leshan.wait_for_log("remove observe relation").await;
+    }
 }
 
 #[tokio::test]

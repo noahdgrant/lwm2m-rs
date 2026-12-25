@@ -669,6 +669,73 @@ fn the_rest_of_a_late_notification_is_not_asked_of_another_at_the_address() {
 }
 
 #[test]
+fn values_of_several_objects_are_observed_at_once() {
+    const LIFETIME: Path = Path::Resource(1, 0, 1);
+    let (mut server, mut device, id) = registered(Config::default());
+    let what = Observe::composite([BATTERY, LIFETIME]).with_format(DataFormat::SenmlJson);
+    let observation = server.observe(&id, &what, START).unwrap();
+    let request = device.asked(&mut server, START);
+    let fetch = MessageClass::Request(RequestType::Fetch);
+    assert_eq!(request.header.code, fetch);
+    assert_eq!(observe::action(&request), Some(Action::Register));
+    assert_eq!(request.payload, br#"[{"n":"/3/0/9"},{"n":"/1/0/1"}]"#);
+
+    let values = |sequence, level: i64| {
+        let senml = format!(r#"[{{"n":"/3/0/9","v":{level}}},{{"n":"/1/0/1","v":600}}]"#);
+        let mut packet = content(110, senml);
+        observe::set_sequence(&mut packet, sequence);
+        let nodes = [(BATTERY, level), (LIFETIME, 600)];
+        (
+            packet,
+            Content::Nodes(Vec::from(
+                nodes.map(|(path, value)| Node::new(path, Value::Integer(value))),
+            )),
+        )
+    };
+    let (first, expected) = values(1, 80);
+    device.respond(&mut server, &request, first, START);
+    match &events(&mut server)[..] {
+        [
+            Event::Observed {
+                id,
+                result: Ok(answer),
+            },
+        ] => {
+            assert_eq!((*id, &answer.content), (observation, &expected));
+        }
+        other => panic!("{other:?}"),
+    }
+    let (next, expected) = values(2, 79);
+    notify(&mut server, &mut device, &request, next, START);
+    match &events(&mut server)[..] {
+        [
+            Event::Notified {
+                id,
+                result: Ok(answer),
+            },
+        ] => {
+            assert_eq!((*id, &answer.content), (observation, &expected));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let again = server.observe(&id, &what, START);
+    assert_eq!(again, Err(RequestError::AlreadyObserved(observation)));
+    // One of the same paths alone is another.
+    server.observe(&id, &BATTERY.into(), START).unwrap();
+    let alone = device.asked(&mut server, START);
+    device.respond(&mut server, &alone, level(1, "79"), START);
+
+    // It is told to stop with the same paths (LwM2M Transport 1.1, table 6.4.5.-1).
+    server.stop_observing(observation);
+    let cancel = device.asked(&mut server, START);
+    assert_eq!(cancel.header.code, fetch);
+    assert_eq!(observe::action(&cancel), Some(Action::Deregister));
+    assert_eq!(cancel.get_token(), request.get_token());
+    assert_eq!(cancel.payload, request.payload);
+}
+
+#[test]
 fn a_device_that_always_sends_the_option_is_not_told_to_stop_for_ever() {
     for (kind, count) in [
         (MessageType::Acknowledgement, 1),

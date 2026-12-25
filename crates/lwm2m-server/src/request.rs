@@ -51,9 +51,12 @@ enum Operation {
     Create(u16, Vec<Node>),
     CreateUnnumbered(u16, Vec<Node>),
     Delete(Path),
+    ReadComposite(Vec<Path>),
+    WriteComposite(Vec<Node>),
 }
 
 impl Operation {
+    /// Where the message goes.
     fn path(&self) -> Path {
         match self {
             Self::Read(path)
@@ -64,6 +67,7 @@ impl Operation {
             | Self::Execute(path, _)
             | Self::Delete(path) => *path,
             Self::Create(object, _) | Self::CreateUnnumbered(object, _) => Path::Object(*object),
+            Self::ReadComposite(_) | Self::WriteComposite(_) => Path::Root,
         }
     }
 }
@@ -132,6 +136,27 @@ impl Request {
         Self::new(Operation::Delete(instance))
     }
 
+    /// Reads what is at each of these paths, which may be in different objects, with one request
+    /// (LwM2M Core 1.1, section 6.3.8). [`Path::Root`] stands for all objects.
+    ///
+    /// The answer has [`Content::Nodes`]. It leaves out what the device does not have or does not
+    /// let the server read, so look at their paths.
+    ///
+    /// Not every device takes it: it is not in LwM2M 1.0, and a device of 1.1 need not have it.
+    /// One that does not refuses it, which is [`RequestError::Refused`].
+    pub fn read_composite(paths: impl Into<Vec<Path>>) -> Self {
+        Self::new(Operation::ReadComposite(paths.into()))
+    }
+
+    /// Writes `nodes`, which may be of different objects, with one request (LwM2M Core 1.1, section
+    /// 6.3.9). Each is a resource or a resource instance. The device writes all of them or none.
+    /// What `nodes` does not have stays as it is, also the other instances of a resource.
+    ///
+    /// Not every device takes it, as for [`read_composite`](Self::read_composite).
+    pub fn write_composite(nodes: impl Into<Vec<Node>>) -> Self {
+        Self::new(Operation::WriteComposite(nodes.into()))
+    }
+
     fn new(operation: Operation) -> Self {
         Self {
             operation,
@@ -148,6 +173,10 @@ impl Request {
     /// 1.1 guarantees none, so it is one the device lists: SenML CBOR, SenML JSON or TLV, the
     /// first of them that can hold the values. A device that lists none of them is sent SenML
     /// CBOR.
+    ///
+    /// The composite operations are only in SenML CBOR and SenML JSON, and both what is sent and
+    /// the answer are in the same. Without a format it is SenML CBOR, or SenML JSON for a device
+    /// that lists that and not the other.
     pub fn with_format(mut self, format: DataFormat) -> Self {
         self.format = Some(format);
         self
@@ -274,6 +303,58 @@ impl Request {
                 let packet = message(RequestType::Delete, *path);
                 Ok((packet, Expected::Nothing(ResponseType::Deleted)))
             }
+            Operation::ReadComposite(paths) => {
+                if paths.is_empty() {
+                    return Err(RequestError::Nothing);
+                }
+                if let Some(path) = paths.iter().find(|path| !path.is_valid()) {
+                    return Err(RequestError::Path(*path));
+                }
+                let format = self.composite_format(registration)?;
+                let mut packet = message(RequestType::Fetch, Path::Root);
+                packet.payload = format
+                    .encode_paths(root, paths)
+                    .map_err(RequestError::Encode)?;
+                let number = format.content_format();
+                set_number(&mut packet, CoapOption::ContentFormat, number);
+                set_number(&mut packet, CoapOption::Accept, number);
+                Ok((packet, Expected::Nodes(Path::Root, Some(format))))
+            }
+            Operation::WriteComposite(nodes) => {
+                if nodes.is_empty() {
+                    return Err(RequestError::Nothing);
+                }
+                // The formats would leave it out, and it would seem to be written.
+                if let Some(empty) = nodes.iter().find(|node| node.value == Value::Empty) {
+                    return Err(RequestError::Encode(EncodeError::Value(empty.path)));
+                }
+                let format = self.composite_format(registration)?;
+                let mut packet = message(RequestType::IPatch, Path::Root);
+                packet.payload = format
+                    .encode(Path::Root, root, nodes)
+                    .map_err(RequestError::Encode)?;
+                let number = format.content_format();
+                set_number(&mut packet, CoapOption::ContentFormat, number);
+                Ok(changed(packet))
+            }
+        }
+    }
+
+    /// One of the two that the composite operations have (LwM2M Transport 1.1, table 6.4.4.-1).
+    fn composite_format<A>(
+        &self,
+        registration: &Registration<A>,
+    ) -> Result<DataFormat, RequestError> {
+        let [cbor, json] = [DataFormat::SenmlCbor, DataFormat::SenmlJson];
+        let lists = |format: DataFormat| {
+            let listed = &registration.objects.content_formats;
+            listed.contains(&format.content_format())
+        };
+        match self.format {
+            Some(format) if format == cbor || format == json => Ok(format),
+            Some(_) => Err(RequestError::Encode(EncodeError::Format)),
+            None if lists(json) && !lists(cbor) => Ok(json),
+            None => Ok(cbor),
         }
     }
 
@@ -436,13 +517,15 @@ pub enum RequestError {
     /// [`Config::max_observations`](crate::Config::max_observations) or
     /// [`Config::max_all_observations`](crate::Config::max_all_observations) is reached.
     TooManyObservations,
-    /// The device is observed at the same path and in the same format. That may be done only once
+    /// The device is observed at the same path, or the same list of them, and in the same format. That may be done only once
     /// at a time (RFC 7641, section 3.1).
     AlreadyObserved(ObservationId),
     /// The operation is not for what this path is of, or the path has an ID of 65535, which
     /// nothing has.
     Path(Path),
-    /// The values cannot be put in the format.
+    /// A composite operation with no path or no value.
+    Nothing,
+    /// The values, or the paths of a composite operation, cannot be put in the format.
     Encode(EncodeError),
     /// The arguments of an Execute are not as they have to be.
     Arguments,
@@ -520,6 +603,7 @@ impl fmt::Display for RequestError {
             Self::TooManyObservations => f.write_str("too many observations are being made"),
             Self::AlreadyObserved(_) => f.write_str("the same is observed already"),
             Self::Path(path) => write!(f, "the operation cannot be done on {path}"),
+            Self::Nothing => f.write_str("there is nothing to do it on"),
             Self::Encode(error) => error.fmt(f),
             Self::Arguments => f.write_str("the arguments are malformed"),
             Self::Attributes(error) => error.fmt(f),

@@ -7,13 +7,14 @@ use std::time::Duration;
 use common::{Address, Device, START, TestServer, content, events, seconds, server_with};
 use lwm2m_core::{
     blockwise::{Params, Transfers},
-    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType},
+    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
+    data::{Node, Value},
     observe::{self, Action},
     path::Path,
 };
 use lwm2m_server::{
-    Config, Event, ObservationEnd, ObservationId, Observe, Registration, RegistrationId, Request,
-    RequestError, RequestId,
+    Config, Content, Event, ObservationEnd, ObservationId, Observe, Registration, RegistrationId,
+    Request, RequestError, RequestId,
 };
 
 const OBJECTS: &str = "</1/0>,</3/0>,</5/0>";
@@ -501,6 +502,55 @@ fn what_waits_goes_on_when_the_device_registers_again() {
     assert!(matches!(&events[1], Event::Registered { id, replaced: Some(_) } if *id == new));
     let ended = ended(&events);
     assert_eq!(ended, [(first, None), (second, None)]);
+}
+
+#[test]
+fn what_waits_is_sent_and_read_in_the_format_the_device_has_when_it_wakes() {
+    let senml = r#"[{"n":"/3/0/9","v":80}]"#;
+    let json = "</>;ct=110,</3/0>";
+    // The answers do not say their format, so it is the one that was asked for.
+    let mut answer = common::response(ResponseType::Content);
+    answer.payload = senml.into();
+    let is_read = |content: &Content| {
+        let expected = Node::new(BATTERY, Value::Integer(80));
+        *content == Content::Nodes(vec![expected])
+    };
+
+    let (mut server, mut device, old) = asleep();
+    let request = Request::read_composite([BATTERY]);
+    server.send(&old, &request, NIGHT).unwrap();
+    device.send(RequestType::Post, &format!("/rd?{V1_1}"), json);
+    let asked = device.asked(&mut server, MORNING);
+    assert_eq!(asked.payload, br#"[{"n":"/3/0/9"}]"#);
+    device.respond(&mut server, &asked, answer.clone(), MORNING);
+    let events_now = events(&mut server);
+    let Some(Event::Answered { result, .. }) = events_now.last() else {
+        panic!("{events_now:?}");
+    };
+    assert!(is_read(&result.as_ref().unwrap().content));
+
+    // An observation, whose device says so in an Update.
+    let (mut server, mut device, id) = asleep();
+    let what = Observe::composite([BATTERY]);
+    server.observe(&id, &what, NIGHT).unwrap();
+    device.send(RequestType::Post, &format!("/rd/{id}"), json);
+    let asked = device.asked(&mut server, MORNING);
+    assert_eq!(asked.payload, br#"[{"n":"/3/0/9"}]"#);
+    observe::set_sequence(&mut answer, 1);
+    device.respond(&mut server, &asked, answer.clone(), MORNING);
+    observe::set_sequence(&mut answer, 2);
+    answer.set_token(asked.get_token().to_vec());
+    answer.header.set_type(MessageType::Confirmable);
+    device.transfers.send(answer).unwrap();
+    device.exchange(&mut server, MORNING);
+    let mut read = 0;
+    for event in events(&mut server) {
+        if let Event::Observed { result, .. } | Event::Notified { result, .. } = event {
+            assert!(is_read(&result.unwrap().content));
+            read += 1;
+        }
+    }
+    assert_eq!(read, 2);
 }
 
 #[test]

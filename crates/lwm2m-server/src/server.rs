@@ -973,7 +973,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             let Stage::Waiting(request) = &pending.stage else {
                 break;
             };
-            let (mut packet, _) = match request.encode(registration) {
+            let (mut packet, expected) = match request.encode(registration) {
                 Ok(encoded) => encoded,
                 Err(error) => {
                     self.finish(id, Err(error));
@@ -983,7 +983,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             packet.set_token(pending.token.clone());
             if pending.observes {
                 observe::set_action(&mut packet, Action::Register);
+                self.observations.set_expected(ObservationId(id), expected);
             }
+            // The formats that the device lists may be others since the request was made.
+            pending.expected = expected;
             match peer.transfers.send(packet) {
                 Ok(message_id) => {
                     pending.stage = Stage::Sent {
