@@ -101,7 +101,7 @@ impl Params {
     }
 
     /// How long a confirmable message may be repeated for (EXCHANGE_LIFETIME).
-    fn exchange_lifetime(&self) -> Duration {
+    pub fn exchange_lifetime(&self) -> Duration {
         // PROCESSING_DELAY is ACK_TIMEOUT.
         self.non_lifetime()
             .saturating_add(self.max_latency)

@@ -61,6 +61,7 @@ dependencies = [
 name = "lwm2m-server"
 version = "0.0.0"
 dependencies = [
+ "lwm2m-client",
  "lwm2m-core",
 ]
 
