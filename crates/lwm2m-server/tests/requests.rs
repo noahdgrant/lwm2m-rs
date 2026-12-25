@@ -12,6 +12,7 @@ use lwm2m_core::{
     data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     links::ParseLinksError,
     path::Path,
+    status::StatusCode,
 };
 use lwm2m_server::{
     Answer, Config, Content, Event, RegistrationId, Request, RequestError, RequestId, Unreadable,
@@ -49,7 +50,7 @@ fn text(path: Path, text: &str) -> Node {
 /// The one request that has ended, and how.
 fn ended(server: &mut TestServer) -> (RequestId, Result<Answer, RequestError>) {
     match events(server).pop() {
-        Some(Event::Answered { id, result }) => {
+        Some(Event::Answered { id, result, .. }) => {
             assert_eq!(server.poll_event(), None);
             (id, result)
         }
@@ -60,7 +61,7 @@ fn ended(server: &mut TestServer) -> (RequestId, Result<Answer, RequestError>) {
 /// The IDs and the errors of the requests that ended.
 fn errors(events: &[Event<Address>]) -> Vec<(RequestId, RequestError)> {
     let error = |event: &Event<Address>| match event {
-        Event::Answered { id, result } => Some((*id, result.clone().unwrap_err())),
+        Event::Answered { id, result, .. } => Some((*id, result.clone().unwrap_err())),
         _ => None,
     };
     events.iter().filter_map(error).collect()
@@ -158,7 +159,7 @@ fn each_operation_is_sent_and_answered_as_the_specification_has_it() {
             Content::Done,
         ),
         (
-            Request::update(DEVICE, nodes).with_format(DataFormat::Tlv),
+            Request::partial_update(DEVICE, nodes).with_format(DataFormat::Tlv),
             changed(),
             "Post /3/0 ct=11542",
             Content::Done,
@@ -369,10 +370,15 @@ fn a_write_is_in_a_format_the_device_has() {
         (
             V1_1,
             "11543 11542",
-            Request::update(DEVICE, one.clone()),
+            Request::partial_update(DEVICE, one.clone()),
             11542,
         ),
-        (V1_1, "11542 110", Request::update(DEVICE, one.clone()), 110),
+        (
+            V1_1,
+            "11542 110",
+            Request::partial_update(DEVICE, one.clone()),
+            110,
+        ),
         // SenML has no empty instance.
         (V1_1, "110 11542", Request::create(5, one_object), 11542),
         (
@@ -420,7 +426,7 @@ fn what_cannot_be_sent_is_refused_at_once() {
         ),
         // It would execute the resource.
         (
-            Request::update(MANUFACTURER, nodes.clone()),
+            Request::partial_update(MANUFACTURER, nodes.clone()),
             RequestError::Path(MANUFACTURER),
         ),
         (Request::execute(DEVICE, ""), RequestError::Path(DEVICE)),
@@ -476,13 +482,14 @@ fn a_refusal_gives_its_code_and_what_it_says() {
     refusal.payload = b"no such thing".to_vec();
     let (_, result) = run(&mut world, &Request::read(DEVICE), refusal);
     let error = result.unwrap_err();
-    assert_eq!(
-        error,
-        RequestError::Refused {
-            code: MessageClass::Response(ResponseType::NotFound),
-            diagnostic: "no such thing".into(),
-        }
-    );
+    let RequestError::Refused {
+        code, diagnostic, ..
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(*code, StatusCode::NOT_FOUND);
+    assert_eq!(diagnostic, "no such thing");
     assert_eq!(
         error.to_string(),
         "the device refused with 4.04: no such thing"
@@ -531,10 +538,10 @@ fn an_answer_that_cannot_be_read_is_given_as_it_is() {
         (&execute, no_content, Unreadable::Code),
     ] {
         let (_, result) = run(&mut world, request, answer.clone());
-        let Err(RequestError::Unreadable { packet, reason }) = result else {
+        let Err(RequestError::Unreadable { reason, .. }) = result else {
             panic!("{result:?}");
         };
-        assert_eq!((packet.payload, reason), (answer.payload, expected));
+        assert_eq!(reason, expected);
     }
 }
 
@@ -934,7 +941,9 @@ fn large_values_are_read_and_written_in_blocks() {
     let ends: Vec<_> = events(server)
         .into_iter()
         .map(|event| match event {
-            Event::Answered { id, result: Ok(_) } => id,
+            Event::Answered {
+                id, result: Ok(_), ..
+            } => id,
             other => panic!("{other:?}"),
         })
         .collect();
@@ -944,7 +953,7 @@ fn large_values_are_read_and_written_in_blocks() {
 #[test]
 fn an_answer_that_is_too_large_is_given_up() {
     let mut config = Config::default();
-    config.transfers.max_body = 4000;
+    config.transfers.max_response_body = 4000;
     let mut world = registered(config);
     let request = Request::read(Path::Resource(5, 0, 0));
     let (_, result) = run(&mut world, &request, content(42, vec![0; 5000]));

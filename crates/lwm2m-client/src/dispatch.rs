@@ -220,7 +220,7 @@ pub(crate) struct Dispatcher {
     version: ProtocolVersion,
     /// By the path they were set at. None is empty.
     attributes: BTreeMap<Path, Attributes>,
-    max_attributes: usize,
+    max_attribute_paths: usize,
     max_values: usize,
     /// How many times the attributes changed.
     revision: u32,
@@ -230,14 +230,14 @@ impl Dispatcher {
     pub(crate) fn new(
         root: Option<AlternatePath>,
         version: ProtocolVersion,
-        max_attributes: usize,
+        max_attribute_paths: usize,
         max_values: usize,
     ) -> Self {
         Self {
             root,
             version,
             attributes: BTreeMap::new(),
-            max_attributes,
+            max_attribute_paths,
             max_values,
             revision: 0,
         }
@@ -652,7 +652,8 @@ impl Dispatcher {
         attributes.apply(&changes);
         if attributes == Attributes::default() {
             self.attributes.remove(&path);
-        } else if self.attributes.len() < self.max_attributes || self.attributes.contains_key(&path)
+        } else if self.attributes.len() < self.max_attribute_paths
+            || self.attributes.contains_key(&path)
         {
             self.attributes.insert(path, attributes);
         } else {

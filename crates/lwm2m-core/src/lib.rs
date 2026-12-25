@@ -5,6 +5,16 @@
 //!
 //! The client is in [`lwm2m-client`](https://docs.rs/lwm2m-client) and the server in
 //! [`lwm2m-server`](https://docs.rs/lwm2m-server). [`lwm2m`](https://docs.rs/lwm2m) has all of them.
+//!
+//! # What may change in any release
+//!
+//! The message layer is public for those crates, which take only the version of this one that is
+//! released with them. It may change in any release, also where the version says that nothing
+//! breaks: [`blockwise`], [`exchange`], [`coap`], [`observe`], and each function that reads or
+//! writes a [`Packet`](coap::Packet), such as [`Register::read`](registration::Register::read).
+//! What the crates above give their users of it does not: [`exchange::Params`],
+//! [`exchange::SendError`], [`blockwise::Params`], [`blockwise::BlockSize`] and
+//! [`blockwise::Failure`].
 
 #![no_std]
 
@@ -27,6 +37,7 @@ pub mod observe;
 pub mod path;
 pub mod random;
 pub mod registration;
+pub mod status;
 
 /// Compiles and runs the example in the README.
 #[cfg(doctest)]

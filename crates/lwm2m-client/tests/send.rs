@@ -16,6 +16,7 @@ use lwm2m_core::{
     exchange::Params,
     path::Path,
     registration::{ProtocolVersion, Register},
+    status::StatusCode,
 };
 
 use DataFormat::{SenmlCbor, SenmlJson};
@@ -361,8 +362,12 @@ fn there_is_one_at_a_time_until_the_server_answers() {
     assert_eq!(peer.send(&[celsius(2.0)], SenmlJson), Ok(()));
 }
 
-fn refused(code: ResponseType) -> Event {
-    Event::SendFailed(Failure::Refused(MessageClass::Response(code)))
+/// The code the server refused the values with, which is the only event.
+fn refusal(peer: &mut Peer) -> StatusCode {
+    match peer.events()[..] {
+        [Event::SendFailed(Failure::Refused { code, .. })] => code,
+        ref other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -372,7 +377,7 @@ fn a_server_that_does_not_find_the_client_gets_an_update_and_then_a_register() {
         peer.send(&[celsius(1.0)], SenmlJson).unwrap();
         let request = peer.only();
         peer.answer(&request, ResponseType::NotFound);
-        assert_eq!(peer.events(), [refused(ResponseType::NotFound)]);
+        assert_eq!(refusal(&mut peer), StatusCode::NOT_FOUND);
         let update = peer.only();
         assert_eq!(code(&update), "0.02");
         let path = update.get_option(CoapOption::UriPath).unwrap();
@@ -385,8 +390,11 @@ fn a_server_that_does_not_find_the_client_gets_an_update_and_then_a_register() {
             assert_eq!(peer.sent(), []);
         } else {
             peer.answer(&update, ResponseType::NotFound);
-            let lost = Failure::Refused(MessageClass::Response(ResponseType::NotFound));
-            assert_eq!(peer.events(), [Event::RegistrationLost(lost)]);
+            assert!(matches!(
+                peer.events()[..],
+                [Event::RegistrationLost(Failure::Refused { code, .. })]
+                    if code == StatusCode::NOT_FOUND
+            ));
             peer.register();
         }
         assert_eq!(peer.send(&[celsius(1.0)], SenmlJson), Ok(()));
@@ -404,10 +412,7 @@ fn values_that_are_too_large_for_the_server_are_refused() {
     let block = first.get_first_option(CoapOption::Block1).unwrap();
     assert_ne!(block.last().unwrap() & 8, 0, "there are more blocks");
     peer.answer(&first, ResponseType::RequestEntityTooLarge);
-    assert_eq!(
-        peer.events(),
-        [refused(ResponseType::RequestEntityTooLarge)]
-    );
+    assert_eq!(refusal(&mut peer), StatusCode::REQUEST_ENTITY_TOO_LARGE);
     // The other blocks are not sent.
     assert_eq!(peer.sent(), []);
     assert!(peer.client.is_registered());
@@ -454,7 +459,7 @@ fn a_failure_says_why_and_leaves_the_registration() {
     };
     let request = send(&mut peer);
     peer.answer(&request, ResponseType::BadRequest);
-    assert_eq!(peer.events(), [refused(ResponseType::BadRequest)]);
+    assert_eq!(refusal(&mut peer), StatusCode::BAD_REQUEST);
 
     let request = send(&mut peer);
     peer.empty(MessageType::Reset, &request);

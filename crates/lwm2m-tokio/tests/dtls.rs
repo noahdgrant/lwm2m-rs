@@ -13,6 +13,7 @@ use lwm2m_core::{
     observe,
     path::Path,
     registration::Register,
+    status::StatusCode,
 };
 use lwm2m_server::{Config, Event, ObservationEnd, Registration};
 use lwm2m_tokio::{
@@ -109,11 +110,13 @@ async fn a_client_registers_only_under_the_name_of_its_identity() {
     let before = device(&server, "device").await;
 
     let (_thief, mut events) = start(address, "other", Register::new("device", 300)).await;
-    let refused = Failure::Refused(MessageClass::Response(ResponseType::BadRequest));
-    wait_for(
-        &mut events,
-        |event| matches!(event, Said::RegisterFailed { failure, .. } if *failure == refused),
-    )
+    wait_for(&mut events, |event| {
+        matches!(
+            event,
+            Said::RegisterFailed { failure: Failure::Refused { code, .. }, .. }
+                if *code == StatusCode::BAD_REQUEST
+        )
+    })
     .await;
     assert_eq!(device(&server, "device").await, before);
 

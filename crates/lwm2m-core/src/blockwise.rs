@@ -68,6 +68,7 @@ impl BlockSize {
 
 /// The limits and preferences of block-wise transfers with one peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Params {
     /// Those of the messages that carry the blocks.
     pub exchange: exchange::Params,
@@ -81,7 +82,7 @@ pub struct Params {
     pub negotiate_early: bool,
     /// The largest response that is received in blocks, in bytes. A larger one is
     /// [`Failure::TooLarge`].
-    pub max_body: usize,
+    pub max_response_body: usize,
     /// The largest body of a request that is received in blocks, in bytes. A larger one is
     /// refused with 4.13 (Request Entity Too Large), which says this size. The peer can make this
     /// side hold [`max_transfers`](Self::max_transfers) of them.
@@ -105,7 +106,7 @@ impl Default for Params {
             exchange: exchange::Params::default(),
             block_size: BlockSize::B1024,
             negotiate_early: false,
-            max_body: 64 * 1024,
+            max_response_body: 64 * 1024,
             max_request_body: 64 * 1024,
             max_transfers: 4,
             idle_timeout: Duration::from_secs(247),
@@ -136,6 +137,7 @@ pub enum Event {
     /// [`sequence`](observe::sequence) number, it is the last and the observation has ended.
     Notification(Packet),
     /// A large notification of the observation with this token could not be had whole.
+    #[non_exhaustive]
     NotificationLost {
         /// The token of the request that observes.
         token: Vec<u8>,
@@ -153,13 +155,14 @@ pub enum Event {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Failure {
-    /// The response is larger than [`Params::max_body`], or the body has more blocks than can
-    /// be numbered.
+    /// The response is larger than [`Params::max_response_body`], or the body has more blocks
+    /// than can be numbered.
     TooLarge,
     /// The response changed between two blocks, or the peer no longer has the rest of it. Asking
     /// again may work.
     Changed,
-    /// The peer broke the protocol: its answer does not fit the block it is for.
+    /// The answer does not fit the block it is for. The peer broke the protocol, or the network
+    /// repeated an old message so late that it is no longer remembered.
     Invalid,
 }
 
@@ -552,6 +555,8 @@ impl Outgoing {
                 || differs(first, &response, CoapOption::ContentFormat)
                 // What had more blocks is now one.
                 || only_block && !same_tag
+                // The same error again, from its start: an answer to the request for a later block.
+                || first_block && !succeeded(&response)
             {
                 return Next::Fail(Failure::Changed);
             }
@@ -574,8 +579,8 @@ impl Outgoing {
         }
         let size = received.saturating_add(response.payload.len());
         let announced = size_option(&response, CoapOption::Size2).unwrap_or(0);
-        if (block.more || received > 0) && size > params.max_body
-            || block.more && announced > params.max_body
+        if (block.more || received > 0) && size > params.max_response_body
+            || block.more && announced > params.max_response_body
         {
             return Next::Fail(Failure::TooLarge);
         }
@@ -715,9 +720,9 @@ impl Transfers {
     /// One with [`Action::Register`] observes, unless its response is an error or has no
     /// [`sequence`](observe::sequence) number, or never comes. The [`Event::Notification`]s follow
     /// the response until [`cancel`](Self::cancel) or [`forget`](Self::forget). For each
-    /// observation up to [`Params::max_body`] is held while a large notification is received, so
-    /// limit how many there are. The blocks are asked for with tokens made from that of the
-    /// request, which are as hard to guess.
+    /// observation up to [`Params::max_response_body`] is held while a large notification is
+    /// received, so limit how many there are. The blocks are asked for with tokens made from that
+    /// of the request, which are as hard to guess.
     pub fn send(&mut self, mut packet: Packet) -> Result<u16, SendError> {
         self.skip_ids();
         if !matches!(u8::from(packet.header.code), 1..=31) {
@@ -840,11 +845,13 @@ impl Transfers {
     /// Whether the rest of a large notification, or of the first response, is kept for this
     /// observer. The next notification takes its place, so one that comes before the peer has
     /// fetched it all has the peer start again.
+    #[doc(hidden)]
     pub fn is_kept(&self, observer: &Observer) -> bool {
         self.kept.iter().any(|kept| kept.key == observer.key)
     }
 
     /// When the peer last asked for a block of what [is kept](Self::is_kept) for this observer.
+    #[doc(hidden)]
     pub fn fetched_at(&self, observer: &Observer) -> Option<Duration> {
         let kept = self.kept.iter().find(|kept| kept.key == observer.key)?;
         kept.asked_at
@@ -913,6 +920,7 @@ impl Transfers {
     /// Sends the requests that end observations no more, for when another peer may have the address.
     /// A peer that did not get its one is told when it sends its next notification, which is
     /// rejected.
+    #[doc(hidden)]
     pub fn forget_cancels(&mut self) {
         for cancel in self.cancels.drain(..) {
             self.exchanges.forget(cancel.request.get_token());
@@ -965,6 +973,7 @@ impl Transfers {
     ///
     /// Before the first response this gives up on the request that observes too, as
     /// [`forget`](Self::forget) does: there is no event for it.
+    #[doc(hidden)]
     pub fn take_observation(&mut self, token: &[u8]) -> Option<Observation> {
         let index = self.observation(token)?;
         let mut observation = self.observations.remove(index);
@@ -975,6 +984,7 @@ impl Transfers {
 
     /// Takes the notifications of an observation that was made in another [`Transfers`], such as
     /// that of the address the peer had before.
+    #[doc(hidden)]
     pub fn resume(&mut self, observation: Observation) {
         self.forget(observation.token());
         if !observation.ending {
@@ -992,6 +1002,7 @@ impl Transfers {
     /// Takes a datagram from the peer, as [`receive`](Self::receive) does. `limit` gives how large
     /// the body of a request may be when it comes in blocks, from any one of its messages. It
     /// counts where it is lower than [`Params::max_request_body`].
+    #[doc(hidden)]
     pub fn receive_limited(
         &mut self,
         datagram: &[u8],
@@ -1023,6 +1034,7 @@ impl Transfers {
 
     /// Whether no message waits to be sent, or to be acknowledged. The rest of a large body may still
     /// be to come, or to be fetched.
+    #[doc(hidden)]
     pub fn is_idle(&self) -> bool {
         self.exchanges.is_idle()
     }
@@ -1067,6 +1079,7 @@ impl Transfers {
     /// The token that the caller gave the request under way that is now sent with this one. They
     /// differ while the rest of a large response to a request that observes is asked for (RFC 7959,
     /// section 3.4).
+    #[doc(hidden)]
     pub fn token_of(&self, sent: &[u8]) -> Option<&[u8]> {
         Some(self.requests[self.outgoing(sent)?].token())
     }
@@ -2458,6 +2471,8 @@ mod tests {
                 first(ResponseType::BadRequest),
                 bare(ResponseType::BadRequest),
             ),
+            // The same large error came again in place of its rest.
+            (first(missing), first(missing)),
         ] {
             let mut client = transfers(BlockSize::B16);
             let id = client.send(request(RequestType::Get, "a", vec![])).unwrap();
@@ -2897,7 +2912,7 @@ mod tests {
     #[test]
     fn a_response_that_is_too_large_is_given_up() {
         let limited = Params {
-            max_body: 40,
+            max_response_body: 40,
             ..params(BlockSize::B16)
         };
         for (announced, blocks) in [(Some(41), 1), (None, 3)] {

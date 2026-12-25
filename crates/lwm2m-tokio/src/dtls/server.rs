@@ -95,6 +95,10 @@ impl DtlsServer {
     /// what anyone may have sent, and all clients wait for it: it should look in memory, and not
     /// ask a database. What it reads there can change at any time. A session that was made with a
     /// key goes on when that key is gone.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
     pub async fn bind(
         address: impl ToSocketAddrs,
         keys: impl Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync + 'static,
@@ -103,6 +107,10 @@ impl DtlsServer {
     }
 
     /// The same with other limits.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
     pub async fn bind_with_config(
         address: impl ToSocketAddrs,
         keys: impl Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync + 'static,

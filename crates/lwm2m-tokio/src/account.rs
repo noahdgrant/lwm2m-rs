@@ -116,6 +116,7 @@ impl Connection for AccountConnection {
 /// The server of an account cannot be reached here: its URI is malformed or of another scheme, or
 /// the credentials are not for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UnsupportedAccount {
     /// The URI of the account.
     pub uri: String,
@@ -145,6 +146,22 @@ mod tests {
         Credentials::PreSharedKey {
             identity: identity.to_vec(),
             key: vec![1; length],
+        }
+    }
+
+    fn raw_public_key() -> Credentials {
+        Credentials::RawPublicKey {
+            public_key: vec![1; 91],
+            private_key: vec![2; 121],
+            server_public_key: vec![3; 91],
+        }
+    }
+
+    fn certificate() -> Credentials {
+        Credentials::Certificate {
+            certificate: vec![1; 300],
+            private_key: vec![2; 121],
+            server_certificate: vec![3; 300],
         }
     }
 
@@ -202,6 +219,11 @@ mod tests {
             ("coaps://localhost", pre_shared_key(b"", 16)),
             ("coaps://localhost", pre_shared_key(b"dev", 0)),
             ("coaps://localhost", pre_shared_key(b"dev", 1000)),
+            // These are in the Security object, and DTLS does not have them.
+            ("coaps://localhost", raw_public_key()),
+            ("coaps://localhost", certificate()),
+            ("coap://localhost", raw_public_key()),
+            ("coap://localhost", certificate()),
         ] {
             assert!(
                 !is_supported(uri, credentials.clone()),

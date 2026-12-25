@@ -15,10 +15,7 @@ use lwm2m_client::{
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{
-    bootstrap::BootstrapRequest,
-    coap::{MessageClass, ResponseType},
-    path::Path,
-    registration::Register,
+    bootstrap::BootstrapRequest, path::Path, registration::Register, status::StatusCode,
 };
 use lwm2m_server::{
     Config as ServerConfig, Event as ServerEvent, Refusal,
@@ -145,8 +142,10 @@ async fn a_device_that_is_refused_tries_again_over_a_new_connection_until_it_giv
         retry_at > began && retry_at <= Instant::now(),
         "{retry_at:?}"
     );
-    let refused = Failure::Refused(MessageClass::Response(ResponseType::BadRequest));
-    assert_eq!(result.unwrap_err(), BootstrapError::Failed(refused));
+    assert!(matches!(
+        result.unwrap_err(),
+        BootstrapError::Failed(Failure::Refused { code, .. }) if code == StatusCode::BAD_REQUEST
+    ));
     assert_eq!(objects.0, before);
     let peers = peers.lock().unwrap();
     assert_eq!(peers.len(), 3);

@@ -20,6 +20,7 @@ use crate::observe;
 
 /// How messages are sent again and how much is remembered (RFC 7252, section 4.8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Params {
     /// The least time to wait for an acknowledgement before the first retransmission
     /// (ACK_TIMEOUT).
@@ -506,6 +507,7 @@ impl Exchanges {
     }
 
     /// Whether no message waits to be sent, or to be acknowledged.
+    #[doc(hidden)]
     pub fn is_idle(&self) -> bool {
         self.ready.is_empty() && self.waiting.is_empty() && self.in_flight.is_empty()
     }

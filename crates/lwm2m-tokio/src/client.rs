@@ -42,7 +42,7 @@ pub enum ClientEvent {
 }
 
 /// Why something was not done.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum ClientError {
     /// The driver has ended.
@@ -201,6 +201,10 @@ impl<O: Objects> Client<O> {
     /// `parameters` and `objects` should have.
     ///
     /// Nothing happens until the driver runs and [`register`](Self::register) is called.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
     pub fn new<C: Connector>(
         connector: C,
         parameters: Register,
@@ -211,6 +215,10 @@ impl<O: Objects> Client<O> {
 
     /// A client with another configuration. Start from [`default_client_config`]: with
     /// [`Config::default`] the client gives up after 5 attempts.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
     pub fn with_config<C: Connector>(
         connector: C,
         parameters: Register,
@@ -509,6 +517,10 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
     ///
     /// An error of the connection does not stop it. The objects it gives back may be bootstrapped
     /// ([`Bootstrap`](crate::Bootstrap)), and then be those of a new client.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
     pub async fn run(mut self) -> O {
         let mut buffer = vec![0; MAX_DATAGRAM];
         loop {
@@ -587,10 +599,10 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                 Event::Disabled { .. } => self.disabled = true,
                 Event::Deregistered => self.deregistered(Ok(())),
                 Event::DeregisterFailed(failure) => {
-                    self.deregistered(Err(ClientError::Deregister(*failure)));
+                    self.deregistered(Err(ClientError::Deregister(failure.clone())));
                 }
                 Event::Sent => self.sent(Ok(())),
-                Event::SendFailed(failure) => self.sent(Err(ClientError::Send(*failure))),
+                Event::SendFailed(failure) => self.sent(Err(ClientError::Send(failure.clone()))),
                 _ => {}
             }
             // It fails when nobody listens.
@@ -600,7 +612,7 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
 
     fn deregistered(&mut self, result: Result<(), ClientError>) {
         for reply in self.deregistering.drain(..) {
-            let _ = reply.send(result);
+            let _ = reply.send(result.clone());
         }
     }
 

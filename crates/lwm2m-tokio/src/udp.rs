@@ -57,6 +57,7 @@ impl UdpConnector {
 
 /// The text is not a host and a port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct InvalidServer;
 
 impl fmt::Display for InvalidServer {

@@ -11,39 +11,67 @@ It is new. The API can change until 1.0.
 ```toml
 [dependencies]
 lwm2m = "0.1"
-tokio = { version = "1", features = ["macros", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 ```
 
 ### A server
 
-It waits for devices, and reads the Device object of each one that registers.
+It waits for devices, and reads the Device object and a temperature of each one that registers.
 
 ```rust,no_run
 use lwm2m::{
-    core::path::Path,
-    server::{Config, Event},
-    tokio::{Server, UdpServer},
+    core::{data::ValueType, path::Path},
+    server::{Config, Event, RegistrationId, well_known_type},
+    tokio::{Server, UdpPeer, UdpServer},
 };
+use tokio::sync::broadcast::error::RecvError;
+
+/// The IPSO Temperature object (3303), with its Sensor Value (5700).
+const TEMPERATURE: Path = Path::Resource(3303, 0, 5700);
+
+/// The types of resources. A device may send a value as text, which does not say of what type it
+/// is. Without a type here, such a value of an object of your own is a `Value::Opaque`.
+fn model(object: u16, resource: u16) -> Option<ValueType> {
+    match (object, resource) {
+        (3303, 5700) => Some(ValueType::Float),
+        _ => well_known_type(object, resource),
+    }
+}
+
+async fn show(server: Server<UdpPeer>, id: RegistrationId) {
+    for path in [Path::Instance(3, 0), TEMPERATURE] {
+        match server.read(id, path).await {
+            Ok(nodes) => {
+                for node in nodes {
+                    println!("{} = {:?}", node.path, node.value);
+                }
+            }
+            Err(error) => println!("{path}: {error}"),
+        }
+    }
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let transport = UdpServer::bind("[::]:5683").await?;
     let (server, driver) = Server::new(transport, Config::default());
+    let driver = driver.with_model(model);
     let mut events = server.events()?;
     // The driver does the work, so it has to run.
     tokio::spawn(driver.run());
 
     loop {
-        if let Event::Registered { id, .. } = events.recv().await? {
-            println!("{id} registered");
-            match server.read(id, Path::Instance(3, 0)).await {
-                Ok(nodes) => {
-                    for node in nodes {
-                        println!("{} = {:?}", node.path, node.value);
-                    }
-                }
-                Err(error) => println!("{error}"),
+        match events.recv().await {
+            Ok(Event::Registered { id, .. }) => {
+                println!("{id} registered");
+                // In a task of its own, so that a device that is slow or sleeps does not hold up
+                // the others.
+                tokio::spawn(show(server.clone(), id));
             }
+            Ok(_) => {}
+            // This was too slow to take them all.
+            Err(RecvError::Lagged(missed)) => println!("missed {missed} events"),
+            Err(RecvError::Closed) => return Ok(()),
         }
     }
 }
@@ -64,6 +92,7 @@ use lwm2m::{
     core::{data::ValueType, path::Path, registration::Register},
     tokio::{Client, UdpConnector},
 };
+use tokio::sync::broadcast::error::RecvError;
 
 /// The IPSO Temperature object (3303), with its Sensor Value (5700).
 struct Temperature {
@@ -92,11 +121,23 @@ impl Object for Temperature {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut device = Device::default();
     device.manufacturer = Some("Example".into());
-    // 300 is the lifetime of the registration in seconds. The client renews it in time.
+    // 300 is the lifetime of the registration in seconds, which the client renews in time. The one
+    // in the Server object counts, as the server can change it. The one in `Register` is ignored.
     let objects = (Server::new(1, 300), device, Temperature { celsius: 20.0 });
     let connector = UdpConnector::new("localhost:5683")?;
     let (client, driver) = Client::new(connector, Register::new("my-device", 300), objects)?;
+    let mut events = client.events()?;
     tokio::spawn(driver.run());
+    // What goes wrong is an event too. `register` only starts it.
+    tokio::spawn(async move {
+        loop {
+            match events.recv().await {
+                Ok(event) => println!("{event:?}"),
+                Err(RecvError::Lagged(missed)) => println!("missed {missed} events"),
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
     client.register().await?;
 
     loop {
@@ -111,13 +152,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Start the server first, and then the client in another terminal. The client prints nothing. The server prints this, with another ID:
+Start the server first, and then the client in another terminal. The client prints `Client(Registered)`, or after one to one and a half minutes that no server answered. The server prints this, with another ID:
 
 ```text
 Wx-Y0HsxzIPN3wcZ registered
 /3/0/0 = String("Example")
 /3/0/11/0 = Integer(0)
 /3/0/16 = String("U")
+/3303/0/5700 = Float(20.0)
 ```
 
 This is plain UDP, which anyone on the network can read and forge. Use DTLS outside of a test: `DtlsServer` and `DtlsConnector` take the place of `UdpServer` and `UdpConnector`. The [README of `lwm2m-tokio`](https://github.com/noahdgrant/lwm2m-rs/blob/main/crates/lwm2m-tokio/README.md) shows how.

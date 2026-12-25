@@ -38,7 +38,12 @@ use crate::{
 /// identity that the transport authenticated (LwM2M Transport 1.1, section 5.2.6). For that, make
 /// the identity a part of the server's address type `A`, so that it is in `from`.
 ///
-/// A closure that takes the same is one, such as one that looks the identity up in a table.
+/// A closure that takes the same is one, such as one that looks the identity up in a table. Then:
+///
+/// - Refuse a name that is not one of the identity's with [`Refusal::UnknownEndpoint`]: the answer
+///   to it has to be 4.00 (the same section).
+/// - Give each endpoint one identity. A bootstrap is of an endpoint, so of two identities with the
+///   same one each can end the bootstrap of the other that is under way.
 pub trait Access<A> {
     /// Gives the endpoint name of the client that sent this Bootstrap-Request, or refuses it.
     ///
@@ -98,7 +103,7 @@ where
 
 /// How a bootstrap server behaves, and how much clients can make it store. Start from the default,
 /// and set the fields that differ.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Config {
     /// How CoAP messages are sent, and how much is remembered for each address.
@@ -110,7 +115,7 @@ pub struct Config {
     /// When there is one more, the oldest is forgotten. Each is forgotten anyway after
     /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime): it is only
     /// remembered to recognise a message that is repeated.
-    pub max_idle: usize,
+    pub max_unregistered_addresses: usize,
     /// How long a client may take for each request before the session fails.
     pub request_timeout: Duration,
 }
@@ -119,15 +124,14 @@ impl Default for Config {
     /// 1,000 clients at a time and 1,000 other addresses, 2 minutes for each request, and answers
     /// and requests of at most 4 KiB, as clients send little.
     fn default() -> Self {
+        let mut transfers = blockwise::Params::default();
+        transfers.max_response_body = 4096;
+        transfers.max_request_body = 4096;
+        transfers.max_transfers = 1;
         Self {
-            transfers: blockwise::Params {
-                max_body: 4096,
-                max_request_body: 4096,
-                max_transfers: 1,
-                ..blockwise::Params::default()
-            },
+            transfers,
             max_sessions: 1_000,
-            max_idle: 1_000,
+            max_unregistered_addresses: 1_000,
             request_timeout: Duration::from_secs(120),
         }
     }
@@ -151,6 +155,7 @@ pub enum Step {
 #[non_exhaustive]
 pub enum Event<A> {
     /// A client asked for its configuration, and is sent it.
+    #[non_exhaustive]
     Started {
         /// Where the client is.
         address: A,
@@ -158,6 +163,7 @@ pub enum Event<A> {
         endpoint: String,
     },
     /// The client has its configuration, and found it consistent.
+    #[non_exhaustive]
     Finished {
         /// Where the client is.
         address: A,
@@ -167,6 +173,7 @@ pub enum Event<A> {
     /// The client did not take its configuration. No more is sent to it, and it asks again if it
     /// wants to. There was no [`Started`](Self::Started) when the configuration cannot be sent at
     /// all: the client was answered 5.00.
+    #[non_exhaustive]
     Failed {
         /// Where the client is.
         address: A,
@@ -181,6 +188,7 @@ pub enum Event<A> {
     /// A client asked for its configuration again before it had all of it, from this address or
     /// another, and no more of the former one is sent. It starts from the beginning, or a
     /// [`Failed`](Self::Failed) follows when the new one cannot be sent.
+    #[non_exhaustive]
     Abandoned {
         /// Where the client was.
         address: A,
@@ -373,7 +381,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         let lifetime = self.config.transfers.exchange.exchange_lifetime();
         let at = now.saturating_add(lifetime);
         peer.forget_at = Some(at);
-        while self.idle.len() >= self.config.max_idle.max(1) {
+        while self.idle.len() >= self.config.max_unregistered_addresses.max(1) {
             let Some((_, oldest)) = self.idle.pop_first() else {
                 break;
             };
@@ -627,7 +635,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
                 address: address.clone(),
                 endpoint,
                 step,
-                error: RequestError::Send(error),
+                error: RequestError::NotSent(error),
             }),
         }
     }

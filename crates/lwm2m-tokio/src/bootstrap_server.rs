@@ -80,6 +80,10 @@ impl<T: ServerTransport, P: Provider<T::Peer>, C: Access<T::Peer>> BootstrapServ
     /// told, and try again.
     ///
     /// An error of the transport does not stop it.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
     pub async fn run(mut self) -> Infallible {
         let mut buffer = vec![0; MAX_DATAGRAM];
         let mut pause = ErrorPause::default();

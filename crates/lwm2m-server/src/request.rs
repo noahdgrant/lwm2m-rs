@@ -14,6 +14,7 @@ use lwm2m_core::{
     links::{AlternatePath, ParseLinksError},
     path::Path,
     registration::ProtocolVersion,
+    status::StatusCode,
 };
 
 use crate::{ObservationId, Registration};
@@ -90,14 +91,15 @@ impl Request {
     /// have is gone after it. See [`with_format`](Self::with_format).
     ///
     /// A device of LwM2M 1.0 has no paths of resource instances (LwM2M 1.0.2, section 5.4.3): to
-    /// write some and keep the others, use [`update`](Self::update).
+    /// write some and keep the others, use [`partial_update`](Self::partial_update).
     pub fn write(path: Path, nodes: impl Into<Vec<Node>>) -> Self {
         Self::new(Operation::Write(path, nodes.into()))
     }
 
-    /// Writes `nodes` to an instance, and leaves its other resources as they are. Of a resource
-    /// with instances, those that `nodes` does not have stay too.
-    pub fn update(instance: Path, nodes: impl Into<Vec<Node>>) -> Self {
+    /// Writes `nodes` to an instance, and leaves its other resources as they are: the Partial Update
+    /// of a Write (LwM2M Core 1.1, section 6.3.3). Of a resource with instances, those that
+    /// `nodes` does not have stay too.
+    pub fn partial_update(instance: Path, nodes: impl Into<Vec<Node>>) -> Self {
         Self::new(Operation::Update(instance, nodes.into()))
     }
 
@@ -108,7 +110,8 @@ impl Request {
 
     /// Executes a resource. The arguments are empty for none, or as LwM2M Core 1.1, section
     /// 6.3.5, has them: digits with commas between, each with a value if it needs one, such as
-    /// `0='https://example.com',1`.
+    /// `0='https://example.com',1`. [`Arguments`](lwm2m_core::arguments::Arguments) makes such
+    /// text.
     pub fn execute(resource: Path, arguments: impl Into<String>) -> Self {
         Self::new(Operation::Execute(resource, arguments.into()))
     }
@@ -395,8 +398,8 @@ fn is_argument_list(text: &str) -> bool {
 pub struct Answer {
     /// What it says.
     pub content: Content,
-    /// The response itself.
-    pub packet: Packet,
+    /// The format its values came in, if it has values.
+    pub format: Option<DataFormat>,
 }
 
 /// What is in an [`Answer`].
@@ -451,7 +454,7 @@ pub enum RequestError {
     /// A Write-Attributes that changes nothing.
     NoAttributes,
     /// The message cannot be sent.
-    Send(SendError),
+    NotSent(SendError),
     /// There was no answer in time. The device may have acted on the request, or may still.
     TimedOut,
     /// The device is in Queue Mode and slept until the time of the request was over. It was not
@@ -463,17 +466,17 @@ pub enum RequestError {
     /// brought together. The device may have acted on the request.
     Transfer(Failure),
     /// The device refuses.
+    #[non_exhaustive]
     Refused {
         /// The status code, such as 4.04.
-        code: MessageClass,
+        code: StatusCode,
         /// What the device says to a person, which is often nothing.
         diagnostic: String,
     },
     /// The device's answer is not one to the request, or cannot be read. The device may have acted
     /// on the request.
+    #[non_exhaustive]
     Unreadable {
-        /// The response.
-        packet: Packet,
         /// What is wrong with it.
         reason: Unreadable,
     },
@@ -524,7 +527,7 @@ impl fmt::Display for RequestError {
             Self::Arguments => f.write_str("the arguments are malformed"),
             Self::Attributes(error) => error.fmt(f),
             Self::NoAttributes => f.write_str("there are no attributes to write"),
-            Self::Send(error) => error.fmt(f),
+            Self::NotSent(error) => error.fmt(f),
             Self::Asleep => f.write_str("the device slept, and the request was not sent"),
             Self::TimedOut => f.write_str("the device did not answer in time"),
             Self::Rejected => f.write_str("the device rejected the message"),
@@ -535,7 +538,7 @@ impl fmt::Display for RequestError {
             Self::Refused { code, diagnostic } => {
                 write!(f, "the device refused with {code}: {diagnostic}")
             }
-            Self::Unreadable { reason, .. } => {
+            Self::Unreadable { reason } => {
                 write!(f, "the answer of the device cannot be read: {reason}")
             }
         }
@@ -543,6 +546,15 @@ impl fmt::Display for RequestError {
 }
 
 impl core::error::Error for RequestError {}
+
+impl RequestError {
+    /// For `lwm2m-tokio`: the error for content of another operation, which no answer has.
+    #[doc(hidden)]
+    pub fn not_asked_for() -> Self {
+        let reason = Unreadable::Code;
+        Self::Unreadable { reason }
+    }
+}
 
 /// Whether the code is 2.xx.
 pub(crate) fn succeeded(response: &Packet) -> bool {
@@ -570,7 +582,7 @@ impl Expected {
     ) -> Result<Answer, RequestError> {
         if !succeeded(&packet) {
             return Err(RequestError::Refused {
-                code: packet.header.code,
+                code: u8::from(packet.header.code).into(),
                 diagnostic: String::from_utf8_lossy(&packet.payload).into_owned(),
             });
         }
@@ -582,8 +594,8 @@ impl Expected {
             None => self.content(&packet, options, value_type),
         };
         match content {
-            Ok(content) => Ok(Answer { content, packet }),
-            Err(reason) => Err(RequestError::Unreadable { packet, reason }),
+            Ok((content, format)) => Ok(Answer { content, format }),
+            Err(reason) => Err(RequestError::Unreadable { reason }),
         }
     }
 
@@ -592,7 +604,7 @@ impl Expected {
         packet: &Packet,
         options: DecodeOptions<'_>,
         value_type: impl Fn(u16, u16) -> Option<ValueType>,
-    ) -> Result<Content, Unreadable> {
+    ) -> Result<(Content, Option<DataFormat>), Unreadable> {
         let code = match self {
             Self::Nodes(..) | Self::Links => ResponseType::Content,
             Self::Created(_) => ResponseType::Created,
@@ -606,7 +618,7 @@ impl Expected {
             Some(number) => Some(number.map_err(|_| Unreadable::Format(None))?.0),
             None => None,
         };
-        Ok(match self {
+        let content = match self {
             Self::Nodes(path, asked) => {
                 let known = match format {
                     Some(number) => DataFormat::from_content_format(number),
@@ -617,7 +629,7 @@ impl Expected {
                 if packet.payload.is_empty()
                     && (format.is_none() || known == Some(DataFormat::Json))
                 {
-                    return Ok(Content::Nodes(Vec::new()));
+                    return Ok((Content::Nodes(Vec::new()), known));
                 }
                 let format = known.ok_or(Unreadable::Format(format))?;
                 let base = match format {
@@ -626,7 +638,8 @@ impl Expected {
                     _ => path,
                 };
                 let nodes = format.decode(base, &packet.payload, options, value_type);
-                Content::Nodes(nodes.map_err(Unreadable::Data)?)
+                let nodes = nodes.map_err(Unreadable::Data)?;
+                return Ok((Content::Nodes(nodes), Some(format)));
             }
             Self::Links => {
                 if format.is_some_and(|format| format != LINK_FORMAT) {
@@ -644,7 +657,8 @@ impl Expected {
             }
             Self::Created(object) => Content::Created(created(packet, options.root, object)),
             Self::Nothing(_) => Content::Done,
-        })
+        };
+        Ok((content, None))
     }
 }
 

@@ -2,10 +2,9 @@
 
 use lwm2m_client::{
     Event as ClientEvent,
-    objects::{Account, Device, Server as ServerObject},
+    objects::{Device, Server as ServerObject, ServerInstance},
 };
 use lwm2m_core::{
-    coap::CoapOption,
     data::{DataFormat, Node, Value, ValueType},
     path::Path,
     registration::{ProtocolVersion, Register},
@@ -69,8 +68,7 @@ async fn ask(server: &Server, request: Request) -> Content {
     .await;
     let answer = answer.unwrap_or_else(|error| panic!("{what}: {error}"));
     if let Content::Nodes(_) = answer.content {
-        let format = answer.packet.get_option(CoapOption::ContentFormat).unwrap();
-        assert_eq!(format.front(), Some(&11543_u16.to_be_bytes().to_vec()));
+        assert_eq!(answer.format, Some(DataFormat::Json));
     }
     answer.content
 }
@@ -163,7 +161,7 @@ async fn our_client_of_1_0_takes_and_gives_what_leshan_asks_for() {
         let written = ask("PUT", "/1/0", &query, Some(&update)).await;
         assert_eq!(written["status"], "CHANGED(204)", "{format}");
         let account = client.with_objects(|(server, _)| server.accounts[&0].clone());
-        let mut expected = Account::new(1, lifetime);
+        let mut expected = ServerInstance::new(1, lifetime);
         expected.store_notifications = true;
         assert_eq!(account.await.unwrap(), expected, "{format}");
 

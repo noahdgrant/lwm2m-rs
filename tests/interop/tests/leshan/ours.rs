@@ -43,9 +43,9 @@ pub async fn registered(
     events: &mut Receiver<Event<UdpPeer>>,
 ) -> Registration<UdpPeer> {
     match next(events).await {
-        Event::Registered { id, replaced: None } => {
-            (server.by_id(id).await.unwrap()).expect("it is registered")
-        }
+        Event::Registered {
+            id, replaced: None, ..
+        } => (server.by_id(id).await.unwrap()).expect("it is registered"),
         other => panic!("{other:?}"),
     }
 }

@@ -124,7 +124,7 @@ pub fn encode(links: &[Link]) -> String {
 /// The links are in the payload's order. Those that are not of something of LwM2M are left out,
 /// and so are attributes with a name that is not known. The memory used is limited by the payload's
 /// length and [`DecodeOptions::max_values`] together: a link can be of 5 bytes, and a [`Link`] is
-/// of some 200.
+/// of 128 where a pointer has 64 bits.
 pub fn decode(text: &str, options: DecodeOptions<'_>) -> Result<Vec<Link>, ParseLinksError> {
     let root = options.root;
     let prefix = root.map_or("", AlternatePath::as_str);

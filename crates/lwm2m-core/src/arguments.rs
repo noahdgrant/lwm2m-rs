@@ -1,6 +1,10 @@
 //! The arguments of an Execute, as plain text (LwM2M Core 1.1, section 6.3.5).
 
-use alloc::{borrow::ToOwned, collections::BTreeMap, string::String};
+use alloc::{
+    borrow::ToOwned,
+    collections::BTreeMap,
+    string::{String, ToString},
+};
 use core::{fmt, str::FromStr};
 
 /// The arguments of an Execute: up to ten, each a digit with or without a value.
@@ -11,6 +15,7 @@ pub struct Arguments(BTreeMap<u8, Option<String>>);
 
 /// The text or the argument is not what it should be. A client answers with 4.00.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ArgumentsError;
 
 impl fmt::Display for ArgumentsError {
@@ -75,6 +80,12 @@ impl fmt::Display for Arguments {
     }
 }
 
+impl From<Arguments> for String {
+    fn from(arguments: Arguments) -> Self {
+        arguments.to_string()
+    }
+}
+
 impl FromStr for Arguments {
     type Err = ArgumentsError;
 
@@ -114,7 +125,7 @@ impl FromStr for Arguments {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::{string::ToString, vec::Vec};
+    use alloc::vec::Vec;
 
     #[test]
     fn the_examples_of_the_specification_are_read() {
@@ -143,6 +154,7 @@ mod tests {
         arguments.set(0, Some("a=b,c")).unwrap();
         arguments.set(9, Some("")).unwrap();
         assert_eq!(arguments.to_string(), "0='a=b,c',3,9=''");
+        assert_eq!(String::from(arguments.clone()), arguments.to_string());
         assert_eq!(arguments.to_string().parse(), Ok(arguments.clone()));
         assert!(arguments.has(3) && !arguments.has(4));
         assert_eq!(arguments.value(0), Some("a=b,c"));

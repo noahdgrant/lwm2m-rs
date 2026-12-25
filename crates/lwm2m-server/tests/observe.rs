@@ -13,6 +13,7 @@ use lwm2m_core::{
     data::{DataFormat, Node, Value},
     observe::{self, Action},
     path::Path,
+    status::StatusCode,
 };
 use lwm2m_server::{
     Access, Answer, Config, Content, Event, ObservationEnd, ObservationId, Observe, Refusal,
@@ -38,7 +39,7 @@ fn observed() -> (TestServer, Device, RegistrationId, ObservationId, Packet) {
     let observation = server.observe(&id, &BATTERY.into(), START).unwrap();
     let request = device.asked(&mut server, START);
     device.respond(&mut server, &request, level(1, "80"), START);
-    let [Event::Observed { id: of, result }] = &events(&mut server)[..] else {
+    let [Event::Observed { id: of, result, .. }] = &events(&mut server)[..] else {
         panic!("it is not observed");
     };
     assert_eq!((*of, value(result)), (observation, Ok(80)));
@@ -86,7 +87,7 @@ fn notify(
 /// The levels that came, which nothing else did.
 fn levels(server: &mut TestServer, of: ObservationId) -> Vec<Result<i64, RequestError>> {
     let level = |event| match event {
-        Event::Notified { id, result } if id == of => value(&result),
+        Event::Notified { id, result, .. } if id == of => value(&result),
         other => panic!("{other:?}"),
     };
     events(server).into_iter().map(level).collect()
@@ -95,10 +96,6 @@ fn levels(server: &mut TestServer, of: ObservationId) -> Vec<Result<i64, Request
 /// Whether the device was told that a notification is not wanted.
 fn is_rejected(received: &[Received]) -> bool {
     matches!(received, [Received::Rejected(_)])
-}
-
-fn refused(code: ResponseType) -> MessageClass {
-    MessageClass::Response(code)
 }
 
 #[test]
@@ -155,7 +152,7 @@ fn values_have_the_times_the_device_gives() {
     let nodes: Vec<_> = events(&mut server)
         .into_iter()
         .map(|event| match event {
-            Event::Observed { id, result } | Event::Notified { id, result } => {
+            Event::Observed { id, result, .. } | Event::Notified { id, result, .. } => {
                 assert_eq!(id, observation);
                 result.unwrap().content
             }
@@ -178,7 +175,9 @@ fn a_device_that_does_not_observe_answers_once() {
     device.respond(&mut server, &request, content(0, "80"), START);
     let [
         Event::Observed { result, .. },
-        Event::ObservationEnded { id: ended, reason },
+        Event::ObservationEnded {
+            id: ended, reason, ..
+        },
     ] = &events(&mut server)[..]
     else {
         panic!("it goes on");
@@ -191,38 +190,51 @@ fn a_device_that_does_not_observe_answers_once() {
     let request = device.asked(&mut server, START);
     let missing = response(ResponseType::NotFound);
     device.respond(&mut server, &request, missing, START);
-    let error = RequestError::Refused {
-        code: refused(ResponseType::NotFound),
-        diagnostic: String::new(),
-    };
-    let failed = Event::Observed {
-        id: observation,
-        result: Err(error),
-    };
-    assert_eq!(events(&mut server), [failed]);
+    let (not_made, error) = failed(&events(&mut server));
+    assert_eq!(not_made, observation);
+    assert!(matches!(error, RequestError::Refused { code, .. } if code == StatusCode::NOT_FOUND));
     server.observe(&id, &BATTERY.into(), START).unwrap();
+}
+
+/// The observation that is not made, and why, when that is all that happened.
+fn failed(events: &[Event<Address>]) -> (ObservationId, RequestError) {
+    match events {
+        [
+            Event::Observed {
+                id,
+                result: Err(error),
+                ..
+            },
+        ] => (*id, error.clone()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The observation that this ends, and why.
+fn ended(event: &Event<Address>) -> (ObservationId, ObservationEnd) {
+    match event {
+        Event::ObservationEnded { id, reason, .. } => (*id, reason.clone()),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
 fn the_device_can_end_an_observation() {
     let mut gone = response(ResponseType::NotFound);
     gone.payload = b"no battery".to_vec();
-    let refusal = ObservationEnd::Refused {
-        code: refused(ResponseType::NotFound),
-        diagnostic: "no battery".into(),
-    };
-    for (last, values, reason) in [
-        (gone, vec![], refusal),
-        (content(0, "9"), vec![Ok(9)], ObservationEnd::Stopped),
+    for (last, values, expected) in [
+        (gone, vec![], "the device ended it with 4.04: no battery"),
+        (
+            content(0, "9"),
+            vec![Ok(9)],
+            "the device does not notify any more",
+        ),
     ] {
         let (mut server, mut device, _, observation, request) = observed();
         notify(&mut server, &mut device, &request, last, START);
         let mut happened = events(&mut server);
-        let end = Event::ObservationEnded {
-            id: observation,
-            reason,
-        };
-        assert_eq!(happened.pop(), Some(end));
+        let (id, reason) = ended(&happened.pop().unwrap());
+        assert_eq!((id, &*reason.to_string()), (observation, expected));
         let notified = happened.iter().map(|event| match event {
             Event::Notified { result, .. } => value(result),
             other => panic!("{other:?}"),
@@ -260,15 +272,10 @@ fn an_observation_ends_with_the_registration() {
         let asked = server.observe(&id, &Path::Object(3).into(), START).unwrap();
         end(&mut server, &mut device, &id);
         let happened = events(&mut server);
-        let failed = Event::Observed {
-            id: asked,
-            result: Err(RequestError::NotRegistered),
-        };
-        let ended = Event::ObservationEnded {
-            id: observation,
-            reason: ObservationEnd::NotRegistered,
-        };
-        assert_eq!(happened[..2], [failed, ended]);
+        let error = RequestError::NotRegistered;
+        assert_eq!(failed(&happened[..1]), (asked, error));
+        let reason = ObservationEnd::NotRegistered;
+        assert_eq!(ended(&happened[1]), (observation, reason));
         let received = notify(&mut server, &mut device, &request, level(9, "1"), START);
         assert!(is_rejected(&received), "{received:?}");
         assert_eq!(events(&mut server), []);
@@ -309,11 +316,8 @@ fn a_first_answer_that_is_late_is_given_up() {
     let request = device.asked(&mut server, START);
     let end = START + seconds(10);
     server.handle_timeout(end);
-    let failed = Event::Observed {
-        id: observation,
-        result: Err(RequestError::TimedOut),
-    };
-    assert_eq!(events(&mut server), [failed]);
+    let error = RequestError::TimedOut;
+    assert_eq!(failed(&events(&mut server)), (observation, error));
     let received = notify(&mut server, &mut device, &request, level(1, "80"), end);
     assert!(is_rejected(&received));
 }
@@ -398,7 +402,7 @@ fn large_values_come_whole_or_are_said_to_be_lost() {
             content(42, vec![sequence as u8; 3000])
         };
         device.respond(&mut server, rest, answer, START);
-        let [Event::Notified { id, result }] = &events(&mut server)[..] else {
+        let [Event::Notified { id, result, .. }] = &events(&mut server)[..] else {
             panic!("it is not notified");
         };
         assert_eq!(*id, observation);
@@ -518,13 +522,16 @@ fn a_last_notification_that_is_large_ends_the_observation() {
     error.payload = vec![b'7'; 1500];
     let value = content(42, vec![7; 1500]);
     let changed = RequestError::Transfer(Failure::Changed);
-    let invalid = RequestError::Transfer(Failure::Invalid);
     for (last, rest, expected) in [
         (&value, value.clone(), Ok(())),
-        (&value, response(ResponseType::NotFound), Err(changed)),
+        (
+            &value,
+            response(ResponseType::NotFound),
+            Err(changed.clone()),
+        ),
         (&error, response(ResponseType::NotFound), Ok(())),
         // It starts again with the first block.
-        (&error, error.clone(), Err(invalid)),
+        (&error, error.clone(), Err(changed)),
     ] {
         let (mut server, mut device, id, observation, request) = package_observed();
         let first = first_block(last.clone());
@@ -535,14 +542,17 @@ fn a_last_notification_that_is_large_ends_the_observation() {
         assert_eq!(events(&mut server), []);
         device.respond(&mut server, get, rest, START);
         let mut events = events(&mut server);
-        let Some(Event::ObservationEnded { id: ended, reason }) = events.pop() else {
+        let Some(Event::ObservationEnded {
+            id: ended, reason, ..
+        }) = events.pop()
+        else {
             panic!("it has not ended");
         };
         assert_eq!(ended, observation);
         match (&events[..], reason) {
             ([], ObservationEnd::Refused { code, .. }) => {
-                assert_eq!(code, refused(ResponseType::NotFound));
-                assert_eq!(last.header.code, code);
+                assert_eq!(code, StatusCode::NOT_FOUND);
+                assert_eq!(last.header.get_code(), code.to_string());
             }
             ([Event::Notified { result, .. }], ObservationEnd::Stopped) => {
                 assert_eq!(result.as_ref().map(|_| &()), expected.as_ref());
@@ -647,7 +657,7 @@ fn the_rest_of_a_late_notification_is_not_asked_of_another_at_the_address() {
     late.header.message_id = 0x3333;
     server.receive(1, &late.to_bytes().unwrap(), START);
     assert_eq!(server.poll_transmit(START), None);
-    let [Event::Notified { id: of, result }] = &events(&mut server)[..] else {
+    let [Event::Notified { id: of, result, .. }] = &events(&mut server)[..] else {
         panic!("it is not lost");
     };
     assert_eq!(*of, observation);
@@ -716,6 +726,14 @@ fn ask(server: &mut TestServer, device: &mut Device, mut packet: Packet) -> Stri
     }
 }
 
+/// Who sent values, and which, when that is all that happened.
+fn sent(events: &[Event<Address>]) -> (RegistrationId, Vec<Node>) {
+    match events {
+        [Event::Sent { id, nodes, .. }] => (*id, nodes.clone()),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn a_client_sends_values_of_what_it_registered() {
     let (mut server, mut device, id) = registered(Config::default());
@@ -728,11 +746,7 @@ fn a_client_sends_values_of_what_it_registered() {
         let payload = format.encode(Path::Root, None, &nodes).unwrap();
         let number = format.content_format();
         assert_eq!(send(&mut server, &mut device, number, &payload), "2.04");
-        let sent = Event::Sent {
-            id,
-            nodes: nodes.to_vec(),
-        };
-        assert_eq!(events(&mut server), [sent]);
+        assert_eq!(sent(&events(&mut server)), (id, nodes.to_vec()));
     }
 
     // Larger than one message, with one value at many times.
@@ -806,7 +820,7 @@ fn a_send_has_the_alternate_path_of_the_client() {
     let payload = br#"[{"n":"/lwm2m/3/0/9","v":80}]"#;
     assert_eq!(send(&mut server, &mut device, 110, payload), "2.04");
     let nodes = vec![Node::new(BATTERY, Value::Integer(80))];
-    assert_eq!(events(&mut server), [Event::Sent { id, nodes }]);
+    assert_eq!(sent(&events(&mut server)), (id, nodes));
 }
 
 /// Takes only what is not empty of battery.

@@ -10,14 +10,13 @@ use std::{
 
 use lwm2m_core::{
     attributes::AttributeChanges,
-    coap::Packet,
     data::{Node, ValueType},
     discover::Link,
     path::Path,
 };
 use lwm2m_server::{
     Access, Answer, Config, Content, Event, Observe, Registration, RegistrationId, Request,
-    RequestError, RequestId, Unreadable,
+    RequestError, RequestId,
 };
 use tokio::{
     sync::{Notify, broadcast, mpsc, oneshot},
@@ -39,39 +38,39 @@ enum Command<A> {
     ByEndpoint(String, oneshot::Sender<Option<Registration<A>>>),
     ById(RegistrationId, oneshot::Sender<Option<Registration<A>>>),
     Remove(RegistrationId, oneshot::Sender<Option<Registration<A>>>),
-    Send(Device, Request, Answered),
-    Observe(Device, Observe, Observed),
+    Send(DeviceId, Request, Answered),
+    Observe(DeviceId, Observe, Observed),
 }
 
 /// Which device a request goes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Device {
+pub enum DeviceId {
     /// The one that is registered under this name when the request is made.
     Endpoint(String),
     /// The one with this registration. A new registration of the same device is another.
     Registration(RegistrationId),
 }
 
-impl From<&str> for Device {
+impl From<&str> for DeviceId {
     fn from(endpoint: &str) -> Self {
         Self::Endpoint(endpoint.to_owned())
     }
 }
 
-impl From<String> for Device {
+impl From<String> for DeviceId {
     fn from(endpoint: String) -> Self {
         Self::Endpoint(endpoint)
     }
 }
 
-impl From<&String> for Device {
+impl From<&String> for DeviceId {
     fn from(endpoint: &String) -> Self {
         Self::Endpoint(endpoint.clone())
     }
 }
 
-impl From<RegistrationId> for Device {
+impl From<RegistrationId> for DeviceId {
     fn from(id: RegistrationId) -> Self {
         Self::Registration(id)
     }
@@ -110,17 +109,11 @@ impl From<RequestError> for ServerError {
     }
 }
 
-/// The error for content of another operation, which the server does not give.
-fn not_asked_for(packet: Packet) -> RequestError {
-    let reason = Unreadable::Code;
-    RequestError::Unreadable { packet, reason }
-}
-
 /// The values in the answer to a Read or an Observe.
 pub(crate) fn nodes_of(answer: Answer) -> Result<Vec<Node>, RequestError> {
     match answer.content {
         Content::Nodes(nodes) => Ok(nodes),
-        _ => Err(not_asked_for(answer.packet)),
+        _ => Err(RequestError::not_asked_for()),
     }
 }
 
@@ -283,7 +276,7 @@ impl<A: Clone + Ord> Server<A> {
     /// or may still.
     pub async fn send(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         request: Request,
     ) -> Result<Answer, ServerError> {
         self.wait_for(|reply| Command::Send(device.into(), request, reply))
@@ -331,7 +324,7 @@ impl<A: Clone + Ord> Server<A> {
     /// Dropping the future or the [`Notifications`] ends the observation, and the device is told.
     pub async fn observe(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         what: impl Into<Observe>,
     ) -> Result<(Vec<Node>, Notifications), ServerError> {
         self.wait_for(|reply| Command::Observe(device.into(), what.into(), reply))
@@ -339,9 +332,13 @@ impl<A: Clone + Ord> Server<A> {
     }
 
     /// Reads an object, an instance, a resource or a resource instance: see [`Request::read`].
+    ///
+    /// Text and TLV do not say of what type a value is. Of an object of your own such a value is a
+    /// [`Value::Opaque`](lwm2m_core::data::Value::Opaque), with no error, unless
+    /// [`ServerDriver::with_model`] gives its type.
     pub async fn read(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         path: Path,
     ) -> Result<Vec<Node>, ServerError> {
         let answer = self.send(device, Request::read(path)).await?;
@@ -351,20 +348,20 @@ impl<A: Clone + Ord> Server<A> {
     /// Asks what there is at a path and below it, and its attributes: see [`Request::discover`].
     pub async fn discover(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         path: Path,
     ) -> Result<Vec<Link>, ServerError> {
         let answer = self.send(device, Request::discover(path)).await?;
         match answer.content {
             Content::Links(links) => Ok(links),
-            _ => Err(not_asked_for(answer.packet).into()),
+            _ => Err(RequestError::not_asked_for().into()),
         }
     }
 
     /// Replaces what is at a path: see [`Request::write`].
     pub async fn write(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         path: Path,
         nodes: impl Into<Vec<Node>>,
     ) -> Result<(), ServerError> {
@@ -372,21 +369,22 @@ impl<A: Clone + Ord> Server<A> {
         Ok(())
     }
 
-    /// Writes to some resources of an instance: see [`Request::update`].
-    pub async fn update(
+    /// Writes to some resources of an instance, and keeps the others: see [`Request::partial_update`].
+    pub async fn partial_update(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         instance: Path,
         nodes: impl Into<Vec<Node>>,
     ) -> Result<(), ServerError> {
-        self.send(device, Request::update(instance, nodes)).await?;
+        self.send(device, Request::partial_update(instance, nodes))
+            .await?;
         Ok(())
     }
 
     /// Sets and unsets notification attributes: see [`Request::write_attributes`].
     pub async fn write_attributes(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         path: Path,
         changes: AttributeChanges,
     ) -> Result<(), ServerError> {
@@ -395,12 +393,14 @@ impl<A: Clone + Ord> Server<A> {
         Ok(())
     }
 
-    /// Executes a resource. The arguments are empty for none: see [`Request::execute`].
+    /// Executes a resource. The arguments are text or an
+    /// [`Arguments`](lwm2m_core::arguments::Arguments), and empty for none: see
+    /// [`Request::execute`].
     pub async fn execute(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         resource: Path,
-        arguments: &str,
+        arguments: impl Into<String>,
     ) -> Result<(), ServerError> {
         self.send(device, Request::execute(resource, arguments))
             .await?;
@@ -411,7 +411,7 @@ impl<A: Clone + Ord> Server<A> {
     /// pick the ID, [`send`](Self::send) a [`Request::create_unnumbered`].
     pub async fn create(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         object: u16,
         nodes: impl Into<Vec<Node>>,
     ) -> Result<(), ServerError> {
@@ -422,7 +422,7 @@ impl<A: Clone + Ord> Server<A> {
     /// Deletes an instance.
     pub async fn delete(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         instance: Path,
     ) -> Result<(), ServerError> {
         self.send(device, Request::delete(instance)).await?;
@@ -463,20 +463,24 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
     /// once. Neither tells the clients.
     ///
     /// An error of the transport does not stop it.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
     pub async fn run(mut self) {
         let mut buffer = vec![0; MAX_DATAGRAM];
         let mut pause = ErrorPause::default();
         loop {
             while let Some(event) = self.server.poll_event() {
                 match event {
-                    Event::Answered { id, result } => {
+                    Event::Answered { id, result, .. } => {
                         if let Some(reply) = self.waiting.remove(&id) {
                             let _ = reply.send(result);
                         }
                     }
-                    Event::Observed { id, result } => self.observers.first(id, result),
-                    Event::Notified { id, result } => self.observers.next(id, result),
-                    Event::ObservationEnded { id, reason } => self.observers.end(id, reason),
+                    Event::Observed { id, result, .. } => self.observers.first(id, result),
+                    Event::Notified { id, result, .. } => self.observers.next(id, result),
+                    Event::ObservationEnded { id, reason, .. } => self.observers.end(id, reason),
                     // It fails when nobody listens.
                     event => drop(self.events.send(event)),
                 }
@@ -591,11 +595,11 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
 
 fn find<A: Clone + Ord, P: Access<A>>(
     server: &lwm2m_server::Server<A, OsRandom, P>,
-    device: Device,
+    device: DeviceId,
 ) -> Result<RegistrationId, RequestError> {
     let id = match device {
-        Device::Endpoint(endpoint) => server.by_endpoint(&endpoint).map(|known| known.id),
-        Device::Registration(id) => Some(id),
+        DeviceId::Endpoint(endpoint) => server.by_endpoint(&endpoint).map(|known| known.id),
+        DeviceId::Registration(id) => Some(id),
     };
     id.ok_or(RequestError::NotRegistered)
 }

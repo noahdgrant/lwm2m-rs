@@ -340,7 +340,7 @@ impl Sim {
                 }
                 let mut response = Packet::new();
                 response.header.code = MessageClass::Response(ResponseType::Content);
-                response.payload = body(case, self.params[1 - end].max_body);
+                response.payload = body(case, self.params[1 - end].max_response_body);
                 if case.rng.percent(10) {
                     // Not that of another body, which could not be told from this one then.
                     response.add_option(CoapOption::ETag, self.token());
@@ -457,7 +457,7 @@ impl Sim {
         let bodies: usize = self
             .params
             .iter()
-            .map(|params| params.max_body + params.max_request_body)
+            .map(|params| params.max_response_body + params.max_request_body)
             .sum();
         let limit = self.params.iter().map(transfers_limit).sum::<usize>()
             + 2 * bodies * (self.asked.len() + self.open.len() + self.observing.len())
@@ -503,7 +503,10 @@ impl Sim {
                 return;
             }
             Event::Response(response) => {
-                assert!(response.payload.len() <= self.params[end].max_body.max(Packet::MAX_SIZE));
+                assert!(
+                    response.payload.len()
+                        <= self.params[end].max_response_body.max(Packet::MAX_SIZE)
+                );
                 let open = self.open.remove(response.get_token());
                 if self.observing.contains_key(response.get_token()) {
                     if honest {
@@ -535,7 +538,8 @@ impl Sim {
                 let token = notification.get_token();
                 assert!(self.observing.contains_key(token), "it is not observed");
                 assert!(
-                    notification.payload.len() <= self.params[end].max_body.max(Packet::MAX_SIZE)
+                    notification.payload.len()
+                        <= self.params[end].max_response_body.max(Packet::MAX_SIZE)
                 );
                 case.count("notified");
                 if honest {
@@ -709,7 +713,7 @@ fn flood(case: &mut Case) {
             if let Event::Request(request) = event {
                 let mut response = Packet::new();
                 response.header.code = MessageClass::Response(ResponseType::Content);
-                response.payload = vec![2; params.max_body];
+                response.payload = vec![2; params.max_response_body];
                 // It is refused when too many wait for an acknowledgement.
                 let _ = transfers.respond(&request, response);
             }

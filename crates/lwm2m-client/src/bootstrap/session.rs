@@ -32,7 +32,8 @@ pub(super) struct Session {
     /// What a Read is answered in when it does not say.
     format: DataFormat,
     changes: Changes,
-    /// How much was written, also what was deleted since, as [`Config::max_configuration`](super::Config) counts it.
+    /// How much was written, also what was deleted since, as
+    /// [`Config::max_configuration_size`](super::Config) counts it.
     size: usize,
     max_size: usize,
     /// How many values may still be written.

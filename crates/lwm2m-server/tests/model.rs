@@ -162,9 +162,9 @@ impl World {
         let mut config = Config::default();
         config.max_requests = MAX_REQUESTS;
         config.max_observations = MAX_OBSERVATIONS;
-        config.max_unregistered = 2;
+        config.max_unregistered_addresses = 2;
         Self {
-            server: server_with(config),
+            server: server_with(config.clone()),
             config,
             now: START,
             known: Vec::new(),
@@ -739,7 +739,7 @@ impl World {
         let mut timed_out = BTreeSet::new();
         for event in events(&mut self.server) {
             match event {
-                Event::Answered { id, result } => {
+                Event::Answered { id, result, .. } => {
                     let (device, _) = self.requests.remove(&id).expect("ended twice");
                     if let Err(RequestError::TimedOut) = result {
                         timed_out.insert(device);
@@ -765,7 +765,7 @@ impl World {
                         known.awake_until = None;
                     }
                 }
-                Event::Observed { id, result } => {
+                Event::Observed { id, result, .. } => {
                     let observed = self.observations.get_mut(&id).expect("ended before");
                     assert!(observed.deadline.take().is_some(), "observed twice");
                     if let Err(RequestError::TimedOut) = result {
@@ -775,7 +775,7 @@ impl World {
                         self.observations.remove(&id);
                     }
                 }
-                Event::Notified { id, result } => {
+                Event::Notified { id, result, .. } => {
                     let observed = self.observations.get_mut(&id).expect("ended before");
                     assert_eq!(observed.deadline, None);
                     if observed.ending {

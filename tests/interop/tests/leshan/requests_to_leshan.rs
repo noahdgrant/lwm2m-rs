@@ -2,11 +2,11 @@
 
 use lwm2m_core::{
     attributes::{AttributeChanges, Attributes, Change},
-    coap::{CoapOption, MessageClass, ResponseType, option_value::OptionValueU16},
     data::{DataFormat, Node, Value},
     discover::Link,
     links::{ObjectId, Version},
     path::Path,
+    status::StatusCode,
 };
 use lwm2m_interop::{LeshanClient, Network, soon};
 use lwm2m_server::{Answer, Content, Event, Registration, Request, RequestError};
@@ -83,11 +83,7 @@ impl Device {
             Err(error) => panic!("{what}: {error:?}"),
         };
         if let (Some(format), Content::Nodes(_)) = (format, &answer.content) {
-            let answered = answer
-                .packet
-                .get_first_option_as::<OptionValueU16>(CoapOption::ContentFormat);
-            let answered = answered.map(|format| format.expect("a Content-Format").0);
-            assert_eq!(answered, Some(format.content_format()), "{what}");
+            assert_eq!(answer.format, Some(format), "{what}");
         }
         answer.content
     }
@@ -129,12 +125,9 @@ impl Device {
     }
 
     /// The code Leshan refuses the request with.
-    async fn refusal(&self, request: Request) -> ResponseType {
+    async fn refusal(&self, request: Request) -> StatusCode {
         match self.try_send(request).await {
-            Err(RequestError::Refused {
-                code: MessageClass::Response(code),
-                ..
-            }) => code,
+            Err(RequestError::Refused { code, .. }) => code,
             other => panic!("{other:?}"),
         }
     }
@@ -207,7 +200,7 @@ async fn leshan_takes_and_gives_an_instance_in_each_format() {
 
         // Some resources, where the others and the other resource instances stay.
         let update = [integer(42), text(string(9), "new")];
-        let updated = Request::update(INSTANCE, update.clone());
+        let updated = Request::partial_update(INSTANCE, update.clone());
         assert_eq!(device.send(updated, format).await, Content::Done);
         let mut expected = all.clone();
         expected.retain(|node| node.path != string(300) && node.path != update[0].path);
@@ -276,12 +269,12 @@ async fn leshan_creates_and_deletes_instances() {
         device.instance_listed(instance, true).await;
 
         let again = Request::create(test::ID, nodes);
-        assert_eq!(device.refusal(again).await, ResponseType::BadRequest);
+        assert_eq!(device.refusal(again).await, StatusCode::BAD_REQUEST);
 
         let deleted = device.send(Request::delete(path), None).await;
         assert_eq!(deleted, Content::Done);
         let gone = device.refusal(Request::read(path)).await;
-        assert_eq!(gone, ResponseType::NotFound);
+        assert_eq!(gone, StatusCode::NOT_FOUND);
         device.instance_listed(instance, false).await;
     }
 
@@ -421,7 +414,7 @@ async fn leshan_refuses_what_it_does_not_have_or_allow() {
     let device = Device::start().await;
     for path in ["/9", "/3/1", "/3/0/99"] {
         let request = Request::read(path.parse().unwrap());
-        assert_eq!(device.refusal(request).await, ResponseType::NotFound);
+        assert_eq!(device.refusal(request).await, StatusCode::NOT_FOUND);
     }
     let manufacturer = Path::Resource(3, 0, 0);
     let reboot = Path::Resource(3, 0, 4);
@@ -432,6 +425,6 @@ async fn leshan_refuses_what_it_does_not_have_or_allow() {
         Request::read(reboot),
     ] {
         let code = device.refusal(request).await;
-        assert_eq!(code, ResponseType::MethodNotAllowed);
+        assert_eq!(code, StatusCode::METHOD_NOT_ALLOWED);
     }
 }

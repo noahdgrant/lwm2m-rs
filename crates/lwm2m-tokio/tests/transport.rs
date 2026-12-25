@@ -343,7 +343,9 @@ async fn a_client_that_gets_no_answer_makes_a_new_connection() {
     let (client, mut events) = start([Some(silent), Some(second)]).await;
     let failed_at = Instant::now() + Duration::from_secs(93);
     wait_for(&mut events, |event| match event {
-        ClientEvent::Client(Said::RegisterFailed { failure, retry_at }) => {
+        ClientEvent::Client(Said::RegisterFailed {
+            failure, retry_at, ..
+        }) => {
             assert_eq!(*failure, Failure::TimedOut);
             assert!(client.instant(retry_at.unwrap()) <= failed_at + Duration::from_secs(61));
             true

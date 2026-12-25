@@ -21,6 +21,7 @@ use lwm2m_core::{
     observe,
     path::Path,
     registration::{Register, Update},
+    status::StatusCode,
 };
 use lwm2m_server::{Config, Event};
 use lwm2m_tokio::{
@@ -146,7 +147,7 @@ async fn registers_at(bind: &str, host: &str) {
 
     let event = server_events.recv().await.unwrap();
     let device = server.by_endpoint("device").await.unwrap().unwrap();
-    assert!(matches!(event, Event::Registered { id, replaced: None } if id == device.id));
+    assert!(matches!(event, Event::Registered { id, replaced: None, .. } if id == device.id));
     assert!(
         device
             .objects
@@ -555,13 +556,8 @@ async fn values_are_sent_and_the_answer_is_waited_for() {
     .unwrap();
 
     for (code, expected) in [
-        (ResponseType::Changed, Ok(())),
-        (
-            ResponseType::BadRequest,
-            Err(ClientError::Send(Failure::Refused(MessageClass::Response(
-                ResponseType::BadRequest,
-            )))),
-        ),
+        (ResponseType::Changed, None),
+        (ResponseType::BadRequest, Some(StatusCode::BAD_REQUEST)),
     ] {
         let answer = async {
             let (request, _) = receive(&socket).await;
@@ -571,7 +567,12 @@ async fn values_are_sent_and_the_answer_is_waited_for() {
             reply(&socket, from, &request, code).await;
         };
         let (sent, ()) = tokio::join!(send(79), answer);
-        assert_eq!(sent, expected);
+        let refused = match sent {
+            Ok(()) => None,
+            Err(ClientError::Send(Failure::Refused { code, .. })) => Some(code),
+            Err(other) => panic!("{other:?}"),
+        };
+        assert_eq!(refused, expected);
     }
 }
 

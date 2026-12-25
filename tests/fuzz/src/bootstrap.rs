@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 use lwm2m_client::{
     bootstrap::{self, Bootstrap},
-    objects::{Account, Device, Security, SecurityAccount, Server},
+    objects::{Device, Security, SecurityAccount, Server, ServerInstance},
 };
 use lwm2m_core::{
     blockwise::Transfers,
@@ -141,12 +141,12 @@ fn run(case: &mut Case) {
     let mut config = bootstrap::Config::default();
     config.transfers = params(rng);
     config.retry.count = rng.below(4) as u32;
-    config.max_configuration = rng.pick(&[1000, 10_000]);
+    config.max_configuration_size = rng.pick(&[1000, 10_000]);
     config.max_values = rng.pick(&[100, 300]);
     let mut server_config = server::Config::default();
     server_config.transfers = params(rng);
     server_config.max_sessions = 1 + rng.below(3);
-    server_config.max_idle = rng.below(4);
+    server_config.max_unregistered_addresses = rng.below(4);
     let mut parameters = BootstrapRequest::new("device");
     parameters.preferred_format = rng.pick(&[
         None,
@@ -161,7 +161,7 @@ fn run(case: &mut Case) {
     if rng.percent(30) {
         let account = SecurityAccount::server(7, "coap://old.example.com", Credentials::None);
         objects.0.accounts.insert(1, account);
-        objects.1.accounts.insert(0, Account::new(7, 300));
+        objects.1.accounts.insert(0, ServerInstance::new(7, 300));
     }
     let accounts = (objects.0.clone(), objects.1.clone());
     let mut choices = Rng::new(rng.next());
@@ -169,35 +169,36 @@ fn run(case: &mut Case) {
         0 => Err(lwm2m_server::Refusal::Forbidden),
         _ => Ok(configuration(&mut choices)),
     });
-    let device = Bootstrap::new(parameters, config, rng.source()).expect("valid parameters");
+    let device =
+        Bootstrap::new(parameters, config.clone(), rng.source()).expect("valid parameters");
     let quality = rng.pick(&[
         Quality::Good,
         Quality::Poor,
         Quality::Hostile,
         Quality::Hostile,
     ]);
-    let peers = server_config.max_sessions + server_config.max_idle.max(1) + 2;
+    let peers = server_config.max_sessions + server_config.max_unregistered_addresses.max(1) + 2;
     let mut sim = Sim {
         device: End {
             bootstrap: device,
             objects,
         },
         accounts,
-        server: BootstrapServer::new(server_config, rng.source(), provider),
+        server: BootstrapServer::new(server_config.clone(), rng.source(), provider),
         other: Transfers::new(config.transfers, rng.next() as u32),
         link: Link::new(quality),
         now: link::start(rng),
         tokens: 0,
         sessions: BTreeMap::new(),
         to_receive: link::receive_limit(&config.transfers, Packet::MAX_SIZE)
-            + 4 * config.max_configuration
+            + 4 * config.max_configuration_size
             + 600 * config.max_values,
         limit: 2 * transfers_limit(&config.transfers)
-            + 4 * config.max_configuration
+            + 4 * config.max_configuration_size
             + 600 * config.max_values
             + peers * (transfers_limit(&server_config.transfers) / 4 + 16 * 1024)
             + 64 * 1024,
-        server_config,
+        server_config: server_config.clone(),
         started,
     };
     case.note(|| format!("{quality:?} {config:?} {server_config:?}"));
@@ -422,7 +423,7 @@ impl Sim {
                 .server(&account))
         });
         let config = server::Config::default();
-        self.server_config = config;
+        self.server_config = config.clone();
         self.server = BootstrapServer::new(config, case.rng.source(), provider);
         // The last connection, and what the device remembers of it, is over.
         self.device.bootstrap.reconnected(self.now);
@@ -446,14 +447,14 @@ impl Sim {
 fn flood(case: &mut Case) {
     let mut config = bootstrap::Config::default();
     config.transfers = params(&mut case.rng);
-    config.max_configuration = case.rng.pick(&[1000, 10_000]);
+    config.max_configuration_size = case.rng.pick(&[1000, 10_000]);
     let account = SecurityAccount::bootstrap("coap://bootstrap.example.com", Credentials::None);
     let mut objects = (Security::new(account), Server::default(), Device::default());
     let now = Duration::from_secs(1);
     let started = memory();
     let parameters = BootstrapRequest::new("device");
     let mut device =
-        Bootstrap::new(parameters, config, case.rng.source()).expect("valid parameters");
+        Bootstrap::new(parameters, config.clone(), case.rng.source()).expect("valid parameters");
     device
         .start(&mut objects, now)
         .expect("there is an account");
@@ -484,7 +485,7 @@ fn flood(case: &mut Case) {
                 case.count("written in a flood");
             }
         }
-        let limit = transfers_limit(&config.transfers) + 2 * config.max_configuration;
+        let limit = transfers_limit(&config.transfers) + 2 * config.max_configuration_size;
         let held = memory().saturating_sub(started);
         case.check_memory("memory in a flood", held, limit);
     }

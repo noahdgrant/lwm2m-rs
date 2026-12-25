@@ -87,7 +87,7 @@ async fn leshans_client_sends_us_values() {
         let command = format!("send -c={format} current-value /3/0/0 {TEMPERATURE}");
         leshan.command(&command).await;
         match next(&mut events).await {
-            Event::Sent { id, nodes } => {
+            Event::Sent { id, nodes, .. } => {
                 assert_eq!(id, registration.id);
                 assert!(
                     matches!(

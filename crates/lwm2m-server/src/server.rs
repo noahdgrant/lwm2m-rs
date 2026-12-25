@@ -50,7 +50,7 @@ const KNOWN_CRITICAL_OPTIONS: [CoapOption; 5] = [
 
 /// How a server behaves, and how much clients can make it store. Start from the default, and set
 /// the fields that differ.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Config {
     /// How CoAP messages are sent, and how much is remembered for each address.
@@ -61,11 +61,11 @@ pub struct Config {
     /// default. It has to be at least [`max_objects_size`](Self::max_objects_size) for that to
     /// count, and it is also the most that a client can send values in ([`Event::Sent`]).
     ///
-    /// [`max_body`](blockwise::Params::max_body) limits the answers of devices. A registered device
-    /// can make the server hold one for each request to it that is under way, and one for each
-    /// observation while a large notification of it is received. So it is up to
-    /// [`max_requests`](Self::max_requests) and [`max_observations`](Self::max_observations)
-    /// together, which is 8 MiB by default.
+    /// [`max_response_body`](blockwise::Params::max_response_body) limits the answers of
+    /// devices. A registered device can make the server hold one for each request to it that is
+    /// under way, and one for each observation while a large notification of it is received. So it
+    /// is up to [`max_requests`](Self::max_requests) and
+    /// [`max_observations`](Self::max_observations) together, which is 8 MiB by default.
     pub transfers: blockwise::Params,
     /// How long after its lifetime a registration ends, for an Update that is late.
     pub grace: Duration,
@@ -77,7 +77,7 @@ pub struct Config {
     /// a registration that ends is one too. Each is forgotten anyway after
     /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime): it is only
     /// remembered to recognise a message that is repeated.
-    pub max_unregistered: usize,
+    pub max_unregistered_addresses: usize,
     /// How large the list of objects of one registration may be, in bytes as it is sent. A larger
     /// one is answered 4.13. Each of the other parameters is at most 255 bytes.
     pub max_objects_size: usize,
@@ -117,15 +117,13 @@ impl Default for Config {
     /// device in Queue Mode is awake
     /// ([`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait)).
     fn default() -> Self {
-        let transfers = blockwise::Params {
-            max_request_body: 16 * 1024,
-            ..blockwise::Params::default()
-        };
+        let mut transfers = blockwise::Params::default();
+        transfers.max_request_body = 16 * 1024;
         Self {
             transfers,
             grace: transfers.exchange.max_transmit_wait(),
             max_registrations: 10_000,
-            max_unregistered: 1_000,
+            max_unregistered_addresses: 1_000,
             max_objects_size: 4096,
             request_timeout: Duration::from_secs(120),
             max_requests: 64,
@@ -151,6 +149,7 @@ impl Config {
 #[non_exhaustive]
 pub enum Event<A> {
     /// A client registered.
+    #[non_exhaustive]
     Registered {
         /// The new registration: [`Server::by_id`] has the rest.
         id: RegistrationId,
@@ -171,6 +170,7 @@ pub enum Event<A> {
     FellAsleep(RegistrationId),
     /// A request to a device has ended. Each that [`Server::send`] accepts ends once, unless
     /// [`Server::cancel`] is called for it.
+    #[non_exhaustive]
     Answered {
         /// Which request.
         id: RequestId,
@@ -179,6 +179,7 @@ pub enum Event<A> {
     },
     /// The request that makes an observation has ended. Each that [`Server::observe`] accepts ends
     /// once, unless [`Server::stop_observing`] is called for it.
+    #[non_exhaustive]
     Observed {
         /// Which observation.
         id: ObservationId,
@@ -189,6 +190,7 @@ pub enum Event<A> {
     /// them, but not each has to arrive: the newest counts. A large one that is still being
     /// received when the next comes is dropped with no event. So while large ones come faster than
     /// they can be received, there is none.
+    #[non_exhaustive]
     Notified {
         /// Which observation.
         id: ObservationId,
@@ -198,6 +200,7 @@ pub enum Event<A> {
     },
     /// An observation that [`Observed`](Self::Observed) gave values of has ended, and nothing more
     /// of it follows. It is not for one that [`Server::stop_observing`] ended.
+    #[non_exhaustive]
     ObservationEnded {
         /// Which observation.
         id: ObservationId,
@@ -208,6 +211,7 @@ pub enum Event<A> {
     ///
     /// Only its address says who it is. Without a transport that is secure, a client that gets the
     /// address of another is taken for the one that is registered there.
+    #[non_exhaustive]
     Sent {
         /// The registration of the client.
         id: RegistrationId,
@@ -540,7 +544,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         self.random.fill(&mut token);
         if observe.is_some() && self.observations.by_token(&token).is_some() {
             // The source of randomness is broken.
-            return Err(RequestError::Send(SendError::TokenInUse));
+            return Err(RequestError::NotSent(SendError::TokenInUse));
         }
         let limit = request.timeout();
         let timeout = limit.or((!asleep).then_some(self.config.request_timeout));
@@ -715,7 +719,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     }
 
     fn add_peer(&mut self, address: A, now: Duration) {
-        while self.forgetting.len() >= self.config.max_unregistered.max(1) {
+        while self.forgetting.len() >= self.config.max_unregistered_addresses.max(1) {
             let Some((_, oldest)) = self.forgetting.pop_first() else {
                 break;
             };
@@ -797,6 +801,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                     token,
                     failure,
                     last,
+                    ..
                 } => {
                     if let Some((id, _)) = self.observations.by_token(&token) {
                         let error = failure.map_or(RequestError::TimedOut, RequestError::Transfer);
@@ -995,7 +1000,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 // It is tried again when one of those that were sent ends.
                 Err(SendError::Full | SendError::InProgress) => break,
                 Err(error) => {
-                    self.finish(id, Err(RequestError::Send(error)));
+                    self.finish(id, Err(RequestError::NotSent(error)));
                 }
             }
         }
@@ -1708,7 +1713,7 @@ mod tests {
         }
         assert!(now > START + seconds(300) + Config::default().grace);
 
-        let account = objects::Account::new(2, 300);
+        let account = objects::ServerInstance::new(2, 300);
         objects.0.accounts.insert(1, account);
         client.objects_changed(&mut objects, now);
         assert_eq!(run(&mut client, &mut objects, now).1, [Event::Updated(id)]);
@@ -2182,10 +2187,10 @@ mod tests {
     #[test]
     fn a_flood_of_addresses_is_forgotten_and_evicts_no_client() {
         let config = Config {
-            max_unregistered: 10,
+            max_unregistered_addresses: 10,
             ..Config::default()
         };
-        let mut server = server_with(config);
+        let mut server = server_with(config.clone());
         let id = register(&mut server, HOME, "dev", 600);
         for port in 0..1000 {
             let request = request(CON, 1, "/", "");

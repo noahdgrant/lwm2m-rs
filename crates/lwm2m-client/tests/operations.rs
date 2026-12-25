@@ -1120,7 +1120,7 @@ fn attributes_are_kept_where_they_are_written_and_discovered() {
 #[test]
 fn attributes_are_kept_at_so_many_paths() {
     let mut config = Config::default();
-    config.max_attributes = 1;
+    config.max_attribute_paths = 1;
     let mut peer = Peer::with(objects(), Register::new("dev", 300), config);
     assert_eq!(peer.write_attributes("/3311?pmin=1"), "2.04");
     assert_eq!(peer.write_attributes("/3?pmin=1"), "5.00");
@@ -1522,7 +1522,7 @@ fn a_ticket_is_for_one_client() {
 #[test]
 fn an_object_does_not_begin_what_the_client_cannot_wait_for() {
     let mut config = Config::default();
-    config.max_waiting = 1;
+    config.max_waiting_requests = 1;
     let mut peer = Peer::with(objects(), Register::new("dev", 300), config);
     peer.objects.2.busy = true;
     peer.begin(request(RequestType::Get, "/3311/0/2"));
@@ -1686,7 +1686,7 @@ fn an_object_knows_which_server_asks() {
             has: false,
         }
     });
-    let account = lwm2m_client::objects::Account::new(2, 1000);
+    let account = lwm2m_client::objects::ServerInstance::new(2, 1000);
     objects.0.accounts.insert(5, account);
     for (server, expected) in [(0, "4.01"), (5, "2.05")] {
         let mut config = Config::default();
@@ -1803,9 +1803,15 @@ fn the_numbers_of_a_server_object_may_be_unsigned() {
     assert_eq!(peer.execute("/1/0/4", ""), "2.04");
     let deregister = peer.sent().unwrap();
     peer.accept(&deregister, ResponseType::Deleted);
-    let until = NOW + Duration::from_secs(60);
-    let executed = Event::Executed(path("/1/0/4"));
-    assert_eq!(peer.events(), [executed, Event::Disabled { until }]);
+    assert_disabled(&peer.events(), NOW + Duration::from_secs(60));
+}
+
+/// The events of a Disable, after which the client registers again at `until`.
+fn assert_disabled(events: &[Event], until: Duration) {
+    let [Event::Executed(executed), Event::Disabled { until: at, .. }] = events else {
+        panic!("{events:?}");
+    };
+    assert_eq!((*executed, *at), (path("/1/0/4"), until));
 }
 
 #[test]
@@ -1862,8 +1868,7 @@ fn a_server_that_disables_itself_is_left_alone_for_that_long() {
         }
         let until = now + Duration::from_secs(600);
         if answered {
-            let executed = Event::Executed(path("/1/0/4"));
-            assert_eq!(peer.events(), [executed, Event::Disabled { until }]);
+            assert_disabled(&peer.events(), until);
         }
         assert!(!peer.client.is_registered());
         assert_eq!(peer.client.poll_timeout(), Some(until));
@@ -1887,7 +1892,7 @@ fn a_server_that_disables_itself_is_left_alone_for_that_long() {
 #[test]
 fn only_the_instance_of_this_server_is_about_its_registration() {
     let mut objects = objects();
-    let account = lwm2m_client::objects::Account::new(2, 1000);
+    let account = lwm2m_client::objects::ServerInstance::new(2, 1000);
     objects.0.accounts.insert(5, account);
     let mut config = Config::default();
     config.server_instance = 5;

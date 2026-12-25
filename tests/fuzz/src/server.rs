@@ -109,7 +109,7 @@ fn run(case: &mut Case) {
     let mut config = Config::default();
     config.transfers = params(rng);
     config.max_registrations = 1 + rng.below(8);
-    config.max_unregistered = rng.below(8);
+    config.max_unregistered_addresses = rng.below(8);
     config.max_values = rng.pick(&[20, 100]);
     config.max_objects_size = rng.pick(&[100, 2048]);
     config.max_requests = 1 + rng.below(6);
@@ -117,7 +117,7 @@ fn run(case: &mut Case) {
     config.max_all_observations = 1 + rng.below(12);
     config.awake_time = Duration::from_secs(rng.pick(&[5, 93]));
     config.grace = Duration::from_secs(rng.pick(&[0, 93]));
-    let mut server = Server::new(config, rng.source());
+    let mut server = Server::new(config.clone(), rng.source());
     server.set_model(value_type);
     let quality = rng.pick(&[
         Quality::Good,
@@ -128,7 +128,7 @@ fn run(case: &mut Case) {
     let steps = rng.pick(&[100, 300, 300, 1500]);
     let mut sim = Sim {
         server,
-        config,
+        config: config.clone(),
         devices: (0..DEVICES)
             .map(|_| Device::new(params(rng), rng))
             .collect(),
@@ -365,7 +365,7 @@ impl Sim {
             0..4 => Request::read(path),
             4 | 5 => Request::discover(path),
             6 => Request::write(path, rng.nodes(path, 4)),
-            7 => Request::update(instance, rng.nodes(instance, 4)),
+            7 => Request::partial_update(instance, rng.nodes(instance, 4)),
             8 => Request::write_attributes(path, attribute_changes(rng)),
             9 | 10 => Request::execute(rng.below_path(instance, 3), argument_text(rng)),
             11 => {
@@ -606,8 +606,10 @@ impl Sim {
         assert!(self.server.registrations().len() <= self.config.max_registrations);
         assert!(self.observed.len() <= self.config.max_all_observations);
         // The peers of the server, and the devices themselves.
-        let peers = self.config.max_unregistered.max(1) + self.config.max_registrations + DEVICES;
-        let observations = self.config.max_all_observations * self.config.transfers.max_body;
+        let peers =
+            self.config.max_unregistered_addresses.max(1) + self.config.max_registrations + DEVICES;
+        let observations =
+            self.config.max_all_observations * self.config.transfers.max_response_body;
         let limit =
             peers * 40 * 1024 + 4 * transfers_limit(&self.config.transfers) + 2 * observations;
         case.check_memory("memory", memory().saturating_sub(self.started), limit);
@@ -620,7 +622,7 @@ impl Sim {
             Event::Updated(_) => "updated",
             Event::Deregistered(_) => "deregistered",
             Event::Expired(_) => "expired",
-            Event::Answered { id, result } => {
+            Event::Answered { id, result, .. } => {
                 assert!(self.open.remove(&id).is_some(), "{id:?} ends twice");
                 match result {
                     Ok(answer) => match answer.content {
@@ -636,7 +638,7 @@ impl Sim {
                     Err(_) => "other ends",
                 }
             }
-            Event::Observed { id, result } => {
+            Event::Observed { id, result, .. } => {
                 let begun = self.observed.get_mut(&id).expect("it has not ended");
                 assert!(!*begun, "{id:?} begins twice");
                 if result.is_ok() {
@@ -647,7 +649,7 @@ impl Sim {
                     "not observed"
                 }
             }
-            Event::Notified { id, result } => {
+            Event::Notified { id, result, .. } => {
                 assert_eq!(
                     self.observed.get(&id),
                     Some(&true),

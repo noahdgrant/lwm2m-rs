@@ -2,7 +2,7 @@ use std::{fmt, io, sync::Arc, time::Duration};
 
 use lwm2m_client::{
     Objects,
-    bootstrap::{Changes, Config, Event, Failure, NoAccount, ServerAccount},
+    bootstrap::{Changes, Config, Event, Failure, ServerAccount},
     objects::Device,
 };
 use lwm2m_core::{bootstrap::BootstrapRequest, registration::ParameterError};
@@ -43,7 +43,7 @@ pub enum BootstrapEvent {
 }
 
 /// Why a [`Bootstrap`] ended with nothing.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum BootstrapError {
     /// The objects have no account of a bootstrap server.
@@ -55,7 +55,7 @@ pub enum BootstrapError {
 impl fmt::Display for BootstrapError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoAccount => NoAccount.fmt(f),
+            Self::NoAccount => f.write_str("the device has no account of a bootstrap server"),
             Self::Failed(failure) => write!(f, "the bootstrap failed: {failure:?}"),
         }
     }
@@ -126,7 +126,7 @@ impl<C: Connector> Bootstrap<C> {
         parameters: BootstrapRequest,
         config: Config,
     ) -> Result<Self, ParameterError> {
-        machine(&parameters, config)?;
+        machine(&parameters, config.clone())?;
         Ok(Self {
             connector: Arc::new(connector),
             parameters,
@@ -151,11 +151,15 @@ impl<C: Connector> Bootstrap<C> {
     /// each time.
     ///
     /// Dropping the future ends it. The objects have then nothing of what the server wrote.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
     pub async fn run<O: Objects>(
         &self,
         objects: &mut O,
     ) -> Result<Bootstrapped<C::Connection>, BootstrapError> {
-        let Ok(mut machine) = machine(&self.parameters, self.config) else {
+        let Ok(mut machine) = machine(&self.parameters, self.config.clone()) else {
             // `with_config` checked them.
             return Err(BootstrapError::NoAccount);
         };
@@ -164,7 +168,7 @@ impl<C: Connector> Bootstrap<C> {
         let mut buffer = vec![0; MAX_DATAGRAM];
         machine
             .start(objects, clock.now())
-            .map_err(|NoAccount| BootstrapError::NoAccount)?;
+            .map_err(|_| BootstrapError::NoAccount)?;
         loop {
             let mut failed = false;
             while let Some(event) = machine.poll_event() {
@@ -173,6 +177,7 @@ impl<C: Connector> Bootstrap<C> {
                         changes,
                         servers,
                         account_timeout,
+                        ..
                     } => {
                         return Ok(Bootstrapped {
                             changes,
@@ -188,6 +193,7 @@ impl<C: Connector> Bootstrap<C> {
                     Event::Failed {
                         failure,
                         retry_at: None,
+                        ..
                     } => return Err(BootstrapError::Failed(failure)),
                     event => {
                         failed |= matches!(event, Event::Failed { .. });

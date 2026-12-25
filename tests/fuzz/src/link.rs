@@ -226,21 +226,19 @@ pub fn any_request(rng: &mut Rng) -> Packet {
 
 /// Limits that are easy to reach, and the default ones for the rest.
 pub fn params(rng: &mut Rng) -> Params {
-    let mut params = Params {
-        block_size: rng.pick(&[
-            BlockSize::B16,
-            BlockSize::B64,
-            BlockSize::B128,
-            BlockSize::B512,
-            BlockSize::B1024,
-        ]),
-        negotiate_early: rng.percent(30),
-        max_body: rng.pick(&[2048, 8192]),
-        max_request_body: rng.pick(&[2048, 8192]),
-        max_transfers: 1 + rng.below(4),
-        idle_timeout: Duration::from_secs(rng.pick(&[10, 247])),
-        ..Params::default()
-    };
+    let mut params = Params::default();
+    params.block_size = rng.pick(&[
+        BlockSize::B16,
+        BlockSize::B64,
+        BlockSize::B128,
+        BlockSize::B512,
+        BlockSize::B1024,
+    ]);
+    params.negotiate_early = rng.percent(30);
+    params.max_response_body = rng.pick(&[2048, 8192]);
+    params.max_request_body = rng.pick(&[2048, 8192]);
+    params.max_transfers = 1 + rng.below(4);
+    params.idle_timeout = Duration::from_secs(rng.pick(&[10, 247]));
     params.exchange.nstart = 1 + rng.below(3);
     params.exchange.max_outstanding = rng.pick(&[4, 16]);
     params.exchange.max_remembered = rng.pick(&[8, 32]);
@@ -251,7 +249,7 @@ pub fn params(rng: &mut Rng) -> Params {
 /// The most memory that one peer can have transfers with these limits hold, twice over: what is
 /// received and what is kept for it to fetch, and the messages.
 pub fn transfers_limit(params: &Params) -> usize {
-    let bodies = params.max_transfers * (params.max_request_body + params.max_body);
+    let bodies = params.max_transfers * (params.max_request_body + params.max_response_body);
     let messages = params.exchange.max_outstanding + params.exchange.max_remembered;
     2 * bodies + 2 * messages * Packet::MAX_SIZE
 }
@@ -260,7 +258,7 @@ pub fn transfers_limit(params: &Params) -> usize {
 /// its options, which take some 300 bytes each, and a body that it completes.
 pub fn receive_limit(params: &Params, length: usize) -> usize {
     let options = 2 * params.exchange.max_options * 320;
-    options + 2 * (params.max_body + params.max_request_body) + 8 * length + 8192
+    options + 2 * (params.max_response_body + params.max_request_body) + 8 * length + 8192
 }
 
 /// Where the time begins. The caller may count from anything.

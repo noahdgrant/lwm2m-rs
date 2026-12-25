@@ -65,6 +65,7 @@ use lwm2m_core::{
     path::Path,
     random::Random,
     registration::{ParameterError, ProtocolVersion},
+    status::StatusCode,
 };
 
 pub use changes::{Change, Changes};
@@ -76,7 +77,7 @@ use crate::{
         session::{Answer, Session},
         view::{HOLD_OFF, OSCORE, SECURITY, View, find},
     },
-    client::new_transfers,
+    client::{new_transfers, status},
     dispatch,
     object::Objects,
 };
@@ -85,7 +86,7 @@ const TOKEN_LENGTH: usize = 8;
 
 /// How a bootstrap goes. The default has the values the specifications give, where they do: start
 /// from it, and set the fields that differ.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Config {
     /// How messages are sent, and how large ones are split.
@@ -97,15 +98,15 @@ pub struct Config {
     /// How much the bootstrap server may write in one session, in bytes: the payloads, and 64 for
     /// each instance in them, also when it is deleted again. A Bootstrap-Write past it is refused
     /// with 4.13. The default is 64 KiB.
-    pub max_configuration: usize,
+    pub max_configuration_size: usize,
     /// How many values the bootstrap server may write in one session, also those that are deleted
     /// again, and those of resources that the object does not have. A Bootstrap-Write past it is
     /// refused with 4.13. The default is 10,000.
     ///
     /// It limits the memory that the session takes together with
-    /// [`max_configuration`](Self::max_configuration), as a value can come in two bytes. For a
-    /// heap of 64 KiB, 64 is a good limit, with a `max_configuration` of 2 KiB: the account of a
-    /// server is some 20 values, and small when it has no certificates.
+    /// [`max_configuration_size`](Self::max_configuration_size), as a value can come in two
+    /// bytes. For a heap of 64 KiB, 64 is a good limit, with a `max_configuration_size` of 2 KiB:
+    /// the account of a server is some 20 values, and small when it has no certificates.
     pub max_values: usize,
 }
 
@@ -115,7 +116,7 @@ impl Default for Config {
             transfers: blockwise::Params::default(),
             version: ProtocolVersion::V1_1,
             retry: Retry::default(),
-            max_configuration: 64 * 1024,
+            max_configuration_size: 64 * 1024,
             max_values: 10_000,
         }
     }
@@ -136,6 +137,7 @@ pub enum Event {
     /// A [`Client`](crate::Client) that is there from before has to look at the objects again
     /// ([`Client::objects_changed`](crate::Client::objects_changed)). If its server has no account
     /// any more, or another, it is of no use.
+    #[non_exhaustive]
     Finished {
         /// What changed, for the application to store. Store it before the next datagram is sent:
         /// that tells the bootstrap server that the device has it.
@@ -150,6 +152,7 @@ pub enum Event {
         account_timeout: Option<Duration>,
     },
     /// The bootstrap failed. The objects are as they were before it.
+    #[non_exhaustive]
     Failed {
         /// Why.
         failure: Failure,
@@ -160,13 +163,17 @@ pub enum Event {
 }
 
 /// Why a bootstrap failed.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Failure {
-    /// The bootstrap server answered the Bootstrap-Request with this code. 4.00 is for a name it
-    /// does not know (LwM2M Transport 1.1, section 6.7). After 4.15, the next request does not
-    /// say which format the device prefers.
-    Refused(MessageClass),
+    /// The bootstrap server refused the Bootstrap-Request. After 4.15, the next request does not say
+    /// which format the device prefers.
+    #[non_exhaustive]
+    Refused {
+        /// What it answered with. 4.00 is for a name it does not know (LwM2M Transport 1.1, section
+        /// 6.7).
+        code: StatusCode,
+    },
     /// The bootstrap server did not answer the Bootstrap-Request.
     TimedOut,
     /// The bootstrap server rejected the Bootstrap-Request with a reset.
@@ -207,6 +214,7 @@ pub enum Inconsistency {
 
 /// The device has no account of a bootstrap server, or no Security object to have it in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NoAccount;
 
 impl fmt::Display for NoAccount {
@@ -339,8 +347,8 @@ impl<R: Random> Bootstrap<R> {
         parameters.write(&mut Packet::new(), config.version)?;
         Ok(Self {
             parameters,
-            config,
             transfers: new_transfers(config.transfers, &mut random),
+            config,
             random,
             state: State::Idle,
             attempts: Attempts::first(),
@@ -517,7 +525,7 @@ impl<R: Random> Bootstrap<R> {
                 self.account,
                 self.config.version,
                 self.parameters.preferred_format,
-                self.config.max_configuration,
+                self.config.max_configuration_size,
                 self.config.max_values,
             );
             self.state = State::Configuring(session, self.unfinished_at(now));
@@ -527,7 +535,7 @@ impl<R: Random> Bootstrap<R> {
         if code == MessageClass::Response(ResponseType::UnsupportedContentFormat) {
             self.parameters.preferred_format = None;
         }
-        self.failed(Failure::Refused(code), now);
+        self.failed(Failure::Refused { code: status(code) }, now);
     }
 
     /// When the bootstrap has failed if nothing more comes after `now` (LwM2M 1.0, section
