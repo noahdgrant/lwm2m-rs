@@ -5,8 +5,9 @@ use lwm2m_core::{
     attributes::{AttributeChanges, AttributeError, Attributes, Change},
     bootstrap::BootstrapRequest,
     coap::{CoapOption, Packet},
+    data::DecodeOptions,
     discover::{self, Link},
-    links::{ObjectId, ObjectLink, ObjectLinks, Version},
+    links::{ObjectId, ObjectLink, ObjectLinks, ParseLinksError, Version},
     path::Path,
     registration::{Bindings, ProtocolVersion, Register, Update},
 };
@@ -24,7 +25,7 @@ pub const DISCOVER: Target = Target {
     name: "discover",
     run: discover,
     cases: 150_000,
-    reaches: &["read again", "refused"],
+    reaches: &["read again", "refused", "too many links"],
 };
 
 pub const ATTRIBUTES: Target = Target {
@@ -76,11 +77,9 @@ pub const LINK_WORDS: &[&str] = &[
     "99999999999999999999",
 ];
 
-/// The most memory for each byte that is read, and for any text.
-const MEMORY: (usize, usize) = (100, 1024);
-
-fn read<T>(case: &mut Case, length: usize, act: impl FnOnce() -> T) -> T {
-    case.within("memory to read", length * MEMORY.0 + MEMORY.1, act)
+/// The shortest link again and again, each of which takes many times its length in memory.
+fn repeated_link(rng: &mut Rng) -> String {
+    vec!["</1>"; rng.pick(&[300, 5000])].join(",")
 }
 
 /// What a device may send in a Register.
@@ -114,9 +113,14 @@ fn links(case: &mut Case) {
     case.note(|| format!("{links:?}: {text}"));
     assert_eq!(text.parse(), Ok(links));
     for _ in 0..8 {
-        let text = case.rng.mutate_text(&text, LINK_WORDS);
+        let mut text = case.rng.mutate_text(&text, LINK_WORDS);
+        if case.rng.percent(2) {
+            text = repeated_link(&mut case.rng);
+        }
         case.note(|| text.clone());
-        match read(case, text.len(), || text.parse::<ObjectLinks>()) {
+        // The shortest entry is a link of 5 bytes. While the list grows there are two of it.
+        let limit = text.len() * (2 * size_of::<ObjectLink>() / 5 + 8) + 1024;
+        match case.within("memory to read", limit, || text.parse::<ObjectLinks>()) {
             Ok(links) => {
                 let again = links.to_string();
                 assert_eq!(again.parse(), Ok(links), "{again}");
@@ -182,20 +186,34 @@ fn discover(case: &mut Case) {
         let links: &Result<_, ()> = &Ok(links);
         assert_eq!(format!("{read:?}"), format!("{links:?}"), "{text}");
     };
-    same(&discover::decode(None, &text), &links, &text);
+    let all = DecodeOptions::default();
+    same(&discover::decode(&text, all), &links, &text);
     let root = case.rng.maybe(20, Rng::alternate_path);
     for _ in 0..8 {
-        let text = case.rng.mutate_text(&text, LINK_WORDS);
+        let mut text = case.rng.mutate_text(&text, LINK_WORDS);
+        if case.rng.percent(2) {
+            text = repeated_link(&mut case.rng);
+        }
         case.note(|| text.clone());
-        match read(case, text.len(), || discover::decode(root.as_ref(), &text)) {
+        let max = case.rng.pick(&[1, 5, 5, 20, 100, 10_000]);
+        let options = all.with_root(root.as_ref()).with_max_values(max);
+        let limit = 2 * max * size_of::<Link>() + 8 * text.len() + 1024;
+        match case.within("memory to read", limit, || discover::decode(&text, options)) {
             Ok(links) => {
+                assert!(links.len() <= max, "{} links, and not {max}", links.len());
                 let again = discover::encode(&links);
-                same(&discover::decode(None, &again), &links, &again);
+                same(&discover::decode(&again, all), &links, &again);
                 case.count("read again");
             }
+            Err(ParseLinksError::TooManyLinks) => case.count("too many links"),
             Err(_) => case.count("refused"),
         }
     }
+}
+
+/// Reads parameters, which takes little more than the text in them.
+fn read<T>(case: &mut Case, length: usize, act: impl FnOnce() -> T) -> T {
+    case.within("memory to read", 4 * length + 1024, act)
 }
 
 fn change<T>(rng: &mut Rng, make: impl FnOnce(&mut Rng) -> T) -> Change<T> {

@@ -11,7 +11,7 @@ use lwm2m_core::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
     },
     data::DataFormat,
-    discover,
+    discover::{self, Link as ObjectLink},
     links::ObjectId,
     observe::{self, Action},
     path::Path,
@@ -107,6 +107,7 @@ fn run(case: &mut Case) {
     config.transfers = params(rng);
     config.max_registrations = 1 + rng.below(8);
     config.max_unregistered = rng.below(8);
+    config.max_values = rng.pick(&[20, 100]);
     config.max_objects_size = rng.pick(&[100, 2048]);
     config.max_requests = 1 + rng.below(6);
     config.max_observations = 1 + rng.below(4);
@@ -249,7 +250,7 @@ impl Sim {
         true
     }
 
-    fn receive(&mut self, case: &Case, from: usize, to: usize, datagram: &[u8]) {
+    fn receive(&mut self, case: &mut Case, from: usize, to: usize, datagram: &[u8]) {
         case.note(|| {
             let name = |end| {
                 if end == SERVER {
@@ -267,7 +268,12 @@ impl Sim {
             )
         });
         if to == SERVER {
-            self.server.receive(from, datagram, self.now);
+            let limit = link::receive_limit(&self.config.transfers, datagram.len())
+                + 2 * self.config.max_values * size_of::<ObjectLink>();
+            let (server, now) = (&mut self.server, self.now);
+            case.within("memory to receive", limit, || {
+                server.receive(from, datagram, now);
+            });
         } else {
             self.devices[to].transfers.receive(datagram, self.now);
         }
@@ -479,6 +485,9 @@ impl Sim {
             format.content_format(),
         );
         request.payload = payload;
+        if rng.percent(3) {
+            request.payload = rng.repeated(format, base, 6000);
+        }
         if rng.percent(10) {
             rng.mutate(&mut request.payload, &[]);
         }
@@ -811,6 +820,10 @@ fn respond(rng: &mut Rng, request: &Packet) -> Packet {
                 CoapOption::ContentFormat,
                 format.content_format(),
             );
+            if rng.percent(3) {
+                response.payload = rng.repeated(format, path, 6000);
+                return response;
+            }
             for _ in 0..8 {
                 let limit = rng.pick(&[1, 4, 40]);
                 if let Ok(payload) = format.encode(path, None, &rng.nodes(path, limit)) {

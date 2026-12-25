@@ -10,7 +10,7 @@ use lwm2m_core::{
     arguments::Arguments,
     blockwise::{self, Params, Transfers},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
-    data::{DataFormat, Node, Value, ValueType},
+    data::{DataFormat, DecodeOptions, Node, Value, ValueType},
     discover,
     links::AlternatePath,
     path::Path,
@@ -42,6 +42,7 @@ pub const TARGET: Target = Target {
         "created",
         "deleted",
         "attributes written",
+        "attributes at the limit",
         "answered later",
         "disabled",
         "refused",
@@ -258,6 +259,8 @@ struct Sim {
     /// What the server asked, by token.
     asked: HashMap<Vec<u8>, Packet>,
     locations: usize,
+    max_attributes: usize,
+    max_values: usize,
     started: usize,
 }
 
@@ -275,6 +278,8 @@ fn run(case: &mut Case) {
     config.alternate_path = rng.maybe(20, Rng::alternate_path);
     config.max_attributes = rng.below(6);
     config.max_waiting = rng.below(5);
+    config.max_values = rng.pick(&[10, 100]);
+    let (max_attributes, max_values) = (config.max_attributes, config.max_values);
     let mut parameters = Register::new("device", 300);
     if rng.percent(30) {
         parameters.version = ProtocolVersion::V1_0;
@@ -318,6 +323,8 @@ fn run(case: &mut Case) {
         tokens: 0,
         asked: HashMap::new(),
         locations: 0,
+        max_attributes,
+        max_values,
         started,
     };
     case.note(|| format!("{quality:?} {transfers:?} {peer_params:?} {:?}", sim.root));
@@ -355,7 +362,11 @@ impl Sim {
         case.note(|| format!("{to} receives {} at {:?}", hex(datagram), self.now));
         if to == CLIENT {
             let End { client, objects } = &mut self.end;
-            client.receive(datagram, objects, self.now);
+            let limit = link::receive_limit(&self.params, datagram.len()) + 600 * self.max_values;
+            let now = self.now;
+            case.within("memory to receive", limit, || {
+                client.receive(datagram, objects, now);
+            });
         } else {
             self.peer.receive(datagram, self.now);
         }
@@ -506,13 +517,18 @@ impl Sim {
             }
             _ => any_request(rng),
         };
+        self.to_root(&mut request);
+        request
+    }
+
+    /// Has a request go to where the client has its objects.
+    fn to_root(&self, request: &mut Packet) {
         if let Some(root) = &self.root {
             let segments = root.as_str().split('/').skip(1).map(|text| text.into());
             let path = request.get_option(CoapOption::UriPath).cloned();
             let path = segments.chain(path.into_iter().flatten()).collect();
             request.set_option(CoapOption::UriPath, path);
         }
-        request
     }
 
     fn write(&self, rng: &mut Rng, method: RequestType, path: Path) -> Packet {
@@ -563,6 +579,14 @@ impl Sim {
         }
         if rng.percent(20) {
             rng.mutate(&mut request.payload, &[]);
+        }
+        if rng.percent(3) {
+            request.payload = rng.repeated(format, path, 6000);
+            set(
+                &mut request,
+                CoapOption::ContentFormat,
+                format.content_format(),
+            );
         }
         request
     }
@@ -714,12 +738,15 @@ impl Sim {
         let format = format.fold(0, |number, byte| number << 8 | u16::from(*byte));
         if format == 40 {
             let text = String::from_utf8(response.payload.clone()).expect("text");
-            let links = discover::decode(None, &text);
+            let links = discover::decode(&text, DecodeOptions::default());
             assert!(links.is_ok(), "{links:?}: {text}");
             case.count("discovered");
         } else {
             let format = DataFormat::from_content_format(format).expect("a format there is");
-            let nodes = format.decode(path, self.root.as_ref(), &response.payload, types);
+            let nodes = {
+                let options = DecodeOptions::default().with_root(self.root.as_ref());
+                format.decode(path, &response.payload, options, types)
+            };
             assert!(
                 nodes.is_ok(),
                 "{nodes:?} of {path}: {}",
@@ -744,15 +771,27 @@ impl Sim {
 
         let path = Path::Resource(3, 0, 16);
         let mut request = case.rng.request(RequestType::Get, path);
-        if let Some(root) = &self.root {
-            let segments = root.as_str().split('/').skip(1).chain(["3", "0", "16"]);
-            let segments = segments.map(|text| text.into()).collect();
-            request.set_option(CoapOption::UriPath, segments);
-        }
+        self.to_root(&mut request);
         self.ask(case, request);
         let before = case.counted("read");
         self.exchange(case);
         assert_eq!(case.counted("read"), before + 1, "it does not answer");
+
+        // At more paths than may have attributes.
+        let before = case.counted("attributes written");
+        for path in ["/1", "/3", "/3/0", "/3/0/11", "/3/0/16", "/5"] {
+            let path = path.parse().expect("a path");
+            let mut request = case.rng.request(RequestType::Put, path);
+            request.add_option(CoapOption::UriQuery, "pmin=1".into());
+            self.to_root(&mut request);
+            self.ask(case, request);
+            self.exchange(case);
+        }
+        let written = case.counted("attributes written") - before;
+        assert!(written <= self.max_attributes as u64, "too many attributes");
+        if written > 0 {
+            case.count("attributes at the limit");
+        }
 
         self.end.client.deregister(self.now);
         self.exchange(case);

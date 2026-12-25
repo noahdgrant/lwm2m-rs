@@ -6,7 +6,8 @@
 //! time.
 //!
 //! - `data`, `links`, `discover`, `attributes`, `arguments` and `registration` write something
-//!   valid, change it a little, and read that. The memory that takes has a limit for each byte.
+//!   valid, change it a little or repeat its shortest entry thousands of times, and read that. The
+//!   memory that takes has a limit, from how long it is and how many values there may be.
 //! - `transfers` has two peers send each other requests, answers and notifications, large ones
 //!   too. Over a link that loses, repeats and reorders datagrams each body has to arrive as it was
 //!   sent, and notifications in order. Over one that also changes them it has to go on working.

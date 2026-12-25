@@ -115,6 +115,70 @@ impl Rng {
         distinct(nodes)
     }
 
+    /// A payload of some `length` bytes that has the shortest entry of the format again and again.
+    /// Each takes many times its length in memory.
+    pub fn repeated(&mut self, format: DataFormat, base: Path, length: usize) -> Vec<u8> {
+        // One that has no type, so that it may be anything.
+        let path = match base {
+            Path::Resource(..) | Path::ResourceInstance(..) => base,
+            _ => self.below_path(base, 2),
+        };
+        let path = match path {
+            Path::Instance(object, instance) => Path::Resource(object, instance, 19),
+            _ => path,
+        };
+        let value_type = match path {
+            Path::Resource(object, _, resource)
+            | Path::ResourceInstance(object, _, resource, _) => value_type(object, resource),
+            _ => None,
+        };
+        // As JSON of LwM2M 1.0, as SenML JSON, and as SenML CBOR.
+        let (json, senml, cbor): (_, _, &[u8]) = match value_type {
+            Some(ValueType::String | ValueType::CoreLink) => {
+                (r#""sv":"""#, r#""vs":"""#, &[3, 0x60])
+            }
+            Some(ValueType::Boolean) => (r#""bv":true"#, r#""vb":true"#, &[4, 0xF5]),
+            Some(ValueType::Opaque) => (r#""sv":"""#, r#""vd":"""#, &[8, 0x40]),
+            Some(ValueType::ObjectLink) => (r#""ov":"0:0""#, r#""vlo":"0:0""#, b"\x63vlo\x630:0"),
+            _ => (r#""v":0"#, r#""v":0"#, &[2, 0]),
+        };
+        match format {
+            DataFormat::Text | DataFormat::Opaque | DataFormat::Cbor => vec![b'0'; length],
+            DataFormat::Json => {
+                let entries = vec![format!("{{{json}}}"); length / (json.len() + 3)].join(",");
+                format!(r#"{{"bn":"{path}","e":[{entries}]}}"#).into_bytes()
+            }
+            DataFormat::SenmlJson => {
+                let entries = format!(",{{{senml}}}").repeat(length / (senml.len() + 3));
+                format!(r#"[{{"bn":"{path}",{senml}}}{entries}]"#).into_bytes()
+            }
+            DataFormat::SenmlCbor => {
+                let count = length / (cbor.len() + 1);
+                let name = path.to_string();
+                let mut payload = vec![0x99];
+                payload.extend((count as u16 + 1).to_be_bytes());
+                payload.extend([0xA2, 0x21, 0x78, name.len() as u8]);
+                payload.extend(name.bytes());
+                payload.extend(cbor);
+                payload.extend([&[0xA1], cbor].concat().repeat(count));
+                payload
+            }
+            DataFormat::Tlv => match base {
+                // Object instances, resource instances or resources, with nothing in them.
+                Path::Object(_) if self.percent(50) => [0x00, 1].repeat(length / 2),
+                Path::Resource(..) if self.percent(50) => [0x40, 1].repeat(length / 2),
+                Path::Object(_) => {
+                    let mut payload = vec![0x10, 1];
+                    payload.extend((length as u16 / 2 * 2).to_be_bytes());
+                    payload.extend([0xC0, 19].repeat(length / 2));
+                    payload
+                }
+                _ => [self.pick(&[0x80, 0xC0]), 19].repeat(length / 2),
+            },
+            _ => Vec::new(),
+        }
+    }
+
     pub fn alternate_path(&mut self) -> AlternatePath {
         let paths = ["/lwm2m", "/a", "/a/b1", "/-._~!$&'()*+,;=:@"];
         self.pick(&paths).parse().expect("a path")

@@ -75,6 +75,8 @@ struct Sim {
     /// How many sessions the server says there are at each address.
     sessions: BTreeMap<usize, usize>,
     limit: usize,
+    /// The most memory for the device to receive a datagram.
+    to_receive: usize,
     started: usize,
 }
 
@@ -138,6 +140,7 @@ fn run(case: &mut Case) {
     config.transfers = params(rng);
     config.retry.count = rng.below(4) as u32;
     config.max_configuration = rng.pick(&[1000, 10_000]);
+    config.max_values = rng.pick(&[100, 300]);
     let mut server_config = server::Config::default();
     server_config.transfers = params(rng);
     server_config.max_sessions = 1 + rng.below(3);
@@ -184,8 +187,12 @@ fn run(case: &mut Case) {
         now: link::start(rng),
         tokens: 0,
         sessions: BTreeMap::new(),
+        to_receive: link::receive_limit(&config.transfers, Packet::MAX_SIZE)
+            + 4 * config.max_configuration
+            + 600 * config.max_values,
         limit: 2 * transfers_limit(&config.transfers)
             + 4 * config.max_configuration
+            + 600 * config.max_values
             + peers * (transfers_limit(&server_config.transfers) / 4 + 16 * 1024)
             + 64 * 1024,
         started,
@@ -253,7 +260,10 @@ impl Sim {
         case.note(|| format!("{to} receives {} at {:?}", hex(&datagram), self.now));
         if to == TO_DEVICE {
             let End { bootstrap, objects } = &mut self.device;
-            bootstrap.receive(&datagram, objects, self.now);
+            let now = self.now;
+            case.within("memory to receive", self.to_receive, || {
+                bootstrap.receive(&datagram, objects, now);
+            });
         } else {
             // The device has one server, so the other hears what is for that too.
             self.server.receive(DEVICE, &datagram, self.now);
@@ -495,6 +505,9 @@ fn request(rng: &mut Rng) -> Packet {
             request.payload = format.encode(path, None, &nodes).unwrap_or_default();
             if rng.percent(20) {
                 rng.mutate(&mut request.payload, &[]);
+            }
+            if rng.percent(3) {
+                request.payload = rng.repeated(format, path, 6000);
             }
             request
         }

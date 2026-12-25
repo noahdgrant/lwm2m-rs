@@ -27,6 +27,7 @@ pub const TARGET: Target = Target {
         "requests",
         "large requests arrived",
         "large responses arrived",
+        "requests that arrived once",
         "rejected",
         "timed out",
         "failed",
@@ -48,6 +49,8 @@ const LEFT: usize = 64 * 1024;
 const FIRST: u32 = (1 << 24) - 3;
 /// After how long any number is newer (RFC 7641, section 3.4).
 const MAX_AGE: Duration = Duration::from_secs(128);
+/// How long any message may be repeated for, at least (NON_LIFETIME of RFC 7252, section 4.8.2).
+const REPEATS: Duration = Duration::from_secs(145);
 
 /// What an end observes. Its path has the token, so there is one observation of it.
 struct Observing {
@@ -89,6 +92,8 @@ struct Sim {
     asked: Vec<(usize, Packet)>,
     observing: BTreeMap<Vec<u8>, Observing>,
     watched: Vec<Watched>,
+    /// When a request with an ID last came to an end, if the ends remember all of them.
+    received: Option<HashMap<(usize, u16), Duration>>,
     /// When what is observed with a token got each of its values.
     changed: HashMap<Vec<u8>, Vec<Duration>>,
     started: usize,
@@ -99,11 +104,19 @@ fn run(case: &mut Case) {
         return flood(case);
     }
     let rng = &mut case.rng;
-    let params = [params(rng), params(rng)];
+    let mut params = [params(rng), params(rng)];
     let quality = rng.pick(&[Quality::Poor, Quality::Hostile, Quality::Hostile]);
+    let remembers = rng.percent(30);
+    if remembers {
+        // More than there are messages, so that each that is repeated is known.
+        for params in &mut params {
+            params.exchange.max_remembered = 2000;
+        }
+    }
     let steps = rng.pick(&[50, 200, 200, 1000]);
     let mut sim = Sim {
         started: memory(),
+        received: remembers.then(HashMap::new),
         ends: params.map(|params| Transfers::new(params, rng.next() as u32)),
         params,
         link: Link::new(quality),
@@ -316,8 +329,8 @@ impl Sim {
         match case.rng.below(10) {
             0 => self.ends[end].acknowledge(request),
             1 => {
-                self.ends[end].ignore(request);
-                self.asked.remove(at);
+                let (_, request) = self.asked.remove(at);
+                self.ignore(end, &request);
             }
             _ => {
                 let (_, request) = self.asked.remove(at);
@@ -395,7 +408,17 @@ impl Sim {
     fn deliver(&mut self, case: &mut Case) {
         if let Some((to, datagram)) = self.link.arrive(&mut case.rng) {
             case.note(|| format!("{to} receives {} at {:?}", hex(&datagram), self.now));
-            self.ends[to].receive(&datagram, self.now);
+            let limit = link::receive_limit(&self.params[to], datagram.len());
+            let (end, now) = (&mut self.ends[to], self.now);
+            case.within("memory to receive", limit, || end.receive(&datagram, now));
+        }
+    }
+
+    /// Has it come again when it is repeated.
+    fn ignore(&mut self, end: usize, request: &Packet) {
+        self.ends[end].ignore(request);
+        if let Some(received) = &mut self.received {
+            received.remove(&(end, request.header.message_id));
         }
     }
 
@@ -437,6 +460,7 @@ impl Sim {
             .sum();
         let limit = self.params.iter().map(transfers_limit).sum::<usize>()
             + 2 * bodies * (self.asked.len() + self.open.len() + self.observing.len())
+            + 64 * self.received.as_ref().map_or(0, HashMap::capacity)
             + 1024 * self.watched.len()
             + 256 * self.changed.len()
             + 32 * self.changed.values().map(Vec::len).sum::<usize>()
@@ -457,13 +481,23 @@ impl Sim {
                 if let Some(open) = self.open.get(request.get_token()).filter(|_| honest) {
                     assert!(open.request == request.payload, "another request arrived");
                 }
+                if let Some(received) = self.received.as_mut().filter(|_| honest) {
+                    // One that is repeated is not another (RFC 7252, section 4.5).
+                    let id = request.header.message_id;
+                    let last = received.insert((end, id), self.now);
+                    assert!(
+                        last.is_none_or(|last| self.now - last > REPEATS),
+                        "request {id} arrived twice"
+                    );
+                    case.count("requests that arrived once");
+                }
                 if request.payload.len() > Packet::MAX_SIZE {
                     case.count("large requests arrived");
                 }
                 if self.asked.len() < 8 {
                     self.asked.push((end, request));
                 } else {
-                    self.ends[end].ignore(&request);
+                    self.ignore(end, &request);
                 }
                 return;
             }
@@ -557,6 +591,13 @@ impl Sim {
             self.forget(&token);
         }
         self.changed.clear();
+        // The list of what was received keeps its room, which is up to 100 bytes for each.
+        let left = LEFT
+            + if self.received.take().is_some() {
+                2 * 1024 * 100
+            } else {
+                0
+            };
         // The first makes what is in flight fail, and the last ends all that was idle.
         for _ in 0..40 {
             self.now += Duration::from_secs(100);
@@ -573,7 +614,7 @@ impl Sim {
         );
 
         let held = memory().saturating_sub(self.started);
-        case.check_memory("memory left", held, LEFT);
+        case.check_memory("memory left", held, left);
 
         for by in 0..2 {
             let mut request = Packet::new();

@@ -1,7 +1,7 @@
 //! The formats that values travel in.
 
 use lwm2m_core::{
-    data::{DataFormat, Node, Value, ValueType},
+    data::{DataFormat, DecodeError, DecodeOptions, Node, Value, ValueType},
     links::AlternatePath,
     path::Path,
 };
@@ -33,7 +33,9 @@ pub const TARGET: Target = Target {
         "read again Tlv",
         "read in another format",
         "refused",
+        "too many values",
         "paths read again",
+        "too many paths",
     ],
 };
 
@@ -59,8 +61,15 @@ const WORDS: &[&str] = &[
     "\u{0}\u{7f}",
 ];
 
-/// The most memory for each byte that is read, and for any payload.
-const MEMORY: (usize, usize) = (200, 4096);
+/// The most memory to read a payload of this length. While a list grows there are two of it.
+fn limit<T>(max_values: usize, length: usize) -> usize {
+    2 * max_values * size_of::<T>() + 8 * length + 4096
+}
+
+/// How many values there may be: mostly few, which is when the limit says the most.
+fn max_values(case: &mut Case) -> usize {
+    case.rng.pick(&[0, 1, 5, 5, 20, 100, 10_000])
+}
 
 fn run(case: &mut Case) {
     let mut base = case.rng.path();
@@ -94,22 +103,36 @@ fn run(case: &mut Case) {
 
     for _ in 0..12 {
         let mut payload = payload.clone();
-        if case.rng.percent(5) {
-            // The same many times over, to see what the length costs.
-            payload = payload.repeat(1 + 2000 / payload.len().max(1));
+        if case.rng.percent(3) {
+            let length = case.rng.pick(&[20, 1000, 20_000]);
+            payload = case.rng.repeated(format, base, length);
         }
-        case.rng.mutate(&mut payload, WORDS);
+        if case.rng.percent(95) {
+            case.rng.mutate(&mut payload, WORDS);
+        }
         case.note(|| format!("{} {}", hex(&payload), String::from_utf8_lossy(&payload)));
         let typed = case.rng.percent(80);
         let types = |object, resource| typed.then(|| value_type(object, resource)).flatten();
-        let limit = payload.len() * MEMORY.0 + MEMORY.1;
+        let max = max_values(case);
+        let options = DecodeOptions::default()
+            .with_root(root)
+            .with_max_values(max);
+        let limit = limit::<Node>(max, payload.len());
         let read = case.within("memory to read", limit, || {
-            format.decode(base, root, &payload, types)
+            format.decode(base, &payload, options, types)
         });
-        let Ok(nodes) = read else {
-            case.count("refused");
-            continue;
+        let nodes = match read {
+            Ok(nodes) => nodes,
+            Err(DecodeError::TooManyValues) => {
+                case.count("too many values");
+                continue;
+            }
+            Err(_) => {
+                case.count("refused");
+                continue;
+            }
         };
+        assert!(nodes.len() <= max, "{} values, and not {max}", nodes.len());
         for node in &nodes {
             let resource = match node.path {
                 Path::Resource(object, _, resource)
@@ -168,7 +191,12 @@ fn there_and_back(
     let payload = written.unwrap_or_else(|error| panic!("{format:?}: {error:?} of {nodes:?}"));
     case.note(|| format!("{format:?} wrote {}", hex(&payload)));
     let mut read = format
-        .decode(base, root, &payload, types)
+        .decode(
+            base,
+            &payload,
+            DecodeOptions::default().with_root(root),
+            types,
+        )
         .unwrap_or_else(|error| panic!("{format:?}: {error:?} of {nodes:?}"));
     let mut expected: Vec<_> = nodes
         .iter()
@@ -247,19 +275,39 @@ fn paths(case: &mut Case, root: Option<&AlternatePath>) {
     let count = case.rng.below(6);
     let paths: Vec<_> = (0..count).map(|_| case.rng.path()).collect();
     let written = format.encode_paths(root, &paths).expect("valid paths");
-    assert_eq!(format.decode_paths(root, &written), Ok(paths));
+    let all = DecodeOptions::default().with_root(root);
+    assert_eq!(format.decode_paths(&written, all), Ok(paths));
     for _ in 0..12 {
         let mut payload = written.clone();
-        case.rng.mutate(&mut payload, WORDS);
+        if case.rng.percent(3) {
+            let count = case.rng.pick(&[300, 9000]);
+            payload = if format == DataFormat::SenmlJson {
+                format!(r#"[{{"n":"/1"}}{}]"#, r#",{"n":"/1"}"#.repeat(count)).into_bytes()
+            } else {
+                let mut payload = vec![0x99];
+                payload.extend((count as u16).to_be_bytes());
+                payload.extend(b"\xA1\x00\x62/1".repeat(count));
+                payload
+            };
+        }
+        if case.rng.percent(95) {
+            case.rng.mutate(&mut payload, WORDS);
+        }
         case.note(|| format!("{format:?} paths {}", hex(&payload)));
-        let limit = payload.len() * MEMORY.0 + MEMORY.1;
+        let max = max_values(case);
+        let limit = limit::<Path>(max, payload.len());
         let read = case.within("memory to read", limit, || {
-            format.decode_paths(root, &payload)
+            format.decode_paths(&payload, all.with_max_values(max))
         });
-        if let Ok(paths) = read {
-            let payload = format.encode_paths(root, &paths).expect("valid paths");
-            assert_eq!(format.decode_paths(root, &payload), Ok(paths));
-            case.count("paths read again");
+        match read {
+            Ok(paths) => {
+                assert!(paths.len() <= max, "{} paths, and not {max}", paths.len());
+                let payload = format.encode_paths(root, &paths).expect("valid paths");
+                assert_eq!(format.decode_paths(&payload, all), Ok(paths));
+                case.count("paths read again");
+            }
+            Err(DecodeError::TooManyValues) => case.count("too many paths"),
+            Err(_) => {}
         }
     }
 }

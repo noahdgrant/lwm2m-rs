@@ -106,8 +106,23 @@ impl Link {
     }
 }
 
+/// A message that has the shortest option again and again, or as many others: each is one byte,
+/// and takes hundreds in memory.
+fn flood_of_options(rng: &mut Rng) -> Vec<u8> {
+    let kind = rng.pick(&[0x40, 0x50, 0x60]);
+    let code = rng.pick(&[1, 2, 3, 69]);
+    let mut datagram = vec![kind, code, rng.below(256) as u8, rng.below(256) as u8];
+    let count = rng.pick(&[30, 100, 1148]);
+    datagram.resize(4 + count, rng.pick(&[0x00, 0x10]));
+    datagram
+}
+
 /// Changes a datagram: its bytes, or the message in it.
 fn change(rng: &mut Rng, datagram: &mut Vec<u8>) {
+    if rng.percent(5) {
+        *datagram = flood_of_options(rng);
+        return;
+    }
     if rng.percent(40) {
         return rng.mutate(datagram, WORDS);
     }
@@ -229,6 +244,7 @@ pub fn params(rng: &mut Rng) -> Params {
     params.exchange.nstart = 1 + rng.below(3);
     params.exchange.max_outstanding = rng.pick(&[4, 16]);
     params.exchange.max_remembered = rng.pick(&[8, 32]);
+    params.exchange.max_options = rng.pick(&[20, 32]);
     params
 }
 
@@ -238,6 +254,13 @@ pub fn transfers_limit(params: &Params) -> usize {
     let bodies = params.max_transfers * (params.max_request_body + params.max_body);
     let messages = params.exchange.max_outstanding + params.exchange.max_remembered;
     2 * bodies + 2 * messages * Packet::MAX_SIZE
+}
+
+/// The most memory to receive a datagram of this length, besides the values that are read from it:
+/// its options, which take some 300 bytes each, and a body that it completes.
+pub fn receive_limit(params: &Params, length: usize) -> usize {
+    let options = 2 * params.exchange.max_options * 320;
+    options + 2 * (params.max_body + params.max_request_body) + 8 * length + 8192
 }
 
 /// Where the time begins. The caller may count from anything.
