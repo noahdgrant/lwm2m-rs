@@ -341,8 +341,8 @@ impl Sim {
                 response.header.code = MessageClass::Response(ResponseType::Content);
                 response.payload = body(case, self.params[1 - end].max_body);
                 if case.rng.percent(10) {
-                    let value = link::option_value(&mut case.rng);
-                    response.add_option(CoapOption::ETag, value);
+                    // Not that of another body, which could not be told from this one then.
+                    response.add_option(CoapOption::ETag, self.token());
                 }
                 let given = response.payload.clone();
                 if self.ends[end].respond(&request, response).is_ok()
