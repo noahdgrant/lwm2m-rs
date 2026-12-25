@@ -857,6 +857,7 @@ version = "0.1.0"
 dependencies = [
  "lwm2m-client",
  "lwm2m-core",
+ "peak_alloc",
 ]
 
 [[package]]

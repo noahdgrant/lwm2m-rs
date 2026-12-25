@@ -19,6 +19,8 @@ lwm2m-core.workspace = true
 
 [dev-dependencies]
 lwm2m-client.workspace = true
+# Counts the memory in use, as in tests/fuzz.
+peak_alloc = "0.3"
 
 [lints]
 workspace = true

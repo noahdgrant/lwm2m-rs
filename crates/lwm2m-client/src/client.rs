@@ -834,9 +834,11 @@ impl<R: Random> Client<R> {
         let token = self.new_token();
         request.set_token(token.clone());
         let sent = self.transfers.send(request);
+        let message_id = sent.map_err(SendValuesError::NotSent)?;
+        self.observations.id_used(message_id);
         self.sending = Some(Sending {
             token,
-            message_id: sent.map_err(SendValuesError::NotSent)?,
+            message_id,
             respond_by: None,
         });
         Ok(())
@@ -1456,7 +1458,12 @@ impl<R: Random> Client<R> {
         let sent = self.transfers.respond(request, response);
         if let Err(SendError::TooLarge) = sent {
             let failed = dispatch::response(ResponseType::InternalServerError);
-            let _ = self.transfers.respond(request, failed);
+            if let Ok(Some(id)) = self.transfers.respond(request, failed) {
+                self.observations.id_used(id);
+            }
+        }
+        if let Ok(Some(id)) = sent {
+            self.observations.id_used(id);
         }
         sent
     }
@@ -1640,6 +1647,7 @@ impl<R: Random> Client<R> {
         let token = self.new_token();
         request.set_token(token.clone());
         let message_id = self.transfers.send(request)?;
+        self.observations.id_used(message_id);
         self.pending = Some(Pending {
             token,
             message_id,

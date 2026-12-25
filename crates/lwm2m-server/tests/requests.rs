@@ -8,7 +8,7 @@ use common::{Address, Device, START, TestServer, content, events, response, seco
 use lwm2m_core::{
     attributes::{AttributeChanges, AttributeError, Change},
     blockwise::Failure,
-    coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
+    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     links::ParseLinksError,
     path::Path,
@@ -749,6 +749,45 @@ fn a_request_that_is_acknowledged_makes_way_for_the_next() {
     assert_eq!(ended(&mut server).0, second);
     device.respond(&mut server, &slow, content(110, "[]"), START);
     assert_eq!(ended(&mut server).0, first);
+}
+
+/// The message IDs come round after 65536 messages (RFC 7252, section 4.4).
+#[test]
+fn a_request_may_wait_for_its_answer_until_the_message_ids_come_round() {
+    let (mut server, mut device, id) = registered(Config::default());
+    let patient = Request::read(MANUFACTURER).with_timeout(seconds(1_000_000));
+    let patient = server.send(&id, &patient, START).unwrap();
+    let asked = device.asked(&mut server, START);
+    device.transfers.acknowledge(&asked);
+    device.exchange(&mut server, START);
+
+    let mut ids = 0;
+    for count in 0..70_000 {
+        let request = server.send(&id, &Request::read(OFFSET), START).unwrap();
+        let other = device.asked(&mut server, START);
+        assert_ne!(other.header.message_id, asked.header.message_id);
+        ids += usize::from(other.header.message_id < 10);
+        if count % 1000 == 0 {
+            // It ends this request, and not the one that waits.
+            let mut reset = Packet::new();
+            reset.header.set_type(MessageType::Reset);
+            reset.header.code = MessageClass::Empty;
+            reset.header.message_id = other.header.message_id;
+            server.receive(1, &reset.to_bytes().unwrap(), START);
+            assert_eq!(ended(&mut server), (request, Err(RequestError::Rejected)));
+            continue;
+        }
+        device.respond(&mut server, &other, content(0, "+01:00"), START);
+        let (of, result) = ended(&mut server);
+        assert!(of == request && result.is_ok());
+    }
+    assert!(ids >= 10, "they did not come round");
+
+    device.respond(&mut server, &asked, content(0, "maker"), START);
+    let (of, result) = ended(&mut server);
+    assert_eq!(of, patient);
+    let expected = Content::Nodes(vec![text(MANUFACTURER, "maker")]);
+    assert_eq!(result.unwrap().content, expected);
 }
 
 #[test]

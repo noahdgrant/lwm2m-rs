@@ -2,7 +2,7 @@
 
 It registers over the Ethernet port with a server without security, and has one object of its own: the blue LED, as an IPSO Light Control (3311) that the server can switch. The green LED is on while the board is registered.
 
-> **It has not run on the board yet.** It builds in CI, and the crate it uses, [`lwm2m-embassy`](../../crates/lwm2m-embassy), is tested on a computer against the server of this repository. It has run on another board: see the [example for the DWM3001CDK](../dwm3001cdk), with what it took of the memory there.
+> **It has not run on the board yet.** It builds in CI, and the crate it uses, [`lwm2m-embassy`](../../crates/lwm2m-embassy), is tested on a computer against the server of this repository. It has run on another board, but without the `Endpoint` that `--features bootstrap` uses: see the [example for the DWM3001CDK](../dwm3001cdk), with what it took of the memory there.
 
 With a server on the same network, such as the one of `cargo run -p lwm2m-tokio --example server`, [probe-rs](https://probe.rs) and the board on USB:
 
@@ -21,8 +21,8 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
 
 | | Flash | RAM that is set aside |
 |---|---|---|
-| With the client | 351 KiB | 86 KiB |
-| With bootstrap and two servers (`--features bootstrap`) | 427 KiB | 160 KiB |
+| With the client | 352 KiB | 86 KiB |
+| With bootstrap and two servers (`--features bootstrap`) | 428 KiB | 160 KiB |
 | Only the network (`--no-default-features`) | 24 KiB | 13 KiB |
 
 Of the RAM, 64 KiB is the heap and 6 KiB the socket's buffers. With bootstrap and two servers they are 128 KiB, and 16 KiB for three sockets. The rest of the board's 192 KiB is for the stack: 32 KiB with bootstrap.
