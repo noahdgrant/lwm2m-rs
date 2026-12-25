@@ -9,6 +9,7 @@ use lwm2m_client::{
 use lwm2m_core::{
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::ValueType,
+    observe,
     path::Path,
     registration::{Register, Update},
 };
@@ -440,6 +441,52 @@ async fn the_objects_answer_now_or_later() {
     let (answer, _) = receive(&socket).await;
     assert_eq!(answer.header.code, content);
     assert_eq!(answer.payload, b"5");
+}
+
+#[tokio::test]
+async fn the_server_is_notified_of_what_it_observes() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (client, mut events) = start(socket.local_addr().unwrap(), "device").await;
+    let from = accept(&socket).await;
+    registered(&mut events).await;
+    let battery = Path::Resource(3, 0, 9);
+    let set = async |level| {
+        (client.with_objects(move |(_, device, _)| device.battery_level = Some(level)))
+            .await
+            .unwrap();
+        client.values_changed(battery).await.unwrap();
+    };
+
+    set(80).await;
+    let mut get = Packet::new();
+    get.header.message_id = 1;
+    get.header.code = MessageClass::Request(RequestType::Get);
+    get.set_token(vec![7]);
+    for segment in ["3", "0", "9"] {
+        get.add_option(CoapOption::UriPath, segment.into());
+    }
+    observe::set_action(&mut get, observe::Action::Register);
+    (socket.send_to(&get.to_bytes().unwrap(), from).await).unwrap();
+    let (first, _) = receive(&socket).await;
+    assert_eq!(first.payload, b"80");
+    wait_for(&mut events, |event| *event == Said::Observed(battery)).await;
+
+    set(79).await;
+    let (second, _) = receive(&socket).await;
+    assert_eq!(second.payload, b"79");
+    assert_eq!(second.get_token(), [7]);
+    assert!(observe::sequence(&second) > observe::sequence(&first));
+    let mut acknowledgement = Packet::new();
+    acknowledgement.header.code = MessageClass::Empty;
+    (acknowledgement.header).set_type(MessageType::Acknowledgement);
+    acknowledgement.header.message_id = second.header.message_id;
+    let acknowledgement = acknowledgement.to_bytes().unwrap();
+    socket.send_to(&acknowledgement, from).await.unwrap();
+    wait_for(
+        &mut events,
+        |event| matches!(event, Said::Notified { path, .. } if *path == battery),
+    )
+    .await;
 }
 
 #[tokio::test]

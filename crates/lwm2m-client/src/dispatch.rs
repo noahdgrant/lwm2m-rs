@@ -45,10 +45,36 @@ const OPTIONAL_FORMATS_1_0: [DataFormat; 1] = [DataFormat::Json];
 
 /// What became of a request.
 pub(crate) enum Outcome {
-    /// It is answered with this, and these happened.
-    Answered(Packet, Vec<Event>),
+    Answered(Reply),
     /// An object has no answer yet.
     Later(Later),
+}
+
+/// The answer to a request.
+pub(crate) struct Reply {
+    pub(crate) response: Packet,
+    /// What happened.
+    pub(crate) events: Vec<Event>,
+    /// What was read, if it was a Read.
+    pub(crate) reading: Option<Reading>,
+}
+
+impl Reply {
+    fn code(code: ResponseType) -> Self {
+        Self {
+            response: response(code),
+            events: Vec::new(),
+            reading: None,
+        }
+    }
+}
+
+/// What a Read is answered with.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Reading {
+    pub(crate) path: Path,
+    pub(crate) format: DataFormat,
+    pub(crate) nodes: Vec<Node>,
 }
 
 /// The answer of an object that is still to come.
@@ -77,6 +103,7 @@ pub(crate) struct Done {
     events: Vec<Event>,
     /// The resources that a Write brings about, and were not there.
     new: Vec<Path>,
+    reading: Option<Reading>,
 }
 
 impl Done {
@@ -85,6 +112,7 @@ impl Done {
             response,
             events,
             new: Vec::new(),
+            reading: None,
         }
     }
 
@@ -194,6 +222,8 @@ pub(crate) struct Dispatcher {
     attributes: BTreeMap<Path, Attributes>,
     max_attributes: usize,
     max_values: usize,
+    /// How many times the attributes changed.
+    revision: u32,
 }
 
 impl Dispatcher {
@@ -209,7 +239,24 @@ impl Dispatcher {
             attributes: BTreeMap::new(),
             max_attributes,
             max_values,
+            revision: 0,
         }
+    }
+
+    /// Another number each time an attribute changed.
+    pub(crate) fn revision(&self) -> u32 {
+        self.revision
+    }
+
+    /// The attributes that apply to a path: its own, then those set above it (LwM2M Core 1.1,
+    /// section 5.1.1).
+    pub(crate) fn applying(&self, path: &Path) -> Attributes {
+        // The longer a path below another is, the later it is.
+        let set = self.attributes.range(..=*path).rev();
+        let above = set.filter(|(of, _)| of.contains(path));
+        above.fold(Attributes::default(), |attributes, (_, set)| {
+            attributes.or(*set)
+        })
     }
 
     /// The links of a Register.
@@ -253,7 +300,7 @@ impl Dispatcher {
     /// Forgets the attributes of what is not in `links`, so that a new instance with the ID of an
     /// old one does not have them.
     pub(crate) fn forget_missing(&mut self, links: &ObjectLinks) {
-        self.attributes.retain(|path, _| match path {
+        self.retain_attributes(|path| match path {
             Path::Root | Path::Object(_) => true,
             path => {
                 let mut listed = links.objects.iter();
@@ -262,6 +309,14 @@ impl Dispatcher {
                 })
             }
         });
+    }
+
+    fn retain_attributes(&mut self, wanted: impl Fn(&Path) -> bool) {
+        let before = self.attributes.len();
+        self.attributes.retain(|path, _| wanted(path));
+        if self.attributes.len() != before {
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     /// Has the objects do what a request asks. Its payload may be gone afterwards, unless the
@@ -275,7 +330,7 @@ impl Dispatcher {
         match self.answer(request, asking, objects) {
             Ok(done) => self.settle(done, objects),
             Err(Refusal::Later(later)) => Outcome::Later(later),
-            Err(Code(code)) => Outcome::Answered(response(code), Vec::new()),
+            Err(Code(code)) => Outcome::Answered(Reply::code(code)),
         }
     }
 
@@ -290,15 +345,18 @@ impl Dispatcher {
             _ => false,
         };
         if done.new.iter().any(missing) {
-            let failed = response(ResponseType::InternalServerError);
-            return Outcome::Answered(failed, Vec::new());
+            return Outcome::Answered(Reply::code(ResponseType::InternalServerError));
         }
         for event in &done.events {
             if let Event::Deleted(path) = event {
-                self.attributes.retain(|of, _| !path.contains(of));
+                self.retain_attributes(|of| !path.contains(of));
             }
         }
-        Outcome::Answered(done.response, done.events)
+        Outcome::Answered(Reply {
+            response: done.response,
+            events: done.events,
+            reading: done.reading,
+        })
     }
 
     /// The answer to a request that an object refuses later.
@@ -386,67 +444,53 @@ impl Dispatcher {
         asking: &mut Asking<'_>,
         objects: &mut dyn Objects,
     ) -> Answer {
-        let (object, instance) = match path {
-            Path::Root => return Err(Code(ResponseType::MethodNotAllowed)),
-            Path::Object(object) => (object, None),
-            Path::Instance(object, instance)
-            | Path::Resource(object, instance, _)
-            | Path::ResourceInstance(object, instance, ..) => (object, Some(instance)),
-        };
-        let mut target = Target::find(objects, object, instance)?;
-        let resource = match path {
-            Path::Resource(_, instance, id) | Path::ResourceInstance(_, instance, id, _) => {
-                let resource = target.resource(id)?;
-                let of_instance = matches!(path, Path::ResourceInstance(..));
-                if !resource.is_readable() || (of_instance && !resource.multiple) {
-                    return Err(Code(ResponseType::MethodNotAllowed));
-                }
-                if !target.object.has(instance, id) {
-                    return Err(Code(ResponseType::NotFound));
-                }
-                // The type of the one value there is.
-                let single = of_instance || !resource.multiple;
-                Some((resource, resource.value_type.filter(|_| single)))
-            }
-            _ => None,
-        };
-        let format = self.format(accept, resource.and_then(|(_, value_type)| value_type))?;
-
-        let mut nodes = Vec::new();
-        match (path, resource) {
-            (Path::Resource(_, instance, _), Some((resource, _))) => {
-                target.read_into(instance, &resource, asking, &mut nodes)?;
-            }
-            (Path::ResourceInstance(_, instance, ..), Some((resource, _))) => {
-                target.read_into(instance, &resource, asking, &mut nodes)?;
-                nodes.retain(|node| node.path == path);
-                if nodes.is_empty() {
-                    return Err(Code(ResponseType::NotFound));
-                }
-            }
-            (Path::Instance(_, instance), _) => {
-                target.read_instance(instance, asking, &mut nodes)?;
-            }
-            _ => {
-                for instance in instances(target.object) {
-                    target.read_instance(instance, asking, &mut nodes)?;
-                }
-                // The others have no way to say that an instance is there and empty.
-                if format != DataFormat::Tlv {
-                    nodes.retain(|node| !matches!(node.path, Path::Instance(..)));
-                }
-            }
-        }
-        let payload = format.encode(path, self.root.as_ref(), &nodes);
-        let payload = payload.map_err(|error| {
+        let (target, resource) = readable(path, objects)?;
+        // The type of the one value there is.
+        let single = resource.and_then(|resource| {
+            let of_instance = matches!(path, Path::ResourceInstance(..));
+            let single = of_instance || !resource.multiple;
+            resource.value_type.filter(|_| single)
+        });
+        let format = self.format(accept, single)?;
+        let nodes = read_nodes(path, target, resource, format, asking)?;
+        let content = self.content(path, format, &nodes);
+        let content = content.map_err(|error| {
             Code(match error {
                 // Such as a number that is not finite, which only some formats have.
                 EncodeError::Value(_) if accept.is_some() => ResponseType::NotAcceptable,
                 _ => ResponseType::InternalServerError,
             })
         })?;
-        let content = content(format.content_format(), payload);
-        Ok(Done::new(content, Vec::new()))
+        let mut done = Done::new(content, Vec::new());
+        done.reading = Some(Reading {
+            path,
+            format,
+            nodes,
+        });
+        Ok(done)
+    }
+
+    /// Reads again what was read before in this format.
+    pub(crate) fn read_again(
+        &self,
+        path: Path,
+        format: DataFormat,
+        asking: &mut Asking<'_>,
+        objects: &mut dyn Objects,
+    ) -> Result<Vec<Node>, Refusal> {
+        let (target, resource) = readable(path, objects)?;
+        read_nodes(path, target, resource, format, asking)
+    }
+
+    /// The response with these values.
+    pub(crate) fn content(
+        &self,
+        path: Path,
+        format: DataFormat,
+        nodes: &[Node],
+    ) -> Result<Packet, EncodeError> {
+        let payload = format.encode(path, self.root.as_ref(), nodes)?;
+        Ok(content(format.content_format(), payload))
     }
 
     /// The format to answer in. `single` is the type of the value when there is exactly one.
@@ -498,11 +542,9 @@ impl Dispatcher {
                 if !target.object.has(instance, id) {
                     return Err(Code(ResponseType::NotFound));
                 }
-                let mut link = self.link(path);
+                let mut link = Link::new(path);
                 // Of this one also those that are set above it.
-                for above in [Path::Instance(object, instance), Path::Object(object)] {
-                    link.attributes = link.attributes.or(self.attributes_of(&above));
-                }
+                link.attributes = self.applying(&path);
                 if resource.multiple {
                     let mut ids = target.resource_instances(instance, id, asking)?;
                     link.dimension = u16::try_from(ids.len()).ok();
@@ -605,6 +647,7 @@ impl Dispatcher {
         let changes = changes.filter(|changes| changes.allowed_at(&level));
         let changes = changes.ok_or(Code(ResponseType::BadRequest))?;
 
+        self.revision = self.revision.wrapping_add(1);
         let mut attributes = self.attributes_of(&path);
         attributes.apply(&changes);
         if attributes == Attributes::default() {
@@ -963,6 +1006,70 @@ impl<'a> Target<'a> {
         }
         Ok(())
     }
+}
+
+/// The object to read this of, and the resource when it is about one, if it can be read.
+fn readable(
+    path: Path,
+    objects: &mut dyn Objects,
+) -> Result<(Target<'_>, Option<Resource>), Refusal> {
+    let (object, instance) = match path {
+        Path::Root => return Err(Code(ResponseType::MethodNotAllowed)),
+        Path::Object(object) => (object, None),
+        Path::Instance(object, instance)
+        | Path::Resource(object, instance, _)
+        | Path::ResourceInstance(object, instance, ..) => (object, Some(instance)),
+    };
+    let target = Target::find(objects, object, instance)?;
+    let (Path::Resource(_, instance, id) | Path::ResourceInstance(_, instance, id, _)) = path
+    else {
+        return Ok((target, None));
+    };
+    let resource = target.resource(id)?;
+    let of_instance = matches!(path, Path::ResourceInstance(..));
+    if !resource.is_readable() || (of_instance && !resource.multiple) {
+        return Err(Code(ResponseType::MethodNotAllowed));
+    }
+    if !target.object.has(instance, id) {
+        return Err(Code(ResponseType::NotFound));
+    }
+    Ok((target, Some(resource)))
+}
+
+/// The values at a path that is [`readable`], as the format has them.
+fn read_nodes(
+    path: Path,
+    mut target: Target<'_>,
+    resource: Option<Resource>,
+    format: DataFormat,
+    asking: &mut Asking<'_>,
+) -> Result<Vec<Node>, Refusal> {
+    let mut nodes = Vec::new();
+    match (path, resource) {
+        (Path::Resource(_, instance, _), Some(resource)) => {
+            target.read_into(instance, &resource, asking, &mut nodes)?;
+        }
+        (Path::ResourceInstance(_, instance, ..), Some(resource)) => {
+            target.read_into(instance, &resource, asking, &mut nodes)?;
+            nodes.retain(|node| node.path == path);
+            if nodes.is_empty() {
+                return Err(Code(ResponseType::NotFound));
+            }
+        }
+        (Path::Instance(_, instance), _) => {
+            target.read_instance(instance, asking, &mut nodes)?;
+        }
+        _ => {
+            for instance in instances(target.object) {
+                target.read_instance(instance, asking, &mut nodes)?;
+            }
+            // The others have no way to say that an instance is there and empty.
+            if format != DataFormat::Tlv {
+                nodes.retain(|node| !matches!(node.path, Path::Instance(..)));
+            }
+        }
+    }
+    Ok(nodes)
 }
 
 fn delete(path: Path, asking: &mut Asking<'_>, objects: &mut dyn Objects) -> Answer {
