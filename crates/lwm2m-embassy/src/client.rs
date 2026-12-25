@@ -36,15 +36,20 @@ const DATAGRAMS: usize = 4;
 /// less than [`Config::default`] does.
 ///
 /// It waits 15 minutes after each 5 attempts, in place of 24 hours, and goes on for ever. The
-/// server can make it hold 2 bodies of 4 KiB at a time, and it remembers the answers to the last
-/// 8 messages of the server. A Write that is larger, or has more than 32 values, is refused with
-/// 4.13 (Request Entity Too Large). The server can have 8 observations, and 4 notifications are
-/// stored for when it can be reached again.
+/// server can make it hold 2 bodies at a time, and it remembers the answers to the last 8 messages
+/// of the server. A Write of more than 4 KiB, or of more than 32 values, is refused with 4.13
+/// (Request Entity Too Large). A request of the client fails if its answer is larger than 1 KiB: a
+/// server has no more to say than why it refuses. The server can have 8 observations, and 4
+/// notifications are stored for when it can be reached again.
+///
+/// Each observation keeps a copy of the values that it reports. An object should therefore limit
+/// the length of the text and the bytes that a server can write to it, as `max_request_body` alone
+/// lets each be almost 4 KiB.
 pub fn default_client_config() -> Config {
     let mut config = Config::default();
     config.retry.sequence_delay = Duration::from_secs(15 * 60);
     config.retry.sequence_count = u32::MAX;
-    config.transfers.max_body = 4 * 1024;
+    config.transfers.max_body = 1024;
     config.transfers.max_request_body = 4 * 1024;
     config.transfers.max_transfers = 2;
     config.transfers.exchange.max_outstanding = 8;

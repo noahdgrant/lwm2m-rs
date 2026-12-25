@@ -597,9 +597,9 @@ pub struct Device {
     pub errors: Vec<u8>,
     /// Current Time (13): what gives the seconds since the Unix epoch. The server cannot set it.
     pub clock: Option<fn() -> i64>,
-    /// UTC Offset (14), such as `+01:00`. The server can write it.
+    /// UTC Offset (14), such as `+01:00`. The server can write it, in at most 64 bytes.
     pub utc_offset: Option<String>,
-    /// Timezone (15), such as `Europe/Paris`. The server can write it.
+    /// Timezone (15), such as `Europe/Paris`. The server can write it, in at most 64 bytes.
     pub timezone: Option<String>,
     /// Supported Binding and Modes (16), as in the `b` of a Register.
     pub binding: String,
@@ -720,6 +720,10 @@ impl Device {
     }
 }
 
+/// The longest text that a server can write to the Device object, in bytes. The device keeps it, and
+/// a copy for each observation of it. The longest name of a time zone has 32.
+const MAX_TEXT: usize = 64;
+
 /// The UTC Offset and the Timezone in what a server writes to the Device object.
 fn written(mut values: Values) -> Result<(Option<String>, Option<String>), Error> {
     let mut text = |resource| match values.remove(&resource) {
@@ -727,7 +731,8 @@ fn written(mut values: Values) -> Result<(Option<String>, Option<String>), Error
         _ => None,
     };
     let texts = (text(14), text(15));
-    if values.is_empty() {
+    let too_long = |text: &Option<String>| text.as_ref().is_some_and(|text| text.len() > MAX_TEXT);
+    if values.is_empty() && !too_long(&texts.0) && !too_long(&texts.1) {
         Ok(texts)
     } else {
         Err(Error::BadRequest)

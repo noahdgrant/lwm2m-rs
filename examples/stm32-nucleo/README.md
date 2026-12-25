@@ -28,12 +28,12 @@ The client takes less of the heap than that. Measured with the objects of this e
 
 | | Heap |
 |---|---|
-| Registered | 2.3 KiB |
-| The most while it is read and written | 4.2 KiB |
-| The most that was found with a server that means harm | 37 KiB |
+| Registered | 2.4 KiB |
+| The most while it is read, written and observed, and sends values | 7.7 KiB |
+| The most that was found with a server that means harm | 43 KiB |
 
-For the last one, the server had the client keep all that its limits allow: a Write that never ends, an answer to an Update that never ends, a location of 500 bytes, attributes and the last 8 answers. It then sent some 25 kinds of requests at the limits, such as values of 2 bytes, 32 options, and deeply nested JSON and CBOR. The most came from a Create of 32 instances in 4 KiB of SenML JSON, one with a long string. The client answered them all, also with a heap of 40 KiB. That is no guarantee that there is nothing worse, and objects that hold more, or have larger values to read, take more.
+For the last one, the server had the client keep all that its limits allow: 8 observations of the largest objects, 4 stored notifications, large notifications that it never fetched, a Write that never ends, answers to an Update and a Send that never end, a location of 500 bytes, attributes, the longest text that the Device object takes, and the last 8 answers. It then sent some 35 requests at the limits, such as values of 2 bytes, 32 options, and deeply nested JSON and CBOR. The most came from a Create of 32 instances in 4 KiB of SenML JSON, one with a long string. The client answered them all, also with a heap of 48 KiB. That is no guarantee that there is nothing worse, and objects that hold more, or have larger values to read, take more.
 
-The heap was measured before the client could be observed. A server that observes makes it hold more: the values of up to 8 observations, and of up to 4 stored notifications besides the last of each.
+Each observation keeps a copy of the values that it reports. The Device object takes no text of more than 64 bytes from a server for that reason. An object of your own should limit what a server can write to it too: without that limit, two strings of 4,000 bytes in the Device object, observed twice, used up the heap of 64 KiB.
 
-The stack was at most 7.2 KiB deeper than that of the task that runs the client. Interrupts, and objects with many resources, take more.
+The stack was at most 8.3 KiB deeper than that of the task that runs the client. Interrupts, and objects with many resources, take more.
