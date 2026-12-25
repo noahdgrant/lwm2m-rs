@@ -382,7 +382,7 @@ fn run_endpoint(
         let mut buffers = EndpointBuffers::<3>::new();
         let address = |objects: &Several, instance: u16| {
             let (host, port) = coap_server(objects.0.accounts.get(&instance)?)?;
-            Some((host.parse::<Ipv4Address>().unwrap(), port).into())
+            Some((host.parse::<Ipv4Address>().unwrap(), port))
         };
         let store = |_: &_, _: &_, _| ready(Ok::<_, ()>(()));
         select(runs.run(stack, &mut buffers, address, store), stops.wait()).await;
