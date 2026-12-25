@@ -391,7 +391,9 @@ impl Ending {
             Event::RegisterFailed { failure, .. } | Event::RegistrationLost(failure) => {
                 self.now |= matches!(failure, TimedOut | Expired);
             }
-            Event::Disabled { .. } | Event::Deregistered => self.then = true,
+            Event::Disabled { .. } | Event::Deregistered | Event::DeregisterFailed(_) => {
+                self.then = true;
+            }
             _ => {}
         }
     }

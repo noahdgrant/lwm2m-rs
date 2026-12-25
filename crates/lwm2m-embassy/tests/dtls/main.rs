@@ -1,0 +1,680 @@
+//! Devices that have keys, and servers behind DTLS on another network stack.
+
+#![cfg(feature = "dtls")]
+
+#[path = "../common/mod.rs"]
+mod common;
+mod secure;
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    convert::Infallible,
+    future::{pending, ready},
+    rc::Rc,
+};
+
+use common::{LIFETIME, Random, SERVER, World, address, count, test_server};
+use embassy_net::{ConfigV4, Ipv4Address};
+use lwm2m_client::{
+    Event, Failure,
+    bootstrap::Failure as BootstrapFailure,
+    endpoint::Event as EndpointEvent,
+    objects::{Credentials, Device, Security, SecurityAccount, Server},
+};
+use lwm2m_core::{
+    bootstrap::BootstrapRequest,
+    data::{Node, Value},
+    path::Path,
+    registration::{Register, Update},
+};
+use lwm2m_embassy::{
+    Bootstrap, BootstrapError, Bootstrapped, Buffers, DtlsFailure, Endpoint, EndpointBuffers,
+    PreSharedKey, Remote, coaps_server, default_bootstrap_config, default_endpoint_config,
+};
+use lwm2m_server::{
+    Content, Request,
+    bootstrap::{self, Account, BootstrapServer, Configuration},
+};
+use secure::{Fate, Front, Order};
+
+const ON: Path = Path::Resource(3311, 0, 5850);
+const SECURE_PORT: u16 = 5684;
+const SECOND_PORT: u16 = 5685;
+const BOOTSTRAP_PORT: u16 = 5784;
+
+const IDENTITY: &str = "device";
+const KEY: &[u8] = b"0123456789abcdef";
+const SECOND_KEY: &[u8] = b"another key, for another";
+const BOOTSTRAP_KEY: &[u8] = b"the key of the factory";
+
+type Objects = (Security, Server, Device);
+
+/// A world whose server is there over DTLS, and whose client goes there with this key.
+fn with_key(key: &[u8]) -> (World, Front) {
+    let mut world = World::new();
+    world.stop_client();
+    // The one that the world has already is without security.
+    world.server = Rc::new(RefCell::new(test_server()));
+    let server = Rc::clone(&world.server);
+    let front = Front::start(&mut world, SECURE_PORT, IDENTITY, KEY, server);
+    let key = PreSharedKey::new(IDENTITY, key).unwrap();
+    world.remote = Remote::secure((SERVER, SECURE_PORT), key);
+    world.run_client();
+    world.listen();
+    (world, front)
+}
+
+/// One whose client is registered.
+#[track_caller]
+fn registered() -> (World, Front) {
+    let (mut world, front) = with_key(KEY);
+    world.client.register();
+    assert_eq!(world.until_event(1), Event::Registered);
+    (world, front)
+}
+
+/// Reads and writes, both ways through the session.
+#[track_caller]
+fn assert_works(world: &mut World, front: &Front) {
+    let on = Node::new(ON, Value::Boolean(true));
+    for (request, expected) in [
+        (Request::write(ON, vec![on.clone()]), Content::Done),
+        (Request::read(ON), Content::Nodes(vec![on])),
+    ] {
+        world.send(&request);
+        front.order.signal(Order::Go);
+        let mut answer = None;
+        world.until(30, |world| {
+            answer = world.answer();
+            answer.is_some()
+        });
+        assert_eq!(answer, Some(expected));
+    }
+}
+
+#[test]
+fn it_registers_with_its_key_and_the_server_gets_to_the_objects() {
+    let (mut world, front) = registered();
+    assert_eq!(world.client.dtls_failure(), None);
+    let registration = world.registration().unwrap();
+    assert_eq!(*front.connected.borrow(), [registration.address]);
+    let identities = front.identities();
+    assert!(!identities.is_empty() && identities.iter().all(|it| it == IDENTITY.as_bytes()));
+    assert_works(&mut world, &front);
+    // Nothing is due but the Update.
+    let runs = world.client_runs;
+    world.pass(100);
+    assert!(world.client_runs - runs < 5, "it keeps the processor busy");
+    world.events();
+    assert_eq!(world.until_event(LIFETIME.into()), Event::Updated);
+    assert_eq!(front.connected.borrow().len(), 1);
+}
+
+/// What happens to one datagram of a handshake or shortly after, and which way it goes.
+fn faults() -> impl Iterator<Item = (bool, usize, Fate)> {
+    [true, false].into_iter().flat_map(|to_server| {
+        (0..7).flat_map(move |index| {
+            [Fate::Lost, Fate::Twice, Fate::Late].map(|fate| (to_server, index, fate))
+        })
+    })
+}
+
+fn set_fault(front: &Front, (to_server, index, fate): (bool, usize, Fate)) {
+    let way = match to_server {
+        true => &front.to_server,
+        false => &front.to_device,
+    };
+    way.set(move |now| if now == index { fate } else { Fate::Arrives });
+}
+
+#[test]
+fn it_registers_whichever_datagram_is_lost_repeated_or_late() {
+    for fault in faults() {
+        let (mut world, front) = with_key(KEY);
+        set_fault(&front, fault);
+        world.client.register();
+        world.until(60, |world| world.client.is_registered());
+        assert_eq!(world.events(), [Event::Registered], "{fault:?}");
+        assert_works(&mut world, &front);
+        assert_eq!(front.connected.borrow().len(), 1, "{fault:?}");
+        assert!(world.client.is_registered());
+    }
+}
+
+#[test]
+fn it_registers_over_a_bad_link() {
+    for seed in 0..20 {
+        let (mut world, front) = with_key(KEY);
+        // A quarter is lost, and a quarter is repeated or late.
+        let fate = |seed: usize| {
+            move |index: usize| match (seed + index).wrapping_mul(0x9E37_79B1) >> 7 & 7 {
+                0 | 1 => Fate::Lost,
+                2 => Fate::Twice,
+                3 => Fate::Late,
+                _ => Fate::Arrives,
+            }
+        };
+        front.to_server.set(fate(seed * 1000));
+        front.to_device.set(fate(seed * 1000 + 500));
+        world.client.register();
+        world.until(600, |world| world.client.is_registered());
+    }
+}
+
+#[test]
+fn a_wrong_key_fails_and_says_why() {
+    let (mut world, front) = with_key(b"not the one");
+    world.client.register();
+    let failed = world.until_event(100);
+    let Event::RegisterFailed {
+        failure, retry_at, ..
+    } = failed
+    else {
+        panic!("{failed:?}");
+    };
+    assert_eq!(failure, Failure::TimedOut);
+    assert!(retry_at.is_some());
+    assert!(world.client.dtls_failure().is_some());
+    assert!(front.connected.borrow().is_empty());
+    assert_eq!(world.registration(), None);
+}
+
+#[test]
+fn a_server_that_does_not_answer_is_said_to_have_timed_out() {
+    let (mut world, front) = with_key(KEY);
+    front.to_device.set(|_| Fate::Lost);
+    world.client.register();
+    let failed = world.until_event(100);
+    assert!(matches!(failed, Event::RegisterFailed { .. }), "{failed:?}");
+    assert_eq!(world.client.dtls_failure(), Some(DtlsFailure::TimedOut));
+
+    front.to_device.set(|_| Fate::Arrives);
+    assert_eq!(world.until_event(100), Event::Registered);
+    assert_eq!(world.client.dtls_failure(), None);
+}
+
+#[test]
+fn a_session_that_the_server_has_lost_is_noticed_and_there_is_another() {
+    let (mut world, front) = registered();
+    let before = world.registration().unwrap().id;
+    front.order.signal(Order::Forget);
+    // The Update that is due in the meantime gets no answer.
+    let lost = Event::RegistrationLost(Failure::TimedOut);
+    assert_eq!(world.until_event(u64::from(LIFETIME) + 100), lost);
+    assert_eq!(world.until_event(5), Event::Registered);
+    assert_ne!(world.registration().unwrap().id, before);
+    assert_works(&mut world, &front);
+}
+
+#[test]
+fn it_registers_again_when_the_server_ends_the_session() {
+    let (mut world, front) = registered();
+    front.order.signal(Order::Close);
+    let lost = Event::RegistrationLost(Failure::Disconnected);
+    assert_eq!(world.until_event(1), lost);
+    assert_eq!(world.until_event(5), Event::Registered);
+    assert_works(&mut world, &front);
+}
+
+#[test]
+fn a_new_address_has_a_new_session_and_the_same_one_does_not() {
+    let (mut world, front) = registered();
+    world.plug(false);
+    world.pass(30);
+    world.plug(true);
+    assert_eq!(world.until_event(1), Event::Updated);
+    assert_eq!(front.connected.borrow().len(), 1);
+
+    let other = Ipv4Address::new(10, 0, 0, 77);
+    world.device.set_config_v4(ConfigV4::Static(address(other)));
+    assert_eq!(world.until_event(5), Event::Registered);
+    let registration = world.registration().unwrap();
+    assert_eq!(registration.address.addr, other.into());
+    assert_eq!(front.connected.borrow().last(), Some(&registration.address));
+    assert_works(&mut world, &front);
+}
+
+#[test]
+fn an_outage_in_the_handshake_does_not_last_longer_than_it_takes() {
+    let (mut world, front) = with_key(KEY);
+    front.to_device.set(|_| Fate::Lost);
+    world.client.register();
+    world.pass(3);
+    world.plug(false);
+    world.pass(20);
+    front.to_device.set(|_| Fate::Arrives);
+    world.plug(true);
+    // It does not wait for a retransmission.
+    assert_eq!(world.until_event(2), Event::Registered);
+}
+
+#[test]
+fn deregistering_ends_the_session() {
+    let (mut world, front) = registered();
+    let first = world.registration().unwrap().address;
+    world.client.deregister();
+    assert_eq!(world.until_event(1), Event::Deregistered);
+    world.settle();
+    assert_eq!(*front.closed.borrow(), [first]);
+    assert_eq!(world.registration(), None);
+
+    world.client.register();
+    assert_eq!(world.until_event(5), Event::Registered);
+    assert_works(&mut world, &front);
+}
+
+#[test]
+fn a_server_that_disables_itself_has_no_session_meanwhile() {
+    let (mut world, front) = registered();
+    world.client.with_objects(|(server, _)| {
+        server.accounts.get_mut(&0).unwrap().disable_timeout = Some(60);
+    });
+    world.send(&Request::execute(Path::Resource(1, 0, 4), ""));
+    front.order.signal(Order::Go);
+    world.until(5, |world| world.answer().is_some());
+    let mut disabled = false;
+    world.until(5, |world| {
+        let mut events = world.events().into_iter();
+        disabled |= events.any(|event| matches!(event, Event::Disabled { .. }));
+        disabled
+    });
+    world.pass(1);
+    assert_eq!(front.closed.borrow().len(), 1);
+    world.pass(50);
+    assert!(!world.client.is_registered());
+    world.until(20, |world| world.client.is_registered());
+    assert_works(&mut world, &front);
+}
+
+/// Records and messages of all kinds, none of them from the server, and random bytes.
+fn forged() -> impl Iterator<Item = Vec<u8>> {
+    (0..2000_u32).map(|number| {
+        let mut bytes = number.wrapping_mul(0x9E37_79B1).to_be_bytes().repeat(100);
+        let length = bytes.len();
+        if number % 4 != 0 {
+            let epoch = (number % 4 == 1).into();
+            let content = [20, 21, 22, 23][(number / 4 % 4) as usize];
+            let sequence = (number % 97) as u8;
+            let header = [content, 254, 253, 0, epoch, 0, 0, 0, 0, 0, sequence];
+            bytes[..11].copy_from_slice(&header);
+            bytes[11..13].copy_from_slice(&((length - 13) as u16).to_be_bytes());
+            // A handshake message of some kind: a part of one, or all.
+            let kind = [2, 3, 12, 14, 20][(number % 5) as usize];
+            let body = ((length - 25) as u32).to_be_bytes();
+            bytes[13] = kind;
+            bytes[14..17].copy_from_slice(&body[1..]);
+            bytes[17..19].copy_from_slice(&[0, (number % 7) as u8]);
+            bytes[19..22].fill(0);
+            bytes[22..25].copy_from_slice(&body[1..]);
+        }
+        bytes
+    })
+}
+
+#[test]
+fn forged_datagrams_do_not_end_a_session() {
+    let (mut world, front) = registered();
+    for datagram in forged() {
+        front.order.signal(Order::Forge(datagram));
+        world.settle();
+    }
+    assert_eq!(world.events(), []);
+    assert_works(&mut world, &front);
+    assert_eq!(front.connected.borrow().len(), 1);
+}
+
+#[test]
+fn forged_datagrams_in_a_handshake_do_no_more_than_delay_it() {
+    let (mut world, front) = with_key(KEY);
+    // The device has sent its first message, and waits.
+    front.to_device.set(|_| Fate::Lost);
+    world.client.register();
+    world.pass(1);
+    for datagram in forged() {
+        front.order.signal(Order::Forge(datagram));
+        world.settle();
+    }
+    front.to_device.set(|_| Fate::Arrives);
+    world.until(200, |world| world.client.is_registered());
+    assert_works(&mut world, &front);
+}
+
+#[test]
+fn a_device_does_not_sleep_before_its_session_is_there() {
+    let (mut world, front) = with_key(KEY);
+    let mut change = Update::default();
+    change.queue_mode = Some(true);
+    world.client.change(&change).unwrap();
+    front.to_device.set(|index| match index {
+        0..3 => Fate::Lost,
+        _ => Fate::Arrives,
+    });
+    world.client.register();
+    let slept = Rc::new(Cell::new(false));
+    let (client, set) = (Rc::clone(&world.client), Rc::clone(&slept));
+    world.spawn(async move {
+        client.may_sleep().await;
+        set.set(true);
+        pending::<()>().await
+    });
+    world.until(30, |world| {
+        assert!(!slept.get());
+        world.client.is_registered()
+    });
+    world.until(100, |_| slept.get());
+}
+
+/// What the device knows from the factory.
+fn objects() -> Objects {
+    let credentials = Credentials::PreSharedKey {
+        identity: b"factory".to_vec(),
+        key: BOOTSTRAP_KEY.to_vec(),
+    };
+    let uri = format!("coaps://{SERVER}:{BOOTSTRAP_PORT}");
+    let account = SecurityAccount::bootstrap(uri, credentials);
+    let mut server = Server::default();
+    server.can_bootstrap = true;
+    (Security::new(account), server, Device::default())
+}
+
+fn remote(account: &SecurityAccount) -> Option<Remote> {
+    let (host, port, key) = coaps_server(account)?;
+    let host: Ipv4Address = host.parse().unwrap();
+    Some(Remote::secure((host, port), key))
+}
+
+fn account(id: u16, port: u16, key: &[u8]) -> Account {
+    let credentials = Credentials::PreSharedKey {
+        identity: IDENTITY.into(),
+        key: key.to_vec(),
+    };
+    let uri = format!("coaps://{SERVER}:{port}");
+    let mut account = Account::new(id, uri, credentials);
+    account.lifetime = LIFETIME;
+    account
+}
+
+/// A bootstrap server that gives the device two others.
+fn provision(world: &mut World) -> Front {
+    let provider = |_: &_, _: &BootstrapRequest| {
+        let configuration =
+            Configuration::new()
+                .delete(Path::Root)
+                .server(&account(1, SECURE_PORT, KEY));
+        Ok(configuration.server(&account(2, SECOND_PORT, SECOND_KEY)))
+    };
+    let server = BootstrapServer::new(bootstrap::Config::default(), count as Random, provider);
+    Front::start(world, BOOTSTRAP_PORT, "factory", BOOTSTRAP_KEY, server)
+}
+
+type Ended = Result<Bootstrapped, BootstrapError<Infallible>>;
+type Outcome = Rc<RefCell<Option<(Ended, Option<DtlsFailure>, Objects)>>>;
+
+/// Runs a bootstrap once, with this in place of the key from the factory if there is one.
+fn bootstrap(world: &mut World, key: Option<&'static [u8]>) -> Outcome {
+    let outcome = Outcome::default();
+    let (to, stack) = (Rc::clone(&outcome), world.device);
+    world.spawn(async move {
+        let mut objects = objects();
+        if let Some(other) = key {
+            let account = objects.0.accounts.get_mut(&0).unwrap();
+            let identity = b"factory".to_vec();
+            let key = other.to_vec();
+            account.credentials = Credentials::PreSharedKey { identity, key };
+        }
+        let server = remote(&objects.0.accounts[&0]).unwrap();
+        let mut buffers = Buffers::<1280>::new();
+        let parameters = BootstrapRequest::new("device");
+        let config = default_bootstrap_config();
+        let mut device = Bootstrap::new(parameters, config, count as Random).unwrap();
+        let store = async |_: &Bootstrapped, _: &Objects| Ok(());
+        let run = device.run(stack, server, &mut buffers, &mut objects, store);
+        let ended = run.await;
+        *to.borrow_mut() = Some((ended, device.dtls_failure(), objects));
+        pending().await
+    });
+    outcome
+}
+
+fn quiet_world() -> World {
+    let mut world = World::new();
+    world.stop_client();
+    world
+}
+
+#[test]
+fn a_device_gets_its_keys_whichever_datagram_is_lost_repeated_or_late() {
+    let no_fault = (true, 0, Fate::Arrives);
+    for fault in faults().chain([no_fault]) {
+        let mut world = quiet_world();
+        let front = provision(&mut world);
+        set_fault(&front, fault);
+        let outcome = bootstrap(&mut world, None);
+        world.until(60, |_| outcome.borrow().is_some());
+        let (ended, failure, objects) = outcome.take().unwrap();
+        let done = ended.unwrap_or_else(|error| panic!("{fault:?}: {error}"));
+        assert_eq!((done.servers.len(), failure), (2, None), "{fault:?}");
+        let mut accounts = objects.0.accounts.values();
+        assert!(accounts.any(|account| account.credentials
+            == Credentials::PreSharedKey {
+                identity: IDENTITY.into(),
+                key: SECOND_KEY.to_vec(),
+            }));
+        // The device says that it is done.
+        world.settle();
+        assert_eq!(front.connected.borrow().len(), 1, "{fault:?}");
+        assert_eq!(front.closed.borrow().len(), 1, "{fault:?}");
+    }
+}
+
+#[test]
+fn a_bootstrap_with_a_wrong_key_fails_and_says_why() {
+    let mut world = quiet_world();
+    let front = provision(&mut world);
+    let outcome = bootstrap(&mut world, Some(b"wrong"));
+    world.until(100, |_| outcome.borrow().is_some());
+    let (ended, failure, _) = outcome.take().unwrap();
+    let Err(BootstrapError::Failed { failure: why, .. }) = ended else {
+        panic!("{ended:?}");
+    };
+    assert_eq!(why, BootstrapFailure::TimedOut);
+    assert!(failure.is_some());
+    assert!(front.connected.borrow().is_empty());
+}
+
+/// The bootstrap server and two others.
+const SOCKETS: usize = 3;
+
+type TestEndpoint = Rc<Endpoint<Objects, Random, SOCKETS>>;
+
+struct Several {
+    world: World,
+    endpoint: TestEndpoint,
+    events: Rc<RefCell<Vec<EndpointEvent>>>,
+    provisioning: Front,
+    first: Front,
+    second: Front,
+    second_server: Rc<RefCell<common::TestServer>>,
+}
+
+impl Several {
+    /// A device from the factory, and three servers.
+    fn new() -> Self {
+        let mut world = quiet_world();
+        let provisioning = provision(&mut world);
+        world.server = Rc::new(RefCell::new(test_server()));
+        let server = Rc::clone(&world.server);
+        let first = Front::start(&mut world, SECURE_PORT, IDENTITY, KEY, server);
+        let second_server = Rc::new(RefCell::new(test_server()));
+        let server = Rc::clone(&second_server);
+        let second = Front::start(&mut world, SECOND_PORT, IDENTITY, SECOND_KEY, server);
+        let parameters = Register::new("device", LIFETIME);
+        let config = default_endpoint_config();
+        let endpoint = Endpoint::new(parameters, objects(), config, count as Random);
+        let endpoint: TestEndpoint = Rc::new(endpoint.unwrap());
+
+        let events = Rc::<RefCell<Vec<_>>>::default();
+        let (listens, to) = (Rc::clone(&endpoint), Rc::clone(&events));
+        world.spawn(async move {
+            loop {
+                let event = listens.next_event().await;
+                to.borrow_mut().push(event);
+            }
+        });
+        let (runs, stack) = (Rc::clone(&endpoint), world.device);
+        world.spawn(async move {
+            let mut buffers = EndpointBuffers::<SOCKETS>::new();
+            let address = |objects: &Objects, instance| remote(objects.0.accounts.get(&instance)?);
+            let store = |_: &_, _: &_, _| ready(Ok::<_, ()>(()));
+            runs.run(stack, &mut buffers, address, store).await
+        });
+        endpoint.start().unwrap();
+        Self {
+            world,
+            endpoint,
+            events,
+            provisioning,
+            first,
+            second,
+            second_server,
+        }
+    }
+
+    #[track_caller]
+    fn until_registered(&mut self, seconds: u64) {
+        let endpoint = &self.endpoint;
+        (self.world).until(seconds, |_| {
+            endpoint.is_registered(1) && endpoint.is_registered(2)
+        });
+    }
+}
+
+#[test]
+fn an_endpoint_bootstraps_and_each_server_gets_its_own_key() {
+    let mut it = Several::new();
+    it.until_registered(5);
+    assert!(it.world.registration().is_some());
+    let second = it.second_server.borrow();
+    assert!(second.by_endpoint("device").is_some());
+    drop(second);
+    let identities = |front: &Front| HashSet::<_>::from_iter(front.identities());
+    assert_eq!(identities(&it.provisioning), [b"factory".to_vec()].into());
+    for front in [&it.first, &it.second] {
+        assert_eq!(identities(front), [IDENTITY.into()].into());
+        assert_eq!(front.connected.borrow().len(), 1);
+    }
+    // The bootstrap server is done with after a while.
+    it.world.pass(10);
+    assert_eq!(it.provisioning.closed.borrow().len(), 1);
+    it.world.send(&Request::read(Path::Object(3)));
+    it.first.order.signal(Order::Go);
+    it.world.until(5, |world| world.answer().is_some());
+}
+
+#[test]
+fn an_endpoint_registers_with_all_whichever_datagram_is_lost_repeated_or_late() {
+    for fault in faults() {
+        let mut it = Several::new();
+        for front in [&it.provisioning, &it.first, &it.second] {
+            set_fault(front, fault);
+        }
+        it.until_registered(120);
+        assert_eq!(it.provisioning.connected.borrow().len(), 1, "{fault:?}");
+    }
+}
+
+#[test]
+fn an_endpoint_goes_on_with_the_others_when_one_session_ends() {
+    let mut it = Several::new();
+    it.until_registered(5);
+    it.world.settle();
+    it.events.take();
+    it.second.order.signal(Order::Close);
+    it.world.settle();
+    it.until_registered(5);
+    it.world.settle();
+    for event in it.events.take() {
+        let EndpointEvent::Server {
+            short_server_id, ..
+        } = event
+        else {
+            panic!("{event:?}");
+        };
+        assert_eq!(short_server_id, 2);
+    }
+    assert_eq!(it.first.connected.borrow().len(), 1);
+    assert_eq!(it.second.connected.borrow().len(), 2);
+
+    // One that has forgotten the session is found out with the next Update.
+    it.first.order.signal(Order::Forget);
+    it.world.pass(u64::from(LIFETIME) + 100);
+    it.until_registered(5);
+    assert_eq!(it.first.connected.borrow().len(), 2);
+    assert_eq!(it.second.connected.borrow().len(), 2);
+}
+
+#[test]
+fn an_endpoint_with_a_new_address_has_new_sessions() {
+    let mut it = Several::new();
+    it.until_registered(5);
+    it.world.pass(10);
+    it.world.plug(false);
+    it.world.pass(20);
+    it.world.plug(true);
+    it.world.pass(1);
+    assert_eq!(it.first.connected.borrow().len(), 1);
+
+    let other = Ipv4Address::new(10, 0, 0, 77);
+    let config = ConfigV4::Static(address(other));
+    it.world.device.set_config_v4(config);
+    it.world.pass(5);
+    it.until_registered(1);
+    let registration = it.world.registration().unwrap();
+    assert_eq!(registration.address.addr, other.into());
+    for front in [&it.first, &it.second] {
+        assert_eq!(front.connected.borrow().len(), 2);
+    }
+    assert_eq!(it.provisioning.connected.borrow().len(), 1);
+}
+
+#[test]
+fn an_endpoint_says_which_server_it_has_no_session_with() {
+    let mut it = Several::new();
+    it.second.to_device.set(|_| Fate::Lost);
+    it.world.pass(70);
+    assert!(it.endpoint.is_registered(1));
+    assert!(!it.endpoint.is_registered(2));
+    let failure = |id| it.endpoint.dtls_failure(id);
+    assert_eq!(failure(None), None);
+    assert_eq!(failure(Some(1)), None);
+    assert_eq!(failure(Some(2)), Some(DtlsFailure::TimedOut));
+    it.second.to_device.set(|_| Fate::Arrives);
+    it.until_registered(300);
+    assert_eq!(it.endpoint.dtls_failure(Some(2)), None);
+}
+
+#[test]
+fn an_endpoint_that_deregisters_ends_its_sessions() {
+    let mut it = Several::new();
+    it.until_registered(5);
+    it.world.pass(10);
+    it.endpoint.deregister();
+    let endpoint = &it.endpoint;
+    it.world.until(5, |_| !endpoint.is_active());
+    it.world.settle();
+    for front in [&it.first, &it.second] {
+        assert_eq!(front.closed.borrow().len(), 1);
+    }
+    assert_eq!(it.world.registration(), None);
+}
+
+/// Without a key the device does not go to a server that wants one, or the other way round.
+#[test]
+fn nothing_of_a_server_with_a_key_is_sent_in_the_clear() {
+    let mut objects = objects();
+    let account = objects.0.accounts.get_mut(&0).unwrap();
+    assert_eq!(lwm2m_embassy::coap_server(account), None);
+    account.credentials = Credentials::None;
+    assert!(remote(account).is_none());
+}

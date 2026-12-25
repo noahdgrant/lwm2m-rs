@@ -488,7 +488,7 @@ fn it_registers_over_ipv6_and_again_with_a_new_address() {
     };
     let mut world = World::new();
     world.server_stack.set_config_v6(config(1));
-    world.server_address = address(1).into();
+    world.remote = (address(1), PORT).into();
     world.run_client();
     world.listen();
     world.client.register();

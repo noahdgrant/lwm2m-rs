@@ -1,0 +1,306 @@
+//! Servers behind DTLS on the server's network stack, and what happens to the datagrams on the way.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use dimpl::{Config, Dtls, Output, PskResolver, crypto::Dtls12CipherSuite};
+use embassy_futures::select::{Either3, select3};
+use embassy_net::{
+    IpEndpoint,
+    udp::{PacketMetadata, UdpSocket},
+};
+use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
+use embassy_time::{Instant, Timer};
+use lwm2m_embassy::instant;
+use lwm2m_server::bootstrap::{BootstrapServer, Provider};
+
+use crate::common::{Random, TestServer, World, now};
+
+/// A server without I/O.
+pub trait Machine {
+    fn receive(&mut self, from: IpEndpoint, datagram: &[u8]);
+    fn poll_transmit(&mut self) -> Option<(IpEndpoint, Vec<u8>)>;
+    fn handle_timeout(&mut self);
+    fn poll_timeout(&self) -> Option<Duration>;
+}
+
+impl Machine for Rc<RefCell<TestServer>> {
+    fn receive(&mut self, from: IpEndpoint, datagram: &[u8]) {
+        self.borrow_mut().receive(from, datagram, now());
+    }
+
+    fn poll_transmit(&mut self) -> Option<(IpEndpoint, Vec<u8>)> {
+        self.borrow_mut().poll_transmit(now())
+    }
+
+    fn handle_timeout(&mut self) {
+        self.borrow_mut().handle_timeout(now());
+    }
+
+    fn poll_timeout(&self) -> Option<Duration> {
+        self.borrow().poll_timeout()
+    }
+}
+
+impl<P: Provider<IpEndpoint>> Machine for BootstrapServer<IpEndpoint, Random, P> {
+    fn receive(&mut self, from: IpEndpoint, datagram: &[u8]) {
+        self.receive(from, datagram, now());
+    }
+
+    fn poll_transmit(&mut self) -> Option<(IpEndpoint, Vec<u8>)> {
+        self.poll_transmit(now())
+    }
+
+    fn handle_timeout(&mut self) {
+        self.handle_timeout(now());
+    }
+
+    fn poll_timeout(&self) -> Option<Duration> {
+        self.poll_timeout()
+    }
+}
+
+/// What happens to a datagram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    Arrives,
+    Lost,
+    Twice,
+    /// It arrives after the next one.
+    Late,
+}
+
+/// The way to the server, or back.
+#[derive(Default)]
+pub struct Way {
+    /// How many datagrams there were.
+    pub count: Cell<usize>,
+    fate: RefCell<Option<Box<dyn Fn(usize) -> Fate>>>,
+    held: RefCell<Option<(IpEndpoint, Vec<u8>)>>,
+}
+
+impl Way {
+    /// `fate` gets how many datagrams were before.
+    pub fn set(&self, fate: impl Fn(usize) -> Fate + 'static) {
+        *self.fate.borrow_mut() = Some(Box::new(fate));
+    }
+
+    fn pass(&self, peer: IpEndpoint, datagram: &[u8]) -> Vec<(IpEndpoint, Vec<u8>)> {
+        let index = self.count.replace(self.count.get() + 1);
+        let fate = self.fate.borrow();
+        let fate = fate.as_ref().map_or(Fate::Arrives, |fate| fate(index));
+        let datagram = (peer, datagram.to_vec());
+        let mut arrive = match fate {
+            Fate::Arrives => vec![datagram],
+            Fate::Twice => vec![datagram.clone(), datagram],
+            Fate::Lost => vec![],
+            Fate::Late => {
+                let before = self.held.replace(Some(datagram));
+                return Vec::from_iter(before);
+            }
+        };
+        arrive.extend(self.held.take());
+        arrive
+    }
+}
+
+/// The keys by identity, and the identities that were asked for.
+#[derive(Default)]
+struct Keys {
+    keys: HashMap<Vec<u8>, Vec<u8>>,
+    asked: Mutex<Vec<Vec<u8>>>,
+}
+
+impl PskResolver for Keys {
+    fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>> {
+        self.asked.lock().unwrap().push(identity.to_vec());
+        self.keys.get(identity).cloned()
+    }
+}
+
+/// Which orders the test gives.
+pub enum Order {
+    /// It forgets all sessions, as when it starts again.
+    Forget,
+    /// It ends all sessions, and says so.
+    Close,
+    /// It sends this as it is to all that it has sessions with.
+    Forge(Vec<u8>),
+    /// It sends what it has to.
+    Go,
+}
+
+/// DTLS in front of a server.
+#[derive(Clone)]
+pub struct Front {
+    pub to_server: Rc<Way>,
+    pub to_device: Rc<Way>,
+    pub order: Rc<Signal<NoopRawMutex, Order>>,
+    /// The handshakes that were completed, and from where.
+    pub connected: Rc<RefCell<Vec<IpEndpoint>>>,
+    /// The sessions that the device has ended.
+    pub closed: Rc<RefCell<Vec<IpEndpoint>>>,
+    keys: Arc<Keys>,
+}
+
+impl Front {
+    pub fn start(
+        world: &mut World,
+        port: u16,
+        identity: &str,
+        key: &[u8],
+        machine: impl Machine + 'static,
+    ) -> Self {
+        let keys = Keys {
+            keys: HashMap::from([(identity.into(), key.to_vec())]),
+            ..Keys::default()
+        };
+        let front = Self {
+            to_server: Rc::default(),
+            to_device: Rc::default(),
+            order: Rc::new(Signal::new()),
+            connected: Rc::default(),
+            closed: Rc::default(),
+            keys: Arc::new(keys),
+        };
+        let (served, stack) = (front.clone(), world.server_stack);
+        world.spawn(async move { served.serve(stack, port, machine).await });
+        front
+    }
+
+    /// The identities that were asked for, each time.
+    pub fn identities(&self) -> Vec<Vec<u8>> {
+        self.keys.asked.lock().unwrap().clone()
+    }
+
+    async fn serve(self, stack: embassy_net::Stack<'static>, port: u16, mut machine: impl Machine) {
+        let (mut rx, mut tx) = ([0; 8192], [0; 8192]);
+        let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 8], [PacketMetadata::EMPTY; 8]);
+        let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
+        socket.bind(port).unwrap();
+        let config = Config::builder()
+            .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
+            .with_psk_server(None, Arc::clone(&self.keys) as Arc<dyn PskResolver>)
+            .build();
+        let config = Arc::new(config.unwrap());
+        let mut sessions: HashMap<IpEndpoint, Dtls> = HashMap::new();
+        let mut randoms: HashMap<IpEndpoint, Vec<u8>> = HashMap::new();
+        let mut buffer = [0; 2048];
+        loop {
+            // The machine first, as what it says goes out through a session.
+            while let Some((to, datagram)) = machine.poll_transmit() {
+                if let Some(session) = sessions.get_mut(&to) {
+                    let _ = session.send_application_data(&datagram);
+                }
+            }
+            let mut timeout = machine.poll_timeout();
+            let mut datagrams = Vec::new();
+            let mut received = Vec::new();
+            for (peer, session) in &mut sessions {
+                let next = self.poll(*peer, session, &mut datagrams, &mut received);
+                timeout = Some(timeout.map_or(next, |timeout| timeout.min(next)));
+            }
+            for (to, datagram) in datagrams {
+                for (to, datagram) in self.to_device.pass(to, &datagram) {
+                    socket.send_to(&datagram, to).await.unwrap();
+                }
+            }
+            if !received.is_empty() {
+                for (from, datagram) in received {
+                    machine.receive(from, &datagram);
+                }
+                continue;
+            }
+
+            let timer = Timer::at(timeout.map_or(Instant::MAX, instant));
+            match select3(socket.recv_from(&mut buffer), timer, self.order.wait()).await {
+                Either3::First(received) => {
+                    let (length, from) = received.unwrap();
+                    let arrived = self.to_server.pass(from.endpoint, &buffer[..length]);
+                    for (from, datagram) in arrived {
+                        // Another handshake from the same port. Its random is another.
+                        if let Some(random) = random_of_new(&datagram)
+                            && randoms.insert(from, random.to_vec()).as_deref() != Some(random)
+                        {
+                            sessions.remove(&from);
+                        }
+                        let session = sessions
+                            .entry(from)
+                            .or_insert_with(|| Dtls::new_12_psk(Arc::clone(&config), at_now()));
+                        let _ = session.handle_timeout(at_now());
+                        if session.handle_packet(&datagram).is_err() {
+                            sessions.remove(&from);
+                        } else {
+                            // What it gives before the next datagram.
+                            let (mut datagrams, mut received) = (Vec::new(), Vec::new());
+                            self.poll(from, session, &mut datagrams, &mut received);
+                            for (to, datagram) in datagrams {
+                                for (to, datagram) in self.to_device.pass(to, &datagram) {
+                                    socket.send_to(&datagram, to).await.unwrap();
+                                }
+                            }
+                            for (from, datagram) in received {
+                                machine.receive(from, &datagram);
+                            }
+                        }
+                    }
+                }
+                Either3::Second(()) => {
+                    sessions.retain(|_, session| session.handle_timeout(at_now()).is_ok());
+                }
+                Either3::Third(Order::Forget) => sessions.clear(),
+                Either3::Third(Order::Close) => {
+                    for session in sessions.values_mut() {
+                        session.close().unwrap();
+                    }
+                }
+                Either3::Third(Order::Forge(datagram)) => {
+                    for peer in sessions.keys() {
+                        socket.send_to(&datagram, *peer).await.unwrap();
+                    }
+                }
+                Either3::Third(Order::Go) => {}
+            }
+            machine.handle_timeout();
+        }
+    }
+
+    fn poll(
+        &self,
+        peer: IpEndpoint,
+        session: &mut Dtls,
+        datagrams: &mut Vec<(IpEndpoint, Vec<u8>)>,
+        received: &mut Vec<(IpEndpoint, Vec<u8>)>,
+    ) -> Duration {
+        let mut buffer = [0; 2048];
+        loop {
+            match session.poll_output(&mut buffer) {
+                Output::Packet(datagram) => datagrams.push((peer, datagram.to_vec())),
+                Output::ApplicationData(data) => received.push((peer, data.to_vec())),
+                Output::Connected => self.connected.borrow_mut().push(peer),
+                Output::CloseNotify => self.closed.borrow_mut().push(peer),
+                Output::Timeout(at) => return Duration::from_nanos(at.as_nanos()),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The random of a ClientHello without encryption that is the first message of a handshake (RFC 6347,
+/// sections 4.1 and 4.2.2).
+fn random_of_new(datagram: &[u8]) -> Option<&[u8]> {
+    let is_new = datagram.first() == Some(&22)
+        && datagram.get(3..5) == Some(&[0, 0])
+        && datagram.get(13) == Some(&1)
+        && datagram.get(17..19) == Some(&[0, 0]);
+    datagram.get(27..59).filter(|_| is_new)
+}
+
+fn at_now() -> dimpl::Instant {
+    dimpl::Instant::from_nanos(now().as_nanos().try_into().unwrap())
+}
