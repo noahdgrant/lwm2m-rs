@@ -3,6 +3,7 @@
 #![cfg(target_os = "linux")]
 
 mod bootstrap;
+mod connectivity;
 mod dtls;
 mod firmware;
 mod json_1_0;

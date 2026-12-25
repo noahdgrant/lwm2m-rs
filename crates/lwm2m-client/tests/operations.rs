@@ -5,13 +5,17 @@ use std::{collections::BTreeMap, time::Duration};
 use lwm2m_client::{
     Answer, CanWrite, Client, Config, Contents, Definition, Error, Event, Object, Objects, Request,
     Resource, Ticket, Values,
-    objects::{Device, Server},
+    objects::{
+        ConnectivityMonitoring, ConnectivityStatistics, Device, Location, NetworkBearer, Position,
+        Server,
+    },
 };
 use lwm2m_core::{
     arguments::Arguments,
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{DataFormat, DecodeOptions, Node, Value, ValueType},
     links::Version,
+    observe::{self, Action},
     path::Path,
     registration::{ProtocolVersion, Register},
 };
@@ -342,6 +346,20 @@ impl<O: Objects> Peer<O> {
         }
         let datagram = response.to_bytes().unwrap();
         self.client.receive(&datagram, &mut self.objects, NOW);
+    }
+
+    /// What the notification says that is sent now, which the server acknowledges.
+    fn notified(&mut self) -> String {
+        let notification = self.sent().expect("a notification");
+        assert!(observe::sequence(&notification).is_some());
+        let mut acknowledgement = Packet::new();
+        let header = &mut acknowledgement.header;
+        header.set_type(MessageType::Acknowledgement);
+        header.code = MessageClass::Empty;
+        header.message_id = notification.header.message_id;
+        let datagram = acknowledgement.to_bytes().unwrap();
+        self.client.receive(&datagram, &mut self.objects, NOW);
+        text(&notification).into()
     }
 
     fn give(&mut self, mut request: Packet) -> u16 {
@@ -2000,6 +2018,191 @@ fn the_device_object_refuses_text_that_is_too_long_to_keep() {
         assert_eq!(peer.put("/3/0", JSON, &values), "4.00", "{uri}");
         assert_eq!(text(&peer.get(uri)), longest, "{uri}");
     }
+}
+
+/// A device that has all of the network and location objects.
+fn everywhere() -> (
+    Server,
+    ConnectivityMonitoring,
+    Location,
+    ConnectivityStatistics,
+) {
+    let mut network = ConnectivityMonitoring::new(NetworkBearer::NbIot, -97);
+    network.available_bearers = vec![NetworkBearer::NbIot, NetworkBearer::Ieee802154];
+    network.link_quality = Some(-11);
+    network.ip_addresses = vec!["192.0.2.17".into(), "2001:db8::17".into()];
+    network.router_ip_addresses = vec!["192.0.2.1".into()];
+    network.link_utilization = Some(30);
+    network.access_points = vec!["iot.example".into()];
+    network.cell_id = Some(268_435_455);
+    network.network_code = Some(1);
+    network.country_code = Some(262);
+    network.signal_snr = Some(-3);
+    network.location_area = Some(65_535);
+    let mut position = Position::new(-33.8568, 151.2153, 1_800_000_000);
+    position.altitude = Some(4.5);
+    position.radius = Some(12.0);
+    position.velocity = Some(vec![0, 90, 0, 5]);
+    position.speed = Some(1.5);
+    let mut location = Location::default();
+    location.position = Some(position);
+    let mut statistics = ConnectivityStatistics::default();
+    statistics.sms_sent = Some(1);
+    statistics.sms_received = Some(2);
+    statistics.data_sent = Some(3);
+    statistics.data_received = Some(u32::MAX);
+    statistics.max_message_size = Some(1280);
+    statistics.average_message_size = Some(90);
+    (Server::new(1, 300), network, location, statistics)
+}
+
+/// The operations and types are those of LwM2M Core 1.1, appendix E.5, E.7 and E.8.
+#[test]
+fn a_server_reads_the_network_and_the_location_and_cannot_change_them() {
+    let mut peer = Peer::new(everywhere());
+    let values = [
+        ("/4/0/0", "7"),
+        ("/4/0/1/0", "7"),
+        ("/4/0/1/1", "23"),
+        ("/4/0/2", "-97"),
+        ("/4/0/3", "-11"),
+        ("/4/0/4/0", "192.0.2.17"),
+        ("/4/0/4/1", "2001:db8::17"),
+        ("/4/0/5/0", "192.0.2.1"),
+        ("/4/0/6", "30"),
+        ("/4/0/7/0", "iot.example"),
+        ("/4/0/8", "268435455"),
+        ("/4/0/9", "1"),
+        ("/4/0/10", "262"),
+        ("/4/0/11", "-3"),
+        ("/4/0/12", "65535"),
+        ("/6/0/0", "-33.8568"),
+        ("/6/0/1", "151.2153"),
+        ("/6/0/2", "4.5"),
+        ("/6/0/3", "12"),
+        ("/6/0/5", "1800000000"),
+        ("/6/0/6", "1.5"),
+        ("/7/0/0", "1"),
+        ("/7/0/1", "2"),
+        ("/7/0/2", "3"),
+        ("/7/0/3", "4294967295"),
+        ("/7/0/4", "1280"),
+        ("/7/0/5", "90"),
+    ];
+    for (uri, value) in values {
+        assert_eq!(text(&peer.get(uri)), value, "{uri}");
+        assert_eq!(peer.put(uri, TEXT, value), "4.05", "{uri}");
+        assert_eq!(peer.execute(uri, ""), "4.05", "{uri}");
+    }
+    assert_eq!(peer.get_as("/6/0/4", OPAQUE).payload, [0, 90, 0, 5]);
+    assert_eq!(peer.put("/6/0/4", OPAQUE, [1]), "4.05");
+    for uri in ["/4", "/6", "/7"] {
+        let delete = request(RequestType::Delete, &format!("{uri}/0"));
+        assert_eq!(code(&peer.ask(delete)), "4.05", "{uri}");
+    }
+}
+
+#[test]
+fn a_server_sees_of_the_network_what_the_device_knows() {
+    let network = ConnectivityMonitoring::new(NetworkBearer::Ethernet, 0);
+    let statistics = ConnectivityStatistics::default();
+    let mut peer = Peer::new((Server::new(1, 300), network, statistics));
+    // The mandatory ones are always there.
+    assert_eq!(
+        peer.discover("/4"),
+        "</4>;ver=1.2,</4/0>,</4/0/0>,</4/0/1>;dim=1,</4/0/2>,</4/0/4>;dim=0"
+    );
+    assert_eq!(text(&peer.get("/4/0/1/0")), "41");
+    let read = peer.get_as("/4/0", JSON);
+    assert_eq!(
+        text(&read),
+        r#"[{"bn":"/4/0/","n":"0","v":41},{"n":"1/0","v":41},{"n":"2","v":0}]"#
+    );
+    assert_eq!(code(&peer.get("/4/0/4")), "2.05");
+    assert_eq!(code(&peer.get("/4/0/8")), "4.04");
+    assert_eq!(
+        peer.discover("/7"),
+        "</7>,</7/0>,</7/0/6>,</7/0/7>,</7/0/8>"
+    );
+}
+
+#[test]
+fn a_server_starts_and_stops_the_statistics() {
+    let mut statistics = ConnectivityStatistics::default();
+    statistics.data_sent = Some(70);
+    statistics.data_received = Some(80);
+    let mut peer = Peer::new((Server::new(1, 300), statistics));
+    assert_eq!(text(&peer.get("/7/0/8")), "0");
+    assert_eq!(peer.put("/7/0/8", TEXT, "3600"), "2.04");
+    assert_eq!(peer.objects.1.collection_period, 3600);
+    for refused in ["-1", "4294967296"] {
+        assert_eq!(peer.put("/7/0/8", TEXT, refused), "4.00", "{refused}");
+        let values = format!(r#"[{{"n":"/7/0/8","v":{refused}}}]"#);
+        assert_eq!(peer.post("/7/0", JSON, &values), "4.00", "{refused}");
+        assert_eq!(peer.put("/7/0", JSON, &values), "4.00", "{refused}");
+    }
+    assert_eq!(peer.objects.1.collection_period, 3600);
+
+    peer.events();
+    assert_eq!(peer.execute("/7/0/7", ""), "2.04");
+    assert_eq!(
+        peer.events(),
+        [Event::Executed(ConnectivityStatistics::STOP)]
+    );
+    assert_eq!(text(&peer.get("/7/0/2")), "70");
+    assert_eq!(peer.execute("/7/0/6", ""), "2.04");
+    assert_eq!(
+        peer.events(),
+        [Event::Executed(ConnectivityStatistics::START)]
+    );
+    assert_eq!(text(&peer.get("/7/0/2")), "0");
+    assert_eq!(text(&peer.get("/7/0/3")), "0");
+    // What the device does not count it does not have after a start either.
+    assert_eq!(code(&peer.get("/7/0/0")), "4.04");
+    assert_eq!(text(&peer.get("/7/0/8")), "3600");
+    assert_eq!(code(&peer.get("/7/0/6")), "4.05");
+}
+
+#[test]
+fn a_server_that_observes_the_network_is_told_of_a_change() {
+    let mut peer = Peer::new(everywhere());
+    for uri in ["/4/0/2", "/6/0/0", "/7/0/2"] {
+        let mut observed = request(RequestType::Get, uri);
+        observe::set_action(&mut observed, Action::Register);
+        assert_eq!(code(&peer.ask(observed)), "2.05", "{uri}");
+    }
+    peer.objects.1.signal_strength = -101;
+    peer.objects.2.position = Some(Position::new(1.25, 2.5, 1_800_000_060));
+    for (path, value) in [
+        (ConnectivityMonitoring::PATH, "-101"),
+        (Location::PATH, "1.25"),
+    ] {
+        (peer.client).values_changed(path, &mut peer.objects, NOW);
+        assert_eq!(peer.notified(), value);
+        assert_eq!(peer.sent(), None);
+    }
+    // A start is a change that the client knows of.
+    assert_eq!(peer.execute("/7/0/6", ""), "2.04");
+    assert_eq!(peer.notified(), "0");
+}
+
+#[test]
+fn a_server_learns_of_the_location_when_the_device_knows_it() {
+    let mut peer = Peer::new((Server::new(1, 300), Location::default()));
+    assert_eq!(peer.discover("/6"), "</6>");
+    assert_eq!(code(&peer.get("/6/0/0")), "4.04");
+    let mut observed = request(RequestType::Get, "/6");
+    observe::set_action(&mut observed, Action::Register);
+    observed.add_option(CoapOption::Accept, number(JSON));
+    assert_eq!(code(&peer.ask(observed)), "2.05");
+
+    peer.objects.1.position = Some(Position::new(1.5, 2.5, 60));
+    peer.client.objects_changed(&mut peer.objects, NOW);
+    let update = peer.sent().expect("an Update");
+    assert!(text(&update).ends_with(",</6/0>"), "{update:?}");
+    peer.accept(&update, ResponseType::Changed);
+    let values = r#"[{"bn":"/6/","n":"0/0","v":1.5},{"n":"0/1","v":2.5},{"n":"0/5","v":60}]"#;
+    assert_eq!(peer.notified(), values);
 }
 
 #[test]

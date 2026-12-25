@@ -1,10 +1,20 @@
-//! The objects every device has, ready made (LwM2M Core 1.1, appendix E).
+//! The objects every device has, and those about its network and where it is, ready made (LwM2M
+//! Core 1.1, appendix E).
+//!
+//! A device has the ones that it is given, and the others take no flash.
 //!
 //! An application that needs more of them than this can have its own in their place.
+
+mod connectivity;
+mod location;
 
 use alloc::{borrow::ToOwned, collections::BTreeMap, string::String, vec::Vec};
 use core::ops::RangeInclusive;
 
+pub use self::{
+    connectivity::{ConnectivityMonitoring, ConnectivityStatistics, NetworkBearer},
+    location::{Location, Position},
+};
 pub use lwm2m_core::bootstrap::Credentials;
 use lwm2m_core::{
     arguments::Arguments,
