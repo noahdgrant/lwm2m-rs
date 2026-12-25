@@ -1,12 +1,12 @@
 //! What Leshan's server asks of our client, through its REST API.
 
 use lwm2m_client::{
-    Contents, Values,
+    Contents, Event, Values,
     objects::{Device as DeviceObject, Server as ServerObject},
 };
 use lwm2m_core::{data::Value, registration::Register};
-use lwm2m_interop::{LeshanServer, Network};
-use lwm2m_tokio::{Client, UdpConnector};
+use lwm2m_interop::{LeshanServer, Network, soon};
+use lwm2m_tokio::{Client, ClientEvent, UdpConnector};
 use serde_json::{Value as Json, json};
 
 use crate::{
@@ -34,8 +34,14 @@ impl Device {
         let objects = (ServerObject::new(1, 300), DeviceObject::default(), object);
         let connector = UdpConnector::new("127.0.0.1:5683").unwrap();
         let (client, driver) = Client::new(connector, Register::new(NAME, 300), objects).unwrap();
+        let mut events = client.events().unwrap();
         tokio::spawn(driver.run());
         client.register().await.unwrap();
+        // Our client does not answer requests before it has read Leshan's answer.
+        match soon("our client to register", events.recv()).await {
+            Ok(ClientEvent::Client(Event::Registered)) => {}
+            other => panic!("{other:?}"),
+        }
         leshan.event("REGISTRATION", NAME).await;
         Self { leshan, client }
     }
@@ -79,14 +85,17 @@ impl Device {
 
     /// Waits for Leshan to be told whether there is this instance of the test object.
     async fn instance_listed(&mut self, instance: u16, listed: bool) {
-        loop {
-            let event = self.leshan.event("UPDATED", NAME).await;
-            let instances = &event["registration"]["availableInstances"][test::ID.to_string()];
-            let instances = instances.as_array().expect("it has instances");
-            if instances.contains(&json!(instance)) == listed {
-                return;
+        soon("an Update with the instances", async {
+            loop {
+                let event = self.leshan.event("UPDATED", NAME).await;
+                let instances = &event["registration"]["availableInstances"][test::ID.to_string()];
+                let instances = instances.as_array().expect("it has instances");
+                if instances.contains(&json!(instance)) == listed {
+                    return;
+                }
             }
-        }
+        })
+        .await;
     }
 }
 

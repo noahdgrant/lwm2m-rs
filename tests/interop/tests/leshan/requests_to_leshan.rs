@@ -47,8 +47,10 @@ impl Device {
     async fn start() -> Self {
         let network = Network::new();
         let (server, mut events) = our_server("127.0.0.1").await;
-        let leshan = LeshanClient::start(&network, "coap://127.0.0.1:5683", NAME, &[]);
+        let mut leshan = LeshanClient::start(&network, "coap://127.0.0.1:5683", NAME, &[]);
         registered(&server, &mut events).await;
+        // Leshan sends no Update for what is created before it has read our answer.
+        leshan.wait_for_log("Registered with location").await;
         Self {
             server,
             events,
@@ -125,14 +127,18 @@ impl Device {
 
     /// Waits for the Update that says whether there is this instance of the test object.
     async fn instance_listed(&mut self, instance: u16, listed: bool) {
-        loop {
-            let event = next(&mut self.events).await;
-            assert!(matches!(event, Event::Updated(_)), "{event:?}");
-            let device = self.server.by_endpoint(NAME).await.unwrap().unwrap();
-            if lists(&device, instance) == listed {
-                return;
+        // Leshan also sends an Update every 53 seconds, so each event alone does not end the wait.
+        soon("an Update with the instances", async {
+            loop {
+                let event = next(&mut self.events).await;
+                assert!(matches!(event, Event::Updated(_)), "{event:?}");
+                let device = self.server.by_endpoint(NAME).await.unwrap().unwrap();
+                if lists(&device, instance) == listed {
+                    return;
+                }
             }
-        }
+        })
+        .await;
     }
 }
 
