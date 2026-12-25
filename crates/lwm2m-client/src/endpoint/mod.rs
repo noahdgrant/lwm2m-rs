@@ -15,7 +15,11 @@
 //!   [`start`](Endpoint::start).
 //! - It bootstraps when a server has failed whose Bootstrap on Registration Failure (16) is not
 //!   false, and when all have, whatever that says. A server has failed when all attempts have
-//!   ([`Retry::sequence_count`]).
+//!   ([`Retry::sequence_count`]). LwM2M 1.0 does not have that resource: by it a device bootstraps
+//!   when it can register with none of its servers (LwM2M Core 1.0.2, section 5.2.4). The endpoint
+//!   does not look at the version, and takes a resource that is not there as true. For a device that
+//!   speaks 1.0, set [`bootstrap_on_failure`](crate::objects::ServerInstance::bootstrap_on_failure)
+//!   of all servers to false, also after each bootstrap.
 //! - Such a server also makes it bootstrap when it refuses a Register with a code of class 4 (table
 //!   E.2-2), and not only once all attempts have failed. 4.08 and 4.29 do not count, which say that
 //!   the server cannot do it now.
@@ -31,12 +35,14 @@
 //!   has been registered with for an hour without a break, or has got another account by other means,
 //!   such as a bootstrap that a server has triggered. That another server is registered with does
 //!   not count, nor does the same account written once more. When such a bootstrap itself takes the
-//!   account away, the wait is short again after two days. If there is no more reason to bootstrap by the time, it does not. If
-//!   the bootstrap failed, the reason stays.
+//!   account away, the wait is short again after two days. If there is no more reason to bootstrap
+//!   by the time, it does not. If the bootstrap failed, the reason stays.
 //! - What a server triggers does not wait for that. It waits for a minute after the last bootstrap
 //!   that this server has triggered has ended, and that doubles up to an hour. It is a minute again
 //!   once the server has not triggered any for a day. A server that is new in the place of
 //!   another waits as that one would.
+//! - It counts these waits in memory only, so they begin anew when the device restarts. See
+//!   [`Config::bootstrap_pause`] for what that means for the flash.
 //! - The attempts to register with a server are at least a second apart, also when the resources
 //!   (18 and 19) say 0.
 //! - When a bootstrap is done, all goes on as before with the servers whose accounts are the same:
@@ -195,6 +201,12 @@ pub struct Config {
     /// saves its flash. A device whose bootstrap server does not know it yet may so wait for a day.
     /// Have it call [`Endpoint::start`] or [`Endpoint::bootstrap`] when it is commissioned, which do
     /// not wait.
+    ///
+    /// The endpoint does not know of a bootstrap from before the device restarted. One that resets
+    /// again and again, or loses its memory when it sleeps, may bootstrap and write its flash once
+    /// after each start, for as long as one of its servers fails. The same goes for the waits after
+    /// what a server triggers. If that can happen, have the application count what it stores, and
+    /// not start the endpoint at once when it is too often.
     pub bootstrap_pause: Duration,
     /// How long after a server has failed it all begins again for that server, unless a bootstrap
     /// changes its account. The default is a day, and less counts as one. No server is tried sooner
