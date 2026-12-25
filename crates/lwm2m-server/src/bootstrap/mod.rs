@@ -469,12 +469,23 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         }
     }
 
+    /// Ends the session at an address, if there is one, because its client starts over.
+    fn abandon(&mut self, address: &A) {
+        if let Some(session) = self.end(address) {
+            self.events.push_back(Event::Abandoned {
+                address: address.clone(),
+                endpoint: session.endpoint,
+            });
+        }
+    }
+
     /// Takes a Bootstrap-Request (LwM2M Core 1.1, section 6.1.7.1).
     fn handle_bootstrap(&mut self, address: &A, packet: &Packet, now: Duration) {
         let (endpoint, encoded) = match self.configuration(address, packet) {
             Ok(accepted) => accepted,
             Err(refused) => return self.respond(address, packet, refused),
         };
+        self.abandon(address);
         let steps = match encoded {
             Ok(steps) => steps,
             Err((step, error)) => {
@@ -494,13 +505,8 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             }
         };
         let elsewhere = self.sessions.get(&endpoint).cloned();
-        for former in [Some(address), elsewhere.as_ref()].into_iter().flatten() {
-            if let Some(session) = self.end(former) {
-                self.events.push_back(Event::Abandoned {
-                    address: former.clone(),
-                    endpoint: session.endpoint,
-                });
-            }
+        if let Some(former) = &elsewhere {
+            self.abandon(former);
         }
         self.respond(address, packet, response(ResponseType::Changed));
         self.events.push_back(Event::Started {
