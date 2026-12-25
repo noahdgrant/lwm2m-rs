@@ -471,7 +471,15 @@ fn a_device_that_does_not_acknowledge_is_asleep() {
 
 #[test]
 fn a_device_that_stops_during_a_large_first_value_is_asleep() {
-    let (mut server, mut device, id) = registered();
+    // The time counts from when the first block was asked for. The next is asked for a second later,
+    // and for as long as `AWAKE` at most.
+    let mut config = Config::default();
+    config.awake_time = AWAKE + seconds(2);
+    let awake_until = START + config.awake_time;
+    let mut server = server_with(config);
+    let mut device = Device::new(1);
+    let id = device.register(&mut server, V1_1, OBJECTS);
+    events(&mut server);
     let observe = Observe::new(BATTERY).with_timeout(seconds(500));
     let observation = server.observe(&id, &observe, START).unwrap();
     let request = device.asked(&mut server, START);
@@ -514,8 +522,8 @@ fn a_device_that_stops_during_a_large_first_value_is_asleep() {
     };
     assert_eq!((*failed, *asleep), (observation, id));
     assert_eq!(result, &Err(RequestError::TimedOut));
-    // Before the time from the first block on is over, which can be all but used up by then.
-    assert!(now < START + seconds(1) + AWAKE);
+    // It is not that the time is over.
+    assert!(now < awake_until);
 
     assert_eq!(update(&mut server, &mut device, id, MORNING), ["3/0/1"]);
     assert_eq!(ended(&events(&mut server)), [(waiting, None)]);
