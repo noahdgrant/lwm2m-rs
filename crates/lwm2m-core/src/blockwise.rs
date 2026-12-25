@@ -19,6 +19,9 @@
 //! FETCH that observes has no such care: its large notifications can be mixed with the response to
 //! another, unless the blocks have an ETag option.
 
+#[cfg(feature = "pieces")]
+mod pieces;
+
 use alloc::{
     collections::{LinkedList, VecDeque},
     vec::Vec,
@@ -34,6 +37,28 @@ use crate::{
     exchange::{self, Exchanges, SendError},
     observe::{self, Action, Order},
 };
+
+/// What to do with a request that comes in blocks.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Body {
+    /// Put it together, up to this many bytes, and hand it over as an [`Event::Request`].
+    Whole(usize),
+    /// Hand over each block as an [`Event::Piece`].
+    #[cfg(feature = "pieces")]
+    Pieces,
+}
+
+impl Body {
+    /// The most that is put together. One that is whole in its first block is never too large.
+    fn limit(self) -> usize {
+        match self {
+            Self::Whole(limit) => limit,
+            #[cfg(feature = "pieces")]
+            Self::Pieces => usize::MAX,
+        }
+    }
+}
 
 /// The size of a block (RFC 7959, section 2.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -154,6 +179,28 @@ pub enum Event {
     /// The peer has asked for the last block of a large response or notification, with this token,
     /// and is sent it. Nothing tells whether that block arrives: a peer that misses it asks again.
     Fetched(Vec<u8>),
+    /// A block of a request that is not put together. Answer it with [`Transfers::respond`], with
+    /// 2.31 (Continue) if there are more, as the peer sends the next one only then. An error ends
+    /// the request.
+    #[cfg(feature = "pieces")]
+    #[doc(hidden)]
+    Piece {
+        /// Which request it is of. The first block has a new one.
+        transfer: u32,
+        /// Where the block starts.
+        offset: usize,
+        /// Whether it is not the last.
+        more: bool,
+        /// How large the whole is, if the peer says so.
+        size: Option<usize>,
+        /// The request, with the block as its payload.
+        request: Packet,
+    },
+    /// No more comes of a request in pieces, and its last block was not answered with success: the
+    /// peer began again, or did not go on, or a piece was answered with an error.
+    #[cfg(feature = "pieces")]
+    #[doc(hidden)]
+    PiecesEnded(u32),
 }
 
 /// Why a transfer cannot go on.
@@ -678,6 +725,11 @@ pub struct Transfers {
     /// The requests that end an observation, with their message IDs, until the peer has them.
     cancels: Vec<Cancel>,
     uploads: Vec<Upload>,
+    /// The requests that are handed over in pieces.
+    #[cfg(feature = "pieces")]
+    streams: Vec<pieces::Stream>,
+    #[cfg(feature = "pieces")]
+    next_stream: u32,
     /// The one longest without use first.
     kept: VecDeque<Kept>,
     /// The oldest first.
@@ -704,6 +756,10 @@ impl Transfers {
             observations: Vec::new(),
             cancels: Vec::new(),
             uploads: Vec::new(),
+            #[cfg(feature = "pieces")]
+            streams: Vec::new(),
+            #[cfg(feature = "pieces")]
+            next_stream: 0,
             kept: VecDeque::new(),
             asked: VecDeque::new(),
             hidden: VecDeque::new(),
@@ -798,6 +854,8 @@ impl Transfers {
         request: &Packet,
         response: Packet,
     ) -> Result<Option<u16>, SendError> {
+        #[cfg(feature = "pieces")]
+        self.answer_piece(request, succeeded(&response));
         let asked = self.asked(request);
         let (key, block1, block2) = match asked.and_then(|index| self.asked.get(index)) {
             Some(asked) => (asked.key.clone(), asked.block1, asked.block2),
@@ -919,6 +977,10 @@ impl Transfers {
         let Some(asked) = index.and_then(|index| self.asked.remove(index)) else {
             return;
         };
+        #[cfg(feature = "pieces")]
+        if self.ignore_piece(request) {
+            return;
+        }
         let restarted = self.uploads.iter().any(|upload| upload.key == asked.key);
         if asked.offset > 0 && !restarted && self.uploads.len() < self.params.max_transfers {
             let mut request = request.clone();
@@ -1023,9 +1085,22 @@ impl Transfers {
         now: Duration,
         limit: impl Fn(&Packet) -> usize,
     ) -> bool {
+        self.receive_as(datagram, now, |request| Body::Whole(limit(request)))
+    }
+
+    /// Takes a datagram from the peer, as [`receive`](Self::receive) does. `body` says what to do
+    /// with a request that comes in blocks, from any one of its messages. It is not asked again
+    /// about one that is handed over in pieces.
+    #[doc(hidden)]
+    pub fn receive_as(
+        &mut self,
+        datagram: &[u8],
+        now: Duration,
+        mut body: impl FnMut(&Packet) -> Body,
+    ) -> bool {
         self.drop_idle(now);
         let answers = self.exchanges.receive(datagram, now);
-        self.take_events(now, &limit);
+        self.take_events(now, &mut body);
         self.send_due();
         answers
     }
@@ -1034,7 +1109,7 @@ impl Transfers {
     /// transfers the peer does not go on with.
     pub fn handle_timeout(&mut self, now: Duration) {
         self.exchanges.handle_timeout(now);
-        self.take_events(now, &|_| usize::MAX);
+        self.take_events(now, &mut |_| Body::Whole(usize::MAX));
         self.drop_idle(now);
         let (idle, requests) = core::mem::take(&mut self.requests)
             .into_iter()
@@ -1058,6 +1133,8 @@ impl Transfers {
         let uploads = self.uploads.iter().filter_map(|upload| upload.expires);
         let kept = self.kept.iter().filter_map(|kept| kept.expires);
         let requests = self.requests.iter().filter_map(|request| request.expires);
+        #[cfg(feature = "pieces")]
+        let uploads = uploads.chain(self.streams.iter().filter_map(|stream| stream.expires));
         uploads
             .chain(kept)
             .chain(requests)
@@ -1074,6 +1151,10 @@ impl Transfers {
         }
         for upload in &mut self.uploads {
             upload.expires.get_or_insert(expires);
+        }
+        #[cfg(feature = "pieces")]
+        for stream in &mut self.streams {
+            stream.expires.get_or_insert(expires);
         }
         for request in &mut self.requests {
             // A confirmable message is timed by its retransmissions until it is acknowledged.
@@ -1220,15 +1301,14 @@ impl Transfers {
         let live = |expires: Option<Duration>| expires.is_none_or(|expires| expires > now);
         self.uploads.retain(|upload| live(upload.expires));
         self.kept.retain(|kept| live(kept.expires));
+        #[cfg(feature = "pieces")]
+        self.end_idle_streams(now);
     }
 
-    fn take_events(&mut self, now: Duration, limit: &dyn Fn(&Packet) -> usize) {
+    fn take_events(&mut self, now: Duration, body: &mut dyn FnMut(&Packet) -> Body) {
         while let Some(event) = self.exchanges.poll_event() {
             match event {
-                exchange::Event::Request(packet) => {
-                    let limit = limit(&packet).min(self.params.max_request_body);
-                    self.receive_request(packet, limit, now);
-                }
+                exchange::Event::Request(packet) => self.receive_request(packet, body, now),
                 exchange::Event::Response(packet) => self.receive_response(packet, now),
                 exchange::Event::Notification(packet) => self.receive_notification(packet, now),
                 exchange::Event::Acknowledged(id) => self.receive_acknowledgement(id, now),
@@ -1456,7 +1536,12 @@ impl Transfers {
         }
     }
 
-    fn receive_request(&mut self, packet: Packet, limit: usize, now: Duration) {
+    fn receive_request(
+        &mut self,
+        packet: Packet,
+        body: &mut dyn FnMut(&Packet) -> Body,
+        now: Duration,
+    ) {
         let blocks = Block::read(&packet, CoapOption::Block1)
             .and_then(|block1| Ok((block1, Block::read(&packet, CoapOption::Block2)?)));
         let (block1, block2) = match blocks {
@@ -1472,14 +1557,28 @@ impl Transfers {
         };
         let later = block2.filter(|block| block.num > 0);
         let key = Key::of(&packet);
-        let offset = block1.map_or(0, Block::offset);
         let mut packet = match (block1, later) {
             (None, None) => packet,
             (Some(_), Some(_)) => return self.reply(&packet, bare(ResponseType::BadRequest)),
-            (Some(block), None) => match self.receive_upload(packet, block, limit, now) {
-                Some(packet) => packet,
-                None => return,
-            },
+            (Some(block), None) => {
+                #[cfg(feature = "pieces")]
+                if block.num == 0 {
+                    // It starts again (RFC 7959, section 2.5).
+                    self.end_stream_like(&packet);
+                } else if self.has_stream(&packet) {
+                    return self.receive_piece(packet, block, now);
+                }
+                let body = body(&packet);
+                #[cfg(feature = "pieces")]
+                if body == Body::Pieces && (block.num > 0 || block.more) {
+                    return self.receive_piece(packet, block, now);
+                }
+                let limit = body.limit().min(self.params.max_request_body);
+                match self.receive_upload(packet, block, limit, now) {
+                    Some(packet) => packet,
+                    None => return,
+                }
+            }
             (None, Some(block)) => {
                 if let Some(message) = self.next_kept(&packet, block, now) {
                     return self.reply(&packet, message);
@@ -1493,22 +1592,10 @@ impl Transfers {
                 packet
             }
         };
-        let (id, token) = (packet.header.message_id, packet.get_token().to_vec());
-        // Of an earlier request, never answered.
-        self.asked
-            .retain(|asked| asked.id != id || asked.token != token);
         if block1.is_some() || block2.is_some() || !key.tag.is_empty() {
-            if self.asked.len() >= self.params.exchange.max_outstanding {
-                self.asked.pop_front();
-            }
-            self.asked.push_back(Asked {
-                id,
-                token,
-                key,
-                offset,
-                block1: block1.map(|block| self.limited(block)),
-                block2,
-            });
+            self.remember_asked(&packet, key, block1, block2);
+        } else {
+            self.forget_asked(&packet);
         }
         if later.is_some() {
             // It is for a block, which cannot be observed (RFC 7959, section 2.6).
@@ -1518,6 +1605,35 @@ impl Transfers {
         let mut request = without(&packet, &OF_REQUEST_BLOCKS);
         request.payload = body;
         self.events.push_back(Event::Request(request));
+    }
+
+    /// Notes what the response to a request depends on.
+    fn remember_asked(
+        &mut self,
+        request: &Packet,
+        key: Key,
+        block1: Option<Block>,
+        block2: Option<Block>,
+    ) {
+        self.forget_asked(request);
+        if self.asked.len() >= self.params.exchange.max_outstanding {
+            self.asked.pop_front();
+        }
+        self.asked.push_back(Asked {
+            id: request.header.message_id,
+            token: request.get_token().to_vec(),
+            key,
+            offset: block1.map_or(0, Block::offset),
+            block1: block1.map(|block| self.limited(block)),
+            block2,
+        });
+    }
+
+    /// Drops what is left of an earlier request with the same ID and token, never answered.
+    fn forget_asked(&mut self, request: &Packet) {
+        let (id, token) = (request.header.message_id, request.get_token());
+        self.asked
+            .retain(|asked| asked.id != id || asked.token != token);
     }
 
     /// The Block1 option that answers one received: with the size wanted for the next blocks.
@@ -1569,7 +1685,10 @@ impl Transfers {
             self.reply(&packet, refusal);
             return None;
         }
-        if block.more && self.uploads.len() >= self.params.max_transfers {
+        let held = self.uploads.len();
+        #[cfg(feature = "pieces")]
+        let held = held + self.streams.len();
+        if block.more && held >= self.params.max_transfers {
             // No Size1 option: it is not the size that is too large.
             self.reply(&packet, bare(ResponseType::RequestEntityTooLarge));
             return None;

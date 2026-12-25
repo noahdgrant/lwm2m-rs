@@ -14,6 +14,11 @@ include.workspace = true
 [package.metadata.docs.rs]
 all-features = true
 
+[features]
+# The Firmware Update object, and objects that take a large value piece by piece. Without it a device
+# has none of that in its flash.
+firmware-update = ["lwm2m-core/pieces"]
+
 [dependencies]
 lwm2m-core.workspace = true
 

@@ -219,16 +219,18 @@ For a microcontroller there are examples for a [DWM3001CDK](https://github.com/n
 | Text, opaque, CBOR, TLV, SenML JSON and SenML CBOR | Yes | Yes |
 | The JSON of LwM2M 1.0 | Yes | Yes |
 | Block-wise transfers | Yes | Yes |
+| Firmware Update object, by push and pull | Yes, with the feature `firmware-update` | As any other object |
 | UDP over IPv4 and IPv6 | Yes | Yes |
 | DTLS 1.2 with pre-shared keys | Yes | Yes |
 | On a microcontroller with Embassy | Yes, with bootstrap and several servers, over UDP | No |
 
-The client comes with the Security, Server and Device objects. You write the others, as in the example above. A device with several servers, or a bootstrap server, uses the `Endpoint` of `lwm2m-tokio` or of `lwm2m-embassy`: it registers with each in the order that the specification sets, and bootstraps when it has none, when registration fails, or when a server asks for it. Bootstraps that do not help are less and less often, down to one a day, also while another server is registered with. A server that all attempts have failed with is tried again after a day, where the specification has the device give up on it. That can be turned off. What a bootstrap changes is stored by the application first, and only then does the device have it and is the bootstrap server told. An application can also run a client for each by itself.
+The client comes with the Security, Server and Device objects, and Firmware Update. You write the others, as in the example above. With [Firmware Update](https://docs.rs/lwm2m-client/latest/lwm2m_client/firmware/index.html) a package goes piece by piece to your code, which stores and installs it, such as with `embassy-boot` or in a file, and the package is never in memory as a whole. **Your code has to check its signature.** A device with several servers, or a bootstrap server, uses the `Endpoint` of `lwm2m-tokio` or of `lwm2m-embassy`: it registers with each in the order that the specification sets, and bootstraps when it has none, when registration fails, or when a server asks for it. Bootstraps that do not help are less and less often, down to one a day, also while another server is registered with. A server that all attempts have failed with is tried again after a day, where the specification has the device give up on it. That can be turned off. What a bootstrap changes is stored by the application first, and only then does the device have it and is the bootstrap server told. An application can also run a client for each by itself.
 
 ### What is not
 
 - DTLS in `lwm2m-embassy`. So there everything is sent in the clear, also the keys that a bootstrap server gives.
 - LwM2M 1.2. A client that registers as 1.2 is refused.
+- Getting a firmware package from the URI that a server gives. The application does that, and the Firmware Update object says how it went.
 - Observe-Composite. Our client answers one with the values, and does not observe them.
 - DTLS with raw public keys or certificates.
 - DTLS Connection ID. A client whose address changes, as behind a NAT, needs a new handshake.
@@ -239,12 +241,12 @@ DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), with the cryptography
 
 ## How it is tested
 
-- Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap. Observe is tested in both directions over UDP, with attributes, blocks and stored notifications from our client, and Send in both directions too, with a history and blocks from our client. Composite reads and writes are tested in both directions. Our bootstrap server also asks its client what it has, with Bootstrap-Discover and Bootstrap-Read. Our client also bootstraps again when Leshan's server asks for it. Queue Mode is tested in both directions as well: our client says when it may sleep, does not hear Leshan's server then, and gets the request that waited once it wakes.
+- Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap. Observe is tested in both directions over UDP, with attributes, blocks and stored notifications from our client, and Send in both directions too, with a history and blocks from our client. Composite reads and writes are tested in both directions. Our bootstrap server also asks its client what it has, with Bootstrap-Discover and Bootstrap-Read. Our client also bootstraps again when Leshan's server asks for it. Leshan's server pushes a firmware package of 400 KiB to our client, as opaque bytes and in TLV, has it installed, cancels it, and gives a URI. Queue Mode is tested in both directions as well: our client says when it may sleep, does not hear Leshan's server then, and gets the request that waited once it wakes.
 - With unit tests of the protocol crates. They read no clock, so each test sets the time itself, and does not wait. Block-wise transfers also go over a simulated link that loses, repeats, delays and reorders datagrams.
 - With a device that has several servers and a bootstrap server, against servers of the test that accept, refuse or are silent: the order, the delays and retries, and what a bootstrap changes. It is run over UDP against our own servers too, on Tokio and on Embassy.
 - With a simulation of a client that is observed, on each change the same 400 random courses of lost messages, new connections, blocks and changes. A model says what the server has to get.
 - With our client and our server for eight days in the time of the test, on each change: the message IDs of both come round, and what they keep in memory does not grow.
-- `lwm2m-embassy` on a computer, against our server and our bootstrap server, with two network stacks of Embassy and a time that the test sets.
+- `lwm2m-embassy` on a computer, against our server and our bootstrap server, with two network stacks of Embassy and a time that the test sets. Our server also pushes a firmware package there, which `embassy-boot` writes to a flash in memory that takes long to erase. The bootloader itself is not run, and no firmware was updated on a real device.
 - With random input to the protocol crates, on each change the same: no payload, parameter or message may make them panic, stay behind their timers, or take more memory than their limits allow. Nor may a device with several servers register or bootstrap again before its time, whatever they answer and configure, and there is a limit to how many bootstraps there may be in ten days. That does not cover `lwm2m-embassy`, or `lwm2m-tokio` and its DTLS.
 - On one microcontroller, by hand and not on each change: the [example for the DWM3001CDK](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/dwm3001cdk) over USB, with our server, once for four hours, and for minutes at a time with Leshan's. Bootstrap was tried with both, in a changed copy. Its README says what was tried, and what it took of the memory.
 
@@ -265,7 +267,7 @@ All crates are released together with one version, and take exactly that version
 
 Only `lwm2m-tokio` and `lwm2m-embassy` do I/O. The others are state machines: they take the bytes received and the time, and give back the bytes to send.
 
-`lwm2m` has a feature for each of the others, `client`, `server`, `tokio` and `embassy`, and `dtls`. All but `embassy` are on by default. For a device without an operating system, with `client` in place of `embassy` when it does not run Embassy:
+`lwm2m` has a feature for each of the others, `client`, `server`, `tokio` and `embassy`, and also `dtls`, and `firmware-update` for that object. All but `embassy` and `firmware-update` are on by default. For a device without an operating system, with `client` in place of `embassy` when it does not run Embassy:
 
 <!-- x-release-please-start-version -->
 

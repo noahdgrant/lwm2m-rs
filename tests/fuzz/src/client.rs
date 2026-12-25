@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, collections::HashMap, time::Duration};
 
 use lwm2m_client::{
-    CanWrite, Client, Config, Contents, Definition, Error, Event, Object, Request, Resource,
+    CanWrite, Client, Config, Contents, Definition, Error, Event, Object, Piece, Request, Resource,
     Ticket, Values,
     objects::{Device, Server, ServerInstance},
 };
@@ -42,6 +42,8 @@ pub const TARGET: Target = Target {
         "discovered",
         "written",
         "written together",
+        "written in pieces",
+        "pieces that ended",
         "executed",
         "created",
         "deleted",
@@ -79,7 +81,11 @@ const RESOURCES: &[Resource] = &[
     Resource::execute(9),
     Resource::read_write(10, ValueType::String),
     Resource::read_write(15, ValueType::Opaque).multiple(),
+    Resource::write(LARGE, ValueType::Opaque).in_pieces(),
 ];
+
+/// The resource that is written in pieces.
+const LARGE: u16 = 25;
 
 const MAX_INSTANCES: usize = 6;
 
@@ -94,6 +100,12 @@ struct Store {
     actions: Vec<Ticket>,
     /// Whether each Execute is answered later.
     is_slow: bool,
+    /// The values that come in pieces, by instance: where the next piece begins, and whether there
+    /// is none.
+    uploads: BTreeMap<u16, (usize, bool)>,
+    /// How many of them were whole, and how many ended before.
+    whole: usize,
+    ended: usize,
 }
 
 fn types(object: u16, resource: u16) -> Option<ValueType> {
@@ -173,7 +185,7 @@ impl Object for Store {
 
     fn has(&self, instance: u16, resource: u16) -> bool {
         let values = &self.instances[&instance];
-        matches!(resource, 1 | 4 | 5 | 6 | 9) || values.contains_key(&resource)
+        matches!(resource, 1 | 4 | 5 | 6 | 9 | LARGE) || values.contains_key(&resource)
     }
 
     fn read(
@@ -182,7 +194,10 @@ impl Object for Store {
         resource: u16,
         request: &mut Request<Contents>,
     ) -> Result<Contents, Error> {
-        assert!(!matches!(resource, 4 | 9), "{resource} cannot be read");
+        assert!(
+            !matches!(resource, 4 | 9 | LARGE),
+            "{resource} cannot be read"
+        );
         match self.rng.below(60) {
             0 => return Err(error(&mut self.rng)),
             // Not of its type.
@@ -208,6 +223,34 @@ impl Object for Store {
             held.extend(values);
         }
         done
+    }
+
+    fn write_piece(
+        &mut self,
+        instance: u16,
+        resource: u16,
+        piece: Piece,
+        request: &mut Request,
+    ) -> Result<(), Error> {
+        assert_eq!(resource, LARGE);
+        assert!(self.instances.contains_key(&instance), "no {instance}");
+        let before = self.uploads.get(&instance).copied();
+        match before.filter(|(_, is_whole)| !is_whole) {
+            Some((next, _)) => assert_eq!(piece.offset, next, "it is not the next"),
+            None => assert_eq!(piece.offset, 0, "there is none before it"),
+        }
+        assert!(piece.offset == 0 || before.is_some_and(|(next, _)| next > 0));
+        let next = piece.offset + piece.bytes.len();
+        self.uploads.insert(instance, (next, piece.is_last));
+        self.whole += usize::from(piece.is_last);
+        self.decide(request)
+    }
+
+    fn write_ended(&mut self, instance: u16, resource: u16, _server: u16) {
+        assert_eq!(resource, LARGE);
+        let ended = self.uploads.remove(&instance);
+        assert!(ended.is_some(), "nothing came of what ended");
+        self.ended += 1;
     }
 
     fn can_write(&self, changes: &BTreeMap<u16, Values>, _server: u16) -> CanWrite {
@@ -380,6 +423,9 @@ fn run(case: &mut Case) {
             reads: Vec::new(),
             actions: Vec::new(),
             is_slow: false,
+            uploads: BTreeMap::new(),
+            whole: 0,
+            ended: 0,
         },
     );
     let root = config.alternate_path.clone();
@@ -548,7 +594,7 @@ impl Sim {
                 else {
                     return false;
                 };
-                types_agree(&node.path) && !matches!(resource, 4 | 9)
+                types_agree(&node.path) && !matches!(resource, 4 | 9 | LARGE)
             });
         }
         if rng.percent(20) {
@@ -639,6 +685,25 @@ impl Sim {
                 if rng.percent(60) {
                     observe::set_action(&mut request, Action::Register);
                 }
+                request
+            }
+            4 if rng.percent(60) => {
+                // More than the client takes at once. Some are cut off or have too much.
+                let path = Path::Resource(object, instance, LARGE);
+                let mut request = rng.request(RequestType::Put, path);
+                let format = rng.pick(&[DataFormat::Opaque, DataFormat::Tlv]);
+                let value = Value::Opaque(vec![7; rng.below(9000)]);
+                let payload = format.encode(path, None, &[Node::new(path, value)]);
+                request.payload = payload.expect("a value of its type");
+                if rng.percent(20) {
+                    let length = rng.below(9000);
+                    request.payload.resize(length, 7);
+                }
+                set(
+                    &mut request,
+                    CoapOption::ContentFormat,
+                    format.content_format(),
+                );
                 request
             }
             4 => {
@@ -937,8 +1002,14 @@ impl Sim {
         }
         let limit = transfers_limit(&self.params) + self.observations_limit + 128 * 1024;
         case.check_memory("memory", memory().saturating_sub(self.started), limit);
-        // What is left of requests that the client gave up on.
         let store = &mut self.end.objects.2;
+        for _ in 0..std::mem::take(&mut store.whole) {
+            case.count("written in pieces");
+        }
+        for _ in 0..std::mem::take(&mut store.ended) {
+            case.count("pieces that ended");
+        }
+        // What is left of requests that the client gave up on.
         store.reads.truncate(20);
         store.actions.truncate(20);
     }
@@ -1122,6 +1193,11 @@ impl Sim {
             self.exchange(case);
         }
         assert_eq!(self.end.client.poll_timeout(), None, "something is left");
+        let mut uploads = self.end.objects.2.uploads.values();
+        assert!(
+            uploads.all(|(_, is_whole)| *is_whole),
+            "an object still waits"
+        );
         let held = memory().saturating_sub(self.started);
         case.check_memory("memory left", held, LEFT);
     }

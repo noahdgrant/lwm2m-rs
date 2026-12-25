@@ -1,3 +1,6 @@
+#[cfg(feature = "firmware-update")]
+mod uploads;
+
 use alloc::{borrow::ToOwned, collections::VecDeque, vec::Vec};
 use core::{fmt, mem, time::Duration};
 
@@ -553,6 +556,8 @@ pub struct Client<R> {
     /// Whether the connection of the last registration ended soon after it was made.
     was_brief: bool,
     sending: Option<Sending>,
+    #[cfg(feature = "firmware-update")]
+    uploads: uploads::Uploads,
     events: VecDeque<Event>,
     /// The datagrams that were still to be sent when the server disabled itself.
     last: VecDeque<Vec<u8>>,
@@ -622,6 +627,8 @@ impl<R: Random> Client<R> {
             attempts: Attempts::first(),
             was_brief: false,
             sending: None,
+            #[cfg(feature = "firmware-update")]
+            uploads: uploads::Uploads::default(),
             events: VecDeque::new(),
             last: VecDeque::new(),
         };
@@ -888,6 +895,9 @@ impl<R: Random> Client<R> {
             let (observations, mut context) = self.observing(objects, now);
             observations.answer(ticket.id, result, &mut context);
         }
+        // An error ends the transfer of a value that comes in pieces.
+        #[cfg(feature = "firmware-update")]
+        self.handle_transfers(objects, now);
         self.look_at(objects);
         self.update_if_needed(now);
         self.report(objects, now);
@@ -956,6 +966,9 @@ impl<R: Random> Client<R> {
             return;
         }
         self.active_at = now;
+        #[cfg(feature = "firmware-update")]
+        self.receive_pieces(datagram, objects, now);
+        #[cfg(not(feature = "firmware-update"))]
         self.transfers.receive(datagram, now);
         self.handle_transfers(objects, now);
         self.look_at(objects);
@@ -965,6 +978,8 @@ impl<R: Random> Client<R> {
 
     /// Does what is due.
     pub fn handle_timeout(&mut self, objects: &mut dyn Objects, now: Duration) {
+        #[cfg(feature = "firmware-update")]
+        self.end_lost_uploads(objects);
         if let State::Disabled(until) = self.state {
             self.look_at(objects);
             if until <= now {
@@ -982,6 +997,8 @@ impl<R: Random> Client<R> {
             let refusal = dispatch::response(ResponseType::ServiceUnavailable);
             let _ = self.respond(&request, refusal);
         }
+        #[cfg(feature = "firmware-update")]
+        self.handle_transfers(objects, now);
         self.look_at(objects);
         let respond_by = self.pending.as_ref().and_then(|pending| pending.respond_by);
         if respond_by.is_some_and(|at| at <= now)
@@ -1006,6 +1023,11 @@ impl<R: Random> Client<R> {
 
     /// When to call [`handle_timeout`](Self::handle_timeout), if nothing happens before.
     pub fn poll_timeout(&self) -> Option<Duration> {
+        #[cfg(feature = "firmware-update")]
+        if self.has_lost_uploads() {
+            // An object is still to be told.
+            return Some(Duration::ZERO);
+        }
         let own = match (&self.pending, &self.state) {
             (Some(pending), _) => pending.respond_by,
             (None, State::Retrying(at) | State::Disabled(at)) => Some(*at),
@@ -1163,6 +1185,11 @@ impl<R: Random> Client<R> {
                     self.handle_request(request, objects, now);
                     continue;
                 }
+                #[cfg(feature = "firmware-update")]
+                blockwise::Event::Piece { .. } | blockwise::Event::PiecesEnded(_) => {
+                    self.handle_upload(event, objects, now);
+                    continue;
+                }
                 event => event,
             };
             if self.handle_notified(&event, now) || self.handle_sent(&event, now) {
@@ -1313,11 +1340,29 @@ impl<R: Random> Client<R> {
     /// values may have changed since.
     fn ask(
         &mut self,
+        request: Packet,
+        expires: Duration,
+        before: Option<(Answers, bool)>,
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) {
+        self.ask_with(request, expires, before, objects, now, Dispatcher::handle);
+    }
+
+    /// The same, for what `question` does with the request.
+    fn ask_with(
+        &mut self,
         mut request: Packet,
         expires: Duration,
         before: Option<(Answers, bool)>,
         objects: &mut dyn Objects,
         now: Duration,
+        question: impl FnOnce(
+            &mut Dispatcher,
+            &mut Packet,
+            &mut Asking<'_>,
+            &mut dyn Objects,
+        ) -> Outcome,
     ) {
         let acknowledged = before.is_some();
         let (read, told) = before.unwrap_or_default();
@@ -1331,7 +1376,7 @@ impl<R: Random> Client<R> {
                 waiting.any(|then| matches!(then, Then::Conclude(done) if done.creates(path)))
             },
         };
-        match self.dispatcher.handle(&mut request, &mut asking, objects) {
+        match question(&mut self.dispatcher, &mut request, &mut asking, objects) {
             Outcome::Answered(reply) => self.conclude(&request, reply, told, objects, now),
             Outcome::Later(later) => {
                 if !acknowledged {
@@ -1369,12 +1414,13 @@ impl<R: Random> Client<R> {
         }
         for event in reply.events {
             match event {
+                // It may change what is beside it.
+                Event::Written(Path::Resource(object, instance, _))
+                | Event::Executed(Path::Resource(object, instance, _)) => {
+                    self.changed(Path::Instance(object, instance));
+                }
                 Event::Written(path) | Event::Created(path) | Event::Deleted(path) => {
                     self.changed(path);
-                }
-                // It may change what is beside it.
-                Event::Executed(Path::Resource(object, instance, _)) => {
-                    self.changed(Path::Instance(object, instance));
                 }
                 _ => {}
             }
@@ -1529,6 +1575,8 @@ impl<R: Random> Client<R> {
 
     fn disabled(&mut self, timeout: Duration, now: Duration) {
         let until = now.saturating_add(timeout);
+        #[cfg(feature = "firmware-update")]
+        self.lose_uploads();
         self.waiting.clear();
         self.attempts = Attempts::first();
         // Such as the acknowledgement of the server's answer to the De-register.
@@ -1669,6 +1717,8 @@ impl<R: Random> Client<R> {
 
     /// Forgets the messages of the connection there was.
     fn drop_connection(&mut self) {
+        #[cfg(feature = "firmware-update")]
+        self.lose_uploads();
         self.transfers = new_transfers(self.params, &mut self.random);
         self.last.clear();
         self.waiting.clear();

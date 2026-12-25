@@ -123,9 +123,9 @@ pub trait Object {
     /// Unless [`replace`](Self::replace) says otherwise, this also does what is left of a Write
     /// that replaces the instance.
     ///
-    /// The values are whole in memory, also a firmware image that is written to a resource. The
-    /// server gets 4.13 for more than [`Params::max_request_body`], which is 64 KiB by default. It
-    /// may be sending several such bodies at a time, up to [`Params::max_transfers`].
+    /// The values are whole in memory. The server gets 4.13 for more than
+    /// [`Params::max_request_body`], which is 64 KiB by default. It may be sending several such
+    /// bodies at a time, up to [`Params::max_transfers`].
     ///
     /// [`Params::max_request_body`]: lwm2m_core::blockwise::Params::max_request_body
     /// [`Params::max_transfers`]: lwm2m_core::blockwise::Params::max_transfers
@@ -137,6 +137,39 @@ pub trait Object {
     ) -> Result<(), Error> {
         Err(Error::NotAllowed)
     }
+
+    /// Takes the next piece of a large value that a server writes to a resource that is
+    /// [`in_pieces`](Resource::in_pieces). What is answered goes to the server, which sends the next
+    /// piece only then. So the object can take its time, with [`later`](Request::later).
+    ///
+    /// A value has a piece with the [`offset`](Piece::offset) 0, and each other begins where the
+    /// one before ended. After [`Piece::is_last`] the value is whole. A value that fits in one
+    /// message comes with [`write`](Self::write), and so does one in a format that cannot be taken
+    /// apart, such as SenML, up to the size that `write` takes.
+    ///
+    /// An error ends the transfer, and the server gets it. When a transfer ends before the last
+    /// piece is answered with `Ok`, there is a [`write_ended`](Self::write_ended).
+    ///
+    /// Another server may write at the same time, also to the same resource. [`Request::server`]
+    /// tells them apart, and there is one transfer at a time for each. An object that has room for
+    /// one value has to refuse the first piece of the second.
+    #[cfg(feature = "firmware-update")]
+    fn write_piece(
+        &mut self,
+        _instance: u16,
+        _resource: u16,
+        _piece: Piece,
+        _request: &mut Request,
+    ) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
+
+    /// Says that no more comes of a value that this `server` was writing with
+    /// [`write_piece`](Self::write_piece), and that it is not whole. The server stopped, or began
+    /// again, or its connection ended, or it was refused a piece, also by this object, or it was
+    /// told that an answer took too long.
+    #[cfg(feature = "firmware-update")]
+    fn write_ended(&mut self, _instance: u16, _resource: u16, _server: u16) {}
 
     /// Whether the object can take all of these values, by instance.
     ///
@@ -276,6 +309,22 @@ impl From<Result<(), Error>> for CanWrite {
     }
 }
 
+/// A part of a large value. See [`Object::write_piece`].
+#[cfg(feature = "firmware-update")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Piece {
+    /// Where in the value it begins.
+    pub offset: usize,
+    /// The bytes. There may be none.
+    pub bytes: Vec<u8>,
+    /// Whether the value ends with it.
+    pub is_last: bool,
+    /// How long the whole value is. `None` when the server does not say, and what it says may be
+    /// wrong.
+    pub size: Option<usize>,
+}
+
 /// Values for the resources of an instance, by the resource's ID.
 pub type Values = BTreeMap<u16, Contents>;
 
@@ -298,6 +347,10 @@ pub enum Error {
     NotFound,
     /// 4.05: the object does not do this.
     NotAllowed,
+    /// 4.08: what comes before this piece is not there, so the server has to begin again.
+    Incomplete,
+    /// 4.13: there is no room for it.
+    TooLarge,
     /// 5.00: it did not work.
     Internal,
     /// 5.03: it cannot be done now, and may be later. For what the object has begun, there is
@@ -340,6 +393,9 @@ pub struct Resource {
     /// Whether each instance of the object has it. A Create that lacks a mandatory resource which
     /// can be written is refused.
     pub mandatory: bool,
+    /// Whether a large value of it comes with [`Object::write_piece`].
+    #[cfg(feature = "firmware-update")]
+    pub in_pieces: bool,
 }
 
 /// What a server can do with a [`Resource`].
@@ -427,6 +483,15 @@ impl Resource {
         self
     }
 
+    /// The same, but a value that is larger than a message comes piece by piece, with
+    /// [`Object::write_piece`], and is never in memory as a whole. It has to be a resource with one
+    /// value of [`ValueType::Opaque`] that can be written.
+    #[cfg(feature = "firmware-update")]
+    pub const fn in_pieces(mut self) -> Self {
+        self.in_pieces = true;
+        self
+    }
+
     const fn new(id: u16, operations: Operations, value_type: Option<ValueType>) -> Self {
         Self {
             id,
@@ -434,6 +499,8 @@ impl Resource {
             value_type,
             multiple: false,
             mandatory: false,
+            #[cfg(feature = "firmware-update")]
+            in_pieces: false,
         }
     }
 
@@ -627,6 +694,20 @@ macro_rules! object_behind {
                 request: &mut Request,
             ) -> Result<(), Error> {
                 (**self).write(instance, values, request)
+            }
+            #[cfg(feature = "firmware-update")]
+            fn write_piece(
+                &mut self,
+                instance: u16,
+                resource: u16,
+                piece: Piece,
+                request: &mut Request,
+            ) -> Result<(), Error> {
+                (**self).write_piece(instance, resource, piece, request)
+            }
+            #[cfg(feature = "firmware-update")]
+            fn write_ended(&mut self, instance: u16, resource: u16, server: u16) {
+                (**self).write_ended(instance, resource, server);
             }
             fn can_write(&self, changes: &BTreeMap<u16, Values>, server: u16) -> CanWrite {
                 (**self).can_write(changes, server)
