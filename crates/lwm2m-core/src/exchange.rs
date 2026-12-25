@@ -67,8 +67,8 @@ impl Params {
         self.waits(self.max_retransmit)
     }
 
-    /// From the first transmission of a message to giving up on it (MAX_TRANSMIT_WAIT).
-    fn max_transmit_wait(&self) -> Duration {
+    /// From the first transmission of a message to giving up on it, at most (MAX_TRANSMIT_WAIT).
+    pub fn max_transmit_wait(&self) -> Duration {
         self.waits(self.max_retransmit.saturating_add(1))
     }
 
@@ -365,6 +365,14 @@ impl Exchanges {
             self.received[index].reply = Some(datagram.clone());
             self.ready.push_back(datagram);
         }
+    }
+
+    /// Forgets that a request arrived, for one that is not answered now but may be when the peer
+    /// sends it again: the repeated one is another [`Event::Request`].
+    pub fn ignore(&mut self, request: &Packet) {
+        self.received.retain(|received| {
+            received.id != request.header.message_id || received.token != request.get_token()
+        });
     }
 
     /// Gives up on the request with this token: it is not sent again, and a response to it is
@@ -844,6 +852,24 @@ mod tests {
         let later = START + Duration::from_secs(247);
         exchanges.receive(&bytes(&request), later);
         assert_eq!(events(&mut exchanges), [Event::Request(request)]);
+    }
+
+    #[test]
+    fn an_ignored_request_is_new_when_it_is_repeated() {
+        let mut exchanges = exchanges();
+        let request = request(b"a");
+        for _ in 0..2 {
+            exchanges.receive(&bytes(&request), START);
+            assert_eq!(events(&mut exchanges), [Event::Request(request.clone())]);
+            exchanges.ignore(&request);
+            assert!(sent(&mut exchanges, START).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_longest_wait_for_an_acknowledgement_is_the_rfcs() {
+        let wait = Params::default().max_transmit_wait();
+        assert_eq!(wait, Duration::from_secs(93));
     }
 
     #[test]
