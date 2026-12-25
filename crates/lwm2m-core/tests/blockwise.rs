@@ -12,6 +12,7 @@ use lwm2m_core::{
     blockwise::{BlockSize, Event, Params, Transfers},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     exchange::SendError,
+    observe::{self, Action},
 };
 
 const SIZES: [BlockSize; 7] = [
@@ -502,6 +503,17 @@ fn anything(rng: &mut Rng, sent: &[Packet], next: &mut u8, id: u16) -> Packet {
             return packet;
         }
         packet.set_token(sent[index].get_token().to_vec());
+        if rng.percent(25) {
+            observe::set_sequence(&mut packet, rng.below(1 << 24) as u32);
+            // Not taken for one that is repeated.
+            packet.header.message_id = id | 0x8000;
+            if rng.percent(50) {
+                // The first of several blocks of 64 bytes.
+                packet.add_option(CoapOption::Block2, vec![0b1010]);
+                packet.payload = vec![7; 64];
+                return packet;
+            }
+        }
     } else if rng.percent(30) {
         return next_block(rng, next, id);
     } else {
@@ -539,7 +551,7 @@ fn anything(rng: &mut Rng, sent: &[Packet], next: &mut u8, id: u16) -> Packet {
 
 #[test]
 fn no_message_causes_a_panic_or_a_body_over_the_limit() {
-    let (mut largest_request, mut largest_response) = (0, 0);
+    let (mut largest_request, mut largest_response, mut largest_notification) = (0, 0, 0);
     for seed in 1..=seeds(40) {
         let mut rng = Rng::new(seed);
         let params = Params {
@@ -563,8 +575,19 @@ fn no_message_causes_a_panic_or_a_body_over_the_limit() {
                 if rng.percent(30) {
                     request.header.set_type(MessageType::NonConfirmable);
                 }
+                if rng.percent(50) {
+                    observe::set_action(&mut request, Action::Register);
+                }
                 // Refused when its token is in use.
                 let _ = transfers.send(request);
+            }
+            if rng.percent(3) {
+                transfers.cancel(&[rng.below(6) as u8]);
+            }
+            if rng.percent(1)
+                && let Some(observation) = transfers.take_observation(&[rng.below(6) as u8])
+            {
+                transfers.resume(observation);
             }
             let packet = anything(&mut rng, &sent, &mut next, id);
             transfers.receive(&packet.to_bytes().unwrap(), now);
@@ -601,6 +624,9 @@ fn no_message_causes_a_panic_or_a_body_over_the_limit() {
                     Event::Response(response) => {
                         largest_response = largest_response.max(response.payload.len());
                     }
+                    Event::Notification(response) => {
+                        largest_notification = largest_notification.max(response.payload.len());
+                    }
                     _ => {}
                 }
             }
@@ -609,4 +635,6 @@ fn no_message_causes_a_panic_or_a_body_over_the_limit() {
     // Some were put together.
     assert!((65..=100).contains(&largest_request), "{largest_request}");
     assert!((65..=200).contains(&largest_response), "{largest_response}");
+    let notification = largest_notification;
+    assert!((65..=200).contains(&notification), "{notification}");
 }

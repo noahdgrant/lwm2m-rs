@@ -9,10 +9,10 @@
 //! to the last of them is the answer to the request. A large response is fetched with several
 //! requests, each answered with a part of it (Block2), and is kept until the peer has it all.
 //!
-//! Observe (RFC 7641) is not supported yet. A response with no request to answer, given to
-//! [`Transfers::send`], is not split. The blocks after the first of the response to a GET with an
-//! Observe option are asked for with the token of that GET, which RFC 7959, section 3.4, does not
-//! allow.
+//! A request with [`Action::Register`] observes (RFC 7641). The notifications come after its
+//! response, whole and in order: a late one is ignored, and so is the rest of a large one when a
+//! newer one comes. The other side of Observe has no large notifications yet: a response with no
+//! request to answer, given to [`Transfers::send`], is not split.
 
 use alloc::{
     collections::{LinkedList, VecDeque},
@@ -25,7 +25,10 @@ use coap_lite::{
     option_value::OptionValueU32,
 };
 
-use crate::exchange::{self, Exchanges, SendError};
+use crate::{
+    exchange::{self, Exchanges, SendError},
+    observe::{self, Action, Order},
+};
 
 /// The size of a block (RFC 7959, section 2.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -87,7 +90,8 @@ pub struct Params {
     /// responses are kept for it to fetch. One request more is refused with 4.13. One response
     /// more ends the one kept longest without use.
     ///
-    /// A response being received is not counted: there is at most one for each request sent.
+    /// A response being received is not counted: there is at most one for each request sent, and
+    /// for each observation.
     pub max_transfers: usize,
     /// How long a transfer may wait for the peer to go on with it.
     pub idle_timeout: Duration,
@@ -128,6 +132,17 @@ pub enum Event {
     /// The transfer of the request with this ID, or of its response, cannot go on. The request
     /// gets no answer, and the peer may have acted on it.
     Failed(u16, Failure),
+    /// One more response to a request that observes, with its token. When it is an error or has no
+    /// [`sequence`](observe::sequence) number, it is the last and the observation has ended.
+    Notification(Packet),
+    /// A large notification of the observation with this token could not be had whole. The
+    /// observation goes on.
+    NotificationLost {
+        /// The token of the request that observes.
+        token: Vec<u8>,
+        /// Why the transfer cannot go on. `None` when the peer did not go on with it.
+        failure: Option<Failure>,
+    },
 }
 
 /// Why a transfer cannot go on.
@@ -335,6 +350,31 @@ struct Outgoing {
     due: bool,
     /// When to give up, while the peer owes an answer that only this layer waits for.
     expires: Option<Duration>,
+    /// Of a request that observes, or a notification, once its response comes in blocks: the
+    /// token of the observation, which may not be used to ask for them (RFC 7959, section 3.4).
+    observation: Option<Vec<u8>>,
+    /// Whether it is a notification that is fetched, and not a request of the caller.
+    notification: bool,
+}
+
+/// A request that observes, while notifications of it may come.
+///
+/// It can go from one [`Transfers`] to another with [`Transfers::take_observation`].
+pub struct Observation {
+    request: Packet,
+    order: Order,
+    interrupted: bool,
+}
+
+impl Observation {
+    /// Whether a part of a large notification had arrived when it was taken, which is lost.
+    pub fn was_interrupted(&self) -> bool {
+        self.interrupted
+    }
+
+    fn token(&self) -> &[u8] {
+        self.request.get_token()
+    }
 }
 
 /// What to do after a response.
@@ -346,6 +386,30 @@ enum Next {
 }
 
 impl Outgoing {
+    fn new(request: Packet, size: BlockSize) -> Self {
+        Self {
+            id: 0,
+            message_id: 0,
+            resource: resource(&request),
+            request,
+            offset: 0,
+            size,
+            response: None,
+            due: false,
+            expires: None,
+            observation: None,
+            notification: false,
+        }
+    }
+
+    /// The token the caller knows it by.
+    fn token(&self) -> &[u8] {
+        match &self.observation {
+            Some(token) => token,
+            None => self.request.get_token(),
+        }
+    }
+
     /// Whether the body of the request is sent in blocks and has not been sent whole.
     fn uploads(&self) -> bool {
         self.response.is_none() && self.request.payload.len() > self.size.bytes()
@@ -555,6 +619,9 @@ pub struct Transfers {
     params: Params,
     exchanges: Exchanges,
     requests: Vec<Outgoing>,
+    observations: Vec<Observation>,
+    /// The requests that end an observation, with their message IDs, until the peer has them.
+    cancels: Vec<(u16, Packet)>,
     uploads: Vec<Upload>,
     /// The one longest without use first.
     kept: VecDeque<Kept>,
@@ -565,6 +632,8 @@ pub struct Transfers {
     hidden: VecDeque<u16>,
     /// The Request-Tag of the next request sent in blocks.
     next_tag: u32,
+    /// Tells the token of the next notification fetched in blocks from that of the observation.
+    next_fetch: u32,
     events: VecDeque<Event>,
 }
 
@@ -576,11 +645,14 @@ impl Transfers {
             params,
             exchanges: Exchanges::new(params.exchange, seed),
             requests: Vec::new(),
+            observations: Vec::new(),
+            cancels: Vec::new(),
             uploads: Vec::new(),
             kept: VecDeque::new(),
             asked: VecDeque::new(),
             hidden: VecDeque::new(),
             next_tag: seed,
+            next_fetch: 0,
             events: VecDeque::new(),
         }
     }
@@ -593,6 +665,13 @@ impl Transfers {
     /// A transfer that stops halfway ends with [`Event::TimedOut`]. A request the peer has whole
     /// may still never be answered: [`Event::Acknowledged`] says so of a confirmable one. Give up
     /// on it with [`forget`](Self::forget).
+    ///
+    /// One with [`Action::Register`] observes, unless its response is an error or has no
+    /// [`sequence`](observe::sequence) number, or never comes. The [`Event::Notification`]s follow
+    /// the response until [`cancel`](Self::cancel) or [`forget`](Self::forget). For each
+    /// observation up to [`Params::max_body`] is held while a large notification is received, so
+    /// limit how many there are. The blocks are asked for with tokens made from that of the
+    /// request, which are as hard to guess.
     pub fn send(&mut self, mut packet: Packet) -> Result<u16, SendError> {
         self.skip_ids();
         if !matches!(u8::from(packet.header.code), 1..=31) {
@@ -600,7 +679,8 @@ impl Transfers {
             self.hidden.retain(|hidden| *hidden != id);
             return Ok(id);
         }
-        if self.outgoing(packet.get_token()).is_some() {
+        let token = packet.get_token();
+        if self.is_used(token) || self.observation(token).is_some() {
             return Err(SendError::TokenInUse);
         }
         if self.requests.len() >= self.params.exchange.max_outstanding {
@@ -609,17 +689,7 @@ impl Transfers {
         let body = core::mem::take(&mut packet.payload);
         let mut request = without(&packet, &OF_REQUEST_BLOCKS);
         request.payload = body;
-        let mut outgoing = Outgoing {
-            id: 0,
-            message_id: 0,
-            resource: resource(&request),
-            offset: 0,
-            size: self.params.block_size,
-            request,
-            response: None,
-            due: false,
-            expires: None,
-        };
+        let mut outgoing = Outgoing::new(request, self.params.block_size);
         if outgoing.uploads() {
             let last = outgoing.request.payload.len() - 1;
             if Block::at(last, false, outgoing.size).is_none() {
@@ -637,6 +707,13 @@ impl Transfers {
         self.hidden.retain(|hidden| *hidden != id);
         outgoing.id = id;
         outgoing.message_id = id;
+        if observe::action(&outgoing.request) == Some(Action::Register) {
+            self.observe(Observation {
+                request: outgoing.request.clone(),
+                order: Order::default(),
+                interrupted: false,
+            });
+        }
         self.requests.push(outgoing);
         Ok(id)
     }
@@ -745,11 +822,55 @@ impl Transfers {
     }
 
     /// Gives up on the request with this token: no more of it is sent, and a response to it is
-    /// rejected.
+    /// rejected. If it observes, the observation ends once the peer sends a notification and that
+    /// is rejected.
     pub fn forget(&mut self, token: &[u8]) {
         self.exchanges.forget(token);
-        self.requests
-            .retain(|request| request.request.get_token() != token);
+        self.cancels
+            .retain(|(_, request)| request.get_token() != token);
+        self.observations
+            .retain(|observation| observation.token() != token);
+        let exchanges = &mut self.exchanges;
+        self.requests.retain(|request| {
+            let other = request.token() != token;
+            if !other {
+                // That of the blocks may be another.
+                exchanges.forget(request.request.get_token());
+            }
+            other
+        });
+    }
+
+    /// Ends the observation made with this token as [`forget`](Self::forget) does, and tells the
+    /// peer now, with a request that no event is about (RFC 7641, section 3.6). When there is no
+    /// room for it, or the peer never gets it, the peer learns it from its next notification.
+    pub fn cancel(&mut self, token: &[u8]) {
+        let observation = self.take_observation(token);
+        self.forget(token);
+        if let Some(mut observation) = observation {
+            observe::set_action(&mut observation.request, Action::Deregister);
+            // So that it does not wait for ever for an answer.
+            let header = &mut observation.request.header;
+            header.set_type(MessageType::Confirmable);
+            self.send_cancel(observation.request);
+        }
+    }
+
+    /// Takes the observation made with this token away, for [`resume`](Self::resume). What has
+    /// arrived of a large notification is dropped.
+    pub fn take_observation(&mut self, token: &[u8]) -> Option<Observation> {
+        let index = self.observation(token)?;
+        let mut observation = self.observations.remove(index);
+        observation.interrupted = self.is_used(token);
+        self.forget(token);
+        Some(observation)
+    }
+
+    /// Takes the notifications of an observation that was made in another [`Transfers`], such as
+    /// that of the address the peer had before.
+    pub fn resume(&mut self, observation: Observation) {
+        self.forget(observation.token());
+        self.observe(observation);
     }
 
     /// Takes a datagram from the peer.
@@ -772,7 +893,7 @@ impl Transfers {
         self.requests = requests;
         for request in idle {
             self.exchanges.forget(request.request.get_token());
-            self.events.push_back(Event::TimedOut(request.id));
+            self.fail(request, None, Event::TimedOut);
         }
     }
 
@@ -813,10 +934,57 @@ impl Transfers {
         self.events.pop_front()
     }
 
+    /// The request whose next response has this token.
     fn outgoing(&self, token: &[u8]) -> Option<usize> {
         self.requests
             .iter()
             .position(|request| request.request.get_token() == token)
+    }
+
+    /// Whether a request under way has this token, or had it when the caller sent it.
+    fn is_used(&self, token: &[u8]) -> bool {
+        self.requests
+            .iter()
+            .any(|request| request.token() == token || request.request.get_token() == token)
+    }
+
+    fn observation(&self, token: &[u8]) -> Option<usize> {
+        self.observations
+            .iter()
+            .position(|observation| observation.token() == token)
+    }
+
+    fn observe(&mut self, observation: Observation) {
+        self.exchanges.expect(observation.token());
+        self.observations.push(observation);
+    }
+
+    fn send_cancel(&mut self, request: Packet) {
+        // One too large for a message is not sent.
+        if request.payload.len() <= self.params.block_size.bytes() {
+            self.skip_ids();
+            if let Ok(id) = self.exchanges.send(request.clone()) {
+                self.hide(id);
+                self.cancels.push((id, request));
+            }
+        }
+    }
+
+    /// A token for the blocks of a notification. It is that of the observation with some bits
+    /// changed, so whoever has not seen that cannot guess it.
+    fn fetch_token(&mut self, observation: &[u8]) -> Vec<u8> {
+        loop {
+            self.next_fetch = self.next_fetch.wrapping_add(1).max(1);
+            let mut token = observation.to_vec();
+            token.resize(8, 0);
+            let changed = token.iter_mut().rev();
+            for (byte, change) in changed.zip(self.next_fetch.to_le_bytes()) {
+                *byte ^= change;
+            }
+            if !self.is_used(&token) && self.observation(&token).is_none() {
+                return token;
+            }
+        }
     }
 
     fn tag(&mut self, request: &mut Packet) {
@@ -864,8 +1032,8 @@ impl Transfers {
                     return;
                 }
                 Err(_) => {
-                    let failed = Event::Failed(request.id, Failure::TooLarge);
-                    self.events.push_back(failed);
+                    let failure = Failure::TooLarge;
+                    self.fail(request, Some(failure), |id| Event::Failed(id, failure));
                 }
             }
         }
@@ -881,16 +1049,11 @@ impl Transfers {
         while let Some(event) = self.exchanges.poll_event() {
             match event {
                 exchange::Event::Request(packet) => self.receive_request(packet, now),
-                exchange::Event::Response(packet) => self.receive_response(packet),
+                exchange::Event::Response(packet) => self.receive_response(packet, now),
+                exchange::Event::Notification(packet) => self.receive_notification(packet, now),
                 exchange::Event::Acknowledged(id) => self.receive_acknowledgement(id, now),
-                exchange::Event::Rejected(id) => {
-                    let ended = self.end(id).map(Event::Rejected);
-                    self.events.extend(ended);
-                }
-                exchange::Event::TimedOut(id) => {
-                    let ended = self.end(id).map(Event::TimedOut);
-                    self.events.extend(ended);
-                }
+                exchange::Event::Rejected(id) => self.end(id, Event::Rejected),
+                exchange::Event::TimedOut(id) => self.end(id, Event::TimedOut),
             }
         }
     }
@@ -907,20 +1070,44 @@ impl Transfers {
         (!self.hidden.contains(&message_id)).then_some(message_id)
     }
 
-    /// Ends the request that sent the message with this ID, if one did. Returns the ID the
-    /// caller knows, if any.
-    fn end(&mut self, message_id: u16) -> Option<u16> {
+    /// Ends the request that sent the message with this ID, if one did, with an event that has the
+    /// ID the caller knows, if any.
+    fn end(&mut self, message_id: u16, event: impl Fn(u16) -> Event) {
+        self.cancels.retain(|(id, _)| *id != message_id);
         let index = self
             .requests
             .iter()
             .position(|request| request.message_id == message_id);
         match index {
-            Some(index) => Some(self.requests.remove(index).id),
-            None => self.known(message_id),
+            Some(index) => {
+                let request = self.requests.remove(index);
+                self.fail(request, None, event);
+            }
+            None => self.events.extend(self.known(message_id).map(event)),
+        }
+    }
+
+    /// Notes that a request, which is not among the others any more, has no response. One that was
+    /// to observe does not.
+    fn fail(&mut self, request: Outgoing, failure: Option<Failure>, event: impl Fn(u16) -> Event) {
+        let token = request.token().to_vec();
+        if request.notification {
+            let lost = Event::NotificationLost { token, failure };
+            self.events.push_back(lost);
+        } else {
+            self.forget(&token);
+            self.events.push_back(event(request.id));
         }
     }
 
     fn receive_acknowledgement(&mut self, message_id: u16, now: Duration) {
+        let cancel = self.cancels.iter().position(|(id, _)| *id == message_id);
+        if let Some(cancel) = cancel {
+            // That is all it is for. The answer may never come.
+            let (_, request) = self.cancels.remove(cancel);
+            self.exchanges.forget(request.get_token());
+            return;
+        }
         let mut requests = self.requests.iter_mut();
         let id = match requests.find(|request| request.message_id == message_id) {
             Some(request) if request.midway() => {
@@ -933,13 +1120,60 @@ impl Transfers {
         self.events.extend(id.map(Event::Acknowledged));
     }
 
-    fn receive_response(&mut self, response: Packet) {
-        let Some(index) = self.outgoing(response.get_token()) else {
+    fn receive_notification(&mut self, response: Packet, now: Duration) {
+        let Some(index) = self.observation(response.get_token()) else {
             return;
         };
-        let mut request = self.requests.remove(index);
+        let sequence = observe::sequence(&response).filter(|_| succeeded(&response));
+        if let Some(sequence) = sequence
+            && let Some(observation) = self.observations.get_mut(index)
+            && !observation.order.accept(sequence, now)
+        {
+            return;
+        }
+        // It takes the place of what is still being fetched.
+        let token = response.get_token();
+        let older = self.requests.iter().position(|r| r.token() == token);
+        let older = older.map(|index| self.requests.remove(index));
+        if let Some(older) = &older {
+            self.exchanges.forget(older.request.get_token());
+        }
+        let Some(observation) = self.observations.get(index) else {
+            return;
+        };
+        let mut request = observation.request.clone();
+        request.payload = Vec::new();
+        let mut fetch = Outgoing::new(request, self.params.block_size);
+        fetch.notification = older.as_ref().is_none_or(|older| older.notification);
+        fetch.id = older.map_or(0, |older| older.id);
+        self.go_on(fetch, response, now);
+    }
+
+    fn receive_response(&mut self, response: Packet, now: Duration) {
+        let cancels = &mut self.cancels;
+        let cancel = cancels
+            .iter()
+            .position(|(_, request)| request.get_token() == response.get_token());
+        if let Some(cancel) = cancel {
+            let (_, request) = cancels.remove(cancel);
+            if observe::sequence(&response).is_some() {
+                // A notification, sent before the peer had the request.
+                self.send_cancel(request);
+            }
+            return;
+        }
+        if let Some(index) = self.outgoing(response.get_token()) {
+            let request = self.requests.remove(index);
+            self.go_on(request, response, now);
+        }
+    }
+
+    /// Takes a response to a request, which is not among the others any more.
+    fn go_on(&mut self, mut request: Outgoing, response: Packet, now: Duration) {
         let was_uploading = request.uploads();
         let rejected = whole_if_error(&response);
+        let was_fetched = request.response.is_some();
+        let sequence = observe::sequence(&response).filter(|_| succeeded(&response));
         match request.receive(response, &self.params) {
             Next::Block => {
                 if !was_uploading && request.uploads() {
@@ -952,14 +1186,56 @@ impl Transfers {
                     }
                     self.tag(&mut request.request);
                 }
+                if request.response.is_some() && !was_fetched {
+                    self.start(&request, sequence, now);
+                    let token = request.request.get_token().to_vec();
+                    if self.observation(&token).is_some() {
+                        let other = self.fetch_token(&token);
+                        request.request.set_token(other);
+                        request.observation = Some(token);
+                    }
+                }
                 request.due = true;
                 request.expires = None;
                 self.requests.push(request);
             }
-            Next::Response(response) => self.events.push_back(Event::Response(response)),
-            Next::Fail(failure) => {
-                self.events.push_back(Event::Failed(request.id, failure));
+            Next::Response(mut response) => {
+                if !was_fetched {
+                    self.start(&request, sequence, now);
+                } else if !succeeded(&response) {
+                    // To the request for a block, not to the one that observes.
+                    if request.notification {
+                        self.fail(request, Some(Failure::Changed), Event::Rejected);
+                        return;
+                    }
+                    self.forget(request.token());
+                }
+                response.set_token(request.token().to_vec());
+                self.events.push_back(if request.notification {
+                    Event::Notification(response)
+                } else {
+                    Event::Response(response)
+                });
             }
+            Next::Fail(failure) => {
+                self.fail(request, Some(failure), |id| Event::Failed(id, failure));
+            }
+        }
+    }
+
+    /// Notes that the response to a request has come, or its first block, with this sequence
+    /// number. Without one there is no observation, or no more.
+    fn start(&mut self, request: &Outgoing, sequence: Option<u32>, now: Duration) {
+        let token = request.request.get_token();
+        let Some(index) = self.observation(token) else {
+            return;
+        };
+        match (sequence, self.observations.get_mut(index)) {
+            (Some(sequence), Some(observation)) => {
+                // It is the newest already when it is a notification.
+                observation.order.accept(sequence, now);
+            }
+            _ => self.forget(token),
         }
     }
 
@@ -2663,5 +2939,339 @@ mod tests {
             }
         }
         assert!(server.uploads.len() <= 4 && server.kept.len() <= 4);
+    }
+
+    /// One that has sent a request which observes, and that request.
+    fn observing() -> (Transfers, Packet) {
+        let mut client = transfers(BlockSize::B64);
+        let mut get = request(RequestType::Get, "status", vec![]);
+        observe::set_action(&mut get, Action::Register);
+        client.send(get).unwrap();
+        let sent = only(&mut client);
+        assert_eq!(observe::action(&sent), Some(Action::Register));
+        (client, sent)
+    }
+
+    /// One that observes, and has the first value.
+    fn observes() -> Transfers {
+        let (mut client, get) = observing();
+        answer(&mut client, &get, notification(1, 0, body(9)));
+        assert_eq!(answered(&mut client).payload, body(9));
+        client
+    }
+
+    /// A confirmable one of the observation, with its message ID.
+    fn notification(sequence: u32, id: u16, payload: Vec<u8>) -> Packet {
+        let mut packet = response(ResponseType::Content, payload);
+        packet.set_token(b"status".to_vec());
+        packet.header.message_id = id;
+        observe::set_sequence(&mut packet, sequence);
+        packet
+    }
+
+    fn first_block(sequence: u32, id: u16, tag: u8) -> Packet {
+        let mut packet = notification(sequence, id, vec![tag; 64]);
+        packet.add_option(CoapOption::ETag, vec![tag]);
+        with(packet, CoapOption::Block2, 0, true, 64)
+    }
+
+    fn last_block(tag: u8) -> Packet {
+        let mut packet = response(ResponseType::Content, vec![tag; 9]);
+        packet.add_option(CoapOption::ETag, vec![tag]);
+        with(packet, CoapOption::Block2, 1, false, 64)
+    }
+
+    /// The payloads of the notifications that came.
+    fn notified(client: &mut Transfers) -> Vec<Vec<u8>> {
+        let payload = |event| match event {
+            Event::Notification(packet) => {
+                assert_eq!(packet.get_token(), b"status");
+                assert!(observe::sequence(&packet).is_some());
+                assert!(packet.get_option(CoapOption::Block2).is_none());
+                packet.payload
+            }
+            other => panic!("{other:?}"),
+        };
+        events(client).into_iter().map(payload).collect()
+    }
+
+    /// Whether a message is a reset of the one with this ID.
+    fn is_reset(packet: &Packet, id: u16) -> bool {
+        packet.header.get_type() == MessageType::Reset && packet.header.message_id == id
+    }
+
+    #[test]
+    fn notifications_come_once_and_in_order() {
+        let mut client = observes();
+        for (sequence, id, wanted) in [(3, 1, true), (3, 1, false), (2, 2, false), (4, 3, true)] {
+            receive(
+                &mut client,
+                &notification(sequence, id, vec![sequence as u8]),
+            );
+            let expected = if wanted {
+                vec![vec![sequence as u8]]
+            } else {
+                vec![]
+            };
+            assert_eq!(notified(&mut client), expected, "{id}");
+            // Also a late one is acknowledged.
+            let reply = only(&mut client);
+            assert_eq!(reply, empty(MessageType::Acknowledgement, id));
+        }
+        let mut unconfirmed = notification(5, 4, vec![5]);
+        unconfirmed.header.set_type(MessageType::NonConfirmable);
+        receive(&mut client, &unconfirmed);
+        assert_eq!(notified(&mut client), [[5]]);
+        assert!(sent(&mut client, START).is_empty());
+        assert_eq!(client.poll_timeout(), None);
+    }
+
+    #[test]
+    fn a_large_first_value_is_fetched_with_another_token() {
+        let (mut client, get) = observing();
+        answer(&mut client, &get, first_block(1, 0, 7));
+        let block = only(&mut client);
+        assert_eq!(show(&block), "Get 2:1/0/64");
+        assert_eq!(block.get_option(CoapOption::Observe), None);
+        assert_ne!(block.get_token(), b"status");
+        assert_eq!(block.get_token().len(), 8);
+        answer(&mut client, &block, last_block(7));
+        let whole = answered(&mut client);
+        assert_eq!(
+            (&whole.payload, whole.get_token()),
+            (&vec![7; 73], &b"status"[..])
+        );
+        assert_eq!(observe::sequence(&whole), Some(1));
+
+        receive(&mut client, &notification(2, 1, vec![2]));
+        assert_eq!(notified(&mut client), [[2]]);
+    }
+
+    #[test]
+    fn a_large_notification_gives_way_to_a_newer_one() {
+        let mut client = observes();
+        receive(&mut client, &first_block(2, 1, 2));
+        let [_, old] = &sent(&mut client, START)[..] else {
+            panic!("no block is asked for");
+        };
+        receive(&mut client, &first_block(3, 2, 3));
+        // The answer comes too late, and what is late does not stop what is newer.
+        answer(&mut client, old, last_block(2));
+        receive(&mut client, &first_block(2, 3, 2));
+        let [_, _, new] = &sent(&mut client, START)[..] else {
+            panic!("no block is asked for");
+        };
+        assert_ne!(old.get_token(), new.get_token());
+        assert!(events(&mut client).is_empty());
+        answer(&mut client, new, last_block(3));
+        assert_eq!(notified(&mut client), [[3; 73]]);
+        assert!(client.requests.is_empty());
+        assert_eq!(client.poll_timeout(), None);
+    }
+
+    #[test]
+    fn a_notification_during_the_first_value_takes_its_place() {
+        for (newer, code) in [
+            (notification(2, 1, vec![2]), "2.05"),
+            (
+                {
+                    let mut gone = response(ResponseType::NotFound, vec![]);
+                    gone.set_token(b"status".to_vec());
+                    gone.header.message_id = 1;
+                    gone
+                },
+                "4.04",
+            ),
+        ] {
+            let (mut client, get) = observing();
+            answer(&mut client, &get, first_block(1, 0, 1));
+            only(&mut client);
+            receive(&mut client, &newer);
+            let answer = answered(&mut client);
+            assert_eq!(answer.header.get_code(), code);
+            assert_eq!(answer.payload, newer.payload);
+            assert!(client.requests.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_error_ends_an_observation_and_so_does_a_value_with_no_number() {
+        let mut plain = response(ResponseType::Content, body(9));
+        for ended in [response(ResponseType::NotFound, vec![]), plain.clone()] {
+            let mut client = observes();
+            let mut last = ended.clone();
+            last.set_token(b"status".to_vec());
+            last.header.message_id = 1;
+            receive(&mut client, &last);
+            assert_eq!(events(&mut client), [Event::Notification(last)]);
+            only(&mut client);
+            receive(&mut client, &notification(9, 2, vec![]));
+            assert!(events(&mut client).is_empty());
+            assert!(is_reset(&only(&mut client), 2));
+        }
+
+        // The response to the request itself.
+        let (mut client, get) = observing();
+        plain.set_token(b"status".to_vec());
+        answer(&mut client, &get, plain);
+        assert_eq!(answered(&mut client).payload, body(9));
+        receive(&mut client, &notification(9, 2, vec![]));
+        assert!(is_reset(&only(&mut client), 2));
+        assert!(client.observations.is_empty());
+    }
+
+    #[test]
+    fn a_notification_that_nobody_wants_is_rejected() {
+        let mut client = observes();
+        client.forget(b"status");
+        for (id, kind) in [
+            (1, MessageType::Confirmable),
+            (2, MessageType::NonConfirmable),
+        ] {
+            let mut unwanted = notification(9, id, vec![]);
+            unwanted.header.set_type(kind);
+            receive(&mut client, &unwanted);
+            assert!(is_reset(&only(&mut client), id));
+        }
+        // A late response that is no notification needs no reset.
+        let mut late = response(ResponseType::Content, vec![]);
+        late.header.set_type(MessageType::NonConfirmable);
+        receive(&mut client, &late);
+        assert!(sent(&mut client, START).is_empty());
+        assert!(events(&mut client).is_empty());
+    }
+
+    #[test]
+    fn an_observation_is_cancelled_with_its_token() {
+        // It is answered, or only acknowledged, or rejected, or nothing comes.
+        for end in 0..4 {
+            let mut client = observes();
+            receive(&mut client, &first_block(2, 1, 2));
+            sent(&mut client, START);
+            client.cancel(b"status");
+            // That for the block has no answer yet, and is given up.
+            let cancel = only(&mut client);
+            assert_eq!(cancel.get_token(), b"status");
+            assert_eq!(observe::action(&cancel), Some(Action::Deregister));
+            let id = cancel.header.message_id;
+            match end {
+                0 => answer(
+                    &mut client,
+                    &cancel,
+                    response(ResponseType::Content, body(9)),
+                ),
+                1 => receive(&mut client, &empty(MessageType::Acknowledgement, id)),
+                2 => receive(&mut client, &empty(MessageType::Reset, id)),
+                _ => {
+                    while let Some(at) = client.poll_timeout() {
+                        client.handle_timeout(at);
+                        sent(&mut client, at);
+                    }
+                }
+            }
+            assert!(events(&mut client).is_empty());
+            assert!(client.cancels.is_empty() && client.requests.is_empty());
+            assert_eq!(client.poll_timeout(), None);
+            // The token is free again.
+            let get = request(RequestType::Get, "status", vec![]);
+            client.send(get).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_notification_that_crosses_the_cancel_does_not_stop_it() {
+        let mut client = observes();
+        client.cancel(b"status");
+        only(&mut client);
+        receive(&mut client, &notification(2, 1, vec![2]));
+        let [_, again] = &sent(&mut client, START)[..] else {
+            panic!("it is not cancelled again");
+        };
+        assert_eq!(observe::action(again), Some(Action::Deregister));
+        answer(&mut client, again, response(ResponseType::Content, vec![]));
+        assert!(events(&mut client).is_empty() && client.cancels.is_empty());
+    }
+
+    #[test]
+    fn a_large_notification_that_is_lost_does_not_end_the_observation() {
+        let gone = response(ResponseType::NotFound, vec![]);
+        for (end, expected) in [
+            (Some(last_block(9)), Some(Failure::Changed)),
+            (Some(gone), Some(Failure::Changed)),
+            (None, None),
+        ] {
+            let mut client = observes();
+            receive(&mut client, &first_block(2, 1, 2));
+            let [_, block] = &sent(&mut client, START)[..] else {
+                panic!("no block is asked for");
+            };
+            match end {
+                Some(end) => answer(&mut client, block, end),
+                None => {
+                    let id = block.header.message_id;
+                    receive(&mut client, &empty(MessageType::Acknowledgement, id));
+                    let idle = client.poll_timeout().unwrap();
+                    assert_eq!(idle, START + IDLE);
+                    client.handle_timeout(idle);
+                }
+            }
+            let lost = Event::NotificationLost {
+                token: b"status".to_vec(),
+                failure: expected,
+            };
+            assert_eq!(events(&mut client), [lost]);
+            receive(&mut client, &notification(3, 2, vec![3]));
+            assert_eq!(notified(&mut client), [[3]]);
+        }
+    }
+
+    #[test]
+    fn a_first_value_that_cannot_be_had_whole_observes_nothing() {
+        let (mut client, get) = observing();
+        answer(&mut client, &get, first_block(1, 0, 1));
+        let block = only(&mut client);
+        answer(&mut client, &block, last_block(9));
+        let [Event::Failed(id, Failure::Changed)] = events(&mut client)[..] else {
+            panic!("it did not fail");
+        };
+        assert_eq!(id, get.header.message_id);
+        receive(&mut client, &notification(2, 1, vec![]));
+        assert!(is_reset(&only(&mut client), 1));
+    }
+
+    #[test]
+    fn an_observation_goes_on_at_another_address() {
+        let mut old = observes();
+        receive(&mut old, &notification(5, 1, vec![5]));
+        old.poll_event();
+        only(&mut old);
+        let observation = old.take_observation(b"status").unwrap();
+        assert!(!observation.was_interrupted());
+        receive(&mut old, &notification(6, 2, vec![6]));
+        assert!(is_reset(&only(&mut old), 2));
+
+        let mut new = transfers(BlockSize::B64);
+        new.resume(observation);
+        receive(&mut new, &notification(4, 1, vec![4]));
+        receive(&mut new, &notification(7, 2, vec![7]));
+        assert_eq!(notified(&mut new), [[7]]);
+        sent(&mut new, START);
+        receive(&mut new, &first_block(8, 3, 8));
+        let [_, block] = &sent(&mut new, START)[..] else {
+            panic!("no block is asked for");
+        };
+        assert_eq!(show(block), "Get 2:1/0/64");
+        assert_eq!(block.get_option(CoapOption::UriPath).unwrap().len(), 1);
+        let observation = new.take_observation(b"status").unwrap();
+        assert!(observation.was_interrupted());
+    }
+
+    #[test]
+    fn the_token_of_an_observation_is_in_use() {
+        let mut client = observes();
+        let get = request(RequestType::Get, "status", vec![]);
+        assert_eq!(client.send(get.clone()), Err(SendError::TokenInUse));
+        client.forget(b"status");
+        client.send(get).unwrap();
     }
 }
