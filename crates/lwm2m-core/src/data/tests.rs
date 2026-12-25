@@ -545,6 +545,43 @@ fn floats_are_read_as_they_were_written() {
 }
 
 #[test]
+fn the_reserved_id_is_not_written() {
+    let formats = [
+        DataFormat::Text,
+        DataFormat::Opaque,
+        DataFormat::Cbor,
+        DataFormat::SenmlJson,
+        DataFormat::SenmlCbor,
+        DataFormat::Tlv,
+    ];
+    let value = || Value::Opaque(vec![1]);
+    for format in formats {
+        for reserved in [
+            Path::Resource(3, 65535, 0),
+            Path::Resource(3, 0, 65535),
+            Path::ResourceInstance(3, 0, 7, 65535),
+        ] {
+            let nodes = [Node::new(reserved, value())];
+            for base in [reserved, Path::Object(3)] {
+                let result = format.encode(base, None, &nodes);
+                assert_eq!(result, Err(EncodeError::Path(reserved)), "{format:?}");
+            }
+        }
+        let base = Path::Instance(3, 65535);
+        let result = format.encode(base, None, &[]);
+        assert_eq!(result, Err(EncodeError::Path(base)), "{format:?}");
+    }
+    for format in [DataFormat::SenmlJson, DataFormat::SenmlCbor] {
+        let paths = [path("/3/0"), Path::Object(65535)];
+        let result = format.encode_paths(None, &paths);
+        assert_eq!(result, Err(EncodeError::Path(paths[1])));
+    }
+    // An object link to nothing has it as a value, and not in its path.
+    let link = [Node::new(path("/1/0/10"), Value::ObjectLink(65535, 65535))];
+    assert!(DataFormat::Tlv.encode(link[0].path, None, &link).is_ok());
+}
+
+#[test]
 fn a_composite_payload_has_paths_with_different_roots() {
     // Leshan's client, in the answer to a Read-Composite.
     let payload = concat!(

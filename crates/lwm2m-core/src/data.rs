@@ -103,7 +103,7 @@ impl Node {
             Path::Resource(..) => true,
             Path::ResourceInstance(..) => self.value != Value::Empty,
         };
-        if right && base.contains(&self.path) {
+        if right && self.path.is_valid() && base.contains(&self.path) {
             Ok(())
         } else {
             Err(EncodeError::Path(self.path))
@@ -116,8 +116,8 @@ impl Node {
 #[non_exhaustive]
 pub enum EncodeError {
     /// The payload cannot have this path: it is not one of a [`Node`], is not at or below the
-    /// path the payload is for, or is there twice, or the format is for the value of one resource
-    /// and there is not exactly one.
+    /// path the payload is for, has an ID of 65535, or is there twice, or the format is for the
+    /// value of one resource and there is not exactly one.
     Path(Path),
     /// The format cannot hold the value of this path: it is too long for TLV, not a finite number
     /// for text or SenML JSON, not opaque for [`DataFormat::Opaque`], or [`Value::Empty`].
@@ -219,6 +219,10 @@ impl DataFormat {
         root: Option<&AlternatePath>,
         nodes: &[Node],
     ) -> Result<Vec<u8>, EncodeError> {
+        // Also when there is no node to check.
+        if !base.is_valid() {
+            return Err(EncodeError::Path(base));
+        }
         match self {
             Self::SenmlJson => {
                 let entries = senml::entries(base, root, nodes)?;
@@ -318,6 +322,9 @@ impl DataFormat {
         root: Option<&AlternatePath>,
         paths: &[Path],
     ) -> Result<Vec<u8>, EncodeError> {
+        if let Some(path) = paths.iter().find(|path| !path.is_valid()) {
+            return Err(EncodeError::Path(*path));
+        }
         let entries = senml::path_entries(root, paths);
         match self {
             Self::SenmlJson => json::write(&entries),

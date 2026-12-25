@@ -26,7 +26,7 @@ Only `lwm2m-tokio` does I/O. The others are state machines: they take the bytes 
 
 ## Try it
 
-A server, and a client that registers with it over UDP until Ctrl-C:
+A server that reads the Device object of each device that registers, and a client that registers with it over UDP until Ctrl-C:
 
 ```sh
 cargo run -p lwm2m-tokio --example server

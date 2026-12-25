@@ -32,7 +32,8 @@
 //!   ([`Lagged`](tokio::sync::broadcast::error::RecvError::Lagged)), and the handle's methods say
 //!   how things are now.
 //! - A handle's methods wait while many others are being served. Dropping such a future is fine at
-//!   any time. What it asked for may still be done.
+//!   any time. What it asked for may still be done, but a request to a device that was not sent yet
+//!   is not sent.
 //! - The driver ends once every handle is dropped. Then, or when the driver is dropped, the
 //!   events end after those already there, and what still waits for an answer gets [`Closed`].
 
@@ -44,6 +45,6 @@ mod udp;
 
 pub use client::{Client, ClientDriver, ClientError, ClientEvent, default_client_config};
 pub use runtime::{Closed, EVENT_CAPACITY};
-pub use server::{Server, ServerDriver};
+pub use server::{Device, Server, ServerDriver, ServerError};
 pub use transport::{Connection, Connector, ServerTransport};
 pub use udp::{InvalidServer, UdpConnection, UdpConnector, UdpPeer, UdpServer};

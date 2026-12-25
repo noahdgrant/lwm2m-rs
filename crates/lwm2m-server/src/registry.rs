@@ -2,7 +2,7 @@ use alloc::{
     collections::{BTreeMap, BTreeSet},
     string::String,
 };
-use core::{fmt, time::Duration};
+use core::{fmt, str::FromStr, time::Duration};
 
 use lwm2m_core::{links::ObjectLinks, random::Random, registration::Register};
 
@@ -28,8 +28,38 @@ impl RegistrationId {
 
     /// The ID as text, as it is in the location the client was given.
     pub fn as_str(&self) -> &str {
-        // Each byte is of ID_ALPHABET, or was found in a map of those that are.
+        // Each byte is of ID_ALPHABET.
         core::str::from_utf8(&self.0).unwrap_or_default()
+    }
+}
+
+/// The text is not a [`RegistrationId`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseRegistrationIdError;
+
+impl fmt::Display for ParseRegistrationIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("not the ID of a registration")
+    }
+}
+
+impl core::error::Error for ParseRegistrationIdError {}
+
+impl TryFrom<&[u8]> for RegistrationId {
+    type Error = ParseRegistrationIdError;
+
+    fn try_from(text: &[u8]) -> Result<Self, Self::Error> {
+        let id: [u8; ID_LENGTH] = text.try_into().map_err(|_| ParseRegistrationIdError)?;
+        let valid = id.iter().all(|byte| ID_ALPHABET.contains(byte));
+        valid.then_some(Self(id)).ok_or(ParseRegistrationIdError)
+    }
+}
+
+impl FromStr for RegistrationId {
+    type Err = ParseRegistrationIdError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.as_bytes().try_into()
     }
 }
 
@@ -53,8 +83,9 @@ pub struct Registration<A> {
     pub id: RegistrationId,
     /// The client's name, which no other registration has.
     pub endpoint: String,
-    /// Where the last Register or Update came from. Another client may have the address since
-    /// then: [`Server::by_address`](crate::Server::by_address) says who has it now.
+    /// Where the last Register or Update came from, which is where requests go. Another client may
+    /// have the address since then: [`Server::by_address`](crate::Server::by_address) says who
+    /// has it now.
     pub address: A,
     /// The parameters, with the changes of each Update.
     pub parameters: Register,
@@ -95,7 +126,7 @@ impl<A> Registry<A> {
 
     /// Finds an ID in what a peer sent.
     pub fn find(&self, id: &[u8]) -> Option<&Registration<A>> {
-        self.get(&RegistrationId(id.try_into().ok()?))
+        self.get(&id.try_into().ok()?)
     }
 
     pub fn by_endpoint(&self, endpoint: &str) -> Option<&Registration<A>> {
