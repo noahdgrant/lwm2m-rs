@@ -530,6 +530,9 @@ pub enum RequestError {
     /// [`Config::max_observations`](crate::Config::max_observations) or
     /// [`Config::max_all_observations`](crate::Config::max_all_observations) is reached.
     TooManyObservations,
+    /// The provider of a bootstrap still asked the device something after
+    /// [`Config::max_rounds`](crate::bootstrap::Config::max_rounds). It was not sent.
+    TooManyRounds,
     /// The device is observed at the same path and in the same format. That may be done only once
     /// at a time (RFC 7641, section 3.1).
     AlreadyObserved(ObservationId),
@@ -612,6 +615,7 @@ impl fmt::Display for RequestError {
             Self::Moved => f.write_str("the address of the device changed"),
             Self::TooManyRequests => f.write_str("too many requests to the device are under way"),
             Self::TooManyObservations => f.write_str("too many observations are being made"),
+            Self::TooManyRounds => f.write_str("the device is asked too many times in a bootstrap"),
             Self::AlreadyObserved(_) => f.write_str("the same is observed already"),
             Self::Path(path) => write!(f, "the operation cannot be done on {path}"),
             Self::Empty => f.write_str("there is nothing to read or write"),

@@ -48,7 +48,7 @@ impl Provider<Address> for Provide {
         _: &Address,
         request: &BootstrapRequest,
         answers: &Answers,
-    ) -> Configuration {
+    ) -> Result<Configuration, Refusal> {
         self.heard.push(answers.clone());
         answered(request, self.heard.len())
     }
@@ -86,6 +86,8 @@ fn provide(from: &Address, request: &BootstrapRequest) -> Result<Configuration, 
         Some("only at home") if *from == HOME => Ok(new().delete(SERVER)),
         Some("bad" | "only at home") => Ok(new().delete(SERVER).delete(Path::Resource(1, 0, 0))),
         Some("asked" | "asked badly") => Ok(new().discover(Path::Root).read(SERVER)),
+        Some("asked of one") => Ok(new().discover(SERVER)),
+        Some("asked for ever" | "refused") => Ok(new().discover(Path::Root)),
         Some("asked twice") => Ok(new().discover(Path::Root).read(SERVER).read(SERVER)),
         Some("bad question") => Ok(new().read(SECURITY)),
         Some("banned") => Err(Refusal::Forbidden),
@@ -94,13 +96,17 @@ fn provide(from: &Address, request: &BootstrapRequest) -> Result<Configuration, 
 }
 
 /// What each endpoint gets once it has answered, for the first time or again.
-fn answered(request: &BootstrapRequest, times: usize) -> Configuration {
+fn answered(request: &BootstrapRequest, times: usize) -> Result<Configuration, Refusal> {
     let new = Configuration::new();
-    match (request.endpoint.as_deref(), times) {
+    Ok(match (request.endpoint.as_deref(), times) {
+        (Some("asked of one"), _) => new.server(&account()),
+        (Some("asked for ever"), _) => new.discover(SERVER),
+        (Some("refused"), 1) => new.delete(SERVER).server(&account()).discover(SERVER),
+        (Some("refused"), _) => return Err(Refusal::Forbidden),
         (Some("asked"), 1) => new.server(&account()).discover(SERVER).read(SERVER),
         (Some("asked badly"), _) => new.delete(SERVER).discover(Path::Instance(0, 0)),
         _ => new,
-    }
+    })
 }
 
 fn server_with(config: Config) -> TestServer {
@@ -664,10 +670,22 @@ fn bootstrapped(
     parameters.preferred_format = preferred_format;
     let mut config = client::Config::default();
     config.version = version;
-    let mut client = Bootstrap::new(parameters, config, count).unwrap();
+    let mut client = Bootstrap::new(parameters, config, count as fn(&mut [u8])).unwrap();
     client.start(&mut objects, START).unwrap();
 
     let mut server = server();
+    pass_all(&mut client, &mut objects, &mut server);
+    let expected = [started(endpoint), finished(endpoint)];
+    assert_eq!(events(&mut server), expected);
+    (objects.0, objects.1, server.provider.heard)
+}
+
+/// Passes messages on until neither has any more.
+fn pass_all(
+    client: &mut Bootstrap<fn(&mut [u8])>,
+    objects: &mut (Security, Server, Device),
+    server: &mut TestServer,
+) {
     loop {
         let mut quiet = true;
         while let Some(datagram) = client.poll_transmit(START) {
@@ -675,16 +693,13 @@ fn bootstrapped(
             quiet = false;
         }
         while let Some((_, datagram)) = server.poll_transmit(START) {
-            client.receive(&datagram, &mut objects, START);
+            client.receive(&datagram, objects, START);
             quiet = false;
         }
         if quiet {
             break;
         }
     }
-    let expected = [started(endpoint), finished(endpoint)];
-    assert_eq!(events(&mut server), expected);
-    (objects.0, objects.1, server.provider.heard)
 }
 
 #[test]
@@ -832,6 +847,149 @@ fn a_client_that_does_not_have_what_it_is_asked_for_goes_on() {
     assert_eq!(shown(&next.unwrap()), "Put /0/7");
     let heard = &server.provider.heard[0];
     assert_eq!((heard.links.len(), heard.nodes.len()), (3, 0));
+}
+
+#[test]
+fn a_client_without_an_object_is_told_apart_from_one_that_says_nothing_of_itself() {
+    let mut server = server();
+    let mut peer = Peer::new(HOME);
+    let asked = peer.bootstrap(&mut server, &["ep=asked of one"], START).1;
+    let next = peer.answer(&mut server, &asked.unwrap(), ResponseType::NotFound, START);
+    assert_eq!(shown(&next.unwrap()), "Put /0/7");
+    assert_eq!(server.provider.heard, [Answers::default()]);
+    events(&mut server);
+
+    // Of everything it has, there is always something.
+    let asked = peer.bootstrap(&mut server, &["ep=asked"], START).1;
+    let next = peer.answer(&mut server, &asked.unwrap(), ResponseType::NotFound, START);
+    assert_eq!(next, None);
+    let failed = Event::Failed {
+        address: HOME,
+        endpoint: String::from("asked"),
+        step: Step::Discover(Path::Root),
+        error: RequestError::Refused {
+            code: StatusCode::NOT_FOUND,
+            diagnostic: String::new(),
+        },
+    };
+    assert_eq!(events(&mut server).pop(), Some(failed));
+    assert_eq!(server.provider.heard.len(), 1);
+    assert_eq!(server.sessions(), 0);
+}
+
+#[test]
+fn links_that_were_not_asked_for_are_left_out() {
+    let mut server = server();
+    let mut peer = Peer::new(HOME);
+    let asked = peer.bootstrap(&mut server, &["ep=asked of one"], START).1;
+    let links = content(
+        40,
+        b"</>;lwm2m=1.1,</0/0>,</1>;ver=1.1,</1/0>,</1/0/1>,</11/0>",
+    );
+    peer.reply(&mut server, &asked.unwrap(), links, START);
+    let expected = [Path::Root, SERVER, Path::Instance(1, 0)];
+    assert_eq!(paths(&server.provider.heard[0].links), expected);
+}
+
+#[test]
+fn what_comes_after_the_answers_is_in_the_format_the_client_prefers() {
+    let mut server = server();
+    let mut peer = Peer::new(HOME);
+    let queries = ["ep=asked", "pct=112"];
+    let asked = peer.bootstrap(&mut server, &queries, START).1.unwrap();
+    let links = content(40, b"</>;lwm2m=1.1,</0/0>");
+    let asked = peer.reply(&mut server, &asked, links, START).unwrap();
+    assert_eq!(accept(&asked), 112);
+    let next = peer.answer(&mut server, &asked, ResponseType::NotFound, START);
+    let next = next.unwrap();
+    assert_eq!(shown(&next), "Put /0/7");
+    let format = next.get_first_option_as::<OptionValueU16>(CoapOption::ContentFormat);
+    assert_eq!(format.unwrap().unwrap().0, 112);
+}
+
+#[test]
+fn a_provider_can_ask_only_so_many_times() {
+    let mut server = server_with(Config {
+        max_rounds: 3,
+        ..Config::default()
+    });
+    let mut peer = Peer::new(HOME);
+    let asked = peer.bootstrap(&mut server, &["ep=asked for ever"], START).1;
+    let mut asked = asked.unwrap();
+    let answer = || content(40, b"</>;lwm2m=1.1,</1>");
+    for path in ["Get /1", "Get /1"] {
+        asked = peer.reply(&mut server, &asked, answer(), START).unwrap();
+        assert_eq!(shown(&asked), path);
+    }
+    assert_eq!(peer.reply(&mut server, &asked, answer(), START), None);
+    let failed = Event::Failed {
+        address: HOME,
+        endpoint: String::from("asked for ever"),
+        step: Step::Discover(SERVER),
+        error: RequestError::TooManyRounds,
+    };
+    assert_eq!(events(&mut server), [started("asked for ever"), failed]);
+    assert_eq!(server.sessions(), 0);
+}
+
+#[test]
+fn the_client_of_this_workspace_is_as_before_when_it_is_refused_after_it_answered() {
+    let bootstrap = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    let mut objects = (
+        Security::new(bootstrap),
+        Server::new(3, 60),
+        Device::default(),
+    );
+    let before = (objects.0.clone(), objects.1.clone());
+    let mut config = client::Config::default();
+    config.retry.count = 1;
+    config.retry.sequence_count = 1;
+    let mut client = Bootstrap::new(
+        BootstrapRequest::new("refused"),
+        config,
+        count as fn(&mut [u8]),
+    )
+    .unwrap();
+    client.start(&mut objects, START).unwrap();
+    let mut server = server();
+    pass_all(&mut client, &mut objects, &mut server);
+    // What it said after the delete and the writes.
+    let given = Path::Instance(1, 7);
+    let links = &server.provider.heard[1].links;
+    assert!(links.iter().any(|link| link.path == given));
+    let refused = Event::Refused {
+        address: HOME,
+        endpoint: String::from("refused"),
+        refusal: Refusal::Forbidden,
+    };
+    assert_eq!(events(&mut server), [started("refused"), refused]);
+    assert_eq!(server.sessions(), 0);
+
+    // It hears no more, and gives up by itself.
+    let end = START + Params::default().exchange.exchange_lifetime();
+    let mut now = START;
+    let mut happened = Vec::new();
+    while let Some(at) = client.poll_timeout()
+        && at <= end
+        && client.is_active()
+    {
+        now = at;
+        client.handle_timeout(&mut objects, now);
+        happened.extend(core::iter::from_fn(|| client.poll_event()));
+    }
+    assert_eq!(now, end);
+    let last = happened.pop().unwrap();
+    assert!(
+        matches!(
+            last,
+            client::Event::Failed {
+                failure: client::Failure::Unfinished,
+                ..
+            }
+        ),
+        "{last:?}"
+    );
+    assert!((objects.0, objects.1) == before);
 }
 
 #[test]
@@ -995,6 +1153,9 @@ fn what_cannot_be_asked_is_an_error() {
     assert!(!encode(new().read(Path::Root)));
     assert!(!encode(new().read(Path::Object(3))));
     assert!(encode(new().read(Path::Instance(2, 0))));
+    for format in [DataFormat::Opaque, DataFormat::Text, DataFormat::Json] {
+        assert!(!encode(new().read(SERVER).with_format(format)));
+    }
 }
 
 #[test]
@@ -1042,5 +1203,5 @@ fn a_closure_that_asks_does_not_use_the_answers() {
     };
     let request = BootstrapRequest::new("dev");
     let next = provider.answered(&HOME, &request, &Answers::default());
-    assert!(next == Configuration::new());
+    assert!(next == Ok(Configuration::new()));
 }

@@ -41,6 +41,7 @@ pub const TARGET: Target = Target {
         "server finished",
         "server failed",
         "asked",
+        "refused after answers",
         "sessions at the limit",
         "abandoned",
         "answers",
@@ -61,6 +62,8 @@ const LEFT: usize = 64 * 1024;
 
 /// Gives by chance anything, or without any an account.
 struct Chance {
+    /// What the server is told to take at most.
+    max_values: usize,
     choices: Option<Rng>,
     /// How many times a device has answered all it was asked.
     answered: Rc<Cell<usize>>,
@@ -84,12 +87,20 @@ impl Provider<usize> for Chance {
         }
     }
 
-    fn answered(&mut self, _: &usize, _: &BootstrapRequest, answers: &Answers) -> Configuration {
+    fn answered(
+        &mut self,
+        _: &usize,
+        _: &BootstrapRequest,
+        answers: &Answers,
+    ) -> Result<Configuration, Refusal> {
         self.answered.update(|times| times + 1);
-        assert!(answers.links.len() + answers.nodes.len() <= MAX_ANSWERS);
+        assert!(answers.links.len() + answers.nodes.len() <= self.max_values);
         match &mut self.choices {
-            Some(choices) => configuration(choices),
-            None => Configuration::new(),
+            Some(choices) => match choices.below(20) {
+                0 => Err(Refusal::Forbidden),
+                _ => Ok(configuration(choices)),
+            },
+            None => Ok(Configuration::new()),
         }
     }
 }
@@ -199,6 +210,7 @@ fn run(case: &mut Case) {
     let mut server_config = server::Config::default();
     server_config.transfers = params(rng);
     server_config.max_sessions = 1 + rng.below(3);
+    server_config.max_rounds = 1 + rng.below(4);
     server_config.max_values = rng.pick(&[5, MAX_ANSWERS]);
     server_config.max_unregistered_addresses = rng.below(4);
     let mut parameters = BootstrapRequest::new("device");
@@ -220,6 +232,7 @@ fn run(case: &mut Case) {
     let accounts = (objects.0.clone(), objects.1.clone());
     let answered = Rc::new(Cell::new(0));
     let provider = Chance {
+        max_values: server_config.max_values,
         choices: Some(Rng::new(rng.next())),
         answered: answered.clone(),
     };
@@ -443,6 +456,7 @@ impl Sim {
                 return case.count("server started");
             }
             ServerEvent::Finished { address, .. } => (address, "server finished"),
+            ServerEvent::Refused { address, .. } => (address, "refused after answers"),
             ServerEvent::Abandoned { address, .. } => (address, "abandoned"),
             // One that cannot be sent at all has not started.
             ServerEvent::Failed { address, .. } if !self.sessions.contains_key(&address) => return,
@@ -480,6 +494,7 @@ impl Sim {
         let config = server::Config::default();
         self.server_config = config.clone();
         let provider = Chance {
+            max_values: config.max_values,
             choices: None,
             answered: self.answered.clone(),
         };

@@ -249,10 +249,10 @@ impl Provider<UdpPeer> for Asks {
         _: &UdpPeer,
         request: &BootstrapRequest,
         answers: &Answers,
-    ) -> Configuration {
+    ) -> Result<Configuration, Refusal> {
         self.0.send(answers.clone()).unwrap();
         if !answers.nodes.is_empty() {
-            return Configuration::new();
+            return Ok(Configuration::new());
         }
         let mut account = Account::new(123, "coap://127.0.0.1:5683", Credentials::None);
         account.lifetime = 600;
@@ -261,7 +261,7 @@ impl Provider<UdpPeer> for Asks {
             .discover(Path::Object(0))
             .discover(Path::Object(1))
             .read(Path::Instance(1, 123));
-        in_format(configuration, request)
+        Ok(in_format(configuration, request))
     }
 }
 

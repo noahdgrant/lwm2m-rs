@@ -4,7 +4,7 @@ use core::fmt;
 pub use lwm2m_core::bootstrap::Credentials;
 use lwm2m_core::{
     coap::{CoapOption, Packet, RequestType},
-    data::{DataFormat, Node, Value},
+    data::{DataFormat, EncodeError, Node, Value},
     discover::Link,
     path::Path,
 };
@@ -59,6 +59,8 @@ impl Configuration {
     ///
     /// The instances of the Security and the Server object say which server they are for. The
     /// account of the bootstrap server is the instance of the Security object that does not.
+    ///
+    /// A client that answers 4.04 has no such object. For [`Path::Root`] that is an error.
     pub fn discover(mut self, path: Path) -> Self {
         self.parts.push(Part::Discover(path));
         self
@@ -70,7 +72,11 @@ impl Configuration {
     /// [`Answers::nodes`].
     ///
     /// LwM2M 1.0 does not have it, and a client that refuses it gets no configuration. The answer
-    /// to a [`discover`](Self::discover) of [`Path::Root`] says the version of the client.
+    /// to a [`discover`](Self::discover) of [`Path::Root`] says the version of the client. One that
+    /// answers 4.04 has no such object or instance.
+    ///
+    /// The answer is in the format that the configuration is written in, which has to be TLV, SenML
+    /// CBOR or SenML JSON.
     pub fn read(mut self, path: Path) -> Self {
         self.parts.push(Part::Read(path));
         self
@@ -179,6 +185,13 @@ impl Part {
                 if !matches!(*object, SERVER | ACCESS_CONTROL) || !path.is_valid() {
                     return Err(RequestError::Path(*path));
                 }
+                // LwM2M Transport 1.1, table 6.4.2.-1.
+                if !matches!(
+                    format,
+                    DataFormat::Tlv | DataFormat::SenmlCbor | DataFormat::SenmlJson
+                ) {
+                    return Err(RequestError::Encode(EncodeError::Format));
+                }
                 let mut packet = message(RequestType::Get, None, *path);
                 set_number(&mut packet, CoapOption::Accept, format.content_format());
                 Ok(packet)
@@ -240,7 +253,11 @@ impl Answers {
         match (asked, content) {
             (Step::Discover(path), Content::Links(mut links)) => {
                 // The root has the version of LwM2M in each answer.
-                links.retain(|link| link.path == Path::Root || path.contains(&link.path));
+                links.retain(|link| match link.path {
+                    Path::Root => true,
+                    Path::Object(_) | Path::Instance(..) => path.contains(&link.path),
+                    _ => false,
+                });
                 if links.iter().any(|link| link.path == Path::Root) {
                     self.links.retain(|link| link.path != Path::Root);
                 }

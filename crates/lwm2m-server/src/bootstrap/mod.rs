@@ -97,21 +97,40 @@ impl<A> Access<A> for AllowAll {
 ///         Ok(Configuration::new().discover(Path::Root))
 ///     }
 ///
-///     fn answered(&mut self, _: &A, _: &BootstrapRequest, answers: &Answers) -> Configuration {
+///     fn answered(
+///         &mut self,
+///         _: &A,
+///         _: &BootstrapRequest,
+///         answers: &Answers,
+///     ) -> Result<Configuration, Refusal> {
 ///         let links = &answers.links;
 ///         if links.iter().any(|link| link.short_server_id == Some(1)) {
-///             return Configuration::new();
+///             return Ok(Configuration::new());
+///         }
+///         // Every client has the account of its bootstrap server. One that does not say where
+///         // could lose it to what is written.
+///         if !links.iter().any(|link| matches!(link.path, Path::Instance(0, _))) {
+///             return Err(Refusal::Forbidden);
 ///         }
 ///         let mut account = Account::new(1, "coap://example.com", Credentials::None);
-///         // Where the client has nothing, also not the account of the bootstrap server.
+///         // Where the client has nothing.
 ///         let is_free = |id: &u16| {
 ///             let used = [Path::Instance(0, *id), Path::Instance(1, *id)];
 ///             !links.iter().any(|link| used.contains(&link.path))
 ///         };
-///         account.instance = (0..u16::MAX).find(is_free).unwrap_or_default();
-///         Configuration::new().server(&account)
+///         account.instance = (0..u16::MAX).find(is_free).ok_or(Refusal::Forbidden)?;
+///         Ok(Configuration::new().server(&account))
 ///     }
 /// }
+/// # let mut ask = |paths: &[Path]| {
+/// #     let mut answers = Answers::default();
+/// #     answers.links.extend(paths.iter().map(|path| lwm2m_core::discover::Link::new(*path)));
+/// #     Careful.answered(&(), &BootstrapRequest::new("device"), &answers)
+/// # };
+/// # assert!(ask(&[]).is_err());
+/// # assert!(ask(&[Path::Root, Path::Object(0), Path::Instance(3, 0)]).is_err());
+/// # let given = ask(&[Path::Instance(0, 0), Path::Instance(1, 1)]).unwrap();
+/// # assert_eq!(format!("{given:?}"), "[Write(Instance(0, 2)), Write(Instance(1, 2))]");
 /// ```
 pub trait Provider<A> {
     /// The configuration for the client that sent this Bootstrap-Request, or why it gets none.
@@ -132,18 +151,26 @@ pub trait Provider<A> {
     /// Bootstrap-Finish follows it. The default changes nothing more.
     ///
     /// `request` is the one that [`configuration`](Self::configuration) got. `answers` has all that
-    /// the client said in this bootstrap: of what was asked twice, the last answer. It says nothing
-    /// of an object or an instance that the client does not have.
+    /// the client said in this bootstrap: of what was asked twice, the last answer. It is what the
+    /// client had when it was asked, also if it was sent a delete or a write since. It says nothing
+    /// of an object or an instance that the client did not have.
     ///
-    /// When this asks again it is called again, with no limit, so it has to come to an end.
+    /// When this asks again it is called again, up to [`Config::max_rounds`].
+    ///
+    /// When it refuses, the client is sent no more, and [`Event::Refused`] says so. There is no
+    /// message to tell the client: without a Bootstrap-Finish the bootstrap has failed for it once
+    /// its own time for that is over (LwM2M Core 1.1, section 6.1.3.3). The specification has it
+    /// keep the account of its bootstrap server then, and does not say what becomes of the rest of
+    /// what it was sent. The client of `lwm2m-client` is as it was before. Others may keep what they
+    /// were sent, as Leshan's does, so refuse before the first delete or write.
     fn answered(
         &mut self,
         from: &A,
         request: &BootstrapRequest,
         answers: &Answers,
-    ) -> Configuration {
+    ) -> Result<Configuration, Refusal> {
         let _ = (from, request, answers);
-        Configuration::new()
+        Ok(Configuration::new())
     }
 }
 
@@ -182,13 +209,18 @@ pub struct Config {
     /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime): it is only
     /// remembered to recognise a message that is repeated.
     pub max_unregistered_addresses: usize,
+    /// How many configurations that ask something the provider may give in one bootstrap, the first
+    /// one included, which is always allowed. Past it the bootstrap fails with
+    /// [`RequestError::TooManyRounds`], so that it does not go on for ever.
+    pub max_rounds: usize,
     /// How long a client may take for each request before the session fails.
     pub request_timeout: Duration,
 }
 
 impl Default for Config {
     /// 1,000 clients at a time and 1,000 other addresses, 2 minutes for each request, answers and
-    /// requests of at most 4 KiB, as clients send little, and 500 links and values of each client.
+    /// requests of at most 4 KiB, as clients send little, 500 links and values of each client, and 10
+    /// rounds of questions.
     fn default() -> Self {
         let mut transfers = blockwise::Params::default();
         transfers.max_response_body = 4096;
@@ -198,6 +230,7 @@ impl Default for Config {
             transfers,
             max_sessions: 1_000,
             max_values: 500,
+            max_rounds: 10,
             max_unregistered_addresses: 1_000,
             request_timeout: Duration::from_secs(120),
         }
@@ -256,6 +289,17 @@ pub enum Event<A> {
         /// (LwM2M Core 1.1, section 6.1.6, and LwM2M Transport 1.1, table 6.4.2.-1).
         error: RequestError,
     },
+    /// The provider refused the client once it had answered: see [`Provider::answered`]. No more is
+    /// sent to it, and it was sent no Bootstrap-Finish.
+    #[non_exhaustive]
+    Refused {
+        /// Where the client is.
+        address: A,
+        /// Its name.
+        endpoint: String,
+        /// Why.
+        refusal: Refusal,
+    },
     /// A client asked for its configuration again before it had all of it, from this address or
     /// another, and no more of the former one is sent. It starts from the beginning, or a
     /// [`Failed`](Self::Failed) follows when the new one cannot be sent.
@@ -286,6 +330,8 @@ struct Course {
     /// is to say what follows.
     steps: VecDeque<(Step, Packet)>,
     answers: Answers,
+    /// How many configurations asked something.
+    rounds: usize,
 }
 
 impl Course {
@@ -295,6 +341,7 @@ impl Course {
             request,
             steps: VecDeque::new(),
             answers: Answers::default(),
+            rounds: 0,
         };
         course.go_on(steps);
         course
@@ -302,10 +349,11 @@ impl Course {
 
     /// Sets the requests of the next configuration.
     fn go_on(&mut self, steps: Vec<(Step, Packet)>) {
-        let asks = |(step, _): &(Step, Packet)| matches!(step, Step::Discover(_) | Step::Read(_));
-        let is_last = !steps.iter().any(asks);
+        let asks = question(&steps).is_some();
         self.steps = steps.into();
-        if is_last {
+        if asks {
+            self.rounds = self.rounds.saturating_add(1);
+        } else {
             let mut finish = message(RequestType::Post, None, Path::Root);
             finish.add_option(CoapOption::UriPath, BOOTSTRAP_PATH.into());
             self.steps.push_back((Step::Finish, finish));
@@ -331,6 +379,12 @@ struct Peer {
     ready: bool,
 }
 
+/// The first step that asks something.
+fn question(steps: &[(Step, Packet)]) -> Option<Step> {
+    let mut steps = steps.iter().map(|(step, _)| *step);
+    steps.find(|step| matches!(step, Step::Discover(_) | Step::Read(_)))
+}
+
 /// The clients that a bootstrap server configures.
 ///
 /// A client asks with a Bootstrap-Request, and its [`Provider`] says what it gets. Each request of
@@ -340,7 +394,8 @@ struct Peer {
 ///
 /// The configuration can depend on what the client has, which the provider can have it asked first:
 /// see [`Provider::answered`]. An answer that cannot be read ends the bootstrap too, but 4.04 says
-/// that the client has no such thing.
+/// that the client has no such thing. That is not so for a Bootstrap-Discover of [`Path::Root`]:
+/// every client has something, so one that answers it with 4.04 did not do it.
 ///
 /// An endpoint is configured once at a time. When it asks again, as after a restart, what was under
 /// way ends. When that was at another address, it ends only if the new configuration can be sent.
@@ -700,8 +755,24 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         }
         if course.steps.is_empty() {
             let request = &course.request;
-            let configuration = self.provider.answered(address, request, &course.answers);
-            match configuration.encode(request.preferred_format) {
+            let configuration = match self.provider.answered(address, request, &course.answers) {
+                Ok(configuration) => configuration,
+                Err(refusal) => {
+                    self.events.push_back(Event::Refused {
+                        address: address.clone(),
+                        endpoint: course.endpoint,
+                        refusal,
+                    });
+                    return;
+                }
+            };
+            let steps = configuration.encode(request.preferred_format);
+            let is_last_round = course.rounds >= self.config.max_rounds;
+            let steps = steps.and_then(|steps| match question(&steps) {
+                Some(step) if is_last_round => Err((step, RequestError::TooManyRounds)),
+                _ => Ok(steps),
+            });
+            match steps {
                 Ok(steps) => course.go_on(steps),
                 Err((step, error)) => {
                     self.events.push_back(Event::Failed {
@@ -779,6 +850,8 @@ fn read_answer(
 ) -> Result<Content, RequestError> {
     let is = |code| response.header.code == MessageClass::Response(code);
     let (is_missing, expected) = match step {
+        // Every client has something.
+        Step::Discover(Path::Root) => (false, Expected::Links),
         Step::Discover(_) => (is(ResponseType::NotFound), Expected::Links),
         Step::Read(path) => (is(ResponseType::NotFound), Expected::Nodes(path, None)),
         // Clients answer 4.00 when there is nothing to delete, the only code there is for a
