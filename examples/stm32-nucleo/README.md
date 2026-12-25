@@ -19,7 +19,7 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
 
 | | Flash | RAM that is set aside |
 |---|---|---|
-| With the client | 323 KiB | 85 KiB |
+| With the client | 351 KiB | 85 KiB |
 | Only the network (`--no-default-features`) | 24 KiB | 13 KiB |
 
 Of the RAM, 64 KiB is the heap and 6 KiB the socket's buffers. The rest of the board's 192 KiB is for the stack.
@@ -33,6 +33,8 @@ The client takes less of the heap than that. Measured with the objects of this e
 | The most that was found with a server that means harm | 43 KiB |
 
 For the last one, the server had the client keep all that its limits allow: 8 observations of the largest objects, 4 stored notifications, large notifications that it never fetched, a Write that never ends, answers to an Update and a Send that never end, a location of 500 bytes, attributes, the longest text that the Device object takes, and the last 8 answers. It then sent some 35 requests at the limits, such as values of 2 bytes, 32 options, and deeply nested JSON and CBOR. The most came from a Create of 32 instances in 4 KiB of SenML JSON, one with a long string. The client answered them all, also with a heap of 48 KiB. That is no guarantee that there is nothing worse, and objects that hold more, or have larger values to read, take more.
+
+A third program, with the client alone, had a server do such things at random, 150 times 100 steps, together with reads and writes of several objects in one request. The most was 42.4 KiB, and 40.6 KiB without those. All of them ended with the heap of 64 KiB. With one of 48 KiB the memory ran out, with those requests and without: the heap is in pieces before it is full.
 
 Each observation keeps a copy of the values that it reports. The Device object takes no text of more than 64 bytes from a server for that reason. An object of your own should limit what a server can write to it too: without that limit, two strings of 4,000 bytes in the Device object, observed twice, used up the heap of 64 KiB.
 

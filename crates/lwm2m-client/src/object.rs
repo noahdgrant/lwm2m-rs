@@ -79,8 +79,6 @@ pub trait Object {
     /// When the server reads a whole instance or object, a resource that is
     /// [`Error::NotFound`] is left out. Any other error is the answer to the whole Read. A
     /// Read-Composite leaves out each resource that has an error (LwM2M Core 1.1, section 6.3.8).
-    /// When the server observes several paths at once, a value with [`Error::Internal`] or
-    /// [`Error::Unavailable`] does not count as gone: all of them are read again after a while.
     ///
     /// One request may read a resource more than once: when another resource of the instance or
     /// the object is answered [later](Error::Later), those that were not are read again. So a read
@@ -117,6 +115,10 @@ pub trait Object {
     /// When one of them cannot be taken, change none, and return why. That goes for each: they may
     /// be of optional resources that [`has`](Self::has) says the instance does not have. Then it
     /// is to have them. If `has` still says no after this returned `Ok`, the server gets 5.00.
+    ///
+    /// A server may write to several instances with one request, all or none of them. For that each
+    /// object is asked [`can_write`](Self::can_write) first. The server gets 4.05 for most such
+    /// requests to an object that does not have it: see [`CanWrite::CannotTell`].
     ///
     /// Unless [`replace`](Self::replace) says otherwise, this also does what is left of a Write
     /// that replaces the instance.
@@ -241,14 +243,16 @@ pub trait Object {
 
 /// What an object answers to [`Object::can_write`]. It can be made from a `Result`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CanWrite {
     /// It takes the values.
     Yes,
     /// It does not, and the server gets this error. Nothing is written.
     No(Error),
     /// Only a `write` can tell. One instance of one such object can still be written together with
-    /// others: it is written first, so that nothing is done yet when it refuses. The server has to
-    /// write more of them one by one, and gets 4.05.
+    /// others: it is written first, so that nothing is done yet when it refuses. It has to answer
+    /// at once, too: for [`later`](Request::later) the server gets 5.03. The server has to write
+    /// more of them one by one, and gets 4.05.
     CannotTell,
 }
 

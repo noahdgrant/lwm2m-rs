@@ -6,7 +6,6 @@ use alloc::{
     collections::{BTreeMap, BTreeSet},
     vec::Vec,
 };
-use core::time::Duration;
 
 use lwm2m_core::{
     arguments::Arguments,
@@ -15,7 +14,6 @@ use lwm2m_core::{
     data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     discover::{self, Link},
     links::{AlternatePath, ObjectId, ObjectLink, ObjectLinks, Version},
-    observe::{self, Action},
     path::Path,
     registration::ProtocolVersion,
 };
@@ -75,65 +73,10 @@ impl Reply {
     }
 }
 
-/// What a Read or an Observe is of.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Scope {
-    One(Path),
-    /// That of a composite operation: all that can be read at these paths and below them.
-    Composite(BTreeSet<Path>),
-}
-
-impl Scope {
-    /// The path that all of it is at or below, which its payload is for.
-    pub(crate) fn base(&self) -> Path {
-        match self {
-            Self::One(path) => *path,
-            Self::Composite(_) => Path::Root,
-        }
-    }
-
-    pub(crate) fn observed(&self) -> Event {
-        match self {
-            Self::One(path) => Event::Observed(*path),
-            Self::Composite(paths) => Event::CompositeObserved {
-                paths: paths.iter().copied().collect(),
-            },
-        }
-    }
-
-    pub(crate) fn ended(&self) -> Event {
-        match self {
-            Self::One(path) => Event::ObservationEnded(*path),
-            Self::Composite(paths) => Event::CompositeObservationEnded {
-                paths: paths.iter().copied().collect(),
-            },
-        }
-    }
-
-    pub(crate) fn notified(&self, at: Duration) -> Event {
-        match self {
-            Self::One(path) => Event::Notified { path: *path, at },
-            Self::Composite(paths) => Event::CompositeNotified {
-                paths: paths.iter().copied().collect(),
-                at,
-            },
-        }
-    }
-
-    /// Whether some of it is at this path, above it or below it.
-    pub(crate) fn touches(&self, path: &Path) -> bool {
-        let touches = |of: &Path| path.contains(of) || of.contains(path);
-        match self {
-            Self::One(of) => touches(of),
-            Self::Composite(paths) => paths.iter().any(touches),
-        }
-    }
-}
-
 /// What a Read is answered with.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Reading {
-    pub(crate) scope: Scope,
+    pub(crate) path: Path,
     pub(crate) format: DataFormat,
     pub(crate) nodes: Vec<Node>,
 }
@@ -525,53 +468,48 @@ impl Dispatcher {
         });
         let format = self.format(accept, single)?;
         let nodes = read_nodes(path, target, resource, format, asking)?;
-        self.read_done(Scope::One(path), format, nodes, accept)
-    }
-
-    fn read_done(
-        &self,
-        scope: Scope,
-        format: DataFormat,
-        nodes: Vec<Node>,
-        accept: Option<u16>,
-    ) -> Answer {
-        let content = self.content(scope.base(), format, &nodes);
-        let content = content.map_err(|error| {
-            Code(match error {
-                // Such as a number that is not finite, which only some formats have.
-                EncodeError::Value(_) if accept.is_some() => ResponseType::NotAcceptable,
-                _ => ResponseType::InternalServerError,
-            })
-        })?;
+        let content = self.values(path, accept, format, &nodes)?;
         let mut done = Done::new(content, Vec::new());
         done.reading = Some(Reading {
-            scope,
+            path,
             format,
             nodes,
         });
         Ok(done)
     }
 
+    /// The answer to a Read with these values.
+    fn values(
+        &self,
+        base: Path,
+        accept: Option<u16>,
+        format: DataFormat,
+        nodes: &[Node],
+    ) -> Result<Packet, Refusal> {
+        let content = self.content(base, format, nodes);
+        content.map_err(|error| {
+            Code(match error {
+                // Such as a number that is not finite, which only some formats have.
+                EncodeError::Value(_) if accept.is_some() => ResponseType::NotAcceptable,
+                _ => ResponseType::InternalServerError,
+            })
+        })
+    }
+
     /// Reads again what was read before in this format.
     pub(crate) fn read_again(
         &self,
-        scope: &Scope,
+        path: Path,
         format: DataFormat,
         asking: &mut Asking<'_>,
         objects: &mut dyn Objects,
     ) -> Result<Vec<Node>, Refusal> {
-        match scope {
-            Scope::One(path) => {
-                let (target, resource) = readable(*path, objects)?;
-                read_nodes(*path, target, resource, format, asking)
-            }
-            // An error that may pass is no reason to take a value for gone.
-            Scope::Composite(paths) => self.read_all(paths, format, true, asking, objects),
-        }
+        let (target, resource) = readable(path, objects)?;
+        read_nodes(path, target, resource, format, asking)
     }
 
-    /// Answers a Read-Composite, and the request of an Observe-Composite or its cancellation (LwM2M
-    /// Core 1.1, sections 6.3.8, 6.4.4 and 6.4.5).
+    /// Answers a Read-Composite (LwM2M Core 1.1, section 6.3.8). An Observe-Composite is answered as
+    /// one, which tells the server that there is no observation (RFC 7641, section 4.1).
     fn read_composite(
         &self,
         request: &Packet,
@@ -592,19 +530,17 @@ impl Dispatcher {
             None => format,
             Some(accept) => senml(accept).ok_or(Code(ResponseType::NotAcceptable))?,
         };
-        let observes = observe::action(request) == Some(Action::Register);
-        let nodes = self.read_all(&paths, format, observes, asking, objects)?;
-        self.read_done(Scope::Composite(paths), format, nodes, accept)
+        let nodes = self.read_all(&paths, format, asking, objects)?;
+        let content = self.values(Path::Root, accept, format, &nodes)?;
+        Ok(Done::new(content, Vec::new()))
     }
 
     /// The values at these paths and below them, without what is not there or cannot be read (LwM2M
     /// Core 1.1, sections 6.3.8 and 8.2.2). Each is there once, however often it is asked for.
-    /// If it `observes`, an error that may pass is the answer to the whole.
     fn read_all(
         &self,
         paths: &BTreeSet<Path>,
         format: DataFormat,
-        observes: bool,
         asking: &mut Asking<'_>,
         objects: &mut dyn Objects,
     ) -> Result<Vec<Node>, Refusal> {
@@ -654,11 +590,8 @@ impl Dispatcher {
                         Err(Refusal::Later(later)) => return Err(Refusal::Later(later)),
                         Err(Code(ResponseType::Unauthorized)) => is_denied = true,
                         Err(Code(code)) => {
-                            let may_pass = u8::from(MessageClass::Response(code)) >> 5 == 5;
                             // The server could not tell from no value that too many wait.
-                            let is_busy =
-                                asking.next.is_none() && code == ResponseType::ServiceUnavailable;
-                            if is_busy || (observes && may_pass) {
+                            if asking.next.is_none() && code == ResponseType::ServiceUnavailable {
                                 return Err(Code(code));
                             }
                         }

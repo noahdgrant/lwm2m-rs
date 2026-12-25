@@ -40,7 +40,7 @@ use lwm2m_core::{
 
 use crate::{
     Event,
-    dispatch::{self, Asking, Dispatcher, Later, Place, Reading, Refusal, Scope, Then},
+    dispatch::{self, Asking, Dispatcher, Later, Place, Reading, Refusal, Then},
     later::TicketId,
     object::{Contents, Error, Objects},
 };
@@ -171,7 +171,7 @@ struct Link {
 }
 
 struct Observation {
-    scope: Scope,
+    path: Path,
     format: DataFormat,
     last: Report,
     /// Whether the server has the last report, as far as is known.
@@ -293,7 +293,8 @@ impl Observations {
     /// Notes that what is at this path, above it or below it may have changed.
     pub(crate) fn changed(&mut self, path: Path) {
         for observation in &mut self.list {
-            observation.told |= observation.scope.touches(&path);
+            let of = observation.path;
+            observation.told |= path.contains(&of) || of.contains(&path);
         }
     }
 
@@ -316,14 +317,14 @@ impl Observations {
 
     /// Makes the answer to a request to observe the first notification, if there is room for one
     /// more. Otherwise the answer is that to a Read (RFC 7641, section 4.1). Returns whether there
-    /// is, and the event of the observation that had the token and is over.
+    /// is, and the path of the observation that had the token and is over.
     pub(crate) fn accept(
         &mut self,
         observer: &Observer,
         reading: &Reading,
         dispatcher: &Dispatcher,
         response: &mut Packet,
-    ) -> (bool, Option<Event>) {
+    ) -> (bool, Option<Path>) {
         // The server has one for each token, and is not to have two of the same (RFC 7641, sections
         // 4.1 and 3.1).
         let with_token = |link: &Link| link.observer.token() == observer.token();
@@ -338,7 +339,7 @@ impl Observations {
             }
             if over {
                 adrift.extend(other.unlink());
-                ended = Some(other.scope.ended());
+                ended = Some(other.path);
             }
             !over
         });
@@ -350,12 +351,7 @@ impl Observations {
             };
             self.list.remove(unused);
         }
-        let periods = Periods::of(
-            reading.scope.base(),
-            &reading.nodes,
-            dispatcher,
-            self.defaults,
-        );
+        let periods = Periods::of(reading.path, &reading.nodes, dispatcher, self.defaults);
         self.mark(response, periods.max);
         (true, ended)
     }
@@ -387,7 +383,7 @@ impl Observations {
             unfetched: 0,
         };
         let mut observation = Observation {
-            scope: reading.scope,
+            path: reading.path,
             format: reading.format,
             last: Report {
                 number,
@@ -428,26 +424,26 @@ impl Observations {
         }
     }
 
-    /// Ends the observation made with this token, if there is one. Returns the event of that.
-    pub(crate) fn cancel(&mut self, token: &[u8]) -> Option<Event> {
+    /// Ends the observation made with this token, if there is one. Returns its path.
+    pub(crate) fn cancel(&mut self, token: &[u8]) -> Option<Path> {
         self.remove(|link| link.observer.token() == token)
     }
 
-    /// The server rejected a message. Returns the event of the observation that it ends (RFC 7641,
+    /// The server rejected a message. Returns the path of the observation that it ends (RFC 7641,
     /// section 4.5).
-    pub(crate) fn rejected(&mut self, id: u16) -> Option<Event> {
+    pub(crate) fn rejected(&mut self, id: u16) -> Option<Path> {
         let ended = self.remove(|link| link.recent.contains(&id));
         // It is not on its way any more. One that was sent after it still is.
         self.settled(id);
         ended
     }
 
-    fn remove(&mut self, wanted: impl Fn(&Link) -> bool) -> Option<Event> {
+    fn remove(&mut self, wanted: impl Fn(&Link) -> bool) -> Option<Path> {
         let wanted = |observation: &Observation| observation.link.as_ref().is_some_and(&wanted);
         let index = self.list.iter().position(wanted)?;
         let mut observation = self.list.remove(index);
         self.adrift.extend(observation.unlink());
-        Some(observation.scope.ended())
+        Some(observation.path)
     }
 
     /// The server acknowledged a message. Returns whether it is one of an observation.
@@ -544,19 +540,13 @@ impl Observations {
         // Each once: whatever is due again at once is so at the next call.
         let mut due: Vec<_> = (self.list.iter())
             .filter(|o| self.is_due(o, context))
-            .map(|o| {
-                (
-                    o.link.as_ref().map(|link| link.sent.at),
-                    o.scope.clone(),
-                    o.format,
-                )
-            })
+            .map(|o| (o.link.as_ref().map(|link| link.sent.at), o.path, o.format))
             .collect();
         // Who was sent least recently is first, so that each has a turn.
         due.sort_by_key(|(sent_at, ..)| *sent_at);
-        for (_, scope, format) in due {
+        for (_, path, format) in due {
             let mut list = self.list.iter();
-            let found = list.position(|o| (&o.scope, o.format) == (&scope, format));
+            let found = list.position(|o| (o.path, o.format) == (path, format));
             // One before it may have taken the turn of this one.
             if let Some(index) = found
                 && let Some(observation) = self.list.get(index)
@@ -727,12 +717,8 @@ impl Observations {
             read: &read,
             reserved: &|_| false,
         };
-        let nodes = (context.dispatcher).read_again(
-            &observation.scope,
-            observation.format,
-            &mut asking,
-            context.objects,
-        );
+        let (path, format) = (observation.path, observation.format);
+        let nodes = (context.dispatcher).read_again(path, format, &mut asking, context.objects);
         let nodes = match nodes {
             Ok(nodes) => nodes,
             Err(Refusal::Later(Later {
@@ -847,9 +833,8 @@ impl Observations {
         let left = link.sent.id.is_none() && !link.sent.whole;
         let unfetched = link.unfetched.saturating_add(left.into());
         let alone = unfetched >= MAX_UNFETCHED;
-        let content = |nodes: &[Node]| {
-            dispatcher.content(observation.scope.base(), observation.format, nodes)
-        };
+        let content =
+            |nodes: &[Node]| dispatcher.content(observation.path, observation.format, nodes);
         let mut message = None;
         if self.stores(observation) && !alone {
             let history = observation.history(&nodes, dispatcher, now);
@@ -929,14 +914,15 @@ impl Observations {
             if let Ok(id) = context.transfers.notify(&observer, last) {
                 self.adrift.push((id, context.now));
             }
-            context.events.push_back(observation.scope.ended());
+            let ended = Event::ObservationEnded(observation.path);
+            context.events.push_back(ended);
         }
     }
 }
 
 impl Observation {
     fn is_of(&self, reading: &Reading) -> bool {
-        (&self.scope, self.format) == (&reading.scope, reading.format)
+        (self.path, self.format) == (reading.path, reading.format)
     }
 
     fn waits_for(&self, id: u16) -> bool {
@@ -965,7 +951,8 @@ impl Observation {
         self.known |= self.last.number <= report;
         // Once for each message.
         if mem::take(&mut link.sent.is_awaited) {
-            events.push_back(self.scope.notified(at));
+            let path = self.path;
+            events.push_back(Event::Notified { path, at });
         }
     }
 
@@ -1060,12 +1047,12 @@ impl Observation {
         let change = change.map(|attributes| min_period(&attributes, defaults));
         self.periods = Periods {
             min: change.unwrap_or_default(),
-            ..Periods::of(self.scope.base(), &self.last.nodes, dispatcher, defaults)
+            ..Periods::of(self.path, &self.last.nodes, dispatcher, defaults)
         };
     }
 
     fn can_hold(&self, nodes: &[Node], dispatcher: &Dispatcher) -> bool {
-        (dispatcher.content(self.scope.base(), self.format, nodes)).is_ok()
+        (dispatcher.content(self.path, self.format, nodes)).is_ok()
     }
 
     /// The reports that the server is not known to have, each with how long ago it was so, and then
