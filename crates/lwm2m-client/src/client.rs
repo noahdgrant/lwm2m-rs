@@ -777,8 +777,9 @@ impl<R: Random> Client<R> {
     /// they are sent.
     ///
     /// It takes a registration: after [`register`](Self::register), wait for
-    /// [`Event::Registered`]. When the server refuses the values with 4.04, it may have lost the
-    /// registration. The client then sends an Update, and registers again if that is refused too.
+    /// [`Event::Registered`]. When the server refuses the values with 4.04 or 4.00, it may have
+    /// lost the registration. The client then sends an Update, and registers again if that is refused
+    /// too.
     ///
     /// The server decides whether it wants any, with Mute Send (23) of the Server object. When that
     /// is not there it does not. The server has to know of the instances: one that is new it does
@@ -1191,9 +1192,10 @@ impl<R: Random> Client<R> {
         };
         self.sending = None;
         // It does not know the client, or not the object (LwM2M Transport 1.1, section 6.4.5). An
-        // Update finds out which, and ends no observations if it is the object.
-        let code = StatusCode::NOT_FOUND;
-        if result == Err(Failure::Refused { code })
+        // Update finds out which, and ends no observations if it is the object. Leshan says 4.00 when
+        // it does not know the client, as after it has restarted.
+        if let Err(Failure::Refused { code }) = result
+            && [StatusCode::NOT_FOUND, StatusCode::BAD_REQUEST].contains(&code)
             && let State::Registered(registered) = &mut self.state
         {
             registered.refresh = true;
