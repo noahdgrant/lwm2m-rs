@@ -6,5 +6,6 @@ mod bootstrap;
 mod json_1_0;
 mod ours;
 mod registration;
+mod requests_from_leshan;
 mod requests_to_leshan;
 mod test_object;

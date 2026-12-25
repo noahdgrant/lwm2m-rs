@@ -95,6 +95,9 @@ impl LeshanServer {
 
     /// Calls the REST API, such as `GET` of `/api/clients/my-device/3/0/0`. Returns the status and
     /// the body, which is a string when it is not JSON.
+    ///
+    /// A `body` that is a string is sent as it is, such as the arguments of an Execute, and any
+    /// other as JSON.
     pub async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
         request(WEB_PORT, method, path, body).await
     }
@@ -107,7 +110,11 @@ pub(crate) async fn request(
     path: &str,
     body: Option<&Value>,
 ) -> (u16, Value) {
-    let body = body.map(Value::to_string).unwrap_or_default();
+    let body = match body {
+        Some(Value::String(text)) => text.clone(),
+        Some(json) => json.to_string(),
+        None => String::new(),
+    };
     let what = format!("the answer to {method} {path}");
     let (status, answer) = soon(&what, async {
         let (status, mut stream) = http(port, method, path, "*/*", &body).await?;
