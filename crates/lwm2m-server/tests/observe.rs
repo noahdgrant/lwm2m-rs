@@ -522,13 +522,16 @@ fn a_last_notification_that_is_large_ends_the_observation() {
     error.payload = vec![b'7'; 1500];
     let value = content(42, vec![7; 1500]);
     let changed = RequestError::Transfer(Failure::Changed);
-    let invalid = RequestError::Transfer(Failure::Invalid);
     for (last, rest, expected) in [
         (&value, value.clone(), Ok(())),
-        (&value, response(ResponseType::NotFound), Err(changed)),
+        (
+            &value,
+            response(ResponseType::NotFound),
+            Err(changed.clone()),
+        ),
         (&error, response(ResponseType::NotFound), Ok(())),
         // It starts again with the first block.
-        (&error, error.clone(), Err(invalid)),
+        (&error, error.clone(), Err(changed)),
     ] {
         let (mut server, mut device, id, observation, request) = package_observed();
         let first = first_block(last.clone());

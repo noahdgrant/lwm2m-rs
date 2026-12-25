@@ -6,7 +6,7 @@
 //! key here, in hex.
 //!
 //! The server is as devices reach it, such as `coap://192.0.2.1:5683`. When it is a `coaps` one the
-//! device is given `server-key` for it, also in hex.
+//! device is given `server-key` for it, also in hex, which takes a `coaps` address here too.
 
 mod hex;
 
@@ -33,6 +33,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let address = args.next().unwrap_or("coap://[::]:5783".into());
     let server = args.next().unwrap_or("coap://localhost:5683".into());
 
+    let is_secure = server
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("coaps://"));
+
     if let Some(address) = address.strip_prefix("coaps://") {
         let endpoint = args.next().ok_or("coaps needs an endpoint and a key")?;
         let key = PreSharedKey::new(hex::decode(&args.next().ok_or("coaps needs a key")?)?)?;
@@ -41,6 +45,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 identity: endpoint.clone().into_bytes(),
                 key: hex::decode(&key)?,
             },
+            None if is_secure => return Err("a coaps server needs a server-key".into()),
             None => Credentials::None,
         };
         let account = Account::new(1, server, credentials);
@@ -59,6 +64,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .await
     } else {
         // Nobody proves who they are, and anyone can read what is sent, so no keys are given here.
+        if is_secure {
+            return Err("a coaps server needs a key, which is only given over DTLS".into());
+        }
         let account = Account::new(1, server, Credentials::None);
         let address = address.strip_prefix("coap://").unwrap_or(&address);
         let transport = UdpServer::bind(address).await?;

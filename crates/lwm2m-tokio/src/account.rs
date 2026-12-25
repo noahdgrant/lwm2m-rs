@@ -149,6 +149,22 @@ mod tests {
         }
     }
 
+    fn raw_public_key() -> Credentials {
+        Credentials::RawPublicKey {
+            public_key: vec![1; 91],
+            private_key: vec![2; 121],
+            server_public_key: vec![3; 91],
+        }
+    }
+
+    fn certificate() -> Credentials {
+        Credentials::Certificate {
+            certificate: vec![1; 300],
+            private_key: vec![2; 121],
+            server_certificate: vec![3; 300],
+        }
+    }
+
     #[test]
     fn the_port_of_a_uri_may_be_left_out() {
         for (authority, expected) in [
@@ -203,6 +219,11 @@ mod tests {
             ("coaps://localhost", pre_shared_key(b"", 16)),
             ("coaps://localhost", pre_shared_key(b"dev", 0)),
             ("coaps://localhost", pre_shared_key(b"dev", 1000)),
+            // These are in the Security object, and DTLS does not have them.
+            ("coaps://localhost", raw_public_key()),
+            ("coaps://localhost", certificate()),
+            ("coap://localhost", raw_public_key()),
+            ("coap://localhost", certificate()),
         ] {
             assert!(
                 !is_supported(uri, credentials.clone()),

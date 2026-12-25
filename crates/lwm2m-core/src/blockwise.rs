@@ -555,6 +555,8 @@ impl Outgoing {
                 || differs(first, &response, CoapOption::ContentFormat)
                 // What had more blocks is now one.
                 || only_block && !same_tag
+                // The same error again, from its start: an answer to the request for a later block.
+                || first_block && !succeeded(&response)
             {
                 return Next::Fail(Failure::Changed);
             }
@@ -2469,6 +2471,8 @@ mod tests {
                 first(ResponseType::BadRequest),
                 bare(ResponseType::BadRequest),
             ),
+            // The same large error came again in place of its rest.
+            (first(missing), first(missing)),
         ] {
             let mut client = transfers(BlockSize::B16);
             let id = client.send(request(RequestType::Get, "a", vec![])).unwrap();
