@@ -387,6 +387,8 @@ impl<O: Objects, R: Random> Client<O, R> {
             let mut state = self.state();
             state.address = None;
             state.last_address = None;
+            state.is_connecting = false;
+            state.ending = Ending::default();
         }
 
         loop {
