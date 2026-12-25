@@ -184,7 +184,10 @@ impl FromStr for ObjectLinks {
             if root.target != "/" {
                 found.alternate_path = Some(root.target.parse()?);
             }
-            if let Some(formats) = root.attribute("ct") {
+            // They may be on a separate link to `/`.
+            let slash = links.iter().find(|link| link.target == "/");
+            let formats = (root.attribute("ct")).or_else(|| slash?.attribute("ct"));
+            if let Some(formats) = formats {
                 found.content_formats = formats
                     .split(' ')
                     .map(|format| number(format).ok_or(ParseLinksError::ContentFormat))
@@ -383,6 +386,27 @@ mod tests {
         let links: ObjectLinks = "</>;ct=110,</a>;rt=oma.lwm2m;ct=60,</a/3>".parse().unwrap();
         assert_eq!(links.content_formats, [60]);
         assert_eq!(links.objects, [object(3, None)]);
+    }
+
+    #[test]
+    fn the_content_formats_may_be_on_another_link_than_the_alternate_path() {
+        let links: ObjectLinks = "</>;ct=110,</a>;rt=\"oma.lwm2m\",</a/3>".parse().unwrap();
+        assert_eq!(links.content_formats, [110]);
+        assert_eq!(links.alternate_path().unwrap().as_str(), "/a");
+    }
+
+    #[test]
+    fn an_alternate_path_may_hold_what_a_segment_may() {
+        for path in ["/a", "/a/b-1", "/a:b@c", "/a;b=1,2", "/~!$&'()*+"] {
+            let text = alloc::format!("<{path}>;rt=\"oma.lwm2m\",<{path}/3/0>");
+            let links: ObjectLinks = text.parse().unwrap();
+            assert_eq!(links.alternate_path().unwrap().as_str(), path);
+            assert_eq!(links.objects, [instance(3, 0)]);
+            assert_eq!(links.to_string(), text);
+        }
+        for path in ["", "a", "/", "//a", "/a%20b", "/a?b", "/a\"b"] {
+            assert!(path.parse::<AlternatePath>().is_err(), "{path:?}");
+        }
     }
 
     #[test]

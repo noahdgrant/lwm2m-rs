@@ -72,6 +72,26 @@ impl Params {
         self.waits(self.max_retransmit.saturating_add(1))
     }
 
+    /// When to act on a message last sent at `now` and first at `first_sent`.
+    fn deadline(
+        &self,
+        first_sent: Duration,
+        now: Duration,
+        timeout: Duration,
+        retransmits: u32,
+    ) -> Duration {
+        let next = now.saturating_add(timeout);
+        // The last retransmission is due a little before MAX_TRANSMIT_SPAN ends, so that a timer
+        // that is a little late does not lose it.
+        let last = (first_sent.saturating_add(self.max_transmit_span()))
+            .saturating_sub(self.ack_timeout / 4);
+        if retransmits < self.max_retransmit && last > now {
+            next.min(last)
+        } else {
+            next.min(first_sent.saturating_add(self.max_transmit_wait()))
+        }
+    }
+
     /// The most that the first `count` waits for an acknowledgement take.
     fn waits(&self, count: u32) -> Duration {
         let first = self.ack_timeout.saturating_add(self.ack_random());
@@ -350,6 +370,9 @@ impl Exchanges {
     /// still sent.
     pub fn forget(&mut self, token: &[u8]) {
         self.unanswered.retain(|unanswered| unanswered != token);
+        // A late reset of it must not end a later request with the same token.
+        self.unconfirmed
+            .retain(|(_, request)| request.as_deref() != Some(token));
         let other = |message: &Outgoing| message.request.as_deref() != Some(token);
         self.waiting.retain(other);
         self.in_flight.retain(|sent| other(&sent.message));
@@ -410,9 +433,8 @@ impl Exchanges {
             }
             sent.retransmits += 1;
             sent.timeout = sent.timeout.saturating_mul(2);
-            sent.deadline = now
-                .saturating_add(sent.timeout)
-                .min(sent.first_sent.saturating_add(wait));
+            sent.deadline =
+                (self.params).deadline(sent.first_sent, now, sent.timeout, sent.retransmits);
             if elapsed <= self.params.max_transmit_span() {
                 self.ready.push_back(sent.message.datagram.clone());
             }
@@ -445,7 +467,7 @@ impl Exchanges {
             message,
             first_sent: now,
             timeout,
-            deadline: now.saturating_add(timeout),
+            deadline: self.params.deadline(now, now, timeout, 0),
             retransmits: 0,
         });
         Some(datagram)
@@ -906,6 +928,8 @@ mod tests {
             &[0x41, 1, 0, 5, 0xFF][..],
             &[0x40, 1, 0, 5, 0xB1, 0xFF],
             &[0x40, 1, 0, 0xFF],
+            &[0x40, 2, 0, 5, 0xFF, 0xFF],
+            &[0x40, 2, 0, 5, 0xFF, b'a', 0xFF],
         ] {
             let mut exchanges = exchanges();
             exchanges.receive(datagram, START);
@@ -1015,6 +1039,66 @@ mod tests {
                 assert_eq!(again, Err(SendError::Answered));
             }
         }
+    }
+
+    #[test]
+    fn a_timer_that_is_a_little_late_loses_no_retransmission() {
+        for ack_random_percent in [0, 50] {
+            for seed in 0..200 {
+                let params = Params {
+                    ack_random_percent,
+                    ..Params::default()
+                };
+                let mut exchanges = Exchanges::new(params, seed << 20);
+                exchanges.send(request(b"a")).unwrap();
+                sent(&mut exchanges, START);
+                let mut retransmits = vec![];
+                while let Some(deadline) = exchanges.poll_timeout() {
+                    let now = deadline + Duration::from_millis(100);
+                    exchanges.handle_timeout(now);
+                    retransmits.extend(sent(&mut exchanges, now).iter().map(|_| now));
+                }
+                assert_eq!(retransmits.len(), 4);
+                assert!(retransmits[3] - START <= params.max_transmit_span());
+            }
+        }
+    }
+
+    #[test]
+    fn the_limits_hold_at_their_extremes() {
+        let params = Params {
+            nstart: 0,
+            max_outstanding: usize::MAX,
+            max_remembered: 2,
+            // Its last wait is longer than MAX_LATENCY.
+            max_retransmit: 8,
+            ..Params::default()
+        };
+        assert_eq!(params.outstanding_limit(), 32_768);
+        assert_eq!(params.exchange_lifetime(), params.max_transmit_wait());
+        let mut exchanges = Exchanges::new(params, 1);
+        exchanges.send(request(b"a")).unwrap();
+        assert_eq!(sent(&mut exchanges, START).len(), 1);
+        for _ in 0..5 {
+            let notification = response(MessageType::NonConfirmable, 0, b"n");
+            exchanges.send(notification).unwrap();
+        }
+        assert_eq!(exchanges.unconfirmed.len(), 2);
+    }
+
+    #[test]
+    fn a_reset_of_a_forgotten_request_does_not_end_the_next_with_its_token() {
+        let mut exchanges = exchanges();
+        let mut execute = request(b"a");
+        execute.header.set_type(MessageType::NonConfirmable);
+        let old = exchanges.send(execute).unwrap();
+        exchanges.forget(b"a");
+        exchanges.send(request(b"a")).unwrap();
+        exchanges.receive(&header(RST, old), START);
+        assert!(events(&mut exchanges).is_empty());
+        let answer = response(MessageType::NonConfirmable, 9, b"a");
+        exchanges.receive(&bytes(&answer), START);
+        assert_eq!(events(&mut exchanges), [Event::Response(answer)]);
     }
 
     #[test]
