@@ -163,7 +163,7 @@ For a microcontroller there is an example for an [STM32 Nucleo board](https://gi
 | LwM2M 1.0 and 1.1 | Yes | Yes |
 | Register, Update, Deregister | Yes | Yes |
 | Read, Write, Execute, Create, Delete, Discover, Write-Attributes | Yes | Yes |
-| Queue Mode | No | Yes |
+| Queue Mode | Yes | Yes |
 | Observe and Notify | Yes | Yes |
 | Send | Yes | Yes |
 | Bootstrap, over UDP and DTLS | Yes | Yes |
@@ -181,7 +181,6 @@ The client comes with the Security, Server and Device objects. You write the oth
 - DTLS and bootstrap in `lwm2m-embassy`. So there everything is sent in the clear.
 - LwM2M 1.2. A client that registers as 1.2 is refused.
 - Composite operations.
-- Queue Mode in the client. Its registration can say that it uses it, but it does not act on it.
 - DTLS with raw public keys or certificates.
 - DTLS Connection ID. A client whose address changes, as behind a NAT, needs a new handshake.
 - The cipher suite TLS_PSK_WITH_AES_128_CBC_SHA256, which LwM2M 1.1 asks of a server. A client that has no other cannot connect.
@@ -191,7 +190,7 @@ DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), with the cryptography
 
 ## How it is tested
 
-- Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap. Observe is tested in both directions over UDP, with attributes, blocks and stored notifications from our client, and Send in both directions too, with a history and blocks from our client. Queue Mode is tested from its client to our server.
+- Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap. Observe is tested in both directions over UDP, with attributes, blocks and stored notifications from our client, and Send in both directions too, with a history and blocks from our client. Queue Mode is tested in both directions as well: our client says when it may sleep, does not hear Leshan's server then, and gets the request that waited once it wakes.
 - With unit tests of the protocol crates. They read no clock, so each test sets the time itself, and does not wait.
 - With a simulation of a client that is observed, on each change the same 400 random courses of lost messages, new connections, blocks and changes. A model says what the server has to get.
 - `lwm2m-embassy` on a computer, against our server, with two network stacks of Embassy and a time that the test sets.
