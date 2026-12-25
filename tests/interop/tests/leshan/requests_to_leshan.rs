@@ -242,6 +242,61 @@ async fn leshan_takes_and_gives_a_value_of_many_blocks_in_each_format() {
     }
 }
 
+#[tokio::test]
+async fn leshan_reads_and_writes_values_of_several_objects_at_once() {
+    let device = Device::start().await;
+    let manufacturer = Path::Resource(3, 0, 0);
+    let offset = Path::Resource(3, 0, 14);
+    let missing = Path::Resource(3, 0, 99);
+    let node = |path, text: &str| Node::new(path, Value::String(text.into()));
+    let [one, other] =
+        [1, 2].map(|id| Path::ResourceInstance(test::ID, 0, test::STRING + test::MULTIPLE, id));
+    let read = async |paths: &[Path], format| {
+        let request = Request::read_composite(paths);
+        match device.send(request, format).await {
+            Content::Nodes(nodes) => sorted(nodes),
+            other => panic!("{other:?}"),
+        }
+    };
+    for (format, zone) in [
+        (None, "+01:00"),
+        (Some(DataFormat::SenmlJson), "+02:00"),
+        (Some(DataFormat::SenmlCbor), "+03:00"),
+    ] {
+        device.execute(test::CLEAR, "").await;
+        let mut nodes = vec![node(offset, zone), node(one, "one"), node(other, zone)];
+        let written = device
+            .send(Request::write_composite(nodes.clone()), format)
+            .await;
+        assert_eq!(written, Content::Done);
+        assert_eq!(read(&[offset, one, other], format).await, nodes);
+
+        // The other instances of a resource stay.
+        nodes[1] = node(one, "changed");
+        let write = Request::write_composite([nodes[1].clone()]);
+        assert_eq!(device.send(write, format).await, Content::Done);
+        let strings = resource(test::STRING + test::MULTIPLE);
+        assert_eq!(read(&[offset, strings], format).await, nodes);
+
+        // What it does not have is left out.
+        let found = read(&[missing, offset, Path::Object(9)], format).await;
+        assert_eq!(found, [node(offset, zone)]);
+        // An instance has more than one value, in many blocks when they are large.
+        assert!(read(&[Path::Instance(3, 0)], format).await.len() > 5);
+        let large = node(resource(test::STRING), &zone.repeat(1000));
+        let write = Request::write_composite([large.clone()]);
+        assert_eq!(device.send(write, format).await, Content::Done);
+        let both = read(&[offset, large.path], format).await;
+        assert_eq!(both, [node(offset, zone), large]);
+    }
+
+    // It writes all or none.
+    let write = Request::write_composite([node(offset, "Z"), node(manufacturer, "us")]);
+    let code = device.refusal(write).await;
+    assert_eq!(code, ResponseType::MethodNotAllowed);
+    assert_eq!(read(&[offset], None).await, [node(offset, "+03:00")]);
+}
+
 /// As Leshan logs it.
 fn media_type(format: DataFormat) -> &'static str {
     match format {

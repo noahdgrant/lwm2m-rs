@@ -302,7 +302,8 @@ struct Move<A> {
 /// requests to one device are sent in the order they were made, each once the device has
 /// acknowledged the one before it
 /// ([`nstart`](lwm2m_core::exchange::Params::nstart)). Those to other devices do not wait for
-/// them.
+/// them. A composite read also waits for the answer to the one before it, and holds up the requests
+/// to the device that were made after it.
 ///
 /// Only the address that a request was sent to can answer it. When several registrations have the
 /// same address, a request to it could reach any of them. So only the last that sent a Register or
@@ -978,7 +979,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             let Stage::Waiting(request) = &pending.stage else {
                 break;
             };
-            let (mut packet, _) = match request.encode(registration) {
+            let (mut packet, expected) = match request.encode(registration) {
                 Ok(encoded) => encoded,
                 Err(error) => {
                     self.finish(id, Err(error));
@@ -989,6 +990,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             if pending.observes {
                 observe::set_action(&mut packet, Action::Register);
             }
+            // The formats that the device lists may be others since the request was made.
+            pending.expected = expected;
             match peer.transfers.send(packet) {
                 Ok(message_id) => {
                     pending.stage = Stage::Sent {

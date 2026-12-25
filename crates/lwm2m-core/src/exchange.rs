@@ -172,7 +172,8 @@ pub enum SendError {
     /// [`Params::max_outstanding`] is reached.
     Full,
     /// Another large request to the same URI, whatever its method, is being sent in blocks, which
-    /// the peer may not tell from this one. Only [`Transfers`](crate::blockwise::Transfers) has it.
+    /// the peer may not tell from this one. Or both are FETCH requests, and the peer keeps only one
+    /// large response to them. Only [`Transfers`](crate::blockwise::Transfers) has it.
     InProgress,
 }
 
@@ -185,7 +186,7 @@ impl fmt::Display for SendError {
             Self::TooLarge => "too large for a datagram",
             Self::Answered => "the request was already answered",
             Self::Full => "too many messages are outstanding",
-            Self::InProgress => "a large request to the same URI is being sent",
+            Self::InProgress => "another request to the same URI is in progress",
         })
     }
 }
