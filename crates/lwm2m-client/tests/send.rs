@@ -372,12 +372,20 @@ fn refusal(peer: &mut Peer) -> StatusCode {
 
 #[test]
 fn a_server_that_does_not_find_the_client_gets_an_update_and_then_a_register() {
-    for known in [true, false] {
+    let not_found = (ResponseType::NotFound, StatusCode::NOT_FOUND);
+    // What Leshan answers after it has restarted.
+    let bad_request = (ResponseType::BadRequest, StatusCode::BAD_REQUEST);
+    for (known, (answer, status)) in [
+        (true, not_found),
+        (false, not_found),
+        (true, bad_request),
+        (false, bad_request),
+    ] {
         let mut peer = Peer::new();
         peer.send(&[celsius(1.0)], SenmlJson).unwrap();
         let request = peer.only();
-        peer.answer(&request, ResponseType::NotFound);
-        assert_eq!(refusal(&mut peer), StatusCode::NOT_FOUND);
+        peer.answer(&request, answer);
+        assert_eq!(refusal(&mut peer), status);
         let update = peer.only();
         assert_eq!(code(&update), "0.02");
         let path = update.get_option(CoapOption::UriPath).unwrap();
@@ -458,8 +466,8 @@ fn a_failure_says_why_and_leaves_the_registration() {
         peer.only()
     };
     let request = send(&mut peer);
-    peer.answer(&request, ResponseType::BadRequest);
-    assert_eq!(refusal(&mut peer), StatusCode::BAD_REQUEST);
+    peer.answer(&request, ResponseType::InternalServerError);
+    assert_eq!(refusal(&mut peer), StatusCode::INTERNAL_SERVER_ERROR);
 
     let request = send(&mut peer);
     peer.empty(MessageType::Reset, &request);
