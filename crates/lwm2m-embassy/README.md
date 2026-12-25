@@ -59,7 +59,7 @@ With `queue_mode` in the registration, `client.may_sleep()` waits until the devi
 
 `Endpoint` does all of this for a device with several servers, or with a bootstrap server: it registers with each in the order that the specification sets, and bootstraps when it has to. It runs in one task, with a socket for each server and one for the bootstrap server. The application says how many sockets there are, and a configuration with more servers than that is refused. The [documentation of `Endpoint`](https://docs.rs/lwm2m-embassy/latest/lwm2m_embassy/struct.Endpoint.html) has an example. It too costs no flash when it is not used.
 
-There are examples for a [DWM3001CDK](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/dwm3001cdk), with an nRF52833, and for an [STM32 Nucleo board](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/stm32-nucleo), which say how much flash and RAM they take. The first has run on its board, without bootstrap. The second only builds, and has not. The tests run on a computer.
+There are examples for a [DWM3001CDK](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/dwm3001cdk), with an nRF52833, and for an [STM32 Nucleo board](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/stm32-nucleo), which say how much flash and RAM they take. The first has run on its board, and `Bootstrap` was tried there in a changed copy, but `Endpoint` was not. The second only builds, and has not. The tests run on a computer.
 
 There is no DTLS in this crate yet. So everything is sent in the clear, also the keys that a bootstrap server gives, and anyone on the network can read and forge it.
 

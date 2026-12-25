@@ -64,7 +64,7 @@ The stack was at most 13.1 KiB in all, with interrupts, and at least 45 KiB is t
 
 ## What has run on the board
 
-With the server of this repository and with [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18, always with the `soak` feature:
+With the server of this repository and with [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18, with the `soak` feature, for minutes at a time:
 
 - Registration, Read, Write, Discover, Observe with notifications, and Send. With Leshan in TLV, SenML JSON and SenML CBOR.
 - Values of 4,000 bytes written and read in blocks, and of 2,900 bytes with Leshan.
@@ -72,6 +72,15 @@ With the server of this repository and with [Eclipse Leshan](https://github.com/
 - A server that starts again and has forgotten the board: the next Send or Update is refused, and the board registers again.
 - A link that is lost for 20 seconds and returns: the registration goes on. The board's USB was switched off for that in its registers. The cable was not pulled.
 
-It then ran for an hour with the `soak` feature and the server of this repository, which made eight requests every 10 seconds, with 4,000 bytes in blocks among them. All 2,976 were answered, the slowest after 73 ms, and all 372 Sends arrived. The board took another address three times and registered again each time. There was no fault and no reset, and the heap did not grow: its lowest reading was 6,464 bytes in each 20 minutes, and its most 20,432 bytes after the first minute and 20,448 at the end.
+It then ran for four hours with the `soak` feature and the server of this repository, which made eight requests every 10 seconds, with 4,000 bytes in blocks among them. There was no fault and no reset, and the heap did not grow: in each 20 minutes its lowest reading was 6.3 KiB, and the most was 20.0 KiB from the first minute on.
 
-It has not run without the `soak` feature, for days, over any network but USB, or with a computer that is not Linux. It has no bootstrap, so that has not run on a microcontroller.
+- Some 11,200 requests were answered, and none failed.
+- The board took another address 12 times, and registered again each time.
+- For 30 seconds the computer took the link down. The registration went on, and the request that waited was answered after 38 seconds.
+- For 5 minutes there was no server, as it had been stopped with the session that had started it. In that time two Sends, the registration and two attempts to register again failed. These are the only failures. The board registered at its next attempt, some 3 minutes after the server was back.
+
+The build without `soak`, as `cargo run --release` makes it, registered with the example server and was read. It ran for about two minutes.
+
+Bootstrap was tried with a changed copy of this example that is not in the repository, with the bootstrap server of `lwm2m-tokio` and with Leshan's, without keys. Both gave the board its server, and it registered there. That took at most 5.9 KiB of the heap, and 2.7 KiB of stack below the task.
+
+It has not run for days, over any network but USB, or with a computer that is not Linux.
