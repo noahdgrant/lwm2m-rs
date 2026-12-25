@@ -74,14 +74,20 @@ impl Demo {
         (self.input.write_all(line.as_bytes()).await).expect("the demo reads its input");
     }
 
-    /// Asks it to end, and waits until it has.
-    pub async fn stop(mut self) {
+    /// Asks it to end, and waits until it has. Returns the rest of its log.
+    pub async fn stop(mut self) -> Vec<String> {
         let id = self.child.id().expect("it has not been waited for");
         let id = Pid::from_raw(id.try_into().expect("a process ID is an i32"));
         kill(id, Signal::SIGTERM).expect("it is ours");
-        soon("the demo to end", self.child.wait())
-            .await
-            .expect("it is ours");
+        soon("the demo to end", async {
+            self.child.wait().await.expect("it is ours");
+            let mut rest = Vec::new();
+            while let Some(line) = self.log.recv().await {
+                rest.push(line);
+            }
+            rest
+        })
+        .await
     }
 
     /// Ends it at once, and waits until it has ended.

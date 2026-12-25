@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lwm2m_client::Event as ClientEvent;
 use lwm2m_core::registration::{ProtocolVersion, Register, Update};
@@ -109,7 +109,9 @@ async fn leshans_client_registers_with_us(host: &str) {
     assert_eq!(next(&mut events).await, Event::Updated(registration.id));
     leshan.wait_for_log("Registration update succeed").await;
 
-    leshan.stop().await;
+    let log = leshan.stop().await;
+    let answered = |line: &String| line.contains("De-register response DELETED(202)");
+    assert!(log.iter().any(answered), "{log:?}");
     match next(&mut events).await {
         Event::Deregistered(ended) => assert_eq!(ended.id, registration.id),
         other => panic!("{other:?}"),
@@ -123,12 +125,16 @@ async fn leshans_client_expires_when_it_is_killed() {
     let (server, mut events) = our_server("127.0.0.1").await;
     // Longer than it takes to kill it, so that there is no Update.
     let args = ["-l", "10"];
+    let started = Instant::now();
     let leshan = LeshanClient::start(&network, "coap://127.0.0.1:5683", NAME, &args);
 
     let registration = registered(&server, &mut events).await;
     leshan.kill().await;
     match next(&mut events).await {
-        Event::Expired(ended) => assert_eq!(ended.id, registration.id),
+        Event::Expired(ended) => {
+            assert_eq!(ended.id, registration.id);
+            assert!(started.elapsed() >= Duration::from_secs(10), "too early");
+        }
         other => panic!("{other:?}"),
     }
     assert_eq!(server.registrations().await.unwrap(), []);

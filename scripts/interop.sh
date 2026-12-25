@@ -45,5 +45,5 @@ export TMPDIR
 trap 'rm -rf "$TMPDIR"' EXIT
 
 # As root of a user namespace the tests can make networks. The process namespace ends every
-# process with the last one, whatever happens.
-unshare --map-root-user --net --mount-proc --pid --fork --kill-child -- "${test[@]}" --offline "$@"
+# process with the last one, whatever happens to them, and setpriv ends it with this script.
+setpriv --pdeathsig KILL unshare --map-root-user --net --mount-proc --pid --fork --kill-child -- "${test[@]}" --offline "$@"

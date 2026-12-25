@@ -22,8 +22,9 @@ impl LeshanClient {
     }
 
     /// Asks it to end, which makes it deregister, and waits until it has ended.
-    pub async fn stop(self) {
-        self.0.stop().await;
+    /// Returns the rest of its log.
+    pub async fn stop(self) -> Vec<String> {
+        self.0.stop().await
     }
 
     /// Ends it at once, as if its battery ran out, and waits until it has ended.
