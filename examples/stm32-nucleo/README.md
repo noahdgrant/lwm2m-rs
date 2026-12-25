@@ -22,10 +22,10 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
 | | Flash | RAM that is set aside |
 |---|---|---|
 | With the client | 351 KiB | 86 KiB |
-| With bootstrap and two servers (`--features bootstrap`) | 427 KiB | 144 KiB |
+| With bootstrap and two servers (`--features bootstrap`) | 427 KiB | 160 KiB |
 | Only the network (`--no-default-features`) | 24 KiB | 13 KiB |
 
-Of the RAM, 64 KiB is the heap and 6 KiB the socket's buffers. With bootstrap and two servers they are 112 KiB, and 16 KiB for three sockets. The rest of the board's 192 KiB is for the stack.
+Of the RAM, 64 KiB is the heap and 6 KiB the socket's buffers. With bootstrap and two servers they are 128 KiB, and 16 KiB for three sockets. The rest of the board's 192 KiB is for the stack: 32 KiB with bootstrap.
 
 The client takes less of the heap than that. Measured with the objects of this example in an emulated Cortex-M4F, with another program that has both ends of the network in it:
 
@@ -49,9 +49,26 @@ With bootstrap the board has an `Endpoint`, with a client for each server. Its h
 | Registered with both servers | 8.6 KiB |
 | The most while both read, write and observe, and are sent values | 14.4 KiB |
 | The most while it bootstraps again meanwhile, and makes a copy of the objects to store | 21.7 KiB |
-| The most that was found when all three mean harm | 76.9 KiB |
+| The most that was found when all three mean harm | 106.7 KiB |
 
-For the last one, both servers did what the one above did, while the bootstrap server filled what its own limits allow. That was tried on purpose, and 800 times 200 steps at random. The most came at random. With heaps of 80 and 84 KiB the memory ran out. One of 88 KiB was enough for the first 300 of those times, and one of 96 KiB for the other 500. The example has 112 KiB. That is no guarantee either.
+For the last one, both servers did what the one above did, while the bootstrap server had many small instances written, read them again and again, and left a Write without its end. All padded their requests with options that nobody knows. They did so at random, 200 steps in each course, and then all at once. A heap of 112 KiB ran out of memory in three courses, as it is in pieces before it is full. One of 128 KiB, which the example has, was enough for all of the 1,300 that were run with it, those three included. That is no guarantee either.
+
+No single limit makes up that figure. It is the bodies in blocks, the last answers and the copies of what is observed, for each server. This is what 100 of those courses took at most with other limits:
+
+| | Heap |
+|---|---|
+| The limits of `default_endpoint_config` | 99.4 KiB |
+| One server besides the bootstrap server, and not two | 64.1 KiB |
+| `client.transfers.max_transfers` 1, and not 2 | 93.0 KiB |
+| `client.transfers.max_request_body` 2 KiB, and not 4 KiB | 94.9 KiB |
+| `max_remembered` 4, and not 8 | 97.5 KiB |
+| `client.max_observations` 4, and not 8 | 99.4 KiB |
+| All four, with `client.max_values` 16, `client.max_stored_notifications` 1 and `max_outstanding` 4 | 86.0 KiB |
+| The same, with 2 observations and 2 answers remembered | 77.1 KiB |
+
+Smaller blocks do not help: with 512 bytes the most was 120 KiB, as more answers are then kept to be fetched in blocks.
+
+So a chip with 128 KiB of RAM in all should have one server besides the bootstrap server: `S` of the `Endpoint` is 2, and its sockets take 11 KiB. What is not heap or sockets takes some 16 KiB in this example, most of it for the network. With the limits as they are, a heap of 72 KiB ran out of memory and one of 80 KiB did not in 300 courses. With all those of the table lowered (4 observations, 4 answers), 64 KiB ran out and 72 KiB did not. For two servers with the lowest limits of the table 96 KiB was enough, but that leaves nothing for the stack.
 
 A `Bootstrap` without an `Endpoint`, which has the heap for itself, takes less:
 
@@ -66,4 +83,4 @@ The last one is the worst that was found, not a bound. A program filled the acco
 
 What `default_bootstrap_config` limits is what makes the difference. The accounts, and what a bootstrap server has written before it is done, may each take 4 KiB, where each value and each instance counts and not only its text. A Bootstrap-Read is refused when its answer has more than 64 values or 2 KiB of text. With only the text counted, 15 bootstraps with small accounts and a few reads used up a heap of 64 KiB.
 
-The stack was at most 8.3 KiB deeper than that of the task that runs the client, without a bootstrap. Interrupts, and objects with many resources, take more.
+The stack was at most 8.3 KiB deeper than that of the task that runs the client, without a bootstrap. An `Endpoint` that three such servers did their worst to took at most 10.5 KiB. Interrupts, and objects with many resources, take more.

@@ -151,7 +151,7 @@ mod client {
     const HEAP_SIZE: usize = 64 * 1024;
     /// For two servers and the bootstrap server.
     #[cfg(feature = "bootstrap")]
-    const HEAP_SIZE: usize = 112 * 1024;
+    const HEAP_SIZE: usize = 128 * 1024;
 
     const LIGHT: Definition<'static> = Definition::new(
         3311,
