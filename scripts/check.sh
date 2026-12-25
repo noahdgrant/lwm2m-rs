@@ -23,5 +23,8 @@ run cargo build --locked --target thumbv7em-none-eabihf -p lwm2m --no-default-fe
 run cargo clippy --locked -p lwm2m-embassy --no-default-features --features medium-ethernet,proto-ipv6 -- -D warnings
 RUSTDOCFLAGS="-D warnings" run cargo doc --workspace --no-deps --locked
 run cargo deny check
-run cargo deny --manifest-path examples/stm32-nucleo/Cargo.toml --config deny.toml check bans licenses sources
-run cargo deny --manifest-path examples/stm32-nucleo/Cargo.toml --config examples/stm32-nucleo/deny.toml check advisories
+for example in stm32-nucleo dwm3001cdk; do
+  manifest="examples/$example/Cargo.toml"
+  run cargo deny --manifest-path "$manifest" --config deny.toml check bans licenses sources
+  run cargo deny --manifest-path "$manifest" --config examples/deny.toml check advisories
+done

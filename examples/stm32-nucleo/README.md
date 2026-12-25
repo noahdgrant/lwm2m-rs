@@ -2,7 +2,7 @@
 
 It registers over the Ethernet port with a server without security, and has one object of its own: the blue LED, as an IPSO Light Control (3311) that the server can switch. The green LED is on while the board is registered.
 
-> **It has not run on the board yet.** It builds in CI, and the crate it uses, [`lwm2m-embassy`](../../crates/lwm2m-embassy), is tested on a computer against the server of this repository.
+> **It has not run on the board yet.** It builds in CI, and the crate it uses, [`lwm2m-embassy`](../../crates/lwm2m-embassy), is tested on a computer against the server of this repository. It has run on another board: see the [example for the DWM3001CDK](../dwm3001cdk), with what it took of the memory there.
 
 With a server on the same network, such as the one of `cargo run -p lwm2m-tokio --example server`, [probe-rs](https://probe.rs) and the board on USB:
 

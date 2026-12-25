@@ -1,4 +1,4 @@
-# The advisories that do not count for the example (scripts/check.sh). The rest of what cargo-deny
+# The advisories that do not count for the examples (scripts/check.sh). The rest of what cargo-deny
 # checks is in the deny.toml of the repository.
 [advisories]
 ignore = [

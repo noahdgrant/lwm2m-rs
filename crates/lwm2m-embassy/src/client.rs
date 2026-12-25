@@ -241,9 +241,10 @@ impl<O: Objects, R: Random> Client<O, R> {
     /// The network may come and go. When the device has another address the client registers again,
     /// and when it is back with the same one it sends an Update. While an earlier Update waits for
     /// its answer there is no new one: that one is sent again when it is due, or given up, at most
-    /// 93 seconds after it was first sent by default. Without a network the client goes on as if
-    /// its datagrams were lost. An attempt to register that fails meanwhile is made again once
-    /// there is one.
+    /// 93 seconds after it was first sent by default. Any other message that waits for the server,
+    /// such as a [`send_values`](Self::send_values), holds the Update up in the same way. Without a
+    /// network the client goes on as if its datagrams were lost. An attempt to register that fails
+    /// meanwhile is made again once there is one.
     ///
     /// Nothing is ever sent to a server whose address is of a protocol that is off in this crate's
     /// [features](crate#features), even if it is on in `embassy-net`.
