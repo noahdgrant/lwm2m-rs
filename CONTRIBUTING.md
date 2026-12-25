@@ -6,9 +6,10 @@ Ask questions in [Discussions](https://github.com/noahdgrant/lwm2m-rs/discussion
 
 ```sh
 scripts/check.sh
+scripts/interop.sh
 ```
 
-It runs every check CI does. It needs [rustup](https://rustup.rs), which installs the toolchain the repository pins, and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny).
+Together they run every check CI does, except the build with the oldest supported Rust. The first needs [rustup](https://rustup.rs), which installs the toolchain the repository pins, and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny). The second tests the client and the server against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan), which it downloads. It needs Linux and Java 17 or later, and is skipped without Java.
 
 ## Send a change
 

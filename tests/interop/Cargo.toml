@@ -1,0 +1,28 @@
+[package]
+name = "lwm2m-interop"
+description = "Tests against Eclipse Leshan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# `cargo test` leaves it out: scripts/interop.sh runs it, as it needs Java.
+[[test]]
+name = "leshan"
+test = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+lwm2m-core.workspace = true
+nix = { version = "0.32", features = ["sched", "signal"] }
+serde_json = "1"
+tokio = { version = "1.44", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+lwm2m-client.workspace = true
+lwm2m-server.workspace = true
+lwm2m-tokio.workspace = true
+
+[lints]
+workspace = true

@@ -1,7 +1,7 @@
 # lwm2m-rs
 
 - **Crates**: the [README](README.md#crates) says what each holds.
-- **Checks**: `scripts/check.sh`.
+- **Checks**: `scripts/check.sh`, and `scripts/interop.sh` for the tests against Leshan (`tests/interop`).
 - **Commits and PRs**: Conventional Commits titles. Every PR needs an issue first, which the PR closes.
 
 ## Rules
