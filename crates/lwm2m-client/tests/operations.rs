@@ -25,6 +25,8 @@ const CBOR: u16 = 60;
 const JSON: u16 = 110;
 const SENML_CBOR: u16 = 112;
 const TLV: u16 = 11542;
+/// Of LwM2M 1.0 only.
+const JSON_1_0: u16 = 11543;
 
 /// An object with a resource of each kind.
 #[derive(Default)]
@@ -527,11 +529,85 @@ fn a_read_that_names_no_format_gets_one_that_fits() {
     ] {
         assert_eq!(format(&peer.get(uri)), Some(expected), "{uri}");
     }
-    let mut parameters = Register::new("dev", 300);
-    parameters.version = ProtocolVersion::V1_0;
-    let mut peer = Peer::with(objects(), parameters, Config::default());
+    let mut peer = Peer::with(objects(), as_1_0(), Config::default());
     assert_eq!(format(&peer.get("/3311/0")), Some(TLV));
     assert_eq!(format(&peer.get("/3311/0/1")), Some(TEXT));
+}
+
+fn as_1_0() -> Register {
+    let mut parameters = Register::new("dev", 300);
+    parameters.version = ProtocolVersion::V1_0;
+    parameters
+}
+
+#[test]
+fn a_client_of_1_0_lists_its_json_and_answers_in_it() {
+    let mut client = Client::new(
+        as_1_0(),
+        &mut objects(),
+        Config::default(),
+        count as fn(&mut [u8]),
+    )
+    .unwrap();
+    client.register(NOW);
+    let register = Packet::from_bytes(&client.poll_transmit(NOW).unwrap()).unwrap();
+    assert_eq!(
+        text(&register),
+        "</>;rt=\"oma.lwm2m\";ct=11543,</1>;ver=1.1,</1/0>,</3>;ver=1.1,</3/0>,</3311>;ver=2.1,</3311/0>,</3311/2>"
+    );
+
+    let mut peer = Peer::with(objects(), as_1_0(), Config::default());
+    for (uri, expected) in [
+        (
+            "/3311/0",
+            r#"{"bn":"/3311/0/","e":[{"n":"1","bv":true},{"n":"2","v":30},{"n":"3/0","sv":"red"},{"n":"3/4","sv":"blue"},{"n":"5","sv":"yv4="},{"n":"8","v":0.5}]}"#,
+        ),
+        ("/3311/0/2", r#"{"bn":"/3311/0/2","e":[{"v":30}]}"#),
+        (
+            "/3311/0/3",
+            r#"{"bn":"/3311/0/3/","e":[{"n":"0","sv":"red"},{"n":"4","sv":"blue"}]}"#,
+        ),
+    ] {
+        let response = peer.get_as(uri, JSON_1_0);
+        assert_eq!(format(&response), Some(JSON_1_0));
+        assert_eq!(text(&response), expected);
+    }
+    peer.objects.2.lights.clear();
+    assert_eq!(text(&peer.get_as("/3311", JSON_1_0)), r#"{"e":[]}"#);
+}
+
+#[test]
+fn a_client_of_1_0_takes_its_json() {
+    let mut peer = Peer::with(objects(), as_1_0(), Config::default());
+    let update = r#"{"bn":"/3311/0/","e":[{"n":"2","v":40.0},{"n":"3/7","sv":"green"},{"n":"7","ov":"3:0"}]}"#;
+    assert_eq!(peer.post("/3311/0", JSON_1_0, update), "2.04");
+    let lamp = &peer.objects.2.lights[&0];
+    assert_eq!((lamp.on, lamp.dimmer), (true, Some(40)));
+    assert_eq!(lamp.colors.keys().collect::<Vec<_>>(), [&0, &4, &7]);
+    assert_eq!(lamp.link, Some((3, 0)));
+
+    let write = r#"{"bn":"/3311/0/1","e":[{"bv":false}]}"#;
+    assert_eq!(peer.put("/3311/0/1", JSON_1_0, write), "2.04");
+    assert!(!peer.objects.2.lights[&0].on);
+
+    let create = r#"{"bn":"/3311/","e":[{"n":"1/1","bv":true}]}"#;
+    assert_eq!(peer.post("/3311", JSON_1_0, create), "2.01");
+    assert!(peer.objects.2.lights[&1].on);
+
+    // Not of its type, of another instance, and not JSON.
+    for payload in [
+        r#"{"bn":"/3311/0/1","e":[{"sv":"on"}]}"#,
+        r#"{"bn":"/3311/2/1","e":[{"bv":true}]}"#,
+        "{",
+    ] {
+        assert_eq!(peer.put("/3311/0/1", JSON_1_0, payload), "4.00");
+    }
+}
+
+#[test]
+fn a_discover_of_1_0_has_no_resource_instances() {
+    let mut peer = Peer::with(objects(), as_1_0(), Config::default());
+    assert_eq!(peer.discover("/3311/0/3"), "</3311/0/3>;dim=2");
 }
 
 #[test]
@@ -542,7 +618,7 @@ fn a_format_that_does_not_fit_is_not_acceptable() {
         ("/3311/0/3", TEXT),
         ("/3311/0", CBOR),
         ("/3311", OPAQUE),
-        ("/3311/0/1", 11543),
+        ("/3311/0/1", JSON_1_0),
         ("/3311/0/1", 9999),
     ] {
         assert_eq!(code(&peer.get_as(uri, accept)), "4.06", "{uri} {accept}");
@@ -683,7 +759,7 @@ fn a_write_that_is_wrong_changes_nothing() {
             "4.00",
         ),
         ("/3311/0/2", JSON, "[]", "4.00"),
-        ("/3311/0/2", 11543, "{}", "4.15"),
+        ("/3311/0/2", JSON_1_0, "{}", "4.15"),
         ("/3311/0/2", 9999, "1", "4.15"),
         ("/3311/0/3", TEXT, "red", "4.00"),
         ("/3311/0", TEXT, "1", "4.00"),
@@ -882,7 +958,7 @@ fn a_create_that_is_wrong_creates_nothing() {
             "4.00",
         ),
         ("/3311", TEXT, "1".into(), "4.00"),
-        ("/3311", 11543, "{}".into(), "4.15"),
+        ("/3311", JSON_1_0, "{}".into(), "4.15"),
         ("/3311", JSON, two(r#"{"n":"/3311/8/2","v":101}"#), "4.00"),
         ("/3", JSON, "[]".into(), "4.00"),
         ("/3", JSON, r#"[{"n":"/3/1/14","vs":""}]"#.into(), "4.00"),

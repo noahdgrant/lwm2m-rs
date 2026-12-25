@@ -28,6 +28,7 @@
 
 mod cbor;
 mod json;
+mod json_1_0;
 mod senml;
 mod text;
 mod tlv;
@@ -37,6 +38,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::{links::AlternatePath, path::Path};
+use value::Scalar;
 pub use value::{Value, ValueType};
 
 /// A format of a payload that holds values.
@@ -57,6 +59,11 @@ pub enum DataFormat {
     SenmlCbor,
     /// `application/vnd.oma.lwm2m+tlv`: the values of one object, or of a part of it.
     Tlv,
+    /// `application/vnd.oma.lwm2m+json`: any number of values, each with a time if it needs one.
+    ///
+    /// Only a client of LwM2M 1.0 has it, and not each of them. Later ones must not use it, and
+    /// have [`SenmlJson`](Self::SenmlJson) (LwM2M Core 1.1, section 7.4.5).
+    Json,
 }
 
 /// The value of a resource, or of one instance of a multiple-instance resource.
@@ -70,10 +77,12 @@ pub struct Node {
     /// A [`Path::Resource`], or a [`Path::ResourceInstance`] when the resource has instances.
     /// With [`Value::Empty`], a [`Path::Instance`] or a [`Path::Resource`].
     pub path: Path,
-    /// When the value was so, in seconds, if the payload says. Only the SenML formats can.
+    /// When the value was so, in seconds, if the payload says. Only the SenML formats and
+    /// [`DataFormat::Json`] can.
     ///
     /// From 2^28 up it is since the Unix epoch. Below that it is relative to now, and
-    /// negative for the past (RFC 8428, section 4.5.3).
+    /// negative for the past (RFC 8428, section 4.5.3). In [`DataFormat::Json`] any time above 0
+    /// is since the Unix epoch (LwM2M 1.0.2, section 6.4.4).
     pub time: Option<f64>,
     /// The value.
     pub value: Value,
@@ -120,7 +129,7 @@ pub enum EncodeError {
     /// value of one resource and there is not exactly one.
     Path(Path),
     /// The format cannot hold the value of this path: it is too long for TLV, not a finite number
-    /// for text or SenML JSON, not opaque for [`DataFormat::Opaque`], or [`Value::Empty`].
+    /// for text or a JSON format, not opaque for [`DataFormat::Opaque`], or [`Value::Empty`].
     ///
     /// The path is above those of the nodes when it is an instance or a multiple-instance resource
     /// that is too long for TLV as a whole.
@@ -141,8 +150,8 @@ pub enum DecodeError {
     Path,
     /// It is TLV for an object, and has resources without saying of which instance. A Create may
     /// leave the choice of the instance to the client this way (LwM2M Core 1.1, section 6.3.6):
-    /// choose one, and decode again with its path. SenML names have no such form. A Create with
-    /// no nodes at all, in any format, leaves the choice to the client too.
+    /// choose one, and decode again with its path. The names in the other formats have no such
+    /// form. A Create with no nodes at all, in any format, leaves the choice to the client too.
     NoInstance,
     /// The value of this path is not of the resource's type.
     Value(Path),
@@ -188,6 +197,7 @@ impl DataFormat {
             110 => Self::SenmlJson,
             112 => Self::SenmlCbor,
             11542 => Self::Tlv,
+            11543 => Self::Json,
             _ => return None,
         })
     }
@@ -201,6 +211,7 @@ impl DataFormat {
             Self::SenmlJson => 110,
             Self::SenmlCbor => 112,
             Self::Tlv => 11542,
+            Self::Json => 11543,
         }
     }
 
@@ -208,9 +219,11 @@ impl DataFormat {
     ///
     /// For what is not about one path, such as a Send or a composite operation, `base` is
     /// [`Path::Root`], and the format one of SenML. `root` is the client's alternate path, if
-    /// it has one: SenML names start with it.
+    /// it has one: SenML names start with it. Those of [`Json`](Self::Json) do not: LwM2M 1.0 does
+    /// not say, and Leshan does not take them so. They are read with it and without.
     ///
-    /// Only TLV can say that something is [`Value::Empty`]. The SenML formats leave out a resource
+    /// Only TLV can say that something is [`Value::Empty`]. The SenML formats and
+    /// [`Json`](Self::Json) leave out a resource
     /// that is, since what has no instances has no records, and refuse an object instance that is,
     /// whose ID would be lost. The instance that is `base` itself is no loss: it is an empty
     /// payload in all of these.
@@ -230,14 +243,13 @@ impl DataFormat {
         match self {
             Self::SenmlJson => {
                 let entries = senml::entries(base, root, nodes)?;
-                // It would be written as a null.
-                let bad = nodes
-                    .iter()
-                    .find(|node| matches!(node.value, Value::Float(float) if !float.is_finite()));
-                match bad {
-                    Some(node) => Err(EncodeError::Value(node.path)),
-                    None => json::write(&entries),
-                }
+                check_finite(nodes)?;
+                json::write(&entries)
+            }
+            Self::Json => {
+                let entries = senml::entries(base, None, nodes)?;
+                check_finite(nodes)?;
+                json_1_0::write(entries)
             }
             Self::SenmlCbor => Ok(cbor::write(&senml::entries(base, root, nodes)?)),
             Self::Tlv => tlv::encode(base, nodes),
@@ -273,12 +285,14 @@ impl DataFormat {
     /// resource itself. Without one, the value is what the format alone says: for
     /// [`Text`](Self::Text) and [`Tlv`](Self::Tlv) that is always [`Value::Opaque`] with the
     /// bytes as they came, and for the others a whole number is a [`Value::Integer`] when it
-    /// fits in one.
+    /// fits in one. [`Json`](Self::Json) has opaque values as text, so there they are a
+    /// [`Value::String`] in Base64.
     ///
     /// The nodes are in the payload's order, and a path may be there more than once: SenML has a
     /// record for each time, and nothing stops a peer from repeating itself. An object instance or
     /// a multiple-instance resource that TLV lists with nothing in it is a node with
     /// [`Value::Empty`]. An empty payload of TLV, or an empty list of SenML, is no nodes.
+    /// Of [`Json`](Self::Json) both are.
     ///
     /// One bad value refuses the whole payload. CBOR strings of indefinite length count as bad.
     /// The memory used is at most a fixed multiple of the payload's length, so limit that.
@@ -290,13 +304,20 @@ impl DataFormat {
         value_type: impl Fn(u16, u16) -> Option<ValueType>,
     ) -> Result<Vec<Node>, DecodeError> {
         match self {
-            Self::SenmlJson | Self::SenmlCbor => {
+            Self::SenmlJson | Self::SenmlCbor | Self::Json => {
                 let mut nodes = Vec::new();
-                self.read_senml(root, payload, |entry| {
+                self.read_records(root, payload, |entry| {
                     let path = entry.path;
                     let value = entry.value.ok_or(DecodeError::Malformed)?;
                     let expected = expect(&base, path, &value_type)?;
-                    let value = value.into_value(expected);
+                    let value = match value {
+                        Scalar::Text(text)
+                            if self == Self::Json && expected == Some(ValueType::Opaque) =>
+                        {
+                            text::decode(text.as_bytes(), expected)
+                        }
+                        value => value.into_value(expected),
+                    };
                     let mut node = Node::new(path, value.ok_or(DecodeError::Value(path))?);
                     node.time = entry.time;
                     nodes.push(node);
@@ -343,8 +364,11 @@ impl DataFormat {
         root: Option<&AlternatePath>,
         payload: &[u8],
     ) -> Result<Vec<Path>, DecodeError> {
+        if self == Self::Json {
+            return Err(DecodeError::Malformed);
+        }
         let mut paths = Vec::new();
-        self.read_senml(root, payload, |entry| {
+        self.read_records(root, payload, |entry| {
             if entry.value.is_some() {
                 return Err(DecodeError::Malformed);
             }
@@ -354,8 +378,9 @@ impl DataFormat {
         Ok(paths)
     }
 
-    /// Gives `sink` each record of a SenML payload, with the base fields applied.
-    fn read_senml(
+    /// Gives `sink` each record of a payload of SenML or [`Json`](Self::Json), with the base fields
+    /// applied.
+    fn read_records(
         self,
         root: Option<&AlternatePath>,
         payload: &[u8],
@@ -365,9 +390,23 @@ impl DataFormat {
         match self {
             Self::SenmlJson => json::read(payload, |record| sink(resolver.resolve(record)?)),
             Self::SenmlCbor => cbor::read(payload, |record| sink(resolver.resolve(record)?)),
+            Self::Json => {
+                let mut resolver = resolver.with_optional_root();
+                json_1_0::read(payload, |record| sink(resolver.resolve(record)?))
+            }
             _ => Err(DecodeError::Malformed),
         }
     }
+}
+
+/// Refuses floats that JSON has no numbers for. They would be written as a null.
+fn check_finite(nodes: &[Node]) -> Result<(), EncodeError> {
+    for node in nodes {
+        if matches!(node.value, Value::Float(float) if !float.is_finite()) {
+            return Err(EncodeError::Value(node.path));
+        }
+    }
+    Ok(())
 }
 
 /// The type a value at `path` should have, if a payload for `base` may have one there.

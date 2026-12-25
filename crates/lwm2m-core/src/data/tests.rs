@@ -33,6 +33,9 @@ const ALL_TYPES_SENML_CBOR: &str = "\
 /// The same in SenML JSON.
 const ALL_TYPES_SENML_JSON: &str = r#"[{"bn":"/3442/0/","n":"160","v":946684800},{"n":"1120/0","v":1024},{"n":"130","v":3.14159},{"n":"1125/0","v":9223372036854775808},{"n":"1160/0","v":946684800},{"n":"170","vs":"3:0"},{"n":"1130/0","v":3.14159},{"n":"140","vb":true},{"n":"110","vs":"initial value"},{"n":"1170/0","vs":"3:0"},{"n":"180","vs":"</3442>"},{"n":"1140/0","vb":true},{"n":"150","vd":"ASNFZ4mrze8"},{"n":"1110/0","vs":"initial value"},{"n":"120","v":1024},{"n":"1180/0","vs":"</3442>"},{"n":"125","v":9223372036854775808},{"n":"1150/0","vd":"ASNFZ4mrze8"}]"#;
 
+/// The same in the JSON of LwM2M 1.0. Leshan's codec wrote it from the TLV.
+const ALL_TYPES_JSON: &str = r#"{"bn":"/3442/0/","e":[{"n":"160","v":946684800},{"n":"1120/0","v":1024},{"n":"130","v":3.14159},{"n":"1125/0","v":9223372036854775808},{"n":"1160/0","v":946684800},{"n":"170","sv":"3:0"},{"n":"1130/0","v":3.14159},{"n":"140","bv":true},{"n":"110","sv":"initial value"},{"n":"1170/0","sv":"3:0"},{"n":"180","sv":"</3442>"},{"n":"1140/0","bv":true},{"n":"150","sv":"ASNFZ4mrze8="},{"n":"1110/0","sv":"initial value"},{"n":"120","v":1024},{"n":"1180/0","sv":"</3442>"},{"n":"125","v":9223372036854775808},{"n":"1150/0","sv":"ASNFZ4mrze8="}]}"#;
+
 fn hex(text: &str) -> Vec<u8> {
     let digits: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
     assert_eq!(digits.len() % 2, 0);
@@ -139,12 +142,23 @@ const DEVICE_SENML_JSON: &str = concat!(
     r#"{"n":"14","vs":"+02:00"},{"n":"16","vs":"U"}]"#
 );
 
+/// Its JSON of LwM2M 1.0, without the line breaks (LwM2M 1.0.2, section 6.4.4).
+const DEVICE_JSON: &str = concat!(
+    r#"{"bn":"/3/0/","e":[{"n":"0","sv":"Open Mobile Alliance"},"#,
+    r#"{"n":"1","sv":"Lightweight M2M Client"},{"n":"2","sv":"345000123"},"#,
+    r#"{"n":"3","sv":"1.0"},{"n":"6/0","v":1},{"n":"6/1","v":5},{"n":"7/0","v":3800},"#,
+    r#"{"n":"7/1","v":5000},{"n":"8/0","v":125},{"n":"8/1","v":900},{"n":"9","v":100},"#,
+    r#"{"n":"10","v":15},{"n":"11/0","v":0},{"n":"13","v":1367491215},"#,
+    r#"{"n":"14","sv":"+02:00"},{"n":"16","sv":"U"}]}"#
+);
+
 #[test]
 fn the_specifications_device_is_the_same_in_every_format() {
     for (format, payload) in [
         (Tlv, hex(DEVICE_TLV)),
         (SenmlJson, DEVICE_SENML_JSON.as_bytes().to_vec()),
         (SenmlCbor, hex(DEVICE_SENML_CBOR)),
+        (Json, DEVICE_JSON.as_bytes().to_vec()),
     ] {
         assert_eq!(decode(format, "/3/0", &payload), Ok(device()), "{format:?}");
         assert_eq!(encode(format, "/3/0", &device()), Ok(payload), "{format:?}");
@@ -229,6 +243,7 @@ fn leshans_answer_with_every_type_is_the_same_in_every_format() {
         (Tlv, hex(ALL_TYPES_TLV)),
         (SenmlJson, ALL_TYPES_SENML_JSON.as_bytes().to_vec()),
         (SenmlCbor, hex(ALL_TYPES_SENML_CBOR)),
+        (Json, ALL_TYPES_JSON.as_bytes().to_vec()),
     ] {
         let mut nodes = decode(format, "/3442/0", &payload).unwrap();
         // Leshan does not sort them.
@@ -496,11 +511,11 @@ fn what_is_empty_must_be_at_or_below_the_base_too() {
 }
 
 #[test]
-fn senml_leaves_out_an_empty_resource_and_refuses_an_empty_instance() {
+fn all_but_tlv_leave_out_an_empty_resource_and_refuse_an_empty_instance() {
     let resource = node("/3442/0/1110", Value::Empty);
     let instance = node("/3442/5", Value::Empty);
     let value = node("/3442/0/110", string("a"));
-    for format in [SenmlJson, SenmlCbor] {
+    for format in [SenmlJson, SenmlCbor, Json] {
         let both = [resource.clone(), value.clone()];
         let payload = encode(format, "/3442", &both).unwrap();
         assert_eq!(decode(format, "/3442", &payload), Ok(vec![value.clone()]));
@@ -512,7 +527,12 @@ fn senml_leaves_out_an_empty_resource_and_refuses_an_empty_instance() {
         assert_eq!(lost, Err(EncodeError::Value(instance.path)));
     }
     // The request says which instance it is.
-    for (format, payload) in [(Tlv, &b""[..]), (SenmlJson, b"[]"), (SenmlCbor, b"\x80")] {
+    for (format, payload) in [
+        (Tlv, &b""[..]),
+        (SenmlJson, b"[]"),
+        (SenmlCbor, b"\x80"),
+        (Json, br#"{"e":[]}"#),
+    ] {
         let nodes = [instance.clone()];
         assert_eq!(encode(format, "/3442/5", &nodes), Ok(payload.to_vec()));
         assert_eq!(decode(format, "/3442/5", payload), Ok(vec![]));
@@ -532,7 +552,7 @@ fn floats_are_read_as_they_were_written() {
     ]);
     for float in floats {
         let nodes = vec![timed("/3303/0/5700", float, Value::Float(float))];
-        for format in [SenmlJson, SenmlCbor] {
+        for format in [SenmlJson, SenmlCbor, Json] {
             let payload = encode(format, "/3303/0/5700", &nodes).unwrap();
             assert_eq!(decode(format, "/3303/0/5700", &payload), Ok(nodes.clone()));
         }
@@ -774,6 +794,8 @@ fn a_value_of_no_known_type_is_what_the_format_says() {
     ] {
         assert_eq!(decode(Cbor, &hex(payload)), value);
     }
+    let bytes = br#"{"bn":"/9/0/1","e":[{"sv":"AQI="}]}"#;
+    assert_eq!(decode(Json, bytes), string("AQI="));
     let link = br#"[{"bn":"/9/0/1","vlo":"3:0"}]"#;
     assert_eq!(decode(SenmlJson, link), Value::ObjectLink(3, 0));
 }
@@ -855,7 +877,7 @@ fn integers_keep_every_digit_and_take_the_fewest_bytes() {
         i64::MIN,
     ] {
         let nodes = vec![node("/3/0/9", Value::Integer(value))];
-        for format in [Text, Tlv, Cbor, SenmlJson, SenmlCbor] {
+        for format in [Text, Tlv, Cbor, SenmlJson, SenmlCbor, Json] {
             let payload = encode(format, "/3/0/9", &nodes).unwrap();
             assert_eq!(decode(format, "/3/0/9", &payload), Ok(nodes.clone()));
         }
@@ -947,6 +969,8 @@ fn what_a_format_cannot_hold_is_not_written_and_the_error_says_where() {
         (Cbor, "/3/0/9", vec![&empty], cannot_hold),
         (Opaque, "/3/0/9", vec![&empty], cannot_hold),
         (SenmlJson, "/3", vec![&two, &nan], cannot_hold),
+        (Json, "/3", vec![&two, &nan], cannot_hold),
+        (Json, "/3", vec![&two, &never], no_time),
         (Tlv, "/3", vec![&two, &bytes], cannot_hold),
         (Text, "/3/0/9", vec![&late], no_time),
         (Tlv, "/3", vec![&two, &late], no_time),
@@ -1168,6 +1192,149 @@ fn malformed_senml_json_is_refused() {
     );
 }
 
+/// The examples of LwM2M 1.0.2, section 6.4.4, that are not in the tests above.
+#[test]
+fn the_json_of_1_0_is_as_in_its_examples() {
+    // The base time is after the values, and any time above 0 is since the epoch.
+    let payload = br#"{"bn":"/72/","e":[
+        {"n":"1/2","v":22.4,"t":-5},
+        {"n":"1/2","v":22.9,"t":-30},
+        {"n":"1/2","v":24.1,"t":-50}],
+        "bt":25462634}"#;
+    let nodes = vec![
+        timed("/72/1/2", 25_462_629.0, Value::Float(22.4)),
+        timed("/72/1/2", 25_462_604.0, Value::Float(22.9)),
+        timed("/72/1/2", 25_462_584.0, Value::Float(24.1)),
+    ];
+    assert_eq!(decode(Json, "/72", payload), Ok(nodes));
+
+    let payload = br#"{"bn":"/","e":[
+        {"n":"65/0/0/0","ov":"66:0"},
+        {"n":"65/0/1","sv":"8613800755500"},
+        {"n":"65/0/2","v":1},
+        {"n":"66/1/2","ov":"FFFF:FFFF"}]}"#;
+    let nodes = vec![
+        node("/65/0/0/0", Value::ObjectLink(66, 0)),
+        node("/65/0/1", string("8613800755500")),
+        node("/65/0/2", Value::Integer(1)),
+        node("/66/1/2", Value::ObjectLink(65535, 65535)),
+    ];
+    assert_eq!(decode(Json, "/", payload), Ok(nodes.clone()));
+    assert_eq!(decode(Json, "/65/0", payload), Err(DecodeError::Path));
+    let again = encode(Json, "/", &nodes).unwrap();
+    assert_eq!(
+        String::from_utf8(again).unwrap(),
+        concat!(
+            r#"{"bn":"/","e":[{"n":"65/0/0/0","ov":"66:0"},{"n":"65/0/1","sv":"8613800755500"},"#,
+            r#"{"n":"65/0/2","v":1},{"n":"66/1/2","ov":"65535:65535"}]}"#
+        )
+    );
+
+    let payload = br#"{"bn":"/3/0/0","e":[{"sv":"Open Mobile Alliance"}]}"#;
+    let nodes = vec![node("/3/0/0", string("Open Mobile Alliance"))];
+    assert_eq!(decode(Json, "/3/0/0", payload), Ok(nodes.clone()));
+    assert_eq!(encode(Json, "/3/0/0", &nodes), Ok(payload.to_vec()));
+}
+
+#[test]
+fn values_with_times_are_read_from_the_json_of_1_0() {
+    // Leshan's codec, in a notification.
+    let payload = br#"{"bn":"/3303/0/5700","e":[{"v":20.5,"t":1767225600.123456},{"v":19.5,"t":1767225540.0}]}"#;
+    let nodes = vec![
+        timed("/3303/0/5700", 1_767_225_600.123_456, Value::Float(20.5)),
+        timed("/3303/0/5700", 1_767_225_540.0, Value::Float(19.5)),
+    ];
+    assert_eq!(decode(Json, "/3303/0/5700", payload), Ok(nodes.clone()));
+    assert_eq!(encode(Json, "/3303/0/5700", &nodes), Ok(payload.to_vec()));
+
+    // With no base time, one that is not above 0 is relative to now.
+    let payload = br#"{"bn":"/3303/0/5700","e":[{"v":1,"t":-2.5},{"v":2}]}"#;
+    let nodes = vec![
+        timed("/3303/0/5700", -2.5, Value::Float(1.0)),
+        node("/3303/0/5700", Value::Float(2.0)),
+    ];
+    assert_eq!(decode(Json, "/3303", payload), Ok(nodes));
+}
+
+#[test]
+fn names_in_the_json_of_1_0_are_read_with_the_alternate_path_and_without() {
+    let nodes = vec![node("/3/0/9", Value::Integer(5))];
+    let root: AlternatePath = "/lwm2m".parse().unwrap();
+    for payload in [
+        r#"{"bn":"/3/0/","e":[{"n":"9","v":5.0}]}"#,
+        r#"{"bn":"/lwm2m/3/0/","e":[{"n":"9","v":5}]}"#,
+        r#"{"e":[{"n":"/3/0/9","v":5}]}"#,
+        r#"{"e":[{"n":"/lwm2m/3/0/9","v":5}],"later":[{"e":1}]}"#,
+        r#"{"bn":"3/0/9","e":[{"v":5,"u":"%"}]}"#,
+    ] {
+        let read = Json.decode(path("/3/0"), Some(&root), payload.as_bytes(), types);
+        assert_eq!(read, Ok(nodes.clone()), "{payload}");
+    }
+    assert_eq!(
+        Json.encode(path("/3/0"), Some(&root), &nodes),
+        Ok(br#"{"bn":"/3/0/","e":[{"n":"9","v":5}]}"#.to_vec())
+    );
+    let other = br#"{"bn":"/other/3/0/9","e":[{"v":5}]}"#;
+    let refused = Json.decode(path("/3/0"), Some(&root), other, types);
+    assert_eq!(refused, Err(DecodeError::Path));
+}
+
+#[test]
+fn an_empty_payload_is_an_answer_with_no_values_in_the_json_of_1_0() {
+    for payload in ["", r#"{"e":[]}"#, r#"{"bn":"/3442/","e":[]}"#] {
+        assert_eq!(decode(Json, "/3442", payload.as_bytes()), Ok(vec![]));
+    }
+}
+
+#[test]
+fn malformed_json_of_1_0_is_refused() {
+    let entries = [
+        "1",
+        "null",
+        "{}",
+        r#"{"v":1},"#,
+        r#"{"v":1e999}"#,
+        r#"{"v":"1"}"#,
+        r#"{"sv":1}"#,
+        r#"{"bv":1}"#,
+        r#"{"ov":"3"}"#,
+        r#"{"v":1,"v":1}"#,
+        r#"{"v":1,"bv":true}"#,
+        r#"{"v":1,"t":1,"t":1}"#,
+        r#"{"v":1,"t":"1"}"#,
+        r#"{"v":1,"n":"","n":""}"#,
+    ];
+    let entries = entries.map(|entry| format!(r#"{{"bn":"/3/0/9","e":[{entry}]}}"#));
+    let whole = [
+        "{",
+        "{}",
+        "[]",
+        "1",
+        r#"{"e":{}}"#,
+        r#"{"bn":"/3/0/9"}"#,
+        r#"{"bn":1,"e":[]}"#,
+        r#"{"bn":"/3/0/9","e":[{"v":1}]"#,
+        r#"{"bn":"/3/0/9","e":[{"v":1}]} 1"#,
+        r#"{"bn":"/3/0/9","e":[{"v":1}],"e":[]}"#,
+        r#"{"bn":"/3/0/9","e":[{"v":1}],"bn":"/3/0/9"}"#,
+        r#"{"bn":"/3/0/9","e":[{"v":1,"t":1e308}],"bt":1e308}"#,
+        r#"[{"bn":"/3/0/9","v":1}]"#,
+    ];
+    let deep = format!(r#"{{"e":[],"x":{}"#, "[".repeat(100_000));
+    let whole = whole.map(String::from).into_iter();
+    for payload in entries.into_iter().chain(whole).chain([deep]) {
+        let result = decode(Json, "/3/0/9", payload.as_bytes());
+        assert_eq!(result, Err(DecodeError::Malformed), "{payload:.80}");
+    }
+
+    let opaque = br#"{"bn":"/3442/0/150","e":[{"sv":"a?"}]}"#;
+    let error = DecodeError::Value(path("/3442/0/150"));
+    assert_eq!(decode(Json, "/3442/0/150", opaque), Err(error));
+    let half = br#"{"bn":"/3/0/9","e":[{"v":1.5}]}"#;
+    let error = DecodeError::Value(path("/3/0/9"));
+    assert_eq!(decode(Json, "/3/0/9", half), Err(error));
+}
+
 #[test]
 fn a_senml_value_must_be_of_a_resource_at_or_below_the_base() {
     let long = "9".repeat(1000);
@@ -1201,6 +1368,11 @@ fn damaged_payloads_do_no_harm() {
         (Tlv, hex(ALL_TYPES_TLV)),
         (SenmlCbor, hex(ALL_TYPES_SENML_CBOR)),
         (SenmlJson, ALL_TYPES_SENML_JSON.as_bytes().to_vec()),
+        (Json, ALL_TYPES_JSON.as_bytes().to_vec()),
+        (
+            Json,
+            br#"{"e":[{"v":1.5,"t":-5}],"bn":"/3442/0/130","bt":7}"#.to_vec(),
+        ),
         (Tlv, hex(DEVICE_TLV)),
         (Cbor, hex("c48225190102")),
         (Text, b"2013:1".to_vec()),
@@ -1212,6 +1384,7 @@ fn damaged_payloads_do_no_harm() {
                 "/3442",
                 "/3442/0",
                 "/3/0",
+                "/3442/0/130",
                 "/3442/0/160",
                 "/3442/0/170",
             ] {

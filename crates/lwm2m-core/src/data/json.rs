@@ -109,7 +109,10 @@ impl<'de, F: FnMut(Record<'static>) -> Result<(), DecodeError>> Visitor<'de> for
 }
 
 /// Keeps our error, and gives one to serde that ends the reading.
-fn fail<E: serde_core::de::Error>(slot: &mut Option<DecodeError>, error: DecodeError) -> E {
+pub(super) fn fail<E: serde_core::de::Error>(
+    slot: &mut Option<DecodeError>,
+    error: DecodeError,
+) -> E {
     *slot = Some(error);
     E::custom("")
 }

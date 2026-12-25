@@ -72,13 +72,9 @@ impl Request {
     /// Reads an object, an instance, a resource or a resource instance.
     ///
     /// The answer has [`Content::Nodes`]. The device picks the format, unless
-    /// [`with_format`](Self::with_format) does. In the SenML formats the nodes may also have what
-    /// an object link in the answer links to (LwM2M Core 1.1, table 7.4.5.-4), so look at their
-    /// paths.
-    ///
-    /// A client of LwM2M 1.0 may pick that version's own JSON format, 11543, which is not
-    /// supported: the Read then ends with [`Unreadable::Format`]. Every client of 1.0 has TLV
-    /// (LwM2M 1.0.2, section 6.4), so ask for that.
+    /// [`with_format`](Self::with_format) does. In all but TLV the nodes may also have what an
+    /// object link in the answer links to (LwM2M Core 1.1, table 7.4.5.-4, and LwM2M 1.0.2,
+    /// section 6.4.4), so look at their paths.
     pub fn read(path: Path) -> Self {
         Self::new(Operation::Read(path))
     }
@@ -598,7 +594,7 @@ impl Expected {
                 let format = known.ok_or(Unreadable::Format(format))?;
                 let base = match format {
                     // For what object links link to.
-                    DataFormat::SenmlJson | DataFormat::SenmlCbor => Path::Root,
+                    DataFormat::SenmlJson | DataFormat::SenmlCbor | DataFormat::Json => Path::Root,
                     _ => path,
                 };
                 let nodes = format.decode(base, root, &packet.payload, value_type);

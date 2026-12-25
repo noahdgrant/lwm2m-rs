@@ -127,6 +127,8 @@ pub(super) struct Resolved {
 /// Applies base fields, which hold until a later record has the same (RFC 8428, section 4).
 pub(super) struct Resolver<'a> {
     root: Option<&'a AlternatePath>,
+    /// Whether a name may be without the alternate path.
+    optional_root: bool,
     base_name: Cow<'a, str>,
     base_time: Option<Number>,
     base_value: Option<Number>,
@@ -136,10 +138,18 @@ impl<'a> Resolver<'a> {
     pub(super) fn new(root: Option<&'a AlternatePath>) -> Self {
         Self {
             root,
+            optional_root: false,
             base_name: Cow::Borrowed(""),
             base_time: None,
             base_value: None,
         }
+    }
+
+    /// Also takes names without the alternate path. These cannot be mistaken, as it has no
+    /// segment that is a number.
+    pub(super) fn with_optional_root(mut self) -> Self {
+        self.optional_root = true;
+        self
     }
 
     pub(super) fn resolve(&mut self, record: Record<'a>) -> Result<Resolved, DecodeError> {
@@ -189,7 +199,11 @@ impl<'a> Resolver<'a> {
         if !full.is_empty() && !full.starts_with('/') {
             full.insert(0, '/');
         }
-        let path = full.strip_prefix(root).ok_or(DecodeError::Path)?;
+        let path = match full.strip_prefix(root) {
+            Some(path) => path,
+            None if self.optional_root => &full,
+            None => return Err(DecodeError::Path),
+        };
         if path.is_empty() && !root.is_empty() {
             return Ok(Path::Root);
         }
