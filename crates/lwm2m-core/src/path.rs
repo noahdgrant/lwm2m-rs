@@ -55,6 +55,24 @@ impl Path {
             _ => Self::ResourceInstance(object, instance, resource, resource_instance),
         })
     }
+
+    /// Whether `other` is this path or one below it.
+    pub fn contains(&self, other: &Self) -> bool {
+        let (ids, len) = self.ids();
+        let (others, depth) = other.ids();
+        len <= depth && ids.iter().take(len).eq(others.iter().take(len))
+    }
+
+    /// The IDs, and how many of them the path has.
+    fn ids(&self) -> ([u16; 4], usize) {
+        match *self {
+            Self::Root => ([0; 4], 0),
+            Self::Object(o) => ([o, 0, 0, 0], 1),
+            Self::Instance(o, i) => ([o, i, 0, 0], 2),
+            Self::Resource(o, i, r) => ([o, i, r, 0], 3),
+            Self::ResourceInstance(o, i, r, ri) => ([o, i, r, ri], 4),
+        }
+    }
 }
 
 /// A decimal ID with no sign and no leading zero, neither of which `u16::from_str` refuses.
@@ -109,6 +127,18 @@ mod tests {
             assert_eq!(text.parse(), Ok(path));
             assert_eq!(path.to_string(), text);
         }
+    }
+
+    #[test]
+    fn a_path_contains_itself_and_what_is_below_it() {
+        let paths = ["/", "/3", "/3/0", "/3/0/7", "/3/0/7/1"].map(|path| path.parse().unwrap());
+        for (depth, path) in paths.iter().enumerate() {
+            for (other_depth, other) in paths.iter().enumerate() {
+                assert_eq!(Path::contains(path, other), depth <= other_depth);
+            }
+        }
+        assert!(!Path::Object(3).contains(&Path::Instance(30, 0)));
+        assert!(!Path::Instance(3, 0).contains(&Path::Resource(3, 1, 0)));
     }
 
     #[test]

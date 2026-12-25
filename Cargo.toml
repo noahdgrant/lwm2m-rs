@@ -16,8 +16,11 @@ lwm2m-core = { version = "0.0.0", path = "crates/lwm2m-core" }
 lwm2m-client = { version = "0.0.0", path = "crates/lwm2m-client" }
 lwm2m-server = { version = "0.0.0", path = "crates/lwm2m-server" }
 lwm2m-tokio = { version = "0.0.0", path = "crates/lwm2m-tokio" }
-# Without its default features it builds with no_std.
+# Without their default features these build with no_std.
+base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 coap-lite = { version = "0.13.3", default-features = false }
+serde_core = { version = "1.0.228", default-features = false, features = ["alloc"] }
+serde_json = { version = "1.0.145", default-features = false, features = ["alloc"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
