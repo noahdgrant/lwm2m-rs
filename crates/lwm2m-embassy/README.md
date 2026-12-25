@@ -63,6 +63,16 @@ With the feature `firmware-update` of `lwm2m-client`, a server can [update the f
 
 There are examples for a [DWM3001CDK](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/dwm3001cdk), with an nRF52833, and for an [STM32 Nucleo board](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/stm32-nucleo), which say how much flash and RAM they take. The first has run on its board, and `Bootstrap` was tried there in a changed copy, but `Endpoint` was not. The second only builds, and has not. The tests run on a computer.
 
-There is no DTLS in this crate yet. So everything is sent in the clear, also the keys that a bootstrap server gives, and anyone on the network can read and forge it.
+With the feature `dtls` a server can be reached over `coaps`, with a pre-shared key: give `run` a `Remote::secure(address, PreSharedKey::new(identity, key)?)` in place of the address. That goes for `Client`, `Bootstrap` and `Endpoint`. Without it everything is sent in the clear, also the keys that a bootstrap server gives, and anyone on the network can read and forge it.
+
+| DTLS | |
+|---|---|
+| DTLS 1.2 with TLS_PSK_WITH_AES_128_CCM_8 | Yes |
+| For registration and for bootstrap, and a key of its own for each server | Yes |
+| A new session when the server has lost or ended it, or the device has a new address | Yes |
+| Certificates and raw public keys, other cipher suites, DTLS 1.3 | No |
+| Connection ID, and to resume a session | No |
+
+The randomness that the application gives has to be good enough for keys. The [documentation](https://docs.rs/lwm2m-embassy/latest/lwm2m_embassy/#dtls) says what follows if it is not, and what the application needs in its `.cargo/config.toml`.
 
 What is supported, what is not and how it is tested is in the [README of the repository](https://github.com/noahdgrant/lwm2m-rs#what-is-supported). The oldest supported Rust is 1.89. The license is [MIT](https://github.com/noahdgrant/lwm2m-rs/blob/main/LICENSE).

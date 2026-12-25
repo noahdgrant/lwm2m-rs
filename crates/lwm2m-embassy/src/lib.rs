@@ -49,12 +49,78 @@
 //!   answers there: [`Client::run`] can be stopped and run with another. [`Endpoint::run`] asks for it
 //!   each time.
 //!
+//! # DTLS
+//!
+//! With the [feature](#features) `dtls` a server can be reached over `coaps`: DTLS 1.2 with a
+//! pre-shared key. `Remote::secure` has the address and a `PreSharedKey`, and goes where an address
+//! alone would: to [`Client::run`], [`Bootstrap::run`] and [`Endpoint::run`]. `coaps_server` makes
+//! it from an account that a bootstrap server has given.
+//!
+//! ```
+//! # #[cfg(feature = "dtls")]
+//! # fn example() -> Result<(), lwm2m_embassy::InvalidPreSharedKey> {
+//! use embassy_net::Ipv4Address;
+//! use lwm2m_embassy::{PreSharedKey, Remote};
+//!
+//! let key = [0; 16]; // From where the device keeps it.
+//! let key = PreSharedKey::new("my-device", key)?;
+//! let server = Remote::secure((Ipv4Address::new(192, 0, 2, 1), 5684), key);
+//! # let _ = server;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The only cipher suite is `TLS_PSK_WITH_AES_128_CCM_8`, which every LwM2M server that takes such
+//! keys has to have (LwM2M Transport 1.1, section 5.2.8.1). There are no certificates, no raw public
+//! keys, no Connection ID (RFC 9146), and a session is not resumed: each begins with a whole
+//! handshake.
+//!
+//! A session is made when there is something to send, and again when it is needed:
+//!
+//! - When the device has a new address, or the server has ended the session, the client registers
+//!   again in a new one. With the same address as before the session goes on.
+//! - A server that has lost the session, such as in a restart, says nothing, or what it says cannot
+//!   be trusted. That is noticed when a message gets no answer, after 93 seconds by default. The
+//!   client then registers again in a new session. Until it has something to send, such as the next
+//!   Update, the server cannot reach it.
+//! - Once the client has deregistered, or a bootstrap is over, the server is told that the session
+//!   has ended. When the future of a `run` is dropped it is not.
+//!
+//! With a key that is not the server's there is no session, and registering fails like with a server
+//! that does not answer. `Client::dtls_failure` says more, as far as the server does: many do not
+//! answer then.
+//!
+//! ## The randomness has to be good
+//!
+//! The sessions of all clients draw from one ChaCha12 generator, to which each new one adds 32 bytes
+//! of the `random` of its client. That has to be a cryptographically secure source, such as the
+//! hardware's: one that nobody can guess, and that does not give the same again after a restart. A
+//! counter, the time or the serial number of the chip is not.
+//!
+//! Every record has 8 random bytes as its nonce. If these repeat with the same keys, whoever listens
+//! learns what the two records say, and can forge others. If the device starts with the same numbers
+//! as before, whoever recorded that session can play the server's side of it again: the device then
+//! takes what the server wrote and executed at the time once more.
+//!
+//! ## What it takes
+//!
+//! These are not settings, and are chosen for a chip with 128 KiB of RAM:
+//!
+//! - A handshake has 60 seconds. What is not answered is sent again after about a second, and then
+//!   after twice as long each time, at most 5 times.
+//! - At most 5 datagrams wait, each way, and those of a handshake that is not authenticated yet have
+//!   at most 4 KiB. What comes past that is dropped, so forged datagrams delay a handshake, and do
+//!   not make the device keep more.
+//!
+//! The READMEs of the [examples](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples) say what
+//! that is in flash, heap and stack.
+//!
 //! # Limits
 //!
-//! There is no DTLS yet, so everything is sent in the clear and neither end knows who the other
-//! is. A datagram that comes from another address than the server's is dropped, but the address of a
-//! datagram can be forged. That goes for a bootstrap too: the keys that a bootstrap server gives are
-//! sent in the clear.
+//! Without a key everything is sent in the clear, and neither end knows who the other is. A datagram
+//! that comes from another address than the server's is dropped, but the address of a datagram can be
+//! forged. That goes for a bootstrap too: the keys that a bootstrap server gives are then sent in the
+//! clear.
 //!
 //! # Features
 //!
@@ -63,6 +129,15 @@
 //! crate, and one with an IPv6 address `proto-ipv6`. Turning it on in `embassy-net` alone is not
 //! enough: the client then takes the network to be down, and sends nothing. For another medium turn
 //! it on in `embassy-net`, and `medium-ethernet` off here.
+//!
+//! `dtls` is off by default, and [`coaps`](#dtls) needs it. A device without it has none of it in its
+//! flash. A dependency of it has the crate `getrandom`, which does not build for a microcontroller by
+//! itself, though nothing calls it. So the application needs this in its `.cargo/config.toml`:
+//!
+//! ```toml
+//! [target.thumbv7em-none-eabihf]
+//! rustflags = ["--cfg", 'getrandom_backend="custom"']
+//! ```
 
 #![no_std]
 

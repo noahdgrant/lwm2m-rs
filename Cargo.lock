@@ -946,8 +946,8 @@ dependencies = [
  "aes",
  "ccm",
  "critical-section",
- "embassy-boot",
  "dimpl 0.10.0 (git+https://github.com/noahdgrant/dimpl?rev=ecaeb0ecc497834dcabda39073a1708a24c156d5)",
+ "embassy-boot",
  "embassy-futures",
  "embassy-net",
  "embassy-net-driver-channel",
@@ -976,8 +976,13 @@ dependencies = [
 name = "lwm2m-interop"
 version = "0.1.0"
 dependencies = [
+ "critical-section",
+ "embassy-net",
+ "embassy-net-driver-channel",
+ "embassy-time",
  "lwm2m-client",
  "lwm2m-core",
+ "lwm2m-embassy",
  "lwm2m-server",
  "lwm2m-tokio",
  "nix",
