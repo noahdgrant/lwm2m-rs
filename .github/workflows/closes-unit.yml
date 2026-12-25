@@ -1,0 +1,38 @@
+name: PR closes a unit
+
+# Every pull request closes the issue it answers (CONTRIBUTING.md).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+
+jobs:
+  closes-unit:
+    name: Closes a unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # GitHub lists the issues a PR closes only once the Closes line names one that exists.
+      # It can lag a few seconds behind an edit, so retry.
+      - name: Closes a unit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          for _ in 1 2 3; do
+            closes="$(gh pr view "$PR" -R "$REPO" --json closingIssuesReferences \
+              -q '[.closingIssuesReferences[] | "#\(.number)"] | join(" ")')"
+            if [ -n "$closes" ]; then
+              echo "PR closes $closes"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::The PR body must end with 'Closes #<issue>', naming an issue that exists. See CONTRIBUTING.md."
+          exit 1

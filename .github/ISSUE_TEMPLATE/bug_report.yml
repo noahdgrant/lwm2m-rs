@@ -1,0 +1,33 @@
+name: Bug report
+description: Something in lwm2m-rs does not do what it should.
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Do not report a vulnerability here. Report it privately, as the
+        [security policy](https://github.com/noahdgrant/lwm2m-rs/blob/main/SECURITY.md) says.
+        Issues are public: remove keys and device identities from anything you paste.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The release or commit, and the crate.
+    validations:
+      required: true
+  - type: input
+    id: peer
+    attributes:
+      label: Other side
+      description: The client or server it talked to, with its version, such as Leshan 2.0.0-M18.
+  - type: textarea
+    id: log
+    attributes:
+      label: Log or packet capture
+      render: text

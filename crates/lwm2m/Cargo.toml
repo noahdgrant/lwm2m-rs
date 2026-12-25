@@ -1,0 +1,24 @@
+[package]
+name = "lwm2m"
+description = "Lightweight M2M (LwM2M) client and server in Rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lwm2m-client = { workspace = true, optional = true }
+lwm2m-core.workspace = true
+lwm2m-server = { workspace = true, optional = true }
+lwm2m-tokio = { workspace = true, optional = true }
+
+[features]
+default = ["client", "server", "tokio"]
+client = ["dep:lwm2m-client"]
+server = ["dep:lwm2m-server"]
+tokio = ["client", "server", "dep:lwm2m-tokio"]
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+# What cargo-deny checks in every dependency (scripts/check.sh).
+[licenses]
+allow = ["MIT", "Apache-2.0"]
+
+[bans]
+multiple-versions = "allow"
+# The stack is Rust all the way down, so nothing here may build or link C.
+deny = [
+  { crate = "cc" },
+  { crate = "cmake" },
+  { crate = "bindgen" },
+  { crate = "ring" },
+  { crate = "aws-lc-sys" },
+  { crate = "openssl-sys" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

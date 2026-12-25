@@ -1,0 +1,22 @@
+name: PR title
+
+# PRs squash-merge, so the title becomes the commit on main. It must be a
+# Conventional Commit (AGENTS.md).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  conventional-title:
+    name: Conventional Commit title
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: ytanikin/pr-conventional-commits@6ac1cea04190fc076b0e539025501d7e7d241ac1 # 1.4.0
+        with:
+          task_types: '["build","chore","ci","docs","feat","fix","perf","refactor","style","test","revert"]'
+          add_label: 'false'

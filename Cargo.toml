@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/noahdgrant/lwm2m-rs"
+# Nothing is published until the first release.
+publish = false
+
+[workspace.dependencies]
+lwm2m-core = { version = "0.0.0", path = "crates/lwm2m-core" }
+lwm2m-client = { version = "0.0.0", path = "crates/lwm2m-client" }
+lwm2m-server = { version = "0.0.0", path = "crates/lwm2m-server" }
+lwm2m-tokio = { version = "0.0.0", path = "crates/lwm2m-tokio" }
+# Without its default features it builds with no_std.
+coap-lite = { version = "0.13.3", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,7 @@
+contact_links:
+  - name: Question
+    url: https://github.com/noahdgrant/lwm2m-rs/discussions
+    about: Ask how to do something, or talk an idea over.
+  - name: Security vulnerability
+    url: https://github.com/noahdgrant/lwm2m-rs/blob/main/SECURITY.md
+    about: Report it privately, as the security policy says. Do not open an issue.

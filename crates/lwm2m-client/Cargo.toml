@@ -1,0 +1,15 @@
+[package]
+name = "lwm2m-client"
+description = "LwM2M client: no_std, no I/O"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lwm2m-core.workspace = true
+
+[lints]
+workspace = true

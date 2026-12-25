@@ -1,0 +1,17 @@
+[package]
+name = "lwm2m-tokio"
+description = "Runs the LwM2M client and server on Tokio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lwm2m-client.workspace = true
+lwm2m-core.workspace = true
+lwm2m-server.workspace = true
+
+[lints]
+workspace = true

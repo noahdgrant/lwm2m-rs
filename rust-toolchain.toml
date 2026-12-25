@@ -1,0 +1,7 @@
+# The one Rust toolchain that scripts/check.sh, local builds and CI use. The oldest one
+# supported is `rust-version` in Cargo.toml, which CI builds with too.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+# A Cortex-M4F, to prove the no_std crates build without std.
+targets = ["thumbv7em-none-eabihf"]

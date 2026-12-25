@@ -1,0 +1,15 @@
+# lwm2m-rs
+
+- **Crates**: the [README](README.md#crates) says what each holds.
+- **Checks**: `scripts/check.sh`.
+- **Commits and PRs**: Conventional Commits titles. Every PR needs an issue first, which the PR closes.
+
+## Rules
+
+- Only `lwm2m-tokio` does I/O or reads a clock. The other crates take bytes and the time from the caller, and build with `no_std` and `alloc`.
+- No C: no dependency that builds or links it (`deny.toml`).
+- Bytes from the network never panic, and never make memory grow without a limit.
+- Behaviour the specification sets cites its section, such as `RFC 7252, section 4.2`.
+- A test waits for the event it needs, not for time. The time a state machine is given is the test's own.
+- Never name the owner's employer, or its products, hardware, documents or accounts.
+- A committed file never names an issue or a pull request by number: say what it was about.
