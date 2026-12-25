@@ -219,12 +219,6 @@ pub struct UdpPeer {
 }
 
 impl UdpPeer {
-    #[cfg(all(test, feature = "dtls"))]
-    pub(crate) fn at(address: SocketAddr) -> Self {
-        let local = None;
-        Self { address, local }
-    }
-
     /// The client's address. For an IPv4 client that is an IPv4 one, also when the socket is an
     /// IPv6 one that takes both.
     pub fn address(&self) -> SocketAddr {
@@ -237,6 +231,16 @@ impl UdpPeer {
     }
 }
 
+/// A client that has not sent anything yet, for
+/// [`BootstrapHandle::start`](crate::BootstrapHandle::start). One that has is the peer in the events:
+/// it also says which address of the server the client knows.
+impl From<SocketAddr> for UdpPeer {
+    fn from(address: SocketAddr) -> Self {
+        let local = None;
+        Self { address, local }
+    }
+}
+
 impl fmt::Display for UdpPeer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.address().fmt(f)
@@ -246,6 +250,32 @@ impl fmt::Display for UdpPeer {
 impl ServerTransport for UdpServer {
     type Peer = UdpPeer;
     type Access = AllowAll;
+
+    fn find(&mut self, peer: UdpPeer) -> io::Result<UdpPeer> {
+        let bound = self.socket.local_addr()?;
+        let UdpPeer { mut address, local } = peer;
+        // As the socket gives the address of a client.
+        match (bound, address.ip()) {
+            (SocketAddr::V6(_), IpAddr::V4(ip)) => address.set_ip(ip.to_ipv6_mapped().into()),
+            (SocketAddr::V4(_), IpAddr::V6(ip)) => {
+                let ip = ip.to_ipv4_mapped().ok_or(io::ErrorKind::AddrNotAvailable)?;
+                address = (ip, address.port()).into();
+            }
+            _ => {}
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let local = match local {
+            Some(local) => Some(local),
+            None if !bound.ip().is_unspecified() => Some(bound.ip()),
+            None => {
+                // Sends nothing: it asks the system which address it would send from.
+                let socket = std::net::UdpSocket::bind((bound.ip(), 0))?;
+                socket.connect(address)?;
+                Some(socket.local_addr()?.ip())
+            }
+        };
+        Ok(UdpPeer { address, local })
+    }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<(usize, UdpPeer)> {

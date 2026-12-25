@@ -1,12 +1,93 @@
-use std::convert::Infallible;
+use std::{convert::Infallible, fmt, io, sync::Arc};
 
-use lwm2m_server::bootstrap::{Access, Config, Event, Provider};
-use tokio::sync::broadcast;
+use lwm2m_core::bootstrap::BootstrapRequest;
+use lwm2m_server::bootstrap::{Access, Config, Event, Provider, StartError};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::{
-    ServerTransport,
-    runtime::{Clock, EVENT_CAPACITY, ErrorPause, MAX_DATAGRAM, OsRandom},
+    Closed, ServerTransport,
+    runtime::{COMMAND_CAPACITY, Clock, EVENT_CAPACITY, ErrorPause, MAX_DATAGRAM, OsRandom, ask},
 };
+
+struct Start<A> {
+    peer: A,
+    request: BootstrapRequest,
+    reply: oneshot::Sender<Result<(), BootstrapStartError>>,
+}
+
+/// Why a [`BootstrapServer`] did not start with a device.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum BootstrapStartError {
+    /// The server does not run any more.
+    Closed,
+    /// Nothing can be sent to the device. Over DTLS it has no session.
+    NotReachable(Arc<io::Error>),
+    /// The state machine says why.
+    Start(StartError),
+}
+
+impl fmt::Display for BootstrapStartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => Closed.fmt(f),
+            Self::NotReachable(error) => write!(f, "the device cannot be reached: {error}"),
+            Self::Start(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for BootstrapStartError {}
+
+/// Has a [`BootstrapServer`] that runs start with devices that did not ask.
+pub struct BootstrapHandle<A> {
+    commands: mpsc::Sender<Start<A>>,
+}
+
+impl<A> Clone for BootstrapHandle<A> {
+    fn clone(&self) -> Self {
+        let commands = self.commands.clone();
+        Self { commands }
+    }
+}
+
+impl<A> fmt::Debug for BootstrapHandle<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BootstrapHandle").finish_non_exhaustive()
+    }
+}
+
+impl<A> BootstrapHandle<A> {
+    /// Configures a device as if it had sent this request: see
+    /// [`BootstrapServer::start`](lwm2m_server::bootstrap::BootstrapServer::start), which says which
+    /// devices take it. It returns once that is under way. The events say what comes of it, also when
+    /// the device does not answer.
+    ///
+    /// Over UDP `device` can be a [`SocketAddr`](std::net::SocketAddr) that the application knows.
+    /// It is the one that the device has its connection to the bootstrap server from: an answer from
+    /// another does not count.
+    ///
+    /// Over DTLS it is the `DtlsPeer` of an event, and the device has to have a session, as only a
+    /// device can start one. So a device that has bootstrapped can be configured again for as long
+    /// as it keeps that connection, or over a new one that it has made since. One that has never
+    /// connected cannot, and nor can one that has closed its session, as many do once they are
+    /// configured. That is [`NotReachable`](BootstrapStartError::NotReachable) at once, unless the
+    /// device has gone without a word: then there is an event when it does not answer.
+    pub async fn start(
+        &self,
+        device: impl Into<A>,
+        request: BootstrapRequest,
+    ) -> Result<(), BootstrapStartError> {
+        let peer = device.into();
+        ask(&self.commands, |reply| Start {
+            peer,
+            request,
+            reply,
+        })
+        .await
+        .map_err(|Closed| BootstrapStartError::Closed)?
+    }
+}
 
 /// A server that gives devices the servers to register with: see [`lwm2m_server::bootstrap`].
 ///
@@ -43,6 +124,9 @@ pub struct BootstrapServer<T: ServerTransport, P, C = <T as ServerTransport>::Ac
     server: lwm2m_server::bootstrap::BootstrapServer<T::Peer, OsRandom, P, C>,
     transport: T,
     events: broadcast::Sender<Event<T::Peer>>,
+    /// For the handles. It also keeps the other end from closing.
+    sender: mpsc::Sender<Start<T::Peer>>,
+    commands: mpsc::Receiver<Start<T::Peer>>,
     clock: Clock,
 }
 
@@ -65,10 +149,13 @@ impl<T: ServerTransport, P: Provider<T::Peer>, C: Access<T::Peer>> BootstrapServ
         let server = lwm2m_server::bootstrap::BootstrapServer::with_access(
             config, OsRandom, provider, access,
         );
+        let (sender, commands) = mpsc::channel(COMMAND_CAPACITY);
         Self {
             server,
             transport,
             events: broadcast::channel(EVENT_CAPACITY).0,
+            sender,
+            commands,
             clock: Clock::new(),
         }
     }
@@ -77,6 +164,12 @@ impl<T: ServerTransport, P: Provider<T::Peer>, C: Access<T::Peer>> BootstrapServ
     /// [limits](crate#limits).
     pub fn events(&self) -> broadcast::Receiver<Event<T::Peer>> {
         self.events.subscribe()
+    }
+
+    /// A handle to have it start with devices that do not ask, while it runs.
+    pub fn handle(&self) -> BootstrapHandle<T::Peer> {
+        let commands = self.sender.clone();
+        BootstrapHandle { commands }
     }
 
     /// Runs the server until the future is dropped. The devices that are being configured are not
@@ -105,6 +198,7 @@ impl<T: ServerTransport, P: Provider<T::Peer>, C: Access<T::Peer>> BootstrapServ
                 self.transport.receive(&mut buffer).await
             };
             tokio::select! {
+                Some(start) = self.commands.recv() => self.start(start),
                 result = received => match result {
                     Ok((length, from)) => {
                         pause.succeeded();
@@ -121,5 +215,22 @@ impl<T: ServerTransport, P: Provider<T::Peer>, C: Access<T::Peer>> BootstrapServ
                 self.server.handle_timeout(now);
             }
         }
+    }
+
+    fn start(&mut self, start: Start<T::Peer>) {
+        let Start {
+            peer,
+            request,
+            reply,
+        } = start;
+        let now = self.clock.now();
+        let started = match self.transport.find(peer) {
+            Ok(peer) => {
+                (self.server.start(peer, &request, now)).map_err(BootstrapStartError::Start)
+            }
+            Err(error) => Err(BootstrapStartError::NotReachable(Arc::new(error))),
+        };
+        // It fails when nobody waits any more.
+        let _ = reply.send(started);
     }
 }

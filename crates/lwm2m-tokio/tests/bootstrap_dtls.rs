@@ -16,9 +16,9 @@ use lwm2m_server::{
     bootstrap::{Access, Account, Config, Configuration, Event},
 };
 use lwm2m_tokio::{
-    AccountConnection, AccountConnector, Bootstrap, BootstrapError, BootstrapServer, Bootstrapped,
-    Client, Connection, Connector, DtlsPeer, DtlsServer, EndpointIsIdentity, PreSharedKey, Server,
-    default_bootstrap_config, default_client_config,
+    AccountConnection, AccountConnector, Bootstrap, BootstrapError, BootstrapServer,
+    BootstrapStartError, Bootstrapped, Client, Connection, Connector, DtlsPeer, DtlsServer,
+    EndpointIsIdentity, PreSharedKey, Server, default_bootstrap_config, default_client_config,
 };
 use tokio::{sync::broadcast::Receiver, time::timeout};
 
@@ -223,4 +223,28 @@ async fn a_device_that_starts_over_in_a_new_session_ends_the_one_before() {
     let finished = events.recv().await.unwrap();
     assert!(matches!(finished, Event::Finished { .. }), "{finished:?}");
     drop(gone);
+}
+
+#[tokio::test]
+async fn a_server_cannot_start_with_a_device_that_has_no_session() {
+    let (address, mut events) = serve(anywhere(), EndpointIsIdentity).await;
+    let mut objects = objects(address, credentials(BOOTSTRAP, "device"));
+    let _done = bootstrap(&mut objects, BootstrapRequest::new("device"))
+        .await
+        .unwrap();
+    let Event::Started { address: peer, .. } = events.recv().await.unwrap() else {
+        panic!("it did not start");
+    };
+
+    // The device has a session with the other server only.
+    let (transport, _) = bind(BOOTSTRAP).await;
+    let provider = |_: &DtlsPeer, _: &BootstrapRequest| Ok(Configuration::new());
+    let server = BootstrapServer::new(transport, Config::default(), provider);
+    let handle = server.handle();
+    tokio::spawn(server.run());
+    let started = handle.start(peer, BootstrapRequest::new("device")).await;
+    assert!(
+        matches!(started, Err(BootstrapStartError::NotReachable(_))),
+        "{started:?}"
+    );
 }

@@ -104,7 +104,7 @@ pub use account::{AccountConnection, AccountConnector, UnsupportedAccount};
 pub use bootstrap::{
     Bootstrap, BootstrapError, BootstrapEvent, Bootstrapped, FinishAnswer, default_bootstrap_config,
 };
-pub use bootstrap_server::BootstrapServer;
+pub use bootstrap_server::{BootstrapHandle, BootstrapServer, BootstrapStartError};
 pub use client::{Client, ClientDriver, ClientError, ClientEvent, default_client_config};
 #[cfg(feature = "dtls")]
 pub use dtls::{

@@ -185,6 +185,14 @@ impl ServerTransport for DtlsServer {
     type Peer = DtlsPeer;
     type Access = EndpointIsIdentity;
 
+    /// Gives the session that the client has now, also when `peer` is an earlier one of it. It is an
+    /// error when there is none: only the client can start a handshake.
+    fn find(&mut self, peer: DtlsPeer) -> io::Result<DtlsPeer> {
+        self.sessions
+            .current(&peer)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the client has no session"))
+    }
+
     async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<(usize, DtlsPeer)> {
         loop {
             self.flush().await;

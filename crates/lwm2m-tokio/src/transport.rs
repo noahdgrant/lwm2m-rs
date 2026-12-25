@@ -68,6 +68,16 @@ pub trait ServerTransport: Send + 'static {
         buffer: &mut [u8],
     ) -> impl Future<Output = io::Result<(usize, Self::Peer)>> + Send;
 
+    /// Finds a client that the application names, and that may not have sent anything yet, so that
+    /// the server can send to it first ([`BootstrapHandle::start`](crate::BootstrapHandle::start)).
+    /// Gives the peer that its answers will come from.
+    ///
+    /// An error says that nothing can be sent to it. It may not wait for the client. By default the
+    /// peer is taken as it is.
+    fn find(&mut self, peer: Self::Peer) -> io::Result<Self::Peer> {
+        Ok(peer)
+    }
+
     /// Sends a datagram. If it fails the datagram is lost, as any can be.
     ///
     /// The driver does nothing else until this ends, not even for a time limit of its own. A
