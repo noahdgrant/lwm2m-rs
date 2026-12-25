@@ -669,8 +669,10 @@ fn a_write_that_cannot_be_done_is_refused_and_leaves_no_trace() {
 
 #[test]
 fn how_much_can_be_written_is_limited() {
-    let mut config = Config::default();
-    config.max_configuration = 200;
+    let config = Config {
+        max_configuration: 200,
+        ..Config::default()
+    };
     let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
     let mut setup = Setup::with(config, account).accepted();
     let tlv = DataFormat::Tlv;
@@ -870,8 +872,10 @@ fn keys_are_not_in_any_debug_output() {
 
 #[test]
 fn a_device_of_1_0_says_less() {
-    let mut config = Config::default();
-    config.version = ProtocolVersion::V1_0;
+    let config = Config {
+        version: ProtocolVersion::V1_0,
+        ..Config::default()
+    };
     let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
     let mut setup = Setup::with(config, account);
     setup.start().unwrap();
