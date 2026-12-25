@@ -13,6 +13,7 @@ use lwm2m_core::{
     data::{DataFormat, DecodeOptions, Node, Value, ValueType},
     discover,
     links::AlternatePath,
+    observe::{self, Action},
     path::Path,
     registration::{ProtocolVersion, Register},
 };
@@ -45,6 +46,10 @@ pub const TARGET: Target = Target {
         "attributes at the limit",
         "waiting at the limit",
         "answered later",
+        "observed",
+        "notified",
+        "notifications acknowledged",
+        "observations ended",
         "disabled",
         "refused",
         "timeouts",
@@ -247,6 +252,9 @@ struct End {
     objects: (Server, Device, Store),
 }
 
+/// The most memory for the values of what is observed, once.
+const OBSERVED: usize = 64 * 1024;
+
 /// The most memory held when all is done: what is empty, but keeps its room.
 const LEFT: usize = 64 * 1024;
 
@@ -261,10 +269,14 @@ struct Sim {
     tokens: u64,
     /// What the server asked, by token.
     asked: HashMap<Vec<u8>, Packet>,
+    /// The requests that observe, by token.
+    observed: HashMap<Vec<u8>, Packet>,
     locations: usize,
     max_attributes: usize,
     max_values: usize,
     max_waiting: usize,
+    /// The most memory for the values that are kept for observations.
+    observations_limit: usize,
     started: usize,
 }
 
@@ -285,6 +297,12 @@ fn run(case: &mut Case) {
     config.max_values = rng.pick(&[10, 100]);
     let (max_attributes, max_values) = (config.max_attributes, config.max_values);
     let max_waiting = config.max_waiting;
+    config.max_observations = rng.below(5);
+    config.max_stored_notifications = rng.below(4);
+    config.confirm_every = Duration::from_secs(rng.pick(&[0, 0, 100]));
+    // Each has the values it was sent, those to send, and those that are stored.
+    let copies = config.max_observations * (config.max_stored_notifications + 2);
+    let observations_limit = copies * OBSERVED;
     let mut parameters = Register::new("device", 300);
     if rng.percent(30) {
         parameters.version = ProtocolVersion::V1_0;
@@ -328,6 +346,8 @@ fn run(case: &mut Case) {
         now: link::start(rng),
         tokens: 0,
         asked: HashMap::new(),
+        observed: HashMap::new(),
+        observations_limit,
         locations: 0,
         max_attributes,
         max_values,
@@ -355,6 +375,11 @@ impl Sim {
                 self.now = link::pass(rng, self.now, due.into_iter().flatten().min());
             }
             7 if rng.percent(30) => self.act(case),
+            7 => {
+                let path = self.path(rng);
+                let End { client, objects } = &mut self.end;
+                client.values_changed(path, objects, self.now);
+            }
             8..10 => self.answer_later(case),
             _ => {
                 if let Some((to, datagram)) = self.link.arrive(rng) {
@@ -423,6 +448,7 @@ impl Sim {
         self.peer = Transfers::new(self.params, seed);
         self.link = Link::new(self.link.quality);
         self.asked.clear();
+        self.observed.clear();
         self.end.client.reconnected(self.now);
     }
 
@@ -449,8 +475,18 @@ impl Sim {
         case.count("answered later");
     }
 
-    /// A request that a server may send, or nearly.
-    fn request(&self, rng: &mut Rng) -> Packet {
+    /// The path of something that the client has, or nearly.
+    fn path(&self, rng: &mut Rng) -> Path {
+        let (object, instance, resource) = self.ids(rng);
+        match rng.below(10) {
+            0 | 1 => Path::Object(object),
+            2..5 => Path::Instance(object, instance),
+            5..9 => Path::Resource(object, instance, resource),
+            _ => Path::ResourceInstance(object, instance, resource, rng.id()),
+        }
+    }
+
+    fn ids(&self, rng: &mut Rng) -> (u16, u16, u16) {
         let object = rng.pick(&[STORE, STORE, STORE, STORE, 1, 3, 0, 9]);
         let instances: Vec<_> = self.end.objects.2.instances.keys().copied().collect();
         let instance = match rng.percent(80) {
@@ -462,18 +498,22 @@ impl Sim {
             true => RESOURCES[rng.below(RESOURCES.len())].id,
             false => rng.id(),
         };
-        let path = match rng.below(10) {
-            0 | 1 => Path::Object(object),
-            2..5 => Path::Instance(object, instance),
-            5..9 => Path::Resource(object, instance, resource),
-            _ => Path::ResourceInstance(object, instance, resource, rng.id()),
-        };
+        (object, instance, resource)
+    }
+
+    /// A request that a server may send, or nearly.
+    fn request(&self, rng: &mut Rng) -> Packet {
+        let path = self.path(rng);
+        let (object, instance, _) = self.ids(rng);
         let mut request = match rng.below(20) {
             0..4 => {
                 let mut request = rng.request(RequestType::Get, path);
                 if rng.percent(60) {
                     let format = rng.pick(&FORMATS).content_format();
                     set(&mut request, CoapOption::Accept, format);
+                }
+                if rng.percent(60) {
+                    observe::set_action(&mut request, Action::Register);
                 }
                 request
             }
@@ -617,13 +657,35 @@ impl Sim {
             }
             self.asked.clear();
         }
+        if self.observed.len() > 4 {
+            // It rejects the next notification of each.
+            for (token, _) in self.observed.drain() {
+                self.peer.take_observation(&token);
+            }
+        }
     }
 
     fn settle(&mut self, case: &mut Case) {
         while let Some(event) = self.peer.poll_event() {
             match event {
                 blockwise::Event::Request(request) => self.serve(case, &request),
-                blockwise::Event::Response(response) => self.check(case, &response),
+                blockwise::Event::Response(response) => {
+                    let token = response.get_token();
+                    if response.get_option(CoapOption::Observe).is_some()
+                        && let Some(request) = self.asked.get(token)
+                    {
+                        self.observed.insert(token.to_vec(), request.clone());
+                    }
+                    self.check(case, &response);
+                }
+                blockwise::Event::Notification(notification) => {
+                    let token = notification.get_token();
+                    if let Some(request) = self.observed.get(token) {
+                        case.count("notified");
+                        self.asked.insert(token.to_vec(), request.clone());
+                        self.check(case, &notification);
+                    }
+                }
                 _ => {}
             }
         }
@@ -663,10 +725,13 @@ impl Sim {
                 Event::Created(_) => "created",
                 Event::Deleted(_) => "deleted",
                 Event::Disabled { .. } => "disabled",
+                Event::Observed(_) => "observed",
+                Event::Notified { .. } => "notifications acknowledged",
+                Event::ObservationEnded(_) => "observations ended",
                 _ => "other events",
             });
         }
-        let limit = transfers_limit(&self.params) + 128 * 1024;
+        let limit = transfers_limit(&self.params) + self.observations_limit + 128 * 1024;
         case.check_memory("memory", memory().saturating_sub(self.started), limit);
         // What is left of requests that the client gave up on.
         let store = &mut self.end.objects.2;
