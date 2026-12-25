@@ -856,7 +856,10 @@ impl Observation {
     /// Whether the format can say when a value was so. A value that cannot say it is old is no
     /// good later, so others are not stored.
     fn has_times(&self) -> bool {
-        matches!(self.format, DataFormat::SenmlJson | DataFormat::SenmlCbor)
+        matches!(
+            self.format,
+            DataFormat::SenmlJson | DataFormat::SenmlCbor | DataFormat::Json
+        )
     }
 
     /// Looks again in a while.

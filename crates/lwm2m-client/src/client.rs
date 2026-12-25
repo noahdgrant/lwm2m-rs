@@ -86,8 +86,8 @@ pub struct Config {
     /// is 16.
     ///
     /// The server can turn storing off, with Notification Storing When Disabled or Offline (6) of
-    /// the Server object. Only notifications in a SenML format are stored, as in the others an old
-    /// value would pass for a new one.
+    /// the Server object. Only notifications in SenML, or in the JSON of LwM2M 1.0, are stored: in
+    /// the other formats an old value would pass for a new one.
     pub max_stored_notifications: usize,
     /// How often the server has to confirm that it gets the notifications of an observation. The
     /// default is 0: each is confirmable, and one that is lost is sent again.

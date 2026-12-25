@@ -14,7 +14,7 @@ use lwm2m_core::{
     data::{DataFormat, Value, ValueType},
     observe::{self, Action},
     path::Path,
-    registration::Register,
+    registration::{ProtocolVersion, Register},
 };
 
 const START: Duration = Duration::from_secs(1000);
@@ -190,6 +190,11 @@ impl Peer {
     }
 
     fn with(config: Config) -> Self {
+        // A lifetime of 0 is without an end, so that no Update comes between.
+        Self::registered(Register::new("dev", 0), config)
+    }
+
+    fn registered(parameters: Register, config: Config) -> Self {
         let meter = Meter {
             value: 20.0,
             name: "a".into(),
@@ -202,10 +207,9 @@ impl Peer {
             tickets: vec![],
             reads: 0,
         };
-        // A lifetime of 0 is without an end, so that no Update comes between.
         let mut objects = (Server::new(1, 0), Device::default(), meters);
         let random = count as fn(&mut [u8]);
-        let client = Client::new(Register::new("dev", 0), &mut objects, config, random);
+        let client = Client::new(parameters, &mut objects, config, random);
         let mut peer = Self {
             client: client.unwrap(),
             objects,
@@ -1143,6 +1147,29 @@ fn values_stored_at_nearly_the_same_time_have_times_of_their_own() {
     peer.pass(seconds(3));
     let stored = "1@-3.0078125 2@-3.00390625 3@-3 3";
     assert_eq!(history(&peer.notified()), stored);
+}
+
+#[test]
+fn the_json_of_1_0_has_a_history_too() {
+    let mut parameters = Register::new("dev", 0);
+    parameters.version = ProtocolVersion::V1_0;
+    let mut peer = Peer::registered(parameters, Config::default());
+    let mut get = observe_request("/3300/0/0", None);
+    let json = DataFormat::Json.content_format().to_be_bytes();
+    get.add_option(CoapOption::Accept, json.to_vec());
+    peer.ask(get.clone(), b"t");
+    peer.client.disconnected(peer.now);
+    peer.set(1.0);
+    peer.now += seconds(1);
+    peer.client.reconnected(peer.now);
+    peer.events();
+    peer.register();
+    peer.ask(get, b"new");
+    peer.pass(seconds(3));
+    let notified = peer.notified();
+    let nodes = DataFormat::Json.decode(VALUE, None, &notified.payload, |_, _| None);
+    let times: Vec<_> = nodes.unwrap().iter().map(|node| node.time).collect();
+    assert_eq!(times, [Some(-4.0), None]);
 }
 
 #[test]
