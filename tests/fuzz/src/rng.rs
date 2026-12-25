@@ -3,8 +3,10 @@
 use std::time::Duration;
 
 /// Xorshift.
-#[derive(Clone)]
 pub struct Rng(u64);
+
+/// What the clients and the servers take their random bytes from.
+pub type Random = Box<dyn FnMut(&mut [u8])>;
 
 /// Bytes that mean something in many formats: lengths, signs, type bytes and separators.
 const BYTES: &[u8] = b"\x00\x01\x07\x08\x0F\x10\x1F\x20\x40\x7F\x80\x9F\xBF\xC0\xF9\xFB\xFE\xFF/<>;,=\"'\\-.0159[]{}:";
@@ -15,6 +17,12 @@ impl Rng {
         let mut state = seed.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         state = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         Self((state ^ (state >> 27)) | 1)
+    }
+
+    /// Another source, whose bytes depend on this one.
+    pub fn source(&mut self) -> Random {
+        let mut source = Self::new(self.next());
+        Box::new(move |bytes| source.fill(bytes))
     }
 
     pub fn next(&mut self) -> u64 {

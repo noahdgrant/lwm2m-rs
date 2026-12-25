@@ -12,8 +12,9 @@
 //!   that also changes them it has to go on working.
 //! - `client` has a client with a few objects, and a server that asks it anything.
 //! - `server` has a server and several devices, and an application that sends these requests.
+//! - `bootstrap` has a bootstrap server and a device, whose accounts change only when all is done.
 //!
-//! In the last three nothing may be due in the past once it was done, the memory in use has a
+//! In the last four nothing may be due in the past once it was done, the memory in use has a
 //! limit, and whatever came before, everything ends and the next exchange works.
 //!
 //! It is plain Rust and not libFuzzer, which needs a nightly compiler and C++, and so could be
@@ -24,6 +25,7 @@
 //! The cases run in processes of their own, with one thread each. So the memory that is counted is
 //! that of the case, and the case is known also when it hangs or overflows the stack.
 
+mod bootstrap;
 mod case;
 mod client;
 mod data;
@@ -55,7 +57,8 @@ Usage: scripts/fuzz.sh [TARGET...] [--cases N | --minutes N] [--jobs N]
        scripts/fuzz.sh TARGET --seed N
 
 Without TARGET it runs all of them. Without --cases and --minutes it runs what CI does.
-Targets: data, links, discover, attributes, arguments, registration, transfers, client, server
+Targets: data, links, discover, attributes, arguments, registration, transfers, client, server,
+         bootstrap
   --cases N    this many cases of each target, always the same ones
   --minutes N  as many cases as there is time for, other ones each time
   --jobs N     this many processes (default: one for each core)
@@ -88,6 +91,7 @@ const TARGETS: &[Target] = &[
     transfers::TARGET,
     client::TARGET,
     server::TARGET,
+    bootstrap::TARGET,
 ];
 
 fn main() -> ExitCode {

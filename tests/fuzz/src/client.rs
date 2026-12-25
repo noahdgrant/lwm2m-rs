@@ -24,7 +24,7 @@ use crate::{
     data::hex,
     generate::{FORMATS, is_multiple, value_type},
     link::{self, Link, Quality, any_request, params, set, transfers_limit},
-    rng::Rng,
+    rng::{Random, Rng},
     text::{argument_text, attribute_changes, update},
 };
 
@@ -239,7 +239,7 @@ impl Object for Store {
 
 /// What the client runs with.
 struct End {
-    client: Client<Box<dyn FnMut(&mut [u8])>>,
+    client: Client<Random>,
     objects: (Server, Device, Store),
 }
 
@@ -285,13 +285,12 @@ fn run(case: &mut Case) {
         servers,
         Device::default(),
         Store {
-            rng: rng.clone(),
+            rng: Rng::new(rng.next()),
             instances: BTreeMap::from([(0, Values::new())]),
             reads: Vec::new(),
             actions: Vec::new(),
         },
     );
-    let mut random = rng.clone();
     let root = config.alternate_path.clone();
     let peer_params = params(rng);
     let quality = rng.pick(&[
@@ -302,8 +301,7 @@ fn run(case: &mut Case) {
     ]);
     let steps = rng.pick(&[50, 200, 200, 1000]);
     let transfers = config.transfers;
-    let random = Box::new(move |bytes: &mut [u8]| random.fill(bytes)) as Box<dyn FnMut(&mut [u8])>;
-    let Ok(client) = Client::new(parameters, &mut objects, config, random) else {
+    let Ok(client) = Client::new(parameters, &mut objects, config, rng.source()) else {
         case.count("parameters refused");
         return;
     };

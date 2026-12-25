@@ -1,0 +1,509 @@
+//! A bootstrap server and a device that it configures, with others that send both anything.
+
+use std::{collections::BTreeMap, time::Duration};
+
+use lwm2m_client::{
+    bootstrap::{self, Bootstrap},
+    objects::{Account, Device, Security, SecurityAccount, Server},
+};
+use lwm2m_core::{
+    blockwise::Transfers,
+    bootstrap::{BOOTSTRAP_PATH, BootstrapRequest, Credentials},
+    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
+    data::{DataFormat, Node, Value},
+    path::Path,
+};
+use lwm2m_server::bootstrap::{
+    self as server, BootstrapServer, Configuration, Event as ServerEvent,
+};
+
+use crate::{
+    Target,
+    case::{Case, memory},
+    data::hex,
+    link::{self, Link, Quality, any_request, params, set, transfers_limit},
+    rng::{Random, Rng},
+};
+
+pub const TARGET: Target = Target {
+    name: "bootstrap",
+    run,
+    cases: 20_000,
+    reaches: &[
+        "started",
+        "finished",
+        "inconsistent",
+        "failed",
+        "server started",
+        "server finished",
+        "server failed",
+        "abandoned",
+        "answers",
+        "timeouts",
+        "written in a flood",
+    ],
+};
+
+/// The address of the device at the server.
+const DEVICE: usize = 0;
+/// Where a datagram goes: to the device, to the server from it, and to the one that asks the
+/// device anything.
+const TO_DEVICE: usize = 0;
+const TO_SERVER: usize = 1;
+
+/// The most memory held when all is done: what is empty, but keeps its room.
+const LEFT: usize = 64 * 1024;
+
+type Provider =
+    Box<dyn FnMut(&usize, &BootstrapRequest) -> Result<Configuration, lwm2m_server::Refusal>>;
+
+struct End {
+    bootstrap: Bootstrap<Random>,
+    objects: (Security, Server, Device),
+}
+
+struct Sim {
+    device: End,
+    /// The accounts as they were when the last bootstrap finished.
+    accounts: (Security, Server),
+    server: BootstrapServer<usize, Random, Provider>,
+    /// What asks the device in the place of the server.
+    other: Transfers,
+    link: Link,
+    now: Duration,
+    tokens: u64,
+    /// How many sessions the server says there are at each address.
+    sessions: BTreeMap<usize, usize>,
+    limit: usize,
+    started: usize,
+}
+
+fn credentials(rng: &mut Rng) -> Credentials {
+    let mut part = || {
+        let limit = rng.pick(&[30, 600]);
+        rng.bytes(limit)
+    };
+    let parts = [part(), part(), part()];
+    let [public, server, secret] = parts;
+    let mode = rng.below(4) as i64;
+    Credentials::from_resources(mode, public, server, secret).unwrap_or(Credentials::None)
+}
+
+/// What the server gives a device: mostly a server or two, and by chance what makes no sense.
+fn configuration(rng: &mut Rng) -> Configuration {
+    let mut configuration = Configuration::new();
+    if rng.percent(60) {
+        let path = rng.pick(&[
+            Path::Root,
+            Path::Object(0),
+            Path::Object(1),
+            Path::Object(9),
+        ]);
+        configuration = configuration.delete(path);
+    }
+    for _ in 0..rng.pick(&[0, 1, 1, 1, 2]) {
+        let id = rng.pick(&[1, 1, 2, 101, 0]);
+        let mut account = server::Account::new(id, "coap://example.com", credentials(rng));
+        account.instance = rng.pick(&[0, 1, 1, 2, 3]);
+        account.lifetime = rng.pick(&[0, 300, u32::MAX]);
+        configuration = configuration.server(&account);
+    }
+    if rng.percent(20) {
+        let path = rng.path();
+        configuration = configuration.write(path, rng.nodes(path, 3));
+    }
+    if rng.percent(20) {
+        // To change one that is there.
+        let path = Path::Resource(1, rng.pick(&[0, 1]), rng.pick(&[0, 1, 7]));
+        let number = rng.number() as i64;
+        configuration = configuration.write(path, [Node::new(path, Value::Integer(number))]);
+    }
+    if rng.percent(30) {
+        configuration = configuration.with_format(rng.pick(&[
+            DataFormat::Tlv,
+            DataFormat::SenmlCbor,
+            DataFormat::SenmlJson,
+        ]));
+    }
+    configuration
+}
+
+fn run(case: &mut Case) {
+    if case.rng.percent(5) {
+        return flood(case);
+    }
+    let started = memory();
+    let rng = &mut case.rng;
+    let mut config = bootstrap::Config::default();
+    config.transfers = params(rng);
+    config.retry.count = rng.below(4) as u32;
+    config.max_configuration = rng.pick(&[1000, 10_000]);
+    let mut server_config = server::Config::default();
+    server_config.transfers = params(rng);
+    server_config.max_sessions = 1 + rng.below(3);
+    server_config.max_idle = rng.below(4);
+    let mut parameters = BootstrapRequest::new("device");
+    parameters.preferred_format = rng.pick(&[
+        None,
+        Some(DataFormat::Tlv),
+        Some(DataFormat::SenmlCbor),
+        Some(DataFormat::SenmlJson),
+    ]);
+    let mut account = SecurityAccount::bootstrap("coap://bootstrap.example.com", Credentials::None);
+    account.hold_off = rng.pick(&[None, Some(5)]);
+    account.account_timeout = rng.pick(&[None, Some(60)]);
+    let mut objects = (Security::new(account), Server::default(), Device::default());
+    if rng.percent(30) {
+        let account = SecurityAccount::server(7, "coap://old.example.com", Credentials::None);
+        objects.0.accounts.insert(1, account);
+        objects.1.accounts.insert(0, Account::new(7, 300));
+    }
+    let accounts = (objects.0.clone(), objects.1.clone());
+    let mut choices = Rng::new(rng.next());
+    let provider: Provider = Box::new(move |_, _| match choices.below(20) {
+        0 => Err(lwm2m_server::Refusal::Forbidden),
+        _ => Ok(configuration(&mut choices)),
+    });
+    let device = Bootstrap::new(parameters, config, rng.source()).expect("valid parameters");
+    let quality = rng.pick(&[
+        Quality::Good,
+        Quality::Poor,
+        Quality::Hostile,
+        Quality::Hostile,
+    ]);
+    let peers = server_config.max_sessions + server_config.max_idle.max(1) + 2;
+    let mut sim = Sim {
+        device: End {
+            bootstrap: device,
+            objects,
+        },
+        accounts,
+        server: BootstrapServer::new(server_config, rng.source(), provider),
+        other: Transfers::new(config.transfers, rng.next() as u32),
+        link: Link::new(quality),
+        now: link::start(rng),
+        tokens: 0,
+        sessions: BTreeMap::new(),
+        limit: 2 * transfers_limit(&config.transfers)
+            + 4 * config.max_configuration
+            + peers * (transfers_limit(&server_config.transfers) / 4 + 16 * 1024)
+            + 64 * 1024,
+        started,
+    };
+    case.note(|| format!("{quality:?} {config:?} {server_config:?}"));
+    for _ in 0..case.rng.pick(&[100, 300]) {
+        sim.step(case);
+    }
+    sim.finish(case);
+}
+
+impl Sim {
+    fn step(&mut self, case: &mut Case) {
+        let End { bootstrap, objects } = &mut self.device;
+        let rng = &mut case.rng;
+        match rng.below(20) {
+            0 | 1 if !bootstrap.is_active() || rng.percent(5) => {
+                case.count("started");
+                // There is no account when the last bootstrap has purged it.
+                let _ = bootstrap.start(objects, self.now);
+            }
+            2 if rng.percent(10) => bootstrap.disconnected(self.now),
+            3 if rng.percent(10) => bootstrap.reconnected(self.now),
+            4..6 => {
+                let due = [
+                    bootstrap.poll_timeout(),
+                    self.server.poll_timeout(),
+                    self.other.poll_timeout(),
+                ];
+                self.now = link::pass(rng, self.now, due.into_iter().flatten().min());
+            }
+            6 | 7 => {
+                let mut request = request(rng);
+                self.tokens += 1;
+                request.set_token(self.tokens.to_be_bytes().to_vec());
+                if self.other.send(request).is_err() {
+                    let seed = rng.next() as u32;
+                    self.other = Transfers::new(params(rng), seed);
+                }
+            }
+            8 if rng.percent(30) => {
+                // Another device, which only asks.
+                let from = 1 + rng.below(20);
+                let mut request = match rng.percent(80) {
+                    true => bootstrap_request(),
+                    false => any_request(rng),
+                };
+                request.header.message_id = rng.next() as u16;
+                request.set_token(rng.bytes(9));
+                if let Ok(datagram) = request.to_bytes() {
+                    self.server.receive(from, &datagram, self.now);
+                }
+            }
+            _ => {
+                self.deliver(case);
+            }
+        }
+        self.settle(case);
+    }
+
+    fn deliver(&mut self, case: &mut Case) -> bool {
+        let Some((to, datagram)) = self.link.arrive(&mut case.rng) else {
+            return false;
+        };
+        case.note(|| format!("{to} receives {} at {:?}", hex(&datagram), self.now));
+        if to == TO_DEVICE {
+            let End { bootstrap, objects } = &mut self.device;
+            bootstrap.receive(&datagram, objects, self.now);
+        } else {
+            // The device has one server, so the other hears what is for that too.
+            self.server.receive(DEVICE, &datagram, self.now);
+            self.other.receive(&datagram, self.now);
+        }
+        true
+    }
+
+    fn settle(&mut self, case: &mut Case) {
+        let now = self.now;
+        let link = &mut self.link;
+        link::settle(
+            case,
+            &mut self.device,
+            now,
+            |end| end.bootstrap.poll_timeout(),
+            |end| end.bootstrap.handle_timeout(&mut end.objects, now),
+            |case, end| {
+                while let Some(datagram) = end.bootstrap.poll_transmit(now) {
+                    link.send(&mut case.rng, TO_SERVER, datagram);
+                }
+            },
+        );
+        link::settle(
+            case,
+            &mut self.server,
+            now,
+            BootstrapServer::poll_timeout,
+            |server| server.handle_timeout(now),
+            |case, server| {
+                while let Some((to, datagram)) = server.poll_transmit(now) {
+                    if to == DEVICE {
+                        link.send(&mut case.rng, TO_DEVICE, datagram);
+                    }
+                }
+            },
+        );
+        link::settle(
+            case,
+            &mut self.other,
+            now,
+            Transfers::poll_timeout,
+            |other| other.handle_timeout(now),
+            |case, other| {
+                while let Some(datagram) = other.poll_transmit(now) {
+                    link.send(&mut case.rng, TO_DEVICE, datagram);
+                }
+            },
+        );
+        while self.other.poll_event().is_some() {
+            case.count("answers");
+        }
+        while let Some(event) = self.device.bootstrap.poll_event() {
+            self.device_event(case, event);
+        }
+        while let Some(event) = self.server.poll_event() {
+            self.server_event(case, event);
+        }
+        let objects = &self.device.objects;
+        assert!(
+            objects.0 == self.accounts.0 && objects.1 == self.accounts.1,
+            "a bootstrap that has not finished changed something"
+        );
+        let held = memory().saturating_sub(self.started);
+        case.check_memory("memory", held, self.limit);
+    }
+
+    fn device_event(&mut self, case: &mut Case, event: bootstrap::Event) {
+        case.note(|| format!("the device: {event:?}"));
+        case.count(match event {
+            bootstrap::Event::Finished { servers, .. } => {
+                assert!(!servers.is_empty(), "there is no server");
+                let objects = &mut self.device.objects;
+                assert_eq!(bootstrap::servers(objects), servers);
+                self.accounts = (objects.0.clone(), objects.1.clone());
+                "finished"
+            }
+            bootstrap::Event::Inconsistent(_) => "inconsistent",
+            bootstrap::Event::Failed { .. } => "failed",
+            _ => "accepted",
+        });
+    }
+
+    /// Each session that starts has to end once.
+    fn server_event(&mut self, case: &mut Case, event: ServerEvent<usize>) {
+        case.note(|| format!("the server: {event:?}"));
+        let (address, what) = match event {
+            ServerEvent::Started { address, .. } => {
+                let sessions = self.sessions.entry(address).or_default();
+                *sessions += 1;
+                assert_eq!(*sessions, 1, "a session starts before the last has ended");
+                return case.count("server started");
+            }
+            ServerEvent::Finished { address, .. } => (address, "server finished"),
+            ServerEvent::Abandoned { address, .. } => (address, "abandoned"),
+            // One that cannot be sent at all has not started.
+            ServerEvent::Failed { address, .. } if !self.sessions.contains_key(&address) => return,
+            ServerEvent::Failed { address, .. } => (address, "server failed"),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            self.sessions.remove(&address),
+            Some(1),
+            "a session ends twice"
+        );
+        case.count(what);
+    }
+
+    /// Whatever came before, all of it ends, and then a device can be configured.
+    fn finish(&mut self, case: &mut Case) {
+        case.note(|| "the network works from now on".to_owned());
+        self.link.heal();
+        self.other = Transfers::new(params(&mut case.rng), 1);
+        self.device.bootstrap.reconnected(self.now);
+        for _ in 0..40 {
+            self.now += Duration::from_secs(100);
+            self.settle(case);
+            self.link.heal();
+        }
+        assert_eq!(self.server.sessions(), 0);
+        assert!(self.sessions.is_empty(), "a session has not ended");
+        assert_eq!(self.server.poll_timeout(), None, "something is left");
+        let held = memory().saturating_sub(self.started);
+        case.check_memory("memory left", held, LEFT);
+
+        let account = SecurityAccount::bootstrap("coap://bootstrap.example.com", Credentials::None);
+        self.device.objects.0 = Security::new(account);
+        self.accounts.0 = self.device.objects.0.clone();
+        let provider: Provider = Box::new(|_, _| {
+            let account = server::Account::new(101, "coap://example.com", Credentials::None);
+            Ok(Configuration::new()
+                .delete(Path::Object(1))
+                .server(&account))
+        });
+        let config = server::Config::default();
+        self.server = BootstrapServer::new(config, case.rng.source(), provider);
+        // The last connection, and what the device remembers of it, is over.
+        self.device.bootstrap.reconnected(self.now);
+        let End { bootstrap, objects } = &mut self.device;
+        bootstrap
+            .start(objects, self.now)
+            .expect("there is an account");
+        let before = [case.counted("finished"), case.counted("server finished")];
+        for _ in 0..1000 {
+            self.settle(case);
+            if !self.deliver(case) {
+                break;
+            }
+        }
+        let after = [case.counted("finished"), case.counted("server finished")];
+        assert_eq!(after, before.map(|count| count + 1), "it does not finish");
+    }
+}
+
+/// A server that writes one key after another, and does not finish.
+fn flood(case: &mut Case) {
+    let mut config = bootstrap::Config::default();
+    config.transfers = params(&mut case.rng);
+    config.max_configuration = case.rng.pick(&[1000, 10_000]);
+    let account = SecurityAccount::bootstrap("coap://bootstrap.example.com", Credentials::None);
+    let mut objects = (Security::new(account), Server::default(), Device::default());
+    let now = Duration::from_secs(1);
+    let started = memory();
+    let parameters = BootstrapRequest::new("device");
+    let mut device =
+        Bootstrap::new(parameters, config, case.rng.source()).expect("valid parameters");
+    device
+        .start(&mut objects, now)
+        .expect("there is an account");
+    let request = device.poll_transmit(now).expect("a request");
+    let request = Packet::from_bytes(&request).expect("a message");
+    let mut accepted = Packet::new();
+    accepted.header.set_type(MessageType::Acknowledgement);
+    accepted.header.code = MessageClass::Response(ResponseType::Changed);
+    accepted.header.message_id = request.header.message_id;
+    accepted.set_token(request.get_token().to_vec());
+    let accepted = accepted.to_bytes().expect("a small message");
+    device.receive(&accepted, &mut objects, now);
+    for id in 0..400 {
+        let path = Path::Instance(0, 1 + id);
+        let mut write = case.rng.request(RequestType::Put, path);
+        write.header.message_id = id;
+        write.set_token(id.to_be_bytes().to_vec());
+        let key = Node::new(Path::Resource(0, 1 + id, 5), Value::Opaque(vec![7; 900]));
+        let payload = DataFormat::Tlv.encode(path, None, &[key]);
+        write.payload = payload.expect("a small value");
+        let format = DataFormat::Tlv.content_format();
+        set(&mut write, CoapOption::ContentFormat, format);
+        let datagram = write.to_bytes().expect("a small message");
+        device.receive(&datagram, &mut objects, now);
+        while let Some(answer) = device.poll_transmit(now) {
+            let answer = Packet::from_bytes(&answer).expect("a message");
+            if answer.header.get_code() == "2.04" {
+                case.count("written in a flood");
+            }
+        }
+        let limit = transfers_limit(&config.transfers) + 2 * config.max_configuration;
+        let held = memory().saturating_sub(started);
+        case.check_memory("memory in a flood", held, limit);
+    }
+}
+
+fn bootstrap_request() -> Packet {
+    let mut request = Rng::new(0).request(RequestType::Post, Path::Root);
+    request.add_option(CoapOption::UriPath, BOOTSTRAP_PATH.into());
+    request.add_option(CoapOption::UriQuery, "ep=other".into());
+    request
+}
+
+/// What a bootstrap server may ask a device.
+fn request(rng: &mut Rng) -> Packet {
+    let mut path = rng.path();
+    if rng.percent(70) {
+        let object = rng.pick(&[0, 1]);
+        let ids = 1 + rng.below(3);
+        path = rng.below_path(Path::Object(object), ids);
+    }
+    match rng.below(10) {
+        0..2 => {
+            let path = rng.pick(&[Path::Root, Path::Object(0), Path::Object(1), path]);
+            let mut request = rng.request(RequestType::Get, path);
+            set(&mut request, CoapOption::Accept, 40);
+            request
+        }
+        2..4 => rng.request(RequestType::Get, path),
+        4..7 => {
+            let mut request = rng.request(RequestType::Put, path);
+            let format = rng.pick(&[
+                DataFormat::Tlv,
+                DataFormat::SenmlCbor,
+                DataFormat::SenmlJson,
+            ]);
+            set(
+                &mut request,
+                CoapOption::ContentFormat,
+                format.content_format(),
+            );
+            let nodes = rng.nodes(path, 5);
+            request.payload = format.encode(path, None, &nodes).unwrap_or_default();
+            if rng.percent(20) {
+                rng.mutate(&mut request.payload, &[]);
+            }
+            request
+        }
+        7 => rng.request(RequestType::Delete, path),
+        8 => {
+            let mut finish = rng.request(RequestType::Post, Path::Root);
+            finish.add_option(CoapOption::UriPath, BOOTSTRAP_PATH.into());
+            finish
+        }
+        _ => any_request(rng),
+    }
+}

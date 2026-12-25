@@ -22,7 +22,7 @@ use crate::{
     data::hex,
     generate::{FORMATS, value_type},
     link::{self, Link, Quality, any_request, params, set, transfers_limit},
-    rng::Rng,
+    rng::{Random, Rng},
     text::{
         LINK_WORDS, argument_text, attribute_changes, discovered, object_links, register, update,
     },
@@ -55,8 +55,6 @@ pub const TARGET: Target = Target {
 const DEVICES: usize = 6;
 /// What stands for the server where a device has its address.
 const SERVER: usize = usize::MAX;
-
-type Random = Box<dyn FnMut(&mut [u8])>;
 
 struct Device {
     transfers: Transfers,
@@ -93,9 +91,7 @@ fn run(case: &mut Case) {
     config.max_objects_size = rng.pick(&[100, 2048]);
     config.max_requests = 1 + rng.below(6);
     config.grace = Duration::from_secs(rng.pick(&[0, 93]));
-    let mut random = rng.clone();
-    let random: Random = Box::new(move |bytes| random.fill(bytes));
-    let mut server = Server::new(config, random);
+    let mut server = Server::new(config, rng.source());
     server.set_model(value_type);
     let quality = rng.pick(&[
         Quality::Good,

@@ -37,7 +37,7 @@ pub fn value_type(_object: u16, resource: u16) -> Option<ValueType> {
 
 /// Whether a resource has instances, which its ID says too.
 pub fn is_multiple(resource: u16) -> bool {
-    resource % 3 == 0
+    resource.is_multiple_of(3)
 }
 
 impl Rng {

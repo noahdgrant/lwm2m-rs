@@ -3,6 +3,7 @@
 use lwm2m_core::{
     arguments::Arguments,
     attributes::{AttributeChanges, AttributeError, Attributes, Change},
+    bootstrap::BootstrapRequest,
     coap::{CoapOption, Packet},
     discover::{self, Link},
     links::{ObjectId, ObjectLink, ObjectLinks, Version},
@@ -49,6 +50,7 @@ pub const REGISTRATION: Target = Target {
         "refused",
         "update read again",
         "update refused",
+        "bootstrap read again",
     ],
 };
 
@@ -334,6 +336,8 @@ const REGISTRATION_WORDS: &[&str] = &[
     "Q",
     "Q=",
     "sms=1",
+    "pct=112",
+    "pct=60",
     "x=y",
     "=",
 ];
@@ -412,6 +416,14 @@ fn registration(case: &mut Case) {
                 case.count("read again");
             }
             Err(_) => case.count("refused"),
+        }
+        // The same queries as those of a Bootstrap-Request, which skips what it does not know.
+        if let Ok(parameters) = read(case, length, || BootstrapRequest::read(&request)) {
+            let mut again = Packet::new();
+            let written = parameters.write(&mut again, ProtocolVersion::V1_1);
+            written.expect("what is read can be written");
+            assert_eq!(BootstrapRequest::read(&again), Ok(parameters), "{text}");
+            case.count("bootstrap read again");
         }
         let request = mutate_query(&mut case.rng, &update_request, REGISTRATION_WORDS);
         let (length, text) = queries(&request);
