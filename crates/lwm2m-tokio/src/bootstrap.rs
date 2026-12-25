@@ -151,6 +151,10 @@ impl<C: Connector> Bootstrap<C> {
     /// each time.
     ///
     /// Dropping the future ends it. The objects have then nothing of what the server wrote.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
     pub async fn run<O: Objects>(
         &self,
         objects: &mut O,

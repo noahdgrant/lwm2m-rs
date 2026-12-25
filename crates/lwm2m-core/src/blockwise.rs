@@ -161,7 +161,8 @@ pub enum Failure {
     /// The response changed between two blocks, or the peer no longer has the rest of it. Asking
     /// again may work.
     Changed,
-    /// The peer broke the protocol: its answer does not fit the block it is for.
+    /// The answer does not fit the block it is for. The peer broke the protocol, or the network
+    /// repeated an old message so late that it is no longer remembered.
     Invalid,
 }
 

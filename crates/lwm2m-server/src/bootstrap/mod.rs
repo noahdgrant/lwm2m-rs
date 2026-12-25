@@ -38,7 +38,12 @@ use crate::{
 /// identity that the transport authenticated (LwM2M Transport 1.1, section 5.2.6). For that, make
 /// the identity a part of the server's address type `A`, so that it is in `from`.
 ///
-/// A closure that takes the same is one, such as one that looks the identity up in a table.
+/// A closure that takes the same is one, such as one that looks the identity up in a table. Then:
+///
+/// - Refuse a name that is not one of the identity's with [`Refusal::UnknownEndpoint`]: the answer
+///   to it has to be 4.00 (the same section).
+/// - Give each endpoint one identity. A bootstrap is of an endpoint, so of two identities with the
+///   same one each can end the bootstrap of the other that is under way.
 pub trait Access<A> {
     /// Gives the endpoint name of the client that sent this Bootstrap-Request, or refuses it.
     ///

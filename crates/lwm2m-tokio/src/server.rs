@@ -332,6 +332,10 @@ impl<A: Clone + Ord> Server<A> {
     }
 
     /// Reads an object, an instance, a resource or a resource instance: see [`Request::read`].
+    ///
+    /// Text and TLV do not say of what type a value is. Of an object of your own such a value is a
+    /// [`Value::Opaque`](lwm2m_core::data::Value::Opaque), with no error, unless
+    /// [`ServerDriver::with_model`] gives its type.
     pub async fn read(
         &self,
         device: impl Into<DeviceId>,
@@ -459,6 +463,10 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
     /// once. Neither tells the clients.
     ///
     /// An error of the transport does not stop it.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
     pub async fn run(mut self) {
         let mut buffer = vec![0; MAX_DATAGRAM];
         let mut pause = ErrorPause::default();

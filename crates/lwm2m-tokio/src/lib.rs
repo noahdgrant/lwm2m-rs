@@ -67,6 +67,8 @@
 //!   [`EVENT_CAPACITY`] behind loses the oldest: its next `recv` says how many
 //!   ([`Lagged`](tokio::sync::broadcast::error::RecvError::Lagged)), and the handle's methods say
 //!   how things are now.
+//! - Those events may be large. [`max_values`] and [`max_request_body`] limit one Send, and not all
+//!   that a slow receiver has not taken: 1,024 Sends of 16 KiB can take some 350 MB.
 //! - An observation keeps [`NOTIFICATION_CAPACITY`] notifications for its reader, which loses the
 //!   oldest past that and is told so. The room for them, about 2 KiB, is taken from the start: some
 //!   200 MB at the limit of 100,000 observations ([`max_all_observations`]).
@@ -77,6 +79,8 @@
 //!   events end after those already there, and what still waits for an answer gets [`Closed`].
 //!
 //! [`max_all_observations`]: lwm2m_server::Config::max_all_observations
+//! [`max_request_body`]: lwm2m_core::blockwise::Params::max_request_body
+//! [`max_values`]: lwm2m_server::Config::max_values
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 

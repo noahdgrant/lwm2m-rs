@@ -201,6 +201,10 @@ impl<O: Objects> Client<O> {
     /// `parameters` and `objects` should have.
     ///
     /// Nothing happens until the driver runs and [`register`](Self::register) is called.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
     pub fn new<C: Connector>(
         connector: C,
         parameters: Register,
@@ -211,6 +215,10 @@ impl<O: Objects> Client<O> {
 
     /// A client with another configuration. Start from [`default_client_config`]: with
     /// [`Config::default`] the client gives up after 5 attempts.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
     pub fn with_config<C: Connector>(
         connector: C,
         parameters: Register,
@@ -509,6 +517,10 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
     ///
     /// An error of the connection does not stop it. The objects it gives back may be bootstrapped
     /// ([`Bootstrap`](crate::Bootstrap)), and then be those of a new client.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
     pub async fn run(mut self) -> O {
         let mut buffer = vec![0; MAX_DATAGRAM];
         loop {

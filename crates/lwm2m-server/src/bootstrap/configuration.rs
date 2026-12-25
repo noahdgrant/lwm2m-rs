@@ -68,6 +68,10 @@ impl Configuration {
 
     /// Writes the account of a server that the client then registers with: an instance of the
     /// Security object (0) and one of the Server object (1).
+    ///
+    /// It does not write Mute Send (23) of the second. A device with the client of `lwm2m-client`
+    /// then sends no values by itself until its server writes `false` there, or this configuration
+    /// does, with a [`write`](Self::write) of that resource after this.
     pub fn server(self, account: &Account) -> Self {
         let instance = account.instance;
         let node =

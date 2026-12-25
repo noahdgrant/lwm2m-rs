@@ -471,8 +471,9 @@ impl Contents {
 /// The objects of a device.
 ///
 /// It is a tuple of up to 12 objects, or an array or a `Vec` of one type of object. That type can
-/// be `Box<dyn Object>` or `&mut dyn Object`, for any number of different ones. When two have the
-/// same ID, the first counts.
+/// be `Box<dyn Object + Send>` or `&mut dyn Object`, for any number of different ones. Without the
+/// `Send`, what runs the client cannot go to another thread, as `tokio::spawn` asks. When two have
+/// the same ID, the first counts.
 ///
 /// The client borrows them for each call, so that the application can use them in between.
 pub trait Objects {
