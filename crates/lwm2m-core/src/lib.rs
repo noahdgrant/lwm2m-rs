@@ -18,6 +18,7 @@ pub use coap_lite as coap;
 extern crate alloc;
 
 pub mod data;
+mod limit;
 pub mod links;
 pub mod observe;
 pub mod path;

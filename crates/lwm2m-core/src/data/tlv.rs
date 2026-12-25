@@ -6,7 +6,7 @@ use super::{
     DecodeError, EncodeError, Node, expect,
     value::{Value, ValueType},
 };
-use crate::path::Path;
+use crate::{limit, path::Path};
 
 /// What an entry is of: the two high bits of its type byte.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -190,6 +190,7 @@ fn to_bytes(value: &Value) -> Vec<u8> {
 pub(super) fn decode(
     base: Path,
     payload: &[u8],
+    max: usize,
     value_type: &impl Fn(u16, u16) -> Option<ValueType>,
 ) -> Result<Vec<Node>, DecodeError> {
     let (object, instance) = match base {
@@ -202,6 +203,7 @@ pub(super) fn decode(
     let mut decoder = Decoder {
         base,
         value_type,
+        max,
         nodes: Vec::new(),
     };
     for entry in Entries(payload) {
@@ -236,6 +238,7 @@ pub(super) fn decode(
 struct Decoder<'a, F> {
     base: Path,
     value_type: &'a F,
+    max: usize,
     nodes: Vec<Node>,
 }
 
@@ -269,15 +272,17 @@ impl<F: Fn(u16, u16) -> Option<ValueType>> Decoder<'_, F> {
         if !self.base.contains(&path) {
             return Err(DecodeError::Path);
         }
-        self.nodes.push(Node::new(path, Value::Empty));
-        Ok(())
+        self.push(Node::new(path, Value::Empty))
     }
 
     fn value(&mut self, path: Path, bytes: &[u8]) -> Result<(), DecodeError> {
         let expected = expect(&self.base, path, self.value_type)?;
         let value = from_bytes(bytes, expected).ok_or(DecodeError::Value(path))?;
-        self.nodes.push(Node::new(path, value));
-        Ok(())
+        self.push(Node::new(path, value))
+    }
+
+    fn push(&mut self, node: Node) -> Result<(), DecodeError> {
+        limit::push(&mut self.nodes, node, self.max).ok_or(DecodeError::TooManyValues)
     }
 }
 

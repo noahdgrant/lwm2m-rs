@@ -6,7 +6,7 @@ use alloc::{collections::BTreeMap, vec::Vec};
 use lwm2m_core::{
     bootstrap::BOOTSTRAP_PATH,
     coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
-    data::{DataFormat, Node, Value, ValueType},
+    data::{DataFormat, DecodeError, DecodeOptions, Node, Value, ValueType},
     discover::{self, Link},
     links::Version,
     path::Path,
@@ -35,6 +35,8 @@ pub(super) struct Session {
     /// How much was written, also what was deleted since, as [`Config::max_configuration`](super::Config) counts it.
     size: usize,
     max_size: usize,
+    /// How many values may still be written.
+    values_left: usize,
     /// Whether the server wrote access rights that this device cannot take.
     lost_access_rights: bool,
 }
@@ -70,6 +72,7 @@ impl Session {
         version: ProtocolVersion,
         format: Option<DataFormat>,
         max_size: usize,
+        max_values: usize,
     ) -> Self {
         let default = match version {
             ProtocolVersion::V1_0 => DataFormat::Tlv,
@@ -82,6 +85,7 @@ impl Session {
             changes: Changes::default(),
             size: 0,
             max_size,
+            values_left: max_values,
             lost_access_rights: false,
         }
     }
@@ -301,9 +305,14 @@ impl Session {
                 .find(|resource| resource.id == id)?
                 .value_type
         };
+        let options = DecodeOptions::default().with_max_values(self.values_left);
         let nodes = format
-            .decode(path, None, &request.payload, value_type)
-            .map_err(|_| BAD_REQUEST)?;
+            .decode(path, &request.payload, options, value_type)
+            .map_err(|error| match error {
+                DecodeError::TooManyValues => ResponseType::RequestEntityTooLarge,
+                _ => BAD_REQUEST,
+            })?;
+        let values_left = self.values_left.saturating_sub(nodes.len());
         let mut written = dispatch::gather(nodes, &resources)?;
         if let Some(instance) = instance {
             let values = written.entry(instance).or_default();
@@ -328,6 +337,7 @@ impl Session {
             return Err(ResponseType::RequestEntityTooLarge);
         }
         self.size = size;
+        self.values_left = values_left;
 
         for (instance, values) in written {
             if id.is_some() {

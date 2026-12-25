@@ -64,6 +64,14 @@ pub struct Config {
     /// How many requests may wait for a later answer of an object. An object that wants to answer
     /// one more later is told that it cannot ([`Request::later`]). The default is 4.
     pub max_waiting: usize,
+    /// How many values a Write or a Create may have, also those of resources that the object does
+    /// not have. One past it is refused with 4.13. The default is 10,000.
+    ///
+    /// It limits the memory that a request takes, which its length does not: a value can come in
+    /// two bytes. On a processor of 32 bits it takes some 100 bytes until it is with its object,
+    /// and some 500 when it is the only one of its object instance. For a heap of 64 KiB, 32 is a
+    /// good limit: such a request then takes at most 17 KiB, besides its strings and bytes.
+    pub max_values: usize,
 }
 
 impl Default for Config {
@@ -75,6 +83,7 @@ impl Default for Config {
             alternate_path: None,
             max_attributes: 64,
             max_waiting: 4,
+            max_values: 10_000,
         }
     }
 }
@@ -342,7 +351,12 @@ impl<R: Random> Client<R> {
         mut random: R,
     ) -> Result<Self, RegistrationError> {
         let root = config.alternate_path;
-        let dispatcher = Dispatcher::new(root, parameters.version, config.max_attributes);
+        let dispatcher = Dispatcher::new(
+            root,
+            parameters.version,
+            config.max_attributes,
+            config.max_values,
+        );
         let wanted = Registration {
             parameters,
             objects: ObjectLinks::default(),

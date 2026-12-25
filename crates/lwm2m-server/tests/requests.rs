@@ -9,7 +9,7 @@ use lwm2m_core::{
     attributes::{AttributeChanges, AttributeError, Change},
     blockwise::Failure,
     coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
-    data::{DataFormat, DecodeError, EncodeError, Node, Value, ValueType},
+    data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     links::ParseLinksError,
     path::Path,
 };
@@ -239,7 +239,7 @@ fn what_is_written_is_in_the_payload() {
         let request = Request::write(DEVICE, nodes.clone()).with_format(format);
         let (asked, _) = run(&mut world, &request, done());
         let payload = asked.payload;
-        let decoded = format.decode(DEVICE, None, &payload, well_known_type);
+        let decoded = format.decode(DEVICE, &payload, DecodeOptions::default(), well_known_type);
         assert_eq!(decoded.unwrap(), nodes);
     }
     let (asked, _) = run(&mut world, &Request::execute(REBOOT, "1,2='a'"), done());
@@ -274,7 +274,8 @@ fn the_alternate_path_is_before_every_path_and_not_in_the_answer() {
     let request = Request::write(DEVICE, [text(MANUFACTURER, "Example")]);
     let (asked, _) = run(&mut world, &request, response(ResponseType::Changed));
     let root = "/a/b".parse().unwrap();
-    let decoded = DataFormat::SenmlJson.decode(DEVICE, Some(&root), &asked.payload, |_, _| None);
+    let options = DecodeOptions::default().with_root(Some(&root));
+    let decoded = DataFormat::SenmlJson.decode(DEVICE, &asked.payload, options, |_, _| None);
     assert_eq!(decoded.unwrap(), [text(MANUFACTURER, "Example")]);
 
     for location in ["a/b/5/2", "5/2"] {
@@ -286,6 +287,33 @@ fn the_alternate_path_is_before_every_path_and_not_in_the_answer() {
         let (asked, result) = run(&mut world, &request, created);
         assert_eq!(show(&asked), "Post /a/b/5 ct=110");
         assert_eq!(result, Ok(Content::Created(Some(2))));
+    }
+}
+
+#[test]
+fn an_answer_with_too_many_values_or_links_is_an_error() {
+    let mut config = Config::default();
+    config.max_values = 2;
+    let mut world = registered(config);
+    let value = r#"{"n":"/3/0/9","v":1}"#;
+    for (count, expected) in [(2, None), (3, Some(DecodeError::TooManyValues))] {
+        let senml = format!("[{}]", vec![value; count].join(","));
+        let (_, result) = run(&mut world, &Request::read(DEVICE), content(110, senml));
+        let reason = expected.map(Unreadable::Data);
+        assert_eq!(result.err().map(unreadable), reason.map(Some));
+    }
+    for (count, expected) in [(2, None), (3, Some(ParseLinksError::TooManyLinks))] {
+        let links = vec!["</3/0/9>"; count].join(",");
+        let (_, result) = run(&mut world, &Request::discover(DEVICE), content(40, links));
+        let reason = expected.map(Unreadable::Links);
+        assert_eq!(result.err().map(unreadable), reason.map(Some));
+    }
+}
+
+fn unreadable(error: RequestError) -> Option<Unreadable> {
+    match error {
+        RequestError::Unreadable { reason, .. } => Some(reason),
+        _ => None,
     }
 }
 

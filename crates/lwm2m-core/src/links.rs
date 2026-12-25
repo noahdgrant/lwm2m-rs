@@ -3,7 +3,11 @@
 //! They travel in CoRE Link Format (RFC 6690). `coap-lite` has a parser for it that repairs
 //! malformed links and can panic on a malformed quoted value, so this one is separate, and strict.
 
-use alloc::{borrow::ToOwned, string::String, vec::Vec};
+use alloc::{
+    borrow::{Cow, ToOwned},
+    string::String,
+    vec::Vec,
+};
 use core::{fmt, str::FromStr};
 
 use crate::path::Path;
@@ -61,6 +65,9 @@ pub enum ParseLinksError {
     AlternatePath,
     /// Another attribute has a value it cannot have.
     Attribute,
+    /// It has more links than may be read
+    /// ([`DecodeOptions::max_values`](crate::data::DecodeOptions::max_values)).
+    TooManyLinks,
 }
 
 impl fmt::Display for ParseLinksError {
@@ -71,6 +78,7 @@ impl fmt::Display for ParseLinksError {
             Self::ContentFormat => "not a list of content formats",
             Self::AlternatePath => "not an alternate path",
             Self::Attribute => "not a value of the attribute",
+            Self::TooManyLinks => "too many links",
         })
     }
 }
@@ -158,24 +166,28 @@ impl FromStr for ObjectLinks {
     /// Links that are not to an object or an instance are left out: a client may list
     /// resources of its own that are not LwM2M's.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let links = parse(text)?;
         let mut found = Self::default();
         // The root may be listed after the objects under it, and need not have its type when
         // it is `/`, as in the example of LwM2M Core 1.1, section 6.2.1.
-        let has_type = |link: &&Link<'_>| {
+        let has_type = |link: &Link<'_>| {
             link.attribute("rt")
                 .is_some_and(|types| types.split(' ').any(|name| name == RESOURCE_TYPE))
         };
-        let root = links
-            .iter()
-            .find(has_type)
-            .or_else(|| links.iter().find(|link| link.target == "/"));
-        if let Some(root) = root {
+        let (mut typed, mut slash) = (None, None);
+        for link in parse(text) {
+            let link = link?;
+            if typed.is_none() && has_type(&link) {
+                typed = Some(link);
+            }
+            if slash.is_none() && link.target == "/" {
+                slash = Some(link);
+            }
+        }
+        if let Some(root) = typed.or(slash) {
             if root.target != "/" {
                 found.alternate_path = Some(root.target.parse()?);
             }
             // They may be on a separate link to `/`.
-            let slash = links.iter().find(|link| link.target == "/");
             let formats = (root.attribute("ct")).or_else(|| slash?.attribute("ct"));
             if let Some(formats) = formats {
                 found.content_formats = formats
@@ -189,14 +201,16 @@ impl FromStr for ObjectLinks {
             .alternate_path
             .as_ref()
             .map_or("", |path| path.as_str());
-        for link in &links {
+        for link in parse(text) {
+            let link = link?;
             let path = link.target.strip_prefix(prefix).map(str::parse);
             let id = match path {
                 Some(Ok(Path::Object(object))) => ObjectId::Object(object),
                 Some(Ok(Path::Instance(object, instance))) => ObjectId::Instance(object, instance),
                 _ => continue,
             };
-            let version = link.attribute("ver").map(str::parse).transpose()?;
+            let version = link.attribute("ver");
+            let version = version.map(|version| version.parse()).transpose()?;
             found.objects.push(ObjectLink { id, version });
         }
         Ok(found)
@@ -241,36 +255,56 @@ impl fmt::Display for ObjectLinks {
     }
 }
 
-/// Reads a list of links.
-pub(crate) fn parse(text: &str) -> Result<Vec<Link<'_>>, ParseLinksError> {
-    let mut links = Vec::new();
+/// Reads a list of links, one at a time. Nothing follows an error.
+pub(crate) fn parse(text: &str) -> impl Iterator<Item = Result<Link<'_>, ParseLinksError>> {
     let mut rest = Scanner(text);
-    while !rest.0.is_empty() {
-        links.push(rest.link()?);
-        if !rest.0.is_empty() {
-            rest.expect(',')?;
-            // The specification's own example has a space here, which RFC 6690 does not.
-            rest.0 = rest.0.trim_start_matches(' ');
-            if rest.0.is_empty() {
-                return Err(ParseLinksError::Format);
-            }
+    core::iter::from_fn(move || {
+        if rest.0.is_empty() {
+            return None;
         }
-    }
-    Ok(links)
+        let link = rest.link_and_comma();
+        if link.is_err() {
+            rest.0 = "";
+        }
+        Some(link)
+    })
 }
 
 /// A link: its target and its attributes.
+///
+/// The attributes are still text, since each can be of two bytes only, and would take many times
+/// that in a list.
+#[derive(Clone, Copy)]
 pub(crate) struct Link<'a> {
     pub(crate) target: &'a str,
-    attributes: Vec<(&'a str, String)>,
+    /// They are well-formed.
+    attributes: &'a str,
 }
 
-impl Link<'_> {
+impl<'a> Link<'a> {
     /// The value of the attribute's first occurrence.
-    pub(crate) fn attribute(&self, name: &str) -> Option<&str> {
-        let (_, value) = self.attributes.iter().find(|(key, _)| *key == name)?;
-        Some(value)
+    pub(crate) fn attribute(&self, name: &str) -> Option<Cow<'a, str>> {
+        let mut rest = Scanner(self.attributes);
+        while let Ok(Some((key, value))) = rest.attribute() {
+            if key == name {
+                return Some(unescape(value));
+            }
+        }
+        None
     }
+}
+
+/// A value without the backslashes that only a quoted one has.
+fn unescape(value: &str) -> Cow<'_, str> {
+    if !value.contains('\\') {
+        return Cow::Borrowed(value);
+    }
+    let mut chars = value.chars();
+    let next = || match chars.next()? {
+        '\\' => chars.next(),
+        other => Some(other),
+    };
+    Cow::Owned(core::iter::from_fn(next).collect())
 }
 
 /// What is left to read of CoRE Link Format (RFC 6690, section 2).
@@ -300,42 +334,66 @@ impl<'a> Scanner<'a> {
         taken
     }
 
+    /// Reads a link, and the comma after it if another follows.
+    fn link_and_comma(&mut self) -> Result<Link<'a>, ParseLinksError> {
+        let link = self.link()?;
+        if !self.0.is_empty() {
+            self.expect(',')?;
+            // The specification's own example has a space here, which RFC 6690 does not.
+            self.0 = self.0.trim_start_matches(' ');
+            if self.0.is_empty() {
+                return Err(ParseLinksError::Format);
+            }
+        }
+        Ok(link)
+    }
+
     fn link(&mut self) -> Result<Link<'a>, ParseLinksError> {
         self.expect('<')?;
         let target = self.until(|c| c == '>');
         self.expect('>')?;
-        let mut attributes = Vec::new();
-        while self.eat(';') {
-            let name = self.until(|c| matches!(c, '=' | ';' | ',' | '"' | '<' | '>' | ' '));
-            if name.is_empty() {
-                return Err(ParseLinksError::Format);
-            }
-            let value = if !self.eat('=') {
-                String::new()
-            } else if self.eat('"') {
-                self.quoted()?
-            } else {
-                self.until(|c| matches!(c, ';' | ',' | '"' | '\\' | ' '))
-                    .to_owned()
-            };
-            attributes.push((name, value));
-        }
+        let start = self.0;
+        while self.attribute()?.is_some() {}
+        let (attributes, _) = start.split_at(start.len() - self.0.len());
         Ok(Link { target, attributes })
     }
 
+    /// Reads the name and the value of an attribute, if there is another. The value is as it was
+    /// sent, but for the quotes around it.
+    fn attribute(&mut self) -> Result<Option<(&'a str, &'a str)>, ParseLinksError> {
+        if !self.eat(';') {
+            return Ok(None);
+        }
+        let name = self.until(|c| matches!(c, '=' | ';' | ',' | '"' | '<' | '>' | ' '));
+        if name.is_empty() {
+            return Err(ParseLinksError::Format);
+        }
+        let value = if !self.eat('=') {
+            ""
+        } else if self.eat('"') {
+            self.quoted()?
+        } else {
+            self.until(|c| matches!(c, ';' | ',' | '"' | '\\' | ' '))
+        };
+        Ok(Some((name, value)))
+    }
+
     /// The rest of a quoted string whose opening quote was read.
-    fn quoted(&mut self) -> Result<String, ParseLinksError> {
-        let mut value = String::new();
-        let mut chars = self.0.chars();
+    fn quoted(&mut self) -> Result<&'a str, ParseLinksError> {
+        let text = self.0;
+        let mut chars = text.char_indices();
         loop {
             match chars.next().ok_or(ParseLinksError::Format)? {
-                '"' => break,
-                '\\' => value.push(chars.next().ok_or(ParseLinksError::Format)?),
-                other => value.push(other),
+                (end, '"') => {
+                    self.0 = chars.as_str();
+                    return Ok(text.split_at(end).0);
+                }
+                (_, '\\') => {
+                    chars.next().ok_or(ParseLinksError::Format)?;
+                }
+                _ => {}
             }
         }
-        self.0 = chars.as_str();
-        Ok(value)
     }
 }
 

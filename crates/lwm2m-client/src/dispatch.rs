@@ -7,7 +7,7 @@ use lwm2m_core::{
     arguments::Arguments,
     attributes::{AttributeChanges, Attributes},
     coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
-    data::{DataFormat, DecodeError, EncodeError, Node, Value, ValueType},
+    data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     discover::{self, Link},
     links::{AlternatePath, ObjectId, ObjectLink, ObjectLinks, Version},
     path::Path,
@@ -193,6 +193,7 @@ pub(crate) struct Dispatcher {
     /// By the path they were set at. None is empty.
     attributes: BTreeMap<Path, Attributes>,
     max_attributes: usize,
+    max_values: usize,
 }
 
 impl Dispatcher {
@@ -200,12 +201,14 @@ impl Dispatcher {
         root: Option<AlternatePath>,
         version: ProtocolVersion,
         max_attributes: usize,
+        max_values: usize,
     ) -> Self {
         Self {
             root,
             version,
             attributes: BTreeMap::new(),
             max_attributes,
+            max_values,
         }
     }
 
@@ -782,14 +785,19 @@ impl Dispatcher {
             let resource = resources.iter().find(|resource| resource.id == id)?;
             resource.value_type
         };
-        let (root, payload) = (self.root.as_ref(), &request.payload);
+        let payload = &request.payload;
+        let options = DecodeOptions::default()
+            .with_root(self.root.as_ref())
+            .with_max_values(self.max_values);
         let nodes = if numbered {
-            format.decode(base, root, payload, value_type)
+            format.decode(base, payload, options, value_type)
         } else {
-            format.decode_unnumbered(base, root, payload, value_type)
+            format.decode_unnumbered(base, payload, options, value_type)
         };
         nodes.map_err(|error| match error {
             DecodeError::NoInstance => DecodeFailure::NoInstance,
+            // RFC 7252, section 5.9.2.9. The size it may have is not one in bytes.
+            DecodeError::TooManyValues => refuse(ResponseType::RequestEntityTooLarge),
             _ => refuse(ResponseType::BadRequest),
         })
     }
