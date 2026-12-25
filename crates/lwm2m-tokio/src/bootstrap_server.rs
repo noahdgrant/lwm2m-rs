@@ -67,6 +67,14 @@ impl<A> BootstrapHandle<A> {
     /// It is the one that the device has its connection to the bootstrap server from: an answer from
     /// another does not count.
     ///
+    /// Take that address only from a source you trust, and give no keys over plain UDP: whoever
+    /// answers there gets the whole configuration.
+    ///
+    /// A device may not be there any more, without having noticed. A NAT on the way often forgets it
+    /// within minutes when nothing is sent. Over DTLS a session ends after 25 hours of silence by
+    /// default, and when this server restarts. Until then each device that keeps one takes one of the
+    /// sessions that the server has room for.
+    ///
     /// Over DTLS it is the `DtlsPeer` of an event, and the device has to have a session, as only a
     /// device can start one. So a device that has bootstrapped can be configured again for as long
     /// as it keeps that connection, or over a new one that it has made since. One that has never

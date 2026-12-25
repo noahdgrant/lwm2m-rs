@@ -59,9 +59,14 @@
 //!   One whose instance of the Server object was written is so only while it is registered with, or
 //!   has disabled itself, and then the new values count from then on.
 //! - A bootstrap that fails changes nothing.
-//! - A bootstrap that the bootstrap server starts does not wait for anything, and the next one that
-//!   the endpoint starts by itself waits as after any other. When it fails the endpoint does not ask
-//!   for another because of it.
+//! - While a bootstrap goes on that the bootstrap server has started, the requests of the other
+//!   servers are dropped, as the specification has it (LwM2M 1.0.2, sections 5.4 and 5.5). They get
+//!   answers again once it has ended, which is after 8 minutes at the latest, and after 4 when
+//!   nothing more comes ([`Bootstrap::listen`]). In one that the device has asked for they do get
+//!   answers, until the changes are being stored.
+//! - Once such a bootstrap has finished, the next one that the endpoint starts by itself waits as
+//!   after any other, and what a server has triggered is done with it. One that fails counts for
+//!   nothing: what the endpoint was going to do it does then.
 //! - The connection for that is made again when it has ended, or could not be made: after a second at
 //!   first, and that doubles up to an hour until that server sends something.
 //! - A server that has failed is tried again after [`Config::last_resort`], a day, whether another
@@ -116,6 +121,7 @@
 //!         Transmit::Close(peer) => {
 //!             // Close its connection.
 //!         }
+//!         _ => {}
 //!     }
 //! }
 //! # Ok::<(), Box<dyn core::error::Error>>(())
@@ -141,7 +147,7 @@ use crate::{
     Answer, Client, Error, Failure, Objects, RegistrationError, Retry, SendValuesError, Sleep,
     Ticket,
     bootstrap::{
-        self, Bootstrap, Changes, NoAccount, ServerAccount, StoredError,
+        self, Bootstrap, Changes, NoAccount, ServerAccount, Starts, StoredError,
         view::{SECURITY, SERVER, View},
     },
     objects::Device,
@@ -244,8 +250,18 @@ pub struct Config {
     /// It needs a connection to that server all the time, and the server has to know the address
     /// that it comes from, such as from the last bootstrap. A device that sleeps does not hear it.
     ///
-    /// Over plain `coap` anyone who can send from that server's address can configure the device,
-    /// at any time.
+    /// Nothing is sent over that connection while it is idle, so the device can become deaf without
+    /// noticing: a NAT on the way forgets the address, often within minutes, or the bootstrap server
+    /// restarts and has no DTLS session any more. It then hears that server again only after the next
+    /// bootstrap that it asks for, or a new connection. Over DTLS the connection also holds one of
+    /// the sessions that the bootstrap server has room for, all the time.
+    ///
+    /// Over plain `coap` anyone who can send from that server's address can configure the device, at
+    /// any time. They can also start bootstraps that never finish. During each the other servers get
+    /// no answers, and the device stays awake and does not begin a bootstrap of its own. Each ends
+    /// after 8 minutes at most, and the waits between them are at least as long and grow to an hour,
+    /// so the servers and the device's own bootstrap have their time. But who can also finish one
+    /// has the shorter waits, and writes the flash each time. Use `coaps` where that matters.
     pub listen: bool,
 }
 
@@ -327,6 +343,7 @@ impl<R: Random> Configuring<R> {
 
 /// What an [`Endpoint`] has its caller do with a connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Transmit {
     /// Send this datagram.
     ///
@@ -514,8 +531,8 @@ struct Configuring<R> {
     connected: bool,
     /// Whether the bootstrap server may start one over this connection.
     listens: bool,
-    /// Whether the endpoint has asked for it, or is going to.
-    is_requested: bool,
+    /// Whether the bootstrap server has started the one that is under way.
+    is_by_server: bool,
     /// Until when the last answer may have to be sent again, once it is done.
     until: Option<Duration>,
     /// Whether the account of the bootstrap server is another since, so that the connection is of no
@@ -533,6 +550,8 @@ struct Listening {
     /// When to ask for it next, unless it is there.
     at: Duration,
     pause: Duration,
+    /// When that server may start, while there is no bootstrap that knows it.
+    starts: Starts,
 }
 
 impl Listening {
@@ -576,6 +595,9 @@ pub struct Endpoint<R> {
     leaving: Vec<Server<R>>,
     bootstrap: Option<Configuring<R>>,
     listening: Listening,
+    /// Whether the application wants one after that which the bootstrap server has started, unless
+    /// that finishes.
+    is_wanted: bool,
     /// Of the bootstraps that the endpoint starts by itself.
     bootstraps: Limit,
     /// Until when the wait stays long because one of them took away the account it was for.
@@ -612,6 +634,7 @@ impl<R: Random + Clone> Endpoint<R> {
             leaving: Vec::new(),
             bootstrap: None,
             listening: Listening::default(),
+            is_wanted: false,
             bootstraps: Limit::default(),
             is_wary_until: None,
             past: Vec::new(),
@@ -639,7 +662,10 @@ impl<R: Random + Clone> Endpoint<R> {
     pub fn start(&mut self, objects: &mut dyn Objects, now: Duration) -> Result<(), NoAccount> {
         self.forgive(now);
         self.stop(now);
-        self.listening = Listening::default();
+        self.listening = Listening {
+            starts: self.listening.starts,
+            ..Listening::default()
+        };
         let known = self.records();
         let before = mem::take(&mut self.servers);
         for account in bootstrap::servers(objects) {
@@ -670,10 +696,12 @@ impl<R: Random + Clone> Endpoint<R> {
     }
 
     /// Bootstraps now, while the registrations stay as they are, however short ago the last one was.
-    /// Does nothing when a bootstrap is under way, or waits to be tried again.
+    /// Does nothing when a bootstrap is under way, or waits to be tried again. When the bootstrap
+    /// server has started the one that is under way, this one begins if that fails.
     pub fn bootstrap(&mut self, objects: &mut dyn Objects, now: Duration) -> Result<(), NoAccount> {
         self.forgive(now);
         self.start_bootstrap(objects, now)?;
+        self.is_wanted = self.is_configured_by_server();
         self.is_started = true;
         self.process(objects, now);
         Ok(())
@@ -719,15 +747,24 @@ impl<R: Random + Clone> Endpoint<R> {
             configuring.is_outdated |= changes
                 .of(SECURITY)
                 .is_some_and(|instances| instances.contains_key(&account));
-            configuring.is_requested = false;
             self.listening.has_nobody = false;
             configuring.until = Some(now.saturating_add(LINGER));
+            let is_by_server = mem::take(&mut configuring.is_by_server);
+            configuring.is_own &= !is_by_server;
             let is_own = configuring.is_own;
+            if is_by_server {
+                // This is what those that ask want too.
+                self.is_wanted = false;
+                for server in &mut self.servers {
+                    server.has_asked |= mem::take(&mut server.is_asking);
+                }
+            }
             self.has_bootstrapped(now);
             if self.is_started {
                 let accounts = bootstrap::servers(objects);
                 self.configured(changes, &accounts, is_own, objects, now);
             }
+            self.forget_asked();
         }
         self.process(objects, now);
         stored
@@ -833,7 +870,9 @@ impl<R: Random + Clone> Endpoint<R> {
     }
 
     /// Takes a datagram from this peer, and has `objects` do what it asks. It is dropped while the
-    /// changes of a bootstrap are being stored: see [`stored`](Self::stored).
+    /// changes of a bootstrap are being stored: see [`stored`](Self::stored). While the bootstrap
+    /// server configures the device without having been asked, the requests of the others are dropped
+    /// too (LwM2M 1.0.2, sections 5.4 and 5.5).
     pub fn receive(
         &mut self,
         peer: Peer,
@@ -842,6 +881,10 @@ impl<R: Random + Clone> Endpoint<R> {
         now: Duration,
     ) {
         if self.is_storing() {
+            return;
+        }
+        if peer.short_server_id.is_some() && is_request(datagram) && self.is_configured_by_server()
+        {
             return;
         }
         if let Some(server) = self.servers.iter_mut().find(|server| server.peer == peer) {
@@ -1069,6 +1112,12 @@ impl<R: Random + Clone> Endpoint<R> {
         configuring.is_some_and(|it| it.until.is_none() && it.bootstrap.is_active())
     }
 
+    /// Whether a bootstrap is under way that the bootstrap server has started.
+    fn is_configured_by_server(&self) -> bool {
+        let configuring = self.bootstrap.as_ref();
+        self.is_bootstrapping() && configuring.is_some_and(|it| it.is_by_server)
+    }
+
     /// Whether all servers have failed. One that has may be on its next attempts by now, and those
     /// that wait do so for one that has failed.
     fn are_lost(&self) -> bool {
@@ -1110,7 +1159,8 @@ impl<R: Random + Clone> Endpoint<R> {
         let own = self.needs_bootstrap().then(|| self.own_from());
         let asking = self.servers.iter().filter(|server| server.is_asking);
         let triggered = asking.map(|server| server.triggers.limit.from(TRIGGER_PAUSE));
-        triggered.chain(own).min()
+        let wanted = self.is_wanted.then_some(Duration::ZERO);
+        triggered.chain(own).chain(wanted).min()
     }
 
     /// When the wait for a bootstrap is short again, if nothing happens before. Without a server
@@ -1247,11 +1297,11 @@ impl<R: Random + Clone> Endpoint<R> {
         let mut configuring = self.new_bootstrap()?;
         configuring.bootstrap.start(objects, now)?;
         self.end_bootstrap(now);
+        self.is_wanted = false;
         for server in &mut self.servers {
             // This is what those that ask want too.
             server.has_asked = mem::take(&mut server.is_asking);
         }
-        configuring.is_requested = true;
         self.bootstrap = Some(configuring);
         Ok(())
     }
@@ -1262,14 +1312,17 @@ impl<R: Random + Clone> Endpoint<R> {
             self.config.bootstrap.clone(),
             self.random.clone(),
         );
+        // `new` has checked the parameters.
+        let mut bootstrap = bootstrap.map_err(|_| NoAccount)?.store_first();
+        let before = self.bootstrap.as_ref();
+        bootstrap.set_starts(before.map_or(self.listening.starts, |it| it.bootstrap.starts()));
         Ok(Configuring {
             peer: self.new_peer(None),
             is_own: false,
-            // `new` has checked the parameters.
-            bootstrap: bootstrap.map_err(|_| NoAccount)?.store_first(),
+            bootstrap,
             connected: false,
             listens: false,
-            is_requested: false,
+            is_by_server: false,
             until: None,
             is_outdated: false,
         })
@@ -1329,11 +1382,24 @@ impl<R: Random + Clone> Endpoint<R> {
 
     /// Forgets the bootstrap, whether it is done or not.
     fn end_bootstrap(&mut self, now: Duration) {
-        if self.is_bootstrapping() {
+        let has_own = (self.bootstrap.as_ref()).is_some_and(|it| it.bootstrap.has_own_waiting());
+        if self.is_bootstrapping() && (has_own || !self.is_configured_by_server()) {
             self.has_bootstrapped(now);
         }
+        self.forget_asked();
         if let Some(configuring) = self.bootstrap.take() {
+            self.listening.starts = configuring.bootstrap.starts();
             self.closing.push_back(configuring.peer);
+        }
+    }
+
+    /// The bootstrap that servers have triggered is over.
+    fn forget_asked(&mut self) {
+        for server in &mut self.servers {
+            server.has_asked = false;
+        }
+        for known in &mut self.past {
+            known.has_asked = false;
         }
     }
 
@@ -1365,6 +1431,7 @@ impl<R: Random + Clone> Endpoint<R> {
         for server in &mut self.servers {
             server.is_asking = false;
         }
+        self.is_wanted = false;
         self.is_started = false;
     }
 
@@ -1420,7 +1487,8 @@ impl<R: Random + Clone> Endpoint<R> {
 
     /// Returns whether there were any.
     fn take_client_events(&mut self, objects: &mut dyn Objects, now: Duration) -> bool {
-        let is_bootstrapping = self.is_bootstrapping();
+        // One that the bootstrap server has started may fail, and is not tried again.
+        let is_asked = self.is_bootstrapping() && !self.is_configured_by_server();
         let mut happened = false;
         let mut index = 0;
         while let Some(server) = self.servers.get_mut(index) {
@@ -1460,7 +1528,7 @@ impl<R: Random + Clone> Endpoint<R> {
                 crate::Event::Executed(Path::Resource(SERVER, _, BOOTSTRAP_TRIGGER)) => {
                     server.triggers.note(now);
                     // The one that is under way will do.
-                    server.is_asking |= !is_bootstrapping;
+                    server.is_asking |= !is_asked;
                 }
                 _ => {}
             }
@@ -1531,17 +1599,12 @@ impl<R: Random + Clone> Endpoint<R> {
             && let Some(mut event) = configuring.bootstrap.poll_event()
         {
             happened = true;
-            if let bootstrap::Event::Started = event
-                && !configuring.is_requested
-            {
-                // The bootstrap server has started it.
+            if let bootstrap::Event::Started = event {
+                configuring.is_by_server = configuring.bootstrap.is_by_server();
                 configuring.until = None;
-                configuring.is_own = false;
-                for server in &mut self.servers {
-                    server.has_asked = mem::take(&mut server.is_asking);
-                }
             }
             if let bootstrap::Event::Failed { failure, retry_at } = &mut event {
+                let was_by_server = mem::take(&mut configuring.is_by_server);
                 // The application has ended it while it was being stored.
                 *retry_at = retry_at.filter(|_| self.is_started);
                 let is_there = !matches!(
@@ -1549,17 +1612,23 @@ impl<R: Random + Clone> Endpoint<R> {
                     bootstrap::Failure::TimedOut | bootstrap::Failure::Disconnected
                 );
                 if retry_at.is_some() {
-                    if mem::take(&mut configuring.connected) {
+                    // The one that goes on is what the application wants.
+                    self.is_wanted = false;
+                    // By this connection the server knows a device that it has started with.
+                    let is_known = was_by_server && is_there;
+                    if !is_known && mem::take(&mut configuring.connected) {
                         // The server may have another address by now.
                         self.closing.push_back(configuring.peer);
                         self.listening.wait(now);
                     }
                 } else if self.is_started && configuring.goes_on() && is_there {
                     // That server knows the device by this connection.
-                    configuring.is_requested = false;
-                    self.has_bootstrapped(now);
+                    if !was_by_server {
+                        self.has_bootstrapped(now);
+                    }
+                    self.forget_asked();
                 } else {
-                    if !self.is_bootstrapping() {
+                    if !was_by_server && !self.is_bootstrapping() {
                         self.has_bootstrapped(now);
                     }
                     self.end_bootstrap(now);
@@ -1683,6 +1752,11 @@ impl Peer {
             event,
         })
     }
+}
+
+/// Whether this is a request, by the class of its code (RFC 7252, section 3).
+fn is_request(datagram: &[u8]) -> bool {
+    datagram.get(1).is_some_and(|code| (1..0x20).contains(code))
 }
 
 /// What a server gets to that the device is done with.

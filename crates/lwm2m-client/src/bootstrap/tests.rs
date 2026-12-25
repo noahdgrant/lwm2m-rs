@@ -506,12 +506,55 @@ fn a_bootstrap_that_the_server_started_and_that_fails_is_not_asked_for() {
     assert_eq!(setup.event(), failed(Failure::Unfinished));
     assert_eq!(setup.server, Server::default());
 
+    // Not before as much time is over as it took.
+    setup.now += lifetime - Duration::from_millis(1);
+    assert_eq!(setup.delete("/"), ResponseType::ServiceUnavailable);
+    setup.now += Duration::from_millis(1);
     assert_eq!(setup.delete("/"), ResponseType::Deleted);
     assert_eq!(setup.event(), Event::Started);
     setup.call(|bootstrap, _, now| bootstrap.disconnected(now));
     assert_eq!(setup.event(), failed(Failure::Disconnected));
     setup.at(setup.now + 10 * lifetime);
     assert_eq!(setup.bootstrap.poll_transmit(setup.now), None);
+}
+
+#[test]
+fn bootstraps_that_the_server_starts_and_does_not_finish_come_to_an_end() {
+    let mut setup = Setup::new();
+    setup.call(|it, objects, _| it.listen(objects)).unwrap();
+    let lifetime = Config::default().transfers.exchange.exchange_lifetime();
+    let mut waits = Vec::new();
+    for _ in 0..9 {
+        // It sends something all the time.
+        let began_at = setup.now;
+        assert_eq!(setup.delete("/"), ResponseType::Deleted);
+        assert_eq!(setup.event(), Event::Started);
+        while setup.bootstrap.is_active() {
+            let next = setup.now + Duration::from_secs(100);
+            let due = setup.bootstrap.poll_timeout().unwrap();
+            setup.at(next.min(due));
+            if setup.bootstrap.is_active() && setup.now == next {
+                assert_eq!(setup.delete("/"), ResponseType::Deleted);
+            }
+        }
+        assert_eq!(setup.now, began_at + 2 * lifetime);
+        assert!(matches!(setup.event(), Event::Failed { .. }));
+        let ended_at = setup.now;
+        while setup.finish() == ResponseType::ServiceUnavailable {
+            setup.now += Duration::from_secs(1);
+        }
+        waits.push((setup.now - ended_at).as_secs());
+    }
+    assert_eq!(waits, [494, 494, 494, 494, 960, 1920, 3600, 3600, 3600]);
+
+    // One that finishes makes up for them.
+    assert_eq!(setup.delete("/"), ResponseType::Deleted);
+    setup.write_server(1, 101);
+    setup.now += Duration::from_secs(10);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    assert_eq!(setup.delete("/"), ResponseType::ServiceUnavailable);
+    setup.now += Duration::from_secs(10);
+    assert_eq!(setup.delete("/"), ResponseType::Deleted);
 }
 
 #[test]
@@ -532,7 +575,14 @@ fn the_bootstrap_server_can_be_first_while_the_device_waits_to_ask() {
         retry_at: Some(at),
     };
     assert_eq!(setup.event(), failed);
+    setup.at(at);
+    assert_eq!(queries(&setup.sent())[0], "ep=dev");
 
+    let mut account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    account.hold_off = Some(20);
+    let mut setup = Setup::with(Config::default(), account);
+    setup.call(|it, objects, _| it.listen(objects)).unwrap();
+    setup.start().unwrap();
     assert_eq!(setup.delete("/"), ResponseType::Deleted);
     setup.write_server(1, 101);
     assert_eq!(setup.finish(), ResponseType::Changed);

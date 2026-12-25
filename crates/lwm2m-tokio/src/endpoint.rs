@@ -437,6 +437,7 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                         Some(_) => {}
                         None => self.connect(peer),
                     },
+                    other => debug_assert!(false, "{other:?} is not known here"),
                 }
             }
             if !self.endpoint.is_active() {

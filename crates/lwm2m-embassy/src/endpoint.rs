@@ -254,6 +254,7 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
                         None => self.connect(peer, stack, lines, address),
                     }
                 }
+                _ => debug_assert!(false, "the endpoint wants what is not known here"),
             }
         }
     }

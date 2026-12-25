@@ -56,6 +56,7 @@ pub const TARGET: Target = Target {
         "bootstraps triggered",
         "bootstraps for the application",
         "bootstraps that the bootstrap server starts",
+        "started by the bootstrap server and failed",
         "bootstraps finished",
         "stored later",
         "started while it was stored",
@@ -244,6 +245,10 @@ struct Sim {
     bootstrap: Option<Cause>,
     /// The servers that have triggered one that has not begun, and the one that is under way.
     asking: BTreeSet<u16>,
+    /// Whether the bootstrap server configures the device without having been asked.
+    by_server: bool,
+    /// Whether the application wants a bootstrap if that fails.
+    is_wanted: bool,
     asked: BTreeSet<u16>,
     is_asked: bool,
     /// Whether the account of the bootstrap server has been changed to one that has it wait, so
@@ -492,6 +497,8 @@ fn run(case: &mut Case) {
         triggered: BTreeMap::new(),
         bootstrap: None,
         asking: BTreeSet::new(),
+        by_server: false,
+        is_wanted: false,
         asked: BTreeSet::new(),
         is_asked: false,
         is_blind: false,
@@ -659,6 +666,7 @@ impl Sim {
     /// Has the application do something that may bootstrap.
     fn ask(&mut self, case: &mut Case, act: impl FnOnce(&mut Self) -> bool) {
         self.is_asked = self.bootstrap.is_none();
+        self.is_wanted = self.by_server;
         self.is_stopped &= !act(self);
         self.settle(case);
         self.is_asked = false;
@@ -683,6 +691,10 @@ impl Sim {
             self.bootstrap_ended();
         }
         self.asking.clear();
+        self.is_wanted = false;
+        if self.storing.is_none() {
+            self.by_server = false;
+        }
         // The application may have changed the accounts.
         self.not_before.clear();
     }
@@ -705,6 +717,10 @@ impl Sim {
         assert_eq!(servers, storing.servers, "they have what was stored");
         let mut accounts = objects.0.accounts.values();
         self.is_blind |= accounts.any(|account| account.is_bootstrap && account.hold_off.is_some());
+        if std::mem::take(&mut self.by_server) {
+            self.asked.append(&mut self.asking);
+            self.is_wanted = false;
+        }
         self.bootstrap_ended();
         self.configured(&storing.changes, &storing.servers);
     }
@@ -1010,15 +1026,21 @@ impl Sim {
                         self.store(case);
                     }
                 }
-                bootstrap::Event::Failed { retry_at: None, .. } => {
-                    case.count("bootstraps failed");
-                    self.bootstrap_ended();
+                bootstrap::Event::Failed { retry_at, .. } => {
+                    let by_server = std::mem::take(&mut self.by_server);
+                    if by_server {
+                        case.count("started by the bootstrap server and failed");
+                        // The device's own goes on, which is what the application wants.
+                        self.is_wanted &= retry_at.is_none();
+                    } else if retry_at.is_none() {
+                        case.count("bootstraps failed");
+                        self.bootstrap_ended();
+                    }
                 }
                 bootstrap::Event::Started if self.bootstrap.is_none() => {
                     assert!(self.config.listen, "nobody has asked for it");
                     case.count("bootstraps that the bootstrap server starts");
-                    self.bootstrap = Some(Cause::Server);
-                    self.asked = std::mem::take(&mut self.asking);
+                    self.by_server = true;
                 }
                 bootstrap::Event::Inconsistent(Inconsistency::TooManyServers) => {
                     case.count("too many servers");
@@ -1091,6 +1113,7 @@ impl Sim {
                 return;
             }
             Transmit::Datagram(peer, datagram) => (peer, datagram),
+            other => panic!("{other:?}"),
         };
         let index = self.peers.iter().position(|known| *known == peer);
         let index = index.unwrap_or_else(|| {
@@ -1151,7 +1174,7 @@ impl Sim {
 
     /// Never two bootstraps closer than the limit.
     fn bootstrap_began(&mut self, case: &mut Case) {
-        let cause = if self.is_asked {
+        let cause = if self.is_asked || std::mem::take(&mut self.is_wanted) {
             Cause::Application
         } else if self.asking.is_empty() {
             Cause::Device

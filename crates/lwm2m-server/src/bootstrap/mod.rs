@@ -499,12 +499,20 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
     /// of it. An error says that nothing was sent, and there is no event then.
     ///
     /// How the application knows where the client is, and that it is ready, is left open by the
-    /// specification. `address` has to be the one that the client's answers come from. Over a secure
-    /// transport there has to be a session with the client already, as nothing here makes one.
+    /// specification. Take the address only from a source you trust: whoever chooses it has this
+    /// server send there, and learns from the events whether somebody answers. Over plain `coap`
+    /// whoever answers there gets the whole configuration, with its keys, so give none over it.
+    ///
+    /// `address` has to be the one that the client's answers come from. Over a secure transport there has to be a session with the client already, as nothing here makes one.
     ///
     /// A client that does not answer costs what one message and its repetitions do. After about a
     /// minute and a half by default there is an [`Event::Failed`] with [`RequestError::TimedOut`],
     /// and until then it counts for [`Config::max_sessions`].
+    ///
+    /// The client may still have the changes of a start that has failed here, for up to
+    /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime), and goes on with them.
+    /// So have the configuration begin with a delete of `/`, or wait for that long. A client of this
+    /// project may also answer 5.03 (Service Unavailable) for a while after one that has failed.
     ///
     /// Most clients do not take this, and refuse the first request. From LwM2M 1.1 on it is no
     /// longer in the specification: there a server that the client is registered with executes its

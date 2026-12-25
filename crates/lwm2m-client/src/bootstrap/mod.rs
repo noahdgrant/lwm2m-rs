@@ -90,6 +90,11 @@ const TOKEN_LENGTH: usize = 8;
 /// 32-bit device and has room for 11.
 const INSTANCE_SIZE: usize = 128;
 
+/// How long the bootstrap server has to wait after the first one that it started has failed, and the
+/// most that it does.
+const START_PAUSE: Duration = Duration::from_secs(60);
+const LONGEST_START_PAUSE: Duration = Duration::from_secs(60 * 60);
+
 /// What a value is counted as, besides its text or bytes.
 const VALUE_SIZE: usize = 32;
 
@@ -368,8 +373,34 @@ enum State {
 /// Who has started the bootstrap that is under way.
 enum Origin {
     Device,
-    /// The bootstrap server. The device would have sent a Bootstrap-Request at this time, if any.
-    Server(Option<Duration>),
+    /// The bootstrap server.
+    Server {
+        began_at: Duration,
+        /// When the device would have sent a Bootstrap-Request, if it was going to.
+        waited_until: Option<Duration>,
+    },
+}
+
+/// When the bootstrap server may start the next one.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Starts {
+    from: Duration,
+    /// How long the next one that fails has the one after it wait at least.
+    pause: Duration,
+}
+
+impl Starts {
+    fn ended(&mut self, has_failed: bool, began_at: Duration, now: Duration) {
+        let lasted = now.saturating_sub(began_at);
+        let mut pause = Duration::ZERO;
+        if has_failed {
+            pause = self.pause.max(START_PAUSE);
+            self.pause = pause.saturating_mul(2).min(LONGEST_START_PAUSE);
+        } else {
+            self.pause = Duration::ZERO;
+        }
+        self.from = now.saturating_add(pause.max(lasted));
+    }
 }
 
 struct Pending {
@@ -419,6 +450,7 @@ pub struct Bootstrap<R> {
     /// Whether the bootstrap server may start.
     listens: bool,
     origin: Origin,
+    starts: Starts,
 }
 
 impl<R: Random> Bootstrap<R> {
@@ -442,6 +474,7 @@ impl<R: Random> Bootstrap<R> {
             store_first: false,
             listens: false,
             origin: Origin::Device,
+            starts: Starts::default(),
         })
     }
 
@@ -484,7 +517,7 @@ impl<R: Random> Bootstrap<R> {
             let response = dispatch::response(ResponseType::Changed);
             respond(&mut self.transfers, request, response);
         }
-        self.state = State::Idle;
+        self.succeeded(now);
         Ok(())
     }
 
@@ -538,6 +571,18 @@ impl<R: Random> Bootstrap<R> {
     /// Such a bootstrap goes as any other, with the same events and limits. It begins with the first
     /// request that the device does. When it fails the device does not ask for another by itself, but
     /// for the Bootstrap-Request that it was going to send.
+    ///
+    /// Without DTLS anyone who can forge the server's address can start one. So that this does not go
+    /// on for ever, it fails after twice the
+    /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime) at most, about 8
+    /// minutes by default, whatever the server still sends. The next one has to wait for as long as
+    /// the last one took, and after one that failed for at least a minute, which doubles with each up
+    /// to an hour. Until then the server gets a 5.03 (Service Unavailable).
+    ///
+    /// The device has to ignore its other servers meanwhile (LwM2M 1.0.2, sections 5.4 and 5.5). An
+    /// [`Endpoint`](crate::endpoint::Endpoint) does. An application with a
+    /// [`Client`](crate::Client) for each does not give it their requests between
+    /// [`Event::Started`] and the end of the bootstrap.
     pub fn listen(&mut self, objects: &mut dyn Objects) -> Result<(), NoAccount> {
         let account = first_account(objects).ok_or(NoAccount)?;
         if !self.is_active() {
@@ -545,6 +590,32 @@ impl<R: Random> Bootstrap<R> {
         }
         self.listens = true;
         Ok(())
+    }
+
+    /// Whether the bootstrap server has started what is under way.
+    pub(crate) fn is_by_server(&self) -> bool {
+        matches!(self.origin, Origin::Server { .. })
+    }
+
+    /// Whether the one that the device has begun goes on if what the bootstrap server has started
+    /// fails.
+    pub(crate) fn has_own_waiting(&self) -> bool {
+        matches!(
+            self.origin,
+            Origin::Server {
+                waited_until: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// When the bootstrap server may start, for another bootstrap that takes the place of this one.
+    pub(crate) fn starts(&self) -> Starts {
+        self.starts
+    }
+
+    pub(crate) fn set_starts(&mut self, starts: Starts) {
+        self.starts = starts;
     }
 
     /// The instance of the Security object that is about the bootstrap server.
@@ -679,10 +750,23 @@ impl<R: Random> Bootstrap<R> {
                 let delay = self.attempts.failed(&self.config.retry);
                 delay.map(|delay| now.saturating_add(delay))
             }
-            Origin::Server(waited_until) => waited_until.map(|at| at.max(now)),
+            Origin::Server {
+                began_at,
+                waited_until,
+            } => {
+                self.starts.ended(true, began_at, now);
+                waited_until.map(|at| at.max(now))
+            }
         };
         self.state = retry_at.map_or(State::Idle, State::Waiting);
         self.events.push_back(Event::Failed { failure, retry_at });
+    }
+
+    fn succeeded(&mut self, now: Duration) {
+        if let Origin::Server { began_at, .. } = mem::replace(&mut self.origin, Origin::Device) {
+            self.starts.ended(false, began_at, now);
+        }
+        self.state = State::Idle;
     }
 
     fn handle_transfers(&mut self, objects: &mut dyn Objects, now: Duration) {
@@ -759,12 +843,18 @@ impl<R: Random> Bootstrap<R> {
         if !self.listens || first_account(objects) != Some(self.account) {
             return unauthorized;
         }
+        if now < self.starts.from {
+            return dispatch::response(ResponseType::ServiceUnavailable);
+        }
         let mut session = self.session();
         let Answer::Done(response) = session.handle(request, objects) else {
             return unauthorized;
         };
         if status(response.header.code) < StatusCode::BAD_REQUEST {
-            let origin = Origin::Server(self.waits_until());
+            let origin = Origin::Server {
+                began_at: now,
+                waited_until: self.waits_until(),
+            };
             self.begin(session, origin, now);
         }
         response
@@ -777,7 +867,12 @@ impl<R: Random> Bootstrap<R> {
     }
 
     fn handle_request(&mut self, request: &Packet, objects: &mut dyn Objects, now: Duration) {
-        let unfinished_at = self.unfinished_at(now);
+        let mut unfinished_at = self.unfinished_at(now);
+        if let Origin::Server { began_at, .. } = self.origin {
+            // A second start, after one that the server gave up on, has enough time too.
+            let lifetime = self.config.transfers.exchange.exchange_lifetime();
+            unfinished_at = unfinished_at.min(began_at.saturating_add(lifetime.saturating_mul(2)));
+        }
         let response = match &mut self.state {
             State::Configuring(session, until) => {
                 *until = unfinished_at;
@@ -799,7 +894,7 @@ impl<R: Random> Bootstrap<R> {
                             self.state = State::Storing(Some(request.clone()));
                             return;
                         }
-                        self.state = State::Idle;
+                        self.succeeded(now);
                         dispatch::response(ResponseType::Changed)
                     }
                     Answer::Finished(Err(inconsistency)) => {
