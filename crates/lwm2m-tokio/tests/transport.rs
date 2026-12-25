@@ -1,0 +1,301 @@
+//! The drivers over transports that fail, with time that passes only when nothing else happens.
+
+use std::{collections::VecDeque, io, sync::Mutex, time::Duration};
+
+use lwm2m_client::{Event as Said, Failure};
+use lwm2m_core::{
+    coap::{
+        CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
+    },
+    registration::Register,
+};
+use lwm2m_server::{Config, Event};
+use lwm2m_tokio::{
+    Client, ClientError, ClientEvent, Connection, Connector, Server, ServerTransport,
+};
+use tokio::{
+    sync::{broadcast, mpsc},
+    time::{Instant, timeout},
+};
+
+/// A connection the test has the other end of.
+struct Pipe {
+    sent: mpsc::UnboundedSender<Vec<u8>>,
+    received: mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+struct ServerEnd {
+    sent: mpsc::UnboundedReceiver<Vec<u8>>,
+    received: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+fn pipe() -> (Pipe, ServerEnd) {
+    let (sent, from_client) = mpsc::unbounded_channel();
+    let (to_client, received) = mpsc::unbounded_channel();
+    let end = ServerEnd {
+        sent: from_client,
+        received: to_client,
+    };
+    (Pipe { sent, received }, end)
+}
+
+impl Connection for Pipe {
+    async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let datagram = self.received.recv().await;
+        let datagram = datagram.ok_or(io::ErrorKind::ConnectionAborted)?;
+        buffer[..datagram.len()].copy_from_slice(&datagram);
+        Ok(datagram.len())
+    }
+
+    async fn send(&mut self, datagram: &[u8]) -> io::Result<()> {
+        let sent = self.sent.send(datagram.to_vec());
+        sent.map_err(|_| io::ErrorKind::ConnectionAborted.into())
+    }
+}
+
+impl ServerEnd {
+    /// Accepts the next Register.
+    async fn accept(&mut self) {
+        let request = self.sent.recv().await.unwrap();
+        let request = Packet::from_bytes(&request).unwrap();
+        assert_eq!(
+            request.header.code,
+            MessageClass::Request(RequestType::Post)
+        );
+        let mut created = Packet::new();
+        created.header.set_type(MessageType::Acknowledgement);
+        created.header.code = MessageClass::Response(ResponseType::Created);
+        created.header.message_id = request.header.message_id;
+        created.set_token(request.get_token().to_vec());
+        created.add_option(CoapOption::LocationPath, b"rd".to_vec());
+        self.received.send(created.to_bytes().unwrap()).unwrap();
+    }
+}
+
+/// Makes these connections, and fails when there is none left.
+struct Script(Mutex<VecDeque<Option<Pipe>>>);
+
+impl Connector for Script {
+    type Connection = Pipe;
+
+    async fn connect(&self) -> io::Result<Pipe> {
+        let next = self.0.lock().unwrap().pop_front().flatten();
+        next.ok_or(io::ErrorKind::HostUnreachable.into())
+    }
+}
+
+async fn start(
+    connections: impl IntoIterator<Item = Option<Pipe>>,
+) -> (Client, broadcast::Receiver<ClientEvent>) {
+    let script = Script(Mutex::new(connections.into_iter().collect()));
+    let objects = "</1/0>,</3/0>".parse().unwrap();
+    let (client, driver) = Client::new(script, Register::new("device", 300), objects).unwrap();
+    let events = client.events().unwrap();
+    tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    (client, events)
+}
+
+async fn wait_for(
+    events: &mut broadcast::Receiver<ClientEvent>,
+    wanted: impl Fn(&ClientEvent) -> bool,
+) {
+    while !wanted(&events.recv().await.unwrap()) {}
+}
+
+fn is_registered(event: &ClientEvent) -> bool {
+    matches!(event, ClientEvent::Client(Said::Registered))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_cannot_connect_tries_for_ever_with_pauses() {
+    const FAILURES: u32 = 100;
+    let (pipe, mut server) = pipe();
+    let start_time = Instant::now();
+    let connections = (0..FAILURES).map(|_| None).chain([Some(pipe)]);
+    let (_client, mut events) = start(connections).await;
+    for _ in 0..FAILURES {
+        wait_for(&mut events, |event| {
+            matches!(event, ClientEvent::Disconnected(_))
+        })
+        .await;
+    }
+    // 5 for each Register, with the waits between them of the retry timer.
+    assert!(start_time.elapsed() > Duration::from_secs(60 * 60));
+    server.accept().await;
+    wait_for(&mut events, is_registered).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_whose_connection_ends_registers_again_at_once() {
+    let ((first, mut server), (second, mut next_server)) = (pipe(), pipe());
+    let (_client, mut events) = start([Some(first), Some(second)]).await;
+    server.accept().await;
+    wait_for(&mut events, is_registered).await;
+
+    let lost_at = Instant::now();
+    drop(server);
+    next_server.accept().await;
+    wait_for(&mut events, is_registered).await;
+    assert!(lost_at.elapsed() < Duration::from_secs(1));
+}
+
+/// Makes connections that end once something was sent.
+struct Refusing;
+
+struct Refused {
+    sent: bool,
+}
+
+impl Connector for Refusing {
+    type Connection = Refused;
+
+    async fn connect(&self) -> io::Result<Refused> {
+        Ok(Refused { sent: false })
+    }
+}
+
+impl Connection for Refused {
+    async fn receive(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        if self.sent {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        std::future::pending().await
+    }
+
+    async fn send(&mut self, _: &[u8]) -> io::Result<()> {
+        self.sent = true;
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_ends_each_connection_is_tried_less_and_less_often() {
+    let objects = "</1/0>,</3/0>".parse().unwrap();
+    let parameters = Register::new("device", 300);
+    let (client, driver) = Client::new(Refusing, parameters, objects).unwrap();
+    let mut events = client.events().unwrap();
+    tokio::spawn(driver.run());
+    client.register().await.unwrap();
+
+    let (mut connections, mut failures) = (0, 0);
+    let hour = tokio::time::sleep(Duration::from_secs(60 * 60));
+    tokio::pin!(hour);
+    loop {
+        tokio::select! {
+            () = &mut hour => break,
+            event = events.recv() => match event.unwrap() {
+                ClientEvent::Disconnected(_) => connections += 1,
+                ClientEvent::Client(Said::RegisterFailed { failure, .. }) => {
+                    assert_eq!(failure, Failure::Disconnected);
+                    failures += 1;
+                }
+                event => panic!("{event:?}"),
+            },
+        }
+    }
+    // At 0, 1, 3, 7, 15, 30, 31, 33, 37 and 45 minutes, and again from 60.
+    assert!((10..=11).contains(&failures), "{failures} failures");
+    assert_eq!(connections, failures);
+
+    client.register().await.unwrap();
+    let ended = timeout(Duration::from_secs(93), client.deregister()).await;
+    assert!(ended.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn deregistering_ends_when_the_connection_does() {
+    let (first, mut server) = pipe();
+    let (client, mut events) = start([Some(first)]).await;
+    server.accept().await;
+    wait_for(&mut events, is_registered).await;
+    let ending = async {
+        server.sent.recv().await.unwrap();
+        drop(server);
+    };
+    let (result, ()) = tokio::join!(client.deregister(), ending);
+    let failed = ClientError::Deregister(Failure::Disconnected);
+    assert_eq!(result, Err(failed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_gets_no_answer_makes_a_new_connection() {
+    let ((silent, _first), (second, mut server)) = (pipe(), pipe());
+    let (client, mut events) = start([Some(silent), Some(second)]).await;
+    let failed_at = Instant::now() + Duration::from_secs(93);
+    wait_for(&mut events, |event| match event {
+        ClientEvent::Client(Said::RegisterFailed { failure, retry_at }) => {
+            assert_eq!(*failure, Failure::TimedOut);
+            assert!(client.instant(retry_at.unwrap()) <= failed_at + Duration::from_secs(61));
+            true
+        }
+        _ => false,
+    })
+    .await;
+    server.accept().await;
+    wait_for(&mut events, is_registered).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_is_sent_before_the_lifetime_ends() {
+    let (pipe, mut server) = pipe();
+    let (_client, mut events) = start([Some(pipe)]).await;
+    server.accept().await;
+    wait_for(&mut events, is_registered).await;
+    let update = timeout(Duration::from_secs(300), server.sent.recv()).await;
+    assert!(update.unwrap().is_some());
+}
+
+/// Fails to receive this many times, then receives a Register, then nothing.
+struct Failing {
+    errors: u32,
+    register: Option<Vec<u8>>,
+}
+
+impl ServerTransport for Failing {
+    type Peer = u8;
+
+    async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<(usize, u8)> {
+        if self.errors > 0 {
+            self.errors -= 1;
+            return Err(io::ErrorKind::ConnectionReset.into());
+        }
+        let Some(register) = self.register.take() else {
+            return std::future::pending().await;
+        };
+        buffer[..register.len()].copy_from_slice(&register);
+        Ok((register.len(), 1))
+    }
+
+    async fn send(&mut self, _: &u8, _: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::HostUnreachable.into())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn errors_of_the_transport_do_not_stop_the_server() {
+    let mut register = Packet::new();
+    register.header.set_type(MessageType::Confirmable);
+    register.header.code = MessageClass::Request(RequestType::Post);
+    register.add_option(CoapOption::UriPath, b"rd".to_vec());
+    let parameters = Register::new("device", 60);
+    parameters.write(&mut register).unwrap();
+    register.set_content_format(ContentFormat::ApplicationLinkFormat);
+    register.payload = b"</1/0>,</3/0>".to_vec();
+    let transport = Failing {
+        errors: 100,
+        register: Some(register.to_bytes().unwrap()),
+    };
+
+    let start_time = Instant::now();
+    let (server, driver) = Server::new(transport, Config::default());
+    let mut events = server.events().unwrap();
+    tokio::spawn(driver.run());
+    let event = events.recv().await.unwrap();
+    assert!(matches!(event, Event::Registered { .. }));
+    // It does not spin on an error that stays.
+    assert!(start_time.elapsed() > Duration::from_secs(5));
+
+    let event = events.recv().await.unwrap();
+    assert!(matches!(event, Event::Expired(device) if device.address == 1));
+}

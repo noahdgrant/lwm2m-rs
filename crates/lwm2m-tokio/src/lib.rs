@@ -1,1 +1,49 @@
-//! Runs the LwM2M client and server on Tokio: the sockets and the timers.
+//! Runs the LwM2M client and server on Tokio: the sockets, the timers and the randomness.
+//!
+//! [`Client`] and [`Server`] are handles, cheap to clone. Each comes with a driver, which has the
+//! connection and the state machine, and does the work while its `run` is polled. It is a future
+//! and not a task that is already running, so that the application picks where it runs, sees when
+//! it ends, and can ask for the events before the first can happen.
+//!
+//! ```no_run
+//! use lwm2m_core::registration::Register;
+//! use lwm2m_tokio::{Client, UdpConnector};
+//!
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let (client, driver) = Client::new(
+//!     UdpConnector::new("leshan.example.com:5683")?,
+//!     Register::new("my-device", 300),
+//!     "</1/0>,</3/0>".parse()?,
+//! )?;
+//! let mut events = client.events()?;
+//! tokio::spawn(driver.run());
+//!
+//! client.register().await?;
+//! println!("{:?}", events.recv().await?);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Limits
+//!
+//! - A driver never waits for the application. Events go to each receiver of a
+//!   [`broadcast`](tokio::sync::broadcast) channel, and a receiver that falls more than
+//!   [`EVENT_CAPACITY`] behind loses the oldest: its next `recv` says how many
+//!   ([`Lagged`](tokio::sync::broadcast::error::RecvError::Lagged)), and the handle's methods say
+//!   how things are now.
+//! - A handle's methods wait while many others are being served. Dropping such a future is fine at
+//!   any time. What it asked for may still be done.
+//! - The driver ends once every handle is dropped. Then, or when the driver is dropped, the
+//!   events end after those already there, and what still waits for an answer gets [`Closed`].
+
+mod client;
+mod runtime;
+mod server;
+mod transport;
+mod udp;
+
+pub use client::{Client, ClientDriver, ClientError, ClientEvent, default_client_config};
+pub use runtime::{Closed, EVENT_CAPACITY};
+pub use server::{Server, ServerDriver};
+pub use transport::{Connection, Connector, ServerTransport};
+pub use udp::{InvalidServer, UdpConnection, UdpConnector, UdpPeer, UdpServer};

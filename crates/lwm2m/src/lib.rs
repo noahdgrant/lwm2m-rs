@@ -2,6 +2,9 @@
 //!
 //! This crate re-exports the others, each behind a feature of the same name. For a
 //! microcontroller, turn the default features off and `client` on.
+//!
+//! With an operating system, start from `tokio`: its `Client` and `Server` have the sockets and
+//! the timers, and take their parameters from the other modules.
 
 #![no_std]
 

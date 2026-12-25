@@ -126,6 +126,8 @@ pub enum Failure {
     Location,
     /// The lifetime ended before an Update was sent.
     Expired,
+    /// The connection to the server ended.
+    Disconnected,
     /// The message could not be sent.
     NotSent(SendError),
 }
@@ -171,13 +173,18 @@ enum State {
     Retrying(Duration),
     /// A Register is pending.
     Registering {
-        /// Whether to deregister once it is answered.
-        leaving: bool,
+        /// Whether to deregister once it is answered, and until when to try that.
+        leaving: Option<Duration>,
     },
     /// Registered. An Update may be pending.
     Registered(Registered),
-    /// A De-register of the registration at this location is pending.
-    Deregistering(Vec<Vec<u8>>),
+    /// A De-register is pending.
+    Deregistering {
+        /// Of the registration at this location.
+        location: Vec<Vec<u8>>,
+        /// When to give up on it.
+        until: Duration,
+    },
 }
 
 struct Registered {
@@ -279,7 +286,31 @@ impl<R: Random> Client<R> {
         self.drop_pending();
         self.attempt = 1;
         self.sequence = 1;
-        self.send_register(false, now);
+        self.send_register(None, now);
+    }
+
+    /// Tells the client that its connection to the server has ended, before there is a new one:
+    /// call [`reconnected`](Self::reconnected) then.
+    ///
+    /// What waits for an answer fails with [`Failure::Disconnected`]. A Register counts as an
+    /// attempt, so a server that ends each connection is tried less and less often. A client that
+    /// was registered has to register again on the next connection, and does so now. As in
+    /// [`reconnected`](Self::reconnected), messages of the old connection are dropped.
+    pub fn disconnected(&mut self, now: Duration) {
+        self.drop_connection();
+        match &self.state {
+            State::Idle | State::Retrying(_) => {}
+            State::Registering { leaving } => {
+                let leaving = leaving.is_some();
+                self.register_failed(Failure::Disconnected, leaving, now);
+            }
+            State::Registered(_) => self.registration_lost(Failure::Disconnected, now),
+            State::Deregistering { .. } => {
+                self.state = State::Idle;
+                let failed = Event::DeregisterFailed(Failure::Disconnected);
+                self.events.push_back(failed);
+            }
+        }
     }
 
     /// Tells the client that its connection to the server is a new one: there is a new security
@@ -294,11 +325,7 @@ impl<R: Random> Client<R> {
     /// sent yet are dropped, as are the server's requests: there is no event for one not yet
     /// polled, and answering one does nothing.
     pub fn reconnected(&mut self, now: Duration) {
-        self.exchanges = new_exchanges(self.exchange_params, &mut self.random);
-        self.connection = self.connection.wrapping_add(1);
-        self.pending = None;
-        self.events
-            .retain(|event| !matches!(event, Event::Request(_)));
+        self.drop_connection();
         match &mut self.state {
             State::Idle | State::Retrying(_) => {}
             State::Registering { leaving } => {
@@ -306,9 +333,9 @@ impl<R: Random> Client<R> {
                 self.send_register(leaving, now);
             }
             State::Registered(_) => self.register(now),
-            State::Deregistering(location) => {
-                let location = mem::take(location);
-                self.send_deregister(location, now);
+            State::Deregistering { location, until } => {
+                let (location, until) = (mem::take(location), *until);
+                self.send_deregister(location, until, now);
             }
         }
     }
@@ -343,21 +370,26 @@ impl<R: Random> Client<R> {
     }
 
     /// Ends the registration. [`Event::Deregistered`] or [`Event::DeregisterFailed`] says when
-    /// that is done, also when there was none. A [`register`](Self::register) before then calls
+    /// that is done, also when there was none. If the server does not answer, that is at most
+    /// [`max_transmit_wait`](exchange::Params::max_transmit_wait) from now, whatever happens to
+    /// the connection. A [`register`](Self::register) before then calls
     /// it off, and there is neither.
     pub fn deregister(&mut self, now: Duration) {
+        let until = now.saturating_add(self.patience);
         match &mut self.state {
             State::Idle | State::Retrying(_) => {
                 self.state = State::Idle;
                 self.events.push_back(Event::Deregistered);
             }
-            State::Registering { leaving } => *leaving = true,
+            State::Registering { leaving } => {
+                leaving.get_or_insert(until);
+            }
             State::Registered(registered) => {
                 let location = mem::take(&mut registered.location);
                 self.drop_pending();
-                self.send_deregister(location, now);
+                self.send_deregister(location, until, now);
             }
-            State::Deregistering(_) => {}
+            State::Deregistering { .. } => {}
         }
     }
 
@@ -403,8 +435,14 @@ impl<R: Random> Client<R> {
         {
             self.finish(pending, Err(Failure::TimedOut), now);
         }
+        if self.leave_by().is_some_and(|at| at <= now) {
+            self.drop_pending();
+            self.state = State::Idle;
+            let failed = Event::DeregisterFailed(Failure::TimedOut);
+            self.events.push_back(failed);
+        }
         if matches!(self.state, State::Retrying(at) if at <= now) {
-            self.send_register(false, now);
+            self.send_register(None, now);
         }
         self.update_if_needed(now);
     }
@@ -417,7 +455,10 @@ impl<R: Random> Client<R> {
             (None, State::Registered(registered)) => registered.due.map(|(update_at, _)| update_at),
             (None, _) => None,
         };
-        own.into_iter().chain(self.exchanges.poll_timeout()).min()
+        [own, self.leave_by(), self.exchanges.poll_timeout()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// The next datagram to send now.
@@ -473,7 +514,7 @@ impl<R: Random> Client<R> {
     /// 1.1, section 6.3). One that overtook the answer is sent again.
     fn handle_request(&mut self, request: &Packet) {
         match self.state {
-            State::Registered(_) | State::Deregistering(_) => {
+            State::Registered(_) | State::Deregistering { .. } => {
                 self.events.push_back(Event::Request(Request {
                     packet: request.clone(),
                     connection: self.connection,
@@ -499,8 +540,10 @@ impl<R: Random> Client<R> {
             State::Registering { leaving } => {
                 let leaving = *leaving;
                 match expect(ResponseType::Created).and_then(location) {
-                    Ok(location) if leaving => self.send_deregister(location, now),
                     Ok(location) => {
+                        if let Some(until) = leaving {
+                            return self.send_deregister(location, until, now);
+                        }
                         self.state = State::Registered(Registered {
                             location,
                             due: due(&pending, self.patience, now),
@@ -509,7 +552,7 @@ impl<R: Random> Client<R> {
                         });
                         self.events.push_back(Event::Registered);
                     }
-                    Err(failure) => self.register_failed(failure, leaving, now),
+                    Err(failure) => self.register_failed(failure, leaving.is_some(), now),
                 }
             }
             State::Registered(registered) => match expect(ResponseType::Changed) {
@@ -520,7 +563,7 @@ impl<R: Random> Client<R> {
                 }
                 Err(failure) => self.registration_lost(failure, now),
             },
-            State::Deregistering(_) => {
+            State::Deregistering { .. } => {
                 self.state = State::Idle;
                 self.events.push_back(match expect(ResponseType::Deleted) {
                     // The server has no registration to end.
@@ -593,7 +636,7 @@ impl<R: Random> Client<R> {
         }
     }
 
-    fn send_register(&mut self, leaving: bool, now: Duration) {
+    fn send_register(&mut self, leaving: Option<Duration>, now: Duration) {
         self.state = State::Registering { leaving };
         let sent = match self.wanted.register_request() {
             Ok(request) => self.send(request, now),
@@ -601,13 +644,13 @@ impl<R: Random> Client<R> {
             Err(_) => Err(SendError::Kind),
         };
         if let Err(error) = sent {
-            self.register_failed(Failure::NotSent(error), leaving, now);
+            self.register_failed(Failure::NotSent(error), leaving.is_some(), now);
         }
     }
 
-    fn send_deregister(&mut self, location: Vec<Vec<u8>>, now: Duration) {
+    fn send_deregister(&mut self, location: Vec<Vec<u8>>, until: Duration, now: Duration) {
         let request = request(RequestType::Delete, &location);
-        self.state = State::Deregistering(location);
+        self.state = State::Deregistering { location, until };
         if let Err(error) = self.send(request, now) {
             self.state = State::Idle;
             let failure = Failure::NotSent(error);
@@ -629,6 +672,24 @@ impl<R: Random> Client<R> {
             registration: self.wanted.clone(),
         });
         Ok(())
+    }
+
+    /// Until when to try to deregister, if the client does.
+    fn leave_by(&self) -> Option<Duration> {
+        match &self.state {
+            State::Registering { leaving } => *leaving,
+            State::Deregistering { until, .. } => Some(*until),
+            _ => None,
+        }
+    }
+
+    /// Forgets the messages of the connection there was.
+    fn drop_connection(&mut self) {
+        self.exchanges = new_exchanges(self.exchange_params, &mut self.random);
+        self.connection = self.connection.wrapping_add(1);
+        self.pending = None;
+        self.events
+            .retain(|event| !matches!(event, Event::Request(_)));
     }
 
     fn drop_pending(&mut self) -> Option<Pending> {
@@ -1163,6 +1224,76 @@ mod tests {
         let (_, events) = run(&mut client, START);
         assert_eq!(events, [Event::DeregisterFailed(Failure::TimedOut)]);
         assert_eq!(client.poll_timeout(), None);
+    }
+
+    #[test]
+    fn a_connection_that_ends_fails_what_was_pending() {
+        // Each Register is an attempt, and the last ends the sequence.
+        let mut client = client(300);
+        let mut now = START;
+        client.register(now);
+        for wait in [Some(60), Some(120), Some(240), Some(480), None] {
+            sent(&mut client, now);
+            client.reconnected(now);
+            sent(&mut client, now);
+            client.disconnected(now);
+            let retry_at = wait.map(|wait| now + seconds(wait));
+            let failure = Failure::Disconnected;
+            assert_eq!(
+                events(&mut client),
+                [Event::RegisterFailed { failure, retry_at }]
+            );
+            assert_eq!(client.poll_timeout(), retry_at);
+            assert_eq!(client.poll_transmit(now), None);
+            now = retry_at.unwrap_or(now);
+            client.handle_timeout(now);
+        }
+
+        // Also an Update that was acknowledged, for which nothing is sent again.
+        let mut client = registered(300);
+        client.update(START);
+        let update = sent(&mut client, START);
+        client.receive(&header(EMPTY_ACK, &update), START);
+        client.disconnected(START);
+        let lost = Event::RegistrationLost(Failure::Disconnected);
+        assert_eq!(events(&mut client), [lost]);
+        assert!(text(&sent(&mut client, START)).starts_with("POST /rd?"));
+
+        for registering in [true, false] {
+            let mut client = registered(300);
+            if registering {
+                client.register(START);
+            }
+            client.deregister(START);
+            client.disconnected(START);
+            let failed = Event::DeregisterFailed(Failure::Disconnected);
+            assert_eq!(events(&mut client), [failed]);
+            assert_eq!(client.poll_timeout(), None);
+        }
+    }
+
+    #[test]
+    fn deregistering_ends_in_time_however_often_it_starts_over() {
+        for registering in [true, false] {
+            let mut client = registered(300);
+            if registering {
+                client.register(START);
+            }
+            client.deregister(START);
+            let end = START + Config::default().exchange.max_transmit_wait();
+            let mut now = START;
+            while now < end {
+                client.reconnected(now);
+                sent(&mut client, now);
+                assert_eq!(events(&mut client), []);
+                now += seconds(1);
+            }
+            assert_eq!(client.poll_timeout(), Some(end));
+            client.handle_timeout(end);
+            let failed = Event::DeregisterFailed(Failure::TimedOut);
+            assert_eq!(events(&mut client), [failed]);
+            assert_eq!(client.poll_timeout(), None);
+        }
     }
 
     #[test]

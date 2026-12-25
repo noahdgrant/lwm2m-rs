@@ -9,9 +9,18 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+getrandom = "0.4"
 lwm2m-client.workspace = true
 lwm2m-core.workspace = true
 lwm2m-server.workspace = true
+tokio = { version = "1.44", features = ["macros", "net", "rt", "sync", "time"] }
+
+# For the address a datagram was sent to, which neither std nor Tokio gives.
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+nix = { version = "0.32", features = ["net", "socket", "uio"] }
+
+[dev-dependencies]
+tokio = { version = "1.44", features = ["signal", "test-util"] }
 
 [lints]
 workspace = true

@@ -24,6 +24,15 @@ A [Lightweight M2M](https://omaspecworks.org/what-is-oma-specworks/iot/lightweig
 
 Only `lwm2m-tokio` does I/O. The others are state machines: they take the bytes received and the time, and give back the bytes to send.
 
+## Try it
+
+A server, and a client that registers with it over UDP until Ctrl-C:
+
+```sh
+cargo run -p lwm2m-tokio --example server
+cargo run -p lwm2m-tokio --example client
+```
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
