@@ -1828,3 +1828,161 @@ fn bytes_from_the_server_never_panic() {
         peer.events();
     }
 }
+
+const TWO: [Path; 2] = [VALUE, Path::Resource(3300, 1, 0)];
+
+/// Asks for these paths in one request, to observe them or not to any more.
+fn composite(paths: &[&str], action: Action) -> Packet {
+    let paths: Vec<_> = paths.iter().copied().map(path).collect();
+    let mut fetch = request(RequestType::Fetch, "/");
+    observe::set_action(&mut fetch, action);
+    fetch.add_option(CoapOption::ContentFormat, vec![JSON]);
+    fetch.payload = DataFormat::SenmlJson.encode_paths(None, &paths).unwrap();
+    fetch
+}
+
+/// The client with two instances, whose values the server observes with one request.
+fn with_two_observed() -> Peer {
+    let mut peer = Peer::new();
+    let other = peer.meter().clone();
+    peer.objects.2.meters.insert(1, other);
+    (peer.client).objects_changed(&mut peer.objects, peer.now);
+    let update = peer.only();
+    peer.accept(&update, ResponseType::Changed);
+    peer.events();
+    let paths = ["/3300/0/0", "/3300/1/0"];
+    let answer = peer.ask(composite(&paths, Action::Register), b"t");
+    assert_eq!(text(&answer), both(20.0, 20.0));
+    assert!(observe::sequence(&answer).is_some());
+    assert!(matches!(
+        &peer.events()[..],
+        [Event::CompositeObserved { paths, .. }] if *paths == TWO
+    ));
+    peer
+}
+
+fn both(one: f64, other: f64) -> String {
+    format!(r#"[{{"bn":"/","n":"3300/0/0","v":{one:?}}},{{"n":"3300/1/0","v":{other:?}}}]"#)
+}
+
+#[test]
+fn a_change_of_one_path_of_a_composite_notifies_all_of_them() {
+    let mut peer = with_two_observed();
+    peer.set(21.0);
+    let notification = peer.notified();
+    assert_eq!(notification.get_token(), b"t");
+    assert!(observe::sequence(&notification).is_some());
+    assert_eq!(text(&notification), both(21.0, 20.0));
+    assert!(matches!(
+        &peer.events()[..],
+        [Event::CompositeNotified { paths, at: START, .. }] if *paths == TWO
+    ));
+    // What is beside them is not observed.
+    peer.meter().name = "b".into();
+    peer.changed(path("/3300/0/1"));
+    assert_eq!(peer.sent(), []);
+}
+
+#[test]
+fn each_path_of_a_composite_has_attributes_of_its_own() {
+    let mut peer = with_two_observed();
+    peer.write_attributes("/3300/0/0?gt=30");
+    peer.write_attributes("/3300/1/0?pmin=10");
+    peer.set(25.0);
+    peer.quiet(seconds(100));
+    peer.objects.2.meters.get_mut(&1).unwrap().value = 5.0;
+    peer.changed(path("/3300/1"));
+    assert_eq!(peer.value(), both(25.0, 5.0));
+    peer.objects.2.meters.get_mut(&1).unwrap().value = 6.0;
+    peer.changed(path("/3300/1"));
+    peer.quiet(seconds(9));
+    peer.set(31.0);
+    assert_eq!(peer.value(), both(31.0, 6.0));
+}
+
+#[test]
+fn a_composite_observation_is_cancelled_with_its_token() {
+    let mut peer = with_two_observed();
+    let paths = ["/3300/0/0", "/3300/1/0"];
+    let answer = peer.ask(composite(&paths, Action::Deregister), b"t");
+    assert_eq!(text(&answer), both(20.0, 20.0));
+    assert_eq!(observe::sequence(&answer), None);
+    assert!(matches!(
+        &peer.events()[..],
+        [Event::CompositeObservationEnded { paths, .. }] if *paths == TWO
+    ));
+    peer.set(21.0);
+    assert_eq!(peer.sent(), []);
+}
+
+#[test]
+fn a_composite_goes_on_without_what_is_deleted() {
+    let mut peer = with_two_observed();
+    peer.objects.2.meters.remove(&1);
+    (peer.client).objects_changed(&mut peer.objects, peer.now);
+    let sent = peer.sent();
+    let update = sent.iter().find(|packet| code(packet) == "0.02").unwrap();
+    peer.accept(update, ResponseType::Changed);
+    let sent = [sent, peer.sent()].concat();
+    let notification = sent.iter().find(|packet| code(packet) == "2.05");
+    assert_eq!(
+        text(notification.unwrap()),
+        r#"[{"bn":"/","n":"3300/0/0","v":20.0}]"#
+    );
+}
+
+#[test]
+fn composites_of_other_paths_are_other_observations() {
+    let mut peer = with_two_observed();
+    let one = composite(&["/3300/0/0"], Action::Register);
+    peer.ask(one.clone(), b"u");
+    // The same again takes the place of the one before.
+    peer.ask(one, b"v");
+    peer.events();
+    peer.set(21.0);
+    let mut tokens = vec![peer.notified().get_token().to_vec()];
+    tokens.push(peer.notified().get_token().to_vec());
+    tokens.sort();
+    assert_eq!(tokens, [b"t", b"v"]);
+    assert_eq!(peer.sent(), []);
+}
+
+#[test]
+fn a_large_composite_notification_waits_for_another_that_is_fetched() {
+    let mut peer = Peer::with({
+        let mut config = Config::default();
+        config.transfers.exchange.max_outstanding = 8;
+        config
+    });
+    peer.ask(composite(&["/3300/0/1"], Action::Register), b"t");
+    let paths = ["/3300/0/0", "/3300/0/1"];
+    peer.ask(composite(&paths, Action::Register), b"u");
+    peer.events();
+    peer.meter().name = "x".repeat(1500);
+    peer.changed(Path::Object(3300));
+    for _ in 0..2 {
+        // The blocks of both have the same URI, so there is one at a time.
+        let first = peer.notified();
+        assert!(has_more(&first));
+        assert_eq!(peer.sent(), []);
+        let mut rest = request(RequestType::Fetch, "/");
+        rest.add_option(CoapOption::ContentFormat, vec![JSON]);
+        rest.add_option(CoapOption::Block2, vec![1 << 4 | 6]);
+        peer.give(rest, b"rest");
+        let datagram = peer.client.poll_transmit(peer.now).unwrap();
+        let rest = Packet::from_bytes(&datagram).unwrap();
+        assert_eq!(
+            rest.get_first_option(CoapOption::ETag),
+            first.get_first_option(CoapOption::ETag)
+        );
+        let whole = [first.payload, rest.payload].concat();
+        let nodes = DataFormat::SenmlJson
+            .decode(Path::Root, &whole, DecodeOptions::default(), |_, _| None)
+            .unwrap();
+        assert!(nodes.contains(&lwm2m_core::data::Node::new(
+            path("/3300/0/1"),
+            "x".repeat(1500).into()
+        )));
+    }
+    assert_eq!(peer.sent(), []);
+}

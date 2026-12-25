@@ -74,7 +74,8 @@ pub struct Config {
     /// for each observation.
     pub max_waiting_requests: usize,
     /// How many values a Write or a Create may have, also those of resources that the object does
-    /// not have. One past it is refused with 4.13. The default is 10,000.
+    /// not have, and how many values or paths a composite operation. One past it is refused with
+    /// 4.13. The default is 10,000.
     ///
     /// It limits the memory that a request takes, which its length does not: a value can come in
     /// two bytes. On a processor of 32 bits it takes some 100 bytes until it is with its object,
@@ -82,8 +83,9 @@ pub struct Config {
     /// good limit: such a request then takes at most 17 KiB, besides its strings and bytes.
     pub max_values: usize,
     /// How many observations the server may have. Of each the client keeps a copy of the values the
-    /// server was told last. One observation more is answered as a Read, which tells the server that
-    /// there is none. The default is 32.
+    /// server was told last, and of an Observe-Composite also the paths. One
+    /// observation more is answered as a Read, which tells the server that there is none. The
+    /// default is 32.
     pub max_observations: usize,
     /// How many notifications are stored for when the server can be reached again, of all
     /// observations together. Past it the oldest is dropped, but never the last of an observation,
@@ -215,7 +217,8 @@ pub enum Event {
         /// When the client registers again.
         until: Duration,
     },
-    /// The server wrote the instance, the resource or the resource instance.
+    /// The server wrote the instance, the resource or the resource instance. A Write-Composite has
+    /// one of these for each instance that it changed.
     Written(Path),
     /// The server executed the resource. Its answer is still to be sent.
     Executed(Path),
@@ -247,6 +250,27 @@ pub enum Event {
         /// When the values that it has now were read. It has all that were stored before, too,
         /// except what was dropped: past [`Config::max_stored_notifications`], or because the
         /// server did not fetch it.
+        at: Duration,
+    },
+    /// As [`Observed`](Self::Observed), of several paths in one observation (Observe-Composite).
+    #[non_exhaustive]
+    CompositeObserved {
+        /// What it observes, in order and each once.
+        paths: Vec<Path>,
+    },
+    /// As [`ObservationEnded`](Self::ObservationEnded), of an Observe-Composite. It goes on when
+    /// only some of what it observes is gone.
+    #[non_exhaustive]
+    CompositeObservationEnded {
+        /// What it observed.
+        paths: Vec<Path>,
+    },
+    /// As [`Notified`](Self::Notified), of an Observe-Composite.
+    #[non_exhaustive]
+    CompositeNotified {
+        /// What it observes.
+        paths: Vec<Path>,
+        /// When the values that it has now were read, as in [`Notified`](Self::Notified).
         at: Duration,
     },
     /// The server took the values of [`Client::send_values`].
@@ -1227,8 +1251,9 @@ impl<R: Random> Client<R> {
             }
             blockwise::Event::Rejected(id) => {
                 let ended = self.observations.rejected(id);
-                self.events.extend(ended.map(Event::ObservationEnded));
-                ended.is_some()
+                let is_one = ended.is_some();
+                self.events.extend(ended);
+                is_one
             }
             blockwise::Event::TimedOut(id) => {
                 let ended = self.observations.timed_out(id);
@@ -1251,7 +1276,7 @@ impl<R: Random> Client<R> {
                 if observe::action(&request) == Some(Action::Deregister) {
                     let token = request.get_token();
                     let ended = self.observations.cancel(token);
-                    self.events.extend(ended.map(Event::ObservationEnded));
+                    self.events.extend(ended);
                     // Those that still wait for their first answer get it as a Read does.
                     for Waiting { request, .. } in &mut self.waiting {
                         if request.get_token() == token {
@@ -1383,7 +1408,7 @@ impl<R: Random> Client<R> {
         let dispatcher = context.dispatcher;
         let observer = context.transfers.observer(request);
         let (accepted, ended) = observations.accept(&observer, &reading, dispatcher, &mut response);
-        self.events.extend(ended.map(Event::ObservationEnded));
+        self.events.extend(ended);
         if let Ok(id) = self.respond(request, response)
             && accepted
         {
@@ -1393,9 +1418,9 @@ impl<R: Random> Client<R> {
                 id.map(|id| (id, confirmable)),
                 self.transfers.is_kept(&observer),
             );
-            let path = reading.path;
+            let observed = reading.scope.observed();
             (self.observations).add(observer, reading, id, sent, told, &self.dispatcher);
-            self.events.push_back(Event::Observed(path));
+            self.events.push_back(observed);
         }
     }
 

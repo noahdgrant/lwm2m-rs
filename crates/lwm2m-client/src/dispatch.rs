@@ -1,7 +1,12 @@
 //! Does what the server's requests ask of the objects (LwM2M Core 1.1, section 6.3, and LwM2M
 //! Transport 1.1, section 6.4.4).
 
-use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
+use core::time::Duration;
 
 use lwm2m_core::{
     arguments::Arguments,
@@ -69,10 +74,65 @@ impl Reply {
     }
 }
 
+/// What a Read or an Observe is of.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Scope {
+    One(Path),
+    /// That of a composite operation: all that can be read at these paths and below them.
+    Composite(BTreeSet<Path>),
+}
+
+impl Scope {
+    /// The path that all of it is at or below, which its payload is for.
+    pub(crate) fn base(&self) -> Path {
+        match self {
+            Self::One(path) => *path,
+            Self::Composite(_) => Path::Root,
+        }
+    }
+
+    pub(crate) fn observed(&self) -> Event {
+        match self {
+            Self::One(path) => Event::Observed(*path),
+            Self::Composite(paths) => Event::CompositeObserved {
+                paths: paths.iter().copied().collect(),
+            },
+        }
+    }
+
+    pub(crate) fn ended(&self) -> Event {
+        match self {
+            Self::One(path) => Event::ObservationEnded(*path),
+            Self::Composite(paths) => Event::CompositeObservationEnded {
+                paths: paths.iter().copied().collect(),
+            },
+        }
+    }
+
+    pub(crate) fn notified(&self, at: Duration) -> Event {
+        match self {
+            Self::One(path) => Event::Notified { path: *path, at },
+            Self::Composite(paths) => Event::CompositeNotified {
+                paths: paths.iter().copied().collect(),
+                at,
+            },
+        }
+    }
+
+    /// Whether some of it is at this path, above it or below it.
+    pub(crate) fn touches(&self, path: &Path) -> bool {
+        let touches = |of: &Path| path.contains(of) || of.contains(path);
+        match self {
+            Self::One(of) => touches(of),
+            Self::Composite(paths) => paths.iter().any(touches),
+        }
+    }
+}
+
 /// What a Read is answered with.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Reading {
-    pub(crate) path: Path,
+    pub(crate) scope: Scope,
     pub(crate) format: DataFormat,
     pub(crate) nodes: Vec<Node>,
 }
@@ -93,8 +153,8 @@ pub(crate) enum Then {
     Conclude(Box<Done>),
 }
 
-/// An instance and a resource of the object that a request is about.
-type Place = (u16, u16);
+/// An object, an instance of it and a resource.
+pub(crate) type Place = (u16, u16, u16);
 
 /// What a request came to.
 #[derive(Debug, PartialEq)]
@@ -373,6 +433,17 @@ impl Dispatcher {
         asking: &mut Asking<'_>,
         objects: &mut dyn Objects,
     ) -> Answer {
+        if self.version != ProtocolVersion::V1_0 && self.is_of_all(request) {
+            match request.header.code {
+                MessageClass::Request(RequestType::Fetch) => {
+                    return self.read_composite(request, asking, objects);
+                }
+                MessageClass::Request(RequestType::IPatch) => {
+                    return self.write_composite(request, asking, objects);
+                }
+                _ => {}
+            }
+        }
         let path = self.path(request)?;
         if let Some(object) = object_id(&path)
             && HIDDEN_OBJECTS.contains(&object)
@@ -437,6 +508,14 @@ impl Dispatcher {
         Path::from_segments(segments).map_err(|_| NOT_FOUND)
     }
 
+    /// Whether the request is to `/`, or to the alternate path. The composite operations have the
+    /// paths in the payload, and LwM2M 1.1 does not say which of the two they are sent to.
+    fn is_of_all(&self, request: &Packet) -> bool {
+        let segments = request.get_option(CoapOption::UriPath);
+        let mut segments = segments.into_iter().flatten();
+        segments.all(Vec::is_empty) || self.path(request) == Ok(Path::Root)
+    }
+
     fn read(
         &self,
         path: Path,
@@ -453,7 +532,17 @@ impl Dispatcher {
         });
         let format = self.format(accept, single)?;
         let nodes = read_nodes(path, target, resource, format, asking)?;
-        let content = self.content(path, format, &nodes);
+        self.read_done(Scope::One(path), format, nodes, accept)
+    }
+
+    fn read_done(
+        &self,
+        scope: Scope,
+        format: DataFormat,
+        nodes: Vec<Node>,
+        accept: Option<u16>,
+    ) -> Answer {
+        let content = self.content(scope.base(), format, &nodes);
         let content = content.map_err(|error| {
             Code(match error {
                 // Such as a number that is not finite, which only some formats have.
@@ -463,7 +552,7 @@ impl Dispatcher {
         })?;
         let mut done = Done::new(content, Vec::new());
         done.reading = Some(Reading {
-            path,
+            scope,
             format,
             nodes,
         });
@@ -473,13 +562,239 @@ impl Dispatcher {
     /// Reads again what was read before in this format.
     pub(crate) fn read_again(
         &self,
-        path: Path,
+        scope: &Scope,
         format: DataFormat,
         asking: &mut Asking<'_>,
         objects: &mut dyn Objects,
     ) -> Result<Vec<Node>, Refusal> {
-        let (target, resource) = readable(path, objects)?;
-        read_nodes(path, target, resource, format, asking)
+        match scope {
+            Scope::One(path) => {
+                let (target, resource) = readable(*path, objects)?;
+                read_nodes(*path, target, resource, format, asking)
+            }
+            Scope::Composite(paths) => self.read_all(paths, format, asking, objects),
+        }
+    }
+
+    /// Answers a Read-Composite, and the request of an Observe-Composite or its cancellation (LwM2M
+    /// Core 1.1, sections 6.3.8, 6.4.4 and 6.4.5).
+    fn read_composite(
+        &self,
+        request: &Packet,
+        asking: &mut Asking<'_>,
+        objects: &mut dyn Objects,
+    ) -> Answer {
+        check_options(request)?;
+        let format = composite_format(request)?;
+        let paths = format.decode_paths(&request.payload, self.decode_options());
+        let paths = paths.map_err(undecoded)?;
+        // A list in SenML has at least one record (RFC 8428, section 2).
+        if paths.is_empty() {
+            return Err(Code(ResponseType::BadRequest));
+        }
+        let scope = Scope::Composite(paths.into_iter().collect());
+        let accept = number(request, CoapOption::Accept)?;
+        let format = match accept {
+            None => format,
+            Some(accept) => senml(accept).ok_or(Code(ResponseType::NotAcceptable))?,
+        };
+        let nodes = self.read_again(&scope, format, asking, objects)?;
+        self.read_done(scope, format, nodes, accept)
+    }
+
+    /// The values at these paths and below them, without what is not there or cannot be read (LwM2M
+    /// Core 1.1, sections 6.3.8 and 8.2.2). Each is there once, however often it is asked for.
+    fn read_all(
+        &self,
+        paths: &BTreeSet<Path>,
+        format: DataFormat,
+        asking: &mut Asking<'_>,
+        objects: &mut dyn Objects,
+    ) -> Result<Vec<Node>, Refusal> {
+        let mut nodes = Vec::new();
+        let is_hidden = |path| object_id(path).is_some_and(|id| HIDDEN_OBJECTS.contains(&id));
+        let mut unauthorized = paths.iter().any(is_hidden);
+        let mut authorized = false;
+        let mut seen = Vec::from(HIDDEN_OBJECTS);
+        let mut index = 0;
+        while let Some(object) = objects.get(index) {
+            index += 1;
+            let definition = object.definition();
+            let (id, resources) = (definition.id, definition.resources.to_vec());
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            let mut target = Target {
+                id,
+                object,
+                resources,
+            };
+            let all = paths.contains(&Path::Root) || paths.contains(&Path::Object(id));
+            for instance in instances(target.object) {
+                let all = all || paths.contains(&Path::Instance(id, instance));
+                for resource in target.resources.clone() {
+                    let below = |of| Path::ResourceInstance(id, instance, resource.id, of);
+                    let all = all || paths.contains(&Path::Resource(id, instance, resource.id));
+                    let mut some = paths.range(below(0)..=below(u16::MAX));
+                    let wanted = all || some.next().is_some();
+                    if !wanted
+                        || !resource.is_readable()
+                        || !target.object.has(instance, resource.id)
+                    {
+                        continue;
+                    }
+                    let mut read = Vec::new();
+                    match target.read_into(instance, &resource, asking, &mut read) {
+                        Err(Refusal::Later(later)) => return Err(Refusal::Later(later)),
+                        Err(Code(ResponseType::Unauthorized)) => unauthorized = true,
+                        Err(Code(_)) => authorized = true,
+                        Ok(()) => {
+                            authorized = true;
+                            nodes.extend(read.into_iter().filter(|node| {
+                                let wanted = all || paths.contains(&node.path);
+                                wanted && node.value != Value::Empty
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        // Only when there is a right to none of it (LwM2M Core 1.1, section 8.2.1).
+        if unauthorized && !authorized {
+            return Err(Code(ResponseType::Unauthorized));
+        }
+        // What the format cannot have would cost the server the others.
+        nodes.retain(|node| {
+            let is_finite = !matches!(node.value, Value::Float(number) if !number.is_finite());
+            node.path.is_valid() && (is_finite || format == DataFormat::SenmlCbor)
+        });
+        Ok(nodes)
+    }
+
+    /// Answers a Write-Composite, which is done whole or not at all (LwM2M Core 1.1, section 6.3.9).
+    fn write_composite(
+        &self,
+        request: &mut Packet,
+        asking: &mut Asking<'_>,
+        objects: &mut dyn Objects,
+    ) -> Answer {
+        check_options(request)?;
+        let format = composite_format(request)?;
+        let mut types = BTreeMap::new();
+        let mut index = 0;
+        while let Some(object) = objects.get(index) {
+            index += 1;
+            let definition = object.definition();
+            for resource in definition.resources {
+                let place = (definition.id, resource.id);
+                types.entry(place).or_insert(resource.value_type);
+            }
+        }
+        let value_type = |object, id| types.get(&(object, id)).copied().flatten();
+        let options = self.decode_options();
+        let nodes = format.decode(Path::Root, &request.payload, options, value_type);
+        let nodes = nodes.map_err(undecoded)?;
+        // A list in SenML has at least one record (RFC 8428, section 2).
+        if nodes.is_empty() {
+            return Err(Code(ResponseType::BadRequest));
+        }
+
+        let mut by_object = BTreeMap::<u16, Vec<Node>>::new();
+        for node in nodes {
+            let object = object_id(&node.path).ok_or(Code(ResponseType::BadRequest))?;
+            by_object.entry(object).or_default().push(node);
+        }
+        if HIDDEN_OBJECTS.iter().any(|id| by_object.contains_key(id)) {
+            return Err(Code(ResponseType::Unauthorized));
+        }
+        let mut writes = Vec::new();
+        let mut new = Vec::new();
+        for (object, nodes) in by_object {
+            let mut target = Target::find(objects, object, None)?;
+            let there = instances(target.object);
+            for node in &nodes {
+                let (Path::Resource(_, instance, id) | Path::ResourceInstance(_, instance, id, _)) =
+                    node.path
+                else {
+                    return Err(Code(ResponseType::BadRequest));
+                };
+                if there.binary_search(&instance).is_err() {
+                    return Err(Code(ResponseType::NotFound));
+                }
+                if !target.resource(id)?.is_writable() {
+                    return Err(Code(ResponseType::MethodNotAllowed));
+                }
+            }
+            let mut changes = gather(nodes, &target.resources)?;
+            for (instance, values) in &mut changes {
+                target.merge(*instance, values, asking)?;
+                new.extend(target.brought(*instance, values));
+            }
+            writes.push((object, changes));
+        }
+        for values in writes.iter().flat_map(|(_, changes)| changes.values()) {
+            check_object_links(values, objects)?;
+        }
+        // The values are read, and may be large.
+        request.payload = Vec::new();
+
+        let mut done = Done::new(response(ResponseType::Changed), Vec::new());
+        done.new = new;
+        let written = |object, instance| Event::Written(Path::Instance(object, instance));
+        if let [(object, changes)] = writes.as_mut_slice()
+            && changes.len() == 1
+            && let Some((instance, values)) = changes.pop_first()
+        {
+            done.events.push(written(*object, instance));
+            let target = Target::find(objects, *object, Some(instance))?;
+            return asking.conclude(done, |request| {
+                target.object.write(instance, values, request)
+            });
+        }
+
+        // Whoever cannot tell beforehand is first: when it refuses, nothing is done yet.
+        let mut untold = None;
+        for (index, (object, changes)) in writes.iter().enumerate() {
+            let target = Target::find(objects, *object, None)?;
+            match target.object.can_write(changes, asking.server) {
+                Err(Error::NotAllowed) if untold.is_none() && changes.len() == 1 => {
+                    untold = Some(index);
+                }
+                can => can?,
+            }
+        }
+        if let Some(index) = untold {
+            writes.swap(0, index);
+        }
+        let writes = writes.into_iter().flat_map(|(object, changes)| {
+            let changes = changes.into_iter();
+            changes.map(move |(instance, values)| (object, instance, values))
+        });
+        for (object, instance, values) in writes {
+            let target = Target::find(objects, object, Some(instance));
+            let result = target.and_then(|target| {
+                let mut request = Request::new(asking.server, None);
+                Ok(target.object.write(instance, values, &mut request)?)
+            });
+            match result {
+                Ok(()) => done.events.push(written(object, instance)),
+                Err(refusal) if done.events.is_empty() => return Err(refusal),
+                // It said that it could. What is written is known by the events.
+                Err(_) => {
+                    done.response = response(ResponseType::InternalServerError);
+                    done.new.clear();
+                    break;
+                }
+            }
+        }
+        Ok(done)
+    }
+
+    fn decode_options(&self) -> DecodeOptions<'_> {
+        DecodeOptions::default()
+            .with_root(self.root.as_ref())
+            .with_max_values(self.max_values)
     }
 
     /// The response with these values.
@@ -722,14 +1037,7 @@ impl Dispatcher {
             response(ResponseType::Changed),
             [Event::Written(path)].into(),
         );
-        done.new = values
-            .iter()
-            .filter(|(id, contents)| {
-                let nothing = matches!(contents, Contents::Multiple(values) if values.is_empty());
-                !nothing && !target.object.has(instance, **id)
-            })
-            .map(|(id, _)| Path::Resource(object, instance, *id))
-            .collect();
+        done.new = target.brought(instance, &values);
         if id.is_none() && mode == Mode::Replace {
             asking.conclude(done, |request| {
                 target.object.replace(instance, values, request)
@@ -830,9 +1138,7 @@ impl Dispatcher {
             resource.value_type
         };
         let payload = &request.payload;
-        let options = DecodeOptions::default()
-            .with_root(self.root.as_ref())
-            .with_max_values(self.max_values);
+        let options = self.decode_options();
         let nodes = if numbered {
             format.decode(base, payload, options, value_type)
         } else {
@@ -840,11 +1146,31 @@ impl Dispatcher {
         };
         nodes.map_err(|error| match error {
             DecodeError::NoInstance => DecodeFailure::NoInstance,
-            // RFC 7252, section 5.9.2.9. The size it may have is not one in bytes.
-            DecodeError::TooManyValues => refuse(ResponseType::RequestEntityTooLarge),
-            _ => refuse(ResponseType::BadRequest),
+            error => DecodeFailure::Refused(undecoded(error)),
         })
     }
+}
+
+fn undecoded(error: DecodeError) -> Refusal {
+    Code(match error {
+        // RFC 7252, section 5.9.2.9. The size it may have is not one in bytes.
+        DecodeError::TooManyValues => ResponseType::RequestEntityTooLarge,
+        _ => ResponseType::BadRequest,
+    })
+}
+
+/// The format of the payload of a composite operation (LwM2M Transport 1.1, tables 6.4.4.-1 and
+/// 6.4.5.-1).
+fn composite_format(request: &Packet) -> Result<DataFormat, Refusal> {
+    let format = number(request, CoapOption::ContentFormat)?;
+    let format = format.ok_or(Code(ResponseType::BadRequest))?;
+    senml(format).ok_or(Code(ResponseType::UnsupportedContentFormat))
+}
+
+/// The format with this number, if composite operations have it.
+fn senml(number: u16) -> Option<DataFormat> {
+    DataFormat::from_content_format(number)
+        .filter(|format| matches!(format, DataFormat::SenmlJson | DataFormat::SenmlCbor))
 }
 
 enum DecodeFailure {
@@ -945,7 +1271,7 @@ impl<'a> Target<'a> {
         resource: &Resource,
         asking: &mut Asking<'_>,
     ) -> Result<Contents, Refusal> {
-        let of = (instance, resource.id);
+        let of = (self.id, instance, resource.id);
         let contents = match asking.read.get(&of) {
             Some(answered) => answered.clone()?,
             None => {
@@ -965,20 +1291,30 @@ impl<'a> Target<'a> {
         id: u16,
         asking: &mut Asking<'_>,
     ) -> Result<Vec<u16>, Refusal> {
-        let ids = match asking.read.get(&(instance, id)) {
+        let ids = match asking.read.get(&(self.id, instance, id)) {
             Some(Ok(Contents::Multiple(values))) => Ok(values.keys().copied().collect()),
             Some(Ok(Contents::Single(_))) => Ok(Vec::new()),
             Some(Err(error)) => Err(error.clone().into()),
             None => {
                 let object = &mut self.object;
                 let ids = asking.ask(|request| object.resource_instances(instance, id, request));
-                ids.map_err(|none| none.then(Then::Read((instance, id))))
+                ids.map_err(|none| none.then(Then::Read((self.id, instance, id))))
             }
         };
         match ids {
             Err(Code(ResponseType::NotFound)) => Ok(Vec::new()),
             ids => ids,
         }
+    }
+
+    /// The resources that these values bring about, and are not there.
+    fn brought(&self, instance: u16, values: &Values) -> Vec<Path> {
+        let new = values.iter().filter(|(id, contents)| {
+            let nothing = matches!(contents, Contents::Multiple(values) if values.is_empty());
+            !nothing && !self.object.has(instance, **id)
+        });
+        new.map(|(id, _)| Path::Resource(self.id, instance, *id))
+            .collect()
     }
 
     /// Adds to the multiple-instance resources what they hold and `values` does not replace.

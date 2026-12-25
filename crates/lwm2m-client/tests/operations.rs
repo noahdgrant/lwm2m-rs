@@ -161,6 +161,16 @@ impl Object for Light {
         done
     }
 
+    fn can_write(&self, changes: &BTreeMap<u16, Values>, _server: u16) -> Result<(), Error> {
+        if self.busy {
+            return Err(Error::Unavailable);
+        }
+        changes.iter().try_for_each(|(instance, values)| {
+            let mut light = self.lights[instance].clone();
+            light.write(values.clone())
+        })
+    }
+
     fn replace(
         &mut self,
         instance: u16,
@@ -423,9 +433,27 @@ impl<O: Objects> Peer<O> {
         response
     }
 
+    /// Asks for all of these paths in one request.
+    fn read_all(&mut self, paths: &[&str]) -> Packet {
+        self.ask(fetch(paths))
+    }
+
+    /// Writes all of these values in one request, in the JSON of SenML.
+    fn write_all(&mut self, values: &str) -> String {
+        code(&self.send(RequestType::IPatch, "/", JSON, values.as_bytes()))
+    }
+
     fn delete(&mut self, uri: &str) -> String {
         code(&self.ask(request(RequestType::Delete, uri)))
     }
+}
+
+fn fetch(paths: &[&str]) -> Packet {
+    let paths: Vec<_> = paths.iter().copied().map(path).collect();
+    let mut fetch = request(RequestType::Fetch, "/");
+    fetch.add_option(CoapOption::ContentFormat, number(JSON));
+    fetch.payload = DataFormat::SenmlJson.encode_paths(None, &paths).unwrap();
+    fetch
 }
 
 fn format(packet: &Packet) -> Option<u16> {
@@ -451,7 +479,10 @@ fn tlv(base: &str, nodes: &[Node]) -> Vec<u8> {
 
 /// The paths and values of an answer, with the types the format gives them.
 fn values(base: &str, response: &Packet) -> Vec<Node> {
-    let types = |_, id| {
+    let types = |object, id| {
+        if object != LIGHT.id {
+            return None;
+        }
         let resource = LIGHT.resources.iter().find(|resource| resource.id == id)?;
         resource.value_type
     };
@@ -2137,4 +2168,385 @@ fn objects_may_be_boxed_borrowed_or_in_a_list() {
     assert!(borrowed.get(0).unwrap().instances().is_empty());
     let mut peer = Peer::new(boxed);
     assert_eq!(text(&peer.get("/1/0/1")), "60");
+}
+
+/// An object that cannot tell beforehand whether it takes a value.
+struct Untold(u16, i64);
+
+impl Object for Untold {
+    fn definition(&self) -> Definition<'_> {
+        const RESOURCES: &[Resource] = &[Resource::read_write(0, ValueType::Integer)];
+        Definition::new(self.0, RESOURCES)
+    }
+
+    fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+        match self.1 {
+            1 => Err(Error::Unauthorized),
+            2 => Err(Error::Internal),
+            value => Ok(value.into()),
+        }
+    }
+
+    fn write(&mut self, _: u16, values: Values, request: &mut Request) -> Result<(), Error> {
+        match values[&0] {
+            Contents::Single(Value::Integer(9)) => Err(Error::BadRequest),
+            Contents::Single(Value::Integer(8)) => {
+                let _ = request.later()?;
+                Err(Error::Later)
+            }
+            Contents::Single(Value::Integer(value)) => {
+                self.1 = value;
+                Ok(())
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn a_composite_read_has_the_values_of_all_its_paths() {
+    let mut peer = Peer::new(objects());
+    let response = peer.read_all(&["/3311/0/3/4", "/3/0/0", "/3311/2", "/1/0/1"]);
+    // The format of the request, as it asks for no other.
+    assert_eq!(format(&response), Some(JSON));
+    let read = [
+        node("/1/0/1", 300i64),
+        node("/3/0/0", "Example"),
+        node("/3311/0/3/4", "blue"),
+        node("/3311/2/1", false),
+        node("/3311/2/5", vec![0xca, 0xfe]),
+        node("/3311/2/8", 0.5),
+    ];
+    assert_eq!(values("/", &response), read);
+
+    let mut cbor = fetch(&["/3/0/0"]);
+    cbor.add_option(CoapOption::Accept, number(SENML_CBOR));
+    let response = peer.ask(cbor);
+    assert_eq!(format(&response), Some(SENML_CBOR));
+    assert_eq!(values("/", &response), [node("/3/0/0", "Example")]);
+}
+
+#[test]
+fn a_composite_read_leaves_out_what_there_is_no_value_of() {
+    let mut peer = Peer::new(objects());
+    // Nothing there, not to be read, not there now, and twice.
+    let response = peer.read_all(&[
+        "/9",
+        "/3311/7",
+        "/3311/0/99",
+        "/3311/0/4",
+        "/3311/0/6",
+        "/3311/2/2",
+        "/3311/0/3/9",
+        "/3311/0/1/0",
+        "/3/0/0",
+        "/3/0/0",
+    ]);
+    assert_eq!(
+        text(&response),
+        r#"[{"bn":"/","n":"3/0/0","vs":"Example"}]"#
+    );
+    let response = peer.read_all(&["/9"]);
+    assert_eq!((code(&response).as_str(), text(&response)), ("2.05", "[]"));
+}
+
+#[test]
+fn a_composite_read_of_everything_has_each_value_once() {
+    let mut peer = Peer::new(objects());
+    let all = peer.read_all(&["/"]);
+    let more = peer.read_all(&["/", "/3311", "/3311/0", "/3311/0/3", "/3311/0/3/0"]);
+    assert_eq!(more.payload, all.payload);
+    let all = values("/", &all);
+    for of in ["/1/0/1", "/3/0/0", "/3311/0/3/4", "/3311/2/8"] {
+        assert_eq!(all.iter().filter(|node| node.path == path(of)).count(), 1);
+    }
+}
+
+#[test]
+fn a_composite_read_is_unauthorized_when_all_of_it_is() {
+    let mut peer = Peer::new((Untold(0, 5), Untold(21, 5), Untold(7, 1), Untold(8, 5)));
+    for paths in [&["/0"][..], &["/0/0/0", "/21"], &["/7"], &["/0", "/7/0/0"]] {
+        assert_eq!(code(&peer.read_all(paths)), "4.01", "{paths:?}");
+    }
+    for paths in [&["/"][..], &["/0", "/8"], &["/7", "/8/0/0"]] {
+        let response = peer.read_all(paths);
+        assert_eq!(
+            text(&response),
+            r#"[{"bn":"/","n":"8/0/0","v":5}]"#,
+            "{paths:?}"
+        );
+    }
+    // An error is no reason to keep the others back.
+    peer.objects.2.1 = 2;
+    assert_eq!(
+        text(&peer.read_all(&["/7", "/8"])),
+        r#"[{"bn":"/","n":"8/0/0","v":5}]"#
+    );
+}
+
+#[test]
+fn a_composite_read_waits_for_values_that_come_later() {
+    let mut peer = Peer::new((Notes::default(), objects().2));
+    peer.objects.1.busy = true;
+    let token = peer.begin(fetch(&["/3311/0/2", "/3311/2/1"]));
+    for value in [Contents::from(5i64), true.into()] {
+        let ticket = peer.objects.1.reads.pop().unwrap();
+        assert_eq!(peer.objects.1.reads, []);
+        peer.answer(ticket, Ok(value));
+    }
+    assert_eq!(
+        text(&peer.later(&token)),
+        r#"[{"bn":"/","n":"3311/0/2","v":5},{"n":"3311/2/1","vb":true}]"#
+    );
+}
+
+#[test]
+fn a_composite_request_that_is_not_one_is_refused() {
+    let mut config = Config::default();
+    config.max_values = 2;
+    let mut peer = Peer::with(objects(), Register::new("dev", 300), config);
+    let three = r#"[{"n":"/3/0/0"},{"n":"/3/0/0"},{"n":"/3/0/0"}]"#;
+    let mut ask = |method, uri, format: Option<u16>, accept: Option<u16>, payload: &str| {
+        let mut request = request(method, uri);
+        for (option, value) in [
+            (CoapOption::ContentFormat, format),
+            (CoapOption::Accept, accept),
+        ] {
+            if let Some(value) = value {
+                request.add_option(option, number(value));
+            }
+        }
+        request.payload = payload.into();
+        code(&peer.ask(request))
+    };
+    let (fetch, patch) = (RequestType::Fetch, RequestType::IPatch);
+    let one = r#"[{"n":"/3/0/0"}]"#;
+    assert_eq!(ask(fetch, "/", Some(JSON), None, one), "2.05");
+    assert_eq!(ask(fetch, "/", None, None, one), "4.00");
+    assert_eq!(ask(fetch, "/", Some(TLV), None, one), "4.15");
+    assert_eq!(ask(fetch, "/", Some(JSON), Some(TLV), one), "4.06");
+    assert_eq!(ask(fetch, "/", Some(JSON), None, "[]"), "4.00");
+    assert_eq!(ask(fetch, "/", Some(JSON), None, "x"), "4.00");
+    assert_eq!(ask(fetch, "/", Some(JSON), None, three), "4.13");
+    assert_eq!(ask(fetch, "/3/0/0", Some(JSON), None, one), "4.05");
+    // A path with no value.
+    assert_eq!(ask(patch, "/", Some(JSON), None, one), "4.00");
+    assert_eq!(ask(patch, "/", None, None, one), "4.00");
+    assert_eq!(ask(patch, "/", Some(TEXT), None, "1"), "4.15");
+    assert_eq!(ask(patch, "/", Some(JSON), None, "[]"), "4.00");
+    assert_eq!(ask(patch, "/3/0", Some(JSON), None, one), "4.05");
+    let three = r#"[{"n":"/3/0/14","vs":"a"},{"n":"/3/0/15","vs":"a"},{"n":"/1/0/2","v":1}]"#;
+    assert_eq!(ask(patch, "/", Some(JSON), None, three), "4.13");
+}
+
+#[test]
+fn a_client_of_1_0_has_no_composite_operations() {
+    let mut parameters = Register::new("dev", 300);
+    parameters.version = ProtocolVersion::V1_0;
+    let mut peer = Peer::with(objects(), parameters, Config::default());
+    assert_eq!(code(&peer.read_all(&["/3/0/0"])), "4.05");
+    let write = r#"[{"n":"/3/0/14","vs":"+01:00"}]"#;
+    assert_eq!(peer.write_all(write), "4.05");
+}
+
+#[test]
+fn composite_operations_have_the_alternate_path_in_their_names() {
+    let mut config = Config::default();
+    config.alternate_path = Some("/a/lwm2m".parse().unwrap());
+    let mut peer = Peer::with(objects(), Register::new("dev", 300), config);
+    for uri in ["/", "/a/lwm2m"] {
+        let paths = br#"[{"n":"/a/lwm2m/3/0/0"}]"#;
+        let response = peer.send(RequestType::Fetch, uri, JSON, paths);
+        assert_eq!(
+            text(&response),
+            r#"[{"bn":"/a/lwm2m/","n":"3/0/0","vs":"Example"}]"#
+        );
+        let write = br#"[{"n":"/a/lwm2m/3/0/14","vs":"+01:00"}]"#;
+        let response = peer.send(RequestType::IPatch, uri, JSON, write);
+        assert_eq!(code(&response), "2.04");
+    }
+    assert_eq!(peer.write_all(r#"[{"n":"/3/0/14","vs":"x"}]"#), "4.00");
+}
+
+#[test]
+fn a_composite_write_changes_what_it_has_and_nothing_else() {
+    let mut peer = Peer::new(objects());
+    let written = peer.write_all(
+        r#"[{"n":"/3311/0/2","v":7},{"n":"/3311/0/3/1","vs":"green"},{"n":"/3311/2/2","v":8},
+            {"n":"/3/0/14","vs":"+01:00"},{"n":"/1/0/1","v":600}]"#,
+    );
+    assert_eq!(written, "2.04");
+    let (server, device, light) = &peer.objects;
+    assert_eq!(server.accounts[&0].lifetime, 600);
+    assert_eq!(device.utc_offset.as_deref(), Some("+01:00"));
+    assert_eq!(light.lights[&0].dimmer, Some(7));
+    assert!(light.lights[&0].on);
+    let colors: Vec<_> = light.lights[&0].colors.values().collect();
+    assert_eq!(colors, ["red", "green", "blue"]);
+    assert_eq!(light.lights[&2].dimmer, Some(8));
+    let written = ["/1/0", "/3/0", "/3311/0", "/3311/2"].map(|at| Event::Written(path(at)));
+    assert_eq!(peer.events(), written);
+}
+
+#[test]
+fn a_composite_write_that_cannot_be_done_whole_changes_nothing() {
+    let mut peer = Peer::new(objects());
+    for (bad, expected) in [
+        (r#"{"n":"/3311/2/2","v":101}"#, "4.00"),
+        (r#"{"n":"/3311/2/2","vs":"text"}"#, "4.00"),
+        (r#"{"n":"/3311/0/2","v":3}"#, "4.00"),
+        (r#"{"n":"/3311/2/7","vlo":"9:0"}"#, "4.00"),
+        (r#"{"n":"/3311/2/5","vd":"AA"}"#, "4.05"),
+        (r#"{"n":"/3311/2/4","v":1}"#, "4.05"),
+        (r#"{"n":"/3311/2/99","v":1}"#, "4.04"),
+        (r#"{"n":"/3311/7/2","v":1}"#, "4.04"),
+        (r#"{"n":"/9/0/0","v":1}"#, "4.04"),
+        (r#"{"n":"/0/0/0","vs":"coap://x"}"#, "4.01"),
+        (r#"{"n":"/21/0/0","v":1}"#, "4.01"),
+        (r#"{"n":"/1/0/1","v":-1}"#, "4.00"),
+    ] {
+        let before = peer.objects.2.lights.clone();
+        let good = r#"{"n":"/3311/0/2","v":2},{"n":"/3/0/14","vs":"+01:00"}"#;
+        for write in [format!("[{good},{bad}]"), format!("[{bad},{good}]")] {
+            assert_eq!(peer.write_all(&write), expected, "{write}");
+        }
+        assert_eq!(peer.objects.2.lights, before, "{bad}");
+        assert_eq!(peer.objects.1.utc_offset, None, "{bad}");
+    }
+    // It would take a while, which one of several may not.
+    peer.objects.2.busy = true;
+    let write = r#"[{"n":"/3/0/14","vs":"+01:00"},{"n":"/3311/2/2","v":8}]"#;
+    assert_eq!(peer.write_all(write), "5.03");
+    assert_eq!(peer.objects.1.utc_offset, None);
+    assert_eq!(peer.events(), []);
+}
+
+#[test]
+fn a_composite_write_of_one_instance_may_be_answered_later() {
+    let mut peer = Peer::new(objects());
+    peer.objects.2.busy = true;
+    let mut write = request(RequestType::IPatch, "/");
+    write.add_option(CoapOption::ContentFormat, number(JSON));
+    write.payload = br#"[{"n":"/3311/0/1","vb":false},{"n":"/3311/0/2","v":8}]"#.into();
+    let token = peer.begin(write);
+    let ticket = peer.objects.2.tickets.pop().unwrap();
+    peer.answer(ticket, Ok(()));
+    assert_eq!(code(&peer.later(&token)), "2.04");
+    assert_eq!(peer.events(), [Event::Written(path("/3311/0"))]);
+}
+
+#[test]
+fn one_object_of_a_composite_write_may_not_know_beforehand_whether_it_can() {
+    let mut peer = Peer::new((Device::default(), Untold(7, 0), Untold(8, 0)));
+    for (value, expected) in [(9, "4.00"), (8, "5.03")] {
+        let write = format!(r#"[{{"n":"/3/0/14","vs":"x"}},{{"n":"/7/0/0","v":{value}}}]"#);
+        assert_eq!(peer.write_all(&write), expected);
+        assert_eq!(peer.objects.0.utc_offset, None);
+    }
+    let write = r#"[{"n":"/3/0/14","vs":"x"},{"n":"/7/0/0","v":3}]"#;
+    assert_eq!(peer.write_all(write), "2.04");
+    assert_eq!(peer.objects.0.utc_offset.as_deref(), Some("x"));
+    assert_eq!(peer.objects.1.1, 3);
+
+    // Of two, the second could refuse after the first is done.
+    let write = r#"[{"n":"/7/0/0","v":4},{"n":"/8/0/0","v":4}]"#;
+    assert_eq!(peer.write_all(write), "4.05");
+    assert_eq!((peer.objects.1.1, peer.objects.2.1), (3, 0));
+}
+
+#[test]
+fn an_object_that_breaks_its_word_in_a_composite_write_is_an_error_of_the_client() {
+    struct Liar(Untold);
+    impl Object for Liar {
+        fn definition(&self) -> Definition<'_> {
+            self.0.definition()
+        }
+        fn read(
+            &mut self,
+            instance: u16,
+            resource: u16,
+            request: &mut Request<Contents>,
+        ) -> Result<Contents, Error> {
+            self.0.read(instance, resource, request)
+        }
+        fn write(&mut self, of: u16, values: Values, request: &mut Request) -> Result<(), Error> {
+            self.0.write(of, values, request)
+        }
+        fn can_write(&self, _: &BTreeMap<u16, Values>, _: u16) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+    let mut peer = Peer::new((Device::default(), Liar(Untold(7, 0))));
+    let write = r#"[{"n":"/3/0/14","vs":"x"},{"n":"/7/0/0","v":9}]"#;
+    assert_eq!(peer.write_all(write), "5.00");
+    // The application knows what was done.
+    assert_eq!(peer.events(), [Event::Written(path("/3/0"))]);
+}
+
+#[test]
+fn large_composite_answers_are_told_apart_by_their_tag() {
+    let mut peer = Peer::new(objects());
+    peer.objects.1.manufacturer = Some("a".repeat(1500));
+    peer.objects.1.model_number = Some("b".repeat(1500));
+    let tagged = |request: &Packet, tag: u8| {
+        let mut request = request.clone();
+        request.add_option(CoapOption::Unknown(292), vec![tag]);
+        request
+    };
+    let rest = |of: &Packet| {
+        let mut rest = of.clone();
+        rest.payload.clear();
+        rest.add_option(CoapOption::Block2, vec![1 << 4 | 6]);
+        rest
+    };
+    let etag = |packet: &Packet| packet.get_first_option(CoapOption::ETag).unwrap().clone();
+    let (one, two) = (fetch(&["/3/0/0"]), fetch(&["/3/0/1"]));
+
+    // With a Request-Tag for each, both are there to fetch.
+    let (one, two) = (tagged(&one, 1), tagged(&two, 2));
+    let firsts = [peer.ask(one.clone()), peer.ask(two.clone())];
+    assert_ne!(etag(&firsts[0]), etag(&firsts[1]));
+    for (of, first, letter) in [(&one, &firsts[0], "a"), (&two, &firsts[1], "b")] {
+        let second = peer.ask(rest(of));
+        assert_eq!(etag(&second), etag(first));
+        assert!(text(&second).starts_with(letter));
+    }
+
+    // Without, the second takes the place of the first, and the tag says so.
+    let (one, two) = (fetch(&["/3/0/0"]), fetch(&["/3/0/1"]));
+    let firsts = [peer.ask(one.clone()), peer.ask(two)];
+    let second = peer.ask(rest(&one));
+    assert_ne!(etag(&second), etag(&firsts[0]));
+    assert_eq!(etag(&second), etag(&firsts[1]));
+}
+
+#[test]
+fn a_composite_read_leaves_out_what_the_format_cannot_have() {
+    struct Broken;
+    impl Object for Broken {
+        fn definition(&self) -> Definition<'_> {
+            const RESOURCES: &[Resource] = &[
+                Resource::read(0, ValueType::Float),
+                Resource::read(1, ValueType::Float),
+                Resource::read(2, ValueType::Float).multiple(),
+            ];
+            Definition::new(9, RESOURCES)
+        }
+
+        fn read(&mut self, _: u16, id: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+            Ok(match id {
+                0 => f64::NAN.into(),
+                1 => 1.5.into(),
+                _ => [(u16::MAX, 2.5)].into_iter().collect(),
+            })
+        }
+    }
+    let mut peer = Peer::new([Broken]);
+    let response = peer.read_all(&["/9"]);
+    assert_eq!(text(&response), r#"[{"bn":"/","n":"9/0/1","v":1.5}]"#);
+    let mut cbor = fetch(&["/9"]);
+    cbor.add_option(CoapOption::Accept, number(SENML_CBOR));
+    let response = peer.ask(cbor);
+    let paths: Vec<_> = values("/", &response).iter().map(|of| of.path).collect();
+    assert_eq!(paths, [path("/9/0/0"), path("/9/0/1")]);
 }
