@@ -14,7 +14,7 @@ use crate::{RegistrationId, Request, RequestId, request::Expected};
 ///
 /// When a device notifies is for its attributes to say: see
 /// [`Request::write_attributes`](crate::Request::write_attributes).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Observe {
     path: Path,
     format: Option<DataFormat>,
@@ -88,7 +88,8 @@ pub enum ObservationEnd {
         diagnostic: String,
     },
     /// The device sent a value and did not say that more follow. A device that does not observe
-    /// does so with the first.
+    /// does so with the first. Also when what it sent last, a value or an error, was large and
+    /// could not be had whole.
     Stopped,
 }
 

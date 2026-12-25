@@ -21,7 +21,8 @@ pub enum Notification {
     Values(Vec<Node>),
     /// The reader was too slow, and lost this many of the oldest. The newest are still to come.
     Missed(u64),
-    /// The device sent new values that could not be had. The next change is sent again.
+    /// The device sent new values that could not be had. Those of the next change still come,
+    /// unless [`Ended`](Self::Ended) is next.
     Failed(RequestError),
     /// The observation has ended, and this is the last.
     Ended(ObservationEnd),

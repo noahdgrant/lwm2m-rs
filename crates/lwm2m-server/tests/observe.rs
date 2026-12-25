@@ -491,6 +491,154 @@ fn nothing_of_an_observation_is_sent_to_another_that_gets_the_address() {
     }
 }
 
+const PACKAGE: Path = Path::Resource(5, 0, 0);
+
+/// A device with a small value observed that can be large. Also gives the request.
+fn package_observed() -> (TestServer, Device, RegistrationId, ObservationId, Packet) {
+    let (mut server, mut device, id) = registered(Config::default());
+    let observation = server.observe(&id, &PACKAGE.into(), START).unwrap();
+    let request = device.asked(&mut server, START);
+    let mut first = content(42, vec![0; 10]);
+    observe::set_sequence(&mut first, 1);
+    device.respond(&mut server, &request, first, START);
+    events(&mut server);
+    (server, device, id, observation, request)
+}
+
+/// The first of more blocks.
+fn first_block(mut packet: Packet) -> Packet {
+    packet.payload = vec![7; 1024];
+    packet.add_option(CoapOption::Block2, vec![0b1110]);
+    packet
+}
+
+#[test]
+fn a_last_notification_that_is_large_ends_the_observation() {
+    let mut error = response(ResponseType::NotFound);
+    error.payload = vec![b'7'; 1500];
+    let value = content(42, vec![7; 1500]);
+    let changed = RequestError::Transfer(Failure::Changed);
+    let invalid = RequestError::Transfer(Failure::Invalid);
+    for (last, rest, expected) in [
+        (&value, value.clone(), Ok(())),
+        (&value, response(ResponseType::NotFound), Err(changed)),
+        (&error, response(ResponseType::NotFound), Ok(())),
+        // It starts again with the first block.
+        (&error, error.clone(), Err(invalid)),
+    ] {
+        let (mut server, mut device, id, observation, request) = package_observed();
+        let first = first_block(last.clone());
+        let received = notify(&mut server, &mut device, &request, first, START);
+        let Some(Received::Request(get)) = received.last() else {
+            panic!("{received:?}");
+        };
+        assert_eq!(events(&mut server), []);
+        device.respond(&mut server, get, rest, START);
+        let mut events = events(&mut server);
+        let Some(Event::ObservationEnded { id: ended, reason }) = events.pop() else {
+            panic!("it has not ended");
+        };
+        assert_eq!(ended, observation);
+        match (&events[..], reason) {
+            ([], ObservationEnd::Refused { code, .. }) => {
+                assert_eq!(code, refused(ResponseType::NotFound));
+                assert_eq!(last.header.code, code);
+            }
+            ([Event::Notified { result, .. }], ObservationEnd::Stopped) => {
+                assert_eq!(result.as_ref().map(|_| &()), expected.as_ref());
+            }
+            other => panic!("{other:?}"),
+        }
+        server.observe(&id, &PACKAGE.into(), START).unwrap();
+    }
+}
+
+#[test]
+fn a_last_notification_is_lost_when_another_gets_the_address() {
+    let (mut server, mut device, _, _, request) = package_observed();
+    let last = first_block(content(42, ""));
+    notify(&mut server, &mut device, &request, last, START);
+    let mut other = Device::new(1);
+    other.transfers = lwm2m_core::blockwise::Transfers::new(Default::default(), 0x7000_0000);
+    other.register(&mut server, "ep=other&lt=0&lwm2m=1.1", OBJECTS);
+    let events = events(&mut server);
+    let [
+        Event::Notified { result, .. },
+        Event::ObservationEnded { reason, .. },
+        Event::Registered { .. },
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(*result, Err(RequestError::AddressTaken));
+    assert_eq!(*reason, ObservationEnd::Stopped);
+    while let Some(at) = server.poll_timeout() {
+        server.handle_timeout(at);
+        assert_eq!(server.poll_transmit(at), None);
+    }
+}
+
+#[test]
+fn the_rest_of_a_late_notification_is_not_asked_of_another_at_the_address() {
+    let (mut server, _, id, observation, request) = package_observed();
+    let mut other = Device::new(1);
+    other.transfers = lwm2m_core::blockwise::Transfers::new(Default::default(), 0x7000_0000);
+    other.register(&mut server, "ep=other&lt=600&lwm2m=1.1", OBJECTS);
+    events(&mut server);
+    let mut late = first_block(content(42, ""));
+    observe::set_sequence(&mut late, 2);
+    late.set_token(request.get_token().to_vec());
+    late.header.set_type(MessageType::NonConfirmable);
+    late.header.message_id = 0x3333;
+    server.receive(1, &late.to_bytes().unwrap(), START);
+    assert_eq!(server.poll_transmit(START), None);
+    let [Event::Notified { id: of, result }] = &events(&mut server)[..] else {
+        panic!("it is not lost");
+    };
+    assert_eq!(*of, observation);
+    assert_eq!(*result, Err(RequestError::AddressTaken));
+
+    // The observation goes on.
+    let mut small = content(42, vec![3; 3]);
+    observe::set_sequence(&mut small, 3);
+    small.set_token(request.get_token().to_vec());
+    small.header.set_type(MessageType::NonConfirmable);
+    small.header.message_id = 0x3334;
+    server.receive(1, &small.to_bytes().unwrap(), START);
+    let events = events(&mut server);
+    assert!(matches!(
+        events[..],
+        [Event::Notified { result: Ok(_), .. }]
+    ));
+    assert!(server.by_id(&id).is_some());
+}
+
+#[test]
+fn a_device_that_always_sends_the_option_is_not_told_to_stop_for_ever() {
+    for (kind, count) in [
+        (MessageType::Acknowledgement, 1),
+        (MessageType::NonConfirmable, 4),
+    ] {
+        let (mut server, _, _, observation, _) = observed();
+        server.stop_observing(observation);
+        let mut asked = 0;
+        while let Some((to, datagram)) = server.poll_transmit(START) {
+            asked += 1;
+            assert!(asked <= count);
+            let cancel = Packet::from_bytes(&datagram).unwrap();
+            let mut answer = level(9, "1");
+            answer.set_token(cancel.get_token().to_vec());
+            answer.header.set_type(kind);
+            answer.header.message_id = match kind {
+                MessageType::Acknowledgement => cancel.header.message_id,
+                _ => 0x3333 + asked,
+            };
+            server.receive(to, &answer.to_bytes().unwrap(), START);
+        }
+        assert_eq!(asked, count);
+    }
+}
+
 /// Sends values, and gives the code of the answer.
 fn send(server: &mut TestServer, device: &mut Device, format: u16, payload: &[u8]) -> String {
     let mut packet = Packet::new();

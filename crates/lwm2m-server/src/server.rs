@@ -152,12 +152,14 @@ pub enum Event<A> {
         result: Result<Answer, RequestError>,
     },
     /// The device sent new values of what is observed. They come in the order the device sent
-    /// them, but not each has to arrive: the newest counts.
+    /// them, but not each has to arrive: the newest counts. A large one that is still being
+    /// received when the next comes is dropped with no event. So while large ones come faster than
+    /// they can be received, there is none.
     Notified {
         /// Which observation.
         id: ObservationId,
-        /// The values, or why they could not be had. After an error the observation goes on, with
-        /// the next change.
+        /// The values, or why they could not be had. After an error the observation goes on with
+        /// the next change, unless an [`ObservationEnded`](Self::ObservationEnded) follows.
         result: Result<Answer, RequestError>,
     },
     /// An observation that [`Observed`](Self::Observed) gave values of has ended, and nothing more
@@ -169,6 +171,9 @@ pub enum Event<A> {
         reason: ObservationEnd,
     },
     /// A client sent values by itself (LwM2M Core 1.1, section 6.4.6).
+    ///
+    /// Only its address says who it is. Without a transport that is secure, a client that gets the
+    /// address of another is taken for the one that is registered there.
     Sent {
         /// The registration of the client.
         id: RegistrationId,
@@ -472,7 +477,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         if let Some(what) = observe {
             let observation = Observation {
                 device: *device,
-                what: *what,
+                what: what.clone(),
                 token: token.to_vec(),
                 expected,
             };
@@ -511,6 +516,14 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             });
         }
         self.handle_transfers(&from, now);
+        // A late notification of a device whose address another has. The rest of it would be asked
+        // of the other, so it is not asked for.
+        let current = self.peers.get(&from).map(Peer::current);
+        if let Some(device) = self.notifying(datagram)
+            && current != Some(Some(device))
+        {
+            self.move_observations(&device, &from, &from, &RequestError::AddressTaken);
+        }
     }
 
     /// Does what is due.
@@ -647,11 +660,14 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                     self.handle_notification(notification);
                     continue;
                 }
-                blockwise::Event::NotificationLost { token, failure } => {
+                blockwise::Event::NotificationLost {
+                    token,
+                    failure,
+                    last,
+                } => {
                     if let Some((id, _)) = self.observations.by_token(&token) {
                         let error = failure.map_or(RequestError::TimedOut, RequestError::Transfer);
-                        let result = Err(error);
-                        self.events.push_back(Event::Notified { id, result });
+                        self.lose_notification(id, error, last);
                     }
                     continue;
                 }
@@ -678,23 +694,37 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         self.send_waiting(address);
     }
 
+    /// The device whose observation this is a notification of, if it is one.
+    fn notifying(&self, datagram: &[u8]) -> Option<RegistrationId> {
+        let (&[first, code, ..], rest) = datagram.split_first_chunk::<4>()?;
+        // A response that is confirmable or non-confirmable (RFC 7252, section 3).
+        if first >> 5 != 0b010 || !(64..192).contains(&code) {
+            return None;
+        }
+        let token = rest.get(..usize::from(first & 0xF))?;
+        let (_, observation) = self.observations.by_token(token)?;
+        Some(observation.device)
+    }
+
     /// Whether it is a notification that comes from another address than the device has. One that
     /// is behind a NAT may have a new address and not know. Rejecting it would end the observation
     /// (RFC 7641, section 3.6), but the device's Update may be on its way.
     fn is_from_elsewhere(&self, from: &A, datagram: &[u8]) -> bool {
-        let Some((&[first, code, ..], rest)) = datagram.split_first_chunk::<4>() else {
-            return false;
-        };
-        // A response that is confirmable or non-confirmable (RFC 7252, section 3).
-        if first >> 5 != 0b010 || !(64..192).contains(&code) {
-            return false;
+        let device = self.notifying(datagram);
+        let registration = device.and_then(|device| self.registry.get(&device));
+        registration.is_some_and(|registration| registration.address != *from)
+    }
+
+    /// Notes that a notification could not be had whole. `last` is whether none follows.
+    fn lose_notification(&mut self, id: ObservationId, error: RequestError, last: bool) {
+        let result = Err(error);
+        self.events.push_back(Event::Notified { id, result });
+        if last {
+            self.observations.remove(id);
+            let reason = ObservationEnd::Stopped;
+            self.events
+                .push_back(Event::ObservationEnded { id, reason });
         }
-        let token = rest.get(..usize::from(first & 0xF)).unwrap_or_default();
-        let observation = self.observations.by_token(token);
-        observation.is_some_and(|(_, observation)| {
-            let registration = self.registry.get(&observation.device);
-            registration.is_some_and(|registration| registration.address != *from)
-        })
     }
 
     fn handle_notification(&mut self, notification: Packet) {
@@ -1127,11 +1157,11 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 && let Some(moved) = peer.transfers.take_observation(&observation.token)
                 && let Some(peer) = self.peers.get_mut(to)
             {
-                if moved.was_interrupted() {
-                    let result = Err(error.clone());
-                    self.events.push_back(Event::Notified { id, result });
-                }
+                let (interrupted, last) = (moved.was_interrupted(), moved.has_ended());
                 peer.transfers.resume(moved);
+                if interrupted {
+                    self.lose_notification(id, error.clone(), last);
+                }
             }
         }
         self.schedule(from);

@@ -45,12 +45,15 @@
 //!   ([`Lagged`](tokio::sync::broadcast::error::RecvError::Lagged)), and the handle's methods say
 //!   how things are now.
 //! - An observation keeps [`NOTIFICATION_CAPACITY`] notifications for its reader, which loses the
-//!   oldest past that and is told so.
+//!   oldest past that and is told so. The room for them, about 2 KiB, is taken from the start: some
+//!   200 MB at the limit of 100,000 observations ([`max_all_observations`]).
 //! - A handle's methods wait while many others are being served. Dropping such a future is fine at
 //!   any time. What it asked for may still be done, but a request to a device that was not sent yet
 //!   is not sent.
 //! - The driver ends once every handle is dropped. Then, or when the driver is dropped, the
 //!   events end after those already there, and what still waits for an answer gets [`Closed`].
+//!
+//! [`max_all_observations`]: lwm2m_server::Config::max_all_observations
 
 mod account;
 mod bootstrap;

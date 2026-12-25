@@ -9,9 +9,9 @@ use std::{
     time::Duration,
 };
 
-use common::{Address, START, TestServer, content, events, seconds, server_with};
+use common::{Address, START, TestServer, content, events, response, seconds, server_with};
 use lwm2m_core::{
-    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType},
+    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     observe::{self, Action},
     path::Path,
 };
@@ -22,6 +22,8 @@ use lwm2m_server::{
 const LIFETIMES: [u64; 3] = [0, 40, 300];
 const MAX_REQUESTS: usize = 5;
 const MAX_OBSERVATIONS: usize = 2;
+/// The size of the blocks of large notifications.
+const BLOCK: usize = 1024;
 /// The object that is read of the first device. Each device has another, which says whom a request
 /// is for.
 const FIRST_OBJECT: u16 = 1000;
@@ -66,6 +68,10 @@ struct Observed {
     path: Path,
     /// When it has to end, before there are values.
     deadline: Option<Duration>,
+    /// The rest of a large notification is awaited.
+    fetching: bool,
+    /// The last notification has begun to come.
+    ending: bool,
 }
 
 /// What a device notifies of, until it is told not to.
@@ -73,6 +79,19 @@ struct Notifying {
     device: Number,
     token: Vec<u8>,
     path: String,
+    /// The last large notification, with no block option.
+    large: Option<Packet>,
+    /// It has sent the last.
+    ended: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Small,
+    Large,
+    /// A large value with no sequence number.
+    LargeLast,
+    LargeError,
 }
 
 struct World {
@@ -98,6 +117,10 @@ struct World {
     notifying: Vec<Notifying>,
     /// How many notifications the application got.
     notified: usize,
+    /// How many of them were large.
+    put_together: usize,
+    /// How many could not be had whole.
+    lost: usize,
     sequence: u32,
     message_id: u16,
 }
@@ -121,6 +144,8 @@ impl World {
             observations: BTreeMap::new(),
             notifying: Vec::new(),
             notified: 0,
+            put_together: 0,
+            lost: 0,
             sequence: 0,
             message_id: 0,
         }
@@ -339,6 +364,8 @@ impl World {
                     device: id,
                     path,
                     deadline: Some(self.now + self.config.request_timeout),
+                    fetching: false,
+                    ending: false,
                 };
                 self.observations.insert(observation, observed);
             }
@@ -347,47 +374,108 @@ impl World {
     }
 
     /// Something a device observes changes. The application gets it when the device is where the
-    /// server knows it.
-    fn notify(&mut self, index: usize, confirmable: bool) {
-        let Some(Notifying {
-            device,
-            token,
-            path,
-        }) = self.notifying.get(index)
-        else {
+    /// server knows it. One that is `late` was sent from there, whoever is there now.
+    fn notify(&mut self, index: usize, confirmable: bool, kind: Kind, late: bool) {
+        let Some(notifying) = self.notifying.get(index).filter(|known| !known.ended) else {
             return;
         };
-        let Some((from, _)) = self.places.iter().find(|(_, at)| *at == device) else {
+        let path = notifying.path.clone();
+        // The device observes the same more than once when it was not told to stop.
+        let is_last = (self.notifying.iter().rev())
+            .find(|notifying| notifying.path == path)
+            .is_some_and(|last| last.token == notifying.token);
+        let place = self.places.iter().find(|(_, at)| **at == notifying.device);
+        let place = place.map(|(address, _)| *address);
+        // A request that went astray may have been to another device.
+        let of_path = |observed: &&mut Observed| observed.path.to_string() == path;
+        let known = &self.known;
+        let address_of = |observed: &Observed| {
+            let registered = known
+                .iter()
+                .filter(|known| known.state == State::Registered);
+            let mut registered = registered.filter(|known| known.id == observed.device);
+            registered.next().map(|known| known.address)
+        };
+        let observed = self.observations.values_mut().find(of_path);
+        let address = observed.as_ref().and_then(|observed| address_of(observed));
+        let Some(from) = (if late { address } else { place }) else {
             return;
         };
-        let from = *from;
+        let current = known.iter().rev().find(|known| known.address == from);
+        let current = current.filter(|known| known.state == State::Registered);
+        let current = current.map(|known| known.id);
+        let wanted = observed.filter(|_| address == Some(from));
+
         self.message_id += 1;
         self.sequence += 1;
-        let mut packet = values(path, self.sequence);
-        packet.set_token(token.clone());
+        let mut packet = values(&path, self.sequence);
+        if kind != Kind::Small {
+            packet = large(&path, self.sequence);
+        }
+        if matches!(kind, Kind::LargeLast | Kind::LargeError) {
+            packet.clear_option(CoapOption::Observe);
+        }
+        if kind == Kind::LargeError {
+            packet.header.code = MessageClass::Response(ResponseType::NotFound);
+        }
+        if let Some(notifying) = self.notifying.get_mut(index) {
+            packet.set_token(notifying.token.clone());
+            notifying.ended = packet.get_option(CoapOption::Observe).is_none();
+            if kind != Kind::Small {
+                notifying.large = Some(packet.clone());
+                packet.payload.truncate(BLOCK);
+                packet.add_option(CoapOption::Block2, vec![0b1110]);
+            }
+        }
         packet.header.message_id = self.message_id;
         if confirmable {
             packet.header.set_type(MessageType::Confirmable);
         } else {
             packet.header.set_type(MessageType::NonConfirmable);
         }
-        // The device observes the same more than once when it was not told to stop.
-        let is_last = (self.notifying.iter().rev())
-            .find(|notifying| notifying.path == *path)
-            .is_some_and(|last| last.token == *token);
-        let wanted = self.observations.values().find(|observed| {
-            // A request that went astray may have been to another device.
-            let known = self.registered().find(|known| known.id == observed.device);
-            known.is_some_and(|known| known.address == from) && observed.path.to_string() == *path
-        });
-        let least = wanted.is_some_and(|wanted| is_last && wanted.deadline.is_none());
-        let most = wanted.is_some();
-        let before = self.notified;
+
+        // How many values the application gets now, and how many are lost.
+        let mut values = 0..=0;
+        let mut lost = 0;
+        if let Some(observed) = wanted
+            && !observed.ending
+        {
+            let valid = is_last && observed.deadline.is_none();
+            if kind == Kind::Small {
+                values = valid.into()..=1;
+            } else if valid {
+                observed.fetching = true;
+                observed.ending = matches!(kind, Kind::LargeLast | Kind::LargeError);
+                // The other that has the address is not asked for the rest.
+                lost = usize::from(current != Some(observed.device));
+            }
+        }
+        let before = (self.notified, self.lost);
         self.server
             .receive(from, &packet.to_bytes().unwrap(), self.now);
         self.check();
-        let notified = self.notified - before;
-        assert!((least.into()..=most.into()).contains(&notified));
+        assert!(values.contains(&(self.notified - before.0)));
+        assert_eq!(self.lost - before.1, lost);
+    }
+
+    /// What a device answers to a request for a block, with no ETag to say of what.
+    fn block(&self, to: Address, request: &Packet) -> Packet {
+        let path = path_of(request);
+        let device = self.places.get(&to);
+        let mut notifying = self.notifying.iter().rev();
+        let notifying = notifying.find(|known| Some(&known.device) == device && known.path == path);
+        let Some(whole) = notifying.and_then(|notifying| notifying.large.as_ref()) else {
+            return response(ResponseType::NotFound);
+        };
+        assert_eq!(
+            request.get_first_option(CoapOption::Block2).unwrap(),
+            &[0b1_0110]
+        );
+        let mut block = whole.clone();
+        block.clear_option(CoapOption::Observe);
+        block.payload.drain(..BLOCK);
+        block.add_option(CoapOption::Block2, vec![0b1_0110]);
+        block
     }
 
     fn pass(&mut self, time: Duration) {
@@ -429,12 +517,16 @@ impl World {
             self.check_receiver(to, &packet);
             let [high, low] = packet.header.message_id.to_be_bytes();
             let mut answer = content(110, "[]");
+            if packet.get_option(CoapOption::Block2).is_some() {
+                answer = match rng.below(4) {
+                    0 => response(ResponseType::NotFound),
+                    _ => self.block(to, &packet),
+                };
+            }
             if let Some(action) = observe::action(&packet) {
                 let token = packet.get_token().to_vec();
                 self.notifying.retain(|notifying| notifying.token != token);
-                let segments = packet.get_option(CoapOption::UriPath).unwrap().iter();
-                let segments = segments.map(|segment| str::from_utf8(segment).unwrap());
-                let path = segments.fold(String::new(), |path, segment| path + "/" + segment);
+                let path = path_of(&packet);
                 self.sequence += 1;
                 answer = values(&path, self.sequence);
                 // Some do not observe, and give only the values there are.
@@ -445,6 +537,8 @@ impl World {
                             device,
                             token,
                             path,
+                            large: None,
+                            ended: false,
                         });
                     }
                     _ => answer.clear_option(CoapOption::Observe),
@@ -467,6 +561,8 @@ impl World {
     }
 
     fn check(&mut self) {
+        // The observations that got their last notification, or lost it.
+        let mut lasts = Vec::new();
         for event in events(&mut self.server) {
             match event {
                 Event::Answered { id, .. } => {
@@ -480,15 +576,29 @@ impl World {
                     }
                 }
                 Event::Notified { id, result } => {
-                    let observed = self.observations.get(&id).expect("ended before");
+                    let observed = self.observations.get_mut(&id).expect("ended before");
                     assert_eq!(observed.deadline, None);
-                    let content = result.expect("it can be read").content;
-                    let Content::Nodes(nodes) = content else {
-                        panic!("{content:?}");
+                    if observed.ending {
+                        lasts.push(id);
+                    }
+                    let was_fetching = core::mem::take(&mut observed.fetching);
+                    let answer = match result {
+                        Ok(answer) => answer,
+                        Err(_) => {
+                            assert!(was_fetching);
+                            self.lost += 1;
+                            continue;
+                        }
                     };
+                    let Content::Nodes(nodes) = answer.content else {
+                        panic!("{:?}", answer.content);
+                    };
+                    // All of it is of the same device, and of the same time.
+                    assert!(nodes.iter().all(|node| node.value == nodes[0].value));
                     let path = nodes[0].path.to_string();
                     assert!(path.starts_with(&format!("{}/", observed.path)));
                     self.notified += 1;
+                    self.put_together += usize::from(nodes.len() > 1);
                 }
                 Event::ObservationEnded { id, .. } => {
                     let observed = self.observations.remove(&id).expect("ended twice");
@@ -497,6 +607,7 @@ impl World {
                 _ => {}
             }
         }
+        assert!(!(lasts.iter()).any(|last| self.observations.contains_key(last)));
         // Each request that is left is one to a device it can still reach, and has time left.
         for (id, deadline) in self.requests.values() {
             let known = self.registered().find(|known| known.id == *id);
@@ -547,10 +658,27 @@ fn values(path: &str, sequence: u32) -> Packet {
     packet
 }
 
+/// The same in more than one block.
+fn large(path: &str, sequence: u32) -> Packet {
+    let nodes = (0..60).map(|resource| format!(r#"{{"n":"{path}/{resource}","v":{sequence}}}"#));
+    let mut packet = values(path, sequence);
+    packet.payload = format!("[{}]", nodes.collect::<Vec<_>>().join(",")).into();
+    assert!((BLOCK + 1..=2 * BLOCK).contains(&packet.payload.len()));
+    packet
+}
+
+fn path_of(request: &Packet) -> String {
+    let segments = request.get_option(CoapOption::UriPath).unwrap().iter();
+    let segments = segments.map(|segment| str::from_utf8(segment).unwrap());
+    segments.fold(String::new(), |path, segment| path + "/" + segment)
+}
+
 #[test]
 fn the_server_agrees_with_a_simple_model() {
     let mut astray = 0;
     let mut notified = 0;
+    let mut put_together = 0;
+    let mut lost = 0;
     for seed in 1..=60 {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
         let mut world = World::new();
@@ -591,7 +719,14 @@ fn the_server_agrees_with_a_simple_model() {
                     // Most of those that began long ago are not wanted any more.
                     let count = world.notifying.len();
                     let index = count.saturating_sub(1 + rng.below(4));
-                    world.notify(index, rng.below(2) == 0);
+                    let kind = match rng.below(6) {
+                        0..=2 => Kind::Small,
+                        3 => Kind::Large,
+                        4 => Kind::LargeLast,
+                        _ => Kind::LargeError,
+                    };
+                    let (confirmable, late) = (rng.below(2) == 0, rng.below(3) == 0);
+                    world.notify(index, confirmable, kind, late);
                 }
                 _ => world.pass(seconds(rng.below(60) as u64)),
             }
@@ -607,6 +742,8 @@ fn the_server_agrees_with_a_simple_model() {
         assert!(seed % 2 == 0 || world.astray == 0);
         astray += world.astray;
         notified += world.notified;
+        put_together += world.put_together;
+        lost += world.lost;
 
         // Once all have gone, nothing is left to do.
         let left: Vec<_> = world.registered().map(|known| known.id).collect();
@@ -621,5 +758,7 @@ fn the_server_agrees_with_a_simple_model() {
     }
     // The case that the docs have does happen here.
     assert!(astray > 0);
-    assert!(notified > 100, "{notified}");
+    assert!(notified > 50, "{notified}");
+    assert!(put_together > 5, "{put_together}");
+    assert!(lost > 10, "{lost}");
 }
