@@ -507,6 +507,7 @@ impl Exchanges {
     }
 
     /// Whether no message waits to be sent, or to be acknowledged.
+    #[doc(hidden)]
     pub fn is_idle(&self) -> bool {
         self.ready.is_empty() && self.waiting.is_empty() && self.in_flight.is_empty()
     }

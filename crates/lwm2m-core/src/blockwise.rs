@@ -842,11 +842,13 @@ impl Transfers {
     /// Whether the rest of a large notification, or of the first response, is kept for this
     /// observer. The next notification takes its place, so one that comes before the peer has
     /// fetched it all has the peer start again.
+    #[doc(hidden)]
     pub fn is_kept(&self, observer: &Observer) -> bool {
         self.kept.iter().any(|kept| kept.key == observer.key)
     }
 
     /// When the peer last asked for a block of what [is kept](Self::is_kept) for this observer.
+    #[doc(hidden)]
     pub fn fetched_at(&self, observer: &Observer) -> Option<Duration> {
         let kept = self.kept.iter().find(|kept| kept.key == observer.key)?;
         kept.asked_at
@@ -915,6 +917,7 @@ impl Transfers {
     /// Sends the requests that end observations no more, for when another peer may have the address.
     /// A peer that did not get its one is told when it sends its next notification, which is
     /// rejected.
+    #[doc(hidden)]
     pub fn forget_cancels(&mut self) {
         for cancel in self.cancels.drain(..) {
             self.exchanges.forget(cancel.request.get_token());
@@ -967,6 +970,7 @@ impl Transfers {
     ///
     /// Before the first response this gives up on the request that observes too, as
     /// [`forget`](Self::forget) does: there is no event for it.
+    #[doc(hidden)]
     pub fn take_observation(&mut self, token: &[u8]) -> Option<Observation> {
         let index = self.observation(token)?;
         let mut observation = self.observations.remove(index);
@@ -977,6 +981,7 @@ impl Transfers {
 
     /// Takes the notifications of an observation that was made in another [`Transfers`], such as
     /// that of the address the peer had before.
+    #[doc(hidden)]
     pub fn resume(&mut self, observation: Observation) {
         self.forget(observation.token());
         if !observation.ending {
@@ -994,6 +999,7 @@ impl Transfers {
     /// Takes a datagram from the peer, as [`receive`](Self::receive) does. `limit` gives how large
     /// the body of a request may be when it comes in blocks, from any one of its messages. It
     /// counts where it is lower than [`Params::max_request_body`].
+    #[doc(hidden)]
     pub fn receive_limited(
         &mut self,
         datagram: &[u8],
@@ -1025,6 +1031,7 @@ impl Transfers {
 
     /// Whether no message waits to be sent, or to be acknowledged. The rest of a large body may still
     /// be to come, or to be fetched.
+    #[doc(hidden)]
     pub fn is_idle(&self) -> bool {
         self.exchanges.is_idle()
     }
@@ -1069,6 +1076,7 @@ impl Transfers {
     /// The token that the caller gave the request under way that is now sent with this one. They
     /// differ while the rest of a large response to a request that observes is asked for (RFC 7959,
     /// section 3.4).
+    #[doc(hidden)]
     pub fn token_of(&self, sent: &[u8]) -> Option<&[u8]> {
         Some(self.requests[self.outgoing(sent)?].token())
     }
