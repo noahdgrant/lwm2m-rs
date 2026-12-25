@@ -641,6 +641,9 @@ fn thresholds_and_steps_decide_what_is_a_change() {
         ("st=10", 50.0, f64::NAN, true),
         ("gt=-5", -6.0, -4.0, true),
         ("gt=-5", -6.0, -5.0, false),
+        ("lt=20", 25.0, 20.0, false),
+        ("lt=20", 20.0, 19.5, true),
+        ("lt=20", 15.0, 20.0, true),
     ] {
         let mut peer = Peer::new();
         peer.write_attributes(&format!("/3300/0/0?{attributes}"));
@@ -1283,13 +1286,8 @@ fn a_server_that_never_fetches_gets_the_newest_values_alone_in_the_end() {
     assert_eq!(values(&peer.notified()), [17.0]);
 
     // It is not sent large values again and again either.
-    peer.meter().name = "x".repeat(3000);
-    peer.changed(Path::Root);
-    peer.events();
-    for _ in 0..4 {
-        assert!(has_more(&peer.notified()));
-        peer.pass(seconds(93));
-    }
+    leave_four_large_ones(&mut peer);
+    peer.pass(seconds(93));
     peer.quiet(seconds(100_000));
     assert_eq!(peer.events(), []);
     // Once it changes it gets the newest.
@@ -1297,6 +1295,87 @@ fn a_server_that_never_fetches_gets_the_newest_values_alone_in_the_end() {
     peer.changed(Path::Root);
     assert_eq!(values(&peer.notified()), [17.0]);
     assert_eq!(peer.events().len(), 1);
+}
+
+/// Sends four large notifications, and has the server fetch none so far. Returns the last.
+fn leave_four_large_ones(peer: &mut Peer) -> Packet {
+    peer.meter().name = "x".repeat(3000);
+    peer.changed(Path::Root);
+    peer.events();
+    for _ in 0..3 {
+        assert!(has_more(&peer.notified()));
+        peer.pass(seconds(93));
+    }
+    let fourth = peer.notified();
+    assert!(has_more(&fourth));
+    fourth
+}
+
+#[test]
+fn a_large_notification_that_is_fetched_after_three_that_were_not_has_an_event() {
+    let mut peer = Peer::new();
+    peer.observe(METER, Some(JSON), b"t");
+    let fourth = leave_four_large_ones(&mut peer);
+    let sent_at = peer.now;
+    peer.quiet(seconds(10));
+    assert_eq!(peer.events(), []);
+    let whole = peer.whole(METER, Some(JSON), &fourth);
+    assert_eq!(values(&whole), [20.0]);
+    let events = peer.events();
+    assert!(
+        matches!(events[..], [Event::Notified { at, .. }] if at == sent_at),
+        "{events:?}"
+    );
+    // It may lose the last block and ask for it again.
+    let last = (whole.payload.len() - 1) / 1024;
+    peer.fetch(METER, Some(JSON), last as u16);
+    assert_eq!(peer.events(), []);
+}
+
+#[test]
+fn what_changes_during_a_long_transfer_is_stored() {
+    let mut peer = with_a_long_history();
+    let first = peer.notified();
+    peer.fetch(METER, Some(JSON), 1);
+    peer.pass(seconds(20));
+    for value in [50.0, 51.0] {
+        peer.set(value);
+        peer.quiet(seconds(1));
+    }
+    let whole = peer.whole(METER, Some(JSON), &first);
+    assert_eq!(values(&whole), long_history(16.0));
+    let next = peer.notified();
+    assert_eq!(
+        values(&peer.whole(METER, Some(JSON), &next)),
+        [50.0, 51.0, 51.0]
+    );
+}
+
+#[test]
+fn what_is_stored_is_dropped_when_the_server_turns_that_off() {
+    for is_observed in [false, true] {
+        let mut peer = Peer::new();
+        peer.observe("/3300/0/0", Some(JSON), b"t");
+        peer.client.disconnected(peer.now);
+        for value in [21.0, 22.0] {
+            peer.now += seconds(5);
+            peer.set(value);
+        }
+        peer.reconnect();
+        if is_observed {
+            peer.observe("/3300/0/0", Some(JSON), b"new");
+        }
+        for store in ["0", "1"] {
+            let mut write = request(RequestType::Put, "/1/0/6");
+            write.add_option(CoapOption::ContentFormat, Vec::new());
+            write.payload = store.into();
+            assert_eq!(code(&peer.ask(write, b"w")), "2.04");
+        }
+        if !is_observed {
+            peer.observe("/3300/0/0", Some(JSON), b"new");
+        }
+        peer.quiet(seconds(1000));
+    }
 }
 
 #[test]

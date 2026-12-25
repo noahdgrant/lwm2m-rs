@@ -440,15 +440,22 @@ struct Sending {
 ///
 /// Notifications go one at a time ([`nstart`](lwm2m_core::exchange::Params::nstart)), so that a slow
 /// network is not flooded: one that has to wait has the values of when it is sent, and those in
-/// between are left out. The observations take turns. But when the server has not acknowledged one for some seconds, the client
-/// stores those that are due after it ([`Config::max_stored_notifications`]), and later sends them
-/// with their times.
+/// between are left out. The observations take turns. But when the server has not acknowledged one
+/// for some seconds, the client stores those that are due after it
+/// ([`Config::max_stored_notifications`]), and later sends them with their times.
 ///
 /// When the server never acknowledges one, the client registers again, and so tells it that what it
 /// observed is over. What is stored goes to the server once it observes the same path in the same
 /// format on the new registration. As long as it is not registered, the client goes on looking and
-/// storing. If the server does not do that before the registration after ends, it is dropped, as it is by
-/// [`deregister`](Self::deregister).
+/// storing. If the server does not do that before the registration after ends, it is dropped, as it
+/// is by [`deregister`](Self::deregister).
+///
+/// A request to observe that the server sent before a new registration may arrive after it, when the
+/// network delays it that long. The client cannot tell it from a new one. If it is for the same path
+/// in the same format as an observation of the new registration, it takes the place of that. The
+/// server then rejects the next notification, which it does not expect any more, and there is an
+/// [`Event::ObservationEnded`]. But it is not told that the one it does expect is over, and gets
+/// nothing more until it observes again. That is rare.
 ///
 /// # Send
 ///
