@@ -19,7 +19,7 @@ use crate::UdpPeer;
 const KEY: [u8; 16] = [7; 16];
 
 fn address(text: &str) -> UdpPeer {
-    UdpPeer::at(text.parse::<SocketAddr>().unwrap())
+    UdpPeer::from(text.parse::<SocketAddr>().unwrap())
 }
 
 fn key(key: &[u8]) -> PreSharedKey {
@@ -466,6 +466,8 @@ fn a_client_that_moves_has_one_session() {
     let after = connect(&mut server, &mut moved, now);
     assert!(server.send(&before, b"late", now).is_err());
     assert!(works(&mut server, &mut moved, &after, now));
+    // The one it had before leads to the one it has.
+    assert_eq!(server.current(&before), Some(after));
     assert!(works(&mut server, &mut other, &neighbour, now));
 }
 
@@ -782,6 +784,7 @@ fn each_side_tells_the_other_that_it_is_over() {
     }
     assert!(server.send(&peer, b"late", now).is_err());
     assert_eq!(server.poll_timeout(), None);
+    assert_eq!(server.current(&peer), None);
 
     let mut device = Device::new("192.0.2.1:7", "device", now);
     connect(&mut server, &mut device, now);

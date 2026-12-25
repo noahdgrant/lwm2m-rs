@@ -132,8 +132,8 @@ impl Configuration {
             .write(Path::Instance(SERVER, instance), server)
     }
 
-    /// Writes and reads in this format, whatever the client prefers. Otherwise it is the one that the client
-    /// prefers, and [`DataFormat::Tlv`] when it does not say, as LwM2M 1.0 does not.
+    /// Writes and reads in this format, whatever the client prefers. Otherwise it is the one that
+    /// the client prefers, and [`DataFormat::Tlv`] when it does not say, as LwM2M 1.0 does not.
     pub fn with_format(mut self, format: DataFormat) -> Self {
         self.format = Some(format);
         self

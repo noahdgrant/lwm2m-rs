@@ -149,6 +149,12 @@ impl Sessions {
         }
     }
 
+    /// The session that the client of this one has now.
+    pub fn current(&self, peer: &DtlsPeer) -> Option<DtlsPeer> {
+        let number = self.by_identity.get(&peer.identity)?;
+        self.sessions.get(number).map(|there| there.peer.clone())
+    }
+
     /// Encrypts what is to be sent to a client.
     pub fn send(&mut self, to: &DtlsPeer, data: &[u8], now: Instant) -> io::Result<()> {
         let established = (self.sessions.get_mut(&to.session))

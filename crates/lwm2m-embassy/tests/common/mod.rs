@@ -14,7 +14,7 @@ use std::{
     task::{Context, Wake, Waker},
 };
 
-use embassy_futures::select::{select, select3};
+use embassy_futures::select::{Either3, select3};
 use embassy_net::{
     IpAddress, IpEndpoint, Ipv4Address, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4,
     udp::{PacketMetadata, UdpSocket},
@@ -223,7 +223,7 @@ async fn serve(
         };
         let received = select3(socket.recv_from(&mut buffer), timer, poke.wait()).await;
         let mut server = server.borrow_mut();
-        if let embassy_futures::select::Either3::First(received) = received {
+        if let Either3::First(received) = received {
             let (length, from) = received.unwrap();
             if !deaf.get() {
                 server.receive(from.endpoint, &buffer[..length], now());
@@ -499,6 +499,8 @@ pub struct Provisioning {
     pub asked: Rc<RefCell<Vec<(IpEndpoint, Instant)>>>,
     /// How many more datagrams it gets. The others are lost.
     pub hears: Rc<Cell<Option<usize>>>,
+    /// Has it start with this device.
+    pub start_with: Rc<Signal<NoopRawMutex, IpEndpoint>>,
 }
 
 impl Provisioning {
@@ -544,13 +546,20 @@ impl Provisioning {
                 .borrow_mut()
                 .extend(std::iter::from_fn(|| server.poll_event()));
             let timer = Timer::at(server.poll_timeout().map_or(Instant::MAX, instant));
-            let received = select(socket.recv_from(&mut buffer), timer).await;
-            if let embassy_futures::select::Either::First(received) = received {
-                let (length, from) = received.unwrap();
-                let left = self.hears.get();
-                self.hears.set(left.map(|left| left.saturating_sub(1)));
-                if left != Some(0) {
-                    server.receive(from.endpoint, &buffer[..length], now());
+            let start_with = self.start_with.wait();
+            match select3(socket.recv_from(&mut buffer), timer, start_with).await {
+                Either3::First(received) => {
+                    let (length, from) = received.unwrap();
+                    let left = self.hears.get();
+                    self.hears.set(left.map(|left| left.saturating_sub(1)));
+                    if left != Some(0) {
+                        server.receive(from.endpoint, &buffer[..length], now());
+                    }
+                }
+                Either3::Second(()) => {}
+                Either3::Third(device) => {
+                    let request = BootstrapRequest::new("device");
+                    server.start(device, &request, now()).unwrap();
                 }
             }
             server.handle_timeout(now());

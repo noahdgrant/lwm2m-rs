@@ -10,7 +10,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::time::Duration;
+use core::{fmt, time::Duration};
 
 use lwm2m_core::bootstrap::BOOTSTRAP_PATH;
 pub use lwm2m_core::bootstrap::BootstrapRequest;
@@ -80,7 +80,7 @@ impl<A> Access<A> for AllowAll {
 /// are:
 ///
 /// ```
-/// use lwm2m_core::{bootstrap::BootstrapRequest, path::Path};
+/// use lwm2m_core::{bootstrap::BootstrapRequest, discover::Link, path::Path};
 /// use lwm2m_server::{
 ///     Refusal,
 ///     bootstrap::{Account, Answers, Configuration, Credentials, Provider},
@@ -107,9 +107,12 @@ impl<A> Access<A> for AllowAll {
 ///         if links.iter().any(|link| link.short_server_id == Some(1)) {
 ///             return Ok(Configuration::new());
 ///         }
-///         // Every client has the account of its bootstrap server. One that does not say where
-///         // could lose it to what is written.
-///         if !links.iter().any(|link| matches!(link.path, Path::Instance(0, _))) {
+///         // Every client has the account of its bootstrap server, the one with no Short Server ID.
+///         // One that does not say where could lose it to what is written.
+///         let is_bootstrap = |link: &Link| {
+///             matches!(link.path, Path::Instance(0, _)) && link.short_server_id.is_none()
+///         };
+///         if !links.iter().any(is_bootstrap) {
 ///             return Err(Refusal::Forbidden);
 ///         }
 ///         let mut account = Account::new(1, "coap://example.com", Credentials::None);
@@ -122,18 +125,20 @@ impl<A> Access<A> for AllowAll {
 ///         Ok(Configuration::new().server(&account))
 ///     }
 /// }
-/// # let mut ask = |paths: &[Path]| {
+/// # let ask = |text: &str| {
 /// #     let mut answers = Answers::default();
-/// #     answers.links.extend(paths.iter().map(|path| lwm2m_core::discover::Link::new(*path)));
+/// #     answers.links = lwm2m_core::discover::decode(text, Default::default()).unwrap();
 /// #     Careful.answered(&(), &BootstrapRequest::new("device"), &answers)
 /// # };
-/// # assert!(ask(&[]).is_err());
-/// # assert!(ask(&[Path::Root, Path::Object(0), Path::Instance(3, 0)]).is_err());
-/// # let given = ask(&[Path::Instance(0, 0), Path::Instance(1, 1)]).unwrap();
+/// # assert!(ask("").is_err());
+/// # assert!(ask("</>;lwm2m=1.1,</0>,</3/0>").is_err());
+/// # assert!(ask("</>;lwm2m=1.1,</0/1>;ssid=2,</1/1>;ssid=2,</3/0>").is_err());
+/// # let given = ask("</0/0>,</1/1>").unwrap();
 /// # assert_eq!(format!("{given:?}"), "[Write(Instance(0, 2)), Write(Instance(1, 2))]");
 /// ```
 pub trait Provider<A> {
-    /// The configuration for the client that sent this Bootstrap-Request, or why it gets none.
+    /// The configuration for the client that sent this Bootstrap-Request, or that the application
+    /// has the server [`start`](BootstrapServer::start) with, or why it gets none.
     ///
     /// The endpoint name in `request` is the one that the server's [`Access`] gave, also when the
     /// client sent none. Give only what is for that endpoint.
@@ -161,8 +166,10 @@ pub trait Provider<A> {
     /// message to tell the client: without a Bootstrap-Finish the bootstrap has failed for it once
     /// its own time for that is over (LwM2M Core 1.1, section 6.1.3.3). The specification has it
     /// keep the account of its bootstrap server then, and does not say what becomes of the rest of
-    /// what it was sent. The client of `lwm2m-client` is as it was before. Others may keep what they
-    /// were sent, as Leshan's does, so refuse before the first delete or write.
+    /// what it was sent.
+    ///
+    /// So refuse before the first delete or write. The client of `lwm2m-client` is as it was before
+    /// in any case, but others may keep what they were sent, as Leshan's does.
     fn answered(
         &mut self,
         from: &A,
@@ -212,6 +219,8 @@ pub struct Config {
     /// How many configurations that ask something the provider may give in one bootstrap, the first
     /// one included, which is always allowed. Past it the bootstrap fails with
     /// [`RequestError::TooManyRounds`], so that it does not go on for ever.
+    /// What was deleted and written before that may stay so, as after a refusal
+    /// ([`Provider::answered`]).
     pub max_rounds: usize,
     /// How long a client may take for each request before the session fails.
     pub request_timeout: Duration,
@@ -258,7 +267,8 @@ pub enum Step {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Event<A> {
-    /// A client asked for its configuration, and is sent it.
+    /// A client asked for its configuration, or the application had the server
+    /// [`start`](BootstrapServer::start), and it is sent.
     #[non_exhaustive]
     Started {
         /// Where the client is.
@@ -311,6 +321,42 @@ pub enum Event<A> {
         endpoint: String,
     },
 }
+
+/// Why [`BootstrapServer::start`] did not start.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum StartError {
+    /// The [`Access`] or the [`Provider`] refused it.
+    Refused(Refusal),
+    /// The endpoint, or the client at this address, is being configured already. That goes on.
+    UnderWay,
+    /// [`Config::max_sessions`] clients are being configured.
+    TooManySessions,
+    /// The configuration cannot be sent.
+    #[non_exhaustive]
+    Configuration {
+        /// What of it.
+        step: Step,
+        /// Why.
+        error: RequestError,
+    },
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(Refusal::UnknownEndpoint) => f.write_str("the endpoint is not known"),
+            Self::Refused(Refusal::Forbidden) => f.write_str("the endpoint may not be configured"),
+            Self::UnderWay => f.write_str("the client is being configured already"),
+            Self::TooManySessions => f.write_str("too many clients are being configured"),
+            Self::Configuration { error, .. } => {
+                write!(f, "the configuration cannot be sent: {error}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for StartError {}
 
 /// The requests of a configuration, or the one that cannot be sent.
 type Encoded = Result<Vec<(Step, Packet)>, (Step, RequestError)>;
@@ -404,7 +450,8 @@ fn question(steps: &[(Step, Packet)]) -> Option<Step> {
 /// there: over a secure transport it has the client's identity, and something new with each session
 /// of that transport.
 ///
-/// It does not start a bootstrap by itself: only a client does.
+/// It does not start a bootstrap by itself: a client asks for one, or the application has it
+/// [`start`](Self::start) one, which is only for clients that take one they did not ask for.
 pub struct BootstrapServer<A, R, P, C = AllowAll> {
     config: Config,
     random: R,
@@ -444,6 +491,50 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             ready: VecDeque::new(),
             events: VecDeque::new(),
         }
+    }
+
+    /// Configures a client that has not asked for it: the Server Initiated Bootstrap of LwM2M 1.0
+    /// (LwM2M 1.0.2, section 5.2.3.4). It goes on as if the client had sent `request` from this
+    /// address, with the same [`Access`], [`Provider`] and [`Config`], and the events say what comes
+    /// of it. An error says that nothing was sent, and there is no event then.
+    ///
+    /// How the application knows where the client is, and that it is ready, is left open by the
+    /// specification. Take the address only from a source you trust: whoever chooses it has this
+    /// server send there, and learns from the events whether somebody answers. Over plain `coap`
+    /// whoever answers there gets the whole configuration, with its keys, so give none over it.
+    ///
+    /// `address` has to be the one that the client's answers come from. Over a secure transport there
+    /// has to be a session with the client already, as nothing here makes one.
+    ///
+    /// A client that does not answer costs what one message and its repetitions do. After about a
+    /// minute and a half by default there is an [`Event::Failed`] with [`RequestError::TimedOut`],
+    /// and until then it counts for [`Config::max_sessions`].
+    ///
+    /// The client may still have the changes of a start that has failed here, for up to
+    /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime), and goes on with them.
+    /// So have the configuration begin with a delete of `/`, or wait for longer than that. A client
+    /// of this project then answers 5.03 (Service Unavailable), for at least as long as that
+    /// bootstrap has lasted there. With the default parameters a quarter of an hour is enough after
+    /// one that has failed. After several in a row it can take a little more than an hour.
+    ///
+    /// Most clients do not take this, and refuse the first request. From LwM2M 1.1 on it is no
+    /// longer in the specification: there a server that the client is registered with executes its
+    /// Bootstrap-Request Trigger (`/1/x/9`), and the client asks (LwM2M Core 1.1, section 6.1.3.4).
+    pub fn start(
+        &mut self,
+        address: A,
+        request: &BootstrapRequest,
+        now: Duration,
+    ) -> Result<(), StartError> {
+        let accepted = self.configuration(&address, request.clone(), false)?;
+        let (endpoint, request, encoded) = accepted;
+        let steps = encoded.map_err(|(step, error)| StartError::Configuration { step, error })?;
+        if !self.peers.contains_key(&address) {
+            self.add_peer(address.clone());
+        }
+        self.begin(&address, Course::new(endpoint, request, steps), now);
+        self.settle(&address, now);
+        Ok(())
     }
 
     /// How many clients are being configured.
@@ -652,9 +743,27 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
 
     /// Takes a Bootstrap-Request (LwM2M Core 1.1, section 6.1.7.1).
     fn handle_bootstrap(&mut self, address: &A, packet: &Packet, now: Duration) {
-        let (endpoint, request, encoded) = match self.configuration(address, packet) {
+        let request = match BootstrapRequest::read(packet) {
+            Ok(request) => request,
+            Err(error) => {
+                let mut refused = response(match error {
+                    ParameterError::UnsupportedFormat => ResponseType::UnsupportedContentFormat,
+                    _ => ResponseType::BadRequest,
+                });
+                refused.payload = error.to_string().into_bytes();
+                return self.respond(address, packet, refused);
+            }
+        };
+        let (endpoint, request, encoded) = match self.configuration(address, request, true) {
             Ok(accepted) => accepted,
-            Err(refused) => return self.respond(address, packet, refused),
+            Err(refused) => {
+                let refused = response(match refused {
+                    StartError::Refused(Refusal::UnknownEndpoint) => ResponseType::BadRequest,
+                    StartError::Refused(Refusal::Forbidden) => ResponseType::Forbidden,
+                    _ => ResponseType::ServiceUnavailable,
+                });
+                return self.respond(address, packet, refused);
+            }
         };
         self.abandon(address);
         let steps = match encoded {
@@ -680,11 +789,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             self.abandon(former);
         }
         self.respond(address, packet, response(ResponseType::Changed));
-        self.events.push_back(Event::Started {
-            address: address.clone(),
-            endpoint: endpoint.clone(),
-        });
-        self.send_next(address, Course::new(endpoint, request, steps), now);
+        self.begin(address, Course::new(endpoint, request, steps), now);
         if let Some(former) = elsewhere {
             // This address first: it could be forgotten to make room for the other.
             self.settle(address, now);
@@ -692,35 +797,34 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         }
     }
 
-    /// Which endpoint the client is, what it asked with and the requests that configure it, or the
-    /// answer when it is refused.
+    /// Starts a session, where there is none.
+    fn begin(&mut self, address: &A, course: Course, now: Duration) {
+        self.events.push_back(Event::Started {
+            address: address.clone(),
+            endpoint: course.endpoint.clone(),
+        });
+        self.send_next(address, course, now);
+    }
+
+    /// Which endpoint the client is, what it asks with and the requests that configure it, or why
+    /// it gets none. `starts_over` says whether it may be under way already.
     fn configuration(
         &mut self,
         address: &A,
-        packet: &Packet,
-    ) -> Result<(String, BootstrapRequest, Encoded), Packet> {
-        let mut request = BootstrapRequest::read(packet).map_err(|error| {
-            let mut refused = response(match error {
-                ParameterError::UnsupportedFormat => ResponseType::UnsupportedContentFormat,
-                _ => ResponseType::BadRequest,
-            });
-            refused.payload = error.to_string().into_bytes();
-            refused
-        })?;
-        let refuse = |refusal| {
-            response(match refusal {
-                Refusal::UnknownEndpoint => ResponseType::BadRequest,
-                Refusal::Forbidden => ResponseType::Forbidden,
-            })
-        };
-        let endpoint = self.access.endpoint(address, &request).map_err(refuse)?;
+        mut request: BootstrapRequest,
+        starts_over: bool,
+    ) -> Result<(String, BootstrapRequest, Encoded), StartError> {
+        let endpoint = (self.access.endpoint(address, &request)).map_err(StartError::Refused)?;
         let is_new = self.sent(address).is_none() && !self.sessions.contains_key(&endpoint);
+        if !is_new && !starts_over {
+            return Err(StartError::UnderWay);
+        }
         if is_new && self.sessions.len() >= self.config.max_sessions {
-            return Err(response(ResponseType::ServiceUnavailable));
+            return Err(StartError::TooManySessions);
         }
         request.endpoint = Some(endpoint.clone());
         let configuration = self.provider.configuration(address, &request);
-        let configuration = configuration.map_err(refuse)?;
+        let configuration = configuration.map_err(StartError::Refused)?;
         let encoded = configuration.encode(request.preferred_format);
         Ok((endpoint, request, encoded))
     }

@@ -18,15 +18,15 @@ use lwm2m_core::{
     bootstrap::BootstrapRequest, path::Path, registration::Register, status::StatusCode,
 };
 use lwm2m_server::{
-    Config as ServerConfig, Event as ServerEvent, Refusal,
-    bootstrap::{Account, Config, Configuration, Event, Provider},
+    Config as ServerConfig, Event as ServerEvent, Refusal, RequestError,
+    bootstrap::{Account, Config, Configuration, Event, Provider, StartError},
 };
 use lwm2m_tokio::{
-    AccountConnector, Bootstrap, BootstrapError, BootstrapEvent, BootstrapServer, Client,
-    Connection, Connector, Server, UdpPeer, UdpServer, default_bootstrap_config,
-    default_client_config,
+    AccountConnector, Bootstrap, BootstrapError, BootstrapEvent, BootstrapHandle, BootstrapServer,
+    BootstrapStartError, Client, Connection, Connector, Server, UdpPeer, UdpServer,
+    default_bootstrap_config, default_client_config,
 };
-use tokio::{sync::broadcast::Receiver, time::Instant};
+use tokio::{net::UdpSocket, sync::broadcast::Receiver, time::Instant};
 
 type Objects = (Security, ServerObject, Device);
 
@@ -49,14 +49,26 @@ fn configuration(server: SocketAddr) -> Configuration {
 async fn serve(
     provider: impl Provider<UdpPeer> + Send + 'static,
 ) -> (SocketAddr, Receiver<Event<UdpPeer>>) {
-    let transport = UdpServer::bind("127.0.0.1:0").await.unwrap();
+    let (address, events, _) = serve_at("127.0.0.1:0", provider).await;
+    (address, events)
+}
+
+async fn serve_at(
+    address: &str,
+    provider: impl Provider<UdpPeer> + Send + 'static,
+) -> (
+    SocketAddr,
+    Receiver<Event<UdpPeer>>,
+    BootstrapHandle<UdpPeer>,
+) {
+    let transport = UdpServer::bind(address).await.unwrap();
     let address = transport.local_addr().unwrap();
     let mut config = Config::default();
     config.transfers.exchange.ack_timeout = Duration::from_millis(50);
     let server = BootstrapServer::new(transport, config, provider);
-    let events = server.events();
+    let (events, handle) = (server.events(), server.handle());
     tokio::spawn(server.run());
-    (address, events)
+    (address, events, handle)
 }
 
 fn anywhere() -> SocketAddr {
@@ -265,4 +277,96 @@ async fn a_device_with_no_bootstrap_server_is_told_so() {
     let bootstrap = Bootstrap::new(connector, BootstrapRequest::new("device")).unwrap();
     let result = bootstrap.run(&mut objects).await;
     assert_eq!(result.unwrap_err(), BootstrapError::NoAccount);
+}
+
+/// Does all that a bootstrap server asks of a device, without a look at it, until that is done.
+async fn obey(device: UdpSocket) {
+    let mut buffer = [0; 1500];
+    loop {
+        let (length, server) = device.recv_from(&mut buffer).await.unwrap();
+        let (header, rest) = buffer[..length].split_first_chunk::<4>().unwrap();
+        let [first, code, id @ ..] = *header;
+        let token = &rest[..usize::from(first & 0xf)];
+        // DELETE is done with 2.02 (Deleted), and the others with 2.04 (Changed).
+        let done = if code == 4 { 0x42 } else { 0x44 };
+        // An acknowledgement.
+        let answer = [&[0x60 | first & 0xf, done], &id[..], token].concat();
+        device.send_to(&answer, server).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_server_starts_with_a_device_that_did_not_ask() {
+    // At one address, at all of IPv4, and at all of both protocols.
+    for (server, device) in [
+        ("127.0.0.1:0", "127.0.0.1:0"),
+        ("0.0.0.0:0", "127.0.0.1:0"),
+        ("[::]:0", "127.0.0.1:0"),
+        ("[::]:0", "[::1]:0"),
+    ] {
+        let provider = |_: &UdpPeer, request: &BootstrapRequest| {
+            assert_eq!(request.endpoint.as_deref(), Some("device"));
+            Ok(configuration(anywhere()))
+        };
+        let (_, mut events, handle) = serve_at(server, provider).await;
+        let device = UdpSocket::bind(device).await.unwrap();
+        let address = device.local_addr().unwrap();
+        tokio::spawn(obey(device));
+        let request = BootstrapRequest::new("device");
+        handle.start(address, request).await.unwrap();
+        let event = events.recv().await.unwrap();
+        assert!(matches!(event, Event::Started { .. }), "{event:?}");
+        let event = events.recv().await.unwrap();
+        assert!(
+            matches!(event, Event::Finished { address: from, .. } if from.address().port() == address.port()),
+            "{event:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_application_learns_why_a_server_does_not_start() {
+    let provider = |_: &UdpPeer, request: &BootstrapRequest| match request.endpoint.as_deref() {
+        Some("device") => Ok(configuration(anywhere())),
+        _ => Err(Refusal::UnknownEndpoint),
+    };
+    let (_, mut events, handle) = serve_at("127.0.0.1:0", provider).await;
+    // It has a socket, and never answers.
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = silent.local_addr().unwrap();
+    let start = |name, address: SocketAddr| handle.start(address, BootstrapRequest::new(name));
+
+    let refused = start("stranger", address).await.unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            BootstrapStartError::Start(StartError::Refused(Refusal::UnknownEndpoint))
+        ),
+        "{refused:?}"
+    );
+    // The socket is one of IPv4.
+    let elsewhere = start("device", "[2001:db8::1]:5683".parse().unwrap()).await;
+    assert!(
+        matches!(elsewhere, Err(BootstrapStartError::NotReachable(_))),
+        "{elsewhere:?}"
+    );
+
+    start("device", address).await.unwrap();
+    let again = start("device", address).await.unwrap_err();
+    assert!(
+        matches!(again, BootstrapStartError::Start(StartError::UnderWay)),
+        "{again:?}"
+    );
+    assert!(matches!(events.recv().await, Ok(Event::Started { .. })));
+    let event = events.recv().await.unwrap();
+    assert!(
+        matches!(
+            event,
+            Event::Failed {
+                error: RequestError::TimedOut,
+                ..
+            }
+        ),
+        "{event:?}"
+    );
 }

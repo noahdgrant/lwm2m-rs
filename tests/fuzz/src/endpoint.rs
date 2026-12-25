@@ -55,6 +55,8 @@ pub const TARGET: Target = Target {
         "ten days with servers that trigger",
         "bootstraps triggered",
         "bootstraps for the application",
+        "bootstraps that the bootstrap server starts",
+        "started by the bootstrap server and failed",
         "bootstraps finished",
         "stored later",
         "started while it was stored",
@@ -223,6 +225,8 @@ struct Sim {
     /// Each that there was. Its place says where a datagram goes: twice that to the device, and
     /// one more to the server.
     peers: Vec<Peer>,
+    /// The connections to the bootstrap server that the device has asked over.
+    asked_over: BTreeSet<Peer>,
     connected: BTreeSet<Peer>,
     /// By short server ID, and 0 for the bootstrap server.
     answers: BTreeMap<u16, Answers>,
@@ -241,6 +245,10 @@ struct Sim {
     bootstrap: Option<Cause>,
     /// The servers that have triggered one that has not begun, and the one that is under way.
     asking: BTreeSet<u16>,
+    /// Whether the bootstrap server configures the device without having been asked.
+    by_server: bool,
+    /// Whether the application wants a bootstrap if that fails.
+    is_wanted: bool,
     asked: BTreeSet<u16>,
     is_asked: bool,
     /// Whether the account of the bootstrap server has been changed to one that has it wait, so
@@ -418,6 +426,7 @@ fn run(case: &mut Case) {
     config.bootstrap.max_configuration_size = 4000;
     config.bootstrap.max_values = 200;
     config.bootstrap.max_servers = rng.pick(&[1, 2, usize::MAX]);
+    config.listen = rng.percent(40);
     config.preferred_format = rng.pick(&[None, Some(DataFormat::SenmlCbor)]);
     config.bootstrap_pause = rng.pick(&[Duration::ZERO, MINUTE, 15 * MINUTE]);
     config.last_resort = rng.pick(&[None, Some(Duration::ZERO), Some(DAY), Some(2 * DAY)]);
@@ -476,6 +485,7 @@ fn run(case: &mut Case) {
         link: Link::new(quality),
         now: link::start(&mut case.rng),
         peers: Vec::new(),
+        asked_over: BTreeSet::new(),
         connected: BTreeSet::new(),
         answers: (0..5).map(|id| (id, answers(&mut case.rng))).collect(),
         next_id: 0,
@@ -487,6 +497,8 @@ fn run(case: &mut Case) {
         triggered: BTreeMap::new(),
         bootstrap: None,
         asking: BTreeSet::new(),
+        by_server: false,
+        is_wanted: false,
         asked: BTreeSet::new(),
         is_asked: false,
         is_blind: false,
@@ -654,6 +666,7 @@ impl Sim {
     /// Has the application do something that may bootstrap.
     fn ask(&mut self, case: &mut Case, act: impl FnOnce(&mut Self) -> bool) {
         self.is_asked = self.bootstrap.is_none();
+        self.is_wanted = self.by_server;
         self.is_stopped &= !act(self);
         self.settle(case);
         self.is_asked = false;
@@ -678,6 +691,10 @@ impl Sim {
             self.bootstrap_ended();
         }
         self.asking.clear();
+        self.is_wanted = false;
+        if self.storing.is_none() {
+            self.by_server = false;
+        }
         // The application may have changed the accounts.
         self.not_before.clear();
     }
@@ -700,6 +717,10 @@ impl Sim {
         assert_eq!(servers, storing.servers, "they have what was stored");
         let mut accounts = objects.0.accounts.values();
         self.is_blind |= accounts.any(|account| account.is_bootstrap && account.hold_off.is_some());
+        if std::mem::take(&mut self.by_server) {
+            self.asked.append(&mut self.asking);
+            self.is_wanted = false;
+        }
         self.bootstrap_ended();
         self.configured(&storing.changes, &storing.servers);
     }
@@ -742,6 +763,16 @@ impl Sim {
             true => rng.below(self.peers.len()),
             false => rng.pick(&connected),
         };
+        let peer = self.peers[index];
+        if self.device.endpoint.is_listening(peer) && rng.percent(50) {
+            for (method, path, nodes) in configuration(rng) {
+                self.write(case, index, method, path, &nodes);
+            }
+            if case.rng.percent(80) {
+                self.finish_bootstrap(case, index);
+            }
+            return;
+        }
         let id = 1 + rng.below(4) as u16;
         let own = self.peers[index].short_server_id().unwrap_or(id);
         let id = rng.pick(&[own, own, id]);
@@ -995,9 +1026,21 @@ impl Sim {
                         self.store(case);
                     }
                 }
-                bootstrap::Event::Failed { retry_at: None, .. } => {
-                    case.count("bootstraps failed");
-                    self.bootstrap_ended();
+                bootstrap::Event::Failed { retry_at, .. } => {
+                    let by_server = std::mem::take(&mut self.by_server);
+                    if by_server {
+                        case.count("started by the bootstrap server and failed");
+                        // The device's own goes on, which is what the application wants.
+                        self.is_wanted &= retry_at.is_none();
+                    } else if retry_at.is_none() {
+                        case.count("bootstraps failed");
+                        self.bootstrap_ended();
+                    }
+                }
+                bootstrap::Event::Started if self.bootstrap.is_none() => {
+                    assert!(self.config.listen, "nobody has asked for it");
+                    case.count("bootstraps that the bootstrap server starts");
+                    self.by_server = true;
                 }
                 bootstrap::Event::Inconsistent(Inconsistency::TooManyServers) => {
                     case.count("too many servers");
@@ -1057,24 +1100,39 @@ impl Sim {
 
     fn transmit(&mut self, case: &mut Case, transmit: Transmit) {
         let (peer, datagram) = match transmit {
+            Transmit::Connect(peer) => {
+                assert!(self.config.listen && !self.connected.contains(&peer));
+                assert!(self.device.endpoint.security_instance(peer).is_some());
+                if !self.peers.contains(&peer) {
+                    self.peers.push(peer);
+                }
+                return self.connect(case, peer);
+            }
             Transmit::Close(peer) => {
                 self.connected.remove(&peer);
                 return;
             }
             Transmit::Datagram(peer, datagram) => (peer, datagram),
+            other => panic!("{other:?}"),
         };
         let index = self.peers.iter().position(|known| *known == peer);
         let index = index.unwrap_or_else(|| {
             self.peers.push(peer);
-            if peer.short_server_id().is_none() {
-                self.bootstrap_began(case);
-            }
             self.peers.len() - 1
         });
+        let is_request = Packet::from_bytes(&datagram)
+            .is_ok_and(|packet| matches!(packet.header.code, MessageClass::Request(_)));
+        if peer.short_server_id().is_none() && is_request && self.asked_over.insert(peer) {
+            self.bootstrap_began(case);
+        }
         self.check_register(case, peer, &datagram);
         if self.connected.contains(&peer) {
             return self.link.send(&mut case.rng, 2 * index + 1, datagram);
         }
+        self.connect(case, peer);
+    }
+
+    fn connect(&mut self, case: &mut Case, peer: Peer) {
         let End { endpoint, objects } = &mut self.device;
         if let Some(instance) = endpoint.security_instance(peer) {
             let account = &objects.0.accounts[&instance];
@@ -1116,7 +1174,7 @@ impl Sim {
 
     /// Never two bootstraps closer than the limit.
     fn bootstrap_began(&mut self, case: &mut Case) {
-        let cause = if self.is_asked {
+        let cause = if self.is_asked || std::mem::take(&mut self.is_wanted) {
             Cause::Application
         } else if self.asking.is_empty() {
             Cause::Device

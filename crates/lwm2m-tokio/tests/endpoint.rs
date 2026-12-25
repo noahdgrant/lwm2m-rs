@@ -23,8 +23,8 @@ use lwm2m_server::{
     bootstrap::{Account, Config as BootstrapConfig, Configuration, Event as BootstrapEvent},
 };
 use lwm2m_tokio::{
-    AccountConnector, BootstrapServer, Client, ClientError, Endpoint, EndpointDriver,
-    EndpointEvent, Server, UdpConnector, UdpPeer, UdpServer,
+    AccountConnector, BootstrapHandle, BootstrapServer, Client, ClientError, Endpoint,
+    EndpointDriver, EndpointEvent, Server, UdpConnector, UdpPeer, UdpServer,
 };
 use tokio::sync::{broadcast::Receiver, mpsc, watch};
 
@@ -110,14 +110,25 @@ impl TestServer {
 async fn bootstrap_server(
     configuration: watch::Receiver<Configuration>,
 ) -> (SocketAddr, Receiver<BootstrapEvent<UdpPeer>>) {
+    let (address, events, _) = bootstrap_server_with_handle(configuration).await;
+    (address, events)
+}
+
+async fn bootstrap_server_with_handle(
+    configuration: watch::Receiver<Configuration>,
+) -> (
+    SocketAddr,
+    Receiver<BootstrapEvent<UdpPeer>>,
+    BootstrapHandle<UdpPeer>,
+) {
     let transport = UdpServer::bind("127.0.0.1:0").await.unwrap();
     let address = transport.local_addr().unwrap();
     let provider =
         move |_: &UdpPeer, _: &BootstrapRequest| Ok::<_, Refusal>(configuration.borrow().clone());
     let server = BootstrapServer::new(transport, BootstrapConfig::default(), provider);
-    let events = server.events();
+    let (events, handle) = (server.events(), server.handle());
     tokio::spawn(server.run());
-    (address, events)
+    (address, events, handle)
 }
 
 /// Waits until the endpoint says something that `look` finds something in.
@@ -556,4 +567,40 @@ async fn a_push_ends_when_the_driver_of_a_client_does() {
     let lost = UpdateResult::Failed(UpdateFailure::ConnectionLost);
     assert_eq!(update.result(), lost);
     push.abort();
+}
+
+#[tokio::test]
+async fn the_bootstrap_server_moves_a_device_that_lets_it_to_another_server() {
+    let (mut old, mut new) = (TestServer::new(true).await, TestServer::new(true).await);
+    let first = Configuration::new().server(&old.account(1));
+    let (configuration, given) = watch::channel(first);
+    let (address, mut bootstrapped, handle) = bootstrap_server_with_handle(given).await;
+    let mut config = Config::default();
+    config.listen = true;
+    let (endpoint, driver) = endpoint(objects(address), config);
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    let BootstrapEvent::Started { address, .. } = bootstrapped.recv().await.unwrap() else {
+        panic!("it did not start");
+    };
+    let event = bootstrapped.recv().await.unwrap();
+    assert!(matches!(event, BootstrapEvent::Finished { .. }));
+    old.registered().await;
+
+    // The device does nothing for this. Its address is all that the server has to know.
+    let second = Configuration::new()
+        .delete(Path::Root)
+        .server(&new.account(2));
+    configuration.send_replace(second);
+    let request = BootstrapRequest::new("device");
+    handle.start(address.address(), request).await.unwrap();
+    new.registered().await;
+    assert!(!endpoint.is_registered(1).await.unwrap());
+    let event = bootstrapped.recv().await.unwrap();
+    assert!(matches!(event, BootstrapEvent::Started { .. }));
+    let event = bootstrapped.recv().await.unwrap();
+    assert!(
+        matches!(event, BootstrapEvent::Finished { address: from, .. } if from == address),
+        "{event:?}"
+    );
 }

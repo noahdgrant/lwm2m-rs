@@ -6,6 +6,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use lwm2m_client::{
     bootstrap::Failure,
+    endpoint::Config as EndpointConfig,
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{
@@ -16,9 +17,10 @@ use lwm2m_server::{
     bootstrap::{Access, Account, Config, Configuration, Event},
 };
 use lwm2m_tokio::{
-    AccountConnection, AccountConnector, Bootstrap, BootstrapError, BootstrapServer, Bootstrapped,
-    Client, Connection, Connector, DtlsPeer, DtlsServer, EndpointIsIdentity, PreSharedKey, Server,
-    default_bootstrap_config, default_client_config,
+    AccountConnection, AccountConnector, Bootstrap, BootstrapError, BootstrapServer,
+    BootstrapStartError, Bootstrapped, Client, Connection, Connector, DtlsPeer, DtlsServer,
+    Endpoint, EndpointIsIdentity, PreSharedKey, Server, default_bootstrap_config,
+    default_client_config,
 };
 use tokio::{sync::broadcast::Receiver, time::timeout};
 
@@ -223,4 +225,82 @@ async fn a_device_that_starts_over_in_a_new_session_ends_the_one_before() {
     let finished = events.recv().await.unwrap();
     assert!(matches!(finished, Event::Finished { .. }), "{finished:?}");
     drop(gone);
+}
+
+#[tokio::test]
+async fn a_server_cannot_start_with_a_device_that_has_no_session() {
+    let (address, mut events) = serve(anywhere(), EndpointIsIdentity).await;
+    let mut objects = objects(address, credentials(BOOTSTRAP, "device"));
+    let _done = bootstrap(&mut objects, BootstrapRequest::new("device"))
+        .await
+        .unwrap();
+    let Event::Started { address: peer, .. } = events.recv().await.unwrap() else {
+        panic!("it did not start");
+    };
+
+    // The device has a session with the other server only.
+    let (transport, _) = bind(BOOTSTRAP).await;
+    let provider = |_: &DtlsPeer, _: &BootstrapRequest| Ok(Configuration::new());
+    let server = BootstrapServer::new(transport, Config::default(), provider);
+    let handle = server.handle();
+    tokio::spawn(server.run());
+    let started = handle.start(peer, BootstrapRequest::new("device")).await;
+    assert!(
+        matches!(started, Err(BootstrapStartError::NotReachable(_))),
+        "{started:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_server_starts_with_a_device_that_keeps_its_session() {
+    let (transport, address) = bind(MANAGEMENT).await;
+    let (server, driver) = Server::new(transport, ServerConfig::default());
+    let mut registered = server.events().unwrap();
+    tokio::spawn(driver.run());
+
+    let (transport, bootstrap_address) = bind(BOOTSTRAP).await;
+    let mut lifetime = 1000;
+    let provider = move |_: &DtlsPeer, _: &BootstrapRequest| {
+        let credentials = credentials(MANAGEMENT, "device");
+        let mut account = Account::new(7, format!("coaps://{address}"), credentials);
+        lifetime += 1;
+        account.lifetime = lifetime;
+        Ok(Configuration::new().delete(Path::Root).server(&account))
+    };
+    let bootstrap_server = BootstrapServer::new(transport, Config::default(), provider);
+    let (mut events, handle) = (bootstrap_server.events(), bootstrap_server.handle());
+    tokio::spawn(bootstrap_server.run());
+
+    let mut config = EndpointConfig::default();
+    config.listen = true;
+    let connect =
+        |objects: &Objects, instance| AccountConnector::new(&objects.0.accounts[&instance]);
+    let objects = objects(bootstrap_address, credentials(BOOTSTRAP, "device"));
+    let (endpoint, driver) =
+        Endpoint::new(connect, Register::new("device", 300), objects, config).unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    let Event::Started { address: peer, .. } = events.recv().await.unwrap() else {
+        panic!("it did not start");
+    };
+    assert!(matches!(events.recv().await, Ok(Event::Finished { .. })));
+
+    let mut lifetime = async || {
+        let event = timeout(SOON, registered.recv()).await.unwrap().unwrap();
+        let ServerEvent::Registered { id, .. } = event else {
+            panic!("{event:?}");
+        };
+        let device = server.by_id(id).await.unwrap().unwrap();
+        device.parameters.lifetime
+    };
+    assert_eq!(lifetime().await, 1001);
+    let request = BootstrapRequest::new("device");
+    handle.start(peer.clone(), request).await.unwrap();
+    assert!(matches!(events.recv().await, Ok(Event::Started { .. })));
+    let event = timeout(SOON, events.recv()).await.unwrap().unwrap();
+    assert!(
+        matches!(&event, Event::Finished { address, .. } if *address == peer),
+        "{event:?}"
+    );
+    assert_eq!(lifetime().await, 1002);
 }

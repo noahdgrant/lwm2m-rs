@@ -178,6 +178,8 @@ struct World {
     /// Whether the test says when the changes of a bootstrap are stored, and those that are not.
     stores_later: bool,
     changes: Option<Changes>,
+    /// Whether a connection can be made for the bootstrap server to start.
+    is_reachable: bool,
 }
 
 fn uri(id: u16) -> String {
@@ -213,7 +215,43 @@ impl World {
             events: Vec::new(),
             stores_later: false,
             changes: None,
+            is_reachable: true,
         }
+    }
+
+    /// One that lets the bootstrap server start.
+    fn listening() -> Self {
+        let config = Config {
+            listen: true,
+            ..Config::default()
+        };
+        Self::with(config)
+    }
+
+    /// The connection to the bootstrap server.
+    fn bootstrap_peer(&self) -> Option<Peer> {
+        let mut peers = self.connected.iter();
+        peers.find(|(_, server)| server.is_none()).map(|it| *it.0)
+    }
+
+    /// Has the bootstrap server configure the device without being asked.
+    fn configure_now(&mut self) {
+        let peer = self.bootstrap_peer().unwrap();
+        for (method, path, nodes) in self.configuration.clone() {
+            self.ask(peer, method, &path, &nodes);
+        }
+        self.ask(peer, RequestType::Post, "/bs", &[]);
+        self.settle();
+    }
+
+    /// What the bootstrap said since the last time.
+    fn bootstrap_events(&mut self) -> Vec<bootstrap::Event> {
+        let events = mem::take(&mut self.events).into_iter();
+        let events = events.filter_map(|event| match event {
+            Event::Bootstrap(event) => Some(event),
+            Event::Server { .. } => None,
+        });
+        events.collect()
     }
 
     /// With the account of a server, as the instance with its ID in both objects.
@@ -317,6 +355,14 @@ impl World {
                         let account = &self.objects.0.accounts[&instance];
                         assert_eq!(account.short_server_id, peer.short_server_id());
                         self.connected.insert(peer, account.short_server_id);
+                        (self.endpoint).connected(peer, &mut self.objects, self.now);
+                    }
+                }
+                Some(Transmit::Connect(peer)) => {
+                    assert!(!self.connected.contains_key(&peer));
+                    self.log.push((self.now.as_secs(), "connect".to_string()));
+                    if self.is_reachable {
+                        self.connected.insert(peer, None);
                         (self.endpoint).connected(peer, &mut self.objects, self.now);
                     }
                 }
@@ -2198,4 +2244,586 @@ mod pieces {
         endpoint.close(&mut objects);
         assert_eq!(objects.3.ended, [1]);
     }
+}
+
+#[test]
+fn the_bootstrap_server_can_start_only_when_the_application_lets_it() {
+    let mut world = World::new().server(1, Accept, any).start();
+    world.run(24 * 60);
+    assert_eq!(world.bootstrap_peer(), None);
+
+    let mut world = World::listening().server(1, Accept, any).start();
+    assert_eq!(world.log(), ["0 register 1", "0 connect"]);
+    let peer = world.bootstrap_peer().unwrap();
+    assert!(world.endpoint.is_listening(peer));
+    world.configure(&[(1, &[]), (2, &[])]);
+    // The connection stays, and it can do so again.
+    for _ in 0..2 {
+        world.configure_now();
+        assert!(!world.endpoint.is_listening(world.peer(1)));
+        world.run(1);
+        assert!(world.is_registered(1) && world.is_registered(2));
+        let said = world.bootstrap_events();
+        assert!(
+            matches!(
+                said[..],
+                [bootstrap::Event::Started, bootstrap::Event::Finished { .. }]
+            ),
+            "{said:?}"
+        );
+        assert_eq!(world.bootstrap_peer(), Some(peer));
+    }
+    assert!(!world.log().iter().any(|what| what.contains("connect")));
+}
+
+#[test]
+fn the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts() {
+    // It has no connection to it until a server has accepted it,
+    let mut world = World::listening().server(1, Accept, |server| {
+        server.registration_delay = Some(30);
+    });
+    world = world.start();
+    world.run(0);
+    assert_eq!(world.bootstrap_peer(), None);
+    world.run(1);
+    assert_eq!(world.log(), ["30 register 1", "30 connect"]);
+
+    // or all have failed.
+    let once = |server: &mut ServerInstance| {
+        server.retry_count = Some(1);
+        server.sequence_count = Some(1);
+        server.bootstrap_on_failure = Some(false);
+    };
+    let mut world = World::listening()
+        .server(1, BUSY, once)
+        .server(2, Nothing, once)
+        .start();
+    assert_eq!(world.bootstrap_peer(), None);
+    world.answers.insert(0, Nothing);
+    world.run(3);
+    assert!(world.bootstrap_peer().is_some());
+}
+
+#[test]
+fn the_bootstrap_server_can_be_first_during_the_hold_off_time() {
+    let mut world = World::listening();
+    world.objects.0.accounts.get_mut(&0).unwrap().hold_off = Some(600);
+    let mut world = world.start();
+    assert_eq!(world.log(), ["0 connect"]);
+    world.configure(&[(1, &[])]);
+    world.configure_now();
+    world.run(60);
+    assert_eq!(world.log(), ["0 register 1"]);
+    assert!(world.is_registered(1));
+}
+
+#[test]
+fn a_bootstrap_that_the_server_started_and_that_fails_leaves_all_as_it_was() {
+    let mut world = World::listening().server(1, Accept, any).start();
+    world.log();
+    let peer = world.bootstrap_peer().unwrap();
+    world.ask(peer, RequestType::Delete, "/1", &[]);
+    world.settle();
+    world.run(30);
+    let said = world.bootstrap_events();
+    assert!(
+        matches!(
+            said[..],
+            [
+                bootstrap::Event::Started,
+                bootstrap::Event::Failed {
+                    failure: bootstrap::Failure::Unfinished,
+                    retry_at: None,
+                    ..
+                }
+            ]
+        ),
+        "{said:?}"
+    );
+    assert!(world.is_registered(1));
+    assert!(world.log().is_empty());
+    // The server knows the device by this connection.
+    assert_eq!(world.bootstrap_peer(), Some(peer));
+    world.configure(&[(2, &[])]);
+    world.configure_now();
+    assert!(world.is_registered(2));
+}
+
+#[test]
+fn the_connection_for_the_bootstrap_server_is_made_again_less_and_less_often() {
+    let mut world = World::listening().server(1, Accept, any);
+    world.is_reachable = false;
+    let mut world = world.start();
+    world.run(5);
+    let connects = |world: &mut World| {
+        let log = mem::take(&mut world.log).into_iter();
+        let connects = log.filter(|(_, what)| what == "connect");
+        connects.map(|(at, _)| at).collect::<Vec<_>>()
+    };
+    assert_eq!(connects(&mut world), [0, 1, 2, 4, 8, 16, 32, 64, 128, 256]);
+    world.run(DAY);
+    assert!(connects(&mut world).len() < 30);
+
+    // One that ends is made again, and what the server sends has the wait be short.
+    world.is_reachable = true;
+    world.run(61);
+    assert_eq!(connects(&mut world).len(), 1);
+    world.configure(&[(1, &[])]);
+    world.configure_now();
+    let peer = world.bootstrap_peer().unwrap();
+    world.connected.remove(&peer);
+    (world.endpoint).disconnected(peer, &mut world.objects, world.now);
+    let ended_at = world.now.as_secs();
+    world.settle();
+    world.run(1);
+    assert_eq!(connects(&mut world), [ended_at + 1]);
+}
+
+#[test]
+fn a_bootstrap_server_with_another_account_gets_a_new_connection() {
+    let mut world = World::listening().server(1, Accept, any).start();
+    let peer = world.bootstrap_peer().unwrap();
+    let account = [
+        (0, Value::String("coap://new.example.com".into())),
+        (1, true.into()),
+        (2, 3.into()),
+        (3, Value::Opaque(Vec::new())),
+        (4, Value::Opaque(Vec::new())),
+        (5, Value::Opaque(Vec::new())),
+    ];
+    let account = account.map(|(id, value)| Node::new(Path::Resource(0, 0, id), value));
+    let write = (RequestType::Put, "/0/0".to_string(), account.to_vec());
+    world.configuration.push(write);
+    world.configure_now();
+    // Not before the last answer has had its time.
+    assert_eq!(world.bootstrap_peer(), Some(peer));
+    world.run(1);
+    let next = world.bootstrap_peer().unwrap();
+    assert_ne!(next, peer);
+    assert_eq!(world.objects.0.accounts[&0].uri, "coap://new.example.com");
+
+    // And none when the application has purged the account.
+    world.objects.0.accounts.remove(&0);
+    (world.endpoint).objects_changed(&mut world.objects, world.now);
+    world.settle();
+    world.run(DAY);
+    assert_eq!(world.bootstrap_peer(), None);
+}
+
+#[test]
+fn a_device_that_lets_the_bootstrap_server_start_can_still_ask_and_sleep() {
+    let mut world = World::listening().server(1, Accept, any);
+    world.endpoint.parameters.queue_mode = true;
+    let mut world = world.start();
+    assert!(world.endpoint.may_sleep().is_some());
+    world.configure(&[(1, &[])]);
+    world.log();
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    assert_eq!(world.log(), ["0 bootstrap", "0 register 1"]);
+    // Its last answer may have to be sent again.
+    assert_eq!(world.endpoint.may_sleep(), None);
+    world.run(1);
+    assert!(world.endpoint.may_sleep().is_some());
+    // The server can go on over the connection that the device asked over.
+    assert!(world.log().is_empty());
+    world.configure_now();
+    assert_eq!(world.bootstrap_events().len(), 4);
+
+    // It ends with the rest.
+    (world.endpoint).deregister(&mut world.objects, world.now);
+    world.settle();
+    assert_eq!(world.bootstrap_peer(), None);
+    assert!(!world.endpoint.is_active());
+}
+
+/// Has the bootstrap server start, and not finish.
+fn begin(world: &mut World) {
+    let peer = world.bootstrap_peer().unwrap();
+    world.ask(peer, RequestType::Delete, "/1", &[]);
+    world.settle();
+    assert_eq!(world.bootstrap_events(), [bootstrap::Event::Started]);
+}
+
+/// Whether a server gets an answer.
+fn answers(world: &mut World, id: u16) -> bool {
+    let peer = world.peer(id);
+    world.ask(peer, RequestType::Get, "/1/1/1", &[]);
+    let mut answered = false;
+    while let Some(transmit) = world.endpoint.poll_transmit(world.now) {
+        answered |= matches!(transmit, Transmit::Datagram(to, _) if to == peer);
+    }
+    answered
+}
+
+#[test]
+fn other_servers_are_ignored_while_the_bootstrap_server_configures_the_device() {
+    let mut world = World::listening()
+        .server(1, Accept, |server| server.lifetime = 100)
+        .start();
+    assert!(answers(&mut world, 1));
+    begin(&mut world);
+    let peer = world.peer(1);
+    let lifetime = Node::new(Path::Resource(1, 1, 1), 77.into());
+    world.ask(peer, RequestType::Put, "/1/1/1", &[lifetime]);
+    assert!(!answers(&mut world, 1));
+    assert_eq!(world.objects.1.accounts[&1].lifetime, 100);
+
+    // What answers the device's own requests is no request, so it stays registered.
+    world.run(4);
+    assert!(!answers(&mut world, 1));
+    let updates = world.log.iter().filter(|(_, what)| what == "update 1");
+    assert!(updates.count() > 1);
+    assert!(world.is_registered(1));
+    world.run(1);
+    assert!(answers(&mut world, 1));
+
+    // As one that is finished does.
+    world.run(10);
+    world.bootstrap_events();
+    begin(&mut world);
+    assert!(!answers(&mut world, 1));
+    world.configure(&[(1, &[])]);
+    world.configure_now();
+    assert!(answers(&mut world, 1));
+
+    // Also when it starts while the last answer may have to be sent again.
+    world.bootstrap_events();
+    begin(&mut world);
+    assert!(!answers(&mut world, 1));
+    world.run(1);
+    assert!(!answers(&mut world, 1));
+
+    // In one that the device has asked for they are not.
+    let mut world = World::listening().server(1, Accept, any).start();
+    world.answers.insert(0, Nothing);
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    assert!(answers(&mut world, 1));
+}
+
+#[test]
+fn starts_that_never_finish_leave_the_servers_most_of_the_time() {
+    let mut world = World::listening().server(1, Accept, any).start();
+    let before = (world.objects.0.clone(), world.objects.1.clone());
+    let mut answered = 0;
+    for _ in 0..24 * 60 {
+        // One forged request after the other.
+        let peer = world.bootstrap_peer().unwrap();
+        world.ask(peer, RequestType::Delete, "/1", &[]);
+        world.settle();
+        world.run(1);
+        answered += usize::from(answers(&mut world, 1));
+    }
+    assert!(answered > 24 * 60 * 3 / 4, "{answered}");
+    assert!(world.is_registered(1));
+    assert!((&world.objects.0, &world.objects.1) == (&before.0, &before.1));
+}
+
+/// A device whose server may have it bootstrap.
+fn triggered() -> World {
+    let mut world = World::listening().server(1, Accept, any);
+    world.objects.1.can_bootstrap = true;
+    world.configure(&[(1, &[])]);
+    let mut world = world.start();
+    world.log();
+    world
+}
+
+fn trigger(world: &mut World) {
+    let peer = world.peer(1);
+    world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+    world.settle();
+}
+
+#[test]
+fn a_trigger_that_waits_outlives_a_bootstrap_of_the_server_that_fails() {
+    let mut world = triggered();
+    trigger(&mut world);
+    assert_eq!(world.bootstraps(), [0]);
+    // The next one waits for a minute.
+    trigger(&mut world);
+    world.bootstrap_events();
+    begin(&mut world);
+    world.run(4);
+    assert!(world.bootstraps().is_empty());
+    world.run(1);
+    assert_eq!(world.bootstraps(), [247]);
+
+    // One that finishes is what the server wanted.
+    world.run(60);
+    trigger(&mut world);
+    assert_eq!(world.bootstraps().len(), 1);
+    trigger(&mut world);
+    world.configuration.clear();
+    world.configure(&[(2, &[])]);
+    world.configure_now();
+    world.run(DAY);
+    assert!(world.bootstraps().is_empty());
+}
+
+#[test]
+fn a_trigger_during_a_bootstrap_of_the_server_is_not_taken_and_lost() {
+    let mut world = triggered();
+    begin(&mut world);
+    // It gets no answer, so the server asks again.
+    trigger(&mut world);
+    assert!(
+        !world
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Server { .. }))
+    );
+    world.run(5);
+    assert!(world.bootstraps().is_empty());
+    trigger(&mut world);
+    assert_eq!(world.bootstraps(), [300]);
+}
+
+#[test]
+fn a_bootstrap_that_the_application_wants_comes_after_one_of_the_server_that_fails() {
+    let mut world = triggered();
+    begin(&mut world);
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    assert!(world.bootstraps().is_empty());
+    world.run(DAY);
+    assert_eq!(world.bootstraps(), [247]);
+}
+
+#[test]
+fn a_bootstrap_of_the_server_that_fails_does_not_hold_up_the_devices_own() {
+    let start = || {
+        let mut world = World::listening();
+        world.answers.insert(1, BUSY);
+        world.configure(&[(1, &[(17, Value::Unsigned(1))])]);
+        let mut world = world.start();
+        world.run(5);
+        assert_eq!(world.bootstraps(), [0]);
+        world.bootstrap_events();
+        world
+    };
+    let mut world = start();
+    begin(&mut world);
+    world.run(30);
+    assert_eq!(world.bootstraps(), [900, 1800]);
+
+    // Also when the connection ends.
+    let mut world = start();
+    begin(&mut world);
+    let peer = world.bootstrap_peer().unwrap();
+    world.connected.remove(&peer);
+    (world.endpoint).disconnected(peer, &mut world.objects, world.now);
+    world.settle();
+    world.run(30);
+    assert_eq!(world.bootstraps(), [900, 1800]);
+
+    // One that finishes does, but does not make the wait longer.
+    let mut world = start();
+    world.run(15);
+    assert_eq!(world.bootstraps(), [900]);
+    world.configure_now();
+    world.run(30);
+    assert_eq!(world.bootstraps(), [2100]);
+}
+
+#[test]
+fn a_start_that_fails_during_the_hold_off_time_leaves_the_connection() {
+    let mut world = World::listening();
+    world.objects.0.accounts.get_mut(&0).unwrap().hold_off = Some(600);
+    let mut world = world.start();
+    let peer = world.bootstrap_peer();
+    begin(&mut world);
+    world.run(9);
+    assert_eq!(world.bootstrap_peer(), peer);
+    assert_eq!(world.log(), ["0 connect"]);
+    world.configure(&[(1, &[])]);
+    world.run(2);
+    assert_eq!(world.log(), ["600 bootstrap", "600 register 1"]);
+}
+
+/// A device whose own bootstrap was refused, and is tried again after ten minutes.
+fn refused() -> World {
+    let mut config = Config {
+        listen: true,
+        ..Config::default()
+    };
+    config.bootstrap.retry.count = 2;
+    config.bootstrap.retry.timer = Duration::from_secs(600);
+    config.client.retry.count = 1;
+    let mut world = World::with(config).server(1, BUSY, any);
+    world.answers.insert(0, FORBIDDEN);
+    let mut world = world.start();
+    world.run(2);
+    assert_eq!(world.bootstraps(), [0]);
+    world.bootstrap_events();
+    world
+}
+
+#[test]
+fn a_bootstrap_that_the_application_wants_is_the_devices_own_that_goes_on() {
+    let mut world = refused();
+    begin(&mut world);
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.answers.insert(0, Accept);
+    world.answers.insert(1, Accept);
+    world.configure(&[(1, &[])]);
+    world.run(DAY);
+    assert_eq!(world.bootstraps(), [600]);
+}
+
+#[test]
+fn a_bootstrap_of_the_server_does_not_hide_the_devices_own_from_the_limit() {
+    let mut world = refused();
+    begin(&mut world);
+    (world.endpoint)
+        .start(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    world.run(20);
+    assert_eq!(world.bootstraps(), [120 + 900]);
+}
+
+#[test]
+fn the_device_does_not_sleep_while_the_bootstrap_server_configures_it() {
+    let mut world = World::listening().server(1, Accept, any);
+    world.endpoint.parameters.queue_mode = true;
+    let mut world = world.start();
+    assert!(world.endpoint.may_sleep().is_some());
+    begin(&mut world);
+    assert_eq!(world.endpoint.may_sleep(), None);
+    world.run(5);
+    assert!(world.endpoint.may_sleep().is_some());
+}
+
+/// Whether the bootstrap server can start. It does not finish.
+fn can_begin(world: &mut World) -> bool {
+    world.bootstrap_events();
+    let peer = world.bootstrap_peer().unwrap();
+    world.ask(peer, RequestType::Delete, "/1", &[]);
+    world.settle();
+    let events = world.bootstrap_events();
+    events.contains(&bootstrap::Event::Started)
+}
+
+/// Has the bootstrap server start five times and never finish, so that the next one has to wait
+/// until 1207 seconds after the last one began. That was 300 seconds ago.
+fn after_failed_starts() -> World {
+    let mut world = triggered();
+    for minutes in [10, 10, 10, 15, 5] {
+        world.bootstrap_events();
+        begin(&mut world);
+        world.run(minutes);
+    }
+    world
+}
+
+#[test]
+fn nothing_shortens_the_wait_for_the_next_start_of_the_bootstrap_server() {
+    let acts: [fn(&mut World); 5] = [
+        |_| {},
+        |world| {
+            (world.endpoint)
+                .bootstrap(&mut world.objects, world.now)
+                .unwrap();
+        },
+        |world| {
+            (world.endpoint)
+                .start(&mut world.objects, world.now)
+                .unwrap();
+        },
+        |world| {
+            (world.endpoint).deregister(&mut world.objects, world.now);
+            world.settle();
+            assert!(!world.endpoint.is_active());
+            (world.endpoint)
+                .start(&mut world.objects, world.now)
+                .unwrap();
+        },
+        |world| {
+            let peer = world.bootstrap_peer().unwrap();
+            world.connected.remove(&peer);
+            (world.endpoint).disconnected(peer, &mut world.objects, world.now);
+        },
+    ];
+    for (index, act) in acts.into_iter().enumerate() {
+        let mut world = after_failed_starts();
+        act(&mut world);
+        world.settle();
+        world.run(1);
+        assert!(!can_begin(&mut world), "{index}");
+        world.run(14);
+        assert!(!can_begin(&mut world), "{index}");
+        world.run(1);
+        assert!(can_begin(&mut world), "{index}");
+    }
+}
+
+#[test]
+fn a_start_that_finishes_makes_the_waits_short_again() {
+    let mut world = after_failed_starts();
+    world.run(16);
+    world.configure_now();
+    world.bootstrap_events();
+    begin(&mut world);
+    world.run(10);
+    assert!(can_begin(&mut world));
+}
+
+#[test]
+fn a_bootstrap_that_the_application_wants_is_not_needed_after_one_of_the_server() {
+    let wanted = || {
+        let mut world = triggered();
+        begin(&mut world);
+        (world.endpoint)
+            .bootstrap(&mut world.objects, world.now)
+            .unwrap();
+        world.settle();
+        world
+    };
+    let mut world = wanted();
+    world.configure_now();
+    world.run(DAY);
+    assert!(world.bootstraps().is_empty());
+
+    // Nor when the application ends it all.
+    let mut world = wanted();
+    (world.endpoint).deregister(&mut world.objects, world.now);
+    world.settle();
+    world.run(DAY);
+    assert!(world.bootstraps().is_empty());
+}
+
+#[test]
+fn other_servers_get_answers_when_the_devices_own_bootstrap_goes_on() {
+    let mut config = Config {
+        listen: true,
+        ..Config::default()
+    };
+    config.bootstrap.retry.count = 2;
+    config.bootstrap.retry.timer = Duration::from_secs(600);
+    let mut world = World::with(config).server(1, Accept, any);
+    world.answers.insert(0, FORBIDDEN);
+    let mut world = world.start();
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    world.run(2);
+    world.bootstrap_events();
+    begin(&mut world);
+    assert!(!answers(&mut world, 1));
+    world.answers.insert(0, Nothing);
+    world.log();
+    world.run(8);
+    assert_eq!(world.bootstraps(), [600]);
+    assert!(answers(&mut world, 1));
 }

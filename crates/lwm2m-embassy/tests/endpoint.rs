@@ -22,7 +22,7 @@ use embassy_time::{Duration, Instant};
 use lwm2m_client::{
     Event as ClientSaid, Failure as ClientFailure,
     bootstrap::{self, Event as BootstrapSaid, Failure},
-    endpoint::Event,
+    endpoint::{Config, Event},
     objects::{Credentials, Device, Security, SecurityAccount, Server},
 };
 use lwm2m_core::{path::Path, registration::Register, status::StatusCode};
@@ -74,8 +74,11 @@ fn with_accounts(mut objects: Objects, ports: &[(u16, u16)]) -> Objects {
 }
 
 fn endpoint(objects: Objects) -> TestEndpoint {
+    endpoint_with(objects, default_endpoint_config())
+}
+
+fn endpoint_with(objects: Objects, config: Config) -> TestEndpoint {
     let parameters = Register::new("device", LIFETIME);
-    let config = default_endpoint_config();
     Rc::new(Endpoint::new(parameters, objects, config, count as Random).unwrap())
 }
 
@@ -720,4 +723,61 @@ fn a_device_deregisters_from_all_its_servers() {
     world.until(1, |_| !endpoint.is_active());
     assert_eq!(deregistered(&events), [(1, true), (2, true)]);
     assert!(world.registration().is_none() && second.registration().is_none());
+}
+
+#[test]
+fn the_bootstrap_server_can_start_when_the_application_lets_it() {
+    let mut world = world();
+    let second = OtherServer::start(&mut world, SECOND);
+    let mut count = 0;
+    let provisioning = Provisioning::start(&mut world, move || {
+        count += 1;
+        servers(&[[(1, PORT)], [(2, SECOND)]][count - 1])
+    });
+    let mut config = default_endpoint_config();
+    config.listen = true;
+    let endpoint = endpoint_with(objects(), config);
+    let _events = run(&mut world, &endpoint);
+    endpoint.start().unwrap();
+    world.until(5, |_| endpoint.is_registered(1));
+    // Longer than the last answer may have to be sent again.
+    world.pass(60);
+    let (device, _) = provisioning.asked.borrow()[0];
+    provisioning.start_with.signal(device);
+    world.until(5, |_| endpoint.is_registered(2));
+    assert!(!endpoint.is_registered(1));
+    assert!(second.registration().is_some());
+    let from = provisioning.asked.borrow()[1].0;
+    assert_eq!(from, device);
+}
+
+#[test]
+fn a_run_after_one_that_was_dropped_listens_again() {
+    let mut world = world();
+    let mut config = default_endpoint_config();
+    config.listen = true;
+    let endpoint = endpoint_with(with_accounts(objects(), &[(1, PORT)]), config);
+    let asked = Rc::new(Cell::new(0));
+    let stop = Rc::new(Signal::<NoopRawMutex, ()>::new());
+    let (device, stack) = (Rc::clone(&endpoint), world.device);
+    let (connects, stopped) = (Rc::clone(&asked), Rc::clone(&stop));
+    world.spawn(async move {
+        loop {
+            let mut buffers = EndpointBuffers::<SOCKETS>::new();
+            let store = |_: &_, _: &_, _| ready(Ok::<_, ()>(()));
+            let address = |objects: &_, instance| {
+                connects.update(|times| times + usize::from(instance == 0));
+                server_address(objects, instance)
+            };
+            let run = device.run(stack, &mut buffers, address, store);
+            select(run, stopped.wait()).await;
+        }
+    });
+    endpoint.start().unwrap();
+    // It has a socket for the bootstrap server, and one is enough.
+    world.pass(60);
+    assert_eq!(asked.get(), 1);
+    stop.signal(());
+    world.pass(60);
+    assert_eq!(asked.get(), 2);
 }

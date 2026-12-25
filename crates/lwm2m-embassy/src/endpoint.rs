@@ -165,7 +165,9 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
         self.endpoint.not_stored(&mut self.objects, now());
         let peers: Vec<_> = self.endpoint.peers().collect();
         for peer in peers {
-            if self.endpoint.security_instance(peer).is_some() {
+            // One that only listens has nothing to send that would get it a new socket.
+            let is_wanted = self.endpoint.security_instance(peer).is_some();
+            if is_wanted && !self.endpoint.is_listening(peer) {
                 (self.endpoint).connected(peer, &mut self.objects, now());
             } else {
                 // There is no other connection to one that the device is done with.
@@ -213,7 +215,10 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
                 client.is_some_and(|client| client.is_registered())
             }
             // It also waits for its last answer, once the changes are stored.
-            None => self.is_configuring || self.finished.is_some() || !is_there,
+            None => {
+                let is_waiting = self.finished.is_some() || self.endpoint.is_listening(peer);
+                self.is_configuring || is_waiting || !is_there
+            }
         }
     }
 
@@ -235,6 +240,11 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
                         line.given_up_at = Some(now());
                     }
                 }
+                Transmit::Connect(peer) => {
+                    if !lines.iter().any(|line| line.peer == Some(peer)) {
+                        self.connect(peer, stack, lines, address);
+                    }
+                }
                 Transmit::Datagram(peer, datagram) => {
                     match lines.iter().find(|line| line.peer == Some(peer)) {
                         Some(line) if line.address.is_some() => {
@@ -244,6 +254,7 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
                         None => self.connect(peer, stack, lines, address),
                     }
                 }
+                _ => debug_assert!(false, "the endpoint wants what is not known here"),
             }
         }
     }
