@@ -127,21 +127,39 @@ fn a_device_in_queue_mode_sleeps_and_the_server_waits_for_it() {
     world.pass((until - Instant::now()).as_secs() - 1);
     assert_eq!(world.client_runs, client_runs, "it woke for nothing");
     assert_eq!(world.result(), None);
-    world.plug(true);
-    assert_eq!(world.until_event(1), Event::Updated);
-    world.until(1, |world| world.answer().is_some());
 
-    // Asked again, it waits for the next time.
+    // It wakes, and the network takes a while to come back.
+    world.client.update();
     let (client, until) = (Rc::clone(&world.client), Rc::clone(&slept));
     slept.set(None);
     world.spawn(async move {
         until.set(Some(client.may_sleep().await));
         pending::<()>().await
     });
+    world.pass(20);
+    assert_eq!(slept.get(), None);
+    world.plug(true);
+    assert_eq!(world.until_event(30), Event::Updated);
+    world.until(1, |world| world.answer().is_some());
     world.pass(91);
     assert_eq!(slept.get(), None);
     world.pass(3);
     assert!(slept.get().is_some());
+
+    // This time it does not come back. The device does not stay awake for it for ever.
+    world.plug(false);
+    world.client.update();
+    let (client, until) = (Rc::clone(&world.client), Rc::clone(&slept));
+    slept.set(None);
+    world.spawn(async move {
+        until.set(Some(client.may_sleep().await));
+        pending::<()>().await
+    });
+    world.pass(90);
+    assert_eq!(slept.get(), None);
+    world.pass(100);
+    let until = slept.get().expect("it may sleep").expect("it tries again");
+    assert!(until > Instant::now());
 }
 
 #[test]

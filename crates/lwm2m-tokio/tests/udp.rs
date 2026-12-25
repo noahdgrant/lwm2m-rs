@@ -1,6 +1,14 @@
 //! The client and the server over real sockets on this machine.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use lwm2m_client::{
     Contents, Definition, Error, Event as Said, Failure, Object, Request, Resource,
@@ -16,8 +24,8 @@ use lwm2m_core::{
 };
 use lwm2m_server::{Config, Event};
 use lwm2m_tokio::{
-    Client, ClientDriver, ClientError, ClientEvent, Closed, Notification, Server, UdpConnector,
-    UdpPeer, UdpServer, default_client_config,
+    Client, ClientDriver, ClientError, ClientEvent, Closed, Connector, Notification, Server,
+    UdpConnector, UdpPeer, UdpServer, default_client_config,
 };
 use tokio::{
     net::UdpSocket,
@@ -642,6 +650,65 @@ async fn a_device_in_queue_mode_sleeps_and_the_server_waits_for_it() {
     // One that is not registered may sleep for as long as it likes.
     client.deregister().await.unwrap();
     assert_eq!(client.may_sleep().await, Ok(None));
+}
+
+/// Takes a while to connect, as a handshake does, or fails to.
+struct Slowly {
+    socket: UdpConnector,
+    takes: Duration,
+    works: Arc<AtomicBool>,
+}
+
+impl Connector for Slowly {
+    type Connection = <UdpConnector as Connector>::Connection;
+
+    async fn connect(&self) -> io::Result<Self::Connection> {
+        tokio::time::sleep(self.takes).await;
+        if !self.works.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::NetworkUnreachable.into());
+        }
+        self.socket.connect().await
+    }
+}
+
+#[tokio::test]
+async fn a_device_does_not_sleep_while_it_connects_but_does_without_a_network() {
+    let (_server, _server_events, address) = serve("127.0.0.1:0").await;
+    let works = Arc::new(AtomicBool::new(true));
+    let connector = Slowly {
+        socket: UdpConnector::new(&address.to_string()).unwrap(),
+        takes: Duration::from_millis(300),
+        works: Arc::clone(&works),
+    };
+    let mut config = default_client_config();
+    config.awake_time = Duration::from_millis(50);
+    config.transfers.exchange.ack_timeout = Duration::from_millis(200);
+    config.transfers.exchange.max_retransmit = 2;
+    let mut parameters = Register::new("device", 300);
+    parameters.queue_mode = true;
+    let (client, driver) = Client::with_config(connector, parameters, objects(), config).unwrap();
+    let mut events = client.events().unwrap();
+    tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    registered(&mut events).await;
+    client.may_sleep().await.unwrap();
+
+    // It woke with another address.
+    client.reconnect().await.unwrap();
+    client.may_sleep().await.unwrap();
+    let said = std::iter::from_fn(|| events.try_recv().ok());
+    let is_registered = |event| matches!(event, ClientEvent::Client(Said::Registered));
+    assert_eq!(said.map(is_registered).filter(|is| *is).count(), 1);
+
+    works.store(false, Ordering::Relaxed);
+    client.reconnect().await.unwrap();
+    let until = client.may_sleep().await.unwrap().expect("it tries again");
+    assert!(until > tokio::time::Instant::now());
+    let mut said = std::iter::from_fn(|| events.try_recv().ok());
+    assert!(said.any(|event| {
+        matches!(event, ClientEvent::Client(Said::RegisterFailed { retry_at, .. })
+            if retry_at.map(|at| client.instant(at)) == Some(until))
+    }));
 }
 
 #[tokio::test]

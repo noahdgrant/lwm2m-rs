@@ -106,7 +106,9 @@ pub struct Config {
     /// Transport 1.1, section 6.5), which is 93 seconds.
     ///
     /// With less the device saves power, but a server that goes by the recommendation takes it to be
-    /// awake when it is not, and what it sends then is lost. So change both.
+    /// awake when it is not, and what it sends then is lost. So change both, and have this one longer
+    /// than the server's by the time that a message takes to arrive: the server counts from when it
+    /// got the last one.
     pub awake_time: Duration,
 }
 
@@ -498,6 +500,9 @@ struct Sending {
 /// at half of it when it is short. With one below some 3 minutes the device never sleeps. `pmax`
 /// wakes it too.
 ///
+/// A device with several servers has a client for each. It may sleep once it may by all of them, and
+/// has to wake at the earliest [`Sleep::until`].
+///
 /// # Send
 ///
 /// The client can also send values that the server did not ask for, with
@@ -677,8 +682,13 @@ impl<R: Random> Client<R> {
         }
     }
 
-    /// Sends an Update even if nothing changed. Does nothing when the client is not registered.
+    /// Sends an Update even if nothing changed. Does nothing when the client is not registered, or
+    /// while an Update that says the same waits for its answer.
     pub fn update(&mut self, now: Duration) {
+        let is_wanted = |pending: &Pending| pending.registration == self.wanted;
+        if self.pending.as_ref().is_some_and(is_wanted) {
+            return;
+        }
         if let State::Registered(registered) = &mut self.state {
             registered.refresh = true;
         }

@@ -18,6 +18,7 @@ use lwm2m_core::{
 const START: Duration = Duration::from_secs(1000);
 /// `MAX_TRANSMIT_WAIT` (RFC 7252, section 4.8.2).
 const AWAKE: Duration = Duration::from_secs(93);
+const SHORT: Duration = Duration::from_secs(5);
 /// An Update is sent this long after the last, with the lifetime of these tests.
 const UPDATE: Duration = Duration::from_secs(3600 - 93);
 const BATTERY: Path = Path::Resource(3, 0, 9);
@@ -66,6 +67,13 @@ impl Peer {
     /// Registered in Queue Mode, at [`START`].
     fn new() -> Self {
         Self::with(true, 3600, Config::default())
+    }
+
+    /// The same, but it stays awake for a shorter time than the server may take to answer.
+    fn in_a_hurry() -> Self {
+        let mut config = Config::default();
+        config.awake_time = SHORT;
+        Self::with(true, 3600, config)
     }
 
     fn with(queue_mode: bool, lifetime: u32, config: Config) -> Self {
@@ -232,7 +240,7 @@ fn it_may_sleep_some_time_after_the_last_message_until_the_next_update() {
 
 #[test]
 fn it_stays_awake_until_the_server_has_answered() {
-    let mut peer = Peer::new();
+    let mut peer = Peer::in_a_hurry();
     peer.sleep_through();
     let first = peer.only();
     // The first is lost.
@@ -250,7 +258,7 @@ fn it_stays_awake_until_the_server_has_answered() {
         &first,
         ResponseType::Changed,
     );
-    assert_eq!(peer.sleep().unwrap().0, peer.now + AWAKE);
+    assert_eq!(peer.sleep().unwrap().0, peer.now + SHORT);
 }
 
 #[test]
@@ -279,7 +287,7 @@ fn it_wakes_to_notify() {
 
 #[test]
 fn it_stays_awake_while_an_object_or_a_send_is_not_done() {
-    let mut peer = Peer::new();
+    let mut peer = Peer::in_a_hurry();
     let sleep = peer.sleep();
     peer.ask(RequestType::Get, "9/0/0", |_| {});
     // The acknowledgement, as the answer comes later.
@@ -314,9 +322,46 @@ fn it_stays_awake_while_an_object_or_a_send_is_not_done() {
         (peer.client).send_values(&values, DataFormat::SenmlCbor, &mut peer.objects, peer.now);
     assert_eq!(sent, Ok(()));
     let send = peer.only();
+    peer.acknowledge(&send);
     assert_eq!(peer.sleep(), None);
-    peer.answer(&send, ResponseType::Changed);
+    peer.answer_in(MessageType::NonConfirmable, 7, &send, ResponseType::Changed);
     assert_eq!(peer.sleep(), sleep);
+}
+
+#[test]
+fn the_time_counts_from_an_answer_that_is_sent_later() {
+    let mut peer = Peer::in_a_hurry();
+    peer.ask(RequestType::Get, "9/0/0", |request| {
+        request.header.set_type(MessageType::NonConfirmable);
+    });
+    assert_eq!(peer.sent(), []);
+    peer.now += seconds(3);
+    let ticket = peer.objects.2.0.pop().unwrap();
+    (peer.client).answer(ticket, Ok(5.into()), &mut peer.objects, peer.now);
+    // Nobody acknowledges it.
+    let answer = peer.only();
+    assert_eq!(answer.header.get_type(), MessageType::NonConfirmable);
+    assert_eq!(peer.sleep().unwrap().0, peer.now + SHORT);
+}
+
+#[test]
+fn an_update_that_is_asked_for_while_one_is_on_its_way_is_the_same() {
+    let mut peer = Peer::new();
+    peer.sleep_through();
+    // The application wakes at that time too.
+    peer.client.update(peer.now);
+    peer.update();
+    assert_eq!(peer.sent(), []);
+    // One that has something new to say is sent after it.
+    peer.client.update(peer.now);
+    let update = peer.only();
+    peer.objects.0.accounts.get_mut(&0).unwrap().lifetime = 600;
+    (peer.client).objects_changed(&mut peer.objects, peer.now);
+    peer.client.update(peer.now);
+    peer.answer(&update, ResponseType::Changed);
+    assert_eq!(peer.events(), [Event::Updated]);
+    peer.update();
+    assert_eq!(peer.sent(), []);
 }
 
 #[test]
@@ -364,7 +409,11 @@ fn it_may_sleep_at_once_when_the_server_expects_nothing() {
     let mut peer = Peer::with(false, 3600, Config::default());
     peer.client.register(peer.now);
     let register = peer.only();
-    peer.answer(&register, ResponseType::ServiceUnavailable);
+    // The answer has a message of its own, which is acknowledged before it sleeps.
+    let refused = ResponseType::ServiceUnavailable;
+    peer.answer_in(MessageType::Confirmable, 7, &register, refused);
+    assert_eq!(peer.sleep(), None);
+    peer.only();
     let [Event::RegisterFailed { retry_at, .. }] = peer.events()[..] else {
         panic!("it is refused");
     };
@@ -378,7 +427,9 @@ fn it_may_sleep_at_once_when_the_server_expects_nothing() {
     assert_eq!(peer.sleep(), None);
     let sent = peer.sent();
     assert_eq!(sent.iter().map(code).collect::<Vec<_>>(), ["2.04", "0.04"]);
-    peer.answer(&sent[1], ResponseType::Deleted);
+    peer.answer_in(MessageType::Confirmable, 8, &sent[1], ResponseType::Deleted);
+    assert_eq!(peer.sleep(), None);
+    peer.only();
     let until = peer.now + seconds(500);
     assert_eq!(peer.sleep(), Some((peer.now, Some(until))));
     peer.events();

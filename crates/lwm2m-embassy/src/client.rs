@@ -471,10 +471,17 @@ impl<O: Objects, R: Random> Client<O, R> {
     ///
     /// Turn off what you like, such as the radio, without waiting for anything else in between: a
     /// message may come, and then this would have to be asked again. The time of `embassy-time` has
-    /// to go on meanwhile. When the network is back the client registers again if the device has
-    /// another address, and sends an Update if it has the same one, which has the server send what
-    /// waits. When the network was not gone for the [`Stack`], call [`update`](Self::update) for
-    /// that, unless an Update is due anyway.
+    /// to go on meanwhile.
+    ///
+    /// When the device wakes, call [`update`](Self::update) before this again, also when the network
+    /// is still to come back. It has the server send what waits, and without it the device may sleep
+    /// again at once, with nothing sent. If the network does not come back, the Update and then a
+    /// Register fail, each after some 93 seconds, and the device may sleep until the next attempt.
+    /// To give up sooner, stop waiting for this, such as with `embassy_time::with_timeout`.
+    ///
+    /// A device with several servers has a client for each. Wait for all of them, and then ask each
+    /// again, as one that was done first may have something to do by now. Those that may sleep answer
+    /// at once. Wake at the earliest time.
     ///
     /// ```no_run
     /// # use lwm2m_client::Objects;

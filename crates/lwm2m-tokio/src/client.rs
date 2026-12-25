@@ -395,9 +395,17 @@ impl<O: Objects> Client<O> {
     /// ([`lwm2m_client::Client::may_sleep`], which also says what Queue Mode is).
     ///
     /// Turn off what you like, such as the modem, without waiting for anything else in between: a
-    /// message may come, and then this would have to be asked again. When the device wakes, call
-    /// [`update`](Self::update), which has the server send what waits, or
-    /// [`reconnect`](Self::reconnect) if its address is another.
+    /// message may come, and then this would have to be asked again.
+    ///
+    /// When the device wakes, call [`update`](Self::update) before this again, or
+    /// [`reconnect`](Self::reconnect) if its address is another. That has the server send what waits,
+    /// and without it the device may sleep again at once. If there is no network, the device may
+    /// sleep once an attempt to register has failed, which takes some minutes, and until the next
+    /// one. To give up sooner, stop waiting for this, such as with [`tokio::time::timeout`].
+    ///
+    /// A device with several servers has a client for each. Wait for all of them, and then ask each
+    /// again, as one that was done first may have something to do by now. Those that may sleep answer
+    /// at once. Wake at the earliest time.
     ///
     /// On Linux the time a machine is suspended is not counted. The client then does what is due too
     /// late. If it slept for longer than the lifetime, call [`register`](Self::register) in place of
@@ -606,6 +614,10 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
     fn let_sleep(&mut self) -> Option<Duration> {
         self.sleepers.retain(|sleeper| !sleeper.is_closed());
         if self.sleepers.is_empty() {
+            return None;
+        }
+        if matches!(self.link, Link::Connecting(_)) {
+            // The client only hears of a new connection once it is there.
             return None;
         }
         let now = self.clock.now();
