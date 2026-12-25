@@ -305,7 +305,9 @@ impl<C: Connection> FinishAnswer<C> {
                     _ => return,
                 },
                 () = self.clock.wait_until(Some(end)) => return,
-                () = self.clock.wait_until(self.machine.poll_timeout()) => self.machine.handle_timeout(&mut objects, self.clock.now()),
+                () = self.clock.wait_until(self.machine.poll_timeout()) => {
+                    self.machine.handle_timeout(&mut objects, self.clock.now());
+                }
             }
         }
     }
