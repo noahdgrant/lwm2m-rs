@@ -14,8 +14,9 @@ use crate::{
     runtime::{Clock, EVENT_CAPACITY, MAX_DATAGRAM, OsRandom},
 };
 
-/// For how long the last answer is sent again if it was lost. The bootstrap server sends its request
-/// again after at most 3 seconds (RFC 7252, section 4.8), and after twice that the next time.
+/// For how long the last answer is sent again if it was lost. The bootstrap server sends its
+/// request again after at most 3 seconds (RFC 7252, section 4.8), and after twice that the next
+/// time.
 const LINGER: Duration = Duration::from_secs(5);
 
 type Machine = lwm2m_client::bootstrap::Bootstrap<OsRandom>;

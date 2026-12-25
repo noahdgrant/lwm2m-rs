@@ -141,7 +141,7 @@ pub enum Event<A> {
         /// What went wrong.
         step: Step,
         /// Why. A client answers [`Step::Finish`] with 4.06 when what it now has is not consistent
-        /// (LwM2M Core 1.1, section 6.1.7.3).
+        /// (LwM2M Core 1.1, section 6.1.6, and LwM2M Transport 1.1, table 6.4.2.-1).
         error: RequestError,
     },
     /// A client at this address asked for its configuration again before it had all of it. It

@@ -49,17 +49,17 @@ impl Configuration {
     }
 
     /// Deletes an object instance, all those of an object, or with [`Path::Root`] all there are
-    /// (LwM2M Core 1.1, section 6.1.7.5).
+    /// (LwM2M Core 1.1, section 6.1.7.6).
     ///
-    /// The client keeps the account of the bootstrap server and its Device object when they are not
-    /// named themselves. It is no failure when there is nothing to delete.
+    /// The client keeps the account of the bootstrap server and its Device object. It is no failure
+    /// when there is nothing to delete.
     pub fn delete(mut self, path: Path) -> Self {
         self.parts.push(Part::Delete(path));
         self
     }
 
     /// Writes to an object, an object instance or a resource, which need not be there yet (LwM2M
-    /// Core 1.1, section 6.1.7.6).
+    /// Core 1.1, section 6.1.7.5).
     pub fn write(mut self, path: Path, nodes: impl IntoIterator<Item = Node>) -> Self {
         let nodes = nodes.into_iter().collect();
         self.parts.push(Part::Write(path, nodes));
