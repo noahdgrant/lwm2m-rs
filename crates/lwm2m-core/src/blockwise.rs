@@ -682,8 +682,9 @@ pub struct Transfers {
     kept: VecDeque<Kept>,
     /// The oldest first.
     asked: VecDeque<Asked>,
-    /// The last IDs of messages the caller does not know of, as many as `max_remembered`. An
-    /// event about one that is not of a request under way is not for the caller.
+    /// The IDs of messages the caller does not know of. An event about one that is not of a request
+    /// under way is not for the caller. There may be `max_remembered`, and more only while an event
+    /// can still come for each.
     hidden: VecDeque<u16>,
     /// The Request-Tag of the next request sent in blocks.
     next_tag: u32,
@@ -1239,7 +1240,8 @@ impl Transfers {
 
     fn hide(&mut self, id: u16) {
         if self.hidden.len() >= self.params.exchange.max_remembered {
-            self.hidden.pop_front();
+            let exchanges = &self.exchanges;
+            self.hidden.retain(|hidden| exchanges.is_sent(*hidden));
         }
         self.hidden.push_back(id);
     }
@@ -3092,6 +3094,31 @@ mod tests {
         let id = server.send(notification).unwrap();
         receive(&mut server, &empty(MessageType::Reset, id));
         assert_eq!(events(&mut server), [Event::Rejected(id)]);
+    }
+
+    #[test]
+    fn a_late_reset_for_a_block_is_not_an_event_however_many_blocks_followed() {
+        let mut peer = transfers(BlockSize::B16);
+        let mut put = request(RequestType::Put, "a", body(16));
+        put.header.set_type(MessageType::NonConfirmable);
+        let next = ask(&mut peer, with(put, CoapOption::Block1, 0, true, 16), 1);
+        assert_eq!(next.header.get_type(), MessageType::NonConfirmable);
+        // Those of a confirmable request do not count to the messages that a reset may be for.
+        let blocks = 2 * peer.params.exchange.max_remembered;
+        let upload = request(RequestType::Put, "b", body(16 * (blocks + 2)));
+        peer.send(upload).unwrap();
+        for _ in 0..=blocks {
+            let block = only(&mut peer);
+            answer(&mut peer, &block, bare(ResponseType::Continue));
+        }
+        assert!(events(&mut peer).is_empty());
+        receive(
+            &mut peer,
+            &empty(MessageType::Reset, next.header.message_id),
+        );
+        assert_eq!(events(&mut peer), []);
+        // Those that nothing can come for any more are forgotten.
+        assert!(peer.hidden.len() <= peer.params.exchange.max_remembered);
     }
 
     #[test]

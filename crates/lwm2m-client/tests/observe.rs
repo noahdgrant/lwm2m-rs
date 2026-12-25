@@ -11,7 +11,7 @@ use lwm2m_core::{
     arguments::Arguments,
     blockwise::BlockSize,
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
-    data::{DataFormat, DecodeOptions, Value, ValueType},
+    data::{DataFormat, DecodeOptions, Node, Value, ValueType},
     observe::{self, Action},
     path::Path,
     registration::{ProtocolVersion, Register},
@@ -1907,10 +1907,7 @@ mod when_the_message_ids_come_round {
 
     #[test]
     fn a_reset_of_an_update_ends_no_observation() {
-        let (mut peer, old) = observed();
-        let (before, _) = notify_until(&mut peer, old.wrapping_sub(1));
-        peer.acknowledge(&before);
-        peer.events();
+        let (mut peer, old) = come_round();
         peer.client.update(peer.now);
         let update = peer.only();
         assert_eq!(update.header.message_id, old);
@@ -1918,5 +1915,55 @@ mod when_the_message_ids_come_round {
         // The client registers again, as it does when an Update fails.
         assert_eq!(peer.events(), [Event::RegistrationLost(Failure::Reset)]);
         assert_eq!(code(&peer.only()), "0.02");
+    }
+
+    /// Has the ID of the notification of the value be the next.
+    fn come_round() -> (Peer, u16) {
+        let (mut peer, old) = observed();
+        let (before, _) = notify_until(&mut peer, old.wrapping_sub(1));
+        peer.acknowledge(&before);
+        peer.events();
+        (peer, old)
+    }
+
+    /// The value is still observed.
+    fn goes_on(mut peer: Peer) {
+        peer.now += seconds(10);
+        peer.set(22.0);
+        assert_eq!(text(&peer.only()), "22");
+    }
+
+    #[test]
+    fn a_reset_of_a_send_ends_no_observation() {
+        let (mut peer, old) = come_round();
+        let accounts = &mut peer.objects.0.accounts;
+        accounts.get_mut(&0).unwrap().mute_send = Some(false);
+        let values = [Node::new(VALUE, 21.0.into())];
+        let format = DataFormat::SenmlCbor;
+        (peer.client)
+            .send_values(&values, format, &mut peer.objects, peer.now)
+            .unwrap();
+        let send = peer.only();
+        assert_eq!(send.header.message_id, old);
+        peer.empty(MessageType::Reset, &send);
+        assert_eq!(peer.events(), [Event::SendFailed(Failure::Reset)]);
+        goes_on(peer);
+    }
+
+    #[test]
+    fn a_reset_of_a_separate_response_ends_no_observation() {
+        let (mut peer, old) = come_round();
+        peer.objects.2.busy = true;
+        peer.give(request(RequestType::Get, "/3300/0/0"), b"read");
+        assert_eq!(code(&peer.only()), "0.00");
+        peer.objects.2.busy = false;
+        let ticket = peer.objects.2.tickets.remove(0);
+        (peer.client).answer(ticket, Ok(21.0.into()), &mut peer.objects, peer.now);
+        let response = peer.only();
+        assert_eq!(response.get_token(), b"read");
+        assert_eq!(response.header.message_id, old);
+        peer.empty(MessageType::Reset, &response);
+        assert_eq!(peer.events(), []);
+        goes_on(peer);
     }
 }

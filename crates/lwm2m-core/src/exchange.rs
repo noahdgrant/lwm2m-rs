@@ -683,6 +683,14 @@ impl Exchanges {
         self.unconfirmed.remove(index).map(|(_, request)| request)
     }
 
+    /// Whether an event may still come for the message sent with this ID. There are at most
+    /// `max_remembered` such messages that are not confirmable, and `max_outstanding` that are.
+    pub(crate) fn is_sent(&self, id: u16) -> bool {
+        self.unconfirmed.iter().any(|sent| sent.0 == id)
+            || self.waiting.iter().any(|message| message.id == id)
+            || self.in_flight.iter().any(|sent| sent.message.id == id)
+    }
+
     fn take_in_flight(&mut self, id: u16) -> Option<Outgoing> {
         let index = self
             .in_flight
