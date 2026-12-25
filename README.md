@@ -214,6 +214,7 @@ For a microcontroller there are examples for a [DWM3001CDK](https://github.com/n
 | Observe and Notify | Yes | Yes |
 | Send | Yes | Yes |
 | Bootstrap, over UDP and DTLS | Yes | Yes |
+| Bootstrap-Discover and Bootstrap-Read | Yes | Yes |
 | Text, opaque, CBOR, TLV, SenML JSON and SenML CBOR | Yes | Yes |
 | The JSON of LwM2M 1.0 | Yes | Yes |
 | Block-wise transfers | Yes | Yes |
@@ -237,7 +238,7 @@ DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), with the cryptography
 
 ## How it is tested
 
-- Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap. Observe is tested in both directions over UDP, with attributes, blocks and stored notifications from our client, and Send in both directions too, with a history and blocks from our client. Composite reads and writes are tested in both directions. Queue Mode is tested in both directions as well: our client says when it may sleep, does not hear Leshan's server then, and gets the request that waited once it wakes.
+- Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap. Observe is tested in both directions over UDP, with attributes, blocks and stored notifications from our client, and Send in both directions too, with a history and blocks from our client. Composite reads and writes are tested in both directions. Our bootstrap server also asks its client what it has, with Bootstrap-Discover and Bootstrap-Read. Queue Mode is tested in both directions as well: our client says when it may sleep, does not hear Leshan's server then, and gets the request that waited once it wakes.
 - With unit tests of the protocol crates. They read no clock, so each test sets the time itself, and does not wait. Block-wise transfers also go over a simulated link that loses, repeats, delays and reorders datagrams.
 - With a simulation of a client that is observed, on each change the same 400 random courses of lost messages, new connections, blocks and changes. A model says what the server has to get.
 - `lwm2m-embassy` on a computer, against our server and our bootstrap server, with two network stacks of Embassy and a time that the test sets.

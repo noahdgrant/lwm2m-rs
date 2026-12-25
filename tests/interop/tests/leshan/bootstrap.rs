@@ -4,15 +4,15 @@ use lwm2m_client::{
 };
 use lwm2m_core::{
     bootstrap::BootstrapRequest,
-    data::DataFormat,
+    data::{DataFormat, Node},
     path::Path,
     registration::{ProtocolVersion, Register},
     status::StatusCode,
 };
 use lwm2m_interop::{LeshanBootstrapServer, LeshanClient, LeshanServer, Network, soon};
 use lwm2m_server::{
-    Config as ServerConfig, Event as ServerEvent,
-    bootstrap::{Account, Config, Configuration, Event},
+    Config as ServerConfig, Event as ServerEvent, Refusal,
+    bootstrap::{Account, Answers, Config, Configuration, Event, Provider},
 };
 use lwm2m_tokio::{
     AccountConnection, AccountConnector, Bootstrap, BootstrapError, BootstrapServer, Bootstrapped,
@@ -20,6 +20,7 @@ use lwm2m_tokio::{
     default_bootstrap_config, default_client_config,
 };
 use serde_json::{Value, json};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 const NAME: &str = "my-device";
 
@@ -223,6 +224,90 @@ async fn leshans_client_is_configured_by_us_and_registers_with_us() {
             }
             other => panic!("{other:?}"),
         }
+    }
+}
+
+/// Asks what a client has, gives it an account, and asks again. It passes on the answers.
+struct Asks(UnboundedSender<Answers>);
+
+impl Provider<UdpPeer> for Asks {
+    fn configuration(
+        &mut self,
+        _: &UdpPeer,
+        request: &BootstrapRequest,
+    ) -> Result<Configuration, Refusal> {
+        // Leshan's client has no Access Control object.
+        let asks = Configuration::new()
+            .discover(Path::Root)
+            .read(Path::Object(1))
+            .read(Path::Object(2));
+        Ok(in_format(asks, request))
+    }
+
+    fn answered(
+        &mut self,
+        _: &UdpPeer,
+        request: &BootstrapRequest,
+        answers: &Answers,
+    ) -> Result<Configuration, Refusal> {
+        self.0.send(answers.clone()).unwrap();
+        if !answers.nodes.is_empty() {
+            return Ok(Configuration::new());
+        }
+        let mut account = Account::new(123, "coap://127.0.0.1:5683", Credentials::None);
+        account.lifetime = 600;
+        let configuration = Configuration::new()
+            .server(&account)
+            .discover(Path::Object(0))
+            .discover(Path::Object(1))
+            .read(Path::Instance(1, 123));
+        Ok(in_format(configuration, request))
+    }
+}
+
+fn in_format(configuration: Configuration, request: &BootstrapRequest) -> Configuration {
+    match request.endpoint.as_deref() {
+        Some("json") => configuration.with_format(DataFormat::SenmlJson),
+        Some("tlv") => configuration.with_format(DataFormat::Tlv),
+        _ => configuration,
+    }
+}
+
+#[tokio::test]
+async fn leshans_client_says_what_it_has_before_and_after_it_is_configured() {
+    let network = Network::new();
+    let transport = UdpServer::bind("127.0.0.1:5783").await.unwrap();
+    let (sender, mut answers) = unbounded_channel();
+    let server = BootstrapServer::new(transport, Config::default(), Asks(sender));
+    let mut events = server.events();
+    tokio::spawn(server.run());
+
+    for name in [NAME, "json", "tlv"] {
+        let _leshan = LeshanClient::start(&network, "coap://127.0.0.1:5783", name, &["-b"]);
+        let started = soon("the bootstrap", events.recv()).await.unwrap();
+        assert!(matches!(started, Event::Started { .. }), "{started:?}");
+        let ended = soon("the end of the bootstrap", events.recv())
+            .await
+            .unwrap();
+        assert!(matches!(ended, Event::Finished { .. }), "{name}: {ended:?}");
+
+        let before = answers.recv().await.unwrap();
+        let has = |answers: &Answers, path| answers.links.iter().any(|link| link.path == path);
+        let root = before.links.iter().find(|link| link.path == Path::Root);
+        assert!(root.unwrap().enabler_version.is_some());
+        assert!(has(&before, Path::Instance(0, 0)), "{before:?}");
+        assert!(has(&before, Path::Instance(3, 0)), "{before:?}");
+        assert_eq!(before.nodes, []);
+
+        let after = answers.recv().await.unwrap();
+        for object in [0, 1] {
+            let path = Path::Instance(object, 123);
+            let link = after.links.iter().find(|link| link.path == path);
+            assert_eq!(link.unwrap().short_server_id, Some(123), "{after:?}");
+        }
+        assert!(has(&after, Path::Instance(3, 0)), "from the first answer");
+        let lifetime = Node::new(Path::Resource(1, 123, 1), 600.into());
+        assert!(after.nodes.contains(&lifetime), "{after:?}");
     }
 }
 

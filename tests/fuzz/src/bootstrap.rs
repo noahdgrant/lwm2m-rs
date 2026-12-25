@@ -1,6 +1,6 @@
 //! A bootstrap server and a device that it configures, with others that send both anything.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
 
 use lwm2m_client::{
     bootstrap::{self, Bootstrap},
@@ -13,8 +13,11 @@ use lwm2m_core::{
     data::{DataFormat, Node, Value},
     path::Path,
 };
-use lwm2m_server::bootstrap::{
-    self as server, BootstrapServer, Configuration, Event as ServerEvent,
+use lwm2m_server::{
+    Refusal,
+    bootstrap::{
+        self as server, Answers, BootstrapServer, Configuration, Event as ServerEvent, Provider,
+    },
 };
 
 use crate::{
@@ -37,6 +40,8 @@ pub const TARGET: Target = Target {
         "server started",
         "server finished",
         "server failed",
+        "asked",
+        "refused after answers",
         "sessions at the limit",
         "abandoned",
         "answers",
@@ -55,8 +60,53 @@ const TO_SERVER: usize = 1;
 /// The most memory held when all is done: what is empty, but keeps its room.
 const LEFT: usize = 64 * 1024;
 
-type Provider =
-    Box<dyn FnMut(&usize, &BootstrapRequest) -> Result<Configuration, lwm2m_server::Refusal>>;
+/// Gives by chance anything, or without any an account.
+struct Chance {
+    /// What the server is told to take at most.
+    max_values: usize,
+    choices: Option<Rng>,
+    /// How many times a device has answered all it was asked.
+    answered: Rc<Cell<usize>>,
+}
+
+impl Provider<usize> for Chance {
+    fn configuration(&mut self, _: &usize, _: &BootstrapRequest) -> Result<Configuration, Refusal> {
+        match &mut self.choices {
+            Some(choices) => match choices.below(20) {
+                0 => Err(Refusal::Forbidden),
+                _ => Ok(configuration(choices)),
+            },
+            None => {
+                let account = server::Account::new(101, "coap://example.com", Credentials::None);
+                Ok(Configuration::new()
+                    .discover(Path::Root)
+                    .read(Path::Object(1))
+                    .delete(Path::Object(1))
+                    .server(&account))
+            }
+        }
+    }
+
+    fn answered(
+        &mut self,
+        _: &usize,
+        _: &BootstrapRequest,
+        answers: &Answers,
+    ) -> Result<Configuration, Refusal> {
+        self.answered.update(|times| times + 1);
+        assert!(answers.links.len() + answers.nodes.len() <= self.max_values);
+        match &mut self.choices {
+            Some(choices) => match choices.below(20) {
+                0 => Err(Refusal::Forbidden),
+                _ => Ok(configuration(choices)),
+            },
+            None => Ok(Configuration::new()),
+        }
+    }
+}
+
+/// How many links and values the server takes from a device.
+const MAX_ANSWERS: usize = 100;
 
 struct End {
     bootstrap: Bootstrap<Random>,
@@ -67,7 +117,8 @@ struct Sim {
     device: End,
     /// The accounts as they were when the last bootstrap finished.
     accounts: (Security, Server),
-    server: BootstrapServer<usize, Random, Provider>,
+    server: BootstrapServer<usize, Random, Chance>,
+    answered: Rc<Cell<usize>>,
     /// What asks the device in the place of the server.
     other: Transfers,
     link: Link,
@@ -104,6 +155,19 @@ fn configuration(rng: &mut Rng) -> Configuration {
             Path::Object(9),
         ]);
         configuration = configuration.delete(path);
+    }
+    if rng.percent(30) {
+        let path = rng.pick(&[
+            Path::Root,
+            Path::Object(0),
+            Path::Object(1),
+            Path::Object(9),
+        ]);
+        configuration = configuration.discover(path);
+    }
+    if rng.percent(20) {
+        let path = rng.pick(&[Path::Object(1), Path::Instance(1, 1), Path::Object(2)]);
+        configuration = configuration.read(path);
     }
     for _ in 0..rng.pick(&[0, 1, 1, 1, 2]) {
         let id = rng.pick(&[1, 1, 2, 101, 0]);
@@ -146,6 +210,8 @@ fn run(case: &mut Case) {
     let mut server_config = server::Config::default();
     server_config.transfers = params(rng);
     server_config.max_sessions = 1 + rng.below(3);
+    server_config.max_rounds = 1 + rng.below(4);
+    server_config.max_values = rng.pick(&[5, MAX_ANSWERS]);
     server_config.max_unregistered_addresses = rng.below(4);
     let mut parameters = BootstrapRequest::new("device");
     parameters.preferred_format = rng.pick(&[
@@ -164,11 +230,12 @@ fn run(case: &mut Case) {
         objects.1.accounts.insert(0, ServerInstance::new(7, 300));
     }
     let accounts = (objects.0.clone(), objects.1.clone());
-    let mut choices = Rng::new(rng.next());
-    let provider: Provider = Box::new(move |_, _| match choices.below(20) {
-        0 => Err(lwm2m_server::Refusal::Forbidden),
-        _ => Ok(configuration(&mut choices)),
-    });
+    let answered = Rc::new(Cell::new(0));
+    let provider = Chance {
+        max_values: server_config.max_values,
+        choices: Some(Rng::new(rng.next())),
+        answered: answered.clone(),
+    };
     let device =
         Bootstrap::new(parameters, config.clone(), rng.source()).expect("valid parameters");
     let quality = rng.pick(&[
@@ -185,6 +252,7 @@ fn run(case: &mut Case) {
         },
         accounts,
         server: BootstrapServer::new(server_config.clone(), rng.source(), provider),
+        answered,
         other: Transfers::new(config.transfers, rng.next() as u32),
         link: Link::new(quality),
         now: link::start(rng),
@@ -197,6 +265,7 @@ fn run(case: &mut Case) {
             + 4 * config.max_configuration_size
             + 600 * config.max_values
             + peers * (transfers_limit(&server_config.transfers) / 4 + 16 * 1024)
+            + server_config.max_sessions * 2 * 128 * MAX_ANSWERS
             + 64 * 1024,
         server_config: server_config.clone(),
         started,
@@ -282,8 +351,10 @@ impl Sim {
 
     /// The server receives a datagram.
     fn serve(&mut self, case: &mut Case, from: usize, datagram: &[u8]) {
-        // The configuration that the provider makes is in it too.
-        let limit = link::receive_limit(&self.server_config.transfers, datagram.len()) + 16 * 1024;
+        // The configuration that the provider makes is in it too, and what the device answers.
+        let limit = link::receive_limit(&self.server_config.transfers, datagram.len())
+            + 16 * 1024
+            + 4 * 128 * MAX_ANSWERS;
         let (server, now) = (&mut self.server, self.now);
         case.within("memory for the server to receive", limit, || {
             server.receive(from, datagram, now);
@@ -331,6 +402,9 @@ impl Sim {
                 }
             },
         );
+        for _ in 0..self.answered.take() {
+            case.count("asked");
+        }
         while self.other.poll_event().is_some() {
             case.count("answers");
         }
@@ -382,6 +456,7 @@ impl Sim {
                 return case.count("server started");
             }
             ServerEvent::Finished { address, .. } => (address, "server finished"),
+            ServerEvent::Refused { address, .. } => (address, "refused after answers"),
             ServerEvent::Abandoned { address, .. } => (address, "abandoned"),
             // One that cannot be sent at all has not started.
             ServerEvent::Failed { address, .. } if !self.sessions.contains_key(&address) => return,
@@ -416,14 +491,13 @@ impl Sim {
         let account = SecurityAccount::bootstrap("coap://bootstrap.example.com", Credentials::None);
         self.device.objects.0 = Security::new(account);
         self.accounts.0 = self.device.objects.0.clone();
-        let provider: Provider = Box::new(|_, _| {
-            let account = server::Account::new(101, "coap://example.com", Credentials::None);
-            Ok(Configuration::new()
-                .delete(Path::Object(1))
-                .server(&account))
-        });
         let config = server::Config::default();
         self.server_config = config.clone();
+        let provider = Chance {
+            max_values: config.max_values,
+            choices: None,
+            answered: self.answered.clone(),
+        };
         self.server = BootstrapServer::new(config, case.rng.source(), provider);
         // The last connection, and what the device remembers of it, is over.
         self.device.bootstrap.reconnected(self.now);

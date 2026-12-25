@@ -35,6 +35,9 @@ use crate::{
 /// # Ok(())
 /// # }
 /// ```
+///
+/// What a device gets can depend on what it has: see
+/// [`Provider::answered`](lwm2m_server::bootstrap::Provider::answered).
 #[must_use = "the server does nothing until it runs"]
 pub struct BootstrapServer<T: ServerTransport, P, C = <T as ServerTransport>::Access> {
     server: lwm2m_server::bootstrap::BootstrapServer<T::Peer, OsRandom, P, C>,
