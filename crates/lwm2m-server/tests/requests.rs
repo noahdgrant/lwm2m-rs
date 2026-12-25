@@ -700,16 +700,29 @@ fn a_device_whose_address_another_has_is_not_sent_requests() {
     assert_eq!(result, Err(RequestError::AddressTaken));
     server.send(&other_id, &read, START).unwrap();
 
-    // Until the other says that it left.
+    // Until the other is heard elsewhere.
     let uri = format!("/rd/{other_id}");
-    other.ask(&mut server, RequestType::Delete, &uri, "", START);
+    let mut moved = Device::new(2);
+    moved.ask(&mut server, RequestType::Post, &uri, "", START);
     server.send(&id, &read, START).unwrap();
 }
 
 #[test]
 fn a_device_is_not_sent_requests_while_another_may_still_have_its_address() {
     type End = fn(&mut TestServer, &RegistrationId) -> Duration;
-    let ends: [End; 2] = [
+    let ends: [End; 3] = [
+        // Whose answer is lost.
+        |server, other| {
+            let mut leaving = Device::new(1);
+            leaving.transfers =
+                lwm2m_core::blockwise::Transfers::new(Default::default(), 0x5000_0000);
+            leaving.send(RequestType::Delete, &format!("/rd/{other}"), "");
+            let datagram = leaving.transfers.poll_transmit(START).unwrap();
+            server.receive(1, &datagram, START);
+            assert!(server.poll_transmit(START).is_some());
+            assert_eq!(server.by_id(other), None);
+            START
+        },
         |server, other| {
             server.remove(other, START).unwrap();
             START
@@ -755,6 +768,27 @@ fn a_device_is_not_sent_requests_while_another_may_still_have_its_address() {
         server.send(&id, &reboot, now).unwrap();
         assert_eq!(show(&device.asked(&mut server, now)), "Post /3/0/4");
     }
+}
+
+#[test]
+fn a_client_that_leaves_from_the_address_of_another_ends_the_requests_to_it() {
+    let (mut server, _, id) = registered(Config::default());
+    let mut other = Device::new(2);
+    let other_id = other.register(&mut server, "ep=other&lt=600&lwm2m=1.1", OBJECTS);
+    events(&mut server);
+    let read = Request::read(DEVICE);
+    let sent = server.send(&id, &read, START).unwrap();
+    while server.poll_transmit(START).is_some() {}
+
+    // The other has got the address of the first since it registered.
+    let mut leaving = Device::new(1);
+    leaving.transfers = lwm2m_core::blockwise::Transfers::new(Default::default(), 0x7000_0000);
+    let uri = format!("/rd/{other_id}");
+    leaving.ask(&mut server, RequestType::Delete, &uri, "", START);
+    let ends = errors(&events(&mut server));
+    assert_eq!(ends, [(sent, RequestError::AddressTaken)]);
+    let result = server.send(&id, &read, START);
+    assert_eq!(result, Err(RequestError::AddressTaken));
 }
 
 #[test]

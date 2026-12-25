@@ -47,12 +47,15 @@ const KNOWN_CRITICAL_OPTIONS: [CoapOption; 5] = [
 pub struct Config {
     /// How CoAP messages are sent, and how much is remembered for each address.
     ///
-    /// [`max_body`](blockwise::Params::max_body) limits the answers of devices, and also what a
-    /// client sends by itself. So each address, registered or not, can make the server hold
-    /// [`max_transfers`](blockwise::Params::max_transfers) bodies of that size. Answers do not
-    /// count towards those: a registered device can make it hold one more for each request to it
-    /// that is under way, so up to [`max_requests`](Self::max_requests), which is 4 MiB by
-    /// default.
+    /// [`max_request_body`](blockwise::Params::max_request_body) limits what a client sends by
+    /// itself. Each address, registered or not, can make the server hold
+    /// [`max_transfers`](blockwise::Params::max_transfers) bodies of that size, which is 64 KiB by
+    /// default. It has to be at least [`max_objects_size`](Self::max_objects_size) for that to
+    /// count.
+    ///
+    /// [`max_body`](blockwise::Params::max_body) limits the answers of devices. A registered device
+    /// can make the server hold one for each request to it that is under way, so up to
+    /// [`max_requests`](Self::max_requests), which is 4 MiB by default.
     pub transfers: blockwise::Params,
     /// How long after its lifetime a registration ends, for an Update that is late.
     pub grace: Duration,
@@ -76,14 +79,14 @@ pub struct Config {
 }
 
 impl Default for Config {
-    /// 10,000 registrations, 1,000 other addresses, 4096 bytes of objects, one body of 64 KiB
-    /// received in blocks from each address besides answers, 64 requests to a device, and 2
+    /// 10,000 registrations, 1,000 other addresses, 4096 bytes of objects, 4 bodies of 16 KiB
+    /// received in blocks from each address, answers of 64 KiB, 64 requests to a device, and 2
     /// minutes for each. The grace is 93 seconds, which is how long the transmissions of an
     /// Update can take
     /// ([`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait)).
     fn default() -> Self {
         let transfers = blockwise::Params {
-            max_transfers: 1,
+            max_request_body: 16 * 1024,
             ..blockwise::Params::default()
         };
         Self {
@@ -197,7 +200,8 @@ struct Move<A> {
 /// CoAP tells an Update that the network delayed from one sent just now. So after a late one, and
 /// until the client's next Update, requests to it go to the old address, and those to a client
 /// that was at the other one before it go there again. If another device has that address by
-/// then, it gets them, and may act on them.
+/// then, it gets them, and may act on them. A late Register does the same, until the client's next
+/// Update is answered 4.04 and it registers again.
 ///
 /// # Requests to devices
 ///
@@ -210,10 +214,10 @@ struct Move<A> {
 /// Only the address that a request was sent to can answer it. When several registrations have the
 /// same address, a request to it could reach any of them. So only the last that sent a Register or
 /// an Update is sent requests, and those to the others end with [`RequestError::AddressTaken`].
-/// When it says that it left, with a De-register or an Update from elsewhere, the one before it is
-/// sent requests again. When its registration ends any other way, by [`remove`](Self::remove) or
-/// because it expires, it may still be there. Then the others are sent none until they send an
-/// Update or register again.
+/// When it sends an Update or registers from elsewhere, the one before it is sent requests again.
+/// When its registration ends by [`remove`](Self::remove) or because it expires, it may still be
+/// there. So it may after a De-register, until it has the answer. Then the others are sent none
+/// until they send an Update or register again.
 pub struct Server<A, R, P = AllowAll> {
     config: Config,
     random: R,
@@ -285,8 +289,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     }
 
     /// The registration of the client that has this address. If several registered from it, it is
-    /// the last that sent a Register or an Update. There is none when the registration of that one
-    /// was removed or has expired, until another is heard: it may still be there.
+    /// the last that sent a Register or an Update. There is none when that one's registration has
+    /// ended there, until another is heard: it may still be there.
     pub fn by_address(&self, address: &A) -> Option<&Registration<A>> {
         self.registry.get(&self.peers.get(address)?.current()?)
     }
@@ -717,6 +721,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     fn deregister(&mut self, from: &A, id: &[u8], now: Duration) -> Result<Packet, Error> {
         let id = self.owned(from, id)?.id;
         let registration = self.end(&id, true, now);
+        // The client is here, and carries out requests until it has the answer.
+        self.hold(from);
         self.events.extend(registration.map(Event::Deregistered));
         Ok(response(ResponseType::Deleted))
     }
@@ -811,6 +817,16 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         }
         if let Some(last) = last.filter(|last| *last != id) {
             self.finish_all(&last, false, &RequestError::AddressTaken);
+        }
+    }
+
+    /// Sends no more requests to an address, until a client with a registration is heard there.
+    fn hold(&mut self, address: &A) {
+        if let Some(peer) = self.peers.get_mut(address)
+            && let Some(current) = peer.current()
+        {
+            peer.superseded = peer.registrations.len();
+            self.finish_all(&current, false, &RequestError::AddressTaken);
         }
     }
 
@@ -1549,6 +1565,28 @@ mod tests {
     }
 
     #[test]
+    fn a_client_sends_bodies_in_blocks_up_to_a_limit() {
+        let mut server = server();
+        // Of the last, the server has one body more than it takes at a time.
+        for (endpoint, size, expected) in [
+            ("a", 16 * 1024 + 1, "4.13"),
+            ("b", 16 * 1024, "2.31"),
+            ("c", 100, "2.31"),
+            ("d", 100, "2.31"),
+            ("e", 100, "2.31"),
+            ("f", 100, "4.13"),
+        ] {
+            let mut block = register_request(endpoint, 60);
+            block.payload = vec![b' '; 64];
+            // The first of 64 bytes, and more follow.
+            block.add_option(CoapOption::Block1, vec![0b1010]);
+            let size = u32::try_from(size).unwrap().to_be_bytes().to_vec();
+            block.add_option(CoapOption::Size1, size);
+            assert_eq!(code(&mut server, HOME, &block, START), expected);
+        }
+    }
+
+    #[test]
     fn a_register_in_blocks_registers_with_all_objects() {
         let mut server = server();
         let objects = format!("{OBJECTS},{}", vec!["</3303/0>"; 20].join(","));
@@ -1575,9 +1613,9 @@ mod tests {
         let first = register(&mut server, HOME, "first", 60);
         let second = register(&mut server, HOME, "second", 60);
         let third = register(&mut server, HOME, "third", 60);
-        assert_eq!(code(&mut server, HOME, &deregister(&second), START), "2.02");
+        assert_eq!(code(&mut server, AWAY, &deregister(&second), START), "2.02");
         assert_eq!(server.by_address(&HOME).unwrap().id, third);
-        assert_eq!(code(&mut server, HOME, &deregister(&third), START), "2.02");
+        assert_eq!(code(&mut server, AWAY, &deregister(&third), START), "2.02");
         assert_eq!(server.by_address(&HOME).unwrap().id, first);
         // So it is not forgotten.
         assert_eq!(

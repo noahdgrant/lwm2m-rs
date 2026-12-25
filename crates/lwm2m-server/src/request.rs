@@ -422,9 +422,8 @@ pub enum RequestError {
     /// the device may have acted on it.
     NotRegistered,
     /// Another client has registered or sent an Update from the device's address since the
-    /// device did, and has not said that it left. A request could reach that one. It stays so
-    /// when the registration of that client is removed or expires, until the device is heard
-    /// again.
+    /// device did, or a De-register, and may still be there. A request could reach that one. It
+    /// stays so when the registration of that client ends, until the device is heard again.
     AddressTaken,
     /// The device has another address since the request was sent. An answer from it would not
     /// count, and the device may have acted on the request.
@@ -477,8 +476,8 @@ pub enum Unreadable {
     /// It has the option with this number, which is critical and not understood (RFC 7252,
     /// section 5.4.1).
     Option(u16),
-    /// It is in the format with this number, which is not supported here. `None` when it does
-    /// not say which, and none was asked for.
+    /// It is in the format with this number, which is not supported here. `None` when its
+    /// Content-Format option is malformed, or when it has none and none was asked for.
     Format(Option<u16>),
     /// The values cannot be read, such as when one is not of its resource's type.
     Data(DecodeError),
