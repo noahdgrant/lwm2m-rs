@@ -171,6 +171,10 @@ pub enum SendError {
     Answered,
     /// [`Params::max_outstanding`] is reached.
     Full,
+    /// Its message ID was used less than [`Params::exchange_lifetime`] ago, and may not be used
+    /// again for the same peer until then (RFC 7252, section 4.4). It can be sent at
+    /// [`Exchanges::poll_timeout`]. See [`Exchanges::send`] for how many messages that allows.
+    TooFast,
     /// Another large request to the same URI, whatever its method, is being sent in blocks, which
     /// the peer may not tell from this one. Or both are FETCH requests, and the peer keeps only one
     /// large response to them. Only [`Transfers`](crate::blockwise::Transfers) has it.
@@ -186,6 +190,7 @@ impl fmt::Display for SendError {
             Self::TooLarge => "too large for a datagram",
             Self::Answered => "the request was already answered",
             Self::Full => "too many messages are outstanding",
+            Self::TooFast => "too many messages were sent to the peer in a short time",
             Self::InProgress => "another request to the same URI is in progress",
         })
     }
@@ -211,6 +216,53 @@ impl Kind {
             64..=191 => Self::Response,
             _ => Self::Reserved,
         }
+    }
+}
+
+/// When message IDs may be used again (RFC 7252, section 4.4). They are given out in order, so it is
+/// enough to know that for each eighth of them. All times are in whole seconds, and never too early.
+#[derive(Default)]
+struct Reuse {
+    /// The last time that was told.
+    clock: u32,
+    /// When all the IDs of each part may be used again.
+    free_at: [u32; Self::PARTS],
+    /// The part of the last ID given out.
+    current: usize,
+    /// When the next ID may be used, once a message was refused for it.
+    wait: Option<u32>,
+}
+
+impl Reuse {
+    const PARTS: usize = 8;
+
+    fn part(id: u16) -> usize {
+        usize::from(id >> 13)
+    }
+
+    fn note_time(&mut self, now: Duration) {
+        let now = u32::try_from(now.as_secs()).unwrap_or(u32::MAX);
+        self.clock = self.clock.max(now);
+        self.wait = self.wait.filter(|wait| *wait > self.clock);
+    }
+
+    /// Notes that a message with this ID is sent now, or is about to be.
+    fn note_sent(&mut self, id: u16, lifetime: Duration) {
+        // Both are rounded up.
+        let lifetime = u32::try_from(lifetime.as_secs()).unwrap_or(u32::MAX);
+        let free_at = self.clock.saturating_add(lifetime).saturating_add(2);
+        if let Some(part) = self.free_at.get_mut(Self::part(id)) {
+            *part = free_at.max(*part);
+        }
+    }
+
+    /// Whether the next message may have this ID. If not, notes when.
+    fn allows(&mut self, id: u16) -> bool {
+        let part = Self::part(id);
+        let free_at = self.free_at.get(part).copied().unwrap_or_default();
+        let allowed = part == self.current || free_at <= self.clock;
+        self.wait = (!allowed).then_some(free_at);
+        allowed
     }
 }
 
@@ -245,6 +297,7 @@ struct Received {
 pub struct Exchanges {
     params: Params,
     next_id: u16,
+    reuse: Reuse,
     random: u32,
     /// Sent whatever is in flight: acknowledgements, resets, non-confirmable messages and
     /// retransmissions.
@@ -269,9 +322,14 @@ impl Exchanges {
     /// the retransmission times are not the same after each restart. It protects nothing: a
     /// request's token has to be hard to guess (RFC 7252, section 5.3.1), and is the caller's.
     pub fn new(params: Params, seed: u32) -> Self {
+        let next_id = (seed >> 16) as u16;
         Self {
             params,
-            next_id: (seed >> 16) as u16,
+            next_id,
+            reuse: Reuse {
+                current: Reuse::part(next_id),
+                ..Reuse::default()
+            },
             // The generator never leaves zero.
             random: seed | 1,
             ready: VecDeque::new(),
@@ -290,6 +348,17 @@ impl Exchanges {
     ///
     /// A request that is not confirmable, or that the peer acknowledges, may never be answered,
     /// and no event says so. Give up on it with [`forget`](Self::forget).
+    ///
+    /// There are 65,536 message IDs, and none is used twice within
+    /// [`Params::exchange_lifetime`], 247 seconds by default. One that would be too soon is refused
+    /// with [`SendError::TooFast`]. In that time 57,344 messages can be sent, which is some 230 a
+    /// second, and never more than 65,536. It can be far fewer while confirmable messages wait to be
+    /// sent, as when the peer acknowledges nothing: the time counts from when a message is sent, for
+    /// up to 8,192 IDs at once. With 64 that wait it was measured to be 13 to 25 a second.
+    /// Acknowledgements and resets, and the responses that go in an acknowledgement, do not count.
+    ///
+    /// The time is the last that another call was given. When that may be long ago, tell it with
+    /// [`note_time`](Self::note_time) first.
     pub fn send(&mut self, mut packet: Packet) -> Result<u16, SendError> {
         if packet.get_token().len() > 8 {
             return Err(SendError::TokenLength);
@@ -321,6 +390,11 @@ impl Exchanges {
         let id = self.free_id();
         packet.header.message_id = id;
         let datagram = packet.to_bytes().map_err(|_| SendError::TooLarge)?;
+        if !self.reuse.allows(id) {
+            return Err(SendError::TooFast);
+        }
+        self.reuse.current = Reuse::part(id);
+        self.reuse.note_sent(id, self.params.exchange_lifetime());
         self.next_id = id.wrapping_add(1);
         self.unanswered.extend(request.clone());
         if confirmable {
@@ -429,10 +503,16 @@ impl Exchanges {
         self.in_flight.retain(|sent| other(&sent.message));
     }
 
+    /// Tells the time, as each call that takes it does.
+    pub fn note_time(&mut self, now: Duration) {
+        self.reuse.note_time(now);
+    }
+
     /// Takes a datagram from the peer. Gives whether it acknowledges, rejects or answers a request
     /// that was sent and has not ended, so that it is from the one the request went to. A
     /// notification does not.
     pub fn receive(&mut self, datagram: &[u8], now: Duration) -> bool {
+        self.note_time(now);
         let Some(&[first, _, id_high, id_low]) = datagram.first_chunk() else {
             return false;
         };
@@ -474,6 +554,7 @@ impl Exchanges {
     /// A call that comes late can miss a retransmission: none is made once the peer may have
     /// forgotten the first (RFC 7252, section 4.2).
     pub fn handle_timeout(&mut self, now: Duration) {
+        self.note_time(now);
         let mut given_up = Vec::new();
         for sent in &mut self.in_flight {
             if sent.deadline > now {
@@ -515,18 +596,39 @@ impl Exchanges {
 
     /// When to call [`handle_timeout`](Self::handle_timeout), if nothing happens before.
     pub fn poll_timeout(&self) -> Option<Duration> {
-        self.in_flight.iter().map(|sent| sent.deadline).min()
+        let wait = self.reuse.wait.map(|at| Duration::from_secs(at.into()));
+        let deadlines = self.in_flight.iter().map(|sent| sent.deadline);
+        deadlines.chain(wait).min()
     }
 
     /// The next datagram to send now.
     pub fn poll_transmit(&mut self, now: Duration) -> Option<Vec<u8>> {
+        self.note_time(now);
+        let lifetime = self.params.exchange_lifetime();
         if let Some(datagram) = self.ready.pop_front() {
+            // The IDs of acknowledgements and resets are the peer's, and a confirmable message here
+            // is one sent again.
+            if let Some(&[first, _, high, low]) = datagram.first_chunk()
+                && (first >> 4) & 0b11 == 1
+            {
+                self.reuse
+                    .note_sent(u16::from_be_bytes([high, low]), lifetime);
+            }
             return Some(datagram);
         }
         if self.in_flight.len() >= self.params.nstart.max(1) {
             return None;
         }
         let message = self.waiting.pop_front()?;
+        // It may have waited for so long that its ID would be next again soon.
+        let part = Reuse::part(message.id);
+        if part == self.reuse.current
+            && part == Reuse::part(self.next_id)
+            && message.id >= self.next_id
+        {
+            self.next_id = message.id.wrapping_add(1);
+        }
+        self.reuse.note_sent(message.id, lifetime);
         let datagram = message.datagram.clone();
         let timeout = self.first_timeout();
         self.in_flight.push(InFlight {
@@ -791,6 +893,8 @@ mod tests {
     const START: Duration = Duration::from_secs(1000);
     const ACK: u8 = 0x60;
     const RST: u8 = 0x70;
+    /// 230 messages a second.
+    const SLOWLY: Duration = Duration::from_micros(1_000_000 / 230);
 
     fn exchanges() -> Exchanges {
         Exchanges::new(Params::default(), 0x1234_5678)
@@ -1166,28 +1270,139 @@ mod tests {
         assert_eq!(sent(&mut exchanges, START).len(), 1);
         let waiting = exchanges.send(request(b"b")).unwrap();
         // One transmission, so that both wait all the time (RFC 7252, section 4.4).
+        let mut now = START;
         for expected in 0..150_000u32 {
+            now += SLOWLY;
             // Two of each round are in use.
             let expected = (u32::from(waiting) + 1 + expected % 0xFFFE) as u16;
             let notification = response(MessageType::NonConfirmable, 0, b"n");
             assert_eq!(exchanges.send(notification), Ok(expected));
-            assert_eq!(sent(&mut exchanges, START).len(), 1);
+            assert_eq!(sent(&mut exchanges, now).len(), 1);
         }
         assert_eq!(exchanges.unconfirmed.len(), 64);
         // A reset is for the last message with the ID, and there is no other.
         let last = exchanges.unconfirmed.back().unwrap().0;
         for _ in 0..2 {
-            exchanges.receive(&header(RST, last), START);
+            exchanges.receive(&header(RST, last), now);
         }
         assert_eq!(events(&mut exchanges), [Event::Rejected(last)]);
 
         for (id, token) in [(in_flight, b"a"), (waiting, b"b")] {
             let answer = response(MessageType::Acknowledgement, id, token);
-            assert!(exchanges.receive(&bytes(&answer), START));
+            assert!(exchanges.receive(&bytes(&answer), now));
             assert_eq!(events(&mut exchanges), [Event::Response(answer)]);
-            sent(&mut exchanges, START);
+            sent(&mut exchanges, now);
         }
         assert!(exchanges.is_idle());
+    }
+
+    /// Has a message that is not confirmable sent. Gives its ID.
+    fn notify(exchanges: &mut Exchanges, now: Duration) -> Result<u16, SendError> {
+        let id = exchanges.send(response(MessageType::NonConfirmable, 0, b"n"))?;
+        assert_eq!(sent(exchanges, now).len(), 1);
+        Ok(id)
+    }
+
+    #[test]
+    fn no_id_is_used_again_too_soon() {
+        let lifetime = Params::default().exchange_lifetime();
+        for interval in [Duration::ZERO, Duration::from_micros(700), SLOWLY] {
+            let mut exchanges = exchanges();
+            let mut last = vec![None; 1 << 16];
+            let mut now = START + Duration::from_millis(999);
+            let mut refused = 0;
+            for _ in 0..300_000 {
+                now += interval;
+                exchanges.note_time(now);
+                let id = match notify(&mut exchanges, now) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        assert_eq!(error, SendError::TooFast);
+                        refused += 1;
+                        // An acknowledgement has the ID of the peer.
+                        let mut asked = request(b"r");
+                        asked.header.message_id = refused;
+                        exchanges.receive(&bytes(&asked), now);
+                        let answer = response(MessageType::Acknowledgement, 0, b"");
+                        assert_eq!(exchanges.respond(&asked, answer), Ok(None));
+                        sent(&mut exchanges, now);
+                        // It says when to go on.
+                        let at = exchanges.poll_timeout().unwrap();
+                        assert!(at > now && at <= now + lifetime + Duration::from_secs(2));
+                        now = at;
+                        exchanges.handle_timeout(now);
+                        notify(&mut exchanges, now).unwrap()
+                    }
+                };
+                assert_eq!(exchanges.poll_timeout(), None);
+                let before = last[usize::from(id)].replace(now);
+                assert!(before.is_none_or(|before| now - before >= lifetime));
+            }
+            assert_eq!(refused > 0, interval < SLOWLY);
+        }
+    }
+
+    #[test]
+    fn many_messages_at_once_are_sent_after_a_pause() {
+        let lifetime = Params::default().exchange_lifetime();
+        let mut exchanges = exchanges();
+        let mut now = START;
+        for _ in 0..5 {
+            for _ in 0..7 << 13 {
+                notify(&mut exchanges, now).unwrap();
+            }
+            now += lifetime + Duration::from_secs(2);
+            exchanges.note_time(now);
+        }
+    }
+
+    #[test]
+    fn the_time_of_an_id_counts_from_when_its_message_is_sent() {
+        let mut exchanges = exchanges();
+        // The last of its eighth, so that no other tells a later time for it.
+        exchanges.next_id = 0x1FFF;
+        exchanges.note_time(START);
+        exchanges
+            .send(response(MessageType::NonConfirmable, 0, b"n"))
+            .unwrap();
+        let now = START + Duration::from_secs(200);
+        assert_eq!(sent(&mut exchanges, now).len(), 1);
+        for _ in 0..7 << 13 {
+            notify(&mut exchanges, now).unwrap();
+        }
+        assert_eq!(notify(&mut exchanges, now), Err(SendError::TooFast));
+        let at = exchanges.poll_timeout().unwrap();
+        assert!(at >= now + Params::default().exchange_lifetime());
+    }
+
+    #[test]
+    fn an_id_is_not_used_again_too_soon_after_its_message_waited() {
+        let lifetime = Params::default().exchange_lifetime();
+        // How far the next ID is from that of the message that waited, when that is sent.
+        for ahead in [1, 100, 5_000, 20_000] {
+            let mut exchanges = exchanges();
+            let mut now = START;
+            let first = exchanges.send(request(b"a")).unwrap();
+            sent(&mut exchanges, now);
+            let waiting = exchanges.send(request(b"b")).unwrap();
+            let is_near = (0..70_000).any(|_| {
+                now += SLOWLY;
+                notify(&mut exchanges, now).unwrap();
+                exchanges.next_id == waiting.wrapping_sub(ahead)
+            });
+            assert!(is_near);
+            exchanges.receive(&header(ACK, first), now);
+            assert_eq!(sent(&mut exchanges, now).len(), 1);
+            let sent_at = now;
+            exchanges.receive(&header(ACK, waiting), now);
+            let again = (0..200_000).any(|_| {
+                now += SLOWLY;
+                exchanges.note_time(now);
+                notify(&mut exchanges, now) == Ok(waiting)
+            });
+            assert!(again);
+            assert!(now - sent_at >= lifetime, "{ahead}");
+        }
     }
 
     #[test]

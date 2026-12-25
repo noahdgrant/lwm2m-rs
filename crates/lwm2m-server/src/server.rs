@@ -496,6 +496,11 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     /// Sends a request to a device. An [`Event::Answered`] with the ID that this returns says
     /// what comes of it.
     ///
+    /// Some 230 messages a second can be sent to one address for long, and fewer when it acknowledges
+    /// nothing, as message IDs may not be used again too soon: see
+    /// [`Exchanges::send`](exchange::Exchanges::send). Past that requests wait, which counts to their
+    /// time, and at most [`Config::max_requests`] do.
+    ///
     /// An error means that nothing was sent and no event follows.
     pub fn send(
         &mut self,
@@ -603,6 +608,9 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 expected,
             };
             self.observations.add(ObservationId(id), observation);
+        }
+        if let Some(peer) = self.peers.get_mut(&address) {
+            peer.transfers.note_time(now);
         }
         self.send_waiting(&address);
         Ok(id)
@@ -833,8 +841,9 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                     if let Some(response) = self.handle_request(address, &request, now)
                         && let Some(peer) = self.peers.get_mut(address)
                     {
-                        // It fails only when the peer leaves too many responses unacknowledged.
-                        // Then it gets none, as if the response were lost.
+                        // It fails only when the request is not confirmable, and too many messages
+                        // were sent to the peer in a short time. Then it gets none, as if the response
+                        // were lost.
                         let _ = peer.transfers.respond(&request, response);
                     }
                     continue;
@@ -1051,6 +1060,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 }
                 // It is tried again when one of those that were sent ends.
                 Err(SendError::Full | SendError::InProgress) => break,
+                // The transfers say when it can be, and this is called again then.
+                Err(SendError::TooFast) => break,
                 Err(error) => {
                     self.finish(id, Err(RequestError::NotSent(error)));
                 }

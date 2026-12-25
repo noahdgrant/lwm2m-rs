@@ -54,6 +54,9 @@ const MAX_SEGMENT: usize = 255;
 
 const TOKEN_LENGTH: usize = 8;
 
+/// How long an Update waits when too many messages were sent for one more.
+const LATER: Duration = Duration::from_secs(1);
+
 /// How a client behaves. The default has the values the specifications give: start from it, and
 /// set the fields that differ.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,6 +263,11 @@ pub enum Event {
     /// The server is not known to have taken the values of [`Client::send_values`]. It has not
     /// with [`Failure::Refused`], and otherwise it may have.
     SendFailed(Failure),
+    /// The server gets no answer to one of its requests, which may have been acted on. The answer
+    /// had to go in a message of its own, as one that an object gives [later](Request::later), and
+    /// too many messages wait to be acknowledged ([`SendError::Full`]) or were sent in a short time
+    /// ([`SendError::TooFast`]).
+    NotAnswered(SendError),
 }
 
 impl Event {
@@ -835,6 +843,10 @@ impl<R: Random> Client<R> {
     /// lost the registration. The client then sends an Update, and registers again if that is refused
     /// too.
     ///
+    /// Some 230 messages a second can be sent for long, notifications included, and fewer to a server
+    /// that acknowledges nothing: see [`Exchanges::send`](lwm2m_core::exchange::Exchanges::send).
+    /// Past that this is [`SendError::TooFast`], and the values can be given again later.
+    ///
     /// The server decides whether it wants any, with Mute Send (23) of the Server object. When that
     /// is not there it does not. The server has to know of the instances: one that is new it does
     /// after the next [`Event::Updated`].
@@ -885,6 +897,7 @@ impl<R: Random> Client<R> {
         request.payload = content.payload;
         let token = self.new_token();
         request.set_token(token.clone());
+        self.transfers.note_time(now);
         let sent = self.transfers.send(request);
         let message_id = sent.map_err(SendValuesError::NotSent)?;
         self.observations.id_used(message_id);
@@ -911,6 +924,7 @@ impl<R: Random> Client<R> {
         objects: &mut dyn Objects,
         now: Duration,
     ) {
+        self.transfers.note_time(now);
         let of_ticket = |waiting: &Waiting| waiting.later.id == ticket.id;
         if let Some(index) = self.waiting.iter().position(of_ticket) {
             let mut waiting = self.waiting.remove(index);
@@ -1575,17 +1589,24 @@ impl<R: Random> Client<R> {
 
     /// Returns the ID of the message with the response, if that has its own.
     fn respond(&mut self, request: &Packet, response: Packet) -> Result<Option<u16>, SendError> {
-        // The others are a response that is not wanted any more, or too many that wait to be
-        // acknowledged. Then the server gets none, as if this one were lost.
-        let sent = self.transfers.respond(request, response);
-        if let Err(SendError::TooLarge) = sent {
+        let mut sent = self.transfers.respond(request, response);
+        let is_too_large = sent == Err(SendError::TooLarge);
+        if is_too_large {
             let failed = dispatch::response(ResponseType::InternalServerError);
-            if let Ok(Some(id)) = self.transfers.respond(request, failed) {
-                self.observations.id_used(id);
-            }
+            sent = self.transfers.respond(request, failed);
         }
-        if let Ok(Some(id)) = sent {
-            self.observations.id_used(id);
+        match &sent {
+            Ok(Some(id)) => self.observations.id_used(*id),
+            // Too many messages wait to be acknowledged, or were sent in a short time. The server gets
+            // no answer, as if this one were lost.
+            Err(error @ (SendError::Full | SendError::TooFast)) => {
+                self.events.push_back(Event::NotAnswered(error.clone()));
+            }
+            // The others are a response that is not wanted any more.
+            Ok(None) | Err(_) => {}
+        }
+        if is_too_large {
+            return Err(SendError::TooLarge);
         }
         sent
     }
@@ -1717,8 +1738,18 @@ impl<R: Random> Client<R> {
         let Some(request) = registered.update_request(&self.wanted) else {
             return self.register(now);
         };
-        if let Err(error) = self.send(request, now) {
-            self.registration_lost(Failure::NotSent(error), now);
+        match self.send(request, now) {
+            Ok(()) => {}
+            // The registration is as good as before.
+            Err(SendError::TooFast) => {
+                if let State::Registered(registered) = &mut self.state {
+                    registered.refresh = true;
+                    if let Some((update_at, _)) = &mut registered.due {
+                        *update_at = now.saturating_add(LATER);
+                    }
+                }
+            }
+            Err(error) => self.registration_lost(Failure::NotSent(error), now),
         }
     }
 
@@ -1768,6 +1799,7 @@ impl<R: Random> Client<R> {
     fn send(&mut self, mut request: Packet, now: Duration) -> Result<(), SendError> {
         let token = self.new_token();
         request.set_token(token.clone());
+        self.transfers.note_time(now);
         let message_id = self.transfers.send(request)?;
         self.observations.id_used(message_id);
         self.pending = Some(Pending {

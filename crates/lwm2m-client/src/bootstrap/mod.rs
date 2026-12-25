@@ -921,8 +921,8 @@ pub(crate) fn first_account(objects: &mut dyn Objects) -> Option<u16> {
 }
 
 fn respond(transfers: &mut Transfers, request: &Packet, response: Packet) {
-    // The others are a response that is not wanted any more, or too many that wait to be
-    // acknowledged. Then the server gets none, as if this one were lost.
+    // The others are a response that is not wanted any more, or too many messages that wait to be
+    // acknowledged or were sent in a short time. Then the server gets none, as if this one were lost.
     if let Err(SendError::TooLarge) = transfers.respond(request, response) {
         let failed = dispatch::response(ResponseType::InternalServerError);
         let _ = transfers.respond(request, failed);

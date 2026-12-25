@@ -12,6 +12,7 @@ use lwm2m_core::{
     blockwise::BlockSize,
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{DataFormat, DecodeOptions, Node, Value, ValueType},
+    exchange::SendError,
     observe::{self, Action},
     path::Path,
     registration::{ProtocolVersion, Register},
@@ -1965,5 +1966,70 @@ mod when_the_message_ids_come_round {
         peer.empty(MessageType::Reset, &response);
         assert_eq!(peer.events(), []);
         goes_on(peer);
+    }
+}
+
+/// None may be used twice in 247 seconds (RFC 7252, section 4.4).
+mod when_the_message_ids_are_used_up {
+    use super::*;
+
+    /// The value is observed, and notified at once until that takes an ID that may not be used yet.
+    fn used_up() -> Peer {
+        let mut peer = Peer::new();
+        peer.observe("/3300/0/0", None, b"value");
+        for count in 0..=1 << 16 {
+            peer.set(f64::from(count));
+            let Some(notification) = peer.sent().pop() else {
+                assert!(count >= 7 << 13, "{count}");
+                peer.events();
+                return peer;
+            };
+            peer.acknowledge(&notification);
+            peer.events();
+        }
+        panic!("an ID was used twice")
+    }
+
+    #[test]
+    fn a_change_after_a_long_silence_is_notified_at_once() {
+        let mut peer = used_up();
+        peer.now += seconds(250);
+        peer.set(-1.0);
+        assert_eq!(text(&peer.only()), "-1");
+    }
+
+    /// Has the client answer a request 200 seconds after the IDs were used up, once this much more
+    /// time is over.
+    fn answers_after(time: Duration) -> Peer {
+        let mut peer = used_up();
+        let mut cancel = request(RequestType::Get, "/3300/0/0");
+        observe::set_action(&mut cancel, Action::Deregister);
+        peer.ask(cancel, b"value");
+        assert_eq!(peer.events(), [Event::ObservationEnded(VALUE)]);
+
+        peer.now += seconds(200);
+        peer.objects.2.busy = true;
+        peer.give(request(RequestType::Get, "/3300/0/0"), b"read");
+        assert_eq!(code(&peer.only()), "0.00");
+        peer.objects.2.busy = false;
+        peer.now += time;
+        let ticket = peer.objects.2.tickets.remove(0);
+        (peer.client).answer(ticket, Ok(21.0.into()), &mut peer.objects, peer.now);
+        peer
+    }
+
+    #[test]
+    fn an_answer_goes_by_the_time_that_it_is_given_at() {
+        let mut peer = answers_after(seconds(50));
+        let answer = peer.only();
+        assert_eq!((answer.get_token(), text(&answer)), (&b"read"[..], "21"));
+        assert_eq!(peer.events(), []);
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_sent_is_told() {
+        let mut peer = answers_after(seconds(10));
+        assert_eq!(peer.sent(), []);
+        assert_eq!(peer.events(), [Event::NotAnswered(SendError::TooFast)]);
     }
 }

@@ -863,6 +863,7 @@ impl Observations {
             MessageType::NonConfirmable
         });
         self.mark(&mut message, max_period);
+        context.transfers.note_time(now);
         let id = match context.transfers.notify(&observer, message) {
             Ok(id) => id,
             Err(SendError::TooLarge) => {

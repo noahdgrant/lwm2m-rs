@@ -1068,6 +1068,13 @@ impl Transfers {
         }
     }
 
+    /// Tells the time, as each call that takes it does. [`send`](Self::send), [`respond`](Self::respond)
+    /// and [`notify`](Self::notify) go by the last that was told, to not use a message ID again too
+    /// soon. See [`Exchanges::send`].
+    pub fn note_time(&mut self, now: Duration) {
+        self.exchanges.note_time(now);
+    }
+
     /// Takes a datagram from the peer. Gives whether it acknowledges, rejects or answers a request
     /// that was sent, or a block of one, as
     /// [`Exchanges::receive`](crate::exchange::Exchanges::receive) does.
@@ -1144,6 +1151,7 @@ impl Transfers {
 
     /// The next datagram to send now.
     pub fn poll_transmit(&mut self, now: Duration) -> Option<Vec<u8>> {
+        self.note_time(now);
         self.send_due();
         let expires = now.saturating_add(self.params.idle_timeout);
         for kept in &mut self.kept {
@@ -1282,7 +1290,7 @@ impl Transfers {
                     self.requests.push(request);
                     self.hide(id);
                 }
-                Err(SendError::Full) => {
+                Err(SendError::Full | SendError::TooFast) => {
                     // Tried again after the next event.
                     self.requests.push(request);
                     return;
@@ -1319,6 +1327,8 @@ impl Transfers {
     }
 
     fn hide(&mut self, id: u16) {
+        // Of an earlier message, as IDs come round.
+        self.hidden.retain(|hidden| *hidden != id);
         if self.hidden.len() >= self.params.exchange.max_remembered {
             let exchanges = &self.exchanges;
             self.hidden.retain(|hidden| exchanges.is_sent(*hidden));
@@ -3238,6 +3248,68 @@ mod tests {
         assert_eq!(events(&mut peer), []);
         // Those that nothing can come for any more are forgotten.
         assert!(peer.hidden.len() <= peer.params.exchange.max_remembered);
+    }
+
+    #[test]
+    fn the_ids_that_are_hidden_have_a_limit_when_they_come_round() {
+        let mut peer = transfers(BlockSize::B16);
+        let limit = peer.params.exchange.max_remembered;
+        let mut now = START;
+        let mut put = request(RequestType::Put, "a", body(16));
+        put.header.set_type(MessageType::NonConfirmable);
+        for id in 0..limit as u16 {
+            let block = with(put.clone(), CoapOption::Block1, 0, true, 16);
+            ask(&mut peer, block, id);
+        }
+        // Only confirmable blocks from then on, so that a reset may still come for each of those.
+        let mut ids = 0;
+        while ids < 3 << 16 {
+            let upload = request(RequestType::Put, "b", body(16 * 4000));
+            peer.send(upload).unwrap();
+            loop {
+                now += Duration::from_millis(5);
+                let block = sent(&mut peer, now).remove(0);
+                ids += 1;
+                let block1 = Block::read(&block, CoapOption::Block1).unwrap().unwrap();
+                let code = match block1.more {
+                    true => ResponseType::Continue,
+                    false => ResponseType::Changed,
+                };
+                answer(&mut peer, &block, bare(code));
+                assert!(peer.hidden.len() <= limit + 1, "{}", peer.hidden.len());
+                if !block1.more {
+                    break;
+                }
+            }
+            assert_eq!(events(&mut peer).len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_block_waits_until_an_id_may_be_used_again() {
+        let mut client = transfers(BlockSize::B16);
+        client
+            .send(request(RequestType::Put, "a", body(40)))
+            .unwrap();
+        let block = only(&mut client);
+        let refused = loop {
+            let mut content = response(ResponseType::Content, vec![]);
+            content.header.set_type(MessageType::NonConfirmable);
+            match client.send(content) {
+                Ok(_) => sent(&mut client, START),
+                Err(error) => break error,
+            };
+        };
+        assert_eq!(refused, SendError::TooFast);
+        answer(&mut client, &block, bare(ResponseType::Continue));
+        assert_eq!(sent(&mut client, START), []);
+        assert!(events(&mut client).is_empty());
+        let at = client.poll_timeout().unwrap();
+        assert!(at > START + IDLE && at < START + IDLE + Duration::from_secs(5));
+        client.handle_timeout(at);
+        let next = sent(&mut client, at).remove(0);
+        let block1 = Block::read(&next, CoapOption::Block1).unwrap().unwrap();
+        assert_eq!(block1.num, 1);
     }
 
     #[test]
