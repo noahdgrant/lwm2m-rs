@@ -38,12 +38,13 @@ const COAP_PORT: u16 = 5683;
 /// refused with 4.13 (Request Entity Too Large). It can send one body in blocks at a time, and the
 /// answers to its last 8 messages are remembered.
 ///
-/// After a bootstrap the accounts may take 4 KiB in all, those the device had from before included.
-/// A configuration with more is refused with 4.06 (Not Acceptable). Without that, a server that has
+/// What it wrote may take 4 KiB of memory until the bootstrap is done, and after it so may the
+/// accounts, with those the device had from before: `max_stored_size` says how that is counted. A
+/// configuration with more is refused with 4.06 (Not Acceptable). Without that, a server that has
 /// the device bootstrap again and again could have it keep more each time.
 ///
-/// The account of a server is some 20 values, so this is enough for two or three servers with
-/// pre-shared keys. Make `max_values`, `max_configuration_size`, `transfers.max_request_body` and
+/// The accounts of a server are some 20 values and 800 bytes of that, so this is enough for two or
+/// three servers with pre-shared keys. Make `max_values`, `max_configuration_size`, `transfers.max_request_body` and
 /// `max_stored_size` larger for more, for certificates, or for other objects that the bootstrap
 /// server is to write.
 pub fn default_bootstrap_config() -> Config {
@@ -79,9 +80,15 @@ pub enum BootstrapError<E> {
         /// was the last that [`Config::retry`] allows: the next run then starts over at once.
         retry_at: Option<Instant>,
     },
-    /// The application did not store the changes. The objects have them already, and the bootstrap
-    /// server was not told.
-    NotStored(E),
+    /// The application did not store the changes. The objects are as they were, and the bootstrap
+    /// server was not told that it is done.
+    #[non_exhaustive]
+    NotStored {
+        /// What the application's storage said.
+        error: E,
+        /// When the next attempt is, as for [`Failed`](Self::Failed).
+        retry_at: Option<Instant>,
+    },
 }
 
 impl<E: fmt::Display> fmt::Display for BootstrapError<E> {
@@ -89,14 +96,14 @@ impl<E: fmt::Display> fmt::Display for BootstrapError<E> {
         match self {
             Self::NoAccount => f.write_str("the device has no account of a bootstrap server"),
             Self::Failed { failure, .. } => write!(f, "the bootstrap failed: {failure:?}"),
-            Self::NotStored(error) => write!(f, "the changes were not stored: {error}"),
+            Self::NotStored { error, .. } => write!(f, "the changes were not stored: {error}"),
         }
     }
 }
 
 impl<E: fmt::Debug + fmt::Display> core::error::Error for BootstrapError<E> {}
 
-/// What a bootstrap came to. The objects have it already.
+/// What a bootstrap came to. Once [`Bootstrap::run`] has returned it, the objects have it.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Bootstrapped {
@@ -116,29 +123,32 @@ pub struct Bootstrapped {
 /// There is no DTLS in this crate yet. So the keys that a bootstrap server gives are sent in the
 /// clear, and anyone on the path can read them, or send the device to a server of their own.
 ///
-/// This device bootstraps when it has no server, and when its server tells it to. It has one server
-/// at a time, and addresses that need no name server.
+/// This device bootstraps when it has no server that it can reach, and when its server tells it to.
+/// It has one server at a time, and addresses that need no name server.
 ///
 /// ```no_run
 /// use core::{convert::Infallible, net::IpAddr};
 ///
-/// use embassy_futures::select::select;
+/// use embassy_futures::select::select3;
 /// use embassy_net::{IpEndpoint, Stack};
-/// use embassy_time::{Duration, Timer};
+/// use embassy_time::{Duration, Instant, Timer};
 /// use lwm2m_client::{
 ///     Event, bootstrap,
 ///     objects::{Credentials, Device, Security, SecurityAccount, Server},
 /// };
 /// use lwm2m_core::{bootstrap::BootstrapRequest, path::Path, registration::Register};
 /// use lwm2m_embassy::{
-///     Bootstrap, BootstrapError, Bootstrapped, Buffers, Client, coap_server,
-///     default_bootstrap_config, default_client_config,
+///     Bootstrap, Bootstrapped, Buffers, Client, coap_server, default_bootstrap_config,
+///     default_client_config,
 /// };
 ///
 /// type Objects = (Security, Server, Device);
 ///
 /// async fn store(done: &Bootstrapped, objects: &Objects) -> Result<(), Infallible> {
-///     // Write `done.changes`, or all of `objects.0` and `objects.1`, to the flash here.
+///     // The objects are as they were, and get the changes once they are stored.
+///     let mut after = objects.clone();
+///     done.changes.apply(&mut after);
+///     // Write `after.0`, `after.1` and `done.account_timeout` to the flash here, all or nothing.
 ///     Ok(())
 /// }
 ///
@@ -152,45 +162,75 @@ pub struct Bootstrapped {
 /// }
 ///
 /// /// `random` fills a slice from the hardware's random number generator.
-/// async fn lwm2m(stack: Stack<'static>, random: fn(&mut [u8])) -> Option<()> {
+/// async fn lwm2m(stack: Stack<'static>, random: fn(&mut [u8])) {
 ///     // From the factory. When the device has stored accounts, it starts with those.
 ///     let account = SecurityAccount::bootstrap("coap://192.0.2.1", Credentials::None);
-///     let bootstrap_server = address(&account)?;
 ///     let mut objects = (Security::new(account), Server::default(), Device::default());
 ///     objects.1.can_bootstrap = true;
 ///
 ///     let parameters = BootstrapRequest::new("my-device");
-///     let mut bootstrap = Bootstrap::new(parameters, default_bootstrap_config(), random).ok()?;
+///     let mut bootstrap = Bootstrap::new(parameters, default_bootstrap_config(), random)
+///         .expect("the request can be sent");
 ///     let mut buffers: Buffers = Buffers::new();
 ///     let mut wanted = false;
+///     // When the account of the bootstrap server has to go.
+///     let mut purge_at = None;
 ///     loop {
-///         if wanted || bootstrap::servers(&mut objects).is_empty() {
-///             let run = bootstrap.run(stack, bootstrap_server, &mut buffers, &mut objects, store);
-///             if let Err(BootstrapError::NoAccount) = run.await {
-///                 return None;
-///             }
+///         if purge_at.is_some_and(|at| at <= Instant::now()) {
+///             bootstrap::purge_account(&mut objects);
+///             // Store `objects.0` here.
+///             objects.1.can_bootstrap = false;
+///             purge_at = None;
 ///         }
-///         let Some(server) = bootstrap::servers(&mut objects).into_iter().next() else {
-///             // It failed. The next run waits until it is time to try again.
-///             continue;
+///         // One with a key, or a URI of `coaps`, is not one that this device can reach.
+///         let server = bootstrap::servers(&mut objects).into_iter().find_map(|server| {
+///             let account = &objects.0.accounts[&server.security_instance];
+///             Some((address(account)?, server.server_instance))
+///         });
+///         let mut accounts = objects.0.accounts.values();
+///         let bootstrap_server = accounts.find(|account| account.is_bootstrap).and_then(address);
+///         let (server, server_instance) = match (server, bootstrap_server) {
+///             (Some(server), None) => server,
+///             (Some(server), Some(_)) if !wanted => server,
+///             (_, Some(from)) => {
+///                 // When it fails, the device goes on with the server it has.
+///                 wanted = false;
+///                 let run = bootstrap.run(stack, from, &mut buffers, &mut objects, store);
+///                 // The run after one that failed waits until it is time to try again.
+///                 if let Ok(done) = run.await {
+///                     purge_at = done.account_timeout.map(|timeout| {
+///                         Instant::now() + Duration::from_secs(timeout.as_secs())
+///                     });
+///                     if !done.servers.iter().any(|server| {
+///                         address(&objects.0.accounts[&server.security_instance]).is_some()
+///                     }) {
+///                         // The bootstrap server has to be given another one first.
+///                         Timer::after(Duration::from_secs(900)).await;
+///                     }
+///                 }
+///                 continue;
+///             }
+///             // Nobody can be reached, until the device is given another account.
+///             (None, None) => return,
 ///         };
-///         let server_address = address(&objects.0.accounts[&server.security_instance])?;
-///         let lifetime = objects.1.accounts[&server.server_instance].lifetime;
-///         let mut config = default_client_config();
-///         config.server_instance = server.server_instance;
 ///
+///         let mut config = default_client_config();
+///         config.server_instance = server_instance;
+///         let lifetime = objects.1.accounts[&server_instance].lifetime;
 ///         let parameters = Register::new("my-device", lifetime);
-///         let client = Client::new(parameters, objects, config, random).ok()?;
+///         let client = Client::new(parameters, objects, config, random)
+///             .expect("the registration can be sent");
 ///         client.register();
 ///         let triggered = async {
 ///             // Bootstrap-Request Trigger, resource 9 of the Server object.
 ///             while !matches!(client.next_event().await, Event::Executed(Path::Resource(1, _, 9))) {}
 ///             // The answer is still on its way, and is sent again if it is lost.
 ///             Timer::after(Duration::from_secs(5)).await;
+///             wanted = true;
 ///         };
-///         select(client.run(stack, server_address, &mut buffers), triggered).await;
+///         let purge = Timer::at(purge_at.unwrap_or(Instant::MAX));
+///         select3(client.run(stack, server, &mut buffers), triggered, purge).await;
 ///         objects = client.into_objects();
-///         wanted = true;
 ///     }
 /// }
 /// ```
@@ -211,25 +251,32 @@ impl<R: Random> Bootstrap<R> {
         random: R,
     ) -> Result<Self, ParameterError> {
         let machine = bootstrap::Bootstrap::new(parameters, config, random)?;
+        let machine = machine.store_first();
         Ok(Self { machine })
     }
 
     /// Makes one attempt to bootstrap with the server at this address, over CoAP without security,
     /// and says how it ended.
     ///
-    /// Run it again after [`BootstrapError::Failed`], with the same objects. It waits until the time
-    /// that said, and tries again with a new socket. In between the application can do something
+    /// Run it again after [`BootstrapError::Failed`] or [`BootstrapError::NotStored`], with the same
+    /// objects. It waits until the time that said, and tries again with a new socket. In between the application can do something
     /// else, or ask for the address of the server again. That wait counts on when the future is
     /// dropped, so that a device does not ask too often. After any other end, or when the last
     /// attempt has failed, the next run starts over. To start over before that, make a new `Bootstrap`.
     ///
     /// Once the bootstrap server has said that it is done, `store` gets what changed and the objects
-    /// as they are now, and has to store what the device needs after a restart. The server is told
-    /// only when that is done, and takes the bootstrap as failed if it is not. This then goes on for
-    /// 5 seconds, to answer again if the answer was lost.
+    /// as they were, and has to store what the device needs after a restart. To store them whole,
+    /// [apply](Changes::apply) the changes to a copy. Only when that is done do the objects change,
+    /// and is the server told. When it fails, or the future is dropped before, the objects are still
+    /// as they were, with the account of the bootstrap server, and the attempt has failed.
     ///
-    /// Until `store` is called the objects have nothing of what the server wrote, also when the
-    /// future is dropped. From then on they have all of it.
+    /// The future can be dropped half-way through `store`, and the device can lose its power. So
+    /// have it store all or nothing, such as with a mark that is written last.
+    ///
+    /// After the answer this goes on for 5 seconds, to answer again if it was lost. `store` should
+    /// take no more than 2 seconds for that: the server's pauses double, and when it has asked for
+    /// longer its next request may come later than this waits. It then takes the bootstrap as
+    /// failed, and the device has the changes.
     ///
     /// The network may come and go. An attempt begins once there is one, however long that takes,
     /// and when the device gets another address meanwhile it asks again from there. When the server
@@ -250,7 +297,8 @@ impl<R: Random> Bootstrap<R> {
         store: impl AsyncFnOnce(&Bootstrapped, &O) -> Result<(), E>,
     ) -> Result<Bootstrapped, BootstrapError<E>> {
         let machine = &mut self.machine;
-        // What is left of a run that was dropped. If the server had begun, that attempt failed.
+        // What is left of a run that was dropped. If the server had begun, that attempt failed, also
+        // when it was being stored.
         machine.reconnected(now());
         while machine.poll_event().is_some() {}
         if !machine.is_active() {
@@ -339,8 +387,15 @@ impl<R: Random> Bootstrap<R> {
             .await;
         };
 
-        let stored = store(&done, objects).await;
-        stored.map_err(BootstrapError::NotStored)?;
+        if let Err(error) = store(&done, objects).await {
+            machine.not_stored(now());
+            let retry_at = match machine.poll_event() {
+                Some(Event::Failed { retry_at, .. }) => retry_at.map(instant),
+                _ => None,
+            };
+            return Err(BootstrapError::NotStored { error, retry_at });
+        }
+        machine.stored(&done.changes, objects);
         let end = Instant::now() + LINGER;
         while Instant::now() < end {
             // The server has no more rights, so nothing gets to any object.

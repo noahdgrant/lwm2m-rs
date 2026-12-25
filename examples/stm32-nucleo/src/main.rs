@@ -257,8 +257,8 @@ mod bootstrap {
         Security::new(SecurityAccount::bootstrap(uri, Credentials::None))
     }
 
-    /// A product writes the accounts to the flash here, and starts with them. This board gets them
-    /// again after each reset.
+    /// A product writes what changes to the flash here, all or nothing, and starts with it. This board
+    /// gets it again after each reset.
     async fn store<O>(_done: &Bootstrapped, _objects: &O) -> Result<(), Infallible> {
         Ok(())
     }

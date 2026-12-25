@@ -192,7 +192,10 @@ fn a_device_with_only_its_bootstrap_server_is_configured_and_registers() {
         let mut buffers = Buffers::<1280>::new();
         let server = endpoint(&objects.0.accounts[&0]);
         let store = async |done: &Bootstrapped, objects: &Objects| {
-            *to.borrow_mut() = Some((done.clone(), objects.clone()));
+            let mut after = objects.clone();
+            assert!(bootstrap::servers(&mut after).is_empty());
+            done.changes.apply(&mut after);
+            *to.borrow_mut() = Some((done.clone(), after));
             wait_for.wait().await;
             Ok::<_, Infallible>(())
         };
@@ -461,39 +464,137 @@ fn it_says_what_was_wrong_with_the_configuration() {
     assert!(!provisioning.has_finished());
 }
 
+/// One server, and another account of the bootstrap server in place of what the device has.
+fn moved() -> Configuration {
+    let node = |id, value| Node::new(Path::Resource(0, 9, id), value);
+    let uri = format!("coap://{SERVER}:{}", BOOTSTRAP_PORT + 1);
+    let account = [
+        node(0, Value::String(uri)),
+        node(1, Value::Boolean(true)),
+        node(2, Value::Integer(3)),
+    ];
+    configuration().write(Path::Instance(0, 9), account)
+}
+
 #[test]
-fn a_server_is_not_told_that_changes_are_stored_when_they_are_not() {
+fn changes_that_are_not_stored_are_not_made_and_the_next_attempt_waits() {
     let mut world = world();
-    let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
-    let ended: Slot<Ended<&str>> = Slot::default();
+    let provisioning = Provisioning::start(&mut world, || Ok(moved()));
+    let ended: Slot<Vec<Ended<&str>>> = Slot::default();
     let (done, stack) = (Rc::clone(&ended), world.device);
     world.spawn(async move {
         let mut objects = objects();
+        let before = objects.clone();
         let mut buffers = Buffers::<1280>::new();
         let server = (SERVER, BOOTSTRAP_PORT);
-        let store = async |_: &Bootstrapped, _: &Objects| Err("the flash is worn out");
         let mut device = device();
+        let mut all = Vec::new();
+        for _ in 0..2 {
+            let store = async |_: &Bootstrapped, _: &Objects| Err("the flash is worn out");
+            let run = device.run(stack, server, &mut buffers, &mut objects, store);
+            all.push(run.await);
+            assert_eq!((&objects.0, &objects.1), (&before.0, &before.1));
+        }
+        let store = async |_: &Bootstrapped, _: &Objects| Ok(());
         let run = device.run(stack, server, &mut buffers, &mut objects, store);
+        all.push(run.await);
+        assert_eq!(objects.0.accounts.len(), 2);
+        assert!(!objects.0.accounts.contains_key(&0));
+        *done.borrow_mut() = Some(all);
+        std::future::pending().await
+    });
+    world.pass(50);
+    let events = provisioning.events.borrow().clone();
+    let told = |event: &Event<_>| matches!(event, Event::Finished { .. });
+    assert!(!events.iter().any(told), "{events:?}");
+    let ended = wait(&mut world, 200, &ended);
+    let asked = provisioning.asked.borrow();
+    let asked: Vec<Instant> = asked.iter().map(|(_, at)| *at).collect();
+    assert_eq!(asked.len(), 3);
+    for (index, pause) in [(0, 60), (1, 120)] {
+        let Err(BootstrapError::NotStored {
+            error: "the flash is worn out",
+            retry_at: Some(retry_at),
+            ..
+        }) = ended[index]
+        else {
+            panic!("{ended:?}");
+        };
+        assert!(retry_at <= asked[index + 1]);
+        assert_eq!((asked[index + 1] - asked[index]).as_secs(), pause);
+    }
+    assert!(ended[2].is_ok());
+}
+
+#[test]
+fn a_run_that_is_dropped_while_the_changes_are_stored_makes_none() {
+    let mut world = world();
+    let provisioning = Provisioning::start(&mut world, || Ok(moved()));
+    let ended: Slot<Ended<Infallible>> = Slot::default();
+    let (done, stack) = (Rc::clone(&ended), world.device);
+    world.spawn(async move {
+        let mut objects = objects();
+        let before = objects.clone();
+        let mut buffers = Buffers::<1280>::new();
+        let server = (SERVER, BOOTSTRAP_PORT);
+        let mut device = device();
+        let called = Cell::new(false);
+        let store = async |_: &Bootstrapped, _: &Objects| {
+            called.set(true);
+            std::future::pending::<Result<(), Infallible>>().await
+        };
+        let run = device.run(stack, server, &mut buffers, &mut objects, store);
+        select(run, Timer::after_secs(1)).await;
+        assert!(called.get());
+        assert_eq!((&objects.0, &objects.1), (&before.0, &before.1));
+        let run = device.run(stack, server, &mut buffers, &mut objects, stored);
         let ended = run.await;
         *done.borrow_mut() = Some(ended);
         std::future::pending().await
     });
-    let ended = wait(&mut world, 1, &ended);
-    let error = BootstrapError::NotStored("the flash is worn out");
-    assert_eq!(ended, Err(error));
-    world.pass(200);
-    let events = provisioning.events.borrow();
-    let last = events.last();
-    assert!(
-        matches!(
-            last,
-            Some(Event::Failed {
-                step: Step::Finish,
-                ..
-            })
-        ),
-        "{last:?}"
-    );
+    wait(&mut world, 70, &ended).unwrap();
+    let asked = provisioning.asked.borrow();
+    assert_eq!(asked.len(), 2);
+    assert!(asked[1].1 - asked[0].1 >= Duration::from_secs(60));
+}
+
+#[test]
+fn accounts_that_a_small_heap_has_no_room_for_are_refused() {
+    for (there, refused) in [(2, false), (5, true)] {
+        let mut world = world();
+        // It deletes nothing, so the device would have more each time.
+        let uri = format!("coap://{SERVER}:{PORT}");
+        let account = Account::new(7, uri, Credentials::None);
+        let configuration = Configuration::new().server(&account);
+        let provisioning = Provisioning::start(&mut world, move || Ok(configuration.clone()));
+        let stack = world.device;
+        world.spawn(async move {
+            let mut objects = objects();
+            for id in 100..100 + there {
+                let uri = format!("coap://{}", "h".repeat(100));
+                let account = SecurityAccount::server(id, uri, Credentials::None);
+                objects.0.accounts.insert(id, account);
+                objects
+                    .1
+                    .accounts
+                    .extend(Server::new(id, 60).accounts.remove(&0).map(|of| (id, of)));
+            }
+            let mut buffers = Buffers::<1280>::new();
+            let server = (SERVER, BOOTSTRAP_PORT);
+            let mut device = device();
+            let run = device.run(stack, server, &mut buffers, &mut objects, stored);
+            let _ = run.await;
+            std::future::pending().await
+        });
+        world.pass(2);
+        assert_eq!(provisioning.has_finished(), !refused);
+        let events = provisioning.events.borrow();
+        let told = events.iter().any(|event| {
+            matches!(event, Event::Failed { error: RequestError::Refused { code, .. }, .. }
+                if *code == StatusCode::NOT_ACCEPTABLE)
+        });
+        assert_eq!(told, refused, "{events:?}");
+    }
 }
 
 #[test]

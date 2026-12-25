@@ -1,7 +1,8 @@
 //! What a bootstrap server does in one session. It is all kept apart from the objects until the
 //! session ends well, so that one that does not leaves nothing behind.
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use core::mem;
 
 use lwm2m_core::{
     bootstrap::BOOTSTRAP_PATH,
@@ -14,13 +15,17 @@ use lwm2m_core::{
 };
 
 use super::{
-    Changes, INSTANCE_SIZE, Inconsistency, ServerAccount,
+    Change, Changes, INSTANCE_SIZE, Inconsistency, ServerAccount, VALUE_SIZE,
     view::{ACCESS_CONTROL, ACCOUNT_TIMEOUT, OSCORE, SECURITY, SERVER, View, find},
 };
 use crate::{
     dispatch::{self, LINK_FORMAT, Refusal},
-    object::{Contents, Objects, Resource},
+    object::{Contents, Objects, Resource, Values},
 };
+
+/// What an instance is counted as in [`Config::max_configuration_size`](super::Config), besides
+/// the payload it came in.
+const WRITTEN_INSTANCE_SIZE: usize = 64;
 
 /// How much a bootstrap server can write: see [`Config`](super::Config).
 pub(super) struct Limits {
@@ -40,9 +45,11 @@ pub(super) struct Session {
     /// [`Config::max_configuration_size`](super::Config) counts it.
     size: usize,
     max_size: usize,
+    /// How much may be held at a time, here and by the objects.
     max_stored: usize,
     /// How many values may still be written.
     values_left: usize,
+    max_values: usize,
     /// Whether the server wrote access rights that this device cannot take.
     lost_access_rights: bool,
 }
@@ -58,7 +65,8 @@ pub(super) struct Outcome {
 pub(super) enum Answer {
     /// It is answered, and the session goes on.
     Done(Packet),
-    /// It is a Bootstrap-Finish. The objects have the changes when it is accepted.
+    /// It is a Bootstrap-Finish. When it is accepted, the changes are for the objects to have, and
+    /// the session has nothing any more.
     Finished(Result<Outcome, Inconsistency>),
 }
 
@@ -92,6 +100,7 @@ impl Session {
             max_size: limits.size,
             max_stored: limits.stored,
             values_left: limits.values,
+            max_values: limits.values,
             lost_access_rights: false,
         }
     }
@@ -165,7 +174,19 @@ impl Session {
             ProtocolVersion::V1_0 => Version(1, 0),
             _ => Version(1, 1),
         });
-        let mut links = Vec::from([root]);
+        // Written one by one, as they take more memory than their text.
+        let mut payload = String::new();
+        let mut add = |link| {
+            if !payload.is_empty() {
+                payload.push(',');
+            }
+            payload.push_str(&discover::encode(&[link]));
+            if payload.len() > self.max_size {
+                return Err(ResponseType::InternalServerError);
+            }
+            Ok(())
+        };
+        add(root)?;
         for id in ids {
             let version = view.definition(id, |definition| definition.version);
             let version = version.ok_or(ResponseType::NotFound)?;
@@ -174,7 +195,7 @@ impl Session {
             if version.is_some() || instances.is_empty() {
                 let mut link = Link::new(Path::Object(id));
                 link.version = version;
-                links.push(link);
+                add(link)?;
             }
             for instance in instances {
                 let mut link = Link::new(Path::Instance(id, instance));
@@ -189,11 +210,10 @@ impl Session {
                     }
                     _ => {}
                 }
-                links.push(link);
+                add(link)?;
             }
         }
-        let payload = discover::encode(&links).into_bytes();
-        Ok(dispatch::content(LINK_FORMAT, payload))
+        Ok(dispatch::content(LINK_FORMAT, payload.into_bytes()))
     }
 
     /// Says which server an instance of the Security object is about, unless it is the bootstrap
@@ -244,36 +264,39 @@ impl Session {
             }
         }
         let mut nodes = Vec::new();
+        let mut size: usize = 0;
+        // Checked before there are more: the server may have written what it reads here.
+        let mut add = |nodes: &mut Vec<Node>, path, value: Value| {
+            size = size.saturating_add(escaped_len(&value));
+            if nodes.len() >= self.max_values || size > self.max_size {
+                return Err(ResponseType::InternalServerError);
+            }
+            nodes.push(Node::new(path, value));
+            Ok(())
+        };
         for instance in instances {
             let before = nodes.len();
             for resource in &resources {
                 let path = Path::Resource(object, instance, resource.id);
                 match view.contents(object, instance, resource) {
-                    Some(Contents::Single(value)) => nodes.push(Node::new(path, value)),
+                    Some(Contents::Single(value)) => add(&mut nodes, path, value)?,
                     Some(Contents::Multiple(values)) if values.is_empty() => {
-                        nodes.push(Node::new(path, Value::Empty));
+                        add(&mut nodes, path, Value::Empty)?;
                     }
                     Some(Contents::Multiple(values)) => {
-                        nodes.extend(values.into_iter().map(|(id, value)| {
+                        for (id, value) in values {
                             let path = Path::ResourceInstance(object, instance, resource.id, id);
-                            Node::new(path, value)
-                        }));
+                            add(&mut nodes, path, value)?;
+                        }
                     }
                     None => {}
                 }
             }
             // Only TLV can say that an instance is there and empty.
             if nodes.len() == before && format == DataFormat::Tlv {
-                nodes.push(Node::new(Path::Instance(object, instance), Value::Empty));
+                let path = Path::Instance(object, instance);
+                add(&mut nodes, path, Value::Empty)?;
             }
-        }
-        // The server may have written it, and JSON makes six bytes of one.
-        let text = nodes.iter().map(|node| match &node.value {
-            Value::String(text) => escaped_len(text),
-            _ => 0,
-        });
-        if text.sum::<usize>() > self.max_size {
-            return Err(ResponseType::InternalServerError);
         }
         // The names are those of the specification also when the device has an alternate path
         // (LwM2M Transport 1.1, section 6.4.1).
@@ -327,6 +350,9 @@ impl Session {
                 _ => BAD_REQUEST,
             })?;
         let values_left = self.values_left.saturating_sub(nodes.len());
+        if size_of_nodes(&nodes) > self.max_stored {
+            return Err(ResponseType::RequestEntityTooLarge);
+        }
         let mut written = dispatch::gather(nodes, &resources)?;
         if let Some(instance) = instance {
             let values = written.entry(instance).or_default();
@@ -344,10 +370,20 @@ impl Session {
         if !written.keys().all(allowed) || (!multiple && written.keys().any(|id| *id != 0)) {
             return Err(BAD_REQUEST);
         }
-        let size = written.len().saturating_mul(INSTANCE_SIZE);
+        let size = written.len().saturating_mul(WRITTEN_INSTANCE_SIZE);
         let size = size.saturating_add(request.payload.len());
         let size = self.size.saturating_add(size);
         if size > self.max_size {
+            return Err(ResponseType::RequestEntityTooLarge);
+        }
+        let held = self.changes.iter().map(|(path, change)| match change {
+            // It is to go.
+            _ if id.is_none() && replaces(&written, object, path) => 0,
+            Change::Replace(values) | Change::Update(values) => size_of_values(values),
+            Change::Delete => VALUE_SIZE,
+        });
+        let new = written.values().map(size_of_values);
+        if held.chain(new).fold(0, usize::saturating_add) > self.max_stored {
             return Err(ResponseType::RequestEntityTooLarge);
         }
         self.size = size;
@@ -427,15 +463,39 @@ impl Session {
         Ok(())
     }
 
-    /// A Bootstrap-Finish: checks the configuration, and gives it to the objects (LwM2M Core 1.1,
-    /// sections 6.1.3.3 and 6.1.6).
+    /// A Bootstrap-Finish: checks the configuration, and gives it (LwM2M Core 1.1, sections 6.1.3.3
+    /// and 6.1.6).
     fn finish(&mut self, objects: &mut dyn Objects) -> Result<Outcome, Inconsistency> {
-        // A server that is told no can go on with the changes as they were.
-        let mut changes = self.changes.clone();
-        self.replace_account(&mut changes, objects);
+        // Not a copy, for which a small device may have no room.
+        let mut changes = mem::take(&mut self.changes);
+        let replaced = self.replace_account(&mut changes, objects);
+        match self.check(&changes, objects) {
+            Ok((servers, account_timeout)) => Ok(Outcome {
+                changes,
+                servers,
+                account_timeout,
+            }),
+            Err(inconsistency) => {
+                // The server can go on with the changes as they were.
+                for (object, instance, change) in replaced {
+                    changes.restore(object, instance, change);
+                }
+                self.changes = changes;
+                Err(inconsistency)
+            }
+        }
+    }
+
+    /// Whether the objects can have the changes. Gives the servers to register with then, and how
+    /// long the account of the bootstrap server may be kept.
+    fn check(
+        &self,
+        changes: &Changes,
+        objects: &mut dyn Objects,
+    ) -> Result<(Vec<ServerAccount>, Option<u32>), Inconsistency> {
         let mut view = View {
             objects: &mut *objects,
-            changes: &changes,
+            changes,
         };
         let accounts = view.bootstrap_accounts();
         if accounts.len() > 1 {
@@ -459,56 +519,105 @@ impl Session {
                 return Err(Inconsistency::Object(*id));
             }
         }
-        for (id, changes) in changes.objects() {
-            if let Some(object) = find(objects, *id) {
-                object.configure(changes.clone());
-            }
-        }
-        Ok(Outcome {
-            changes,
-            servers,
-            account_timeout,
-        })
+        Ok((servers, account_timeout))
     }
 
     /// Takes away the account that the bootstrap server has when it wrote another in its place:
-    /// there can be only one, and no Bootstrap-Delete does it.
-    fn replace_account(&self, changes: &mut Changes, objects: &mut dyn Objects) {
-        let mut view = View {
-            objects,
-            changes: &self.changes,
-        };
+    /// there can be only one, and no Bootstrap-Delete does it. Returns what there was of these
+    /// instances in `changes`.
+    fn replace_account(
+        &self,
+        changes: &mut Changes,
+        objects: &mut dyn Objects,
+    ) -> Vec<(u16, u16, Option<Change>)> {
+        let mut view = View { objects, changes };
+        let mut replaced = Vec::new();
         let accounts = view.bootstrap_accounts();
-        let untouched = self.changes.get(SECURITY, self.account).is_none();
+        let untouched = view.changes.get(SECURITY, self.account).is_none();
         if untouched && accounts.len() == 2 && accounts.contains(&self.account) {
             let oscore = view.oscore(self.account);
             let there = oscore.is_some_and(|oscore| view.was_there(OSCORE, oscore));
             changes.delete(SECURITY, self.account, true);
+            replaced.push((SECURITY, self.account, None));
             if let Some(oscore) = oscore {
+                replaced.push((OSCORE, oscore, changes.get(OSCORE, oscore).cloned()));
                 changes.delete(OSCORE, oscore, there);
             }
         }
+        replaced
     }
 }
 
-/// How long a text is in JSON at most (RFC 8259, section 7).
-fn escaped_len(text: &str) -> usize {
+/// How long the text or the bytes of a value are in JSON at most: six for one of a text (RFC 8259,
+/// section 7), and four for three in Base64.
+fn escaped_len(value: &Value) -> usize {
     let len = |byte| match byte {
         0..0x20 => 6,
         b'"' | b'\\' => 2,
         _ => 1,
     };
-    text.bytes().map(len).sum()
+    match value {
+        Value::String(text) | Value::CoreLink(text) => text.bytes().map(len).sum(),
+        Value::Opaque(bytes) => bytes.len().div_ceil(3).saturating_mul(4),
+        _ => 0,
+    }
+}
+
+/// Whether these values of an object take the place of the instance with this path.
+fn replaces(written: &BTreeMap<u16, Values>, object: u16, path: Path) -> bool {
+    matches!(path, Path::Instance(of, instance) if of == object && written.contains_key(&instance))
+}
+
+/// What a value is counted as, as [`Config::max_stored_size`](super::Config) says. An instance is
+/// [`INSTANCE_SIZE`] more, and so is a resource that has instances.
+fn size_of_value(value: &Value) -> usize {
+    let content = match value {
+        Value::String(text) | Value::CoreLink(text) => text.len(),
+        Value::Opaque(bytes) => bytes.len(),
+        _ => 0,
+    };
+    content.saturating_add(VALUE_SIZE)
+}
+
+fn size_of_contents(contents: &Contents) -> usize {
+    match contents {
+        Contents::Single(value) => size_of_value(value),
+        Contents::Multiple(values) => {
+            (values.values().map(size_of_value)).fold(INSTANCE_SIZE, usize::saturating_add)
+        }
+    }
+}
+
+fn size_of_values(values: &Values) -> usize {
+    (values.values().map(size_of_contents)).fold(INSTANCE_SIZE, usize::saturating_add)
+}
+
+/// What the values of a payload are counted as once they are put together.
+fn size_of_nodes(nodes: &[Node]) -> usize {
+    let mut maps = Vec::new();
+    for node in nodes {
+        match node.path {
+            Path::Instance(_, instance) | Path::Resource(_, instance, _) => {
+                maps.push((instance, None));
+            }
+            Path::ResourceInstance(_, instance, id, _) => {
+                maps.extend([(instance, None), (instance, Some(id))]);
+            }
+            Path::Root | Path::Object(_) => {}
+        }
+    }
+    maps.sort_unstable();
+    maps.dedup();
+    let values = nodes.iter().map(|node| size_of_value(&node.value));
+    values.fold(
+        maps.len().saturating_mul(INSTANCE_SIZE),
+        usize::saturating_add,
+    )
 }
 
 /// How much the objects hold of what a bootstrap server can write: see
 /// [`Config::max_stored_size`](super::Config).
 fn stored_size(view: &mut View<'_>) -> usize {
-    let len = |value: &Value| match value {
-        Value::String(text) => text.len(),
-        Value::Opaque(bytes) => bytes.len(),
-        _ => 0,
-    };
     let mut size: usize = 0;
     for object in view.objects() {
         let resources = view.definition(object, |definition| {
@@ -522,11 +631,8 @@ fn stored_size(view: &mut View<'_>) -> usize {
         for instance in view.instances(object) {
             size = size.saturating_add(INSTANCE_SIZE);
             for resource in &resources {
-                size = size.saturating_add(match view.contents(object, instance, resource) {
-                    Some(Contents::Single(value)) => len(&value),
-                    Some(Contents::Multiple(values)) => values.values().map(len).sum(),
-                    None => 0,
-                });
+                let contents = view.countable(object, instance, resource);
+                size = size.saturating_add(contents.as_ref().map_or(0, size_of_contents));
             }
         }
     }

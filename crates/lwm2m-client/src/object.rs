@@ -312,6 +312,9 @@ pub struct Definition<'a> {
     /// [`Object::configure`]. The instances of an object that is not are fixed: a Bootstrap-Write
     /// to it is refused, and a Bootstrap-Delete of everything leaves it as it is.
     pub configurable: bool,
+    /// Whether a bootstrap may read all of its values to count them, also those that no server can
+    /// read. It is so for the objects of this crate that have such, and no others.
+    pub(crate) counts_all: bool,
 }
 
 /// A resource of a [`Definition`].
@@ -356,6 +359,7 @@ impl<'a> Definition<'a> {
             multiple: false,
             resources,
             configurable: false,
+            counts_all: false,
         }
     }
 
@@ -374,6 +378,11 @@ impl<'a> Definition<'a> {
     /// The same, but that a bootstrap server can configure.
     pub const fn configurable(mut self) -> Self {
         self.configurable = true;
+        self
+    }
+
+    pub(crate) const fn counts_all(mut self) -> Self {
+        self.counts_all = true;
         self
     }
 }

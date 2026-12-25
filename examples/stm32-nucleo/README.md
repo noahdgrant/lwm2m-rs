@@ -22,7 +22,7 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
 | | Flash | RAM that is set aside |
 |---|---|---|
 | With the client | 351 KiB | 85 KiB |
-| With bootstrap too (`--features bootstrap`) | 398 KiB | 86 KiB |
+| With bootstrap too (`--features bootstrap`) | 403 KiB | 86 KiB |
 | Only the network (`--no-default-features`) | 24 KiB | 13 KiB |
 
 Of the RAM, 64 KiB is the heap and 6 KiB the socket's buffers. The rest of the board's 192 KiB is for the stack.
@@ -46,12 +46,17 @@ A bootstrap has the heap for itself here, as there is no client yet. Measured in
 | | Heap |
 |---|---|
 | The bootstrap server is about to configure the board | 2.5 KiB |
-| The most while it gives the board one server with a pre-shared key | 6.8 KiB |
+| The most while it gives the board one server with a pre-shared key | 5.7 KiB |
 | After that | 3.4 KiB |
-| The most that was found with a bootstrap server that means harm | 29.3 KiB |
+| The most that was found with a bootstrap server that means harm | 36.6 KiB |
 
-For the last one, a program had such a server do 100 things at random, 1,000 times: fill the accounts up to the limit in several bootstraps, write many small instances or a few large values, leave a Write unfinished, read and discover all of it, send nested or malformed JSON and CBOR, and finish with accounts that are consistent and with some that are not. It ended with a heap of 48 KiB too, in 400 of those runs, and not with one of 32 KiB. This is no guarantee either.
+The last one is the worst that was found, not a bound. It was looked for in two ways, with everything that the limits allow kept at once: accounts from several bootstraps, many small instances, the last 8 answers, and a Write that never ends.
 
-Two limits came of it. The accounts may take 4 KiB in all, whatever number of bootstraps they came in: without that, 15 bootstraps used 68 KiB. And a Bootstrap-Read is refused when its answer has more than 2 KiB of text, as JSON takes six bytes for some characters of one: without that, and with two answers kept, one bootstrap used 74 KiB. A client that runs meanwhile, for another server, takes its own share.
+- On purpose: a program filled the accounts, wrote as many instances of the Server object as were taken, with one to five numbers each and a text that JSON has to escape, and then read all of it again and again. This found the most, while it answered such a read.
+- At random: the program had the server do 100 things, 3,000 times, and 400 things, 600 times. Each time some things came often and others never: up to 15 bootstraps before, small and large writes, nested or malformed JSON and CBOR, reads and discovers in each format, deletes, and ends that are consistent or not, some of which the board could not store. The most was 35.6 KiB.
+
+With a heap of 48 KiB both ended too, 1,500 times at random. With one of 40 KiB the memory ran out.
+
+What `default_bootstrap_config` limits is what makes the difference. The accounts, and what a bootstrap server has written before it is done, may each take 4 KiB, where each value and each instance counts and not only its text. A Bootstrap-Read is refused when its answer has more than 64 values or 2 KiB of text. With only the text counted, 15 bootstraps with small accounts and a few reads used up a heap of 64 KiB. A client that runs meanwhile, for another server, takes its own share, and so does a `store` that copies the objects.
 
 The stack was at most 8.3 KiB deeper than that of the task that runs the client, without a bootstrap. Interrupts, and objects with many resources, take more.

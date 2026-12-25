@@ -190,7 +190,8 @@ const SECURITY: Definition<'static> = Definition::new(
 )
 .with_version(Version(1, 1))
 .multiple()
-.configurable();
+.configurable()
+.counts_all();
 
 /// Does the changes to the accounts of an object. `values` gives what an account has, and `read` is
 /// the other way round. `None` when one cannot be, or there are too many.

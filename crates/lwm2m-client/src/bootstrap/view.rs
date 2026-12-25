@@ -6,7 +6,7 @@ use super::{Change, Changes};
 use crate::{
     dispatch,
     later::Request,
-    object::{Contents, Definition, Object, Objects, Resource},
+    object::{Contents, Definition, Object, Objects, Operations, Resource},
 };
 
 pub(super) const SECURITY: u16 = 0;
@@ -93,6 +93,9 @@ impl View<'_> {
             }
             Some(Change::Update(_)) | None => {}
         }
+        if !(resource.is_readable() || resource.operations == Operations::Bootstrap) {
+            return None;
+        }
         let object = find(self.objects, object)?;
         if !object.instances().contains(&instance) || !object.has(instance, resource.id) {
             return None;
@@ -100,6 +103,26 @@ impl View<'_> {
         let mut request = Request::new(BOOTSTRAP_SERVER, None);
         let contents = object.read(instance, resource.id, &mut request).ok()?;
         resource.fit(contents)
+    }
+
+    /// What a resource holds, for how much that is. An object of the application is not asked for
+    /// what no server can read: it may not expect that.
+    pub fn countable(
+        &mut self,
+        object: u16,
+        instance: u16,
+        resource: &Resource,
+    ) -> Option<Contents> {
+        let written = match self.changes.get(object, instance) {
+            Some(Change::Replace(_)) => true,
+            Some(Change::Update(values)) => values.contains_key(&resource.id),
+            Some(Change::Delete) | None => false,
+        };
+        let known = |definition: Definition<'_>| definition.counts_all;
+        if written || resource.is_readable() || self.definition(object, known)? {
+            return self.contents(object, instance, resource);
+        }
+        None
     }
 
     fn value(&mut self, object: u16, instance: u16, id: u16) -> Option<Value> {

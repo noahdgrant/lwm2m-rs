@@ -3,7 +3,8 @@ use core::fmt;
 
 use lwm2m_core::path::Path;
 
-use crate::object::Values;
+use super::view::find;
+use crate::object::{Objects, Values};
 
 /// What a bootstrap server does to an instance of an object.
 ///
@@ -56,6 +57,20 @@ impl Changes {
         self.0.get(&object)
     }
 
+    /// Gives the objects the changes, as a bootstrap does. Each has to
+    /// [accept](crate::Object::accepts) them.
+    ///
+    /// It is for an application that stores its objects whole: with
+    /// [`Bootstrap::store_first`](super::Bootstrap::store_first) those do not have the changes yet
+    /// when it stores them, but a copy can.
+    pub fn apply(&self, objects: &mut dyn Objects) {
+        for (id, changes) in &self.0 {
+            if let Some(object) = find(objects, *id) {
+                object.configure(changes.clone());
+            }
+        }
+    }
+
     pub(super) fn get(&self, object: u16, instance: u16) -> Option<&Change> {
         self.0.get(&object)?.get(&instance)
     }
@@ -73,6 +88,14 @@ impl Changes {
             if instances.is_empty() {
                 self.0.remove(&object);
             }
+        }
+    }
+
+    /// Has an instance be as it was.
+    pub(super) fn restore(&mut self, object: u16, instance: u16, change: Option<Change>) {
+        match change {
+            Some(change) => self.set(object, instance, change),
+            None => self.delete(object, instance, false),
         }
     }
 
