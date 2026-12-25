@@ -8,14 +8,8 @@ use core::{
     time::Duration,
 };
 
-use embassy_futures::{
-    poll_once,
-    select::{Either5, select5},
-};
-use embassy_net::{
-    IpAddress, IpEndpoint, Stack,
-    udp::{PacketMetadata, UdpSocket},
-};
+use embassy_futures::select::{Either5, select5};
+use embassy_net::{IpAddress, Stack, udp::PacketMetadata};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::Instant;
 use lwm2m_client::{
@@ -30,12 +24,15 @@ use lwm2m_core::{
     registration::Register,
 };
 
+#[cfg(feature = "dtls")]
+use crate::DtlsFailure;
 use crate::{
     bootstrap::default_bootstrap_config,
     client::{
         DATAGRAMS, Waiting, Waits, default_client_config, own_address, until, until_network,
         until_sleep,
     },
+    link::{Arrived, Link, Machine, Remote},
     time::now,
 };
 
@@ -134,14 +131,28 @@ impl core::error::Error for StartError {}
 
 /// A socket, and who it is for.
 struct Line<'a> {
-    socket: UdpSocket<'a>,
+    link: Link<'a>,
     peer: Option<Peer>,
-    server: IpEndpoint,
     /// The device's address on the way to the server, while it has one.
     address: Option<IpAddress>,
     last_address: Option<IpAddress>,
     /// Since when it is free, or is wanted for another peer.
     given_up_at: Option<Duration>,
+}
+
+impl Line<'_> {
+    /// Its socket can be used for another peer, once what was sent has left.
+    fn give_up(&mut self) {
+        self.peer = None;
+        self.given_up_at = Some(now());
+    }
+
+    /// Gives it up if its session has failed. For the next one the address is looked up again.
+    fn check(&mut self) {
+        if self.link.take_failed() {
+            self.give_up();
+        }
+    }
 }
 
 struct State<O, R> {
@@ -152,6 +163,46 @@ struct State<O, R> {
     is_configuring: bool,
     /// The end of a bootstrap, or of the bootstrap server's account, that is not stored yet.
     finished: Option<Event>,
+    /// Whether there is a handshake.
+    is_connecting: bool,
+    /// Of those that the device has now, by their Short Server ID.
+    #[cfg(feature = "dtls")]
+    dtls_failures: Vec<(Option<u16>, DtlsFailure)>,
+}
+
+/// What the link of a peer talks to.
+struct Side<'a, O, R> {
+    state: &'a mut State<O, R>,
+    peer: Peer,
+}
+
+impl<O: Objects, R: Random + Clone> Machine for Side<'_, O, R> {
+    #[cfg(feature = "dtls")]
+    fn random(&mut self, bytes: &mut [u8]) {
+        self.state.endpoint.fill_random(bytes);
+    }
+
+    fn arrived(&mut self, arrived: Arrived<'_>) {
+        let (
+            peer,
+            State {
+                endpoint, objects, ..
+            },
+        ) = (self.peer, &mut *self.state);
+        match arrived {
+            Arrived::Datagram(datagram) => endpoint.receive(peer, datagram, objects, now()),
+            #[cfg(feature = "dtls")]
+            Arrived::Connected => {
+                endpoint.connected(peer, objects, now());
+                self.state.note_failure(peer, None);
+            }
+            #[cfg(feature = "dtls")]
+            Arrived::Failed { failure, .. } => {
+                endpoint.disconnected(peer, objects, now());
+                self.state.note_failure(peer, Some(failure));
+            }
+        }
+    }
 }
 
 impl Waits for Event {
@@ -161,6 +212,18 @@ impl Waits for Event {
 }
 
 impl<O: Objects, R: Random + Clone> State<O, R> {
+    /// Keeps why there is no session with this peer, and forgets that of servers that are gone.
+    #[cfg(feature = "dtls")]
+    fn note_failure(&mut self, peer: Peer, failure: Option<DtlsFailure>) {
+        let id = peer.short_server_id();
+        let endpoint = &self.endpoint;
+        self.dtls_failures.retain(|(other, _)| {
+            *other != id && other.is_none_or(|other| endpoint.client(other).is_some())
+        });
+        self.dtls_failures
+            .extend(failure.map(|failure| (id, failure)));
+    }
+
     /// Takes the events, and wakes who waits for one.
     fn collect(&mut self) {
         while let Some(event) = self.endpoint.poll_event() {
@@ -187,6 +250,7 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
     fn restart(&mut self) {
         // The objects have what is not a bootstrap, so it still has to be stored.
         self.finished = (self.finished.take()).filter(|it| !matches!(it, Event::Bootstrap(_)));
+        self.is_connecting = false;
         self.endpoint.not_stored(&mut self.objects, now());
         let peers: Vec<_> = self.endpoint.peers().collect();
         for peer in peers {
@@ -203,11 +267,12 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
     }
 
     /// Takes note of the device's addresses, or that it has none now.
-    fn network(&mut self, stack: &Stack<'_>, lines: &mut [Line<'_>]) {
+    fn network(&mut self, stack: &Stack<'_>, lines: &mut [Line<'_>], buffer: &mut [u8]) {
         let mut is_back = false;
         for line in lines {
             let Some(peer) = line.peer else { continue };
-            let address = own_address(stack, &line.server);
+            let address = own_address(stack, &line.link.server);
+            line.link.is_up = address.is_some();
             if address == line.address {
                 continue;
             }
@@ -217,7 +282,11 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
             }
             let is_same = address == line.last_address;
             line.last_address = address;
-            if is_same && self.is_settled(peer) {
+            line.link.network_is_back(is_same);
+            if !line.link.is_connected() {
+                line.link.connect(buffer, &mut Side { state: self, peer });
+                line.check();
+            } else if is_same && self.is_settled(peer) {
                 is_back = true;
             } else {
                 // This sends again what was on its way.
@@ -254,15 +323,16 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
         &mut self,
         stack: &Stack<'_>,
         lines: &mut [Line<'_>],
-        address: &mut impl FnMut(&O, u16) -> Option<IpEndpoint>,
+        address: &mut impl FnMut(&O, u16) -> Option<Remote>,
+        buffer: &mut [u8],
     ) {
         while let Some(transmit) = self.endpoint.poll_transmit(now()) {
             match transmit {
                 Transmit::Close(peer) => {
                     // What it has left to send is still sent.
                     for line in lines.iter_mut().filter(|line| line.peer == Some(peer)) {
-                        line.peer = None;
-                        line.given_up_at = Some(now());
+                        line.link.close(buffer);
+                        line.give_up();
                     }
                 }
                 Transmit::Connect(peer) => {
@@ -271,12 +341,13 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
                     }
                 }
                 Transmit::Datagram(peer, datagram) => {
-                    match lines.iter().find(|line| line.peer == Some(peer)) {
-                        Some(line) if line.address.is_some() => {
-                            let _ = poll_once(line.socket.send_to(&datagram, line.server));
+                    match lines.iter_mut().find(|line| line.peer == Some(peer)) {
+                        Some(line) => {
+                            let side = &mut Side { state: self, peer };
+                            line.link.send(&datagram, buffer, side);
+                            line.check();
                         }
-                        Some(_) => {}
-                        None => self.connect(peer, stack, lines, address),
+                        None => self.connect(peer, stack, lines, address, buffer),
                     }
                 }
                 _ => debug_assert!(false, "the endpoint wants what is not known here"),
@@ -291,7 +362,8 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
         peer: Peer,
         stack: &Stack<'_>,
         lines: &mut [Line<'_>],
-        address: &mut impl FnMut(&O, u16) -> Option<IpEndpoint>,
+        address: &mut impl FnMut(&O, u16) -> Option<Remote>,
+        buffer: &mut [u8],
     ) {
         let instance = self.endpoint.security_instance(peer);
         // The application may have deleted it.
@@ -300,15 +372,18 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
             return;
         };
         let Some(line) = self.free(lines) else { return };
-        line.socket.close();
-        let bound = line.socket.bind(0);
-        debug_assert!(bound.is_ok(), "a closed socket can be bound to a free port");
+        line.link.open(server);
         line.peer = Some(peer);
-        line.server = server;
-        line.address = own_address(stack, &server);
+        line.address = own_address(stack, &line.link.server);
+        line.link.is_up = line.address.is_some();
         line.last_address = line.address;
         line.given_up_at = None;
-        (self.endpoint).connected(peer, &mut self.objects, now());
+        if line.link.is_connected() {
+            (self.endpoint).connected(peer, &mut self.objects, now());
+        } else {
+            line.link.connect(buffer, &mut Side { state: self, peer });
+            line.check();
+        }
     }
 
     /// A socket that nobody needs any more. There are enough for all servers and the bootstrap
@@ -316,9 +391,9 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
     fn free<'l, 'a>(&mut self, lines: &'l mut [Line<'a>]) -> Option<&'l mut Line<'a>> {
         let now = now();
         let is_over = |line: &Line<'_>| (line.given_up_at).is_some_and(|at| at + GRACE <= now);
-        let free = lines.iter_mut().position(|line| {
-            line.peer.is_none() && (is_over(line) || poll_once(line.socket.flush()).is_ready())
-        });
+        let free = lines
+            .iter_mut()
+            .position(|line| line.peer.is_none() && (is_over(line) || line.link.is_flushed()));
         if let Some(line) = free {
             return lines.get_mut(line);
         }
@@ -341,21 +416,24 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
     }
 
     /// Takes a datagram, if there is one.
-    fn receive(&mut self, lines: &[Line<'_>], buffer: &mut [u8]) -> bool {
+    fn receive(&mut self, lines: &mut [Line<'_>], buffer: &mut [u8]) -> bool {
         for line in lines {
             let Some(peer) = line.peer else { continue };
-            let Poll::Ready(received) = poll_once(line.socket.recv_from(buffer)) else {
-                continue;
-            };
-            if let Ok((length, from)) = received
-                && from.endpoint == line.server
-            {
-                let datagram = buffer.get(..length).unwrap_or_default();
-                (self.endpoint).receive(peer, datagram, &mut self.objects, now());
+            if line.link.receive(buffer, &mut Side { state: self, peer }) {
+                line.check();
+                return true;
             }
-            return true;
         }
         false
+    }
+
+    /// Does what is due in the sessions.
+    fn handle_link_timeouts(&mut self, lines: &mut [Line<'_>], buffer: &mut [u8]) {
+        for line in lines {
+            let Some(peer) = line.peer else { continue };
+            (line.link).handle_timeout(buffer, &mut Side { state: self, peer });
+            line.check();
+        }
     }
 }
 
@@ -374,8 +452,12 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
 /// ([`DeregisterFailed`](lwm2m_client::Event::DeregisterFailed)): a server like that has the
 /// registration until its lifetime is over.
 ///
-/// There is no DTLS in this crate yet. So the keys that a bootstrap server gives are sent in the
-/// clear, and anyone on the path can read them, or send the device to a server of their own.
+/// Give the device a key for the bootstrap server, and reach it over [DTLS](crate#dtls). Without
+/// that the keys that it gives are sent in the clear, and anyone on the path can read them, or send
+/// the device to a server of their own. Each server gets the key of its own account, and no other.
+///
+/// The device in this example has no DTLS. With it, `address` gives a [`Remote`] for the accounts
+/// that `coaps_server` takes.
 ///
 /// It stays in one executor, and no object may take long or call a method of this, as for
 /// [`Client`](crate::Client).
@@ -479,19 +561,21 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
                 waiting: Waiting::new(),
                 is_configuring: false,
                 finished: None,
+                is_connecting: false,
+                #[cfg(feature = "dtls")]
+                dtls_failures: Vec::new(),
             }),
             changed: Signal::new(),
         })
     }
 
-    /// Runs the endpoint, over CoAP without security.
+    /// Runs the endpoint, over CoAP without security, or with a key over [DTLS](crate#dtls).
     ///
     /// `address` gives the address of the server in this instance of the Security object, such as
-    /// with [`coap_server`](crate::coap_server), as an [`IpEndpoint`] or what makes one. It is
-    /// asked for each new connection, so also after a server has not answered. `None` when it is
-    /// not known: a datagram for that server is then lost, and it is asked again when that is sent
-    /// once more. So for a name, have another task do `Stack::dns_query`, and give `None` until it
-    /// is done.
+    /// with [`coap_server`](crate::coap_server), or a [`Remote`] that has its key too. It is asked for each new connection, so also after
+    /// a server has not answered. `None` when it is not known: a datagram for that server is then
+    /// lost, and it is asked again when that is sent once more. So for a name, have another task do
+    /// `Stack::dns_query`, and give `None` until it is done.
     ///
     /// Once a bootstrap server has said that it is done, `store` gets the objects as they were, what
     /// changes, and for how long the account of the bootstrap server may be kept. It has to store
@@ -542,7 +626,7 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
         mut store: impl FnMut(&O, &Changes, Option<Duration>) -> F,
     ) -> !
     where
-        A: Into<IpEndpoint>,
+        A: Into<Remote>,
         F: Future<Output = Result<(), E>>,
     {
         let mut address = |objects: &O, instance| address(objects, instance).map(Into::into);
@@ -558,7 +642,7 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
         let mut lines: Vec<_> = (received.zip(sent))
             .map(
                 |((received, received_metadata), (sent, sent_metadata))| Line {
-                    socket: UdpSocket::new(
+                    link: Link::new(
                         stack,
                         received_metadata,
                         received.as_flattened_mut(),
@@ -566,7 +650,6 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
                         sent.as_flattened_mut(),
                     ),
                     peer: None,
-                    server: NOWHERE,
                     address: None,
                     last_address: None,
                     given_up_at: None,
@@ -619,28 +702,31 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
         stack: &Stack<'_>,
         lines: &mut [Line<'_>],
         buffer: &mut [u8],
-        address: &mut impl FnMut(&O, u16) -> Option<IpEndpoint>,
+        address: &mut impl FnMut(&O, u16) -> Option<Remote>,
         may_receive: bool,
     ) -> Option<Duration> {
         let mut state = self.state();
         let state = &mut *state;
-        state.network(stack, lines);
+        state.network(stack, lines, buffer);
         // What waited for the network goes first: a bootstrap that is over by now would take its last
         // answer with it.
-        state.transmit(stack, lines, address);
+        state.transmit(stack, lines, address, buffer);
+        state.handle_link_timeouts(lines, buffer);
         if (state.endpoint.poll_timeout()).is_some_and(|at| at <= now()) {
             state.endpoint.handle_timeout(&mut state.objects, now());
         }
         loop {
             state.collect();
-            state.transmit(stack, lines, address);
+            state.transmit(stack, lines, address, buffer);
             // No server gets to the objects while they are being stored.
             if !may_receive || state.finished.is_some() || !state.receive(lines, buffer) {
                 break;
             }
         }
+        state.is_connecting = lines.iter().any(|line| line.link.is_connecting());
         state.collect();
-        state.endpoint.poll_timeout()
+        let sessions = lines.iter().filter_map(|line| line.link.poll_timeout());
+        sessions.chain(state.endpoint.poll_timeout()).min()
     }
 
     /// Has the application store what a bootstrap changes, if one is done.
@@ -752,6 +838,17 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
         self.tell(|endpoint, objects, now| endpoint.keep_account_for(left, objects, now));
     }
 
+    /// Why there is no DTLS session with the server that has this Short Server ID, or with the
+    /// bootstrap server for `None`: the last one failed, or could not be made. `None` once there is
+    /// one.
+    #[cfg(feature = "dtls")]
+    pub fn dtls_failure(&self, short_server_id: Option<u16>) -> Option<DtlsFailure> {
+        let state = self.state();
+        let mut failures = state.dtls_failures.iter();
+        let (_, failure) = failures.find(|(id, _)| *id == short_server_id)?;
+        Some(*failure)
+    }
+
     /// Sends an Update to each server that it is registered with, even if nothing changed.
     pub fn update(&self) {
         self.tell(|endpoint, objects, now| endpoint.update(objects, now));
@@ -827,25 +924,14 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
     pub async fn may_sleep(&self) -> Option<Instant> {
         let ask = || {
             let state = self.state();
-            let may_sleep = state.endpoint.may_sleep();
-            let may_sleep = may_sleep.filter(|_| state.finished.is_none());
+            // The endpoint only hears of a new session once it is there.
+            let is_awake = state.finished.is_some() || state.is_connecting;
+            let may_sleep = state.endpoint.may_sleep().filter(|_| !is_awake);
             (may_sleep, state.waiting.turn)
         };
         until_sleep(ask, |turn, cx| self.state().waiting.poll_turn(turn, cx)).await
     }
 }
-
-/// The server of a socket that has none.
-const NOWHERE: IpEndpoint = {
-    #[cfg(feature = "proto-ipv4")]
-    let nowhere = IpAddress::Ipv4(core::net::Ipv4Addr::UNSPECIFIED);
-    #[cfg(not(feature = "proto-ipv4"))]
-    let nowhere = IpAddress::Ipv6(core::net::Ipv6Addr::UNSPECIFIED);
-    IpEndpoint {
-        addr: nowhere,
-        port: 0,
-    }
-};
 
 /// The device's address of each protocol, if the network is up.
 fn own_addresses(stack: &Stack<'_>) -> [Option<IpAddress>; 2] {
@@ -869,7 +955,7 @@ async fn until_received(lines: &[Line<'_>], may_receive: bool) {
             .iter()
             .filter(|line| may_receive && line.peer.is_some())
         {
-            if line.socket.poll_recv_ready(cx).is_ready() {
+            if line.link.poll_receive_ready(cx).is_ready() {
                 received = Poll::Ready(());
             }
         }

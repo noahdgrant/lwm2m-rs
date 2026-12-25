@@ -1,0 +1,169 @@
+use alloc::{boxed::Box, vec, vec::Vec};
+use core::time::Duration;
+
+use dimpl::{Arc, Config, Instant, Output, PskClient, PskResolver, crypto::Dtls12CipherSuite};
+
+use super::{DtlsFailure, PreSharedKey, crypto, random};
+
+/// The most a record can carry (RFC 6347, section 4.1.1).
+const MAX_PLAINTEXT: usize = 1 << 14;
+
+/// How long a handshake may take. It is also how long a message is sent again for: after 1 second,
+/// and then twice as long each time.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+const RETRANSMISSIONS: usize = 5;
+
+/// How many datagrams are kept until those before them arrive, each way. A flight with a pre-shared
+/// key has at most three messages, which fit in one or two.
+const MAX_QUEUED: usize = 5;
+
+/// How many bytes are kept of datagrams that cannot be checked yet. What all of a handshake takes
+/// is limited by a few times this, whatever is forged.
+const MAX_QUEUED_BYTES: usize = 4 * 1024;
+
+/// What a session with the server that has this key is made with.
+pub(crate) fn configure(key: PreSharedKey) -> Arc<Config> {
+    let PreSharedKey { identity, key } = key;
+    // Where there are no atomics, this Arc cannot take a `dyn` in another way.
+    let key = Arc::from(Box::new(Key(key)) as Box<dyn PskResolver>);
+    let config = Config::builder()
+        .with_crypto_provider(crypto::provider())
+        .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
+        .handshake_timeout(HANDSHAKE_TIMEOUT)
+        .flight_retries(RETRANSMISSIONS)
+        .max_queue_rx(MAX_QUEUED)
+        .max_queue_rx_bytes(MAX_QUEUED_BYTES)
+        .max_queue_tx(MAX_QUEUED)
+        // It is on by default, and of no use here.
+        .srtp_profiles(&[])
+        .with_psk_client(identity, key)
+        .build();
+    Arc::new(config.expect("the configuration does not depend on the parameters"))
+}
+
+struct Key(Vec<u8>);
+
+impl PskResolver for Key {
+    /// It is only asked for the client's own identity.
+    fn resolve(&self, _: &[u8]) -> Option<Vec<u8>> {
+        Some(self.0.clone())
+    }
+}
+
+/// What a session has to give after something was done to it.
+pub(crate) enum Said<'a> {
+    /// A datagram to send.
+    Send(&'a [u8]),
+    /// The handshake is done.
+    Connected,
+    /// What the server sent.
+    Received(&'a [u8]),
+}
+
+/// A session with a server. An error of a method is its end.
+pub(crate) struct Session {
+    dtls: PskClient,
+    pub is_connected: bool,
+    /// When to call [`Self::handle_timeout`].
+    pub timeout: Duration,
+}
+
+fn instant(now: Duration) -> Instant {
+    Instant::from_nanos(u64::try_from(now.as_nanos()).unwrap_or(u64::MAX))
+}
+
+impl Session {
+    /// It starts with the first [`Self::handle_timeout`], which is due. `fill` fills a slice from
+    /// the application's source of randomness.
+    pub fn new(config: Arc<Config>, fill: impl FnOnce(&mut [u8]), now: Duration) -> Box<Self> {
+        random::add(fill);
+        Box::new(Self {
+            dtls: PskClient::new(config, instant(now)),
+            is_connected: false,
+            timeout: now,
+        })
+    }
+
+    /// Takes a datagram from the server, which is at the start of the buffer and has this length.
+    /// The rest of the work is done in the buffer.
+    pub fn receive(
+        &mut self,
+        length: usize,
+        buffer: &mut [u8],
+        now: Duration,
+        said: impl FnMut(Said<'_>),
+    ) -> Result<(), DtlsFailure> {
+        self.dtls.handle_timeout(instant(now))?;
+        let datagram = buffer.get(..length).unwrap_or_default();
+        self.dtls.handle_packet(datagram)?;
+        self.poll(buffer, said)
+    }
+
+    /// Encrypts what is to be sent to the server, once connected. What is too long for that is
+    /// lost.
+    pub fn send(
+        &mut self,
+        data: &[u8],
+        buffer: &mut [u8],
+        now: Duration,
+        said: impl FnMut(Said<'_>),
+    ) -> Result<(), DtlsFailure> {
+        if data.len() > MAX_PLAINTEXT {
+            return Ok(());
+        }
+        self.dtls.handle_timeout(instant(now))?;
+        self.dtls.send_application_data(data)?;
+        self.poll(buffer, said)
+    }
+
+    pub fn handle_timeout(
+        &mut self,
+        buffer: &mut [u8],
+        now: Duration,
+        said: impl FnMut(Said<'_>),
+    ) -> Result<(), DtlsFailure> {
+        self.dtls.handle_timeout(instant(now))?;
+        self.poll(buffer, said)
+    }
+
+    /// Gives what tells the server that this is the end. Before it is connected that is nothing.
+    pub fn close(mut self: Box<Self>, buffer: &mut [u8], said: impl FnMut(Said<'_>)) {
+        if self.is_connected && self.dtls.close().is_ok() {
+            let _ = self.poll(buffer, said);
+        }
+    }
+
+    fn poll(
+        &mut self,
+        buffer: &mut [u8],
+        mut said: impl FnMut(Said<'_>),
+    ) -> Result<(), DtlsFailure> {
+        let mut is_closed = false;
+        // For what the buffer is too short for.
+        let mut longer = Vec::new();
+        loop {
+            let buffer = match longer.is_empty() {
+                true => &mut *buffer,
+                false => &mut longer[..],
+            };
+            match self.dtls.poll_output(buffer) {
+                Output::Packet(datagram) => said(Said::Send(datagram)),
+                Output::ApplicationData(data) => said(Said::Received(data)),
+                Output::Connected => {
+                    self.is_connected = true;
+                    said(Said::Connected);
+                }
+                Output::CloseNotify => is_closed = true,
+                Output::BufferTooSmall { needed } => longer = vec![0; needed],
+                Output::Timeout(at) => {
+                    self.timeout = Duration::from_nanos(at.as_nanos());
+                    return match is_closed {
+                        true => Err(DtlsFailure::Closed),
+                        false => Ok(()),
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+}

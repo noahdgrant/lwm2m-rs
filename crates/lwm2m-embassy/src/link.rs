@@ -1,0 +1,398 @@
+//! What carries the datagrams to one server and back: a socket, and a DTLS session when there is a
+//! key for it.
+
+#[cfg(feature = "dtls")]
+use alloc::boxed::Box;
+use core::{
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use embassy_futures::poll_once;
+use embassy_net::{IpAddress, IpEndpoint, Stack, udp::PacketMetadata, udp::UdpSocket};
+use lwm2m_client::Event;
+
+#[cfg(feature = "dtls")]
+use crate::time::now;
+#[cfg(feature = "dtls")]
+use crate::{
+    PreSharedKey,
+    dtls::{DtlsFailure, Said, Session, configure},
+};
+
+/// The server of a socket that has none.
+const NOWHERE: IpEndpoint = {
+    #[cfg(feature = "proto-ipv4")]
+    let nowhere = IpAddress::Ipv4(core::net::Ipv4Addr::UNSPECIFIED);
+    #[cfg(not(feature = "proto-ipv4"))]
+    let nowhere = IpAddress::Ipv6(core::net::Ipv6Addr::UNSPECIFIED);
+    IpEndpoint {
+        addr: nowhere,
+        port: 0,
+    }
+};
+
+/// Where a server is, and with what it is reached: over CoAP without security, or with
+/// a key over DTLS.
+///
+/// The address alone, such as an [`IpEndpoint`] or what makes one, is a server without security.
+/// `Remote::secure`, with the [feature](crate#features) `dtls`, has a key.
+#[derive(Clone, Debug)]
+pub struct Remote {
+    endpoint: IpEndpoint,
+    #[cfg(feature = "dtls")]
+    key: Option<PreSharedKey>,
+}
+
+impl<T: Into<IpEndpoint>> From<T> for Remote {
+    fn from(endpoint: T) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            #[cfg(feature = "dtls")]
+            key: None,
+        }
+    }
+}
+
+#[cfg(feature = "dtls")]
+impl Remote {
+    /// The server at this address that has this key, over CoAP with [DTLS](crate#dtls). The port of
+    /// LwM2M over DTLS is 5684.
+    pub fn secure(endpoint: impl Into<IpEndpoint>, key: PreSharedKey) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            key: Some(key),
+        }
+    }
+}
+
+/// What comes over a link.
+pub(crate) enum Arrived<'a> {
+    Datagram(&'a [u8]),
+    /// There is a new session. Without DTLS that is never said.
+    #[cfg(feature = "dtls")]
+    Connected,
+    /// There is no session any more, or none could be made. The next datagram that is sent begins
+    /// another.
+    #[cfg(feature = "dtls")]
+    Failed {
+        was_connected: bool,
+        failure: DtlsFailure,
+    },
+}
+
+/// What uses a link.
+pub(crate) trait Machine {
+    /// Fills this from the application's source of randomness.
+    #[cfg(feature = "dtls")]
+    fn random(&mut self, bytes: &mut [u8]);
+
+    fn arrived(&mut self, arrived: Arrived<'_>);
+}
+
+/// A session with the server, or what makes one.
+#[cfg(feature = "dtls")]
+struct Secure {
+    config: dimpl::Arc<dimpl::Config>,
+    session: Option<Box<Session>>,
+    has_failed: bool,
+}
+
+pub(crate) struct Link<'a> {
+    socket: UdpSocket<'a>,
+    pub server: IpEndpoint,
+    /// Whether there is a network. What is sent without one is lost.
+    pub is_up: bool,
+    #[cfg(feature = "dtls")]
+    secure: Option<Secure>,
+}
+
+/// Gives the machine what a session says, or its end.
+#[cfg(feature = "dtls")]
+fn step(
+    socket: &UdpSocket<'_>,
+    to: Option<IpEndpoint>,
+    secure: &mut Secure,
+    machine: &mut impl Machine,
+    action: impl FnOnce(&mut Session, &mut dyn FnMut(Said<'_>)) -> Result<(), DtlsFailure>,
+) {
+    let Some(session) = &mut secure.session else {
+        return;
+    };
+    let result = action(session, &mut |said| match said {
+        Said::Send(datagram) => transmit(socket, to, datagram),
+        Said::Connected => machine.arrived(Arrived::Connected),
+        Said::Received(data) => machine.arrived(Arrived::Datagram(data)),
+    });
+    if let Err(failure) = result {
+        let was_connected = session.is_connected;
+        secure.session = None;
+        secure.has_failed = true;
+        machine.arrived(Arrived::Failed {
+            was_connected,
+            failure,
+        });
+    }
+}
+
+/// Sends a datagram, if there is a network. One that there is no room for is lost, as it may be on
+/// its way. Waiting for room would let the server make the device hold more and more answers.
+fn transmit(socket: &UdpSocket<'_>, to: Option<IpEndpoint>, datagram: &[u8]) {
+    if let Some(to) = to {
+        let _ = poll_once(socket.send_to(datagram, to));
+    }
+}
+
+impl<'a> Link<'a> {
+    /// One that goes nowhere.
+    pub fn new(
+        stack: Stack<'a>,
+        received_metadata: &'a mut [PacketMetadata],
+        received: &'a mut [u8],
+        sent_metadata: &'a mut [PacketMetadata],
+        sent: &'a mut [u8],
+    ) -> Self {
+        Self {
+            socket: UdpSocket::new(stack, received_metadata, received, sent_metadata, sent),
+            server: NOWHERE,
+            is_up: false,
+            #[cfg(feature = "dtls")]
+            secure: None,
+        }
+    }
+
+    /// Goes to this server from now on, from a new port.
+    pub fn open(&mut self, server: Remote) {
+        self.socket.close();
+        let bound = self.socket.bind(0);
+        debug_assert!(bound.is_ok(), "a closed socket can be bound to a free port");
+        self.server = server.endpoint;
+        #[cfg(feature = "dtls")]
+        {
+            self.secure = server.key.map(|key| Secure {
+                config: configure(key),
+                session: None,
+                has_failed: false,
+            });
+        }
+    }
+
+    /// Where to send to, while there is a network.
+    fn to(&self) -> Option<IpEndpoint> {
+        self.is_up.then_some(self.server)
+    }
+
+    pub fn poll_receive_ready(&self, cx: &mut Context<'_>) -> Poll<()> {
+        self.socket.poll_recv_ready(cx)
+    }
+
+    pub async fn wait_receive_ready(&self) {
+        self.socket.wait_recv_ready().await;
+    }
+
+    /// Waits until all that was sent has left.
+    #[cfg(feature = "dtls")]
+    pub async fn flush(&mut self) {
+        self.socket.flush().await;
+    }
+
+    /// Whether all that was sent has left.
+    pub fn is_flushed(&mut self) -> bool {
+        poll_once(self.socket.flush()).is_ready()
+    }
+
+    /// Takes a datagram, if there is one.
+    pub fn receive(&mut self, buffer: &mut [u8], machine: &mut impl Machine) -> bool {
+        let Poll::Ready(received) = poll_once(self.socket.recv_from(buffer)) else {
+            return false;
+        };
+        let Ok((length, from)) = received else {
+            return true;
+        };
+        if from.endpoint != self.server {
+            return true;
+        }
+        #[cfg(feature = "dtls")]
+        {
+            let to = self.to();
+            if let Some(secure) = &mut self.secure {
+                step(&self.socket, to, secure, machine, |session, said| {
+                    session.receive(length, buffer, now(), said)
+                });
+                return true;
+            }
+        }
+        let datagram = buffer.get(..length).unwrap_or_default();
+        machine.arrived(Arrived::Datagram(datagram));
+        true
+    }
+
+    /// Sends a datagram. It is lost when there is no session yet, which it then begins. The buffer
+    /// is only for DTLS.
+    #[cfg_attr(not(feature = "dtls"), expect(unused_variables))]
+    pub fn send(&mut self, datagram: &[u8], buffer: &mut [u8], machine: &mut impl Machine) {
+        let to = self.to();
+        #[cfg(feature = "dtls")]
+        if let Some(secure) = &mut self.secure {
+            match &secure.session {
+                Some(session) if session.is_connected => {
+                    step(&self.socket, to, secure, machine, |session, said| {
+                        session.send(datagram, buffer, now(), said)
+                    });
+                }
+                Some(_) => {}
+                None => self.connect(buffer, machine),
+            }
+            return;
+        }
+        transmit(&self.socket, to, datagram);
+    }
+
+    /// Whether datagrams get to the server as soon as they are sent. Otherwise there has to be a
+    /// session first.
+    pub fn is_plain(&self) -> bool {
+        #[cfg(feature = "dtls")]
+        return self.secure.is_none();
+        #[cfg(not(feature = "dtls"))]
+        true
+    }
+}
+
+/// What only DTLS has.
+#[cfg(feature = "dtls")]
+impl Link<'_> {
+    /// Begins a handshake, if there is a network and no session.
+    pub fn connect(&mut self, buffer: &mut [u8], machine: &mut impl Machine) {
+        let to = self.to();
+        if let Some(secure) = &mut self.secure
+            && secure.session.is_none()
+            && to.is_some()
+        {
+            let config = secure.config.clone();
+            let session = Session::new(config, |seed| machine.random(seed), now());
+            secure.session = Some(session);
+            self.handle_timeout(buffer, machine);
+        }
+    }
+
+    /// Does what is due.
+    pub fn handle_timeout(&mut self, buffer: &mut [u8], machine: &mut impl Machine) {
+        if self.poll_timeout().is_some_and(|at| at <= now()) {
+            let to = self.to();
+            if let Some(secure) = &mut self.secure {
+                step(&self.socket, to, secure, machine, |session, said| {
+                    session.handle_timeout(buffer, now(), said)
+                });
+            }
+        }
+    }
+
+    fn session(&self) -> Option<&Session> {
+        self.secure.as_ref()?.session.as_deref()
+    }
+
+    pub fn poll_timeout(&self) -> Option<Duration> {
+        Some(self.session()?.timeout)
+    }
+
+    pub fn is_connecting(&self) -> bool {
+        self.session().is_some_and(|session| !session.is_connected)
+    }
+
+    /// Whether datagrams get to the server now. Without a key they always do.
+    pub fn is_connected(&self) -> bool {
+        self.is_plain() || self.session().is_some_and(|session| session.is_connected)
+    }
+
+    /// Takes note that the network is back. A session goes on when the device has the same address
+    /// as before, and otherwise there has to be a new one: without the Connection ID of RFC 9146
+    /// the server knows it by the address. So does a handshake, which had no time meanwhile.
+    pub fn network_is_back(&mut self, is_same_address: bool) {
+        let goes_on = is_same_address && self.is_connected();
+        if let Some(secure) = &mut self.secure
+            && !goes_on
+        {
+            secure.session = None;
+        }
+    }
+
+    /// Ends the session, if there is one, and tells the server.
+    pub fn close(&mut self, buffer: &mut [u8]) {
+        let to = self.to();
+        let session = self.secure.as_mut().and_then(|it| it.session.take());
+        if let Some(session) = session {
+            session.close(buffer, |said| {
+                if let Said::Send(datagram) = said {
+                    transmit(&self.socket, to, datagram);
+                }
+            });
+        }
+    }
+
+    /// Ends the session, but not a handshake, which is new anyway.
+    pub fn renew(&mut self, buffer: &mut [u8]) {
+        if self.is_connected() {
+            self.close(buffer);
+        }
+    }
+
+    /// Whether a session has failed since the last call.
+    pub fn take_failed(&mut self) -> bool {
+        let secure = self.secure.as_mut();
+        secure.is_some_and(|secure| core::mem::take(&mut secure.has_failed))
+    }
+}
+
+/// Without DTLS there is nothing to do.
+#[cfg(not(feature = "dtls"))]
+impl Link<'_> {
+    pub fn connect(&mut self, _buffer: &mut [u8], _machine: &mut impl Machine) {}
+
+    pub fn handle_timeout(&mut self, _buffer: &mut [u8], _machine: &mut impl Machine) {}
+
+    pub fn poll_timeout(&self) -> Option<Duration> {
+        None
+    }
+
+    pub fn is_connected(&self) -> bool {
+        true
+    }
+
+    pub fn is_connecting(&self) -> bool {
+        false
+    }
+
+    pub fn network_is_back(&mut self, _is_same_address: bool) {}
+
+    pub fn close(&mut self, _buffer: &mut [u8]) {}
+
+    pub fn renew(&mut self, _buffer: &mut [u8]) {}
+
+    pub fn take_failed(&mut self) -> bool {
+        false
+    }
+}
+
+/// What the events of a client say about its session.
+#[derive(Default)]
+pub(crate) struct Ending {
+    /// It has to end before anything else is sent.
+    pub now: bool,
+    /// It has to end once all is sent.
+    pub then: bool,
+}
+
+impl Ending {
+    pub fn note(&mut self, event: &Event) {
+        use lwm2m_client::Failure::{Expired, TimedOut};
+
+        match event {
+            // The server may not have the session any more. A new one is how to find out.
+            Event::RegisterFailed { failure, .. } | Event::RegistrationLost(failure) => {
+                self.now |= matches!(failure, TimedOut | Expired);
+            }
+            Event::Disabled { .. } | Event::Deregistered => self.then = true,
+            _ => {}
+        }
+    }
+}

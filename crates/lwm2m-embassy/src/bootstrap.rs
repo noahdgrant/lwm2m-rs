@@ -1,14 +1,8 @@
 use alloc::vec::Vec;
-use core::{fmt, task::Poll, time::Duration};
+use core::{fmt, time::Duration};
 
-use embassy_futures::{
-    poll_once,
-    select::{select, select3},
-};
-use embassy_net::{
-    IpEndpoint, Stack,
-    udp::{PacketMetadata, UdpSocket},
-};
+use embassy_futures::select::{select, select3};
+use embassy_net::{Stack, udp::PacketMetadata};
 use embassy_time::{Instant, Timer};
 use lwm2m_client::{
     Objects,
@@ -17,8 +11,11 @@ use lwm2m_client::{
 };
 use lwm2m_core::{bootstrap::BootstrapRequest, random::Random, registration::ParameterError};
 
+#[cfg(feature = "dtls")]
+use crate::{DtlsFailure, PreSharedKey};
 use crate::{
     client::{Buffers, DATAGRAMS, default_client_config, own_address, until, until_changed},
+    link::{Arrived, Link, Machine, Remote},
     time::{instant, now},
 };
 
@@ -27,8 +24,16 @@ use crate::{
 /// time.
 const LINGER: embassy_time::Duration = embassy_time::Duration::from_secs(5);
 
+/// How long the end of a DTLS session has to leave.
+#[cfg(feature = "dtls")]
+const FAREWELL: embassy_time::Duration = embassy_time::Duration::from_secs(1);
+
 /// The port of a `coap` URI that has none (RFC 7252, section 6.1).
 const COAP_PORT: u16 = 5683;
+
+/// The port of a `coaps` URI that has none (RFC 7252, section 6.2).
+#[cfg(feature = "dtls")]
+const COAPS_PORT: u16 = 5684;
 
 /// The specifications' values, except that the device never gives up, and keeps less than
 /// [`Config::default`] does.
@@ -122,8 +127,12 @@ pub struct Bootstrapped {
 /// device does that. An [`Endpoint`](crate::Endpoint) does so by itself, and registers with the
 /// servers. This is for an application that does it in its own way.
 ///
-/// There is no DTLS in this crate yet. So the keys that a bootstrap server gives are sent in the
-/// clear, and anyone on the path can read them, or send the device to a server of their own.
+/// Give the device a key for the bootstrap server, and reach it over [DTLS](crate#dtls). Without
+/// that the keys that it gives are sent in the clear, and anyone on the path can read them, or send
+/// the device to a server of their own.
+///
+/// The device in this example has no DTLS. With it, `address` gives a [`Remote`] for the accounts
+/// that `coaps_server` takes.
 ///
 /// This device bootstraps when it has no server that it can reach, and when its server tells it to.
 /// It has one server at a time, and addresses that need no name server.
@@ -239,6 +248,52 @@ pub struct Bootstrapped {
 /// ```
 pub struct Bootstrap<R> {
     machine: bootstrap::Bootstrap<R>,
+    #[cfg(feature = "dtls")]
+    dtls_failure: Option<DtlsFailure>,
+}
+
+/// A run, and the objects that it is for.
+struct Running<'a, O, R> {
+    bootstrap: &'a mut Bootstrap<R>,
+    objects: &'a mut O,
+}
+
+impl<O: Objects, R: Random> Machine for Running<'_, O, R> {
+    #[cfg(feature = "dtls")]
+    fn random(&mut self, bytes: &mut [u8]) {
+        self.bootstrap.machine.fill_random(bytes);
+    }
+
+    fn arrived(&mut self, arrived: Arrived<'_>) {
+        let machine = &mut self.bootstrap.machine;
+        match arrived {
+            Arrived::Datagram(datagram) => machine.receive(datagram, self.objects, now()),
+            #[cfg(feature = "dtls")]
+            Arrived::Connected => {
+                self.bootstrap.dtls_failure = None;
+                machine.reconnected(now());
+            }
+            #[cfg(feature = "dtls")]
+            Arrived::Failed {
+                was_connected,
+                failure,
+            } => {
+                self.bootstrap.dtls_failure = Some(failure);
+                // When there was none, the request is sent again, and tries again.
+                if was_connected {
+                    machine.disconnected(now());
+                }
+            }
+        }
+    }
+}
+
+impl<O: Objects, R: Random> Running<'_, O, R> {
+    fn transmit(&mut self, link: &mut Link<'_>, buffer: &mut [u8]) {
+        while let Some(datagram) = self.bootstrap.machine.poll_transmit(now()) {
+            link.send(&datagram, buffer, self);
+        }
+    }
 }
 
 impl<R: Random> Bootstrap<R> {
@@ -255,11 +310,22 @@ impl<R: Random> Bootstrap<R> {
     ) -> Result<Self, ParameterError> {
         let machine = bootstrap::Bootstrap::new(parameters, config, random)?;
         let machine = machine.store_first();
-        Ok(Self { machine })
+        Ok(Self {
+            machine,
+            #[cfg(feature = "dtls")]
+            dtls_failure: None,
+        })
+    }
+
+    /// Why there was no DTLS session with the bootstrap server: the last one failed, or could not be
+    /// made. `None` once there was one.
+    #[cfg(feature = "dtls")]
+    pub fn dtls_failure(&self) -> Option<DtlsFailure> {
+        self.dtls_failure
     }
 
     /// Makes one attempt to bootstrap with the server at this address, over CoAP without security,
-    /// and says how it ended.
+    /// or with a key over [DTLS](crate#dtls), and says how it ended: see [`Remote`].
     ///
     /// Run it again after [`BootstrapError::Failed`] or [`BootstrapError::NotStored`], with the same
     /// objects. It waits until the time that said, and tries again with a new socket. In between the application can do something
@@ -294,7 +360,7 @@ impl<R: Random> Bootstrap<R> {
     pub async fn run<O: Objects, E, const N: usize>(
         &mut self,
         stack: Stack<'_>,
-        server: impl Into<IpEndpoint>,
+        server: impl Into<Remote>,
         buffers: &mut Buffers<N>,
         objects: &mut O,
         store: impl AsyncFnOnce(&Bootstrapped, &O) -> Result<(), E>,
@@ -310,7 +376,6 @@ impl<R: Random> Bootstrap<R> {
             started.map_err(|_| BootstrapError::NoAccount)?;
         }
 
-        let server = server.into();
         let Buffers {
             received,
             sent,
@@ -318,41 +383,65 @@ impl<R: Random> Bootstrap<R> {
         } = buffers;
         let mut received_metadata = [PacketMetadata::EMPTY; DATAGRAMS];
         let mut sent_metadata = [PacketMetadata::EMPTY; DATAGRAMS];
-        let mut socket = UdpSocket::new(
+        let mut link = Link::new(
             stack,
             &mut received_metadata,
             received.as_flattened_mut(),
             &mut sent_metadata,
             sent.as_flattened_mut(),
         );
-        let bound = socket.bind(0);
-        debug_assert!(bound.is_ok(), "a new socket can be bound to a free port");
+        link.open(server.into());
+        let run = Running {
+            bootstrap: self,
+            objects,
+        };
+        let result = run.attempt(stack, &mut link, datagram, store).await;
+        #[cfg(feature = "dtls")]
+        if !link.is_plain() {
+            link.close(datagram);
+            select(link.flush(), Timer::after(FAREWELL)).await;
+        }
+        result
+    }
+}
 
+impl<O: Objects, R: Random> Running<'_, O, R> {
+    async fn attempt<E>(
+        mut self,
+        stack: Stack<'_>,
+        link: &mut Link<'_>,
+        buffer: &mut [u8],
+        store: impl AsyncFnOnce(&Bootstrapped, &O) -> Result<(), E>,
+    ) -> Result<Bootstrapped, BootstrapError<E>> {
         let mut address = None;
         let mut last_address = None;
         // Whether the server configures the device.
         let mut configuring = false;
         let mut inconsistency = None;
         let done = 'attempt: loop {
-            let own = own_address(&stack, &server);
+            let own = own_address(&stack, &link.server);
             if own != address {
                 address = own;
+                link.is_up = own.is_some();
                 if own.is_some() {
+                    link.network_is_back(own == last_address);
                     if last_address.is_some() && (!configuring || own != last_address) {
-                        machine.reconnected(now());
+                        self.bootstrap.machine.reconnected(now());
                     }
                     last_address = own;
                 }
             }
             if address.is_none() && !configuring {
                 // The time of a request that is not sent does not begin.
-                until_changed(&stack, &server, address).await;
+                until_changed(&stack, &link.server, address).await;
                 continue;
             }
 
-            receive(machine, &socket, &server, datagram, objects);
+            while link.receive(buffer, &mut self) {}
+            link.handle_timeout(buffer, &mut self);
+            let machine = &mut self.bootstrap.machine;
             if machine.poll_timeout().is_some_and(|at| at <= now()) {
-                machine.handle_timeout(objects, now());
+                machine.handle_timeout(self.objects, now());
             }
             while let Some(event) = machine.poll_event() {
                 match event {
@@ -382,16 +471,19 @@ impl<R: Random> Bootstrap<R> {
                     _ => {}
                 }
             }
-            transmit(machine, &socket, &server, address.is_some());
+            self.transmit(link, buffer);
+            let timeout = self.bootstrap.machine.poll_timeout();
+            let timeout = timeout.into_iter().chain(link.poll_timeout()).min();
             select3(
-                socket.wait_recv_ready(),
-                until(machine.poll_timeout()),
-                until_changed(&stack, &server, address),
+                link.wait_receive_ready(),
+                until(timeout),
+                until_changed(&stack, &link.server, address),
             )
             .await;
         };
 
-        let stored = store(&done, objects).await;
+        let stored = store(&done, self.objects).await;
+        let machine = &mut self.bootstrap.machine;
         if let Err(error) = stored {
             machine.not_stored(now());
             let retry_at = match machine.poll_event() {
@@ -400,7 +492,8 @@ impl<R: Random> Bootstrap<R> {
             };
             return Err(BootstrapError::NotStored { error, retry_at });
         }
-        if let Err(StoredError::NotTaken(what)) = machine.stored(&done.changes, objects, now()) {
+        if let Err(StoredError::NotTaken(what)) = machine.stored(&done.changes, self.objects, now())
+        {
             // An object is not what it was, though nobody else has it.
             let retry_at = match machine.poll_event() {
                 Some(Event::Failed { retry_at, .. }) => retry_at.map(instant),
@@ -415,45 +508,16 @@ impl<R: Random> Bootstrap<R> {
         let end = Instant::now() + LINGER;
         while Instant::now() < end {
             // The server has no more rights, so nothing gets to any object.
-            receive(machine, &socket, &server, datagram, objects);
-            let is_up = own_address(&stack, &server).is_some();
-            transmit(machine, &socket, &server, is_up);
-            select(socket.wait_recv_ready(), Timer::at(end)).await;
+            while link.receive(buffer, &mut self) {}
+            if link.take_failed() {
+                // The server has ended the session, so it does not ask again.
+                break;
+            }
+            link.is_up = own_address(&stack, &link.server).is_some();
+            self.transmit(link, buffer);
+            select(link.wait_receive_ready(), Timer::at(end)).await;
         }
         Ok(done)
-    }
-}
-
-/// Takes the datagrams there are.
-fn receive<R: Random>(
-    machine: &mut bootstrap::Bootstrap<R>,
-    socket: &UdpSocket<'_>,
-    server: &IpEndpoint,
-    buffer: &mut [u8],
-    objects: &mut dyn Objects,
-) {
-    while let Poll::Ready(received) = poll_once(socket.recv_from(buffer)) {
-        if let Ok((length, from)) = received
-            && from.endpoint == *server
-        {
-            let datagram = buffer.get(..length).unwrap_or_default();
-            machine.receive(datagram, objects, now());
-        }
-    }
-}
-
-/// Sends what there is to send. One that there is no network or no room for is lost, as it may be
-/// on its way.
-fn transmit<R: Random>(
-    machine: &mut bootstrap::Bootstrap<R>,
-    socket: &UdpSocket<'_>,
-    server: &IpEndpoint,
-    is_up: bool,
-) {
-    while let Some(datagram) = machine.poll_transmit(now()) {
-        if is_up {
-            let _ = poll_once(socket.send_to(&datagram, *server));
-        }
     }
 }
 
@@ -462,12 +526,41 @@ fn transmit<R: Random>(
 ///
 /// The host is an address, or a name to ask a name server for. An IPv6 address has no brackets.
 ///
-/// `None` when the server cannot be reached with this crate: the URI is malformed or not of `coap`,
-/// or there are credentials. Do not connect to it in another way then, as that would be without the
-/// security that the account asks for.
+/// `None` when the server cannot be reached without security: the URI is malformed or not of
+/// `coap`, or there are credentials. Do not connect to it in this way then, as that would be without
+/// the security that the account asks for. With the [feature](crate#features) `dtls`, ask
+/// `coaps_server` too.
 pub fn coap_server(account: &SecurityAccount) -> Option<(&str, u16)> {
-    let (scheme, rest) = account.uri.split_once("://")?;
-    if account.credentials != Credentials::None || !scheme.eq_ignore_ascii_case("coap") {
+    match account.credentials {
+        Credentials::None => host_and_port(&account.uri, "coap", COAP_PORT),
+        _ => None,
+    }
+}
+
+/// The host, the port and the key of a server that the device has an account of, for
+/// [`Remote::secure`]. The host is as for [`coap_server`].
+///
+/// `None` when the server cannot be reached over DTLS with this crate: the URI is malformed or not
+/// of `coaps`, the credentials are not a pre-shared key, or it is not one that [`PreSharedKey::new`]
+/// takes.
+#[cfg(feature = "dtls")]
+pub fn coaps_server(account: &SecurityAccount) -> Option<(&str, u16, PreSharedKey)> {
+    let Credentials::PreSharedKey { identity, key } = &account.credentials else {
+        return None;
+    };
+    let (host, port) = host_and_port(&account.uri, "coaps", COAPS_PORT)?;
+    let key = PreSharedKey::new(identity.as_slice(), key.as_slice()).ok()?;
+    Some((host, port, key))
+}
+
+/// What the URI of a server says, if it is of this scheme.
+fn host_and_port<'a>(
+    uri: &'a str,
+    expected_scheme: &str,
+    default_port: u16,
+) -> Option<(&'a str, u16)> {
+    let (scheme, rest) = uri.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case(expected_scheme) {
         return None;
     }
     // An empty path is the same as none.
@@ -488,7 +581,7 @@ pub fn coap_server(account: &SecurityAccount) -> Option<(&str, u16)> {
         None => authority.split_once(':').unwrap_or((authority, "")),
     };
     let port = match port {
-        "" => COAP_PORT,
+        "" => default_port,
         // The parser of numbers takes a sign.
         _ if !port.bytes().all(|byte| byte.is_ascii_digit()) => return None,
         _ => port.parse().ok().filter(|port| *port != 0)?,
@@ -539,5 +632,27 @@ mod tests {
             let account = SecurityAccount::server(1, uri, key.clone());
             assert_eq!(coap_server(&account), None);
         }
+    }
+
+    #[cfg(feature = "dtls")]
+    #[test]
+    fn a_server_is_reached_with_its_key_over_dtls_only() {
+        let key = |key: &[u8]| Credentials::PreSharedKey {
+            identity: vec![1],
+            key: key.to_vec(),
+        };
+        let find = |uri, credentials| {
+            let account = SecurityAccount::server(1, uri, credentials);
+            coaps_server(&account).map(|(host, port, _)| (alloc::string::String::from(host), port))
+        };
+        for (uri, port) in [
+            ("coaps://192.0.2.1", 5684),
+            ("COAPS://192.0.2.1:1234", 1234),
+        ] {
+            assert_eq!(find(uri, key(&[2; 16])), Some(("192.0.2.1".into(), port)));
+        }
+        assert_eq!(find("coap://192.0.2.1", key(&[2; 16])), None);
+        assert_eq!(find("coaps://192.0.2.1", key(&[])), None);
+        assert_eq!(find("coaps://192.0.2.1", Credentials::None), None);
     }
 }

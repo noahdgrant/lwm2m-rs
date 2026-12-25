@@ -70,14 +70,22 @@ extern crate alloc;
 
 mod bootstrap;
 mod client;
+#[cfg(feature = "dtls")]
+mod dtls;
 mod endpoint;
+mod link;
 mod time;
 
+#[cfg(feature = "dtls")]
+pub use bootstrap::coaps_server;
 pub use bootstrap::{
     Bootstrap, BootstrapError, Bootstrapped, coap_server, default_bootstrap_config,
 };
 pub use client::{Buffers, Client, default_client_config};
+#[cfg(feature = "dtls")]
+pub use dtls::{DtlsFailure, InvalidPreSharedKey, PreSharedKey};
 pub use endpoint::{Endpoint, EndpointBuffers, StartError, default_endpoint_config};
+pub use link::Remote;
 pub use time::instant;
 
 /// Compiles the example in the README.
