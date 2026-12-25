@@ -83,10 +83,18 @@ jobs:
       # Nothing is uploaded.
       - run: scripts/publish.sh --dry-run
 
+  fuzz:
+    name: Random input
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: scripts/fuzz.sh
+
   # Branch protection requires this one, so that a new job needs no change there.
   all-checks:
     name: All checks
-    needs: [check, example, leshan, msrv, packages]
+    needs: [check, example, fuzz, leshan, msrv, packages]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

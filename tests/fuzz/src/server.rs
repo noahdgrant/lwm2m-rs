@@ -1,0 +1,599 @@
+//! A server, and devices at several addresses that send it anything.
+
+use std::{collections::BTreeSet, time::Duration};
+
+use lwm2m_core::{
+    blockwise::{self, Params, Transfers},
+    coap::{
+        CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
+    },
+    data::DataFormat,
+    discover,
+    path::Path,
+    registration::{ProtocolVersion, Register},
+};
+use lwm2m_server::{
+    Config, Content, Event, RegistrationId, Request, RequestError, RequestId, Server,
+};
+
+use crate::{
+    Target,
+    case::{Case, memory},
+    data::hex,
+    generate::{FORMATS, value_type},
+    link::{self, Link, Quality, any_request, params, set, transfers_limit},
+    rng::Rng,
+    text::{
+        LINK_WORDS, argument_text, attribute_changes, discovered, object_links, register, update,
+    },
+};
+
+pub const TARGET: Target = Target {
+    name: "server",
+    run,
+    cases: 8_000,
+    reaches: &[
+        "registered",
+        "updated",
+        "deregistered",
+        "expired",
+        "forgotten and new",
+        "sent",
+        "cancelled",
+        "nodes",
+        "links",
+        "instances",
+        "refused",
+        "unreadable",
+        "timed out",
+        "other ends",
+        "timeouts",
+    ],
+};
+
+/// How many devices there are.
+const DEVICES: usize = 6;
+/// What stands for the server where a device has its address.
+const SERVER: usize = usize::MAX;
+
+type Random = Box<dyn FnMut(&mut [u8])>;
+
+struct Device {
+    transfers: Transfers,
+    /// The last segment of the location of its registration, as far as it knows.
+    location: Option<Vec<u8>>,
+    /// What it was asked and has not answered.
+    asked: Vec<Packet>,
+    /// The tokens of the requests it sent.
+    sent: Vec<Vec<u8>>,
+}
+
+/// The most memory held when all is done: what is empty, but keeps its room.
+const LEFT: usize = 64 * 1024;
+
+struct Sim {
+    server: Server<usize, Random>,
+    config: Config,
+    devices: Vec<Device>,
+    link: Link,
+    now: Duration,
+    tokens: u64,
+    /// The requests of the server that have not ended.
+    open: BTreeSet<RequestId>,
+    started: usize,
+}
+
+fn run(case: &mut Case) {
+    let started = memory();
+    let rng = &mut case.rng;
+    let mut config = Config::default();
+    config.transfers = params(rng);
+    config.max_registrations = 1 + rng.below(8);
+    config.max_unregistered = rng.below(8);
+    config.max_objects_size = rng.pick(&[100, 2048]);
+    config.max_requests = 1 + rng.below(6);
+    config.grace = Duration::from_secs(rng.pick(&[0, 93]));
+    let mut random = rng.clone();
+    let random: Random = Box::new(move |bytes| random.fill(bytes));
+    let mut server = Server::new(config, random);
+    server.set_model(value_type);
+    let quality = rng.pick(&[
+        Quality::Good,
+        Quality::Poor,
+        Quality::Hostile,
+        Quality::Hostile,
+    ]);
+    let steps = rng.pick(&[100, 300, 300, 1500]);
+    let mut sim = Sim {
+        server,
+        config,
+        devices: (0..DEVICES)
+            .map(|_| Device::new(params(rng), rng))
+            .collect(),
+        link: Link::new(quality),
+        now: link::start(rng),
+        tokens: 0,
+        open: BTreeSet::new(),
+        started,
+    };
+    case.note(|| format!("{quality:?} {config:?}"));
+    for _ in 0..steps {
+        sim.step(case);
+    }
+    sim.finish(case);
+}
+
+impl Device {
+    fn new(params: Params, rng: &mut Rng) -> Self {
+        Self {
+            transfers: Transfers::new(params, rng.next() as u32),
+            location: None,
+            asked: Vec::new(),
+            sent: Vec::new(),
+        }
+    }
+}
+
+impl Sim {
+    fn step(&mut self, case: &mut Case) {
+        let rng = &mut case.rng;
+        match rng.below(20) {
+            0..4 => self.speak(case),
+            4..7 => self.send(case),
+            7..9 => self.answer(case),
+            9..11 => {
+                let devices = self
+                    .devices
+                    .iter()
+                    .map(|device| device.transfers.poll_timeout());
+                let due = devices.chain([self.server.poll_timeout()]).flatten().min();
+                self.now = link::pass(rng, self.now, due);
+            }
+            11 if rng.percent(20) => {
+                // From somewhere else, by chance a flood of addresses that are made up.
+                for _ in 0..rng.pick(&[1, 1, 1, 1, 300]) {
+                    let from = 100 + case.rng.below(10_000);
+                    let mut request = any_request(&mut case.rng);
+                    if case.rng.percent(50) {
+                        // The first block of many.
+                        request.set_option(CoapOption::Block1, [vec![0x0E]].into());
+                        request.payload = vec![1; 1024];
+                    }
+                    if let Ok(datagram) = request.to_bytes() {
+                        self.receive(case, from, SERVER, &datagram);
+                    }
+                }
+                case.count("forgotten and new");
+            }
+            12 if rng.percent(20) => {
+                let registrations = self.registrations();
+                if !registrations.is_empty() {
+                    let id = rng.pick(&registrations);
+                    assert!(self.server.remove(&id, self.now).is_some());
+                }
+            }
+            13 if rng.percent(20) => {
+                let open: Vec<_> = self.open.iter().copied().collect();
+                if !open.is_empty() {
+                    let id = rng.pick(&open);
+                    self.open.remove(&id);
+                    self.server.cancel(id);
+                    case.count("cancelled");
+                }
+            }
+            _ => {
+                for _ in 0..4 {
+                    self.deliver(case);
+                    self.settle(case);
+                }
+            }
+        }
+        self.settle(case);
+    }
+
+    fn registrations(&self) -> Vec<RegistrationId> {
+        let mut ids: Vec<_> = self.server.registrations().map(|known| known.id).collect();
+        ids.sort();
+        ids
+    }
+
+    fn deliver(&mut self, case: &mut Case) -> bool {
+        // The address of both ends is in one number.
+        let Some((way, datagram)) = self.link.arrive(&mut case.rng) else {
+            return false;
+        };
+        let (device, up) = (way / 2, way % 2 == 1);
+        // It may come from another address, as behind a NAT.
+        let elsewhere = self.link.quality == Quality::Hostile && case.rng.percent(5);
+        let device = if elsewhere {
+            case.rng.below(DEVICES)
+        } else {
+            device
+        };
+        match up {
+            true => self.receive(case, device, SERVER, &datagram),
+            false => self.receive(case, SERVER, device, &datagram),
+        }
+        true
+    }
+
+    fn receive(&mut self, case: &Case, from: usize, to: usize, datagram: &[u8]) {
+        case.note(|| {
+            let name = |end| {
+                if end == SERVER {
+                    "server".to_owned()
+                } else {
+                    format!("{end}")
+                }
+            };
+            format!(
+                "{} to {}: {} at {:?}",
+                name(from),
+                name(to),
+                hex(datagram),
+                self.now
+            )
+        });
+        if to == SERVER {
+            self.server.receive(from, datagram, self.now);
+        } else {
+            self.devices[to].transfers.receive(datagram, self.now);
+        }
+    }
+
+    /// A device sends a request.
+    fn speak(&mut self, case: &mut Case) {
+        let rng = &mut case.rng;
+        let at = rng.below(DEVICES);
+        let mut request = Packet::new();
+        request.header.code = MessageClass::Request(RequestType::Post);
+        request.add_option(CoapOption::UriPath, "rd".into());
+        // Mostly one of its own, by chance one of another device or none there is.
+        let of = if rng.percent(90) {
+            at
+        } else {
+            rng.below(DEVICES)
+        };
+        let location = match &self.devices[of].location {
+            Some(location) if rng.percent(95) => location.clone(),
+            _ => rng.bytes(20),
+        };
+        let mut objects = object_links(rng).to_string();
+        if rng.percent(10) {
+            objects = rng.mutate_text(&objects, LINK_WORDS);
+        }
+        let known = self.devices[at].location.is_some();
+        match rng.below(12) {
+            action if action == 0 || action < 9 && !known => {
+                let mut parameters = register(rng);
+                if rng.percent(90) {
+                    parameters.endpoint = Some(format!("device-{at}"));
+                }
+                // One that cannot be written is sent as far as it was.
+                let _ = parameters.write(&mut request);
+                request.payload = objects.into_bytes();
+            }
+            1..9 => {
+                request.add_option(CoapOption::UriPath, location);
+                let version = rng.pick(&[ProtocolVersion::V1_0, ProtocolVersion::V1_1]);
+                let _ = update(rng).write(&mut request, version);
+                if rng.percent(40) {
+                    request.payload = objects.into_bytes();
+                }
+            }
+            9 => {
+                request.header.code = MessageClass::Request(RequestType::Delete);
+                request.add_option(CoapOption::UriPath, location);
+            }
+            _ => request = any_request(rng),
+        }
+        if !request.payload.is_empty() && rng.percent(95) {
+            request.set_content_format(ContentFormat::ApplicationLinkFormat);
+        }
+        if rng.percent(10) {
+            request.header.set_type(MessageType::NonConfirmable);
+        }
+        self.tell(at, request);
+    }
+
+    fn tell(&mut self, at: usize, mut request: Packet) {
+        self.tokens += 1;
+        request.set_token(self.tokens.to_be_bytes().to_vec());
+        let device = &mut self.devices[at];
+        device.sent.push(request.get_token().to_vec());
+        if device.transfers.send(request).is_err() {
+            // Too many wait: the device gives up on all of them.
+            for token in device.sent.drain(..) {
+                device.transfers.forget(&token);
+            }
+        }
+    }
+
+    /// The application sends a request to a device.
+    fn send(&mut self, case: &mut Case) {
+        let rng = &mut case.rng;
+        let registrations = self.registrations();
+        if registrations.is_empty() {
+            return;
+        }
+        let device = rng.pick(&registrations);
+        let path = rng.path();
+        let instance = Path::Instance(rng.id(), rng.id());
+        let mut request = match rng.below(14) {
+            0..4 => Request::read(path),
+            4 | 5 => Request::discover(path),
+            6 => Request::write(path, rng.nodes(path, 4)),
+            7 => Request::update(instance, rng.nodes(instance, 4)),
+            8 => Request::write_attributes(path, attribute_changes(rng)),
+            9 | 10 => Request::execute(rng.below_path(instance, 3), argument_text(rng)),
+            11 => {
+                let object = rng.id();
+                Request::create(object, rng.nodes(Path::Object(object), 4))
+            }
+            12 => {
+                let object = rng.id();
+                Request::create_unnumbered(object, rng.nodes(Path::Instance(object, 0), 4))
+            }
+            _ => Request::delete(instance),
+        };
+        if rng.percent(30) {
+            request = request.with_format(rng.pick(&FORMATS));
+        }
+        if rng.percent(20) {
+            request = request.with_timeout(rng.millis(30_000));
+        }
+        if let Ok(id) = self.server.send(&device, &request, self.now) {
+            case.count("sent");
+            case.note(|| format!("{id:?} to {device}: {request:?}"));
+            assert!(self.open.insert(id), "{id:?} is there twice");
+        }
+    }
+
+    /// A device answers a request, mostly as it should.
+    fn answer(&mut self, case: &mut Case) {
+        let rng = &mut case.rng;
+        let busy = |device: &&mut Device| !device.asked.is_empty();
+        let mut busy: Vec<_> = self.devices.iter_mut().filter(busy).collect();
+        if busy.is_empty() {
+            return;
+        }
+        let device = busy.swap_remove(rng.below(busy.len()));
+        let request = device.asked.remove(0);
+        if rng.percent(5) {
+            return device.transfers.acknowledge(&request);
+        }
+        let response = respond(rng, &request);
+        // It fails when the server takes no more, as if it were lost.
+        let _ = device.transfers.respond(&request, response);
+    }
+
+    fn settle(&mut self, case: &mut Case) {
+        let now = self.now;
+        let link = &mut self.link;
+        for (at, device) in self.devices.iter_mut().enumerate() {
+            while let Some(event) = device.transfers.poll_event() {
+                match event {
+                    blockwise::Event::Request(request) => {
+                        device.asked.push(request);
+                        if device.asked.len() > 8 {
+                            device.asked.remove(0);
+                        }
+                    }
+                    blockwise::Event::Response(response) => {
+                        let location = response.get_option(CoapOption::LocationPath);
+                        if let Some(id) = location.and_then(|location| location.back()) {
+                            device.location = Some(id.clone());
+                        } else if response.header.code.to_string() == "4.04" {
+                            device.location = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            link::settle(
+                case,
+                &mut device.transfers,
+                now,
+                Transfers::poll_timeout,
+                |transfers| transfers.handle_timeout(now),
+                |case, transfers| {
+                    while let Some(datagram) = transfers.poll_transmit(now) {
+                        link.send(&mut case.rng, at * 2 + 1, datagram);
+                    }
+                },
+            );
+        }
+        link::settle(
+            case,
+            &mut self.server,
+            now,
+            Server::poll_timeout,
+            |server| server.handle_timeout(now),
+            |case, server| {
+                while let Some((to, datagram)) = server.poll_transmit(now) {
+                    if to < DEVICES {
+                        link.send(&mut case.rng, to * 2, datagram);
+                    }
+                }
+            },
+        );
+        while let Some(event) = self.server.poll_event() {
+            self.event(case, event);
+        }
+        assert!(self.server.registrations().len() <= self.config.max_registrations);
+        // The peers of the server, and the devices themselves.
+        let peers = self.config.max_unregistered.max(1) + self.config.max_registrations + DEVICES;
+        let limit = peers * 40 * 1024 + 4 * transfers_limit(&self.config.transfers);
+        case.check_memory("memory", memory().saturating_sub(self.started), limit);
+    }
+
+    fn event(&mut self, case: &mut Case, event: Event<usize>) {
+        case.note(|| format!("{event:?}"));
+        let what = match event {
+            Event::Registered { .. } => "registered",
+            Event::Updated(_) => "updated",
+            Event::Deregistered(_) => "deregistered",
+            Event::Expired(_) => "expired",
+            Event::Answered { id, result } => {
+                assert!(self.open.remove(&id), "{id:?} ends twice");
+                match result {
+                    Ok(answer) => match answer.content {
+                        Content::Nodes(_) => "nodes",
+                        Content::Links(_) => "links",
+                        Content::Created(_) => "instances",
+                        _ => "done",
+                    },
+                    Err(RequestError::Refused { .. }) => "refused",
+                    Err(RequestError::Unreadable { .. }) => "unreadable",
+                    Err(RequestError::TimedOut) => "timed out",
+                    Err(_) => "other ends",
+                }
+            }
+            other => panic!("{other:?}"),
+        };
+        case.count(what);
+    }
+
+    /// Whatever came before, each request ends, all that is not registered is forgotten, and a
+    /// new device registers and is read.
+    fn finish(&mut self, case: &mut Case) {
+        case.note(|| "the network works from now on".to_owned());
+        self.link.heal();
+        for id in self.registrations() {
+            self.server.remove(&id, self.now);
+        }
+        for device in &mut self.devices {
+            device.asked.clear();
+        }
+        for _ in 0..40 {
+            self.now += Duration::from_secs(100);
+            self.settle(case);
+            self.link.heal();
+        }
+        assert!(self.open.is_empty(), "{:?} have not ended", self.open);
+        for id in self.registrations() {
+            self.server.remove(&id, self.now);
+        }
+        self.now += Duration::from_secs(1000);
+        self.settle(case);
+        assert_eq!(self.server.poll_timeout(), None, "something is left");
+        for device in &mut self.devices {
+            *device = Device::new(self.config.transfers, &mut case.rng);
+        }
+        let held = memory().saturating_sub(self.started);
+        case.check_memory("memory left", held, LEFT);
+
+        let mut request = Packet::new();
+        request.header.code = MessageClass::Request(RequestType::Post);
+        request.add_option(CoapOption::UriPath, "rd".into());
+        Register::new("new", 300)
+            .write(&mut request)
+            .expect("valid parameters");
+        request.payload = "</3/0>".into();
+        self.tell(0, request);
+        self.exchange(case);
+        let id = self
+            .server
+            .by_endpoint("new")
+            .expect("it cannot register")
+            .id;
+
+        let read = Request::read(Path::Resource(3, 0, 0));
+        let read = self
+            .server
+            .send(&id, &read, self.now)
+            .expect("there is room");
+        self.open.insert(read);
+        self.exchange(case);
+        let request = self.devices[0]
+            .asked
+            .pop()
+            .expect("the request does not arrive");
+        let mut response = Packet::new();
+        response.header.code = MessageClass::Response(ResponseType::Content);
+        set(&mut response, CoapOption::ContentFormat, 0);
+        response.payload = "a device".into();
+        let sent = self.devices[0].transfers.respond(&request, response);
+        sent.expect("there is room");
+        let before = case.counted("nodes");
+        self.exchange(case);
+        assert_eq!(
+            case.counted("nodes"),
+            before + 1,
+            "the answer does not arrive"
+        );
+    }
+
+    /// Passes datagrams until there are none.
+    fn exchange(&mut self, case: &mut Case) {
+        for _ in 0..1000 {
+            self.settle(case);
+            if !self.deliver(case) {
+                return;
+            }
+        }
+        panic!("the messages do not end");
+    }
+}
+
+/// What a device may answer.
+fn respond(rng: &mut Rng, request: &Packet) -> Packet {
+    let mut response = Packet::new();
+    let segments = request.get_option(CoapOption::UriPath);
+    let segments = segments.into_iter().flatten();
+    let text = segments.map(|segment| core::str::from_utf8(segment).unwrap_or("?"));
+    // One under an alternate path is not understood, and gets an answer about something else.
+    let path = Path::from_segments(text).unwrap_or(Path::Instance(3, 0));
+    let accept = request.get_first_option(CoapOption::Accept);
+    let accept = accept.map(|bytes| {
+        bytes
+            .iter()
+            .fold(0, |all, byte| all << 8 | u16::from(*byte))
+    });
+    response.header.code = MessageClass::Response(match request.header.code {
+        MessageClass::Request(RequestType::Get) => ResponseType::Content,
+        MessageClass::Request(RequestType::Delete) => ResponseType::Deleted,
+        MessageClass::Request(RequestType::Post) if matches!(path, Path::Object(_)) => {
+            if rng.percent(80) {
+                for segment in [path.to_string()[1..].to_owned(), rng.id().to_string()] {
+                    response.add_option(CoapOption::LocationPath, segment.into());
+                }
+            }
+            ResponseType::Created
+        }
+        _ => ResponseType::Changed,
+    });
+    if request.header.code == MessageClass::Request(RequestType::Get) {
+        if accept == Some(40) {
+            set(&mut response, CoapOption::ContentFormat, 40);
+            response.payload = discover::encode(&discovered(rng, path)).into_bytes();
+        } else {
+            let format = accept.and_then(DataFormat::from_content_format);
+            let format = format.unwrap_or_else(|| rng.pick(&FORMATS));
+            set(
+                &mut response,
+                CoapOption::ContentFormat,
+                format.content_format(),
+            );
+            for _ in 0..8 {
+                let limit = rng.pick(&[1, 4, 40]);
+                if let Ok(payload) = format.encode(path, None, &rng.nodes(path, limit)) {
+                    response.payload = payload;
+                    break;
+                }
+            }
+        }
+    }
+    if rng.percent(10) {
+        rng.mutate(&mut response.payload, LINK_WORDS);
+    }
+    if rng.percent(10) {
+        let codes = [65, 66, 67, 68, 69, 95, 128, 132, 134, 160, 163];
+        response.header.code = MessageClass::from(rng.pick(&codes));
+    }
+    if rng.percent(5) {
+        let option = CoapOption::from(rng.pick(&[4, 6, 8, 12, 14, 9, 2049]));
+        response.add_option(option, link::option_value(rng));
+    }
+    response
+}
