@@ -1,0 +1,325 @@
+//! What a client answers a Discover with: what it has below a path, and the attributes of each
+//! (LwM2M Core 1.1, section 6.3.2, and section 6.1.7.3 for a Bootstrap-Discover).
+//!
+//! ```
+//! use lwm2m_core::{discover, path::Path};
+//!
+//! let links = discover::decode(None, "</3/0/7>;dim=2;pmin=10,</3/0/7/0>,</3/0/7/1>;lt=45")?;
+//! assert_eq!(links[0].path, Path::Resource(3, 0, 7));
+//! assert_eq!(links[0].dimension, Some(2));
+//! assert_eq!(links[0].attributes.min_period, Some(10));
+//! assert_eq!(links[2].attributes.less_than, Some(45.0));
+//! # Ok::<(), lwm2m_core::links::ParseLinksError>(())
+//! ```
+
+use alloc::{borrow::ToOwned, string::String, vec::Vec};
+use core::fmt::Write;
+
+use crate::{
+    attributes::{self, Attributes, Number},
+    links::{self, AlternatePath, ParseLinksError, Version},
+    path::Path,
+};
+
+const ENABLER_VERSION: &str = "lwm2m";
+const VERSION: &str = "ver";
+const DIMENSION: &str = "dim";
+const SHORT_SERVER_ID: &str = "ssid";
+const SERVER_URI: &str = "uri";
+
+/// One thing a client has.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Link {
+    /// What it is. [`Path::Root`] is only in the answer to a Bootstrap-Discover.
+    pub path: Path,
+    /// The version of LwM2M, on [`Path::Root`] (`lwm2m`).
+    pub enabler_version: Option<Version>,
+    /// The version of an object, when the client says (`ver`).
+    pub version: Option<Version>,
+    /// How many instances a multiple-instance resource has (`dim`).
+    pub dimension: Option<u16>,
+    /// Which server an instance of the Security, the Server or the OSCORE object is for (`ssid`),
+    /// in the answer to a Bootstrap-Discover.
+    pub short_server_id: Option<u16>,
+    /// The URI of the server an instance of the Security or the OSCORE object is for (`uri`), in
+    /// the answer to a Bootstrap-Discover.
+    pub server_uri: Option<String>,
+    /// The notification attributes. Those of the resource a Discover is for include the ones set
+    /// above it. The others are only those set at the path itself.
+    pub attributes: Attributes,
+}
+
+impl Link {
+    /// A link with no attributes.
+    pub fn new(path: Path) -> Self {
+        Self {
+            path,
+            enabler_version: None,
+            version: None,
+            dimension: None,
+            short_server_id: None,
+            server_uri: None,
+            attributes: Attributes::default(),
+        }
+    }
+}
+
+/// Writes the payload, in CoRE Link Format. `root` is the client's alternate path, if it has one.
+///
+/// A threshold or a step that is not a finite number is left out.
+pub fn encode(root: Option<&AlternatePath>, links: &[Link]) -> String {
+    let mut out = String::new();
+    for link in links {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push('<');
+        match (root, link.path) {
+            (Some(root), Path::Root) => out.push_str(root.as_str()),
+            (Some(root), path) => put(&mut out, format_args!("{}{path}", root.as_str())),
+            (None, path) => put(&mut out, format_args!("{path}")),
+        }
+        out.push('>');
+        if let Some(version) = link.enabler_version {
+            put(&mut out, format_args!(";{ENABLER_VERSION}={version}"));
+        }
+        if let Some(version) = link.version {
+            put(&mut out, format_args!(";{VERSION}={version}"));
+        }
+        if let Some(dimension) = link.dimension {
+            put(&mut out, format_args!(";{DIMENSION}={dimension}"));
+        }
+        if let Some(id) = link.short_server_id {
+            put(&mut out, format_args!(";{SHORT_SERVER_ID}={id}"));
+        }
+        if let Some(uri) = &link.server_uri {
+            put(&mut out, format_args!(";{SERVER_URI}=\""));
+            for character in uri.chars() {
+                if matches!(character, '"' | '\\') {
+                    out.push('\\');
+                }
+                out.push(character);
+            }
+            out.push('"');
+        }
+        let set = &link.attributes;
+        put_number(&mut out, attributes::MIN_PERIOD, set.min_period);
+        put_number(&mut out, attributes::MAX_PERIOD, set.max_period);
+        put_number(&mut out, attributes::GREATER_THAN, set.greater_than);
+        put_number(&mut out, attributes::LESS_THAN, set.less_than);
+        put_number(&mut out, attributes::STEP, set.step);
+        let (min, max) = (set.min_evaluation_period, set.max_evaluation_period);
+        put_number(&mut out, attributes::MIN_EVALUATION_PERIOD, min);
+        put_number(&mut out, attributes::MAX_EVALUATION_PERIOD, max);
+    }
+    out
+}
+
+/// Reads the payload. `root` is as for [`encode`].
+///
+/// The links are in the payload's order. Those that are not of something of LwM2M under `root`
+/// are left out, and so are attributes with a name that is not known. The memory used is at most
+/// a fixed multiple of the payload's length, so limit that.
+pub fn decode(root: Option<&AlternatePath>, text: &str) -> Result<Vec<Link>, ParseLinksError> {
+    let prefix = root.map_or("", AlternatePath::as_str);
+    let mut found = Vec::new();
+    for link in links::parse(text)? {
+        let Some(path) = link.target.strip_prefix(prefix) else {
+            continue;
+        };
+        // Some of the specification's own examples end in a slash.
+        let path = match path {
+            "" if root.is_some() => "/",
+            "/" => path,
+            _ => path.strip_suffix('/').unwrap_or(path),
+        };
+        let Ok(path) = path.parse() else {
+            continue;
+        };
+        let version = |name| link.attribute(name).map(str::parse).transpose();
+        let id = |name| {
+            let id = number::<u32>(&link, name)?.map(u16::try_from).transpose();
+            id.map_err(|_| ParseLinksError::Attribute)
+        };
+        found.push(Link {
+            path,
+            enabler_version: version(ENABLER_VERSION)?,
+            version: version(VERSION)?,
+            dimension: id(DIMENSION)?,
+            short_server_id: id(SHORT_SERVER_ID)?,
+            server_uri: link.attribute(SERVER_URI).map(ToOwned::to_owned),
+            attributes: Attributes {
+                min_period: number(&link, attributes::MIN_PERIOD)?,
+                max_period: number(&link, attributes::MAX_PERIOD)?,
+                greater_than: number(&link, attributes::GREATER_THAN)?,
+                less_than: number(&link, attributes::LESS_THAN)?,
+                step: number(&link, attributes::STEP)?,
+                min_evaluation_period: number(&link, attributes::MIN_EVALUATION_PERIOD)?,
+                max_evaluation_period: number(&link, attributes::MAX_EVALUATION_PERIOD)?,
+            },
+        });
+    }
+    Ok(found)
+}
+
+fn put(out: &mut String, text: core::fmt::Arguments<'_>) {
+    // Writing to a `String` does not fail.
+    let _ = out.write_fmt(text);
+}
+
+fn put_number<T: Number>(out: &mut String, name: &str, value: Option<T>) {
+    if let Some(value) = value.filter(|value| value.is_valid()) {
+        put(out, format_args!(";{name}={value}"));
+    }
+}
+
+fn number<T: Number>(link: &links::Link<'_>, name: &str) -> Result<Option<T>, ParseLinksError> {
+    link.attribute(name)
+        .map(|value| T::read(value).ok_or(ParseLinksError::Attribute))
+        .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(links: &[Link]) -> Vec<Path> {
+        links.iter().map(|link| link.path).collect()
+    }
+
+    #[test]
+    fn a_resource_and_its_instances_are_read_and_written_the_same() {
+        // The example of LwM2M Core 1.1.1, section 6.3.2, without its spaces.
+        let text = "</3/0/7>;dim=2;pmin=10;pmax=60;gt=50;lt=42.2,</3/0/7/0>,</3/0/7/1>;lt=45";
+        let links = decode(None, text).unwrap();
+        let mut resource = Link::new(Path::Resource(3, 0, 7));
+        resource.dimension = Some(2);
+        resource.attributes = Attributes {
+            min_period: Some(10),
+            max_period: Some(60),
+            greater_than: Some(50.0),
+            less_than: Some(42.2),
+            ..Attributes::default()
+        };
+        let mut second = Link::new(Path::ResourceInstance(3, 0, 7, 1));
+        second.attributes.less_than = Some(45.0);
+        let first = Link::new(Path::ResourceInstance(3, 0, 7, 0));
+        assert_eq!(links, [resource, first, second]);
+        assert_eq!(encode(None, &links), text);
+    }
+
+    #[test]
+    fn the_examples_of_a_discover_are_read() {
+        let object = "</3>;pmin=10,</3/0>,</3/0/1>, </3/0/2>, </3/0/3>";
+        let links = decode(None, object).unwrap();
+        assert_eq!(links[0].attributes.min_period, Some(10));
+        assert_eq!(links.len(), 5);
+        let instance = "</3/0>;pmax=60, </3/0/1>, </3/0/6>;dim=2,</3/0/7>;dim=2;gt=50;lt=42.2";
+        let links = decode(None, instance).unwrap();
+        assert_eq!(links[0].attributes.max_period, Some(60));
+        assert_eq!(links[2].dimension, Some(2));
+        assert_eq!(links[3].attributes.less_than, Some(42.2));
+    }
+
+    #[test]
+    fn the_examples_of_a_bootstrap_discover_are_read() {
+        // From LwM2M Core 1.1.1, section 6.1.7.3, with their slashes at the end.
+        let text = "</>;lwm2m=1.1,</0/0>;ssid=101;uri=\"coaps://server_1.example.com\", </0/1/>, </1/0/>;ssid=101, </3/0>,</5>,</55>;ver=1.9,</55/0>";
+        let links = decode(None, text).unwrap();
+        let expected = [
+            Path::Root,
+            Path::Instance(0, 0),
+            Path::Instance(0, 1),
+            Path::Instance(1, 0),
+            Path::Instance(3, 0),
+            Path::Object(5),
+            Path::Object(55),
+            Path::Instance(55, 0),
+        ];
+        assert_eq!(paths(&links), expected);
+        assert_eq!(links[0].enabler_version, Some(Version(1, 1)));
+        assert_eq!(links[1].short_server_id, Some(101));
+        let uri = links[1].server_uri.as_deref();
+        assert_eq!(uri, Some("coaps://server_1.example.com"));
+        assert_eq!(links[6].version, Some(Version(1, 9)));
+        assert_eq!(decode(None, &encode(None, &links)).unwrap(), links);
+    }
+
+    #[test]
+    fn every_attribute_reads_back() {
+        let mut link = Link::new(Path::Resource(3, 0, 9));
+        link.attributes = Attributes {
+            min_period: Some(0),
+            max_period: Some(u32::MAX),
+            greater_than: Some(1e300),
+            less_than: Some(-0.5),
+            step: Some(1.0),
+            min_evaluation_period: Some(3),
+            max_evaluation_period: Some(4),
+        };
+        link.server_uri = Some("a\"b\\c,d;e>é".into());
+        let text = encode(None, core::slice::from_ref(&link));
+        assert_eq!(decode(None, &text).unwrap(), [link]);
+    }
+
+    #[test]
+    fn links_are_under_the_alternate_path() {
+        let root: AlternatePath = "/lwm2m".parse().unwrap();
+        let text = "</lwm2m>;lwm2m=1.1,</lwm2m/3>,</lwm2m/3/0>";
+        let links = decode(Some(&root), text).unwrap();
+        let expected = [Path::Root, Path::Object(3), Path::Instance(3, 0)];
+        assert_eq!(paths(&links), expected);
+        assert_eq!(encode(Some(&root), &links), text);
+        assert_eq!(decode(Some(&root), "</3/0>,</lwm2m2/3>"), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn what_is_not_of_lwm2m_is_left_out() {
+        let text = "</sensors>;pmin=x,</3/0/0/0/0>,</3/0//>,<>,</3/0>;obs;pmin=\"5\"";
+        let links = decode(None, text).unwrap();
+        assert_eq!(paths(&links), [Path::Instance(3, 0)]);
+        assert_eq!(links[0].attributes.min_period, Some(5));
+        assert_eq!(decode(None, ""), Ok(Vec::new()));
+        assert_eq!(encode(None, &[]), "");
+    }
+
+    #[test]
+    fn a_number_that_is_not_finite_is_not_written() {
+        let mut link = Link::new(Path::Resource(3, 0, 9));
+        link.attributes.greater_than = Some(f64::NAN);
+        link.attributes.step = Some(f64::INFINITY);
+        assert_eq!(encode(None, &[link]), "</3/0/9>");
+    }
+
+    #[test]
+    fn a_malformed_payload_is_an_error() {
+        use ParseLinksError::*;
+        for (text, error) in [
+            ("</3/0", Format),
+            ("</3/0>,", Format),
+            ("</3>;ver=1", Version),
+            ("</>;lwm2m=x", Version),
+            ("</3/0/7>;dim=65536", Attribute),
+            ("</3/0/7>;dim", Attribute),
+            ("</0/0>;ssid=x", Attribute),
+            ("</3/0/9>;pmin=-1", Attribute),
+            ("</3/0/9>;gt=inf", Attribute),
+        ] {
+            assert_eq!(decode(None, text), Err(error), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_payload_cut_or_changed_anywhere_never_panics() {
+        let text = "</0/0>;ssid=1;uri=\"coap://é\\\"\",</3/0/7/>;dim=2;gt=50.5";
+        for (at, character) in text.char_indices() {
+            let (before, after) = text.split_at(at);
+            let _ = decode(None, before);
+            for new in ["\"", "\\", "<", ">", ";", ",", "=", "/", "é"] {
+                let changed = [before, new, &after[character.len_utf8()..]].concat();
+                let _ = decode(None, &changed);
+            }
+        }
+    }
+}
