@@ -12,7 +12,7 @@ use lwm2m_core::{
     links::Version,
 };
 
-use crate::later::Request;
+use crate::{bootstrap::Change, later::Request};
 
 /// An object of the device: its instances, and what their resources do.
 ///
@@ -50,7 +50,8 @@ use crate::later::Request;
 /// Each operation gets the [`Request`] it is for, with which an object that has no answer yet can
 /// give it later.
 ///
-/// Security (0) and OSCORE (21) can be objects like any other, but no server gets to them.
+/// Security (0) and OSCORE (21) can be objects like any other, but no server gets to them. Only a
+/// bootstrap server does: see [`configure`](Self::configure).
 pub trait Object {
     /// What the object is. It has to be the same each time.
     fn definition(&self) -> Definition<'_>;
@@ -198,6 +199,22 @@ pub trait Object {
     fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
         Err(Error::NotAllowed)
     }
+
+    /// Whether the object can take all of these changes of a bootstrap server, by instance.
+    ///
+    /// It is asked at the end of a bootstrap, of an object that is
+    /// [`configurable`](Definition::configurable). When it says no, nothing of the whole
+    /// configuration is done, and the bootstrap server is told that it is not consistent.
+    ///
+    /// The values have the types that the definition says. Nothing else about them is checked: they
+    /// may be of any resource that has values, and mandatory ones may be missing. Limit how many
+    /// instances there can be.
+    fn accepts(&self, _changes: &BTreeMap<u16, Change>) -> bool {
+        false
+    }
+
+    /// Does what a bootstrap server wants, which [`accepts`](Self::accepts) has just said yes to.
+    fn configure(&mut self, _changes: BTreeMap<u16, Change>) {}
 }
 
 /// Values for the resources of an instance, by the resource's ID.
@@ -243,6 +260,10 @@ pub struct Definition<'a> {
     pub multiple: bool,
     /// The resources it has or may have. Leave out the optional ones it never has.
     pub resources: &'a [Resource],
+    /// Whether a bootstrap server can write and delete its instances, with
+    /// [`Object::configure`]. The instances of an object that is not are fixed: a Bootstrap-Write
+    /// to it is refused, and a Bootstrap-Delete of everything leaves it as it is.
+    pub configurable: bool,
 }
 
 /// A resource of a [`Definition`].
@@ -274,6 +295,8 @@ pub enum Operations {
     ReadWrite,
     /// Execute it.
     Execute,
+    /// Nothing. It has a value for the device itself, which only a bootstrap server writes.
+    Bootstrap,
 }
 
 impl<'a> Definition<'a> {
@@ -284,6 +307,7 @@ impl<'a> Definition<'a> {
             version: Version(1, 0),
             multiple: false,
             resources,
+            configurable: false,
         }
     }
 
@@ -296,6 +320,12 @@ impl<'a> Definition<'a> {
     /// The same, but that may have any instances.
     pub const fn multiple(mut self) -> Self {
         self.multiple = true;
+        self
+    }
+
+    /// The same, but that a bootstrap server can configure.
+    pub const fn configurable(mut self) -> Self {
+        self.configurable = true;
         self
     }
 }
@@ -319,6 +349,11 @@ impl Resource {
     /// An optional resource that can be executed.
     pub const fn execute(id: u16) -> Self {
         Self::new(id, Operations::Execute, None)
+    }
+
+    /// An optional resource with one value that only a bootstrap server can write.
+    pub const fn bootstrap(id: u16, value_type: ValueType) -> Self {
+        Self::new(id, Operations::Bootstrap, Some(value_type))
     }
 
     /// The same, but mandatory.
@@ -559,6 +594,12 @@ macro_rules! object_behind {
             }
             fn delete(&mut self, instance: u16, request: &mut Request) -> Result<(), Error> {
                 (**self).delete(instance, request)
+            }
+            fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {
+                (**self).accepts(changes)
+            }
+            fn configure(&mut self, changes: BTreeMap<u16, Change>) {
+                (**self).configure(changes);
             }
         }
     };

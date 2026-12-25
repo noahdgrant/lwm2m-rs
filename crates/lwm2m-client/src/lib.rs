@@ -1,7 +1,8 @@
 //! The LwM2M client: what runs on a device.
 //!
 //! [`Client`] registers with a server, keeps the registration alive, and answers the server's
-//! requests. What the device has is in its [`Objects`], each of which is an [`Object`].
+//! requests. What the device has is in its [`Objects`], each of which is an [`Object`]. Which
+//! servers there are can come from a bootstrap server: see [`bootstrap`].
 //!
 //! ```
 //! use core::time::Duration;
@@ -62,6 +63,8 @@
 
 extern crate alloc;
 
+mod attempts;
+pub mod bootstrap;
 mod client;
 mod dispatch;
 mod later;

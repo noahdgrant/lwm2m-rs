@@ -19,6 +19,7 @@ use lwm2m_core::{
 };
 
 use crate::{
+    attempts::Attempts,
     dispatch::{self, Asking, Dispatcher, Later, Outcome, Then},
     later::{Answer, Answered, Request, Ticket, TicketId},
     object::{Contents, Error, Objects},
@@ -317,10 +318,7 @@ pub struct Client<R> {
     wanted: Registration,
     state: State,
     pending: Option<Pending>,
-    /// Of the current sequence, from 1.
-    attempt: u32,
-    /// From 1.
-    sequence: u32,
+    attempts: Attempts,
     events: VecDeque<Event>,
     /// The datagrams that were still to be sent when the server disabled itself.
     last: VecDeque<Vec<u8>>,
@@ -363,8 +361,7 @@ impl<R: Random> Client<R> {
             wanted,
             state: State::Idle,
             pending: None,
-            attempt: 1,
-            sequence: 1,
+            attempts: Attempts::first(),
             events: VecDeque::new(),
             last: VecDeque::new(),
         };
@@ -378,8 +375,7 @@ impl<R: Random> Client<R> {
     /// When the connection to the server is a new one, call [`reconnected`](Self::reconnected).
     pub fn register(&mut self, now: Duration) {
         self.drop_pending();
-        self.attempt = 1;
-        self.sequence = 1;
+        self.attempts = Attempts::first();
         self.send_register(None, now);
     }
 
@@ -861,8 +857,7 @@ impl<R: Random> Client<R> {
     fn disabled(&mut self, timeout: Duration, now: Duration) {
         let until = now.saturating_add(timeout);
         self.waiting.clear();
-        self.attempt = 1;
-        self.sequence = 1;
+        self.attempts = Attempts::first();
         // Such as the acknowledgement of the server's answer to the De-register.
         while let Some(datagram) = self.transfers.poll_transmit(now) {
             self.last.push_back(datagram);
@@ -899,17 +894,7 @@ impl<R: Random> Client<R> {
             });
             return;
         }
-        let delay = if self.attempt < self.retry.count {
-            let doublings = 1u32.checked_shl(self.attempt - 1).unwrap_or(u32::MAX);
-            self.attempt += 1;
-            Some(self.retry.timer.saturating_mul(doublings))
-        } else if self.sequence < self.retry.sequence_count {
-            self.attempt = 1;
-            self.sequence += 1;
-            Some(self.retry.sequence_delay)
-        } else {
-            None
-        };
+        let delay = self.attempts.failed(&self.retry);
         let retry_at = delay.map(|delay| now.saturating_add(delay));
         self.state = retry_at.map_or(State::Idle, State::Retrying);
         let failed = Event::RegisterFailed { failure, retry_at };
@@ -1065,7 +1050,7 @@ fn due(accepted: &Pending, transmissions: Duration, now: Duration) -> Option<(Du
     Some((update_at, now.saturating_add(lifetime)))
 }
 
-fn new_transfers(params: blockwise::Params, random: &mut impl Random) -> Transfers {
+pub(crate) fn new_transfers(params: blockwise::Params, random: &mut impl Random) -> Transfers {
     let mut seed = [0; 4];
     random.fill(&mut seed);
     Transfers::new(params, u32::from_ne_bytes(seed))
@@ -1519,7 +1504,7 @@ mod tests {
         };
         let mut client = client_with(Register::new("dev", 300), config);
         client.register(START);
-        client.attempt = 40;
+        client.attempts.attempt = 40;
         let request = sent(&mut client, START);
         answer(&mut client, &request, ResponseType::Forbidden, START);
         assert_eq!(client.poll_timeout(), Some(Duration::MAX));

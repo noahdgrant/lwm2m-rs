@@ -1,0 +1,105 @@
+use alloc::collections::{BTreeMap, btree_map};
+use core::fmt;
+
+use lwm2m_core::path::Path;
+
+use crate::object::Values;
+
+/// What a bootstrap server does to an instance of an object.
+///
+/// Its `Debug` output says which resources there are, and not what they hold: that can be a key.
+#[derive(Clone, PartialEq)]
+pub enum Change {
+    /// It is not there any more.
+    Delete,
+    /// It has these values and no others, whether it was there or not.
+    Replace(Values),
+    /// It was there, and gets these values. Its other resources stay as they are.
+    Update(Values),
+}
+
+impl fmt::Debug for Change {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, values) = match self {
+            Self::Delete => return f.write_str("Delete"),
+            Self::Replace(values) => ("Replace", values),
+            Self::Update(values) => ("Update", values),
+        };
+        f.write_str(name)?;
+        f.debug_set().entries(values.keys()).finish()
+    }
+}
+
+/// What a bootstrap server changed, as a whole: it is the difference between the objects before
+/// and after.
+///
+/// It has the keys of the device, which its `Debug` output does not show.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Changes(BTreeMap<u16, BTreeMap<u16, Change>>);
+
+impl Changes {
+    /// Each instance that changed, in order, with what became of it.
+    pub fn iter(&self) -> impl Iterator<Item = (Path, &Change)> {
+        self.0.iter().flat_map(|(object, instances)| {
+            let instances = instances.iter();
+            instances.map(|(instance, change)| (Path::Instance(*object, *instance), change))
+        })
+    }
+
+    /// Whether nothing changed.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The changes of one object, by instance.
+    pub fn of(&self, object: u16) -> Option<&BTreeMap<u16, Change>> {
+        self.0.get(&object)
+    }
+
+    pub(super) fn get(&self, object: u16, instance: u16) -> Option<&Change> {
+        self.0.get(&object)?.get(&instance)
+    }
+
+    pub(super) fn objects(&self) -> btree_map::Iter<'_, u16, BTreeMap<u16, Change>> {
+        self.0.iter()
+    }
+
+    /// Deletes an instance. `there` is whether the object has it without these changes.
+    pub(super) fn delete(&mut self, object: u16, instance: u16, there: bool) {
+        if there {
+            self.set(object, instance, Change::Delete);
+        } else if let Some(instances) = self.0.get_mut(&object) {
+            instances.remove(&instance);
+            if instances.is_empty() {
+                self.0.remove(&object);
+            }
+        }
+    }
+
+    pub(super) fn replace(&mut self, object: u16, instance: u16, values: Values) {
+        self.set(object, instance, Change::Replace(values));
+    }
+
+    /// Writes to an instance, and makes it when it is not there. `there` is as for
+    /// [`delete`](Self::delete).
+    pub(super) fn update(&mut self, object: u16, instance: u16, values: Values, there: bool) {
+        match self.0.entry(object).or_default().entry(instance) {
+            btree_map::Entry::Occupied(mut entry) => match entry.get_mut() {
+                Change::Replace(held) | Change::Update(held) => held.extend(values),
+                deleted @ Change::Delete => *deleted = Change::Replace(values),
+            },
+            btree_map::Entry::Vacant(entry) => {
+                entry.insert(if there {
+                    Change::Update(values)
+                } else {
+                    Change::Replace(values)
+                });
+            }
+        }
+    }
+
+    fn set(&mut self, object: u16, instance: u16, change: Change) {
+        let instances = self.0.entry(object).or_default();
+        instances.insert(instance, change);
+    }
+}
