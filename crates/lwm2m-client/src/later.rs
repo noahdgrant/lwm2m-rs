@@ -91,7 +91,8 @@ impl<T> Request<T> {
     }
 
     /// Which server asks, as the instance of the Server object (1) that is about it:
-    /// [`Config::server_instance`](crate::Config::server_instance).
+    /// [`Config::server_instance`](crate::Config::server_instance). It is 65535, which no instance
+    /// is, when a [`Bootstrap`](crate::bootstrap::Bootstrap) asks.
     pub fn server(&self) -> u16 {
         self.server
     }

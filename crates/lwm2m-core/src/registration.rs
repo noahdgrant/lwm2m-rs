@@ -19,7 +19,7 @@ pub const REGISTER_PATH: &str = "rd";
 /// The longest a Uri-Query option may be (RFC 7252, section 5.10).
 const MAX_QUERY: usize = 255;
 
-const ENDPOINT: &str = "ep";
+pub(crate) const ENDPOINT: &str = "ep";
 const LIFETIME: &str = "lt";
 const VERSION: &str = "lwm2m";
 const BINDINGS: &str = "b";
@@ -89,8 +89,8 @@ pub struct Update {
     pub sms_number: Option<String>,
 }
 
-/// The parameters are not what they should be. Each variant but the last has the parameter's
-/// name in the query.
+/// The parameters are not what they should be. The name in a variant is the parameter's in the
+/// query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ParameterError {
@@ -103,6 +103,9 @@ pub enum ParameterError {
     Invalid(&'static str),
     /// The client's LwM2M version is not a [`ProtocolVersion`]. A server answers with 4.12.
     UnsupportedVersion,
+    /// The format a client prefers to be bootstrapped in is not one that it may be. A server
+    /// answers with 4.15.
+    UnsupportedFormat,
 }
 
 impl fmt::Display for ParameterError {
@@ -112,6 +115,7 @@ impl fmt::Display for ParameterError {
             Self::Repeated(name) => write!(f, "the parameter {name} is repeated"),
             Self::Invalid(name) => write!(f, "the parameter {name} is invalid"),
             Self::UnsupportedVersion => f.write_str("the LwM2M version is not supported"),
+            Self::UnsupportedFormat => f.write_str("the preferred format is not supported"),
         }
     }
 }
@@ -375,7 +379,11 @@ impl Update {
     }
 }
 
-fn add(request: &mut Packet, name: &'static str, value: &str) -> Result<(), ParameterError> {
+pub(crate) fn add(
+    request: &mut Packet,
+    name: &'static str,
+    value: &str,
+) -> Result<(), ParameterError> {
     let query = format!("{name}={value}");
     if value.is_empty() || query.len() > MAX_QUERY {
         return Err(ParameterError::Invalid(name));
@@ -399,7 +407,10 @@ fn occurrences<'a>(request: &'a Packet, name: &'static str) -> impl Iterator<Ite
 }
 
 /// The value of a parameter that has to have one.
-fn find<'a>(request: &'a Packet, name: &'static str) -> Result<Option<&'a str>, ParameterError> {
+pub(crate) fn find<'a>(
+    request: &'a Packet,
+    name: &'static str,
+) -> Result<Option<&'a str>, ParameterError> {
     let mut found = occurrences(request, name);
     let Some(rest) = found.next() else {
         return Ok(None);

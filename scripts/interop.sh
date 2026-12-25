@@ -34,6 +34,7 @@ fetch() {
   mv "$new" "$file"
 }
 
+fetch bsserver 972a955e063afe4c01c9579fb1a8f292eaf12b2794fd6b4870d78a149c6bcfb3
 fetch server 734b5b8487aa208847b676e7f543744998c6b6ab7bc154551220336d633b02da
 fetch client 7519d31d94ef053aa9ccd269a12169b4d46f17cd7ffcdf1af437137114a59443
 

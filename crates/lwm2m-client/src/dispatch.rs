@@ -23,13 +23,13 @@ use crate::{
 /// The objects no server gets to: Security and OSCORE.
 const HIDDEN_OBJECTS: [u16; 2] = [0, 21];
 
-const DEVICE: u16 = 3;
+pub(crate) const DEVICE: u16 = 3;
 
 /// The ID nothing may have.
-const RESERVED_ID: u16 = u16::MAX;
+pub(crate) const RESERVED_ID: u16 = u16::MAX;
 
 /// The Content-Format of CoRE Link Format.
-const LINK_FORMAT: u16 = 40;
+pub(crate) const LINK_FORMAT: u16 = 40;
 
 /// The formats a client need not support, and this one does (LwM2M Core 1.1, section 7.4).
 const OPTIONAL_FORMATS: [DataFormat; 4] = [
@@ -151,7 +151,7 @@ impl NoAnswer {
 
 /// Why a request is not done.
 #[derive(Debug, PartialEq)]
-enum Refusal {
+pub(crate) enum Refusal {
     Later(Later),
     Code(ResponseType),
 }
@@ -985,7 +985,7 @@ fn parse_arguments(payload: &[u8]) -> Option<Arguments> {
 }
 
 /// The IDs of an object's instances, each once and in order.
-fn instances(object: &dyn Object) -> Vec<u16> {
+pub(crate) fn instances(object: &dyn Object) -> Vec<u16> {
     let mut instances = object.instances();
     instances.sort_unstable();
     instances.dedup();
@@ -994,7 +994,10 @@ fn instances(object: &dyn Object) -> Vec<u16> {
 
 /// Puts the values of a payload together, by instance and resource, without those of resources
 /// the object does not have (LwM2M Core 1.1, section 6.3.3).
-fn gather(nodes: Vec<Node>, resources: &[Resource]) -> Result<BTreeMap<u16, Values>, Refusal> {
+pub(crate) fn gather(
+    nodes: Vec<Node>,
+    resources: &[Resource],
+) -> Result<BTreeMap<u16, Values>, Refusal> {
     let mut instances = BTreeMap::<u16, Values>::new();
     for node in nodes {
         let (instance, id, resource_instance) = match node.path {
@@ -1061,7 +1064,7 @@ fn check_object_links(values: &Values, objects: &mut dyn Objects) -> Result<(), 
 
 /// Refuses options that have to be understood, and are not (RFC 7252, sections 5.4.1 and
 /// 5.10.2).
-fn check_options(request: &Packet) -> Result<(), Refusal> {
+pub(crate) fn check_options(request: &Packet) -> Result<(), Refusal> {
     for (option, _) in request.options() {
         match CoapOption::from(*option) {
             CoapOption::ProxyUri | CoapOption::ProxyScheme => {
@@ -1081,7 +1084,7 @@ fn check_options(request: &Packet) -> Result<(), Refusal> {
 }
 
 /// The value of an option that is there at most once, and is a number of up to two bytes.
-fn number(request: &Packet, option: CoapOption) -> Result<Option<u16>, Refusal> {
+pub(crate) fn number(request: &Packet, option: CoapOption) -> Result<Option<u16>, Refusal> {
     let mut values = request.get_option(option).into_iter().flatten();
     match (values.next().map(Vec::as_slice), values.next()) {
         (None, _) => Ok(None),
@@ -1108,7 +1111,7 @@ pub(crate) fn response(code: ResponseType) -> Packet {
     response
 }
 
-fn content(format: u16, payload: Vec<u8>) -> Packet {
+pub(crate) fn content(format: u16, payload: Vec<u8>) -> Packet {
     let mut content = response(ResponseType::Content);
     let format = match format.to_be_bytes() {
         [0, 0] => Vec::new(),

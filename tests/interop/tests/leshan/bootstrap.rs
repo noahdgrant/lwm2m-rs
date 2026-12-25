@@ -1,0 +1,224 @@
+use lwm2m_client::{
+    bootstrap::Failure,
+    objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
+};
+use lwm2m_core::{
+    bootstrap::BootstrapRequest,
+    coap::{MessageClass, ResponseType},
+    data::DataFormat,
+    path::Path,
+    registration::{ProtocolVersion, Register},
+};
+use lwm2m_interop::{LeshanBootstrapServer, LeshanClient, LeshanServer, Network, soon};
+use lwm2m_server::{
+    Config as ServerConfig, Event as ServerEvent,
+    bootstrap::{Account, Config, Configuration, Event},
+};
+use lwm2m_tokio::{
+    AccountConnection, AccountConnector, Bootstrap, BootstrapError, BootstrapServer, Bootstrapped,
+    Client, Server, UdpPeer, UdpServer, default_bootstrap_config, default_client_config,
+};
+use serde_json::{Value, json};
+
+const NAME: &str = "my-device";
+
+type Objects = (Security, ServerObject, Device);
+
+fn objects() -> Objects {
+    let uri = format!("coap://127.0.0.1:{}", LeshanBootstrapServer::PORT);
+    let account = SecurityAccount::bootstrap(uri, Credentials::None);
+    (
+        Security::new(account),
+        // From an earlier bootstrap.
+        ServerObject::new(9, 60),
+        Device::default(),
+    )
+}
+
+/// Has Leshan configure the objects, with one attempt.
+async fn bootstrap(
+    objects: &mut Objects,
+    parameters: BootstrapRequest,
+    version: ProtocolVersion,
+) -> Result<Bootstrapped<AccountConnection>, BootstrapError> {
+    let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
+    let mut config = default_bootstrap_config();
+    config.version = version;
+    config.retry.count = 1;
+    config.retry.sequence_count = 1;
+    let bootstrap = Bootstrap::with_config(connector, parameters, config).unwrap();
+    soon("the bootstrap", bootstrap.run(objects)).await
+}
+
+/// What Leshan gives a client: a server without security, and one with a key that is not there.
+fn configuration(find_ids: bool) -> Value {
+    let server = |id, lifetime| json!({"shortId": id, "lifetime": lifetime, "notifIfDisabled": true, "binding": "U"});
+    json!({
+        "toDelete": ["/0", "/1"],
+        // It then asks for the instances with a Bootstrap-Discover, and picks others.
+        "autoIdForSecurityObject": find_ids,
+        "servers": {"0": server(123, 600), "1": server(124, 700)},
+        "security": {
+            "1": {
+                "uri": "coap://127.0.0.1:5683",
+                "bootstrapServer": false,
+                "serverId": 123,
+                "securityMode": "NO_SEC",
+                "publicKeyOrId": [],
+                "serverPublicKey": [],
+                "secretKey": [],
+            },
+            "2": {
+                "uri": "coaps://example.com:5684",
+                "bootstrapServer": false,
+                "serverId": 124,
+                "securityMode": "PSK",
+                "publicKeyOrId": b"me",
+                "serverPublicKey": [],
+                "secretKey": [1, 2, 255],
+            },
+        },
+    })
+}
+
+#[tokio::test]
+async fn our_client_is_configured_by_leshan_and_registers_with_leshan() {
+    let network = Network::new();
+    let mut leshan = LeshanBootstrapServer::start(&network).await;
+    let mut server = LeshanServer::start(&network).await;
+    leshan.configure(NAME, &configuration(true)).await;
+
+    let mut objects = objects();
+    let parameters = BootstrapRequest::new(NAME);
+    let done = bootstrap(&mut objects, parameters, ProtocolVersion::V1_1).await;
+    let done = done.unwrap();
+    tokio::spawn(done.answer.send());
+    leshan.session_event("finished", NAME).await;
+
+    let account = &done.servers[0];
+    let mut config = default_client_config();
+    config.server_instance = account.server_instance;
+    let (client, driver) = Client::with_config(
+        AccountConnector::new(&objects.0.accounts[&account.security_instance]).unwrap(),
+        Register::new(NAME, 600),
+        objects,
+        config,
+    )
+    .unwrap();
+    tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    server.event("REGISTRATION", NAME).await;
+    let path = format!("/api/clients/{NAME}");
+    let (_, registration) = server.request("GET", &path, None).await;
+    assert_eq!(registration["lifetime"], 600);
+}
+
+#[tokio::test]
+async fn our_client_is_configured_by_leshan_in_each_format() {
+    use ProtocolVersion::{V1_0, V1_1};
+
+    let network = Network::new();
+    let mut leshan = LeshanBootstrapServer::start(&network).await;
+    leshan.configure(NAME, &configuration(false)).await;
+    for (version, format) in [
+        (V1_0, None),
+        (V1_1, None),
+        (V1_1, Some(DataFormat::Tlv)),
+        (V1_1, Some(DataFormat::SenmlJson)),
+        (V1_1, Some(DataFormat::SenmlCbor)),
+    ] {
+        let mut objects = objects();
+        let factory = objects.0.accounts[&0].clone();
+        let mut parameters = BootstrapRequest::new(NAME);
+        parameters.preferred_format = format;
+        let done = bootstrap(&mut objects, parameters, version).await.unwrap();
+        tokio::spawn(done.answer.send());
+        leshan.session_event("finished", NAME).await;
+
+        let ids: Vec<_> = (done.servers.iter())
+            .map(|server| {
+                let instances = (server.security_instance, server.server_instance);
+                (server.short_server_id, instances)
+            })
+            .collect();
+        assert_eq!(ids, [(123, (1, 0)), (124, (2, 1))], "{version} {format:?}");
+        assert_eq!(objects.0.accounts.len(), 3);
+        assert_eq!(objects.0.accounts[&0], factory);
+        assert_eq!(objects.0.accounts[&1].uri, "coap://127.0.0.1:5683");
+        assert_eq!(objects.0.accounts[&1].credentials, Credentials::None);
+        let key = Credentials::PreSharedKey {
+            identity: b"me".to_vec(),
+            key: vec![1, 2, 255],
+        };
+        assert_eq!(objects.0.accounts[&2].credentials, key);
+        assert_eq!(objects.1.accounts[&0].lifetime, 600);
+        assert_eq!(objects.1.accounts[&1].lifetime, 700);
+    }
+}
+
+#[tokio::test]
+async fn our_client_keeps_what_it_has_when_leshan_does_not_know_it() {
+    let network = Network::new();
+    let mut leshan = LeshanBootstrapServer::start(&network).await;
+    let mut objects = objects();
+    let before = (objects.0.clone(), objects.1.clone());
+    let parameters = BootstrapRequest::new("stranger");
+    let result = bootstrap(&mut objects, parameters, ProtocolVersion::V1_1).await;
+    let refused = Failure::Refused(MessageClass::Response(ResponseType::BadRequest));
+    assert_eq!(result.unwrap_err(), BootstrapError::Failed(refused));
+    leshan.session_event("failed", "stranger").await;
+    assert_eq!((objects.0, objects.1), before);
+}
+
+#[tokio::test]
+async fn leshans_client_is_configured_by_us_and_registers_with_us() {
+    let network = Network::new();
+    let transport = UdpServer::bind("127.0.0.1:5683").await.unwrap();
+    let (server, driver) = Server::new(transport, ServerConfig::default());
+    let mut registrations = server.events().unwrap();
+    tokio::spawn(driver.run());
+
+    let transport = UdpServer::bind("127.0.0.1:5783").await.unwrap();
+    let provider = |_: &UdpPeer, request: &BootstrapRequest| {
+        let mut account = Account::new(123, "coap://127.0.0.1:5683", Credentials::None);
+        account.lifetime = 600;
+        let configuration = Configuration::new()
+            .delete(Path::Object(0))
+            .delete(Path::Object(1))
+            // It has none.
+            .delete(Path::Instance(0, 99))
+            .server(&account);
+        // What it gets when the configuration does not say.
+        assert_eq!(request.preferred_format, Some(DataFormat::SenmlCbor));
+        Ok(match request.endpoint.as_deref() {
+            Some("json") => configuration.with_format(DataFormat::SenmlJson),
+            Some("tlv") => configuration.with_format(DataFormat::Tlv),
+            _ => configuration,
+        })
+    };
+    let bootstrap_server = BootstrapServer::new(transport, Config::default(), provider);
+    let mut events = bootstrap_server.events();
+    tokio::spawn(bootstrap_server.run());
+
+    for name in [NAME, "json", "tlv"] {
+        let _leshan = LeshanClient::start(&network, "coap://127.0.0.1:5783", name, &["-b"]);
+        let mut next = async || soon("the bootstrap", events.recv()).await.unwrap();
+        let expected = Some(name.to_owned());
+        match next().await {
+            Event::Started { endpoint, .. } => assert_eq!(endpoint, expected),
+            other => panic!("{other:?}"),
+        }
+        match next().await {
+            Event::Finished { endpoint, .. } => assert_eq!(endpoint, expected),
+            other => panic!("{other:?}"),
+        }
+        match soon("a registration", registrations.recv()).await.unwrap() {
+            ServerEvent::Registered { id, .. } => {
+                let device = server.by_id(id).await.unwrap().unwrap();
+                assert_eq!(device.endpoint, name);
+                assert_eq!(device.parameters.lifetime, 600);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

@@ -1,0 +1,967 @@
+use alloc::{boxed::Box, collections::BTreeMap, format, string::ToString, vec};
+
+use lwm2m_core::{
+    coap::option_value::OptionValueU16,
+    data::{DataFormat, Node, Value, ValueType},
+};
+
+use super::*;
+use crate::{
+    Contents, Definition, Error, Object, Request, Resource, Values,
+    objects::{Account, Credentials, Device, Security, SecurityAccount, Server},
+};
+
+const START: Duration = Duration::from_secs(1000);
+const URI: &str = "coaps://server.example.com";
+const BOOTSTRAP_URI: &str = "coap://bootstrap.example.com";
+
+/// What the bootstrap server puts in an instance of each object for a server with this ID.
+fn security(instance: u16, id: i64) -> Vec<Node> {
+    let of = |resource, value| Node::new(Path::Resource(0, instance, resource), value);
+    vec![
+        of(0, URI.into()),
+        of(1, false.into()),
+        of(2, 0.into()),
+        of(3, Value::Opaque(b"me".to_vec())),
+        of(4, Value::Opaque(Vec::new())),
+        of(5, Value::Opaque(b"SECRET".to_vec())),
+        of(10, id.into()),
+    ]
+}
+
+fn server(instance: u16, id: i64) -> Vec<Node> {
+    let of = |resource, value| Node::new(Path::Resource(1, instance, resource), value);
+    vec![
+        of(0, id.into()),
+        of(1, 600.into()),
+        of(6, true.into()),
+        of(7, "U".into()),
+    ]
+}
+
+/// A Temperature, which nobody can configure.
+struct Sensor;
+
+const SENSOR: Definition<'static> =
+    Definition::new(3303, &[Resource::read(5700, ValueType::Float).mandatory()]);
+
+impl Object for Sensor {
+    fn definition(&self) -> Definition<'_> {
+        SENSOR
+    }
+
+    fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+        Ok(21.5.into())
+    }
+}
+
+/// Access Control, which keeps what it is given.
+#[derive(Default)]
+struct AccessControl(BTreeMap<u16, Values>);
+
+const ACCESS_CONTROL: Definition<'static> = Definition::new(
+    2,
+    &[
+        Resource::read(0, ValueType::Integer).mandatory(),
+        Resource::read(1, ValueType::Integer).mandatory(),
+        Resource::read_write(2, ValueType::Integer).multiple(),
+        Resource::read_write(3, ValueType::Integer).mandatory(),
+    ],
+)
+.multiple()
+.configurable();
+
+impl Object for AccessControl {
+    fn definition(&self) -> Definition<'_> {
+        ACCESS_CONTROL
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        self.0.keys().copied().collect()
+    }
+
+    fn has(&self, instance: u16, resource: u16) -> bool {
+        self.0[&instance].contains_key(&resource)
+    }
+
+    fn read(
+        &mut self,
+        instance: u16,
+        resource: u16,
+        _: &mut Request<Contents>,
+    ) -> Result<Contents, Error> {
+        Ok(self.0[&instance][&resource].clone())
+    }
+
+    fn accepts(&self, _: &BTreeMap<u16, Change>) -> bool {
+        true
+    }
+
+    fn configure(&mut self, changes: BTreeMap<u16, Change>) {
+        for (instance, change) in changes {
+            match change {
+                Change::Delete => drop(self.0.remove(&instance)),
+                Change::Replace(values) => drop(self.0.insert(instance, values)),
+                Change::Update(values) => self.0.get_mut(&instance).unwrap().extend(values),
+            }
+        }
+    }
+}
+
+/// A Device object whose UTC offset can be configured.
+#[derive(Default)]
+struct Clock {
+    changes: Vec<Change>,
+}
+
+const CLOCK: Definition<'static> =
+    Definition::new(3, &[Resource::read_write(14, ValueType::String)]).configurable();
+
+impl Object for Clock {
+    fn definition(&self) -> Definition<'_> {
+        CLOCK
+    }
+
+    fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+        Ok("+00:00".into())
+    }
+
+    fn accepts(&self, _: &BTreeMap<u16, Change>) -> bool {
+        true
+    }
+
+    fn configure(&mut self, changes: BTreeMap<u16, Change>) {
+        self.changes.extend(changes.into_values());
+    }
+}
+
+type Closure = fn(&mut [u8]);
+
+/// A device that bootstraps, with the bootstrap server's side of its connection.
+struct Setup {
+    bootstrap: Bootstrap<Closure>,
+    security: Security,
+    server: Server,
+    access: Option<AccessControl>,
+    clock: Option<Clock>,
+    now: Duration,
+    next_id: u16,
+}
+
+impl Setup {
+    /// A device from the factory, with the account of the bootstrap server as instance 0.
+    fn new() -> Self {
+        let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+        Self::with(Config::default(), account)
+    }
+
+    fn with(config: Config, account: SecurityAccount) -> Self {
+        let mut parameters = BootstrapRequest::new("dev");
+        parameters.preferred_format = Some(DataFormat::SenmlCbor);
+        let random: Closure = |bytes| bytes.fill(4);
+        Self {
+            bootstrap: Bootstrap::new(parameters, config, random).unwrap(),
+            security: Security::new(account),
+            server: Server::default(),
+            access: None,
+            clock: None,
+            now: START,
+            next_id: 100,
+        }
+    }
+
+    /// One that the bootstrap server has begun to configure.
+    fn started() -> Self {
+        Self::new().accepted()
+    }
+
+    fn accepted(mut self) -> Self {
+        self.start().unwrap();
+        let request = self.sent();
+        self.receive(&reply(&request, ResponseType::Changed));
+        assert_eq!(self.bootstrap.poll_event(), Some(Event::Started));
+        self
+    }
+
+    fn call<T>(
+        &mut self,
+        action: impl FnOnce(&mut Bootstrap<Closure>, &mut dyn Objects, Duration) -> T,
+    ) -> T {
+        let mut objects: Vec<Box<dyn Object + '_>> = vec![
+            Box::new(&mut self.security),
+            Box::new(&mut self.server),
+            Box::new(Sensor),
+        ];
+        match &mut self.clock {
+            Some(clock) => objects.push(Box::new(clock)),
+            None => objects.push(Box::new(Device::default())),
+        }
+        if let Some(access) = &mut self.access {
+            objects.push(Box::new(access));
+        }
+        action(&mut self.bootstrap, &mut objects, self.now)
+    }
+
+    fn start(&mut self) -> Result<(), NoAccount> {
+        self.call(|bootstrap, objects, now| bootstrap.start(objects, now))
+    }
+
+    fn receive(&mut self, packet: &Packet) {
+        let datagram = packet.to_bytes().unwrap();
+        self.call(|bootstrap, objects, now| bootstrap.receive(&datagram, objects, now));
+    }
+
+    /// Does what is due at this time.
+    fn at(&mut self, now: Duration) {
+        self.now = now;
+        self.call(|bootstrap, objects, now| bootstrap.handle_timeout(objects, now));
+    }
+
+    fn sent(&mut self) -> Packet {
+        let datagram = self.bootstrap.poll_transmit(self.now).unwrap();
+        Packet::from_bytes(&datagram).unwrap()
+    }
+
+    /// The answer to a request of the bootstrap server.
+    fn ask(&mut self, mut request: Packet) -> Packet {
+        self.next_id += 1;
+        request.header.message_id = self.next_id;
+        request.set_token(self.next_id.to_be_bytes().to_vec());
+        self.receive(&request);
+        let answer = self.sent();
+        assert_eq!(answer.get_token(), request.get_token());
+        answer
+    }
+
+    fn write(&mut self, path: &str, nodes: &[Node]) -> ResponseType {
+        self.write_in(DataFormat::SenmlCbor, path, nodes)
+    }
+
+    fn write_in(&mut self, format: DataFormat, path: &str, nodes: &[Node]) -> ResponseType {
+        let payload = format.encode(path.parse().unwrap(), None, nodes).unwrap();
+        let mut request = request(RequestType::Put, path);
+        let format = OptionValueU16(format.content_format());
+        request.add_option_as(CoapOption::ContentFormat, format);
+        request.payload = payload;
+        code(&self.ask(request))
+    }
+
+    fn delete(&mut self, path: &str) -> ResponseType {
+        code(&self.ask(request(RequestType::Delete, path)))
+    }
+
+    fn get(&mut self, path: &str, accept: u16) -> Packet {
+        let mut request = request(RequestType::Get, path);
+        request.add_option_as(CoapOption::Accept, OptionValueU16(accept));
+        self.ask(request)
+    }
+
+    fn discover(&mut self, path: &str) -> String {
+        let answer = self.get(path, 40);
+        assert_eq!(code(&answer), ResponseType::Content);
+        String::from_utf8(answer.payload).unwrap()
+    }
+
+    fn finish(&mut self) -> ResponseType {
+        code(&self.ask(request(RequestType::Post, "/bs")))
+    }
+
+    fn event(&mut self) -> Event {
+        self.bootstrap.poll_event().unwrap()
+    }
+
+    /// Has the bootstrap server write the accounts of a server, each as this instance.
+    fn write_server(&mut self, instance: u16, id: i64) {
+        for (path, nodes) in [
+            (format!("/0/{instance}"), security(instance, id)),
+            (format!("/1/{instance}"), server(instance, id)),
+        ] {
+            assert_eq!(self.write(&path, &nodes), ResponseType::Changed);
+        }
+    }
+
+    fn refused_as(&mut self, inconsistency: Inconsistency) {
+        assert_eq!(self.finish(), ResponseType::NotAcceptable);
+        assert_eq!(self.event(), Event::Inconsistent(inconsistency));
+    }
+}
+
+fn request(method: RequestType, path: &str) -> Packet {
+    let mut request = Packet::new();
+    request.header.set_type(MessageType::Confirmable);
+    request.header.code = MessageClass::Request(method);
+    for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+        request.add_option(CoapOption::UriPath, segment.into());
+    }
+    request
+}
+
+fn reply(request: &Packet, code: ResponseType) -> Packet {
+    let mut reply = dispatch::response(code);
+    reply.header.set_type(MessageType::Acknowledgement);
+    reply.header.message_id = request.header.message_id;
+    reply.set_token(request.get_token().to_vec());
+    reply
+}
+
+fn code(answer: &Packet) -> ResponseType {
+    match answer.header.code {
+        MessageClass::Response(code) => code,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn queries(request: &Packet) -> Vec<&str> {
+    let options = request.get_option(CoapOption::UriQuery).into_iter();
+    let options = options.flatten();
+    options
+        .map(|query| core::str::from_utf8(query).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_device_from_the_factory_gets_a_server_to_register_with() {
+    let mut setup = Setup::new();
+    setup.start().unwrap();
+    let request = setup.sent();
+    assert_eq!(
+        request.header.code,
+        MessageClass::Request(RequestType::Post)
+    );
+    let path = request.get_option(CoapOption::UriPath).unwrap();
+    assert_eq!(path.iter().flatten().copied().collect::<Vec<_>>(), b"bs");
+    assert_eq!(queries(&request), ["ep=dev", "pct=112"]);
+
+    setup.receive(&reply(&request, ResponseType::Changed));
+    assert_eq!(setup.event(), Event::Started);
+    assert_eq!(setup.delete("/"), ResponseType::Deleted);
+    setup.write_server(1, 101);
+    // The objects have nothing of it until it is over.
+    assert_eq!(setup.security.accounts.len(), 1);
+    assert_eq!(setup.server, Server::default());
+    assert_eq!(setup.finish(), ResponseType::Changed);
+
+    let expected = ServerAccount {
+        short_server_id: 101,
+        uri: URI.to_string(),
+        security_instance: 1,
+        server_instance: 1,
+    };
+    match setup.event() {
+        Event::Finished {
+            changes,
+            servers,
+            account_timeout: None,
+        } => {
+            assert_eq!(servers, core::slice::from_ref(&expected));
+            let paths: Vec<_> = changes.iter().map(|(path, _)| path.to_string()).collect();
+            assert_eq!(paths, ["/0/1", "/1/1"]);
+            assert!(matches!(changes.of(1).unwrap()[&1], Change::Replace(_)));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(setup.call(|_, objects, _| servers(objects)), [expected]);
+    let credentials = Credentials::PreSharedKey {
+        identity: b"me".to_vec(),
+        key: b"SECRET".to_vec(),
+    };
+    let account = SecurityAccount::server(101, URI, credentials);
+    assert_eq!(setup.security.accounts[&1], account);
+    assert!(setup.security.accounts[&0].is_bootstrap);
+    assert_eq!(setup.server.accounts[&1], Account::new(101, 600));
+    assert!(!setup.bootstrap.is_active());
+}
+
+#[test]
+fn the_rights_of_the_bootstrap_server_begin_with_its_answer_and_end_with_the_session() {
+    let mut setup = Setup::new();
+    // Before the device asks for it.
+    assert_eq!(setup.delete("/"), ResponseType::Unauthorized);
+
+    setup.start().unwrap();
+    let asked = setup.sent();
+    let mut early = request(RequestType::Delete, "/");
+    early.header.message_id = 7;
+    setup.receive(&early);
+    assert_eq!(setup.bootstrap.poll_transmit(setup.now), None);
+    setup.receive(&reply(&asked, ResponseType::Changed));
+    // It overtook the answer, and is sent again.
+    setup.receive(&early);
+    assert_eq!(code(&setup.sent()), ResponseType::Deleted);
+
+    setup.write_server(1, 101);
+    let mut finish = request(RequestType::Post, "/bs");
+    finish.header.message_id = 9;
+    setup.receive(&finish);
+    let answer = setup.sent();
+    assert_eq!(code(&answer), ResponseType::Changed);
+    // The answer was lost.
+    setup.receive(&finish);
+    assert_eq!(setup.sent(), answer);
+
+    assert_eq!(setup.write("/1/1/1", &[]), ResponseType::Unauthorized);
+    assert_eq!(setup.finish(), ResponseType::Unauthorized);
+    assert_eq!(setup.server.accounts[&1].lifetime, 600);
+}
+
+#[test]
+fn a_session_that_ends_half_way_changes_nothing_and_is_tried_again() {
+    let mut setup = Setup::started();
+    let before = setup.security.clone();
+    setup.write_server(0, 101);
+    let lifetime = Config::default().transfers.exchange.exchange_lifetime();
+    setup.now += Duration::from_secs(100);
+    // The time counts from the last request.
+    assert_eq!(setup.delete("/1"), ResponseType::Deleted);
+    let end = setup.now + lifetime;
+    setup.at(end - Duration::from_millis(1));
+    assert_eq!(setup.bootstrap.poll_event(), None);
+    assert_eq!(setup.bootstrap.poll_timeout(), Some(end));
+    setup.at(end);
+    let retry_at = end + Duration::from_secs(60);
+    let failed = Event::Failed {
+        failure: Failure::Unfinished,
+        retry_at: Some(retry_at),
+    };
+    assert_eq!(setup.event(), failed);
+    assert_eq!(setup.finish(), ResponseType::Unauthorized);
+    assert_eq!(setup.security, before);
+    assert_eq!(setup.server, Server::default());
+
+    setup.at(retry_at);
+    let request = setup.sent();
+    setup.receive(&reply(&request, ResponseType::Changed));
+    assert_eq!(setup.event(), Event::Started);
+    // Nothing is left of the session before.
+    setup.refused_as(Inconsistency::NoServer);
+}
+
+#[test]
+fn a_bootstrap_waits_for_the_hold_off_time() {
+    let mut account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    account.hold_off = Some(20);
+    let mut setup = Setup::with(Config::default(), account);
+    setup.start().unwrap();
+    assert!(setup.bootstrap.is_active());
+    assert_eq!(setup.bootstrap.poll_transmit(START), None);
+    let at = START + Duration::from_secs(20);
+    assert_eq!(setup.bootstrap.poll_timeout(), Some(at));
+    setup.at(at);
+    assert_eq!(queries(&setup.sent())[0], "ep=dev");
+}
+
+#[test]
+fn a_device_with_no_account_of_a_bootstrap_server_cannot_bootstrap() {
+    let mut setup = Setup::new();
+    setup.security.accounts.clear();
+    assert_eq!(setup.start(), Err(NoAccount));
+    assert!(!setup.bootstrap.is_active());
+    let bootstrap = &mut setup.bootstrap;
+    assert_eq!(bootstrap.start(&mut (Sensor,), START), Err(NoAccount));
+}
+
+#[test]
+fn a_request_that_fails_is_tried_again_as_often_as_the_configuration_says() {
+    let mut config = Config::default();
+    config.retry.count = 2;
+    let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    let mut setup = Setup::with(config, account);
+    setup.start().unwrap();
+    let request = setup.sent();
+    let refusal = ResponseType::UnsupportedContentFormat;
+    setup.receive(&reply(&request, refusal));
+    let failure = Failure::Refused(MessageClass::Response(refusal));
+    let retry_at = START + Duration::from_secs(60);
+    let retry = |failure, retry_at| Event::Failed { failure, retry_at };
+    assert_eq!(setup.event(), retry(failure, Some(retry_at)));
+
+    setup.at(retry_at);
+    // The format it preferred was the reason.
+    assert_eq!(queries(&setup.sent()), ["ep=dev"]);
+    while let Some(at) = setup.bootstrap.poll_timeout() {
+        setup.at(at);
+        while setup.bootstrap.poll_transmit(at).is_some() {}
+    }
+    assert_eq!(setup.event(), retry(Failure::TimedOut, None));
+    assert!(!setup.bootstrap.is_active());
+
+    // The device has not given up for ever.
+    setup.start().unwrap();
+    let request = setup.sent();
+    let mut reset = Packet::new();
+    reset.header.set_type(MessageType::Reset);
+    reset.header.code = MessageClass::Empty;
+    reset.header.message_id = request.header.message_id;
+    setup.receive(&reset);
+    let at = Some(setup.now + Duration::from_secs(60));
+    assert_eq!(setup.event(), retry(Failure::Reset, at));
+}
+
+#[test]
+fn a_server_that_acknowledges_the_request_and_never_answers_is_given_up_on() {
+    let mut setup = Setup::new();
+    setup.start().unwrap();
+    let request = setup.sent();
+    let mut acknowledgement = Packet::new();
+    acknowledgement
+        .header
+        .set_type(MessageType::Acknowledgement);
+    acknowledgement.header.code = MessageClass::Empty;
+    acknowledgement.header.message_id = request.header.message_id;
+    setup.receive(&acknowledgement);
+    let at = START + Duration::from_secs(93);
+    assert_eq!(setup.bootstrap.poll_timeout(), Some(at));
+    setup.at(at);
+    let retry_at = Some(at + Duration::from_secs(60));
+    let failure = Failure::TimedOut;
+    assert_eq!(setup.event(), Event::Failed { failure, retry_at });
+}
+
+#[test]
+fn a_new_connection_repeats_the_request_and_ends_a_session() {
+    let mut setup = Setup::new();
+    setup.start().unwrap();
+    setup.sent();
+    setup.bootstrap.reconnected(START);
+    let request = setup.sent();
+    setup.receive(&reply(&request, ResponseType::Changed));
+    assert_eq!(setup.event(), Event::Started);
+    let retry_at = Some(START + Duration::from_secs(60));
+    let failure = Failure::Disconnected;
+    setup.bootstrap.reconnected(START);
+    assert_eq!(setup.event(), Event::Failed { failure, retry_at });
+    assert_eq!(setup.finish(), ResponseType::Unauthorized);
+
+    let mut setup = Setup::new();
+    setup.start().unwrap();
+    setup.bootstrap.disconnected(START);
+    assert_eq!(setup.event(), Event::Failed { failure, retry_at });
+}
+
+#[test]
+fn deleting_everything_leaves_the_bootstrap_account_and_what_is_fixed() {
+    let mut setup = Setup::new();
+    let other = SecurityAccount::server(5, URI, Credentials::None);
+    setup.security.accounts.insert(3, other);
+    setup.server = Server::new(5, 60);
+    setup.access = Some(AccessControl::default());
+    let mut setup = setup.accepted();
+    assert_eq!(
+        setup.discover("/"),
+        "</>;lwm2m=1.1,</0>;ver=1.1,</0/0>,</0/3>;ssid=5;uri=\"coaps://server.example.com\",\
+         </1>;ver=1.1,</1/0>;ssid=5,</2>,</3>;ver=1.1,</3/0>,</3303/0>"
+    );
+    assert_eq!(setup.delete("/"), ResponseType::Deleted);
+    assert_eq!(
+        setup.discover("/"),
+        "</>;lwm2m=1.1,</0>;ver=1.1,</0/0>,</1>;ver=1.1,</2>,</3>;ver=1.1,</3/0>,</3303/0>"
+    );
+    setup.write_server(9, 9);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    let left: Vec<_> = setup.security.accounts.keys().copied().collect();
+    assert_eq!(left, [0, 9]);
+    assert!(setup.server.accounts.keys().eq([&9]));
+}
+
+#[test]
+fn a_delete_of_one_thing_is_refused_when_it_cannot_be_done() {
+    let mut setup = Setup::started();
+    for path in ["/0/0", "/3", "/3/0", "/3303", "/1/0", "/77", "/1/0/1", "/x"] {
+        assert_eq!(setup.delete(path), ResponseType::BadRequest, "{path}");
+    }
+    // Everything of an object that has nothing.
+    assert_eq!(setup.delete("/1"), ResponseType::Deleted);
+    assert_eq!(setup.delete("/0"), ResponseType::Deleted);
+    // What the session itself wrote.
+    setup.write_server(1, 101);
+    assert_eq!(setup.delete("/1/1"), ResponseType::Deleted);
+    assert_eq!(setup.delete("/1/1"), ResponseType::BadRequest);
+    assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+    setup.refused_as(Inconsistency::NoServer);
+}
+
+#[test]
+fn no_delete_reaches_a_device_object_that_can_be_configured() {
+    let mut setup = Setup::new();
+    setup.clock = Some(Clock::default());
+    let mut setup = setup.accepted();
+    assert_eq!(setup.delete("/"), ResponseType::Deleted);
+    assert_eq!(setup.delete("/3"), ResponseType::Deleted);
+    assert_eq!(setup.delete("/3/0"), ResponseType::BadRequest);
+    assert!(setup.discover("/3").contains("</3/0>"));
+
+    let offset = Node::new(Path::Resource(3, 0, 14), "+01:00".into());
+    assert_eq!(setup.write("/3/0/14", &[offset]), ResponseType::Changed);
+    assert_eq!(setup.delete("/"), ResponseType::Deleted);
+    setup.write_server(1, 101);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    let written = Values::from([(14, "+01:00".into())]);
+    assert_eq!(setup.clock.unwrap().changes, [Change::Update(written)]);
+}
+
+#[test]
+fn the_server_object_of_a_deleted_account_goes_with_it() {
+    let mut setup = Setup::new();
+    for id in [5, 6] {
+        let account = SecurityAccount::server(id, URI, Credentials::None);
+        setup.security.accounts.insert(id, account);
+        setup.server.accounts.insert(id + 10, Account::new(id, 60));
+    }
+    let mut setup = setup.accepted();
+    assert_eq!(setup.delete("/0/5"), ResponseType::Deleted);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    assert!(setup.server.accounts.keys().eq([&16]));
+}
+
+#[test]
+fn a_resource_is_written_where_it_is_and_where_it_is_not() {
+    let mut setup = Setup::new();
+    let account = SecurityAccount::server(5, URI, Credentials::None);
+    setup.security.accounts.insert(1, account);
+    setup.server = Server::new(5, 60);
+    setup.server.accounts.get_mut(&0).unwrap().disable_timeout = Some(9);
+    let mut setup = setup.accepted();
+    let lifetime = Path::Resource(1, 0, 1);
+    let text = DataFormat::Text;
+    let write = [Node::new(lifetime, 86400.into())];
+    assert_eq!(
+        setup.write_in(text, "/1/0/1", &write),
+        ResponseType::Changed
+    );
+    // One that a server can only read.
+    for path in ["/1/0/0", "/0/1/10"] {
+        let node = Node::new(path.parse().unwrap(), 7.into());
+        let written = setup.write_in(text, path, &[node]);
+        assert_eq!(written, ResponseType::Changed, "{path}");
+    }
+    // And of an instance that is not there yet, one by one.
+    for node in [security(2, 8), server(2, 8)].concat() {
+        let path = node.path.to_string();
+        let tlv = DataFormat::Tlv;
+        assert_eq!(setup.write_in(tlv, &path, &[node]), ResponseType::Changed);
+    }
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    let mut expected = Account::new(7, 86400);
+    expected.disable_timeout = Some(9);
+    assert_eq!(setup.server.accounts[&0], expected);
+    assert_eq!(setup.security.accounts[&1].short_server_id, Some(7));
+    assert_eq!(setup.server.accounts[&2], Account::new(8, 600));
+    let Event::Finished { changes, .. } = setup.event() else {
+        panic!("it is finished")
+    };
+    assert!(matches!(changes.of(1).unwrap()[&0], Change::Update(_)));
+    assert!(matches!(changes.of(1).unwrap()[&2], Change::Replace(_)));
+}
+
+#[test]
+fn several_instances_are_written_at_once_and_each_is_replaced() {
+    let mut setup = Setup::new();
+    setup.server = Server::new(5, 60);
+    setup.server.accounts.get_mut(&0).unwrap().disable_timeout = Some(9);
+    let mut setup = setup.accepted();
+    for format in [
+        DataFormat::Tlv,
+        DataFormat::SenmlJson,
+        DataFormat::SenmlCbor,
+    ] {
+        let mut nodes = [server(0, 101), server(1, 102)].concat();
+        // Not one that this device has, and one with a value it does not hold.
+        nodes.push(Node::new(Path::Resource(1, 1, 13), 3.into()));
+        nodes.push(Node::new(Path::Resource(1, 1, 16), false.into()));
+        let written = setup.write_in(format, "/1", &nodes);
+        assert_eq!(written, ResponseType::Changed);
+    }
+    let nodes = [security(1, 101), security(2, 102)].concat();
+    assert_eq!(setup.write("/0", &nodes), ResponseType::Changed);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    assert_eq!(setup.server.accounts[&0], Account::new(101, 600));
+    let mut second = Account::new(102, 600);
+    second.bootstrap_on_failure = Some(false);
+    assert_eq!(setup.server.accounts[&1], second);
+}
+
+#[test]
+fn a_write_that_cannot_be_done_is_refused_and_leaves_no_trace() {
+    let mut setup = Setup::started();
+    let refused = |setup: &mut Setup, path: &str, format: u16, payload: &[u8]| {
+        let mut request = request(RequestType::Put, path);
+        request.add_option_as(CoapOption::ContentFormat, OptionValueU16(format));
+        request.payload = payload.to_vec();
+        code(&setup.ask(request))
+    };
+    for (path, format, payload) in [
+        ("/", 110, &b"[]"[..]),
+        ("/3/0/14", 0, b"+01:00"),
+        ("/3303/0/5700", 0, b"1"),
+        ("/77/0", 110, b"[]"),
+        ("/1/0/1", 0, b"soon"),
+        ("/1/0/99", 0, b"1"),
+        ("/1/0/1", 110, b"[]"),
+        ("/1/0/8", 0, b"1"),
+        ("/1/0/1/0", 0, b"1"),
+        ("/1/65535", 110, b"[]"),
+        ("/1/0", 11542, &[0xff, 0xff, 0xff]),
+        ("/1/0", 110, br#"[{"n":"/0/0/0","vs":"coap://evil"}]"#),
+        ("/1", 0, b"1"),
+    ] {
+        let answer = refused(&mut setup, path, format, payload);
+        assert_eq!(answer, ResponseType::BadRequest, "{path} {format}");
+    }
+    let answer = refused(&mut setup, "/1/0", 11543, b"{}");
+    assert_eq!(answer, ResponseType::UnsupportedContentFormat);
+    assert_eq!(
+        setup.discover("/1"),
+        "</>;lwm2m=1.1,</1>;ver=1.1",
+        "nothing is there"
+    );
+    let post = code(&setup.ask(request(RequestType::Post, "/1/0/8")));
+    assert_eq!(post, ResponseType::MethodNotAllowed);
+}
+
+#[test]
+fn how_much_can_be_written_is_limited() {
+    let config = Config {
+        max_configuration: 200,
+        ..Config::default()
+    };
+    let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    let mut setup = Setup::with(config, account).accepted();
+    let tlv = DataFormat::Tlv;
+    for instance in 0..3 {
+        let path = format!("/1/{instance}");
+        assert_eq!(setup.write_in(tlv, &path, &[]), ResponseType::Changed);
+    }
+    let too_large = ResponseType::RequestEntityTooLarge;
+    assert_eq!(setup.write_in(tlv, "/1/3", &[]), too_large);
+    // It does not make room: what was written to the bootstrap account is still there.
+    assert_eq!(setup.delete("/"), ResponseType::Deleted);
+    assert_eq!(setup.write_in(tlv, "/1/3", &[]), too_large);
+}
+
+#[test]
+fn only_the_server_and_the_access_control_objects_can_be_read() {
+    let mut setup = Setup::new();
+    setup.access = Some(AccessControl::default());
+    let mut setup = setup.accepted();
+    setup.write_server(1, 101);
+    let rights = [
+        Node::new(Path::Resource(2, 4, 0), 3.into()),
+        Node::new(Path::Resource(2, 4, 1), 0.into()),
+        Node::new(Path::ResourceInstance(2, 4, 2, 101), 7.into()),
+        Node::new(Path::Resource(2, 4, 3), 101.into()),
+    ];
+    assert_eq!(setup.write("/2/4", &rights), ResponseType::Changed);
+
+    for (path, expected) in [("/1/1", server(1, 101)), ("/2", rights.to_vec())] {
+        for format in [
+            DataFormat::Tlv,
+            DataFormat::SenmlJson,
+            DataFormat::SenmlCbor,
+        ] {
+            let answer = setup.get(path, format.content_format());
+            assert_eq!(code(&answer), ResponseType::Content);
+            let value_type = |object, resource| match (object, resource) {
+                (1, 6) => Some(ValueType::Boolean),
+                (1, 7) => Some(ValueType::String),
+                _ => Some(ValueType::Integer),
+            };
+            let base = path.parse().unwrap();
+            let nodes = format.decode(base, None, &answer.payload, value_type);
+            assert_eq!(nodes.unwrap(), expected, "{path} {format:?}");
+        }
+    }
+    for path in ["/0", "/0/0", "/3/0", "/3303", "/1/1/0", "/"] {
+        let answer = code(&setup.get(path, 112));
+        assert_eq!(answer, ResponseType::MethodNotAllowed, "{path}");
+    }
+    assert_eq!(code(&setup.get("/1/7", 112)), ResponseType::NotFound);
+    assert_eq!(code(&setup.get("/1", 0)), ResponseType::NotAcceptable);
+    assert_eq!(code(&setup.get("/77", 40)), ResponseType::NotFound);
+    assert_eq!(code(&setup.get("/1/1", 40)), ResponseType::BadRequest);
+}
+
+#[test]
+fn a_configuration_that_is_not_consistent_can_be_corrected() {
+    let mut setup = Setup::started();
+    setup.refused_as(Inconsistency::NoServer);
+
+    assert_eq!(
+        setup.write("/0/1", &security(1, 101)),
+        ResponseType::Changed
+    );
+    setup.refused_as(Inconsistency::Unpaired(Path::Instance(0, 1)));
+    assert_eq!(setup.write("/1/0", &server(0, 102)), ResponseType::Changed);
+    setup.refused_as(Inconsistency::Unpaired(Path::Instance(0, 1)));
+    setup.write_server(1, 101);
+    setup.refused_as(Inconsistency::Unpaired(Path::Instance(1, 0)));
+    assert_eq!(setup.write("/1/0", &server(0, 101)), ResponseType::Changed);
+    setup.refused_as(Inconsistency::ShortServerId(Path::Instance(1, 1)));
+    for id in [0, 65535, -1] {
+        assert_eq!(setup.write("/1/0", &server(0, id)), ResponseType::Changed);
+        setup.refused_as(Inconsistency::ShortServerId(Path::Instance(1, 0)));
+    }
+    assert_eq!(setup.delete("/1/0"), ResponseType::Deleted);
+    assert_eq!(
+        setup.write("/0/2", &security(2, 101)),
+        ResponseType::Changed
+    );
+    setup.refused_as(Inconsistency::ShortServerId(Path::Instance(0, 2)));
+    assert_eq!(setup.delete("/0/2"), ResponseType::Deleted);
+    // It took the one with the same ID too.
+    setup.write_server(1, 101);
+
+    // A key that is no key.
+    let key = Node::new(Path::Resource(0, 1, 5), Value::Opaque(Vec::new()));
+    let opaque = DataFormat::Opaque;
+    let written = setup.write_in(opaque, "/0/1/5", core::slice::from_ref(&key));
+    assert_eq!(written, ResponseType::Changed);
+    setup.refused_as(Inconsistency::Object(0));
+    assert_eq!(setup.security.accounts.len(), 1);
+
+    setup.write_server(1, 101);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    assert!(matches!(setup.event(), Event::Finished { .. }));
+}
+
+#[test]
+fn a_server_that_is_to_be_reached_over_oscore_is_not_reached_without() {
+    let mut setup = Setup::started();
+    setup.write_server(1, 101);
+    let link = Node::new(Path::Resource(0, 1, 17), Value::ObjectLink(21, 0));
+    assert_eq!(
+        setup.write("/0/1/17", core::slice::from_ref(&link)),
+        ResponseType::Changed
+    );
+    setup.refused_as(Inconsistency::Object(0));
+}
+
+#[test]
+fn access_rights_for_several_servers_need_an_access_control_object() {
+    let rights = [Node::new(Path::Resource(2, 0, 3), 101.into())];
+    for (supported, servers, finished) in [(false, 1, true), (false, 2, false), (true, 2, true)] {
+        let mut setup = Setup::new();
+        setup.access = supported.then(AccessControl::default);
+        let mut setup = setup.accepted();
+        for id in 1..=servers {
+            setup.write_server(id, id.into());
+        }
+        let written = setup.write("/2/0", &rights) == ResponseType::Changed;
+        assert_eq!(written, supported);
+        if finished {
+            assert_eq!(setup.finish(), ResponseType::Changed);
+        } else {
+            setup.refused_as(Inconsistency::AccessControl);
+        }
+    }
+}
+
+/// The nodes of the account of another bootstrap server.
+fn new_bootstrap_account(instance: u16) -> Vec<Node> {
+    let mut nodes = security(instance, 0);
+    nodes[1].value = true.into();
+    nodes.pop();
+    nodes.push(Node::new(Path::Resource(0, instance, 12), 30.into()));
+    nodes
+}
+
+#[test]
+fn a_new_bootstrap_account_takes_the_place_of_the_one_there_is() {
+    let mut setup = Setup::started();
+    setup.write_server(1, 101);
+    let new = new_bootstrap_account(2);
+    assert_eq!(setup.write("/0/2", &new), ResponseType::Changed);
+    let more = new_bootstrap_account(3);
+    assert_eq!(setup.write("/0/3", &more), ResponseType::Changed);
+    setup.refused_as(Inconsistency::BootstrapServers);
+    assert_eq!(setup.delete("/0/3"), ResponseType::Deleted);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    match setup.event() {
+        Event::Finished {
+            changes,
+            account_timeout,
+            ..
+        } => {
+            assert_eq!(changes.of(0).unwrap()[&0], Change::Delete);
+            assert_eq!(account_timeout, Some(Duration::from_secs(30)));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(setup.security.accounts.keys().eq([&1, &2]));
+    assert!(setup.security.accounts[&2].is_bootstrap);
+
+    let purged = setup.call(|_, objects, _| purge_account(objects)).unwrap();
+    assert_eq!(purged.of(0).unwrap()[&2], Change::Delete);
+    assert!(setup.security.accounts.keys().eq([&1]));
+    assert_eq!(setup.call(|_, objects, _| purge_account(objects)), None);
+    assert_eq!(setup.start(), Err(NoAccount));
+}
+
+#[test]
+fn the_bootstrap_server_can_renew_its_own_account() {
+    let mut setup = Setup::started();
+    setup.write_server(1, 101);
+    let new = new_bootstrap_account(0);
+    assert_eq!(setup.write("/0/0", &new), ResponseType::Changed);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    assert_eq!(setup.security.accounts[&0].uri, URI);
+    assert_eq!(setup.security.accounts[&0].account_timeout, Some(30));
+}
+
+#[test]
+fn keys_are_not_in_any_debug_output() {
+    let mut setup = Setup::started();
+    setup.write_server(1, 101);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    let shown = format!("{:?} {:?}", setup.event(), setup.security);
+    assert!(shown.contains("Replace{0, 1, 2, 3, 4, 5, 10}"), "{shown}");
+    assert!(shown.contains("PreSharedKey"), "{shown}");
+    // As text and as the numbers of its bytes.
+    assert!(
+        !shown.contains("SECRET") && !shown.contains("83, 69"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_device_of_1_0_says_less() {
+    let config = Config {
+        version: ProtocolVersion::V1_0,
+        ..Config::default()
+    };
+    let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    let mut setup = Setup::with(config, account);
+    setup.start().unwrap();
+    let request = setup.sent();
+    assert_eq!(queries(&request), ["ep=dev"]);
+    setup.receive(&reply(&request, ResponseType::Changed));
+    setup.write_server(1, 101);
+    assert_eq!(
+        setup.discover("/0"),
+        "</>;lwm2m=1.0,</0>;ver=1.1,</0/0>,</0/1>;ssid=101"
+    );
+}
+
+#[test]
+fn garbage_from_the_network_does_no_harm() {
+    let mut setup = Setup::started();
+    let mut state = 1u32;
+    for length in 0..400 {
+        let mut datagram: Vec<u8> = (0..length % 64)
+            .map(|_| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (state >> 16) as u8
+            })
+            .collect();
+        // Half are a request to the Security object with garbage in it.
+        if length % 2 == 0 {
+            let mut request = request(RequestType::Put, "/0");
+            request.header.message_id = length;
+            request.add_option_as(CoapOption::ContentFormat, OptionValueU16(11542));
+            request.payload = datagram;
+            datagram = request.to_bytes().unwrap();
+        }
+        setup.call(|bootstrap, objects, now| bootstrap.receive(&datagram, objects, now));
+        while setup.bootstrap.poll_transmit(setup.now).is_some() {}
+    }
+    assert_eq!(setup.finish(), ResponseType::NotAcceptable);
+}

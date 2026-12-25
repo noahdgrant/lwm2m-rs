@@ -6,6 +6,7 @@
 //! a test that fails.
 #![cfg(target_os = "linux")]
 
+mod bootstrap;
 mod client;
 mod network;
 mod process;
@@ -13,6 +14,7 @@ mod server;
 
 use std::{future::Future, time::Duration};
 
+pub use bootstrap::LeshanBootstrapServer;
 pub use client::LeshanClient;
 pub use network::Network;
 pub use server::LeshanServer;

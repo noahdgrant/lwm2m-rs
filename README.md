@@ -18,8 +18,8 @@ A [Lightweight M2M](https://omaspecworks.org/what-is-oma-specworks/iot/lightweig
 |---|---|---|
 | [`lwm2m`](crates/lwm2m) | The one to depend on: re-exports the others | With only `client` or `server` on |
 | [`lwm2m-core`](crates/lwm2m-core) | What client and server share: CoAP exchanges, paths, data formats | Yes |
-| [`lwm2m-client`](crates/lwm2m-client) | The client: registration, and the objects of a device | Yes |
-| [`lwm2m-server`](crates/lwm2m-server) | The server: the device registry, and requests to devices | Yes |
+| [`lwm2m-client`](crates/lwm2m-client) | The client: bootstrap, registration, and the objects of a device | Yes |
+| [`lwm2m-server`](crates/lwm2m-server) | The server: the device registry and requests to devices, and a bootstrap server | Yes |
 | [`lwm2m-tokio`](crates/lwm2m-tokio) | Sockets and timers for both, on Tokio | No |
 
 Only `lwm2m-tokio` does I/O. The others are state machines: they take the bytes received and the time, and give back the bytes to send.
@@ -31,6 +31,13 @@ A server that reads the Device object of each device that registers, and a clien
 ```sh
 cargo run -p lwm2m-tokio --example server
 cargo run -p lwm2m-tokio --example client
+```
+
+With that server running, a bootstrap server, and a client that gets from it which server to register with:
+
+```sh
+cargo run -p lwm2m-tokio --example bootstrap_server
+cargo run -p lwm2m-tokio --example bootstrap_client
 ```
 
 ## Contributing

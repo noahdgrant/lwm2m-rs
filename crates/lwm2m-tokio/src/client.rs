@@ -321,14 +321,14 @@ impl<O: Objects> Client<O> {
 }
 
 /// The connection to the server.
-enum Link<C> {
+pub(crate) enum Link<C> {
     /// There is none until there is something to send.
     Down,
     Connecting(Pin<Box<dyn Future<Output = io::Result<C>> + Send>>),
     Up(C),
 }
 
-enum Incoming<C> {
+pub(crate) enum Incoming<C> {
     Connected(C),
     /// The length of a datagram.
     Datagram(usize),
@@ -336,7 +336,13 @@ enum Incoming<C> {
 }
 
 impl<C: Connection> Link<C> {
-    async fn next(&mut self, buffer: &mut [u8]) -> Incoming<C> {
+    /// Starts to make a new one, in place of what there is.
+    pub fn connect<T: Connector<Connection = C>>(&mut self, connector: &Arc<T>) {
+        let connector = Arc::clone(connector);
+        *self = Self::Connecting(Box::pin(async move { connector.connect().await }));
+    }
+
+    pub async fn next(&mut self, buffer: &mut [u8]) -> Incoming<C> {
         match self {
             Self::Down => std::future::pending().await,
             Self::Connecting(connecting) => {
@@ -369,8 +375,9 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
     /// Runs the client until every [`Client`] handle is dropped. Dropping the future stops it at
     /// once. Neither ends the registration: [`Client::deregister`] does.
     ///
-    /// An error of the connection does not stop it.
-    pub async fn run(mut self) {
+    /// An error of the connection does not stop it. The objects it gives back may be bootstrapped
+    /// ([`Bootstrap`](crate::Bootstrap)), and then be those of a new client.
+    pub async fn run(mut self) -> O {
         let mut buffer = vec![0; MAX_DATAGRAM];
         loop {
             self.publish();
@@ -380,7 +387,7 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                     Link::Up(connection) => drop(connection.send(&datagram).await),
                     // Once there is a connection, the client sends what matters again. Until then
                     // it sends less and less often, which spaces out the attempts to connect.
-                    Link::Down => self.connect(),
+                    Link::Down => self.link.connect(&self.connector),
                     Link::Connecting(_) => {}
                 }
             }
@@ -391,7 +398,7 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
             tokio::select! {
                 command = self.commands.recv() => match command {
                     Some(command) => self.handle(command),
-                    None => return,
+                    None => return self.objects,
                 },
                 incoming = self.link.next(&mut buffer) => {
                     let now = self.clock.now();
@@ -426,11 +433,6 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                 self.client.handle_timeout(&mut self.objects, now);
             }
         }
-    }
-
-    fn connect(&mut self) {
-        let connector = Arc::clone(&self.connector);
-        self.link = Link::Connecting(Box::pin(async move { connector.connect().await }));
     }
 
     fn publish(&mut self) {
@@ -482,7 +484,7 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
             Command::IsRegistered(reply) => {
                 let _ = reply.send(self.client.is_registered());
             }
-            Command::Reconnect => self.connect(),
+            Command::Reconnect => self.link.connect(&self.connector),
         }
     }
 }

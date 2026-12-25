@@ -1,4 +1,8 @@
-use std::{io, net::Ipv6Addr, time::Duration};
+use std::{
+    io,
+    net::{Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
 
 use lwm2m_core::{
     coap::{CoapOption, ContentFormat, MessageClass, Packet, RequestType},
@@ -15,6 +19,7 @@ use tokio::{
 use crate::{Network, process::Demo, soon};
 
 const PROBE: &str = "probe";
+const WEB_PORT: u16 = 8080;
 
 /// Leshan's server demo, on its default ports of every address: 5683 for CoAP, and 5684 for CoAP
 /// over DTLS. It is killed when this is dropped.
@@ -30,7 +35,7 @@ impl LeshanServer {
     pub async fn start(_: &Network) -> Self {
         let mut demo = Demo::start("server", &[]);
         demo.wait_for_log("Web server started").await;
-        let events = events().await.expect("the server has events");
+        let events = events(WEB_PORT).await.expect("the server has events");
         let mut server = Self { demo, events };
         soon("the first event", server.probe()).await;
         server
@@ -91,26 +96,36 @@ impl LeshanServer {
     /// Calls the REST API, such as `GET` of `/api/clients/my-device/3/0/0`. Returns the status and
     /// the body, which is a string when it is not JSON.
     pub async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
-        let body = body.map(Value::to_string).unwrap_or_default();
-        let what = format!("the answer to {method} {path}");
-        let (status, answer) = soon(&what, async {
-            let (status, mut stream) = http(method, path, "*/*", &body).await?;
-            let mut answer = Vec::new();
-            stream.read_to_end(&mut answer).await?;
-            io::Result::Ok((status, answer))
-        })
-        .await
-        .expect("the server answers");
-        println!("{method} {path}: {status} {}", answer.escape_ascii());
-        let answer = serde_json::from_slice(&answer)
-            .unwrap_or_else(|_| String::from_utf8_lossy(&answer).into());
-        (status, answer)
+        request(WEB_PORT, method, path, body).await
     }
 }
 
-/// Subscribes to the server's events, each with its name and data.
-async fn events() -> io::Result<UnboundedReceiver<(String, Value)>> {
-    let request = http("GET", "/api/event", "text/event-stream", "");
+/// Calls the REST API of a demo, as [`LeshanServer::request`] says.
+pub(crate) async fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> (u16, Value) {
+    let body = body.map(Value::to_string).unwrap_or_default();
+    let what = format!("the answer to {method} {path}");
+    let (status, answer) = soon(&what, async {
+        let (status, mut stream) = http(port, method, path, "*/*", &body).await?;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await?;
+        io::Result::Ok((status, answer))
+    })
+    .await
+    .expect("the server answers");
+    println!("{method} {path}: {status} {}", answer.escape_ascii());
+    let answer =
+        serde_json::from_slice(&answer).unwrap_or_else(|_| String::from_utf8_lossy(&answer).into());
+    (status, answer)
+}
+
+/// Subscribes to the events of a demo, each with its name and data.
+pub(crate) async fn events(port: u16) -> io::Result<UnboundedReceiver<(String, Value)>> {
+    let request = http(port, "GET", "/api/event", "text/event-stream", "");
     let (status, stream) = soon("the events", request).await?;
     assert_eq!(status, 200);
     let (sender, events) = mpsc::unbounded_channel();
@@ -133,12 +148,13 @@ async fn events() -> io::Result<UnboundedReceiver<(String, Value)>> {
 
 /// Sends a request, and returns the status and what is left to read: the body, up to the end.
 async fn http(
+    port: u16,
     method: &str,
     path: &str,
     accept: &str,
     body: &str,
 ) -> io::Result<(u16, BufReader<TcpStream>)> {
-    let mut stream = BufReader::new(TcpStream::connect("127.0.0.1:8080").await?);
+    let mut stream = BufReader::new(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?);
     // With HTTP 1.0 the body comes as it is, and the connection ends with it.
     let request = format!(
         "{method} {path} HTTP/1.0\r\nHost: localhost\r\nAccept: {accept}\r\n\

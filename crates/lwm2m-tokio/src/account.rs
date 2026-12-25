@@ -1,0 +1,157 @@
+use std::{fmt, io};
+
+use lwm2m_client::objects::{Credentials, SecurityAccount};
+
+use crate::{Connection, Connector, UdpConnection, UdpConnector};
+
+/// The port of a `coap` URI that has none (RFC 7252, section 6.1).
+const COAP_PORT: u16 = 5683;
+
+/// Connects a client to a server that the device has an account of: an instance of the
+/// [`Security`](lwm2m_client::objects::Security) object, which says where the server is and with
+/// what credentials.
+///
+/// It takes `coap` URIs with [`Credentials::None`].
+#[derive(Debug)]
+pub struct AccountConnector(Kind);
+
+#[derive(Debug)]
+enum Kind {
+    Udp(UdpConnector),
+}
+
+impl AccountConnector {
+    /// The connector for an account. It is an error when the URI, or the credentials for it, are
+    /// not among those it takes.
+    pub fn new(account: &SecurityAccount) -> Result<Self, UnsupportedAccount> {
+        let unsupported = || UnsupportedAccount {
+            uri: account.uri.clone(),
+        };
+        let (scheme, rest) = account.uri.split_once("://").ok_or_else(unsupported)?;
+        // An empty path is the same as none.
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        if authority.contains(['/', '?', '#', '@', '%']) {
+            return Err(unsupported());
+        }
+        let kind = match &account.credentials {
+            Credentials::None if scheme.eq_ignore_ascii_case("coap") => {
+                let server = with_port(authority, COAP_PORT);
+                Kind::Udp(UdpConnector::new(&server).map_err(|_| unsupported())?)
+            }
+            _ => return Err(unsupported()),
+        };
+        Ok(Self(kind))
+    }
+}
+
+/// The host and the port of a URI's authority, with this port when it has none.
+fn with_port(authority: &str, port: u16) -> String {
+    let host_end = authority.rfind(']').map_or(0, |end| end + 1);
+    let after = authority.get(host_end..).unwrap_or_default();
+    match after.split_once(':') {
+        None => format!("{authority}:{port}"),
+        Some((_, "")) => format!("{authority}{port}"),
+        Some(_) => authority.to_owned(),
+    }
+}
+
+impl Connector for AccountConnector {
+    type Connection = AccountConnection;
+
+    async fn connect(&self) -> io::Result<AccountConnection> {
+        match &self.0 {
+            Kind::Udp(connector) => Ok(AccountConnection(Carrier::Udp(connector.connect().await?))),
+        }
+    }
+}
+
+/// What an [`AccountConnector`] makes.
+#[derive(Debug)]
+pub struct AccountConnection(Carrier);
+
+#[derive(Debug)]
+enum Carrier {
+    Udp(UdpConnection),
+}
+
+impl Connection for AccountConnection {
+    async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match &mut self.0 {
+            Carrier::Udp(connection) => connection.receive(buffer).await,
+        }
+    }
+
+    async fn send(&mut self, datagram: &[u8]) -> io::Result<()> {
+        match &mut self.0 {
+            Carrier::Udp(connection) => connection.send(datagram).await,
+        }
+    }
+}
+
+/// The server of an account cannot be reached here: its URI is malformed or of another scheme, or
+/// the credentials are not for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsupportedAccount {
+    /// The URI of the account.
+    pub uri: String,
+}
+
+impl fmt::Display for UnsupportedAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the server {:?} cannot be reached with these credentials",
+            self.uri
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedAccount {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_supported(uri: &str, credentials: Credentials) -> bool {
+        AccountConnector::new(&SecurityAccount::server(1, uri, credentials)).is_ok()
+    }
+
+    #[test]
+    fn the_port_of_a_uri_may_be_left_out() {
+        for (authority, expected) in [
+            ("example.com", "example.com:5683"),
+            ("example.com:", "example.com:5683"),
+            ("example.com:1234", "example.com:1234"),
+            ("[::1]", "[::1]:5683"),
+            ("[::1]:1234", "[::1]:1234"),
+        ] {
+            assert_eq!(with_port(authority, COAP_PORT), expected);
+        }
+    }
+
+    #[test]
+    fn an_account_is_supported_when_its_uri_and_credentials_go_together() {
+        for uri in ["coap://localhost", "COAP://127.0.0.1:1234/", "coap://[::1]"] {
+            assert!(is_supported(uri, Credentials::None), "{uri}");
+        }
+        for uri in [
+            "",
+            "localhost",
+            "coap://",
+            "coap://localhost:0",
+            "coap://localhost/rd",
+            "coap://localhost?a",
+            "coap://me@localhost",
+            "coap://::1",
+            "coaps://localhost",
+            "coap+tcp://localhost",
+        ] {
+            assert!(!is_supported(uri, Credentials::None), "{uri}");
+        }
+        let key = Credentials::PreSharedKey {
+            identity: b"dev".to_vec(),
+            key: b"key".to_vec(),
+        };
+        assert!(!is_supported("coap://localhost", key));
+    }
+}

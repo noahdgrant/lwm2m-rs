@@ -1,0 +1,563 @@
+//! How a device gets the servers to register with, and their keys, from a bootstrap server (LwM2M
+//! Core 1.1, section 6.1).
+//!
+//! The device has an account of the bootstrap server from the factory: an instance of the
+//! [`Security`](crate::objects::Security) object. [`Bootstrap`] asks that server to configure the
+//! device, and does what it wants. [`servers`] says which servers the objects have accounts of.
+//!
+//! Use `coaps` for it. Over plain `coap` anyone on the path can read the keys that the device is
+//! given, and send it to a server of their own (LwM2M Core 1.1, section 6.1.5).
+//!
+//! When to bootstrap is for the application to say. The specification has this order (section
+//! 6.1.4): a device that has accounts of servers, from the factory or from an earlier bootstrap,
+//! registers with those. It bootstraps when it has none, when it could register with none of them,
+//! or when a server executes Bootstrap-Request Trigger
+//! ([`Server::can_bootstrap`](crate::objects::Server::can_bootstrap)).
+//!
+//! ```
+//! use core::time::Duration;
+//!
+//! use lwm2m_client::{
+//!     bootstrap::{self, Bootstrap, Config, Event},
+//!     objects::{Credentials, Device, Security, SecurityAccount, Server},
+//! };
+//! use lwm2m_core::bootstrap::BootstrapRequest;
+//!
+//! // From the factory: the bootstrap server, and no other.
+//! let account = SecurityAccount::bootstrap("coap://bootstrap.example.com", Credentials::None);
+//! let mut objects = (Security::new(account), Server::default(), Device::default());
+//!
+//! // Use the device's cryptographically secure source here.
+//! let random = |bytes: &mut [u8]| bytes.fill(4);
+//! let parameters = BootstrapRequest::new("my-device");
+//! let mut bootstrap = Bootstrap::new(parameters, Config::default(), random)?;
+//!
+//! let now = Duration::ZERO;
+//! if bootstrap::servers(&mut objects).is_empty() {
+//!     bootstrap.start(&mut objects, now)?;
+//! }
+//! while let Some(datagram) = bootstrap.poll_transmit(now) {
+//!     // Send it to the bootstrap server, and give what comes back to `bootstrap.receive`.
+//! #   assert!(!datagram.is_empty());
+//! }
+//! while let Some(event) = bootstrap.poll_event() {
+//!     if let Event::Finished { changes, servers, .. } = event {
+//!         // Store the changes, and make a `Client` for each of the servers.
+//!     }
+//! }
+//! # Ok::<(), Box<dyn core::error::Error>>(())
+//! ```
+
+mod changes;
+mod session;
+#[cfg(test)]
+mod tests;
+mod view;
+
+use alloc::{collections::VecDeque, string::String, vec::Vec};
+use core::{fmt, time::Duration};
+
+use lwm2m_core::{
+    blockwise::{self, Transfers},
+    bootstrap::{BOOTSTRAP_PATH, BootstrapRequest},
+    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
+    exchange::SendError,
+    path::Path,
+    random::Random,
+    registration::{ParameterError, ProtocolVersion},
+};
+
+pub use changes::{Change, Changes};
+
+use crate::{
+    Retry,
+    attempts::Attempts,
+    bootstrap::{
+        session::{Answer, Session},
+        view::{HOLD_OFF, OSCORE, SECURITY, View, find},
+    },
+    client::new_transfers,
+    dispatch,
+    object::Objects,
+};
+
+const TOKEN_LENGTH: usize = 8;
+
+/// How a bootstrap goes. The default has the values the specifications give, where they do: start
+/// from it, and set the fields that differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Config {
+    /// How messages are sent, and how large ones are split.
+    pub transfers: blockwise::Params,
+    /// The version of LwM2M the device speaks. The default is 1.1.
+    pub version: ProtocolVersion,
+    /// When to try again after a bootstrap fails, which the specification leaves open.
+    pub retry: Retry,
+    /// How much the bootstrap server may write in one session, in bytes: the payloads, and 64 for
+    /// each instance in them, also when it is deleted again. A Bootstrap-Write past it is refused
+    /// with 4.13. The default is 64 KiB.
+    pub max_configuration: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            transfers: blockwise::Params::default(),
+            version: ProtocolVersion::V1_1,
+            retry: Retry::default(),
+            max_configuration: 64 * 1024,
+        }
+    }
+}
+
+/// What happened.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Event {
+    /// The bootstrap server has accepted the Bootstrap-Request, and configures the device now.
+    Started,
+    /// The bootstrap server said that it is done, and was told that the configuration is not
+    /// consistent. It may correct that and finish again.
+    Inconsistent(Inconsistency),
+    /// The bootstrap is done, and the objects are as the bootstrap server wants them. It has no
+    /// more rights.
+    ///
+    /// A [`Client`](crate::Client) that is there from before has to look at the objects again
+    /// ([`Client::objects_changed`](crate::Client::objects_changed)). If its server has no account
+    /// any more, or another, it is of no use.
+    Finished {
+        /// What changed, for the application to store. Store it before the next datagram is sent:
+        /// that tells the bootstrap server that the device has it.
+        changes: Changes,
+        /// The servers to register with, which are all that the device has now. There is at
+        /// least one.
+        servers: Vec<ServerAccount>,
+        /// How long the account of the bootstrap server may be kept from now on. The application
+        /// has to call [`purge_account`] then, also when the device has restarted since: store when
+        /// that is with the changes. `None` when it stays (Bootstrap-Server
+        /// Account Timeout, resource 12 of the Security object).
+        account_timeout: Option<Duration>,
+    },
+    /// The bootstrap failed. The objects are as they were before it.
+    Failed {
+        /// Why.
+        failure: Failure,
+        /// When the device tries again. `None` when it gave up: it does nothing until
+        /// [`Bootstrap::start`] is called.
+        retry_at: Option<Duration>,
+    },
+}
+
+/// Why a bootstrap failed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Failure {
+    /// The bootstrap server answered the Bootstrap-Request with this code. 4.00 is for a name it
+    /// does not know (LwM2M Transport 1.1, section 6.7). After 4.15, the next request does not
+    /// say which format the device prefers.
+    Refused(MessageClass),
+    /// The bootstrap server did not answer the Bootstrap-Request.
+    TimedOut,
+    /// The bootstrap server rejected the Bootstrap-Request with a reset.
+    Reset,
+    /// The bootstrap server began, and then sent nothing for as long as
+    /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime), which is about 4
+    /// minutes by default.
+    Unfinished,
+    /// The connection to the bootstrap server ended.
+    Disconnected,
+    /// The Bootstrap-Request could not be sent.
+    NotSent(SendError),
+    /// The block-wise transfer of the Bootstrap-Request, or of the response, could not go on.
+    Transfer(blockwise::Failure),
+}
+
+/// What is wrong with a configuration. The bootstrap server is only told that something is (4.06).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Inconsistency {
+    /// There is no server to register with.
+    NoServer,
+    /// There are accounts of several bootstrap servers.
+    BootstrapServers,
+    /// This instance of the Security or the Server object has no Short Server ID, has one that
+    /// may not be, or has that of another instance.
+    ShortServerId(Path),
+    /// This instance of the Security or the Server object has none of the other object with its
+    /// Short Server ID.
+    Unpaired(Path),
+    /// There are access rights for several servers, and the device has no Access Control object (2)
+    /// that can be configured (LwM2M Core 1.1, section 6.1.6).
+    AccessControl,
+    /// This object does not take what is written to it: see
+    /// [`Object::accepts`](crate::Object::accepts).
+    Object(u16),
+}
+
+/// The device has no account of a bootstrap server, or no Security object to have it in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoAccount;
+
+impl fmt::Display for NoAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the device has no account of a bootstrap server")
+    }
+}
+
+impl core::error::Error for NoAccount {}
+
+/// A server that the device has an account of: an instance of the Security object (0) and one of
+/// the Server object (1) that belong together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ServerAccount {
+    /// The number the device knows the server by.
+    pub short_server_id: u16,
+    /// Where the server is, such as `coaps://server.example.com`.
+    pub uri: String,
+    /// The instance of the Security object, which has the credentials.
+    pub security_instance: u16,
+    /// The instance of the Server object: the
+    /// [`Config::server_instance`](crate::Config::server_instance) of its client.
+    pub server_instance: u16,
+}
+
+/// The servers to register with. There are none when an account is not whole, or two have the
+/// same Short Server ID.
+pub fn servers(objects: &mut dyn Objects) -> Vec<ServerAccount> {
+    let changes = Changes::default();
+    let mut view = View {
+        objects,
+        changes: &changes,
+    };
+    session::server_accounts(&mut view).unwrap_or_default()
+}
+
+/// Deletes the account of the bootstrap server, and returns what changed, for the application to
+/// store. The device cannot bootstrap any more after it.
+///
+/// It is for when [`Event::Finished`] says that the account may not be kept (LwM2M Core 1.1,
+/// section 6.1.3.3). `None` when there is no account, or an object does not do this.
+pub fn purge_account(objects: &mut dyn Objects) -> Option<Changes> {
+    let mut changes = Changes::default();
+    let mut view = View {
+        objects: &mut *objects,
+        changes: &changes,
+    };
+    let account = *view.bootstrap_accounts().first()?;
+    let oscore = view.oscore(account);
+    let oscore = oscore.filter(|instance| view.was_there(OSCORE, *instance));
+    changes.delete(SECURITY, account, true);
+    if let Some(instance) = oscore {
+        changes.delete(OSCORE, instance, true);
+    }
+    for (object, changes) in changes.objects() {
+        find(objects, *object).filter(|object| object.accepts(changes))?;
+    }
+    for (object, changes) in changes.objects() {
+        if let Some(object) = find(objects, *object) {
+            object.configure(changes.clone());
+        }
+    }
+    Some(changes)
+}
+
+enum State {
+    /// Nothing is under way.
+    Idle,
+    /// The Bootstrap-Request is sent at this time.
+    Waiting(Duration),
+    /// A Bootstrap-Request has no response yet.
+    Requesting(Pending),
+    /// The bootstrap server configures the device. It has to go on until this time.
+    Configuring(Session, Duration),
+}
+
+struct Pending {
+    token: Vec<u8>,
+    message_id: u16,
+    /// When to give up on the response, once the server has acknowledged the request. Until then
+    /// the message layer gives up on it.
+    respond_by: Option<Duration>,
+}
+
+/// A client-initiated bootstrap (LwM2M Core 1.1, section 6.1.3.3): the device asks a bootstrap
+/// server to configure it, and lets it.
+///
+/// The bootstrap server can write and delete the instances of each object that is
+/// [configurable](crate::Definition::configurable), also what no other server gets to, and read
+/// the Server and the Access Control objects. The objects have nothing of it until the server says
+/// that it is done, and the whole is consistent. Then they have all of it. So a bootstrap that
+/// ends half-way changes nothing, and the device still has what it needs to try again.
+///
+/// The access rights of a server whose account is deleted are not cleaned up (LwM2M Transport 1.1,
+/// section 5.2.5, points 2 and 3). An application with an Access Control object has to do that when
+/// it gets [`Event::Finished`], unless the bootstrap server does.
+///
+/// It is a state machine, as [`Client`](crate::Client) is, and of a connection of its own to the
+/// bootstrap server, whose address is in the Security object. The caller gives it each datagram
+/// from there and the time, and after each call takes what it has to give until there is no more:
+///
+/// - [`poll_event`](Self::poll_event), what happened,
+/// - [`poll_transmit`](Self::poll_transmit), the datagrams to send,
+/// - [`poll_timeout`](Self::poll_timeout), when to call
+///   [`handle_timeout`](Self::handle_timeout).
+///
+/// Go on with that for a few seconds after [`Event::Finished`]: when the last answer is lost, the
+/// server sends its last request again.
+pub struct Bootstrap<R> {
+    parameters: BootstrapRequest,
+    config: Config,
+    random: R,
+    transfers: Transfers,
+    state: State,
+    attempts: Attempts,
+    /// The instance of the Security object that is about the bootstrap server.
+    account: u16,
+    events: VecDeque<Event>,
+}
+
+impl<R: Random> Bootstrap<R> {
+    /// It does nothing until [`start`](Self::start) is called. An error says that the parameters
+    /// cannot be sent.
+    pub fn new(
+        parameters: BootstrapRequest,
+        config: Config,
+        mut random: R,
+    ) -> Result<Self, ParameterError> {
+        parameters.write(&mut Packet::new(), config.version)?;
+        Ok(Self {
+            parameters,
+            config,
+            transfers: new_transfers(config.transfers, &mut random),
+            random,
+            state: State::Idle,
+            attempts: Attempts::first(),
+            account: 0,
+            events: VecDeque::new(),
+        })
+    }
+
+    /// Bootstraps, whatever was under way, and starts over the count of attempts.
+    ///
+    /// The Bootstrap-Request is sent once the time is over that the account of the bootstrap server
+    /// says to wait (Client Hold Off Time, resource 11 of the Security object).
+    pub fn start(&mut self, objects: &mut dyn Objects, now: Duration) -> Result<(), NoAccount> {
+        let mut view = View {
+            objects,
+            changes: &Changes::default(),
+        };
+        self.account = *view.bootstrap_accounts().first().ok_or(NoAccount)?;
+        let hold_off = view.seconds(self.account, HOLD_OFF).unwrap_or(0);
+        self.forget_request();
+        self.attempts = Attempts::first();
+        self.state = State::Waiting(now.saturating_add(Duration::from_secs(hold_off.into())));
+        self.request_if_due(now);
+        Ok(())
+    }
+
+    /// Whether a bootstrap is under way, or waits for its time.
+    pub fn is_active(&self) -> bool {
+        !matches!(self.state, State::Idle)
+    }
+
+    /// Tells it that the connection to the bootstrap server has ended, before there is a new one:
+    /// call [`reconnected`](Self::reconnected) then.
+    ///
+    /// A bootstrap that is under way fails, and is tried again as [`Config::retry`] says.
+    pub fn disconnected(&mut self, now: Duration) {
+        self.transfers = new_transfers(self.config.transfers, &mut self.random);
+        if matches!(self.state, State::Requesting(_) | State::Configuring(..)) {
+            self.failed(Failure::Disconnected, now);
+        }
+    }
+
+    /// Tells it that the connection to the bootstrap server is a new one.
+    ///
+    /// A Bootstrap-Request with no answer yet is sent again. A bootstrap that the server had begun
+    /// fails, as it belongs to the connection before. Messages that were not sent yet are dropped.
+    pub fn reconnected(&mut self, now: Duration) {
+        self.transfers = new_transfers(self.config.transfers, &mut self.random);
+        match self.state {
+            State::Requesting(_) => self.send_request(now),
+            State::Configuring(..) => self.failed(Failure::Disconnected, now),
+            State::Idle | State::Waiting(_) => {}
+        }
+    }
+
+    /// Takes a datagram from the bootstrap server, and has `objects` do what it asks.
+    pub fn receive(&mut self, datagram: &[u8], objects: &mut dyn Objects, now: Duration) {
+        self.transfers.receive(datagram, now);
+        self.handle_transfers(objects, now);
+    }
+
+    /// Does what is due.
+    pub fn handle_timeout(&mut self, objects: &mut dyn Objects, now: Duration) {
+        self.transfers.handle_timeout(now);
+        self.handle_transfers(objects, now);
+        match &self.state {
+            State::Requesting(pending) if pending.respond_by.is_some_and(|at| at <= now) => {
+                self.failed(Failure::TimedOut, now);
+            }
+            State::Configuring(_, until) if *until <= now => {
+                self.failed(Failure::Unfinished, now);
+            }
+            _ => {}
+        }
+        self.request_if_due(now);
+    }
+
+    /// When to call [`handle_timeout`](Self::handle_timeout), if nothing happens before.
+    pub fn poll_timeout(&self) -> Option<Duration> {
+        let own = match &self.state {
+            State::Idle => None,
+            State::Waiting(at) | State::Configuring(_, at) => Some(*at),
+            State::Requesting(pending) => pending.respond_by,
+        };
+        own.into_iter().chain(self.transfers.poll_timeout()).min()
+    }
+
+    /// The next datagram to send now.
+    pub fn poll_transmit(&mut self, now: Duration) -> Option<Vec<u8>> {
+        self.transfers.poll_transmit(now)
+    }
+
+    /// What happened next.
+    pub fn poll_event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    fn request_if_due(&mut self, now: Duration) {
+        if matches!(self.state, State::Waiting(at) if at <= now) {
+            self.send_request(now);
+        }
+    }
+
+    fn send_request(&mut self, now: Duration) {
+        let mut request = Packet::new();
+        request.header.set_type(MessageType::Confirmable);
+        request.header.code = MessageClass::Request(RequestType::Post);
+        request.add_option(CoapOption::UriPath, BOOTSTRAP_PATH.into());
+        // The parameters were checked.
+        let _ = self.parameters.write(&mut request, self.config.version);
+        let mut token = [0; TOKEN_LENGTH];
+        self.random.fill(&mut token);
+        request.set_token(token.to_vec());
+        match self.transfers.send(request) {
+            Ok(message_id) => {
+                self.state = State::Requesting(Pending {
+                    token: token.to_vec(),
+                    message_id,
+                    respond_by: None,
+                });
+            }
+            Err(error) => self.failed(Failure::NotSent(error), now),
+        }
+    }
+
+    fn forget_request(&mut self) {
+        if let State::Requesting(pending) = &self.state {
+            self.transfers.forget(&pending.token);
+        }
+    }
+
+    fn failed(&mut self, failure: Failure, now: Duration) {
+        self.forget_request();
+        let delay = self.attempts.failed(&self.config.retry);
+        let retry_at = delay.map(|delay| now.saturating_add(delay));
+        self.state = retry_at.map_or(State::Idle, State::Waiting);
+        self.events.push_back(Event::Failed { failure, retry_at });
+    }
+
+    fn handle_transfers(&mut self, objects: &mut dyn Objects, now: Duration) {
+        while let Some(event) = self.transfers.poll_event() {
+            if let blockwise::Event::Request(request) = event {
+                self.handle_request(&request, objects, now);
+                continue;
+            }
+            let State::Requesting(pending) = &mut self.state else {
+                continue;
+            };
+            match event {
+                blockwise::Event::Acknowledged(id) if id == pending.message_id => {
+                    let patience = self.config.transfers.exchange.max_transmit_wait();
+                    pending.respond_by = Some(now.saturating_add(patience));
+                }
+                blockwise::Event::Response(response) if response.get_token() == pending.token => {
+                    self.handle_response(response.header.code, now);
+                }
+                blockwise::Event::Rejected(id) if id == pending.message_id => {
+                    self.failed(Failure::Reset, now);
+                }
+                blockwise::Event::TimedOut(id) if id == pending.message_id => {
+                    self.failed(Failure::TimedOut, now);
+                }
+                blockwise::Event::Failed(id, failure) if id == pending.message_id => {
+                    self.failed(Failure::Transfer(failure), now);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_response(&mut self, code: MessageClass, now: Duration) {
+        if code == MessageClass::Response(ResponseType::Changed) {
+            let session = Session::new(
+                self.account,
+                self.config.version,
+                self.parameters.preferred_format,
+                self.config.max_configuration,
+            );
+            self.state = State::Configuring(session, self.unfinished_at(now));
+            self.events.push_back(Event::Started);
+            return;
+        }
+        if code == MessageClass::Response(ResponseType::UnsupportedContentFormat) {
+            self.parameters.preferred_format = None;
+        }
+        self.failed(Failure::Refused(code), now);
+    }
+
+    /// When the bootstrap has failed if nothing more comes after `now` (LwM2M 1.0, section
+    /// 5.2.3.3, step 2: the later versions do not say what the time counts from).
+    fn unfinished_at(&self, now: Duration) -> Duration {
+        now.saturating_add(self.config.transfers.exchange.exchange_lifetime())
+    }
+
+    fn handle_request(&mut self, request: &Packet, objects: &mut dyn Objects, now: Duration) {
+        let unfinished_at = self.unfinished_at(now);
+        let response = match &mut self.state {
+            State::Configuring(session, until) => {
+                *until = unfinished_at;
+                match session.handle(request, objects) {
+                    Answer::Done(response) => response,
+                    Answer::Finished(Ok(outcome)) => {
+                        let timeout = outcome.account_timeout;
+                        self.events.push_back(Event::Finished {
+                            changes: outcome.changes,
+                            servers: outcome.servers,
+                            account_timeout: timeout
+                                .map(|seconds| Duration::from_secs(seconds.into())),
+                        });
+                        self.state = State::Idle;
+                        dispatch::response(ResponseType::Changed)
+                    }
+                    Answer::Finished(Err(inconsistency)) => {
+                        self.events.push_back(Event::Inconsistent(inconsistency));
+                        dispatch::response(ResponseType::NotAcceptable)
+                    }
+                }
+            }
+            // One that overtook the answer to the Bootstrap-Request is sent again.
+            State::Requesting(_) => return self.transfers.ignore(request),
+            State::Idle | State::Waiting(_) => dispatch::response(ResponseType::Unauthorized),
+        };
+        // The others are a response that is not wanted any more, or too many that wait to be
+        // acknowledged. Then the server gets none, as if this one were lost.
+        if let Err(SendError::TooLarge) = self.transfers.respond(request, response) {
+            let failed = dispatch::response(ResponseType::InternalServerError);
+            let _ = self.transfers.respond(request, failed);
+        }
+    }
+}

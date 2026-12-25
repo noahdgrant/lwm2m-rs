@@ -3,7 +3,9 @@
 //! An application that needs more of them than this can have its own in their place.
 
 use alloc::{borrow::ToOwned, collections::BTreeMap, string::String, vec::Vec};
+use core::ops::RangeInclusive;
 
+pub use lwm2m_core::bootstrap::Credentials;
 use lwm2m_core::{
     arguments::Arguments,
     data::{Value, ValueType},
@@ -12,6 +14,7 @@ use lwm2m_core::{
 };
 
 use crate::{
+    bootstrap::Change,
     later::Request,
     object::{Contents, Definition, Error, Object, Resource, Values},
 };
@@ -19,11 +22,277 @@ use crate::{
 /// The bindings of a client that is reached over UDP.
 const UDP: &str = "U";
 
+/// How many accounts a bootstrap server can make, in each of the two objects that have them.
+const MAX_ACCOUNTS: usize = 16;
+
+/// The IDs a server can have (LwM2M Core 1.1, table E.1-2).
+const SHORT_SERVER_IDS: RangeInclusive<u16> = 1..=65534;
+
+/// The longest a server's URI may be, in bytes (LwM2M Core 1.1, table E.1-2).
+const MAX_URI: usize = 255;
+
+/// The Security object (0): where the servers are, and the credentials for them.
+///
+/// The application puts the account of the bootstrap server in it, and
+/// [`Bootstrap`](crate::bootstrap::Bootstrap) those of the others. Give it to a
+/// [`Client`](crate::Client) among the other objects or not: no server sees it.
+///
+/// It has the resources 0 to 5 and 10 to 12. Those about SMS, and 13 to 16, which say more of how
+/// a certificate is checked, are skipped when a bootstrap server writes them. A server that is to
+/// be reached over OSCORE is refused, as it would be reached without in its place.
+///
+/// The `Debug` output does not have the secret keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Security {
+    /// Each server, by its instance ID.
+    pub accounts: BTreeMap<u16, SecurityAccount>,
+}
+
+/// One server, as an instance of the [`Security`] object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SecurityAccount {
+    /// Where the server is, such as `coaps://server.example.com`.
+    pub uri: String,
+    /// Whether it is a bootstrap server. There can be one.
+    pub is_bootstrap: bool,
+    /// The credentials for it.
+    pub credentials: Credentials,
+    /// The number the device knows the server by, which is that in the [`Account`] for it. A
+    /// bootstrap server has none.
+    pub short_server_id: Option<u16>,
+    /// For how many seconds a bootstrap waits before it begins (Client Hold Off Time).
+    pub hold_off: Option<u32>,
+    /// For how many seconds the account of a bootstrap server is kept after a bootstrap. Without it,
+    /// or with 0, that is for ever.
+    pub account_timeout: Option<u32>,
+}
+
+impl SecurityAccount {
+    /// A server to register with.
+    pub fn server(short_server_id: u16, uri: impl Into<String>, credentials: Credentials) -> Self {
+        Self {
+            uri: uri.into(),
+            is_bootstrap: false,
+            credentials,
+            short_server_id: Some(short_server_id),
+            hold_off: None,
+            account_timeout: None,
+        }
+    }
+
+    /// A bootstrap server.
+    pub fn bootstrap(uri: impl Into<String>, credentials: Credentials) -> Self {
+        Self {
+            is_bootstrap: true,
+            short_server_id: None,
+            ..Self::server(0, uri, credentials)
+        }
+    }
+
+    /// The account with these values, some of which may be those of one there was. `None` when it
+    /// is not one that the object can have.
+    fn read(mut values: Values) -> Option<Self> {
+        let mut take = |resource| match values.remove(&resource) {
+            Some(Contents::Single(value)) => Some(value),
+            _ => None,
+        };
+        let uri = match take(0)? {
+            Value::String(uri) if (1..=MAX_URI).contains(&uri.len()) => uri,
+            _ => return None,
+        };
+        let Value::Boolean(is_bootstrap) = take(1)? else {
+            return None;
+        };
+        let Value::Integer(mode) = take(2)? else {
+            return None;
+        };
+        let [public_key, server_public_key, secret_key] = [3, 4, 5].map(|resource| {
+            // They are mandatory, and mean nothing without security.
+            match take(resource) {
+                Some(Value::Opaque(bytes)) => bytes,
+                _ => Vec::new(),
+            }
+        });
+        let mut number = |resource| match take(resource) {
+            Some(Value::Integer(number)) => Some(number),
+            _ => None,
+        };
+        let short_server_id = match number(10) {
+            // Some send one that is not allowed.
+            _ if is_bootstrap => None,
+            id => Some(
+                u16::try_from(id?)
+                    .ok()
+                    .filter(|id| SHORT_SERVER_IDS.contains(id))?,
+            ),
+        };
+        let mut seconds = |resource| match number(resource) {
+            Some(seconds) => u32::try_from(seconds).ok().map(Some),
+            None => Some(None),
+        };
+        let (hold_off, account_timeout) = (seconds(11)?, seconds(12)?);
+        match take(17) {
+            None | Some(Value::ObjectLink(u16::MAX, u16::MAX)) => {}
+            Some(_) => return None,
+        }
+        Some(Self {
+            uri,
+            is_bootstrap,
+            credentials: Credentials::from_resources(
+                mode,
+                public_key,
+                server_public_key,
+                secret_key,
+            )?,
+            short_server_id,
+            hold_off,
+            account_timeout,
+        })
+    }
+
+    /// What [`read`](Self::read) reads.
+    fn values(&self) -> Values {
+        let (mode, [public_key, server_public_key, secret_key]) = self.credentials.to_resources();
+        let number = |number: Option<u32>| number.map(|number| i64::from(number).into());
+        [
+            (0, Some(self.uri.clone().into())),
+            (1, Some(self.is_bootstrap.into())),
+            (2, Some(mode.into())),
+            (3, Some(public_key.into())),
+            (4, Some(server_public_key.into())),
+            (5, Some(secret_key.into())),
+            (10, number(self.short_server_id.map(u32::from))),
+            (11, number(self.hold_off)),
+            (12, number(self.account_timeout)),
+        ]
+        .into_iter()
+        .filter_map(|(resource, contents)| Some((resource, contents?)))
+        .collect()
+    }
+}
+
+const SECURITY: Definition<'static> = Definition::new(
+    0,
+    &[
+        Resource::bootstrap(0, ValueType::String).mandatory(),
+        Resource::bootstrap(1, ValueType::Boolean).mandatory(),
+        Resource::bootstrap(2, ValueType::Integer).mandatory(),
+        Resource::bootstrap(3, ValueType::Opaque).mandatory(),
+        Resource::bootstrap(4, ValueType::Opaque).mandatory(),
+        Resource::bootstrap(5, ValueType::Opaque).mandatory(),
+        Resource::bootstrap(10, ValueType::Integer),
+        Resource::bootstrap(11, ValueType::Integer),
+        Resource::bootstrap(12, ValueType::Integer),
+        Resource::bootstrap(17, ValueType::ObjectLink),
+    ],
+)
+.with_version(Version(1, 1))
+.multiple()
+.configurable();
+
+/// Does the changes to the accounts of an object. `values` gives what an account has, and `read` is
+/// the other way round. `None` when one cannot be, or there are too many.
+fn configured<T: Clone>(
+    accounts: &BTreeMap<u16, T>,
+    changes: &BTreeMap<u16, Change>,
+    values: impl Fn(&T) -> Values,
+    read: impl Fn(Values) -> Option<T>,
+) -> Option<BTreeMap<u16, T>> {
+    let mut accounts = accounts.clone();
+    for (instance, change) in changes {
+        let new = match change {
+            Change::Delete => {
+                accounts.remove(instance);
+                continue;
+            }
+            Change::Replace(new) => new.clone(),
+            Change::Update(new) => {
+                let mut held = values(accounts.get(instance)?);
+                held.extend(new.clone());
+                held
+            }
+        };
+        accounts.insert(*instance, read(new)?);
+    }
+    (accounts.len() <= MAX_ACCOUNTS).then_some(accounts)
+}
+
+impl Security {
+    /// One server, as instance 0.
+    pub fn new(account: SecurityAccount) -> Self {
+        Self {
+            accounts: BTreeMap::from([(0, account)]),
+        }
+    }
+
+    fn configured(
+        &self,
+        changes: &BTreeMap<u16, Change>,
+    ) -> Option<BTreeMap<u16, SecurityAccount>> {
+        let accounts = &self.accounts;
+        configured(
+            accounts,
+            changes,
+            SecurityAccount::values,
+            SecurityAccount::read,
+        )
+    }
+}
+
+impl Object for Security {
+    fn definition(&self) -> Definition<'_> {
+        SECURITY
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        self.accounts.keys().copied().collect()
+    }
+
+    fn has(&self, instance: u16, resource: u16) -> bool {
+        (self.accounts.get(&instance)).is_some_and(|account| match resource {
+            0..=5 => true,
+            10 => account.short_server_id.is_some(),
+            11 => account.hold_off.is_some(),
+            12 => account.account_timeout.is_some(),
+            _ => false,
+        })
+    }
+
+    /// Only the client itself asks, and never for the secret key.
+    fn read(
+        &mut self,
+        instance: u16,
+        resource: u16,
+        _request: &mut Request<Contents>,
+    ) -> Result<Contents, Error> {
+        if resource == 5 {
+            return Err(Error::Unauthorized);
+        }
+        let account = self.accounts.get(&instance).ok_or(Error::NotFound)?;
+        account.values().remove(&resource).ok_or(Error::NotFound)
+    }
+
+    fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {
+        self.configured(changes).is_some()
+    }
+
+    fn configure(&mut self, changes: BTreeMap<u16, Change>) {
+        if let Some(accounts) = self.configured(&changes) {
+            self.accounts = accounts;
+        }
+    }
+}
+
 /// The Server object (1): what the device knows of each server it registers with.
 ///
 /// A server can write its lifetime, execute Registration Update Trigger, and execute Disable. The
 /// [`Client`](crate::Client) of that server acts on all of these. No server can create or delete
-/// an account.
+/// an account, but a bootstrap server can.
+///
+/// When [`can_bootstrap`](Self::can_bootstrap) is set, a server can also execute Bootstrap-Request
+/// Trigger (9). Then the application has to [bootstrap](crate::bootstrap) once it gets
+/// [`Event::Executed`](crate::Event::Executed) with it.
 ///
 /// A server can do the same with the account of another. It is answered 2.04, but its client does
 /// not act on that, as it is not its registration: the application gets
@@ -37,6 +306,9 @@ const UDP: &str = "U";
 pub struct Server {
     /// Each server, by its instance ID.
     pub accounts: BTreeMap<u16, Account>,
+    /// Whether a server can have the device bootstrap (Bootstrap-Request Trigger, 9). The device
+    /// needs the account of a bootstrap server for it.
+    pub can_bootstrap: bool,
 }
 
 /// One server, as an instance of the [`Server`] object.
@@ -58,6 +330,10 @@ pub struct Account {
     /// How the device is reached, as in the `b` of a Register. The server cannot write another
     /// one than this.
     pub binding: String,
+    /// Whether to bootstrap when the device cannot register with this server (Bootstrap on
+    /// Registration Failure, 16). Without it that is so (LwM2M Core 1.1, section 6.2.1.1). It is
+    /// for the application, and only a bootstrap server can write it.
+    pub bootstrap_on_failure: Option<bool>,
 }
 
 impl Account {
@@ -71,7 +347,54 @@ impl Account {
             disable_timeout: None,
             store_notifications: true,
             binding: UDP.to_owned(),
+            bootstrap_on_failure: None,
         }
+    }
+
+    /// The account with these values, some of which may be those of one there was. `None` when it
+    /// is not one that the object can have.
+    fn read(mut values: Values) -> Option<Self> {
+        let mut take = |resource| match values.remove(&resource) {
+            Some(Contents::Single(value)) => Some(value),
+            _ => None,
+        };
+        let Value::Integer(id) = take(0)? else {
+            return None;
+        };
+        let id = u16::try_from(id).ok();
+        let id = id.filter(|id| SHORT_SERVER_IDS.contains(id))?;
+        let Value::Integer(lifetime) = take(1)? else {
+            return None;
+        };
+        let mut account = Self::new(id, lifetime.try_into().ok()?);
+        if let Some(Value::Boolean(bootstrap)) = take(16) {
+            account.bootstrap_on_failure = Some(bootstrap);
+        }
+        if let Some(Value::String(binding)) = take(7) {
+            // The letters of LwM2M 1.0 and 1.1. This device needs the first.
+            let known = binding.chars().all(|letter| "UTSNQ".contains(letter));
+            account.binding = Some(binding).filter(|binding| known && binding.contains(UDP))?;
+        }
+        account.write(values).ok()?;
+        Some(account)
+    }
+
+    /// What [`read`](Self::read) reads.
+    fn values(&self) -> Values {
+        let number = |number: Option<u32>| number.map(|number| i64::from(number).into());
+        [
+            (0, number(Some(self.short_server_id.into()))),
+            (1, number(Some(self.lifetime))),
+            (2, number(self.default_min_period)),
+            (3, number(self.default_max_period)),
+            (5, number(self.disable_timeout)),
+            (6, Some(self.store_notifications.into())),
+            (7, Some(self.binding.clone().into())),
+            (16, self.bootstrap_on_failure.map(Into::into)),
+        ]
+        .into_iter()
+        .filter_map(|(resource, contents)| Some((resource, contents?)))
+        .collect()
     }
 
     /// The optional resource with this ID.
@@ -115,10 +438,13 @@ const SERVER: Definition<'static> = Definition::new(
         Resource::read_write(6, ValueType::Boolean).mandatory(),
         Resource::read_write(7, ValueType::String).mandatory(),
         Resource::execute(8).mandatory(),
+        Resource::execute(9),
+        Resource::bootstrap(16, ValueType::Boolean),
     ],
 )
 .with_version(Version(1, 1))
-.multiple();
+.multiple()
+.configurable();
 
 impl Server {
     /// One server, as instance 0. The arguments are those of [`Account::new`].
@@ -126,7 +452,12 @@ impl Server {
         let account = Account::new(short_server_id, lifetime);
         Self {
             accounts: BTreeMap::from([(0, account)]),
+            can_bootstrap: false,
         }
+    }
+
+    fn configured(&self, changes: &BTreeMap<u16, Change>) -> Option<BTreeMap<u16, Account>> {
+        configured(&self.accounts, changes, Account::values, Account::read)
     }
 
     fn account(&mut self, instance: u16) -> Result<&mut Account, Error> {
@@ -150,6 +481,8 @@ impl Object for Server {
                 2 => account.default_min_period.is_some(),
                 3 => account.default_max_period.is_some(),
                 5 => account.disable_timeout.is_some(),
+                9 => self.can_bootstrap,
+                16 => account.bootstrap_on_failure.is_some(),
                 _ => true,
             })
     }
@@ -160,17 +493,8 @@ impl Object for Server {
         resource: u16,
         _request: &mut Request<Contents>,
     ) -> Result<Contents, Error> {
-        let account = self.account(instance)?;
-        Ok(match resource {
-            0 => i64::from(account.short_server_id).into(),
-            1 => i64::from(account.lifetime).into(),
-            6 => account.store_notifications.into(),
-            7 => account.binding.clone().into(),
-            _ => {
-                let seconds = account.optional(resource).and_then(|value| *value);
-                i64::from(seconds.ok_or(Error::NotFound)?).into()
-            }
-        })
+        let mut values = self.account(instance)?.values();
+        values.remove(&resource).ok_or(Error::NotFound)
     }
 
     fn write(
@@ -213,9 +537,21 @@ impl Object for Server {
     ) -> Result<(), Error> {
         self.account(instance).map(|_| ())
     }
+
+    fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {
+        self.configured(changes).is_some()
+    }
+
+    fn configure(&mut self, changes: BTreeMap<u16, Change>) {
+        if let Some(accounts) = self.configured(&changes) {
+            self.accounts = accounts;
+        }
+    }
 }
 
 /// The Device object (3): what the device is, and how it is doing.
+///
+/// A bootstrap server cannot change it.
 ///
 /// Set the fields that the device has something for, and the server sees those. They are public so
 /// that the application can change them at any time.

@@ -8,6 +8,7 @@
 pub mod arguments;
 pub mod attributes;
 pub mod blockwise;
+pub mod bootstrap;
 pub mod discover;
 pub mod exchange;
 
