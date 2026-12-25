@@ -16,7 +16,7 @@ use lwm2m_core::{
     registration::ProtocolVersion,
 };
 
-use crate::Registration;
+use crate::{ObservationId, Registration};
 
 /// The CoAP Content-Format number of CoRE Link Format.
 const LINK_FORMAT: u16 = 40;
@@ -426,6 +426,12 @@ pub enum RequestError {
     Moved,
     /// [`Config::max_requests`](crate::Config::max_requests) of the device are under way.
     TooManyRequests,
+    /// [`Config::max_observations`](crate::Config::max_observations) or
+    /// [`Config::max_all_observations`](crate::Config::max_all_observations) is reached.
+    TooManyObservations,
+    /// The device is observed at the same path and in the same format. That may be done only once
+    /// at a time (RFC 7641, section 3.1).
+    AlreadyObserved(ObservationId),
     /// The operation is not for what this path is of, or the path has an ID of 65535, which
     /// nothing has.
     Path(Path),
@@ -501,6 +507,8 @@ impl fmt::Display for RequestError {
             Self::AddressTaken => f.write_str("another client has the address of the device"),
             Self::Moved => f.write_str("the address of the device changed"),
             Self::TooManyRequests => f.write_str("too many requests to the device are under way"),
+            Self::TooManyObservations => f.write_str("too many observations are being made"),
+            Self::AlreadyObserved(_) => f.write_str("the same is observed already"),
             Self::Path(path) => write!(f, "the operation cannot be done on {path}"),
             Self::Encode(error) => error.fmt(f),
             Self::Arguments => f.write_str("the arguments are malformed"),
@@ -525,6 +533,12 @@ impl fmt::Display for RequestError {
 
 impl core::error::Error for RequestError {}
 
+/// Whether the code is 2.xx.
+pub(crate) fn succeeded(response: &Packet) -> bool {
+    // Not the variants of MessageClass, which has no names for newer codes.
+    u8::from(response.header.code) >> 5 == 2
+}
+
 /// What the answer to a request is when it succeeds.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Expected {
@@ -543,8 +557,7 @@ impl Expected {
         root: Option<&AlternatePath>,
         value_type: impl Fn(u16, u16) -> Option<ValueType>,
     ) -> Result<Answer, RequestError> {
-        // Not the variants of MessageClass, which has no names for newer codes.
-        if u8::from(packet.header.code) >> 5 != 2 {
+        if !succeeded(&packet) {
             return Err(RequestError::Refused {
                 code: packet.header.code,
                 diagnostic: String::from_utf8_lossy(&packet.payload).into_owned(),

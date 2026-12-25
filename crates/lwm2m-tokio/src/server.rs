@@ -16,8 +16,8 @@ use lwm2m_core::{
     path::Path,
 };
 use lwm2m_server::{
-    Access, AllowAll, Answer, Config, Content, Event, Registration, RegistrationId, Request,
-    RequestError, RequestId, Unreadable,
+    Access, AllowAll, Answer, Config, Content, Event, Observe, Registration, RegistrationId,
+    Request, RequestError, RequestId, Unreadable,
 };
 use tokio::{
     sync::{Notify, broadcast, mpsc, oneshot},
@@ -25,7 +25,8 @@ use tokio::{
 };
 
 use crate::{
-    Closed, ServerTransport, UdpPeer,
+    Closed, Notifications, ServerTransport, UdpPeer,
+    observation::{Observed, Observers},
     runtime::{
         COMMAND_CAPACITY, Clock, EVENT_CAPACITY, ErrorPause, MAX_DATAGRAM, OsRandom, ask, tell,
     },
@@ -39,6 +40,7 @@ enum Command<A> {
     ById(RegistrationId, oneshot::Sender<Option<Registration<A>>>),
     Remove(RegistrationId, oneshot::Sender<Option<Registration<A>>>),
     Send(Device, Request, Answered),
+    Observe(Device, Observe, Observed),
 }
 
 /// Which device a request goes to.
@@ -109,21 +111,29 @@ impl From<RequestError> for ServerError {
 }
 
 /// The error for content of another operation, which the server does not give.
-fn not_asked_for(packet: Packet) -> ServerError {
+fn not_asked_for(packet: Packet) -> RequestError {
     let reason = Unreadable::Code;
-    RequestError::Unreadable { packet, reason }.into()
+    RequestError::Unreadable { packet, reason }
+}
+
+/// The values in the answer to a Read or an Observe.
+pub(crate) fn nodes_of(answer: Answer) -> Result<Vec<Node>, RequestError> {
+    match answer.content {
+        Content::Nodes(nodes) => Ok(nodes),
+        _ => Err(not_asked_for(answer.packet)),
+    }
 }
 
 /// Waits for the answer to a request. When it is dropped before that, the driver is told to look
 /// for what nobody waits for any more.
-struct Waiting {
-    answer: oneshot::Receiver<Result<Answer, RequestError>>,
+struct Waiting<T> {
+    answer: oneshot::Receiver<Result<T, RequestError>>,
     answered: bool,
     abandoned: Arc<Notify>,
 }
 
-impl Future for Waiting {
-    type Output = Result<Answer, ServerError>;
+impl<T> Future for Waiting<T> {
+    type Output = Result<T, ServerError>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let answer = std::task::ready!(Pin::new(&mut self.answer).poll(context));
@@ -135,7 +145,7 @@ impl Future for Waiting {
     }
 }
 
-impl Drop for Waiting {
+impl<T> Drop for Waiting<T> {
     fn drop(&mut self) {
         if !self.answered {
             // First, so that the driver finds it closed.
@@ -205,6 +215,7 @@ impl<A: Clone + Ord> Server<A> {
             commands: received,
             events,
             waiting: BTreeMap::new(),
+            observers: Observers::new(Arc::clone(&abandoned)),
             abandoned,
             clock,
         };
@@ -212,8 +223,8 @@ impl<A: Clone + Ord> Server<A> {
     }
 
     /// What happens from now on. Each receiver gets every event, unless it is slow: see the
-    /// [limits](crate#limits). [`Event::Answered`] is not among them: it goes to who made the
-    /// request.
+    /// [limits](crate#limits). [`Event::Answered`] is not among them, and neither is
+    /// what an observation gives: that goes to who made the request or observes.
     pub fn events(&self) -> Result<broadcast::Receiver<Event<A>>, Closed> {
         let events = self.events.upgrade().ok_or(Closed)?;
         Ok(events.subscribe())
@@ -255,14 +266,56 @@ impl<A: Clone + Ord> Server<A> {
         device: impl Into<Device>,
         request: Request,
     ) -> Result<Answer, ServerError> {
+        self.wait_for(|reply| Command::Send(device.into(), request, reply))
+            .await
+    }
+
+    async fn wait_for<R>(
+        &self,
+        command: impl FnOnce(oneshot::Sender<Result<R, RequestError>>) -> Command<A>,
+    ) -> Result<R, ServerError> {
         let (reply, answer) = oneshot::channel();
-        tell(&self.commands, Command::Send(device.into(), request, reply)).await?;
+        tell(&self.commands, command(reply)).await?;
         let waiting = Waiting {
             answer,
             answered: false,
             abandoned: Arc::clone(&self.abandoned),
         };
         waiting.await
+    }
+
+    /// Observes an object, an instance, a resource or a resource instance. Gives the values there
+    /// are now, and what gives the new ones: see [`lwm2m_server::Server::observe`].
+    ///
+    /// ```no_run
+    /// use lwm2m_core::path::Path;
+    /// use lwm2m_tokio::{Notification, Server, ServerError};
+    ///
+    /// # async fn example(server: Server) -> Result<(), ServerError> {
+    /// let battery = Path::Resource(3, 0, 9);
+    /// let (now, mut notifications) = server.observe("my-device", battery).await?;
+    /// println!("{now:?}");
+    /// while let Some(notification) = notifications.next().await {
+    ///     match notification {
+    ///         Notification::Values(nodes) => println!("{nodes:?}"),
+    ///         other => println!("{other:?}"),
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// It ends with the registration. When the device registers again, which an
+    /// [`Event::Registered`] says, observe it again.
+    ///
+    /// Dropping the future or the [`Notifications`] ends the observation, and the device is told.
+    pub async fn observe(
+        &self,
+        device: impl Into<Device>,
+        what: impl Into<Observe>,
+    ) -> Result<(Vec<Node>, Notifications), ServerError> {
+        self.wait_for(|reply| Command::Observe(device.into(), what.into(), reply))
+            .await
     }
 
     /// Reads an object, an instance, a resource or a resource instance: see [`Request::read`].
@@ -272,10 +325,7 @@ impl<A: Clone + Ord> Server<A> {
         path: Path,
     ) -> Result<Vec<Node>, ServerError> {
         let answer = self.send(device, Request::read(path)).await?;
-        match answer.content {
-            Content::Nodes(nodes) => Ok(nodes),
-            _ => Err(not_asked_for(answer.packet)),
-        }
+        Ok(nodes_of(answer)?)
     }
 
     /// Asks what there is at a path and below it, and its attributes: see [`Request::discover`].
@@ -287,7 +337,7 @@ impl<A: Clone + Ord> Server<A> {
         let answer = self.send(device, Request::discover(path)).await?;
         match answer.content {
             Content::Links(links) => Ok(links),
-            _ => Err(not_asked_for(answer.packet)),
+            _ => Err(not_asked_for(answer.packet).into()),
         }
     }
 
@@ -374,6 +424,7 @@ pub struct ServerDriver<T: ServerTransport, P = AllowAll> {
     events: broadcast::Sender<Event<T::Peer>>,
     /// Who waits for the answers to the requests.
     waiting: BTreeMap<RequestId, Answered>,
+    observers: Observers,
     abandoned: Arc<Notify>,
     clock: Clock,
 }
@@ -397,14 +448,18 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
         let mut pause = ErrorPause::default();
         loop {
             while let Some(event) = self.server.poll_event() {
-                if let Event::Answered { id, result } = event {
-                    if let Some(reply) = self.waiting.remove(&id) {
-                        let _ = reply.send(result);
+                match event {
+                    Event::Answered { id, result } => {
+                        if let Some(reply) = self.waiting.remove(&id) {
+                            let _ = reply.send(result);
+                        }
                     }
-                    continue;
+                    Event::Observed { id, result } => self.observers.first(id, result),
+                    Event::Notified { id, result } => self.observers.next(id, result),
+                    Event::ObservationEnded { id, reason } => self.observers.end(id, reason),
+                    // It fails when nobody listens.
+                    event => drop(self.events.send(event)),
                 }
-                // It fails when nobody listens.
-                let _ = self.events.send(event);
             }
             while let Some((to, datagram)) = self.server.poll_transmit(self.clock.now()) {
                 // A datagram that is not sent is one that is lost.
@@ -451,10 +506,17 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
             }
             !abandoned
         });
+        for id in self.observers.take_abandoned() {
+            server.stop_observing(id);
+        }
     }
 
     /// An answer that nobody waits for any more is dropped.
     fn handle(&mut self, command: Command<T::Peer>) {
+        if let Command::Observe(..) = command {
+            // One of the same that was just dropped would be in the way.
+            self.forget_abandoned();
+        }
         let server = &mut self.server;
         match command {
             Command::Registrations(reply) => {
@@ -470,15 +532,19 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
                 let _ = reply.send(server.remove(&id, self.clock.now()));
             }
             Command::Send(.., reply) if reply.is_closed() => {}
-            Command::Send(device, request, reply) => {
-                let id = match device {
-                    Device::Endpoint(endpoint) => {
-                        server.by_endpoint(&endpoint).map(|known| known.id)
+            Command::Observe(.., reply) if reply.is_closed() => {}
+            Command::Observe(device, what, reply) => {
+                let result = find(server, device)
+                    .and_then(|id| server.observe(&id, &what, self.clock.now()));
+                match result {
+                    Ok(id) => self.observers.add(id, reply),
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
                     }
-                    Device::Registration(id) => Some(id),
-                };
-                let result = id
-                    .ok_or(RequestError::NotRegistered)
+                }
+            }
+            Command::Send(device, request, reply) => {
+                let result = find(server, device)
                     .and_then(|id| server.send(&id, &request, self.clock.now()));
                 match result {
                     Ok(id) => {
@@ -491,4 +557,15 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
             }
         }
     }
+}
+
+fn find<A: Clone + Ord, P: Access<A>>(
+    server: &lwm2m_server::Server<A, OsRandom, P>,
+    device: Device,
+) -> Result<RegistrationId, RequestError> {
+    let id = match device {
+        Device::Endpoint(endpoint) => server.by_endpoint(&endpoint).map(|known| known.id),
+        Device::Registration(id) => Some(id),
+    };
+    id.ok_or(RequestError::NotRegistered)
 }

@@ -44,6 +44,8 @@
 //!   [`EVENT_CAPACITY`] behind loses the oldest: its next `recv` says how many
 //!   ([`Lagged`](tokio::sync::broadcast::error::RecvError::Lagged)), and the handle's methods say
 //!   how things are now.
+//! - An observation keeps [`NOTIFICATION_CAPACITY`] notifications for its reader, which loses the
+//!   oldest past that and is told so.
 //! - A handle's methods wait while many others are being served. Dropping such a future is fine at
 //!   any time. What it asked for may still be done, but a request to a device that was not sent yet
 //!   is not sent.
@@ -54,6 +56,7 @@ mod account;
 mod bootstrap;
 mod bootstrap_server;
 mod client;
+mod observation;
 mod runtime;
 mod server;
 mod transport;
@@ -65,6 +68,7 @@ pub use bootstrap::{
 };
 pub use bootstrap_server::BootstrapServer;
 pub use client::{Client, ClientDriver, ClientError, ClientEvent, default_client_config};
+pub use observation::{NOTIFICATION_CAPACITY, Notification, Notifications};
 pub use runtime::{Closed, EVENT_CAPACITY};
 pub use server::{Device, Server, ServerDriver, ServerError};
 pub use transport::{Connection, Connector, ServerTransport};
