@@ -260,7 +260,8 @@ pub struct Config {
     /// any time. They can also start bootstraps that never finish. During each the other servers get
     /// no answers, and the device stays awake and does not begin a bootstrap of its own. Each ends
     /// after 8 minutes at most, and the waits between them are at least as long and grow to an hour,
-    /// so the servers and the device's own bootstrap have their time. But who can also finish one
+    /// so the servers and the device's own bootstrap have their time. The true bootstrap server
+    /// cannot start one during those waits either: it gets 5.03. But who can also finish one
     /// has the shorter waits, and writes the flash each time. Use `coaps` where that matters.
     pub listen: bool,
 }

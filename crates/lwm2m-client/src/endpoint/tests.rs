@@ -2703,3 +2703,127 @@ fn the_device_does_not_sleep_while_the_bootstrap_server_configures_it() {
     world.run(5);
     assert!(world.endpoint.may_sleep().is_some());
 }
+
+/// Whether the bootstrap server can start. It does not finish.
+fn can_begin(world: &mut World) -> bool {
+    world.bootstrap_events();
+    let peer = world.bootstrap_peer().unwrap();
+    world.ask(peer, RequestType::Delete, "/1", &[]);
+    world.settle();
+    let events = world.bootstrap_events();
+    events.contains(&bootstrap::Event::Started)
+}
+
+/// Has the bootstrap server start five times and never finish, so that the next one has to wait
+/// until 1207 seconds after the last one began. That was 300 seconds ago.
+fn after_failed_starts() -> World {
+    let mut world = triggered();
+    for minutes in [10, 10, 10, 15, 5] {
+        world.bootstrap_events();
+        begin(&mut world);
+        world.run(minutes);
+    }
+    world
+}
+
+#[test]
+fn nothing_shortens_the_wait_for_the_next_start_of_the_bootstrap_server() {
+    let acts: [fn(&mut World); 5] = [
+        |_| {},
+        |world| {
+            (world.endpoint)
+                .bootstrap(&mut world.objects, world.now)
+                .unwrap();
+        },
+        |world| {
+            (world.endpoint)
+                .start(&mut world.objects, world.now)
+                .unwrap();
+        },
+        |world| {
+            (world.endpoint).deregister(&mut world.objects, world.now);
+            world.settle();
+            assert!(!world.endpoint.is_active());
+            (world.endpoint)
+                .start(&mut world.objects, world.now)
+                .unwrap();
+        },
+        |world| {
+            let peer = world.bootstrap_peer().unwrap();
+            world.connected.remove(&peer);
+            (world.endpoint).disconnected(peer, &mut world.objects, world.now);
+        },
+    ];
+    for (index, act) in acts.into_iter().enumerate() {
+        let mut world = after_failed_starts();
+        act(&mut world);
+        world.settle();
+        world.run(1);
+        assert!(!can_begin(&mut world), "{index}");
+        world.run(14);
+        assert!(!can_begin(&mut world), "{index}");
+        world.run(1);
+        assert!(can_begin(&mut world), "{index}");
+    }
+}
+
+#[test]
+fn a_start_that_finishes_makes_the_waits_short_again() {
+    let mut world = after_failed_starts();
+    world.run(16);
+    world.configure_now();
+    world.bootstrap_events();
+    begin(&mut world);
+    world.run(10);
+    assert!(can_begin(&mut world));
+}
+
+#[test]
+fn a_bootstrap_that_the_application_wants_is_not_needed_after_one_of_the_server() {
+    let wanted = || {
+        let mut world = triggered();
+        begin(&mut world);
+        (world.endpoint)
+            .bootstrap(&mut world.objects, world.now)
+            .unwrap();
+        world.settle();
+        world
+    };
+    let mut world = wanted();
+    world.configure_now();
+    world.run(DAY);
+    assert!(world.bootstraps().is_empty());
+
+    // Nor when the application ends it all.
+    let mut world = wanted();
+    (world.endpoint).deregister(&mut world.objects, world.now);
+    world.settle();
+    world.run(DAY);
+    assert!(world.bootstraps().is_empty());
+}
+
+#[test]
+fn other_servers_get_answers_when_the_devices_own_bootstrap_goes_on() {
+    let mut config = Config {
+        listen: true,
+        ..Config::default()
+    };
+    config.bootstrap.retry.count = 2;
+    config.bootstrap.retry.timer = Duration::from_secs(600);
+    let mut world = World::with(config).server(1, Accept, any);
+    world.answers.insert(0, FORBIDDEN);
+    let mut world = world.start();
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    world.run(2);
+    world.bootstrap_events();
+    begin(&mut world);
+    assert!(!answers(&mut world, 1));
+    world.answers.insert(0, Nothing);
+    world.log();
+    world.run(8);
+    assert_eq!(world.bootstraps(), [600]);
+    assert!(answers(&mut world, 1));
+}

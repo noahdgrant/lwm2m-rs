@@ -503,7 +503,8 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
     /// server send there, and learns from the events whether somebody answers. Over plain `coap`
     /// whoever answers there gets the whole configuration, with its keys, so give none over it.
     ///
-    /// `address` has to be the one that the client's answers come from. Over a secure transport there has to be a session with the client already, as nothing here makes one.
+    /// `address` has to be the one that the client's answers come from. Over a secure transport there
+    /// has to be a session with the client already, as nothing here makes one.
     ///
     /// A client that does not answer costs what one message and its repetitions do. After about a
     /// minute and a half by default there is an [`Event::Failed`] with [`RequestError::TimedOut`],
@@ -511,8 +512,10 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
     ///
     /// The client may still have the changes of a start that has failed here, for up to
     /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime), and goes on with them.
-    /// So have the configuration begin with a delete of `/`, or wait for that long. A client of this
-    /// project may also answer 5.03 (Service Unavailable) for a while after one that has failed.
+    /// So have the configuration begin with a delete of `/`, or wait for longer than that. A client
+    /// of this project then answers 5.03 (Service Unavailable), for at least as long as that
+    /// bootstrap has lasted there. With the default parameters a quarter of an hour is enough after
+    /// one that has failed. After several in a row it can take a little more than an hour.
     ///
     /// Most clients do not take this, and refuse the first request. From LwM2M 1.1 on it is no
     /// longer in the specification: there a server that the client is registered with executes its

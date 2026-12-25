@@ -12,12 +12,12 @@ use lwm2m_core::{
 };
 use lwm2m_interop::{LeshanBootstrapServer, LeshanClient, LeshanServer, Network, soon};
 use lwm2m_server::{
-    Config as ServerConfig, Event as ServerEvent, Refusal,
+    Config as ServerConfig, Event as ServerEvent, Refusal, RequestError,
     bootstrap::{Account, Answers, Config, Configuration, Event, Provider},
 };
 use lwm2m_tokio::{
     AccountConnection, AccountConnector, Bootstrap, BootstrapError, BootstrapServer, Bootstrapped,
-    Client, DtlsPeer, DtlsServer, Endpoint, PreSharedKey, Server, UdpPeer, UdpServer,
+    Client, DtlsPeer, DtlsServer, Endpoint, PreSharedKey, Server, ServerError, UdpPeer, UdpServer,
     default_bootstrap_config, default_client_config,
 };
 use serde_json::{Value, json};
@@ -288,22 +288,32 @@ async fn leshans_client_bootstraps_again_when_we_say_so() {
         let finished = soon("the bootstrap", events.recv()).await.unwrap();
         assert!(matches!(finished, Event::Finished { .. }), "{finished:?}");
     };
-    let mut registered = async || {
+    // Each bootstrap gives another lifetime, so this says which one a registration comes after.
+    let mut registered = async |lifetime| {
         loop {
             let event = soon("a registration", registrations.recv()).await.unwrap();
-            if let ServerEvent::Registered { id, .. } = event {
-                let device = server.by_id(id).await.unwrap().unwrap();
-                break (id, device.parameters.lifetime);
+            if let ServerEvent::Registered { id, .. } = event
+                && let Some(device) = server.by_id(id).await.unwrap()
+                && device.parameters.lifetime == lifetime
+            {
+                break id;
             }
         }
     };
     configured().await;
-    let (id, lifetime) = registered().await;
-    assert_eq!(lifetime, 600);
+    let id = registered(600).await;
     let trigger = Path::Resource(1, 123, 9);
-    server.execute(id, trigger, "").await.unwrap();
+    // Its next registration can be here before the answer, and ends the one that this is for.
+    let executed = server.execute(id, trigger, "").await;
+    assert!(
+        matches!(
+            executed,
+            Ok(()) | Err(ServerError::Request(RequestError::NotRegistered))
+        ),
+        "{executed:?}"
+    );
     configured().await;
-    assert_eq!(registered().await.1, 601);
+    registered(601).await;
 }
 
 /// Asks what a client has, gives it an account, and asks again. It passes on the answers.
