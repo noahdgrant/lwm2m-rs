@@ -67,7 +67,7 @@ impl fmt::Display for BootstrapError {
 impl std::error::Error for BootstrapError {}
 
 /// Has a bootstrap server configure a device: see [`lwm2m_client::bootstrap`], which says when a
-/// device does that.
+/// device does that. [`Endpoint`](crate::Endpoint) does it at the right time by itself.
 ///
 /// ```no_run
 /// use lwm2m_client::{

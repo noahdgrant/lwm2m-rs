@@ -8,8 +8,9 @@
 //! Use `coaps` for it. Over plain `coap` anyone on the path can read the keys that the device is
 //! given, and send it to a server of their own (LwM2M Core 1.1, section 6.1.5).
 //!
-//! When to bootstrap is for the application to say. The specification has this order (section
-//! 6.1.4): a device that has accounts of servers, from the factory or from an earlier bootstrap,
+//! When to bootstrap is for the application to say, or for an
+//! [`Endpoint`](crate::endpoint::Endpoint) that does all of this. The specification has this order
+//! (section 6.1.4): a device that has accounts of servers, from the factory or from an earlier bootstrap,
 //! registers with those. It bootstraps when it has none, when it could register with none of them,
 //! or when a server executes Bootstrap-Request Trigger
 //! ([`Server::can_bootstrap`](crate::objects::Server::can_bootstrap)).
@@ -52,7 +53,7 @@ mod changes;
 mod session;
 #[cfg(test)]
 mod tests;
-mod view;
+pub(crate) mod view;
 
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 use core::{fmt, time::Duration};
@@ -444,6 +445,19 @@ impl<R: Random> Bootstrap<R> {
         self.state = State::Waiting(now.saturating_add(Duration::from_secs(hold_off.into())));
         self.request_if_due(now);
         Ok(())
+    }
+
+    /// The instance of the Security object that is about the bootstrap server.
+    pub(crate) fn account(&self) -> u16 {
+        self.account
+    }
+
+    /// When the next Bootstrap-Request is sent, if it waits for that.
+    pub(crate) fn waits_until(&self) -> Option<Duration> {
+        match self.state {
+            State::Waiting(at) => Some(at),
+            _ => None,
+        }
     }
 
     /// Whether a bootstrap is under way, or waits for its time.

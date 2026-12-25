@@ -167,7 +167,8 @@ pub struct Retry {
 impl Default for Retry {
     /// The specification's: one sequence of 5 attempts, the second 1 minute after the first
     /// fails, and 24 hours between sequences. It gives up within about half an hour, for the
-    /// device to bootstrap again. A device that does not should set more sequences.
+    /// device to bootstrap again, as an [`Endpoint`](crate::endpoint::Endpoint) does. A device that
+    /// does not should set more sequences.
     fn default() -> Self {
         Self {
             count: 5,
@@ -446,7 +447,8 @@ struct Sending {
 /// A client's registration with one server, and its answers to that server's requests.
 ///
 /// The objects are the application's: it lends them to each call that may need them. A device with
-/// more than one server has a client for each, with the same objects. Each has an instance of the
+/// more than one server has a client for each, with the same objects: an
+/// [`Endpoint`](crate::endpoint::Endpoint) runs them, and an application can also do that itself. Each has an instance of the
 /// Server object of its own, which [`Config::server_instance`] names. What a server changes, its
 /// own client knows of. The others do not: call [`objects_changed`](Self::objects_changed) of each
 /// on [`Event::Written`], [`Event::Created`] and [`Event::Deleted`]. An object can ask which server
@@ -919,6 +921,33 @@ impl<R: Random> Client<R> {
         matches!(self.state, State::Registered(_))
     }
 
+    /// Whether it has a registration, or left the server alone because it disabled itself.
+    pub(crate) fn is_settled(&self) -> bool {
+        match self.state {
+            State::Registered(_) | State::Disabled(_) => true,
+            State::Deregistering { disable, .. } => disable.is_some(),
+            State::Idle | State::Retrying(_) | State::Registering { .. } => false,
+        }
+    }
+
+    /// Whether the server may have a registration to end.
+    pub(crate) fn has_to_leave(&self) -> bool {
+        !matches!(
+            self.state,
+            State::Idle | State::Retrying(_) | State::Disabled(_)
+        )
+    }
+
+    /// Whether a ticket was taken from a request of this client's server.
+    pub(crate) fn has_given<T>(&self, ticket: &Ticket<T>) -> bool {
+        ticket.id.client == self.next_ticket.client
+    }
+
+    /// Changes when it tries again after the next failure.
+    pub(crate) fn set_retry(&mut self, retry: Retry) {
+        self.retry = retry;
+    }
+
     /// Takes a datagram from the server, and has `objects` do what it asks.
     pub fn receive(&mut self, datagram: &[u8], objects: &mut dyn Objects, now: Duration) {
         if matches!(self.state, State::Disabled(_)) {
@@ -1205,7 +1234,7 @@ impl<R: Random> Client<R> {
         true
     }
 
-    fn drop_sending(&mut self, failure: Failure) {
+    pub(crate) fn drop_sending(&mut self, failure: Failure) {
         if let Some(sending) = self.sending.take() {
             self.transfers.forget(&sending.token);
             self.events.push_back(Event::SendFailed(failure));
@@ -1356,19 +1385,26 @@ impl<R: Random> Client<R> {
                 _ => None,
             };
             self.events.push_back(event);
-            match executed {
-                Some(UPDATE_TRIGGER) => {
-                    if let State::Registered(registered) = &mut self.state {
-                        registered.refresh = true;
-                    }
-                }
-                Some(DISABLE) => {
-                    let timeout = self.own_number(objects, DISABLE_TIMEOUT);
-                    let timeout = timeout.map(|seconds| Duration::from_secs(seconds.into()));
-                    self.disable(timeout.unwrap_or(DEFAULT_DISABLE_TIMEOUT), now);
-                }
-                _ => {}
+            if let Some(resource) = executed {
+                self.executed(resource, objects, now);
             }
+        }
+    }
+
+    /// Does what an Execute of this resource, of its instance of the Server object, asks for.
+    pub(crate) fn executed(&mut self, resource: u16, objects: &mut dyn Objects, now: Duration) {
+        match resource {
+            UPDATE_TRIGGER => {
+                if let State::Registered(registered) = &mut self.state {
+                    registered.refresh = true;
+                }
+            }
+            DISABLE => {
+                let timeout = self.own_number(objects, DISABLE_TIMEOUT);
+                let timeout = timeout.map(|seconds| Duration::from_secs(seconds.into()));
+                self.disable(timeout.unwrap_or(DEFAULT_DISABLE_TIMEOUT), now);
+            }
+            _ => {}
         }
     }
 

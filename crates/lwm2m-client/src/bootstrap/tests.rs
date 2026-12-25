@@ -684,8 +684,19 @@ fn several_instances_are_written_at_once_and_each_is_replaced() {
     ] {
         let mut nodes = [server(0, 101), server(1, 102)].concat();
         // Not one that this device has, and one with a value it does not hold.
-        nodes.push(Node::new(Path::Resource(1, 1, 13), 3.into()));
-        nodes.push(Node::new(Path::Resource(1, 1, 16), false.into()));
+        nodes.push(Node::new(Path::Resource(1, 1, 11), Value::Unsigned(3)));
+        for (resource, value) in [
+            (13, Value::Unsigned(u64::MAX)),
+            (14, Value::Unsigned(1)),
+            (15, true.into()),
+            (16, false.into()),
+            (17, Value::Unsigned(2)),
+            (18, Value::Unsigned(3)),
+            (19, Value::Unsigned(u64::MAX)),
+            (20, Value::Unsigned(4)),
+        ] {
+            nodes.push(Node::new(Path::Resource(1, 1, resource), value));
+        }
         let written = setup.write_in(format, "/1", &nodes);
         assert_eq!(written, ResponseType::Changed);
     }
@@ -694,7 +705,14 @@ fn several_instances_are_written_at_once_and_each_is_replaced() {
     assert_eq!(setup.finish(), ResponseType::Changed);
     assert_eq!(setup.server.accounts[&0], ServerInstance::new(101, 600));
     let mut second = ServerInstance::new(102, 600);
+    second.registration_order = Some(u64::MAX);
+    second.registration_delay = Some(1);
+    second.block_on_failure = Some(true);
     second.bootstrap_on_failure = Some(false);
+    second.retry_count = Some(2);
+    second.retry_timer = Some(3);
+    second.sequence_delay = Some(u32::MAX);
+    second.sequence_count = Some(4);
     assert_eq!(setup.server.accounts[&1], second);
 }
 

@@ -93,6 +93,7 @@ impl ErrorPause {
 }
 
 /// The operating system's randomness.
+#[derive(Clone)]
 pub(crate) struct OsRandom;
 
 impl Random for OsRandom {

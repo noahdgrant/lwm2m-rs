@@ -40,6 +40,9 @@
 //! [`BootstrapServer`] is one. [`AccountConnector`] connects to a server that a device has an
 //! account of. [`Bootstrap::run_with_store`] is for a device that may fail to store what it is given.
 //!
+//! [`Endpoint`] does all of it: it registers with each server in the order that the specification
+//! sets, and bootstraps when it has to.
+//!
 //! What a bootstrap gives may be keys, so it should be over DTLS as well. The device then has a key
 //! for the bootstrap server from the start, and gets only the configuration of its own identity.
 //!
@@ -90,6 +93,7 @@ mod bootstrap_server;
 mod client;
 #[cfg(feature = "dtls")]
 mod dtls;
+mod endpoint;
 mod observation;
 mod runtime;
 mod server;
@@ -107,6 +111,7 @@ pub use dtls::{
     DtlsConfig, DtlsConnection, DtlsConnector, DtlsError, DtlsPeer, DtlsServer, EndpointIsIdentity,
     PreSharedKey,
 };
+pub use endpoint::{Endpoint, EndpointDriver, EndpointEvent};
 pub use observation::{NOTIFICATION_CAPACITY, Notification, Notifications};
 pub use runtime::{Closed, EVENT_CAPACITY};
 pub use server::{DeviceId, Server, ServerDriver, ServerError};

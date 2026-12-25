@@ -2,7 +2,9 @@
 //!
 //! [`Client`] registers with a server, keeps the registration alive, and answers the server's
 //! requests. What the device has is in its [`Objects`], each of which is an [`Object`]. Which
-//! servers there are can come from a bootstrap server: see [`bootstrap`].
+//! servers there are can come from a bootstrap server: see [`bootstrap`]. For a device that has
+//! several servers, or bootstraps, an [`Endpoint`](endpoint::Endpoint) does all of it in the order
+//! that the specification sets.
 //!
 //! ```
 //! use core::time::Duration;
@@ -69,6 +71,7 @@ mod attempts;
 pub mod bootstrap;
 mod client;
 mod dispatch;
+pub mod endpoint;
 mod later;
 mod object;
 pub mod objects;
