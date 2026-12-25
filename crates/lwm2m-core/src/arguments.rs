@@ -14,7 +14,7 @@ use core::{fmt, str::FromStr};
 pub struct Arguments(BTreeMap<u8, Option<String>>);
 
 /// The text or the argument is not what it should be. A client answers with 4.00.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ArgumentsError;
 

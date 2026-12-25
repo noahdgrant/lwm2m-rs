@@ -24,7 +24,7 @@ pub enum Path {
 }
 
 /// The text is not an LwM2M path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ParsePathError;
 

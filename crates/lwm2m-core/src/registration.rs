@@ -91,7 +91,7 @@ pub struct Update {
 
 /// The parameters are not what they should be. The name in a variant is the parameter's in the
 /// query.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ParameterError {
     /// A required one is not there. A server answers with 4.00.

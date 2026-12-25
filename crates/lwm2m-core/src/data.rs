@@ -183,7 +183,7 @@ impl<'a> DecodeOptions<'a> {
 }
 
 /// The values cannot be put in the format.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EncodeError {
     /// The payload cannot have this path: it is not one of a [`Node`], is not at or below the
@@ -203,7 +203,7 @@ pub enum EncodeError {
 }
 
 /// The payload cannot be read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DecodeError {
     /// It is not of the format.

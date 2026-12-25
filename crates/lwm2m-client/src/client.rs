@@ -293,7 +293,7 @@ fn refused(code: MessageClass) -> Failure {
 }
 
 /// The registration cannot be sent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RegistrationError {
     /// A parameter is wrong.
@@ -320,7 +320,7 @@ impl fmt::Display for RegistrationError {
 impl core::error::Error for RegistrationError {}
 
 /// Why values are not sent.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum SendValuesError {
     /// The client is not registered.
@@ -1154,7 +1154,7 @@ impl<R: Random> Client<R> {
                 }
                 blockwise::Event::Failed(id, failure) => (
                     self.pending.take_if(has_id(*id)),
-                    Err(Failure::Transfer(*failure)),
+                    Err(Failure::Transfer(failure.clone())),
                 ),
                 _ => continue,
             };
@@ -1183,7 +1183,7 @@ impl<R: Random> Client<R> {
             blockwise::Event::Rejected(id) if *id == sending.message_id => Err(Failure::Reset),
             blockwise::Event::TimedOut(id) if *id == sending.message_id => Err(Failure::TimedOut),
             blockwise::Event::Failed(id, failure) if *id == sending.message_id => {
-                Err(Failure::Transfer(*failure))
+                Err(Failure::Transfer(failure.clone()))
             }
             _ => return false,
         };

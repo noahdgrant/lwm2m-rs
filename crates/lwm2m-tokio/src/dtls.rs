@@ -51,7 +51,7 @@ impl fmt::Debug for PreSharedKey {
 }
 
 /// Something DTLS cannot be set up with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DtlsError {
     /// The text is not a server's host and port.

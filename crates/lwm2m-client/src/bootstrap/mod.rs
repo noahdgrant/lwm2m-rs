@@ -191,7 +191,7 @@ pub enum Failure {
 }
 
 /// What is wrong with a configuration. The bootstrap server is only told that something is (4.06).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Inconsistency {
     /// There is no server to register with.
@@ -213,7 +213,7 @@ pub enum Inconsistency {
 }
 
 /// The device has no account of a bootstrap server, or no Security object to have it in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct NoAccount;
 

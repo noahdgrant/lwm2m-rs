@@ -76,8 +76,8 @@ impl Object for Meters {
             self.tickets.push(request.later()?);
             return Err(Error::Later);
         }
-        if let Some(error) = self.error {
-            return Err(error);
+        if let Some(error) = &self.error {
+            return Err(error.clone());
         }
         let meter = &self.meters[&instance];
         Ok(match resource {

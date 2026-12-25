@@ -156,7 +156,7 @@ pub enum Event {
 }
 
 /// A message that was not sent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SendError {
     /// It is not a request or a response, or not confirmable or non-confirmable.

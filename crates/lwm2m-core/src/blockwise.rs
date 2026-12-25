@@ -157,7 +157,7 @@ pub enum Event {
 }
 
 /// Why a transfer cannot go on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Failure {
     /// The response is larger than [`Params::max_response_body`], or the body has more blocks
@@ -1207,7 +1207,9 @@ impl Transfers {
                 }
                 Err(_) => {
                     let failure = Failure::TooLarge;
-                    self.fail(request, Some(failure), |id| Event::Failed(id, failure));
+                    self.fail(request, Some(failure.clone()), |id| {
+                        Event::Failed(id, failure.clone())
+                    });
                 }
             }
         }
@@ -1425,7 +1427,9 @@ impl Transfers {
                 {
                     observation.ending = true;
                 }
-                self.fail(request, Some(failure), |id| Event::Failed(id, failure));
+                self.fail(request, Some(failure.clone()), |id| {
+                    Event::Failed(id, failure.clone())
+                });
             }
         }
     }
@@ -3586,7 +3590,7 @@ mod tests {
                 receive(&mut client, &notification);
                 let lost = Event::NotificationLost {
                     token: b"status".to_vec(),
-                    failure: Some(failure),
+                    failure: Some(failure.clone()),
                     last,
                 };
                 assert_eq!(events(&mut client), [lost]);

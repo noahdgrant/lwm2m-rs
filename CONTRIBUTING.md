@@ -28,4 +28,15 @@ Open an issue first: a pull request closes one, and its body ends with `Closes #
 
 Add what matters to those who use the crates to the [changelog](CHANGELOG.md), and to the table in the [README](README.md#what-is-supported) when it is a feature.
 
+## Make a release
+
+All crates are released together, with one version. Only a person does this.
+
+1. In a pull request, raise the version in `Cargo.toml`: that of the workspace, and the `=` ones that the crates have of each other. Then in `crates/lwm2m-core/README.md`, which `scripts/publish.sh --dry-run` checks, and in the `[dependencies]` of the other READMEs when `0.1` is no longer right. `cargo check` in the workspace and in `examples/stm32-nucleo` updates both `Cargo.lock`.
+2. In the same one, put the date in [CHANGELOG.md](CHANGELOG.md), as `## [0.1.0] - 2026-01-31`, and the link for the version below.
+3. When it is merged and CI has passed on `main`, run `scripts/publish.sh` there. An upload cannot be taken back. With more than 5 new crates it stops after the fifth, as crates.io takes one more every 10 minutes: wait as long as it says, and run it again from the same commit.
+4. Make the release on GitHub from that commit, with the tag `v` and the version.
+
+## Rules
+
 The rules for the code are in [AGENTS.md](AGENTS.md). They apply to people as much as to coding agents.

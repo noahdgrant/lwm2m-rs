@@ -629,7 +629,7 @@ fn a_refusal_gives_its_code_and_what_it_says() {
 }
 
 #[test]
-fn an_answer_that_cannot_be_read_is_given_as_it_is() {
+fn an_answer_that_cannot_be_read_says_why() {
     let mut world = registered(Config::default());
     let mut no_format = response(ResponseType::Content);
     no_format.payload = b"x".to_vec();
@@ -664,7 +664,7 @@ fn an_answer_that_cannot_be_read_is_given_as_it_is() {
         ),
         (&read_all, no_format, Unreadable::Format(None)),
         (&read_all, changed, Unreadable::Code),
-        (&discover, content(40, "</3"), links),
+        (&discover, content(40, "</3"), links.clone()),
         (&discover, content(40, [0xFF]), links),
         (&discover, content(0, "</3>"), Unreadable::Format(Some(0))),
         (&execute, no_content, Unreadable::Code),

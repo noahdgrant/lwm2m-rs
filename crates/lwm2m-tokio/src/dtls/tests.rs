@@ -550,7 +550,7 @@ fn one_host_cannot_keep_the_others_from_connecting() {
         ("[2001:db8:0:1::1]:7", "[2001:db8:0:2::1]:"),
         ("[2001:db8:0:1::1]:7", "[2001:db8:0:2::x]:7"),
     ] {
-        let mut server = server(limits, now);
+        let mut server = server(limits.clone(), now);
         let mut start = |from: &str| {
             let mut device = Device::new(from, "device", now);
             for _ in 0..2 {
