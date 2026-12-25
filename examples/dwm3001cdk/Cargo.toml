@@ -1,0 +1,42 @@
+# A workspace of its own, as its dependencies are of no use to the crates.
+[workspace]
+
+[package]
+name = "dwm3001cdk"
+description = "The LwM2M client on a DWM3001CDK, over USB"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[features]
+default = ["client"]
+# Without it there is only the network, which shows what the client takes.
+client = ["dep:embassy-futures", "dep:embedded-alloc", "dep:lwm2m-client", "dep:lwm2m-core", "dep:lwm2m-embassy"]
+# The board registers in Queue Mode, and has no address while it may sleep.
+queue-mode = ["client"]
+# For a run of days: see src/soak.rs.
+soak = ["client", "cortex-m-rt/paint-stack", "dep:rtt-target"]
+
+[dependencies]
+cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7.5"
+embassy-executor = { version = "0.10.0", features = ["executor-thread", "platform-cortex-m"] }
+embassy-futures = { version = "0.1.2", optional = true }
+embassy-net = { version = "0.8.0", features = ["medium-ethernet", "proto-ipv4", "udp"] }
+embassy-nrf = { version = "0.11.0", features = ["nrf52833", "time-driver-rtc1", "unstable-pac"] }
+embassy-time = "0.5.0"
+# The one that takes the driver of embassy-nrf 0.11.
+embassy-usb = { version = "0.6.0", default-features = false }
+embedded-alloc = { version = "0.7.0", default-features = false, features = ["llff"], optional = true }
+lwm2m-client = { path = "../../crates/lwm2m-client", optional = true }
+lwm2m-core = { path = "../../crates/lwm2m-core", optional = true }
+lwm2m-embassy = { path = "../../crates/lwm2m-embassy", optional = true }
+rtt-target = { version = "0.6.2", optional = true }
+static_cell = "2.1.1"
+
+[profile.release]
+codegen-units = 1
+debug = 2 # Not in what is flashed.
+lto = "fat"
+opt-level = "s"

@@ -200,7 +200,7 @@ cargo run -p lwm2m-tokio --example bootstrap_server 'coaps://[::]:5784' coaps://
 cargo run -p lwm2m-tokio --example bootstrap_client coaps://localhost:5784 my-device 0f0e0d0c0b0a09080706050403020100
 ```
 
-For a microcontroller there is an example for an [STM32 Nucleo board](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/stm32-nucleo), which says how much flash and RAM it takes. The [README of `lwm2m-embassy`](https://github.com/noahdgrant/lwm2m-rs/blob/main/crates/lwm2m-embassy/README.md) shows how to use the crate.
+For a microcontroller there are examples for a [DWM3001CDK](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/dwm3001cdk), with an nRF52833, and for an [STM32 Nucleo board](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/stm32-nucleo). They say how much flash and RAM they take. The [README of `lwm2m-embassy`](https://github.com/noahdgrant/lwm2m-rs/blob/main/crates/lwm2m-embassy/README.md) shows how to use the crate.
 
 ## What is supported
 
@@ -242,8 +242,9 @@ DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), with the cryptography
 - With a simulation of a client that is observed, on each change the same 400 random courses of lost messages, new connections, blocks and changes. A model says what the server has to get.
 - `lwm2m-embassy` on a computer, against our server and our bootstrap server, with two network stacks of Embassy and a time that the test sets.
 - With random input to the protocol crates, on each change the same: no payload, parameter or message may make them panic, stay behind their timers, or take more memory than their limits allow. That does not cover `lwm2m-embassy`, or `lwm2m-tokio` and its DTLS.
+- On one microcontroller, by hand and not on each change: the [example for the DWM3001CDK](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/dwm3001cdk) over USB, with our server and with Leshan's, and without bootstrap. Its README says what was tried, and what it took of the memory.
 
-It has not been run on a microcontroller. The protocol crates, `lwm2m-embassy` and its example are built for one, a Cortex-M4F, on each change.
+The example for the STM32 Nucleo board has not run on its board. The protocol crates, `lwm2m-embassy` and both examples are built for a Cortex-M4F on each change.
 
 ## Crates
 

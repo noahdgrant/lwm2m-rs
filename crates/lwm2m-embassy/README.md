@@ -57,7 +57,7 @@ With `queue_mode` in the registration, `client.may_sleep()` waits until the devi
 
 `Bootstrap` has a bootstrap server configure the device, for one that does not know its servers, or whose server tells it to do that again. The application stores what changes, and only then does the device have it and is the bootstrap server told. When it cannot be stored, the device keeps what it had and tries again later. The [documentation of `Bootstrap`](https://docs.rs/lwm2m-embassy/latest/lwm2m_embassy/struct.Bootstrap.html) has a device that does all of this. One that does not use it has none of it in its flash.
 
-There is an [example for an STM32 Nucleo board](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/stm32-nucleo), which says how much flash and RAM it takes. It builds, but neither it nor this crate has been run on a microcontroller yet. The tests run on a computer.
+There are examples for a [DWM3001CDK](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/dwm3001cdk), with an nRF52833, and for an [STM32 Nucleo board](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/stm32-nucleo), which say how much flash and RAM they take. The first has run on its board, without bootstrap. The second only builds, and has not. The tests run on a computer.
 
 There is no DTLS in this crate yet. So everything is sent in the clear, also the keys that a bootstrap server gives, and anyone on the network can read and forge it.
 

@@ -84,6 +84,21 @@
           "type": "toml",
           "path": "examples/stm32-nucleo/Cargo.lock",
           "jsonpath": "$.package[?(@.name.value=='lwm2m-embassy')].version"
+        },
+        {
+          "type": "toml",
+          "path": "examples/dwm3001cdk/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='lwm2m-client')].version"
+        },
+        {
+          "type": "toml",
+          "path": "examples/dwm3001cdk/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='lwm2m-core')].version"
+        },
+        {
+          "type": "toml",
+          "path": "examples/dwm3001cdk/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='lwm2m-embassy')].version"
         }
       ]
     }

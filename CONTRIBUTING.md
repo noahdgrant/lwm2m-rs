@@ -11,7 +11,7 @@ scripts/example.sh
 scripts/fuzz.sh
 ```
 
-Together they run every check CI does, except the build with the oldest supported Rust and `scripts/publish.sh --dry-run`, which builds the packages for crates.io. The first needs [rustup](https://rustup.rs), which installs the toolchain the repository pins, and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny). The second tests the client and the server against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan), which it downloads. It needs Linux and Java 17 or later, and is skipped without Java. The third builds the example for a microcontroller, and says how large it is.
+Together they run every check CI does, except the build with the oldest supported Rust and `scripts/publish.sh --dry-run`, which builds the packages for crates.io. The first needs [rustup](https://rustup.rs), which installs the toolchain the repository pins, and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny). The second tests the client and the server against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan), which it downloads. It needs Linux and Java 17 or later, and is skipped without Java. The third builds the examples for microcontrollers, and says how large they are.
 
 The fourth gives random input to everything that reads the network: the data formats, the links, the parameters, the block-wise transfers, the client and the server. It needs nothing but Rust, takes a minute or two, and tries the same input each time. After a change to one of these, let it try other input for longer, and name the targets to run only those:
 

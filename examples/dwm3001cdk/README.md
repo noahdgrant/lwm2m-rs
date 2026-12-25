@@ -1,0 +1,77 @@
+# LwM2M client on a DWM3001CDK
+
+It registers over the nRF52833's own USB with a server on the computer there, without security. For the computer the board is a network interface (CDC-NCM). Its objects are the temperature inside the chip, as an IPSO Temperature (3303) that is read every 10 seconds, and the blue LED (D10), as an IPSO Light Control (3311) that the server can switch. The green LED (D9) is on while the board is registered.
+
+## Run it
+
+Connect both USB ports: J9 is the debug probe, and J20 the network. The board is 192.168.77.2, and the server has to be at 192.168.77.1. On Linux with NetworkManager this gives the computer that address, once and for all, and no route but the one to the board:
+
+```sh
+nmcli connection add type ethernet con-name dwm3001cdk ethernet.mac-address 02:00:00:00:77:01 \
+  ipv4.method manual ipv4.addresses 192.168.77.1/24 ipv4.never-default yes ipv6.method disabled
+```
+
+`nmcli connection delete dwm3001cdk` takes that back. Then, with [probe-rs](https://probe.rs):
+
+```sh
+cd examples/dwm3001cdk
+cargo run --release
+```
+
+This writes the flash of the board that the probe is on. With only one probe connected probe-rs takes that one, whatever board it belongs to, so look first that it is this one. With several, name it: `probe-rs list` shows them, and `cargo run --release -- --probe VID:PID:SERIAL` takes one.
+
+The first start also writes to the chip's UICR, which keeps its settings when the flash is written again, where that is still erased: that P0.18 is the reset pin, and on chips of build code B or later that debugging stays allowed (`APPROTECT` is `HwDisabled`). It does not turn `APPROTECT` on. Embassy does this in `embassy_nrf::init`.
+
+And in another terminal, in the root of the repository and once the interface is there, a server:
+
+```sh
+cargo run -p lwm2m-tokio --example server coap://192.168.77.1:5683
+```
+
+A watchdog starts the board again when it hangs. If the program that was on the board before had one with other settings, that one goes on, and resets the board once.
+
+There are two features:
+
+- `queue-mode`: the board registers in Queue Mode, and gives up its address for a minute when it may sleep.
+- `soak`: for a run of days. The board says over the debug probe (RTT) each minute how long it has run, what it takes of the heap and the stack, and what has happened, and after a fault which one it was. It also sends each temperature, takes another address every 20 minutes, and has an object with a value of up to 4,000 bytes. A `HardFault at 0x20000000, called from 0x20000001` right after flashing is not the program's: it is the end of the routine with which probe-rs writes the flash.
+
+
+## Size
+
+What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
+
+| | Flash | RAM that is set aside |
+|---|---|---|
+| With the client | 355 KiB | 78 KiB |
+| Only the network (`--no-default-features`) | 27 KiB | 14 KiB |
+
+Of the RAM, 56 KiB is the heap. The rest of the chip's 128 KiB is for the stack.
+
+This is what it took on the board, with the `soak` feature, which measures it. The column on the right is from an emulated Cortex-M4F with the objects of the [STM32 example](../stm32-nucleo), whose README says how that was measured. The objects and the requests were not the same in both.
+
+| | On the board | Emulated |
+|---|---|---|
+| Heap before it registers | 2.7 KiB | |
+| Heap while registered and observed | 5.7 KiB | 2.4 KiB |
+| The most heap with the server of this repository | 14.0 KiB | 7.7 KiB |
+| The same, with values of 4,000 bytes read and written in blocks | 20.0 KiB | |
+| The most heap found with a server that means harm | 34.1 KiB | 43 KiB |
+| The most stack below the task that runs the client | 8.3 KiB | 8.3 KiB |
+
+The server that means harm sent random requests at the limits for 11 minutes, to a build with a heap of 48 KiB and without the large value. That is much less than was tried in the emulator, where random requests did use up a heap of 48 KiB, though not one of 64 KiB. The 56 KiB here is between the two, and is no guarantee.
+
+The stack was at most 13.1 KiB in all, with interrupts, and at least 45 KiB is there for it.
+
+## What has run on the board
+
+With the server of this repository and with [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18, always with the `soak` feature:
+
+- Registration, Read, Write, Discover, Observe with notifications, and Send. With Leshan in TLV, SenML JSON and SenML CBOR.
+- Values of 4,000 bytes written and read in blocks, and of 2,900 bytes with Leshan.
+- Queue Mode: a request that came while the board had no address waited for it, and was answered once it woke.
+- A server that starts again and has forgotten the board: the next Send or Update is refused, and the board registers again.
+- A link that is lost for 20 seconds and returns: the registration goes on. The board's USB was switched off for that in its registers. The cable was not pulled.
+
+It then ran for an hour with the `soak` feature and the server of this repository, which made eight requests every 10 seconds, with 4,000 bytes in blocks among them. All 2,976 were answered, the slowest after 73 ms, and all 372 Sends arrived. The board took another address three times and registered again each time. There was no fault and no reset, and the heap did not grow: its lowest reading was 6,464 bytes in each 20 minutes, and its most 20,432 bytes after the first minute and 20,448 at the end.
+
+It has not run without the `soak` feature, for days, over any network but USB, or with a computer that is not Linux. It has no bootstrap, so that has not run on a microcontroller.
