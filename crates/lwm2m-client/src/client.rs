@@ -253,6 +253,8 @@ pub enum Event {
         at: Duration,
     },
     /// As [`Observed`](Self::Observed), of several paths in one observation (Observe-Composite).
+    /// They are notified together: an object that takes its time with one of the values holds up the
+    /// others.
     #[non_exhaustive]
     CompositeObserved {
         /// What it observes, in order and each once.

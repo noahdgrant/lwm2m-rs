@@ -3,7 +3,8 @@
 use std::{collections::BTreeMap, collections::HashMap, time::Duration};
 
 use lwm2m_client::{
-    Client, Config, Contents, Definition, Error, Event, Object, Request, Resource, Ticket, Values,
+    CanWrite, Client, Config, Contents, Definition, Error, Event, Object, Request, Resource,
+    Ticket, Values,
     objects::{Device, Server, ServerInstance},
 };
 use lwm2m_core::{
@@ -212,18 +213,18 @@ impl Object for Store {
         done
     }
 
-    fn can_write(&self, changes: &BTreeMap<u16, Values>, _server: u16) -> Result<(), Error> {
+    fn can_write(&self, changes: &BTreeMap<u16, Values>, _server: u16) -> CanWrite {
         for (instance, values) in changes {
             assert!(self.instances.contains_key(instance), "no {instance}");
             Self::check(values);
         }
         if !changes.values().all(Self::has_room) {
-            return Err(Error::Unavailable);
+            return CanWrite::No(Error::Unavailable);
         }
         // At times it says yes, and then refuses.
         match changes.values().map(BTreeMap::len).sum::<usize>() % 3 {
-            0 => Err(Error::NotAllowed),
-            _ => Ok(()),
+            0 => CanWrite::CannotTell,
+            _ => CanWrite::Yes,
         }
     }
 

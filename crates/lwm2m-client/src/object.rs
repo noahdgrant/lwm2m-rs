@@ -79,6 +79,8 @@ pub trait Object {
     /// When the server reads a whole instance or object, a resource that is
     /// [`Error::NotFound`] is left out. Any other error is the answer to the whole Read. A
     /// Read-Composite leaves out each resource that has an error (LwM2M Core 1.1, section 6.3.8).
+    /// When the server observes several paths at once, a value with [`Error::Internal`] or
+    /// [`Error::Unavailable`] does not count as gone: all of them are read again after a while.
     ///
     /// One request may read a resource more than once: when another resource of the instance or
     /// the object is answered [later](Error::Later), those that were not are read again. So a read
@@ -138,19 +140,19 @@ pub trait Object {
     ///
     /// It is asked when a server writes to several instances at once, of this object or of others
     /// too. Such a Write-Composite is all or nothing (LwM2M Core 1.1, section 6.3.9), so nothing is
-    /// written until each object has said yes. Then each instance gets its [`write`](Self::write),
-    /// which has to do what this said, and at once: there is no [`later`](Request::later) in it. If
-    /// one fails after others are done, the server gets 5.00.
+    /// written until each object has answered. Then each instance gets its [`write`](Self::write).
     ///
-    /// The values are as `write` gets them, and `server` is the [`Request::server`] of it. Change
-    /// nothing here, and return why it cannot be done. For what always takes a while, that is
-    /// [`Error::Unavailable`].
+    /// Change nothing here. After [`CanWrite::Yes`] each `write` has to take its values, also those
+    /// of optional resources that the instance does not have yet, and at once: there is no
+    /// [`later`](Request::later) in it. If one fails after others are done, the server gets 5.00.
+    /// For what always takes a while, answer `No` with [`Error::Unavailable`].
     ///
-    /// Unless this says otherwise it is [`Error::NotAllowed`], for an object that cannot tell. The
-    /// server can still write one instance of one such object together with others, as that one is
-    /// written first. More of them it has to write one by one.
-    fn can_write(&self, _changes: &BTreeMap<u16, Values>, _server: u16) -> Result<(), Error> {
-        Err(Error::NotAllowed)
+    /// The values are as `write` gets them, and `server` is the [`Request::server`] of it. `write`
+    /// has to refuse all that this refuses, as this is not asked when one instance is written alone.
+    ///
+    /// Unless this says otherwise it is [`CanWrite::CannotTell`].
+    fn can_write(&self, _changes: &BTreeMap<u16, Values>, _server: u16) -> CanWrite {
+        CanWrite::CannotTell
     }
 
     /// Replaces an instance (LwM2M Core 1.1, section 6.3.3). It is a [`write`](Self::write), after
@@ -235,6 +237,28 @@ pub trait Object {
 
     /// Does what a bootstrap server wants, which [`accepts`](Self::accepts) has just said yes to.
     fn configure(&mut self, _changes: BTreeMap<u16, Change>) {}
+}
+
+/// What an object answers to [`Object::can_write`]. It can be made from a `Result`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CanWrite {
+    /// It takes the values.
+    Yes,
+    /// It does not, and the server gets this error. Nothing is written.
+    No(Error),
+    /// Only a `write` can tell. One instance of one such object can still be written together with
+    /// others: it is written first, so that nothing is done yet when it refuses. The server has to
+    /// write more of them one by one, and gets 4.05.
+    CannotTell,
+}
+
+impl From<Result<(), Error>> for CanWrite {
+    fn from(result: Result<(), Error>) -> Self {
+        match result {
+            Ok(()) => Self::Yes,
+            Err(error) => Self::No(error),
+        }
+    }
 }
 
 /// Values for the resources of an instance, by the resource's ID.
@@ -589,7 +613,7 @@ macro_rules! object_behind {
             ) -> Result<(), Error> {
                 (**self).write(instance, values, request)
             }
-            fn can_write(&self, changes: &BTreeMap<u16, Values>, server: u16) -> Result<(), Error> {
+            fn can_write(&self, changes: &BTreeMap<u16, Values>, server: u16) -> CanWrite {
                 (**self).can_write(changes, server)
             }
             fn replace(

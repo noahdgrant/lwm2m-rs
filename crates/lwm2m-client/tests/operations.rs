@@ -3,8 +3,8 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use lwm2m_client::{
-    Answer, Client, Config, Contents, Definition, Error, Event, Object, Objects, Request, Resource,
-    Ticket, Values,
+    Answer, CanWrite, Client, Config, Contents, Definition, Error, Event, Object, Objects, Request,
+    Resource, Ticket, Values,
     objects::{Device, Server},
 };
 use lwm2m_core::{
@@ -161,14 +161,16 @@ impl Object for Light {
         done
     }
 
-    fn can_write(&self, changes: &BTreeMap<u16, Values>, _server: u16) -> Result<(), Error> {
+    fn can_write(&self, changes: &BTreeMap<u16, Values>, _server: u16) -> CanWrite {
         if self.busy {
-            return Err(Error::Unavailable);
+            return CanWrite::No(Error::Unavailable);
         }
-        changes.iter().try_for_each(|(instance, values)| {
+        let mut changes = changes.iter();
+        let written = changes.try_for_each(|(instance, values)| {
             let mut light = self.lights[instance].clone();
             light.write(values.clone())
-        })
+        });
+        written.into()
     }
 
     fn replace(
@@ -2472,8 +2474,8 @@ fn an_object_that_breaks_its_word_in_a_composite_write_is_an_error_of_the_client
         fn write(&mut self, of: u16, values: Values, request: &mut Request) -> Result<(), Error> {
             self.0.write(of, values, request)
         }
-        fn can_write(&self, _: &BTreeMap<u16, Values>, _: u16) -> Result<(), Error> {
-            Ok(())
+        fn can_write(&self, _: &BTreeMap<u16, Values>, _: u16) -> CanWrite {
+            CanWrite::Yes
         }
     }
     let mut peer = Peer::new((Device::default(), Liar(Untold(7, 0))));
@@ -2549,4 +2551,77 @@ fn a_composite_read_leaves_out_what_the_format_cannot_have() {
     let response = peer.ask(cbor);
     let paths: Vec<_> = values("/", &response).iter().map(|of| of.path).collect();
     assert_eq!(paths, [path("/9/0/0"), path("/9/0/1")]);
+}
+
+/// An object that says it is written, and does not have the resource then. It can tell beforehand
+/// what it is told to say.
+struct Forgetful(u16, CanWrite);
+
+impl Object for Forgetful {
+    fn definition(&self) -> Definition<'_> {
+        const RESOURCES: &[Resource] = &[Resource::read_write(0, ValueType::Integer)];
+        Definition::new(self.0, RESOURCES)
+    }
+
+    fn has(&self, _: u16, _: u16) -> bool {
+        false
+    }
+
+    fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+        Err(Error::NotFound)
+    }
+
+    fn write(&mut self, _: u16, _: Values, _: &mut Request) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn can_write(&self, _: &BTreeMap<u16, Values>, _: u16) -> CanWrite {
+        self.1.clone()
+    }
+}
+
+#[test]
+fn a_composite_write_that_fails_at_the_end_tells_what_is_written() {
+    let write = r#"[{"n":"/3/0/14","vs":"x"},{"n":"/9/0/0","v":9}]"#;
+    let mut peer = Peer::new((Device::default(), Forgetful(9, CanWrite::Yes)));
+    assert_eq!(peer.write_all(write), "5.00");
+    assert_eq!(peer.objects.0.utc_offset.as_deref(), Some("x"));
+    let written = ["/3/0", "/9/0"].map(|at| Event::Written(path(at)));
+    assert_eq!(peer.events(), written);
+
+    // The one that cannot tell is first, and nothing else is written then.
+    let mut peer = Peer::new((Device::default(), Forgetful(9, CanWrite::CannotTell)));
+    assert_eq!(peer.write_all(write), "5.00");
+    assert_eq!(peer.objects.0.utc_offset, None);
+    assert_eq!(peer.events(), [Event::Written(path("/9/0"))]);
+}
+
+#[test]
+fn an_object_that_forbids_a_composite_write_is_not_written() {
+    // Only one that cannot tell is asked to write in spite of its answer.
+    let no = CanWrite::No(Error::NotAllowed);
+    let mut peer = Peer::new((Device::default(), Forgetful(9, no)));
+    let write = r#"[{"n":"/3/0/14","vs":"x"},{"n":"/9/0/0","v":9}]"#;
+    assert_eq!(peer.write_all(write), "4.05");
+    assert_eq!(peer.events(), []);
+}
+
+#[test]
+fn a_composite_read_goes_by_the_right_to_each_instance() {
+    let mut peer = Peer::new((Untold(0, 5), Device::default()));
+    // There is a right to the Device object, though no value.
+    for path in ["/3/0/1", "/3/0/4"] {
+        let response = peer.read_all(&["/0", path]);
+        assert_eq!((code(&response).as_str(), text(&response)), ("2.05", "[]"));
+    }
+}
+
+#[test]
+fn a_composite_read_that_would_be_one_too_many_to_wait_is_refused() {
+    let mut config = Config::default();
+    config.max_waiting_requests = 1;
+    let mut peer = Peer::with(objects(), Register::new("dev", 300), config);
+    peer.objects.2.busy = true;
+    peer.begin(fetch(&["/3311/0/2"]));
+    assert_eq!(code(&peer.read_all(&["/3311/0/2", "/3/0/0"])), "5.03");
 }

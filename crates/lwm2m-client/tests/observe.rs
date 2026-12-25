@@ -1986,3 +1986,71 @@ fn a_large_composite_notification_waits_for_another_that_is_fetched() {
     }
     assert_eq!(peer.sent(), []);
 }
+
+#[test]
+fn a_passing_error_is_no_change_of_a_composite() {
+    for error in [Error::Unavailable, Error::Internal] {
+        let mut peer = with_two_observed();
+        peer.write_attributes("/3300/0/0?st=5");
+        peer.objects.2.error = Some(error.clone());
+        peer.set(21.0);
+        assert_eq!(peer.sent(), []);
+        peer.objects.2.error = None;
+        // It looks again by itself, and the step is not reached.
+        let reads = peer.objects.2.reads;
+        peer.quiet(seconds(30));
+        assert!(peer.objects.2.reads > reads);
+
+        peer.objects.2.error = Some(error);
+        peer.set(30.0);
+        peer.quiet(seconds(29));
+        peer.objects.2.error = None;
+        peer.pass(seconds(1));
+        assert_eq!(peer.value(), both(30.0, 20.0));
+    }
+}
+
+#[test]
+fn a_composite_is_not_observed_without_a_value_that_may_be_there_later() {
+    let mut peer = Peer::new();
+    for (error, expected) in [(Error::Unavailable, "5.03"), (Error::Internal, "5.00")] {
+        peer.objects.2.error = Some(error);
+        let request = composite(&["/3300/0/0", "/3/0/16"], Action::Register);
+        assert_eq!(code(&peer.ask(request, b"t")), expected);
+        assert_eq!(peer.events(), []);
+    }
+    // Without observing, the others are the answer.
+    let paths = ["/3300/0/0", "/3/0/16"].map(path);
+    let mut read = request(RequestType::Fetch, "/");
+    read.add_option(CoapOption::ContentFormat, vec![JSON]);
+    read.payload = DataFormat::SenmlJson.encode_paths(None, &paths).unwrap();
+    let answer = peer.ask(read, b"u");
+    assert_eq!(text(&answer), r#"[{"bn":"/","n":"3/0/16","vs":"U"}]"#);
+}
+
+#[test]
+fn a_composite_is_not_observed_when_too_many_requests_wait() {
+    let mut config = Config::default();
+    config.max_waiting_requests = 1;
+    let mut peer = Peer::with(config);
+    peer.objects.2.busy = true;
+    peer.give(request(RequestType::Get, "/3300/0/0"), b"w");
+    peer.sent();
+    let answer = peer.ask(composite(&["/3300/0/0"], Action::Register), b"t");
+    assert_eq!(code(&answer), "5.03");
+    assert_eq!(peer.events(), []);
+}
+
+#[test]
+fn a_reset_ends_a_composite_observation() {
+    let mut peer = with_two_observed();
+    peer.set(21.0);
+    let notification = peer.only();
+    peer.empty(MessageType::Reset, &notification);
+    assert!(matches!(
+        &peer.events()[..],
+        [Event::CompositeObservationEnded { paths, .. }] if *paths == TWO
+    ));
+    peer.set(22.0);
+    assert_eq!(peer.sent(), []);
+}

@@ -16,7 +16,7 @@ use lwm2m_core::{
 use crate::{
     bootstrap::Change,
     later::Request,
-    object::{Contents, Definition, Error, Object, Resource, Values},
+    object::{CanWrite, Contents, Definition, Error, Object, Resource, Values},
 };
 
 /// The bindings of a client that is reached over UDP.
@@ -525,11 +525,13 @@ impl Object for Server {
         Ok(())
     }
 
-    fn can_write(&self, changes: &BTreeMap<u16, Values>, _server: u16) -> Result<(), Error> {
-        changes.iter().try_for_each(|(instance, values)| {
+    fn can_write(&self, changes: &BTreeMap<u16, Values>, _server: u16) -> CanWrite {
+        let mut changes = changes.iter();
+        let written = changes.try_for_each(|(instance, values)| {
             let account = self.accounts.get(instance).ok_or(Error::NotFound)?;
             account.clone().write(values.clone())
-        })
+        });
+        written.into()
     }
 
     fn replace(
@@ -787,9 +789,10 @@ impl Object for Device {
         Ok(())
     }
 
-    fn can_write(&self, changes: &BTreeMap<u16, Values>, _server: u16) -> Result<(), Error> {
+    fn can_write(&self, changes: &BTreeMap<u16, Values>, _server: u16) -> CanWrite {
         let mut changes = changes.values();
-        changes.try_for_each(|values| written(values.clone()).map(|_| ()))
+        let taken = changes.try_for_each(|values| written(values.clone()).map(|_| ()));
+        taken.into()
     }
 
     fn replace(

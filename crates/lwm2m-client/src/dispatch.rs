@@ -15,6 +15,7 @@ use lwm2m_core::{
     data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     discover::{self, Link},
     links::{AlternatePath, ObjectId, ObjectLink, ObjectLinks, Version},
+    observe::{self, Action},
     path::Path,
     registration::ProtocolVersion,
 };
@@ -22,7 +23,7 @@ use lwm2m_core::{
 use crate::{
     Event,
     later::{Request, TicketId},
-    object::{Contents, Error, Object, Objects, Operations, Resource, Values},
+    object::{CanWrite, Contents, Error, Object, Objects, Operations, Resource, Values},
 };
 
 /// The objects no server gets to: Security and OSCORE.
@@ -396,15 +397,7 @@ impl Dispatcher {
 
     /// Ends a request that an object said yes to.
     pub(crate) fn settle(&mut self, done: Done, objects: &mut dyn Objects) -> Outcome {
-        let missing = |path: &Path| match *path {
-            Path::Resource(object, instance, id) => {
-                let target = Target::find(objects, object, Some(instance));
-                // The instance may be gone since.
-                target.is_ok_and(|target| !target.object.has(instance, id))
-            }
-            _ => false,
-        };
-        if done.new.iter().any(missing) {
+        if !are_there(&done.new, objects) {
             return Outcome::Answered(Reply::code(ResponseType::InternalServerError));
         }
         for event in &done.events {
@@ -572,7 +565,8 @@ impl Dispatcher {
                 let (target, resource) = readable(*path, objects)?;
                 read_nodes(*path, target, resource, format, asking)
             }
-            Scope::Composite(paths) => self.read_all(paths, format, asking, objects),
+            // An error that may pass is no reason to take a value for gone.
+            Scope::Composite(paths) => self.read_all(paths, format, true, asking, objects),
         }
     }
 
@@ -592,22 +586,25 @@ impl Dispatcher {
         if paths.is_empty() {
             return Err(Code(ResponseType::BadRequest));
         }
-        let scope = Scope::Composite(paths.into_iter().collect());
+        let paths = paths.into_iter().collect();
         let accept = number(request, CoapOption::Accept)?;
         let format = match accept {
             None => format,
             Some(accept) => senml(accept).ok_or(Code(ResponseType::NotAcceptable))?,
         };
-        let nodes = self.read_again(&scope, format, asking, objects)?;
-        self.read_done(scope, format, nodes, accept)
+        let observes = observe::action(request) == Some(Action::Register);
+        let nodes = self.read_all(&paths, format, observes, asking, objects)?;
+        self.read_done(Scope::Composite(paths), format, nodes, accept)
     }
 
     /// The values at these paths and below them, without what is not there or cannot be read (LwM2M
     /// Core 1.1, sections 6.3.8 and 8.2.2). Each is there once, however often it is asked for.
+    /// If it `observes`, an error that may pass is the answer to the whole.
     fn read_all(
         &self,
         paths: &BTreeSet<Path>,
         format: DataFormat,
+        observes: bool,
         asking: &mut Asking<'_>,
         objects: &mut dyn Objects,
     ) -> Result<Vec<Node>, Refusal> {
@@ -633,6 +630,14 @@ impl Dispatcher {
             let all = paths.contains(&Path::Root) || paths.contains(&Path::Object(id));
             for instance in instances(target.object) {
                 let all = all || paths.contains(&Path::Instance(id, instance));
+                let at = |id| Path::Resource(target.id, instance, id);
+                let below = |id, of| Path::ResourceInstance(target.id, instance, id, of);
+                let mut some = (paths.range(at(0)..=at(u16::MAX)))
+                    .chain(paths.range(below(0, 0)..=below(u16::MAX, u16::MAX)));
+                if !all && some.next().is_none() {
+                    continue;
+                }
+                let (mut is_denied, mut is_read) = (false, false);
                 for resource in target.resources.clone() {
                     let below = |of| Path::ResourceInstance(id, instance, resource.id, of);
                     let all = all || paths.contains(&Path::Resource(id, instance, resource.id));
@@ -647,10 +652,18 @@ impl Dispatcher {
                     let mut read = Vec::new();
                     match target.read_into(instance, &resource, asking, &mut read) {
                         Err(Refusal::Later(later)) => return Err(Refusal::Later(later)),
-                        Err(Code(ResponseType::Unauthorized)) => unauthorized = true,
-                        Err(Code(_)) => authorized = true,
+                        Err(Code(ResponseType::Unauthorized)) => is_denied = true,
+                        Err(Code(code)) => {
+                            let may_pass = u8::from(MessageClass::Response(code)) >> 5 == 5;
+                            // The server could not tell from no value that too many wait.
+                            let is_busy =
+                                asking.next.is_none() && code == ResponseType::ServiceUnavailable;
+                            if is_busy || (observes && may_pass) {
+                                return Err(Code(code));
+                            }
+                        }
                         Ok(()) => {
-                            authorized = true;
+                            is_read = true;
                             nodes.extend(read.into_iter().filter(|node| {
                                 let wanted = all || paths.contains(&node.path);
                                 wanted && node.value != Value::Empty
@@ -658,9 +671,11 @@ impl Dispatcher {
                         }
                     }
                 }
+                unauthorized |= is_denied;
+                authorized |= is_read || !is_denied;
             }
         }
-        // Only when there is a right to none of it (LwM2M Core 1.1, section 8.2.1).
+        // Only when there is a right to no instance of it (LwM2M Core 1.1, section 8.2.1).
         if unauthorized && !authorized {
             return Err(Code(ResponseType::Unauthorized));
         }
@@ -740,13 +755,13 @@ impl Dispatcher {
         request.payload = Vec::new();
 
         let mut done = Done::new(response(ResponseType::Changed), Vec::new());
-        done.new = new;
         let written = |object, instance| Event::Written(Path::Instance(object, instance));
         if let [(object, changes)] = writes.as_mut_slice()
             && changes.len() == 1
             && let Some((instance, values)) = changes.pop_first()
         {
             done.events.push(written(*object, instance));
+            done.new = new;
             let target = Target::find(objects, *object, Some(instance))?;
             return asking.conclude(done, |request| {
                 target.object.write(instance, values, request)
@@ -758,10 +773,12 @@ impl Dispatcher {
         for (index, (object, changes)) in writes.iter().enumerate() {
             let target = Target::find(objects, *object, None)?;
             match target.object.can_write(changes, asking.server) {
-                Err(Error::NotAllowed) if untold.is_none() && changes.len() == 1 => {
+                CanWrite::Yes => {}
+                CanWrite::No(error) => return Err(error.into()),
+                CanWrite::CannotTell if untold.is_none() && changes.len() == 1 => {
                     untold = Some(index);
                 }
-                can => can?,
+                CanWrite::CannotTell => return Err(Code(ResponseType::MethodNotAllowed)),
             }
         }
         if let Some(index) = untold {
@@ -774,18 +791,24 @@ impl Dispatcher {
         for (object, instance, values) in writes {
             let target = Target::find(objects, object, Some(instance));
             let result = target.and_then(|target| {
+                let new = target.brought(instance, &values);
                 let mut request = Request::new(asking.server, None);
-                Ok(target.object.write(instance, values, &mut request)?)
+                target.object.write(instance, values, &mut request)?;
+                Ok(new)
             });
-            match result {
-                Ok(()) => done.events.push(written(object, instance)),
+            // It may have said that it can, or that it did, and not have. The events tell what is
+            // written.
+            let is_done = match result {
                 Err(refusal) if done.events.is_empty() => return Err(refusal),
-                // It said that it could. What is written is known by the events.
-                Err(_) => {
-                    done.response = response(ResponseType::InternalServerError);
-                    done.new.clear();
-                    break;
+                Err(_) => false,
+                Ok(new) => {
+                    done.events.push(written(object, instance));
+                    are_there(&new, objects)
                 }
+            };
+            if !is_done {
+                done.response = response(ResponseType::InternalServerError);
+                break;
             }
         }
         Ok(done)
@@ -1441,6 +1464,18 @@ fn read_nodes(
         }
     }
     Ok(nodes)
+}
+
+/// Whether the instances have these resources.
+fn are_there(resources: &[Path], objects: &mut dyn Objects) -> bool {
+    resources.iter().all(|path| match *path {
+        Path::Resource(object, instance, id) => {
+            let target = Target::find(objects, object, Some(instance));
+            // The instance may be gone since.
+            target.map_or(true, |target| target.object.has(instance, id))
+        }
+        _ => true,
+    })
 }
 
 fn delete(path: Path, asking: &mut Asking<'_>, objects: &mut dyn Objects) -> Answer {
