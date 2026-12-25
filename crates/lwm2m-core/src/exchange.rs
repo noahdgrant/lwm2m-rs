@@ -1,0 +1,1135 @@
+//! The CoAP message layer (RFC 7252, sections 4 and 5.3): what gets a message to a peer once
+//! and its answer back, over datagrams that are lost, repeated and reordered.
+//!
+//! [`Exchanges`] is a state machine for one peer. The caller gives it each datagram and the
+//! time, and after each call takes what it has to give until there is no more:
+//!
+//! - [`poll_transmit`](Exchanges::poll_transmit), the datagrams to send,
+//! - [`poll_event`](Exchanges::poll_event), what happened,
+//! - [`poll_timeout`](Exchanges::poll_timeout), when to call
+//!   [`handle_timeout`](Exchanges::handle_timeout).
+//!
+//! The time is how long it has been since any moment the caller picks, and never goes back.
+
+use alloc::{collections::VecDeque, vec::Vec};
+use core::{fmt, time::Duration};
+
+use coap_lite::{MessageClass, MessageType, Packet};
+
+/// How messages are sent again and how much is remembered (RFC 7252, section 4.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Params {
+    /// The least time to wait for an acknowledgement before the first retransmission
+    /// (ACK_TIMEOUT).
+    pub ack_timeout: Duration,
+    /// How much longer than `ack_timeout` that first wait may be, picked at random, in
+    /// percent of it. ACK_RANDOM_FACTOR is this over 100, plus 1.
+    pub ack_random_percent: u32,
+    /// How many times a message is sent again (MAX_RETRANSMIT).
+    pub max_retransmit: u32,
+    /// How many confirmable messages may wait for an acknowledgement at a time (NSTART), at
+    /// least 1. Non-confirmable ones are not counted, and are sent at once.
+    pub nstart: usize,
+    /// The longest a datagram is expected to take to arrive (MAX_LATENCY).
+    pub max_latency: Duration,
+    /// How many messages may wait to be sent or acknowledged, and how many requests for a
+    /// response, up to 32768. [`Exchanges::send`] fails past it.
+    pub max_outstanding: usize,
+    /// How many received messages are remembered, to recognise a repeated one. Past it the
+    /// oldest is forgotten, so a peer cannot fill the memory. If it is a request sent again
+    /// after that, it is handed over again.
+    pub max_remembered: usize,
+}
+
+impl Default for Params {
+    /// The RFC's values, and 64 for the limits it does not set.
+    fn default() -> Self {
+        Self {
+            ack_timeout: Duration::from_secs(2),
+            ack_random_percent: 50,
+            max_retransmit: 4,
+            nstart: 1,
+            max_latency: Duration::from_secs(100),
+            max_outstanding: 64,
+            max_remembered: 64,
+        }
+    }
+}
+
+impl Params {
+    /// The most that `ack_random_percent` adds to `ack_timeout`.
+    fn ack_random(&self) -> Duration {
+        self.ack_timeout.saturating_mul(self.ack_random_percent) / 100
+    }
+
+    /// From the first transmission of a message to its last (MAX_TRANSMIT_SPAN).
+    fn max_transmit_span(&self) -> Duration {
+        self.waits(self.max_retransmit)
+    }
+
+    /// From the first transmission of a message to giving up on it (MAX_TRANSMIT_WAIT).
+    fn max_transmit_wait(&self) -> Duration {
+        self.waits(self.max_retransmit.saturating_add(1))
+    }
+
+    /// The most that the first `count` waits for an acknowledgement take.
+    fn waits(&self, count: u32) -> Duration {
+        let first = self.ack_timeout.saturating_add(self.ack_random());
+        first.saturating_mul(1u32.checked_shl(count).unwrap_or(u32::MAX) - 1)
+    }
+
+    /// How long a confirmable message may be repeated for (EXCHANGE_LIFETIME).
+    fn exchange_lifetime(&self) -> Duration {
+        // PROCESSING_DELAY is ACK_TIMEOUT.
+        self.non_lifetime()
+            .saturating_add(self.max_latency)
+            .saturating_add(self.ack_timeout)
+            // Longer than the rest when the last wait is longer than MAX_LATENCY.
+            .max(self.max_transmit_wait())
+    }
+
+    fn outstanding_limit(&self) -> usize {
+        self.max_outstanding.min(1 << 15)
+    }
+
+    /// How long a non-confirmable message may be repeated for (NON_LIFETIME).
+    fn non_lifetime(&self) -> Duration {
+        self.max_transmit_span().saturating_add(self.max_latency)
+    }
+}
+
+/// What happened.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Event {
+    /// The peer asks for something. Answer with [`Exchanges::respond`].
+    Request(Packet),
+    /// The answer to a request that was sent, which has the same token.
+    Response(Packet),
+    /// The peer has the message with this ID. The answer to a request is still to come.
+    Acknowledged(u16),
+    /// The peer has no use for the message with this ID. A request gets no answer.
+    Rejected(u16),
+    /// The peer acknowledged no transmission of the message with this ID. A request gets no
+    /// answer.
+    TimedOut(u16),
+}
+
+/// A message that was not sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SendError {
+    /// It is not a request or a response, or not confirmable or non-confirmable.
+    Kind,
+    /// Another request with its token still waits for its response.
+    TokenInUse,
+    /// Its token is longer than 8 bytes (RFC 7252, section 3).
+    TokenLength,
+    /// It is larger than [`MAX_SIZE`](Packet::MAX_SIZE), 1280 bytes.
+    TooLarge,
+    /// The request was already answered.
+    Answered,
+    /// [`Params::max_outstanding`] is reached.
+    Full,
+}
+
+impl fmt::Display for SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Kind => "not a message that can be sent",
+            Self::TokenInUse => "a request with the same token waits for its response",
+            Self::TokenLength => "a token is at most 8 bytes",
+            Self::TooLarge => "too large for a datagram",
+            Self::Answered => "the request was already answered",
+            Self::Full => "too many messages are outstanding",
+        })
+    }
+}
+
+impl core::error::Error for SendError {}
+
+/// What a message is, by its code (RFC 7252, section 12.1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Empty,
+    Request,
+    Response,
+    Reserved,
+}
+
+impl Kind {
+    fn of(packet: &Packet) -> Self {
+        // Not the variants of MessageClass, which has no names for newer codes.
+        match u8::from(packet.header.code) {
+            0 => Self::Empty,
+            1..=31 => Self::Request,
+            64..=191 => Self::Response,
+            _ => Self::Reserved,
+        }
+    }
+}
+
+/// A confirmable message not yet acknowledged.
+struct Outgoing {
+    id: u16,
+    /// The token, if it is a request.
+    request: Option<Vec<u8>>,
+    datagram: Vec<u8>,
+}
+
+struct InFlight {
+    message: Outgoing,
+    first_sent: Duration,
+    timeout: Duration,
+    deadline: Duration,
+    retransmits: u32,
+}
+
+/// A message received, remembered to recognise a repeated one (RFC 7252, section 4.5).
+struct Received {
+    id: u16,
+    token: Vec<u8>,
+    expires: Duration,
+    /// The acknowledgement it was answered with, which a repeated one is answered with again.
+    reply: Option<Vec<u8>>,
+    /// Whether it is a request that was answered, by `reply` or in a message of its own.
+    answered: bool,
+}
+
+/// The messages exchanged with one peer.
+pub struct Exchanges {
+    params: Params,
+    next_id: u16,
+    random: u32,
+    /// Sent whatever is in flight: acknowledgements, resets, non-confirmable messages and
+    /// retransmissions.
+    ready: VecDeque<Vec<u8>>,
+    /// Confirmable messages that wait for one in flight to end.
+    waiting: VecDeque<Outgoing>,
+    in_flight: Vec<InFlight>,
+    /// The last non-confirmable messages sent, as many as `max_remembered`, to know which one a
+    /// reset is for: the ID, and the token of a request.
+    unconfirmed: VecDeque<(u16, Option<Vec<u8>>)>,
+    /// The tokens of the requests sent that have no response yet.
+    unanswered: Vec<Vec<u8>>,
+    /// The oldest first.
+    received: VecDeque<Received>,
+    events: VecDeque<Event>,
+}
+
+impl Exchanges {
+    /// With no message sent or received. `seed` should be random, so that the message IDs and
+    /// the retransmission times are not the same after each restart. It protects nothing: a
+    /// request's token has to be hard to guess (RFC 7252, section 5.3.1), and is the caller's.
+    pub fn new(params: Params, seed: u32) -> Self {
+        Self {
+            params,
+            next_id: (seed >> 16) as u16,
+            // The generator never leaves zero.
+            random: seed | 1,
+            ready: VecDeque::new(),
+            waiting: VecDeque::new(),
+            in_flight: Vec::new(),
+            unconfirmed: VecDeque::new(),
+            unanswered: Vec::new(),
+            received: VecDeque::new(),
+            events: VecDeque::new(),
+        }
+    }
+
+    /// Sends a request, or a response with no request to answer, such as a notification.
+    /// Returns the message ID it was given, which the events about it carry.
+    ///
+    /// A request that is not confirmable, or that the peer acknowledges, may never be answered,
+    /// and no event says so. Give up on it with [`forget`](Self::forget).
+    pub fn send(&mut self, mut packet: Packet) -> Result<u16, SendError> {
+        if packet.get_token().len() > 8 {
+            return Err(SendError::TokenLength);
+        }
+        let request = match Kind::of(&packet) {
+            Kind::Request => Some(packet.get_token().to_vec()),
+            Kind::Response => None,
+            Kind::Empty | Kind::Reserved => return Err(SendError::Kind),
+        };
+        if let Some(token) = &request {
+            if self.unanswered.contains(token) {
+                return Err(SendError::TokenInUse);
+            }
+            if self.unanswered.len() >= self.params.outstanding_limit() {
+                return Err(SendError::Full);
+            }
+        }
+        let confirmable = match packet.header.get_type() {
+            MessageType::Confirmable => true,
+            MessageType::NonConfirmable => false,
+            MessageType::Acknowledgement | MessageType::Reset => return Err(SendError::Kind),
+        };
+        if confirmable
+            && self.waiting.len() + self.in_flight.len() >= self.params.outstanding_limit()
+        {
+            return Err(SendError::Full);
+        }
+
+        let id = self.free_id();
+        packet.header.message_id = id;
+        let datagram = packet.to_bytes().map_err(|_| SendError::TooLarge)?;
+        self.next_id = id.wrapping_add(1);
+        self.unanswered.extend(request.clone());
+        if confirmable {
+            self.waiting.push_back(Outgoing {
+                id,
+                request,
+                datagram,
+            });
+        } else {
+            if self.unconfirmed.len() >= self.params.max_remembered {
+                self.unconfirmed.pop_front();
+            }
+            self.unconfirmed.push_back((id, request));
+            self.ready.push_back(datagram);
+        }
+        Ok(id)
+    }
+
+    /// Answers a request, with its token. Returns the message ID when the response goes in a
+    /// message of its own, whose events carry it, and `None` when it goes in the request's
+    /// acknowledgement, which has none.
+    pub fn respond(
+        &mut self,
+        request: &Packet,
+        mut response: Packet,
+    ) -> Result<Option<u16>, SendError> {
+        if Kind::of(&response) != Kind::Response {
+            return Err(SendError::Kind);
+        }
+        response.set_token(request.get_token().to_vec());
+        let confirmable = request.header.get_type() == MessageType::Confirmable;
+        let index = self.record(request);
+        if index.is_some_and(|index| self.received[index].answered) {
+            return Err(SendError::Answered);
+        }
+        let id = match index {
+            Some(index) if confirmable && self.received[index].reply.is_none() => {
+                response.header.set_type(MessageType::Acknowledgement);
+                response.header.message_id = request.header.message_id;
+                let datagram = response.to_bytes().map_err(|_| SendError::TooLarge)?;
+                self.received[index].reply = Some(datagram.clone());
+                self.ready.push_back(datagram);
+                None
+            }
+            _ => {
+                response.header.set_type(if confirmable {
+                    MessageType::Confirmable
+                } else {
+                    MessageType::NonConfirmable
+                });
+                Some(self.send(response)?)
+            }
+        };
+        if let Some(index) = index {
+            self.received[index].answered = true;
+        }
+        Ok(id)
+    }
+
+    /// Tells the peer its request arrived, when the response will take a while, so that it
+    /// does not send the request again.
+    pub fn acknowledge(&mut self, request: &Packet) {
+        if request.header.get_type() == MessageType::Confirmable
+            && let Some(index) = self.record(request)
+            && self.received[index].reply.is_none()
+        {
+            let datagram = empty(MessageType::Acknowledgement, request.header.message_id);
+            self.received[index].reply = Some(datagram.clone());
+            self.ready.push_back(datagram);
+        }
+    }
+
+    /// Gives up on the request with this token: it is not sent again, and a response to it is
+    /// rejected. A datagram of it that [`poll_transmit`](Self::poll_transmit) has yet to give is
+    /// still sent.
+    pub fn forget(&mut self, token: &[u8]) {
+        self.unanswered.retain(|unanswered| unanswered != token);
+        let other = |message: &Outgoing| message.request.as_deref() != Some(token);
+        self.waiting.retain(other);
+        self.in_flight.retain(|sent| other(&sent.message));
+    }
+
+    /// Takes a datagram from the peer.
+    pub fn receive(&mut self, datagram: &[u8], now: Duration) {
+        let Some(&[first, _, id_high, id_low]) = datagram.first_chunk() else {
+            return;
+        };
+        // An unknown version is ignored (RFC 7252, section 3).
+        if first >> 6 != 1 {
+            return;
+        }
+        let id = u16::from_be_bytes([id_high, id_low]);
+        let packet = Packet::from_bytes(datagram).ok().filter(|packet| {
+            // Neither is checked by coap-lite: an empty message is a header and nothing else
+            // (section 4.1), and a payload marker has a payload after it (section 3).
+            (Kind::of(packet) != Kind::Empty || datagram.len() == 4)
+                && !ends_in_marker(packet, datagram)
+        });
+        let Some(packet) = packet else {
+            if (first >> 4) & 0b11 == 0 {
+                self.reset(id);
+            }
+            return;
+        };
+        match packet.header.get_type() {
+            MessageType::Acknowledgement => self.receive_acknowledgement(packet),
+            MessageType::Reset => {
+                if Kind::of(&packet) == Kind::Empty
+                    && let Some(request) = self.take_sent(id)
+                {
+                    self.stop_waiting_for(request.as_deref());
+                    self.events.push_back(Event::Rejected(id));
+                }
+            }
+            MessageType::Confirmable => self.receive_message(packet, true, now),
+            MessageType::NonConfirmable => self.receive_message(packet, false, now),
+        }
+    }
+
+    /// Sends again what was not acknowledged in time, or gives up on it.
+    ///
+    /// A call that comes late can miss a retransmission: none is made once the peer may have
+    /// forgotten the first (RFC 7252, section 4.2).
+    pub fn handle_timeout(&mut self, now: Duration) {
+        let mut given_up = Vec::new();
+        for sent in &mut self.in_flight {
+            if sent.deadline > now {
+                continue;
+            }
+            let elapsed = now.saturating_sub(sent.first_sent);
+            let wait = self.params.max_transmit_wait();
+            if sent.retransmits >= self.params.max_retransmit || elapsed >= wait {
+                given_up.push(sent.message.id);
+                continue;
+            }
+            sent.retransmits += 1;
+            sent.timeout = sent.timeout.saturating_mul(2);
+            sent.deadline = now
+                .saturating_add(sent.timeout)
+                .min(sent.first_sent.saturating_add(wait));
+            if elapsed <= self.params.max_transmit_span() {
+                self.ready.push_back(sent.message.datagram.clone());
+            }
+        }
+        for id in given_up {
+            if let Some(message) = self.take_in_flight(id) {
+                self.stop_waiting_for(message.request.as_deref());
+                self.events.push_back(Event::TimedOut(id));
+            }
+        }
+    }
+
+    /// When to call [`handle_timeout`](Self::handle_timeout), if nothing happens before.
+    pub fn poll_timeout(&self) -> Option<Duration> {
+        self.in_flight.iter().map(|sent| sent.deadline).min()
+    }
+
+    /// The next datagram to send now.
+    pub fn poll_transmit(&mut self, now: Duration) -> Option<Vec<u8>> {
+        if let Some(datagram) = self.ready.pop_front() {
+            return Some(datagram);
+        }
+        if self.in_flight.len() >= self.params.nstart.max(1) {
+            return None;
+        }
+        let message = self.waiting.pop_front()?;
+        let datagram = message.datagram.clone();
+        let timeout = self.first_timeout();
+        self.in_flight.push(InFlight {
+            message,
+            first_sent: now,
+            timeout,
+            deadline: now.saturating_add(timeout),
+            retransmits: 0,
+        });
+        Some(datagram)
+    }
+
+    /// What happened next.
+    pub fn poll_event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    fn receive_acknowledgement(&mut self, packet: Packet) {
+        let id = packet.header.message_id;
+        match Kind::of(&packet) {
+            Kind::Empty => {
+                if self.take_in_flight(id).is_some() {
+                    self.events.push_back(Event::Acknowledged(id));
+                }
+            }
+            Kind::Response => {
+                let sent = self.in_flight.iter().find(|sent| sent.message.id == id);
+                match sent.map(|sent| sent.message.request.as_deref()) {
+                    // Both the ID and the token have to match (section 5.3.2).
+                    Some(Some(token)) if token == packet.get_token() => {
+                        self.take_in_flight(id);
+                        self.stop_waiting_for(Some(packet.get_token()));
+                        self.events.push_back(Event::Response(packet));
+                    }
+                    // What acknowledges a response is taken as empty (section 5.2.2).
+                    Some(None) => {
+                        self.take_in_flight(id);
+                        self.events.push_back(Event::Acknowledged(id));
+                    }
+                    Some(Some(_)) | None => {}
+                }
+            }
+            Kind::Request | Kind::Reserved => {}
+        }
+    }
+
+    /// Takes a confirmable or a non-confirmable message.
+    fn receive_message(&mut self, packet: Packet, confirmable: bool, now: Duration) {
+        let id = packet.header.message_id;
+        self.received.retain(|received| received.expires > now);
+        if let Some(repeated) = self.received.iter().find(|received| received.id == id) {
+            // One with no reply yet gets it when the caller responds.
+            if confirmable && let Some(reply) = &repeated.reply {
+                self.ready.push_back(reply.clone());
+            }
+            return;
+        }
+        match Kind::of(&packet) {
+            Kind::Request => {
+                self.remember(&packet, confirmable, None, now);
+                self.events.push_back(Event::Request(packet));
+            }
+            Kind::Response if self.unanswered.iter().any(|t| t == packet.get_token()) => {
+                // The response also says that the request arrived (section 5.2.2).
+                self.forget(packet.get_token());
+                let reply = confirmable.then(|| empty(MessageType::Acknowledgement, id));
+                self.ready.extend(reply.clone());
+                self.remember(&packet, confirmable, reply, now);
+                self.events.push_back(Event::Response(packet));
+            }
+            // An empty one is a ping, which a reset answers (section 1.2).
+            Kind::Response | Kind::Empty | Kind::Reserved => {
+                if confirmable {
+                    self.reset(id);
+                }
+            }
+        }
+    }
+
+    fn remember(
+        &mut self,
+        packet: &Packet,
+        confirmable: bool,
+        reply: Option<Vec<u8>>,
+        now: Duration,
+    ) {
+        let lifetime = if confirmable {
+            self.params.exchange_lifetime()
+        } else {
+            self.params.non_lifetime()
+        };
+        if self.received.len() >= self.params.max_remembered {
+            self.received.pop_front();
+        }
+        self.received.push_back(Received {
+            id: packet.header.message_id,
+            token: packet.get_token().to_vec(),
+            expires: now.saturating_add(lifetime),
+            reply,
+            answered: false,
+        });
+    }
+
+    /// Where the record of a request is, while it is remembered.
+    fn record(&self, request: &Packet) -> Option<usize> {
+        self.received.iter().position(|received| {
+            received.id == request.header.message_id && received.token == request.get_token()
+        })
+    }
+
+    fn reset(&mut self, id: u16) {
+        self.ready.push_back(empty(MessageType::Reset, id));
+    }
+
+    /// Forgets the message sent with this ID, confirmable or not, and gives the token if it is
+    /// a request. `None` when there is no such message.
+    fn take_sent(&mut self, id: u16) -> Option<Option<Vec<u8>>> {
+        if let Some(message) = self.take_in_flight(id) {
+            return Some(message.request);
+        }
+        // The newest, as an ID is used again after a while.
+        let index = self.unconfirmed.iter().rposition(|sent| sent.0 == id)?;
+        self.unconfirmed.remove(index).map(|(_, request)| request)
+    }
+
+    fn take_in_flight(&mut self, id: u16) -> Option<Outgoing> {
+        let index = self
+            .in_flight
+            .iter()
+            .position(|sent| sent.message.id == id)?;
+        Some(self.in_flight.remove(index).message)
+    }
+
+    fn stop_waiting_for(&mut self, token: Option<&[u8]>) {
+        self.unanswered
+            .retain(|unanswered| Some(unanswered.as_slice()) != token);
+    }
+
+    /// The next message ID that no outstanding message has. `max_outstanding` leaves some free.
+    fn free_id(&self) -> u16 {
+        let mut id = self.next_id;
+        while self.waiting.iter().any(|message| message.id == id)
+            || self.in_flight.iter().any(|sent| sent.message.id == id)
+        {
+            id = id.wrapping_add(1);
+        }
+        id
+    }
+
+    /// `ack_timeout` and a random part of `ack_random`.
+    fn first_timeout(&mut self) -> Duration {
+        // Xorshift: it only has to keep devices from sending again all at once.
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 17;
+        self.random ^= self.random << 5;
+        let part = (self.params.ack_random() / 0xFFFF).saturating_mul(self.random >> 16);
+        self.params.ack_timeout.saturating_add(part)
+    }
+}
+
+/// Whether the message ends in a payload marker with nothing after it.
+fn ends_in_marker(packet: &Packet, datagram: &[u8]) -> bool {
+    // The last byte may also be the end of a token or an option, which cannot do without it.
+    packet.payload.is_empty()
+        && matches!(datagram, [message @ .., 0xFF] if Packet::from_bytes(message).is_ok())
+}
+
+/// An empty message: a header and nothing else.
+fn empty(kind: MessageType, id: u16) -> Vec<u8> {
+    let kind = match kind {
+        MessageType::Confirmable => 0,
+        MessageType::NonConfirmable => 1,
+        MessageType::Acknowledgement => 2,
+        MessageType::Reset => 3,
+    };
+    let [high, low] = id.to_be_bytes();
+    alloc::vec![1 << 6 | kind << 4, u8::from(MessageClass::Empty), high, low]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use coap_lite::{RequestType, ResponseType};
+
+    const START: Duration = Duration::from_secs(1000);
+    const ACK: u8 = 0x60;
+    const RST: u8 = 0x70;
+
+    fn exchanges() -> Exchanges {
+        Exchanges::new(Params::default(), 0x1234_5678)
+    }
+
+    fn message(kind: MessageType, code: MessageClass, token: &[u8]) -> Packet {
+        let mut packet = Packet::new();
+        packet.header.set_type(kind);
+        packet.header.code = code;
+        packet.set_token(token.to_vec());
+        packet
+    }
+
+    fn request(token: &[u8]) -> Packet {
+        let get = MessageClass::Request(RequestType::Get);
+        message(MessageType::Confirmable, get, token)
+    }
+
+    fn response(kind: MessageType, id: u16, token: &[u8]) -> Packet {
+        let content = MessageClass::Response(ResponseType::Content);
+        let mut packet = message(kind, content, token);
+        packet.header.message_id = id;
+        packet.payload = b"value".to_vec();
+        packet
+    }
+
+    /// Every datagram there is to send.
+    fn sent(exchanges: &mut Exchanges, now: Duration) -> Vec<Vec<u8>> {
+        core::iter::from_fn(|| exchanges.poll_transmit(now)).collect()
+    }
+
+    fn events(exchanges: &mut Exchanges) -> Vec<Event> {
+        core::iter::from_fn(|| exchanges.poll_event()).collect()
+    }
+
+    fn bytes(packet: &Packet) -> Vec<u8> {
+        packet.to_bytes().unwrap()
+    }
+
+    fn header(first: u8, id: u16) -> Vec<u8> {
+        let [high, low] = id.to_be_bytes();
+        vec![first, 0, high, low]
+    }
+
+    #[test]
+    fn the_lifetimes_are_the_ones_of_the_rfc() {
+        // Section 4.8.2.
+        let params = Params::default();
+        assert_eq!(params.max_transmit_span(), Duration::from_secs(45));
+        assert_eq!(params.exchange_lifetime(), Duration::from_secs(247));
+        assert_eq!(params.non_lifetime(), Duration::from_secs(145));
+    }
+
+    #[test]
+    fn a_request_and_its_response_cross_between_two_peers() {
+        let (mut client, mut server) = (exchanges(), Exchanges::new(Params::default(), 7));
+        client.send(request(b"tk")).unwrap();
+        for datagram in sent(&mut client, START) {
+            server.receive(&datagram, START);
+        }
+        let [Event::Request(received)] = &events(&mut server)[..] else {
+            panic!("no request");
+        };
+        let answer = response(MessageType::NonConfirmable, 0, b"");
+        assert_eq!(server.respond(received, answer), Ok(None));
+        for datagram in sent(&mut server, START) {
+            client.receive(&datagram, START);
+        }
+        let [Event::Response(received)] = &events(&mut client)[..] else {
+            panic!("no response");
+        };
+        assert_eq!(received.payload, b"value");
+        assert_eq!(client.poll_timeout(), None);
+    }
+
+    #[test]
+    fn an_unacknowledged_message_is_sent_again_at_twice_the_interval_then_given_up() {
+        let mut exchanges = exchanges();
+        let id = exchanges.send(request(b"a")).unwrap();
+        let first = sent(&mut exchanges, START);
+        let mut now = START;
+        let mut waits = vec![];
+        for _ in 0..4 {
+            let deadline = exchanges.poll_timeout().unwrap();
+            // Nothing happens before the deadline.
+            exchanges.handle_timeout(deadline - Duration::from_nanos(1));
+            assert!(sent(&mut exchanges, now).is_empty());
+            waits.push(deadline - now);
+            now = deadline;
+            exchanges.handle_timeout(now);
+            assert_eq!(sent(&mut exchanges, now), first);
+        }
+        assert!((Duration::from_secs(2)..=Duration::from_secs(3)).contains(&waits[0]));
+        assert!(waits.windows(2).all(|pair| pair[1] == pair[0] * 2));
+
+        now = exchanges.poll_timeout().unwrap();
+        exchanges.handle_timeout(now);
+        assert!(sent(&mut exchanges, now).is_empty());
+        assert_eq!(events(&mut exchanges), [Event::TimedOut(id)]);
+        assert_eq!(exchanges.poll_timeout(), None);
+        // The token is free again.
+        assert!(exchanges.send(request(b"a")).is_ok());
+    }
+
+    #[test]
+    fn one_confirmable_message_is_in_flight_at_a_time() {
+        let mut exchanges = exchanges();
+        let first = exchanges.send(request(b"a")).unwrap();
+        let second = exchanges.send(request(b"b")).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(sent(&mut exchanges, START).len(), 1);
+        exchanges.receive(&header(ACK, first), START);
+        assert_eq!(events(&mut exchanges), [Event::Acknowledged(first)]);
+        assert_eq!(sent(&mut exchanges, START).len(), 1);
+    }
+
+    #[test]
+    fn a_separate_response_is_acknowledged_each_time_and_given_once() {
+        let mut exchanges = exchanges();
+        let id = exchanges.send(request(b"a")).unwrap();
+        sent(&mut exchanges, START);
+        exchanges.receive(&header(ACK, id), START);
+        let separate = response(MessageType::Confirmable, 9, b"a");
+        for _ in 0..2 {
+            exchanges.receive(&bytes(&separate), START);
+            assert_eq!(sent(&mut exchanges, START), [header(ACK, 9)]);
+        }
+        assert_eq!(
+            events(&mut exchanges),
+            [Event::Acknowledged(id), Event::Response(separate)]
+        );
+    }
+
+    #[test]
+    fn a_separate_response_stands_in_for_a_lost_acknowledgement() {
+        let mut exchanges = exchanges();
+        exchanges.send(request(b"a")).unwrap();
+        sent(&mut exchanges, START);
+        let separate = response(MessageType::NonConfirmable, 9, b"a");
+        exchanges.receive(&bytes(&separate), START);
+        assert_eq!(events(&mut exchanges), [Event::Response(separate)]);
+        assert_eq!(exchanges.poll_timeout(), None);
+    }
+
+    #[test]
+    fn a_response_that_matches_no_request_is_rejected() {
+        let mut exchanges = exchanges();
+        let id = exchanges.send(request(b"a")).unwrap();
+        sent(&mut exchanges, START);
+        // The right ID with the wrong token, and the right token with the wrong ID.
+        exchanges.receive(
+            &bytes(&response(MessageType::Acknowledgement, id, b"b")),
+            START,
+        );
+        let other = id.wrapping_add(1);
+        exchanges.receive(
+            &bytes(&response(MessageType::Acknowledgement, other, b"a")),
+            START,
+        );
+        exchanges.receive(
+            &bytes(&response(MessageType::NonConfirmable, 8, b"b")),
+            START,
+        );
+        assert!(sent(&mut exchanges, START).is_empty());
+        exchanges.receive(&bytes(&response(MessageType::Confirmable, 9, b"b")), START);
+        assert_eq!(sent(&mut exchanges, START), [header(RST, 9)]);
+        assert!(events(&mut exchanges).is_empty());
+        assert!(exchanges.poll_timeout().is_some());
+    }
+
+    #[test]
+    fn a_repeated_request_gets_the_same_reply_until_its_lifetime_ends() {
+        let mut exchanges = exchanges();
+        let request = request(b"a");
+        exchanges.receive(&bytes(&request), START);
+        // Repeated before there is a reply.
+        exchanges.receive(&bytes(&request), START);
+        assert_eq!(events(&mut exchanges), [Event::Request(request.clone())]);
+        assert!(sent(&mut exchanges, START).is_empty());
+
+        let answer = response(MessageType::NonConfirmable, 0, b"");
+        exchanges.respond(&request, answer).unwrap();
+        let reply = sent(&mut exchanges, START);
+        assert_eq!(reply.len(), 1);
+        let last = START + Duration::from_secs(246);
+        exchanges.receive(&bytes(&request), last);
+        assert_eq!(sent(&mut exchanges, last), reply);
+        assert!(events(&mut exchanges).is_empty());
+
+        // The ID may now be of another request.
+        let later = START + Duration::from_secs(247);
+        exchanges.receive(&bytes(&request), later);
+        assert_eq!(events(&mut exchanges), [Event::Request(request)]);
+    }
+
+    #[test]
+    fn a_response_after_an_acknowledgement_goes_in_a_message_of_its_own() {
+        let mut exchanges = exchanges();
+        let request = request(b"a");
+        exchanges.receive(&bytes(&request), START);
+        exchanges.acknowledge(&request);
+        exchanges.acknowledge(&request);
+        assert_eq!(sent(&mut exchanges, START), [header(ACK, 0)]);
+
+        let answer = response(MessageType::NonConfirmable, 0, b"");
+        let id = exchanges.respond(&request, answer).unwrap().unwrap();
+        let datagram = sent(&mut exchanges, START).remove(0);
+        let packet = Packet::from_bytes(&datagram).unwrap();
+        assert_eq!(packet, response(MessageType::Confirmable, id, b"a"));
+        exchanges.receive(&header(ACK, id), START);
+        assert_eq!(events(&mut exchanges)[1..], [Event::Acknowledged(id)]);
+    }
+
+    #[test]
+    fn a_non_confirmable_request_gets_a_non_confirmable_response() {
+        let mut exchanges = exchanges();
+        let mut request = request(b"a");
+        request.header.set_type(MessageType::NonConfirmable);
+        exchanges.receive(&bytes(&request), START);
+        exchanges.acknowledge(&request);
+        assert!(sent(&mut exchanges, START).is_empty());
+        let answer = response(MessageType::Confirmable, 0, b"");
+        let id = exchanges.respond(&request, answer).unwrap().unwrap();
+        let datagram = sent(&mut exchanges, START).remove(0);
+        let packet = Packet::from_bytes(&datagram).unwrap();
+        assert_eq!(packet, response(MessageType::NonConfirmable, id, b"a"));
+        assert_eq!(exchanges.poll_timeout(), None);
+    }
+
+    #[test]
+    fn a_reset_ends_the_request() {
+        let mut exchanges = exchanges();
+        let id = exchanges.send(request(b"a")).unwrap();
+        sent(&mut exchanges, START);
+        exchanges.receive(&header(RST, id.wrapping_add(1)), START);
+        assert!(events(&mut exchanges).is_empty());
+        exchanges.receive(&header(RST, id), START);
+        assert_eq!(events(&mut exchanges), [Event::Rejected(id)]);
+        assert_eq!(exchanges.poll_timeout(), None);
+        assert!(exchanges.send(request(b"a")).is_ok());
+    }
+
+    #[test]
+    fn a_ping_and_what_cannot_be_read_are_reset_when_confirmable() {
+        for (datagram, reset) in [
+            // A ping.
+            (vec![0x40, 0, 0, 5], true),
+            // An empty message with more than a header.
+            (vec![0x40, 0, 0, 5, 0xFF, 1], true),
+            // A token length of 9, an option cut short, and a reserved code.
+            (vec![0x49, 1, 0, 5, 1, 2, 3, 4, 5, 6, 7, 8, 9], true),
+            (vec![0x40, 1, 0, 5, 0xB4, b'r'], true),
+            (vec![0x40, 0x20, 0, 5], true),
+            // A payload marker with no payload, with and without an option before it.
+            (vec![0x40, 1, 0, 5, 0xFF], true),
+            (vec![0x40, 1, 0, 5, 0xB1, b'r', 0xFF], true),
+            // The same, non-confirmable or an acknowledgement.
+            (vec![0x50, 0, 0, 5], false),
+            (vec![0x50, 1, 0, 5, 0xB4, b'r'], false),
+            (vec![0x60, 1, 0, 5, 0xB4, b'r'], false),
+            // Another version, and less than a header.
+            (vec![0x80, 0, 0, 5], false),
+            (vec![0x40, 0, 0], false),
+            (vec![], false),
+        ] {
+            let mut exchanges = exchanges();
+            exchanges.receive(&datagram, START);
+            let expected = if reset { vec![header(RST, 5)] } else { vec![] };
+            assert_eq!(sent(&mut exchanges, START), expected, "{datagram:02x?}");
+            assert!(events(&mut exchanges).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_token_or_an_option_may_end_in_the_byte_of_the_marker() {
+        for datagram in [
+            &[0x41, 1, 0, 5, 0xFF][..],
+            &[0x40, 1, 0, 5, 0xB1, 0xFF],
+            &[0x40, 1, 0, 0xFF],
+        ] {
+            let mut exchanges = exchanges();
+            exchanges.receive(datagram, START);
+            assert!(matches!(events(&mut exchanges)[..], [Event::Request(_)]));
+        }
+    }
+
+    #[test]
+    fn a_reset_that_is_not_empty_is_ignored() {
+        let mut exchanges = exchanges();
+        let id = exchanges.send(request(b"a")).unwrap();
+        sent(&mut exchanges, START);
+        exchanges.receive(&bytes(&response(MessageType::Reset, id, b"a")), START);
+        assert!(events(&mut exchanges).is_empty());
+        assert!(exchanges.poll_timeout().is_some());
+    }
+
+    #[test]
+    fn a_reset_ends_a_non_confirmable_request_or_notification() {
+        let mut exchanges = exchanges();
+        let mut execute = request(b"a");
+        execute.header.set_type(MessageType::NonConfirmable);
+        let execute_id = exchanges.send(execute).unwrap();
+        let notify_id = exchanges
+            .send(response(MessageType::NonConfirmable, 0, b"n"))
+            .unwrap();
+        for id in [execute_id, notify_id] {
+            exchanges.receive(&header(RST, id), START);
+            exchanges.receive(&header(RST, id), START);
+            assert_eq!(events(&mut exchanges), [Event::Rejected(id)]);
+        }
+        assert!(exchanges.send(request(b"a")).is_ok());
+    }
+
+    #[test]
+    fn every_message_has_an_id_of_its_own() {
+        let mut exchanges = exchanges();
+        let mut ids = vec![];
+        for _ in 0..100 {
+            let id = exchanges.send(request(b"a")).unwrap();
+            sent(&mut exchanges, START);
+            exchanges.receive(
+                &bytes(&response(MessageType::Acknowledgement, id, b"a")),
+                START,
+            );
+            assert!(!ids.contains(&id));
+            ids.push(id);
+        }
+    }
+
+    #[test]
+    fn an_id_in_use_is_skipped_when_the_ids_come_round() {
+        let mut exchanges = exchanges();
+        let used = exchanges.send(request(b"a")).unwrap();
+        exchanges.next_id = used;
+        assert_eq!(exchanges.send(request(b"b")), Ok(used.wrapping_add(1)));
+        sent(&mut exchanges, START);
+        exchanges.next_id = used;
+        assert_eq!(exchanges.send(request(b"c")), Ok(used.wrapping_add(2)));
+    }
+
+    #[test]
+    fn the_first_wait_is_random() {
+        let mut waits: Vec<_> = (1..50)
+            .map(|seed| {
+                let mut exchanges = Exchanges::new(Params::default(), seed << 20);
+                exchanges.send(request(b"a")).unwrap();
+                sent(&mut exchanges, START);
+                exchanges.poll_timeout().unwrap()
+            })
+            .collect();
+        waits.dedup();
+        assert!(waits.len() > 40);
+    }
+
+    #[test]
+    fn a_response_stops_being_sent_at_an_acknowledgement_with_a_code() {
+        let mut exchanges = exchanges();
+        let request = request(b"a");
+        exchanges.receive(&bytes(&request), START);
+        exchanges.acknowledge(&request);
+        let answer = response(MessageType::Confirmable, 0, b"");
+        let id = exchanges.respond(&request, answer).unwrap().unwrap();
+        sent(&mut exchanges, START);
+        exchanges.receive(
+            &bytes(&response(MessageType::Acknowledgement, id, b"x")),
+            START,
+        );
+        assert_eq!(events(&mut exchanges)[1..], [Event::Acknowledged(id)]);
+        assert_eq!(exchanges.poll_timeout(), None);
+    }
+
+    #[test]
+    fn a_request_is_answered_once() {
+        for kind in [MessageType::Confirmable, MessageType::NonConfirmable] {
+            for acknowledge in [false, true] {
+                let mut exchanges = exchanges();
+                let mut request = request(b"a");
+                request.header.set_type(kind);
+                exchanges.receive(&bytes(&request), START);
+                if acknowledge {
+                    exchanges.acknowledge(&request);
+                }
+                let answer = response(MessageType::Confirmable, 0, b"");
+                exchanges.respond(&request, answer.clone()).unwrap();
+                let again = exchanges.respond(&request, answer);
+                assert_eq!(again, Err(SendError::Answered));
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_sent_again_after_a_long_sleep() {
+        let mut exchanges = exchanges();
+        let id = exchanges.send(request(b"a")).unwrap();
+        sent(&mut exchanges, START);
+        let now = START + Duration::from_secs(600);
+        exchanges.handle_timeout(now);
+        assert!(sent(&mut exchanges, now).is_empty());
+        assert_eq!(events(&mut exchanges), [Event::TimedOut(id)]);
+    }
+
+    #[test]
+    fn a_late_retransmission_is_left_out_but_the_answer_still_awaited() {
+        let mut exchanges = exchanges();
+        let id = exchanges.send(request(b"a")).unwrap();
+        sent(&mut exchanges, START);
+        // Past MAX_TRANSMIT_SPAN and before MAX_TRANSMIT_WAIT.
+        let now = START + Duration::from_secs(46);
+        exchanges.handle_timeout(now);
+        assert!(sent(&mut exchanges, now).is_empty());
+        assert!(events(&mut exchanges).is_empty());
+        while let Some(deadline) = exchanges.poll_timeout() {
+            assert!(deadline <= START + Duration::from_secs(93));
+            exchanges.handle_timeout(deadline);
+            assert!(sent(&mut exchanges, deadline).is_empty());
+        }
+        assert_eq!(events(&mut exchanges), [Event::TimedOut(id)]);
+    }
+
+    #[test]
+    fn a_repeated_non_confirmable_message_is_dropped_until_its_lifetime_ends() {
+        let mut exchanges = exchanges();
+        let mut request = request(b"a");
+        request.header.set_type(MessageType::NonConfirmable);
+        exchanges.receive(&bytes(&request), START);
+        let answer = response(MessageType::Confirmable, 0, b"");
+        exchanges.respond(&request, answer).unwrap();
+        sent(&mut exchanges, START);
+        events(&mut exchanges);
+        let last = START + Duration::from_secs(144);
+        exchanges.receive(&bytes(&request), last);
+        assert!(sent(&mut exchanges, last).is_empty());
+        assert!(events(&mut exchanges).is_empty());
+        let later = START + Duration::from_secs(145);
+        exchanges.receive(&bytes(&request), later);
+        assert_eq!(events(&mut exchanges).len(), 1);
+    }
+
+    #[test]
+    fn an_answer_to_an_older_request_with_the_same_id_is_not_its_acknowledgement() {
+        let mut exchanges = exchanges();
+        exchanges.receive(&bytes(&request(b"new")), START);
+        let answer = response(MessageType::Confirmable, 0, b"");
+        let id = exchanges.respond(&request(b"old"), answer).unwrap();
+        assert!(id.is_some());
+    }
+
+    #[test]
+    fn a_request_with_a_method_nobody_named_is_still_given() {
+        let mut exchanges = exchanges();
+        exchanges.receive(&[0x40, 0x1F, 0, 5], START);
+        assert!(matches!(events(&mut exchanges)[..], [Event::Request(_)]));
+    }
+
+    #[test]
+    fn a_forgotten_request_is_not_sent_again_and_its_response_is_rejected() {
+        let mut exchanges = exchanges();
+        exchanges.send(request(b"a")).unwrap();
+        exchanges.send(request(b"b")).unwrap();
+        sent(&mut exchanges, START);
+        exchanges.forget(b"a");
+        exchanges.forget(b"b");
+        assert_eq!(exchanges.poll_timeout(), None);
+        assert!(sent(&mut exchanges, START).is_empty());
+        exchanges.receive(&bytes(&response(MessageType::Confirmable, 9, b"a")), START);
+        assert_eq!(sent(&mut exchanges, START), [header(RST, 9)]);
+    }
+
+    #[test]
+    fn a_peer_cannot_fill_the_memory() {
+        let mut exchanges = exchanges();
+        for id in 0..1000 {
+            let mut request = request(b"a");
+            request.header.message_id = id;
+            exchanges.receive(&bytes(&request), START);
+        }
+        assert_eq!(exchanges.received.len(), 64);
+        // The oldest are the ones forgotten.
+        assert_eq!(exchanges.received[0].id, 936);
+    }
+
+    #[test]
+    fn what_cannot_be_sent_is_an_error() {
+        let mut exchanges = exchanges();
+        let ack = response(MessageType::Acknowledgement, 0, b"");
+        assert_eq!(exchanges.send(ack), Err(SendError::Kind));
+        let empty = message(MessageType::Confirmable, MessageClass::Empty, b"");
+        assert_eq!(exchanges.send(empty), Err(SendError::Kind));
+        let mut large = request(b"a");
+        large.payload = vec![0; Packet::MAX_SIZE];
+        assert_eq!(exchanges.send(large), Err(SendError::TooLarge));
+
+        let long = request(b"123456789");
+        assert_eq!(exchanges.send(long), Err(SendError::TokenLength));
+
+        // None of those took the token.
+        exchanges.send(request(b"a")).unwrap();
+        assert_eq!(exchanges.send(request(b"a")), Err(SendError::TokenInUse));
+        for token in 1..64u8 {
+            exchanges.send(request(&[token])).unwrap();
+        }
+        assert_eq!(exchanges.send(request(b"z")), Err(SendError::Full));
+        let notification = response(MessageType::Confirmable, 0, b"n");
+        assert_eq!(exchanges.send(notification), Err(SendError::Full));
+    }
+}

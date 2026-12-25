@@ -5,6 +5,8 @@
 
 #![no_std]
 
+pub mod exchange;
+
 /// CoAP messages: the types LwM2M messages are built from.
 pub use coap_lite as coap;
 
