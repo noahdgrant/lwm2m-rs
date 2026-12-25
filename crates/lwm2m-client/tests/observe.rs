@@ -1828,3 +1828,27 @@ fn bytes_from_the_server_never_panic() {
         peer.events();
     }
 }
+
+#[test]
+fn a_request_to_observe_several_paths_is_only_a_read() {
+    let mut peer = Peer::new();
+    let paths = [VALUE, path("/3/0/16")];
+    for action in [Action::Register, Action::Deregister] {
+        let mut fetch = request(RequestType::Fetch, "/");
+        observe::set_action(&mut fetch, action);
+        fetch.add_option(CoapOption::ContentFormat, vec![JSON]);
+        fetch.payload = DataFormat::SenmlJson.encode_paths(None, &paths).unwrap();
+        peer.set(20.0);
+        let answer = peer.ask(fetch, b"t");
+        assert_eq!(code(&answer), "2.05");
+        assert_eq!(
+            text(&answer),
+            r#"[{"bn":"/","n":"3/0/16","vs":"U"},{"n":"3300/0/0","v":20.0}]"#
+        );
+        // That tells the server that it observes nothing (RFC 7641, section 4.1).
+        assert_eq!(answer.get_first_option(CoapOption::Observe), None);
+        assert_eq!(peer.events(), []);
+        peer.set(21.0);
+        peer.quiet(seconds(100));
+    }
+}

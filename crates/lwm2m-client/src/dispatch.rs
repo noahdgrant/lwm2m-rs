@@ -1,7 +1,11 @@
 //! Does what the server's requests ask of the objects (LwM2M Core 1.1, section 6.3, and LwM2M
 //! Transport 1.1, section 6.4.4).
 
-use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
 
 use lwm2m_core::{
     arguments::Arguments,
@@ -17,7 +21,7 @@ use lwm2m_core::{
 use crate::{
     Event,
     later::{Request, TicketId},
-    object::{Contents, Error, Object, Objects, Operations, Resource, Values},
+    object::{CanWrite, Contents, Error, Object, Objects, Operations, Resource, Values},
 };
 
 /// The objects no server gets to: Security and OSCORE.
@@ -93,8 +97,8 @@ pub(crate) enum Then {
     Conclude(Box<Done>),
 }
 
-/// An instance and a resource of the object that a request is about.
-type Place = (u16, u16);
+/// An object, an instance of it and a resource.
+pub(crate) type Place = (u16, u16, u16);
 
 /// What a request came to.
 #[derive(Debug, PartialEq)]
@@ -336,15 +340,7 @@ impl Dispatcher {
 
     /// Ends a request that an object said yes to.
     pub(crate) fn settle(&mut self, done: Done, objects: &mut dyn Objects) -> Outcome {
-        let missing = |path: &Path| match *path {
-            Path::Resource(object, instance, id) => {
-                let target = Target::find(objects, object, Some(instance));
-                // The instance may be gone since.
-                target.is_ok_and(|target| !target.object.has(instance, id))
-            }
-            _ => false,
-        };
-        if done.new.iter().any(missing) {
+        if !are_there(&done.new, objects) {
             return Outcome::Answered(Reply::code(ResponseType::InternalServerError));
         }
         for event in &done.events {
@@ -373,6 +369,17 @@ impl Dispatcher {
         asking: &mut Asking<'_>,
         objects: &mut dyn Objects,
     ) -> Answer {
+        if self.version != ProtocolVersion::V1_0 && self.is_of_all(request) {
+            match request.header.code {
+                MessageClass::Request(RequestType::Fetch) => {
+                    return self.read_composite(request, asking, objects);
+                }
+                MessageClass::Request(RequestType::IPatch) => {
+                    return self.write_composite(request, asking, objects);
+                }
+                _ => {}
+            }
+        }
         let path = self.path(request)?;
         if let Some(object) = object_id(&path)
             && HIDDEN_OBJECTS.contains(&object)
@@ -437,6 +444,14 @@ impl Dispatcher {
         Path::from_segments(segments).map_err(|_| NOT_FOUND)
     }
 
+    /// Whether the request is to `/`, or to the alternate path. The composite operations have the
+    /// paths in the payload, and LwM2M 1.1 does not say which of the two they are sent to.
+    fn is_of_all(&self, request: &Packet) -> bool {
+        let segments = request.get_option(CoapOption::UriPath);
+        let mut segments = segments.into_iter().flatten();
+        segments.all(Vec::is_empty) || self.path(request) == Ok(Path::Root)
+    }
+
     fn read(
         &self,
         path: Path,
@@ -453,14 +468,7 @@ impl Dispatcher {
         });
         let format = self.format(accept, single)?;
         let nodes = read_nodes(path, target, resource, format, asking)?;
-        let content = self.content(path, format, &nodes);
-        let content = content.map_err(|error| {
-            Code(match error {
-                // Such as a number that is not finite, which only some formats have.
-                EncodeError::Value(_) if accept.is_some() => ResponseType::NotAcceptable,
-                _ => ResponseType::InternalServerError,
-            })
-        })?;
+        let content = self.values(path, accept, format, &nodes)?;
         let mut done = Done::new(content, Vec::new());
         done.reading = Some(Reading {
             path,
@@ -468,6 +476,24 @@ impl Dispatcher {
             nodes,
         });
         Ok(done)
+    }
+
+    /// The answer to a Read with these values.
+    fn values(
+        &self,
+        base: Path,
+        accept: Option<u16>,
+        format: DataFormat,
+        nodes: &[Node],
+    ) -> Result<Packet, Refusal> {
+        let content = self.content(base, format, nodes);
+        content.map_err(|error| {
+            Code(match error {
+                // Such as a number that is not finite, which only some formats have.
+                EncodeError::Value(_) if accept.is_some() => ResponseType::NotAcceptable,
+                _ => ResponseType::InternalServerError,
+            })
+        })
     }
 
     /// Reads again what was read before in this format.
@@ -480,6 +506,251 @@ impl Dispatcher {
     ) -> Result<Vec<Node>, Refusal> {
         let (target, resource) = readable(path, objects)?;
         read_nodes(path, target, resource, format, asking)
+    }
+
+    /// Answers a Read-Composite (LwM2M Core 1.1, section 6.3.8). An Observe-Composite is answered as
+    /// one, which tells the server that there is no observation (RFC 7641, section 4.1).
+    fn read_composite(
+        &self,
+        request: &Packet,
+        asking: &mut Asking<'_>,
+        objects: &mut dyn Objects,
+    ) -> Answer {
+        check_options(request)?;
+        let format = composite_format(request)?;
+        let paths = format.decode_paths(&request.payload, self.decode_options());
+        let paths = paths.map_err(undecoded)?;
+        // A list in SenML has at least one record (RFC 8428, section 2).
+        if paths.is_empty() {
+            return Err(Code(ResponseType::BadRequest));
+        }
+        let paths = paths.into_iter().collect();
+        let accept = number(request, CoapOption::Accept)?;
+        let format = match accept {
+            None => format,
+            Some(accept) => senml(accept).ok_or(Code(ResponseType::NotAcceptable))?,
+        };
+        let nodes = self.read_all(&paths, format, asking, objects)?;
+        let content = self.values(Path::Root, accept, format, &nodes)?;
+        Ok(Done::new(content, Vec::new()))
+    }
+
+    /// The values at these paths and below them, without what is not there or cannot be read (LwM2M
+    /// Core 1.1, sections 6.3.8 and 8.2.2). Each is there once, however often it is asked for.
+    fn read_all(
+        &self,
+        paths: &BTreeSet<Path>,
+        format: DataFormat,
+        asking: &mut Asking<'_>,
+        objects: &mut dyn Objects,
+    ) -> Result<Vec<Node>, Refusal> {
+        let mut nodes = Vec::new();
+        let is_hidden = |path| object_id(path).is_some_and(|id| HIDDEN_OBJECTS.contains(&id));
+        let mut unauthorized = paths.iter().any(is_hidden);
+        let mut authorized = false;
+        let mut seen = Vec::from(HIDDEN_OBJECTS);
+        let mut index = 0;
+        while let Some(object) = objects.get(index) {
+            index += 1;
+            let definition = object.definition();
+            let (id, resources) = (definition.id, definition.resources.to_vec());
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            let mut target = Target {
+                id,
+                object,
+                resources,
+            };
+            let all = paths.contains(&Path::Root) || paths.contains(&Path::Object(id));
+            for instance in instances(target.object) {
+                let all = all || paths.contains(&Path::Instance(id, instance));
+                let at = |id| Path::Resource(target.id, instance, id);
+                let below = |id, of| Path::ResourceInstance(target.id, instance, id, of);
+                let mut some = (paths.range(at(0)..=at(u16::MAX)))
+                    .chain(paths.range(below(0, 0)..=below(u16::MAX, u16::MAX)));
+                if !all && some.next().is_none() {
+                    continue;
+                }
+                let (mut is_denied, mut is_read) = (false, false);
+                for resource in target.resources.clone() {
+                    let below = |of| Path::ResourceInstance(id, instance, resource.id, of);
+                    let all = all || paths.contains(&Path::Resource(id, instance, resource.id));
+                    let mut some = paths.range(below(0)..=below(u16::MAX));
+                    let wanted = all || some.next().is_some();
+                    if !wanted
+                        || !resource.is_readable()
+                        || !target.object.has(instance, resource.id)
+                    {
+                        continue;
+                    }
+                    let mut read = Vec::new();
+                    match target.read_into(instance, &resource, asking, &mut read) {
+                        Err(Refusal::Later(later)) => return Err(Refusal::Later(later)),
+                        Err(Code(ResponseType::Unauthorized)) => is_denied = true,
+                        Err(Code(code)) => {
+                            // The server could not tell from no value that too many wait.
+                            if asking.next.is_none() && code == ResponseType::ServiceUnavailable {
+                                return Err(Code(code));
+                            }
+                        }
+                        Ok(()) => {
+                            is_read = true;
+                            nodes.extend(read.into_iter().filter(|node| {
+                                let wanted = all || paths.contains(&node.path);
+                                wanted && node.value != Value::Empty
+                            }));
+                        }
+                    }
+                }
+                unauthorized |= is_denied;
+                authorized |= is_read || !is_denied;
+            }
+        }
+        // Only when there is a right to no instance of it (LwM2M Core 1.1, section 8.2.1).
+        if unauthorized && !authorized {
+            return Err(Code(ResponseType::Unauthorized));
+        }
+        // What the format cannot have would cost the server the others.
+        nodes.retain(|node| {
+            let is_finite = !matches!(node.value, Value::Float(number) if !number.is_finite());
+            node.path.is_valid() && (is_finite || format == DataFormat::SenmlCbor)
+        });
+        Ok(nodes)
+    }
+
+    /// Answers a Write-Composite, which is done whole or not at all (LwM2M Core 1.1, section 6.3.9).
+    fn write_composite(
+        &self,
+        request: &mut Packet,
+        asking: &mut Asking<'_>,
+        objects: &mut dyn Objects,
+    ) -> Answer {
+        check_options(request)?;
+        let format = composite_format(request)?;
+        let mut types = BTreeMap::new();
+        let mut index = 0;
+        while let Some(object) = objects.get(index) {
+            index += 1;
+            let definition = object.definition();
+            for resource in definition.resources {
+                let place = (definition.id, resource.id);
+                types.entry(place).or_insert(resource.value_type);
+            }
+        }
+        let value_type = |object, id| types.get(&(object, id)).copied().flatten();
+        let options = self.decode_options();
+        let nodes = format.decode(Path::Root, &request.payload, options, value_type);
+        let nodes = nodes.map_err(undecoded)?;
+        // A list in SenML has at least one record (RFC 8428, section 2).
+        if nodes.is_empty() {
+            return Err(Code(ResponseType::BadRequest));
+        }
+
+        let mut by_object = BTreeMap::<u16, Vec<Node>>::new();
+        for node in nodes {
+            let object = object_id(&node.path).ok_or(Code(ResponseType::BadRequest))?;
+            by_object.entry(object).or_default().push(node);
+        }
+        if HIDDEN_OBJECTS.iter().any(|id| by_object.contains_key(id)) {
+            return Err(Code(ResponseType::Unauthorized));
+        }
+        let mut writes = Vec::new();
+        let mut new = Vec::new();
+        for (object, nodes) in by_object {
+            let mut target = Target::find(objects, object, None)?;
+            let there = instances(target.object);
+            for node in &nodes {
+                let (Path::Resource(_, instance, id) | Path::ResourceInstance(_, instance, id, _)) =
+                    node.path
+                else {
+                    return Err(Code(ResponseType::BadRequest));
+                };
+                if there.binary_search(&instance).is_err() {
+                    return Err(Code(ResponseType::NotFound));
+                }
+                if !target.resource(id)?.is_writable() {
+                    return Err(Code(ResponseType::MethodNotAllowed));
+                }
+            }
+            let mut changes = gather(nodes, &target.resources)?;
+            for (instance, values) in &mut changes {
+                target.merge(*instance, values, asking)?;
+                new.extend(target.brought(*instance, values));
+            }
+            writes.push((object, changes));
+        }
+        for values in writes.iter().flat_map(|(_, changes)| changes.values()) {
+            check_object_links(values, objects)?;
+        }
+        // The values are read, and may be large.
+        request.payload = Vec::new();
+
+        let mut done = Done::new(response(ResponseType::Changed), Vec::new());
+        let written = |object, instance| Event::Written(Path::Instance(object, instance));
+        if let [(object, changes)] = writes.as_mut_slice()
+            && changes.len() == 1
+            && let Some((instance, values)) = changes.pop_first()
+        {
+            done.events.push(written(*object, instance));
+            done.new = new;
+            let target = Target::find(objects, *object, Some(instance))?;
+            return asking.conclude(done, |request| {
+                target.object.write(instance, values, request)
+            });
+        }
+
+        // Whoever cannot tell beforehand is first: when it refuses, nothing is done yet.
+        let mut untold = None;
+        for (index, (object, changes)) in writes.iter().enumerate() {
+            let target = Target::find(objects, *object, None)?;
+            match target.object.can_write(changes, asking.server) {
+                CanWrite::Yes => {}
+                CanWrite::No(error) => return Err(error.into()),
+                CanWrite::CannotTell if untold.is_none() && changes.len() == 1 => {
+                    untold = Some(index);
+                }
+                CanWrite::CannotTell => return Err(Code(ResponseType::MethodNotAllowed)),
+            }
+        }
+        if let Some(index) = untold {
+            writes.swap(0, index);
+        }
+        let writes = writes.into_iter().flat_map(|(object, changes)| {
+            let changes = changes.into_iter();
+            changes.map(move |(instance, values)| (object, instance, values))
+        });
+        for (object, instance, values) in writes {
+            let target = Target::find(objects, object, Some(instance));
+            let result = target.and_then(|target| {
+                let new = target.brought(instance, &values);
+                let mut request = Request::new(asking.server, None);
+                target.object.write(instance, values, &mut request)?;
+                Ok(new)
+            });
+            // It may have said that it can, or that it did, and not have. The events tell what is
+            // written.
+            let is_done = match result {
+                Err(refusal) if done.events.is_empty() => return Err(refusal),
+                Err(_) => false,
+                Ok(new) => {
+                    done.events.push(written(object, instance));
+                    are_there(&new, objects)
+                }
+            };
+            if !is_done {
+                done.response = response(ResponseType::InternalServerError);
+                break;
+            }
+        }
+        Ok(done)
+    }
+
+    fn decode_options(&self) -> DecodeOptions<'_> {
+        DecodeOptions::default()
+            .with_root(self.root.as_ref())
+            .with_max_values(self.max_values)
     }
 
     /// The response with these values.
@@ -722,14 +993,7 @@ impl Dispatcher {
             response(ResponseType::Changed),
             [Event::Written(path)].into(),
         );
-        done.new = values
-            .iter()
-            .filter(|(id, contents)| {
-                let nothing = matches!(contents, Contents::Multiple(values) if values.is_empty());
-                !nothing && !target.object.has(instance, **id)
-            })
-            .map(|(id, _)| Path::Resource(object, instance, *id))
-            .collect();
+        done.new = target.brought(instance, &values);
         if id.is_none() && mode == Mode::Replace {
             asking.conclude(done, |request| {
                 target.object.replace(instance, values, request)
@@ -830,9 +1094,7 @@ impl Dispatcher {
             resource.value_type
         };
         let payload = &request.payload;
-        let options = DecodeOptions::default()
-            .with_root(self.root.as_ref())
-            .with_max_values(self.max_values);
+        let options = self.decode_options();
         let nodes = if numbered {
             format.decode(base, payload, options, value_type)
         } else {
@@ -840,11 +1102,31 @@ impl Dispatcher {
         };
         nodes.map_err(|error| match error {
             DecodeError::NoInstance => DecodeFailure::NoInstance,
-            // RFC 7252, section 5.9.2.9. The size it may have is not one in bytes.
-            DecodeError::TooManyValues => refuse(ResponseType::RequestEntityTooLarge),
-            _ => refuse(ResponseType::BadRequest),
+            error => DecodeFailure::Refused(undecoded(error)),
         })
     }
+}
+
+fn undecoded(error: DecodeError) -> Refusal {
+    Code(match error {
+        // RFC 7252, section 5.9.2.9. The size it may have is not one in bytes.
+        DecodeError::TooManyValues => ResponseType::RequestEntityTooLarge,
+        _ => ResponseType::BadRequest,
+    })
+}
+
+/// The format of the payload of a composite operation (LwM2M Transport 1.1, tables 6.4.4.-1 and
+/// 6.4.5.-1).
+fn composite_format(request: &Packet) -> Result<DataFormat, Refusal> {
+    let format = number(request, CoapOption::ContentFormat)?;
+    let format = format.ok_or(Code(ResponseType::BadRequest))?;
+    senml(format).ok_or(Code(ResponseType::UnsupportedContentFormat))
+}
+
+/// The format with this number, if composite operations have it.
+fn senml(number: u16) -> Option<DataFormat> {
+    DataFormat::from_content_format(number)
+        .filter(|format| matches!(format, DataFormat::SenmlJson | DataFormat::SenmlCbor))
 }
 
 enum DecodeFailure {
@@ -945,7 +1227,7 @@ impl<'a> Target<'a> {
         resource: &Resource,
         asking: &mut Asking<'_>,
     ) -> Result<Contents, Refusal> {
-        let of = (instance, resource.id);
+        let of = (self.id, instance, resource.id);
         let contents = match asking.read.get(&of) {
             Some(answered) => answered.clone()?,
             None => {
@@ -965,20 +1247,30 @@ impl<'a> Target<'a> {
         id: u16,
         asking: &mut Asking<'_>,
     ) -> Result<Vec<u16>, Refusal> {
-        let ids = match asking.read.get(&(instance, id)) {
+        let ids = match asking.read.get(&(self.id, instance, id)) {
             Some(Ok(Contents::Multiple(values))) => Ok(values.keys().copied().collect()),
             Some(Ok(Contents::Single(_))) => Ok(Vec::new()),
             Some(Err(error)) => Err(error.clone().into()),
             None => {
                 let object = &mut self.object;
                 let ids = asking.ask(|request| object.resource_instances(instance, id, request));
-                ids.map_err(|none| none.then(Then::Read((instance, id))))
+                ids.map_err(|none| none.then(Then::Read((self.id, instance, id))))
             }
         };
         match ids {
             Err(Code(ResponseType::NotFound)) => Ok(Vec::new()),
             ids => ids,
         }
+    }
+
+    /// The resources that these values bring about, and are not there.
+    fn brought(&self, instance: u16, values: &Values) -> Vec<Path> {
+        let new = values.iter().filter(|(id, contents)| {
+            let nothing = matches!(contents, Contents::Multiple(values) if values.is_empty());
+            !nothing && !self.object.has(instance, **id)
+        });
+        new.map(|(id, _)| Path::Resource(self.id, instance, *id))
+            .collect()
     }
 
     /// Adds to the multiple-instance resources what they hold and `values` does not replace.
@@ -1105,6 +1397,18 @@ fn read_nodes(
         }
     }
     Ok(nodes)
+}
+
+/// Whether the instances have these resources.
+fn are_there(resources: &[Path], objects: &mut dyn Objects) -> bool {
+    resources.iter().all(|path| match *path {
+        Path::Resource(object, instance, id) => {
+            let target = Target::find(objects, object, Some(instance));
+            // The instance may be gone since.
+            target.map_or(true, |target| target.object.has(instance, id))
+        }
+        _ => true,
+    })
 }
 
 fn delete(path: Path, asking: &mut Asking<'_>, objects: &mut dyn Objects) -> Answer {

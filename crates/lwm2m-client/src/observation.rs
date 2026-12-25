@@ -40,7 +40,7 @@ use lwm2m_core::{
 
 use crate::{
     Event,
-    dispatch::{self, Asking, Dispatcher, Later, Reading, Refusal, Then},
+    dispatch::{self, Asking, Dispatcher, Later, Place, Reading, Refusal, Then},
     later::TicketId,
     object::{Contents, Error, Objects},
 };
@@ -99,13 +99,13 @@ pub(crate) struct Context<'a> {
     pub(crate) events: &'a mut VecDeque<Event>,
 }
 
-/// What an object said later, by instance and resource.
-pub(crate) type Answers = BTreeMap<(u16, u16), Result<Contents, Error>>;
+/// What the objects said later.
+pub(crate) type Answers = BTreeMap<Place, Result<Contents, Error>>;
 
 /// A look at the objects that waits for one of them.
 struct Look {
     ticket: TicketId,
-    place: (u16, u16),
+    place: Place,
     read: Answers,
     expires: Duration,
 }

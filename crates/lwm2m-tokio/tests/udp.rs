@@ -23,10 +23,10 @@ use lwm2m_core::{
     registration::{Register, Update},
     status::StatusCode,
 };
-use lwm2m_server::{Config, Event};
+use lwm2m_server::{Config, Event, RequestError};
 use lwm2m_tokio::{
     Client, ClientDriver, ClientError, ClientEvent, Closed, Connector, Notification, Server,
-    UdpConnector, UdpPeer, UdpServer, default_client_config,
+    ServerError, UdpConnector, UdpPeer, UdpServer, default_client_config,
 };
 use tokio::{
     net::UdpSocket,
@@ -609,6 +609,49 @@ async fn our_client_sends_our_server_values() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn our_server_reads_and_writes_several_objects_of_our_client_at_once() {
+    let (server, _server_events, address) = serve("127.0.0.1:0").await;
+    let (_client, mut events) = start(address, "device").await;
+    registered(&mut events).await;
+    let manufacturer = Path::Resource(3, 0, 0);
+    let utc_offset = Path::Resource(3, 0, 14);
+    let min_period = Path::Resource(1, 0, 2);
+    let written = |offset: &str, period: i32| {
+        [
+            Node::new(utc_offset, offset.into()),
+            Node::new(min_period, period.into()),
+        ]
+    };
+    let read = async || {
+        let paths = [utc_offset, min_period, manufacturer];
+        server.read_composite("device", paths).await.unwrap()
+    };
+    // What has no value yet is left out.
+    let name = Node::new(manufacturer, "Example".into());
+    assert_eq!(read().await, vec![name.clone()]);
+
+    let values = written("+01:00", 10);
+    let answer = server.write_composite("device", values.clone()).await;
+    assert_eq!(answer, Ok(()));
+    let nodes = read().await;
+    assert_eq!(nodes.len(), 3);
+    for node in values.iter().chain([&name]) {
+        assert!(nodes.contains(node), "{nodes:?}");
+    }
+
+    // The device does not let its manufacturer be written, and then writes nothing.
+    let refused = written("+02:00", 20).into_iter().chain([name]);
+    let refused: Vec<_> = refused.collect();
+    match server.write_composite("device", refused).await {
+        Err(ServerError::Request(RequestError::Refused { code, .. })) => {
+            assert_eq!(code, StatusCode::METHOD_NOT_ALLOWED);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(read().await, nodes);
 }
 
 #[tokio::test]

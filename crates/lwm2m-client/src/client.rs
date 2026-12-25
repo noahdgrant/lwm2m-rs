@@ -74,7 +74,8 @@ pub struct Config {
     /// for each observation.
     pub max_waiting_requests: usize,
     /// How many values a Write or a Create may have, also those of resources that the object does
-    /// not have. One past it is refused with 4.13. The default is 10,000.
+    /// not have, and how many values or paths a composite operation. One past it is refused with
+    /// 4.13. The default is 10,000.
     ///
     /// It limits the memory that a request takes, which its length does not: a value can come in
     /// two bytes. On a processor of 32 bits it takes some 100 bytes until it is with its object,
@@ -215,7 +216,8 @@ pub enum Event {
         /// When the client registers again.
         until: Duration,
     },
-    /// The server wrote the instance, the resource or the resource instance.
+    /// The server wrote the instance, the resource or the resource instance. A Write-Composite has
+    /// one of these for each instance that it changed.
     Written(Path),
     /// The server executed the resource. Its answer is still to be sent.
     Executed(Path),
