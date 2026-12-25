@@ -138,7 +138,10 @@ impl<O: Objects> Endpoint<O> {
     ///
     /// Leave [`retry`](lwm2m_client::Config::retry) of the clients as [`Config::default`] has it,
     /// and do not take that of [`default_client_config`](crate::default_client_config): with that
-    /// one an attempt to register never ends, and the device never bootstraps.
+    /// one an attempt to register never ends, and the device never bootstraps. The same goes for the
+    /// `retry` of a bootstrap and [`default_bootstrap_config`](crate::default_bootstrap_config): with
+    /// that one a bootstrap never ends when the bootstrap server is away, and what a server triggers
+    /// meanwhile does nothing.
     ///
     /// # Panics
     ///

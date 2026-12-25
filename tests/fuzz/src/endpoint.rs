@@ -1,8 +1,9 @@
 //! A device with several servers and a bootstrap server, that take it, refuse it, say nothing or hang
 //! up, and ask it anything. What it is configured with is random too.
 //!
-//! It checks that the device never goes round without a pause. The limits are counted here once
-//! more, from what the endpoint says and sends.
+//! It checks that the device never goes round without a pause, and how many bootstraps there are in
+//! any ten days. That does not follow the rules by which the endpoint has a bootstrap wait longer
+//! and shorter. It is only what must not be exceeded, whatever those rules are.
 
 use std::{
     cell::RefCell,
@@ -44,8 +45,9 @@ pub const TARGET: Target = Target {
         "began again after a day",
         "disabled",
         "bootstraps by itself",
-        "bootstraps after it waited",
-        "bootstraps after a registration that lasted",
+        "ten days with steady servers",
+        "ten days with fickle servers",
+        "ten days with servers that trigger",
         "bootstraps triggered",
         "bootstraps for the application",
         "bootstraps finished",
@@ -90,37 +92,44 @@ struct End {
     objects: (Security, Server, Device),
 }
 
-/// Bootstraps of one kind, and how long the next has to wait.
-struct Waits {
-    /// How long after the first, and at most.
-    first: Duration,
-    longest: Duration,
-    /// How many have ended since a registration lasted, and when the last one did.
-    ended: u32,
-    last: Duration,
+/// How the servers are in a case of more than ten days. Each has its limit for the bootstraps that
+/// the device starts by itself in any ten days.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Style {
+    /// Each always takes the device, or never does.
+    Steady,
+    /// They change their mind.
+    Fickle,
+    /// Each always takes the device or never does, and those that do trigger all the time.
+    Eager,
 }
 
-impl Waits {
-    fn new(first: Duration, longest: Duration) -> Self {
-        Self {
-            first,
-            longest,
-            ended: 0,
-            last: Duration::ZERO,
+impl Style {
+    fn most(self) -> usize {
+        match self {
+            // A wait that doubles from 15 minutes to a day, twice over.
+            Self::Steady => 30,
+            // Three each time that a server is registered with for an hour, and then refuses.
+            Self::Fickle => 430,
+            // As with steady ones, as those that take the device ask for all the others.
+            Self::Eager => 60,
         }
     }
+}
 
-    fn end(&mut self, now: Duration) {
-        self.ended += 1;
-        self.last = now;
-    }
+/// How many bootstraps one server may trigger in any ten days: one an hour, and some at first.
+const MOST_TRIGGERED: usize = 260;
 
-    fn until(&self) -> Duration {
-        match self.ended {
-            0 => Duration::ZERO,
-            ended => self.last + self.longest.min(self.first * (1 << (ended - 1).min(20))),
+/// The most of these times that are in any ten days.
+fn most_in_ten_days(times: &[Duration]) -> usize {
+    let mut from = 0;
+    let within = times.iter().enumerate().map(|(index, at)| {
+        while times[from] + 10 * DAY <= *at {
+            from += 1;
         }
-    }
+        index + 1 - from
+    });
+    within.max().unwrap_or(0)
 }
 
 /// Who wanted a bootstrap.
@@ -144,16 +153,20 @@ struct Sim {
     answers: BTreeMap<u16, Answers>,
     next_id: u16,
     /// Before when there may be no Register, after one that failed, and whether that was the last.
-    not_before: BTreeMap<Peer, (Duration, bool)>,
-    /// Since when each server has kept a registration that it accepted after the last bootstrap.
-    accepted: BTreeMap<u16, Duration>,
-    own: Waits,
-    triggers: Waits,
-    /// Whether the last registration that lasted has had the limits start over.
-    is_proven: bool,
+    /// By short server ID, as a bootstrap that does not change the account changes nothing here.
+    not_before: BTreeMap<u16, (Duration, bool)>,
+    style: Option<Style>,
+    /// When the last bootstrap has ended, and the last that each server had triggered.
+    ended: Option<Duration>,
+    triggered_ended: BTreeMap<u16, Duration>,
+    /// When there was one that the device has started by itself, and that each server has triggered.
+    own: Vec<Duration>,
+    triggered: BTreeMap<u16, Vec<Duration>>,
     /// The bootstrap that is under way.
     bootstrap: Option<Cause>,
-    is_triggered: bool,
+    /// The servers that have triggered one that has not begun, and the one that is under way.
+    asking: BTreeSet<u16>,
+    asked: BTreeSet<u16>,
     is_asked: bool,
     /// Whether the account of the bootstrap server has been changed to one that has it wait, so
     /// that when a bootstrap begins does not show.
@@ -162,6 +175,8 @@ struct Sim {
     is_stopped: bool,
     /// Whether the bootstrap server gives the device what works.
     is_sensible: bool,
+    /// What it does in more than ten days.
+    habit: usize,
     limit: usize,
     started: usize,
 }
@@ -279,6 +294,37 @@ fn answers(rng: &mut Rng) -> Answers {
     }
 }
 
+/// An account for more than ten days: mostly the defaults, so that a failure is a reason to bootstrap
+/// each time.
+fn plain_nodes(rng: &mut Rng, id: u16) -> [Asked; 2] {
+    let mut asked = account(rng, id);
+    let of = |resource, value| Node::new(Path::Resource(1, id, resource), value);
+    let nodes = &mut asked[1].2;
+    nodes.retain(|node| matches!(node.path, Path::Resource(_, _, 0 | 6 | 7 | 13)));
+    nodes.push(of(1, Value::Unsigned(86_400)));
+    if rng.percent(50) {
+        nodes.push(of(17, Value::Unsigned(1)));
+    }
+    asked
+}
+
+/// What a bootstrap server asks for in more than ten days, by its habit: it writes all accounts each
+/// time, any of them, or one in the place of the others, or it changes nothing.
+fn plain_configuration(rng: &mut Rng, habit: usize) -> Vec<Asked> {
+    let ids: Vec<u16> = match habit {
+        0 => vec![1, 2, 3],
+        1 => (1..4).filter(|_| rng.percent(50)).collect(),
+        2 => vec![1 + rng.below(3) as u16],
+        _ => Vec::new(),
+    };
+    let mut asked = Vec::new();
+    if habit == 2 {
+        asked.push((RequestType::Delete, Path::Object(0), Vec::new()));
+    }
+    asked.extend(ids.into_iter().flat_map(|id| plain_nodes(rng, id)));
+    asked
+}
+
 fn run(case: &mut Case) {
     let started = memory();
     let rng = &mut case.rng;
@@ -297,12 +343,22 @@ fn run(case: &mut Case) {
     config.preferred_format = rng.pick(&[None, Some(DataFormat::SenmlCbor)]);
     config.bootstrap_pause = rng.pick(&[Duration::ZERO, MINUTE, 15 * MINUTE]);
     config.last_resort = rng.pick(&[None, Some(Duration::ZERO), Some(DAY), Some(2 * DAY)]);
+    let style = rng.maybe(4, |rng| {
+        rng.pick(&[Style::Steady, Style::Fickle, Style::Eager])
+    });
+    if style.is_some() {
+        config.client.retry = Config::default().client.retry;
+        config.bootstrap.retry = Config::default().bootstrap.retry;
+        config.bootstrap.max_servers = usize::MAX;
+        config.bootstrap_pause = 15 * MINUTE;
+        config.last_resort = Some(DAY);
+    }
     let mut parameters = Register::new("device", 300);
     parameters.queue_mode = rng.percent(40);
 
     let mut objects = (Security::default(), Server::default(), Device::default());
-    objects.1.can_bootstrap = rng.percent(70);
-    if rng.percent(85) {
+    objects.1.can_bootstrap = style.map_or(rng.percent(70), |style| style == Style::Eager);
+    if style.is_some() || rng.percent(85) {
         let account = SecurityAccount::bootstrap(uri(0), Credentials::None);
         objects.0.accounts.insert(0, account);
     }
@@ -310,18 +366,26 @@ fn run(case: &mut Case) {
         let account = SecurityAccount::server(id, uri(id), Credentials::None);
         objects.0.accounts.insert(id, account);
         let mut instance = ServerInstance::new(id, rng.pick(&[30, 600, 86_400]));
-        settings(rng, &mut instance);
+        if style.is_some() {
+            instance.lifetime = 86_400;
+        } else {
+            settings(rng, &mut instance);
+        }
         objects.1.accounts.insert(id, instance);
     }
     let random = Shared(Rc::new(RefCell::new(Rng::new(rng.next()))));
     let endpoint = Endpoint::new(parameters, config.clone(), random).expect("valid parameters");
-    let quality = rng.pick(&[
-        Quality::Good,
-        Quality::Good,
-        Quality::Poor,
-        Quality::Hostile,
-    ]);
-    case.note(|| format!("{quality:?} {config:?} {objects:?}"));
+    let quality = match style {
+        Some(_) => Quality::Good,
+        None => rng.pick(&[
+            Quality::Good,
+            Quality::Good,
+            Quality::Poor,
+            Quality::Hostile,
+        ]),
+    };
+    let habit = rng.below(4);
+    case.note(|| format!("{quality:?} {style:?} {habit} {config:?} {objects:?}"));
     let transfers =
         transfers_limit(&config.client.transfers).max(transfers_limit(&config.bootstrap.transfers));
     let mut sim = Sim {
@@ -333,16 +397,19 @@ fn run(case: &mut Case) {
         answers: (0..5).map(|id| (id, answers(&mut case.rng))).collect(),
         next_id: 0,
         not_before: BTreeMap::new(),
-        accepted: BTreeMap::new(),
-        own: Waits::new(config.bootstrap_pause.max(SECOND), DAY),
-        triggers: Waits::new(MINUTE, HOUR),
-        is_proven: false,
+        style,
+        ended: None,
+        triggered_ended: BTreeMap::new(),
+        own: Vec::new(),
+        triggered: BTreeMap::new(),
         bootstrap: None,
-        is_triggered: false,
+        asking: BTreeSet::new(),
+        asked: BTreeSet::new(),
         is_asked: false,
         is_blind: false,
         is_stopped: false,
         is_sensible: false,
+        habit,
         // Those that it registers with, as many that it leaves, and the bootstrap server. Each
         // client also has room for what it does not hold any more.
         limit: 9 * (transfers + 16 * 1024) + 256 * 1024,
@@ -355,8 +422,13 @@ fn run(case: &mut Case) {
             .start(&mut sim.device.objects, sim.now)
             .is_ok()
     });
-    for _ in 0..case.rng.pick(&[50, 200, 400]) {
-        sim.step(case);
+    match style {
+        Some(style) => sim.run_for_days(case, style),
+        None => {
+            for _ in 0..case.rng.pick(&[50, 200, 400]) {
+                sim.step(case);
+            }
+        }
     }
     sim.finish(case);
 }
@@ -417,9 +489,62 @@ impl Sim {
         self.settle(case);
     }
 
+    /// Goes on for more than ten days, and counts the bootstraps.
+    fn run_for_days(&mut self, case: &mut Case, style: Style) {
+        if case.rng.percent(80) {
+            self.answers.insert(0, Answers::Accept);
+        }
+        let end = self.now + case.rng.pick(&[11, 15]) * DAY;
+        while self.now < end {
+            self.deliver_all(case);
+            match style {
+                Style::Steady => {}
+                Style::Fickle => {
+                    if case.rng.percent(20) {
+                        let id = 1 + case.rng.below(3) as u16;
+                        self.answers.insert(id, answers(&mut case.rng));
+                    }
+                }
+                Style::Eager => {
+                    for index in 0..self.peers.len() {
+                        let peer = self.peers[index];
+                        if self.connected.contains(&peer)
+                            && let Some(id) = peer.short_server_id()
+                        {
+                            let path = Path::Resource(1, id, 9);
+                            let mut request = case.rng.request(RequestType::Post, path);
+                            self.send(case, index, &mut request);
+                        }
+                    }
+                    self.deliver_all(case);
+                }
+            }
+            let next = match style {
+                Style::Steady => end,
+                Style::Fickle | Style::Eager => self.now + 10 * MINUTE,
+            };
+            let due = self.device.endpoint.poll_timeout();
+            self.now = due.map_or(next, |due| due.max(self.now).min(next));
+            self.settle(case);
+        }
+        case.count(match style {
+            Style::Steady => "ten days with steady servers",
+            Style::Fickle => "ten days with fickle servers",
+            Style::Eager => "ten days with servers that trigger",
+        });
+        let own = most_in_ten_days(&self.own);
+        assert!(own <= style.most(), "{own} bootstraps in ten days");
+        for (id, times) in &self.triggered {
+            let triggered = most_in_ten_days(times);
+            assert!(
+                triggered <= MOST_TRIGGERED,
+                "server {id} has triggered {triggered} bootstraps in ten days"
+            );
+        }
+    }
+
     /// Has the application do something that may bootstrap.
     fn ask(&mut self, case: &mut Case, act: impl FnOnce(&mut Self) -> bool) {
-        self.prove();
         self.is_asked = self.bootstrap.is_none();
         self.is_stopped &= !act(self);
         self.settle(case);
@@ -437,31 +562,37 @@ impl Sim {
 
     /// Takes note that the endpoint is about to forget what is under way.
     fn leave(&mut self) {
-        self.prove();
         if self.bootstrap.is_some() {
             self.bootstrap_ended();
         }
-        self.is_triggered = false;
-        self.accepted.clear();
-    }
-
-    /// Has the limits start over if a registration has lasted.
-    fn prove(&mut self) {
-        let now = self.now;
-        if self.accepted.values().any(|at| *at + HOUR <= now) {
-            self.is_proven = self.own.ended > 0;
-            self.own.ended = 0;
-            self.triggers.ended = 0;
-        }
+        self.asking.clear();
+        // The application may have changed the accounts.
+        self.not_before.clear();
     }
 
     fn bootstrap_ended(&mut self) {
-        self.own.end(self.now);
-        if self.bootstrap.take() == Some(Cause::Server) {
-            self.triggers.end(self.now);
+        self.bootstrap = None;
+        self.ended = Some(self.now);
+        for id in std::mem::take(&mut self.asked) {
+            self.triggered_ended.insert(id, self.now);
         }
-        self.accepted.clear();
-        self.is_proven = false;
+    }
+
+    /// The attempts begin again with the servers that a bootstrap has changed, and only with those.
+    fn configured(&mut self, changes: &bootstrap::Changes, servers: &[bootstrap::ServerAccount]) {
+        let is_written = |object, instance: &u16| {
+            let instances = changes.of(object);
+            instances.is_some_and(|instances| instances.contains_key(instance))
+        };
+        let is_untouched = |id: &u16| {
+            let server = servers.iter().find(|server| server.short_server_id == *id);
+            server.is_some_and(|server| {
+                !is_written(0, &server.security_instance) && !is_written(1, &server.server_instance)
+            })
+        };
+        self.not_before.retain(|id, _| is_untouched(id));
+        let has = |id: &u16| servers.iter().any(|server| server.short_server_id == *id);
+        self.triggered_ended.retain(|id, _| has(id));
     }
 
     /// A server asks something, also one that is not registered with.
@@ -593,6 +724,7 @@ impl Sim {
                     asked.extend(account(&mut case.rng, 1));
                     asked
                 }
+                false if self.style.is_some() => plain_configuration(&mut case.rng, self.habit),
                 false => configuration(&mut case.rng),
             };
             for (method, path, nodes) in asked {
@@ -612,7 +744,6 @@ impl Sim {
 
     /// Lets the device do all there is to do now.
     fn settle(&mut self, case: &mut Case) {
-        self.prove();
         for _ in 0..PATIENCE {
             let End { endpoint, objects } = &mut self.device;
             if endpoint.poll_timeout().is_some_and(|due| due <= self.now) {
@@ -654,8 +785,8 @@ impl Sim {
             case.count("nothing more to do");
             assert!(!ids.is_empty(), "it does not bootstrap");
             assert!(
-                ids.iter().any(is_registered) || self.config.last_resort.is_none(),
-                "it is lost, and nothing says so"
+                ids.iter().all(is_registered) || self.config.last_resort.is_none(),
+                "a server is lost, and nothing says so"
             );
         }
         let held = memory().saturating_sub(self.started);
@@ -671,13 +802,16 @@ impl Sim {
                 ..
             } => self.client_event(case, short_server_id, &event),
             Event::Bootstrap(event) => match event {
-                bootstrap::Event::Finished { servers, .. } => {
+                bootstrap::Event::Finished {
+                    servers, changes, ..
+                } => {
                     case.count("bootstraps finished");
                     assert!(servers.len() <= self.config.bootstrap.max_servers);
                     let accounts = &self.device.objects.0.accounts;
                     let mut accounts = accounts.values().filter(|account| account.is_bootstrap);
                     self.is_blind |= accounts.any(|account| account.hold_off.is_some());
                     self.bootstrap_ended();
+                    self.configured(&changes, &servers);
                 }
                 bootstrap::Event::Failed { retry_at: None, .. } => {
                     case.count("bootstraps failed");
@@ -693,37 +827,27 @@ impl Sim {
     }
 
     fn client_event(&mut self, case: &mut Case, id: u16, event: &ClientEvent) {
-        let mut peers = self.peers.iter().rev();
-        let peer = peers.find(|peer| peer.short_server_id() == Some(id));
         match event {
             ClientEvent::Registered => {
                 case.count("registered");
-                self.accepted.entry(id).or_insert(self.now);
-                if let Some(peer) = peer {
-                    self.not_before.remove(peer);
-                }
+                self.not_before.remove(&id);
             }
             ClientEvent::RegisterFailed { retry_at, .. } => {
                 case.count("refused or failed");
-                self.accepted.remove(&id);
                 let least = self.pause(id, retry_at.is_none());
                 if let Some(at) = retry_at {
                     assert!(*at >= self.now + least, "it tries again too soon");
                 } else {
                     case.count("gave up on a server");
                 }
-                if let Some(peer) = peer {
-                    let until = retry_at.unwrap_or(self.now + least);
-                    self.not_before.insert(*peer, (until, retry_at.is_none()));
-                }
+                let until = retry_at.unwrap_or(self.now + least);
+                self.not_before.insert(id, (until, retry_at.is_none()));
             }
-            ClientEvent::RegistrationLost(_) => drop(self.accepted.remove(&id)),
-            ClientEvent::Disabled { .. } => {
-                case.count("disabled");
-                self.accepted.remove(&id);
-            }
+            ClientEvent::Disabled { .. } => case.count("disabled"),
             ClientEvent::Executed(Path::Resource(1, _, 9)) => {
-                self.is_triggered |= self.bootstrap.is_none();
+                if self.bootstrap.is_none() {
+                    self.asking.insert(id);
+                }
             }
             ClientEvent::Deregistered => case.count("deregistered"),
             _ => {}
@@ -789,7 +913,10 @@ impl Sim {
         let is_register = packet.header.code == MessageClass::Request(RequestType::Post)
             && path.is_some_and(|path| path.len() == 1)
             && peer.short_server_id().is_some();
-        if is_register && let Some((until, was_last)) = self.not_before.remove(&peer) {
+        if is_register
+            && let Some(id) = peer.short_server_id()
+            && let Some((until, was_last)) = self.not_before.remove(&id)
+        {
             assert!(
                 self.now >= until,
                 "it registers at {:?} and not {until:?}",
@@ -803,23 +930,29 @@ impl Sim {
 
     /// Never two bootstraps closer than the limit.
     fn bootstrap_began(&mut self, case: &mut Case) {
-        let (own, triggered) = (self.own.until(), self.triggers.until());
         let cause = if self.is_asked {
             Cause::Application
-        } else if self.is_triggered {
-            Cause::Server
-        } else {
+        } else if self.asking.is_empty() {
             Cause::Device
+        } else {
+            Cause::Server
         };
-        let from = match cause {
-            Cause::Application => Duration::ZERO,
+        let is_over =
+            |ended: Option<Duration>, least| ended.is_none_or(|at| self.now >= at + least);
+        let own_is_over = is_over(self.ended, self.config.bootstrap_pause.max(SECOND));
+        let mut asking = self.asking.iter();
+        let is_allowed = match cause {
+            Cause::Application => true,
             // It may also be the device's own turn.
-            Cause::Server => own.min(triggered),
-            Cause::Device => own,
+            Cause::Server => {
+                own_is_over
+                    || asking.any(|id| is_over(self.triggered_ended.get(id).copied(), MINUTE))
+            }
+            Cause::Device => own_is_over,
         };
         assert!(
-            self.is_blind || self.now >= from,
-            "it bootstraps at {:?} and not {from:?}",
+            self.is_blind || is_allowed,
+            "it bootstraps again at {:?}, too soon",
             self.now
         );
         case.count(match cause {
@@ -827,14 +960,14 @@ impl Sim {
             Cause::Server => "bootstraps triggered",
             Cause::Device => "bootstraps by itself",
         });
-        if cause == Cause::Device && self.own.ended > 0 {
-            case.count("bootstraps after it waited");
+        if cause == Cause::Device {
+            self.own.push(self.now);
         }
-        if cause == Cause::Device && self.is_proven {
-            case.count("bootstraps after a registration that lasted");
+        for id in &self.asking {
+            self.triggered.entry(*id).or_default().push(self.now);
         }
         self.bootstrap = Some(cause);
-        self.is_triggered = false;
+        self.asked = std::mem::take(&mut self.asking);
         self.is_asked = false;
     }
 

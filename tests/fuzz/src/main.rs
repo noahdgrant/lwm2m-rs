@@ -16,8 +16,8 @@
 //!   these requests and observes them.
 //! - `bootstrap` has a bootstrap server and a device, whose accounts change only when all is done.
 //! - `endpoint` has a device with several servers and a bootstrap server, that take it, refuse it or
-//!   say nothing. It may not register or bootstrap again before its time, and always has a next
-//!   time to do something, unless it is to have none.
+//!   say nothing. It may not register or bootstrap again before its time, nor bootstrap too often in
+//!   ten days, and always has a next time to do something, unless it is to have none.
 //!
 //! In the last five nothing may be due in the past once it was done, the memory in use has a
 //! limit, and whatever came before, everything ends and the next exchange works.

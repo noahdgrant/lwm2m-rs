@@ -174,6 +174,21 @@ impl World {
         }
     }
 
+    /// Has it write the accounts of the Security object as this instance.
+    fn move_to(&mut self, instance: u16) {
+        for (_, path, nodes) in &mut self.configuration {
+            if path.starts_with("/0/") && !nodes.is_empty() {
+                *path = format!("/0/{instance}");
+                for node in nodes {
+                    let Path::Resource(object, _, resource) = node.path else {
+                        panic!("{node:?}");
+                    };
+                    node.path = Path::Resource(object, instance, resource);
+                }
+            }
+        }
+    }
+
     fn delete(&mut self, path: &str) {
         let delete = (RequestType::Delete, path.to_string(), Vec::new());
         self.configuration.push(delete);
@@ -433,7 +448,7 @@ fn a_server_that_blocks_holds_up_those_after_it_until_it_is_registered() {
     let of_2 = of_2.unwrap();
     assert_eq!(
         log[of_2 - 1..=of_2],
-        ["87900 register 1", "87900 register 2"]
+        ["86500 register 1", "86500 register 2"]
     );
 }
 
@@ -529,7 +544,7 @@ fn bootstraps_that_do_not_help_are_less_and_less_often() {
     let once_and_patient = &[(17, Value::Unsigned(1)), (16, false.into())][..];
     let at_once = &[(18, Value::Unsigned(0))][..];
     let expected = [
-        0, 900, 2700, 6300, 13_500, 27_900, 56_700, 114_300, 200_700, 287_100,
+        0, 900, 1800, 3600, 7200, 14_400, 28_800, 57_600, 115_200, 201_600, 288_000,
     ];
     for (settings, answers, other) in [
         (once, BUSY, 1),
@@ -637,9 +652,13 @@ fn registrations_that_end_do_not_add_up_to_one_that_lasts() {
         world.ask(peer, RequestType::Post, "/1/1/4", &[]);
     };
     for end in [hang_up, refuse_once, disable] as [fn(&mut World); 3] {
-        let mut world = World::new();
+        let mut world = World::new().server(1, FORBIDDEN, any);
         world.configure(&[(1, &[])]);
         let mut world = world.start();
+        world.run(44);
+        world.answers.insert(1, Accept);
+        world.run(1);
+        assert_eq!(world.bootstraps(), [0, 900, 2700]);
         for _ in 0..5 {
             world.run(30);
             assert!(world.is_registered(1));
@@ -653,7 +672,144 @@ fn registrations_that_end_do_not_add_up_to_one_that_lasts() {
         world.settle();
         let now = world.now.as_secs();
         world.run(60);
-        assert_eq!(world.bootstraps(), [0, now, now + 1800]);
+        assert_eq!(world.bootstraps(), [now]);
+    }
+}
+
+#[test]
+fn a_server_that_works_does_not_lift_the_limit_for_one_that_does_not() {
+    for answers in [FORBIDDEN, BUSY, HangUp] {
+        let mut world = World::new();
+        world.answers.extend([(1, Accept), (2, answers)]);
+        world.configure(&[(1, &[]), (2, &[])]);
+        let mut world = world.start();
+        world.run(10 * DAY);
+        let bootstraps = world.bootstraps().len();
+        assert!((10..20).contains(&bootstraps), "{answers:?} {bootstraps}");
+        // Once it works too, the next one is soon.
+        world.answers.insert(2, Accept);
+        world.run(2 * DAY);
+        assert!(world.is_registered(2));
+        world.bootstraps();
+        world.answers.insert(2, FORBIDDEN);
+        world.endpoint.update(&mut world.objects, world.now);
+        world.settle();
+        let now = world.now.as_secs();
+        world.run(DAY / 2);
+        assert_eq!(world.bootstraps()[..2], [now, now + 900], "{answers:?}");
+    }
+}
+
+#[test]
+fn bootstraps_that_went_well_do_not_hold_up_a_later_one() {
+    let mut world = World::new().server(1, Accept, any);
+    world.objects.1.can_bootstrap = true;
+    let mut world = world.start();
+    let peer = world.peer(1);
+    for _ in 0..8 {
+        world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+        world.settle();
+        world.run(7 * DAY);
+        assert!(world.is_registered(1));
+    }
+    world.bootstraps();
+    world.configure(&[(1, &[])]);
+    world.answers.insert(1, FORBIDDEN);
+    let now = world.now.as_secs();
+    world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+    world.settle();
+    world.run(DAY + 1);
+    assert_eq!(world.bootstraps()[..2], [now, now + 900]);
+}
+
+#[test]
+fn a_registration_that_stays_through_a_bootstrap_goes_on_to_show_that_it_works() {
+    let mut world = World::new().server(1, FORBIDDEN, any);
+    world.configure(&[(1, &[])]);
+    let mut world = world.start();
+    world.run(44);
+    world.answers.insert(1, Accept);
+    world.run(31);
+    assert_eq!(world.bootstraps(), [0, 900, 2700]);
+    assert!(world.is_registered(1));
+    world.configuration.clear();
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    world.run(30);
+    world.bootstraps();
+    world.configure(&[(1, &[])]);
+    world.answers.insert(1, FORBIDDEN);
+    world.endpoint.update(&mut world.objects, world.now);
+    world.settle();
+    world.run(60);
+    // An hour since it was registered, and not since the last bootstrap.
+    assert_eq!(world.bootstraps(), [6300, 7200, 9000]);
+}
+
+#[test]
+fn an_account_that_others_change_is_no_reason_to_wait_any_more() {
+    // What the bootstrap that a server triggers does to the account of the other, which refuses.
+    for (does, expected) in [
+        ("replaces", 900),
+        ("moves", 900),
+        ("repeats", 86_400),
+        ("leaves", 86_400),
+    ] {
+        let mut world = World::new()
+            .server(1, Accept, any)
+            .server(2, FORBIDDEN, any);
+        world.objects.1.can_bootstrap = true;
+        world.configure(&[(2, &[])]);
+        let mut world = world.start();
+        world.run(6 * DAY);
+        world.bootstraps();
+        match does {
+            "moves" => {
+                world.delete("/0/2");
+                world.configuration.rotate_right(1);
+                world.move_to(5);
+            }
+            "replaces" => {
+                world.answers.insert(3, FORBIDDEN);
+                world.configuration.clear();
+                world.delete("/0/2");
+                world.delete("/1/2");
+                world.configure(&[(3, &[])]);
+            }
+            "leaves" => world.configuration.clear(),
+            _ => {}
+        }
+        let peer = world.peer(1);
+        let now = world.now.as_secs();
+        world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+        world.settle();
+        world.run(2 * DAY);
+        let bootstraps = world.bootstraps();
+        assert_eq!(bootstraps[0], now);
+        assert_eq!(bootstraps[1], now + expected, "{does}");
+    }
+}
+
+#[test]
+fn an_account_that_a_bootstrap_took_away_is_forgotten_after_two_days() {
+    for (days, expected) in [(1, 1800), (3, 900)] {
+        let mut world = World::new()
+            .server(1, FORBIDDEN, any)
+            .server(2, Accept, any);
+        world.delete("/0/1");
+        let mut world = world.start();
+        assert_eq!(world.bootstraps(), [0]);
+        world.run(days * DAY);
+        world.answers.insert(2, FORBIDDEN);
+        world.configuration.clear();
+        world.configure(&[(2, &[])]);
+        world.endpoint.update(&mut world.objects, world.now);
+        world.settle();
+        let now = world.now.as_secs();
+        world.run(60);
+        assert_eq!(world.bootstraps()[..2], [now, now + expected], "{days}");
     }
 }
 
@@ -686,6 +842,16 @@ fn what_a_server_triggers_has_a_limit_of_its_own() {
     assert_eq!(bootstraps[..9], expected);
     assert_eq!(bootstraps.len(), 29);
 
+    // After a day without any it begins again.
+    world.run(DAY);
+    world.bootstraps();
+    for _ in 0..3 {
+        world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+        world.settle();
+        world.run(1);
+    }
+    assert_eq!(world.bootstraps(), [172_800, 172_860, 172_980]);
+
     // It does not have to wait for the others.
     let mut world = World::new();
     world.objects.1.can_bootstrap = true;
@@ -695,6 +861,184 @@ fn what_a_server_triggers_has_a_limit_of_its_own() {
     world.ask(peer, RequestType::Post, "/1/1/9", &[]);
     world.settle();
     assert_eq!(world.bootstraps(), [0, 0]);
+}
+
+/// Has each server trigger a bootstrap each minute that it is registered.
+fn trigger_for(world: &mut World, days: u64) {
+    for _ in 0..days * DAY {
+        for id in 1..5 {
+            if world.is_registered(id) {
+                let peer = world.peer(id);
+                world.ask(peer, RequestType::Post, &format!("/1/{id}/9"), &[]);
+                world.settle();
+            }
+        }
+        world.run(1);
+    }
+}
+
+#[test]
+fn a_new_registration_does_not_lift_the_limit_of_what_a_server_triggers() {
+    // The bootstrap server writes the account each time, or gives it to another server.
+    for others in [vec![1], vec![1, 2]] {
+        let mut world = World::new();
+        world.objects.1.can_bootstrap = true;
+        world.delete("/0");
+        world.configure(&[(1, &[])]);
+        if others.len() > 1 {
+            world.other_configuration = mem::take(&mut world.configuration);
+            world.delete("/0");
+            world.configure(&[(2, &[])]);
+        }
+        let mut world = world.start();
+        trigger_for(&mut world, 3);
+        let bootstraps = world.bootstraps().len();
+        assert!((70..80).contains(&bootstraps), "{others:?} {bootstraps}");
+    }
+}
+
+#[test]
+fn a_new_server_waits_as_the_one_that_has_triggered_the_bootstrap_would() {
+    let mut world = World::new().server(1, Accept, any).server(2, Accept, any);
+    world.objects.1.can_bootstrap = true;
+    let mut world = world.start();
+    let [first, second] = [1, 2].map(|id| world.peer(id));
+    for _ in 0..60 {
+        world.ask(first, RequestType::Post, "/1/1/9", &[]);
+        world.settle();
+        world.run(1);
+    }
+    world.run(60);
+    world.configure(&[(3, &[])]);
+    world.bootstraps();
+    let now = world.now.as_secs();
+    world.ask(second, RequestType::Post, "/1/2/9", &[]);
+    world.settle();
+    let third = world.peer(3);
+    world.ask(third, RequestType::Post, "/1/3/9", &[]);
+    world.settle();
+    world.run(60);
+    assert_eq!(world.bootstraps(), [now, now + 60]);
+}
+
+#[test]
+fn a_new_start_does_not_lift_the_limits() {
+    let mut world = World::new()
+        .server(1, Accept, any)
+        .server(2, FORBIDDEN, any);
+    world.objects.1.can_bootstrap = true;
+    world.configure(&[(2, &[])]);
+    let mut world = world.start();
+    world.run(6 * DAY);
+    let last = *world.bootstraps().last().unwrap();
+    for deregisters in [false, false, true] {
+        if deregisters {
+            world.endpoint.deregister(&mut world.objects, world.now);
+            world.settle();
+        }
+        world.endpoint.start(&mut world.objects, world.now).unwrap();
+        world.settle();
+        world.run(1);
+    }
+    world.run(2 * DAY);
+    assert_eq!(world.bootstraps()[0], last + 86_400);
+
+    // The application gives it another account.
+    let mut account = world.objects.0.accounts.remove(&2).unwrap();
+    account.uri = uri(3);
+    world.objects.0.accounts.insert(2, account);
+    world.configuration.clear();
+    world.endpoint.start(&mut world.objects, world.now).unwrap();
+    world.settle();
+    world.bootstraps();
+    let now = world.now.as_secs();
+    world.run(DAY);
+    assert_eq!(world.bootstraps(), [now + 900]);
+
+    let mut world = World::new().server(1, Accept, any);
+    world.objects.1.can_bootstrap = true;
+    let mut world = world.start();
+    trigger_for(&mut world, 1);
+    let last = *world.bootstraps().last().unwrap();
+    world.endpoint.deregister(&mut world.objects, world.now);
+    world.settle();
+    world.endpoint.start(&mut world.objects, world.now).unwrap();
+    world.settle();
+    let peer = world.peer(1);
+    world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+    world.settle();
+    world.run(60);
+    assert_eq!(world.bootstraps(), [last + 3600]);
+}
+
+#[test]
+fn a_device_that_gets_its_first_servers_starts_from_the_shortest_wait() {
+    let mut world = World::new();
+    world.answers.insert(0, FORBIDDEN);
+    world.answers.insert(1, FORBIDDEN);
+    world.configure(&[(1, &[])]);
+    let mut world = world.start();
+    world.run(6 * DAY);
+    world.answers.insert(0, Accept);
+    world.bootstraps();
+    world.run(2 * DAY);
+    let bootstraps = world.bootstraps();
+    let waits: Vec<_> = bootstraps.windows(2).map(|at| at[1] - at[0]).collect();
+    assert_eq!(waits[..3], [900, 900, 1800]);
+}
+
+#[test]
+fn a_server_that_was_no_reason_for_a_bootstrap_does_not_hold_up_a_later_one() {
+    let mut world = World::new()
+        .server(1, Accept, any)
+        .server(2, FORBIDDEN, any)
+        .start();
+    world.run(3 * DAY);
+    world.answers.insert(2, Accept);
+    world.run(2 * DAY);
+    assert!(world.is_registered(2));
+    world.bootstraps();
+    // Both have been registered with for long, and one has a short break.
+    world.answers.insert(1, FORBIDDEN);
+    world.endpoint.update(&mut world.objects, world.now);
+    world.settle();
+    let now = world.now.as_secs();
+    world.run(DAY);
+    assert_eq!(world.bootstraps()[..1], [now]);
+}
+
+#[test]
+fn a_bootstrap_server_that_moves_an_account_each_time_does_not_lift_the_limit() {
+    let mut world = World::new().server(1, Accept, any);
+    world.answers.insert(2, FORBIDDEN);
+    world.delete("/0/5");
+    world.configure(&[(2, &[])]);
+    world.other_configuration = world.configuration.clone();
+    world.configuration.clear();
+    world.delete("/0/2");
+    world.configure(&[(2, &[])]);
+    world.move_to(5);
+    let mut world = world.server(2, FORBIDDEN, any).start();
+    world.run(10 * DAY);
+    let bootstraps = world.bootstraps();
+    assert!((10..20).contains(&bootstraps.len()), "{bootstraps:?}");
+}
+
+#[test]
+fn what_one_server_triggers_does_not_hold_up_another() {
+    let mut world = World::new().server(1, Accept, any).server(2, Accept, any);
+    world.objects.1.can_bootstrap = true;
+    let mut world = world.start();
+    let [first, second] = [1, 2].map(|id| world.peer(id));
+    for _ in 0..60 {
+        world.ask(first, RequestType::Post, "/1/1/9", &[]);
+        world.settle();
+        world.run(1);
+    }
+    world.bootstraps();
+    world.ask(second, RequestType::Post, "/1/2/9", &[]);
+    world.settle();
+    assert_eq!(world.bootstraps(), [3600]);
 }
 
 #[test]
@@ -712,7 +1056,7 @@ fn a_bootstrap_that_the_application_wants_does_not_wait() {
     world.endpoint.update(&mut world.objects, world.now);
     world.settle();
     world.run(DAY);
-    assert_eq!(world.bootstraps()[0], 3600);
+    assert_eq!(world.bootstraps(), [900]);
 }
 
 #[test]
@@ -748,13 +1092,22 @@ fn there_is_a_pause_between_attempts_when_every_resource_is_zero() {
 }
 
 #[test]
-fn a_server_that_has_failed_is_left_alone_while_there_is_another() {
-    for (delay, count, expected) in [
-        (Some(u32::MAX), Some(9), &[0][..]),
-        (Some(86_400), Some(2), &[0, 86_400][..]),
-        (None, None, &[0][..]),
+fn a_server_that_has_failed_is_tried_again_only_as_the_last_resort() {
+    let day = Some(Duration::from_secs(86_400));
+    for (last_resort, delay, count, expected) in [
+        (None, Some(u32::MAX), Some(9), &[0][..]),
+        (None, Some(86_400), Some(2), &[0, 86_400][..]),
+        (None, None, None, &[0][..]),
+        // An outage does not lose it for good.
+        (day, Some(u32::MAX), Some(9), &[0, 86_400, 172_800][..]),
+        (day, Some(100_000), None, &[0, 100_000, 200_000][..]),
+        (day, None, None, &[0, 86_400, 172_800][..]),
     ] {
-        let mut world = World::new()
+        let config = Config {
+            last_resort,
+            ..Config::default()
+        };
+        let mut world = World::with(config)
             .server(1, BUSY, |server| {
                 patient(any)(server);
                 server.retry_count = Some(1);
@@ -763,7 +1116,7 @@ fn a_server_that_has_failed_is_left_alone_while_there_is_another() {
             })
             .server(2, Accept, any)
             .start();
-        world.run(10 * DAY);
+        world.run(3 * DAY - 1);
         let log = world.log.iter().filter(|(_, what)| what == "register 1");
         let log: Vec<_> = log.map(|(at, _)| *at).collect();
         assert_eq!(log, expected);

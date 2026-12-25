@@ -359,7 +359,9 @@ pub struct ServerInstance {
     /// Whether to bootstrap when the device cannot register with this server (Bootstrap on
     /// Registration Failure, 16). Without it that is so.
     pub bootstrap_on_failure: Option<bool>,
-    /// [`Retry::count`](crate::Retry::count) for this server (Communication Retry Count, 17).
+    /// [`Retry::count`](crate::Retry::count) for this server (Communication Retry Count, 17). Each
+    /// wait is twice the one before, so with a large count the attempts go on for years, and the
+    /// device does not take the server for failed before.
     pub retry_count: Option<u32>,
     /// [`Retry::timer`](crate::Retry::timer) for this server, in seconds (Communication Retry
     /// Timer, 18).
