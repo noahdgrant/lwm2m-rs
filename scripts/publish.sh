@@ -98,7 +98,9 @@ if [[ "$ask" == true ]]; then
   [[ "$answer" == publish ]] || fail "Nothing was published."
 fi
 
-until cargo publish --workspace --locked "${exclude[@]}"; do
+# CI has built the packages of this commit. Without --no-verify the build scripts of all dependencies
+# would run here, with the token for crates.io in their environment.
+until cargo publish --workspace --locked --no-verify "${exclude[@]}"; do
   before=${#left[@]}
   look
   [[ ${#left[@]} != 0 ]] || break

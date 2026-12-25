@@ -8,9 +8,10 @@ on:
 permissions:
   contents: read
 
-# A push to a pull request stops the runs of the commits before it. On main none is stopped.
+# A push to a pull request stops the runs of the commits before it. On main each commit has a group of
+# its own, so none is stopped: publishing a release waits for the run of its commit.
 concurrency:
-  group: check-${{ github.ref }}
+  group: check-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:

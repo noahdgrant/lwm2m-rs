@@ -26,13 +26,15 @@ When it finds something it prints the command that does the same again, such as 
 
 Open an issue first: a pull request closes one, and its body ends with `Closes #<issue>`. Give the pull request a [Conventional Commits](https://www.conventionalcommits.org) title, `type(scope): subject`. It is squash-merged under that title.
 
-The title goes in the changelog when its type is `feat` or `fix`, so write it for those who use the crates. Mark a breaking change with `!`. Add a feature to the table in the [README](README.md#what-is-supported) too.
+The title goes in the changelog when its type is `feat`, `fix`, `perf` or `revert`, or when it has a `!`, which marks a breaking change. So write it for those who use the crates. Add a feature to the table in the [README](README.md#what-is-supported) too.
 
 ## Make a release
 
 [release-please](https://github.com/googleapis/release-please) keeps a pull request open with the next version and the changelog, from the titles of the pull requests on `main`. Before 1.0, a breaking change raises the second number of the version, and all else the third.
 
-Merging that pull request tags the release and publishes all crates on crates.io, once CI has passed on that commit. An upload cannot be taken back, so only a person merges it. If publishing fails, run the failed job again: it leaves out what is on crates.io already.
+Merging that pull request tags the release and publishes all crates on crates.io, once CI has passed on that commit. An upload cannot be taken back, so only a person merges it.
+
+If there is a release and not all crates are on crates.io, run the [Release workflow](https://github.com/noahdgrant/lwm2m-rs/actions/workflows/release-please.yml) with its tag. It leaves out what is there already. If CI failed on that commit, run that again first.
 
 ## Rules
 
