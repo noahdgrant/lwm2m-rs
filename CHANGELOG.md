@@ -14,7 +14,7 @@ The first release.
 - The data formats text, opaque, CBOR, TLV, SenML JSON and SenML CBOR, and the JSON of LwM2M 1.0.
 - Observe, as a client and as a server. The client stores notifications while the server cannot be reached.
 - Values that devices send by themselves (Send), as a client and as a server.
-- Read-Composite and Write-Composite, in the server.
+- Read-Composite and Write-Composite, as a client and as a server, and Observe-Composite in the client. A write to several object instances is done whole or not at all, for which an object can say beforehand whether it takes the values.
 - Queue Mode in the server: requests wait for a device that sleeps. The client says when the device may sleep, and until when.
 - Bootstrap over UDP and DTLS, as a client and as a bootstrap server.
 - DTLS 1.2 with pre-shared keys, on Tokio.
