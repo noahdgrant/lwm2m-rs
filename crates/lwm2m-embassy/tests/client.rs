@@ -13,10 +13,10 @@ use embassy_net::{
 #[cfg(feature = "proto-ipv6")]
 use embassy_net::{ConfigV6, Ipv6Address, Ipv6Cidr, StaticConfigV6};
 use embassy_time::Instant;
-use lwm2m_client::{Event, Failure};
+use lwm2m_client::{Event, Failure, SendValuesError};
 use lwm2m_core::{
     coap::{MessageClass, ResponseType},
-    data::{Node, Value},
+    data::{DataFormat, Node, Value},
     path::Path,
 };
 use lwm2m_embassy::instant;
@@ -71,6 +71,28 @@ fn a_server_that_observes_is_notified_of_a_change() {
         let node = Node::new(ON, Value::Boolean(on));
         assert_eq!(result.unwrap().content, Content::Nodes(vec![node]));
     }
+}
+
+#[test]
+fn a_server_gets_the_values_that_the_client_sends() {
+    let mut world = World::registered();
+    let nodes = [Node::new(ON, Value::Boolean(true))];
+    let muted = world.client.send_values(&nodes, DataFormat::SenmlCbor);
+    assert_eq!(muted, Err(SendValuesError::Muted));
+
+    world.client.with_objects(|(server, _)| {
+        server.accounts.get_mut(&0).unwrap().mute_send = Some(false);
+    });
+    let sent = world.client.send_values(&nodes, DataFormat::SenmlCbor);
+    assert_eq!(sent, Ok(()));
+    assert_eq!(world.until_event(10), Event::Sent);
+    let mut server = world.server.borrow_mut();
+    let mut events = std::iter::from_fn(|| server.poll_event());
+    let got = events.find_map(|event| match event {
+        lwm2m_server::Event::Sent { nodes, .. } => Some(nodes),
+        _ => None,
+    });
+    assert_eq!(got.as_deref(), Some(&nodes[..]));
 }
 
 #[test]
