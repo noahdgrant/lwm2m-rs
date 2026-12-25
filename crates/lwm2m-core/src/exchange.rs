@@ -82,10 +82,12 @@ impl Params {
     ) -> Duration {
         let next = now.saturating_add(timeout);
         // The last retransmission is due a little before MAX_TRANSMIT_SPAN ends, so that a timer
-        // that is a little late does not lose it.
+        // that is a little late does not lose it. It is never less than ACK_TIMEOUT after the
+        // one before (RFC 7252, section 4.2).
         let last = (first_sent.saturating_add(self.max_transmit_span()))
             .saturating_sub(self.ack_timeout / 4);
-        if retransmits < self.max_retransmit && last > now {
+        let soonest = now.saturating_add(self.ack_timeout);
+        if retransmits < self.max_retransmit && last >= soonest {
             next.min(last)
         } else {
             next.min(first_sent.saturating_add(self.max_transmit_wait()))
@@ -1084,6 +1086,39 @@ mod tests {
             exchanges.send(notification).unwrap();
         }
         assert_eq!(exchanges.unconfirmed.len(), 2);
+    }
+
+    #[test]
+    fn retransmissions_are_never_closer_than_the_acknowledgement_timeout() {
+        for max_retransmit in 1..=4 {
+            for ack_random_percent in [0, 10, 50] {
+                let params = Params {
+                    max_retransmit,
+                    ack_random_percent,
+                    ..Params::default()
+                };
+                // How late the first call is, up to past the last retransmission.
+                for late in (0..50_000).step_by(100).map(Duration::from_millis) {
+                    let mut exchanges = Exchanges::new(params, 1);
+                    exchanges.send(request(b"a")).unwrap();
+                    sent(&mut exchanges, START);
+                    let mut last = START;
+                    let mut now = exchanges.poll_timeout().unwrap() + late;
+                    loop {
+                        exchanges.handle_timeout(now);
+                        if !sent(&mut exchanges, now).is_empty() {
+                            assert!(now - last >= params.ack_timeout, "{params:?} {late:?}");
+                            last = now;
+                        }
+                        let Some(deadline) = exchanges.poll_timeout() else {
+                            break;
+                        };
+                        assert!(deadline > now);
+                        now = deadline;
+                    }
+                }
+            }
+        }
     }
 
     #[test]
