@@ -9,6 +9,7 @@ use lwm2m_core::{
     blockwise::{Event as Received, Params},
     data::{DataFormat, DecodeOptions, Node, ValueType},
     registration::ProtocolVersion,
+    status::StatusCode,
 };
 
 use super::*;
@@ -353,7 +354,7 @@ fn a_client_that_refuses_a_step_is_sent_no_more() {
             endpoint: String::from("dev"),
             step: steps[refused_at],
             error: RequestError::Refused {
-                code: MessageClass::Response(code),
+                code: StatusCode::NOT_ACCEPTABLE,
                 diagnostic: String::new(),
             },
         };

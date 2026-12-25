@@ -13,6 +13,7 @@ use lwm2m_core::{
     data::{DataFormat, Node, Value},
     observe::{self, Action},
     path::Path,
+    status::StatusCode,
 };
 use lwm2m_server::{
     Access, Answer, Config, Content, Event, ObservationEnd, ObservationId, Observe, Refusal,
@@ -95,10 +96,6 @@ fn levels(server: &mut TestServer, of: ObservationId) -> Vec<Result<i64, Request
 /// Whether the device was told that a notification is not wanted.
 fn is_rejected(received: &[Received]) -> bool {
     matches!(received, [Received::Rejected(_)])
-}
-
-fn refused(code: ResponseType) -> MessageClass {
-    MessageClass::Response(code)
 }
 
 #[test]
@@ -195,8 +192,7 @@ fn a_device_that_does_not_observe_answers_once() {
     device.respond(&mut server, &request, missing, START);
     let (not_made, error) = failed(&events(&mut server));
     assert_eq!(not_made, observation);
-    let not_found = refused(ResponseType::NotFound);
-    assert!(matches!(error, RequestError::Refused { code, .. } if code == not_found));
+    assert!(matches!(error, RequestError::Refused { code, .. } if code == StatusCode::NOT_FOUND));
     server.observe(&id, &BATTERY.into(), START).unwrap();
 }
 
@@ -552,8 +548,8 @@ fn a_last_notification_that_is_large_ends_the_observation() {
         assert_eq!(ended, observation);
         match (&events[..], reason) {
             ([], ObservationEnd::Refused { code, .. }) => {
-                assert_eq!(code, refused(ResponseType::NotFound));
-                assert_eq!(last.header.code, code);
+                assert_eq!(code, StatusCode::NOT_FOUND);
+                assert_eq!(last.header.get_code(), code.to_string());
             }
             ([Event::Notified { result, .. }], ObservationEnd::Stopped) => {
                 assert_eq!(result.as_ref().map(|_| &()), expected.as_ref());

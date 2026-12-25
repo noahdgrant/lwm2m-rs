@@ -4,10 +4,10 @@ use lwm2m_client::{
 };
 use lwm2m_core::{
     bootstrap::BootstrapRequest,
-    coap::{MessageClass, ResponseType},
     data::DataFormat,
     path::Path,
     registration::{ProtocolVersion, Register},
+    status::StatusCode,
 };
 use lwm2m_interop::{LeshanBootstrapServer, LeshanClient, LeshanServer, Network, soon};
 use lwm2m_server::{
@@ -165,8 +165,10 @@ async fn our_client_keeps_what_it_has_when_leshan_does_not_know_it() {
     let before = (objects.0.clone(), objects.1.clone());
     let parameters = BootstrapRequest::new("stranger");
     let result = bootstrap(&mut objects, parameters, ProtocolVersion::V1_1).await;
-    let refused = Failure::Refused(MessageClass::Response(ResponseType::BadRequest));
-    assert_eq!(result.unwrap_err(), BootstrapError::Failed(refused));
+    assert!(matches!(
+        result.unwrap_err(),
+        BootstrapError::Failed(Failure::Refused { code, .. }) if code == StatusCode::BAD_REQUEST
+    ));
     leshan.session_event("failed", "stranger").await;
     assert_eq!((objects.0, objects.1), before);
 }

@@ -65,6 +65,7 @@ use lwm2m_core::{
     path::Path,
     random::Random,
     registration::{ParameterError, ProtocolVersion},
+    status::StatusCode,
 };
 
 pub use changes::{Change, Changes};
@@ -76,7 +77,7 @@ use crate::{
         session::{Answer, Session},
         view::{HOLD_OFF, OSCORE, SECURITY, View, find},
     },
-    client::new_transfers,
+    client::{new_transfers, status},
     dispatch,
     object::Objects,
 };
@@ -165,10 +166,14 @@ pub enum Event {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Failure {
-    /// The bootstrap server answered the Bootstrap-Request with this code. 4.00 is for a name it
-    /// does not know (LwM2M Transport 1.1, section 6.7). After 4.15, the next request does not
-    /// say which format the device prefers.
-    Refused(MessageClass),
+    /// The bootstrap server refused the Bootstrap-Request. After 4.15, the next request does not say
+    /// which format the device prefers.
+    #[non_exhaustive]
+    Refused {
+        /// What it answered with. 4.00 is for a name it does not know (LwM2M Transport 1.1, section
+        /// 6.7).
+        code: StatusCode,
+    },
     /// The bootstrap server did not answer the Bootstrap-Request.
     TimedOut,
     /// The bootstrap server rejected the Bootstrap-Request with a reset.
@@ -530,7 +535,7 @@ impl<R: Random> Bootstrap<R> {
         if code == MessageClass::Response(ResponseType::UnsupportedContentFormat) {
             self.parameters.preferred_format = None;
         }
-        self.failed(Failure::Refused(code), now);
+        self.failed(Failure::Refused { code: status(code) }, now);
     }
 
     /// When the bootstrap has failed if nothing more comes after `now` (LwM2M 1.0, section

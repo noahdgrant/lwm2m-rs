@@ -5,7 +5,6 @@ use lwm2m_client::{
     objects::{Account, Device, Server as ServerObject},
 };
 use lwm2m_core::{
-    coap::CoapOption,
     data::{DataFormat, Node, Value, ValueType},
     path::Path,
     registration::{ProtocolVersion, Register},
@@ -69,8 +68,7 @@ async fn ask(server: &Server, request: Request) -> Content {
     .await;
     let answer = answer.unwrap_or_else(|error| panic!("{what}: {error}"));
     if let Content::Nodes(_) = answer.content {
-        let format = answer.packet.get_option(CoapOption::ContentFormat).unwrap();
-        assert_eq!(format.front(), Some(&11543_u16.to_be_bytes().to_vec()));
+        assert_eq!(answer.format, Some(DataFormat::Json));
     }
     answer.content
 }

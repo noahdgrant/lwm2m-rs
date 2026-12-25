@@ -27,6 +27,7 @@ pub mod observe;
 pub mod path;
 pub mod random;
 pub mod registration;
+pub mod status;
 
 /// Compiles and runs the example in the README.
 #[cfg(doctest)]

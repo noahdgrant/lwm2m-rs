@@ -12,6 +12,7 @@ use lwm2m_core::{
     data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     links::ParseLinksError,
     path::Path,
+    status::StatusCode,
 };
 use lwm2m_server::{
     Answer, Config, Content, Event, RegistrationId, Request, RequestError, RequestId, Unreadable,
@@ -482,7 +483,7 @@ fn a_refusal_gives_its_code_and_what_it_says() {
     else {
         panic!("{error:?}");
     };
-    assert_eq!(*code, MessageClass::Response(ResponseType::NotFound));
+    assert_eq!(*code, StatusCode::NOT_FOUND);
     assert_eq!(diagnostic, "no such thing");
     assert_eq!(
         error.to_string(),
@@ -532,10 +533,10 @@ fn an_answer_that_cannot_be_read_is_given_as_it_is() {
         (&execute, no_content, Unreadable::Code),
     ] {
         let (_, result) = run(&mut world, request, answer.clone());
-        let Err(RequestError::Unreadable { packet, reason, .. }) = result else {
+        let Err(RequestError::Unreadable { reason, .. }) = result else {
             panic!("{result:?}");
         };
-        assert_eq!((packet.payload, reason), (answer.payload, expected));
+        assert_eq!(reason, expected);
     }
 }
 

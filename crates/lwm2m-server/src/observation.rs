@@ -5,7 +5,7 @@ use alloc::{
 };
 use core::{fmt, time::Duration};
 
-use lwm2m_core::{coap::MessageClass, data::DataFormat, path::Path};
+use lwm2m_core::{data::DataFormat, path::Path, status::StatusCode};
 
 use crate::{RegistrationId, Request, RequestId, request::Expected};
 
@@ -85,7 +85,7 @@ pub enum ObservationEnd {
     #[non_exhaustive]
     Refused {
         /// The status code.
-        code: MessageClass,
+        code: StatusCode,
         /// What the device says to a person, which is often nothing.
         diagnostic: String,
     },

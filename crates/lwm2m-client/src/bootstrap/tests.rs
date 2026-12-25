@@ -470,7 +470,9 @@ fn a_request_that_fails_is_tried_again_as_often_as_the_configuration_says() {
     let request = setup.sent();
     let refusal = ResponseType::UnsupportedContentFormat;
     setup.receive(&reply(&request, refusal));
-    let failure = Failure::Refused(MessageClass::Response(refusal));
+    let failure = Failure::Refused {
+        code: StatusCode::UNSUPPORTED_CONTENT_FORMAT,
+    };
     let retry_at = START + Duration::from_secs(60);
     let retry = |failure, retry_at| Event::Failed { failure, retry_at };
     assert_eq!(setup.event(), retry(failure, Some(retry_at)));

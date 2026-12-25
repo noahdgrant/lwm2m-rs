@@ -13,6 +13,7 @@ use lwm2m_core::{
     path::Path,
     random::Random,
     registration::{ParameterError, ProtocolVersion, REGISTER_PATH, Register, Update},
+    status::StatusCode,
 };
 
 use crate::{
@@ -259,8 +260,12 @@ pub enum Event {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Failure {
-    /// The server answered with this code.
-    Refused(MessageClass),
+    /// The server refused.
+    #[non_exhaustive]
+    Refused {
+        /// What it answered with, such as 4.04.
+        code: StatusCode,
+    },
     /// The server did not answer.
     TimedOut,
     /// The server rejected the message with a reset.
@@ -277,6 +282,14 @@ pub enum Failure {
     NotSent(SendError),
     /// The block-wise transfer of the message, or of the response, could not go on.
     Transfer(blockwise::Failure),
+}
+
+pub(crate) fn status(code: MessageClass) -> StatusCode {
+    u8::from(code).into()
+}
+
+fn refused(code: MessageClass) -> Failure {
+    Failure::Refused { code: status(code) }
 }
 
 /// The registration cannot be sent.
@@ -1160,7 +1173,7 @@ impl<R: Random> Client<R> {
             blockwise::Event::Response(response) if response.get_token() == sending.token => {
                 match response.header.code {
                     MessageClass::Response(ResponseType::Changed) => Ok(()),
-                    code => Err(Failure::Refused(code)),
+                    code => Err(refused(code)),
                 }
             }
             blockwise::Event::Acknowledged(id) if *id == sending.message_id => {
@@ -1177,8 +1190,8 @@ impl<R: Random> Client<R> {
         self.sending = None;
         // It does not know the client, or not the object (LwM2M Transport 1.1, section 6.4.5). An
         // Update finds out which, and ends no observations if it is the object.
-        let not_found = Failure::Refused(MessageClass::Response(ResponseType::NotFound));
-        if result == Err(not_found)
+        let code = StatusCode::NOT_FOUND;
+        if result == Err(Failure::Refused { code })
             && let State::Registered(registered) = &mut self.state
         {
             registered.refresh = true;
@@ -1415,7 +1428,7 @@ impl<R: Random> Client<R> {
                 let code = response.header.code;
                 (code == MessageClass::Response(expected))
                     .then_some(response)
-                    .ok_or(Failure::Refused(code))
+                    .ok_or(refused(code))
             })
         };
         match &mut self.state {
@@ -1457,9 +1470,9 @@ impl<R: Random> Client<R> {
                 self.events.push_back(match expect(ResponseType::Deleted) {
                     // The server has no registration to end.
                     Ok(_)
-                    | Err(Failure::Refused(MessageClass::Response(ResponseType::NotFound))) => {
-                        Event::Deregistered
-                    }
+                    | Err(Failure::Refused {
+                        code: StatusCode::NOT_FOUND,
+                    }) => Event::Deregistered,
                     Err(failure) => Event::DeregisterFailed(failure),
                 });
             }
@@ -1502,7 +1515,7 @@ impl<R: Random> Client<R> {
             self.state = State::Idle;
             self.events.push_back(match failure {
                 // With an error code, of class 4 or 5, there is no registration to end.
-                Failure::Refused(code) if u8::from(code) >= 4 << 5 => Event::Deregistered,
+                Failure::Refused { code } if code >= StatusCode::BAD_REQUEST => Event::Deregistered,
                 _ => Event::DeregisterFailed(failure),
             });
             return;
@@ -2028,7 +2041,7 @@ mod tests {
         client.update(START);
         let request = sent(&mut client, START);
         answer(&mut client, &request, ResponseType::NotFound, START);
-        let lost = Event::RegistrationLost(Failure::Refused(not_found));
+        let lost = Event::RegistrationLost(refused(not_found));
         assert_eq!(events(&mut client), [lost]);
         assert!(!client.is_registered());
         let request = sent(&mut client, START);
@@ -2054,7 +2067,9 @@ mod tests {
 
     #[test]
     fn a_failed_register_is_tried_again_ever_later_and_then_given_up() {
-        let forbidden = Failure::Refused(MessageClass::Response(ResponseType::Forbidden));
+        let forbidden = Failure::Refused {
+            code: StatusCode::FORBIDDEN,
+        };
         let config = Config {
             retry: Retry {
                 count: 3,
@@ -2193,9 +2208,9 @@ mod tests {
             (ResponseType::NotFound, Event::Deregistered),
             (
                 ResponseType::BadRequest,
-                Event::DeregisterFailed(Failure::Refused(MessageClass::Response(
-                    ResponseType::BadRequest,
-                ))),
+                Event::DeregisterFailed(Failure::Refused {
+                    code: StatusCode::BAD_REQUEST,
+                }),
             ),
         ] {
             let mut client = registered(300);
@@ -2544,7 +2559,7 @@ mod tests {
         client.deregister(START);
         answer(&mut client, &request, ResponseType::Content, START);
         let code = MessageClass::Response(ResponseType::Content);
-        let failed = Event::DeregisterFailed(Failure::Refused(code));
+        let failed = Event::DeregisterFailed(refused(code));
         assert_eq!(events(&mut client), [failed]);
     }
 }

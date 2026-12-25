@@ -15,10 +15,10 @@ use embassy_net::{ConfigV6, Ipv6Address, Ipv6Cidr, StaticConfigV6};
 use embassy_time::Instant;
 use lwm2m_client::{Event, Failure, SendValuesError};
 use lwm2m_core::{
-    coap::{MessageClass, ResponseType},
     data::{DataFormat, Node, Value},
     path::Path,
     registration::Update,
+    status::StatusCode,
 };
 use lwm2m_embassy::instant;
 use lwm2m_server::{
@@ -381,7 +381,7 @@ fn a_write_of_more_small_values_than_a_small_heap_has_room_for_is_refused() {
         let too_large = matches!(
             result.unwrap(),
             Err(RequestError::Refused { code, .. })
-                if code == MessageClass::Response(ResponseType::RequestEntityTooLarge)
+                if code == StatusCode::REQUEST_ENTITY_TOO_LARGE
         );
         assert_eq!(too_large, refused, "{count} values");
     }

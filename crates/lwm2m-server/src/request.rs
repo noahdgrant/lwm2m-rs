@@ -14,6 +14,7 @@ use lwm2m_core::{
     links::{AlternatePath, ParseLinksError},
     path::Path,
     registration::ProtocolVersion,
+    status::StatusCode,
 };
 
 use crate::{ObservationId, Registration};
@@ -395,8 +396,8 @@ fn is_argument_list(text: &str) -> bool {
 pub struct Answer {
     /// What it says.
     pub content: Content,
-    /// The response itself.
-    pub packet: Packet,
+    /// The format its values came in, if it has values.
+    pub format: Option<DataFormat>,
 }
 
 /// What is in an [`Answer`].
@@ -466,7 +467,7 @@ pub enum RequestError {
     #[non_exhaustive]
     Refused {
         /// The status code, such as 4.04.
-        code: MessageClass,
+        code: StatusCode,
         /// What the device says to a person, which is often nothing.
         diagnostic: String,
     },
@@ -474,8 +475,6 @@ pub enum RequestError {
     /// on the request.
     #[non_exhaustive]
     Unreadable {
-        /// The response.
-        packet: Packet,
         /// What is wrong with it.
         reason: Unreadable,
     },
@@ -537,7 +536,7 @@ impl fmt::Display for RequestError {
             Self::Refused { code, diagnostic } => {
                 write!(f, "the device refused with {code}: {diagnostic}")
             }
-            Self::Unreadable { reason, .. } => {
+            Self::Unreadable { reason } => {
                 write!(f, "the answer of the device cannot be read: {reason}")
             }
         }
@@ -549,9 +548,9 @@ impl core::error::Error for RequestError {}
 impl RequestError {
     /// For `lwm2m-tokio`: the error for content of another operation, which no answer has.
     #[doc(hidden)]
-    pub fn not_asked_for(packet: Packet) -> Self {
+    pub fn not_asked_for() -> Self {
         let reason = Unreadable::Code;
-        Self::Unreadable { packet, reason }
+        Self::Unreadable { reason }
     }
 }
 
@@ -581,7 +580,7 @@ impl Expected {
     ) -> Result<Answer, RequestError> {
         if !succeeded(&packet) {
             return Err(RequestError::Refused {
-                code: packet.header.code,
+                code: u8::from(packet.header.code).into(),
                 diagnostic: String::from_utf8_lossy(&packet.payload).into_owned(),
             });
         }
@@ -593,8 +592,8 @@ impl Expected {
             None => self.content(&packet, options, value_type),
         };
         match content {
-            Ok(content) => Ok(Answer { content, packet }),
-            Err(reason) => Err(RequestError::Unreadable { packet, reason }),
+            Ok((content, format)) => Ok(Answer { content, format }),
+            Err(reason) => Err(RequestError::Unreadable { reason }),
         }
     }
 
@@ -603,7 +602,7 @@ impl Expected {
         packet: &Packet,
         options: DecodeOptions<'_>,
         value_type: impl Fn(u16, u16) -> Option<ValueType>,
-    ) -> Result<Content, Unreadable> {
+    ) -> Result<(Content, Option<DataFormat>), Unreadable> {
         let code = match self {
             Self::Nodes(..) | Self::Links => ResponseType::Content,
             Self::Created(_) => ResponseType::Created,
@@ -617,7 +616,7 @@ impl Expected {
             Some(number) => Some(number.map_err(|_| Unreadable::Format(None))?.0),
             None => None,
         };
-        Ok(match self {
+        let content = match self {
             Self::Nodes(path, asked) => {
                 let known = match format {
                     Some(number) => DataFormat::from_content_format(number),
@@ -628,7 +627,7 @@ impl Expected {
                 if packet.payload.is_empty()
                     && (format.is_none() || known == Some(DataFormat::Json))
                 {
-                    return Ok(Content::Nodes(Vec::new()));
+                    return Ok((Content::Nodes(Vec::new()), known));
                 }
                 let format = known.ok_or(Unreadable::Format(format))?;
                 let base = match format {
@@ -637,7 +636,8 @@ impl Expected {
                     _ => path,
                 };
                 let nodes = format.decode(base, &packet.payload, options, value_type);
-                Content::Nodes(nodes.map_err(Unreadable::Data)?)
+                let nodes = nodes.map_err(Unreadable::Data)?;
+                return Ok((Content::Nodes(nodes), Some(format)));
             }
             Self::Links => {
                 if format.is_some_and(|format| format != LINK_FORMAT) {
@@ -655,7 +655,8 @@ impl Expected {
             }
             Self::Created(object) => Content::Created(created(packet, options.root, object)),
             Self::Nothing(_) => Content::Done,
-        })
+        };
+        Ok((content, None))
     }
 }
 

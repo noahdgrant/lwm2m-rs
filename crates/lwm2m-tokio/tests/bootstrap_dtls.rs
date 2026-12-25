@@ -9,10 +9,7 @@ use lwm2m_client::{
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{
-    bootstrap::BootstrapRequest,
-    coap::{MessageClass, ResponseType},
-    path::Path,
-    registration::Register,
+    bootstrap::BootstrapRequest, path::Path, registration::Register, status::StatusCode,
 };
 use lwm2m_server::{
     Config as ServerConfig, Event as ServerEvent, Refusal,
@@ -157,8 +154,10 @@ async fn a_device_gets_only_the_configuration_of_its_identity() {
     let mut objects = objects(address, credentials(BOOTSTRAP, "device"));
     let before = objects.0.clone();
     let result = bootstrap(&mut objects, BootstrapRequest::new("other")).await;
-    let refused = Failure::Refused(MessageClass::Response(ResponseType::BadRequest));
-    assert_eq!(result.unwrap_err(), BootstrapError::Failed(refused));
+    assert!(matches!(
+        result.unwrap_err(),
+        BootstrapError::Failed(Failure::Refused { code, .. }) if code == StatusCode::BAD_REQUEST
+    ));
     assert_eq!(objects.0, before);
     assert!(events.is_empty());
 
@@ -184,8 +183,10 @@ async fn the_application_can_say_which_endpoint_an_identity_is() {
 
     let mut unknown = objects(address, credentials(BOOTSTRAP, "device"));
     let result = bootstrap(&mut unknown, BootstrapRequest::new("device")).await;
-    let refused = Failure::Refused(MessageClass::Response(ResponseType::Forbidden));
-    assert_eq!(result.unwrap_err(), BootstrapError::Failed(refused));
+    assert!(matches!(
+        result.unwrap_err(),
+        BootstrapError::Failed(Failure::Refused { code, .. }) if code == StatusCode::FORBIDDEN
+    ));
 }
 
 #[tokio::test]

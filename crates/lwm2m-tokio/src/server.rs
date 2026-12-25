@@ -113,7 +113,7 @@ impl From<RequestError> for ServerError {
 pub(crate) fn nodes_of(answer: Answer) -> Result<Vec<Node>, RequestError> {
     match answer.content {
         Content::Nodes(nodes) => Ok(nodes),
-        _ => Err(RequestError::not_asked_for(answer.packet)),
+        _ => Err(RequestError::not_asked_for()),
     }
 }
 
@@ -350,7 +350,7 @@ impl<A: Clone + Ord> Server<A> {
         let answer = self.send(device, Request::discover(path)).await?;
         match answer.content {
             Content::Links(links) => Ok(links),
-            _ => Err(RequestError::not_asked_for(answer.packet).into()),
+            _ => Err(RequestError::not_asked_for().into()),
         }
     }
 

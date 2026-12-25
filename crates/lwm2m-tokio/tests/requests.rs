@@ -8,6 +8,7 @@ use lwm2m_core::{
     observe::{self, Action},
     path::Path,
     registration::Register,
+    status::StatusCode,
 };
 use lwm2m_server::{AllowAll, Config, Event, ObservationEnd, Request, RequestError};
 use lwm2m_tokio::{
@@ -206,10 +207,10 @@ async fn a_device_is_asked_by_its_name_or_by_its_registration() {
         let offset = Path::Resource(3, 0, 14);
         let nodes = [Node::new(offset, Value::String("+01:00".into()))];
         let refused = server.write(id, offset, nodes).await;
-        let code = MessageClass::Response(ResponseType::MethodNotAllowed);
         assert!(matches!(
             refused,
-            Err(ServerError::Request(RequestError::Refused { code: refused, .. })) if refused == code
+            Err(ServerError::Request(RequestError::Refused { code, .. }))
+                if code == StatusCode::METHOD_NOT_ALLOWED
         ));
     };
     tokio::join!(answer, ask);
