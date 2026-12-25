@@ -580,8 +580,12 @@ impl<T: Into<Value>> From<T> for Contents {
 
 impl<T: Into<Value>> FromIterator<(u16, T)> for Contents {
     fn from_iter<I: IntoIterator<Item = (u16, T)>>(values: I) -> Self {
-        let values = values.into_iter().map(|(id, value)| (id, value.into()));
-        Self::Multiple(values.collect())
+        // To collect them would sort them first, and that code takes kilobytes of flash.
+        let mut instances = BTreeMap::new();
+        for (id, value) in values {
+            instances.insert(id, value.into());
+        }
+        Self::Multiple(instances)
     }
 }
 
