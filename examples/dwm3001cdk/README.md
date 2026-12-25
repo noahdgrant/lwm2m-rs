@@ -30,11 +30,29 @@ cargo run -p lwm2m-tokio --example server coap://192.168.77.1:5683
 
 A watchdog starts the board again when it hangs. If the program that was on the board before had one with other settings, that one goes on, and resets the board once.
 
-There are two features:
+There are three features:
 
+- `dtls`: the board reaches the server over DTLS, with a pre-shared key. See below.
 - `queue-mode`: the board registers in Queue Mode, and gives up its address for a minute when it may sleep.
 - `soak`: for a run of days. The board says over the debug probe (RTT) each minute how long it has run, what it takes of the heap and the stack, and what has happened, and after a fault which one it was. It also sends each temperature, takes another address every 20 minutes, and has an object with a value of up to 4,000 bytes. A `HardFault at 0x20000000, called from 0x20000001` right after flashing is not the program's: it is the end of the routine with which probe-rs writes the flash.
 
+## With DTLS
+
+This has been built, and has not run on the board. The board has the identity and the key, in hex, that are there when it is built:
+
+```sh
+LWM2M_IDENTITY=my-device LWM2M_KEY=$(openssl rand -hex 16) cargo run --release --features dtls
+```
+
+Without them they are `my-device` and `000102030405060708090a0b0c0d0e0f`, which everyone knows, so that is for a test only. A product has a key of its own in each device, and keeps it where nobody can read it. The server then is this, with the same identity and key:
+
+```sh
+cargo run -p lwm2m-tokio --example server coaps://192.168.77.1:5684 my-device 000102030405060708090a0b0c0d0e0f
+```
+
+The key exchange and the nonces draw from the random number generator of the chip, with its bias correction on.
+
+`soak` and `dtls` together only fit into the flash with `CARGO_PROFILE_RELEASE_OPT_LEVEL=z`, where they take 466 KiB.
 
 ## Size
 
@@ -43,9 +61,10 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
 | | Flash | RAM that is set aside |
 |---|---|---|
 | With the client | 359 KiB | 78 KiB |
+| With the client and DTLS (`--features dtls`) | 449 KiB | 86 KiB |
 | Only the network (`--no-default-features`) | 27 KiB | 14 KiB |
 
-Of the RAM, 56 KiB is the heap. The rest of the chip's 128 KiB is for the stack.
+Of the RAM, 56 KiB is the heap, and 64 KiB with DTLS. The README of the [STM32 example](../stm32-nucleo) says what DTLS takes of the heap and the stack, in an emulator. The rest of the chip's 128 KiB is for the stack.
 
 This is what it took on the board, with the `soak` feature, which measures it. The column on the right is from an emulated Cortex-M4F with the objects of the [STM32 example](../stm32-nucleo), whose README says how that was measured. The objects and the requests were not the same in both.
 

@@ -75,12 +75,14 @@ pub enum Fate {
     Late,
 }
 
+type Fates = Box<dyn Fn(usize) -> Fate>;
+
 /// The way to the server, or back.
 #[derive(Default)]
 pub struct Way {
     /// How many datagrams there were.
     pub count: Cell<usize>,
-    fate: RefCell<Option<Box<dyn Fn(usize) -> Fate>>>,
+    fate: RefCell<Option<Fates>>,
     held: RefCell<Option<(IpEndpoint, Vec<u8>)>>,
 }
 

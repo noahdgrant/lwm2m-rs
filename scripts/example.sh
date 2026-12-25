@@ -26,4 +26,6 @@ build() {
 }
 
 build stm32-nucleo default bootstrap dtls bootstrap,dtls ""
-build dwm3001cdk default "" queue-mode soak soak,queue-mode dtls dtls,soak
+build dwm3001cdk default "" queue-mode soak soak,queue-mode dtls
+# It does not fit into the flash otherwise.
+CARGO_PROFILE_RELEASE_OPT_LEVEL=z build dwm3001cdk soak,dtls
