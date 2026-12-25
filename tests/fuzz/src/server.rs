@@ -1,9 +1,6 @@
 //! A server, and devices at several addresses that send it anything.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::{collections::BTreeMap, time::Duration};
 
 use lwm2m_core::{
     blockwise::{self, Params, Transfers},
@@ -53,6 +50,7 @@ pub const TARGET: Target = Target {
         "unreadable",
         "timed out",
         "slept too long",
+        "requests at the limit",
         "other ends",
         "fell asleep",
         "awoke",
@@ -97,8 +95,9 @@ struct Sim {
     link: Link,
     now: Duration,
     tokens: u64,
-    /// The requests of the server that have not ended.
-    open: BTreeSet<RequestId>,
+    /// The requests of the server that have not ended, and the endpoint each is for. It keeps them
+    /// when it registers again.
+    open: BTreeMap<RequestId, String>,
     /// The observations that have not ended, and whether they have begun.
     observed: BTreeMap<ObservationId, bool>,
     started: usize,
@@ -136,7 +135,7 @@ fn run(case: &mut Case) {
         link: Link::new(quality),
         now: link::start(rng),
         tokens: 0,
-        open: BTreeSet::new(),
+        open: BTreeMap::new(),
         observed: BTreeMap::new(),
         started,
     };
@@ -199,7 +198,7 @@ impl Sim {
                 }
             }
             13 if rng.percent(20) => {
-                let open: Vec<_> = self.open.iter().copied().collect();
+                let open: Vec<_> = self.open.keys().copied().collect();
                 if !open.is_empty() {
                     let id = rng.pick(&open);
                     self.open.remove(&id);
@@ -387,12 +386,22 @@ impl Sim {
         }
         if let Ok(id) = self.server.send(&device, &request, self.now) {
             case.count("sent");
-            let registration = self.server.by_id(&device);
-            if registration.is_some_and(Registration::is_asleep) {
+            let registration = self.server.by_id(&device).expect("it is registered");
+            if registration.is_asleep() {
                 case.count("sent to one asleep");
             }
             case.note(|| format!("{id:?} to {device}: {request:?}"));
-            assert!(self.open.insert(id), "{id:?} is there twice");
+            let endpoint = endpoint_of(registration);
+            let known = self.open.insert(id, endpoint.clone());
+            assert!(known.is_none(), "{id:?} is there twice");
+            let open = self.open.values().filter(|of| **of == endpoint).count();
+            assert!(
+                open <= self.config.max_requests,
+                "{open} requests to {endpoint}"
+            );
+            if open == self.config.max_requests {
+                case.count("requests at the limit");
+            }
         }
     }
 
@@ -612,7 +621,7 @@ impl Sim {
             Event::Deregistered(_) => "deregistered",
             Event::Expired(_) => "expired",
             Event::Answered { id, result } => {
-                assert!(self.open.remove(&id), "{id:?} ends twice");
+                assert!(self.open.remove(&id).is_some(), "{id:?} ends twice");
                 match result {
                     Ok(answer) => match answer.content {
                         Content::Nodes(_) => "nodes",
@@ -720,7 +729,7 @@ impl Sim {
             .server
             .send(&id, &read, self.now)
             .expect("there is room");
-        self.open.insert(read);
+        self.open.insert(read, "new".to_owned());
         self.exchange(case);
         let request = self.devices[0]
             .asked
@@ -785,6 +794,10 @@ impl Sim {
         }
         panic!("the messages do not end");
     }
+}
+
+fn endpoint_of(registration: &Registration<usize>) -> String {
+    registration.parameters.endpoint.clone().unwrap_or_default()
 }
 
 /// The path of a request.

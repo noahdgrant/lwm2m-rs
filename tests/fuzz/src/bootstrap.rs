@@ -37,6 +37,7 @@ pub const TARGET: Target = Target {
         "server started",
         "server finished",
         "server failed",
+        "sessions at the limit",
         "abandoned",
         "answers",
         "timeouts",
@@ -75,6 +76,7 @@ struct Sim {
     /// How many sessions the server says there are at each address.
     sessions: BTreeMap<usize, usize>,
     limit: usize,
+    server_config: server::Config,
     /// The most memory for the device to receive a datagram.
     to_receive: usize,
     started: usize,
@@ -195,6 +197,7 @@ fn run(case: &mut Case) {
             + 600 * config.max_values
             + peers * (transfers_limit(&server_config.transfers) / 4 + 16 * 1024)
             + 64 * 1024,
+        server_config,
         started,
     };
     case.note(|| format!("{quality:?} {config:?} {server_config:?}"));
@@ -237,13 +240,17 @@ impl Sim {
                 // Another device, which only asks.
                 let from = 1 + rng.below(20);
                 let mut request = match rng.percent(80) {
-                    true => bootstrap_request(),
+                    // Mostly each has a name, and by chance that of another.
+                    true => bootstrap_request(match rng.percent(80) {
+                        true => from,
+                        false => rng.below(3),
+                    }),
                     false => any_request(rng),
                 };
                 request.header.message_id = rng.next() as u16;
                 request.set_token(rng.bytes(9));
                 if let Ok(datagram) = request.to_bytes() {
-                    self.server.receive(from, &datagram, self.now);
+                    self.serve(case, from, &datagram);
                 }
             }
             _ => {
@@ -266,10 +273,20 @@ impl Sim {
             });
         } else {
             // The device has one server, so the other hears what is for that too.
-            self.server.receive(DEVICE, &datagram, self.now);
+            self.serve(case, DEVICE, &datagram);
             self.other.receive(&datagram, self.now);
         }
         true
+    }
+
+    /// The server receives a datagram.
+    fn serve(&mut self, case: &mut Case, from: usize, datagram: &[u8]) {
+        // The configuration that the provider makes is in it too.
+        let limit = link::receive_limit(&self.server_config.transfers, datagram.len()) + 16 * 1024;
+        let (server, now) = (&mut self.server, self.now);
+        case.within("memory for the server to receive", limit, || {
+            server.receive(from, datagram, now);
+        });
     }
 
     fn settle(&mut self, case: &mut Case) {
@@ -321,6 +338,12 @@ impl Sim {
         }
         while let Some(event) = self.server.poll_event() {
             self.server_event(case, event);
+        }
+        let sessions = self.server.sessions();
+        assert_eq!(sessions, self.sessions.len(), "sessions with no event");
+        assert!(sessions <= self.server_config.max_sessions);
+        if sessions == self.server_config.max_sessions {
+            case.count("sessions at the limit");
         }
         let objects = &self.device.objects;
         assert!(
@@ -399,6 +422,7 @@ impl Sim {
                 .server(&account))
         });
         let config = server::Config::default();
+        self.server_config = config;
         self.server = BootstrapServer::new(config, case.rng.source(), provider);
         // The last connection, and what the device remembers of it, is over.
         self.device.bootstrap.reconnected(self.now);
@@ -466,10 +490,10 @@ fn flood(case: &mut Case) {
     }
 }
 
-fn bootstrap_request() -> Packet {
+fn bootstrap_request(name: usize) -> Packet {
     let mut request = Rng::new(0).request(RequestType::Post, Path::Root);
     request.add_option(CoapOption::UriPath, BOOTSTRAP_PATH.into());
-    request.add_option(CoapOption::UriQuery, "ep=other".into());
+    request.add_option(CoapOption::UriQuery, format!("ep=other-{name}").into());
     request
 }
 

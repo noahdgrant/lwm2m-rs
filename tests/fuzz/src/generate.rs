@@ -179,6 +179,35 @@ impl Rng {
         }
     }
 
+    /// A payload with a value in arrays or tags in each other, which a reader could follow until it
+    /// has no stack left. A few are read, and passed over where nothing knows their name.
+    pub fn nested(&mut self, format: DataFormat, path: Path) -> Vec<u8> {
+        let depth = self.pick(&[5, 5, 20, 20, 1_000_000]);
+        let path = path.to_string();
+        match format {
+            DataFormat::Json | DataFormat::SenmlJson => {
+                let nested = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+                match format {
+                    DataFormat::Json => format!(r#"{{"x":{nested},"e":[{{"n":"{path}","v":0}}]}}"#),
+                    _ => format!(r#"[{{"n":"{path}","v":0,"x":{nested}}}]"#),
+                }
+                .into_bytes()
+            }
+            _ => {
+                let mut payload = Vec::new();
+                if format == DataFormat::SenmlCbor {
+                    payload.extend([0x81, 0xA3, 0, 0x78, path.len() as u8]);
+                    payload.extend(path.bytes());
+                    payload.extend(b"\x02\x00\x61x");
+                }
+                // An array of one, or a tag.
+                payload.resize(payload.len() + depth, self.pick(&[0x81, 0xC1]));
+                payload.push(0);
+                payload
+            }
+        }
+    }
+
     pub fn alternate_path(&mut self) -> AlternatePath {
         let paths = ["/lwm2m", "/a", "/a/b1", "/-._~!$&'()*+,;=:@"];
         self.pick(&paths).parse().expect("a path")

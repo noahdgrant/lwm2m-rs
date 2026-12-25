@@ -43,6 +43,7 @@ pub const TARGET: Target = Target {
         "deleted",
         "attributes written",
         "attributes at the limit",
+        "waiting at the limit",
         "answered later",
         "disabled",
         "refused",
@@ -76,6 +77,8 @@ struct Store {
     instances: BTreeMap<u16, Values>,
     reads: Vec<(u16, Ticket<Contents>)>,
     actions: Vec<Ticket>,
+    /// Whether each Execute is answered later.
+    is_slow: bool,
 }
 
 fn types(object: u16, resource: u16) -> Option<ValueType> {
@@ -100,8 +103,8 @@ impl Store {
     /// Whether to do it: now, later, or not at all.
     fn decide(&mut self, request: &mut Request) -> Result<(), Error> {
         match self.rng.below(20) {
-            0 => Err(error(&mut self.rng)),
-            1..4 => {
+            0 if !self.is_slow => Err(error(&mut self.rng)),
+            roll if self.is_slow || roll < 4 => {
                 self.actions.push(request.later()?);
                 Err(Error::Later)
             }
@@ -261,6 +264,7 @@ struct Sim {
     locations: usize,
     max_attributes: usize,
     max_values: usize,
+    max_waiting: usize,
     started: usize,
 }
 
@@ -280,6 +284,7 @@ fn run(case: &mut Case) {
     config.max_waiting = rng.below(5);
     config.max_values = rng.pick(&[10, 100]);
     let (max_attributes, max_values) = (config.max_attributes, config.max_values);
+    let max_waiting = config.max_waiting;
     let mut parameters = Register::new("device", 300);
     if rng.percent(30) {
         parameters.version = ProtocolVersion::V1_0;
@@ -297,6 +302,7 @@ fn run(case: &mut Case) {
             instances: BTreeMap::from([(0, Values::new())]),
             reads: Vec::new(),
             actions: Vec::new(),
+            is_slow: false,
         },
     );
     let root = config.alternate_path.clone();
@@ -325,6 +331,7 @@ fn run(case: &mut Case) {
         locations: 0,
         max_attributes,
         max_values,
+        max_waiting,
         started,
     };
     case.note(|| format!("{quality:?} {transfers:?} {peer_params:?} {:?}", sim.root));
@@ -765,6 +772,7 @@ impl Sim {
         let store = &mut self.end.objects.2;
         store.reads.clear();
         store.actions.clear();
+        store.instances.entry(0).or_default();
         self.end.client.register(self.now);
         self.exchange(case);
         assert!(self.end.client.is_registered(), "it cannot register");
@@ -792,6 +800,26 @@ impl Sim {
         if written > 0 {
             case.count("attributes at the limit");
         }
+
+        // More that are answered later than may wait.
+        self.end.objects.2.is_slow = true;
+        for _ in 0..6 {
+            let path = Path::Resource(STORE, 0, 9);
+            let mut request = case.rng.request(RequestType::Post, path);
+            self.to_root(&mut request);
+            self.ask(case, request);
+            self.exchange(case);
+        }
+        let End { client, objects } = &mut self.end;
+        let waiting = std::mem::take(&mut objects.2.actions);
+        assert!(waiting.len() <= self.max_waiting, "too many wait");
+        if !waiting.is_empty() {
+            case.count("waiting at the limit");
+        }
+        for ticket in waiting {
+            client.answer(ticket, Ok(()), objects, self.now);
+        }
+        self.exchange(case);
 
         self.end.client.deregister(self.now);
         self.exchange(case);

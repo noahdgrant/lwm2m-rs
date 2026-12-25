@@ -179,7 +179,8 @@ pub enum Event<A> {
         error: RequestError,
     },
     /// A client asked for its configuration again before it had all of it, from this address or
-    /// another. It starts from the beginning.
+    /// another, and no more of the former one is sent. It starts from the beginning, or a
+    /// [`Failed`](Self::Failed) follows when the new one cannot be sent.
     Abandoned {
         /// Where the client was.
         address: A,
@@ -226,7 +227,7 @@ struct Peer {
 /// a client answers 4.00 when there is nothing to delete, and does not say that this is why.
 ///
 /// An endpoint is configured once at a time. When it asks again, as after a restart, what was under
-/// way ends, also when that was at another address.
+/// way ends. When that was at another address, it ends only if the new configuration can be sent.
 ///
 /// It is a state machine as [`Server`](crate::Server) is, and `A` is the address of a client as
 /// there: over a secure transport it has the client's identity, and something new with each session

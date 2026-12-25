@@ -469,6 +469,18 @@ fn an_endpoint_that_asks_from_another_address_starts_over_there() {
 }
 
 #[test]
+fn the_address_an_endpoint_leaves_is_forgotten_as_soon_as_any_other() {
+    let mut server = server();
+    Peer::new(HOME).bootstrap(&mut server, &["ep=dev"], START);
+    Peer::new(2).bootstrap(&mut server, &["ep=dev"], START);
+    assert!(server.peers.contains_key(&HOME));
+    // Not only once what was sent to it has timed out too.
+    let lifetime = Params::default().exchange.exchange_lifetime();
+    server.handle_timeout(START + lifetime);
+    assert!(!server.peers.contains_key(&HOME));
+}
+
+#[test]
 fn an_endpoint_that_starts_over_elsewhere_is_not_forgotten_when_there_is_no_room() {
     let mut server = server_with(Config {
         max_idle: 1,

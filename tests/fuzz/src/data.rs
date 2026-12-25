@@ -34,6 +34,7 @@ pub const TARGET: Target = Target {
         "read in another format",
         "refused",
         "too many values",
+        "read with something nested",
         "paths read again",
         "too many paths",
     ],
@@ -107,6 +108,11 @@ fn run(case: &mut Case) {
             let length = case.rng.pick(&[20, 1000, 20_000]);
             payload = case.rng.repeated(format, base, length);
         }
+        let is_nested = case.rng.percent(1);
+        if is_nested {
+            let path = case.rng.below_path(base, 3);
+            payload = case.rng.nested(format, path);
+        }
         if case.rng.percent(95) {
             case.rng.mutate(&mut payload, WORDS);
         }
@@ -133,6 +139,9 @@ fn run(case: &mut Case) {
             }
         };
         assert!(nodes.len() <= max, "{} values, and not {max}", nodes.len());
+        if is_nested {
+            case.count("read with something nested");
+        }
         for node in &nodes {
             let resource = match node.path {
                 Path::Resource(object, _, resource)
