@@ -29,6 +29,11 @@ crates="$(cargo metadata --no-deps --locked --format-version 1 |
   jq --raw-output '.packages[] | select(.publish != []) | "\(.name) \(.version)"')"
 [[ -n "$crates" ]] || fail "There is no crate to publish."
 
+# Cargo sees to the versions that the crates have of each other, and not to the one in this README.
+core="$(sed -n 's/^lwm2m-core //p' <<<"$crates")"
+grep --quiet --fixed-strings "lwm2m-core = \"=$core\"" crates/lwm2m-core/README.md ||
+  fail "crates/lwm2m-core/README.md does not have the version $core."
+
 case "${1:-}" in
   --dry-run)
     cargo publish --workspace --locked --dry-run

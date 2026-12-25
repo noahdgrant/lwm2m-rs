@@ -52,7 +52,7 @@ pub struct Version(pub u8, pub u8);
 pub struct AlternatePath(String);
 
 /// The text is not what it should be.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ParseLinksError {
     /// It is not CoRE Link Format.

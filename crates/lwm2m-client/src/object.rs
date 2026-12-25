@@ -221,7 +221,7 @@ pub trait Object {
 pub type Values = BTreeMap<u16, Contents>;
 
 /// Why an object does not do what it is asked, or not yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
     /// There is no answer yet. The object has taken a [`Ticket`](crate::Ticket) for it with

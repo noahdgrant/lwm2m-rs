@@ -146,7 +146,7 @@ impl Asking<'_> {
             id
         });
         let mut request = Request::new(self.server, id);
-        question(&mut request).map_err(|error| match (error, id) {
+        question(&mut request).map_err(|error| match (&error, id) {
             (Error::Later, Some(id)) if !request.is_untouched() => NoAnswer::Later(id),
             _ => NoAnswer::Refused(error),
         })
@@ -968,7 +968,7 @@ impl<'a> Target<'a> {
         let ids = match asking.read.get(&(instance, id)) {
             Some(Ok(Contents::Multiple(values))) => Ok(values.keys().copied().collect()),
             Some(Ok(Contents::Single(_))) => Ok(Vec::new()),
-            Some(Err(error)) => Err((*error).into()),
+            Some(Err(error)) => Err(error.clone().into()),
             None => {
                 let object = &mut self.object;
                 let ids = asking.ask(|request| object.resource_instances(instance, id, request));

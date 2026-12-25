@@ -34,7 +34,7 @@ impl RegistrationId {
 }
 
 /// The text is not a [`RegistrationId`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ParseRegistrationIdError;
 

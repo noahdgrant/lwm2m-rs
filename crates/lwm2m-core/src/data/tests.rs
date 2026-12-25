@@ -980,25 +980,25 @@ fn what_a_format_cannot_hold_is_not_written_and_the_error_says_where() {
     let empty_instance = node("/3/0/9/0", Value::Empty);
     let bytes = node("/3/0/9", Value::Opaque(vec![7; 1 << 24]));
     let cannot_have = |at| EncodeError::Path(path(at));
-    let cannot_hold = EncodeError::Value(path("/3/0/9"));
-    let no_time = EncodeError::Time(path("/3/0/9"));
+    let cannot_hold = || EncodeError::Value(path("/3/0/9"));
+    let no_time = || EncodeError::Time(path("/3/0/9"));
     for (format, base, nodes, error) in [
         (Text, "/3/0/9", vec![], cannot_have("/3/0/9")),
         (Cbor, "/3/0", vec![&one, &two], cannot_have("/3/0/10")),
         (Text, "/3/0", vec![&one], cannot_have("/3/0/9")),
         (Cbor, "/3/0", vec![&object], cannot_have("/3/0")),
-        (Opaque, "/3/0/9", vec![&one], cannot_hold),
-        (Text, "/3/0/9", vec![&nan], cannot_hold),
-        (Text, "/3/0/9", vec![&empty], cannot_hold),
-        (Cbor, "/3/0/9", vec![&empty], cannot_hold),
-        (Opaque, "/3/0/9", vec![&empty], cannot_hold),
-        (SenmlJson, "/3", vec![&two, &nan], cannot_hold),
-        (Json, "/3", vec![&two, &nan], cannot_hold),
-        (Json, "/3", vec![&two, &never], no_time),
-        (Tlv, "/3", vec![&two, &bytes], cannot_hold),
-        (Text, "/3/0/9", vec![&late], no_time),
-        (Tlv, "/3", vec![&two, &late], no_time),
-        (SenmlCbor, "/3", vec![&two, &never], no_time),
+        (Opaque, "/3/0/9", vec![&one], cannot_hold()),
+        (Text, "/3/0/9", vec![&nan], cannot_hold()),
+        (Text, "/3/0/9", vec![&empty], cannot_hold()),
+        (Cbor, "/3/0/9", vec![&empty], cannot_hold()),
+        (Opaque, "/3/0/9", vec![&empty], cannot_hold()),
+        (SenmlJson, "/3", vec![&two, &nan], cannot_hold()),
+        (Json, "/3", vec![&two, &nan], cannot_hold()),
+        (Json, "/3", vec![&two, &never], no_time()),
+        (Tlv, "/3", vec![&two, &bytes], cannot_hold()),
+        (Text, "/3/0/9", vec![&late], no_time()),
+        (Tlv, "/3", vec![&two, &late], no_time()),
+        (SenmlCbor, "/3", vec![&two, &never], no_time()),
         (Tlv, "/", vec![&one], cannot_have("/")),
         (Tlv, "/3", vec![&object], cannot_have("/3/0")),
         (Tlv, "/3/0", vec![&one, &one], cannot_have("/3/0/9")),
@@ -1032,24 +1032,24 @@ fn what_a_format_cannot_hold_is_not_written_and_the_error_says_where() {
 
 #[test]
 fn malformed_tlv_is_refused() {
-    let malformed = DecodeError::Malformed;
+    let malformed = || DecodeError::Malformed;
     for (base, payload, error) in [
-        ("/3/0", "c1", malformed),               // no identifier
-        ("/3/0", "e100", malformed),             // half an identifier
-        ("/3/0", "c109", malformed),             // no value
-        ("/3/0", "c809", malformed),             // no length
-        ("/3/0", "d00900", malformed),           // half a length
-        ("/3/0", "d809ffffff01", malformed),     // a length past the end
-        ("/3/0", "e1ffff01", malformed),         // the reserved identifier
-        ("/3/0", "410001", malformed),           // a resource instance of no resource
-        ("/3/0", "8303c10001", malformed),       // a resource in a resource
-        ("/3/0", "830383010000", malformed),     // the same, with several values
-        ("/3", "0303030001", malformed),         // an instance in an instance
-        ("/3", "0303410001", malformed),         // a resource instance in an instance
+        ("/3/0", "c1", malformed()),             // no identifier
+        ("/3/0", "e100", malformed()),           // half an identifier
+        ("/3/0", "c109", malformed()),           // no value
+        ("/3/0", "c809", malformed()),           // no length
+        ("/3/0", "d00900", malformed()),         // half a length
+        ("/3/0", "d809ffffff01", malformed()),   // a length past the end
+        ("/3/0", "e1ffff01", malformed()),       // the reserved identifier
+        ("/3/0", "410001", malformed()),         // a resource instance of no resource
+        ("/3/0", "8303c10001", malformed()),     // a resource in a resource
+        ("/3/0", "830383010000", malformed()),   // the same, with several values
+        ("/3", "0303030001", malformed()),       // an instance in an instance
+        ("/3", "0303410001", malformed()),       // a resource instance in an instance
         ("/", "c10901", DecodeError::Path),      // of no object
         ("/3/0/9", "c10a01", DecodeError::Path), // another resource
         ("/3/0/11/0", "410100", DecodeError::Path),
-        ("/3/0", "c30901", malformed),
+        ("/3/0", "c30901", malformed()),
         (
             "/3/0",
             "c309010203",

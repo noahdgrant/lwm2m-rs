@@ -13,7 +13,7 @@ use crate::{ServerTransport, UdpPeer, UdpServer, udp::copy};
 ///
 /// The sizes are what version 0.10.0 of the crate `dimpl` was measured to take under the worst
 /// attacks that were found, with some room to spare. They are no guarantee.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DtlsConfig {
     /// How many handshakes can be under way, at least 1. Only a client that has shown that it

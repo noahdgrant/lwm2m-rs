@@ -42,7 +42,7 @@ pub trait Access<A> {
 }
 
 /// Why a Register or a Bootstrap-Request is refused (LwM2M Transport 1.1, section 6.7).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Refusal {
     /// The endpoint name is not known, is not the one of the client's identity, or was left out

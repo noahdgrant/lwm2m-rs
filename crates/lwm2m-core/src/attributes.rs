@@ -89,7 +89,7 @@ pub struct AttributeChanges {
 
 /// A Write-Attributes cannot be as it is. A client answers with 4.00 (LwM2M Transport 1.1,
 /// section 6.4.4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AttributeError {
     /// The query names something that is not a notification attribute.

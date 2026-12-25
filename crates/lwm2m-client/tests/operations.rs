@@ -1220,7 +1220,7 @@ fn each_operation_can_be_answered_later_and_is_asked_once() {
             }
             let ticket = peer.objects.2.tickets.remove(0);
             assert!(peer.objects.2.tickets.is_empty());
-            peer.answer(ticket, error.map_or(Ok(()), Err));
+            peer.answer(ticket, error.clone().map_or(Ok(()), Err));
             let response = peer.later(&token);
             if error.is_some() {
                 assert_eq!(code(&response), "5.03");
