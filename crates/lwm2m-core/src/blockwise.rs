@@ -11,8 +11,8 @@
 //!
 //! A request with [`Action::Register`] observes (RFC 7641). The notifications come after its
 //! response, whole and in order: a late one is ignored, and so is the rest of a large one when a
-//! newer one comes. The other side of Observe has no large notifications yet: a response with no
-//! request to answer, given to [`Transfers::send`], is not split.
+//! newer one comes. The one that is observed sends each with [`Transfers::notify`], which keeps the
+//! rest of a large one for the peer to fetch.
 
 use alloc::{
     collections::{LinkedList, VecDeque},
@@ -144,6 +144,9 @@ pub enum Event {
         /// Whether it was the last, so that the observation has ended. If not, it goes on.
         last: bool,
     },
+    /// The peer has asked for the last block of a large response or notification, with this token,
+    /// and is sent it. Nothing tells whether that block arrives: a peer that misses it asks again.
+    Fetched(Vec<u8>),
 }
 
 /// Why a transfer cannot go on.
@@ -619,7 +622,11 @@ struct Upload {
 /// A response the peer fetches in blocks.
 struct Kept {
     key: Key,
+    /// Of the request that it answers.
+    token: Vec<u8>,
     response: Packet,
+    /// When the peer last asked for a block of it.
+    asked_at: Option<Duration>,
     /// `None` until the time is known.
     expires: Option<Duration>,
 }
@@ -633,6 +640,22 @@ struct Asked {
     offset: usize,
     block1: Option<Block>,
     block2: Option<Block>,
+}
+
+/// Who gets the notifications of an observation: the peer, with the token of the request that it
+/// observes with, in blocks no larger than it asked for (RFC 7959, section 2.6).
+#[derive(Clone)]
+pub struct Observer {
+    token: Vec<u8>,
+    key: Key,
+    size: BlockSize,
+}
+
+impl Observer {
+    /// The token of the request.
+    pub fn token(&self) -> &[u8] {
+        &self.token
+    }
 }
 
 /// The requests and responses exchanged with one peer, of any size. See
@@ -679,8 +702,9 @@ impl Transfers {
         }
     }
 
-    /// Sends a request, or a response with no request to answer, such as a notification.
-    /// Returns the message ID it was given, which the events about it carry.
+    /// Sends a request, or a response with no request to answer, which is not split: see
+    /// [`notify`](Self::notify). Returns the message ID it was given, which the events about it
+    /// carry.
     ///
     /// Its Block1, Block2, Size1 and Request-Tag options are replaced.
     ///
@@ -746,51 +770,26 @@ impl Transfers {
     /// acknowledgement, which has none.
     ///
     /// The ID is that of the first block of a large response. The rest is kept for the peer to
-    /// ask for, and nothing tells whether it does.
+    /// ask for, and [`Event::Fetched`] tells when it has asked for the last of it.
     ///
     /// A large response with no ETag option is given one, made from its body, so that the peer
     /// does not join blocks of two responses.
     pub fn respond(
         &mut self,
         request: &Packet,
-        mut response: Packet,
+        response: Packet,
     ) -> Result<Option<u16>, SendError> {
-        let asked = self.asked.iter().position(|asked| {
-            asked.id == request.header.message_id && asked.token == request.get_token()
-        });
+        let asked = self.asked(request);
         let (key, block1, block2) = match asked.and_then(|index| self.asked.get(index)) {
             Some(asked) => (asked.key.clone(), asked.block1, asked.block2),
             None => (Key::of(request), None, None),
         };
-
-        let body = core::mem::take(&mut response.payload);
-        let mut response = without(
-            &response,
-            &[CoapOption::Block1, CoapOption::Block2, CoapOption::Size2],
-        );
-        response.payload = body;
-        let wanted = block2.map_or(self.params.block_size, |block| block.size);
-        let size = wanted.min(self.params.block_size);
+        let size = self.answer_size(block2);
         let offset = match block2 {
             Some(block) if succeeded(&response) => block.offset(),
             _ => 0,
         };
-        let length = response.payload.len();
-        let blocks = length > size.bytes() || offset > 0;
-        if blocks && response.get_first_option(CoapOption::ETag).is_none() {
-            let tag = fingerprint(&response.payload).to_be_bytes();
-            response.add_option(CoapOption::ETag, tag.to_vec());
-        }
-
-        let (mut message, more) = if !blocks {
-            (response.clone(), false)
-        } else if offset < length {
-            let last = Block::at(length - 1, false, size);
-            last.ok_or(SendError::TooLarge)?;
-            block_of(&response, offset, size).ok_or(SendError::TooLarge)?
-        } else {
-            (bare(ResponseType::BadRequest), false)
-        };
+        let (response, mut message, more) = split(response, offset, size)?;
         if let Some(block) = block1 {
             block.write(&mut message, CoapOption::Block1);
         }
@@ -801,18 +800,87 @@ impl Transfers {
         if let Some(index) = asked {
             self.asked.remove(index);
         }
+        self.keep(key, request.get_token(), more.then_some(response));
+        Ok(id)
+    }
+
+    /// Who observes with this request. Take it before the request is
+    /// [answered](Self::respond).
+    pub fn observer(&self, request: &Packet) -> Observer {
+        let asked = self.asked(request).and_then(|index| self.asked.get(index));
+        Observer {
+            token: request.get_token().to_vec(),
+            key: asked.map_or_else(|| Key::of(request), |asked| asked.key.clone()),
+            size: self.answer_size(asked.and_then(|asked| asked.block2)),
+        }
+    }
+
+    /// Sends a notification: one more response, with a
+    /// [`sequence`](crate::observe::set_sequence) number unless it is the last, in a message of
+    /// the type it has. Returns the message ID it was given, which the events about it carry.
+    ///
+    /// Of a large one that is the first block, as in [`respond`](Self::respond). The rest is kept
+    /// for the peer to ask for, in place of what is left of any response to the same request.
+    pub fn notify(&mut self, observer: &Observer, response: Packet) -> Result<u16, SendError> {
+        let kind = response.header.get_type();
+        let (response, mut message, more) = split(response, 0, observer.size)?;
+        message.header.set_type(kind);
+        message.set_token(observer.token.clone());
+        self.skip_ids();
+        let id = self.exchanges.send(message)?;
+        self.hidden.retain(|hidden| *hidden != id);
+        self.keep(
+            observer.key.clone(),
+            &observer.token,
+            more.then_some(response),
+        );
+        Ok(id)
+    }
+
+    /// Whether the rest of a large notification, or of the first response, is kept for this
+    /// observer. The next notification takes its place, so one that comes before the peer has
+    /// fetched it all has the peer start again.
+    pub fn is_kept(&self, observer: &Observer) -> bool {
+        self.kept.iter().any(|kept| kept.key == observer.key)
+    }
+
+    /// When the peer last asked for a block of what [is kept](Self::is_kept) for this observer.
+    pub fn fetched_at(&self, observer: &Observer) -> Option<Duration> {
+        let kept = self.kept.iter().find(|kept| kept.key == observer.key)?;
+        kept.asked_at
+    }
+
+    /// Where the record of a request is that depends on how it came.
+    fn asked(&self, request: &Packet) -> Option<usize> {
+        self.asked.iter().position(|asked| {
+            asked.id == request.header.message_id && asked.token == request.get_token()
+        })
+    }
+
+    /// The size of the blocks that answer a request with this Block2 option.
+    fn answer_size(&self, block2: Option<Block>) -> BlockSize {
+        let wanted = block2.map_or(self.params.block_size, |block| block.size);
+        wanted.min(self.params.block_size)
+    }
+
+    /// Keeps the response that the peer is to fetch the rest of, in place of any for the same
+    /// request.
+    fn keep(&mut self, key: Key, token: &[u8], response: Option<Packet>) {
         self.kept.retain(|kept| kept.key != key);
-        if more && self.params.max_transfers > 0 {
+        if let Some(response) = response
+            && self.params.max_transfers > 0
+        {
             if self.kept.len() >= self.params.max_transfers {
                 self.kept.pop_front();
             }
             self.kept.push_back(Kept {
                 key,
+                token: token.to_vec(),
                 response,
+                asked_at: None,
                 expires: None,
             });
         }
-        Ok(id)
     }
 
     /// Tells the peer its request arrived, when the response will take a while, so that it
@@ -826,9 +894,7 @@ impl Transfers {
     /// the peer has to send only the last again.
     pub fn ignore(&mut self, request: &Packet) {
         self.exchanges.ignore(request);
-        let index = self.asked.iter().position(|asked| {
-            asked.id == request.header.message_id && asked.token == request.get_token()
-        });
+        let index = self.asked(request);
         let Some(asked) = index.and_then(|index| self.asked.remove(index)) else {
             return;
         };
@@ -1406,6 +1472,10 @@ impl Transfers {
                 block2,
             });
         }
+        if later.is_some() {
+            // It is for a block, which cannot be observed (RFC 7959, section 2.6).
+            packet.clear_option(CoapOption::Observe);
+        }
         let body = core::mem::take(&mut packet.payload);
         let mut request = without(&packet, &OF_REQUEST_BLOCKS);
         request.payload = body;
@@ -1506,8 +1576,11 @@ impl Transfers {
         };
         let (message, more) = message.unwrap_or_else(|| (bare(ResponseType::BadRequest), true));
         if more {
+            kept.asked_at = Some(now);
             kept.expires = Some(now.saturating_add(self.params.idle_timeout));
             self.kept.push_back(kept);
+        } else {
+            self.events.push_back(Event::Fetched(kept.token));
         }
         Some(message)
     }
@@ -1531,6 +1604,38 @@ fn bare(code: ResponseType) -> Packet {
 /// The response as the caller gets it, if it is an error.
 fn whole_if_error(response: &Packet) -> Option<Packet> {
     (!succeeded(response)).then(|| whole(response.clone()))
+}
+
+/// The response, with an ETag option if it takes blocks, then the message with the block of it at
+/// `offset`, and whether more follow.
+fn split(
+    mut response: Packet,
+    offset: usize,
+    size: BlockSize,
+) -> Result<(Packet, Packet, bool), SendError> {
+    let body = core::mem::take(&mut response.payload);
+    let mut response = without(
+        &response,
+        &[CoapOption::Block1, CoapOption::Block2, CoapOption::Size2],
+    );
+    response.payload = body;
+    let length = response.payload.len();
+    if length <= size.bytes() && offset == 0 {
+        let message = response.clone();
+        return Ok((response, message, false));
+    }
+    if response.get_first_option(CoapOption::ETag).is_none() {
+        let tag = fingerprint(&response.payload).to_be_bytes();
+        response.add_option(CoapOption::ETag, tag.to_vec());
+    }
+    let (message, more) = if offset < length {
+        let last = Block::at(length - 1, false, size);
+        last.ok_or(SendError::TooLarge)?;
+        block_of(&response, offset, size).ok_or(SendError::TooLarge)?
+    } else {
+        (bare(ResponseType::BadRequest), false)
+    };
+    Ok((response, message, more))
 }
 
 /// The message with the block of a response at `offset`, and whether more follow. `None` if the
@@ -1559,6 +1664,7 @@ fn fingerprint(body: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::observe::{self, Action};
     use alloc::{format, string::String, vec};
 
     const START: Duration = Duration::from_secs(1000);
@@ -2582,6 +2688,91 @@ mod tests {
         assert_eq!(tag(vec![1; 40], None), tag(vec![1; 40], None));
         assert_ne!(tag(vec![1; 40], None), tag(vec![2; 40], None));
         assert_eq!(tag(vec![1; 40], Some(7)), [7]);
+    }
+
+    /// A request to observe, as it was received, and who observes with it.
+    fn observed(server: &mut Transfers, get: &Packet) -> Observer {
+        let mut get = get.clone();
+        observe::set_action(&mut get, Action::Register);
+        receive(server, &get);
+        let get = asked(server);
+        assert_eq!(observe::action(&get), Some(Action::Register));
+        let observer = server.observer(&get);
+        server.respond(&get, bare(ResponseType::Content)).unwrap();
+        only(server);
+        observer
+    }
+
+    fn to_send(length: usize, sequence: u32) -> Packet {
+        let mut packet = response(ResponseType::Content, body(length));
+        observe::set_sequence(&mut packet, sequence);
+        packet
+    }
+
+    #[test]
+    fn a_large_notification_is_fetched_as_in_figure_13() {
+        let mut server = transfers(BlockSize::B1024);
+        let get = request(RequestType::Get, "icon", vec![]);
+        let early = with(get.clone(), CoapOption::Block2, 0, false, 64);
+        let observer = observed(&mut server, &early);
+        assert_eq!(observer.token(), b"icon");
+
+        let id = server.notify(&observer, to_send(150, 5)).unwrap();
+        let first = only(&mut server);
+        assert_eq!(show(&first), "2.05 2:0/1/64");
+        assert_eq!(first.header.message_id, id);
+        assert_eq!(first.header.get_type(), MessageType::Confirmable);
+        assert_eq!(first.get_token(), b"icon");
+        assert_eq!(observe::sequence(&first), Some(5));
+        receive(&mut server, &empty(MessageType::Acknowledgement, id));
+        assert_eq!(events(&mut server), [Event::Acknowledged(id)]);
+
+        let mut whole = first.payload;
+        for (num, more) in [(1, 1), (2, 0)] {
+            assert!(server.is_kept(&observer));
+            let mut next = with(get.clone(), CoapOption::Block2, num, false, 64);
+            next.set_token(vec![num as u8]);
+            let block = ask(&mut server, next, 100 + num as u16);
+            assert_eq!(show(&block), format!("2.05 2:{num}/{more}/64"));
+            assert_eq!(block.get_token(), [num as u8]);
+            assert_eq!(observe::sequence(&block), None);
+            whole.extend(block.payload);
+        }
+        assert_eq!(whole, body(150));
+        assert!(!server.is_kept(&observer));
+        assert_eq!(events(&mut server), [Event::Fetched(b"icon".to_vec())]);
+    }
+
+    #[test]
+    fn a_notification_takes_the_place_of_the_one_before() {
+        let mut server = transfers(BlockSize::B64);
+        let get = request(RequestType::Get, "a", vec![]);
+        let observer = observed(&mut server, &get);
+        for (length, is_kept) in [(100, true), (150, true), (64, false)] {
+            let mut large = to_send(length, 1);
+            large.header.set_type(MessageType::NonConfirmable);
+            server.notify(&observer, large).unwrap();
+            let sent = only(&mut server);
+            assert_eq!(sent.header.get_type(), MessageType::NonConfirmable);
+            assert_eq!(sent.get_first_option(CoapOption::ETag).is_some(), is_kept);
+            assert_eq!(server.is_kept(&observer), is_kept, "{length}");
+            assert!(server.kept.len() <= 1);
+        }
+        // A reset of one that is not confirmable is told too.
+        let id = server.notify(&observer, to_send(1, 2)).unwrap();
+        only(&mut server);
+        receive(&mut server, &empty(MessageType::Reset, id));
+        assert_eq!(events(&mut server), [Event::Rejected(id)]);
+    }
+
+    #[test]
+    fn a_block_cannot_be_observed() {
+        let mut server = transfers(BlockSize::B64);
+        let get = request(RequestType::Get, "a", vec![]);
+        let mut get = with(get, CoapOption::Block2, 1, false, 64);
+        observe::set_action(&mut get, Action::Register);
+        receive(&mut server, &get);
+        assert_eq!(observe::action(&asked(&mut server)), None);
     }
 
     #[test]

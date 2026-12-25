@@ -72,6 +72,7 @@ mod dispatch;
 mod later;
 mod object;
 pub mod objects;
+mod observation;
 
 pub use client::{Client, Config, Event, Failure, RegistrationError, Retry};
 pub use later::{Answer, Request, Ticket};

@@ -1,8 +1,4 @@
-use alloc::{
-    borrow::ToOwned,
-    collections::{BTreeMap, VecDeque},
-    vec::Vec,
-};
+use alloc::{borrow::ToOwned, collections::VecDeque, vec::Vec};
 use core::{fmt, mem, time::Duration};
 
 use lwm2m_core::{
@@ -13,6 +9,7 @@ use lwm2m_core::{
     data::Value,
     exchange::SendError,
     links::{AlternatePath, ObjectLinks},
+    observe::{self, Action},
     path::Path,
     random::Random,
     registration::{ParameterError, REGISTER_PATH, Register, Update},
@@ -20,16 +17,20 @@ use lwm2m_core::{
 
 use crate::{
     attempts::Attempts,
-    dispatch::{self, Asking, Dispatcher, Later, Outcome, Then},
+    dispatch::{self, Asking, Dispatcher, Later, Outcome, Reading, Reply, Then},
     later::{Answer, Answered, Request, Ticket, TicketId},
     object::{Contents, Error, Objects},
+    observation::{Answers, Context, Defaults, Limits, Observations, Sent},
 };
 
-/// The Server object, and those of its resources that are about the registration.
+/// The Server object, and those of its resources that the client acts on.
 const SERVER: u16 = 1;
 const LIFETIME: u16 = 1;
+const DEFAULT_MIN_PERIOD: u16 = 2;
+const DEFAULT_MAX_PERIOD: u16 = 3;
 const DISABLE: u16 = 4;
 const DISABLE_TIMEOUT: u16 = 5;
+const STORE_NOTIFICATIONS: u16 = 6;
 const UPDATE_TRIGGER: u16 = 8;
 
 /// How long the server is left alone after a Disable, when the Server object does not say
@@ -63,6 +64,9 @@ pub struct Config {
     pub max_attributes: usize,
     /// How many requests may wait for a later answer of an object. An object that wants to answer
     /// one more later is told that it cannot ([`Request::later`]). The default is 4.
+    ///
+    /// The client's own reads of what the server observes are not counted. There is one at a time
+    /// for each observation.
     pub max_waiting: usize,
     /// How many values a Write or a Create may have, also those of resources that the object does
     /// not have. One past it is refused with 4.13. The default is 10,000.
@@ -72,6 +76,27 @@ pub struct Config {
     /// and some 500 when it is the only one of its object instance. For a heap of 64 KiB, 32 is a
     /// good limit: such a request then takes at most 17 KiB, besides its strings and bytes.
     pub max_values: usize,
+    /// How many observations the server may have. Of each the client keeps a copy of the values the
+    /// server was told last. One observation more is answered as a Read, which tells the server that
+    /// there is none. The default is 32.
+    pub max_observations: usize,
+    /// How many notifications are stored for when the server can be reached again, of all
+    /// observations together. Past it the oldest is dropped, but never the last of an observation,
+    /// which is not counted. Each is a copy of all the values it has. With 0 none are. The default
+    /// is 16.
+    ///
+    /// The server can turn storing off, with Notification Storing When Disabled or Offline (6) of
+    /// the Server object. Only notifications in SenML, or in the JSON of LwM2M 1.0, are stored: in
+    /// the other formats an old value would pass for a new one.
+    pub max_stored_notifications: usize,
+    /// How often the server has to confirm that it gets the notifications of an observation. The
+    /// default is 0: each is confirmable, and one that is lost is sent again.
+    ///
+    /// With more, those in between are not confirmable. That saves the acknowledgements, for values
+    /// that change all the time. When one of them was the last, the value is sent once more as soon
+    /// as this has passed since the last confirmation, as it may have been lost. More than 24 hours
+    /// counts as 24 hours (RFC 7641, section 4.5).
+    pub confirm_every: Duration,
 }
 
 impl Default for Config {
@@ -84,6 +109,9 @@ impl Default for Config {
             max_attributes: 64,
             max_waiting: 4,
             max_values: 10_000,
+            max_observations: 32,
+            max_stored_notifications: 16,
+            confirm_every: Duration::ZERO,
         }
     }
 }
@@ -166,6 +194,32 @@ pub enum Event {
     Created(Path),
     /// The server deleted the instance.
     Deleted(Path),
+    /// The server observes this from now on. It may ask for that again, and then there is another.
+    Observed(Path),
+    /// The server does not observe this any more: it cancelled that, or rejected a notification,
+    /// or used the token for another path, or what it observed is gone.
+    ///
+    /// It may observe the path in several formats, each of which is an observation of its own. This
+    /// does not say which one it was.
+    ///
+    /// There is none when the registration ends, which ends all observations.
+    ObservationEnded(Path),
+    /// The server has a notification: it acknowledged it, and of one that is larger than a block it
+    /// has also asked for the last block. The answer that starts an observation counts as one when
+    /// it is confirmable or larger than a block.
+    ///
+    /// There is none for a notification that is not confirmable
+    /// ([`Config::confirm_every`]). That the last block arrived nothing says: when the connection
+    /// ends just then, the server may miss it.
+    #[non_exhaustive]
+    Notified {
+        /// What it observes.
+        path: Path,
+        /// When the values that it has now were read. It has all that were stored before, too,
+        /// except what was dropped: past [`Config::max_stored_notifications`], or because the
+        /// server did not fetch it.
+        at: Duration,
+    },
 }
 
 /// Why a Register, an Update or a De-register failed.
@@ -256,7 +310,9 @@ struct Waiting {
     /// When it is refused.
     expires: Duration,
     /// What the object said later of other parts of it.
-    read: BTreeMap<(u16, u16), Result<Contents, Error>>,
+    read: Answers,
+    /// Whether values may have changed since a part of it was read.
+    told: bool,
     /// What it waits for.
     later: Later,
 }
@@ -311,6 +367,26 @@ struct Pending {
 ///
 /// The Server object is where the lifetime is, and it can execute Registration Update Trigger and
 /// Disable, all of which the client acts on. [`objects::Server`](crate::objects::Server) is one.
+///
+/// # Observations
+///
+/// The server can observe an object, an instance, a resource or a resource instance, and is then
+/// notified when it changes, as far as the attributes that it wrote ask for that (LwM2M Core 1.1,
+/// section 5.1.2). The client looks at the values when the application says that they may have
+/// changed, with [`values_changed`](Self::values_changed), when the server has done something to
+/// them, and when an attribute says that it is time. It reads them from the objects each time.
+///
+/// Notifications go one at a time ([`nstart`](lwm2m_core::exchange::Params::nstart)), so that a slow
+/// network is not flooded: one that has to wait has the values of when it is sent, and those in
+/// between are left out. The observations take turns. But when the server has not acknowledged one for some seconds, the client
+/// stores those that are due after it ([`Config::max_stored_notifications`]), and later sends them
+/// with their times.
+///
+/// When the server never acknowledges one, the client registers again, and so tells it that what it
+/// observed is over. What is stored goes to the server once it observes the same path in the same
+/// format on the new registration. As long as it is not registered, the client goes on looking and
+/// storing. If the server does not do that before the registration after ends, it is dropped, as it is by
+/// [`deregister`](Self::deregister).
 pub struct Client<R> {
     transfers: Transfers,
     params: blockwise::Params,
@@ -323,6 +399,7 @@ pub struct Client<R> {
     /// The oldest first.
     waiting: Vec<Waiting>,
     max_waiting: usize,
+    observations: Observations,
     /// How long to wait for a response once the request is acknowledged, and how long before
     /// the lifetime ends an Update is sent.
     patience: Duration,
@@ -366,6 +443,22 @@ impl<R: Random> Client<R> {
             number: 0,
         };
         random.fill(&mut next_ticket.client);
+        let exchange = config.transfers.exchange;
+        let patience = exchange.max_transmit_wait();
+        let observations = Observations::new(Limits {
+            observations: config.max_observations,
+            stored: config.max_stored_notifications,
+            confirm_every: config.confirm_every,
+            outstanding: exchange.nstart.max(1),
+            // When the first retransmission is due at the latest.
+            grace: (exchange.ack_timeout).saturating_add(
+                exchange
+                    .ack_timeout
+                    .saturating_mul(exchange.ack_random_percent)
+                    / 100,
+            ),
+            patience,
+        });
         let mut client = Self {
             transfers: new_transfers(config.transfers, &mut random),
             params: config.transfers,
@@ -376,7 +469,8 @@ impl<R: Random> Client<R> {
             next_ticket,
             waiting: Vec::new(),
             max_waiting: config.max_waiting,
-            patience: config.transfers.exchange.max_transmit_wait(),
+            observations,
+            patience,
             wanted,
             state: State::Idle,
             pending: None,
@@ -487,10 +581,38 @@ impl<R: Random> Client<R> {
     /// the Server object. The server is told if the client is registered.
     ///
     /// Call it for what the application changed, and for what another server did. What this
-    /// client's own server does it knows of.
+    /// client's own server does it knows of. For the values of resources, call
+    /// [`values_changed`](Self::values_changed).
     pub fn objects_changed(&mut self, objects: &mut dyn Objects, now: Duration) {
         self.look_at(objects);
         self.update_if_needed(now);
+        self.report(objects, now);
+    }
+
+    /// Tells the client that values at this path or below it may have changed, so that the server
+    /// is notified if it observes them. It is not when they are the same, or when the attributes
+    /// say that it need not know.
+    ///
+    /// Call it as often as a value may change: when nothing there is observed it does next to
+    /// nothing. What this client's own server writes the client knows of, but not what else comes
+    /// of that, nor of an Execute, outside of the instance.
+    ///
+    /// The client may read the values now, and may ask for them [later](Request::later). It does
+    /// so for each call, so do not call this for a value that is read to answer a ticket: that
+    /// would never end.
+    pub fn values_changed(&mut self, path: Path, objects: &mut dyn Objects, now: Duration) {
+        if !self.observations.is_empty() || !self.waiting.is_empty() {
+            self.changed(path);
+            self.report(objects, now);
+        }
+    }
+
+    /// Notes that what is at this path, above it or below it may have changed.
+    fn changed(&mut self, path: Path) {
+        self.observations.changed(path);
+        for waiting in &mut self.waiting {
+            waiting.told = true;
+        }
     }
 
     /// Answers the request that an object took this ticket for ([`Request::later`]).
@@ -499,6 +621,8 @@ impl<R: Random> Client<R> {
     /// not wait for the answer any more, or the ticket is another client's, there is none. In
     /// each case this does what [`objects_changed`](Self::objects_changed) does, so the instances
     /// that a later Create makes should be there by now.
+    ///
+    /// The ticket may also be for a read of what the server observes.
     pub fn answer<T: Answer>(
         &mut self,
         ticket: Ticket<T>,
@@ -515,25 +639,29 @@ impl<R: Random> Client<R> {
                     let Waiting {
                         request, expires, ..
                     } = waiting;
-                    self.ask(request, expires, Some(waiting.read), objects, now);
+                    let before = Some((waiting.read, waiting.told));
+                    self.ask(request, expires, before, objects, now);
                 }
                 (Then::Conclude(done), Answered::Done(Ok(()))) => {
-                    let outcome = self.dispatcher.settle(*done, objects);
-                    if let Outcome::Answered(response, events) = outcome {
-                        self.conclude(&waiting.request, response, events, objects, now);
+                    if let Outcome::Answered(reply) = self.dispatcher.settle(*done, objects) {
+                        self.conclude(&waiting.request, reply, false, objects, now);
                     }
                 }
                 (_, Answered::Done(Err(error)) | Answered::Read(Err(error))) => {
-                    self.respond(&waiting.request, Dispatcher::refuse(error));
+                    let _ = self.respond(&waiting.request, Dispatcher::refuse(error));
                 }
                 // The type of the ticket excludes these.
                 (Then::Read(_), Answered::Done(Ok(()))) | (_, Answered::Read(Ok(_))) => {
-                    self.respond(&waiting.request, Dispatcher::refuse(Error::Internal));
+                    let _ = self.respond(&waiting.request, Dispatcher::refuse(Error::Internal));
                 }
             }
+        } else if let Answered::Read(result) = T::answered(result) {
+            let (observations, mut context) = self.observing(objects, now);
+            observations.answer(ticket.id, result, &mut context);
         }
         self.look_at(objects);
         self.update_if_needed(now);
+        self.report(objects, now);
     }
 
     /// Ends the registration. [`Event::Deregistered`] or [`Event::DeregisterFailed`] says when
@@ -542,6 +670,7 @@ impl<R: Random> Client<R> {
     /// the connection. A [`register`](Self::register) before then calls
     /// it off, and there is neither.
     pub fn deregister(&mut self, now: Duration) {
+        self.observations.clear();
         let until = now.saturating_add(self.patience);
         match &mut self.state {
             State::Idle | State::Retrying(_) | State::Disabled(_) => {
@@ -574,6 +703,7 @@ impl<R: Random> Client<R> {
         self.handle_transfers(objects, now);
         self.look_at(objects);
         self.update_if_needed(now);
+        self.report(objects, now);
     }
 
     /// Does what is due.
@@ -583,7 +713,7 @@ impl<R: Random> Client<R> {
             if until <= now {
                 self.send_register(None, now);
             }
-            return;
+            return self.report(objects, now);
         }
         self.transfers.handle_timeout(now);
         self.handle_transfers(objects, now);
@@ -592,10 +722,8 @@ impl<R: Random> Client<R> {
             .partition(|waiting: &Waiting| waiting.expires <= now);
         self.waiting = waiting;
         for Waiting { request, .. } in expired {
-            self.respond(
-                &request,
-                dispatch::response(ResponseType::ServiceUnavailable),
-            );
+            let refusal = dispatch::response(ResponseType::ServiceUnavailable);
+            let _ = self.respond(&request, refusal);
         }
         self.look_at(objects);
         let respond_by = self.pending.as_ref().and_then(|pending| pending.respond_by);
@@ -612,6 +740,7 @@ impl<R: Random> Client<R> {
             self.send_register(None, now);
         }
         self.update_if_needed(now);
+        self.report(objects, now);
     }
 
     /// When to call [`handle_timeout`](Self::handle_timeout), if nothing happens before.
@@ -622,11 +751,13 @@ impl<R: Random> Client<R> {
             (None, State::Registered(registered)) => registered.due.map(|(update_at, _)| update_at),
             (None, _) => None,
         };
+        let observations = (self.observations).poll_timeout(self.is_registered(), &self.transfers);
         if matches!(self.state, State::Disabled(_)) {
-            return own;
+            return own.into_iter().chain(observations).min();
         }
         let waiting = self.waiting.iter().map(|waiting| waiting.expires);
-        [own, self.leave_by(), self.transfers.poll_timeout()]
+        let transfers = self.transfers.poll_timeout();
+        [own, self.leave_by(), transfers, observations]
             .into_iter()
             .flatten()
             .chain(waiting)
@@ -655,12 +786,60 @@ impl<R: Random> Client<R> {
         if let Some(lifetime) = self.own_number(objects, LIFETIME) {
             self.wanted.parameters.lifetime = lifetime;
         }
-        self.wanted.objects = self.dispatcher.links(objects);
-        self.dispatcher.forget_missing(&self.wanted.objects);
+        let links = self.dispatcher.links(objects);
+        if links != self.wanted.objects {
+            self.wanted.objects = links;
+            self.changed(Path::Root);
+            self.dispatcher.forget_missing(&self.wanted.objects);
+        }
+    }
+
+    /// Notifies the server of what it is to know now.
+    fn report(&mut self, objects: &mut dyn Objects, now: Duration) {
+        if self.observations.is_empty() {
+            return;
+        }
+        let (observations, mut context) = self.observing(objects, now);
+        observations.report(&mut context);
+    }
+
+    /// The observations, with what the Server object says of them now, and what they need.
+    fn observing<'a>(
+        &'a mut self,
+        objects: &'a mut dyn Objects,
+        now: Duration,
+    ) -> (&'a mut Observations, Context<'a>) {
+        let store = self.own_value(objects, STORE_NOTIFICATIONS);
+        let defaults = Defaults {
+            min_period: self.own_number(objects, DEFAULT_MIN_PERIOD).unwrap_or(0),
+            max_period: self.own_number(objects, DEFAULT_MAX_PERIOD),
+            store: store != Some(Value::Boolean(false)),
+        };
+        self.observations.adjust(defaults, &self.dispatcher);
+        let context = Context {
+            now,
+            registered: matches!(self.state, State::Registered(_)),
+            server: self.server_instance,
+            dispatcher: &self.dispatcher,
+            transfers: &mut self.transfers,
+            next_ticket: &mut self.next_ticket,
+            objects,
+            events: &mut self.events,
+        };
+        (&mut self.observations, context)
     }
 
     /// A number in this server's instance of the Server object, if it is there.
     fn own_number(&self, objects: &mut dyn Objects, resource: u16) -> Option<u32> {
+        match self.own_value(objects, resource)? {
+            // An object may give either (see `Contents`).
+            Value::Integer(number) => number.try_into().ok(),
+            Value::Unsigned(number) => number.try_into().ok(),
+            _ => None,
+        }
+    }
+
+    fn own_value(&self, objects: &mut dyn Objects, resource: u16) -> Option<Value> {
         let mut index = 0;
         while objects.get(index)?.definition().id != SERVER {
             index += 1;
@@ -669,9 +848,7 @@ impl<R: Random> Client<R> {
         let instance = self.server_instance;
         let there = object.instances().contains(&instance) && object.has(instance, resource);
         match there.then(|| object.read(instance, resource, &mut Request::new(instance, None)))? {
-            // An object may give either (see `Contents`).
-            Ok(Contents::Single(Value::Integer(number))) => number.try_into().ok(),
-            Ok(Contents::Single(Value::Unsigned(number))) => number.try_into().ok(),
+            Ok(Contents::Single(value)) => Some(value),
             _ => None,
         }
     }
@@ -685,6 +862,9 @@ impl<R: Random> Client<R> {
                 }
                 event => event,
             };
+            if self.handle_notified(&event, now) {
+                continue;
+            }
             let has_id = |id| move |pending: &mut Pending| pending.message_id == id;
             let (pending, result) = match &event {
                 blockwise::Event::Acknowledged(id) => {
@@ -715,11 +895,57 @@ impl<R: Random> Client<R> {
         }
     }
 
+    /// Takes what became of a notification. Returns whether it was one.
+    fn handle_notified(&mut self, event: &blockwise::Event, now: Duration) -> bool {
+        match *event {
+            blockwise::Event::Acknowledged(id)
+            | blockwise::Event::Rejected(id)
+            | blockwise::Event::TimedOut(id)
+                if self.observations.settled(id) =>
+            {
+                true
+            }
+            blockwise::Event::Acknowledged(id) => {
+                (self.observations).acknowledged(id, now, &mut self.events)
+            }
+            blockwise::Event::Fetched(ref token) => {
+                self.observations.fetched(token, &mut self.events);
+                true
+            }
+            blockwise::Event::Rejected(id) => {
+                let ended = self.observations.rejected(id);
+                self.events.extend(ended.map(Event::ObservationEnded));
+                ended.is_some()
+            }
+            blockwise::Event::TimedOut(id) => {
+                let ended = self.observations.timed_out(id);
+                if ended {
+                    // The observation has to end (RFC 7641, section 4.5), and a client that forgets
+                    // one has to register again (LwM2M Core 1.1, section 6.4.1).
+                    self.registration_lost(Failure::TimedOut, now);
+                }
+                ended
+            }
+            _ => false,
+        }
+    }
+
     /// Until the server has answered the Register, its requests have to be ignored (LwM2M Core
     /// 1.1, section 6.3). One that overtook the answer is sent again.
     fn handle_request(&mut self, request: Packet, objects: &mut dyn Objects, now: Duration) {
         match self.state {
             State::Registered(_) | State::Deregistering { .. } => {
+                if observe::action(&request) == Some(Action::Deregister) {
+                    let token = request.get_token();
+                    let ended = self.observations.cancel(token);
+                    self.events.extend(ended.map(Event::ObservationEnded));
+                    // Those that still wait for their first answer get it as a Read does.
+                    for Waiting { request, .. } in &mut self.waiting {
+                        if request.get_token() == token {
+                            request.clear_option(CoapOption::Observe);
+                        }
+                    }
+                }
                 self.ask(
                     request,
                     now.saturating_add(self.patience),
@@ -735,17 +961,18 @@ impl<R: Random> Client<R> {
     }
 
     /// Gives a request to the objects, and answers it if they can. It is refused when it `expires`.
-    /// `read` is what the objects said later of it, if it was given to them before.
+    /// `before` is what the objects said later of it, if it was given to them before, and whether
+    /// values may have changed since.
     fn ask(
         &mut self,
         mut request: Packet,
         expires: Duration,
-        read: Option<BTreeMap<(u16, u16), Result<Contents, Error>>>,
+        before: Option<(Answers, bool)>,
         objects: &mut dyn Objects,
         now: Duration,
     ) {
-        let acknowledged = read.is_some();
-        let read = read.unwrap_or_default();
+        let acknowledged = before.is_some();
+        let (read, told) = before.unwrap_or_default();
         let waiting = &self.waiting;
         let mut asking = Asking {
             server: self.server_instance,
@@ -757,9 +984,7 @@ impl<R: Random> Client<R> {
             },
         };
         match self.dispatcher.handle(&mut request, &mut asking, objects) {
-            Outcome::Answered(response, events) => {
-                self.conclude(&request, response, events, objects, now);
-            }
+            Outcome::Answered(reply) => self.conclude(&request, reply, told, objects, now),
             Outcome::Later(later) => {
                 if !acknowledged {
                     self.transfers.acknowledge(&request);
@@ -768,23 +993,43 @@ impl<R: Random> Client<R> {
                     request,
                     expires,
                     read,
+                    told,
                     later,
                 });
             }
         }
     }
 
-    /// Answers a request, and acts on what it did.
+    /// Answers a request, and acts on what it did. `told` is whether values may have changed since
+    /// it read them.
     fn conclude(
         &mut self,
         request: &Packet,
-        response: Packet,
-        events: Vec<Event>,
+        reply: Reply,
+        told: bool,
         objects: &mut dyn Objects,
         now: Duration,
     ) {
-        self.respond(request, response);
-        for event in events {
+        let reading = reply
+            .reading
+            .filter(|_| self.is_registered() && observe::action(request) == Some(Action::Register));
+        match reading {
+            Some(reading) => {
+                self.observe(request, reply.response, reading, told, objects, now);
+            }
+            None => drop(self.respond(request, reply.response)),
+        }
+        for event in reply.events {
+            match event {
+                Event::Written(path) | Event::Created(path) | Event::Deleted(path) => {
+                    self.changed(path);
+                }
+                // It may change what is beside it.
+                Event::Executed(Path::Resource(object, instance, _)) => {
+                    self.changed(Path::Instance(object, instance));
+                }
+                _ => {}
+            }
             let executed = match event {
                 Event::Executed(Path::Resource(SERVER, instance, resource))
                     if instance == self.server_instance =>
@@ -810,6 +1055,37 @@ impl<R: Random> Client<R> {
         }
     }
 
+    /// Answers a request that observes what it reads.
+    fn observe(
+        &mut self,
+        request: &Packet,
+        mut response: Packet,
+        reading: Reading,
+        told: bool,
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) {
+        // The attributes and defaults may be others than at the last look.
+        let (observations, context) = self.observing(objects, now);
+        let dispatcher = context.dispatcher;
+        let observer = context.transfers.observer(request);
+        let (accepted, ended) = observations.accept(&observer, &reading, dispatcher, &mut response);
+        self.events.extend(ended.map(Event::ObservationEnded));
+        if let Ok(id) = self.respond(request, response)
+            && accepted
+        {
+            let confirmable = request.header.get_type() == MessageType::Confirmable;
+            let sent = Sent::new(
+                now,
+                id.map(|id| (id, confirmable)),
+                self.transfers.is_kept(&observer),
+            );
+            let path = reading.path;
+            (self.observations).add(observer, reading, id, sent, told, &self.dispatcher);
+            self.events.push_back(Event::Observed(path));
+        }
+    }
+
     /// Ends the registration for that long.
     fn disable(&mut self, timeout: Duration, now: Duration) {
         if let State::Registered(registered) = &mut self.state {
@@ -820,13 +1096,16 @@ impl<R: Random> Client<R> {
         }
     }
 
-    fn respond(&mut self, request: &Packet, response: Packet) {
+    /// Returns the ID of the message with the response, if that has its own.
+    fn respond(&mut self, request: &Packet, response: Packet) -> Result<Option<u16>, SendError> {
         // The others are a response that is not wanted any more, or too many that wait to be
         // acknowledged. Then the server gets none, as if this one were lost.
-        if let Err(SendError::TooLarge) = self.transfers.respond(request, response) {
+        let sent = self.transfers.respond(request, response);
+        if let Err(SendError::TooLarge) = sent {
             let failed = dispatch::response(ResponseType::InternalServerError);
             let _ = self.transfers.respond(request, failed);
         }
+        sent
     }
 
     /// Takes the end of the request that was pending.
@@ -854,6 +1133,7 @@ impl<R: Random> Client<R> {
                             known: pending.registration,
                             refresh: false,
                         });
+                        self.observations.registered();
                         self.events.push_back(Event::Registered);
                     }
                     Err(failure) => self.register_failed(failure, leaving.is_some(), now),
@@ -963,6 +1243,7 @@ impl<R: Random> Client<R> {
     fn send_register(&mut self, leaving: Option<Duration>, now: Duration) {
         // Nothing is answered until the client is registered.
         self.waiting.clear();
+        self.observations.suspend();
         self.state = State::Registering { leaving };
         let sent = match self.wanted.register_request() {
             Ok(request) => self.send(request, now),
@@ -981,6 +1262,7 @@ impl<R: Random> Client<R> {
         disable: Option<Duration>,
         now: Duration,
     ) {
+        self.observations.suspend();
         let request = request(RequestType::Delete, &location);
         self.state = State::Deregistering {
             location,
@@ -1022,6 +1304,7 @@ impl<R: Random> Client<R> {
         self.transfers = new_transfers(self.params, &mut self.random);
         self.last.clear();
         self.waiting.clear();
+        self.observations.disconnected();
         self.pending = None;
     }
 

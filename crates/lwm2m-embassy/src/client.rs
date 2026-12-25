@@ -16,6 +16,7 @@ use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::Timer;
 use lwm2m_client::{Answer, Config, Error, Event, Objects, RegistrationError, Ticket};
 use lwm2m_core::{
+    path::Path,
     random::Random,
     registration::{Register, Update},
 };
@@ -34,7 +35,8 @@ const DATAGRAMS: usize = 4;
 /// It waits 15 minutes after each 5 attempts, in place of 24 hours, and goes on for ever. The
 /// server can make it hold 2 bodies of 4 KiB at a time, and it remembers the answers to the last
 /// 8 messages of the server. A Write that is larger, or has more than 32 values, is refused with
-/// 4.13 (Request Entity Too Large).
+/// 4.13 (Request Entity Too Large). The server can have 8 observations, and 4 notifications are
+/// stored for when it can be reached again.
 pub fn default_client_config() -> Config {
     let mut config = Config::default();
     config.retry.sequence_delay = Duration::from_secs(15 * 60);
@@ -46,6 +48,8 @@ pub fn default_client_config() -> Config {
     config.transfers.exchange.max_remembered = 8;
     config.max_attributes = 16;
     config.max_values = 32;
+    config.max_observations = 8;
+    config.max_stored_notifications = 4;
     config
 }
 
@@ -350,7 +354,8 @@ impl<O: Objects, R: Random> Client<O, R> {
 
     /// Does something with the objects, such as change them or look at them, and returns what that
     /// gives. If there are other instances or another lifetime afterwards, the server is told
-    /// ([`lwm2m_client::Client::objects_changed`]).
+    /// ([`lwm2m_client::Client::objects_changed`]). For values that the server may observe, call
+    /// [`values_changed`](Self::values_changed) after it.
     ///
     /// # Panics
     ///
@@ -361,6 +366,16 @@ impl<O: Objects, R: Random> Client<O, R> {
             client.objects_changed(objects, now);
             result
         })
+    }
+
+    /// Says that values at this path or below it may have changed, so that the server is notified
+    /// if it observes them ([`lwm2m_client::Client::values_changed`]).
+    ///
+    /// # Panics
+    ///
+    /// In a method of an object of this client.
+    pub fn values_changed(&self, path: Path) {
+        self.tell(|client, objects, now| client.values_changed(path, objects, now));
     }
 
     /// Answers the request that an object took this ticket for

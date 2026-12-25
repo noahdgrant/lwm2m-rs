@@ -16,6 +16,7 @@ use lwm2m_client::{
 };
 use lwm2m_core::{
     data::{Value, ValueType},
+    path::Path,
     registration::Register,
 };
 use lwm2m_tokio::{Client, Connector, DtlsConnector, PreSharedKey, UdpConnector};
@@ -147,6 +148,7 @@ async fn run(
                         temperature.celsius += (towards - temperature.celsius) / 10.0;
                     })
                     .await?;
+                client.values_changed(Path::Resource(3303, 0, 5700)).await?;
             }
         }
     }

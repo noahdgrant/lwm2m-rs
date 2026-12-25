@@ -139,7 +139,8 @@ pub struct World {
     pub server: Rc<RefCell<TestServer>>,
     /// Whether the server gets nothing.
     pub deaf: Rc<Cell<bool>>,
-    poke: Rc<Signal<NoopRawMutex, ()>>,
+    /// Has the server send what it has to.
+    pub poke: Rc<Signal<NoopRawMutex, ()>>,
     /// The time is one for all tests of the process.
     _time: MutexGuard<'static, ()>,
 }

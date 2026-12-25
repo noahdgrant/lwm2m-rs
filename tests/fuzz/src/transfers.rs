@@ -37,6 +37,7 @@ pub const TARGET: Target = Target {
         "notified",
         "large notifications arrived",
         "notifications lost",
+        "notifications fetched",
         "observations cancelled",
         "observations resumed",
     ],
@@ -554,6 +555,10 @@ impl Sim {
                 return;
             }
             Event::Acknowledged(_) => return,
+            Event::Fetched(_) => {
+                case.count("notifications fetched");
+                return;
+            }
             Event::Rejected(id) => {
                 case.count("rejected");
                 id

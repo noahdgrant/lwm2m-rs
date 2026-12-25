@@ -1,7 +1,10 @@
 use std::{fmt, future::Future, io, mem, pin::Pin, sync::Arc, time::Duration};
 
 use lwm2m_client::{Answer, Config, Error, Event, Failure, Objects, RegistrationError, Ticket};
-use lwm2m_core::registration::{Register, Update};
+use lwm2m_core::{
+    path::Path,
+    registration::{Register, Update},
+};
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
     time::Instant,
@@ -255,7 +258,8 @@ impl<O: Objects> Client<O> {
 
     /// Has the driver do something with the objects, such as change them or look at them, and
     /// returns what that gives. If there are other instances or another lifetime afterwards, the
-    /// server is told ([`lwm2m_client::Client::objects_changed`]).
+    /// server is told ([`lwm2m_client::Client::objects_changed`]). For values that the server may
+    /// observe, call [`values_changed`](Self::values_changed) after it.
     ///
     /// The driver does nothing else until `action` returns, so it should not take long. A panic in
     /// it ends the driver.
@@ -275,6 +279,28 @@ impl<O: Objects> Client<O> {
             }))
         })
         .await
+    }
+
+    /// Says that values at this path or below it may have changed, so that the server is notified
+    /// if it observes them ([`lwm2m_client::Client::values_changed`]). Call it for each change:
+    /// when nothing there is observed it costs next to nothing.
+    ///
+    /// ```no_run
+    /// use lwm2m_client::objects::{Device, Server};
+    /// use lwm2m_core::path::Path;
+    /// use lwm2m_tokio::{Client, Closed};
+    ///
+    /// # async fn example(client: Client<(Server, Device)>) -> Result<(), Closed> {
+    /// client.with_objects(|(_, device)| device.battery_level = Some(40)).await?;
+    /// client.values_changed(Path::Resource(3, 0, 9)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn values_changed(&self, path: Path) -> Result<(), Closed> {
+        let changed = move |client: &mut Machine, objects: &mut O, now| {
+            client.values_changed(path, objects, now);
+        };
+        tell(&self.commands, Command::Do(Box::new(changed))).await
     }
 
     /// Answers the request that an object took this ticket for
