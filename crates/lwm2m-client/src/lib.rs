@@ -78,7 +78,9 @@ pub use client::{
     Client, Config, Event, Failure, RegistrationError, Retry, SendValuesError, Sleep,
 };
 pub use later::{Answer, Request, Ticket};
-pub use object::{Contents, Definition, Error, Object, Objects, Operations, Resource, Values};
+pub use object::{
+    CanWrite, Contents, Definition, Error, Object, Objects, Operations, Resource, Values,
+};
 
 /// Compiles and runs the example in the README.
 #[cfg(doctest)]

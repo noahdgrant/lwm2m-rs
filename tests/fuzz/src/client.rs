@@ -3,7 +3,8 @@
 use std::{collections::BTreeMap, collections::HashMap, time::Duration};
 
 use lwm2m_client::{
-    Client, Config, Contents, Definition, Error, Event, Object, Request, Resource, Ticket, Values,
+    CanWrite, Client, Config, Contents, Definition, Error, Event, Object, Request, Resource,
+    Ticket, Values,
     objects::{Device, Server, ServerInstance},
 };
 use lwm2m_core::{
@@ -23,7 +24,7 @@ use crate::{
     Target,
     case::{Case, memory},
     data::hex,
-    generate::{FORMATS, is_multiple, value_type},
+    generate::{FORMATS, distinct, is_multiple, value_type},
     link::{self, Link, Quality, any_request, params, set, transfers_limit},
     rng::{Random, Rng},
     text::{argument_text, attribute_changes, update},
@@ -37,8 +38,10 @@ pub const TARGET: Target = Target {
         "registered",
         "updated",
         "read",
+        "read together",
         "discovered",
         "written",
+        "written together",
         "executed",
         "created",
         "deleted",
@@ -80,6 +83,9 @@ const RESOURCES: &[Resource] = &[
 
 const MAX_INSTANCES: usize = 6;
 
+/// How many instances of a resource the store takes, as each write may add some.
+const MAX_RESOURCE_INSTANCES: usize = 12;
+
 /// It does what it is asked, or not, or later.
 struct Store {
     rng: Rng,
@@ -119,6 +125,13 @@ impl Store {
             }
             _ => Ok(()),
         }
+    }
+
+    fn has_room(values: &Values) -> bool {
+        values.values().all(|contents| match contents {
+            Contents::Single(_) => true,
+            Contents::Multiple(values) => values.len() <= MAX_RESOURCE_INSTANCES,
+        })
     }
 
     /// The client promises that the values fit the definition.
@@ -186,12 +199,30 @@ impl Object for Store {
 
     fn write(&mut self, instance: u16, values: Values, request: &mut Request) -> Result<(), Error> {
         Self::check(&values);
+        if !Self::has_room(&values) {
+            return Err(Error::Unavailable);
+        }
         let done = self.decide(request);
         if matches!(done, Ok(()) | Err(Error::Later)) {
             let held = self.instances.get_mut(&instance).expect("an instance");
             held.extend(values);
         }
         done
+    }
+
+    fn can_write(&self, changes: &BTreeMap<u16, Values>, _server: u16) -> CanWrite {
+        for (instance, values) in changes {
+            assert!(self.instances.contains_key(instance), "no {instance}");
+            Self::check(values);
+        }
+        if !changes.values().all(Self::has_room) {
+            return CanWrite::No(Error::Unavailable);
+        }
+        // At times it says yes, and then refuses.
+        match changes.values().map(BTreeMap::len).sum::<usize>() % 3 {
+            0 => CanWrite::CannotTell,
+            _ => CanWrite::Yes,
+        }
     }
 
     fn replace(
@@ -250,6 +281,23 @@ impl Object for Store {
     }
 }
 
+/// The most that the values of the other objects take, as nodes.
+const OTHERS: usize = 30 * 64;
+
+/// What the values take, as nodes.
+fn size(values: &Values) -> usize {
+    let of = |value: &Value| match value {
+        Value::String(text) | Value::CoreLink(text) => 64 + text.len(),
+        Value::Opaque(bytes) => 64 + bytes.len(),
+        _ => 64,
+    };
+    let contents = values.values().map(|contents| match contents {
+        Contents::Single(value) => of(value),
+        Contents::Multiple(values) => values.values().map(of).sum(),
+    });
+    contents.sum()
+}
+
 /// What the client runs with.
 struct End {
     client: Client<Random>,
@@ -279,6 +327,8 @@ struct Sim {
     max_attribute_paths: usize,
     max_values: usize,
     max_waiting_requests: usize,
+    /// How many times the values may be in one notification, and as they are now.
+    max_reports: usize,
     /// The most memory for the values that are kept for observations.
     observations_limit: usize,
     started: usize,
@@ -308,6 +358,7 @@ fn run(case: &mut Case) {
     // Each has the values it was sent, those to send, and those that are stored.
     let copies = config.max_observations * (config.max_stored_notifications + 2);
     let observations_limit = copies * OBSERVED;
+    let max_reports = config.max_stored_notifications + 2;
     let mut parameters = Register::new("device", 300);
     if rng.percent(30) {
         parameters.version = ProtocolVersion::V1_0;
@@ -360,6 +411,7 @@ fn run(case: &mut Case) {
         max_attribute_paths,
         max_values,
         max_waiting_requests,
+        max_reports,
         started,
     };
     case.note(|| format!("{quality:?} {transfers:?} {peer_params:?} {:?}", sim.root));
@@ -404,7 +456,11 @@ impl Sim {
         case.note(|| format!("{to} receives {} at {:?}", hex(datagram), self.now));
         if to == CLIENT {
             let End { client, objects } = &mut self.end;
-            let limit = link::receive_limit(&self.params, datagram.len()) + 600 * self.max_values;
+            // It may have the client read all there is and send that, with what it has stored of it.
+            let held: usize = objects.2.instances.values().map(size).sum();
+            let reports = 2 * self.max_reports * (held + OTHERS);
+            let limit = link::receive_limit(&self.params, datagram.len());
+            let limit = limit + 600 * self.max_values + reports;
             let now = self.now;
             case.within("memory to receive", limit, || {
                 client.receive(datagram, objects, now);
@@ -573,7 +629,7 @@ impl Sim {
     fn request(&self, rng: &mut Rng) -> Packet {
         let path = self.path(rng);
         let (object, instance, _) = self.ids(rng);
-        let mut request = match rng.below(20) {
+        let mut request = match rng.below(23) {
             0..4 => {
                 let mut request = rng.request(RequestType::Get, path);
                 if rng.percent(60) {
@@ -630,9 +686,87 @@ impl Sim {
                 request.payload = rng.pick(&["0", "1", "100", "4294967295", "-1"]).into();
                 request
             }
+            19 | 20 => self.composite_read(rng),
+            21 => self.composite_write(rng),
             _ => any_request(rng),
         };
         self.to_root(&mut request);
+        request
+    }
+
+    fn composite_read(&self, rng: &mut Rng) -> Packet {
+        let format = rng.pick(&[DataFormat::SenmlCbor, DataFormat::SenmlJson]);
+        let mut paths: Vec<_> = (0..rng.below(6)).map(|_| self.path(rng)).collect();
+        if rng.percent(5) {
+            paths.push(Path::Root);
+        }
+        if rng.percent(3) {
+            // More than it takes, by chance.
+            let path = self.path(rng);
+            paths = vec![path; rng.pick(&[90, 400])];
+        }
+        let mut payload = format
+            .encode_paths(self.root.as_ref(), &paths)
+            .expect("the paths are valid");
+        if rng.percent(10) {
+            rng.mutate(&mut payload, &[]);
+        }
+        let mut request = rng.request(RequestType::Fetch, Path::Root);
+        set(
+            &mut request,
+            CoapOption::ContentFormat,
+            format.content_format(),
+        );
+        request.payload = payload;
+        if rng.percent(40) {
+            let format = rng.pick(&FORMATS).content_format();
+            set(&mut request, CoapOption::Accept, format);
+        }
+        if rng.percent(40) {
+            observe::set_action(&mut request, Action::Register);
+        }
+        request
+    }
+
+    fn composite_write(&self, rng: &mut Rng) -> Packet {
+        let format = rng.pick(&[DataFormat::SenmlCbor, DataFormat::SenmlJson]);
+        let instances: Vec<_> = self.end.objects.2.instances.keys().copied().collect();
+        let mut nodes = Vec::new();
+        for _ in 0..rng.below(5) {
+            let instance = match instances.is_empty() || rng.percent(3) {
+                true => rng.id(),
+                false => rng.pick(&instances),
+            };
+            let resource = rng.pick(&[0, 1, 2, 3, 8, 10, 15]);
+            let path = match is_multiple(resource) {
+                true => Path::ResourceInstance(STORE, instance, resource, rng.id()),
+                false => Path::Resource(STORE, instance, resource),
+            };
+            nodes.push(Node::new(path, rng.value(value_type(STORE, resource))));
+        }
+        if rng.percent(40) {
+            let path = Path::Resource(3, 0, 14);
+            nodes.push(Node::new(path, Value::String(rng.text(40))));
+        }
+        if rng.percent(10) {
+            let path = self.path(rng);
+            nodes.extend(rng.nodes(path, 2));
+        }
+        let payload = format.encode(Path::Root, self.root.as_ref(), &distinct(nodes));
+        let mut request = rng.request(RequestType::IPatch, Path::Root);
+        set(
+            &mut request,
+            CoapOption::ContentFormat,
+            format.content_format(),
+        );
+        // It fails for a number that is not finite.
+        request.payload = payload.unwrap_or_default();
+        if rng.percent(10) {
+            rng.mutate(&mut request.payload, &[]);
+        }
+        if rng.percent(3) {
+            request.payload = rng.repeated(format, Path::Object(STORE), 6000);
+        }
         request
     }
 
@@ -877,6 +1011,9 @@ impl Sim {
             if has_query && code == ResponseType::Changed {
                 case.count("attributes written");
             }
+            if request.header.code == MessageClass::Request(RequestType::IPatch) {
+                case.count("written together");
+            }
             return;
         }
         let root = self.root.as_ref().map_or("", AlternatePath::as_str);
@@ -886,7 +1023,10 @@ impl Sim {
             .map(|segment| format!("/{}", String::from_utf8_lossy(segment)))
             .collect();
         let path = path.strip_prefix(root).expect("the alternate path");
-        let path: Path = path.parse().expect("a path");
+        let path: Path = match path {
+            "" => Path::Root,
+            path => path.parse().expect("a path"),
+        };
         let format = response.get_first_option(CoapOption::ContentFormat);
         let format = format.expect("a format").iter();
         let format = format.fold(0, |number, byte| number << 8 | u16::from(*byte));
@@ -906,7 +1046,10 @@ impl Sim {
                 "{nodes:?} of {path}: {}",
                 hex(&response.payload)
             );
-            case.count("read");
+            case.count(match path {
+                Path::Root => "read together",
+                _ => "read",
+            });
         }
     }
 

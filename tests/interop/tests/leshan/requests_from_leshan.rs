@@ -412,3 +412,47 @@ async fn our_client_refuses_what_it_does_not_have_or_allow() {
         assert_eq!(answer, status, "{method} {path}");
     }
 }
+
+#[tokio::test]
+async fn leshan_reads_and_writes_at_several_paths_in_one_request() {
+    let device = Device::start().await;
+    let (text, number) = (
+        format!("/{}/0/{}", test::ID, test::STRING),
+        format!("/{}/0/{}", test::ID, test::INTEGER),
+    );
+    for (format, value) in [("SENML_JSON", 5), ("SENML_CBOR", 6)] {
+        // More than a block, each way.
+        let long = "x".repeat(3000);
+        let nodes = json!({
+            text.as_str(): single(test::STRING, "STRING", &json!(long)),
+            number.as_str(): single(test::INTEGER, "INTEGER", &json!(value.to_string())),
+            "/3/0/14": single(14, "STRING", &json!("+01:00")),
+            "/1/0/1": single(1, "INTEGER", &json!("600")),
+        });
+        let formats = format!("format={format}&pathformat={format}&nodeformat={format}");
+        let status = device.status("PUT", "/composite", &formats, Some(&nodes));
+        assert_eq!(status.await, "CHANGED(204)", "{format}");
+        let written = device.values(0).await.unwrap();
+        assert_eq!(written[&test::INTEGER], Contents::from(i64::from(value)));
+
+        let paths = format!("paths={text},{number},/3/0/14,/1/0/1,/3/0/1&{formats}");
+        let answer = device.ask("GET", "/composite", &paths, None).await;
+        assert_eq!(answer["status"], "CONTENT(205)", "{answer}");
+        let content = &answer["content"];
+        assert_eq!(content[&text]["value"], json!(long), "{content}");
+        assert_eq!(content[&number]["value"], json!(value.to_string()));
+        assert_eq!(content["/3/0/14"]["value"], "+01:00");
+        assert_eq!(content["/1/0/1"]["value"], "600");
+        // It has none.
+        assert_eq!(content["/3/0/1"], Json::Null);
+
+        // The second cannot be written.
+        let nodes = json!({
+            number.as_str(): single(test::INTEGER, "INTEGER", &json!("99")),
+            "/3/0/0": single(0, "STRING", &json!("x")),
+        });
+        let status = device.status("PUT", "/composite", &formats, Some(&nodes));
+        assert_eq!(status.await, "METHOD_NOT_ALLOWED(405)");
+        assert_eq!(device.values(0).await.unwrap(), written);
+    }
+}
