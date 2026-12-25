@@ -1951,6 +1951,20 @@ fn the_device_object_has_what_it_is_given() {
 }
 
 #[test]
+fn the_device_object_refuses_text_that_is_too_long_to_keep() {
+    let mut peer = Peer::new((Server::new(1, 300), Device::default()));
+    let (longest, too_long) = ("x".repeat(64), "y".repeat(65));
+    for uri in ["/3/0/14", "/3/0/15"] {
+        assert_eq!(peer.put(uri, TEXT, &longest), "2.04", "{uri}");
+        assert_eq!(peer.put(uri, TEXT, &too_long), "4.00", "{uri}");
+        let values = format!(r#"[{{"n":"{uri}","vs":"{too_long}"}}]"#);
+        assert_eq!(peer.post("/3/0", JSON, &values), "4.00", "{uri}");
+        assert_eq!(peer.put("/3/0", JSON, &values), "4.00", "{uri}");
+        assert_eq!(text(&peer.get(uri)), longest, "{uri}");
+    }
+}
+
+#[test]
 fn large_bodies_go_both_ways() {
     #[derive(Default)]
     struct File(Vec<u8>);
