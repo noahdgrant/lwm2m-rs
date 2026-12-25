@@ -54,13 +54,18 @@ impl ServerTransport for Pipe {
 impl Devices {
     /// Registers the device at an address as `device-<address>`.
     async fn register(&mut self, address: u8) {
+        self.register_in(false, address).await;
+    }
+
+    async fn register_in(&mut self, queue_mode: bool, address: u8) {
         let mut register = Packet::new();
         register.header.set_type(MessageType::Confirmable);
         register.header.code = MessageClass::Request(RequestType::Post);
         self.message_id += 1;
         register.header.message_id = self.message_id;
         register.add_option(CoapOption::UriPath, b"rd".to_vec());
-        let parameters = Register::new(format!("device-{address}"), 0);
+        let mut parameters = Register::new(format!("device-{address}"), 0);
+        parameters.queue_mode = queue_mode;
         parameters.write(&mut register).unwrap();
         register.payload = b"</3/0>".to_vec();
         self.received.send((address, register)).unwrap();
@@ -265,6 +270,35 @@ async fn a_dropped_future_forgets_its_request() {
     devices.answer(1, &asked, ResponseType::Content, "late");
     devices.answer(1, &next, ResponseType::Content, "");
     assert_eq!(third.await.unwrap(), Ok(vec![]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_waits_for_a_device_that_sleeps() {
+    let (server, mut devices) = start(0).await;
+    let mut events = server.events().unwrap();
+    devices.register_in(true, 1).await;
+    let registered = events.recv().await.unwrap();
+    assert!(matches!(registered, Event::Registered { .. }));
+    let asleep = events.recv().await.unwrap();
+    assert!(matches!(asleep, Event::FellAsleep(_)), "{asleep:?}");
+    let device = server.by_endpoint("device-1").await.unwrap().unwrap();
+    assert!(device.is_asleep());
+
+    let read = spawn_read(&server, "device-1", MANUFACTURER);
+    // Which is long after the usual time of a request.
+    let limited = Request::read(MODEL).with_timeout(Duration::from_secs(20 * 60 * 60));
+    let ended = server.send("device-1", limited).await;
+    assert_eq!(ended, Err(ServerError::Request(RequestError::Asleep)));
+    assert!(!read.is_finished());
+    assert!(devices.sent.try_recv().is_err());
+
+    // It registers again, as many do when they wake.
+    devices.register_in(true, 1).await;
+    let (_, asked) = devices.asked().await;
+    assert_eq!(uri(&asked), "3/0/0");
+    devices.answer(1, &asked, ResponseType::Content, "Example");
+    let expected = [Node::new(MANUFACTURER, Value::String("Example".into()))];
+    assert_eq!(read.await.unwrap().unwrap(), expected);
 }
 
 #[tokio::test(start_paused = true)]

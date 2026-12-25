@@ -40,7 +40,8 @@ impl Observe {
     }
 
     /// How long until it ends with [`RequestError::TimedOut`](crate::RequestError::TimedOut) if
-    /// there is no first answer, as [`Request::with_timeout`](crate::Request::with_timeout).
+    /// there is no first answer, as [`Request::with_timeout`](crate::Request::with_timeout) says,
+    /// also for a device that sleeps.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self

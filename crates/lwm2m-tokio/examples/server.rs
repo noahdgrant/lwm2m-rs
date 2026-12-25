@@ -84,6 +84,9 @@ where
             // In a task of its own, so that a device that is slow does not hold up the others.
             Ok(Event::Registered { id, .. }) => drop(tokio::spawn(show(server.clone(), id))),
             Ok(Event::Updated(id)) => println!("{id} updated"),
+            // Only of devices in Queue Mode.
+            Ok(Event::FellAsleep(id)) => println!("{id} sleeps: requests wait"),
+            Ok(Event::Awoke(id)) => println!("{id} is awake"),
             Ok(Event::Sent { id, nodes }) => print(&id.to_string(), nodes),
             Ok(Event::Deregistered(device)) => println!("{} deregistered", device.endpoint),
             Ok(Event::Expired(device)) => println!("{} expired", device.endpoint),

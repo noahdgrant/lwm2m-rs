@@ -873,6 +873,12 @@ impl Transfers {
         });
     }
 
+    /// Whether a request given to [`send`](Self::send) now goes out at once. Otherwise it waits for
+    /// the peer to acknowledge others, also those that [`cancel`](Self::cancel) made.
+    pub fn has_room(&self) -> bool {
+        self.exchanges.has_room()
+    }
+
     /// Ends the observation made with this token as [`forget`](Self::forget) does, and tells the
     /// peer now, with a request that no event is about (RFC 7641, section 3.6). When there is no
     /// room for it, or the peer never gets it, the peer learns it from its next notification.
@@ -910,9 +916,11 @@ impl Transfers {
         }
     }
 
-    /// Takes a datagram from the peer.
-    pub fn receive(&mut self, datagram: &[u8], now: Duration) {
-        self.receive_limited(datagram, now, |_| usize::MAX);
+    /// Takes a datagram from the peer. Gives whether it acknowledges, rejects or answers a request
+    /// that was sent, or a block of one, as
+    /// [`Exchanges::receive`](crate::exchange::Exchanges::receive) does.
+    pub fn receive(&mut self, datagram: &[u8], now: Duration) -> bool {
+        self.receive_limited(datagram, now, |_| usize::MAX)
     }
 
     /// Takes a datagram from the peer, as [`receive`](Self::receive) does. `limit` gives how large
@@ -923,11 +931,12 @@ impl Transfers {
         datagram: &[u8],
         now: Duration,
         limit: impl Fn(&Packet) -> usize,
-    ) {
+    ) -> bool {
         self.drop_idle(now);
-        self.exchanges.receive(datagram, now);
+        let answers = self.exchanges.receive(datagram, now);
         self.take_events(now, &limit);
         self.send_due();
+        answers
     }
 
     /// Sends again what was not acknowledged in time, or gives up on it, and ends the

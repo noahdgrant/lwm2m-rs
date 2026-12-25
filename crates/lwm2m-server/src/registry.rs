@@ -94,6 +94,17 @@ pub struct Registration<A> {
     /// When the registration ends if no Update comes, with
     /// [`Config::grace`](crate::Config::grace) in it. `None` when it does not end by itself.
     pub expires_at: Option<Duration>,
+    /// When a device in Queue Mode goes to sleep if it is not heard before. `None` when it sleeps,
+    /// or is not in Queue Mode: [`is_asleep`](Self::is_asleep) says which.
+    pub awake_until: Option<Duration>,
+}
+
+impl<A> Registration<A> {
+    /// Whether the device is in Queue Mode and may not be reached until it is heard again: see
+    /// [Queue Mode](crate::Server#queue-mode).
+    pub fn is_asleep(&self) -> bool {
+        self.parameters.queue_mode && self.awake_until.is_none()
+    }
 }
 
 /// The registrations, and the ways to find them.
@@ -101,6 +112,8 @@ pub(crate) struct Registry<A> {
     by_id: BTreeMap<RegistrationId, Registration<A>>,
     by_endpoint: BTreeMap<String, RegistrationId>,
     by_expiry: BTreeSet<(Duration, RegistrationId)>,
+    /// Those with a [`Registration::awake_until`].
+    awake: BTreeSet<(Duration, RegistrationId)>,
 }
 
 impl<A> Registry<A> {
@@ -109,6 +122,7 @@ impl<A> Registry<A> {
             by_id: BTreeMap::new(),
             by_endpoint: BTreeMap::new(),
             by_expiry: BTreeSet::new(),
+            awake: BTreeSet::new(),
         }
     }
 
@@ -139,6 +153,8 @@ impl<A> Registry<A> {
         self.by_endpoint.insert(registration.endpoint.clone(), id);
         self.by_expiry
             .extend(registration.expires_at.map(|at| (at, id)));
+        self.awake
+            .extend(registration.awake_until.map(|at| (at, id)));
         self.by_id.insert(id, registration);
     }
 
@@ -148,7 +164,25 @@ impl<A> Registry<A> {
         if let Some(at) = registration.expires_at {
             self.by_expiry.remove(&(at, *id));
         }
+        if let Some(at) = registration.awake_until {
+            self.awake.remove(&(at, *id));
+        }
         Some(registration)
+    }
+
+    pub fn set_awake_until(&mut self, id: &RegistrationId, until: Option<Duration>) {
+        if let Some(registration) = self.by_id.get_mut(id) {
+            if let Some(at) = registration.awake_until {
+                self.awake.remove(&(at, *id));
+            }
+            self.awake.extend(until.map(|at| (at, *id)));
+            registration.awake_until = until;
+        }
+    }
+
+    /// The device that goes to sleep first, and when.
+    pub fn next_asleep(&self) -> Option<(Duration, RegistrationId)> {
+        self.awake.first().copied()
     }
 
     pub fn next_expiry(&self) -> Option<Duration> {

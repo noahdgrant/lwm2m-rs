@@ -4,9 +4,7 @@ use alloc::{
 };
 use core::time::Duration;
 
-use lwm2m_core::coap::Packet;
-
-use crate::{RegistrationId, request::Expected};
+use crate::{RegistrationId, Request, request::Expected};
 
 /// What the server calls a request to a device. No other request to any device of the server has
 /// it.
@@ -16,8 +14,11 @@ pub struct RequestId(u64);
 /// A request that has not ended.
 pub(crate) struct Pending {
     pub device: RegistrationId,
-    /// When to give up on it.
-    pub expires: Duration,
+    /// When to give up on it. `None` while it waits for a device that sleeps with no limit.
+    pub expires: Option<Duration>,
+    /// Whether it has a limit also while the device sleeps.
+    pub limited: bool,
+    pub token: Vec<u8>,
     pub expected: Expected,
     /// Whether it is the request that makes an observation.
     pub observes: bool,
@@ -25,14 +26,15 @@ pub(crate) struct Pending {
 }
 
 pub(crate) enum Stage {
-    /// It waits for those before it.
-    Waiting(Packet),
+    /// It waits for those before it, or for the device to wake.
+    Waiting(Request),
     /// It was given to the message layer of the peer that has the device's address.
     Sent {
         message_id: u16,
-        token: Vec<u8>,
         /// Whether the device has it, and only its answer is still to come.
         acknowledged: bool,
+        /// When a message with its token was last sent, once one was.
+        last_sent: Option<Duration>,
     },
 }
 
@@ -50,7 +52,7 @@ impl Requests {
     pub fn add(&mut self, pending: Pending) -> RequestId {
         let id = RequestId(self.next);
         self.next += 1;
-        self.by_expiry.insert((pending.expires, id));
+        self.by_expiry.extend(pending.expires.map(|at| (at, id)));
         self.by_device.entry(pending.device).or_default().insert(id);
         self.all.insert(id, pending);
         id
@@ -58,7 +60,9 @@ impl Requests {
 
     pub fn remove(&mut self, id: RequestId) -> Option<Pending> {
         let pending = self.all.remove(&id)?;
-        self.by_expiry.remove(&(pending.expires, id));
+        if let Some(at) = pending.expires {
+            self.by_expiry.remove(&(at, id));
+        }
         if let Some(ids) = self.by_device.get_mut(&pending.device) {
             ids.remove(&id);
             if ids.is_empty() {
@@ -86,29 +90,88 @@ impl Requests {
         ids.filter_map(|id| Some((*id, self.all.get(id)?)))
     }
 
+    /// Sets when those of a device end that wait and have no limit while it sleeps.
+    pub fn set_expiry(&mut self, device: &RegistrationId, expires: Option<Duration>) {
+        for id in self.by_device.get(device).into_iter().flatten() {
+            let Some(pending) = self.all.get_mut(id) else {
+                continue;
+            };
+            if pending.limited || !matches!(pending.stage, Stage::Waiting(_)) {
+                continue;
+            }
+            if let Some(at) = pending.expires {
+                self.by_expiry.remove(&(at, *id));
+            }
+            self.by_expiry.extend(expires.map(|at| (at, *id)));
+            pending.expires = expires;
+        }
+    }
+
+    /// Gives those of a device that wait, and make no observation, to its next registration.
+    pub fn hand_over(&mut self, from: &RegistrationId, to: RegistrationId) {
+        let waits =
+            |pending: &Pending| matches!(pending.stage, Stage::Waiting(_)) && !pending.observes;
+        let of_device = self.of(from).filter(|(_, pending)| waits(pending));
+        let ids: BTreeSet<_> = of_device.map(|(id, _)| id).collect();
+        for id in &ids {
+            if let Some(pending) = self.all.get_mut(id) {
+                pending.device = to;
+            }
+        }
+        if let Some(left) = self.by_device.get_mut(from) {
+            left.retain(|id| !ids.contains(id));
+            if left.is_empty() {
+                self.by_device.remove(from);
+            }
+        }
+        if !ids.is_empty() {
+            self.by_device.insert(to, ids);
+        }
+    }
+
+    /// Notes that a datagram went to a device, which may be one of the transmissions of a request.
+    pub fn note_sent(&mut self, device: &RegistrationId, datagram: &[u8], now: Duration) {
+        let Some((&[first, code, ..], rest)) = datagram.split_first_chunk::<4>() else {
+            return;
+        };
+        // RFC 7252, section 3.
+        let token = rest.get(..usize::from(first & 0xF)).unwrap_or_default();
+        if (1..32).contains(&code)
+            && let Some(id) = self.by_token(device, token)
+            && let Some(pending) = self.all.get_mut(&id)
+            && let Stage::Sent { last_sent, .. } = &mut pending.stage
+        {
+            *last_sent = Some(now);
+        }
+    }
+
+    pub fn last_sent(&self, id: RequestId) -> Option<Duration> {
+        match self.all.get(&id)?.stage {
+            Stage::Sent { last_sent, .. } => last_sent,
+            Stage::Waiting(_) => None,
+        }
+    }
+
     /// The one of a device that was sent with this token.
     pub fn by_token(&self, device: &RegistrationId, sent: &[u8]) -> Option<RequestId> {
-        self.sent(device, |_, token| token == sent)
+        let sent = self.sent(device).find(|(_, _, token)| *token == sent);
+        sent.map(|(id, ..)| id)
     }
 
     /// The one of a device that was sent with this message ID.
     pub fn by_message(&self, device: &RegistrationId, sent: u16) -> Option<RequestId> {
-        self.sent(device, |message_id, _| message_id == sent)
+        let sent = self
+            .sent(device)
+            .find(|(_, message_id, _)| *message_id == sent);
+        sent.map(|(id, ..)| id)
     }
 
-    fn sent(
-        &self,
-        device: &RegistrationId,
-        wanted: impl Fn(u16, &[u8]) -> bool,
-    ) -> Option<RequestId> {
+    fn sent(&self, device: &RegistrationId) -> impl Iterator<Item = (RequestId, u16, &[u8])> {
         self.of(device)
-            .find(|(_, pending)| match &pending.stage {
-                Stage::Sent {
-                    message_id, token, ..
-                } => wanted(*message_id, token),
-                Stage::Waiting(_) => false,
+            .filter_map(|(id, pending)| match pending.stage {
+                Stage::Sent { message_id, .. } => Some((id, message_id, &pending.token[..])),
+                Stage::Waiting(_) => None,
             })
-            .map(|(id, _)| id)
     }
 
     /// The next to send to a device where at most `limit` may be unacknowledged.

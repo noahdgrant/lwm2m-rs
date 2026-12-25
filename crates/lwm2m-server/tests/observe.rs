@@ -583,6 +583,32 @@ fn a_last_notification_whose_first_block_is_no_use_ends_the_observation() {
 }
 
 #[test]
+fn the_rest_of_an_only_answer_is_not_asked_for_once_the_application_stops() {
+    let (mut server, mut device, id) = registered(Config::default());
+    let observation = server.observe(&id, &PACKAGE.into(), START).unwrap();
+    let request = device.asked(&mut server, START);
+    // It has no Observe option, so the device does not observe.
+    let mut answer = first_block(content(42, ""));
+    answer.header.set_type(MessageType::Acknowledgement);
+    answer.header.message_id = request.header.message_id;
+    answer.set_token(request.get_token().to_vec());
+    server.receive(1, &answer.to_bytes().unwrap(), START);
+    let (_, next) = server.poll_transmit(START).unwrap();
+    let next = Packet::from_bytes(&next).unwrap();
+    assert_eq!(next.get_first_option(CoapOption::Block2).unwrap(), &[0x16]);
+
+    // The device does not answer that, so it would be sent again.
+    server.stop_observing(observation);
+    while let Some(at) = server
+        .poll_timeout()
+        .filter(|at| *at < START + seconds(300))
+    {
+        server.handle_timeout(at);
+        assert_eq!(server.poll_transmit(at), None);
+    }
+}
+
+#[test]
 fn a_last_notification_is_lost_when_another_gets_the_address() {
     let (mut server, mut device, _, _, request) = package_observed();
     let last = first_block(content(42, ""));

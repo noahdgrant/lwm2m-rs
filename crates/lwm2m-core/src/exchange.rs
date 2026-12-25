@@ -427,14 +427,16 @@ impl Exchanges {
         self.in_flight.retain(|sent| other(&sent.message));
     }
 
-    /// Takes a datagram from the peer.
-    pub fn receive(&mut self, datagram: &[u8], now: Duration) {
+    /// Takes a datagram from the peer. Gives whether it acknowledges, rejects or answers a request
+    /// that was sent and has not ended, so that it is from the one the request went to. A
+    /// notification does not.
+    pub fn receive(&mut self, datagram: &[u8], now: Duration) -> bool {
         let Some(&[first, _, id_high, id_low]) = datagram.first_chunk() else {
-            return;
+            return false;
         };
         // An unknown version is ignored (RFC 7252, section 3).
         if first >> 6 != 1 {
-            return;
+            return false;
         }
         let id = u16::from_be_bytes([id_high, id_low]);
         // Before the message is parsed, which allocates several times for each option.
@@ -446,7 +448,7 @@ impl Exchanges {
             if (first >> 4) & 0b11 == 0 {
                 self.reset(id);
             }
-            return;
+            return false;
         };
         match packet.header.get_type() {
             MessageType::Acknowledgement => self.receive_acknowledgement(packet),
@@ -456,7 +458,9 @@ impl Exchanges {
                 {
                     self.stop_waiting_for(request.as_deref());
                     self.events.push_back(Event::Rejected(id));
+                    return request.is_some();
                 }
+                false
             }
             MessageType::Confirmable => self.receive_message(packet, true, now),
             MessageType::NonConfirmable => self.receive_message(packet, false, now),
@@ -493,6 +497,12 @@ impl Exchanges {
                 self.events.push_back(Event::TimedOut(id));
             }
         }
+    }
+
+    /// Whether a message given to [`send`](Self::send) now goes out at once. Otherwise it waits for
+    /// the peer to acknowledge others (RFC 7252, section 4.7).
+    pub fn has_room(&self) -> bool {
+        self.waiting.len() + self.in_flight.len() < self.params.nstart.max(1)
     }
 
     /// When to call [`handle_timeout`](Self::handle_timeout), if nothing happens before.
@@ -537,12 +547,14 @@ impl Exchanges {
         }
     }
 
-    fn receive_acknowledgement(&mut self, packet: Packet) {
+    /// Gives whether it is of a request.
+    fn receive_acknowledgement(&mut self, packet: Packet) -> bool {
         let id = packet.header.message_id;
         match Kind::of(&packet) {
             Kind::Empty => {
-                if self.take_in_flight(id).is_some() {
+                if let Some(sent) = self.take_in_flight(id) {
                     self.events.push_back(Event::Acknowledged(id));
+                    return sent.request.is_some();
                 }
             }
             Kind::Response => {
@@ -553,6 +565,7 @@ impl Exchanges {
                         self.take_in_flight(id);
                         self.stop_waiting_for(Some(packet.get_token()));
                         self.events.push_back(Event::Response(packet));
+                        return true;
                     }
                     // What acknowledges a response is taken as empty (section 5.2.2).
                     Some(None) => {
@@ -564,10 +577,11 @@ impl Exchanges {
             }
             Kind::Request | Kind::Reserved => {}
         }
+        false
     }
 
-    /// Takes a confirmable or a non-confirmable message.
-    fn receive_message(&mut self, packet: Packet, confirmable: bool, now: Duration) {
+    /// Takes a confirmable or a non-confirmable message. Gives whether it answers a request.
+    fn receive_message(&mut self, packet: Packet, confirmable: bool, now: Duration) -> bool {
         let id = packet.header.message_id;
         self.received.retain(|received| received.expires > now);
         if let Some(repeated) = self.received.iter().find(|received| received.id == id) {
@@ -575,7 +589,7 @@ impl Exchanges {
             if confirmable && let Some(reply) = &repeated.reply {
                 self.ready.push_back(reply.clone());
             }
-            return;
+            return false;
         }
         match Kind::of(&packet) {
             Kind::Request => {
@@ -595,6 +609,7 @@ impl Exchanges {
                 } else {
                     Event::Notification(packet)
                 });
+                return answers;
             }
             // An empty one is a ping, which a reset answers (section 1.2).
             Kind::Response | Kind::Empty | Kind::Reserved => {
@@ -605,6 +620,7 @@ impl Exchanges {
                 }
             }
         }
+        false
     }
 
     /// Whether a response with this token is wanted.
@@ -866,13 +882,18 @@ mod tests {
     #[test]
     fn one_confirmable_message_is_in_flight_at_a_time() {
         let mut exchanges = exchanges();
+        assert!(exchanges.has_room());
         let first = exchanges.send(request(b"a")).unwrap();
+        assert!(!exchanges.has_room());
         let second = exchanges.send(request(b"b")).unwrap();
         assert_ne!(first, second);
         assert_eq!(sent(&mut exchanges, START).len(), 1);
         exchanges.receive(&header(ACK, first), START);
         assert_eq!(events(&mut exchanges), [Event::Acknowledged(first)]);
+        assert!(!exchanges.has_room());
         assert_eq!(sent(&mut exchanges, START).len(), 1);
+        exchanges.receive(&header(ACK, second), START);
+        assert!(exchanges.has_room());
     }
 
     #[test]
