@@ -540,10 +540,10 @@ impl<R: Random> Client<R> {
             State::Registering { leaving } => {
                 let leaving = *leaving;
                 match expect(ResponseType::Created).and_then(location) {
-                    Ok(location) if let Some(until) = leaving => {
-                        self.send_deregister(location, until, now);
-                    }
                     Ok(location) => {
+                        if let Some(until) = leaving {
+                            return self.send_deregister(location, until, now);
+                        }
                         self.state = State::Registered(Registered {
                             location,
                             due: due(&pending, self.patience, now),

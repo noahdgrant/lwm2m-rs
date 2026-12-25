@@ -121,7 +121,12 @@ impl Connection for UdpConnection {
     }
 
     async fn send(&mut self, datagram: &[u8]) -> io::Result<()> {
-        self.socket.send(datagram).await.map(drop)
+        // An error may be of an ICMP message about the datagram before. The system reports it in place
+        // of sending this one, and only once.
+        if self.socket.send(datagram).await.is_err() {
+            self.socket.send(datagram).await?;
+        }
+        Ok(())
     }
 }
 
@@ -364,6 +369,20 @@ mod tests {
             Poll::Ready(errors.pop().map_or(Ok(()), |error| Err(error.into())))
         });
         assert!(result.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_datagram_is_sent_although_the_one_before_was_refused() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        drop(server);
+        let mut connection = connect(address).await.unwrap();
+        connection.send(b"refused").await.unwrap();
+        let server = UdpSocket::bind(address).await.unwrap();
+        connection.send(b"taken").await.unwrap();
+        let mut buffer = [0; 16];
+        let length = server.recv(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..length], b"taken");
     }
 
     #[tokio::test(start_paused = true)]
