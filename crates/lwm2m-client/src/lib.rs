@@ -10,4 +10,4 @@ extern crate alloc;
 
 mod client;
 
-pub use client::{Client, Config, Event, Failure, RegistrationError, Retry};
+pub use client::{Client, Config, Event, Failure, RegistrationError, Request, Retry};
