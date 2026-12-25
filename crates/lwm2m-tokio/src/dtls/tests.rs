@@ -593,7 +593,7 @@ fn the_key_exchange_can_come_in_fragments() {
                 }
                 fragmented = true;
                 let first = records(&datagram).next().unwrap().fragment;
-                sent.extend(in_fragments(first, 4));
+                sent.extend(in_fragments(first, 5));
                 sent.push(datagram[13 + first.len()..].to_vec());
             }
             if reversed {
@@ -642,21 +642,61 @@ fn in_fragments(message: &[u8], count: usize) -> Vec<Vec<u8>> {
 }
 
 #[test]
-fn a_large_record_has_to_come_alone() {
+fn a_session_takes_what_is_not_encrypted_only_before_the_first_data() {
     let now = Instant::now();
     let mut server = server(DtlsConfig::default(), now);
     let mut device = Device::new("192.0.2.1:7", "device", now);
-    connect(&mut server, &mut device, now);
-    let mut received = |sizes: [usize; 2]| {
-        for size in sizes {
-            device.send(&vec![1; size], now);
-        }
-        let joined = device.take_sent().concat();
-        server.receive(device.address, &joined, now);
-        std::iter::from_fn(|| server.poll_received()).count()
+    exchange(&mut server, &mut device, now);
+    assert!(device.connected);
+    let plain = [20, 254, 253, 0, 0, 0, 0, 0, 0, 0, 9, 0, 1, 1];
+    let mut taken = |size: usize, plain: &[u8]| {
+        device.send(&vec![1; size], now);
+        let datagram = [&device.take_sent().concat(), plain].concat();
+        server.receive(device.address, &datagram, now);
+        server.poll_received().is_some()
     };
-    assert_eq!(received([500, 1000]), 2);
-    assert_eq!(received([500, 2000]), 0);
+    // What is large has to wait until then.
+    assert!(!taken(2048, &[]));
+    assert!(taken(100, &plain));
+    // It is not only the first record that counts.
+    assert!(!taken(100, &plain));
+    assert!(taken(100, &[]));
+    assert!(taken(MAX_PLAINTEXT, &[]));
+}
+
+#[test]
+fn a_client_that_restarts_connects_again_from_the_same_address() {
+    // Its last flight in one datagram, and in one for each record: then the server has to find out
+    // whether what is encrypted is of the session or of the handshake.
+    for split in [false, true] {
+        let now = Instant::now();
+        let mut server = server(DtlsConfig::default(), now);
+        let mut device = Device::new("192.0.2.1:7", "device", now);
+        let before = connect(&mut server, &mut device, now);
+        let mut device = Device::new("192.0.2.1:7", "device", now);
+        while !device.connected {
+            let sent = device.take_sent();
+            assert!(!sent.is_empty());
+            for datagram in sent {
+                let mut rest = &datagram[..];
+                while let Some(first) = records(rest).next() {
+                    let length = if split {
+                        13 + first.fragment.len()
+                    } else {
+                        rest.len()
+                    };
+                    server.receive(device.address, &rest[..length], now);
+                    rest = &rest[length..];
+                }
+            }
+            for (_, datagram) in take_sent(&mut server) {
+                device.receive(&datagram, now);
+            }
+        }
+        let after = connect(&mut server, &mut device, now);
+        assert_ne!(before, after);
+        assert!(works(&mut server, &mut device, &after, now));
+    }
 }
 
 #[test]

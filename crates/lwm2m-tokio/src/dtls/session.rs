@@ -23,8 +23,8 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const RETRANSMISSIONS: usize = 5;
 
 /// How many datagrams of a handshake are kept until those before them arrive. A message in more
-/// fragments than this never gets through, and each one kept can cost 20 kB.
-const MAX_QUEUED: usize = 4;
+/// fragments than this never gets through, and each one kept can cost 15 kB.
+const MAX_QUEUED: usize = 5;
 
 /// The part of the configuration that a client and a server share.
 ///

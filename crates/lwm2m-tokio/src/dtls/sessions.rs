@@ -24,9 +24,14 @@ use crate::UdpPeer;
 const MAX_HANDSHAKE_DATAGRAM: usize = 2048;
 
 /// How many records a datagram may have during a handshake. The library takes 5 kB for each, however
-/// small it is. The most a client has to send at once are three: a ClientKeyExchange, a
-/// ChangeCipherSpec and a Finished.
-const MAX_HANDSHAKE_RECORDS: usize = 4;
+/// small it is. A client never has more to send at once than a ClientKeyExchange, a ChangeCipherSpec
+/// and a Finished.
+const MAX_HANDSHAKE_RECORDS: usize = 3;
+
+/// How many bytes a client may send in all for one handshake. The library keeps the buffers it
+/// copies records to, and each stays as large as it ever was. With the longest identity a client
+/// needs 1.5 kB, and it repeats that 5 times at most.
+const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 
 /// How many HelloVerifyRequests a client may have been sent before the ClientHello that has a
 /// cookie. It gets another when the cookie was too old, or lost with a server that restarted.
@@ -61,6 +66,8 @@ struct Handshake {
     /// Whose key the client says it has.
     identity: Option<Arc<[u8]>>,
     session: Session,
+    /// How much the client has sent.
+    bytes: usize,
     /// When it has something to do. It is in [`Sessions::timers`].
     timer: Instant,
 }
@@ -69,6 +76,9 @@ struct Established {
     peer: DtlsPeer,
     random: [u8; 32],
     session: Session,
+    /// Whether the client has sent any data. It then has the end of the handshake, and nothing left
+    /// to send that is not encrypted.
+    heard: bool,
     /// When it ends unless the client sends something. It is in [`Sessions::timers`].
     ends_at: Option<Instant>,
 }
@@ -256,6 +266,7 @@ impl Sessions {
             random: hello.random,
             identity: None,
             session,
+            bytes: 0,
             timer,
         };
         self.handshakes.insert(from, handshake);
@@ -269,6 +280,10 @@ impl Sessions {
             return;
         }
         if let Some(handshake) = self.handshakes.get_mut(&from) {
+            handshake.bytes += datagram.len();
+            if handshake.bytes > MAX_HANDSHAKE_BYTES {
+                return;
+            }
             let result = handshake.session.receive(datagram, now);
             if let Some(identity) = self.keys.take_found() {
                 handshake.identity = Some(identity);
@@ -368,6 +383,7 @@ impl Sessions {
             peer,
             random: handshake.random,
             session: handshake.session,
+            heard: false,
             ends_at,
         };
         self.sessions.insert(number, established);
@@ -384,10 +400,16 @@ impl Sessions {
         let Some(established) = self.sessions.get_mut(&number) else {
             return;
         };
-        // The library keeps the buffers it copies records to, also of those that are forged. So a
-        // large record has to come alone, or each of its buffers could be made that large.
-        if datagram.len() > MAX_DATAGRAM
-            || datagram.len() > MAX_HANDSHAKE_DATAGRAM && records(datagram).count() > 1
+        // The library keeps the buffers it copies records to, as large as they ever were, and what is
+        // not encrypted makes it use several, whoever sent it. What is encrypted and forged only
+        // uses one. So the two kinds are not taken together, or all could be made large.
+        let limit = if established.heard {
+            MAX_DATAGRAM
+        } else {
+            MAX_HANDSHAKE_DATAGRAM
+        };
+        if datagram.len() > limit
+            || established.heard && records(datagram).any(|record| record.epoch == 0)
         {
             return;
         }
@@ -411,6 +433,7 @@ impl Sessions {
         if received.is_empty() {
             return;
         }
+        established.heard = true;
         let timer = Timer::Session(number);
         if let Some(at) = established.ends_at {
             self.timers.remove(&(at, timer));
