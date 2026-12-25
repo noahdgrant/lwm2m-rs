@@ -155,7 +155,10 @@ impl Request {
 
     /// How long until it ends with [`RequestError::TimedOut`] if there is no answer, in place of
     /// [`Config::request_timeout`](crate::Config::request_timeout). It counts from when the
-    /// request is given to the server, so it has the time the request waits for others in it.
+    /// request is given to the server, so it has the time the request waits for others in it, and
+    /// for a device that sleeps. If the device sleeps all that time, the end is
+    /// [`RequestError::Asleep`]. For a device that wakes once a day, give more than a day or leave
+    /// it out: see [Queue Mode](crate::Server#queue-mode).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -451,6 +454,9 @@ pub enum RequestError {
     Send(SendError),
     /// There was no answer in time. The device may have acted on the request, or may still.
     TimedOut,
+    /// The device is in Queue Mode and slept until the time of the request was over. It was not
+    /// sent.
+    Asleep,
     /// The device has no use for the message: it answered with a Reset.
     Rejected,
     /// The request, or its answer, is too large for one message, and its parts could not be
@@ -519,6 +525,7 @@ impl fmt::Display for RequestError {
             Self::Attributes(error) => error.fmt(f),
             Self::NoAttributes => f.write_str("there are no attributes to write"),
             Self::Send(error) => error.fmt(f),
+            Self::Asleep => f.write_str("the device slept, and the request was not sent"),
             Self::TimedOut => f.write_str("the device did not answer in time"),
             Self::Rejected => f.write_str("the device rejected the message"),
             Self::Transfer(_) => f.write_str("the transfer of a large body failed"),

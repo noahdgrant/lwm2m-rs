@@ -873,6 +873,12 @@ impl Transfers {
         });
     }
 
+    /// Whether a request given to [`send`](Self::send) now goes out at once. Otherwise it waits for
+    /// the peer to acknowledge others, also those that [`cancel`](Self::cancel) made.
+    pub fn has_room(&self) -> bool {
+        self.exchanges.has_room()
+    }
+
     /// Ends the observation made with this token as [`forget`](Self::forget) does, and tells the
     /// peer now, with a request that no event is about (RFC 7641, section 3.6). When there is no
     /// room for it, or the peer never gets it, the peer learns it from its next notification.

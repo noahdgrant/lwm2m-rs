@@ -257,9 +257,27 @@ impl<A: Clone + Ord> Server<A> {
     /// Sends a request to a device, and waits for its answer. The other methods for one operation
     /// each do this with what [`Request`] has for it.
     ///
-    /// The device is its endpoint name or the ID of its registration. It always ends, after
+    /// The device is its endpoint name or the ID of its registration. It ends after
     /// [`Config::request_timeout`] or [`Request::with_timeout`] at the latest once the driver has
     /// the request.
+    ///
+    /// But a device in Queue Mode may sleep. Then a request that has no time of its own waits until
+    /// the device wakes, or its registration ends, as [Queue
+    /// Mode](lwm2m_server::Server#queue-mode) says. Do not wait for it where other work has to go
+    /// on, or give it a time, which is all it has:
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use lwm2m_core::path::Path;
+    /// # use lwm2m_server::{Answer, Request};
+    /// # use lwm2m_tokio::{Server, ServerError};
+    /// # async fn read(server: Server) -> Result<Answer, ServerError> {
+    /// // For a device that wakes once a day.
+    /// let two_days = Duration::from_secs(2 * 24 * 60 * 60);
+    /// let battery = Request::read(Path::Resource(3, 0, 9)).with_timeout(two_days);
+    /// server.send("my-device", battery).await
+    /// # }
+    /// ```
     ///
     /// Dropping the future forgets the request. If it was sent the device may have acted on it,
     /// or may still.

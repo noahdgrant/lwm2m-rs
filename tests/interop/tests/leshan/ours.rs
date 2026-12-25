@@ -14,9 +14,18 @@ pub const NAME: &str = "my-device";
 
 /// Our server, which ends a registration as soon as its lifetime does.
 pub async fn our_server(host: &str) -> (Server, Receiver<Event<UdpPeer>>) {
+    our_server_that_waits(host, Config::default().awake_time).await
+}
+
+/// The same, which takes a device in Queue Mode to sleep after `awake_time`.
+pub async fn our_server_that_waits(
+    host: &str,
+    awake_time: Duration,
+) -> (Server, Receiver<Event<UdpPeer>>) {
     let transport = UdpServer::bind(format!("{host}:5683")).await.unwrap();
     let mut config = Config::default();
     config.grace = Duration::ZERO;
+    config.awake_time = awake_time;
     let (server, driver) = Server::new(transport, config);
     let driver = driver.with_model(test_object::or_well_known);
     let events = server.events().unwrap();

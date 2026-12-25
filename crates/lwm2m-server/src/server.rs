@@ -81,11 +81,17 @@ pub struct Config {
     /// How large the list of objects of one registration may be, in bytes as it is sent. A larger
     /// one is answered 4.13. Each of the other parameters is at most 255 bytes.
     pub max_objects_size: usize,
-    /// How long a request may take, unless [`Request::with_timeout`] says.
+    /// How long a request may take, unless [`Request::with_timeout`] says. The time that a device
+    /// in Queue Mode sleeps does not count: see [Queue Mode](Server#queue-mode).
     pub request_timeout: Duration,
-    /// How many requests to one device may be under way or wait. Past it, one more is
-    /// [`RequestError::TooManyRequests`].
+    /// How many requests to one device may be under way or wait, also for it to wake. Past it, one
+    /// more is [`RequestError::TooManyRequests`].
     pub max_requests: usize,
+    /// How long a device in Queue Mode is awake after each message that came from it. It has to be
+    /// at most what the devices do. [`Default`] has what is recommended to them:
+    /// [`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait) (LwM2M Transport
+    /// 1.1, section 6.5).
+    pub awake_time: Duration,
     /// How many observations of one device there may be. Past it, one more is
     /// [`RequestError::TooManyObservations`].
     pub max_observations: usize,
@@ -107,7 +113,8 @@ impl Default for Config {
     /// received in blocks from each address, answers of 64 KiB, 64 requests to a device, and 2
     /// minutes for each, 64 observations of a device, 100,000 of all, and 10,000 values in an
     /// answer, which holds 1,000 object instances with 10 resources each. The grace is 93
-    /// seconds, which is how long the transmissions of an Update can take
+    /// seconds, which is how long the transmissions of an Update can take, and so is the time a
+    /// device in Queue Mode is awake
     /// ([`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait)).
     fn default() -> Self {
         let transfers = blockwise::Params {
@@ -122,6 +129,7 @@ impl Default for Config {
             max_objects_size: 4096,
             request_timeout: Duration::from_secs(120),
             max_requests: 64,
+            awake_time: transfers.exchange.max_transmit_wait(),
             max_observations: 64,
             max_all_observations: 100_000,
             max_values: 10_000,
@@ -155,6 +163,12 @@ pub enum Event<A> {
     Deregistered(Registration<A>),
     /// The lifetime of a registration ended with no Update.
     Expired(Registration<A>),
+    /// A device in Queue Mode that slept was heard, and is sent the requests that waited. One that
+    /// registers is awake too, and there is no such event for it.
+    Awoke(RegistrationId),
+    /// A device in Queue Mode was not heard for [`Config::awake_time`], or did not acknowledge a
+    /// request. Requests to it wait from now on.
+    FellAsleep(RegistrationId),
     /// A request to a device has ended. Each that [`Server::send`] accepts ends once, unless
     /// [`Server::cancel`] is called for it.
     Answered {
@@ -305,6 +319,33 @@ struct Move<A> {
 /// Update, also from another address. But a notification that comes from an address before the
 /// Update does is ignored: a response counts only from where the request went (RFC 7252, section
 /// 5.3.2). The device sends a confirmable one again.
+///
+/// # Queue Mode
+///
+/// A device that registers in Queue Mode is not always there (LwM2M Transport 1.1, section 6.5).
+/// The server takes it to be awake for [`Config::awake_time`] after each message that comes from
+/// it: a Register, an Update, a Send, a notification or an answer. After that it sleeps, which
+/// [`Registration::is_asleep`] and [`Event::FellAsleep`] say.
+///
+/// Requests to a device that sleeps wait, as do the requests to observe it and those to stop. They
+/// are sent once it is heard, in the order they were made, and [`Event::Awoke`] says so. How long
+/// one may wait is up to its time:
+///
+/// - With [`Request::with_timeout`] that is all the time it has, asleep or not. It ends with
+///   [`RequestError::Asleep`] if the device sleeps at the end and it was never sent.
+/// - Without, it waits as long as the registration lasts, and has [`Config::request_timeout`] from
+///   when the device wakes.
+///
+/// Many devices register again when they wake. So the requests that wait are not lost when the
+/// device registers again: they go on with its new registration. But an observation, also one that
+/// was still to be made, ends with the registration, as for any device.
+///
+/// A request that was sent while the device was awake and is not acknowledged ends with
+/// [`RequestError::TimedOut`], as the device may have had it. Those behind it wait for the device
+/// to be heard again.
+///
+/// Another client may get the address of a device that sleeps. The requests to it wait
+/// nevertheless, as it says where it is when it wakes.
 pub struct Server<A, R, P = AllowAll> {
     config: Config,
     random: R,
@@ -320,6 +361,10 @@ pub struct Server<A, R, P = AllowAll> {
     requests: Requests,
     /// Each from when it is asked for, so also those whose request is among `requests`.
     observations: Observations,
+    /// The observations that the application ended, with their tokens, until the device can be told.
+    /// It is told of those before any other is made, so each has
+    /// [`Config::max_observations`] at most.
+    stopped: BTreeMap<RegistrationId, VecDeque<(Vec<u8>, blockwise::Observation)>>,
     model: Box<dyn Fn(u16, u16) -> Option<ValueType> + Send + Sync>,
     /// The peers that may have something to send.
     ready: VecDeque<A>,
@@ -347,6 +392,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             moves: BTreeMap::new(),
             requests: Requests::default(),
             observations: Observations::default(),
+            stopped: BTreeMap::new(),
             model: Box::new(well_known_type),
             ready: VecDeque::new(),
             events: VecDeque::new(),
@@ -422,9 +468,9 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             .map(ObservationId)
     }
 
-    /// Ends an observation: no event follows. The device is told, unless another may have its
-    /// address. If it does not learn it so, it does when it sends its next notification, which is
-    /// rejected. Does nothing when the observation has ended.
+    /// Ends an observation: no event follows. The device is told, once it is awake and no other may
+    /// have its address. If it does not learn it so, it does when it sends its next notification,
+    /// which is rejected. Does nothing when the observation has ended.
     pub fn stop_observing(&mut self, id: ObservationId) {
         let Some(observation) = self.observations.remove(id) else {
             return;
@@ -436,10 +482,12 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         };
         let address = registration.address.clone();
         if was_sent && let Some(peer) = self.peers.get_mut(&address) {
-            if peer.current() == Some(observation.device) {
-                peer.transfers.cancel(&observation.token);
-            } else {
-                peer.transfers.forget(&observation.token);
+            let there = peer.transfers.take_observation(&observation.token);
+            // Also the rest of the answer of a device that does not observe.
+            peer.transfers.forget(&observation.token);
+            if let Some(there) = there {
+                let stopped = self.stopped.entry(observation.device).or_default();
+                stopped.push_back((observation.token, there));
             }
         }
         self.send_waiting(&address);
@@ -459,7 +507,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             .get(device)
             .ok_or(RequestError::NotRegistered)?;
         let address = registration.address.clone();
-        if self.by_address(&address).map(|current| current.id) != Some(*device) {
+        let asleep = registration.is_asleep();
+        if !asleep && self.by_address(&address).map(|current| current.id) != Some(*device) {
             return Err(RequestError::AddressTaken);
         }
         if self.requests.count(device) >= self.config.max_requests {
@@ -475,24 +524,24 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 return Err(RequestError::TooManyObservations);
             }
         }
-        let (mut packet, expected) = request.encode(registration)?;
+        // It is made again when it is sent, as the registration may be another by then.
+        let (_, expected) = request.encode(registration)?;
         let mut token = [0; TOKEN_LENGTH];
         self.random.fill(&mut token);
-        packet.set_token(token.to_vec());
-        if observe.is_some() {
-            if self.observations.by_token(&token).is_some() {
-                // The source of randomness is broken.
-                return Err(RequestError::Send(SendError::TokenInUse));
-            }
-            observe::set_action(&mut packet, Action::Register);
+        if observe.is_some() && self.observations.by_token(&token).is_some() {
+            // The source of randomness is broken.
+            return Err(RequestError::Send(SendError::TokenInUse));
         }
-        let timeout = request.timeout().unwrap_or(self.config.request_timeout);
+        let limit = request.timeout();
+        let timeout = limit.or((!asleep).then_some(self.config.request_timeout));
         let id = self.requests.add(Pending {
             device: *device,
-            expires: now.saturating_add(timeout),
+            expires: timeout.map(|timeout| now.saturating_add(timeout)),
+            limited: limit.is_some(),
+            token: token.to_vec(),
             expected,
             observes: observe.is_some(),
-            stage: Stage::Waiting(packet),
+            stage: Stage::Waiting(request.clone()),
         });
         if let Some(what) = observe {
             let observation = Observation {
@@ -544,6 +593,43 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         {
             self.move_observations(&device, &from, &from, &RequestError::AddressTaken);
         }
+        if is_message(datagram)
+            && let Some(Some(device)) = current
+        {
+            self.heard(&device, now);
+        }
+    }
+
+    /// Notes that a message came from a device.
+    fn heard(&mut self, device: &RegistrationId, now: Duration) {
+        let Some(registration) = self.registry.get(device) else {
+            return;
+        };
+        if registration.parameters.queue_mode {
+            let slept = registration.is_asleep();
+            let until = now.saturating_add(self.config.awake_time);
+            self.registry.set_awake_until(device, Some(until));
+            if slept {
+                self.wake(device, now);
+            }
+        }
+    }
+
+    /// Sends what waited for a device that slept, which is heard at its address.
+    fn wake(&mut self, device: &RegistrationId, now: Duration) {
+        self.events.push_back(Event::Awoke(*device));
+        let expires = now.saturating_add(self.config.request_timeout);
+        self.requests.set_expiry(device, Some(expires));
+        if let Some(registration) = self.registry.get(device) {
+            let address = registration.address.clone();
+            self.send_waiting(&address);
+        }
+    }
+
+    fn fall_asleep(&mut self, device: &RegistrationId) {
+        self.registry.set_awake_until(device, None);
+        self.requests.set_expiry(device, None);
+        self.events.push_back(Event::FellAsleep(*device));
     }
 
     /// Does what is due.
@@ -557,7 +643,16 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             self.handle_transfers(&address, now);
         }
         while let Some(id) = self.requests.expired(now) {
-            if let Some(address) = self.finish(id, Err(RequestError::TimedOut)) {
+            let asleep = self.requests.get(id).is_some_and(|pending| {
+                let registration = self.registry.get(&pending.device);
+                matches!(pending.stage, Stage::Waiting(_))
+                    && registration.is_some_and(Registration::is_asleep)
+            });
+            let error = match asleep {
+                true => RequestError::Asleep,
+                false => RequestError::TimedOut,
+            };
+            if let Some(address) = self.finish(id, Err(error)) {
                 self.send_waiting(&address);
             }
         }
@@ -571,6 +666,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let first = |timers: &BTreeSet<(Duration, A)>| timers.first().map(|(at, _)| *at);
         [
             self.registry.next_expiry(),
+            self.registry.next_asleep().map(|(at, _)| at),
             self.requests.next_expiry(),
             first(&self.transfer_timers),
             first(&self.forgetting),
@@ -708,7 +804,15 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 _ => continue,
             };
             if let Some(request) = request {
+                let is_gone = error == RequestError::TimedOut;
                 self.finish(request, Err(error));
+                if is_gone
+                    && let Some(device) = device
+                    && let Some(registration) = self.registry.get(&device)
+                    && registration.awake_until.is_some()
+                {
+                    self.fall_asleep(&device);
+                }
             }
         }
         self.send_waiting(address);
@@ -820,21 +924,48 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     }
 
     /// Sends the requests that wait for the device with this address, as many as may be sent
-    /// now.
+    /// now. Those to stop observing go first.
     fn send_waiting(&mut self, address: &A) {
         let limit = self.config.transfers.exchange.nstart.max(1);
         while let Some(peer) = self.peers.get_mut(address)
             && let Some(device) = peer.current()
-            && let Some(id) = self.requests.next_to_send(&device, limit)
-            && let Some(pending) = self.requests.get_mut(id)
-            && let Stage::Waiting(packet) = &pending.stage
+            && let Some(registration) = self.registry.get(&device)
+            && !registration.is_asleep()
+            // It would wait there also while the device sleeps.
+            && peer.transfers.has_room()
         {
-            let token = packet.get_token().to_vec();
-            match peer.transfers.send(packet.clone()) {
+            let stopped = self.stopped.get_mut(&device);
+            if let Some((token, observation)) = stopped.and_then(VecDeque::pop_front) {
+                peer.transfers.resume(observation);
+                peer.transfers.cancel(&token);
+                continue;
+            }
+            self.stopped.remove(&device);
+            let Some(id) = self.requests.next_to_send(&device, limit) else {
+                break;
+            };
+            let Some(pending) = self.requests.get_mut(id) else {
+                break;
+            };
+            let Stage::Waiting(request) = &pending.stage else {
+                break;
+            };
+            let (mut packet, expected) = match request.encode(registration) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    self.finish(id, Err(error));
+                    continue;
+                }
+            };
+            packet.set_token(pending.token.clone());
+            if pending.observes {
+                observe::set_action(&mut packet, Action::Register);
+            }
+            pending.expected = expected;
+            match peer.transfers.send(packet) {
                 Ok(message_id) => {
                     pending.stage = Stage::Sent {
                         message_id,
-                        token,
                         acknowledged: false,
                     };
                 }
@@ -866,10 +997,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let pending = self.requests.remove(id)?;
         // A request ends before its registration does, or gets another address.
         let address = self.registry.get(&pending.device)?.address.clone();
-        if let Stage::Sent { token, .. } = pending.stage
+        if let Stage::Sent { .. } = pending.stage
             && let Some(peer) = self.peers.get_mut(&address)
         {
-            peer.transfers.forget(&token);
+            peer.transfers.forget(&pending.token);
             self.schedule(&address);
         }
         Some(address)
@@ -945,17 +1076,27 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             return Err(ResponseType::InternalServerError.into());
         }
 
+        if let Some(existing) = existing
+            && let Some(registration) = self.registry.get(&existing)
+            && registration.parameters.queue_mode
+        {
+            self.requests.hand_over(&existing, id);
+        }
         let replaced = existing.and_then(|existing| self.end(&existing, true, now));
         self.registry.insert(Registration {
             id,
             endpoint,
             address: from.clone(),
             expires_at: self.expires_at(&parameters, now),
+            awake_until: self.awake_until(&parameters, now),
             parameters,
             objects,
         });
         self.attach(from, id);
         self.events.push_back(Event::Registered { id, replaced });
+        // Of those handed over.
+        let expires = now.saturating_add(self.config.request_timeout);
+        self.requests.set_expiry(&id, Some(expires));
 
         let mut created = response(ResponseType::Created);
         for segment in [REGISTER_PATH, id.as_str()] {
@@ -1002,13 +1143,18 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             self.moves.insert(id, moved);
         }
         let mut registration = self.registry.remove(&id).ok_or(ResponseType::NotFound)?;
+        let slept = registration.is_asleep();
         registration.parameters.apply(&update);
+        registration.awake_until = self.awake_until(&registration.parameters, now);
         registration.objects = objects.unwrap_or(registration.objects);
         registration.expires_at = self.expires_at(&registration.parameters, now);
         registration.address = from.clone();
         self.registry.insert(registration);
         self.attach(from, id);
         self.events.push_back(Event::Updated(id));
+        if slept {
+            self.wake(&id, now);
+        }
         Ok(response(ResponseType::Changed))
     }
 
@@ -1142,7 +1288,17 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         })
     }
 
+    /// When a device goes to sleep if nothing more comes after `now`.
+    fn awake_until(&self, parameters: &Register, now: Duration) -> Option<Duration> {
+        let until = now.saturating_add(self.config.awake_time);
+        parameters.queue_mode.then_some(until)
+    }
+
+    /// Notes which devices sleep by now, and ends the registrations whose lifetime has.
     fn expire(&mut self, now: Duration) {
+        while let Some((_, id)) = self.registry.next_asleep().filter(|(at, _)| *at <= now) {
+            self.fall_asleep(&id);
+        }
         while let Some(id) = self.registry.expired(now) {
             let registration = self.end(&id, false, now);
             self.events.extend(registration.map(Event::Expired));
@@ -1154,6 +1310,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     fn end(&mut self, id: &RegistrationId, left: bool, now: Duration) -> Option<Registration<A>> {
         self.finish_all(id, false, &RequestError::NotRegistered);
         self.moves.remove(id);
+        self.stopped.remove(id);
         let registration = self.registry.remove(id)?;
         for observation in self.observations.of(id) {
             if let Some(Observation { token, .. }) = self.observations.remove(observation)
@@ -1218,7 +1375,9 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     /// Stops all that is under way to the device that had this address until now.
     fn silence(&mut self, device: &RegistrationId, address: &A) {
         let error = RequestError::AddressTaken;
-        self.finish_all(device, false, &error);
+        // What waits for one that sleeps is sent to where it is when it wakes.
+        let asleep = (self.registry.get(device)).is_some_and(Registration::is_asleep);
+        self.finish_all(device, asleep, &error);
         self.move_observations(device, address, address, &error);
         if let Some(peer) = self.peers.get_mut(address) {
             peer.transfers.forget_cancels();
@@ -1250,6 +1409,11 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             }
         }
     }
+}
+
+/// Whether it is a CoAP message (RFC 7252, section 3).
+fn is_message(datagram: &[u8]) -> bool {
+    matches!(datagram, [first, _, _, _, ..] if first >> 6 == 1)
 }
 
 /// What a request that is refused is answered.

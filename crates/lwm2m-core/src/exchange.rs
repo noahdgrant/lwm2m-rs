@@ -495,6 +495,12 @@ impl Exchanges {
         }
     }
 
+    /// Whether a message given to [`send`](Self::send) now goes out at once. Otherwise it waits for
+    /// the peer to acknowledge others (RFC 7252, section 4.7).
+    pub fn has_room(&self) -> bool {
+        self.waiting.len() + self.in_flight.len() < self.params.nstart.max(1)
+    }
+
     /// When to call [`handle_timeout`](Self::handle_timeout), if nothing happens before.
     pub fn poll_timeout(&self) -> Option<Duration> {
         self.in_flight.iter().map(|sent| sent.deadline).min()
@@ -866,13 +872,18 @@ mod tests {
     #[test]
     fn one_confirmable_message_is_in_flight_at_a_time() {
         let mut exchanges = exchanges();
+        assert!(exchanges.has_room());
         let first = exchanges.send(request(b"a")).unwrap();
+        assert!(!exchanges.has_room());
         let second = exchanges.send(request(b"b")).unwrap();
         assert_ne!(first, second);
         assert_eq!(sent(&mut exchanges, START).len(), 1);
         exchanges.receive(&header(ACK, first), START);
         assert_eq!(events(&mut exchanges), [Event::Acknowledged(first)]);
+        assert!(!exchanges.has_room());
         assert_eq!(sent(&mut exchanges, START).len(), 1);
+        exchanges.receive(&header(ACK, second), START);
+        assert!(exchanges.has_room());
     }
 
     #[test]
