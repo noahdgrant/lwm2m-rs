@@ -1,0 +1,551 @@
+//! Values that the client sends with no request for them, message by message.
+
+use std::time::Duration;
+
+use lwm2m_client::{
+    Client, Config, Contents, Definition, Error, Event, Failure, Object, Request, Resource,
+    SendValuesError,
+    objects::{Device, Server},
+};
+use lwm2m_core::{
+    blockwise::BlockSize,
+    coap::{
+        CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
+    },
+    data::{DataFormat, DecodeOptions, EncodeError, Node, Value, ValueType},
+    exchange::Params,
+    path::Path,
+    registration::{ProtocolVersion, Register},
+};
+
+use DataFormat::{SenmlCbor, SenmlJson};
+
+const START: Duration = Duration::from_secs(1000);
+const VALUE: Path = Path::Resource(3300, 0, 0);
+
+struct Meters(Vec<u16>);
+
+impl Object for Meters {
+    fn definition(&self) -> Definition<'_> {
+        const RESOURCES: &[Resource] = &[
+            Resource::read(0, ValueType::Float).mandatory(),
+            Resource::read(1, ValueType::String),
+            Resource::read(2, ValueType::Integer).multiple(),
+            Resource::execute(3),
+            Resource::write(4, ValueType::String),
+        ];
+        Definition::new(3300, RESOURCES).multiple()
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        self.0.clone()
+    }
+
+    fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+        panic!("a Send reads nothing");
+    }
+}
+
+/// A registered client, seen from its server.
+struct Peer {
+    client: Client<fn(&mut [u8])>,
+    objects: (Server, Device, Meters),
+    now: Duration,
+}
+
+/// Not random, but different each time.
+fn count(bytes: &mut [u8]) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+    bytes[..4].copy_from_slice(&next);
+}
+
+fn code(packet: &Packet) -> String {
+    packet.header.get_code()
+}
+
+fn celsius(value: f64) -> Node {
+    Node::new(VALUE, value.into())
+}
+
+impl Peer {
+    fn new() -> Self {
+        Self::with(Register::new("dev", 0), Config::default())
+    }
+
+    fn with(parameters: Register, config: Config) -> Self {
+        // A lifetime of 0 is without an end, so that no Update comes between.
+        let mut objects = (Server::new(1, 0), Device::default(), Meters(vec![0]));
+        objects.0.accounts.get_mut(&0).unwrap().mute_send = Some(false);
+        let random = count as fn(&mut [u8]);
+        let client = Client::new(parameters, &mut objects, config, random);
+        let mut peer = Self {
+            client: client.unwrap(),
+            objects,
+            now: START,
+        };
+        peer.client.register(START);
+        peer.register();
+        peer
+    }
+
+    /// Accepts the Register that is sent next.
+    fn register(&mut self) {
+        let register = self.only();
+        assert_eq!(code(&register), "0.02");
+        self.answer(&register, ResponseType::Created);
+        assert_eq!(self.events(), [Event::Registered]);
+    }
+
+    fn sent(&mut self) -> Vec<Packet> {
+        std::iter::from_fn(|| self.client.poll_transmit(self.now))
+            .map(|datagram| Packet::from_bytes(&datagram).unwrap())
+            .collect()
+    }
+
+    fn only(&mut self) -> Packet {
+        let mut sent = self.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        sent.remove(0)
+    }
+
+    fn events(&mut self) -> Vec<Event> {
+        std::iter::from_fn(|| self.client.poll_event()).collect()
+    }
+
+    fn receive(&mut self, packet: &Packet) {
+        let datagram = packet.to_bytes().unwrap();
+        (self.client).receive(&datagram, &mut self.objects, self.now);
+    }
+
+    /// Answers in the acknowledgement.
+    fn answer(&mut self, request: &Packet, code: ResponseType) {
+        self.receive(&response(request, code));
+    }
+
+    fn empty(&mut self, kind: MessageType, to: &Packet) {
+        let mut packet = Packet::new();
+        packet.header.set_type(kind);
+        packet.header.code = MessageClass::Empty;
+        packet.header.message_id = to.header.message_id;
+        self.receive(&packet);
+    }
+
+    fn send(&mut self, values: &[Node], format: DataFormat) -> Result<(), SendValuesError> {
+        (self.client).send_values(values, format, &mut self.objects, self.now)
+    }
+
+    /// Lets time go by until something happened.
+    fn wait(&mut self) -> Vec<Event> {
+        loop {
+            let events = self.events();
+            if !events.is_empty() {
+                return events;
+            }
+            self.sent();
+            self.now = self.client.poll_timeout().expect("nothing is to come");
+            (self.client).handle_timeout(&mut self.objects, self.now);
+        }
+    }
+}
+
+fn response(request: &Packet, code: ResponseType) -> Packet {
+    let mut response = Packet::new();
+    response.header.set_type(MessageType::Acknowledgement);
+    response.header.message_id = request.header.message_id;
+    response.header.code = MessageClass::Response(code);
+    response.set_token(request.get_token().to_vec());
+    if code == ResponseType::Created {
+        response.add_option(CoapOption::LocationPath, b"rd".to_vec());
+    }
+    response
+}
+
+/// The nodes of a Send, which has to be one.
+fn values(request: &Packet, format: DataFormat) -> Vec<Node> {
+    assert_eq!(request.header.get_type(), MessageType::Confirmable);
+    assert_eq!(code(request), "0.02");
+    let path = request.get_option(CoapOption::UriPath).unwrap();
+    assert_eq!(path.iter().collect::<Vec<_>>(), [b"dp"]);
+    let content_format = format.content_format().to_be_bytes()[1];
+    let expected = Some(&vec![content_format]);
+    assert_eq!(
+        request.get_first_option(CoapOption::ContentFormat),
+        expected
+    );
+    let types = |object, resource| {
+        Some(match (object, resource) {
+            (3300, 0) => ValueType::Float,
+            (3300, 1) => ValueType::String,
+            _ => ValueType::Integer,
+        })
+    };
+    format
+        .decode(
+            Path::Root,
+            &request.payload,
+            DecodeOptions::default(),
+            types,
+        )
+        .unwrap()
+}
+
+#[test]
+fn values_are_sent_and_the_server_takes_them() {
+    let mut peer = Peer::new();
+    let nodes = [
+        celsius(21.5),
+        Node::new(Path::Resource(3300, 0, 1), "a".into()),
+        Node::new(Path::ResourceInstance(3300, 0, 2, 7), 5.into()),
+        // Of another object.
+        Node::new(Path::Resource(1, 0, 1), 300.into()),
+    ];
+    for format in [SenmlJson, SenmlCbor] {
+        peer.send(&nodes, format).unwrap();
+        let request = peer.only();
+        assert_eq!(values(&request, format), nodes);
+        assert_eq!(peer.events(), []);
+        peer.answer(&request, ResponseType::Changed);
+        assert_eq!(peer.events(), [Event::Sent]);
+    }
+}
+
+#[test]
+fn a_whole_number_is_sent_in_the_type_of_the_resource() {
+    let mut peer = Peer::new();
+    peer.send(&[Node::new(VALUE, 21.into())], SenmlCbor)
+        .unwrap();
+    assert_eq!(values(&peer.only(), SenmlCbor), [celsius(21.0)]);
+}
+
+#[test]
+fn a_history_has_its_times() {
+    let mut peer = Peer::new();
+    let history = [
+        celsius(1.0).with_time(1_700_000_000.0),
+        celsius(2.0).with_age(Duration::from_millis(3_600_250)),
+        celsius(2.0).with_age(Duration::from_secs(5)),
+        celsius(3.0),
+    ];
+    for format in [SenmlJson, SenmlCbor] {
+        peer.send(&history, format).unwrap();
+        let request = peer.only();
+        let sent = values(&request, format);
+        let times: Vec<_> = sent.iter().map(|node| node.time).collect();
+        let expected = [Some(1_700_000_000.0), Some(-3600.25), Some(-5.0), None];
+        assert_eq!(times, expected, "{format:?}");
+        assert_eq!(sent, history);
+        peer.answer(&request, ResponseType::Changed);
+    }
+}
+
+#[test]
+fn the_server_turns_it_on_and_off() {
+    let mut peer = Peer::new();
+    let account = |peer: &mut Peer, mute| {
+        peer.objects.0.accounts.get_mut(&0).unwrap().mute_send = mute;
+    };
+    for mute in [None, Some(true)] {
+        account(&mut peer, mute);
+        let sent = peer.send(&[celsius(1.0)], SenmlJson);
+        assert_eq!(sent, Err(SendValuesError::Muted));
+        assert_eq!(peer.sent(), []);
+    }
+    account(&mut peer, None);
+    for (value, expected) in [(b"0", Ok(())), (b"1", Err(SendValuesError::Muted))] {
+        let mut write = Packet::new();
+        write.header.message_id = value[0].into();
+        write.header.code = MessageClass::Request(RequestType::Put);
+        for segment in ["1", "0", "23"] {
+            write.add_option(CoapOption::UriPath, segment.into());
+        }
+        write.set_content_format(ContentFormat::TextPlain);
+        write.payload = value.to_vec();
+        peer.receive(&write);
+        assert_eq!(code(&peer.only()), "2.04");
+        assert_eq!(peer.send(&[celsius(1.0)], SenmlJson), expected);
+        if expected.is_ok() {
+            let request = peer.only();
+            peer.answer(&request, ResponseType::Changed);
+        }
+    }
+}
+
+#[test]
+fn only_what_the_server_may_read_is_sent() {
+    let mut peer = Peer::new();
+    let number = Value::Integer(1);
+    for (path, value) in [
+        // Not a value of the resource.
+        (VALUE, "a".into()),
+        (VALUE, Value::Empty),
+        (Path::Resource(3300, 0, 2), number.clone()),
+        (Path::ResourceInstance(3300, 0, 0, 0), number.clone()),
+        // Not readable.
+        (Path::Resource(3300, 0, 3), number.clone()),
+        (Path::Resource(3300, 0, 4), "a".into()),
+        // Not there.
+        (Path::Resource(3300, 0, 5), number.clone()),
+        (Path::Resource(3300, 1, 0), number.clone()),
+        (Path::Resource(9, 0, 0), number.clone()),
+        // Security.
+        (Path::Resource(0, 0, 0), "a".into()),
+        // Not one value.
+        (Path::Instance(3300, 0), Value::Empty),
+        (Path::Object(3300), number.clone()),
+        (Path::Root, number),
+    ] {
+        let sent = peer.send(&[celsius(1.0), Node::new(path, value)], SenmlCbor);
+        assert_eq!(sent, Err(SendValuesError::Path(path)));
+    }
+    assert_eq!(peer.send(&[], SenmlCbor), Err(SendValuesError::Empty));
+    let sent = peer.send(&[celsius(1.0)], DataFormat::Tlv);
+    assert_eq!(sent, Err(SendValuesError::Format));
+    let sent = peer.send(&[celsius(f64::NAN)], SenmlJson);
+    let refused = SendValuesError::Encode(EncodeError::Value(VALUE));
+    assert_eq!(sent, Err(refused));
+    assert_eq!(peer.sent(), []);
+    assert_eq!(peer.events(), []);
+    // None of these is in the way.
+    assert_eq!(peer.send(&[celsius(1.0)], SenmlJson), Ok(()));
+}
+
+#[test]
+fn a_new_instance_is_sent_once_the_server_knows_of_it() {
+    let mut peer = Peer::new();
+    let path = Path::Resource(3300, 1, 0);
+    let new = [Node::new(path, 1.0.into())];
+    peer.objects.2.0.push(1);
+    peer.client.objects_changed(&mut peer.objects, peer.now);
+    let update = peer.only();
+    let sent = peer.send(&new, SenmlJson);
+    assert_eq!(sent, Err(SendValuesError::Path(path)));
+    peer.answer(&update, ResponseType::Changed);
+    assert_eq!(peer.events(), [Event::Updated]);
+    assert_eq!(peer.send(&new, SenmlJson), Ok(()));
+}
+
+#[test]
+fn nothing_is_sent_without_a_registration_or_with_1_0() {
+    let mut peer = Peer::new();
+    peer.client.disconnected(peer.now);
+    let sent = peer.send(&[celsius(1.0)], SenmlJson);
+    assert_eq!(sent, Err(SendValuesError::NotRegistered));
+
+    let mut parameters = Register::new("dev", 0);
+    parameters.version = ProtocolVersion::V1_0;
+    let mut peer = Peer::with(parameters, Config::default());
+    let sent = peer.send(&[celsius(1.0)], SenmlJson);
+    assert_eq!(sent, Err(SendValuesError::Version));
+}
+
+#[test]
+fn there_is_one_at_a_time_until_the_server_answers() {
+    let mut peer = Peer::new();
+    peer.send(&[celsius(1.0)], SenmlJson).unwrap();
+    let first = peer.only();
+    let again = peer.send(&[celsius(2.0)], SenmlJson);
+    assert_eq!(again, Err(SendValuesError::InProgress));
+    // The answer comes in a message of its own.
+    peer.empty(MessageType::Acknowledgement, &first);
+    assert_eq!(peer.events(), []);
+    let again = peer.send(&[celsius(2.0)], SenmlJson);
+    assert_eq!(again, Err(SendValuesError::InProgress));
+    let mut separate = response(&first, ResponseType::Changed);
+    separate.header.set_type(MessageType::Confirmable);
+    separate.header.message_id = 77;
+    peer.receive(&separate);
+    assert_eq!(peer.events(), [Event::Sent]);
+    assert_eq!(peer.only().header.get_type(), MessageType::Acknowledgement);
+    assert_eq!(peer.send(&[celsius(2.0)], SenmlJson), Ok(()));
+}
+
+fn refused(code: ResponseType) -> Event {
+    Event::SendFailed(Failure::Refused(MessageClass::Response(code)))
+}
+
+#[test]
+fn a_server_that_does_not_find_the_client_gets_an_update_and_then_a_register() {
+    for known in [true, false] {
+        let mut peer = Peer::new();
+        peer.send(&[celsius(1.0)], SenmlJson).unwrap();
+        let request = peer.only();
+        peer.answer(&request, ResponseType::NotFound);
+        assert_eq!(peer.events(), [refused(ResponseType::NotFound)]);
+        let update = peer.only();
+        assert_eq!(code(&update), "0.02");
+        let path = update.get_option(CoapOption::UriPath).unwrap();
+        assert_eq!(path.iter().collect::<Vec<_>>(), [b"rd"]);
+        assert!(update.payload.is_empty());
+        if known {
+            // It was about the object.
+            peer.answer(&update, ResponseType::Changed);
+            assert_eq!(peer.events(), [Event::Updated]);
+            assert_eq!(peer.sent(), []);
+        } else {
+            peer.answer(&update, ResponseType::NotFound);
+            let lost = Failure::Refused(MessageClass::Response(ResponseType::NotFound));
+            assert_eq!(peer.events(), [Event::RegistrationLost(lost)]);
+            peer.register();
+        }
+        assert_eq!(peer.send(&[celsius(1.0)], SenmlJson), Ok(()));
+    }
+}
+
+#[test]
+fn values_that_are_too_large_for_the_server_are_refused() {
+    let mut peer = Peer::new();
+    let history: Vec<_> = (0..500u32)
+        .map(|age| celsius(1.0).with_age(Duration::from_secs(age.into())))
+        .collect();
+    peer.send(&history, SenmlJson).unwrap();
+    let first = peer.only();
+    let block = first.get_first_option(CoapOption::Block1).unwrap();
+    assert_ne!(block.last().unwrap() & 8, 0, "there are more blocks");
+    peer.answer(&first, ResponseType::RequestEntityTooLarge);
+    assert_eq!(
+        peer.events(),
+        [refused(ResponseType::RequestEntityTooLarge)]
+    );
+    // The other blocks are not sent.
+    assert_eq!(peer.sent(), []);
+    assert!(peer.client.is_registered());
+
+    peer.send(&history[..1], SenmlJson).unwrap();
+    let request = peer.only();
+    assert_eq!(values(&request, SenmlJson), history[..1]);
+    peer.answer(&request, ResponseType::Changed);
+    assert_eq!(peer.events(), [Event::Sent]);
+}
+
+#[test]
+fn it_ends_when_the_server_disables_itself() {
+    let mut peer = Peer::new();
+    peer.send(&[celsius(1.0)], SenmlJson).unwrap();
+    let request = peer.only();
+    let mut disable = Packet::new();
+    disable.header.message_id = 1;
+    disable.header.code = MessageClass::Request(RequestType::Post);
+    for segment in ["1", "0", "4"] {
+        disable.add_option(CoapOption::UriPath, segment.into());
+    }
+    peer.receive(&disable);
+    let executed = Event::Executed(Path::Resource(1, 0, 4));
+    let failed = Event::SendFailed(Failure::Unregistered);
+    assert_eq!(peer.events(), [executed, failed]);
+    let sent = peer.sent();
+    let codes: Vec<_> = sent.iter().map(code).collect();
+    assert_eq!(codes, ["2.04", "0.04"]);
+    // The answer to the Send comes too late.
+    peer.answer(&request, ResponseType::Changed);
+    assert_eq!(peer.events(), []);
+    peer.answer(&sent[1], ResponseType::Deleted);
+    let events = peer.events();
+    assert!(matches!(events[..], [Event::Disabled { .. }]), "{events:?}");
+}
+
+#[test]
+fn a_failure_says_why_and_leaves_the_registration() {
+    let mut peer = Peer::new();
+    let send = |peer: &mut Peer| {
+        peer.send(&[celsius(1.0)], SenmlJson).unwrap();
+        peer.only()
+    };
+    let request = send(&mut peer);
+    peer.answer(&request, ResponseType::BadRequest);
+    assert_eq!(peer.events(), [refused(ResponseType::BadRequest)]);
+
+    let request = send(&mut peer);
+    peer.empty(MessageType::Reset, &request);
+    assert_eq!(peer.events(), [Event::SendFailed(Failure::Reset)]);
+
+    // Nothing comes back.
+    let sent = peer.now;
+    send(&mut peer);
+    assert_eq!(peer.wait(), [Event::SendFailed(Failure::TimedOut)]);
+    let longest = Params::default().max_transmit_wait();
+    assert!(peer.now <= sent + longest);
+
+    // Nothing comes after the acknowledgement.
+    let request = send(&mut peer);
+    peer.empty(MessageType::Acknowledgement, &request);
+    let acknowledged = peer.now;
+    assert_eq!(peer.wait(), [Event::SendFailed(Failure::TimedOut)]);
+    assert_eq!(peer.now, acknowledged + longest);
+    // It is not taken for that of the next.
+    let next = send(&mut peer);
+    peer.answer(&request, ResponseType::Changed);
+    assert_eq!(peer.events(), []);
+    peer.sent();
+    peer.answer(&next, ResponseType::Changed);
+    assert_eq!(peer.events(), [Event::Sent]);
+    assert!(peer.client.is_registered());
+}
+
+#[test]
+fn it_ends_with_the_registration() {
+    let failed = |failure| vec![Event::SendFailed(failure)];
+    let send = |peer: &mut Peer| {
+        peer.send(&[celsius(1.0)], SenmlJson).unwrap();
+        peer.only()
+    };
+
+    let mut peer = Peer::new();
+    let request = send(&mut peer);
+    peer.client.deregister(peer.now);
+    assert_eq!(peer.events(), failed(Failure::Unregistered));
+    // The De-register does not wait for it.
+    let deregister = peer.only();
+    assert_eq!(code(&deregister), "0.04");
+    peer.answer(&request, ResponseType::Changed);
+    assert_eq!(peer.events(), []);
+    peer.answer(&deregister, ResponseType::Deleted);
+    assert_eq!(peer.events(), [Event::Deregistered]);
+
+    let mut peer = Peer::new();
+    send(&mut peer);
+    peer.client.register(peer.now);
+    assert_eq!(peer.events(), failed(Failure::Unregistered));
+    peer.register();
+    assert_eq!(peer.send(&[celsius(1.0)], SenmlJson), Ok(()));
+
+    let mut peer = Peer::new();
+    send(&mut peer);
+    peer.client.reconnected(peer.now);
+    assert_eq!(peer.events(), failed(Failure::Disconnected));
+    peer.register();
+}
+
+#[test]
+fn a_long_history_goes_in_blocks() {
+    let mut config = Config::default();
+    config.transfers.block_size = BlockSize::B256;
+    let mut peer = Peer::with(Register::new("dev", 0), config);
+    let history: Vec<_> = (0..200u32)
+        .map(|index| {
+            let age = Duration::from_secs((60 * (200 - index)).into());
+            celsius(index.into()).with_age(age)
+        })
+        .collect();
+    peer.send(&history, SenmlCbor).unwrap();
+    let mut whole = Vec::new();
+    loop {
+        let mut block = peer.only();
+        let option = block.get_first_option(CoapOption::Block1).unwrap().clone();
+        let more = option.last().unwrap() & 8 != 0;
+        whole.append(&mut block.payload.clone());
+        if !more {
+            peer.answer(&block, ResponseType::Changed);
+            block.payload = whole;
+            assert_eq!(values(&block, SenmlCbor), history);
+            assert_eq!(peer.events(), [Event::Sent]);
+            break;
+        }
+        assert_eq!(block.payload.len(), 256);
+        assert_eq!(peer.events(), []);
+        let mut next = response(&block, ResponseType::Continue);
+        next.add_option(CoapOption::Block1, option);
+        peer.receive(&next);
+    }
+}

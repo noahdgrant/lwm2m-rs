@@ -1036,6 +1036,40 @@ fn readable(
     Ok((target, Some(resource)))
 }
 
+/// The value as the format has it, if the server may be sent it: it is of a resource that can be
+/// read, of an instance that the server knows of from these links (LwM2M Core 1.1, section 6.4.6).
+pub(crate) fn reportable(
+    node: &Node,
+    known: &ObjectLinks,
+    objects: &mut dyn Objects,
+) -> Option<Node> {
+    let (Path::Resource(object, instance, id) | Path::ResourceInstance(object, instance, id, _)) =
+        node.path
+    else {
+        return None;
+    };
+    let registered = ObjectId::Instance(object, instance);
+    if !known.objects.iter().any(|link| link.id == registered) {
+        return None;
+    }
+    let target = Target::find(objects, object, Some(instance)).ok()?;
+    let resource = target.resource(id).ok().filter(Resource::is_readable)?;
+    let value = node.value.clone();
+    let contents = match node.path {
+        Path::ResourceInstance(.., id) => Contents::Multiple([(id, value)].into()),
+        _ => Contents::Single(value),
+    };
+    let value = match resource.fit(contents)? {
+        Contents::Single(value) => value,
+        Contents::Multiple(values) => values.into_values().next()?,
+    };
+    let fitting = Node::new(node.path, value);
+    Some(match node.time {
+        Some(time) => fitting.with_time(time),
+        None => fitting,
+    })
+}
+
 /// The values at a path that is [`readable`], as the format has them.
 fn read_nodes(
     path: Path,

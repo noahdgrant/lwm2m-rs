@@ -14,8 +14,11 @@ use embassy_net::{
 };
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::Timer;
-use lwm2m_client::{Answer, Config, Error, Event, Objects, RegistrationError, Ticket};
+use lwm2m_client::{
+    Answer, Config, Error, Event, Objects, RegistrationError, SendValuesError, Ticket,
+};
 use lwm2m_core::{
+    data::{DataFormat, Node},
     path::Path,
     random::Random,
     registration::{Register, Update},
@@ -376,6 +379,17 @@ impl<O: Objects, R: Random> Client<O, R> {
     /// In a method of an object of this client.
     pub fn values_changed(&self, path: Path) {
         self.tell(|client, objects, now| client.values_changed(path, objects, now));
+    }
+
+    /// Sends values that the server did not ask for ([`lwm2m_client::Client::send_values`]).
+    /// [`Event::Sent`] or [`Event::SendFailed`] says what came of it, and until then there is no
+    /// other.
+    ///
+    /// # Panics
+    ///
+    /// In a method of an object of this client.
+    pub fn send_values(&self, values: &[Node], format: DataFormat) -> Result<(), SendValuesError> {
+        self.tell(|client, objects, now| client.send_values(values, format, objects, now))
     }
 
     /// Answers the request that an object took this ticket for

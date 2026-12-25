@@ -1,7 +1,10 @@
 use std::{fmt, future::Future, io, mem, pin::Pin, sync::Arc, time::Duration};
 
-use lwm2m_client::{Answer, Config, Error, Event, Failure, Objects, RegistrationError, Ticket};
+use lwm2m_client::{
+    Answer, Config, Error, Event, Failure, Objects, RegistrationError, SendValuesError, Ticket,
+};
 use lwm2m_core::{
+    data::{DataFormat, Node},
     path::Path,
     registration::{Register, Update},
 };
@@ -50,6 +53,11 @@ pub enum ClientError {
     Deregister(Failure),
     /// The client was told to register while it was deregistering.
     CalledOff,
+    /// The values were not sent.
+    Values(SendValuesError),
+    /// The server is not known to have taken the values. It has not with [`Failure::Refused`], and
+    /// otherwise it may have.
+    Send(Failure),
 }
 
 impl fmt::Display for ClientError {
@@ -59,6 +67,8 @@ impl fmt::Display for ClientError {
             Self::Registration(error) => write!(f, "the registration cannot be sent: {error}"),
             Self::Deregister(failure) => write!(f, "deregistering failed: {failure:?}"),
             Self::CalledOff => f.write_str("the client registers again"),
+            Self::Values(error) => write!(f, "the values cannot be sent: {error}"),
+            Self::Send(failure) => write!(f, "sending the values failed: {failure:?}"),
         }
     }
 }
@@ -81,12 +91,14 @@ enum Command<O> {
     Update,
     Change(Update, oneshot::Sender<Result<(), RegistrationError>>),
     Do(Action<O>),
-    Deregister(Deregistered),
+    Deregister(Reply),
+    Send(Vec<Node>, DataFormat, Reply),
     IsRegistered(oneshot::Sender<bool>),
     Reconnect,
 }
 
-type Deregistered = oneshot::Sender<Result<(), ClientError>>;
+/// Where to say what came of it.
+type Reply = oneshot::Sender<Result<(), ClientError>>;
 
 /// A handle to a client that a [`ClientDriver`] runs, with the objects `O`.
 ///
@@ -157,8 +169,9 @@ type Deregistered = oneshot::Sender<Result<(), ClientError>>;
 /// objects that they share have to lock what they share, for a short time.
 ///
 /// The methods with an answer from the driver wait until it runs: [`change`](Self::change),
-/// [`with_objects`](Self::with_objects), [`deregister`](Self::deregister) and
-/// [`is_registered`](Self::is_registered). Spawn it before you await one, or that never ends.
+/// [`with_objects`](Self::with_objects), [`send_values`](Self::send_values),
+/// [`deregister`](Self::deregister) and [`is_registered`](Self::is_registered). Spawn it before you
+/// await one, or that never ends.
 pub struct Client<O> {
     commands: mpsc::Sender<Command<O>>,
     events: broadcast::WeakSender<ClientEvent>,
@@ -220,6 +233,7 @@ impl<O: Objects> Client<O> {
             commands: received,
             events,
             deregistering: Vec::new(),
+            sending: None,
             clock,
         };
         Ok((client, driver))
@@ -301,6 +315,48 @@ impl<O: Objects> Client<O> {
             client.values_changed(path, objects, now);
         };
         tell(&self.commands, Command::Do(Box::new(changed))).await
+    }
+
+    /// Sends values that the server did not ask for, and waits until it has taken them
+    /// ([`lwm2m_client::Client::send_values`]). When the server does not answer that is an error
+    /// in the end.
+    ///
+    /// It fails at once with [`SendValuesError::NotRegistered`] until there is an
+    /// [`Event::Registered`], which [`register`](Self::register) does not wait for. So a device that
+    /// wakes up and registers has to wait for that event first.
+    ///
+    /// There is one at a time. When this future is dropped the values are still sent, and until that
+    /// is over another call fails with [`SendValuesError::InProgress`].
+    ///
+    /// ```no_run
+    /// use std::time::SystemTime;
+    ///
+    /// use lwm2m_client::objects::{Device, Server};
+    /// use lwm2m_core::{data::{DataFormat, Node}, path::Path};
+    /// use lwm2m_tokio::{Client, ClientError};
+    ///
+    /// const TEMPERATURE: Path = Path::Resource(3303, 0, 5700);
+    ///
+    /// /// Sends what was measured while there was no connection. The times are not of `Instant`,
+    /// /// which on Linux does not count the time a machine is suspended.
+    /// async fn send_history<O: lwm2m_client::Objects>(
+    ///     client: &Client<O>,
+    ///     measured: &[(SystemTime, f64)],
+    /// ) -> Result<(), ClientError> {
+    ///     let values = measured.iter().map(|(at, celsius)| {
+    ///         // It is an error when the clock was set back to before then.
+    ///         let age = at.elapsed().unwrap_or_default();
+    ///         Node::new(TEMPERATURE, (*celsius).into()).with_age(age)
+    ///     });
+    ///     client.send_values(values.collect(), DataFormat::SenmlCbor).await
+    /// }
+    /// ```
+    pub async fn send_values(
+        &self,
+        values: Vec<Node>,
+        format: DataFormat,
+    ) -> Result<(), ClientError> {
+        ask(&self.commands, |reply| Command::Send(values, format, reply)).await?
     }
 
     /// Answers the request that an object took this ticket for
@@ -393,7 +449,9 @@ pub struct ClientDriver<C: Connector, O> {
     commands: mpsc::Receiver<Command<O>>,
     events: broadcast::Sender<ClientEvent>,
     /// Who waits for the end of the registration.
-    deregistering: Vec<Deregistered>,
+    deregistering: Vec<Reply>,
+    /// Who waits for the end of a Send.
+    sending: Option<Reply>,
     clock: Clock,
 }
 
@@ -476,6 +534,8 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                 Event::DeregisterFailed(failure) => {
                     self.deregistered(Err(ClientError::Deregister(*failure)));
                 }
+                Event::Sent => self.sent(Ok(())),
+                Event::SendFailed(failure) => self.sent(Err(ClientError::Send(*failure))),
                 _ => {}
             }
             // It fails when nobody listens.
@@ -485,6 +545,12 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
 
     fn deregistered(&mut self, result: Result<(), ClientError>) {
         for reply in self.deregistering.drain(..) {
+            let _ = reply.send(result);
+        }
+    }
+
+    fn sent(&mut self, result: Result<(), ClientError>) {
+        if let Some(reply) = self.sending.take() {
             let _ = reply.send(result);
         }
     }
@@ -506,6 +572,12 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                 self.deregistering.retain(|waiting| !waiting.is_closed());
                 self.deregistering.push(reply);
                 self.client.deregister(now);
+            }
+            Command::Send(values, format, reply) => {
+                match (self.client).send_values(&values, format, &mut self.objects, now) {
+                    Ok(()) => self.sending = Some(reply),
+                    Err(error) => drop(reply.send(Err(ClientError::Values(error)))),
+                }
             }
             Command::IsRegistered(reply) => {
                 let _ = reply.send(self.client.is_registered());

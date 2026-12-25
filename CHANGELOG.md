@@ -13,7 +13,7 @@ The first release.
 - Read, Write, Execute, Create, Delete, Discover and Write-Attributes, with block-wise transfers.
 - The data formats text, opaque, CBOR, TLV, SenML JSON and SenML CBOR, and the JSON of LwM2M 1.0.
 - Observe, as a client and as a server. The client stores notifications while the server cannot be reached.
-- Values that devices send by themselves (Send), in the server.
+- Values that devices send by themselves (Send), as a client and as a server.
 - Queue Mode in the server: requests wait for a device that sleeps.
 - Bootstrap over UDP and DTLS, as a client and as a bootstrap server.
 - DTLS 1.2 with pre-shared keys, on Tokio.

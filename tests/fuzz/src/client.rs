@@ -50,6 +50,9 @@ pub const TARGET: Target = Target {
         "notified",
         "notifications acknowledged",
         "observations ended",
+        "values sent",
+        "values taken",
+        "values not taken",
         "disabled",
         "refused",
         "timeouts",
@@ -310,7 +313,9 @@ fn run(case: &mut Case) {
     parameters.apply(&update(rng));
     let mut servers = Server::default();
     for instance in 0..2 {
-        servers.accounts.insert(instance, Account::new(101, 300));
+        let mut account = Account::new(101, 300);
+        account.mute_send = rng.pick(&[None, Some(true), Some(false), Some(false), Some(false)]);
+        servers.accounts.insert(instance, account);
     }
     let mut objects = (
         servers,
@@ -375,6 +380,7 @@ impl Sim {
                 self.now = link::pass(rng, self.now, due.into_iter().flatten().min());
             }
             7 if rng.percent(30) => self.act(case),
+            7 if rng.percent(40) => self.send_values(case),
             7 => {
                 let path = self.path(rng);
                 let End { client, objects } = &mut self.end;
@@ -440,6 +446,43 @@ impl Sim {
             }
             9 => client.disconnected(now),
             _ => self.reconnect(rng.next() as u32),
+        }
+    }
+
+    /// Sends values that the server did not ask for.
+    fn send_values(&mut self, case: &mut Case) {
+        let rng = &mut case.rng;
+        let End { client, objects } = &mut self.end;
+        let instances: Vec<_> = objects.2.instances.keys().copied().collect();
+        let instance = match instances.is_empty() {
+            true => rng.id(),
+            false => rng.pick(&instances),
+        };
+        let mut nodes = rng.nodes(Path::Instance(STORE, instance), 4);
+        if rng.percent(90) {
+            // Those that can be read.
+            nodes.retain(|node| {
+                let (Path::Resource(.., resource) | Path::ResourceInstance(.., resource, _)) =
+                    node.path
+                else {
+                    return false;
+                };
+                types_agree(&node.path) && !matches!(resource, 4 | 9)
+            });
+        }
+        if rng.percent(20) {
+            // A history, which is large.
+            let path = Path::Resource(STORE, instance, 1);
+            nodes = (0..rng.below(300))
+                .map(|age| Node::new(path, 1.into()).with_age(Duration::from_secs(age as u64)))
+                .collect();
+        }
+        let format = rng.pick(&FORMATS);
+        if client
+            .send_values(&nodes, format, objects, self.now)
+            .is_ok()
+        {
+            case.count("values sent");
         }
     }
 
@@ -728,6 +771,8 @@ impl Sim {
                 Event::Observed(_) => "observed",
                 Event::Notified { .. } => "notifications acknowledged",
                 Event::ObservationEnded(_) => "observations ended",
+                Event::Sent => "values taken",
+                Event::SendFailed(_) => "values not taken",
                 _ => "other events",
             });
         }
@@ -744,7 +789,17 @@ impl Sim {
         let rng = &mut case.rng;
         let good = self.link.quality == Quality::Good || rng.percent(85);
         let segments = request.get_option(CoapOption::UriPath);
+        let is_send = segments.is_some_and(|path| path.iter().eq([b"dp"]));
         let segments = segments.map_or(0, |segments| segments.len());
+        if is_send && self.link.quality != Quality::Hostile {
+            let format = request.get_first_option(CoapOption::ContentFormat);
+            let format = format.expect("a format").iter();
+            let format = format.fold(0, |number, byte| number << 8 | u16::from(*byte));
+            let format = DataFormat::from_content_format(format).expect("a format there is");
+            let options = DecodeOptions::default().with_root(self.root.as_ref());
+            let nodes = format.decode(Path::Root, &request.payload, options, types);
+            assert!(nodes.is_ok(), "{nodes:?}: {}", hex(&request.payload));
+        }
         let mut response = Packet::new();
         response.header.code = MessageClass::Response(match request.header.code {
             _ if !good => rng.pick(&[
@@ -754,12 +809,14 @@ impl Sim {
                 ResponseType::BadRequest,
                 ResponseType::ServiceUnavailable,
             ]),
-            MessageClass::Request(RequestType::Post) if segments == 1 => ResponseType::Created,
+            MessageClass::Request(RequestType::Post) if segments == 1 && !is_send => {
+                ResponseType::Created
+            }
             MessageClass::Request(RequestType::Post) => ResponseType::Changed,
             MessageClass::Request(RequestType::Delete) => ResponseType::Deleted,
             _ => ResponseType::BadRequest,
         });
-        if good && segments == 1 {
+        if good && segments == 1 && !is_send {
             self.locations += 1;
             for segment in ["rd".to_owned(), self.locations.to_string()] {
                 response.add_option(CoapOption::LocationPath, segment.into());
