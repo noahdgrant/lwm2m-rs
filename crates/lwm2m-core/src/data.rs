@@ -60,9 +60,15 @@ pub enum DataFormat {
 }
 
 /// The value of a resource, or of one instance of a multiple-instance resource.
+///
+/// With [`Value::Empty`] it is an object instance that has no resources, or a multiple-instance
+/// resource that has no instances. Nothing else has such a node, so one with a value is always at
+/// a resource or a resource instance.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Node {
     /// A [`Path::Resource`], or a [`Path::ResourceInstance`] when the resource has instances.
+    /// With [`Value::Empty`], a [`Path::Instance`] or a [`Path::Resource`].
     pub path: Path,
     /// When the value was so, in seconds, if the payload says. Only the SenML formats can.
     ///
@@ -82,20 +88,42 @@ impl Node {
             value,
         }
     }
+
+    /// The same, with a [`time`](Self::time).
+    pub fn with_time(mut self, time: f64) -> Self {
+        self.time = Some(time);
+        self
+    }
+
+    /// Checks that a payload for `base` may have it.
+    fn check(&self, base: &Path) -> Result<(), EncodeError> {
+        let right = match self.path {
+            Path::Root | Path::Object(_) => false,
+            Path::Instance(..) => self.value == Value::Empty,
+            Path::Resource(..) => true,
+            Path::ResourceInstance(..) => self.value != Value::Empty,
+        };
+        if right && base.contains(&self.path) {
+            Ok(())
+        } else {
+            Err(EncodeError::Path(self.path))
+        }
+    }
 }
 
 /// The values cannot be put in the format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EncodeError {
-    /// The format cannot hold these paths together: one is not a resource, is not at or below
-    /// the path the payload is for, or is there twice, or the format is for one value only.
-    Path,
-    /// The format cannot hold this value: it is too long, not a finite number, or, for
-    /// [`DataFormat::Opaque`], not opaque.
-    Value,
-    /// The format has no times, or the time is not a finite number.
-    Time,
+    /// The payload cannot have this path: it is not one of a [`Node`], is not at or below the
+    /// path the payload is for, or is there twice, or the format is for the value of one resource
+    /// and there is not exactly one.
+    Path(Path),
+    /// The format cannot hold the value of this path: it is too long for TLV, not a finite number
+    /// for text or SenML JSON, not opaque for [`DataFormat::Opaque`], or [`Value::Empty`].
+    Value(Path),
+    /// The format has no times, or the time of this path is not a finite number.
+    Time(Path),
     /// The format cannot hold paths without values.
     Format,
 }
@@ -108,9 +136,9 @@ pub enum DecodeError {
     Malformed,
     /// It names something that is not a resource, or not at or below the path it is for.
     Path,
-    /// It is for an object, and has resources without saying of which instance. A Create may
+    /// It is TLV for an object, and has resources without saying of which instance. A Create may
     /// leave the choice of the instance to the client this way (LwM2M Core 1.1, section 6.3.6):
-    /// choose one, and decode again with its path.
+    /// choose one, and decode again with its path. SenML names have no such form.
     NoInstance,
     /// The value of this path is not of the resource's type.
     Value(Path),
@@ -121,12 +149,12 @@ pub enum DecodeError {
 
 impl fmt::Display for EncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Path => "the format cannot hold these paths",
-            Self::Value => "the format cannot hold this value",
-            Self::Time => "the format cannot hold this time",
-            Self::Format => "the format cannot hold paths without values",
-        })
+        match self {
+            Self::Path(path) => write!(f, "the payload cannot have a value of {path}"),
+            Self::Value(path) => write!(f, "the format cannot hold the value of {path}"),
+            Self::Time(path) => write!(f, "the format cannot hold the time of {path}"),
+            Self::Format => f.write_str("the format cannot hold paths without values"),
+        }
     }
 }
 
@@ -177,6 +205,14 @@ impl DataFormat {
     /// For what is not about one path, such as a Send or a composite operation, `base` is
     /// [`Path::Root`], and the format one of SenML. `root` is the client's alternate path, if
     /// it has one: SenML names start with it.
+    ///
+    /// Only TLV can say that something is [`Value::Empty`]. The SenML formats leave out a resource
+    /// that is, since what has no instances has no records, and refuse an object instance that is,
+    /// whose ID would be lost. The instance that is `base` itself is no loss: it is an empty
+    /// payload in all of these.
+    ///
+    /// To leave the instance of a Create to the client, encode in TLV with any instance as `base`:
+    /// the payload does not say which it was.
     pub fn encode(
         self,
         base: Path,
@@ -184,23 +220,36 @@ impl DataFormat {
         nodes: &[Node],
     ) -> Result<Vec<u8>, EncodeError> {
         match self {
-            Self::SenmlJson => json::write(&senml::entries(base, root, nodes)?),
+            Self::SenmlJson => {
+                let entries = senml::entries(base, root, nodes)?;
+                // It would be written as a null.
+                let bad = nodes
+                    .iter()
+                    .find(|node| matches!(node.value, Value::Float(float) if !float.is_finite()));
+                match bad {
+                    Some(node) => Err(EncodeError::Value(node.path)),
+                    None => json::write(&entries),
+                }
+            }
             Self::SenmlCbor => Ok(cbor::write(&senml::entries(base, root, nodes)?)),
-            _ if nodes.iter().any(|node| node.time.is_some()) => Err(EncodeError::Time),
             Self::Tlv => tlv::encode(base, nodes),
             Self::Text | Self::Opaque | Self::Cbor => {
-                let [Node { path, value, .. }] = nodes else {
-                    return Err(EncodeError::Path);
+                let node = match nodes {
+                    [node] if node.path == base => node,
+                    [] => return Err(EncodeError::Path(base)),
+                    [node] | [_, node, ..] => return Err(EncodeError::Path(node.path)),
                 };
-                if *path != base || !has_value(&base) {
-                    return Err(EncodeError::Path);
+                node.check(&base)?;
+                if node.time.is_some() {
+                    return Err(EncodeError::Time(base));
                 }
-                match (self, value) {
+                let payload = match (self, &node.value) {
                     (Self::Text, value) => text::encode(value),
-                    (Self::Cbor, value) => Ok(cbor::encode(value)),
-                    (_, Value::Opaque(bytes)) => Ok(bytes.clone()),
-                    _ => Err(EncodeError::Value),
-                }
+                    (Self::Cbor, value) => cbor::encode(value),
+                    (_, Value::Opaque(bytes)) => Some(bytes.clone()),
+                    _ => None,
+                };
+                payload.ok_or(EncodeError::Value(base))
             }
         }
     }
@@ -208,7 +257,9 @@ impl DataFormat {
     /// Reads the payload of a request to `base`, or of the response to one.
     ///
     /// `base` and `root` are as for [`encode`](Self::encode). A payload with a value that is
-    /// not at or below `base` is refused, so a write reaches nothing but what it was sent to.
+    /// not at or below `base` is refused, so a write reaches nothing but what it was sent to. The
+    /// answer to a read may also have what an object link in it links to (LwM2M Core 1.1,
+    /// table 7.4.5.-4): to take that, give [`Path::Root`], and look at the paths.
     ///
     /// `value_type` gives the type of a resource from the IDs of its object and of the
     /// resource itself. Without one, the value is what the format alone says: for
@@ -216,9 +267,13 @@ impl DataFormat {
     /// bytes as they came, and for the others a whole number is a [`Value::Integer`] when it
     /// fits in one.
     ///
-    /// The nodes are in the payload's order. An instance, or a multiple-instance resource, that
-    /// TLV lists with nothing in it has no node. The memory used is at most a fixed multiple of
-    /// the payload's length, so limit that.
+    /// The nodes are in the payload's order, and a path may be there more than once: SenML has a
+    /// record for each time, and nothing stops a peer from repeating itself. An object instance or
+    /// a multiple-instance resource that TLV lists with nothing in it is a node with
+    /// [`Value::Empty`]. An empty payload of TLV, or an empty list of SenML, is no nodes.
+    ///
+    /// One bad value refuses the whole payload. CBOR strings of indefinite length count as bad.
+    /// The memory used is at most a fixed multiple of the payload's length, so limit that.
     pub fn decode(
         self,
         base: Path,
@@ -233,11 +288,10 @@ impl DataFormat {
                     let path = entry.path;
                     let value = entry.value.ok_or(DecodeError::Malformed)?;
                     let expected = expect(&base, path, &value_type)?;
-                    nodes.push(Node {
-                        path,
-                        time: entry.time,
-                        value: value.into_value(expected).ok_or(DecodeError::Value(path))?,
-                    });
+                    let value = value.into_value(expected);
+                    let mut node = Node::new(path, value.ok_or(DecodeError::Value(path))?);
+                    node.time = entry.time;
+                    nodes.push(node);
                     Ok(())
                 })?;
                 Ok(nodes)
@@ -303,11 +357,6 @@ impl DataFormat {
             _ => Err(DecodeError::Malformed),
         }
     }
-}
-
-/// Whether a value can be at this path.
-fn has_value(path: &Path) -> bool {
-    matches!(path, Path::Resource(..) | Path::ResourceInstance(..))
 }
 
 /// The type a value at `path` should have, if a payload for `base` may have one there.

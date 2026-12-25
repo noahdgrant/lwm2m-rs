@@ -11,10 +11,7 @@ use base64::{
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
 };
 
-use super::{
-    EncodeError,
-    value::{Value, ValueType, parse_object_link},
-};
+use super::value::{Value, ValueType, parse_object_link};
 
 /// Written with padding, read with or without.
 const BASE64: GeneralPurpose = GeneralPurpose::new(
@@ -22,19 +19,20 @@ const BASE64: GeneralPurpose = GeneralPurpose::new(
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
-pub(super) fn encode(value: &Value) -> Result<Vec<u8>, EncodeError> {
+/// Writes a value, if text can hold it.
+pub(super) fn encode(value: &Value) -> Option<Vec<u8>> {
     let text = match value {
         Value::String(text) | Value::CoreLink(text) => text.clone(),
         Value::Integer(integer) | Value::Time(integer) => integer.to_string(),
         Value::Unsigned(integer) => integer.to_string(),
         // Printed without an exponent, as the specification's example is.
         Value::Float(float) if float.is_finite() => float.to_string(),
-        Value::Float(_) => return Err(EncodeError::Value),
+        Value::Float(_) | Value::Empty => return None,
         Value::Boolean(boolean) => u8::from(*boolean).to_string(),
         Value::Opaque(bytes) => BASE64.encode(bytes),
         Value::ObjectLink(object, instance) => format!("{object}:{instance}"),
     };
-    Ok(text.into_bytes())
+    Some(text.into_bytes())
 }
 
 /// Reads a value of the type, or takes the bytes as they are when it is not known.

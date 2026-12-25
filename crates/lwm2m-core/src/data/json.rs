@@ -13,7 +13,7 @@ use serde_core::{
         Deserialize, DeserializeSeed, Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess,
         Visitor,
     },
-    ser::{Error as _, SerializeMap},
+    ser::SerializeMap,
 };
 
 use super::{
@@ -30,9 +30,10 @@ const BASE64: GeneralPurpose = GeneralPurpose::new(
         .with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
+/// Writes a SenML pack, whose floats must be finite.
 pub(super) fn write(entries: &[Entry]) -> Result<Vec<u8>, EncodeError> {
-    // A float that is not finite is all that can fail.
-    serde_json::to_vec(entries).map_err(|_| EncodeError::Value)
+    // It only fails for keys that are not strings, and there are none.
+    serde_json::to_vec(entries).map_err(|_| EncodeError::Format)
 }
 
 impl Serialize for Entry<'_> {
@@ -45,16 +46,12 @@ impl Serialize for Entry<'_> {
             map.serialize_entry("n", name)?;
         }
         match self.value {
-            None => {}
+            None | Some(Value::Empty) => {}
             Some(Value::String(text) | Value::CoreLink(text)) => map.serialize_entry("vs", text)?,
             Some(Value::Integer(integer) | Value::Time(integer)) => {
                 map.serialize_entry("v", integer)?;
             }
             Some(Value::Unsigned(integer)) => map.serialize_entry("v", integer)?,
-            // serde_json would write a null.
-            Some(Value::Float(float)) if !float.is_finite() => {
-                return Err(S::Error::custom("not a finite number"));
-            }
             Some(Value::Float(float)) => map.serialize_entry("v", float)?,
             Some(Value::Boolean(boolean)) => map.serialize_entry("vb", boolean)?,
             Some(Value::Opaque(bytes)) => map.serialize_entry("vd", &BASE64.encode(bytes))?,

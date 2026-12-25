@@ -20,7 +20,7 @@ lwm2m-tokio = { version = "0.0.0", path = "crates/lwm2m-tokio" }
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 coap-lite = { version = "0.13.3", default-features = false }
 serde_core = { version = "1.0.228", default-features = false, features = ["alloc"] }
-serde_json = { version = "1.0.145", default-features = false, features = ["alloc"] }
+serde_json = { version = "1.0.145", default-features = false, features = ["alloc", "float_roundtrip"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -23,16 +23,20 @@ const SIMPLE: u8 = 7;
 
 // Tags (RFC 8949, section 3.4).
 const EPOCH_TIME: u64 = 1;
+const BIGNUM: u64 = 2;
+const NEGATIVE_BIGNUM: u64 = 3;
 const DECIMAL_FRACTION: u64 = 4;
 
-/// Writes a payload of one value.
-pub(super) fn encode(value: &Value) -> Vec<u8> {
+/// Writes a payload of one value, if there is one.
+pub(super) fn encode(value: &Value) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    if let Value::Time(_) = value {
-        head(&mut out, TAG, EPOCH_TIME);
+    match value {
+        Value::Empty => return None,
+        Value::Time(_) => head(&mut out, TAG, EPOCH_TIME),
+        _ => {}
     }
     put_value(&mut out, value);
-    out
+    Some(out)
 }
 
 /// Writes a SenML pack.
@@ -66,6 +70,7 @@ pub(super) fn write(entries: &[Entry]) -> Vec<u8> {
                 Value::Opaque(_) => put_integer(&mut out, 8),
                 // LwM2M's own field has no number (LwM2M Core 1.1, section 7.4.6).
                 Value::ObjectLink(..) => put_text(&mut out, "vlo"),
+                Value::Empty => {}
             }
             put_value(&mut out, value);
         }
@@ -138,6 +143,7 @@ fn put_value(out: &mut Vec<u8>, value: &Value) {
             out.extend(bytes);
         }
         Value::ObjectLink(object, instance) => put_text(out, &format!("{object}:{instance}")),
+        Value::Empty => {}
     }
 }
 
@@ -270,14 +276,17 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Reads a value that is not an array or a map. A tag that does not change what kind of
-    /// value it is, such as the one for a time, is passed over.
+    /// Reads a value that is not an array or a map. Tags that do not make another kind of value
+    /// of it, such as those for times, are passed over.
     fn scalar(&mut self) -> Result<Scalar, DecodeError> {
         loop {
             let head = self.head()?;
             let argument = head.argument.ok_or(DecodeError::Malformed)?;
             return Ok(match head.major {
                 TAG if argument == DECIMAL_FRACTION => Scalar::Number(self.decimal_fraction()?),
+                TAG if matches!(argument, BIGNUM | NEGATIVE_BIGNUM) => {
+                    return Err(DecodeError::Malformed);
+                }
                 TAG => continue,
                 UNSIGNED => Scalar::Number(Number::Integer(i128::from(argument))),
                 NEGATIVE => Scalar::Number(Number::Integer(-1 - i128::from(argument))),

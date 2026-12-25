@@ -49,11 +49,7 @@ fn node(at: &str, value: Value) -> Node {
 }
 
 fn timed(at: &str, time: f64, value: Value) -> Node {
-    let time = Some(time);
-    Node {
-        time,
-        ..node(at, value)
-    }
+    node(at, value).with_time(time)
 }
 
 fn string(text: &str) -> Value {
@@ -240,6 +236,12 @@ fn leshans_answer_with_every_type_is_the_same_in_every_format() {
             Path::Resource(_, _, resource) | Path::ResourceInstance(_, _, resource, _) => resource,
             _ => 0,
         });
+        if format == Tlv {
+            // Only TLV has them: two multiple-instance resources with no instances.
+            let empty: Vec<Node> = nodes.drain(..2).collect();
+            let expected = ["/3442/0/4", "/3442/0/6"].map(|path| node(path, Value::Empty));
+            assert_eq!(empty, expected);
+        }
         assert_eq!(nodes, expected, "{format:?}");
 
         let payload = encode(format, "/3442/0", &expected).unwrap();
@@ -323,6 +325,9 @@ fn single_values_are_what_leshan_sends() {
         (Cbor, "f94d00", 20.0),
         (Cbor, "fa41a00000", 20.0),
         (Cbor, "14", 20.0),
+        (Cbor, "f90001", 5.960_464_477_539_063e-8),
+        (Cbor, "f903ff", 6.097_555_160_522_461e-5),
+        (Cbor, "fa7f7fffff", f32::MAX.into()),
         (Text, "32302e30", 20.0),
         (Text, "312e3045333030", 1.0e300),
     ] {
@@ -447,15 +452,96 @@ fn a_create_says_the_instance_or_leaves_it_to_the_client() {
 }
 
 #[test]
-fn a_resource_with_no_instances_has_an_entry_in_tlv() {
-    // From Leshan's codec.
-    let payload = hex("a00456");
-    assert_eq!(decode(Tlv, "/3442/0/1110", &payload), Ok(vec![]));
-    assert_eq!(decode(Tlv, "/3442/0", &payload), Ok(vec![]));
-    assert_eq!(encode(Tlv, "/3442/0/1110", &[]), Ok(payload));
-    assert_eq!(encode(Tlv, "/3442/0", &[]), Ok(vec![]));
-    assert_eq!(encode(SenmlJson, "/3442/0/1110", &[]), Ok(b"[]".to_vec()));
-    assert_eq!(decode(SenmlJson, "/3442/0/1110", b"[]"), Ok(vec![]));
+fn tlv_says_what_is_empty() {
+    // Leshan's codec, in a Create of an instance with no values.
+    let instance = vec![node("/3442/5", Value::Empty)];
+    assert_eq!(decode(Tlv, "/3442", &hex("0005")), Ok(instance.clone()));
+    assert_eq!(encode(Tlv, "/3442", &instance), Ok(hex("0005")));
+    assert_eq!(decode(Tlv, "/3442/5", &hex("0005")), Ok(instance.clone()));
+
+    // And for a resource with no instances.
+    let resource = vec![node("/3442/0/1110", Value::Empty)];
+    for base in ["/3442/0/1110", "/3442/0"] {
+        assert_eq!(decode(Tlv, base, &hex("a00456")), Ok(resource.clone()));
+        assert_eq!(encode(Tlv, base, &resource), Ok(hex("a00456")));
+    }
+
+    // Beside others.
+    let nodes = vec![
+        node("/3442/0/110", string("a")),
+        node("/3442/0/1110", Value::Empty),
+        node("/3442/5", Value::Empty),
+    ];
+    let payload = hex("0600c16e61a004560005");
+    assert_eq!(decode(Tlv, "/3442", &payload), Ok(nodes.clone()));
+    assert_eq!(encode(Tlv, "/3442", &nodes), Ok(payload));
+
+    assert_eq!(decode(Tlv, "/3442", &[]), Ok(vec![]));
+    assert_eq!(encode(Tlv, "/3442", &[]), Ok(vec![]));
+}
+
+#[test]
+fn what_is_empty_must_be_at_or_below_the_base_too() {
+    for (base, payload) in [
+        ("/3/0", "0007"),
+        ("/3/0/9", "800a"),
+        ("/3/0/9", "0000"),
+        ("/3/0/9/0", "8009"),
+        // A resource with no instances, in another object instance.
+        ("/3/0", "02078009"),
+    ] {
+        let result = decode(Tlv, base, &hex(payload));
+        assert_eq!(result, Err(DecodeError::Path), "{base} {payload}");
+    }
+}
+
+#[test]
+fn senml_leaves_out_an_empty_resource_and_refuses_an_empty_instance() {
+    let resource = node("/3442/0/1110", Value::Empty);
+    let instance = node("/3442/5", Value::Empty);
+    let value = node("/3442/0/110", string("a"));
+    for format in [SenmlJson, SenmlCbor] {
+        let both = [resource.clone(), value.clone()];
+        let payload = encode(format, "/3442", &both).unwrap();
+        assert_eq!(decode(format, "/3442", &payload), Ok(vec![value.clone()]));
+
+        let alone = encode(format, "/3442/0/1110", &both[..1]).unwrap();
+        assert_eq!(decode(format, "/3442/0/1110", &alone), Ok(vec![]));
+
+        let lost = encode(format, "/3442", &[value.clone(), instance.clone()]);
+        assert_eq!(lost, Err(EncodeError::Value(instance.path)));
+    }
+    // The request says which instance it is.
+    for (format, payload) in [(Tlv, &b""[..]), (SenmlJson, b"[]"), (SenmlCbor, b"\x80")] {
+        let nodes = [instance.clone()];
+        assert_eq!(encode(format, "/3442/5", &nodes), Ok(payload.to_vec()));
+        assert_eq!(decode(format, "/3442/5", payload), Ok(vec![]));
+    }
+}
+
+#[test]
+fn floats_are_read_as_they_were_written() {
+    let mut floats: Vec<f64> = (1..2000).map(|n| f64::from(n as f32 / 100.0)).collect();
+    floats.extend((1..2000).map(|n| f64::from(n) / 7.0));
+    floats.extend([
+        f64::from(0.03_f32),
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        5e-324,
+        -0.1,
+    ]);
+    for float in floats {
+        let nodes = vec![timed("/3303/0/5700", float, Value::Float(float))];
+        for format in [SenmlJson, SenmlCbor] {
+            let payload = encode(format, "/3303/0/5700", &nodes).unwrap();
+            assert_eq!(decode(format, "/3303/0/5700", &payload), Ok(nodes.clone()));
+        }
+        let nodes = vec![node("/3303/0/5700", Value::Float(float))];
+        for format in [Text, Cbor, Tlv] {
+            let payload = encode(format, "/3303/0/5700", &nodes).unwrap();
+            assert_eq!(decode(format, "/3303/0/5700", &payload), Ok(nodes.clone()));
+        }
+    }
 }
 
 #[test]
@@ -572,6 +658,7 @@ fn base_fields_hold_until_the_next() {
         {"bn":"/72/1/","n":"2","v":24.1},
         {"bt":0,"bv":10,"n":"2","v":1},
         {"n":"3","vs":"no number"},
+        {"n":"2","v":2},
         {"bv":0.5,"n":"2","v":1}
     ]"#;
     let nodes = vec![
@@ -580,6 +667,7 @@ fn base_fields_hold_until_the_next() {
         timed("/72/1/2", 25_462_634.0, Value::Float(24.1)),
         timed("/72/1/2", 0.0, Value::Integer(11)),
         timed("/72/1/3", 0.0, string("no number")),
+        timed("/72/1/2", 0.0, Value::Integer(12)),
         timed("/72/1/2", 0.0, Value::Float(1.5)),
     ];
     assert_eq!(decode(SenmlJson, "/72", payload), Ok(nodes));
@@ -676,6 +764,16 @@ fn a_number_must_be_of_the_type_and_fit() {
         assert_eq!(integer(payload), Err(error), "{payload}");
     }
 
+    for number in [
+        "-9223372036854775809",
+        "-9223372036854776808",
+        "9223372036854775808",
+    ] {
+        let payload = format!(r#"[{{"n":"/3/0/9","v":{number}}}]"#);
+        let error = DecodeError::Value(path("/3/0/9"));
+        assert_eq!(decode(SenmlJson, "/3/0/9", payload.as_bytes()), Err(error));
+    }
+
     for (at, text) in [
         ("/3/0/9", "1.0"),
         ("/3/0/9", ""),
@@ -749,8 +847,6 @@ fn long_values_have_long_lengths() {
             assert_eq!(decode(format, "/3442/0/150", &payload), Ok(nodes.clone()));
         }
     }
-    let nodes = [node("/3442/0/150", Value::Opaque(vec![7; 1 << 24]))];
-    assert_eq!(encode(Tlv, "/3442/0/150", &nodes), Err(EncodeError::Value));
 }
 
 #[test]
@@ -763,7 +859,8 @@ fn tlv_gathers_what_is_of_one_instance_or_resource() {
         node("/3303/0/5601", Value::Float(0.0)),
         node("/3303/1/5601/0", Value::Float(0.0)),
     ];
-    assert_eq!(encode(Tlv, "/3303", &mixed), Err(EncodeError::Path));
+    let outside = Err(EncodeError::Path(path("/3/0/9")));
+    assert_eq!(encode(Tlv, "/3303", &mixed), outside);
     let of_object: Vec<Node> = mixed
         .iter()
         .filter(|n| n.path != path("/3/0/9"))
@@ -788,7 +885,7 @@ fn tlv_gathers_what_is_of_one_instance_or_resource() {
 }
 
 #[test]
-fn what_a_format_cannot_hold_is_not_written() {
+fn what_a_format_cannot_hold_is_not_written_and_the_error_says_where() {
     let one = node("/3/0/9", Value::Integer(1));
     let two = node("/3/0/10", Value::Integer(1));
     let instance = node("/3/0/9/0", Value::Integer(1));
@@ -796,50 +893,54 @@ fn what_a_format_cannot_hold_is_not_written() {
     let late = timed("/3/0/9", 5.0, Value::Integer(1));
     let never = timed("/3/0/9", f64::INFINITY, Value::Integer(1));
     let object = node("/3/0", Value::Integer(1));
+    let empty = node("/3/0/9", Value::Empty);
+    let empty_instance = node("/3/0/9/0", Value::Empty);
+    let bytes = node("/3/0/9", Value::Opaque(vec![7; 1 << 24]));
+    let cannot_have = |at| EncodeError::Path(path(at));
+    let cannot_hold = EncodeError::Value(path("/3/0/9"));
+    let no_time = EncodeError::Time(path("/3/0/9"));
     for (format, base, nodes, error) in [
-        (Text, "/3/0/9", vec![], EncodeError::Path),
-        (
-            Cbor,
-            "/3/0",
-            vec![one.clone(), two.clone()],
-            EncodeError::Path,
-        ),
-        (Text, "/3/0", vec![one.clone()], EncodeError::Path),
-        (Cbor, "/3/0", vec![object.clone()], EncodeError::Path),
-        (Opaque, "/3/0/9", vec![one.clone()], EncodeError::Value),
-        (Text, "/3/0/9", vec![nan.clone()], EncodeError::Value),
-        (SenmlJson, "/3/0/9", vec![nan], EncodeError::Value),
-        (Tlv, "/3/0/9", vec![late], EncodeError::Time),
-        (SenmlCbor, "/3/0/9", vec![never], EncodeError::Time),
-        (Tlv, "/", vec![one.clone()], EncodeError::Path),
-        (Tlv, "/3", vec![object.clone()], EncodeError::Path),
-        (
-            Tlv,
-            "/3/0",
-            vec![one.clone(), one.clone()],
-            EncodeError::Path,
-        ),
+        (Text, "/3/0/9", vec![], cannot_have("/3/0/9")),
+        (Cbor, "/3/0", vec![&one, &two], cannot_have("/3/0/10")),
+        (Text, "/3/0", vec![&one], cannot_have("/3/0/9")),
+        (Cbor, "/3/0", vec![&object], cannot_have("/3/0")),
+        (Opaque, "/3/0/9", vec![&one], cannot_hold),
+        (Text, "/3/0/9", vec![&nan], cannot_hold),
+        (Text, "/3/0/9", vec![&empty], cannot_hold),
+        (Cbor, "/3/0/9", vec![&empty], cannot_hold),
+        (Opaque, "/3/0/9", vec![&empty], cannot_hold),
+        (SenmlJson, "/3", vec![&two, &nan], cannot_hold),
+        (Tlv, "/3", vec![&two, &bytes], cannot_hold),
+        (Text, "/3/0/9", vec![&late], no_time),
+        (Tlv, "/3", vec![&two, &late], no_time),
+        (SenmlCbor, "/3", vec![&two, &never], no_time),
+        (Tlv, "/", vec![&one], cannot_have("/")),
+        (Tlv, "/3", vec![&object], cannot_have("/3/0")),
+        (Tlv, "/3/0", vec![&one, &one], cannot_have("/3/0/9")),
+        (Tlv, "/3/0", vec![&one, &instance], cannot_have("/3/0/9/0")),
+        (Tlv, "/3/0", vec![&instance, &one], cannot_have("/3/0/9")),
         (
             Tlv,
             "/3/0",
-            vec![one.clone(), instance.clone()],
-            EncodeError::Path,
+            vec![&empty, &instance],
+            cannot_have("/3/0/9/0"),
         ),
+        (Tlv, "/3/0", vec![&empty_instance], cannot_have("/3/0/9/0")),
+        (Tlv, "/3/0/9", vec![&two], cannot_have("/3/0/10")),
+        (SenmlJson, "/3/0/9", vec![&two], cannot_have("/3/0/10")),
         (
-            Tlv,
-            "/3/0",
-            vec![instance.clone(), one.clone()],
-            EncodeError::Path,
+            SenmlJson,
+            "/3/0/9",
+            vec![&one, &instance],
+            cannot_have("/3/0/9"),
         ),
-        (Tlv, "/3/0/9", vec![two.clone()], EncodeError::Path),
-        (SenmlJson, "/3/0/9", vec![two], EncodeError::Path),
-        (SenmlJson, "/3/0/9", vec![one, instance], EncodeError::Path),
-        (SenmlJson, "/3", vec![object], EncodeError::Path),
+        (SenmlJson, "/3", vec![&object], cannot_have("/3/0")),
     ] {
+        let nodes: Vec<Node> = nodes.into_iter().cloned().collect();
         assert_eq!(
             encode(format, base, &nodes),
             Err(error),
-            "{format:?} {nodes:?}"
+            "{format:?} {base}"
         );
     }
 }
@@ -900,6 +1001,7 @@ fn malformed_cbor_is_refused() {
         "0000",               // two values
         "80",                 // an array
         "a0",                 // a map
+        "c24101",             // a bignum
         "f6",                 // null
         "f7",                 // undefined
         "6261",               // text past the end
@@ -971,7 +1073,9 @@ fn unknown_fields_of_senml_are_ignored_unless_they_must_not_be() {
     assert_eq!(with(1, "20 0a"), nodes);
     assert_eq!(with(1, "20 0b"), Err(DecodeError::Unsupported));
     assert_eq!(with(1, "625f5f 00"), Err(DecodeError::Unsupported));
-    // Deeper than is read.
+    let nested = |depth| with(1, &format!("6178 {} 00", "81".repeat(depth)));
+    assert_eq!(nested(15), nodes);
+    assert_eq!(nested(16), Err(DecodeError::Malformed));
     let deep = format!("6178 {} 00", "81".repeat(100_000));
     assert_eq!(with(1, &deep), Err(DecodeError::Malformed));
     let tags = format!("6178 {} 00", "c1".repeat(100_000));

@@ -4,6 +4,7 @@ use alloc::{string::String, vec::Vec};
 
 /// The value of a resource, or of one instance of it.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Value {
     /// Text.
     String(String),
@@ -23,10 +24,14 @@ pub enum Value {
     ObjectLink(u16, u16),
     /// Links to resources, in CoRE Link Format (RFC 6690).
     CoreLink(String),
+    /// Nothing: an object instance that has no resources, or a multiple-instance resource that
+    /// has no instances. It is of no type, and never the value of a single resource.
+    Empty,
 }
 
 /// The type of a [`Value`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ValueType {
     /// [`Value::String`]
     String,
@@ -49,9 +54,9 @@ pub enum ValueType {
 }
 
 impl Value {
-    /// The value's type.
-    pub fn value_type(&self) -> ValueType {
-        match self {
+    /// The value's type, unless it is [`Empty`](Self::Empty).
+    pub fn value_type(&self) -> Option<ValueType> {
+        Some(match self {
             Self::String(_) => ValueType::String,
             Self::Integer(_) => ValueType::Integer,
             Self::Unsigned(_) => ValueType::Unsigned,
@@ -61,7 +66,8 @@ impl Value {
             Self::Time(_) => ValueType::Time,
             Self::ObjectLink(..) => ValueType::ObjectLink,
             Self::CoreLink(_) => ValueType::CoreLink,
-        }
+            Self::Empty => return None,
+        })
     }
 }
 
@@ -86,7 +92,9 @@ impl Number {
             Self::Integer(integer) => Some(integer),
             Self::Float(float) => {
                 let integer = float as i128;
-                (integer as f64 == float).then_some(integer)
+                // JSON integers too low for an `i64` come as floats, rounded to the lowest.
+                let whole = integer as f64 == float && integer != i128::from(i64::MIN);
+                whole.then_some(integer)
             }
         }
     }

@@ -21,20 +21,30 @@ enum Kind {
 /// The identifier has 16 bits, not 8.
 const LONG_ID: u8 = 1 << 5;
 
-/// The values of a resource, to be written.
+/// What a resource has, to be written.
 enum Values<'a> {
+    /// Its value, or [`Value::Empty`] when it has instances, but none are there.
     Single(&'a Value),
     Multiple(BTreeMap<u16, &'a Value>),
 }
 
 pub(super) fn encode(base: Path, nodes: &[Node]) -> Result<Vec<u8>, EncodeError> {
+    let object = match base {
+        Path::Root => return Err(EncodeError::Path(base)),
+        Path::Object(object)
+        | Path::Instance(object, _)
+        | Path::Resource(object, ..)
+        | Path::ResourceInstance(object, ..) => object,
+    };
     // The values may come in any order, but each instance and resource has one entry.
     let mut instances = BTreeMap::<u16, BTreeMap<u16, Values>>::new();
-    for Node { path, value, .. } in nodes {
-        if !base.contains(path) {
-            return Err(EncodeError::Path);
+    for node in nodes {
+        node.check(&base)?;
+        if node.time.is_some() {
+            return Err(EncodeError::Time(node.path));
         }
-        let taken = match *path {
+        let value = &node.value;
+        let taken = match node.path {
             Path::Resource(_, instance, resource) => instances
                 .entry(instance)
                 .or_default()
@@ -51,69 +61,79 @@ pub(super) fn encode(base: Path, nodes: &[Node]) -> Result<Vec<u8>, EncodeError>
                     Values::Multiple(values) => values.insert(id, value).is_some(),
                 }
             }
-            _ => true,
+            // It is empty, but for what other nodes have in it.
+            Path::Instance(_, instance) => {
+                instances.entry(instance).or_default();
+                false
+            }
+            Path::Root | Path::Object(_) => true,
         };
         if taken {
-            return Err(EncodeError::Path);
+            return Err(EncodeError::Path(node.path));
         }
     }
 
     let mut out = Vec::new();
-    match base {
-        Path::Root => return Err(EncodeError::Path),
-        // The instance has its own entry whenever the request does not say which it is.
-        Path::Object(_) => {
-            for (instance, resources) in instances {
-                put(&mut out, Kind::Instance, instance, &encode_all(&resources)?)?;
+    for (instance, resources) in instances {
+        let entries = encode_all(object, instance, &resources)?;
+        match base {
+            // The instance has its own entry whenever the request does not say which it is.
+            Path::Object(_) => {
+                let path = Path::Instance(object, instance);
+                put(&mut out, Kind::Instance, instance, &entries)
+                    .ok_or(EncodeError::Value(path))?;
             }
-        }
-        // Only a resource with instances, none of them there, has no value.
-        Path::Resource(_, _, resource) if nodes.is_empty() => {
-            put(&mut out, Kind::Multiple, resource, &[])?;
-        }
-        Path::Instance(..) | Path::Resource(..) => {
-            for resources in instances.values() {
-                out = encode_all(resources)?;
+            // So has the resource instance, and needs no resource around it.
+            Path::ResourceInstance(.., id) => {
+                for node in nodes {
+                    put(&mut out, Kind::ResourceInstance, id, &to_bytes(&node.value))
+                        .ok_or(EncodeError::Value(node.path))?;
+                }
             }
-        }
-        Path::ResourceInstance(.., id) => {
-            for Node { value, .. } in nodes {
-                put(&mut out, Kind::ResourceInstance, id, &to_bytes(value))?;
-            }
+            _ => out = entries,
         }
     }
     Ok(out)
 }
 
-fn encode_all(resources: &BTreeMap<u16, Values>) -> Result<Vec<u8>, EncodeError> {
+/// Writes the entries of an object instance.
+fn encode_all(
+    object: u16,
+    instance: u16,
+    resources: &BTreeMap<u16, Values>,
+) -> Result<Vec<u8>, EncodeError> {
     let mut out = Vec::new();
     for (&resource, values) in resources {
-        match values {
-            Values::Single(value) => {
-                put(&mut out, Kind::Resource, resource, &to_bytes(value))?;
-            }
+        let path = Path::Resource(object, instance, resource);
+        let written = match values {
+            Values::Single(Value::Empty) => put(&mut out, Kind::Multiple, resource, &[]),
+            Values::Single(value) => put(&mut out, Kind::Resource, resource, &to_bytes(value)),
             Values::Multiple(values) => {
                 let mut entries = Vec::new();
                 for (&id, value) in values {
-                    put(&mut entries, Kind::ResourceInstance, id, &to_bytes(value))?;
+                    let path = Path::ResourceInstance(object, instance, resource, id);
+                    put(&mut entries, Kind::ResourceInstance, id, &to_bytes(value))
+                        .ok_or(EncodeError::Value(path))?;
                 }
-                put(&mut out, Kind::Multiple, resource, &entries)?;
+                put(&mut out, Kind::Multiple, resource, &entries)
             }
-        }
+        };
+        written.ok_or(EncodeError::Value(path))?;
     }
     Ok(out)
 }
 
-/// Writes an entry, with its identifier and its length in as few bytes as they fit.
-fn put(out: &mut Vec<u8>, kind: Kind, id: u16, value: &[u8]) -> Result<(), EncodeError> {
-    let length = u32::try_from(value.len()).map_err(|_| EncodeError::Value)?;
+/// Writes an entry, with its identifier and its length in as few bytes as they fit,
+/// unless it is too long.
+fn put(out: &mut Vec<u8>, kind: Kind, id: u16, value: &[u8]) -> Option<()> {
+    let length = u32::try_from(value.len()).ok()?;
     let [top, high, middle, low] = length.to_be_bytes();
     let (length_type, length) = match length {
         0..=7 => (low, &[][..]),
         8..=0xff => (1 << 3, &[low][..]),
         0x100..=0xffff => (2 << 3, &[middle, low][..]),
         _ if top == 0 => (3 << 3, &[high, middle, low][..]),
-        _ => return Err(EncodeError::Value),
+        _ => return None,
     };
     match (u8::try_from(id), id.to_be_bytes()) {
         (Ok(id), _) => out.extend([kind as u8 | length_type, id]),
@@ -121,7 +141,7 @@ fn put(out: &mut Vec<u8>, kind: Kind, id: u16, value: &[u8]) -> Result<(), Encod
     }
     out.extend(length);
     out.extend(value);
-    Ok(())
+    Some(())
 }
 
 /// The value's bytes, in the shortest length its type has (appendix C).
@@ -129,6 +149,7 @@ fn to_bytes(value: &Value) -> Vec<u8> {
     match *value {
         Value::String(ref text) | Value::CoreLink(ref text) => text.clone().into_bytes(),
         Value::Opaque(ref bytes) => bytes.clone(),
+        Value::Empty => Vec::new(),
         Value::Boolean(boolean) => [u8::from(boolean)].into(),
         Value::ObjectLink(object, instance) => {
             [object.to_be_bytes(), instance.to_be_bytes()].concat()
@@ -187,6 +208,9 @@ pub(super) fn decode(
         let entry = entry?;
         match (entry.kind, base) {
             (Kind::Instance, _) => {
+                if entry.value.is_empty() {
+                    decoder.empty(Path::Instance(object, entry.id))?;
+                }
                 for resource in Entries(entry.value) {
                     decoder.resource(object, entry.id, resource?)?;
                 }
@@ -223,6 +247,9 @@ impl<F: Fn(u16, u16) -> Option<ValueType>> Decoder<'_, F> {
                 self.value(Path::Resource(object, instance, entry.id), entry.value)?;
             }
             Kind::Multiple => {
+                if entry.value.is_empty() {
+                    self.empty(Path::Resource(object, instance, entry.id))?;
+                }
                 for inner in Entries(entry.value) {
                     let inner = inner?;
                     if inner.kind != Kind::ResourceInstance {
@@ -234,6 +261,15 @@ impl<F: Fn(u16, u16) -> Option<ValueType>> Decoder<'_, F> {
             }
             Kind::Instance | Kind::ResourceInstance => return Err(DecodeError::Malformed),
         }
+        Ok(())
+    }
+
+    /// Takes an entry with nothing in it.
+    fn empty(&mut self, path: Path) -> Result<(), DecodeError> {
+        if !self.base.contains(&path) {
+            return Err(DecodeError::Path);
+        }
+        self.nodes.push(Node::new(path, Value::Empty));
         Ok(())
     }
 

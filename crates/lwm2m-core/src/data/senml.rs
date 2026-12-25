@@ -3,7 +3,7 @@
 use alloc::{borrow::Cow, format, string::String, vec::Vec};
 
 use super::{
-    DecodeError, EncodeError, Node, has_value,
+    DecodeError, EncodeError, Node,
     value::{Number, Scalar, Value},
 };
 use crate::{links::AlternatePath, path::Path};
@@ -23,26 +23,39 @@ pub(super) struct Entry<'a> {
     pub(super) time: Option<f64>,
 }
 
-/// The records of values at or below `base`.
+/// The records of values at or below `base`. A record is of one resource instance, so a resource
+/// that has none has no record.
 pub(super) fn entries<'a>(
     base: Path,
     root: Option<&AlternatePath>,
     nodes: &'a [Node],
 ) -> Result<Vec<Entry<'a>>, EncodeError> {
+    let mut values = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        node.check(&base)?;
+        match (&node.value, node.path) {
+            // Leaving it out would lose its ID, unless the request has it.
+            (Value::Empty, Path::Instance(..)) if node.path != base => {
+                return Err(EncodeError::Value(node.path));
+            }
+            (Value::Empty, _) => {}
+            _ => values.push(node),
+        }
+    }
     // The first record says what the names of all have in common: the base, and the `/` after
     // it unless they are the base itself.
-    let same = nodes.iter().all(|node| node.path == base);
+    let same = values.iter().all(|node| node.path == base);
     let mut prefix = name(root, base);
     if !same && !prefix.ends_with('/') {
         prefix.push('/');
     }
-    let mut entries = Vec::with_capacity(nodes.len());
-    for node in nodes {
-        if !base.contains(&node.path) || !has_value(&node.path) || (node.path == base) != same {
-            return Err(EncodeError::Path);
+    let mut entries = Vec::with_capacity(values.len());
+    for node in values {
+        if (node.path == base) != same {
+            return Err(EncodeError::Path(node.path));
         }
         if node.time.is_some_and(|time| !time.is_finite()) {
-            return Err(EncodeError::Time);
+            return Err(EncodeError::Time(node.path));
         }
         let full = name(root, node.path);
         let rest = full.get(prefix.len()..).filter(|rest| !rest.is_empty());
