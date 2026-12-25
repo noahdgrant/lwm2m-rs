@@ -302,7 +302,8 @@ impl<R: Random> Bootstrap<R> {
     /// Start from [`default_bootstrap_config`] for `config`: with [`Config::default`] the bootstrap
     /// server can make the device hold more than most microcontrollers have.
     ///
-    /// `random` is the device's cryptographically secure source, such as its hardware one.
+    /// `random` is the device's cryptographically secure source, such as its hardware one. Clones of
+    /// it, such as for another client, have to draw from the same source and not repeat its numbers.
     pub fn new(
         parameters: BootstrapRequest,
         config: Config,
@@ -328,10 +329,11 @@ impl<R: Random> Bootstrap<R> {
     /// or with a key over [DTLS](crate#dtls), and says how it ended: see [`Remote`].
     ///
     /// Run it again after [`BootstrapError::Failed`] or [`BootstrapError::NotStored`], with the same
-    /// objects. It waits until the time that said, and tries again with a new socket. In between the application can do something
-    /// else, or ask for the address of the server again. That wait counts on when the future is
-    /// dropped, so that a device does not ask too often. After any other end, or when the last
-    /// attempt has failed, the next run starts over. To start over before that, make a new `Bootstrap`.
+    /// objects. It waits until the time that said, and tries again with a new socket. In between the
+    /// application can do something else, or ask for the address of the server again. That wait counts
+    /// on when the future is dropped, so that a device does not ask too often. After any other end, or
+    /// when the last attempt has failed, the next run starts over. To start over before that, make a
+    /// new `Bootstrap`.
     ///
     /// Once the bootstrap server has said that it is done, `store` gets what changed and the objects
     /// as they were, and has to store what the device needs after a restart. To store them whole,

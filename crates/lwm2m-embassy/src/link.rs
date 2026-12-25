@@ -95,6 +95,7 @@ pub(crate) trait Machine {
 struct Secure {
     config: dimpl::Arc<dimpl::Config>,
     session: Option<Box<Session>>,
+    /// Whether the last session has ended, or could not be made, and nobody has asked yet.
     has_failed: bool,
 }
 
@@ -119,9 +120,13 @@ fn step(
     let Some(session) = &mut secure.session else {
         return;
     };
+    let has_failed = &mut secure.has_failed;
     let result = action(session, &mut |said| match said {
         Said::Send(datagram) => transmit(socket, to, datagram),
-        Said::Connected => machine.arrived(Arrived::Connected),
+        Said::Connected => {
+            *has_failed = false;
+            machine.arrived(Arrived::Connected);
+        }
         Said::Received(data) => machine.arrived(Arrived::Datagram(data)),
     });
     if let Err(failure) = result {
@@ -336,7 +341,7 @@ impl Link<'_> {
         }
     }
 
-    /// Whether a session has failed since the last call.
+    /// Whether the last session has failed, since the last call.
     pub fn take_failed(&mut self) -> bool {
         let secure = self.secure.as_mut();
         secure.is_some_and(|secure| core::mem::take(&mut secure.has_failed))
@@ -380,6 +385,8 @@ pub(crate) struct Ending {
     pub now: bool,
     /// It has to end once all is sent.
     pub then: bool,
+    /// A Send got no answer. The client does nothing about that by itself.
+    pub unanswered: bool,
 }
 
 impl Ending {
@@ -391,6 +398,7 @@ impl Ending {
             Event::RegisterFailed { failure, .. } | Event::RegistrationLost(failure) => {
                 self.now |= matches!(failure, TimedOut | Expired);
             }
+            Event::SendFailed(TimedOut) => self.unanswered = true,
             Event::Disabled { .. } | Event::Deregistered | Event::DeregisterFailed(_) => {
                 self.then = true;
             }

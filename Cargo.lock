@@ -958,6 +958,7 @@ dependencies = [
  "lwm2m-client",
  "lwm2m-core",
  "lwm2m-server",
+ "peak_alloc",
  "rand",
  "sha2",
 ]

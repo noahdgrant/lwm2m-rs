@@ -46,9 +46,13 @@ const GRACE: Duration = Duration::from_secs(2);
 /// go on to the next server, or bootstrap.
 ///
 /// Each server can make the device hold as much as the one of a [`Client`](crate::Client) can, and
-/// the bootstrap server its part at the same time. The heap has to have room for all: some 128 KiB
-/// for two servers and the bootstrap server, and 80 KiB for one and the bootstrap server, if all of
-/// them mean harm. That is what was measured, and no guarantee.
+/// the bootstrap server its part at the same time. The heap has to have room for all: without DTLS
+/// some 128 KiB for two servers and the bootstrap server, and 80 KiB for one and the bootstrap
+/// server, if all of them mean harm. That is what was measured, and no guarantee.
+///
+/// Over [DTLS](crate#dtls) 128 KiB is not enough for two servers and the bootstrap server: it ran out
+/// of memory when all of them meant harm. 144 KiB was enough in 100 courses, and what datagrams that
+/// others forge during a handshake take comes on top, some 11 KiB more than a session.
 ///
 /// A device with less, such as 128 KiB of RAM in all, does best with one server. After that,
 /// `max_transfers` of `client.transfers` saves the most, and the other limits little on their own.
@@ -165,6 +169,9 @@ struct State<O, R> {
     finished: Option<Event>,
     /// Whether there is a handshake.
     is_connecting: bool,
+    /// The Short Server IDs of those that did not answer a Send.
+    #[cfg(feature = "dtls")]
+    unanswered: Vec<u16>,
     /// Of those that the device has now, by their Short Server ID.
     #[cfg(feature = "dtls")]
     dtls_failures: Vec<(Option<u16>, DtlsFailure)>,
@@ -240,6 +247,16 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
                     self.finished = Some(event);
                     continue;
                 }
+            }
+            #[cfg(feature = "dtls")]
+            if let Event::Server {
+                short_server_id,
+                event: lwm2m_client::Event::SendFailed(lwm2m_client::Failure::TimedOut),
+                ..
+            } = &event
+                && !self.unanswered.contains(short_server_id)
+            {
+                self.unanswered.push(*short_server_id);
             }
             self.waiting.push(event);
         }
@@ -427,6 +444,30 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
         false
     }
 
+    /// Ends the sessions with servers that did not answer a Send, and registers again in new ones.
+    /// Nothing else would tell for up to a lifetime that such a server has lost its session, and until
+    /// then it does not reach the device.
+    #[cfg(feature = "dtls")]
+    fn renew_unanswered(&mut self, lines: &mut [Line<'_>], buffer: &mut [u8]) {
+        for id in core::mem::take(&mut self.unanswered) {
+            let of_server = |line: &&mut Line<'_>| {
+                (line.peer).is_some_and(|peer| peer.short_server_id() == Some(id))
+                    && !line.link.is_plain()
+                    && line.link.is_connected()
+            };
+            let Some(line) = lines.iter_mut().find(of_server) else {
+                continue;
+            };
+            let Some(peer) = line.peer else { continue };
+            if line.link.is_up && self.is_settled(peer) {
+                line.link.close(buffer);
+                line.give_up();
+                (self.endpoint).disconnected(peer, &mut self.objects, now());
+            }
+        }
+        self.collect();
+    }
+
     /// Does what is due in the sessions.
     fn handle_link_timeouts(&mut self, lines: &mut [Line<'_>], buffer: &mut [u8]) {
         for line in lines {
@@ -563,6 +604,8 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
                 finished: None,
                 is_connecting: false,
                 #[cfg(feature = "dtls")]
+                unanswered: Vec::new(),
+                #[cfg(feature = "dtls")]
                 dtls_failures: Vec::new(),
             }),
             changed: Signal::new(),
@@ -572,10 +615,10 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
     /// Runs the endpoint, over CoAP without security, or with a key over [DTLS](crate#dtls).
     ///
     /// `address` gives the address of the server in this instance of the Security object, such as
-    /// with [`coap_server`](crate::coap_server), or a [`Remote`] that has its key too. It is asked for each new connection, so also after
-    /// a server has not answered. `None` when it is not known: a datagram for that server is then
-    /// lost, and it is asked again when that is sent once more. So for a name, have another task do
-    /// `Stack::dns_query`, and give `None` until it is done.
+    /// with [`coap_server`](crate::coap_server), or a [`Remote`] that has its key too. It is asked for
+    /// each new connection, so also after a server has not answered. `None` when it is not known: a
+    /// datagram for that server is then lost, and it is asked again when that is sent once more. So
+    /// for a name, have another task do `Stack::dns_query`, and give `None` until it is done.
     ///
     /// Once a bootstrap server has said that it is done, `store` gets the objects as they were, what
     /// changes, and for how long the account of the bootstrap server may be kept. It has to store
@@ -717,6 +760,8 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
         }
         loop {
             state.collect();
+            #[cfg(feature = "dtls")]
+            state.renew_unanswered(lines, buffer);
             state.transmit(stack, lines, address, buffer);
             // No server gets to the objects while they are being stored.
             if !may_receive || state.finished.is_some() || !state.receive(lines, buffer) {

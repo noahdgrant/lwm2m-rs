@@ -15,7 +15,7 @@ use std::{
 };
 
 use common::{LIFETIME, Random, SERVER, World, address, count, test_server};
-use embassy_net::{ConfigV4, Ipv4Address};
+use embassy_net::{ConfigV4, IpEndpoint, Ipv4Address};
 use lwm2m_client::{
     Event, Failure,
     bootstrap::Failure as BootstrapFailure,
@@ -24,7 +24,7 @@ use lwm2m_client::{
 };
 use lwm2m_core::{
     bootstrap::BootstrapRequest,
-    data::{Node, Value},
+    data::{DataFormat, Node, Value},
     path::Path,
     registration::{Register, Update},
 };
@@ -36,7 +36,9 @@ use lwm2m_server::{
     Content, Request,
     bootstrap::{self, Account, BootstrapServer, Configuration},
 };
-use secure::{Fate, Front, Order};
+use secure::{Fate, Front, Heard, Order};
+
+type Said = bootstrap::Event<IpEndpoint>;
 
 const ON: Path = Path::Resource(3311, 0, 5850);
 const SECURE_PORT: u16 = 5684;
@@ -72,6 +74,15 @@ fn registered() -> (World, Front) {
     world.client.register();
     assert_eq!(world.until_event(1), Event::Registered);
     (world, front)
+}
+
+fn send(world: &World) {
+    world.client.with_objects(|(server, _)| {
+        server.accounts.get_mut(&0).unwrap().mute_send = Some(false);
+    });
+    let values = [Node::new(ON, Value::Boolean(true))];
+    let sent = world.client.send_values(&values, DataFormat::SenmlCbor);
+    sent.unwrap();
 }
 
 /// Reads and writes, both ways through the session.
@@ -207,6 +218,41 @@ fn a_session_that_the_server_has_lost_is_noticed_and_there_is_another() {
     assert_works(&mut world, &front);
 }
 
+/// Without that the server could not reach it until the next Update, which may be a day away.
+#[test]
+fn a_send_that_gets_no_answer_finds_out_that_the_session_is_lost() {
+    let (mut world, front) = registered();
+    let before = world.registration().unwrap().id;
+    front.order.signal(Order::Forget);
+    world.settle();
+    send(&world);
+    assert_eq!(world.until_event(94), Event::SendFailed(Failure::TimedOut));
+    let lost = Event::RegistrationLost(Failure::Disconnected);
+    assert_eq!(world.until_event(1), lost);
+    assert_eq!(world.until_event(5), Event::Registered);
+    assert_ne!(world.registration().unwrap().id, before);
+    assert_eq!(front.connected.borrow().len(), 2);
+    send(&world);
+    assert_eq!(world.until_event(5), Event::Sent);
+}
+
+/// What the client had to say to nobody does not end the session of a later run.
+#[test]
+fn a_run_begins_without_notes_of_what_was_before() {
+    let datagrams = |deregister: bool| {
+        let (mut world, front) = with_key(KEY);
+        world.stop_client();
+        if deregister {
+            world.client.deregister();
+        }
+        world.client.register();
+        world.run_client();
+        world.until(5, |world| world.client.is_registered());
+        front.to_server.count.get()
+    };
+    assert_eq!(datagrams(true), datagrams(false));
+}
+
 #[test]
 fn it_registers_again_when_the_server_ends_the_session() {
     let (mut world, front) = registered();
@@ -340,6 +386,18 @@ fn forged_datagrams_in_a_handshake_do_no_more_than_delay_it() {
     assert_works(&mut world, &front);
 }
 
+/// Whether the device may have slept by now.
+fn sleeps(world: &mut World) -> Rc<Cell<bool>> {
+    let slept = Rc::new(Cell::new(false));
+    let (client, set) = (Rc::clone(&world.client), Rc::clone(&slept));
+    world.spawn(async move {
+        client.may_sleep().await;
+        set.set(true);
+        pending::<()>().await
+    });
+    slept
+}
+
 #[test]
 fn a_device_does_not_sleep_before_its_session_is_there() {
     let (mut world, front) = with_key(KEY);
@@ -351,17 +409,31 @@ fn a_device_does_not_sleep_before_its_session_is_there() {
         _ => Fate::Arrives,
     });
     world.client.register();
-    let slept = Rc::new(Cell::new(false));
-    let (client, set) = (Rc::clone(&world.client), Rc::clone(&slept));
-    world.spawn(async move {
-        client.may_sleep().await;
-        set.set(true);
-        pending::<()>().await
-    });
+    let slept = sleeps(&mut world);
     world.until(30, |world| {
         assert!(!slept.get());
         world.client.is_registered()
     });
+    world.until(100, |_| slept.get());
+}
+
+/// After an attempt that failed the device waits, and could sleep, but not while a handshake goes on.
+#[test]
+fn a_device_that_waits_for_its_next_attempt_does_not_sleep_in_a_handshake() {
+    let (mut world, front) = with_key(KEY);
+    front.to_device.set(|_| Fate::Lost);
+    let mut change = Update::default();
+    change.queue_mode = Some(true);
+    world.client.change(&change).unwrap();
+    world.client.register();
+    // The first handshake fails, and the last transmission of the Register begins another.
+    world.pass(20);
+    front.order.signal(Order::Forge(ALERT.into()));
+    let failed = world.until_event(100);
+    assert!(matches!(failed, Event::RegisterFailed { .. }), "{failed:?}");
+    let slept = sleeps(&mut world);
+    world.pass(1);
+    assert!(!slept.get());
     world.until(100, |_| slept.get());
 }
 
@@ -483,6 +555,66 @@ fn a_bootstrap_with_a_wrong_key_fails_and_says_why() {
     assert!(front.connected.borrow().is_empty());
 }
 
+/// A bootstrap server that says what it has seen.
+fn heard(world: &mut World) -> (Front, Rc<RefCell<Vec<Said>>>) {
+    let provider = |_: &_, _: &BootstrapRequest| {
+        let configuration = Configuration::new().delete(Path::Root);
+        Ok(configuration.server(&account(1, SECURE_PORT, KEY)))
+    };
+    let server = BootstrapServer::new(bootstrap::Config::default(), count as Random, provider);
+    let events = Rc::<RefCell<Vec<_>>>::default();
+    let machine = Heard {
+        server,
+        events: Rc::clone(&events),
+    };
+    let front = Front::start(world, BOOTSTRAP_PORT, "factory", BOOTSTRAP_KEY, machine);
+    (front, events)
+}
+
+fn has_finished(events: &RefCell<Vec<Said>>) -> bool {
+    let events = events.borrow();
+    events
+        .iter()
+        .any(|event| matches!(event, Said::Finished { .. }))
+}
+
+/// A fatal alert that nobody has signed, such as of a server without the key, or of anyone else.
+const ALERT: [u8; 15] = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2, 2, 40];
+
+#[test]
+fn a_bootstrap_server_gets_its_last_answer_after_a_handshake_that_failed() {
+    let mut world = quiet_world();
+    let (front, events) = heard(&mut world);
+    front.to_device.set(|_| Fate::Lost);
+    let outcome = bootstrap(&mut world, None);
+    world.pass(1);
+    front.order.signal(Order::Forge(ALERT.into()));
+    world.settle();
+    // Otherwise it can send again what it said to the first handshake, and hold up the second.
+    front.order.signal(Order::Forget);
+    world.settle();
+    front.to_device.set(|_| Fate::Arrives);
+    world.until(100, |_| outcome.borrow().is_some());
+    let (ended, failure, _) = outcome.take().unwrap();
+    assert!(ended.is_ok(), "{ended:?}");
+    assert_eq!(failure, None);
+    world.settle();
+    assert!(has_finished(&events), "{:?}", events.borrow());
+}
+
+#[test]
+fn a_bootstrap_does_not_wait_for_a_server_that_has_ended_the_session() {
+    let mut world = quiet_world();
+    let (front, events) = heard(&mut world);
+    let outcome = bootstrap(&mut world, None);
+    world.until(10, |_| has_finished(&events));
+    // It would answer again if the server asked again.
+    assert!(outcome.borrow().is_none());
+    front.order.signal(Order::Close);
+    world.settle();
+    assert!(outcome.take().unwrap().0.is_ok());
+}
+
 /// The bootstrap server and two others.
 const SOCKETS: usize = 3;
 
@@ -501,6 +633,10 @@ struct Several {
 impl Several {
     /// A device from the factory, and three servers.
     fn new() -> Self {
+        Self::with(Register::new("device", LIFETIME))
+    }
+
+    fn with(parameters: Register) -> Self {
         let mut world = quiet_world();
         let provisioning = provision(&mut world);
         world.server = Rc::new(RefCell::new(test_server()));
@@ -509,7 +645,6 @@ impl Several {
         let second_server = Rc::new(RefCell::new(test_server()));
         let server = Rc::clone(&second_server);
         let second = Front::start(&mut world, SECOND_PORT, IDENTITY, SECOND_KEY, server);
-        let parameters = Register::new("device", LIFETIME);
         let config = default_endpoint_config();
         let endpoint = Endpoint::new(parameters, objects(), config, count as Random);
         let endpoint: TestEndpoint = Rc::new(endpoint.unwrap());
@@ -615,6 +750,83 @@ fn an_endpoint_goes_on_with_the_others_when_one_session_ends() {
 }
 
 #[test]
+fn an_endpoint_finds_out_with_a_send_too_that_a_session_is_lost() {
+    let mut it = Several::new();
+    it.until_registered(5);
+    it.world.pass(10);
+    it.second.order.signal(Order::Forget);
+    it.world.settle();
+    it.events.take();
+    let values = [Node::new(
+        Path::Resource(3, 0, 0),
+        Value::String("a".into()),
+    )];
+    it.endpoint.with_objects(|objects| {
+        let accounts = objects.1.accounts.values_mut();
+        accounts.for_each(|account| account.mute_send = Some(false));
+    });
+    let sent = (it.endpoint).send_values(2, &values, DataFormat::SenmlCbor);
+    sent.unwrap();
+    let second = &it.second;
+    (it.world).until(100, |_| second.connected.borrow().len() == 2);
+    it.until_registered(5);
+    it.world.settle();
+    let events = it.events.take();
+    let of_second = |event| match event {
+        EndpointEvent::Server {
+            short_server_id: 2,
+            event,
+            ..
+        } => event,
+        other => panic!("{other:?}"),
+    };
+    let events = Vec::from_iter(events.into_iter().map(of_second));
+    let expected = [
+        Event::SendFailed(Failure::TimedOut),
+        Event::RegistrationLost(Failure::Disconnected),
+        Event::Registered,
+    ];
+    assert_eq!(events, expected);
+    assert_eq!(it.first.connected.borrow().len(), 1);
+}
+
+/// As [`a_device_that_waits_for_its_next_attempt_does_not_sleep_in_a_handshake`].
+#[test]
+fn an_endpoint_does_not_sleep_in_a_handshake() {
+    let mut parameters = Register::new("device", LIFETIME);
+    parameters.queue_mode = true;
+    let mut it = Several::with(parameters);
+    it.second.to_device.set(|_| Fate::Lost);
+    it.world.pass(20);
+    it.second.order.signal(Order::Forge(ALERT.into()));
+    let failed = |event: &EndpointEvent| {
+        matches!(
+            event,
+            EndpointEvent::Server {
+                short_server_id: 2,
+                event: Event::RegisterFailed { .. },
+                ..
+            }
+        )
+    };
+    let events = Rc::clone(&it.events);
+    it.world.until(200, |_| events.borrow().iter().any(failed));
+    let slept = Rc::new(Cell::new(false));
+    let (endpoint, set) = (Rc::clone(&it.endpoint), Rc::clone(&slept));
+    it.world.spawn(async move {
+        endpoint.may_sleep().await;
+        set.set(true);
+        pending::<()>().await
+    });
+    let second = Some(2);
+    let failure = || it.endpoint.dtls_failure(second);
+    assert_eq!(failure(), Some(DtlsFailure::Alert(40)));
+    // The first server lets it sleep before the second handshake is given up.
+    it.world.until(100, |_| slept.get());
+    assert_eq!(failure(), Some(DtlsFailure::TimedOut));
+}
+
+#[test]
 fn an_endpoint_with_a_new_address_has_new_sessions() {
     let mut it = Several::new();
     it.until_registered(5);
@@ -669,9 +881,9 @@ fn an_endpoint_that_deregisters_ends_its_sessions() {
     assert_eq!(it.world.registration(), None);
 }
 
-/// Without a key the device does not go to a server that wants one, or the other way round.
+/// That nothing is sent in the clear in any other test is for [`secure::Way`] to see.
 #[test]
-fn nothing_of_a_server_with_a_key_is_sent_in_the_clear() {
+fn an_account_with_a_key_and_one_without_are_not_taken_for_each_other() {
     let mut objects = objects();
     let account = objects.0.accounts.get_mut(&0).unwrap();
     assert_eq!(lwm2m_embassy::coap_server(account), None);

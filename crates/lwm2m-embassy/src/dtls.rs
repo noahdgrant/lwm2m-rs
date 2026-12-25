@@ -22,7 +22,7 @@ const MAX_IDENTITY: usize = 1024;
 /// A key that the device and one server both have, and the identity that tells the server which key
 /// it is.
 ///
-/// Its `Debug` output does not have the key.
+/// Its `Debug` output does not have the key. The key is not wiped from memory after use.
 #[derive(Clone)]
 pub struct PreSharedKey {
     identity: Vec<u8>,

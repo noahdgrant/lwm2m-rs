@@ -80,9 +80,9 @@
 //! - When the device has a new address, or the server has ended the session, the client registers
 //!   again in a new one. With the same address as before the session goes on.
 //! - A server that has lost the session, such as in a restart, says nothing, or what it says cannot
-//!   be trusted. That is noticed when a message gets no answer, after 93 seconds by default. The
-//!   client then registers again in a new session. Until it has something to send, such as the next
-//!   Update, the server cannot reach it.
+//!   be trusted. That is noticed when a Register, an Update or a Send gets no answer, after 93
+//!   seconds by default. The client then registers again in a new session. Until it has one of these
+//!   to send the server cannot reach it, and a notification that gets no answer does not count.
 //! - Once the client has deregistered, or a bootstrap is over, the server is told that the session
 //!   has ended. When the future of a `run` is dropped it is not.
 //!
@@ -102,6 +102,17 @@
 //! as before, whoever recorded that session can play the server's side of it again: the device then
 //! takes what the server wrote and executed at the time once more.
 //!
+//! The clients also take the tokens of their messages from `random`, and those are no secret without
+//! DTLS. So never give two clients clones of a generator that go on with the same numbers: what one
+//! sends in the clear is then what the sessions of the other are made from. Clones have to draw from
+//! one source, as those of a reference to it do.
+//!
+//! ## Keys stay in memory
+//!
+//! Keys are not wiped from memory after use: not the pre-shared ones, their copies in the objects
+//! and in each session, or those that a session makes from them. Memory that is free again can still
+//! have them.
+//!
 //! ## What it takes
 //!
 //! These are not settings, and are chosen for a chip with 128 KiB of RAM:
@@ -109,8 +120,11 @@
 //! - A handshake has 60 seconds. What is not answered is sent again after about a second, and then
 //!   after twice as long each time, at most 5 times.
 //! - At most 5 datagrams wait, each way, and those of a handshake that is not authenticated yet have
-//!   at most 4 KiB. What comes past that is dropped, so forged datagrams delay a handshake, and do
-//!   not make the device keep more.
+//!   at most 4 KiB. What comes past that is dropped.
+//!
+//! Nothing protects a handshake before both ends have shown that they have the key. Whoever can send
+//! datagrams from the server's address can hold it up, or have it fail, for as long as they go on.
+//! The device tries again as for a server that does not answer.
 //!
 //! The READMEs of the [examples](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples) say what
 //! that is in flash, heap and stack.

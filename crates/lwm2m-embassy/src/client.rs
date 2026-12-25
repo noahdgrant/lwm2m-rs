@@ -310,7 +310,8 @@ impl<O: Objects, R: Random> Client<O, R> {
     ///
     /// No method of `objects` may call one of this client: that panics.
     ///
-    /// `random` is the device's cryptographically secure source, such as its hardware one.
+    /// `random` is the device's cryptographically secure source, such as its hardware one. Clones of
+    /// it, such as for another client, have to draw from the same source and not repeat its numbers.
     pub fn new(
         parameters: Register,
         mut objects: O,
@@ -422,8 +423,18 @@ impl<O: Objects, R: Random> Client<O, R> {
         if !link.is_plain() {
             // They say whether what comes next needs a new session.
             state.collect();
+            let is_unanswered = mem::take(&mut state.ending.unanswered);
             if mem::take(&mut state.ending.now) {
                 link.renew(buffer);
+            } else if is_unanswered
+                && link.is_up
+                && link.is_connected()
+                && state.client.is_registered()
+            {
+                // Nothing else would tell for up to a lifetime that the server has lost the session,
+                // and until then it does not reach the client.
+                link.close(buffer);
+                state.client.disconnected(now());
             }
         }
         state.transmit(link, buffer);

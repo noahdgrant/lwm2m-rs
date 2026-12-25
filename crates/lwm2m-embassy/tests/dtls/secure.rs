@@ -3,6 +3,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    iter,
     rc::Rc,
     sync::{Arc, Mutex},
     time::Duration,
@@ -17,7 +18,7 @@ use embassy_net::{
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::{Instant, Timer};
 use lwm2m_embassy::instant;
-use lwm2m_server::bootstrap::{BootstrapServer, Provider};
+use lwm2m_server::bootstrap::{self, BootstrapServer, Provider};
 
 use crate::common::{Random, TestServer, World, now};
 
@@ -92,7 +93,11 @@ impl Way {
         *self.fate.borrow_mut() = Some(Box::new(fate));
     }
 
+    /// Nothing goes in the clear in any test: all that passes has to be a record of DTLS 1.2, or of
+    /// the 1.0 that a first message may say (RFC 6347, sections 4.1 and 4.2.1).
     fn pass(&self, peer: IpEndpoint, datagram: &[u8]) -> Vec<(IpEndpoint, Vec<u8>)> {
+        let is_record = matches!(datagram, [20..=23, 254, 253 | 255, ..]);
+        assert!(is_record, "in the clear: {datagram:?}");
         let index = self.count.replace(self.count.get() + 1);
         let fate = self.fate.borrow();
         let fate = fate.as_ref().map_or(Fate::Arrives, |fate| fate(index));
@@ -135,6 +140,34 @@ pub enum Order {
     Forge(Vec<u8>),
     /// It sends what it has to.
     Go,
+}
+
+/// A bootstrap server, and what it has said.
+pub struct Heard<P: Provider<IpEndpoint>> {
+    pub server: BootstrapServer<IpEndpoint, Random, P>,
+    pub events: Rc<RefCell<Vec<bootstrap::Event<IpEndpoint>>>>,
+}
+
+impl<P: Provider<IpEndpoint>> Machine for Heard<P> {
+    fn receive(&mut self, from: IpEndpoint, datagram: &[u8]) {
+        self.server.receive(from, datagram, now());
+        let events = iter::from_fn(|| self.server.poll_event());
+        self.events.borrow_mut().extend(events);
+    }
+
+    fn poll_transmit(&mut self) -> Option<(IpEndpoint, Vec<u8>)> {
+        self.server.poll_transmit(now())
+    }
+
+    fn handle_timeout(&mut self) {
+        self.server.handle_timeout(now());
+        let events = iter::from_fn(|| self.server.poll_event());
+        self.events.borrow_mut().extend(events);
+    }
+
+    fn poll_timeout(&self) -> Option<Duration> {
+        self.server.poll_timeout()
+    }
 }
 
 /// DTLS in front of a server.
