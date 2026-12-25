@@ -350,10 +350,12 @@ impl Exchanges {
     /// and no event says so. Give up on it with [`forget`](Self::forget).
     ///
     /// There are 65,536 message IDs, and none is used twice within
-    /// [`Params::exchange_lifetime`], 247 seconds by default. In that time 57,344 messages can always
-    /// be sent, which is some 230 a second, and never more than 65,536. One that is too soon is
-    /// refused with [`SendError::TooFast`]. Acknowledgements and resets, and the responses that go in an
-    /// acknowledgement, do not count.
+    /// [`Params::exchange_lifetime`], 247 seconds by default. One that would be too soon is refused
+    /// with [`SendError::TooFast`]. In that time 57,344 messages can be sent, which is some 230 a
+    /// second, and never more than 65,536. It can be far fewer while confirmable messages wait to be
+    /// sent, as when the peer acknowledges nothing: the time counts from when a message is sent, for
+    /// up to 8,192 IDs at once. With 64 that wait it was measured to be 13 to 25 a second.
+    /// Acknowledgements and resets, and the responses that go in an acknowledgement, do not count.
     ///
     /// The time is the last that another call was given. When that may be long ago, tell it with
     /// [`note_time`](Self::note_time) first.
@@ -1352,6 +1354,25 @@ mod tests {
             now += lifetime + Duration::from_secs(2);
             exchanges.note_time(now);
         }
+    }
+
+    #[test]
+    fn the_time_of_an_id_counts_from_when_its_message_is_sent() {
+        let mut exchanges = exchanges();
+        // The last of its eighth, so that no other tells a later time for it.
+        exchanges.next_id = 0x1FFF;
+        exchanges.note_time(START);
+        exchanges
+            .send(response(MessageType::NonConfirmable, 0, b"n"))
+            .unwrap();
+        let now = START + Duration::from_secs(200);
+        assert_eq!(sent(&mut exchanges, now).len(), 1);
+        for _ in 0..7 << 13 {
+            notify(&mut exchanges, now).unwrap();
+        }
+        assert_eq!(notify(&mut exchanges, now), Err(SendError::TooFast));
+        let at = exchanges.poll_timeout().unwrap();
+        assert!(at >= now + Params::default().exchange_lifetime());
     }
 
     #[test]

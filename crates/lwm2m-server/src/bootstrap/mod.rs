@@ -725,8 +725,8 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
 
     fn respond(&mut self, address: &A, request: &Packet, response: Packet) {
         if let Some(peer) = self.peers.get_mut(address) {
-            // It fails only when the peer leaves too many responses unacknowledged. Then it gets
-            // none, as if the response were lost.
+            // It fails only when the request is not confirmable, and too many messages were sent to
+            // the peer in a short time. Then it gets none, as if the response were lost.
             let _ = peer.transfers.respond(request, response);
         }
     }

@@ -792,24 +792,33 @@ fn a_request_may_wait_for_its_answer_until_the_message_ids_come_round() {
     assert_eq!(result.unwrap().content, expected);
 }
 
-/// None may be used twice in 247 seconds (RFC 7252, section 4.4).
+/// Sends requests at once until one waits, which this returns, as there are no more message IDs. None
+/// may be used twice in 247 seconds (RFC 7252, section 4.4).
+fn use_up_ids(
+    server: &mut TestServer,
+    device: &mut Device,
+    id: &RegistrationId,
+    now: Duration,
+) -> RequestId {
+    for count in 0..=1 << 16 {
+        let request = server.send(id, &Request::read(OFFSET), now).unwrap();
+        let asked = device.exchange(server, now);
+        let [Received::Request(asked)] = &asked[..] else {
+            assert_eq!(asked, []);
+            assert!(count >= 7 << 13, "{count}");
+            return request;
+        };
+        device.respond(server, asked, content(0, "+01:00"), now);
+        assert_eq!(ended(server).0, request);
+    }
+    panic!("an ID was used twice")
+}
+
 #[test]
 fn requests_wait_when_the_message_ids_are_used_up() {
     let (mut server, mut device, id) = registered(Config::default());
     let read = Request::read(OFFSET);
-    let mut count = 0;
-    let waiting = loop {
-        let request = server.send(&id, &read, START).unwrap();
-        let asked = device.exchange(&mut server, START);
-        let [Received::Request(asked)] = &asked[..] else {
-            assert_eq!(asked, []);
-            break request;
-        };
-        device.respond(&mut server, asked, content(0, "+01:00"), START);
-        assert_eq!(ended(&mut server).0, request);
-        count += 1;
-    };
-    assert!((7 << 13..=1 << 16).contains(&count), "{count}");
+    let waiting = use_up_ids(&mut server, &mut device, &id, START);
 
     // One that has no time for it ends, as others that wait do.
     server.handle_timeout(START + seconds(120));
@@ -826,6 +835,16 @@ fn requests_wait_when_the_message_ids_are_used_up() {
     let asked = device.asked(&mut server, at);
     device.respond(&mut server, &asked, content(0, "+01:00"), at);
     assert_eq!(ended(&mut server).0, request);
+}
+
+#[test]
+fn a_request_after_a_burst_and_a_long_silence_is_sent_at_once() {
+    let (mut server, mut device, id) = registered(Config::default());
+    let waiting = use_up_ids(&mut server, &mut device, &id, START);
+    server.cancel(waiting);
+    let now = START + seconds(250);
+    server.send(&id, &Request::read(OFFSET), now).unwrap();
+    device.asked(&mut server, now);
 }
 
 #[test]

@@ -601,10 +601,18 @@ fn values_and_an_update_that_come_too_fast_leave_the_registration() {
     // The time of the call counts, also when nothing told it before.
     let request = peer.only();
     peer.answer(&request, ResponseType::Changed);
-    while peer.send(&[celsius(1.0)], SenmlCbor) != too_fast {
-        let request = peer.only();
-        peer.answer(&request, ResponseType::Changed);
-    }
-    peer.now += Duration::from_secs(250);
+    let use_up_ids = |peer: &mut Peer| {
+        while peer.send(&[celsius(1.0)], SenmlCbor) != too_fast {
+            let request = peer.only();
+            peer.answer(&request, ResponseType::Changed);
+        }
+        peer.now += Duration::from_secs(250);
+    };
+    use_up_ids(&mut peer);
     peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
+    let request = peer.only();
+    peer.answer(&request, ResponseType::Changed);
+    use_up_ids(&mut peer);
+    peer.client.update(peer.now);
+    peer.only();
 }
