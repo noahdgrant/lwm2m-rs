@@ -94,6 +94,8 @@ enum Command<O> {
     Deregister(Reply),
     Send(Vec<Node>, DataFormat, Reply),
     IsRegistered(oneshot::Sender<bool>),
+    /// Answered once the device may sleep, with until when.
+    MaySleep(oneshot::Sender<Option<Duration>>),
     Reconnect,
 }
 
@@ -170,8 +172,8 @@ type Reply = oneshot::Sender<Result<(), ClientError>>;
 ///
 /// The methods with an answer from the driver wait until it runs: [`change`](Self::change),
 /// [`with_objects`](Self::with_objects), [`send_values`](Self::send_values),
-/// [`deregister`](Self::deregister) and [`is_registered`](Self::is_registered). Spawn it before you
-/// await one, or that never ends.
+/// [`deregister`](Self::deregister), [`may_sleep`](Self::may_sleep) and
+/// [`is_registered`](Self::is_registered). Spawn it before you await one, or that never ends.
 pub struct Client<O> {
     commands: mpsc::Sender<Command<O>>,
     events: broadcast::WeakSender<ClientEvent>,
@@ -234,6 +236,7 @@ impl<O: Objects> Client<O> {
             events,
             deregistering: Vec::new(),
             sending: None,
+            sleepers: Vec::new(),
             clock,
         };
         Ok((client, driver))
@@ -388,6 +391,41 @@ impl<O: Objects> Client<O> {
         ask(&self.commands, Command::IsRegistered).await
     }
 
+    /// Waits until the device may sleep, and returns until when. `None` is for as long as it likes
+    /// ([`lwm2m_client::Client::may_sleep`], which also says what Queue Mode is).
+    ///
+    /// Turn off what you like, such as the modem, without waiting for anything else in between: a
+    /// message may come, and then this would have to be asked again. When the device wakes, call
+    /// [`update`](Self::update), which has the server send what waits, or
+    /// [`reconnect`](Self::reconnect) if its address is another.
+    ///
+    /// On Linux the time a machine is suspended is not counted. The client then does what is due too
+    /// late. If it slept for longer than the lifetime, call [`register`](Self::register) in place of
+    /// `update`.
+    ///
+    /// ```no_run
+    /// # fn turn_modem(on: bool) {}
+    /// use std::time::Duration;
+    /// use tokio::time::Instant;
+    ///
+    /// // The client was registered with `queue_mode`.
+    /// # async fn example<O: lwm2m_client::Objects>(client: lwm2m_tokio::Client<O>)
+    /// # -> Result<(), lwm2m_tokio::Closed> {
+    /// loop {
+    ///     let until = client.may_sleep().await?;
+    ///     turn_modem(false);
+    ///     let longest = Instant::now() + Duration::from_secs(24 * 60 * 60);
+    ///     tokio::time::sleep_until(until.unwrap_or(longest).min(longest)).await;
+    ///     turn_modem(true);
+    ///     client.update().await?;
+    /// }
+    /// # }
+    /// ```
+    pub async fn may_sleep(&self) -> Result<Option<Instant>, Closed> {
+        let until = ask(&self.commands, Command::MaySleep).await?;
+        Ok(until.map(|until| self.instant(until)))
+    }
+
     /// Makes a new connection to the server, such as when the device has moved to another network.
     /// A client that was registered registers again.
     ///
@@ -452,6 +490,8 @@ pub struct ClientDriver<C: Connector, O> {
     deregistering: Vec<Reply>,
     /// Who waits for the end of a Send.
     sending: Option<Reply>,
+    /// Who waits until the device may sleep.
+    sleepers: Vec<oneshot::Sender<Option<Duration>>>,
     clock: Clock,
 }
 
@@ -479,6 +519,13 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                 self.link = Link::Down;
             }
 
+            let may_sleep_at = self.let_sleep();
+            let timeout = self
+                .client
+                .poll_timeout()
+                .into_iter()
+                .chain(may_sleep_at)
+                .min();
             tokio::select! {
                 command = self.commands.recv() => match command {
                     Some(command) => self.handle(command),
@@ -509,7 +556,7 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                         }
                     }
                 }
-                () = self.clock.wait_until(self.client.poll_timeout()) => {}
+                () = self.clock.wait_until(timeout) => {}
             }
             // Also when datagrams come without a break.
             let now = self.clock.now();
@@ -555,6 +602,27 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
         }
     }
 
+    /// Tells who waits for it that the device may sleep, or returns when it may.
+    fn let_sleep(&mut self) -> Option<Duration> {
+        self.sleepers.retain(|sleeper| !sleeper.is_closed());
+        if self.sleepers.is_empty() {
+            return None;
+        }
+        let now = self.clock.now();
+        let sleep = self.client.may_sleep()?;
+        if sleep.until.is_some_and(|until| until <= now) {
+            // That is to be done first.
+            return None;
+        }
+        if sleep.from > now {
+            return Some(sleep.from);
+        }
+        for sleeper in self.sleepers.drain(..) {
+            let _ = sleeper.send(sleep.until);
+        }
+        None
+    }
+
     /// An answer that nobody waits for any more is dropped.
     fn handle(&mut self, command: Command<O>) {
         let now = self.clock.now();
@@ -582,6 +650,7 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
             Command::IsRegistered(reply) => {
                 let _ = reply.send(self.client.is_registered());
             }
+            Command::MaySleep(reply) => self.sleepers.push(reply),
             Command::Reconnect => self.link.connect(&self.connector),
         }
     }

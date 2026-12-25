@@ -7,13 +7,16 @@ use core::{
     time::Duration,
 };
 
-use embassy_futures::{poll_once, select::select4};
+use embassy_futures::{
+    poll_once,
+    select::{select, select4},
+};
 use embassy_net::{
     IpAddress, IpEndpoint, Stack,
     udp::{PacketMetadata, UdpSocket},
 };
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
-use embassy_time::Timer;
+use embassy_time::{Instant, Timer};
 use lwm2m_client::{
     Answer, Config, Error, Event, Objects, RegistrationError, SendValuesError, Ticket,
 };
@@ -107,6 +110,9 @@ struct State<O, R> {
     failed_offline: bool,
     /// The tasks that wait for an event, each once.
     listeners: Vec<Waker>,
+    /// Counts what the client did, for the tasks that wait to sleep.
+    turn: u32,
+    sleepers: Vec<Waker>,
 }
 
 impl<O, R: Random> State<O, R> {
@@ -146,6 +152,20 @@ impl<O, R: Random> State<O, R> {
             // All of them, as one that is woken may be dropped before it takes the event.
             self.listeners.drain(..).for_each(Waker::wake);
         }
+        self.turn = self.turn.wrapping_add(1);
+        self.sleepers.drain(..).for_each(Waker::wake);
+    }
+
+    /// Waits until the client has done something since this turn.
+    fn poll_turn(&mut self, turn: u32, cx: &mut Context<'_>) -> Poll<()> {
+        if self.turn != turn {
+            return Poll::Ready(());
+        }
+        let waker = cx.waker();
+        if !self.sleepers.iter().any(|other| other.will_wake(waker)) {
+            self.sleepers.push(waker.clone());
+        }
+        Poll::Pending
     }
 
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Event> {
@@ -205,6 +225,8 @@ impl<O: Objects, R: Random> Client<O, R> {
                 last_address: None,
                 failed_offline: false,
                 listeners: Vec::new(),
+                turn: 0,
+                sleepers: Vec::new(),
             }),
             changed: Signal::new(),
         })
@@ -441,6 +463,54 @@ impl<O: Objects, R: Random> Client<O, R> {
     /// In a method of an object of this client.
     pub async fn next_event(&self) -> Event {
         poll_fn(|cx| self.state().poll_event(cx)).await
+    }
+
+    /// Waits until the device may sleep, and returns until when. `None` is for as long as it likes
+    /// ([`lwm2m_client::Client::may_sleep`], which also says what Queue Mode is). Go on with
+    /// [`run`](Self::run) until then.
+    ///
+    /// Turn off what you like, such as the radio, without waiting for anything else in between: a
+    /// message may come, and then this would have to be asked again. The time of `embassy-time` has
+    /// to go on meanwhile. When the network is back the client registers again if the device has
+    /// another address, and sends an Update if it has the same one, which has the server send what
+    /// waits. When the network was not gone for the [`Stack`], call [`update`](Self::update) for
+    /// that, unless an Update is due anyway.
+    ///
+    /// ```no_run
+    /// # use lwm2m_client::Objects;
+    /// # use lwm2m_core::random::Random;
+    /// # fn turn_radio(on: bool) {}
+    /// use embassy_time::{Duration, Instant, Timer};
+    ///
+    /// # async fn example<O: Objects, R: Random>(client: &lwm2m_embassy::Client<O, R>) {
+    /// loop {
+    ///     let until = client.may_sleep().await;
+    ///     turn_radio(false);
+    ///     let longest = Instant::now() + Duration::from_secs(24 * 60 * 60);
+    ///     Timer::at(until.unwrap_or(longest).min(longest)).await;
+    ///     turn_radio(true);
+    ///     client.update();
+    /// }
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// In a method of an object of this client.
+    pub async fn may_sleep(&self) -> Option<Instant> {
+        loop {
+            let (sleep, turn) = {
+                let state = self.state();
+                (state.client.may_sleep(), state.turn)
+            };
+            // What is due by now is for `run` to do first.
+            let sleep = sleep.filter(|sleep| sleep.until.is_none_or(|until| until > now()));
+            if let Some(sleep) = sleep.filter(|sleep| sleep.from <= now()) {
+                return sleep.until.map(instant);
+            }
+            let another_turn = poll_fn(|cx| self.state().poll_turn(turn, cx));
+            select(until(sleep.map(|sleep| sleep.from)), another_turn).await;
+        }
     }
 }
 

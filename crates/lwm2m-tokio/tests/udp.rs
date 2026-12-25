@@ -603,6 +603,48 @@ async fn our_client_sends_our_server_values() {
 }
 
 #[tokio::test]
+async fn a_device_in_queue_mode_sleeps_and_the_server_waits_for_it() {
+    // Both take it to be awake for the same time.
+    const AWAKE: Duration = Duration::from_millis(300);
+    let transport = UdpServer::bind("127.0.0.1:0").await.unwrap();
+    let address = transport.local_addr().unwrap();
+    let mut config = Config::default();
+    config.awake_time = AWAKE;
+    let (server, driver) = Server::new(transport, config);
+    let mut server_events = server.events().unwrap();
+    tokio::spawn(driver.run());
+
+    let mut parameters = Register::new("device", 300);
+    parameters.queue_mode = true;
+    let mut config = default_client_config();
+    config.awake_time = AWAKE;
+    let connector = UdpConnector::new(&address.to_string()).unwrap();
+    let client = Client::with_config(connector, parameters, objects(), config);
+    let (client, mut events) = run(client.unwrap()).await;
+    registered(&mut events).await;
+
+    let until = client.may_sleep().await.unwrap().expect("it has to wake");
+    assert!(until > tokio::time::Instant::now() + Duration::from_secs(100));
+    loop {
+        if let Event::FellAsleep(_) = server_events.recv().await.unwrap() {
+            break;
+        }
+    }
+    let manufacturer = Path::Resource(3, 0, 0);
+    let (read, ()) = tokio::join!(server.read("device", manufacturer), async {
+        // The server says nothing of it until the device is awake.
+        client.update().await.unwrap();
+        wait_for(&mut events, |event| *event == Said::Updated).await;
+    });
+    assert_eq!(read.unwrap().len(), 1);
+    assert!(client.may_sleep().await.unwrap().is_some());
+
+    // One that is not registered may sleep for as long as it likes.
+    client.deregister().await.unwrap();
+    assert_eq!(client.may_sleep().await, Ok(None));
+}
+
+#[tokio::test]
 async fn what_the_server_does_is_an_event() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let (_client, mut events) = start(socket.local_addr().unwrap(), "device").await;
