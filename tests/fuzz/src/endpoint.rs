@@ -966,7 +966,11 @@ impl Sim {
         let is_register = packet.header.code == MessageClass::Request(RequestType::Post)
             && path.is_some_and(|path| path.len() == 1)
             && peer.short_server_id().is_some();
+        // One that the device is about to deregister from may send again a Register that was on its
+        // way, while there is another account with its ID.
+        let is_leaving = self.device.endpoint.security_instance(peer).is_none();
         if is_register
+            && !is_leaving
             && let Some(id) = peer.short_server_id()
             && let Some((until, was_last)) = self.not_before.remove(&id)
         {
