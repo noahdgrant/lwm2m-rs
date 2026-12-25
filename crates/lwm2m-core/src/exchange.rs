@@ -40,11 +40,22 @@ pub struct Params {
     /// How many received messages are remembered, to recognise a repeated one. Past it the
     /// oldest is forgotten, so a peer cannot fill the memory. If it is a request sent again
     /// after that, it is handed over again.
+    ///
+    /// The answer to a request is remembered with it, so each can take as much as the largest
+    /// datagram sent. For a heap of 64 KiB, 8 is a good limit, which is some 10 KiB.
     pub max_remembered: usize,
+    /// How many options a received message may have, those that are there again included. One with
+    /// more is rejected as one that is malformed is, with a Reset if it is confirmable (RFC 7252,
+    /// section 4.2).
+    ///
+    /// An option can come in one byte, and takes many times that in memory. The default is good
+    /// for a small device too.
+    pub max_options: usize,
 }
 
 impl Default for Params {
-    /// The RFC's values, and 64 for the limits it does not set.
+    /// The RFC's values, 64 for the limits it does not set, and 32 options. A Register with every
+    /// parameter, sent in blocks, has fewer than 20.
     fn default() -> Self {
         Self {
             ack_timeout: Duration::from_secs(2),
@@ -54,6 +65,7 @@ impl Default for Params {
             max_latency: Duration::from_secs(100),
             max_outstanding: 64,
             max_remembered: 64,
+            max_options: 32,
         }
     }
 }
@@ -425,12 +437,11 @@ impl Exchanges {
             return;
         }
         let id = u16::from_be_bytes([id_high, id_low]);
-        let packet = Packet::from_bytes(datagram).ok().filter(|packet| {
-            // Neither is checked by coap-lite: an empty message is a header and nothing else
-            // (section 4.1), and a payload marker has a payload after it (section 3).
-            (Kind::of(packet) != Kind::Empty || datagram.len() == 4)
-                && !ends_in_marker(packet, datagram)
-        });
+        // Before the message is parsed, which allocates several times for each option.
+        let few = count_options(datagram).is_some_and(|count| count <= self.params.max_options);
+        let packet = few.then(|| Packet::from_bytes(datagram).ok()).flatten();
+        // Not checked by coap-lite: an empty message is a header and nothing else (section 4.1).
+        let packet = packet.filter(|packet| Kind::of(packet) != Kind::Empty || datagram.len() == 4);
         let Some(packet) = packet else {
             if (first >> 4) & 0b11 == 0 {
                 self.reset(id);
@@ -683,11 +694,48 @@ impl Exchanges {
     }
 }
 
-/// Whether the message ends in a payload marker with nothing after it.
-fn ends_in_marker(packet: &Packet, datagram: &[u8]) -> bool {
-    // The last byte may also be the end of a token or an option, which cannot do without it.
-    packet.payload.is_empty()
-        && matches!(datagram, [message @ .., 0xFF] if Packet::from_bytes(message).is_ok())
+/// How many options a message has, or `None` when it is malformed (RFC 7252, section 3). Nothing is
+/// allocated.
+fn count_options(datagram: &[u8]) -> Option<usize> {
+    let (&[first, ..], rest) = datagram.split_first_chunk::<4>()?;
+    let token_length = usize::from(first & 0xF);
+    if token_length > 8 {
+        return None;
+    }
+    let mut rest = rest.get(token_length..)?;
+    let mut number = 0u16;
+    let mut count = 0;
+    while let Some((&first, after)) = rest.split_first() {
+        if first == 0xFF {
+            // coap-lite does not check that a payload follows the marker.
+            return (!after.is_empty()).then_some(count);
+        }
+        rest = after;
+        number = number.checked_add(extended(first >> 4, &mut rest)?)?;
+        let length = extended(first & 0xF, &mut rest)?;
+        rest = rest.get(usize::from(length)..)?;
+        count += 1;
+    }
+    Some(count)
+}
+
+/// The delta or the length of an option, from its 4 bits and what may follow (RFC 7252, section
+/// 3.1).
+fn extended(bits: u8, rest: &mut &[u8]) -> Option<u16> {
+    match bits {
+        0..=12 => Some(bits.into()),
+        13 => {
+            let (&byte, after) = rest.split_first()?;
+            *rest = after;
+            Some(u16::from(byte) + 13)
+        }
+        14 => {
+            let (&bytes, after) = rest.split_first_chunk()?;
+            *rest = after;
+            u16::from_be_bytes(bytes).checked_add(269)
+        }
+        _ => None,
+    }
 }
 
 /// An empty message: a header and nothing else.
@@ -1328,5 +1376,132 @@ mod tests {
         assert_eq!(exchanges.send(request(b"z")), Err(SendError::Full));
         let notification = response(MessageType::Confirmable, 0, b"n");
         assert_eq!(exchanges.send(notification), Err(SendError::Full));
+    }
+
+    #[test]
+    fn a_message_with_too_many_options_is_rejected() {
+        // The shortest options there are: the same one again, and each another.
+        for option in [0x00, 0x10] {
+            let datagram = |first: u8, count| {
+                let mut datagram = vec![first, 1, 0, 5];
+                datagram.resize(4 + count, option);
+                datagram
+            };
+            let mut exchanges = exchanges();
+            let limit = Params::default().max_options;
+            exchanges.receive(&datagram(0x40, limit + 1), START);
+            assert_eq!(sent(&mut exchanges, START), [header(RST, 5)]);
+            exchanges.receive(&datagram(0x50, limit + 1), START);
+            exchanges.receive(&datagram(0x60, limit + 1), START);
+            assert!(sent(&mut exchanges, START).is_empty());
+            assert!(events(&mut exchanges).is_empty());
+            exchanges.receive(&datagram(0x40, limit), START);
+            assert!(matches!(events(&mut exchanges)[..], [Event::Request(_)]));
+        }
+    }
+
+    #[test]
+    fn the_default_has_room_for_the_options_of_real_messages() {
+        let mut register = request(b"a");
+        // The last three are Request-Tag, Echo and Size1.
+        for (number, count) in [(3, 1), (7, 1), (11, 3), (12, 1), (17, 1), (27, 1)] {
+            let values = (0..count).map(|_| vec![0; 2]).collect();
+            register.set_option(number.into(), values);
+        }
+        for number in [292, 252, 60] {
+            register.add_option(number.into(), vec![0; 4]);
+        }
+        let queries = [
+            "ep=device",
+            "lt=300",
+            "lwm2m=1.2",
+            "b=UQ",
+            "Q",
+            "sms=1",
+            "pid=1",
+        ];
+        for query in queries {
+            register.add_option(coap_lite::CoapOption::UriQuery, query.into());
+        }
+        let count = count_options(&bytes(&register)).unwrap();
+        assert_eq!(count, 18);
+        assert!(count < Params::default().max_options);
+    }
+
+    #[test]
+    fn options_are_counted_as_coap_lite_reads_them() {
+        let (mut valid, mut invalid) = (0, 0);
+        let mut random = 0x2545_F491u32;
+        let mut next = move |below: usize| {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            (random >> 8) as usize % below
+        };
+        for _ in 0..100_000 {
+            let token = [0, 0, 1, 8, 9][next(5)];
+            let mut datagram = vec![0x40 | token, 1, 0, 5];
+            datagram.extend((0..token).map(|_| next(0x100) as u8));
+            for _ in 0..next(6) {
+                // Each form of a delta and of a length, now and then the reserved one.
+                let [delta, length] = [0, 0].map(|_| match next(32) {
+                    0 => 15,
+                    1..4 => 14,
+                    4..9 => 13,
+                    _ => next(13) as u8,
+                });
+                datagram.push(delta << 4 | length);
+                match delta {
+                    13 => datagram.push(next(0x100) as u8),
+                    // Some take the number past 65535.
+                    14 => datagram.extend([next(0x100) as u8, next(0x100) as u8]),
+                    _ => {}
+                }
+                let length = match length {
+                    13 => {
+                        let more = next(0x100);
+                        datagram.push(more as u8);
+                        13 + more
+                    }
+                    14 => {
+                        let more = next(0x200);
+                        datagram.extend([(more >> 8) as u8, more as u8]);
+                        269 + more
+                    }
+                    length => length.into(),
+                };
+                datagram.extend((0..length).map(|_| next(0x100) as u8));
+            }
+            if next(2) == 0 {
+                datagram.push(0xFF);
+                datagram.extend((0..next(4)).map(|_| [0xFF, b'a'][next(2)]));
+            }
+            // Half of them are damaged.
+            let index = next(datagram.len());
+            match next(6) {
+                0 => datagram.truncate(index),
+                1 => datagram[index] = [0x0F, 0xF0, 0xFF, 0xDE, 0xED][next(5)],
+                2 => datagram[index] = next(0x100) as u8,
+                _ => {}
+            }
+            let parsed = Packet::from_bytes(&datagram).ok();
+            // It takes a marker with nothing after it. Without the marker that is no option then.
+            let ends_in_marker = parsed.as_ref().is_some_and(|packet| {
+                packet.payload.is_empty()
+                    && matches!(&datagram[..], [message @ .., 0xFF]
+                        if Packet::from_bytes(message).is_ok())
+            });
+            let parsed = parsed.filter(|_| !ends_in_marker);
+            let expected = parsed.map(|packet| {
+                let options = packet.options();
+                options.map(|(_, values)| values.len()).sum::<usize>()
+            });
+            assert_eq!(count_options(&datagram), expected, "{datagram:02x?}");
+            match expected {
+                Some(count) if count > 0 => valid += 1,
+                _ => invalid += 1,
+            }
+        }
+        assert!(valid > 10_000 && invalid > 10_000, "{valid} {invalid}");
     }
 }
