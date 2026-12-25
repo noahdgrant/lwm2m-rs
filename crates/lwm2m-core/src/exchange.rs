@@ -153,6 +153,9 @@ pub enum SendError {
     Answered,
     /// [`Params::max_outstanding`] is reached.
     Full,
+    /// Another large request to the same URI, whatever its method, is being sent in blocks, which
+    /// the peer may not tell from this one. Only [`Transfers`](crate::blockwise::Transfers) has it.
+    InProgress,
 }
 
 impl fmt::Display for SendError {
@@ -164,6 +167,7 @@ impl fmt::Display for SendError {
             Self::TooLarge => "too large for a datagram",
             Self::Answered => "the request was already answered",
             Self::Full => "too many messages are outstanding",
+            Self::InProgress => "a large request to the same URI is being sent",
         })
     }
 }
@@ -486,6 +490,17 @@ impl Exchanges {
     /// What happened next.
     pub fn poll_event(&mut self) -> Option<Event> {
         self.events.pop_front()
+    }
+
+    /// Makes the next message ID one that is not in use here or by the caller.
+    pub(crate) fn skip_ids(&mut self, used: impl Fn(u16) -> bool) {
+        for _ in 0..=u16::MAX {
+            self.next_id = self.free_id();
+            if !used(self.next_id) {
+                return;
+            }
+            self.next_id = self.next_id.wrapping_add(1);
+        }
     }
 
     fn receive_acknowledgement(&mut self, packet: Packet) {

@@ -5,6 +5,7 @@
 
 #![no_std]
 
+pub mod blockwise;
 pub mod exchange;
 
 /// CoAP messages: the types LwM2M messages are built from.

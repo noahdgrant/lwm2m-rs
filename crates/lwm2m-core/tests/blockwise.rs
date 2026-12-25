@@ -1,0 +1,496 @@
+//! Two peers with block-wise transfers over a simulated link that loses, repeats, delays and
+//! reorders datagrams, and one peer that is sent anything. The seeds are fixed, so each run is
+//! the same.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    time::Duration,
+};
+
+use lwm2m_core::{
+    blockwise::{BlockSize, Event, Params, Transfers},
+    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
+};
+
+const SIZES: [BlockSize; 7] = [
+    BlockSize::B16,
+    BlockSize::B32,
+    BlockSize::B64,
+    BlockSize::B128,
+    BlockSize::B256,
+    BlockSize::B512,
+    BlockSize::B1024,
+];
+
+/// Xorshift.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) % limit
+    }
+
+    fn percent(&mut self, chance: u64) -> bool {
+        self.below(100) < chance
+    }
+
+    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len() as u64) as usize]
+    }
+
+    fn millis(&mut self, limit: u64) -> Duration {
+        Duration::from_millis(self.below(limit))
+    }
+
+    /// A body no other has a block of, unless it is very short. Most are around a block size.
+    fn body(&mut self, tag: u32) -> Vec<u8> {
+        let length = match self.below(5) {
+            0 => self.below(3),
+            1 => 16 << self.below(7),
+            2 => (16 << self.below(7)) + 1,
+            3 => self.below(300),
+            _ => self.below(5000),
+        };
+        (0u32..)
+            .flat_map(|index| [tag.to_be_bytes(), index.to_be_bytes()].concat())
+            .take(length as usize)
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Link {
+    /// The most datagrams that are lost, in percent.
+    loss: u64,
+    /// Whether requests share two paths, instead of a path each.
+    same_path: bool,
+    /// Whether the answers to a PUT or POST have a body.
+    large_answers: bool,
+    /// Whether some responses are errors, with a body.
+    errors: bool,
+    /// Whether some responses take a while.
+    separate: bool,
+    /// Whether some requests are given up.
+    forget: bool,
+}
+
+const LINK: Link = Link {
+    loss: 20,
+    same_path: false,
+    large_answers: false,
+    errors: false,
+    separate: false,
+    forget: false,
+};
+
+#[derive(Debug, Default)]
+struct Outcome {
+    sent: usize,
+    whole: usize,
+    /// Those that ended with another event, or with an error the peer's caller did not give.
+    failed: usize,
+    forgotten: usize,
+}
+
+struct Sim {
+    rng: Rng,
+    link: Link,
+    ends: [Transfers; 2],
+    now: Duration,
+    /// The datagrams on their way, by when they arrive.
+    net: BTreeMap<(Duration, usize), (usize, Vec<u8>)>,
+    datagrams: usize,
+    loss: u64,
+    duplicates: u64,
+    tag: u32,
+    /// The requests of each end with no answer yet: the ID and the path of each token.
+    open: [BTreeMap<Vec<u8>, (u16, u8)>; 2],
+    requests: HashSet<(u8, Vec<u8>)>,
+    /// The responses given for each path.
+    responses: HashMap<(u8, u8), HashSet<Vec<u8>>>,
+    later: Vec<(Duration, usize, Packet, Packet)>,
+    outcome: Outcome,
+}
+
+impl Sim {
+    fn new(seed: u64, link: Link) -> Self {
+        let mut rng = Rng::new(seed);
+        let ends = [0, 1].map(|_| {
+            let params = Params {
+                block_size: rng.pick(&SIZES),
+                negotiate_early: rng.percent(30),
+                ..Params::default()
+            };
+            Transfers::new(params, rng.below(1 << 32) as u32)
+        });
+        Self {
+            loss: rng.below(link.loss + 1),
+            duplicates: rng.below(20),
+            rng,
+            link,
+            ends,
+            now: Duration::from_secs(1),
+            net: BTreeMap::new(),
+            datagrams: 0,
+            tag: 0,
+            open: Default::default(),
+            requests: HashSet::new(),
+            responses: HashMap::new(),
+            later: vec![],
+            outcome: Outcome::default(),
+        }
+    }
+
+    fn run(mut self) -> Outcome {
+        let mut left = 6 + self.rng.below(10);
+        loop {
+            while left > 0 && self.open[0].len() + self.open[1].len() < 3 {
+                left -= 1;
+                self.request();
+            }
+            for end in 0..2 {
+                while let Some(event) = self.ends[end].poll_event() {
+                    self.handle(end, event);
+                }
+                while let Some(datagram) = self.ends[end].poll_transmit(self.now) {
+                    self.carry(1 - end, datagram);
+                }
+            }
+            if self.link.forget && self.rng.percent(2) {
+                let end = self.rng.below(2) as usize;
+                if let Some((token, _)) = self.open[end].pop_first() {
+                    self.ends[end].forget(&token);
+                    self.outcome.forgotten += 1;
+                }
+            }
+            if !self.advance() {
+                if left > 0 && self.open[0].len() + self.open[1].len() < 3 {
+                    continue;
+                }
+                assert!(
+                    self.open.iter().all(BTreeMap::is_empty),
+                    "requests that never end: {:?}",
+                    self.open
+                );
+                return self.outcome;
+            }
+        }
+    }
+
+    fn request(&mut self) {
+        self.tag += 1;
+        let end = self.rng.below(2) as usize;
+        let path = if self.link.same_path {
+            self.rng.below(2) as u8
+        } else {
+            self.tag as u8
+        };
+        let method = self.rng.pick(&[
+            RequestType::Get,
+            RequestType::Get,
+            RequestType::Put,
+            RequestType::Post,
+            RequestType::Post,
+        ]);
+        let mut request = Packet::new();
+        request.header.code = MessageClass::Request(method);
+        let token = self.tag.to_be_bytes().to_vec();
+        request.set_token(token.clone());
+        request.add_option(CoapOption::UriPath, vec![path]);
+        if method != RequestType::Get {
+            request.payload = self.rng.body(self.tag);
+        }
+        self.requests.insert((path, request.payload.clone()));
+        // It is refused when another large one to the path is under way.
+        if let Ok(id) = self.ends[end].send(request) {
+            self.outcome.sent += 1;
+            self.open[end].insert(token, (id, path));
+        }
+    }
+
+    fn handle(&mut self, end: usize, event: Event) {
+        match event {
+            Event::Request(request) => self.answer(end, request),
+            Event::Response(response) => {
+                let open = self.open[end].remove(response.get_token());
+                let (_, path) = open.expect("a response nobody waits for");
+                let code = u8::from(response.header.code);
+                let given = self.responses.get(&(path, code));
+                if given.is_some_and(|given| given.contains(&response.payload)) {
+                    self.outcome.whole += 1;
+                } else {
+                    // The peer's own refusal of a block.
+                    let refusal = code >> 5 == 4 && response.payload.is_empty();
+                    assert!(refusal, "not a whole response: {response:?}");
+                    self.outcome.failed += 1;
+                }
+            }
+            Event::TimedOut(id) | Event::Rejected(id) | Event::Failed(id, _) => {
+                let before = self.open[end].len();
+                self.open[end].retain(|_, open| open.0 != id);
+                self.outcome.failed += before - self.open[end].len();
+            }
+            _ => {}
+        }
+    }
+
+    fn answer(&mut self, end: usize, request: Packet) {
+        let path = request.get_first_option(CoapOption::UriPath).unwrap()[0];
+        assert!(
+            self.requests.contains(&(path, request.payload.clone())),
+            "not a whole request: {request:?}"
+        );
+        self.tag += 1;
+        let get = request.header.code == MessageClass::Request(RequestType::Get);
+        let error = self.link.errors && self.rng.percent(20);
+        let mut response = Packet::new();
+        response.header.code = MessageClass::Response(match (error, get) {
+            (true, _) => ResponseType::NotFound,
+            (false, true) => ResponseType::Content,
+            (false, false) => ResponseType::Changed,
+        });
+        if get || error || self.link.large_answers {
+            response.payload = self.rng.body(self.tag);
+        }
+        self.responses
+            .entry((path, response.header.code.into()))
+            .or_default()
+            .insert(response.payload.clone());
+        if self.link.separate && self.rng.percent(30) {
+            self.ends[end].acknowledge(&request);
+            let when = self.now + self.rng.millis(5000);
+            self.later.push((when, end, request, response));
+        } else {
+            self.ends[end].respond(&request, response).unwrap();
+        }
+    }
+
+    fn carry(&mut self, to: usize, datagram: Vec<u8>) {
+        for _ in 0..1 + usize::from(self.rng.percent(self.duplicates)) {
+            if self.rng.percent(self.loss) {
+                continue;
+            }
+            let slow = self.rng.percent(10);
+            let delay = self.rng.millis(if slow { 4000 } else { 50 });
+            self.datagrams += 1;
+            let key = (self.now + delay, self.datagrams);
+            self.net.insert(key, (to, datagram.clone()));
+        }
+    }
+
+    /// Goes on to what happens next. `false` if nothing will.
+    fn advance(&mut self) -> bool {
+        let arrival = self.net.keys().next().map(|key| key.0);
+        let later = self.later.iter().map(|later| later.0).min();
+        let timeouts = self.ends.iter().filter_map(Transfers::poll_timeout);
+        let Some(next) = timeouts.chain(arrival).chain(later).min() else {
+            return false;
+        };
+        self.now = self.now.max(next);
+        if arrival.is_some_and(|arrival| arrival <= self.now) {
+            let (_, (to, datagram)) = self.net.pop_first().unwrap();
+            self.ends[to].receive(&datagram, self.now);
+        } else if let Some(index) = self.later.iter().position(|later| later.0 <= self.now) {
+            let (_, end, request, response) = self.later.swap_remove(index);
+            self.ends[end].respond(&request, response).unwrap();
+        } else {
+            for end in &mut self.ends {
+                end.handle_timeout(self.now);
+            }
+        }
+        true
+    }
+}
+
+/// Runs the simulation with many seeds. Each checks that no body is given that is not whole, and
+/// that every request ends.
+fn simulate(link: Link) -> Outcome {
+    let mut total = Outcome::default();
+    for seed in 1..=40 {
+        let outcome = Sim::new(seed, link).run();
+        total.sent += outcome.sent;
+        total.whole += outcome.whole;
+        total.failed += outcome.failed;
+        total.forgotten += outcome.forgotten;
+    }
+    assert_eq!(total.sent, total.whole + total.failed + total.forgotten);
+    // Most get through, or it would prove little.
+    let kept = total.sent - total.forgotten;
+    assert!(total.whole * 4 > kept * 3, "{total:?}");
+    total
+}
+
+#[test]
+fn everything_arrives_whole_when_nothing_is_lost() {
+    let outcome = simulate(Link {
+        loss: 0,
+        large_answers: true,
+        ..LINK
+    });
+    assert_eq!(outcome.whole, outcome.sent);
+}
+
+#[test]
+fn every_body_is_whole_over_a_link_that_loses_datagrams() {
+    simulate(Link {
+        large_answers: true,
+        separate: true,
+        ..LINK
+    });
+}
+
+#[test]
+fn every_body_is_whole_when_requests_share_a_path() {
+    simulate(Link {
+        same_path: true,
+        large_answers: true,
+        ..LINK
+    });
+}
+
+#[test]
+fn every_error_is_whole() {
+    simulate(Link {
+        errors: true,
+        ..LINK
+    });
+}
+
+#[test]
+fn every_body_is_whole_when_requests_are_given_up() {
+    let outcome = simulate(Link {
+        same_path: true,
+        forget: true,
+        ..LINK
+    });
+    assert!(outcome.forgotten > 0);
+}
+
+/// A message with options and a payload that may or may not make sense, half of them an answer to
+/// one that was sent.
+fn anything(rng: &mut Rng, sent: &[Packet], id: u16) -> Packet {
+    let mut packet = Packet::new();
+    packet.header.message_id = id;
+    if !sent.is_empty() && rng.percent(50) {
+        let index = rng.below(sent.len() as u64) as usize;
+        let code = rng.pick(&[0x5F, 0x44, 0x45, 0x8D, 0x88, 0x41, 0]);
+        packet.header.code = MessageClass::from(code);
+        packet.header.message_id = sent[index].header.message_id;
+        packet.header.set_type(rng.pick(&[
+            MessageType::Acknowledgement,
+            MessageType::Confirmable,
+            MessageType::NonConfirmable,
+            MessageType::Reset,
+        ]));
+        if code == 0 {
+            return packet;
+        }
+        packet.set_token(sent[index].get_token().to_vec());
+    } else {
+        let methods = [RequestType::Get, RequestType::Put, RequestType::Post];
+        packet.header.code = MessageClass::Request(rng.pick(&methods));
+        packet.set_token(vec![rng.below(9) as u8]);
+        packet.add_option(CoapOption::UriPath, vec![rng.below(6) as u8]);
+        if rng.percent(30) {
+            packet.header.set_type(MessageType::NonConfirmable);
+        }
+    }
+    for option in [
+        CoapOption::Block1,
+        CoapOption::Block2,
+        CoapOption::Size1,
+        CoapOption::Size2,
+        CoapOption::ETag,
+        CoapOption::Unknown(292),
+    ] {
+        let block = matches!(option, CoapOption::Block1 | CoapOption::Block2);
+        // Without most of the others blocks fit together more often.
+        if !rng.percent(if block { 40 } else { 10 }) {
+            continue;
+        }
+        let value = if block && rng.percent(75) {
+            vec![(rng.below(4) << 4 | rng.below(16)) as u8]
+        } else {
+            (0..rng.below(6)).map(|_| rng.below(256) as u8).collect()
+        };
+        packet.add_option(option, value);
+    }
+    packet.payload = vec![7; rng.pick(&[0, 16, 32, 64, 5])];
+    packet
+}
+
+#[test]
+fn no_message_causes_a_panic_or_a_body_over_the_limit() {
+    let mut largest = 0;
+    for seed in 1..=40 {
+        let mut rng = Rng::new(seed);
+        let params = Params {
+            max_body: 200,
+            block_size: rng.pick(&[BlockSize::B16, BlockSize::B64]),
+            ..Params::default()
+        };
+        let mut transfers = Transfers::new(params, rng.below(1 << 32) as u32);
+        let mut now = Duration::from_secs(1);
+        let mut sent = vec![];
+        for id in 0..1000 {
+            now += rng.millis(3000);
+            if rng.percent(25) {
+                let mut request = Packet::new();
+                let methods = [RequestType::Get, RequestType::Put, RequestType::Fetch];
+                request.header.code = MessageClass::Request(rng.pick(&methods));
+                request.set_token(vec![rng.below(6) as u8]);
+                request.payload = vec![1; rng.below(200) as usize];
+                if rng.percent(30) {
+                    request.header.set_type(MessageType::NonConfirmable);
+                }
+                // Refused when its token is in use.
+                let _ = transfers.send(request);
+            }
+            let packet = anything(&mut rng, &sent, id);
+            transfers.receive(&packet.to_bytes().unwrap(), now);
+            if transfers
+                .poll_timeout()
+                .is_some_and(|timeout| timeout <= now)
+            {
+                transfers.handle_timeout(now);
+            }
+            while let Some(datagram) = transfers.poll_transmit(now) {
+                sent.push(Packet::from_bytes(&datagram).unwrap());
+            }
+            sent.drain(..sent.len().saturating_sub(8));
+            while let Some(event) = transfers.poll_event() {
+                match event {
+                    Event::Request(request) => {
+                        largest = largest.max(request.payload.len());
+                        let mut response = Packet::new();
+                        response.header.code = MessageClass::Response(rng.pick(&[
+                            ResponseType::Content,
+                            ResponseType::Changed,
+                            ResponseType::NotFound,
+                        ]));
+                        response.payload = vec![3; rng.below(300) as usize];
+                        match rng.below(4) {
+                            0 => {}
+                            1 => transfers.ignore(&request),
+                            _ => {
+                                // Refused when too much is outstanding.
+                                let _ = transfers.respond(&request, response);
+                            }
+                        }
+                    }
+                    Event::Response(response) => largest = largest.max(response.payload.len()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    // Some were put together.
+    assert!((65..=200).contains(&largest), "{largest}");
+}
