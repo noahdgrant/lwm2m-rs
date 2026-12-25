@@ -19,6 +19,7 @@ extern crate alloc;
 
 pub mod data;
 pub mod links;
+pub mod observe;
 pub mod path;
 pub mod random;
 pub mod registration;

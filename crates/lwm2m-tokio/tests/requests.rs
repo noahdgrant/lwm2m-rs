@@ -1,19 +1,23 @@
-//! Requests to devices through the handle, with time that passes only when nothing else happens.
+//! Requests to devices and observations through the handle, with time that passes only when nothing else happens.
 
 use std::{io, time::Duration};
 
 use lwm2m_core::{
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{Node, Value, ValueType},
+    observe::{self, Action},
     path::Path,
     registration::Register,
 };
-use lwm2m_server::{Config, Event, Request, RequestError};
-use lwm2m_tokio::{Server, ServerError, ServerTransport};
+use lwm2m_server::{Config, Event, ObservationEnd, Request, RequestError};
+use lwm2m_tokio::{
+    NOTIFICATION_CAPACITY, Notification, Notifications, Server, ServerError, ServerTransport,
+};
 use tokio::{sync::mpsc, time::Instant};
 
 const MANUFACTURER: Path = Path::Resource(3, 0, 0);
 const MODEL: Path = Path::Resource(3, 0, 1);
+const BATTERY: Path = Path::Resource(3, 0, 9);
 
 struct Pipe {
     sent: mpsc::UnboundedSender<(u8, Packet)>,
@@ -82,6 +86,63 @@ impl Devices {
         }
         self.received.send((from, answer)).unwrap();
     }
+
+    /// Sends a battery level to who observes it, and waits until it is acknowledged.
+    async fn notify(&mut self, from: u8, request: &Packet, level: u8) {
+        self.message_id += 1;
+        let mut notification = battery(request, level);
+        notification.header.set_type(MessageType::Confirmable);
+        notification.header.message_id = self.message_id;
+        self.received.send((from, notification)).unwrap();
+        let (_, answer) = self.sent.recv().await.unwrap();
+        assert_eq!(answer.header.get_type(), MessageType::Acknowledgement);
+        assert_eq!(answer.header.message_id, self.message_id);
+    }
+
+    /// Has a battery observed, at 100. Also gives the request.
+    async fn observed(&mut self, server: &Server<u8>) -> (Notifications, Packet) {
+        let answer = async {
+            let (to, asked) = self.asked().await;
+            assert_eq!((to, uri(&asked).as_str()), (1, "3/0/9"));
+            assert_eq!(observe::action(&asked), Some(Action::Register));
+            self.answer_observed(&asked);
+            asked
+        };
+        let (observed, asked) = tokio::join!(server.observe("device-1", BATTERY), answer);
+        let (first, notifications) = observed.unwrap();
+        assert_eq!(first, levels(100));
+        (notifications, asked)
+    }
+
+    fn answer_observed(&self, request: &Packet) {
+        let mut answer = battery(request, 100);
+        answer.header.set_type(MessageType::Acknowledgement);
+        answer.header.message_id = request.header.message_id;
+        self.received.send((1, answer)).unwrap();
+    }
+
+    /// Waits until the device is told to stop, and answers that it has.
+    async fn stopped(&mut self, observed: &Packet) {
+        let (_, asked) = self.asked().await;
+        assert_eq!(observe::action(&asked), Some(Action::Deregister));
+        assert_eq!(asked.get_token(), observed.get_token());
+        self.answer(1, &asked, ResponseType::Content, "100");
+    }
+}
+
+/// The sequence number falls with the level.
+fn battery(request: &Packet, level: u8) -> Packet {
+    let mut packet = Packet::new();
+    packet.header.code = MessageClass::Response(ResponseType::Content);
+    packet.set_token(request.get_token().to_vec());
+    observe::set_sequence(&mut packet, 100 - u32::from(level));
+    packet.add_option(CoapOption::ContentFormat, vec![]);
+    packet.payload = level.to_string().into();
+    packet
+}
+
+fn levels(level: u8) -> Vec<Node> {
+    vec![Node::new(BATTERY, Value::Integer(level.into()))]
 }
 
 /// The path, such as `3/0/1`.
@@ -231,4 +292,92 @@ async fn a_request_ends_when_the_driver_does() {
     assert_eq!(read.await.unwrap(), Err(ServerError::Closed));
     let after = server.read("device-1", MANUFACTURER).await;
     assert_eq!(after, Err(ServerError::Closed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_reader_loses_the_oldest_and_is_told() {
+    let (server, mut devices) = start(1).await;
+    let (mut notifications, asked) = devices.observed(&server).await;
+    devices.notify(1, &asked, 99).await;
+    let next = notifications.next().await;
+    assert_eq!(next, Some(Notification::Values(levels(99))));
+
+    // The newest is there however many came.
+    for level in (99 - 20..99).rev() {
+        devices.notify(1, &asked, level).await;
+    }
+    let missed = 20 - NOTIFICATION_CAPACITY as u64;
+    let next = notifications.next().await;
+    assert_eq!(next, Some(Notification::Missed(missed)));
+    for level in (99 - 20..99 - missed as u8).rev() {
+        let next = notifications.next().await;
+        assert_eq!(next, Some(Notification::Values(levels(level))));
+    }
+
+    // It ends with the registration, and says so once.
+    let mut events = server.events().unwrap();
+    devices.register(1).await;
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        Event::Registered { .. }
+    ));
+    let next = notifications.next().await;
+    let ended = Notification::Ended(ObservationEnd::NotRegistered);
+    assert_eq!(next, Some(ended));
+    assert_eq!(notifications.next().await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_notifications_stops_the_device() {
+    let (server, mut devices) = start(1).await;
+    let (notifications, first) = devices.observed(&server).await;
+    let twice = server.observe("device-1", BATTERY).await;
+    assert!(matches!(
+        twice,
+        Err(ServerError::Request(RequestError::AlreadyObserved(_)))
+    ));
+
+    drop(notifications);
+    devices.stopped(&first).await;
+    // The same can be observed again at once, whichever the driver hears of first.
+    let (mut notifications, mut asked) = devices.observed(&server).await;
+    for _ in 0..16 {
+        drop(notifications);
+        let answer = async {
+            devices.stopped(&asked).await;
+            let (_, asked) = devices.asked().await;
+            devices.answer_observed(&asked);
+            asked
+        };
+        let (again, next) = tokio::join!(server.observe("device-1", BATTERY), answer);
+        notifications = again.unwrap().1;
+        asked = next;
+    }
+    drop(notifications);
+    devices.stopped(&asked).await;
+
+    let again = tokio::spawn({
+        let server = server.clone();
+        async move { server.observe("device-1", BATTERY).await }
+    });
+    let (_, asked) = devices.asked().await;
+
+    // Neither does one whose first values nobody waits for go on.
+    again.abort();
+    assert!(again.await.unwrap_err().is_cancelled());
+    devices.stopped(&asked).await;
+    devices.observed(&server).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn notifications_end_when_the_driver_does() {
+    let (server, mut devices) = start(1).await;
+    let (mut notifications, asked) = devices.observed(&server).await;
+    devices.notify(1, &asked, 99).await;
+    // The driver ends with the last handle.
+    drop(server);
+    let next = notifications.next().await;
+    assert_eq!(next, Some(Notification::Values(levels(99))));
+    assert_eq!(notifications.next().await, None);
+    assert_eq!(notifications.next().await, None);
 }

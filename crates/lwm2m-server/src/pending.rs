@@ -19,6 +19,8 @@ pub(crate) struct Pending {
     /// When to give up on it.
     pub expires: Duration,
     pub expected: Expected,
+    /// Whether it is the request that makes an observation.
+    pub observes: bool,
     pub stage: Stage,
 }
 
@@ -68,6 +70,10 @@ impl Requests {
 
     pub fn get_mut(&mut self, id: RequestId) -> Option<&mut Pending> {
         self.all.get_mut(&id)
+    }
+
+    pub fn get(&self, id: RequestId) -> Option<&Pending> {
+        self.all.get(&id)
     }
 
     pub fn count(&self, device: &RegistrationId) -> usize {

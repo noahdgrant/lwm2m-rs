@@ -826,6 +826,25 @@ fn a_client_that_leaves_from_the_address_of_another_ends_the_requests_to_it() {
 }
 
 #[test]
+fn a_client_that_is_not_registered_any_more_holds_back_the_others_at_its_address() {
+    for method in [RequestType::Post, RequestType::Delete] {
+        let (mut server, mut device, id) = registered(Config::default());
+        let other = Device::new(2).register(&mut server, "ep=other&lt=600&lwm2m=1.1", OBJECTS);
+        server.remove(&other, START);
+        // It may not get the answer, and do what the device is asked.
+        let uri = format!("/rd/{other}");
+        let answer = device.ask(&mut server, method, &uri, "", START);
+        assert_eq!(answer.header.get_code(), "4.04");
+        let read = Request::read(DEVICE);
+        let result = server.send(&id, &read, START);
+        assert_eq!(result, Err(RequestError::AddressTaken));
+        let uri = format!("/rd/{id}");
+        device.ask(&mut server, RequestType::Post, &uri, "", START);
+        server.send(&id, &read, START).unwrap();
+    }
+}
+
+#[test]
 fn a_device_has_a_limited_number_of_requests() {
     let mut config = Config::default();
     config.max_requests = 2;

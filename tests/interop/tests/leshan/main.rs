@@ -4,6 +4,7 @@
 
 mod bootstrap;
 mod json_1_0;
+mod observation;
 mod ours;
 mod registration;
 mod requests_from_leshan;

@@ -11,21 +11,29 @@ use lwm2m_core::{
     blockwise::{self, Transfers},
     coap::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
+        option_value::{OptionValueU16, OptionValueU32},
     },
-    data::ValueType,
+    data::{DataFormat, Node, ValueType},
     exchange::SendError,
-    links::ObjectLinks,
+    links::{ObjectId, ObjectLinks},
+    observe::{self, Action},
+    path::Path,
     random::Random,
     registration::{ParameterError, REGISTER_PATH, Register, Update},
 };
 
 use crate::{
-    Access, AllowAll, Answer, Refusal, Registration, RegistrationId, Request, RequestError,
-    RequestId,
+    Access, AllowAll, Answer, ObservationEnd, ObservationId, Observe, Refusal, Registration,
+    RegistrationId, Request, RequestError, RequestId,
+    observation::{Observation, Observations},
     pending::{Pending, Requests, Stage},
     registry::Registry,
+    request::succeeded,
     well_known_type,
 };
+
+/// Where clients send values to (LwM2M Transport 1.1, section 6.4.5).
+const DATA_PATH: &str = "dp";
 
 /// The longest a token may be (RFC 7252, section 3). It is random, so that nobody can guess it.
 pub(crate) const TOKEN_LENGTH: usize = 8;
@@ -51,11 +59,13 @@ pub struct Config {
     /// itself. Each address, registered or not, can make the server hold
     /// [`max_transfers`](blockwise::Params::max_transfers) bodies of that size, which is 64 KiB by
     /// default. It has to be at least [`max_objects_size`](Self::max_objects_size) for that to
-    /// count.
+    /// count, and it is also the most that a client can send values in ([`Event::Sent`]).
     ///
     /// [`max_body`](blockwise::Params::max_body) limits the answers of devices. A registered device
-    /// can make the server hold one for each request to it that is under way, so up to
-    /// [`max_requests`](Self::max_requests), which is 4 MiB by default.
+    /// can make the server hold one for each request to it that is under way, and one for each
+    /// observation while a large notification of it is received. So it is up to
+    /// [`max_requests`](Self::max_requests) and [`max_observations`](Self::max_observations)
+    /// together, which is 8 MiB by default.
     pub transfers: blockwise::Params,
     /// How long after its lifetime a registration ends, for an Update that is late.
     pub grace: Duration,
@@ -76,13 +86,18 @@ pub struct Config {
     /// How many requests to one device may be under way or wait. Past it, one more is
     /// [`RequestError::TooManyRequests`].
     pub max_requests: usize,
+    /// How many observations of one device there may be. Past it, one more is
+    /// [`RequestError::TooManyObservations`].
+    pub max_observations: usize,
+    /// How many observations there may be of all devices together.
+    pub max_all_observations: usize,
 }
 
 impl Default for Config {
     /// 10,000 registrations, 1,000 other addresses, 4096 bytes of objects, 4 bodies of 16 KiB
     /// received in blocks from each address, answers of 64 KiB, 64 requests to a device, and 2
-    /// minutes for each. The grace is 93 seconds, which is how long the transmissions of an
-    /// Update can take
+    /// minutes for each, 64 observations of a device, and 100,000 of all. The grace is 93
+    /// seconds, which is how long the transmissions of an Update can take
     /// ([`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait)).
     fn default() -> Self {
         let transfers = blockwise::Params {
@@ -97,6 +112,8 @@ impl Default for Config {
             max_objects_size: 4096,
             request_timeout: Duration::from_secs(120),
             max_requests: 64,
+            max_observations: 64,
+            max_all_observations: 100_000,
         }
     }
 }
@@ -125,6 +142,44 @@ pub enum Event<A> {
         id: RequestId,
         /// What the device answered, or why there is no answer.
         result: Result<Answer, RequestError>,
+    },
+    /// The request that makes an observation has ended. Each that [`Server::observe`] accepts ends
+    /// once, unless [`Server::stop_observing`] is called for it.
+    Observed {
+        /// Which observation.
+        id: ObservationId,
+        /// The first values, or why nothing is observed. After an error no more of it follows.
+        result: Result<Answer, RequestError>,
+    },
+    /// The device sent new values of what is observed. They come in the order the device sent
+    /// them, but not each has to arrive: the newest counts. A large one that is still being
+    /// received when the next comes is dropped with no event. So while large ones come faster than
+    /// they can be received, there is none.
+    Notified {
+        /// Which observation.
+        id: ObservationId,
+        /// The values, or why they could not be had. After an error the observation goes on with
+        /// the next change, unless an [`ObservationEnded`](Self::ObservationEnded) follows.
+        result: Result<Answer, RequestError>,
+    },
+    /// An observation that [`Observed`](Self::Observed) gave values of has ended, and nothing more
+    /// of it follows. It is not for one that [`Server::stop_observing`] ended.
+    ObservationEnded {
+        /// Which observation.
+        id: ObservationId,
+        /// Why.
+        reason: ObservationEnd,
+    },
+    /// A client sent values by itself (LwM2M Core 1.1, section 6.4.6).
+    ///
+    /// Only its address says who it is. Without a transport that is secure, a client that gets the
+    /// address of another is taken for the one that is registered there.
+    Sent {
+        /// The registration of the client.
+        id: RegistrationId,
+        /// The values, each with a time if the client gives one. Several of one path are what it
+        /// was at different times.
+        nodes: Vec<Node>,
     },
 }
 
@@ -216,8 +271,20 @@ struct Move<A> {
 /// an Update is sent requests, and those to the others end with [`RequestError::AddressTaken`].
 /// When it sends an Update or registers from elsewhere, the one before it is sent requests again.
 /// When its registration ends by [`remove`](Self::remove) or because it expires, it may still be
-/// there. So it may after a De-register, until it has the answer. Then the others are sent none
-/// until they send an Update or register again.
+/// there. So may one that sent a De-register, or an Update of a registration that has ended, until
+/// it has the answer. Then the others are sent none until they send an Update or register again.
+/// One with a lifetime of 0 may never do so.
+///
+/// # Observations
+///
+/// [`observe`](Self::observe) takes what to observe. An [`Event::Observed`] has the values there
+/// are now, and an [`Event::Notified`] follows each time the device sends new ones, until an
+/// [`Event::ObservationEnded`].
+///
+/// An observation is of a registration, and ends with it. It stays when the device sends an
+/// Update, also from another address. But a notification that comes from an address before the
+/// Update does is ignored: a response counts only from where the request went (RFC 7252, section
+/// 5.3.2). The device sends a confirmable one again.
 pub struct Server<A, R, P = AllowAll> {
     config: Config,
     random: R,
@@ -231,6 +298,8 @@ pub struct Server<A, R, P = AllowAll> {
     /// How the registrations whose address changed not long ago got the one they have.
     moves: BTreeMap<RegistrationId, Move<A>>,
     requests: Requests,
+    /// Each from when it is asked for, so also those whose request is among `requests`.
+    observations: Observations,
     model: Box<dyn Fn(u16, u16) -> Option<ValueType> + Send + Sync>,
     /// The peers that may have something to send.
     ready: VecDeque<A>,
@@ -257,6 +326,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             transfer_timers: BTreeSet::new(),
             moves: BTreeMap::new(),
             requests: Requests::default(),
+            observations: Observations::default(),
             model: Box::new(well_known_type),
             ready: VecDeque::new(),
             events: VecDeque::new(),
@@ -315,6 +385,54 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         request: &Request,
         now: Duration,
     ) -> Result<RequestId, RequestError> {
+        self.start(device, request, None, now)
+    }
+
+    /// Observes a device. An [`Event::Observed`] with the ID that this returns has the first
+    /// values.
+    ///
+    /// An error means that nothing was sent and no event follows.
+    pub fn observe(
+        &mut self,
+        device: &RegistrationId,
+        what: &Observe,
+        now: Duration,
+    ) -> Result<ObservationId, RequestError> {
+        self.start(device, &what.as_read(), Some(what), now)
+            .map(ObservationId)
+    }
+
+    /// Ends an observation: no event follows. The device is told, unless another may have its
+    /// address. If it does not learn it so, it does when it sends its next notification, which is
+    /// rejected. Does nothing when the observation has ended.
+    pub fn stop_observing(&mut self, id: ObservationId) {
+        let Some(observation) = self.observations.remove(id) else {
+            return;
+        };
+        let pending = self.requests.remove(id.0);
+        let was_sent = pending.is_none_or(|pending| matches!(pending.stage, Stage::Sent { .. }));
+        let Some(registration) = self.registry.get(&observation.device) else {
+            return;
+        };
+        let address = registration.address.clone();
+        if was_sent && let Some(peer) = self.peers.get_mut(&address) {
+            if peer.current() == Some(observation.device) {
+                peer.transfers.cancel(&observation.token);
+            } else {
+                peer.transfers.forget(&observation.token);
+            }
+        }
+        self.send_waiting(&address);
+    }
+
+    /// Sends a request, which makes an observation when `observe` says of what.
+    fn start(
+        &mut self,
+        device: &RegistrationId,
+        request: &Request,
+        observe: Option<&Observe>,
+        now: Duration,
+    ) -> Result<RequestId, RequestError> {
         self.expire(now);
         let registration = self
             .registry
@@ -327,17 +445,44 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         if self.requests.count(device) >= self.config.max_requests {
             return Err(RequestError::TooManyRequests);
         }
+        if let Some(what) = observe {
+            if let Some(same) = self.observations.same(device, what) {
+                return Err(RequestError::AlreadyObserved(same));
+            }
+            if self.observations.count(device) >= self.config.max_observations
+                || self.observations.len() >= self.config.max_all_observations
+            {
+                return Err(RequestError::TooManyObservations);
+            }
+        }
         let (mut packet, expected) = request.encode(registration)?;
         let mut token = [0; TOKEN_LENGTH];
         self.random.fill(&mut token);
         packet.set_token(token.to_vec());
+        if observe.is_some() {
+            if self.observations.by_token(&token).is_some() {
+                // The source of randomness is broken.
+                return Err(RequestError::Send(SendError::TokenInUse));
+            }
+            observe::set_action(&mut packet, Action::Register);
+        }
         let timeout = request.timeout().unwrap_or(self.config.request_timeout);
         let id = self.requests.add(Pending {
             device: *device,
             expires: now.saturating_add(timeout),
             expected,
+            observes: observe.is_some(),
             stage: Stage::Waiting(packet),
         });
+        if let Some(what) = observe {
+            let observation = Observation {
+                device: *device,
+                what: what.clone(),
+                token: token.to_vec(),
+                expected,
+            };
+            self.observations.add(ObservationId(id), observation);
+        }
         self.send_waiting(&address);
         Ok(id)
     }
@@ -354,13 +499,31 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     pub fn receive(&mut self, from: A, datagram: &[u8], now: Duration) {
         // An Update that is too late, however late `handle_timeout` is.
         self.expire(now);
+        if self.is_from_elsewhere(&from, datagram) {
+            return;
+        }
         if !self.peers.contains_key(&from) {
             self.add_peer(from.clone(), now);
         }
         if let Some(peer) = self.peers.get_mut(&from) {
-            peer.transfers.receive(datagram, now);
+            let objects = self.config.max_objects_size;
+            peer.transfers.receive_limited(datagram, now, |request| {
+                let path = request.get_first_option(CoapOption::UriPath);
+                match path.is_some_and(|segment| segment == REGISTER_PATH.as_bytes()) {
+                    true => objects,
+                    false => usize::MAX,
+                }
+            });
         }
         self.handle_transfers(&from, now);
+        // A late notification of a device whose address another has. The rest of it would be asked
+        // of the other, so it is not asked for.
+        let current = self.peers.get(&from).map(Peer::current);
+        if let Some(device) = self.notifying(datagram)
+            && current != Some(Some(device))
+        {
+            self.move_observations(&device, &from, &from, &RequestError::AddressTaken);
+        }
     }
 
     /// Does what is due.
@@ -490,7 +653,22 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                     continue;
                 }
                 blockwise::Event::Response(response) => {
-                    self.handle_response(device, response);
+                    self.handle_response(address, device, response);
+                    continue;
+                }
+                blockwise::Event::Notification(notification) => {
+                    self.handle_notification(notification);
+                    continue;
+                }
+                blockwise::Event::NotificationLost {
+                    token,
+                    failure,
+                    last,
+                } => {
+                    if let Some((id, _)) = self.observations.by_token(&token) {
+                        let error = failure.map_or(RequestError::TimedOut, RequestError::Transfer);
+                        self.lose_notification(id, error, last);
+                    }
                     continue;
                 }
                 blockwise::Event::Acknowledged(id) => {
@@ -516,7 +694,90 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         self.send_waiting(address);
     }
 
-    fn handle_response(&mut self, device: Option<RegistrationId>, response: Packet) {
+    /// The device whose observation this is a notification of, if it is one.
+    fn notifying(&self, datagram: &[u8]) -> Option<RegistrationId> {
+        let (&[first, code, ..], rest) = datagram.split_first_chunk::<4>()?;
+        // A response that is confirmable or non-confirmable (RFC 7252, section 3).
+        if first >> 5 != 0b010 || !(64..192).contains(&code) {
+            return None;
+        }
+        let token = rest.get(..usize::from(first & 0xF))?;
+        let (_, observation) = self.observations.by_token(token)?;
+        Some(observation.device)
+    }
+
+    /// Whether it is a notification that comes from another address than the device has. One that
+    /// is behind a NAT may have a new address and not know. Rejecting it would end the observation
+    /// (RFC 7641, section 3.6), but the device's Update may be on its way.
+    fn is_from_elsewhere(&self, from: &A, datagram: &[u8]) -> bool {
+        let device = self.notifying(datagram);
+        let registration = device.and_then(|device| self.registry.get(&device));
+        registration.is_some_and(|registration| registration.address != *from)
+    }
+
+    /// Notes that a notification could not be had whole. `last` is whether none follows.
+    fn lose_notification(&mut self, id: ObservationId, error: RequestError, last: bool) {
+        let result = Err(error);
+        self.events.push_back(Event::Notified { id, result });
+        if last {
+            self.observations.remove(id);
+            let reason = ObservationEnd::Stopped;
+            self.events
+                .push_back(Event::ObservationEnded { id, reason });
+        }
+    }
+
+    fn handle_notification(&mut self, notification: Packet) {
+        let Some((id, observation)) = self.observations.by_token(notification.get_token()) else {
+            return;
+        };
+        let Some(registration) = self.registry.get(&observation.device) else {
+            return;
+        };
+        let goes_on = succeeded(&notification) && observe::sequence(&notification).is_some();
+        let root = registration.objects.alternate_path();
+        let result = observation.expected.read(notification, root, &self.model);
+        let reason = if let Err(RequestError::Refused { code, diagnostic }) = result {
+            ObservationEnd::Refused { code, diagnostic }
+        } else {
+            self.events.push_back(Event::Notified { id, result });
+            ObservationEnd::Stopped
+        };
+        if !goes_on {
+            self.observations.remove(id);
+            self.events
+                .push_back(Event::ObservationEnded { id, reason });
+        }
+    }
+
+    /// Takes the first answer to a request that observes.
+    fn handle_observed(
+        &mut self,
+        address: &A,
+        id: ObservationId,
+        goes_on: bool,
+        result: Result<Answer, RequestError>,
+    ) {
+        self.requests.remove(id.0);
+        let failed = result.is_err();
+        self.events.push_back(Event::Observed { id, result });
+        if goes_on && !failed {
+            return;
+        }
+        let Some(observation) = self.observations.remove(id) else {
+            return;
+        };
+        if !failed {
+            let reason = ObservationEnd::Stopped;
+            self.events
+                .push_back(Event::ObservationEnded { id, reason });
+        } else if goes_on && let Some(peer) = self.peers.get_mut(address) {
+            // The device observes, but what it sends cannot be read.
+            peer.transfers.cancel(&observation.token);
+        }
+    }
+
+    fn handle_response(&mut self, address: &A, device: Option<RegistrationId>, response: Packet) {
         let id = device.and_then(|device| self.requests.by_token(&device, response.get_token()));
         let Some(id) = id else {
             return;
@@ -524,9 +785,15 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         if let Some(pending) = self.requests.get_mut(id)
             && let Some(registration) = self.registry.get(&pending.device)
         {
+            let observes = pending.observes;
+            let goes_on = succeeded(&response) && observe::sequence(&response).is_some();
             let root = registration.objects.alternate_path();
             let result = pending.expected.read(response, root, &self.model);
-            self.finish(id, result);
+            if observes {
+                self.handle_observed(address, ObservationId(id), goes_on, result);
+            } else {
+                self.finish(id, result);
+            }
         }
     }
 
@@ -561,8 +828,15 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
 
     /// Ends a request with an event. Gives the address of its device, if it had not ended.
     fn finish(&mut self, id: RequestId, result: Result<Answer, RequestError>) -> Option<A> {
+        let observes = self.requests.get(id)?.observes;
         let address = self.end_request(id)?;
-        self.events.push_back(Event::Answered { id, result });
+        self.events.push_back(if observes {
+            let id = ObservationId(id);
+            self.observations.remove(id);
+            Event::Observed { id, result }
+        } else {
+            Event::Answered { id, result }
+        });
         Some(address)
     }
 
@@ -604,6 +878,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 MessageClass::Request(RequestType::Post) => self.register(from, request, now),
                 _ => Err(ResponseType::MethodNotAllowed.into()),
             },
+            ([dp], method) if *dp == DATA_PATH.as_bytes() => match method {
+                MessageClass::Request(RequestType::Post) => self.receive_data(from, request),
+                _ => Err(ResponseType::MethodNotAllowed.into()),
+            },
             ([rd, id], method) if *rd == REGISTER_PATH.as_bytes() => match method {
                 MessageClass::Request(RequestType::Post) => self.update(from, id, request, now),
                 MessageClass::Request(RequestType::Delete) => self.deregister(from, id, now),
@@ -614,6 +892,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         Some(result.unwrap_or_else(|error| {
             let mut response = response(error.code);
             response.payload = error.diagnostic.into_bytes();
+            if let Some(size) = error.max_size {
+                // RFC 7959, section 2.9.3.
+                response.add_option_as(CoapOption::Size1, OptionValueU32(size));
+            }
             response
         }))
     }
@@ -668,8 +950,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         request: &Packet,
         now: Duration,
     ) -> Result<Packet, Error> {
-        let registration = self.owned(from, id)?;
-        let id = registration.id;
+        let id = self.owned(from, id)?;
         if let Some(moved) = self.moves.get(&id)
             && moved.until > now
             && moved.from == *from
@@ -695,6 +976,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 token: request.get_token().to_vec(),
                 until: self.forget_at(now),
             };
+            self.move_observations(&id, &moved.from, from, &RequestError::Moved);
             self.moves.insert(id, moved);
         }
         let mut registration = self.registry.remove(&id).ok_or(ResponseType::NotFound)?;
@@ -710,7 +992,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
 
     /// Takes a De-register (LwM2M Core 1.1, section 6.2.3).
     fn deregister(&mut self, from: &A, id: &[u8], now: Duration) -> Result<Packet, Error> {
-        let id = self.owned(from, id)?.id;
+        let id = self.owned(from, id)?;
         let registration = self.end(&id, true, now);
         // The client is here, and carries out requests until it has the answer.
         self.hold(from);
@@ -718,12 +1000,65 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         Ok(response(ResponseType::Deleted))
     }
 
-    /// The registration with this ID, if it is of the client that sends this.
-    fn owned(&mut self, from: &A, id: &[u8]) -> Result<&Registration<A>, Error> {
-        self.registry
+    /// Takes a Send (LwM2M Core 1.1, section 6.4.6).
+    fn receive_data(&mut self, from: &A, request: &Packet) -> Result<Packet, Error> {
+        // Nothing in the message says of which registration it is.
+        let registration = self.by_address(from).map(|registration| registration.id);
+        let registration = registration.and_then(|id| self.registry.get(&id));
+        let Some(registration) = registration else {
+            return Err(Error {
+                diagnostic: "the client is not registered".into(),
+                ..ResponseType::NotFound.into()
+            });
+        };
+        let format = request.get_first_option_as::<OptionValueU16>(CoapOption::ContentFormat);
+        let Some(Ok(OptionValueU16(format))) = format else {
+            return Err(Error::bad_request("the content format is missing"));
+        };
+        let format = DataFormat::from_content_format(format)
+            .filter(|format| matches!(format, DataFormat::SenmlJson | DataFormat::SenmlCbor))
+            .ok_or(ResponseType::UnsupportedContentFormat)?;
+        let root = registration.objects.alternate_path();
+        let nodes = format
+            .decode(Path::Root, root, &request.payload, &self.model)
+            .map_err(Error::bad_request)?;
+        let is_registered = |node: &&Node| {
+            let (Path::Instance(object, instance)
+            | Path::Resource(object, instance, _)
+            | Path::ResourceInstance(object, instance, ..)) = node.path
+            else {
+                return false;
+            };
+            let id = ObjectId::Instance(object, instance);
+            (registration.objects.objects.iter()).any(|link| link.id == id)
+        };
+        if let Some(node) = nodes.iter().find(|node| !is_registered(node)) {
+            return Err(Error {
+                diagnostic: format!("{} is not of a registered instance", node.path),
+                ..ResponseType::NotFound.into()
+            });
+        }
+        if !self.access.takes(registration, &nodes) {
+            return Err(Error::bad_request("the server does not take this"));
+        }
+        let id = registration.id;
+        self.events.push_back(Event::Sent { id, nodes });
+        Ok(response(ResponseType::Changed))
+    }
+
+    /// The registration with this ID, if it is of the client that sends this. If not, that is
+    /// another client than any that is registered here, and carries out requests until it has the
+    /// answer.
+    fn owned(&mut self, from: &A, id: &[u8]) -> Result<RegistrationId, Error> {
+        let owned = self
+            .registry
             .find(id)
             .filter(|registration| self.access.owns(from, registration))
-            .ok_or(ResponseType::NotFound.into())
+            .map(|registration| registration.id);
+        if owned.is_none() {
+            self.hold(from);
+        }
+        owned.ok_or(ResponseType::NotFound.into())
     }
 
     /// The objects in the payload of a Register or an Update, if it has one.
@@ -745,7 +1080,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             return Err(ResponseType::UnsupportedContentFormat.into());
         }
         if request.payload.len() > self.config.max_objects_size {
-            return Err(ResponseType::RequestEntityTooLarge.into());
+            return Err(Error {
+                max_size: u32::try_from(self.config.max_objects_size).ok(),
+                ..ResponseType::RequestEntityTooLarge.into()
+            });
         }
         let text = core::str::from_utf8(&request.payload)
             .map_err(|_| Error::bad_request("the list of objects is not text"))?;
@@ -788,8 +1126,45 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         self.finish_all(id, false, &RequestError::NotRegistered);
         self.moves.remove(id);
         let registration = self.registry.remove(id)?;
+        for observation in self.observations.of(id) {
+            if let Some(Observation { token, .. }) = self.observations.remove(observation)
+                && let Some(peer) = self.peers.get_mut(&registration.address)
+            {
+                peer.transfers.forget(&token);
+            }
+            self.events.push_back(Event::ObservationEnded {
+                id: observation,
+                reason: ObservationEnd::NotRegistered,
+            });
+        }
         self.detach(&registration.address, id, left, now);
         Some(registration)
+    }
+
+    /// Expects the notifications of a device from its new address, which may be the same. The rest
+    /// of one that comes in blocks is not asked for any more, which `error` is for.
+    fn move_observations(
+        &mut self,
+        device: &RegistrationId,
+        from: &A,
+        to: &A,
+        error: &RequestError,
+    ) {
+        for id in self.observations.of(device) {
+            // Those that have no first answer yet are not known to the device's address.
+            if let Some(observation) = self.observations.get(id)
+                && let Some(peer) = self.peers.get_mut(from)
+                && let Some(moved) = peer.transfers.take_observation(&observation.token)
+                && let Some(peer) = self.peers.get_mut(to)
+            {
+                let (interrupted, last) = (moved.was_interrupted(), moved.has_ended());
+                peer.transfers.resume(moved);
+                if interrupted {
+                    self.lose_notification(id, error.clone(), last);
+                }
+            }
+        }
+        self.schedule(from);
     }
 
     /// Notes that the client with this registration has this address, and that it is the last that
@@ -807,7 +1182,17 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             self.forgetting.remove(&(at, address.clone()));
         }
         if let Some(last) = last.filter(|last| *last != id) {
-            self.finish_all(&last, false, &RequestError::AddressTaken);
+            self.silence(&last, address);
+        }
+    }
+
+    /// Stops all that is under way to the device that had this address until now.
+    fn silence(&mut self, device: &RegistrationId, address: &A) {
+        let error = RequestError::AddressTaken;
+        self.finish_all(device, false, &error);
+        self.move_observations(device, address, address, &error);
+        if let Some(peer) = self.peers.get_mut(address) {
+            peer.transfers.forget_cancels();
         }
     }
 
@@ -817,7 +1202,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             && let Some(current) = peer.current()
         {
             peer.superseded = peer.registrations.len();
-            self.finish_all(&current, false, &RequestError::AddressTaken);
+            self.silence(&current, address);
         }
     }
 
@@ -826,6 +1211,9 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     fn detach(&mut self, address: &A, id: &RegistrationId, left: bool, now: Duration) {
         let forget_at = self.forget_at(now);
         if let Some(peer) = self.peers.get_mut(address) {
+            if peer.current() == Some(*id) {
+                peer.transfers.forget_cancels();
+            }
             peer.take(id, left);
             if peer.registrations.is_empty() && peer.forget_at.is_none() {
                 peer.forget_at = Some(forget_at);
@@ -840,21 +1228,26 @@ struct Error {
     code: ResponseType,
     /// For a person who reads the answer (RFC 7252, section 5.5.2).
     diagnostic: String,
+    /// The largest payload that is taken, when that is why.
+    max_size: Option<u32>,
 }
 
 impl Error {
     fn bad_request(diagnostic: impl ToString) -> Self {
         Self {
-            code: ResponseType::BadRequest,
             diagnostic: diagnostic.to_string(),
+            ..ResponseType::BadRequest.into()
         }
     }
 }
 
 impl From<ResponseType> for Error {
     fn from(code: ResponseType) -> Self {
-        let diagnostic = String::new();
-        Self { code, diagnostic }
+        Self {
+            code,
+            diagnostic: String::new(),
+            max_size: None,
+        }
     }
 }
 
@@ -864,8 +1257,10 @@ impl From<ParameterError> for Error {
             ParameterError::UnsupportedVersion => ResponseType::PreconditionFailed,
             _ => ResponseType::BadRequest,
         };
-        let diagnostic = error.to_string();
-        Self { code, diagnostic }
+        Self {
+            diagnostic: error.to_string(),
+            ..code.into()
+        }
     }
 }
 
@@ -1002,6 +1397,12 @@ mod tests {
         let response = Packet::from_bytes(datagram).unwrap();
         assert_eq!(response.get_token(), request.get_token());
         response
+    }
+
+    /// The largest body that a refusal says is taken.
+    fn max_size(refusal: &Packet) -> Option<usize> {
+        let size = refusal.get_first_option_as::<OptionValueU32>(CoapOption::Size1)?;
+        Some(size.unwrap().0 as usize)
     }
 
     /// The code of the response, such as `4.04`.
@@ -1524,7 +1925,9 @@ mod tests {
         let id = register(&mut server, HOME, "dev", 60);
         let longer = format!("{OBJECTS},</5>");
         let request = update(&id, "", &longer);
-        assert_eq!(code(&mut server, HOME, &request, START), "4.13");
+        let refusal = exchange(&mut server, HOME, &request, START);
+        assert_eq!(refusal.header.get_code(), "4.13");
+        assert_eq!(max_size(&refusal), Some(OBJECTS.len()));
         assert_eq!(server.by_id(&id).unwrap().objects.to_string(), OBJECTS);
     }
 
@@ -1581,22 +1984,26 @@ mod tests {
     #[test]
     fn a_client_sends_bodies_in_blocks_up_to_a_limit() {
         let mut server = server();
+        let register = |endpoint| register_request(endpoint, 60);
+        let send = || request(CON, POST, "/dp", "x");
         // Of the last, the server has one body more than it takes at a time.
-        for (endpoint, size, expected) in [
-            ("a", 16 * 1024 + 1, "4.13"),
-            ("b", 16 * 1024, "2.31"),
-            ("c", 100, "2.31"),
-            ("d", 100, "2.31"),
-            ("e", 100, "2.31"),
-            ("f", 100, "4.13"),
+        for (mut block, size, expected, max) in [
+            (register("a"), 4097, "4.13", Some(4096)),
+            (register("b"), 4096, "2.31", None),
+            (send(), 16 * 1024 + 1, "4.13", Some(16 * 1024)),
+            (send(), 16 * 1024, "2.31", None),
+            (register("c"), 100, "2.31", None),
+            (register("d"), 100, "2.31", None),
+            (register("e"), 100, "4.13", None),
         ] {
-            let mut block = register_request(endpoint, 60);
             block.payload = vec![b' '; 64];
             // The first of 64 bytes, and more follow.
             block.add_option(CoapOption::Block1, vec![0b1010]);
             let size = u32::try_from(size).unwrap().to_be_bytes().to_vec();
             block.add_option(CoapOption::Size1, size);
-            assert_eq!(code(&mut server, HOME, &block, START), expected);
+            let answer = exchange(&mut server, HOME, &block, START);
+            assert_eq!(answer.header.get_code(), expected);
+            assert_eq!(max_size(&answer), max);
         }
     }
 

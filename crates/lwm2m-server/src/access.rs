@@ -1,6 +1,6 @@
 use alloc::string::String;
 
-use lwm2m_core::registration::Register;
+use lwm2m_core::{data::Node, registration::Register};
 
 use crate::Registration;
 
@@ -27,6 +27,18 @@ pub trait Access<A> {
     /// The address may have changed since, such as behind a NAT, so compare identities and not
     /// addresses.
     fn owns(&mut self, from: &A, registration: &Registration<A>) -> bool;
+
+    /// Whether to take the values that a client sends by itself (LwM2M Core 1.1, section 6.4.6).
+    /// It is called for each Send that is well-formed, and only of instances the client has
+    /// registered. When it does, an [`Event::Sent`](crate::Event::Sent) follows. When it does
+    /// not, the answer is 4.00, as LwM2M Transport 1.1, section 6.7, has no code for it.
+    ///
+    /// Values that mean nothing to the application are no reason to refuse the others. By default
+    /// all are taken.
+    fn takes(&mut self, registration: &Registration<A>, nodes: &[Node]) -> bool {
+        let _ = (registration, nodes);
+        true
+    }
 }
 
 /// Why a Register is refused (LwM2M Transport 1.1, section 6.7).

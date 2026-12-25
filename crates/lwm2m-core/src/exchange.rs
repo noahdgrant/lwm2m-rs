@@ -16,6 +16,8 @@ use core::{fmt, time::Duration};
 
 use coap_lite::{MessageClass, MessageType, Packet};
 
+use crate::observe;
+
 /// How messages are sent again and how much is remembered (RFC 7252, section 4.8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Params {
@@ -128,6 +130,9 @@ pub enum Event {
     Request(Packet),
     /// The answer to a request that was sent, which has the same token.
     Response(Packet),
+    /// One more response with a token given to [`Exchanges::expect`]. The peer was told that it
+    /// arrived.
+    Notification(Packet),
     /// The peer has the message with this ID. The answer to a request is still to come.
     Acknowledged(u16),
     /// The peer has no use for the message with this ID. A request gets no answer.
@@ -238,6 +243,8 @@ pub struct Exchanges {
     unconfirmed: VecDeque<(u16, Option<Vec<u8>>)>,
     /// The tokens of the requests sent that have no response yet.
     unanswered: Vec<Vec<u8>>,
+    /// The tokens that any number of responses may come with.
+    expected: Vec<Vec<u8>>,
     /// The oldest first.
     received: VecDeque<Received>,
     events: VecDeque<Event>,
@@ -258,6 +265,7 @@ impl Exchanges {
             in_flight: Vec::new(),
             unconfirmed: VecDeque::new(),
             unanswered: Vec::new(),
+            expected: Vec::new(),
             received: VecDeque::new(),
             events: VecDeque::new(),
         }
@@ -379,10 +387,25 @@ impl Exchanges {
         });
     }
 
+    /// Takes any number of responses with this token, until [`forget`](Self::forget): the
+    /// notifications of an observation (RFC 7641, section 3.2). Each that does not answer a
+    /// request is an [`Event::Notification`], in the order they arrive. They are remembered until
+    /// then, so the caller limits how many there are.
+    pub fn expect(&mut self, token: &[u8]) {
+        if !self.expected.iter().any(|expected| expected == token) {
+            self.expected.push(token.to_vec());
+        }
+    }
+
     /// Gives up on the request with this token: it is not sent again, and a response to it is
     /// rejected. A datagram of it that [`poll_transmit`](Self::poll_transmit) has yet to give is
     /// still sent.
     pub fn forget(&mut self, token: &[u8]) {
+        self.expected.retain(|expected| expected != token);
+        self.end_request(token);
+    }
+
+    fn end_request(&mut self, token: &[u8]) {
         self.unanswered.retain(|unanswered| unanswered != token);
         // A late reset of it must not end a later request with the same token.
         self.unconfirmed
@@ -548,21 +571,35 @@ impl Exchanges {
                 self.remember(&packet, confirmable, None, now);
                 self.events.push_back(Event::Request(packet));
             }
-            Kind::Response if self.unanswered.iter().any(|t| t == packet.get_token()) => {
+            Kind::Response if self.awaits(packet.get_token()) => {
+                let token = packet.get_token();
+                let answers = self.unanswered.iter().any(|unanswered| unanswered == token);
                 // The response also says that the request arrived (section 5.2.2).
-                self.forget(packet.get_token());
+                self.end_request(token);
                 let reply = confirmable.then(|| empty(MessageType::Acknowledgement, id));
                 self.ready.extend(reply.clone());
                 self.remember(&packet, confirmable, reply, now);
-                self.events.push_back(Event::Response(packet));
+                self.events.push_back(if answers {
+                    Event::Response(packet)
+                } else {
+                    Event::Notification(packet)
+                });
             }
             // An empty one is a ping, which a reset answers (section 1.2).
             Kind::Response | Kind::Empty | Kind::Reserved => {
-                if confirmable {
+                // That of a notification ends the observation, which nothing else may do when none
+                // is confirmable (RFC 7641, section 3.6).
+                if confirmable || observe::sequence(&packet).is_some() {
                     self.reset(id);
                 }
             }
         }
+    }
+
+    /// Whether a response with this token is wanted.
+    fn awaits(&self, token: &[u8]) -> bool {
+        let mut wanted = self.unanswered.iter().chain(&self.expected);
+        wanted.any(|wanted| wanted == token)
     }
 
     fn remember(
