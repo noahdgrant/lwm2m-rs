@@ -14,6 +14,11 @@ include.workspace = true
 [package.metadata.docs.rs]
 all-features = true
 
+[features]
+# For the feature `firmware-update` of lwm2m-client, and nobody else: requests handed over block by
+# block.
+pieces = []
+
 [dependencies]
 base64.workspace = true
 coap-lite.workspace = true

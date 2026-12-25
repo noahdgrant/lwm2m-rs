@@ -72,6 +72,8 @@ pub mod bootstrap;
 mod client;
 mod dispatch;
 pub mod endpoint;
+#[cfg(feature = "firmware-update")]
+pub mod firmware;
 mod later;
 mod object;
 pub mod objects;
@@ -81,6 +83,8 @@ pub use client::{
     Client, Config, Event, Failure, RegistrationError, Retry, SendValuesError, Sleep,
 };
 pub use later::{Answer, Request, Ticket};
+#[cfg(feature = "firmware-update")]
+pub use object::Piece;
 pub use object::{
     CanWrite, Contents, Definition, Error, Object, Objects, Operations, Resource, Values,
 };

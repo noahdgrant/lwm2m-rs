@@ -445,6 +445,19 @@ impl DataFormat {
         read.is_ok() && unnumbered
     }
 
+    /// Where an opaque value starts in a payload that begins with this, and how long it is, if that
+    /// is said. `None` when the payload is not just the value of this resource, or the format has
+    /// it in another way than as it is.
+    #[cfg(feature = "pieces")]
+    #[doc(hidden)]
+    pub fn opaque_start(self, resource: u16, payload: &[u8]) -> Option<(usize, Option<usize>)> {
+        match self {
+            Self::Opaque => Some((0, None)),
+            Self::Tlv => tlv::start(resource, payload).map(|(start, length)| (start, Some(length))),
+            _ => None,
+        }
+    }
+
     /// Reads values by name. `place` gives the path that a name stands for.
     fn read_nodes(
         self,

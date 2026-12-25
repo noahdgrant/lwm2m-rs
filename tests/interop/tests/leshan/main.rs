@@ -4,6 +4,7 @@
 
 mod bootstrap;
 mod dtls;
+mod firmware;
 mod json_1_0;
 mod notifications;
 mod observation;

@@ -18,6 +18,8 @@ use lwm2m_core::{
     registration::ProtocolVersion,
 };
 
+#[cfg(feature = "firmware-update")]
+use crate::object::Piece;
 use crate::{
     Event,
     later::{Request, TicketId},
@@ -120,6 +122,11 @@ impl Done {
         }
     }
 
+    /// What this changes.
+    pub(crate) fn touched(&self) -> impl Iterator<Item = Path> {
+        self.events.iter().filter_map(Event::touched)
+    }
+
     /// Whether this creates the instance.
     pub(crate) fn creates(&self, path: Path) -> bool {
         self.events.contains(&Event::Created(path))
@@ -136,6 +143,9 @@ pub(crate) struct Asking<'a> {
     pub(crate) read: &'a BTreeMap<Place, Result<Contents, Error>>,
     /// Whether another request that waits creates the instance.
     pub(crate) reserved: &'a dyn Fn(Path) -> bool,
+    /// What the objects were asked to change. They may have changed something there also when they
+    /// refused, or answer later.
+    pub(crate) touched: Vec<Path>,
 }
 
 impl Asking<'_> {
@@ -162,6 +172,7 @@ impl Asking<'_> {
         done: Done,
         action: impl FnOnce(&mut Request) -> Result<(), Error>,
     ) -> Answer {
+        self.touched.extend(done.touched());
         match self.ask(action) {
             Ok(()) => Ok(done),
             Err(none) => Err(none.then(Then::Conclude(Box::new(done)))),
@@ -201,6 +212,8 @@ impl From<Error> for Refusal {
             Error::Unauthorized => ResponseType::Unauthorized,
             Error::NotFound => ResponseType::NotFound,
             Error::NotAllowed => ResponseType::MethodNotAllowed,
+            Error::Incomplete => ResponseType::RequestEntityIncomplete,
+            Error::TooLarge => ResponseType::RequestEntityTooLarge,
             // Later without a ticket is an error of the object's.
             Error::Internal | Error::Later => ResponseType::InternalServerError,
             Error::Unavailable => ResponseType::ServiceUnavailable,
@@ -331,11 +344,74 @@ impl Dispatcher {
         asking: &mut Asking<'_>,
         objects: &mut dyn Objects,
     ) -> Outcome {
-        match self.answer(request, asking, objects) {
+        let answer = self.answer(request, asking, objects);
+        self.outcome(answer, objects)
+    }
+
+    fn outcome(&mut self, answer: Answer, objects: &mut dyn Objects) -> Outcome {
+        match answer {
             Ok(done) => self.settle(done, objects),
             Err(Refusal::Later(later)) => Outcome::Later(later),
             Err(Code(code)) => Outcome::Answered(Reply::code(code)),
         }
+    }
+
+    /// The resource that the first message of a large Write is to, and where the value starts in
+    /// its payload and how long it is, if the object takes it in pieces.
+    #[cfg(feature = "firmware-update")]
+    pub(crate) fn in_pieces(
+        &self,
+        request: &Packet,
+        objects: &mut dyn Objects,
+    ) -> Option<(Place, (usize, Option<usize>))> {
+        let MessageClass::Request(RequestType::Put | RequestType::Post) = request.header.code
+        else {
+            return None;
+        };
+        let Ok(Path::Resource(object, instance, id)) = self.path(request) else {
+            return None;
+        };
+        let target = Target::find(objects, object, Some(instance)).ok()?;
+        let resource = target.resource(id).ok()?;
+        let fits = resource.in_pieces
+            && resource.is_writable()
+            && !resource.multiple
+            && resource.value_type == Some(ValueType::Opaque)
+            && !HIDDEN_OBJECTS.contains(&object);
+        if !fits || request.get_option(CoapOption::UriQuery).is_some() {
+            return None;
+        }
+        let format = number(request, CoapOption::ContentFormat).ok()??;
+        let format = known_format(format, self.version)?;
+        let start = format.opaque_start(id, &request.payload)?;
+        Some(((object, instance, id), start))
+    }
+
+    /// Gives an object a piece of a value.
+    #[cfg(feature = "firmware-update")]
+    pub(crate) fn write_piece(
+        &mut self,
+        request: &Packet,
+        (object, instance, id): Place,
+        piece: Piece,
+        asking: &mut Asking<'_>,
+        objects: &mut dyn Objects,
+    ) -> Outcome {
+        let done = match piece.is_last {
+            true => {
+                let written = Event::Written(Path::Resource(object, instance, id));
+                Done::new(response(ResponseType::Changed), [written].into())
+            }
+            false => Done::new(response(ResponseType::Continue), Vec::new()),
+        };
+        let target =
+            check_options(request).and_then(|()| Target::find(objects, object, Some(instance)));
+        let answer = target.and_then(|target| {
+            asking.conclude(done, |request| {
+                target.object.write_piece(instance, id, piece, request)
+            })
+        });
+        self.outcome(answer, objects)
     }
 
     /// Ends a request that an object said yes to.
@@ -355,9 +431,9 @@ impl Dispatcher {
         })
     }
 
-    /// The answer to a request that an object refuses later.
-    pub(crate) fn refuse(error: Error) -> Packet {
-        response(match error.into() {
+    /// The answer to a request that is refused, such as by an object later.
+    pub(crate) fn refuse(refusal: impl Into<Refusal>) -> Packet {
+        response(match refusal.into() {
             Code(code) => code,
             Refusal::Later(_) => ResponseType::InternalServerError,
         })
@@ -726,6 +802,7 @@ impl Dispatcher {
             let result = target.and_then(|target| {
                 let new = target.brought(instance, &values);
                 let mut request = Request::new(asking.server, None);
+                asking.touched.push(Path::Instance(object, instance));
                 target.object.write(instance, values, &mut request)?;
                 Ok(new)
             });

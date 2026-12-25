@@ -566,7 +566,7 @@ impl<R: Random + Clone> Endpoint<R> {
             }
         }
         for server in before.into_iter().chain(mem::take(&mut self.leaving)) {
-            self.discard(server);
+            self.discard(server, objects, now);
         }
         if self.servers.is_empty() {
             self.start_bootstrap(objects, now)?;
@@ -599,7 +599,7 @@ impl<R: Random + Clone> Endpoint<R> {
         self.stop(now);
         self.past = self.records();
         for server in mem::take(&mut self.servers) {
-            self.leave(server, now);
+            self.leave(server, objects, now);
         }
         self.process(objects, now);
     }
@@ -647,6 +647,15 @@ impl<R: Random + Clone> Endpoint<R> {
             configuring.bootstrap.not_stored(now);
         }
         self.process(objects, now);
+    }
+
+    /// Ends it for good, when the objects go on without it. The servers are not told, but the objects
+    /// are of what does not come any more ([`Client::close`]).
+    pub fn close(mut self, objects: &mut dyn Objects) {
+        // Those that it is leaving do not have the objects any more.
+        for server in &mut self.servers {
+            server.client.let_go(objects);
+        }
     }
 
     /// Whether it has a server to register or to deregister with, or to bootstrap from.
@@ -812,17 +821,14 @@ impl<R: Random + Clone> Endpoint<R> {
         if !self.closing.is_empty() {
             return None;
         }
-        let mut from = Duration::ZERO;
-        let mut until = self.own_timeout();
         if let Some(configuring) = &self.bootstrap {
-            let at = configuring.bootstrap.waits_until()?;
-            until = until.into_iter().chain([at]).min();
+            configuring.bootstrap.waits_until()?;
         }
+        let mut from = Duration::ZERO;
         for server in self.servers.iter().chain(&self.leaving) {
-            let sleep = server.client.may_sleep()?;
-            from = from.max(sleep.from);
-            until = until.into_iter().chain(sleep.until).min();
+            from = from.max(server.client.may_sleep()?.from);
         }
+        let until = self.poll_timeout();
         (until.is_none_or(|until| from < until)).then_some(Sleep { from, until })
     }
 
@@ -1061,17 +1067,28 @@ impl<R: Random + Clone> Endpoint<R> {
     }
 
     /// Deregisters from a server that the endpoint is done with, if there is a need to.
-    fn leave(&mut self, mut server: Server<R>, now: Duration) {
+    fn leave(&mut self, mut server: Server<R>, objects: &mut dyn Objects, now: Duration) {
         if server.connected && server.client.has_to_leave() {
+            self.let_go(&mut server, objects, now);
             server.client.deregister(now);
             self.leaving.push(server);
         } else {
-            self.discard(server);
+            self.discard(server, objects, now);
+        }
+    }
+
+    /// Takes the objects from a server. They are told what does not come any more, and the servers
+    /// that stay of what that changes.
+    fn let_go(&mut self, server: &mut Server<R>, objects: &mut dyn Objects, now: Duration) {
+        server.client.let_go(objects);
+        for path in server.client.take_touched(objects) {
+            self.tell_changed(server.peer, path, objects, now);
         }
     }
 
     /// Is done with a server at once.
-    fn discard(&mut self, mut server: Server<R>) {
+    fn discard(&mut self, mut server: Server<R>, objects: &mut dyn Objects, now: Duration) {
+        self.let_go(&mut server, objects, now);
         server.client.drop_sending(Failure::Unregistered);
         while let Some(event) = server.client.poll_event() {
             self.events.extend(server.peer.event(event));
@@ -1234,12 +1251,20 @@ impl<R: Random + Clone> Endpoint<R> {
         let mut happened = false;
         let mut index = 0;
         while let Some(server) = self.servers.get_mut(index) {
+            let peer = server.peer;
+            let changed = server.client.take_touched(objects);
+            if !changed.is_empty() {
+                happened = true;
+                for path in changed {
+                    self.tell_changed(peer, path, objects, now);
+                }
+                continue;
+            }
             let Some(event) = server.client.poll_event() else {
                 index += 1;
                 continue;
             };
             happened = true;
-            let peer = server.peer;
             let mut is_last = false;
             match &event {
                 crate::Event::Registered => {
@@ -1291,6 +1316,13 @@ impl<R: Random + Clone> Endpoint<R> {
         happened
     }
 
+    /// Tells the other clients that values may have changed.
+    fn tell_changed(&mut self, peer: Peer, path: Path, objects: &mut dyn Objects, now: Duration) {
+        for other in self.servers.iter_mut().filter(|other| other.peer != peer) {
+            other.client.values_changed(path, objects, now);
+        }
+    }
+
     /// Tells the other clients what this one's server did.
     fn tell_others(
         &mut self,
@@ -1299,15 +1331,15 @@ impl<R: Random + Clone> Endpoint<R> {
         objects: &mut dyn Objects,
         now: Duration,
     ) {
-        let (path, executed) = match *event {
-            crate::Event::Written(path)
-            | crate::Event::Created(path)
-            | crate::Event::Deleted(path) => (path, None),
-            crate::Event::Executed(Path::Resource(object, instance, resource)) => {
-                let executed = (object == SERVER).then_some((instance, resource));
-                (Path::Instance(object, instance), executed)
+        // Of the values they know already.
+        if event.touched().is_none() {
+            return;
+        }
+        let executed = match *event {
+            crate::Event::Executed(Path::Resource(SERVER, instance, resource)) => {
+                Some((instance, resource))
             }
-            _ => return,
+            _ => None,
         };
         for other in self.servers.iter_mut().filter(|other| other.peer != peer) {
             if let Some((instance, resource)) = executed
@@ -1315,7 +1347,6 @@ impl<R: Random + Clone> Endpoint<R> {
             {
                 other.client.executed(resource, objects, now);
             }
-            other.client.values_changed(path, objects, now);
             other.client.objects_changed(objects, now);
         }
     }
@@ -1353,7 +1384,7 @@ impl<R: Random + Clone> Endpoint<R> {
     ) {
         // One that did not manage to deregister since the last bootstrap has had its time.
         for server in mem::take(&mut self.leaving) {
-            self.discard(server);
+            self.discard(server, objects, now);
         }
         let known = self.records();
         let mut before = mem::take(&mut self.servers);
@@ -1401,9 +1432,9 @@ impl<R: Random + Clone> Endpoint<R> {
         for server in before {
             // A new registration with the same server takes the place of this one.
             if (accounts.iter()).any(|account| account.uri == server.account.uri) {
-                self.discard(server);
+                self.discard(server, objects, now);
             } else {
-                self.leave(server, now);
+                self.leave(server, objects, now);
             }
         }
     }

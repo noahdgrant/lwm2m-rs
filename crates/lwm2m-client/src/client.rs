@@ -1,3 +1,6 @@
+#[cfg(feature = "firmware-update")]
+mod uploads;
+
 use alloc::{borrow::ToOwned, collections::VecDeque, vec::Vec};
 use core::{fmt, mem, time::Duration};
 
@@ -259,6 +262,19 @@ pub enum Event {
     SendFailed(Failure),
 }
 
+impl Event {
+    /// What the server had an object change, if it is about that.
+    pub(crate) fn touched(&self) -> Option<Path> {
+        match *self {
+            Self::Written(path)
+            | Self::Executed(path)
+            | Self::Created(path)
+            | Self::Deleted(path) => Some(path),
+            _ => None,
+        }
+    }
+}
+
 /// Why a Register, an Update, a De-register or a Send failed.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -444,6 +460,9 @@ struct Sending {
     respond_by: Option<Duration>,
 }
 
+/// How many paths [`Client::touched`] keeps apart. With more it is all of them.
+const MAX_TOUCHED: usize = 16;
+
 /// A client's registration with one server, and its answers to that server's requests.
 ///
 /// The objects are the application's: it lends them to each call that may need them. A device with
@@ -451,8 +470,13 @@ struct Sending {
 /// [`Endpoint`](crate::endpoint::Endpoint) runs them, and an application can also do that itself. Each has an instance of the
 /// Server object of its own, which [`Config::server_instance`] names. What a server changes, its
 /// own client knows of. The others do not: call [`objects_changed`](Self::objects_changed) of each
-/// on [`Event::Written`], [`Event::Created`] and [`Event::Deleted`]. An object can ask which server
-/// it is with [`Request::server`].
+/// on [`Event::Written`], [`Event::Created`] and [`Event::Deleted`], and
+/// [`values_changed`](Self::values_changed) on these and [`Event::Executed`], with the instance, as
+/// one resource may change another. An object can ask which server it is with [`Request::server`].
+///
+/// When the objects go on without a client, end it with [`close`](Self::close), and do not only drop
+/// it. Otherwise an object that takes a value in pieces, such as Firmware Update, may wait for the
+/// rest of it for ever.
 ///
 /// It is a state machine. The caller gives it each datagram from the server and the time, and
 /// after each call takes what it has to give until there is no more:
@@ -553,6 +577,11 @@ pub struct Client<R> {
     /// Whether the connection of the last registration ended soon after it was made.
     was_brief: bool,
     sending: Option<Sending>,
+    #[cfg(feature = "firmware-update")]
+    uploads: uploads::Uploads,
+    /// Where the server may have changed something, for the clients of other servers. Without an
+    /// [`Endpoint`](crate::endpoint::Endpoint) nobody takes it, so it has a limit.
+    touched: Vec<Path>,
     events: VecDeque<Event>,
     /// The datagrams that were still to be sent when the server disabled itself.
     last: VecDeque<Vec<u8>>,
@@ -622,6 +651,9 @@ impl<R: Random> Client<R> {
             attempts: Attempts::first(),
             was_brief: false,
             sending: None,
+            #[cfg(feature = "firmware-update")]
+            uploads: uploads::Uploads::default(),
+            touched: Vec::new(),
             events: VecDeque::new(),
             last: VecDeque::new(),
         };
@@ -758,6 +790,26 @@ impl<R: Random> Client<R> {
         }
     }
 
+    /// Notes that the server had an object do something here, which may have changed what is beside
+    /// it in the instance too.
+    fn touched(&mut self, path: Path) {
+        let path = match path {
+            Path::Resource(object, instance, _) | Path::ResourceInstance(object, instance, ..) => {
+                Path::Instance(object, instance)
+            }
+            _ => path,
+        };
+        self.changed(path);
+        if self.touched.contains(&path) || self.touched.contains(&Path::Root) {
+            return;
+        }
+        if self.touched.len() == MAX_TOUCHED {
+            self.touched = [Path::Root].into();
+        } else {
+            self.touched.push(path);
+        }
+    }
+
     /// Notes that what is at this path, above it or below it may have changed.
     fn changed(&mut self, path: Path) {
         self.observations.changed(path);
@@ -876,7 +928,10 @@ impl<R: Random> Client<R> {
                         self.conclude(&waiting.request, reply, false, objects, now);
                     }
                 }
-                (_, Answered::Done(Err(error)) | Answered::Read(Err(error))) => {
+                (then, Answered::Done(Err(error)) | Answered::Read(Err(error))) => {
+                    if let Then::Conclude(done) = then {
+                        done.touched().for_each(|path| self.touched(path));
+                    }
                     let _ = self.respond(&waiting.request, Dispatcher::refuse(error));
                 }
                 // The type of the ticket excludes these.
@@ -888,6 +943,9 @@ impl<R: Random> Client<R> {
             let (observations, mut context) = self.observing(objects, now);
             observations.answer(ticket.id, result, &mut context);
         }
+        // An error ends the transfer of a value that comes in pieces.
+        #[cfg(feature = "firmware-update")]
+        self.handle_transfers(objects, now);
         self.look_at(objects);
         self.update_if_needed(now);
         self.report(objects, now);
@@ -916,6 +974,35 @@ impl<R: Random> Client<R> {
             }
             State::Deregistering { disable, .. } => *disable = None,
         }
+    }
+
+    /// Ends the client for good, when the objects go on without it, such as with another client.
+    ///
+    /// The server is not told, for which there is [`deregister`](Self::deregister). The objects are
+    /// told of the values that the server was writing and that do not come any more
+    /// (`Object::write_ended`, with the feature `firmware-update`). Without this, an object could
+    /// wait for them forever, and refuse those of another server meanwhile.
+    pub fn close(mut self, objects: &mut dyn Objects) {
+        self.let_go(objects);
+    }
+
+    /// Tells the objects that this client is done with them. It must not get them again.
+    pub(crate) fn let_go(&mut self, objects: &mut dyn Objects) {
+        self.forget_requests();
+        #[cfg(feature = "firmware-update")]
+        self.end_lost_uploads(objects);
+        #[cfg(not(feature = "firmware-update"))]
+        let _ = objects;
+    }
+
+    /// Tells the objects of the values that were lost, and takes the paths where the server may have
+    /// changed something. The clients of other servers do not know of these.
+    pub(crate) fn take_touched(&mut self, objects: &mut dyn Objects) -> Vec<Path> {
+        #[cfg(feature = "firmware-update")]
+        self.end_lost_uploads(objects);
+        #[cfg(not(feature = "firmware-update"))]
+        let _ = objects;
+        mem::take(&mut self.touched)
     }
 
     /// Whether the server has accepted a Register, and nothing says it has ended.
@@ -956,6 +1043,9 @@ impl<R: Random> Client<R> {
             return;
         }
         self.active_at = now;
+        #[cfg(feature = "firmware-update")]
+        self.receive_pieces(datagram, objects, now);
+        #[cfg(not(feature = "firmware-update"))]
         self.transfers.receive(datagram, now);
         self.handle_transfers(objects, now);
         self.look_at(objects);
@@ -965,6 +1055,8 @@ impl<R: Random> Client<R> {
 
     /// Does what is due.
     pub fn handle_timeout(&mut self, objects: &mut dyn Objects, now: Duration) {
+        #[cfg(feature = "firmware-update")]
+        self.end_lost_uploads(objects);
         if let State::Disabled(until) = self.state {
             self.look_at(objects);
             if until <= now {
@@ -982,6 +1074,8 @@ impl<R: Random> Client<R> {
             let refusal = dispatch::response(ResponseType::ServiceUnavailable);
             let _ = self.respond(&request, refusal);
         }
+        #[cfg(feature = "firmware-update")]
+        self.handle_transfers(objects, now);
         self.look_at(objects);
         let respond_by = self.pending.as_ref().and_then(|pending| pending.respond_by);
         if respond_by.is_some_and(|at| at <= now)
@@ -1006,6 +1100,11 @@ impl<R: Random> Client<R> {
 
     /// When to call [`handle_timeout`](Self::handle_timeout), if nothing happens before.
     pub fn poll_timeout(&self) -> Option<Duration> {
+        #[cfg(feature = "firmware-update")]
+        if self.has_lost_uploads() {
+            // An object is still to be told.
+            return Some(Duration::ZERO);
+        }
         let own = match (&self.pending, &self.state) {
             (Some(pending), _) => pending.respond_by,
             (None, State::Retrying(at) | State::Disabled(at)) => Some(*at),
@@ -1099,6 +1198,8 @@ impl<R: Random> Client<R> {
 
     /// Notifies the server of what it is to know now.
     fn report(&mut self, objects: &mut dyn Objects, now: Duration) {
+        #[cfg(feature = "firmware-update")]
+        self.end_lost_uploads(objects);
         if self.observations.is_empty() {
             return;
         }
@@ -1161,6 +1262,11 @@ impl<R: Random> Client<R> {
             let event = match event {
                 blockwise::Event::Request(request) => {
                     self.handle_request(request, objects, now);
+                    continue;
+                }
+                #[cfg(feature = "firmware-update")]
+                blockwise::Event::Piece { .. } | blockwise::Event::PiecesEnded(_) => {
+                    self.handle_upload(event, objects, now);
                     continue;
                 }
                 event => event,
@@ -1313,11 +1419,29 @@ impl<R: Random> Client<R> {
     /// values may have changed since.
     fn ask(
         &mut self,
+        request: Packet,
+        expires: Duration,
+        before: Option<(Answers, bool)>,
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) {
+        self.ask_with(request, expires, before, objects, now, Dispatcher::handle);
+    }
+
+    /// The same, for what `question` does with the request.
+    fn ask_with(
+        &mut self,
         mut request: Packet,
         expires: Duration,
         before: Option<(Answers, bool)>,
         objects: &mut dyn Objects,
         now: Duration,
+        question: impl FnOnce(
+            &mut Dispatcher,
+            &mut Packet,
+            &mut Asking<'_>,
+            &mut dyn Objects,
+        ) -> Outcome,
     ) {
         let acknowledged = before.is_some();
         let (read, told) = before.unwrap_or_default();
@@ -1330,8 +1454,13 @@ impl<R: Random> Client<R> {
                 let mut waiting = waiting.iter().map(|waiting| &waiting.later.then);
                 waiting.any(|then| matches!(then, Then::Conclude(done) if done.creates(path)))
             },
+            touched: Vec::new(),
         };
-        match self.dispatcher.handle(&mut request, &mut asking, objects) {
+        let outcome = question(&mut self.dispatcher, &mut request, &mut asking, objects);
+        for path in asking.touched {
+            self.touched(path);
+        }
+        match outcome {
             Outcome::Answered(reply) => self.conclude(&request, reply, told, objects, now),
             Outcome::Later(later) => {
                 if !acknowledged {
@@ -1368,15 +1497,8 @@ impl<R: Random> Client<R> {
             None => drop(self.respond(request, reply.response)),
         }
         for event in reply.events {
-            match event {
-                Event::Written(path) | Event::Created(path) | Event::Deleted(path) => {
-                    self.changed(path);
-                }
-                // It may change what is beside it.
-                Event::Executed(Path::Resource(object, instance, _)) => {
-                    self.changed(Path::Instance(object, instance));
-                }
-                _ => {}
+            if let Some(path) = event.touched() {
+                self.touched(path);
             }
             let executed = match event {
                 Event::Executed(Path::Resource(SERVER, instance, resource))
@@ -1513,7 +1635,7 @@ impl<R: Random> Client<R> {
                     return self.disabled(timeout, now);
                 }
                 self.state = State::Idle;
-                self.waiting.clear();
+                self.forget_requests();
                 self.events.push_back(match expect(ResponseType::Deleted) {
                     // The server has no registration to end.
                     Ok(_)
@@ -1529,7 +1651,7 @@ impl<R: Random> Client<R> {
 
     fn disabled(&mut self, timeout: Duration, now: Duration) {
         let until = now.saturating_add(timeout);
-        self.waiting.clear();
+        self.forget_requests();
         self.attempts = Attempts::first();
         // Such as the acknowledgement of the server's answer to the De-register.
         while let Some(datagram) = self.transfers.poll_transmit(now) {
@@ -1547,7 +1669,7 @@ impl<R: Random> Client<R> {
         {
             return self.disabled(timeout, now);
         }
-        self.waiting.clear();
+        self.forget_requests();
         self.state = State::Idle;
         self.events.push_back(Event::DeregisterFailed(failure));
     }
@@ -1602,7 +1724,7 @@ impl<R: Random> Client<R> {
 
     fn send_register(&mut self, leaving: Option<Duration>, now: Duration) {
         // Nothing is answered until the client is registered.
-        self.waiting.clear();
+        self.forget_requests();
         self.observations.suspend();
         self.drop_sending(Failure::Unregistered);
         self.state = State::Registering { leaving };
@@ -1667,11 +1789,18 @@ impl<R: Random> Client<R> {
         }
     }
 
+    /// Forgets what the server has asked and is not done, as it does not wait for that any more.
+    fn forget_requests(&mut self) {
+        #[cfg(feature = "firmware-update")]
+        self.lose_uploads();
+        self.waiting.clear();
+    }
+
     /// Forgets the messages of the connection there was.
     fn drop_connection(&mut self) {
+        self.forget_requests();
         self.transfers = new_transfers(self.params, &mut self.random);
         self.last.clear();
-        self.waiting.clear();
         self.observations.disconnected();
         self.pending = None;
         self.drop_sending(Failure::Disconnected);

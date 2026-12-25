@@ -29,6 +29,8 @@ server = ["dep:lwm2m-server"]
 tokio = ["client", "server", "dep:lwm2m-tokio"]
 # coaps, with `tokio`.
 dtls = ["lwm2m-tokio?/dtls"]
+# The Firmware Update object, `client::firmware`, with `client`.
+firmware-update = ["lwm2m-client?/firmware-update"]
 
 [dev-dependencies]
 # For the example in the README.

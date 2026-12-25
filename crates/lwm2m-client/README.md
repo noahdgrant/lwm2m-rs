@@ -33,4 +33,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+With the feature `firmware-update` it has the [Firmware Update object](https://docs.rs/lwm2m-client/latest/lwm2m_client/firmware/index.html). A server pushes a package, which goes to your code piece by piece, or gives the URI of one. Your code stores the package, checks its signature and installs it. Without the feature none of that is in the flash of a device.
+
 What is supported, what is not and how it is tested is in the [README of the repository](https://github.com/noahdgrant/lwm2m-rs#what-is-supported). The oldest supported Rust is 1.89. The license is [MIT](https://github.com/noahdgrant/lwm2m-rs/blob/main/LICENSE).

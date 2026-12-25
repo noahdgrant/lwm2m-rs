@@ -4,14 +4,17 @@
 use std::{net::SocketAddr, time::Duration};
 
 use lwm2m_client::{
-    Event as Said, SendValuesError,
+    Event as Said, Piece, SendValuesError,
     bootstrap::{Event as Bootstrapping, Failure},
     endpoint::{Config, Event},
+    firmware::{
+        Failure as UpdateFailure, Firmware, FirmwareUpdate, Progress, State, UpdateResult, Work,
+    },
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{
     bootstrap::BootstrapRequest,
-    data::{DataFormat, Value},
+    data::{DataFormat, Node, Value},
     path::Path,
     registration::Register,
 };
@@ -20,8 +23,8 @@ use lwm2m_server::{
     bootstrap::{Account, Config as BootstrapConfig, Configuration, Event as BootstrapEvent},
 };
 use lwm2m_tokio::{
-    AccountConnector, BootstrapServer, ClientError, Endpoint, EndpointDriver, EndpointEvent,
-    Server, UdpPeer, UdpServer,
+    AccountConnector, BootstrapServer, Client, ClientError, Endpoint, EndpointDriver,
+    EndpointEvent, Server, UdpConnector, UdpPeer, UdpServer,
 };
 use tokio::sync::{broadcast::Receiver, mpsc, watch};
 
@@ -88,9 +91,13 @@ impl TestServer {
     }
 
     async fn registered(&mut self) -> RegistrationId {
-        match self.events.recv().await.unwrap() {
-            ServerEvent::Registered { id, .. } => id,
-            other => panic!("{other:?}"),
+        loop {
+            match self.events.recv().await.unwrap() {
+                ServerEvent::Registered { id, .. } => return id,
+                // Of the registration before.
+                ServerEvent::Updated(_) | ServerEvent::Answered { .. } => {}
+                other => panic!("{other:?}"),
+            }
         }
     }
 
@@ -146,9 +153,7 @@ async fn a_device_from_the_factory_is_bootstrapped_and_registers_with_its_server
         Configuration::new()
             .server(&first.account(1))
             .server(&second.account(2)),
-        |configuration, (path, value)| {
-            configuration.write(path, [lwm2m_core::data::Node::new(path, value)])
-        },
+        |configuration, (path, value)| configuration.write(path, [Node::new(path, value)]),
     );
     let (_configuration, given) = watch::channel(configuration);
     let (address, mut bootstrapped) = bootstrap_server(given).await;
@@ -439,4 +444,116 @@ async fn a_bootstrap_that_is_refused_is_tried_again_over_a_new_connection() {
     peers.sort_unstable();
     peers.dedup();
     assert_eq!(peers.len(), 5);
+}
+
+/// Hands on the second piece of a package, which is stored later. The others are at once.
+struct Slot(mpsc::UnboundedSender<Work>);
+
+impl Firmware for Slot {
+    fn store(&mut self, piece: Piece, work: Work) -> Progress {
+        if piece.offset == 0 || piece.is_last {
+            return Progress::Done;
+        }
+        let _ = self.0.send(work);
+        Progress::Later
+    }
+
+    fn install(&mut self, _work: Work) -> Progress {
+        Progress::Done
+    }
+}
+
+#[tokio::test]
+async fn a_push_ends_when_its_server_goes_away_or_the_endpoint_ends() {
+    const PACKAGE: Path = Path::Resource(5, 0, 0);
+    let (mut first, mut second) = (TestServer::new(true).await, TestServer::new(true).await);
+    let mut accounts = objects(anywhere());
+    accounts.0.accounts.clear();
+    for (id, server) in [(1, &first), (2, &second)] {
+        let account = SecurityAccount::server(id, server.account(id).uri, Credentials::None);
+        accounts.0.accounts.insert(id, account);
+        let account = ServerObject::new(id, 300).accounts.remove(&0).unwrap();
+        accounts.1.accounts.insert(id, account);
+    }
+    let (stores, mut stored) = mpsc::unbounded_channel();
+    let update = FirmwareUpdate::new(Slot(stores));
+    let objects = (accounts.0, accounts.1, accounts.2, update);
+    let connect = |objects: &(Security, _, _, _), instance| {
+        AccountConnector::new(&objects.0.accounts[&instance])
+    };
+    let parameters = Register::new("device", 300);
+    let (endpoint, driver) =
+        Endpoint::new(connect, parameters, objects, Config::default()).unwrap();
+    let driver = tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    let ids = [first.registered().await, second.registered().await];
+
+    let push = |server: &TestServer, id, length| {
+        let node = Node::new(PACKAGE, Value::Opaque(vec![7; length]));
+        let server = server.server.clone();
+        tokio::spawn(async move { server.write(id, PACKAGE, vec![node]).await })
+    };
+    let is_lost = (
+        State::Idle,
+        UpdateResult::Failed(UpdateFailure::ConnectionLost),
+    );
+    let lost = push(&first, ids[0], 5000);
+    let work = stored.recv().await.unwrap();
+    // The application takes the account away.
+    let delete = endpoint.with_objects(|objects| {
+        objects.0.accounts.remove(&1);
+        objects.1.accounts.remove(&1);
+        objects.3.state()
+    });
+    assert_eq!(delete.await.unwrap(), State::Downloading);
+    endpoint.start().await.unwrap();
+    let state = endpoint.with_objects(|objects| (objects.3.state(), objects.3.result()));
+    assert_eq!(state.await.unwrap(), is_lost);
+    // Nobody waits for the piece any more.
+    let finished = endpoint.with_objects(|objects| objects.3.finished(work, Ok(())));
+    let (ticket, answer) = finished.await.unwrap().unwrap();
+    endpoint.answer(ticket, answer).await.unwrap();
+    lost.abort();
+
+    let id = second.registered().await;
+    let whole = push(&second, id, 1500);
+    whole.await.unwrap().unwrap();
+    let state = endpoint.with_objects(|objects| objects.3.state());
+    assert_eq!(state.await.unwrap(), State::Downloaded);
+
+    // The next one is not over when the endpoint is.
+    push(&second, id, 0).await.unwrap().unwrap();
+    let lost = push(&second, id, 5000);
+    stored.recv().await.unwrap();
+    drop(endpoint);
+    let update = driver.await.unwrap().3;
+    assert_eq!((update.state(), update.result()), is_lost);
+    lost.abort();
+}
+
+#[tokio::test]
+async fn a_push_ends_when_the_driver_of_a_client_does() {
+    let mut server = TestServer::new(true).await;
+    let (stores, mut stored) = mpsc::unbounded_channel();
+    let objects = (
+        ServerObject::new(1, 300),
+        Device::default(),
+        FirmwareUpdate::new(Slot(stores)),
+    );
+    let connector = UdpConnector::new(&server.address.to_string()).unwrap();
+    let (client, driver) = Client::new(connector, Register::new("device", 300), objects).unwrap();
+    let driver = tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    let id = server.registered().await;
+    let package = Path::Resource(5, 0, 0);
+    let node = Node::new(package, Value::Opaque(vec![7; 5000]));
+    let handle = server.server.clone();
+    let push = tokio::spawn(async move { handle.write(id, package, vec![node]).await });
+    stored.recv().await.unwrap();
+    drop(client);
+    let update = driver.await.unwrap().2;
+    assert_eq!(update.state(), State::Idle);
+    let lost = UpdateResult::Failed(UpdateFailure::ConnectionLost);
+    assert_eq!(update.result(), lost);
+    push.abort();
 }

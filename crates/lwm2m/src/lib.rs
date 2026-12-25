@@ -7,6 +7,9 @@
 //! With an operating system, start from `tokio`: its `Client` and `Server` have the sockets and
 //! the timers, and take their parameters from the other modules. The feature `dtls` gives it coaps.
 //!
+//! The feature `firmware-update` adds the Firmware Update object, `client::firmware`. It is not on by
+//! default.
+//!
 //! The [README](https://github.com/noahdgrant/lwm2m-rs#readme) has a client and a server to start
 //! from, and says what is supported. The crates are [`lwm2m-core`](https://docs.rs/lwm2m-core),
 //! [`lwm2m-client`](https://docs.rs/lwm2m-client), [`lwm2m-server`](https://docs.rs/lwm2m-server),

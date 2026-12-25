@@ -286,6 +286,16 @@ impl<F: Fn(u16, u16) -> Option<ValueType>> Decoder<'_, F> {
     }
 }
 
+/// Where the value of a resource starts in the payload that begins with this, and how long it is,
+/// when the payload is that value and nothing else.
+#[cfg(feature = "pieces")]
+pub(super) fn start(resource: u16, payload: &[u8]) -> Option<(usize, usize)> {
+    let mut entries = Entries(payload);
+    let (kind, id, length) = entries.head()?;
+    let start = payload.len() - entries.0.len();
+    (kind == Kind::Resource && id == resource).then_some((start, length))
+}
+
 struct Entry<'a> {
     kind: Kind,
     id: u16,
@@ -312,6 +322,14 @@ impl<'a> Iterator for Entries<'a> {
 
 impl<'a> Entries<'a> {
     fn entry(&mut self) -> Option<Entry<'a>> {
+        let (kind, id, length) = self.head()?;
+        let (value, rest) = self.0.split_at_checked(length)?;
+        self.0 = rest;
+        Some(Entry { kind, id, value })
+    }
+
+    /// What is before a value: what it is of, and how long it is.
+    fn head(&mut self) -> Option<(Kind, u16, usize)> {
         let [first] = self.take()?;
         let kind = match first >> 6 {
             0b00 => Kind::Instance,
@@ -341,9 +359,7 @@ impl<'a> Entries<'a> {
                 u32::from_be_bytes([0, high, middle, low])
             }
         };
-        let (value, rest) = self.0.split_at_checked(usize::try_from(length).ok()?)?;
-        self.0 = rest;
-        Some(Entry { kind, id, value })
+        Some((kind, id, usize::try_from(length).ok()?))
     }
 
     fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
