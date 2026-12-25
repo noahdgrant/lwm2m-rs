@@ -43,7 +43,7 @@ pub enum BootstrapEvent {
 }
 
 /// Why a [`Bootstrap`] ended with nothing.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum BootstrapError {
     /// The objects have no account of a bootstrap server.
@@ -126,7 +126,7 @@ impl<C: Connector> Bootstrap<C> {
         parameters: BootstrapRequest,
         config: Config,
     ) -> Result<Self, ParameterError> {
-        machine(&parameters, config)?;
+        machine(&parameters, config.clone())?;
         Ok(Self {
             connector: Arc::new(connector),
             parameters,
@@ -155,7 +155,7 @@ impl<C: Connector> Bootstrap<C> {
         &self,
         objects: &mut O,
     ) -> Result<Bootstrapped<C::Connection>, BootstrapError> {
-        let Ok(mut machine) = machine(&self.parameters, self.config) else {
+        let Ok(mut machine) = machine(&self.parameters, self.config.clone()) else {
             // `with_config` checked them.
             return Err(BootstrapError::NoAccount);
         };

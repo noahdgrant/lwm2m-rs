@@ -85,7 +85,7 @@ const TOKEN_LENGTH: usize = 8;
 
 /// How a bootstrap goes. The default has the values the specifications give, where they do: start
 /// from it, and set the fields that differ.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Config {
     /// How messages are sent, and how large ones are split.
@@ -162,7 +162,7 @@ pub enum Event {
 }
 
 /// Why a bootstrap failed.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Failure {
     /// The bootstrap server answered the Bootstrap-Request with this code. 4.00 is for a name it
@@ -342,8 +342,8 @@ impl<R: Random> Bootstrap<R> {
         parameters.write(&mut Packet::new(), config.version)?;
         Ok(Self {
             parameters,
-            config,
             transfers: new_transfers(config.transfers, &mut random),
+            config,
             random,
             state: State::Idle,
             attempts: Attempts::first(),

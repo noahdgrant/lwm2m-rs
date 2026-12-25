@@ -117,7 +117,7 @@ fn run(case: &mut Case) {
     config.max_all_observations = 1 + rng.below(12);
     config.awake_time = Duration::from_secs(rng.pick(&[5, 93]));
     config.grace = Duration::from_secs(rng.pick(&[0, 93]));
-    let mut server = Server::new(config, rng.source());
+    let mut server = Server::new(config.clone(), rng.source());
     server.set_model(value_type);
     let quality = rng.pick(&[
         Quality::Good,
@@ -128,7 +128,7 @@ fn run(case: &mut Case) {
     let steps = rng.pick(&[100, 300, 300, 1500]);
     let mut sim = Sim {
         server,
-        config,
+        config: config.clone(),
         devices: (0..DEVICES)
             .map(|_| Device::new(params(rng), rng))
             .collect(),

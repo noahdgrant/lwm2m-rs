@@ -256,7 +256,7 @@ pub enum Event {
 }
 
 /// Why a Register, an Update, a De-register or a Send failed.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Failure {
     /// The server answered with this code.
@@ -2071,7 +2071,7 @@ mod tests {
             let request = sent(&mut client, now);
             answer(&mut client, &request, ResponseType::Forbidden, now);
             let retry_at = Some(now + seconds(delay));
-            let failure = forbidden;
+            let failure = forbidden.clone();
             let failed = Event::RegisterFailed { failure, retry_at };
             assert_eq!(events(&mut client), [failed]);
             assert_eq!(client.poll_timeout(), retry_at);
@@ -2103,12 +2103,12 @@ mod tests {
         let mut now = START;
         for attempt in 1.. {
             let (at, events) = run(&mut client, now);
-            let [Event::RegisterFailed { failure, retry_at }] = events[..] else {
+            let [Event::RegisterFailed { failure, retry_at }] = &events[..] else {
                 panic!("{events:?}");
             };
-            assert_eq!(failure, Failure::TimedOut);
+            assert_eq!(*failure, Failure::TimedOut);
             now = at;
-            let Some(retry_at) = retry_at else {
+            let Some(retry_at) = *retry_at else {
                 assert_eq!(attempt, 5);
                 break;
             };
@@ -2158,9 +2158,9 @@ mod tests {
     #[test]
     fn a_register_that_is_reset_or_has_no_usable_location_fails() {
         let mut client = client(300);
-        let failure = |client: &mut TestClient| match events(client)[..] {
-            [Event::RegisterFailed { failure, .. }] => failure,
-            ref events => panic!("{events:?}"),
+        let failure = |client: &mut TestClient| match &events(client)[..] {
+            [Event::RegisterFailed { failure, .. }] => failure.clone(),
+            events => panic!("{events:?}"),
         };
         client.register(START);
         let request = sent(&mut client, START);
@@ -2268,7 +2268,7 @@ mod tests {
     #[test]
     fn a_server_that_ends_each_connection_once_registered_is_tried_less_and_less_often() {
         let failure = Failure::Disconnected;
-        let lost = Event::RegistrationLost(failure);
+        let lost = Event::RegistrationLost(failure.clone());
         let mut client = registered(300);
         let mut now = START;
         client.disconnected(now);
@@ -2280,6 +2280,7 @@ mod tests {
             now += seconds(59);
             client.disconnected(now);
             let retry_at = wait.map(|wait| now + seconds(wait));
+            let failure = failure.clone();
             let failed = Event::RegisterFailed { failure, retry_at };
             assert_eq!(events(&mut client), [lost.clone(), failed]);
             assert_eq!(client.poll_transmit(now), None);

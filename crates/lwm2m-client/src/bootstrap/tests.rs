@@ -528,14 +528,15 @@ fn a_new_connection_repeats_the_request_and_ends_a_session() {
     assert_eq!(setup.event(), Event::Started);
     let retry_at = Some(START + Duration::from_secs(60));
     let failure = Failure::Disconnected;
+    let failed = Event::Failed { failure, retry_at };
     setup.bootstrap.reconnected(START);
-    assert_eq!(setup.event(), Event::Failed { failure, retry_at });
+    assert_eq!(setup.event(), failed);
     assert_eq!(setup.finish(), ResponseType::Unauthorized);
 
     let mut setup = Setup::new();
     setup.start().unwrap();
     setup.bootstrap.disconnected(START);
-    assert_eq!(setup.event(), Event::Failed { failure, retry_at });
+    assert_eq!(setup.event(), failed);
 }
 
 #[test]

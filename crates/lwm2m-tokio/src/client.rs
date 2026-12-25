@@ -42,7 +42,7 @@ pub enum ClientEvent {
 }
 
 /// Why something was not done.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum ClientError {
     /// The driver has ended.
@@ -587,10 +587,10 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                 Event::Disabled { .. } => self.disabled = true,
                 Event::Deregistered => self.deregistered(Ok(())),
                 Event::DeregisterFailed(failure) => {
-                    self.deregistered(Err(ClientError::Deregister(*failure)));
+                    self.deregistered(Err(ClientError::Deregister(failure.clone())));
                 }
                 Event::Sent => self.sent(Ok(())),
-                Event::SendFailed(failure) => self.sent(Err(ClientError::Send(*failure))),
+                Event::SendFailed(failure) => self.sent(Err(ClientError::Send(failure.clone()))),
                 _ => {}
             }
             // It fails when nobody listens.
@@ -600,7 +600,7 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
 
     fn deregistered(&mut self, result: Result<(), ClientError>) {
         for reply in self.deregistering.drain(..) {
-            let _ = reply.send(result);
+            let _ = reply.send(result.clone());
         }
     }
 

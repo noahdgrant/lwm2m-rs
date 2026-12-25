@@ -50,7 +50,7 @@ const KNOWN_CRITICAL_OPTIONS: [CoapOption; 5] = [
 
 /// How a server behaves, and how much clients can make it store. Start from the default, and set
 /// the fields that differ.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Config {
     /// How CoAP messages are sent, and how much is remembered for each address.
@@ -2190,7 +2190,7 @@ mod tests {
             max_unregistered: 10,
             ..Config::default()
         };
-        let mut server = server_with(config);
+        let mut server = server_with(config.clone());
         let id = register(&mut server, HOME, "dev", 600);
         for port in 0..1000 {
             let request = request(CON, 1, "/", "");

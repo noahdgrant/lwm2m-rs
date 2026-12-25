@@ -169,7 +169,8 @@ fn run(case: &mut Case) {
         0 => Err(lwm2m_server::Refusal::Forbidden),
         _ => Ok(configuration(&mut choices)),
     });
-    let device = Bootstrap::new(parameters, config, rng.source()).expect("valid parameters");
+    let device =
+        Bootstrap::new(parameters, config.clone(), rng.source()).expect("valid parameters");
     let quality = rng.pick(&[
         Quality::Good,
         Quality::Poor,
@@ -183,7 +184,7 @@ fn run(case: &mut Case) {
             objects,
         },
         accounts,
-        server: BootstrapServer::new(server_config, rng.source(), provider),
+        server: BootstrapServer::new(server_config.clone(), rng.source(), provider),
         other: Transfers::new(config.transfers, rng.next() as u32),
         link: Link::new(quality),
         now: link::start(rng),
@@ -197,7 +198,7 @@ fn run(case: &mut Case) {
             + 600 * config.max_values
             + peers * (transfers_limit(&server_config.transfers) / 4 + 16 * 1024)
             + 64 * 1024,
-        server_config,
+        server_config: server_config.clone(),
         started,
     };
     case.note(|| format!("{quality:?} {config:?} {server_config:?}"));
@@ -422,7 +423,7 @@ impl Sim {
                 .server(&account))
         });
         let config = server::Config::default();
-        self.server_config = config;
+        self.server_config = config.clone();
         self.server = BootstrapServer::new(config, case.rng.source(), provider);
         // The last connection, and what the device remembers of it, is over.
         self.device.bootstrap.reconnected(self.now);
@@ -453,7 +454,7 @@ fn flood(case: &mut Case) {
     let started = memory();
     let parameters = BootstrapRequest::new("device");
     let mut device =
-        Bootstrap::new(parameters, config, case.rng.source()).expect("valid parameters");
+        Bootstrap::new(parameters, config.clone(), case.rng.source()).expect("valid parameters");
     device
         .start(&mut objects, now)
         .expect("there is an account");

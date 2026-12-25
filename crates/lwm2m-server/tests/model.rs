@@ -164,7 +164,7 @@ impl World {
         config.max_observations = MAX_OBSERVATIONS;
         config.max_unregistered = 2;
         Self {
-            server: server_with(config),
+            server: server_with(config.clone()),
             config,
             now: START,
             known: Vec::new(),

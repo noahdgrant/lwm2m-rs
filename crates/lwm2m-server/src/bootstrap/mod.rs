@@ -98,7 +98,7 @@ where
 
 /// How a bootstrap server behaves, and how much clients can make it store. Start from the default,
 /// and set the fields that differ.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Config {
     /// How CoAP messages are sent, and how much is remembered for each address.
