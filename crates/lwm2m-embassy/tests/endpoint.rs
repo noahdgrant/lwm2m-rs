@@ -340,7 +340,8 @@ fn a_bootstrap_goes_on_when_the_device_is_back_and_fails_when_it_has_another_add
 
 #[test]
 fn a_bootstrap_server_gets_its_last_answer_when_the_link_was_gone_while_the_changes_were_stored() {
-    for is_back_first in [true, false] {
+    // For how long the link stays away after the store has ended. `None` is when it is back before.
+    for outage in [None, Some(0), Some(6), Some(20)] {
         let mut world = world();
         let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
         let endpoint = endpoint(objects());
@@ -349,14 +350,15 @@ fn a_bootstrap_server_gets_its_last_answer_when_the_link_was_gone_while_the_chan
         world.until(5, |_| begun.get());
         world.plug(false);
         world.pass(1);
-        if is_back_first {
-            world.plug(true);
-            world.settle();
+        if let Some(outage) = outage {
             written.signal(());
+            world.pass(outage);
+            world.settle();
+            world.plug(true);
         } else {
-            written.signal(());
-            world.settle();
             world.plug(true);
+            world.settle();
+            written.signal(());
         }
         world.until(20, |_| provisioning.has_finished());
         assert!(endpoint.is_registered(7));

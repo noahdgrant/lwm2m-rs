@@ -53,9 +53,9 @@ const GRACE: Duration = Duration::from_secs(2);
 /// them mean harm. That is what was measured, and no guarantee.
 ///
 /// A device with less, such as 128 KiB of RAM in all, does best with one server. After that,
-/// `max_transfers` and `max_request_body` of `client.transfers` save the most, and then
-/// `max_remembered`. Smaller blocks do not save any. The README of the example for the STM32 Nucleo
-/// board has the figures.
+/// `max_transfers` of `client.transfers` saves the most, and the other limits little on their own.
+/// Smaller blocks do not save any. The README of the example for the STM32 Nucleo board has the
+/// figures.
 pub fn default_endpoint_config() -> Config {
     let mut config = Config::default();
     let (client, bootstrap) = (config.client.retry, config.bootstrap.retry);
@@ -581,6 +581,9 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
         let mut state = self.state();
         let state = &mut *state;
         state.network(stack, lines);
+        // What waited for the network goes first: a bootstrap that is over by now would take its last
+        // answer with it.
+        state.transmit(stack, lines, address);
         if (state.endpoint.poll_timeout()).is_some_and(|at| at <= now()) {
             state.endpoint.handle_timeout(&mut state.objects, now());
         }
