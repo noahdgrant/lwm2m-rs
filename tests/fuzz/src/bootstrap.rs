@@ -40,6 +40,8 @@ pub const TARGET: Target = Target {
         "server started",
         "server finished",
         "server failed",
+        "started by the server",
+        "accepted from the server",
         "asked",
         "refused after answers",
         "sessions at the limit",
@@ -131,6 +133,8 @@ struct Sim {
     /// The most memory for the device to receive a datagram.
     to_receive: usize,
     started: usize,
+    /// Whether the device has sent a Bootstrap-Request since the last bootstrap began.
+    asks: bool,
 }
 
 fn credentials(rng: &mut Rng) -> Credentials {
@@ -269,7 +273,12 @@ fn run(case: &mut Case) {
             + 64 * 1024,
         server_config: server_config.clone(),
         started,
+        asks: false,
     };
+    if case.rng.percent(50) {
+        let End { bootstrap, objects } = &mut sim.device;
+        bootstrap.listen(objects).expect("there is an account");
+    }
     case.note(|| format!("{quality:?} {config:?} {server_config:?}"));
     for _ in 0..case.rng.pick(&[100, 300]) {
         sim.step(case);
@@ -323,6 +332,12 @@ impl Sim {
                     self.serve(case, from, &datagram);
                 }
             }
+            9 if rng.percent(20) => {
+                let asked = BootstrapRequest::new("device");
+                if self.server.start(DEVICE, &asked, self.now).is_ok() {
+                    case.count("started by the server");
+                }
+            }
             _ => {
                 self.deliver(case);
             }
@@ -364,6 +379,7 @@ impl Sim {
     fn settle(&mut self, case: &mut Case) {
         let now = self.now;
         let link = &mut self.link;
+        let asks = &mut self.asks;
         link::settle(
             case,
             &mut self.device,
@@ -372,6 +388,8 @@ impl Sim {
             |end| end.bootstrap.handle_timeout(&mut end.objects, now),
             |case, end| {
                 while let Some(datagram) = end.bootstrap.poll_transmit(now) {
+                    let packet = Packet::from_bytes(&datagram).expect("a message");
+                    *asks |= matches!(packet.header.code, MessageClass::Request(_));
                     link.send(&mut case.rng, TO_SERVER, datagram);
                 }
             },
@@ -430,6 +448,9 @@ impl Sim {
     }
 
     fn device_event(&mut self, case: &mut Case, event: bootstrap::Event) {
+        if event == bootstrap::Event::Started && !std::mem::take(&mut self.asks) {
+            case.count("accepted from the server");
+        }
         case.note(|| format!("the device: {event:?}"));
         case.count(match event {
             bootstrap::Event::Finished { servers, .. } => {

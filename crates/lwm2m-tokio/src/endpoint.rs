@@ -419,6 +419,12 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
             while let Some(transmit) = self.endpoint.poll_transmit(self.clock.now()) {
                 match transmit {
                     Transmit::Close(peer) => drop(self.links.remove(&peer)),
+                    Transmit::Connect(peer) => {
+                        // One may be on its way.
+                        if !self.links.contains_key(&peer) {
+                            self.connect(peer);
+                        }
+                    }
                     Transmit::Datagram(peer, datagram) => match self.links.get_mut(&peer) {
                         Some(Line {
                             link: Link::Up(connection),

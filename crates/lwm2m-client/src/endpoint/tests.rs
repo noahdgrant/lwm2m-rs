@@ -178,6 +178,8 @@ struct World {
     /// Whether the test says when the changes of a bootstrap are stored, and those that are not.
     stores_later: bool,
     changes: Option<Changes>,
+    /// Whether a connection can be made for the bootstrap server to start.
+    is_reachable: bool,
 }
 
 fn uri(id: u16) -> String {
@@ -213,7 +215,43 @@ impl World {
             events: Vec::new(),
             stores_later: false,
             changes: None,
+            is_reachable: true,
         }
+    }
+
+    /// One that lets the bootstrap server start.
+    fn listening() -> Self {
+        let config = Config {
+            listen: true,
+            ..Config::default()
+        };
+        Self::with(config)
+    }
+
+    /// The connection to the bootstrap server.
+    fn bootstrap_peer(&self) -> Option<Peer> {
+        let mut peers = self.connected.iter();
+        peers.find(|(_, server)| server.is_none()).map(|it| *it.0)
+    }
+
+    /// Has the bootstrap server configure the device without being asked.
+    fn configure_now(&mut self) {
+        let peer = self.bootstrap_peer().unwrap();
+        for (method, path, nodes) in self.configuration.clone() {
+            self.ask(peer, method, &path, &nodes);
+        }
+        self.ask(peer, RequestType::Post, "/bs", &[]);
+        self.settle();
+    }
+
+    /// What the bootstrap said since the last time.
+    fn bootstrap_events(&mut self) -> Vec<bootstrap::Event> {
+        let events = mem::take(&mut self.events).into_iter();
+        let events = events.filter_map(|event| match event {
+            Event::Bootstrap(event) => Some(event),
+            Event::Server { .. } => None,
+        });
+        events.collect()
     }
 
     /// With the account of a server, as the instance with its ID in both objects.
@@ -317,6 +355,14 @@ impl World {
                         let account = &self.objects.0.accounts[&instance];
                         assert_eq!(account.short_server_id, peer.short_server_id());
                         self.connected.insert(peer, account.short_server_id);
+                        (self.endpoint).connected(peer, &mut self.objects, self.now);
+                    }
+                }
+                Some(Transmit::Connect(peer)) => {
+                    assert!(!self.connected.contains_key(&peer));
+                    self.log.push((self.now.as_secs(), "connect".to_string()));
+                    if self.is_reachable {
+                        self.connected.insert(peer, None);
                         (self.endpoint).connected(peer, &mut self.objects, self.now);
                     }
                 }
@@ -2198,4 +2244,197 @@ mod pieces {
         endpoint.close(&mut objects);
         assert_eq!(objects.3.ended, [1]);
     }
+}
+
+#[test]
+fn the_bootstrap_server_can_start_only_when_the_application_lets_it() {
+    let mut world = World::new().server(1, Accept, any).start();
+    world.run(24 * 60);
+    assert_eq!(world.bootstrap_peer(), None);
+
+    let mut world = World::listening().server(1, Accept, any).start();
+    assert_eq!(world.log(), ["0 register 1", "0 connect"]);
+    let peer = world.bootstrap_peer().unwrap();
+    assert!(world.endpoint.is_listening(peer));
+    world.configure(&[(1, &[]), (2, &[])]);
+    // The connection stays, and it can do so again.
+    for _ in 0..2 {
+        world.configure_now();
+        assert!(!world.endpoint.is_listening(world.peer(1)));
+        world.run(1);
+        assert!(world.is_registered(1) && world.is_registered(2));
+        let said = world.bootstrap_events();
+        assert!(
+            matches!(
+                said[..],
+                [bootstrap::Event::Started, bootstrap::Event::Finished { .. }]
+            ),
+            "{said:?}"
+        );
+        assert_eq!(world.bootstrap_peer(), Some(peer));
+    }
+    assert!(!world.log().iter().any(|what| what.contains("connect")));
+}
+
+#[test]
+fn the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts() {
+    // It has no connection to it until a server has accepted it,
+    let mut world = World::listening().server(1, Accept, |server| {
+        server.registration_delay = Some(30);
+    });
+    world = world.start();
+    world.run(0);
+    assert_eq!(world.bootstrap_peer(), None);
+    world.run(1);
+    assert_eq!(world.log(), ["30 register 1", "30 connect"]);
+
+    // or all have failed.
+    let once = |server: &mut ServerInstance| {
+        server.retry_count = Some(1);
+        server.sequence_count = Some(1);
+        server.bootstrap_on_failure = Some(false);
+    };
+    let mut world = World::listening()
+        .server(1, BUSY, once)
+        .server(2, Nothing, once)
+        .start();
+    assert_eq!(world.bootstrap_peer(), None);
+    world.answers.insert(0, Nothing);
+    world.run(3);
+    assert!(world.bootstrap_peer().is_some());
+}
+
+#[test]
+fn the_bootstrap_server_can_be_first_during_the_hold_off_time() {
+    let mut world = World::listening();
+    world.objects.0.accounts.get_mut(&0).unwrap().hold_off = Some(600);
+    let mut world = world.start();
+    assert_eq!(world.log(), ["0 connect"]);
+    world.configure(&[(1, &[])]);
+    world.configure_now();
+    world.run(60);
+    assert_eq!(world.log(), ["0 register 1"]);
+    assert!(world.is_registered(1));
+}
+
+#[test]
+fn a_bootstrap_that_the_server_started_and_that_fails_leaves_all_as_it_was() {
+    let mut world = World::listening().server(1, Accept, any).start();
+    world.log();
+    let peer = world.bootstrap_peer().unwrap();
+    world.ask(peer, RequestType::Delete, "/1", &[]);
+    world.settle();
+    world.run(30);
+    let said = world.bootstrap_events();
+    assert!(
+        matches!(
+            said[..],
+            [
+                bootstrap::Event::Started,
+                bootstrap::Event::Failed {
+                    failure: bootstrap::Failure::Unfinished,
+                    retry_at: None,
+                    ..
+                }
+            ]
+        ),
+        "{said:?}"
+    );
+    assert!(world.is_registered(1));
+    assert!(world.log().is_empty());
+    // The server knows the device by this connection.
+    assert_eq!(world.bootstrap_peer(), Some(peer));
+    world.configure(&[(2, &[])]);
+    world.configure_now();
+    assert!(world.is_registered(2));
+}
+
+#[test]
+fn the_connection_for_the_bootstrap_server_is_made_again_less_and_less_often() {
+    let mut world = World::listening().server(1, Accept, any);
+    world.is_reachable = false;
+    let mut world = world.start();
+    world.run(5);
+    let connects = |world: &mut World| {
+        let log = mem::take(&mut world.log).into_iter();
+        let connects = log.filter(|(_, what)| what == "connect");
+        connects.map(|(at, _)| at).collect::<Vec<_>>()
+    };
+    assert_eq!(connects(&mut world), [0, 1, 2, 4, 8, 16, 32, 64, 128, 256]);
+    world.run(DAY);
+    assert!(connects(&mut world).len() < 30);
+
+    // One that ends is made again, and what the server sends has the wait be short.
+    world.is_reachable = true;
+    world.run(61);
+    assert_eq!(connects(&mut world).len(), 1);
+    world.configure(&[(1, &[])]);
+    world.configure_now();
+    let peer = world.bootstrap_peer().unwrap();
+    world.connected.remove(&peer);
+    (world.endpoint).disconnected(peer, &mut world.objects, world.now);
+    let ended_at = world.now.as_secs();
+    world.settle();
+    world.run(1);
+    assert_eq!(connects(&mut world), [ended_at + 1]);
+}
+
+#[test]
+fn a_bootstrap_server_with_another_account_gets_a_new_connection() {
+    let mut world = World::listening().server(1, Accept, any).start();
+    let peer = world.bootstrap_peer().unwrap();
+    let account = [
+        (0, Value::String("coap://new.example.com".into())),
+        (1, true.into()),
+        (2, 3.into()),
+        (3, Value::Opaque(Vec::new())),
+        (4, Value::Opaque(Vec::new())),
+        (5, Value::Opaque(Vec::new())),
+    ];
+    let account = account.map(|(id, value)| Node::new(Path::Resource(0, 0, id), value));
+    let write = (RequestType::Put, "/0/0".to_string(), account.to_vec());
+    world.configuration.push(write);
+    world.configure_now();
+    // Not before the last answer has had its time.
+    assert_eq!(world.bootstrap_peer(), Some(peer));
+    world.run(1);
+    let next = world.bootstrap_peer().unwrap();
+    assert_ne!(next, peer);
+    assert_eq!(world.objects.0.accounts[&0].uri, "coap://new.example.com");
+
+    // And none when the application has purged the account.
+    world.objects.0.accounts.remove(&0);
+    (world.endpoint).objects_changed(&mut world.objects, world.now);
+    world.settle();
+    world.run(DAY);
+    assert_eq!(world.bootstrap_peer(), None);
+}
+
+#[test]
+fn a_device_that_lets_the_bootstrap_server_start_can_still_ask_and_sleep() {
+    let mut world = World::listening().server(1, Accept, any);
+    world.endpoint.parameters.queue_mode = true;
+    let mut world = world.start();
+    assert!(world.endpoint.may_sleep().is_some());
+    world.configure(&[(1, &[])]);
+    world.log();
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    assert_eq!(world.log(), ["0 bootstrap", "0 register 1"]);
+    // Its last answer may have to be sent again.
+    assert_eq!(world.endpoint.may_sleep(), None);
+    world.run(1);
+    assert!(world.endpoint.may_sleep().is_some());
+    // The server can go on over the connection that the device asked over.
+    assert!(world.log().is_empty());
+    world.configure_now();
+    assert_eq!(world.bootstrap_events().len(), 4);
+
+    // It ends with the rest.
+    (world.endpoint).deregister(&mut world.objects, world.now);
+    world.settle();
+    assert_eq!(world.bootstrap_peer(), None);
+    assert!(!world.endpoint.is_active());
 }

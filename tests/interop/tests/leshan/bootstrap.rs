@@ -258,6 +258,54 @@ async fn leshans_client_is_configured_by_us_and_registers_with_us() {
     }
 }
 
+#[tokio::test]
+async fn leshans_client_bootstraps_again_when_we_say_so() {
+    let network = Network::new();
+    let transport = UdpServer::bind("127.0.0.1:5683").await.unwrap();
+    let (server, driver) = Server::new(transport, ServerConfig::default());
+    let mut registrations = server.events().unwrap();
+    tokio::spawn(driver.run());
+
+    let transport = UdpServer::bind("127.0.0.1:5783").await.unwrap();
+    let mut lifetime = 600;
+    let provider = move |_: &UdpPeer, _: &BootstrapRequest| {
+        let mut account = Account::new(123, "coap://127.0.0.1:5683", Credentials::None);
+        account.lifetime = lifetime;
+        lifetime += 1;
+        Ok(Configuration::new()
+            .delete(Path::Object(0))
+            .delete(Path::Object(1))
+            .server(&account))
+    };
+    let bootstrap_server = BootstrapServer::new(transport, Config::default(), provider);
+    let mut events = bootstrap_server.events();
+    tokio::spawn(bootstrap_server.run());
+
+    let _leshan = LeshanClient::start(&network, "coap://127.0.0.1:5783", NAME, &["-b"]);
+    let mut configured = async || {
+        let started = soon("the bootstrap", events.recv()).await.unwrap();
+        assert!(matches!(started, Event::Started { .. }), "{started:?}");
+        let finished = soon("the bootstrap", events.recv()).await.unwrap();
+        assert!(matches!(finished, Event::Finished { .. }), "{finished:?}");
+    };
+    let mut registered = async || {
+        loop {
+            let event = soon("a registration", registrations.recv()).await.unwrap();
+            if let ServerEvent::Registered { id, .. } = event {
+                let device = server.by_id(id).await.unwrap().unwrap();
+                break (id, device.parameters.lifetime);
+            }
+        }
+    };
+    configured().await;
+    let (id, lifetime) = registered().await;
+    assert_eq!(lifetime, 600);
+    let trigger = Path::Resource(1, 123, 9);
+    server.execute(id, trigger, "").await.unwrap();
+    configured().await;
+    assert_eq!(registered().await.1, 601);
+}
+
 /// Asks what a client has, gives it an account, and asks again. It passes on the answers.
 struct Asks(UnboundedSender<Answers>);
 

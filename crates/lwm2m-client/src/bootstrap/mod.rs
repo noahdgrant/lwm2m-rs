@@ -56,7 +56,7 @@ mod tests;
 pub(crate) mod view;
 
 use alloc::{collections::VecDeque, string::String, vec::Vec};
-use core::{fmt, time::Duration};
+use core::{fmt, mem, time::Duration};
 
 use lwm2m_core::{
     blockwise::{self, Transfers},
@@ -166,7 +166,8 @@ impl Default for Config {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Event {
-    /// The bootstrap server has accepted the Bootstrap-Request, and configures the device now.
+    /// The bootstrap server has accepted the Bootstrap-Request, or has started by itself
+    /// ([`Bootstrap::listen`]), and configures the device now.
     Started,
     /// The bootstrap server said that it is done, and was told that the configuration is not
     /// consistent. It may correct that and finish again.
@@ -199,8 +200,8 @@ pub enum Event {
     Failed {
         /// Why.
         failure: Failure,
-        /// When the device tries again. `None` when it gave up: it does nothing until
-        /// [`Bootstrap::start`] is called.
+        /// When the device sends a Bootstrap-Request again. `None` when it gave up, and when the
+        /// bootstrap server had started: it sends none until [`Bootstrap::start`] is called.
         retry_at: Option<Duration>,
     },
 }
@@ -364,6 +365,13 @@ enum State {
     Storing(Option<Packet>),
 }
 
+/// Who has started the bootstrap that is under way.
+enum Origin {
+    Device,
+    /// The bootstrap server. The device would have sent a Bootstrap-Request at this time, if any.
+    Server(Option<Duration>),
+}
+
 struct Pending {
     token: Vec<u8>,
     message_id: u16,
@@ -373,7 +381,8 @@ struct Pending {
 }
 
 /// A client-initiated bootstrap (LwM2M Core 1.1, section 6.1.3.3): the device asks a bootstrap
-/// server to configure it, and lets it.
+/// server to configure it, and lets it. With [`listen`](Self::listen) the server can also start one
+/// by itself.
 ///
 /// The bootstrap server can write and delete the instances of each object that is
 /// [configurable](crate::Definition::configurable), also what no other server gets to, and read
@@ -407,6 +416,9 @@ pub struct Bootstrap<R> {
     account: u16,
     events: VecDeque<Event>,
     store_first: bool,
+    /// Whether the bootstrap server may start.
+    listens: bool,
+    origin: Origin,
 }
 
 impl<R: Random> Bootstrap<R> {
@@ -428,6 +440,8 @@ impl<R: Random> Bootstrap<R> {
             account: 0,
             events: VecDeque::new(),
             store_first: false,
+            listens: false,
+            origin: Origin::Device,
         })
     }
 
@@ -495,16 +509,41 @@ impl<R: Random> Bootstrap<R> {
     /// The Bootstrap-Request is sent once the time is over that the account of the bootstrap server
     /// says to wait (Client Hold Off Time, resource 11 of the Security object).
     pub fn start(&mut self, objects: &mut dyn Objects, now: Duration) -> Result<(), NoAccount> {
+        self.account = first_account(objects).ok_or(NoAccount)?;
         let mut view = View {
             objects,
             changes: &Changes::default(),
         };
-        self.account = *view.bootstrap_accounts().first().ok_or(NoAccount)?;
         let hold_off = view.seconds(self.account, HOLD_OFF).unwrap_or(0);
         self.forget_request();
+        self.origin = Origin::Device;
         self.attempts = Attempts::first();
         self.state = State::Waiting(now.saturating_add(Duration::from_secs(hold_off.into())));
         self.request_if_due(now);
+        Ok(())
+    }
+
+    /// From now on lets the bootstrap server configure the device without a Bootstrap-Request, which
+    /// is the Server Initiated Bootstrap of LwM2M 1.0 (LwM2M 1.0.2, section 5.2.3.4). Later versions
+    /// do not have it. Until this is called such a server gets a 4.01 (Unauthorized).
+    ///
+    /// Call it once the device has tried the configuration that it has from the factory, and not
+    /// before (section 5.2.4). It can be called before [`start`](Self::start), as the server may
+    /// also be the first while the device waits for the Client Hold Off Time.
+    ///
+    /// The server is the one that the connection is to, so have one, also while nothing is under
+    /// way. The server only reaches the device over it. It has to be to the server in the objects,
+    /// with its credentials: call this again after making another when that account has changed.
+    ///
+    /// Such a bootstrap goes as any other, with the same events and limits. It begins with the first
+    /// request that the device does. When it fails the device does not ask for another by itself, but
+    /// for the Bootstrap-Request that it was going to send.
+    pub fn listen(&mut self, objects: &mut dyn Objects) -> Result<(), NoAccount> {
+        let account = first_account(objects).ok_or(NoAccount)?;
+        if !self.is_active() {
+            self.account = account;
+        }
+        self.listens = true;
         Ok(())
     }
 
@@ -635,8 +674,13 @@ impl<R: Random> Bootstrap<R> {
 
     fn failed(&mut self, failure: Failure, now: Duration) {
         self.forget_request();
-        let delay = self.attempts.failed(&self.config.retry);
-        let retry_at = delay.map(|delay| now.saturating_add(delay));
+        let retry_at = match mem::replace(&mut self.origin, Origin::Device) {
+            Origin::Device => {
+                let delay = self.attempts.failed(&self.config.retry);
+                delay.map(|delay| now.saturating_add(delay))
+            }
+            Origin::Server(waited_until) => waited_until.map(|at| at.max(now)),
+        };
         self.state = retry_at.map_or(State::Idle, State::Waiting);
         self.events.push_back(Event::Failed { failure, retry_at });
     }
@@ -674,25 +718,56 @@ impl<R: Random> Bootstrap<R> {
 
     fn handle_response(&mut self, code: MessageClass, now: Duration) {
         if code == MessageClass::Response(ResponseType::Changed) {
-            let session = Session::new(
-                self.account,
-                self.config.version,
-                self.parameters.preferred_format,
-                Limits {
-                    size: self.config.max_configuration_size,
-                    values: self.config.max_values,
-                    stored: self.config.max_stored_size,
-                    servers: self.config.max_servers,
-                },
-            );
-            self.state = State::Configuring(session, self.unfinished_at(now));
-            self.events.push_back(Event::Started);
+            self.begin(self.session(), Origin::Device, now);
             return;
         }
         if code == MessageClass::Response(ResponseType::UnsupportedContentFormat) {
             self.parameters.preferred_format = None;
         }
         self.failed(Failure::Refused { code: status(code) }, now);
+    }
+
+    fn session(&self) -> Session {
+        Session::new(
+            self.account,
+            self.config.version,
+            self.parameters.preferred_format,
+            Limits {
+                size: self.config.max_configuration_size,
+                values: self.config.max_values,
+                stored: self.config.max_stored_size,
+                servers: self.config.max_servers,
+            },
+        )
+    }
+
+    fn begin(&mut self, session: Session, origin: Origin, now: Duration) {
+        self.state = State::Configuring(session, self.unfinished_at(now));
+        self.origin = origin;
+        self.events.push_back(Event::Started);
+    }
+
+    /// Does what the bootstrap server asks while no bootstrap is under way, which starts one. A
+    /// request that is refused does not, nor does a Bootstrap-Finish, with nothing to finish.
+    fn handle_first(
+        &mut self,
+        request: &Packet,
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) -> Packet {
+        let unauthorized = dispatch::response(ResponseType::Unauthorized);
+        if !self.listens || first_account(objects) != Some(self.account) {
+            return unauthorized;
+        }
+        let mut session = self.session();
+        let Answer::Done(response) = session.handle(request, objects) else {
+            return unauthorized;
+        };
+        if status(response.header.code) < StatusCode::BAD_REQUEST {
+            let origin = Origin::Server(self.waits_until());
+            self.begin(session, origin, now);
+        }
+        response
     }
 
     /// When the bootstrap has failed if nothing more comes after `now` (LwM2M 1.0, section
@@ -735,10 +810,19 @@ impl<R: Random> Bootstrap<R> {
             }
             // One that overtook the answer to the Bootstrap-Request is sent again.
             State::Requesting(_) | State::Storing(_) => return self.transfers.ignore(request),
-            State::Idle | State::Waiting(_) => dispatch::response(ResponseType::Unauthorized),
+            State::Idle | State::Waiting(_) => self.handle_first(request, objects, now),
         };
         respond(&mut self.transfers, request, response);
     }
+}
+
+/// The instance of the Security object that is about the bootstrap server.
+pub(crate) fn first_account(objects: &mut dyn Objects) -> Option<u16> {
+    let mut view = View {
+        objects,
+        changes: &Changes::default(),
+    };
+    view.bootstrap_accounts().first().copied()
 }
 
 fn respond(transfers: &mut Transfers, request: &Packet, response: Packet) {

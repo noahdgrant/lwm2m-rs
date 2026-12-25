@@ -55,6 +55,7 @@ pub const TARGET: Target = Target {
         "ten days with servers that trigger",
         "bootstraps triggered",
         "bootstraps for the application",
+        "bootstraps that the bootstrap server starts",
         "bootstraps finished",
         "stored later",
         "started while it was stored",
@@ -223,6 +224,8 @@ struct Sim {
     /// Each that there was. Its place says where a datagram goes: twice that to the device, and
     /// one more to the server.
     peers: Vec<Peer>,
+    /// The connections to the bootstrap server that the device has asked over.
+    asked_over: BTreeSet<Peer>,
     connected: BTreeSet<Peer>,
     /// By short server ID, and 0 for the bootstrap server.
     answers: BTreeMap<u16, Answers>,
@@ -418,6 +421,7 @@ fn run(case: &mut Case) {
     config.bootstrap.max_configuration_size = 4000;
     config.bootstrap.max_values = 200;
     config.bootstrap.max_servers = rng.pick(&[1, 2, usize::MAX]);
+    config.listen = rng.percent(40);
     config.preferred_format = rng.pick(&[None, Some(DataFormat::SenmlCbor)]);
     config.bootstrap_pause = rng.pick(&[Duration::ZERO, MINUTE, 15 * MINUTE]);
     config.last_resort = rng.pick(&[None, Some(Duration::ZERO), Some(DAY), Some(2 * DAY)]);
@@ -476,6 +480,7 @@ fn run(case: &mut Case) {
         link: Link::new(quality),
         now: link::start(&mut case.rng),
         peers: Vec::new(),
+        asked_over: BTreeSet::new(),
         connected: BTreeSet::new(),
         answers: (0..5).map(|id| (id, answers(&mut case.rng))).collect(),
         next_id: 0,
@@ -742,6 +747,16 @@ impl Sim {
             true => rng.below(self.peers.len()),
             false => rng.pick(&connected),
         };
+        let peer = self.peers[index];
+        if self.device.endpoint.is_listening(peer) && rng.percent(50) {
+            for (method, path, nodes) in configuration(rng) {
+                self.write(case, index, method, path, &nodes);
+            }
+            if case.rng.percent(80) {
+                self.finish_bootstrap(case, index);
+            }
+            return;
+        }
         let id = 1 + rng.below(4) as u16;
         let own = self.peers[index].short_server_id().unwrap_or(id);
         let id = rng.pick(&[own, own, id]);
@@ -999,6 +1014,12 @@ impl Sim {
                     case.count("bootstraps failed");
                     self.bootstrap_ended();
                 }
+                bootstrap::Event::Started if self.bootstrap.is_none() => {
+                    assert!(self.config.listen, "nobody has asked for it");
+                    case.count("bootstraps that the bootstrap server starts");
+                    self.bootstrap = Some(Cause::Server);
+                    self.asked = std::mem::take(&mut self.asking);
+                }
                 bootstrap::Event::Inconsistent(Inconsistency::TooManyServers) => {
                     case.count("too many servers");
                 }
@@ -1057,6 +1078,14 @@ impl Sim {
 
     fn transmit(&mut self, case: &mut Case, transmit: Transmit) {
         let (peer, datagram) = match transmit {
+            Transmit::Connect(peer) => {
+                assert!(self.config.listen && !self.connected.contains(&peer));
+                assert!(self.device.endpoint.security_instance(peer).is_some());
+                if !self.peers.contains(&peer) {
+                    self.peers.push(peer);
+                }
+                return self.connect(case, peer);
+            }
             Transmit::Close(peer) => {
                 self.connected.remove(&peer);
                 return;
@@ -1066,15 +1095,21 @@ impl Sim {
         let index = self.peers.iter().position(|known| *known == peer);
         let index = index.unwrap_or_else(|| {
             self.peers.push(peer);
-            if peer.short_server_id().is_none() {
-                self.bootstrap_began(case);
-            }
             self.peers.len() - 1
         });
+        let is_request = Packet::from_bytes(&datagram)
+            .is_ok_and(|packet| matches!(packet.header.code, MessageClass::Request(_)));
+        if peer.short_server_id().is_none() && is_request && self.asked_over.insert(peer) {
+            self.bootstrap_began(case);
+        }
         self.check_register(case, peer, &datagram);
         if self.connected.contains(&peer) {
             return self.link.send(&mut case.rng, 2 * index + 1, datagram);
         }
+        self.connect(case, peer);
+    }
+
+    fn connect(&mut self, case: &mut Case, peer: Peer) {
         let End { endpoint, objects } = &mut self.device;
         if let Some(instance) = endpoint.security_instance(peer) {
             let account = &objects.0.accounts[&instance];
