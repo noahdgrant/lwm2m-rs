@@ -11,7 +11,10 @@ use serde_json::{Value as Json, json};
 
 use crate::{
     ours::NAME,
-    test_object::{self as test, TestObject, contents, json_resources, json_values, values},
+    test_object::{
+        self as test, TestObject, contents, json_resources, json_values, short_json_values,
+        short_values, values,
+    },
 };
 
 /// The first leaves it to Leshan for what is written, and to our client for what is read.
@@ -124,7 +127,9 @@ fn sorted(mut instance: Json) -> Json {
 #[tokio::test]
 async fn our_client_takes_and_gives_a_value_of_each_type_in_each_format() {
     let device = Device::start().await;
-    for ((id, value), (_, kind, json)) in values().into_iter().zip(json_values()) {
+    let short = short_values().into_iter().zip(short_json_values());
+    let all = values().into_iter().zip(json_values()).chain(short);
+    for ((id, value), (_, kind, json)) in all {
         let path = format!("/{}/0/{id}", test::ID);
         let node = single(id, kind, &json);
         let holds = Values::from([(id, Contents::from(value))]);

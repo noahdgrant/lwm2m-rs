@@ -41,6 +41,9 @@ fetch client 7519d31d94ef053aa9ccd269a12169b4d46f17cd7ffcdf1af437137114a59443
 test=(cargo test --package lwm2m-interop --test leshan --locked)
 "${test[@]}" --no-run
 
+# Each test starts a Java process or two, which fight for the processor when there are many.
+export RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}"
+
 TMPDIR="$(mktemp -d)"
 export TMPDIR
 trap 'rm -rf "$TMPDIR"' EXIT

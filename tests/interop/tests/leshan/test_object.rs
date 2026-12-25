@@ -72,6 +72,25 @@ pub fn json_values() -> [(u16, &'static str, Json); 9] {
     ]
 }
 
+/// Integers that TLV has in 2 bytes and in 4, and a float that it has in 4. The integer and the
+/// float in `values` take 8.
+pub fn short_values() -> [(u16, Value); 3] {
+    [
+        (INTEGER, Value::Integer(-1_234)),
+        (INTEGER, Value::Integer(1_234_567)),
+        (FLOAT, Value::Float(21.5)),
+    ]
+}
+
+/// The same values as `short_values`, as Leshan's REST API has them.
+pub fn short_json_values() -> [(u16, &'static str, Json); 3] {
+    [
+        (INTEGER, "INTEGER", json!("-1234")),
+        (INTEGER, "INTEGER", json!("1234567")),
+        (FLOAT, "FLOAT", json!("21.5")),
+    ]
+}
+
 /// What `nodes` gives, as Leshan's REST API has it.
 pub fn json_resources() -> Vec<Json> {
     let values = json_values();

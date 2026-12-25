@@ -2,20 +2,20 @@
 
 use lwm2m_core::{
     attributes::{AttributeChanges, Attributes, Change},
-    coap::{MessageClass, ResponseType},
+    coap::{CoapOption, MessageClass, ResponseType, option_value::OptionValueU16},
     data::{DataFormat, Node, Value},
     discover::Link,
     links::{ObjectId, Version},
     path::Path,
 };
 use lwm2m_interop::{LeshanClient, Network, soon};
-use lwm2m_server::{Content, Event, Registration, Request, RequestError};
+use lwm2m_server::{Answer, Content, Event, Registration, Request, RequestError};
 use lwm2m_tokio::{Server, ServerError, UdpPeer};
 use tokio::sync::broadcast::Receiver;
 
 use crate::{
     ours::{NAME, next, our_server, registered},
-    test_object::{self as test, nodes, resource, sorted, values},
+    test_object::{self as test, nodes, resource, short_values, sorted, values},
 };
 
 /// `None` leaves it to our server for what is written, and to Leshan for what is read.
@@ -40,28 +40,33 @@ const INSTANCE: Path = Path::Instance(test::ID, 0);
 struct Device {
     server: Server,
     events: Receiver<Event<UdpPeer>>,
-    _leshan: LeshanClient,
+    leshan: LeshanClient,
 }
 
 impl Device {
     async fn start() -> Self {
+        Self::start_with(&[]).await
+    }
+
+    /// `args` are more of the demo's options.
+    async fn start_with(args: &[&str]) -> Self {
         let network = Network::new();
         let (server, mut events) = our_server("127.0.0.1").await;
-        let mut leshan = LeshanClient::start(&network, "coap://127.0.0.1:5683", NAME, &[]);
+        let mut leshan = LeshanClient::start(&network, "coap://127.0.0.1:5683", NAME, args);
         registered(&server, &mut events).await;
         // Leshan sends no Update for what is created before it has read our answer.
         leshan.wait_for_log("Registered with location").await;
         Self {
             server,
             events,
-            _leshan: leshan,
+            leshan,
         }
     }
 
-    async fn try_send(&self, request: Request) -> Result<Content, RequestError> {
+    async fn try_send(&self, request: Request) -> Result<Answer, RequestError> {
         let what = format!("the answer to {request:?}");
         match soon(&what, self.server.send(NAME, request)).await {
-            Ok(answer) => Ok(answer.content),
+            Ok(answer) => Ok(answer),
             Err(ServerError::Request(error)) => Err(error),
             Err(error) => panic!("{error}"),
         }
@@ -73,10 +78,18 @@ impl Device {
             Some(format) => request.with_format(format),
             None => request,
         };
-        match self.try_send(request).await {
-            Ok(content) => content,
+        let answer = match self.try_send(request).await {
+            Ok(answer) => answer,
             Err(error) => panic!("{what}: {error:?}"),
+        };
+        if let (Some(format), Content::Nodes(_)) = (format, &answer.content) {
+            let answered = answer
+                .packet
+                .get_first_option_as::<OptionValueU16>(CoapOption::ContentFormat);
+            let answered = answered.map(|format| format.expect("a Content-Format").0);
+            assert_eq!(answered, Some(format.content_format()), "{what}");
         }
+        answer.content
     }
 
     async fn read(&self, path: Path, format: Option<DataFormat>) -> Vec<Node> {
@@ -86,8 +99,9 @@ impl Device {
         }
     }
 
-    /// Reads an instance that was created, without what Leshan adds: optional resources with no
-    /// instances. A Create must not add any (LwM2M Core 1.1, section 6.3.6).
+    /// Reads an instance that was created, without what Leshan adds: every optional resource that
+    /// the Create left out. Those that start with a value are all in `nodes`, so what it adds
+    /// here is empty. A Create must not add any (LwM2M Core 1.1, section 6.3.6).
     async fn created(&self, instance: Path, format: Option<DataFormat>) -> Vec<Node> {
         let mut nodes = self.read(instance, format).await;
         nodes.retain(|node| node.value != Value::Empty);
@@ -151,7 +165,7 @@ fn lists(device: &Registration<UdpPeer>, instance: u16) -> bool {
 async fn leshan_takes_and_gives_a_value_of_each_type_in_each_format() {
     let device = Device::start().await;
     let opaque = (Some(DataFormat::Opaque), test::OPAQUE);
-    for (id, value) in values() {
+    for (id, value) in values().into_iter().chain(short_values()) {
         let formats = ONE_VALUE.map(|format| (format, id));
         for (format, id) in formats
             .into_iter()
@@ -216,7 +230,8 @@ async fn leshan_takes_and_gives_an_instance_in_each_format() {
 
 #[tokio::test]
 async fn leshan_takes_and_gives_a_value_of_many_blocks_in_each_format() {
-    let device = Device::start().await;
+    // It then logs the options of each block it is sent.
+    let mut device = Device::start_with(&["-vv"]).await;
     let path = resource(test::OPAQUE);
     let formats = ONE_VALUE.into_iter().chain([Some(DataFormat::Opaque)]);
     for (seed, format) in formats.enumerate() {
@@ -226,7 +241,24 @@ async fn leshan_takes_and_gives_a_value_of_many_blocks_in_each_format() {
             .collect();
         let node = Node::new(path, Value::Opaque(bytes));
         device.write(path, [node.clone()], format).await;
+        if let Some(format) = format {
+            let block = format!("\"Content-Format\":\"{}\", \"Block1\"", media_type(format));
+            device.leshan.wait_for_log(&block).await;
+        }
         assert_eq!(device.read(path, format).await, [node], "{format:?}");
+    }
+}
+
+/// As Leshan logs it.
+fn media_type(format: DataFormat) -> &'static str {
+    match format {
+        DataFormat::Text => "text/plain",
+        DataFormat::Opaque => "application/octet-stream",
+        DataFormat::Cbor => "application/cbor",
+        DataFormat::SenmlJson => "application/senml+json",
+        DataFormat::SenmlCbor => "application/senml+cbor",
+        DataFormat::Tlv => "application/vnd.oma.lwm2m+tlv",
+        other => panic!("{other:?}"),
     }
 }
 
