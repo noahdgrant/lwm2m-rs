@@ -36,7 +36,7 @@ mod tlv;
 mod value;
 
 use alloc::vec::Vec;
-use core::fmt;
+use core::{fmt, time::Duration};
 
 use crate::{limit, links::AlternatePath, path::Path};
 use value::Scalar;
@@ -107,6 +107,17 @@ impl Node {
     pub fn with_time(mut self, time: f64) -> Self {
         self.time = Some(time);
         self
+    }
+
+    /// The same, as it was this long ago. A payload has that as a [`time`](Self::time) relative to
+    /// when it arrives, so take the age when it is sent.
+    ///
+    /// It is kept in whole 256ths of a second, whose decimals are few enough for every peer:
+    /// Leshan refuses more than 9. Two values of one resource less than that apart may get the same
+    /// time, which a peer can refuse.
+    pub fn with_age(self, age: Duration) -> Self {
+        let ticks = age.as_nanos() * 256 / 1_000_000_000;
+        self.with_time(0.0 - ticks as f64 / 256.0)
     }
 
     /// Checks that a payload for `base` may have it.

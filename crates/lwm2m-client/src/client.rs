@@ -6,13 +6,13 @@ use lwm2m_core::{
     coap::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
     },
-    data::Value,
+    data::{DataFormat, EncodeError, Node, Value},
     exchange::SendError,
     links::{AlternatePath, ObjectLinks},
     observe::{self, Action},
     path::Path,
     random::Random,
-    registration::{ParameterError, REGISTER_PATH, Register, Update},
+    registration::{ParameterError, ProtocolVersion, REGISTER_PATH, Register, Update},
 };
 
 use crate::{
@@ -32,6 +32,10 @@ const DISABLE: u16 = 4;
 const DISABLE_TIMEOUT: u16 = 5;
 const STORE_NOTIFICATIONS: u16 = 6;
 const UPDATE_TRIGGER: u16 = 8;
+const MUTE_SEND: u16 = 23;
+
+/// Where a server takes a Send (LwM2M Transport 1.1, section 6.4.5).
+const SEND_PATH: &[u8] = b"dp";
 
 /// How long the server is left alone after a Disable, when the Server object does not say
 /// (LwM2M Core 1.1, table E.2-2).
@@ -220,9 +224,14 @@ pub enum Event {
         /// server did not fetch it.
         at: Duration,
     },
+    /// The server took the values of [`Client::send_values`].
+    Sent,
+    /// The server is not known to have taken the values of [`Client::send_values`]. It has not
+    /// with [`Failure::Refused`], and otherwise it may have.
+    SendFailed(Failure),
 }
 
-/// Why a Register, an Update or a De-register failed.
+/// Why a Register, an Update, a De-register or a Send failed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Failure {
@@ -238,6 +247,8 @@ pub enum Failure {
     Expired,
     /// The connection to the server ended.
     Disconnected,
+    /// The registration that a Send was part of ended.
+    Unregistered,
     /// The message could not be sent.
     NotSent(SendError),
     /// The block-wise transfer of the message, or of the response, could not go on.
@@ -270,6 +281,49 @@ impl fmt::Display for RegistrationError {
 }
 
 impl core::error::Error for RegistrationError {}
+
+/// Why values are not sent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum SendValuesError {
+    /// The client is not registered.
+    NotRegistered,
+    /// The client registered with LwM2M 1.0, which has no Send.
+    Version,
+    /// The server does not want them: Mute Send (23) of the Server object is true, or not there.
+    Muted,
+    /// The values before are still on their way.
+    InProgress,
+    /// The format is not one of SenML.
+    Format,
+    /// There are no values.
+    Empty,
+    /// The one at this path is not a value of the objects: the server does not know of the
+    /// instance, the resource cannot be read, or it has another type or no instances.
+    Path(Path),
+    /// The format cannot hold them.
+    Encode(EncodeError),
+    /// The message could not be sent.
+    NotSent(SendError),
+}
+
+impl fmt::Display for SendValuesError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRegistered => f.write_str("not registered"),
+            Self::Version => f.write_str("LwM2M 1.0 has no Send"),
+            Self::Muted => f.write_str("the server has not turned Send on"),
+            Self::InProgress => f.write_str("the values before are still on their way"),
+            Self::Format => f.write_str("not a SenML format"),
+            Self::Empty => f.write_str("no values"),
+            Self::Path(path) => write!(f, "{path} has no such value for the server"),
+            Self::Encode(error) => error.fmt(f),
+            Self::NotSent(error) => write!(f, "the message could not be sent: {error:?}"),
+        }
+    }
+}
+
+impl core::error::Error for SendValuesError {}
 
 /// What a Register tells the server.
 #[derive(Clone, PartialEq)]
@@ -342,6 +396,14 @@ struct Pending {
     registration: Registration,
 }
 
+/// A Send that waits for the server's response.
+struct Sending {
+    token: Vec<u8>,
+    message_id: u16,
+    /// As for [`Pending`].
+    respond_by: Option<Duration>,
+}
+
 /// A client's registration with one server, and its answers to that server's requests.
 ///
 /// The objects are the application's: it lends them to each call that may need them. A device with
@@ -387,6 +449,11 @@ struct Pending {
 /// format on the new registration. As long as it is not registered, the client goes on looking and
 /// storing. If the server does not do that before the registration after ends, it is dropped, as it is by
 /// [`deregister`](Self::deregister).
+///
+/// # Send
+///
+/// The client can also send values that the server did not ask for, with
+/// [`send_values`](Self::send_values), such as what a device measured while it had no connection.
 pub struct Client<R> {
     transfers: Transfers,
     params: blockwise::Params,
@@ -410,6 +477,7 @@ pub struct Client<R> {
     attempts: Attempts,
     /// Whether the connection of the last registration ended soon after it was made.
     was_brief: bool,
+    sending: Option<Sending>,
     events: VecDeque<Event>,
     /// The datagrams that were still to be sent when the server disabled itself.
     last: VecDeque<Vec<u8>>,
@@ -476,6 +544,7 @@ impl<R: Random> Client<R> {
             pending: None,
             attempts: Attempts::first(),
             was_brief: false,
+            sending: None,
             events: VecDeque::new(),
             last: VecDeque::new(),
         };
@@ -615,6 +684,77 @@ impl<R: Random> Client<R> {
         }
     }
 
+    /// Sends values that the server did not ask for (LwM2M Core 1.1, section 6.4.6).
+    /// [`Event::Sent`] or [`Event::SendFailed`] says what came of it, and until then there is no
+    /// other: put all that is to be sent in one, which may be larger than a datagram. How large, the
+    /// server says: past that it refuses with 4.13. Leshan takes 8 KiB.
+    ///
+    /// `format` is [`SenmlCbor`](DataFormat::SenmlCbor), which is smaller, or
+    /// [`SenmlJson`](DataFormat::SenmlJson). The values are those of any resources that can be
+    /// read. They are sent as they are here, and the objects are not read. To send the history of a
+    /// resource, give it more than once, each with [its time](Node::with_time) or [how long ago it
+    /// was so](Node::with_age). A Send that fails is not tried again, so keep the values until
+    /// they are sent.
+    ///
+    /// The server decides whether it wants any, with Mute Send (23) of the Server object. When that
+    /// is not there it does not. The server has to know of the instances: one that is new it does
+    /// after the next [`Event::Updated`].
+    pub fn send_values(
+        &mut self,
+        values: &[Node],
+        format: DataFormat,
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) -> Result<(), SendValuesError> {
+        // The lifetime may be over.
+        self.update_if_needed(now);
+        let State::Registered(registered) = &self.state else {
+            return Err(SendValuesError::NotRegistered);
+        };
+        if registered.known.parameters.version == ProtocolVersion::V1_0 {
+            return Err(SendValuesError::Version);
+        }
+        if self.own_value(objects, MUTE_SEND) != Some(Value::Boolean(false)) {
+            return Err(SendValuesError::Muted);
+        }
+        if self.sending.is_some() {
+            return Err(SendValuesError::InProgress);
+        }
+        if !matches!(format, DataFormat::SenmlJson | DataFormat::SenmlCbor) {
+            return Err(SendValuesError::Format);
+        }
+        if values.is_empty() {
+            return Err(SendValuesError::Empty);
+        }
+        let links = &registered.known.objects;
+        let nodes: Result<Vec<_>, _> = (values.iter())
+            .map(|node| {
+                let fitting = dispatch::reportable(node, links, objects);
+                fitting.ok_or(SendValuesError::Path(node.path))
+            })
+            .collect();
+        let content = self.dispatcher.content(Path::Root, format, &nodes?);
+        let content = content.map_err(SendValuesError::Encode)?;
+        let mut request = request(RequestType::Post, &[SEND_PATH.to_vec()]);
+        for value in content
+            .get_option(CoapOption::ContentFormat)
+            .into_iter()
+            .flatten()
+        {
+            request.add_option(CoapOption::ContentFormat, value.clone());
+        }
+        request.payload = content.payload;
+        let token = self.new_token();
+        request.set_token(token.clone());
+        let sent = self.transfers.send(request);
+        self.sending = Some(Sending {
+            token,
+            message_id: sent.map_err(SendValuesError::NotSent)?,
+            respond_by: None,
+        });
+        Ok(())
+    }
+
     /// Answers the request that an object took this ticket for ([`Request::later`]).
     ///
     /// Contents of a wrong type are 5.00, as when the object returns them. When the client does
@@ -732,6 +872,10 @@ impl<R: Random> Client<R> {
         {
             self.finish(pending, Err(Failure::TimedOut), now);
         }
+        let respond_by = self.sending.as_ref().and_then(|sending| sending.respond_by);
+        if respond_by.is_some_and(|at| at <= now) {
+            self.drop_sending(Failure::TimedOut);
+        }
         if self.leave_by().is_some_and(|at| at <= now) {
             self.drop_pending();
             self.deregister_failed(Failure::TimedOut, now);
@@ -757,7 +901,8 @@ impl<R: Random> Client<R> {
         }
         let waiting = self.waiting.iter().map(|waiting| waiting.expires);
         let transfers = self.transfers.poll_timeout();
-        [own, self.leave_by(), transfers, observations]
+        let sending = self.sending.as_ref().and_then(|sending| sending.respond_by);
+        [own, self.leave_by(), transfers, observations, sending]
             .into_iter()
             .flatten()
             .chain(waiting)
@@ -862,7 +1007,7 @@ impl<R: Random> Client<R> {
                 }
                 event => event,
             };
-            if self.handle_notified(&event, now) {
+            if self.handle_notified(&event, now) || self.handle_sent(&event, now) {
                 continue;
             }
             let has_id = |id| move |pending: &mut Pending| pending.message_id == id;
@@ -892,6 +1037,42 @@ impl<R: Random> Client<R> {
             if let Some(pending) = pending {
                 self.finish(pending, result, now);
             }
+        }
+    }
+
+    /// Takes what became of a Send. Returns whether it was one.
+    fn handle_sent(&mut self, event: &blockwise::Event, now: Duration) -> bool {
+        let Some(sending) = &mut self.sending else {
+            return false;
+        };
+        let result = match event {
+            blockwise::Event::Response(response) if response.get_token() == sending.token => {
+                match response.header.code {
+                    MessageClass::Response(ResponseType::Changed) => Ok(()),
+                    code => Err(Failure::Refused(code)),
+                }
+            }
+            blockwise::Event::Acknowledged(id) if *id == sending.message_id => {
+                sending.respond_by = Some(now.saturating_add(self.patience));
+                return true;
+            }
+            blockwise::Event::Rejected(id) if *id == sending.message_id => Err(Failure::Reset),
+            blockwise::Event::TimedOut(id) if *id == sending.message_id => Err(Failure::TimedOut),
+            blockwise::Event::Failed(id, failure) if *id == sending.message_id => {
+                Err(Failure::Transfer(*failure))
+            }
+            _ => return false,
+        };
+        self.sending = None;
+        self.events
+            .push_back(result.map_or_else(Event::SendFailed, |()| Event::Sent));
+        true
+    }
+
+    fn drop_sending(&mut self, failure: Failure) {
+        if let Some(sending) = self.sending.take() {
+            self.transfers.forget(&sending.token);
+            self.events.push_back(Event::SendFailed(failure));
         }
     }
 
@@ -1244,6 +1425,7 @@ impl<R: Random> Client<R> {
         // Nothing is answered until the client is registered.
         self.waiting.clear();
         self.observations.suspend();
+        self.drop_sending(Failure::Unregistered);
         self.state = State::Registering { leaving };
         let sent = match self.wanted.register_request() {
             Ok(request) => self.send(request, now),
@@ -1263,6 +1445,7 @@ impl<R: Random> Client<R> {
         now: Duration,
     ) {
         self.observations.suspend();
+        self.drop_sending(Failure::Unregistered);
         let request = request(RequestType::Delete, &location);
         self.state = State::Deregistering {
             location,
@@ -1274,14 +1457,19 @@ impl<R: Random> Client<R> {
         }
     }
 
-    /// Sends the request that is pending from then on.
-    fn send(&mut self, mut request: Packet, now: Duration) -> Result<(), SendError> {
+    fn new_token(&mut self) -> Vec<u8> {
         let mut token = [0; TOKEN_LENGTH];
         self.random.fill(&mut token);
-        request.set_token(token.to_vec());
+        token.to_vec()
+    }
+
+    /// Sends the request that is pending from then on.
+    fn send(&mut self, mut request: Packet, now: Duration) -> Result<(), SendError> {
+        let token = self.new_token();
+        request.set_token(token.clone());
         let message_id = self.transfers.send(request)?;
         self.pending = Some(Pending {
-            token: token.to_vec(),
+            token,
             message_id,
             sent: now,
             respond_by: None,
@@ -1306,6 +1494,7 @@ impl<R: Random> Client<R> {
         self.waiting.clear();
         self.observations.disconnected();
         self.pending = None;
+        self.drop_sending(Failure::Disconnected);
     }
 
     fn drop_pending(&mut self) -> Option<Pending> {

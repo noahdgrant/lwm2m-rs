@@ -3,12 +3,13 @@
 use std::{net::SocketAddr, time::Duration};
 
 use lwm2m_client::{
-    Contents, Definition, Error, Event as Said, Object, Request, Resource, Ticket,
+    Contents, Definition, Error, Event as Said, Failure, Object, Request, Resource,
+    SendValuesError, Ticket,
     objects::{Device, Server as ServerObject},
 };
 use lwm2m_core::{
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
-    data::{Node, ValueType},
+    data::{DataFormat, Node, ValueType},
     observe,
     path::Path,
     registration::{Register, Update},
@@ -523,6 +524,46 @@ async fn our_server_observes_our_client() {
         }
         drop(notifications);
         wait_for(&mut events, |event| *event == Said::ObservationEnded(path)).await;
+    }
+}
+
+#[tokio::test]
+async fn values_are_sent_and_the_answer_is_waited_for() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (client, mut events) = start(socket.local_addr().unwrap(), "device").await;
+    let from = accept(&socket).await;
+    registered(&mut events).await;
+    let send = |level: i32| {
+        let node = Node::new(Path::Resource(3, 0, 9), level.into());
+        client.send_values(vec![node], DataFormat::SenmlJson)
+    };
+
+    let muted = ClientError::Values(SendValuesError::Muted);
+    assert_eq!(send(80).await, Err(muted));
+    (client.with_objects(|(server, ..)| {
+        server.accounts.get_mut(&0).unwrap().mute_send = Some(false);
+    }))
+    .await
+    .unwrap();
+
+    for (code, expected) in [
+        (ResponseType::Changed, Ok(())),
+        (
+            ResponseType::BadRequest,
+            Err(ClientError::Send(Failure::Refused(MessageClass::Response(
+                ResponseType::BadRequest,
+            )))),
+        ),
+    ] {
+        let answer = async {
+            let (request, _) = receive(&socket).await;
+            assert_eq!(request.payload, br#"[{"bn":"/","n":"3/0/9","v":79}]"#);
+            let busy = ClientError::Values(SendValuesError::InProgress);
+            assert_eq!(send(78).await, Err(busy));
+            reply(&socket, from, &request, code).await;
+        };
+        let (sent, ()) = tokio::join!(send(79), answer);
+        assert_eq!(sent, expected);
     }
 }
 

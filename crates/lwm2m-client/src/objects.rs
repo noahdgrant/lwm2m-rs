@@ -287,8 +287,8 @@ impl Object for Security {
 /// The Server object (1): what the device knows of each server it registers with.
 ///
 /// A server can write its lifetime, execute Registration Update Trigger, and execute Disable. The
-/// [`Client`](crate::Client) of that server acts on all of these. No server can create or delete
-/// an account, but a bootstrap server can.
+/// [`Client`](crate::Client) of that server acts on all of these. It can turn Send on, by writing
+/// false to Mute Send (23). No server can create or delete an account, but a bootstrap server can.
 ///
 /// When [`can_bootstrap`](Self::can_bootstrap) is set, a server can also execute Bootstrap-Request
 /// Trigger (9). Then the application has to [bootstrap](crate::bootstrap) once it gets
@@ -327,6 +327,9 @@ pub struct Account {
     pub disable_timeout: Option<u32>,
     /// Whether notifications are to be kept while the server cannot be reached.
     pub store_notifications: bool,
+    /// Whether [`Client::send_values`](crate::Client::send_values) is off, which it also is
+    /// without this.
+    pub mute_send: Option<bool>,
     /// How the device is reached, as in the `b` of a Register. The server cannot write another
     /// one than this.
     pub binding: String,
@@ -346,6 +349,7 @@ impl Account {
             default_max_period: None,
             disable_timeout: None,
             store_notifications: true,
+            mute_send: None,
             binding: UDP.to_owned(),
             bootstrap_on_failure: None,
         }
@@ -391,6 +395,7 @@ impl Account {
             (6, Some(self.store_notifications.into())),
             (7, Some(self.binding.clone().into())),
             (16, self.bootstrap_on_failure.map(Into::into)),
+            (23, self.mute_send.map(Into::into)),
         ]
         .into_iter()
         .filter_map(|(resource, contents)| Some((resource, contents?)))
@@ -414,6 +419,7 @@ impl Account {
                     self.lifetime = seconds.try_into().map_err(|_| Error::BadRequest)?;
                 }
                 (6, Contents::Single(Value::Boolean(store))) => self.store_notifications = store,
+                (23, Contents::Single(Value::Boolean(mute))) => self.mute_send = Some(mute),
                 (7, Contents::Single(Value::String(binding))) if binding == self.binding => {}
                 (_, Contents::Single(Value::Integer(seconds))) => {
                     let value = self.optional(resource).ok_or(Error::BadRequest)?;
@@ -440,6 +446,7 @@ const SERVER: Definition<'static> = Definition::new(
         Resource::execute(8).mandatory(),
         Resource::execute(9),
         Resource::bootstrap(16, ValueType::Boolean),
+        Resource::read_write(23, ValueType::Boolean),
     ],
 )
 .with_version(Version(1, 1))
@@ -483,6 +490,7 @@ impl Object for Server {
                 5 => account.disable_timeout.is_some(),
                 9 => self.can_bootstrap,
                 16 => account.bootstrap_on_failure.is_some(),
+                23 => account.mute_send.is_some(),
                 _ => true,
             })
     }
@@ -521,6 +529,7 @@ impl Object for Server {
             default_min_period: None,
             default_max_period: None,
             disable_timeout: None,
+            mute_send: None,
             ..account.clone()
         };
         new.write(values)?;

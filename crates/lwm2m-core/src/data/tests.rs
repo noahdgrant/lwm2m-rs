@@ -1584,3 +1584,17 @@ fn the_default_holds_a_thousand_instances() {
     });
     assert_eq!(read, Ok(nodes));
 }
+
+#[test]
+fn an_age_is_a_time_in_whole_256ths() {
+    let time = |age| {
+        let node = Node::new(Path::Resource(3303, 0, 5700), 20.5.into());
+        node.with_age(age).time
+    };
+    assert_eq!(time(Duration::from_secs(60)), Some(-60.0));
+    assert_eq!(time(Duration::from_micros(1_333_333)), Some(-341.0 / 256.0));
+    // Not the negative zero, which JSON would have as `-0`.
+    let now = time(Duration::from_millis(1)).unwrap();
+    assert!(now == 0.0 && now.is_sign_positive());
+    assert!(time(Duration::MAX).is_some_and(f64::is_finite));
+}
