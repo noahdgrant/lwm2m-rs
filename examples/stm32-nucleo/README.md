@@ -21,8 +21,8 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
 
 | | Flash | RAM that is set aside |
 |---|---|---|
-| With the client | 351 KiB | 86 KiB |
-| With bootstrap and two servers (`--features bootstrap`) | 427 KiB | 160 KiB |
+| With the client | 352 KiB | 86 KiB |
+| With bootstrap and two servers (`--features bootstrap`) | 428 KiB | 160 KiB |
 | Only the network (`--no-default-features`) | 24 KiB | 13 KiB |
 
 Of the RAM, 64 KiB is the heap and 6 KiB the socket's buffers. With bootstrap and two servers they are 128 KiB, and 16 KiB for three sockets. The rest of the board's 192 KiB is for the stack: 32 KiB with bootstrap.
