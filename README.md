@@ -47,6 +47,13 @@ cargo run -p lwm2m-tokio --example server 'coaps://[::]:5684' my-device 00010203
 cargo run -p lwm2m-tokio --example client coaps://localhost:5684 my-device 300 000102030405060708090a0b0c0d0e0f
 ```
 
+And a client that has only a key for its bootstrap server, and gets from it the one for that server:
+
+```sh
+cargo run -p lwm2m-tokio --example bootstrap_server 'coaps://[::]:5784' coaps://localhost:5684 my-device 0f0e0d0c0b0a09080706050403020100 000102030405060708090a0b0c0d0e0f
+cargo run -p lwm2m-tokio --example bootstrap_client coaps://localhost:5784 my-device 0f0e0d0c0b0a09080706050403020100
+```
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).

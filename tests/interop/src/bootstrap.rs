@@ -5,7 +5,7 @@ use lwm2m_core::{
     coap::{CoapOption, MessageClass, Packet, RequestType},
     registration::ProtocolVersion,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{net::UdpSocket, sync::mpsc::UnboundedReceiver, time::timeout};
 
 use crate::{
@@ -18,8 +18,8 @@ use crate::{
 const PROBE: &str = "probe";
 const WEB_PORT: u16 = 8081;
 
-/// Leshan's bootstrap server demo, for CoAP on port [`PORT`](Self::PORT) of every address. It can
-/// run next to a [`LeshanServer`](crate::LeshanServer). It is killed when this is dropped.
+/// Leshan's bootstrap server demo, for CoAP on port [`PORT`](Self::PORT) of every address, and for
+/// CoAP over DTLS on [`SECURE_PORT`](Self::SECURE_PORT). It can run next to a [`LeshanServer`](crate::LeshanServer). It is killed when this is dropped.
 pub struct LeshanBootstrapServer {
     _demo: Demo,
     events: UnboundedReceiver<(String, Value)>,
@@ -28,6 +28,9 @@ pub struct LeshanBootstrapServer {
 impl LeshanBootstrapServer {
     /// Its port for CoAP.
     pub const PORT: u16 = 5783;
+
+    /// Its port for CoAP over DTLS.
+    pub const SECURE_PORT: u16 = 5784;
 
     /// Starts it, and waits until it is ready.
     pub async fn start(_: &Network) -> Self {
@@ -70,6 +73,15 @@ impl LeshanBootstrapServer {
     pub async fn configure(&self, endpoint: &str, configuration: &Value) {
         let path = format!("/api/bootstrap/{endpoint}");
         let (status, answer) = request(WEB_PORT, "POST", &path, Some(configuration)).await;
+        assert_eq!(status, 200, "{answer}");
+    }
+
+    /// Sets the pre-shared key a client has for this server, in hex. Its identity is its name.
+    pub async fn set_key(&self, endpoint: &str, key: &str) {
+        let details = json!({"identity": endpoint, "key": key});
+        let security = json!({"endpoint": endpoint, "tls": {"mode": "psk", "details": details}});
+        let path = "/api/security/clients/";
+        let (status, answer) = request(WEB_PORT, "PUT", path, Some(&security)).await;
         assert_eq!(status, 200, "{answer}");
     }
 

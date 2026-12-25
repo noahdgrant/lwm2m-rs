@@ -15,7 +15,8 @@ use super::*;
 
 type Address = u16;
 type Provide = fn(&Address, &BootstrapRequest) -> Result<Configuration, Refusal>;
-type TestServer = BootstrapServer<Address, fn(&mut [u8]), Provide>;
+type Name = fn(&Address, &BootstrapRequest) -> Result<String, Refusal>;
+type TestServer = BootstrapServer<Address, fn(&mut [u8]), Provide, Name>;
 
 const START: Duration = Duration::from_secs(1000);
 const HOME: Address = 1;
@@ -59,7 +60,8 @@ fn provide(_: &Address, request: &BootstrapRequest) -> Result<Configuration, Ref
 }
 
 fn server_with(config: Config) -> TestServer {
-    BootstrapServer::new(config, count, provide)
+    let access: Name = |from, request| AllowAll.endpoint(from, request);
+    BootstrapServer::with_access(config, count, provide, access)
 }
 
 fn server() -> TestServer {
@@ -70,21 +72,17 @@ fn events(server: &mut TestServer) -> Vec<Event<Address>> {
     core::iter::from_fn(|| server.poll_event()).collect()
 }
 
-fn named(endpoint: &str) -> Option<String> {
-    Some(endpoint.into())
-}
-
 fn started(endpoint: &str) -> Event<Address> {
     Event::Started {
         address: HOME,
-        endpoint: named(endpoint),
+        endpoint: String::from(endpoint),
     }
 }
 
 fn finished(endpoint: &str) -> Event<Address> {
     Event::Finished {
         address: HOME,
-        endpoint: named(endpoint),
+        endpoint: String::from(endpoint),
     }
 }
 
@@ -317,7 +315,7 @@ fn a_configuration_that_cannot_be_sent_is_an_error_and_nothing_of_it_is_sent() {
     let path = Path::Resource(1, 0, 0);
     let failed = Event::Failed {
         address: HOME,
-        endpoint: named("bad"),
+        endpoint: String::from("bad"),
         step: Step::Delete(path),
         error: RequestError::Path(path),
     };
@@ -351,7 +349,7 @@ fn a_client_that_refuses_a_step_is_sent_no_more() {
         ];
         let failed = Event::Failed {
             address: HOME,
-            endpoint: named("dev"),
+            endpoint: String::from("dev"),
             step: steps[refused_at],
             error: RequestError::Refused {
                 code: MessageClass::Response(code),
@@ -380,7 +378,7 @@ fn a_client_that_goes_silent_fails_and_can_start_again() {
     server.handle_timeout(end);
     let failed = Event::Failed {
         address: HOME,
-        endpoint: named("dev"),
+        endpoint: String::from("dev"),
         step: Step::Delete(SECURITY),
         error: RequestError::TimedOut,
     };
@@ -416,7 +414,7 @@ fn a_client_that_asks_again_starts_from_the_beginning() {
     assert_eq!(shown(&asked), "Delete /0");
     let abandoned = Event::Abandoned {
         address: HOME,
-        endpoint: named("dev"),
+        endpoint: String::from("dev"),
     };
     assert_eq!(events(&mut server), [abandoned, started("dev")]);
     assert_eq!(server.sessions(), 1);
@@ -429,6 +427,83 @@ fn a_client_that_asks_again_starts_from_the_beginning() {
 }
 
 #[test]
+fn an_endpoint_that_asks_from_another_address_starts_over_there() {
+    let mut server = server_with(Config {
+        max_sessions: 1,
+        ..Config::default()
+    });
+    let mut before = Peer::new(HOME);
+    let delete = before.bootstrap(&mut server, &["ep=dev"], START).1.unwrap();
+    assert_eq!(events(&mut server), [started("dev")]);
+
+    // Asking for what it does not get changes nothing.
+    let mut after = Peer::new(2);
+    let answer = after.bootstrap(&mut server, &["ep=stranger"], START);
+    assert_eq!(answer, ("5.03".into(), None));
+
+    let (code, asked) = after.bootstrap(&mut server, &["ep=dev"], START);
+    assert_eq!(code, "2.04");
+    let asked = asked.unwrap();
+    assert_eq!(shown(&asked), "Delete /0");
+    let endpoint = String::from("dev");
+    let abandoned = Event::Abandoned {
+        address: HOME,
+        endpoint: endpoint.clone(),
+    };
+    let again = Event::Started {
+        address: 2,
+        endpoint,
+    };
+    assert_eq!(events(&mut server), [abandoned, again]);
+    assert_eq!(server.sessions(), 1);
+
+    let next = before.answer(&mut server, &delete, ResponseType::Deleted, START);
+    assert_eq!(next, None, "the one before gets no more");
+    let next = after.answer(&mut server, &asked, ResponseType::Deleted, START);
+    assert_eq!(shown(&next.unwrap()), "Delete /1");
+    assert_eq!(events(&mut server), []);
+    // Nothing of the one before is kept for good.
+    server.handle_timeout(START + Duration::from_secs(1000));
+    assert!(!server.peers.contains_key(&HOME));
+}
+
+#[test]
+fn an_endpoint_that_starts_over_elsewhere_is_not_forgotten_when_there_is_no_room() {
+    let mut server = server_with(Config {
+        max_idle: 1,
+        ..Config::default()
+    });
+    Peer::new(HOME).bootstrap(&mut server, &["ep=dev"], START);
+    // Refused, and so the oldest of those with no session when the other becomes one.
+    let mut after = Peer::new(2);
+    after.bootstrap(&mut server, &["ep=stranger"], START);
+    let (code, asked) = after.bootstrap(&mut server, &["ep=dev"], START);
+    assert_eq!((code.as_str(), asked.is_some()), ("2.04", true));
+    assert_eq!(server.sessions(), 1);
+}
+
+#[test]
+fn a_client_gets_only_what_is_for_the_endpoint_that_it_is() {
+    let access: Name = |from, request| match (from, request.endpoint.as_deref()) {
+        (&HOME, None | Some("alias")) => Ok("dev".into()),
+        _ => Err(Refusal::UnknownEndpoint),
+    };
+    let new = || BootstrapServer::with_access(Config::default(), count as _, provide as _, access);
+    for queries in [&[][..], &["ep=alias"]] {
+        let mut server = new();
+        let (code, asked) = Peer::new(HOME).bootstrap(&mut server, queries, START);
+        assert_eq!((code.as_str(), asked.is_some()), ("2.04", true));
+        assert_eq!(events(&mut server), [started("dev")]);
+    }
+    let mut server = new();
+    for (address, queries) in [(HOME, &["ep=absent"][..]), (2, &["ep=dev"]), (3, &[])] {
+        let answer = Peer::new(address).bootstrap(&mut server, queries, START);
+        assert_eq!(answer, ("4.00".into(), None), "{address} {queries:?}");
+    }
+    assert_eq!(events(&mut server), []);
+}
+
+#[test]
 fn past_the_limit_a_client_is_told_to_come_back_and_no_session_is_lost() {
     let mut server = server_with(Config {
         max_sessions: 2,
@@ -436,13 +511,13 @@ fn past_the_limit_a_client_is_told_to_come_back_and_no_session_is_lost() {
         ..Config::default()
     });
     let mut asked = Vec::new();
-    for address in 1..=2 {
+    for (address, name) in [(1, "ep=dev"), (2, "ep=absent")] {
         let mut peer = Peer::new(address);
-        let (_, request) = peer.bootstrap(&mut server, &["ep=dev"], START);
+        let (_, request) = peer.bootstrap(&mut server, &[name], START);
         asked.push((peer, request.unwrap()));
     }
     for address in 3..100 {
-        let answer = Peer::new(address).bootstrap(&mut server, &["ep=dev"], START);
+        let answer = Peer::new(address).bootstrap(&mut server, &["ep=nothing"], START);
         assert_eq!(answer, ("5.03".into(), None));
         assert!(server.peers.len() <= 5);
     }

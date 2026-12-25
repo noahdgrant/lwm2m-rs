@@ -16,7 +16,8 @@ use lwm2m_server::{
 };
 use lwm2m_tokio::{
     AccountConnection, AccountConnector, Bootstrap, BootstrapError, BootstrapServer, Bootstrapped,
-    Client, Server, UdpPeer, UdpServer, default_bootstrap_config, default_client_config,
+    Client, DtlsPeer, DtlsServer, PreSharedKey, Server, UdpPeer, UdpServer,
+    default_bootstrap_config, default_client_config,
 };
 use serde_json::{Value, json};
 
@@ -203,7 +204,7 @@ async fn leshans_client_is_configured_by_us_and_registers_with_us() {
     for name in [NAME, "json", "tlv"] {
         let _leshan = LeshanClient::start(&network, "coap://127.0.0.1:5783", name, &["-b"]);
         let mut next = async || soon("the bootstrap", events.recv()).await.unwrap();
-        let expected = Some(name.to_owned());
+        let expected = name;
         match next().await {
             Event::Started { endpoint, .. } => assert_eq!(endpoint, expected),
             other => panic!("{other:?}"),
@@ -221,4 +222,102 @@ async fn leshans_client_is_configured_by_us_and_registers_with_us() {
             other => panic!("{other:?}"),
         }
     }
+}
+
+/// What a device has for its bootstrap server, and what it is given for its server.
+const BOOTSTRAP_KEY: [u8; 16] = [0xAB; 16];
+const HEX_BOOTSTRAP_KEY: &str = "abababababababababababababababab";
+const KEY: [u8; 16] = [0xCD; 16];
+const HEX_KEY: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+
+fn credentials(key: [u8; 16]) -> Credentials {
+    Credentials::PreSharedKey {
+        identity: NAME.into(),
+        key: key.into(),
+    }
+}
+
+#[tokio::test]
+async fn our_client_is_configured_by_leshan_over_dtls_and_registers_with_the_key_it_got() {
+    let network = Network::new();
+    let mut leshan = LeshanBootstrapServer::start(&network).await;
+    let mut server = LeshanServer::start(&network).await;
+    leshan.set_key(NAME, HEX_BOOTSTRAP_KEY).await;
+    let mut given = configuration(false);
+    given["servers"] = json!({"0": given["servers"]["0"]});
+    let security = given["security"]["1"].as_object_mut().unwrap();
+    security["uri"] = json!("coaps://127.0.0.1:5684");
+    security["securityMode"] = json!("PSK");
+    security["publicKeyOrId"] = json!(NAME.as_bytes());
+    security["secretKey"] = json!(KEY);
+    given["security"] = json!({"1": given["security"]["1"]});
+    leshan.configure(NAME, &given).await;
+    let details = json!({"identity": NAME, "key": HEX_KEY});
+    let security = json!({"endpoint": NAME, "tls": {"mode": "psk", "details": details}});
+    let (status, _) = server
+        .request("PUT", "/api/security/clients/", Some(&security))
+        .await;
+    assert_eq!(status, 200);
+
+    let mut objects = objects();
+    let uri = format!("coaps://127.0.0.1:{}", LeshanBootstrapServer::SECURE_PORT);
+    objects.0 = Security::new(SecurityAccount::bootstrap(uri, credentials(BOOTSTRAP_KEY)));
+    let parameters = BootstrapRequest::new(NAME);
+    let done = bootstrap(&mut objects, parameters, ProtocolVersion::V1_1).await;
+    let done = done.unwrap();
+    tokio::spawn(done.answer.send());
+    leshan.session_event("finished", NAME).await;
+
+    let account = &done.servers[0];
+    let security = &objects.0.accounts[&account.security_instance];
+    assert_eq!(security.credentials, credentials(KEY));
+    let connector = AccountConnector::new(security).unwrap();
+    let mut config = default_client_config();
+    config.server_instance = account.server_instance;
+    let parameters = Register::new(NAME, 600);
+    let (client, driver) = Client::with_config(connector, parameters, objects, config).unwrap();
+    tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    server.event("REGISTRATION", NAME).await;
+}
+
+#[tokio::test]
+async fn leshans_client_is_configured_by_us_over_dtls_and_registers_with_the_key_it_got() {
+    let network = Network::new();
+    let bind = async |port: u16, key: [u8; 16]| {
+        let keys = move |identity: &[u8]| {
+            let key = PreSharedKey::new(key).ok();
+            key.filter(|_| identity == NAME.as_bytes())
+        };
+        DtlsServer::bind(("127.0.0.1", port), keys).await.unwrap()
+    };
+    let (server, driver) = Server::new(bind(5684, KEY).await, ServerConfig::default());
+    let mut registrations = server.events().unwrap();
+    tokio::spawn(driver.run());
+    let provider = |_: &DtlsPeer, request: &BootstrapRequest| {
+        assert_eq!(request.endpoint.as_deref(), Some(NAME));
+        let account = Account::new(123, "coaps://127.0.0.1:5684", credentials(KEY));
+        Ok(Configuration::new()
+            .delete(Path::Object(0))
+            .delete(Path::Object(1))
+            .server(&account))
+    };
+    let transport = bind(5784, BOOTSTRAP_KEY).await;
+    let bootstrap_server = BootstrapServer::new(transport, Config::default(), provider);
+    let mut events = bootstrap_server.events();
+    tokio::spawn(bootstrap_server.run());
+
+    let args = ["-b", "-i", NAME, "-p", HEX_BOOTSTRAP_KEY];
+    let _leshan = LeshanClient::start(&network, "coaps://127.0.0.1:5784", NAME, &args);
+    let started = soon("the bootstrap", events.recv()).await.unwrap();
+    assert!(matches!(started, Event::Started { .. }), "{started:?}");
+    let finished = soon("the bootstrap", events.recv()).await.unwrap();
+    assert!(matches!(finished, Event::Finished { .. }), "{finished:?}");
+    let registered = soon("a registration", registrations.recv()).await.unwrap();
+    let ServerEvent::Registered { id, .. } = registered else {
+        panic!("{registered:?}");
+    };
+    let device = server.by_id(id).await.unwrap().unwrap();
+    assert_eq!(device.endpoint, NAME);
+    assert_eq!(device.address.identity(), NAME.as_bytes());
 }

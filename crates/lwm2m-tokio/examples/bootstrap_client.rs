@@ -1,7 +1,12 @@
 //! Gets its server from a bootstrap server, and registers with it until Ctrl-C:
-//! `bootstrap_client [bootstrap-server] [endpoint]`.
+//! `bootstrap_client [bootstrap-server] [endpoint] [key]`.
+//!
+//! The bootstrap server is `coap://host:port`, or `coaps://host:port` for DTLS. That needs the key
+//! that the device has for it, in hex, and has the endpoint name as the identity.
 //!
 //! It keeps what it was given in memory only. A device stores it, and next time it starts with it.
+
+mod hex;
 
 use std::time::Duration;
 
@@ -17,7 +22,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let endpoint = args.next().unwrap_or("lwm2m-rs".into());
 
     // What the device has from the factory.
-    let account = SecurityAccount::bootstrap(server, Credentials::None);
+    let credentials = match args.next() {
+        Some(key) => Credentials::PreSharedKey {
+            identity: endpoint.clone().into_bytes(),
+            key: hex::decode(&key)?,
+        },
+        None => Credentials::None,
+    };
+    let account = SecurityAccount::bootstrap(server, credentials);
     let connector = AccountConnector::new(&account)?;
     let mut objects = (Security::new(account), Server::default(), Device::default());
 

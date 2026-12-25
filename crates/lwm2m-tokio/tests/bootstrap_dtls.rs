@@ -1,0 +1,219 @@
+//! Devices that get their servers from a bootstrap server over DTLS, on real sockets on this
+//! machine.
+#![cfg(feature = "dtls")]
+
+use std::{net::SocketAddr, time::Duration};
+
+use lwm2m_client::{
+    bootstrap::Failure,
+    objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
+};
+use lwm2m_core::{
+    bootstrap::BootstrapRequest,
+    coap::{MessageClass, ResponseType},
+    path::Path,
+    registration::Register,
+};
+use lwm2m_server::{
+    Config as ServerConfig, Event as ServerEvent, Refusal,
+    bootstrap::{Access, Account, Config, Configuration, Event},
+};
+use lwm2m_tokio::{
+    AccountConnection, AccountConnector, Bootstrap, BootstrapError, BootstrapServer, Bootstrapped,
+    Client, Connection, Connector, DtlsPeer, DtlsServer, EndpointIsIdentity, PreSharedKey, Server,
+    default_bootstrap_config, default_client_config,
+};
+use tokio::{sync::broadcast::Receiver, time::timeout};
+
+/// For what should happen at once, on a machine that is busy.
+const SOON: Duration = Duration::from_secs(20);
+
+type Objects = (Security, ServerObject, Device);
+
+/// Each device has a key for the bootstrap server, and gets another for its server.
+fn key(purpose: u8, identity: &str) -> Vec<u8> {
+    let mut key = vec![purpose; 16];
+    key.extend(identity.as_bytes());
+    key
+}
+
+fn credentials(purpose: u8, identity: &str) -> Credentials {
+    Credentials::PreSharedKey {
+        identity: identity.into(),
+        key: key(purpose, identity),
+    }
+}
+
+const BOOTSTRAP: u8 = 1;
+const MANAGEMENT: u8 = 2;
+
+async fn bind(purpose: u8) -> (DtlsServer, SocketAddr) {
+    let keys = move |identity: &[u8]| {
+        let identity = str::from_utf8(identity).ok()?;
+        let known = ["device", "other", "serial-1"].contains(&identity);
+        PreSharedKey::new(key(purpose, identity))
+            .ok()
+            .filter(|_| known)
+    };
+    let transport = DtlsServer::bind("127.0.0.1:0", keys).await.unwrap();
+    let address = transport.local_addr().unwrap();
+    (transport, address)
+}
+
+/// A bootstrap server that gives each endpoint the account of its own at `server`.
+async fn serve(
+    server: SocketAddr,
+    access: impl Access<DtlsPeer> + Send + 'static,
+) -> (SocketAddr, Receiver<Event<DtlsPeer>>) {
+    let (transport, address) = bind(BOOTSTRAP).await;
+    let provider = move |_: &DtlsPeer, request: &BootstrapRequest| {
+        let name = request.endpoint.as_deref().unwrap();
+        let account = Account::new(
+            7,
+            format!("coaps://{server}"),
+            credentials(MANAGEMENT, name),
+        );
+        Ok(Configuration::new().delete(Path::Root).server(&account))
+    };
+    let server = BootstrapServer::with_access(transport, Config::default(), provider, access);
+    let events = server.events();
+    tokio::spawn(server.run());
+    (address, events)
+}
+
+fn objects(bootstrap_server: SocketAddr, credentials: Credentials) -> Objects {
+    let uri = format!("coaps://{bootstrap_server}");
+    let security = Security::new(SecurityAccount::bootstrap(uri, credentials));
+    (security, ServerObject::default(), Device::default())
+}
+
+/// Bootstraps with one attempt.
+async fn bootstrap(
+    objects: &mut Objects,
+    parameters: BootstrapRequest,
+) -> Result<Bootstrapped<AccountConnection>, BootstrapError> {
+    let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
+    let mut config = default_bootstrap_config();
+    config.retry.count = 1;
+    config.retry.sequence_count = 1;
+    let bootstrap = Bootstrap::with_config(connector, parameters, config).unwrap();
+    timeout(SOON, bootstrap.run(objects)).await.unwrap()
+}
+
+fn anywhere() -> SocketAddr {
+    ([127, 0, 0, 1], 5684).into()
+}
+
+fn nameless() -> BootstrapRequest {
+    let mut parameters = BootstrapRequest::new("");
+    parameters.endpoint = None;
+    parameters
+}
+
+#[tokio::test]
+async fn a_device_registers_with_the_key_it_is_given() {
+    let (transport, address) = bind(MANAGEMENT).await;
+    let (server, driver) = Server::new(transport, ServerConfig::default());
+    let mut registered = server.events().unwrap();
+    tokio::spawn(driver.run());
+    let (address, mut events) = serve(address, EndpointIsIdentity).await;
+
+    let mut objects = objects(address, credentials(BOOTSTRAP, "device"));
+    let done = bootstrap(&mut objects, BootstrapRequest::new("device"));
+    let done = done.await.unwrap();
+    tokio::spawn(done.answer.send());
+    let Event::Started { address, .. } = events.recv().await.unwrap() else {
+        panic!("it did not start");
+    };
+    assert_eq!(address.identity(), b"device");
+    let endpoint = String::from("device");
+    let finished = Event::Finished { address, endpoint };
+    assert_eq!(events.recv().await.unwrap(), finished);
+
+    let account = &done.servers[0];
+    let security = &objects.0.accounts[&account.security_instance];
+    assert_eq!(security.credentials, credentials(MANAGEMENT, "device"));
+    let connector = AccountConnector::new(security).unwrap();
+    let mut config = default_client_config();
+    config.server_instance = account.server_instance;
+    let parameters = Register::new("device", 86_400);
+    let (client, driver) = Client::with_config(connector, parameters, objects, config).unwrap();
+    tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    let event = timeout(SOON, registered.recv()).await.unwrap().unwrap();
+    assert!(matches!(event, ServerEvent::Registered { .. }), "{event:?}");
+    assert!(server.by_endpoint("device").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_device_gets_only_the_configuration_of_its_identity() {
+    let (address, mut events) = serve(anywhere(), EndpointIsIdentity).await;
+    let mut objects = objects(address, credentials(BOOTSTRAP, "device"));
+    let before = objects.0.clone();
+    let result = bootstrap(&mut objects, BootstrapRequest::new("other")).await;
+    let refused = Failure::Refused(MessageClass::Response(ResponseType::BadRequest));
+    assert_eq!(result.unwrap_err(), BootstrapError::Failed(refused));
+    assert_eq!(objects.0, before);
+    assert!(events.is_empty());
+
+    // The name can be left out.
+    let done = bootstrap(&mut objects, nameless()).await.unwrap();
+    let given = &objects.0.accounts[&done.servers[0].security_instance];
+    assert_eq!(given.credentials, credentials(MANAGEMENT, "device"));
+    let started = events.recv().await.unwrap();
+    assert!(matches!(started, Event::Started { endpoint, .. } if endpoint == "device"));
+}
+
+#[tokio::test]
+async fn the_application_can_say_which_endpoint_an_identity_is() {
+    let names = |from: &DtlsPeer, _: &BootstrapRequest| match from.identity() {
+        b"serial-1" => Ok("other".to_owned()),
+        _ => Err(Refusal::Forbidden),
+    };
+    let (address, _events) = serve(anywhere(), names).await;
+    let mut known = objects(address, credentials(BOOTSTRAP, "serial-1"));
+    let done = bootstrap(&mut known, nameless()).await.unwrap();
+    let given = &known.0.accounts[&done.servers[0].security_instance];
+    assert_eq!(given.credentials, credentials(MANAGEMENT, "other"));
+
+    let mut unknown = objects(address, credentials(BOOTSTRAP, "device"));
+    let result = bootstrap(&mut unknown, BootstrapRequest::new("device")).await;
+    let refused = Failure::Refused(MessageClass::Response(ResponseType::Forbidden));
+    assert_eq!(result.unwrap_err(), BootstrapError::Failed(refused));
+}
+
+#[tokio::test]
+async fn a_device_that_starts_over_in_a_new_session_ends_the_one_before() {
+    let (address, mut events) = serve(anywhere(), EndpointIsIdentity).await;
+    let mut objects = objects(address, credentials(BOOTSTRAP, "device"));
+    // It asks, and is gone without a word: what it had is kept open.
+    let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
+    let mut gone = connector.connect().await.unwrap();
+    // A POST to /bs?ep=device.
+    let request = b"\x41\x02\x00\x01\x01\xb2bs\x49ep=device";
+    gone.send(request).await.unwrap();
+    let started = events.recv().await.unwrap();
+    let Event::Started {
+        address: before, ..
+    } = started
+    else {
+        panic!("{started:?}");
+    };
+
+    let done = bootstrap(&mut objects, BootstrapRequest::new("device"));
+    let done = done.await.unwrap();
+    tokio::spawn(done.answer.send());
+    let abandoned = events.recv().await.unwrap();
+    assert!(
+        matches!(&abandoned, Event::Abandoned { address, .. } if *address == before),
+        "{abandoned:?}"
+    );
+    let started = events.recv().await.unwrap();
+    assert!(
+        matches!(&started, Event::Started { address, .. } if *address != before),
+        "{started:?}"
+    );
+    let finished = events.recv().await.unwrap();
+    assert!(matches!(finished, Event::Finished { .. }), "{finished:?}");
+    drop(gone);
+}

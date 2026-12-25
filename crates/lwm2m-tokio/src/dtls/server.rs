@@ -33,7 +33,8 @@ pub struct DtlsConfig {
     /// session replaces the one before.
     ///
     /// Each takes about 9 kB, and up to 100 kB when someone forges the address of its client: 1 GB
-    /// for the default of 10,000. A client that has a key can make its own session take more.
+    /// for the default of 10,000. A client that has a key can make its own session take more, and so
+    /// can someone on the path who holds back what the client sends: about 240 kB.
     pub max_sessions: usize,
     /// How long a client may send nothing before its session ends. It should be longer than the
     /// lifetime of registrations: a client whose session has ended is not told if it sleeps, and

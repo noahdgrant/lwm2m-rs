@@ -37,6 +37,9 @@
 //! [`BootstrapServer`] is one. [`AccountConnector`] connects to a server that a device has an
 //! account of.
 //!
+//! What a bootstrap gives may be keys, so it should be over DTLS as well. The device then has a key
+//! for the bootstrap server from the start, and gets only the configuration of its own identity.
+//!
 //! # Security
 //!
 //! Over UDP alone anyone can read and forge everything. With the feature `dtls`, on by default,

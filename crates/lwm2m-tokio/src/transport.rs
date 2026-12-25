@@ -2,7 +2,7 @@
 
 use std::{fmt::Debug, future::Future, io};
 
-use lwm2m_server::Access;
+use lwm2m_server::{Access, bootstrap};
 
 /// Makes a client's connections to its server.
 pub trait Connector: Send + Sync + 'static {
@@ -49,10 +49,11 @@ pub trait ServerTransport: Send + 'static {
     /// [`lwm2m_server::Server`] says.
     type Peer: Clone + Debug + Ord + Send + Sync + 'static;
 
-    /// Decides who may register, unless the application does
-    /// ([`Server::new`](crate::Server::new)). Over a secure transport it ties the endpoint name
-    /// to the identity (LwM2M Transport 1.1, section 5.2.6).
-    type Access: Access<Self::Peer> + Default + Send + 'static;
+    /// Decides who may register and which endpoint asks to be bootstrapped, unless the application
+    /// does ([`Server::new`](crate::Server::new),
+    /// [`BootstrapServer::new`](crate::BootstrapServer::new)). Over a secure transport it ties the
+    /// endpoint name to the identity (LwM2M Transport 1.1, section 5.2.6).
+    type Access: Access<Self::Peer> + bootstrap::Access<Self::Peer> + Default + Send + 'static;
 
     /// Waits for the next datagram, puts it in `buffer`, and returns its length and where it came
     /// from.
