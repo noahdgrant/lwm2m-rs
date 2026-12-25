@@ -171,6 +171,16 @@ pub fn set(message: &mut Packet, option: CoapOption, number: u16) {
     message.set_option(option, [bytes].into());
 }
 
+/// Leaves only the first block of a large body, as a notification has it. The other side asks for
+/// the rest (RFC 7959, section 2.6).
+pub fn first_block(message: &mut Packet) {
+    if message.payload.len() > 1024 {
+        message.payload.truncate(1024);
+        // Number 0 of blocks of 1024 bytes, and more follow.
+        message.set_option(CoapOption::Block2, [vec![0x0E]].into());
+    }
+}
+
 /// A request that nothing in particular was meant with.
 pub fn any_request(rng: &mut Rng) -> Packet {
     let path = rng.path();

@@ -1,10 +1,14 @@
 //! Messages and block-wise transfers, with a peer that is the same and a network in between.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Duration,
+};
 
 use lwm2m_core::{
     blockwise::{Event, Params, Transfers},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
+    observe::{self, Action},
 };
 
 use crate::{
@@ -12,6 +16,7 @@ use crate::{
     case::{Case, memory},
     data::hex,
     link::{self, Link, Quality, any_request, params, transfers_limit},
+    rng::Rng,
 };
 
 pub const TARGET: Target = Target {
@@ -27,11 +32,40 @@ pub const TARGET: Target = Target {
         "failed",
         "timeouts",
         "floods",
+        "observed",
+        "notified",
+        "large notifications arrived",
+        "notifications lost",
+        "observations cancelled",
+        "observations resumed",
     ],
 };
 
 /// The most memory held when all is done: what is empty, but keeps its room.
 const LEFT: usize = 64 * 1024;
+
+/// The number of the first value of what is observed. The numbers begin again soon after.
+const FIRST: u32 = (1 << 24) - 3;
+/// After how long any number is newer (RFC 7641, section 3.4).
+const MAX_AGE: Duration = Duration::from_secs(128);
+
+/// What an end observes. Its path has the token, so there is one observation of it.
+struct Observing {
+    by: usize,
+    /// Which value is the newest that arrived.
+    newest: Option<u32>,
+}
+
+/// What an end notifies the other of.
+struct Watched {
+    end: usize,
+    /// The request that observes.
+    request: Packet,
+    /// Which value it has now.
+    value: u32,
+    /// The ID of the last notification.
+    id: Option<u16>,
+}
 
 /// A request that was sent and has not ended.
 struct Open {
@@ -53,6 +87,10 @@ struct Sim {
     open: HashMap<Vec<u8>, Open>,
     /// The requests that wait for an answer of the application, and at which end.
     asked: Vec<(usize, Packet)>,
+    observing: BTreeMap<Vec<u8>, Observing>,
+    watched: Vec<Watched>,
+    /// When what is observed with a token got each of its values.
+    changed: HashMap<Vec<u8>, Vec<Duration>>,
     started: usize,
 }
 
@@ -73,6 +111,9 @@ fn run(case: &mut Case) {
         tokens: 0,
         open: HashMap::new(),
         asked: Vec::new(),
+        observing: BTreeMap::new(),
+        watched: Vec::new(),
+        changed: HashMap::new(),
     };
     case.note(|| format!("{quality:?} {params:?}"));
     for _ in 0..steps {
@@ -96,9 +137,137 @@ impl Sim {
                 let due = self.ends.iter().filter_map(Transfers::poll_timeout).min();
                 self.now = link::pass(rng, self.now, due);
             }
+            9 => self.observe(case),
+            10 | 11 => self.notify(case),
+            12 if rng.percent(20) => self.end_observation(case),
             _ => self.deliver(case),
         }
         self.settle(case);
+    }
+
+    /// A token that no other request has. It is not near that of another, since the tokens for the
+    /// blocks of a notification are.
+    fn token(&mut self) -> Vec<u8> {
+        self.tokens = self.tokens.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.tokens.to_be_bytes().to_vec()
+    }
+
+    fn observe(&mut self, case: &mut Case) {
+        if self.observing.len() >= 4 {
+            return;
+        }
+        let by = case.rng.below(2);
+        let token = self.token();
+        let mut request = Packet::new();
+        request.header.code = MessageClass::Request(RequestType::Get);
+        request.set_token(token.clone());
+        request.add_option(CoapOption::UriPath, b"observed".to_vec());
+        request.add_option(CoapOption::UriPath, token.clone());
+        observe::set_action(&mut request, Action::Register);
+        if let Ok(id) = self.ends[by].send(request) {
+            case.note(|| format!("{by} observes with {id}"));
+            let open = Open {
+                by,
+                id,
+                request: Vec::new(),
+                responses: Vec::new(),
+            };
+            self.open.insert(token.clone(), open);
+            self.observing.insert(token, Observing { by, newest: None });
+        }
+    }
+
+    /// What is observed at an end has a new value.
+    fn notify(&mut self, case: &mut Case) {
+        if self.watched.is_empty() {
+            return;
+        }
+        let at = case.rng.below(self.watched.len());
+        let watched = &mut self.watched[at];
+        let token = watched.request.get_token();
+        watched.value += 1;
+        self.changed
+            .entry(token.to_vec())
+            .or_default()
+            .push(self.now);
+        let mut notification = value(token, watched.value);
+        notification.set_token(token.to_vec());
+        observe::set_sequence(&mut notification, FIRST + watched.value);
+        link::first_block(&mut notification);
+        if case.rng.percent(50) {
+            notification.header.set_type(MessageType::NonConfirmable);
+        }
+        let last = case.rng.percent(3);
+        if last {
+            notification.clear_option(CoapOption::Observe);
+        }
+        if let Ok(id) = self.ends[watched.end].send(notification) {
+            case.note(|| format!("{} notifies with {id}", watched.end));
+            watched.id = Some(id);
+        }
+        // By chance it goes on, which the other end has to take no notice of.
+        if last && case.rng.percent(50) {
+            self.watched.remove(at);
+        }
+    }
+
+    /// Ends an observation, or has it go on as if at another address.
+    fn end_observation(&mut self, case: &mut Case) {
+        let tokens: Vec<_> = self.observing.keys().cloned().collect();
+        if tokens.is_empty() {
+            return;
+        }
+        let token = case.rng.pick(&tokens);
+        let end = &mut self.ends[self.observing[&token].by];
+        case.note(|| format!("the observation {} ends", hex(&token)));
+        if case.rng.percent(50) {
+            let Some(taken) = end.take_observation(&token) else {
+                // The last value came in place of the response, and the rest of it is fetched.
+                assert!(self.open.contains_key(&token), "it is not observed");
+                return;
+            };
+            if taken.has_ended() {
+                self.observing.remove(&token);
+            }
+            end.resume(taken);
+            case.count("observations resumed");
+        } else {
+            end.cancel(&token);
+            self.observing.remove(&token);
+            case.count("observations cancelled");
+        }
+        // No event of the request follows.
+        self.open.remove(&token);
+    }
+
+    /// Checks a value of what is observed, when the network does not lie.
+    fn check_value(&mut self, case: &mut Case, response: &Packet, is_notification: bool) {
+        let token = response.get_token();
+        let (Some(sequence), Some(observing)) =
+            (observe::sequence(response), self.observing.get_mut(token))
+        else {
+            return;
+        };
+        let number = sequence.wrapping_sub(FIRST) % (1 << 24);
+        assert!(
+            response.payload == value(token, number).payload,
+            "value {number} is not as it was"
+        );
+        if is_notification
+            && let Some(newest) = observing.newest
+            && number <= newest
+        {
+            // Counted from when it was sent, which is before it came.
+            let sent = self.changed[token][newest as usize];
+            assert!(
+                self.now.saturating_sub(sent) > MAX_AGE,
+                "value {number} comes after {newest}"
+            );
+        }
+        observing.newest = Some(number);
+        if is_notification && response.payload.len() > 1024 {
+            case.count("large notifications arrived");
+        }
     }
 
     fn request(&mut self, case: &mut Case) {
@@ -116,8 +285,7 @@ impl Sim {
         if rng.percent(20) {
             request.header.set_type(MessageType::NonConfirmable);
         }
-        self.tokens += 1;
-        request.set_token(self.tokens.to_be_bytes().to_vec());
+        request.set_token(self.token());
         // A GET has no body, and the requests for the later blocks of its response repeat none.
         request.payload = match request.header.code {
             MessageClass::Request(RequestType::Get) => Vec::new(),
@@ -153,6 +321,9 @@ impl Sim {
             }
             _ => {
                 let (_, request) = self.asked.remove(at);
+                if self.answer_observed(end, &request) {
+                    return;
+                }
                 let mut response = Packet::new();
                 response.header.code = MessageClass::Response(ResponseType::Content);
                 response.payload = body(case, self.params[1 - end].max_body);
@@ -170,6 +341,57 @@ impl Sim {
         }
     }
 
+    /// Answers a request for what is observed, if it is one.
+    fn answer_observed(&mut self, end: usize, request: &Packet) -> bool {
+        let path = request.get_option(CoapOption::UriPath);
+        let mut path = path.into_iter().flatten();
+        let (Some(b"observed"), Some(name)) = (path.next().map(Vec::as_slice), path.next()) else {
+            return false;
+        };
+        let of = |watched: &Watched| watched.end == end && watched.request.get_token() == name;
+        let mut at = self.watched.iter().position(of);
+        let action = observe::action(request).filter(|_| request.get_token() == name);
+        match (action, at) {
+            (Some(Action::Register), None) => {
+                // It may have been observed before, when the request is an old one.
+                let changed = self.changed.entry(name.clone()).or_default();
+                if changed.is_empty() {
+                    changed.push(self.now);
+                }
+                let value = changed.len() as u32 - 1;
+                self.watched.push(Watched {
+                    end,
+                    request: request.clone(),
+                    value,
+                    id: None,
+                });
+                at = Some(self.watched.len() - 1);
+            }
+            (Some(Action::Deregister), Some(index)) => {
+                self.watched.remove(index);
+                at = None;
+            }
+            _ => {}
+        }
+        let response = match at {
+            Some(at) => {
+                let number = self.watched[at].value;
+                let mut response = value(name, number);
+                if action.is_some() {
+                    observe::set_sequence(&mut response, FIRST + number);
+                }
+                response
+            }
+            None => {
+                let mut response = Packet::new();
+                response.header.code = MessageClass::Response(ResponseType::NotFound);
+                response
+            }
+        };
+        let _ = self.ends[end].respond(request, response);
+        true
+    }
+
     fn deliver(&mut self, case: &mut Case) {
         if let Some((to, datagram)) = self.link.arrive(&mut case.rng) {
             case.note(|| format!("{to} receives {} at {:?}", hex(&datagram), self.now));
@@ -180,6 +402,9 @@ impl Sim {
     fn forget(&mut self, token: &[u8]) {
         if let Some(open) = self.open.remove(token) {
             self.ends[open.by].forget(token);
+        }
+        if let Some(observing) = self.observing.remove(token) {
+            self.ends[observing.by].forget(token);
         }
     }
 
@@ -211,7 +436,10 @@ impl Sim {
             .map(|params| params.max_body + params.max_request_body)
             .sum();
         let limit = self.params.iter().map(transfers_limit).sum::<usize>()
-            + 2 * bodies * (self.asked.len() + self.open.len())
+            + 2 * bodies * (self.asked.len() + self.open.len() + self.observing.len())
+            + 1024 * self.watched.len()
+            + 256 * self.changed.len()
+            + 32 * self.changed.values().map(Vec::len).sum::<usize>()
             + 128 * 1024;
         case.check_memory("memory", memory().saturating_sub(self.started), limit);
     }
@@ -242,6 +470,18 @@ impl Sim {
             Event::Response(response) => {
                 assert!(response.payload.len() <= self.params[end].max_body.max(Packet::MAX_SIZE));
                 let open = self.open.remove(response.get_token());
+                if self.observing.contains_key(response.get_token()) {
+                    if honest {
+                        assert!(open.is_some(), "one response for each request");
+                        self.check_value(case, &response, false);
+                    }
+                    if is_last(&response) {
+                        self.observing.remove(response.get_token());
+                    } else {
+                        case.count("observed");
+                    }
+                    return;
+                }
                 if honest {
                     let open = open.expect("one response for each request");
                     let is_content =
@@ -253,6 +493,29 @@ impl Sim {
                 }
                 if response.payload.len() > Packet::MAX_SIZE {
                     case.count("large responses arrived");
+                }
+                return;
+            }
+            Event::Notification(notification) => {
+                let token = notification.get_token();
+                assert!(self.observing.contains_key(token), "it is not observed");
+                assert!(
+                    notification.payload.len() <= self.params[end].max_body.max(Packet::MAX_SIZE)
+                );
+                case.count("notified");
+                if honest {
+                    self.check_value(case, &notification, true);
+                }
+                if is_last(&notification) {
+                    self.observing.remove(notification.get_token());
+                }
+                return;
+            }
+            Event::NotificationLost { token, last, .. } => {
+                assert!(self.observing.contains_key(&token), "it is not observed");
+                case.count("notifications lost");
+                if last {
+                    self.observing.remove(&token);
                 }
                 return;
             }
@@ -272,8 +535,14 @@ impl Sim {
             other => panic!("{other:?}"),
         };
         // It may also be the ID of a response, which has no other end.
-        self.open
-            .retain(|_, open| open.by != end || open.id != ended);
+        let is_it = |open: &Open| open.by == end && open.id == ended;
+        let tokens = self.open.iter().filter(|(_, open)| is_it(open));
+        for token in tokens.map(|(token, _)| token.clone()).collect::<Vec<_>>() {
+            self.forget(&token);
+        }
+        // The other end does not want it (RFC 7641, section 3.6), or is gone.
+        self.watched
+            .retain(|watched| watched.end != end || watched.id != Some(ended));
     }
 
     /// Whatever came before, a request over a network that works is answered, and in the end
@@ -282,9 +551,12 @@ impl Sim {
         case.note(|| "the network works from now on".to_owned());
         self.link.heal();
         self.asked.clear();
-        for token in self.open.keys().cloned().collect::<Vec<_>>() {
+        self.watched.clear();
+        let tokens = self.open.keys().chain(self.observing.keys());
+        for token in tokens.cloned().collect::<Vec<_>>() {
             self.forget(&token);
         }
+        self.changed.clear();
         // The first makes what is in flight fail, and the last ends all that was idle.
         for _ in 0..40 {
             self.now += Duration::from_secs(100);
@@ -338,6 +610,27 @@ impl Sim {
             assert!(answered, "a request has no answer when the network works");
         }
     }
+}
+
+/// Whether an observation ends with this response.
+fn is_last(response: &Packet) -> bool {
+    let succeeded = matches!(u8::from(response.header.code), 64..96);
+    !succeeded || observe::sequence(response).is_none()
+}
+
+/// What is observed with a token has this as its value of that number.
+fn value(token: &[u8], number: u32) -> Packet {
+    let seed = token.iter().fold(u64::from(number), |seed, byte| {
+        seed.wrapping_mul(257) + u64::from(*byte)
+    });
+    let mut rng = Rng::new(seed);
+    let length = rng.pick(&[0, 10, 1024, 1025, 3000]);
+    let mut response = Packet::new();
+    response.header.code = MessageClass::Response(ResponseType::Content);
+    response.add_option(CoapOption::ETag, number.to_be_bytes().to_vec());
+    response.payload = vec![0; length];
+    rng.fill(&mut response.payload);
+    response
 }
 
 /// A peer that begins as much as it can, and ends nothing.

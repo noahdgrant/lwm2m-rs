@@ -1,6 +1,9 @@
 //! A server, and devices at several addresses that send it anything.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use lwm2m_core::{
     blockwise::{self, Params, Transfers},
@@ -9,11 +12,14 @@ use lwm2m_core::{
     },
     data::DataFormat,
     discover,
+    links::ObjectId,
+    observe::{self, Action},
     path::Path,
     registration::{ProtocolVersion, Register},
 };
 use lwm2m_server::{
-    Config, Content, Event, RegistrationId, Request, RequestError, RequestId, Server,
+    Config, Content, Event, ObservationId, Observe, RegistrationId, Request, RequestError,
+    RequestId, Server,
 };
 
 use crate::{
@@ -47,6 +53,13 @@ pub const TARGET: Target = Target {
         "unreadable",
         "timed out",
         "other ends",
+        "observed",
+        "not observed",
+        "notified",
+        "unreadable notifications",
+        "observations ended",
+        "observations stopped",
+        "values sent",
         "timeouts",
     ],
 };
@@ -64,6 +77,10 @@ struct Device {
     asked: Vec<Packet>,
     /// The tokens of the requests it sent.
     sent: Vec<Vec<u8>>,
+    /// The requests that observe it, with the number and the message ID of the last notification.
+    watched: Vec<(Packet, u32, Option<u16>)>,
+    /// The last large value it notified of, and the path of that.
+    large: Option<(Vec<Vec<u8>>, Packet)>,
 }
 
 /// The most memory held when all is done: what is empty, but keeps its room.
@@ -78,6 +95,8 @@ struct Sim {
     tokens: u64,
     /// The requests of the server that have not ended.
     open: BTreeSet<RequestId>,
+    /// The observations that have not ended, and whether they have begun.
+    observed: BTreeMap<ObservationId, bool>,
     started: usize,
 }
 
@@ -90,6 +109,8 @@ fn run(case: &mut Case) {
     config.max_unregistered = rng.below(8);
     config.max_objects_size = rng.pick(&[100, 2048]);
     config.max_requests = 1 + rng.below(6);
+    config.max_observations = 1 + rng.below(4);
+    config.max_all_observations = 1 + rng.below(12);
     config.grace = Duration::from_secs(rng.pick(&[0, 93]));
     let mut server = Server::new(config, rng.source());
     server.set_model(value_type);
@@ -110,6 +131,7 @@ fn run(case: &mut Case) {
         now: link::start(rng),
         tokens: 0,
         open: BTreeSet::new(),
+        observed: BTreeMap::new(),
         started,
     };
     case.note(|| format!("{quality:?} {config:?}"));
@@ -126,6 +148,8 @@ impl Device {
             location: None,
             asked: Vec::new(),
             sent: Vec::new(),
+            watched: Vec::new(),
+            large: None,
         }
     }
 }
@@ -177,6 +201,18 @@ impl Sim {
                     case.count("cancelled");
                 }
             }
+            14 if rng.percent(50) => self.observe(case),
+            15 if rng.percent(15) => {
+                let observed: Vec<_> = self.observed.keys().copied().collect();
+                if !observed.is_empty() {
+                    let id = rng.pick(&observed);
+                    self.observed.remove(&id);
+                    self.server.stop_observing(id);
+                    case.count("observations stopped");
+                }
+            }
+            16 => self.notify(case),
+            17 if rng.percent(50) => self.send_values(case),
             _ => {
                 for _ in 0..4 {
                     self.deliver(case);
@@ -345,6 +381,110 @@ impl Sim {
         }
     }
 
+    fn observe(&mut self, case: &mut Case) {
+        let rng = &mut case.rng;
+        let registrations = self.registrations();
+        if registrations.is_empty() {
+            return;
+        }
+        let device = rng.pick(&registrations);
+        let mut what = Observe::new(rng.path());
+        if rng.percent(30) {
+            what = what.with_format(rng.pick(&FORMATS));
+        }
+        if rng.percent(20) {
+            what = what.with_timeout(rng.millis(30_000));
+        }
+        match self.server.observe(&device, &what, self.now) {
+            Ok(id) => {
+                case.note(|| format!("{id:?} of {device}: {what:?}"));
+                let known = self.observed.insert(id, false);
+                assert!(known.is_none(), "{id:?} is there twice");
+            }
+            Err(RequestError::AlreadyObserved(id)) => {
+                assert!(self.observed.contains_key(&id), "{id:?} has ended");
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// A device sends a new value of what is observed, mostly as it should.
+    fn notify(&mut self, case: &mut Case) {
+        let rng = &mut case.rng;
+        let is_watched = |device: &&mut Device| !device.watched.is_empty();
+        let mut devices: Vec<_> = self.devices.iter_mut().filter(is_watched).collect();
+        if devices.is_empty() {
+            return;
+        }
+        let device = devices.swap_remove(rng.below(devices.len()));
+        let at = rng.below(device.watched.len());
+        let (request, number, id) = &mut device.watched[at];
+        let mut notification = respond(rng, request);
+        notification.set_token(request.get_token().to_vec());
+        *number += 1;
+        if rng.percent(95) {
+            observe::set_sequence(&mut notification, *number);
+        }
+        if rng.percent(50) {
+            notification.header.set_type(MessageType::NonConfirmable);
+        }
+        if notification.payload.len() > 1024 {
+            let mut whole = notification.clone();
+            whole.clear_option(CoapOption::Observe);
+            device.large = Some((segments(request), whole));
+            link::first_block(&mut notification);
+        }
+        // It fails when too many wait, as if it were lost.
+        if let Ok(sent) = device.transfers.send(notification) {
+            *id = Some(sent);
+        }
+    }
+
+    /// A device sends values by itself.
+    fn send_values(&mut self, case: &mut Case) {
+        let rng = &mut case.rng;
+        let at = rng.below(DEVICES);
+        let registration = self.server.by_address(&at);
+        let instances = registration.map(|registration| {
+            let ids = registration.objects.objects.iter().map(|link| link.id);
+            let paths = ids.filter_map(|id| match id {
+                ObjectId::Instance(object, instance) => Some(Path::Instance(object, instance)),
+                ObjectId::Object(_) => None,
+            });
+            paths.collect::<Vec<_>>()
+        });
+        let instances = instances.unwrap_or_default();
+        let base = if instances.is_empty() || rng.percent(10) {
+            rng.path()
+        } else {
+            rng.pick(&instances)
+        };
+        let format = if rng.percent(95) {
+            rng.pick(&[DataFormat::SenmlJson, DataFormat::SenmlCbor])
+        } else {
+            rng.pick(&FORMATS)
+        };
+        let limit = rng.pick(&[1, 4, 40]);
+        let nodes = rng.nodes(base, limit);
+        let root = registration.and_then(|registration| registration.objects.alternate_path());
+        let Ok(payload) = format.encode(Path::Root, root, &nodes) else {
+            return;
+        };
+        let mut request = Packet::new();
+        request.header.code = MessageClass::Request(RequestType::Post);
+        request.add_option(CoapOption::UriPath, "dp".into());
+        set(
+            &mut request,
+            CoapOption::ContentFormat,
+            format.content_format(),
+        );
+        request.payload = payload;
+        if rng.percent(10) {
+            rng.mutate(&mut request.payload, &[]);
+        }
+        self.tell(at, request);
+    }
+
     /// A device answers a request, mostly as it should.
     fn answer(&mut self, case: &mut Case) {
         let rng = &mut case.rng;
@@ -358,7 +498,24 @@ impl Sim {
         if rng.percent(5) {
             return device.transfers.acknowledge(&request);
         }
-        let response = respond(rng, &request);
+        let mut response = match &device.large {
+            // Mostly the rest of a large notification is asked for.
+            Some((path, whole)) if *path == segments(&request) && rng.percent(80) => whole.clone(),
+            _ => respond(rng, &request),
+        };
+        match observe::action(&request) {
+            Some(Action::Register) if rng.percent(90) => {
+                observe::set_sequence(&mut response, 0);
+                device.watched.push((request.clone(), 0, None));
+                if device.watched.len() > 8 {
+                    device.watched.remove(0);
+                }
+            }
+            Some(Action::Deregister) => device
+                .watched
+                .retain(|(watched, ..)| watched.get_token() != request.get_token()),
+            _ => {}
+        }
         // It fails when the server takes no more, as if it were lost.
         let _ = device.transfers.respond(&request, response);
     }
@@ -382,6 +539,9 @@ impl Sim {
                         } else if response.header.code.to_string() == "4.04" {
                             device.location = None;
                         }
+                    }
+                    blockwise::Event::Rejected(id) | blockwise::Event::TimedOut(id) => {
+                        device.watched.retain(|(.., sent)| *sent != Some(id));
                     }
                     _ => {}
                 }
@@ -417,9 +577,12 @@ impl Sim {
             self.event(case, event);
         }
         assert!(self.server.registrations().len() <= self.config.max_registrations);
+        assert!(self.observed.len() <= self.config.max_all_observations);
         // The peers of the server, and the devices themselves.
         let peers = self.config.max_unregistered.max(1) + self.config.max_registrations + DEVICES;
-        let limit = peers * 40 * 1024 + 4 * transfers_limit(&self.config.transfers);
+        let observations = self.config.max_all_observations * self.config.transfers.max_body;
+        let limit =
+            peers * 40 * 1024 + 4 * transfers_limit(&self.config.transfers) + 2 * observations;
         case.check_memory("memory", memory().saturating_sub(self.started), limit);
     }
 
@@ -445,6 +608,37 @@ impl Sim {
                     Err(_) => "other ends",
                 }
             }
+            Event::Observed { id, result } => {
+                let begun = self.observed.get_mut(&id).expect("it has not ended");
+                assert!(!*begun, "{id:?} begins twice");
+                if result.is_ok() {
+                    *begun = true;
+                    "observed"
+                } else {
+                    self.observed.remove(&id);
+                    "not observed"
+                }
+            }
+            Event::Notified { id, result } => {
+                assert_eq!(
+                    self.observed.get(&id),
+                    Some(&true),
+                    "{id:?} is not observed"
+                );
+                match result {
+                    Ok(_) => "notified",
+                    Err(_) => "unreadable notifications",
+                }
+            }
+            Event::ObservationEnded { id, .. } => {
+                assert_eq!(
+                    self.observed.remove(&id),
+                    Some(true),
+                    "{id:?} is not observed"
+                );
+                "observations ended"
+            }
+            Event::Sent { .. } => "values sent",
             other => panic!("{other:?}"),
         };
         case.count(what);
@@ -460,6 +654,7 @@ impl Sim {
         }
         for device in &mut self.devices {
             device.asked.clear();
+            device.watched.clear();
         }
         for _ in 0..40 {
             self.now += Duration::from_secs(100);
@@ -467,6 +662,11 @@ impl Sim {
             self.link.heal();
         }
         assert!(self.open.is_empty(), "{:?} have not ended", self.open);
+        assert!(
+            self.observed.is_empty(),
+            "{:?} have not ended",
+            self.observed
+        );
         for id in self.registrations() {
             self.server.remove(&id, self.now);
         }
@@ -518,6 +718,40 @@ impl Sim {
             before + 1,
             "the answer does not arrive"
         );
+        self.finish_observed(case, &id);
+    }
+
+    /// The device is observed, and notifies.
+    fn finish_observed(&mut self, case: &mut Case, id: &RegistrationId) {
+        let what = Path::Resource(3, 0, 0).into();
+        let observed = self.server.observe(id, &what, self.now);
+        self.observed
+            .insert(observed.expect("there is room"), false);
+        self.exchange(case);
+        let request = self.devices[0].asked.pop();
+        let request = request.expect("the request does not arrive");
+        let before = case.counted("notified");
+        for number in 0..2 {
+            let mut response = Packet::new();
+            response.header.code = MessageClass::Response(ResponseType::Content);
+            set(&mut response, CoapOption::ContentFormat, 0);
+            observe::set_sequence(&mut response, number);
+            response.payload = "a device".into();
+            let transfers = &mut self.devices[0].transfers;
+            let sent = if number == 0 {
+                transfers.respond(&request, response)
+            } else {
+                response.set_token(request.get_token().to_vec());
+                transfers.send(response).map(Some)
+            };
+            sent.expect("there is room");
+            self.exchange(case);
+        }
+        assert_eq!(
+            case.counted("notified"),
+            before + 1,
+            "the notification does not arrive"
+        );
     }
 
     /// Passes datagrams until there are none.
@@ -530,6 +764,12 @@ impl Sim {
         }
         panic!("the messages do not end");
     }
+}
+
+/// The path of a request.
+fn segments(request: &Packet) -> Vec<Vec<u8>> {
+    let segments = request.get_option(CoapOption::UriPath);
+    segments.into_iter().flatten().cloned().collect()
 }
 
 /// What a device may answer.
