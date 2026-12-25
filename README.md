@@ -219,13 +219,13 @@ For a microcontroller there is an example for an [STM32 Nucleo board](https://gi
 | Block-wise transfers | Yes | Yes |
 | UDP over IPv4 and IPv6 | Yes | Yes |
 | DTLS 1.2 with pre-shared keys | Yes | Yes |
-| On a microcontroller with Embassy | Yes, over UDP without bootstrap | No |
+| On a microcontroller with Embassy | Yes, with bootstrap, over UDP | No |
 
 The client comes with the Security, Server and Device objects. You write the others, as in the example above. A device with several servers runs a client for each.
 
 ### What is not
 
-- DTLS and bootstrap in `lwm2m-embassy`. So there everything is sent in the clear.
+- DTLS in `lwm2m-embassy`. So there everything is sent in the clear, also the keys that a bootstrap server gives.
 - LwM2M 1.2. A client that registers as 1.2 is refused.
 - Observe-Composite. Our client answers one with the values, and does not observe them.
 - DTLS with raw public keys or certificates.
@@ -240,7 +240,7 @@ DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), with the cryptography
 - Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap. Observe is tested in both directions over UDP, with attributes, blocks and stored notifications from our client, and Send in both directions too, with a history and blocks from our client. Composite reads and writes are tested in both directions. Queue Mode is tested in both directions as well: our client says when it may sleep, does not hear Leshan's server then, and gets the request that waited once it wakes.
 - With unit tests of the protocol crates. They read no clock, so each test sets the time itself, and does not wait. Block-wise transfers also go over a simulated link that loses, repeats, delays and reorders datagrams.
 - With a simulation of a client that is observed, on each change the same 400 random courses of lost messages, new connections, blocks and changes. A model says what the server has to get.
-- `lwm2m-embassy` on a computer, against our server, with two network stacks of Embassy and a time that the test sets.
+- `lwm2m-embassy` on a computer, against our server and our bootstrap server, with two network stacks of Embassy and a time that the test sets.
 - With random input to the protocol crates, on each change the same: no payload, parameter or message may make them panic, stay behind their timers, or take more memory than their limits allow. That does not cover `lwm2m-embassy`, or `lwm2m-tokio` and its DTLS.
 
 It has not been run on a microcontroller. The protocol crates, `lwm2m-embassy` and its example are built for one, a Cortex-M4F, on each change.
@@ -253,7 +253,7 @@ It has not been run on a microcontroller. The protocol crates, `lwm2m-embassy` a
 | [`lwm2m-core`](https://docs.rs/lwm2m-core) | What client and server share: CoAP exchanges, paths, data formats | Yes |
 | [`lwm2m-client`](https://docs.rs/lwm2m-client) | The client: bootstrap, registration, the objects of a device, notifications and Send | Yes |
 | [`lwm2m-server`](https://docs.rs/lwm2m-server) | The server: the device registry, requests to devices and observations, and a bootstrap server | Yes |
-| [`lwm2m-embassy`](https://docs.rs/lwm2m-embassy) | Sockets and timers for the client on a microcontroller, on Embassy | Yes |
+| [`lwm2m-embassy`](https://docs.rs/lwm2m-embassy) | Sockets and timers for the client and its bootstrap on a microcontroller, on Embassy | Yes |
 | [`lwm2m-tokio`](https://docs.rs/lwm2m-tokio) | Sockets, DTLS and timers for both, on Tokio | No |
 
 All crates are released together with one version, and take exactly that version of each other. They follow [Semantic Versioning](https://semver.org), except for the message layer of `lwm2m-core`, which [its documentation](https://docs.rs/lwm2m-core) names.

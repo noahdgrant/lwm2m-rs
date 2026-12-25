@@ -1,4 +1,4 @@
-use std::{fmt, io, sync::Arc, time::Duration};
+use std::{fmt, future::ready, io, sync::Arc, time::Duration};
 
 use lwm2m_client::{
     Objects,
@@ -40,6 +40,9 @@ pub enum BootstrapEvent {
     /// There is no connection to the bootstrap server: one could not be made, or the one there was
     /// has failed.
     Disconnected(Arc<io::Error>),
+    /// The application did not store the changes, with this error: see
+    /// [`Bootstrap::run_with_store`]. The attempt has failed.
+    NotStored(Arc<io::Error>),
 }
 
 /// Why a [`Bootstrap`] ended with nothing.
@@ -152,6 +155,9 @@ impl<C: Connector> Bootstrap<C> {
     ///
     /// Dropping the future ends it. The objects have then nothing of what the server wrote.
     ///
+    /// Once it returns they have all of it, before the application has stored that. A device that
+    /// may fail to store it should use [`run_with_store`](Self::run_with_store).
+    ///
     /// # Panics
     ///
     /// When the operating system has no randomness.
@@ -159,10 +165,53 @@ impl<C: Connector> Bootstrap<C> {
         &self,
         objects: &mut O,
     ) -> Result<Bootstrapped<C::Connection>, BootstrapError> {
-        let Ok(mut machine) = machine(&self.parameters, self.config.clone()) else {
-            // `with_config` checked them.
-            return Err(BootstrapError::NoAccount);
-        };
+        let machine = machine(&self.parameters, self.config.clone());
+        let store = |_: &O, _: &Changes, _: Option<Duration>| ready(Ok(()));
+        // `with_config` checked the parameters.
+        let machine = machine.map_err(|_| BootstrapError::NoAccount)?;
+        self.drive(machine, objects, store).await
+    }
+
+    /// Does what [`run`](Self::run) does, but has the objects change only once `store` has kept what
+    /// the device needs after a restart. When it fails, they stay as they are, with the account of
+    /// the bootstrap server, and that attempt has failed: it is made again as [`Config::retry`]
+    /// says.
+    ///
+    /// `store` gets the objects as they were, what changes, and for how long the account of the
+    /// bootstrap server may be kept ([`Bootstrapped::account_timeout`]). To store the objects whole,
+    /// [apply](Changes::apply) the changes to a copy. The future it returns cannot borrow them, so
+    /// that all of this can be spawned: take what it needs before. It may be dropped half-way, so have it store
+    /// all or nothing. The bootstrap server asks again meanwhile, after pauses that double: when it
+    /// takes more than 2 seconds and the answer is then lost, the server may take the bootstrap as
+    /// failed.
+    ///
+    /// After it returns, [send](FinishAnswer::send) the answer. There is nothing left to store.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
+    pub async fn run_with_store<O: Objects, F>(
+        &self,
+        objects: &mut O,
+        store: impl FnMut(&O, &Changes, Option<Duration>) -> F,
+    ) -> Result<Bootstrapped<C::Connection>, BootstrapError>
+    where
+        F: Future<Output = io::Result<()>>,
+    {
+        let machine = machine(&self.parameters, self.config.clone());
+        let machine = machine.map_err(|_| BootstrapError::NoAccount)?;
+        self.drive(machine.store_first(), objects, store).await
+    }
+
+    async fn drive<O: Objects, F>(
+        &self,
+        mut machine: Machine,
+        objects: &mut O,
+        mut store: impl FnMut(&O, &Changes, Option<Duration>) -> F,
+    ) -> Result<Bootstrapped<C::Connection>, BootstrapError>
+    where
+        F: Future<Output = io::Result<()>>,
+    {
         let clock = self.clock;
         let mut link = Link::Down;
         let mut buffer = vec![0; MAX_DATAGRAM];
@@ -179,6 +228,13 @@ impl<C: Connector> Bootstrap<C> {
                         account_timeout,
                         ..
                     } => {
+                        if let Err(error) = store(objects, &changes, account_timeout).await {
+                            let event = BootstrapEvent::NotStored(Arc::new(error));
+                            let _ = self.events.send(event);
+                            machine.not_stored(clock.now());
+                            continue;
+                        }
+                        machine.stored(&changes, objects);
                         return Ok(Bootstrapped {
                             changes,
                             servers,

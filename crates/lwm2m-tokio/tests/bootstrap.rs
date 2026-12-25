@@ -11,7 +11,7 @@ use std::{
 };
 
 use lwm2m_client::{
-    bootstrap::{self, Failure},
+    bootstrap::{self, Changes, Failure},
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{
@@ -205,6 +205,56 @@ async fn the_last_answer_is_sent_again_when_it_is_lost() {
     let event = events.recv().await.unwrap();
     assert!(matches!(event, Event::Finished { .. }), "{event:?}");
     assert!(!lose.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn a_configuration_that_is_not_stored_is_asked_for_again() {
+    let provider = |_: &UdpPeer, _: &BootstrapRequest| Ok(configuration(anywhere()));
+    let (address, _events) = serve(provider).await;
+    let mut objects = objects(address);
+    let mut config = default_bootstrap_config();
+    config.retry.timer = Duration::from_millis(50);
+    let connector = connector(&objects);
+    let parameters = BootstrapRequest::new("device");
+    let bootstrap = Bootstrap::with_config(connector, parameters, config).unwrap();
+    let mut events = bootstrap.events();
+    // It can be spawned, and store something that is not there at once.
+    let run = tokio::spawn(async move {
+        let before = objects.0.clone();
+        let mut full = true;
+        let store = |held: &Objects, changes: &Changes, _: Option<Duration>| {
+            assert_eq!(held.0, before);
+            assert!(!changes.is_empty());
+            let full = std::mem::take(&mut full);
+            async move {
+                tokio::task::yield_now().await;
+                match full {
+                    true => Err(io::Error::other("the disk is full")),
+                    false => Ok(()),
+                }
+            }
+        };
+        let done = bootstrap.run_with_store(&mut objects, store).await.unwrap();
+        assert_eq!(bootstrap::servers(&mut objects), done.servers);
+        done.servers.len()
+    });
+    assert_eq!(run.await.unwrap(), 1);
+    let mut said = Vec::new();
+    while let Ok(event) = events.recv().await {
+        said.push(event);
+    }
+    let failed = said.iter().position(|event| {
+        let BootstrapEvent::Bootstrap(event) = event else {
+            return false;
+        };
+        let failure = Failure::NotStored;
+        matches!(event, bootstrap::Event::Failed { failure: why, .. } if *why == failure)
+    });
+    let error = said.get(failed.unwrap() - 1);
+    assert!(
+        matches!(error, Some(BootstrapEvent::NotStored(_))),
+        "{said:?}"
+    );
 }
 
 #[tokio::test]

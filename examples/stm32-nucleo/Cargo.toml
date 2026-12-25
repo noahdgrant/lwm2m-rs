@@ -13,6 +13,8 @@ publish = false
 default = ["client"]
 # Without it there is only the network, which shows what the client takes.
 client = ["dep:embassy-futures", "dep:embedded-alloc", "dep:lwm2m-client", "dep:lwm2m-core", "dep:lwm2m-embassy"]
+# The board gets its server from a bootstrap server.
+bootstrap = ["client"]
 
 [dependencies]
 cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }

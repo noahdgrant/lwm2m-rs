@@ -66,6 +66,8 @@ const ACCESS_CONTROL: Definition<'static> = Definition::new(
         Resource::read(1, ValueType::Integer).mandatory(),
         Resource::read_write(2, ValueType::Integer).multiple(),
         Resource::read_write(3, ValueType::Integer).mandatory(),
+        // Not in the specification: one that it may not be asked for.
+        Resource::execute(26241),
     ],
 )
 .multiple()
@@ -81,7 +83,7 @@ impl Object for AccessControl {
     }
 
     fn has(&self, instance: u16, resource: u16) -> bool {
-        self.0[&instance].contains_key(&resource)
+        resource == 26241 || self.0[&instance].contains_key(&resource)
     }
 
     fn read(
@@ -108,21 +110,31 @@ impl Object for AccessControl {
     }
 }
 
-/// A Device object whose UTC offset can be configured.
+/// A Device object whose UTC offset can be configured. It has more, which no server can read.
 #[derive(Default)]
 struct Clock {
     changes: Vec<Change>,
 }
 
-const CLOCK: Definition<'static> =
-    Definition::new(3, &[Resource::read_write(14, ValueType::String)]).configurable();
+const CLOCK: Definition<'static> = Definition::new(
+    3,
+    &[
+        Resource::execute(4),
+        Resource::read_write(14, ValueType::String),
+        Resource::write(30, ValueType::String),
+        Resource::write(31, ValueType::String).multiple(),
+        Resource::bootstrap(32, ValueType::Opaque),
+    ],
+)
+.configurable();
 
 impl Object for Clock {
     fn definition(&self) -> Definition<'_> {
         CLOCK
     }
 
-    fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+    fn read(&mut self, _: u16, id: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+        assert_eq!(id, 14, "no server can read this");
         Ok("+00:00".into())
     }
 
@@ -742,6 +754,286 @@ fn how_much_can_be_written_is_limited() {
     // It does not make room: what was written to the bootstrap account is still there.
     assert_eq!(setup.delete("/"), ResponseType::Deleted);
     assert_eq!(setup.write_in(tlv, "/1/3", &[]), too_large);
+}
+
+#[test]
+fn how_much_text_can_be_read_is_limited() {
+    let config = Config {
+        max_configuration_size: 600,
+        ..Config::default()
+    };
+    let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    let mut setup = Setup::with(config, account).accepted();
+    // JSON has each of these as six bytes.
+    for (count, expected) in [
+        (100, ResponseType::Content),
+        (101, ResponseType::InternalServerError),
+    ] {
+        let binding = Path::Resource(1, 0, 7);
+        let text = Node::new(binding, "\u{1}".repeat(count).into());
+        let written = setup.write("/1/0/7", &[text]);
+        assert_eq!(written, ResponseType::Changed);
+        let read = setup.get("/1/0", DataFormat::SenmlJson.content_format());
+        assert_eq!(code(&read), expected);
+    }
+}
+
+#[test]
+fn a_new_bootstrap_account_that_is_taken_back_leaves_the_one_there_was() {
+    let mut setup = Setup::started();
+    let mut own = security(2, 0);
+    own[1] = Node::new(Path::Resource(0, 2, 1), true.into());
+    assert_eq!(setup.write("/0/2", &own), ResponseType::Changed);
+    setup.refused_as(Inconsistency::NoServer);
+    assert_eq!(setup.delete("/0/2"), ResponseType::Deleted);
+    setup.write_server(1, 101);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    assert!(setup.security.accounts[&0].is_bootstrap);
+}
+
+#[test]
+fn how_many_values_can_be_read_is_limited() {
+    let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    let config = Config {
+        max_values: 7,
+        ..Config::default()
+    };
+    let mut setup = Setup::with(config, account);
+    // From earlier bootstraps. Each has four values.
+    for id in 1..=2 {
+        let account = ServerInstance::new(id, 600);
+        setup.server.accounts.insert(id, account);
+    }
+    let mut setup = setup.accepted();
+    for format in [
+        DataFormat::Tlv,
+        DataFormat::SenmlCbor,
+        DataFormat::SenmlJson,
+    ] {
+        let format = format.content_format();
+        assert_eq!(code(&setup.get("/1/1", format)), ResponseType::Content);
+        let all = setup.get("/1", format);
+        assert_eq!(code(&all), ResponseType::InternalServerError);
+    }
+}
+
+#[test]
+fn how_long_a_discover_is_is_limited() {
+    let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    let all = Setup::with(Config::default(), account.clone())
+        .accepted()
+        .discover("/");
+    for (limit, expected) in [
+        (all.len(), ResponseType::Content),
+        (all.len() - 1, ResponseType::InternalServerError),
+    ] {
+        let config = Config {
+            max_configuration_size: limit,
+            ..Config::default()
+        };
+        let mut setup = Setup::with(config, account.clone()).accepted();
+        assert_eq!(code(&setup.get("/", 40)), expected);
+    }
+}
+
+/// What the accounts that `write_server` writes are counted as, in both objects.
+fn server_size() -> usize {
+    let security = 128 + 7 * 32 + URI.len() + "me".len() + "SECRET".len();
+    security + 128 + 4 * 32 + "U".len()
+}
+
+#[test]
+fn how_much_is_held_until_a_bootstrap_is_done_is_limited() {
+    let config = Config {
+        max_stored_size: server_size(),
+        ..Config::default()
+    };
+    let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    let mut setup = Setup::with(config, account).accepted();
+    setup.write_server(1, 101);
+    // The same again takes the place of the first.
+    setup.write_server(1, 101);
+    let too_large = ResponseType::RequestEntityTooLarge;
+    assert_eq!(setup.write("/1/2", &[]), too_large);
+    let one_more = Node::new(Path::Resource(1, 1, 2), 1.into());
+    assert_eq!(setup.write("/1/1/2", &[one_more]), too_large);
+    assert_eq!(setup.delete("/1/1"), ResponseType::Deleted);
+    assert_eq!(setup.write("/1/2", &server(2, 1)), ResponseType::Changed);
+    // One that is too large by itself.
+    let nodes: Vec<_> = (3..8).flat_map(|id| server(id, 1)).collect();
+    assert_eq!(setup.write("/1", &nodes), too_large);
+}
+
+#[test]
+fn how_much_is_left_by_one_bootstrap_after_another_is_limited() {
+    let bootstrap = 128 + 6 * 32 + BOOTSTRAP_URI.len();
+    let all = bootstrap + server_size();
+    for (limit, fits) in [(all, true), (all - 1, false)] {
+        let config = Config {
+            max_stored_size: limit,
+            ..Config::default()
+        };
+        let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+        let mut setup = Setup::with(config, account).accepted();
+        setup.write_server(1, 101);
+        if !fits {
+            setup.refused_as(Inconsistency::TooLarge);
+            assert_eq!(setup.security.accounts.len(), 1);
+            continue;
+        }
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        assert!(matches!(setup.event(), Event::Finished { .. }));
+
+        // The next one adds to it, unless it takes the place of what is there. The key from before
+        // counts as well, and so does a number.
+        let mut setup = setup.accepted();
+        let period = Node::new(Path::Resource(1, 1, 2), 1.into());
+        assert_eq!(setup.write("/1/1/2", &[period]), ResponseType::Changed);
+        setup.refused_as(Inconsistency::TooLarge);
+        assert_eq!(setup.delete("/1/1"), ResponseType::Deleted);
+        assert_eq!(setup.write("/1/1", &server(1, 101)), ResponseType::Changed);
+        setup.write_server(2, 102);
+        setup.refused_as(Inconsistency::TooLarge);
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        assert_eq!(setup.security.accounts.len(), 2);
+    }
+}
+
+#[test]
+fn an_object_is_only_asked_for_what_a_server_can_read() {
+    let mut setup = Setup::new();
+    setup.clock = Some(Clock::default());
+    let mut setup = setup.accepted();
+    setup.write_server(1, 101);
+    let offset = Node::new(Path::Resource(3, 0, 14), "+01:00".into());
+    assert_eq!(setup.write("/3/0/14", &[offset]), ResponseType::Changed);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+}
+
+#[test]
+fn access_rights_from_before_are_read_and_counted() {
+    let rights = Contents::from_iter([(101, 1), (102, 2)]);
+    let values = Values::from([(0, 3303.into()), (2, rights), (3, 101.into())]);
+    let bootstrap = 128 + 6 * 32 + BOOTSTRAP_URI.len();
+    let all = bootstrap + server_size() + 128 + 2 * 32 + 128 + 2 * 32;
+    for (limit, expected) in [
+        (all, ResponseType::Changed),
+        (all - 1, ResponseType::NotAcceptable),
+    ] {
+        let config = Config {
+            max_stored_size: limit,
+            ..Config::default()
+        };
+        let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+        let mut setup = Setup::with(config, account);
+        setup.access = Some(AccessControl(BTreeMap::from([(5, values.clone())])));
+        let mut setup = setup.accepted();
+        // It also has a resource that can only be executed, which is left out.
+        let read = setup.get("/2", DataFormat::SenmlCbor.content_format());
+        assert_eq!(code(&read), ResponseType::Content);
+        setup.write_server(1, 101);
+        assert_eq!(setup.finish(), expected);
+    }
+}
+
+#[test]
+fn no_one_gets_the_secret_key_from_the_security_object() {
+    let account = SecurityAccount::server(
+        1,
+        URI,
+        Credentials::PreSharedKey {
+            identity: b"me".to_vec(),
+            key: b"SECRET".to_vec(),
+        },
+    );
+    let mut security = Security::new(account);
+    for server in [1, 101, 65534] {
+        let read = security.read(0, 5, &mut Request::new(server, None));
+        assert_eq!(read, Err(Error::Unauthorized));
+    }
+    // A bootstrap counts how long it is.
+    let read = security.read(0, 5, &mut Request::new(BOOTSTRAP_SERVER, None));
+    assert_eq!(read, Ok(Value::Opaque(vec![0; 6]).into()));
+}
+
+#[test]
+fn objects_change_once_the_changes_are_stored() {
+    let mut setup = Setup::new();
+    setup.bootstrap = setup.bootstrap.store_first();
+    let mut setup = setup.accepted();
+    setup.write_server(1, 101);
+    let mut finish = request(RequestType::Post, "/bs");
+    finish.header.message_id = 9;
+    setup.receive(&finish);
+    let Event::Finished {
+        changes, servers, ..
+    } = setup.event()
+    else {
+        panic!("it is not done");
+    };
+    assert_eq!(servers.len(), 1);
+    // Neither the server's patience nor the time matters.
+    setup.receive(&finish);
+    setup.at(START + Duration::from_secs(3600));
+    assert_eq!(setup.bootstrap.poll_timeout(), None);
+    assert_eq!(setup.bootstrap.poll_transmit(setup.now), None);
+    assert_eq!(setup.security.accounts.len(), 1);
+    assert!(setup.bootstrap.is_active());
+
+    setup.call(|bootstrap, objects, _| bootstrap.stored(&changes, objects));
+    assert_eq!(code(&setup.sent()), ResponseType::Changed);
+    assert_eq!(setup.security.accounts.len(), 2);
+    assert_eq!(setup.server.accounts.len(), 1);
+    assert!(!setup.bootstrap.is_active());
+
+    // It says so once.
+    setup.security.accounts.remove(&1);
+    setup.call(|bootstrap, objects, _| bootstrap.stored(&changes, objects));
+    assert_eq!(setup.security.accounts.len(), 1);
+}
+
+#[test]
+fn a_bootstrap_whose_changes_are_not_stored_has_failed() {
+    let mut setup = Setup::new();
+    setup.bootstrap = setup.bootstrap.store_first();
+    let not_stored = |setup: &mut Setup| {
+        setup.write_server(1, 101);
+        // Another account of the bootstrap server, in place of that from the factory.
+        let mut own = security(2, 0);
+        own[1] = Node::new(Path::Resource(0, 2, 1), true.into());
+        assert_eq!(setup.write("/0/2", &own), ResponseType::Changed);
+        let mut finish = request(RequestType::Post, "/bs");
+        setup.next_id += 1;
+        finish.header.message_id = setup.next_id;
+        setup.receive(&finish);
+        assert!(matches!(setup.event(), Event::Finished { .. }));
+    };
+    let mut setup = setup.accepted();
+    let before = setup.security.clone();
+    not_stored(&mut setup);
+    let now = setup.now;
+    setup.bootstrap.not_stored(now);
+    let retry_at = now + Duration::from_secs(60);
+    let failed = |failure, retry_at| Event::Failed {
+        failure,
+        retry_at: Some(retry_at),
+    };
+    assert_eq!(setup.event(), failed(Failure::NotStored, retry_at));
+    assert_eq!(setup.bootstrap.poll_transmit(now), None);
+    assert_eq!(setup.security, before);
+    assert!(setup.server.accounts.is_empty());
+
+    // It asks again then, and waits longer after that. Storing ends with the connection as well.
+    setup.at(retry_at);
+    let request = setup.sent();
+    setup.receive(&reply(&request, ResponseType::Changed));
+    assert_eq!(setup.event(), Event::Started);
+    not_stored(&mut setup);
+    setup.bootstrap.reconnected(retry_at);
+    let next = retry_at + Duration::from_secs(120);
+    assert_eq!(setup.event(), failed(Failure::Disconnected, next));
+    assert_eq!(setup.security, before);
 }
 
 #[test]

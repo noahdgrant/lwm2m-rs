@@ -1,10 +1,14 @@
 //! An LwM2M client on an STM32 Nucleo-F429ZI, over its Ethernet port. The green LED is on while the
 //! board is registered, and the blue one is an IPSO Light Control (3311) for the server.
 //!
-//! It gets its address with DHCP. The server's is `LWM2M_SERVER` when this is built.
+//! It gets its address with DHCP. The server's is `LWM2M_SERVER` when this is built. With the feature
+//! `bootstrap` that is a bootstrap server, which gives the board the other.
 
 #![no_std]
 #![no_main]
+
+#[cfg(feature = "bootstrap")]
+extern crate alloc;
 
 use embassy_executor::Spawner;
 use embassy_net::StackResources;
@@ -116,7 +120,7 @@ async fn application(
 
 #[cfg(feature = "client")]
 mod client {
-    use core::{mem::MaybeUninit, net::Ipv4Addr, ptr::addr_of_mut};
+    use core::{cell::RefCell, mem::MaybeUninit, net::Ipv4Addr, ptr::addr_of_mut};
 
     use embassy_futures::join::join;
     use embassy_net::Stack;
@@ -137,8 +141,10 @@ mod client {
         Some(address) => address,
         None => "192.168.1.10",
     };
+    #[cfg(not(feature = "bootstrap"))]
     const PORT: u16 = 5683;
     /// In seconds.
+    #[cfg(not(feature = "bootstrap"))]
     const LIFETIME: u32 = 300;
 
     #[global_allocator]
@@ -181,7 +187,7 @@ mod client {
 
     pub async fn application(
         stack: Stack<'static>,
-        mut random: Rng<'static, RNG>,
+        random: Rng<'static, RNG>,
         mut registered: Output<'static>,
         light: Output<'static>,
     ) {
@@ -190,23 +196,104 @@ mod client {
         unsafe { HEAP.init(addr_of_mut!(MEMORY) as usize, HEAP_SIZE) }
 
         let server: Ipv4Addr = SERVER.parse().expect("LWM2M_SERVER is an IPv4 address");
-        let objects = (Server::new(1, LIFETIME), Device::default(), Light(light));
-        let client = Client::new(
-            Register::new(uid::uid_hex(), LIFETIME),
-            objects,
+        let random = RefCell::new(random);
+        let random = |bytes: &mut [u8]| random.borrow_mut().fill_bytes(bytes);
+        static BUFFERS: ConstStaticCell<Buffers> = ConstStaticCell::new(Buffers::new());
+        let buffers = BUFFERS.take();
+        let device = Device::default();
+        #[cfg(not(feature = "bootstrap"))]
+        let (server, lifetime, config, objects) = (
+            (server, PORT),
+            LIFETIME,
             default_client_config(),
-            move |bytes: &mut [u8]| random.fill_bytes(bytes),
-        )
-        .expect("the registration can be sent");
+            (Server::new(1, LIFETIME), device, Light(light)),
+        );
+        #[cfg(feature = "bootstrap")]
+        let (server, lifetime, config, objects) = {
+            let account = super::bootstrap::account(server);
+            let mut objects = (account, Server::default(), device, Light(light));
+            let (server, lifetime, server_instance) =
+                super::bootstrap::run(stack, server, &random, buffers, &mut objects).await;
+            let mut config = default_client_config();
+            config.server_instance = server_instance;
+            (server, lifetime, config, objects)
+        };
+
+        let parameters = Register::new(uid::uid_hex(), lifetime);
+        let client =
+            Client::new(parameters, objects, config, random).expect("the registration can be sent");
         client.register();
 
-        static BUFFERS: ConstStaticCell<Buffers> = ConstStaticCell::new(Buffers::new());
         let show = async {
             loop {
                 client.next_event().await;
                 registered.set_level(client.is_registered().into());
             }
         };
-        join(client.run(stack, (server, PORT), BUFFERS.take()), show).await;
+        join(client.run(stack, server, buffers), show).await;
+    }
+}
+
+#[cfg(feature = "bootstrap")]
+mod bootstrap {
+    use core::{convert::Infallible, net::Ipv4Addr};
+
+    use alloc::format;
+    use embassy_net::Stack;
+    use embassy_stm32::uid;
+    use embassy_time::Timer;
+    use lwm2m_client::{
+        Objects,
+        objects::{Credentials, Device, Security, SecurityAccount, Server},
+    };
+    use lwm2m_core::{bootstrap::BootstrapRequest, random::Random};
+    use lwm2m_embassy::{Bootstrap, Bootstrapped, Buffers, coap_server, default_bootstrap_config};
+
+    const PORT: u16 = 5783;
+
+    /// What the board has from the factory.
+    pub fn account(server: Ipv4Addr) -> Security {
+        let uri = format!("coap://{server}:{PORT}");
+        Security::new(SecurityAccount::bootstrap(uri, Credentials::None))
+    }
+
+    /// A product writes what changes to the flash here, all or nothing, and starts with it. This board
+    /// gets it again after each reset.
+    async fn store<O>(_done: &Bootstrapped, _objects: &O) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    /// Tries until there is a server that can be reached. Gives where that is, its lifetime, and its
+    /// instance of the Server object.
+    pub async fn run<L>(
+        stack: Stack<'static>,
+        server: Ipv4Addr,
+        random: impl Random,
+        buffers: &mut Buffers,
+        objects: &mut (Security, Server, Device, L),
+    ) -> ((Ipv4Addr, u16), u32, u16)
+    where
+        (Security, Server, Device, L): Objects,
+    {
+        let parameters = BootstrapRequest::new(uid::uid_hex());
+        let mut bootstrap = Bootstrap::new(parameters, default_bootstrap_config(), random)
+            .expect("the request can be sent");
+        loop {
+            // After one that failed, the next waits until it is time.
+            let run = bootstrap.run(stack, (server, PORT), buffers, objects, store);
+            let Ok(done) = run.await else { continue };
+            for server in done.servers {
+                let account = objects.0.accounts.get(&server.security_instance);
+                let address = account.and_then(coap_server);
+                // This board asks no name server.
+                let address = address.and_then(|(host, port)| Some((host.parse().ok()?, port)));
+                let instance = objects.1.accounts.get(&server.server_instance);
+                if let (Some(address), Some(instance)) = (address, instance) {
+                    return (address, instance.lifetime, server.server_instance);
+                }
+            }
+            // The bootstrap server has to be given another first.
+            Timer::after_secs(60).await;
+        }
     }
 }

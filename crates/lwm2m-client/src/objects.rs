@@ -14,7 +14,7 @@ use lwm2m_core::{
 };
 
 use crate::{
-    bootstrap::Change,
+    bootstrap::{BOOTSTRAP_SERVER, Change},
     later::Request,
     object::{CanWrite, Contents, Definition, Error, Object, Resource, Values},
 };
@@ -190,7 +190,8 @@ const SECURITY: Definition<'static> = Definition::new(
 )
 .with_version(Version(1, 1))
 .multiple()
-.configurable();
+.configurable()
+.counts_all();
 
 /// Does the changes to the accounts of an object. `values` gives what an account has, and `read` is
 /// the other way round. `None` when one cannot be, or there are too many.
@@ -260,18 +261,23 @@ impl Object for Security {
         })
     }
 
-    /// Only the client itself asks, and never for the secret key.
+    /// Only the client itself asks. Of the secret key it gets no more than how long it is, which a
+    /// bootstrap counts.
     fn read(
         &mut self,
         instance: u16,
         resource: u16,
-        _request: &mut Request<Contents>,
+        request: &mut Request<Contents>,
     ) -> Result<Contents, Error> {
-        if resource == 5 {
+        if resource == 5 && request.server() != BOOTSTRAP_SERVER {
             return Err(Error::Unauthorized);
         }
         let account = self.accounts.get(&instance).ok_or(Error::NotFound)?;
-        account.values().remove(&resource).ok_or(Error::NotFound)
+        let mut contents = account.values().remove(&resource).ok_or(Error::NotFound)?;
+        if let (5, Contents::Single(Value::Opaque(key))) = (resource, &mut contents) {
+            key.fill(0);
+        }
+        Ok(contents)
     }
 
     fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {

@@ -69,12 +69,13 @@ use lwm2m_core::{
 };
 
 pub use changes::{Change, Changes};
+pub(crate) use view::BOOTSTRAP_SERVER;
 
 use crate::{
     Retry,
     attempts::Attempts,
     bootstrap::{
-        session::{Answer, Session},
+        session::{Answer, Limits, Session},
         view::{HOLD_OFF, OSCORE, SECURITY, View, find},
     },
     client::{new_transfers, status},
@@ -83,6 +84,14 @@ use crate::{
 };
 
 const TOKEN_LENGTH: usize = 8;
+
+/// What an instance, or a resource that has instances, is counted as in
+/// [`Config::max_stored_size`]. The values of one are in a map, which takes some 200 bytes on a
+/// 32-bit device and has room for 11.
+const INSTANCE_SIZE: usize = 128;
+
+/// What a value is counted as, besides its text or bytes.
+const VALUE_SIZE: usize = 32;
 
 /// How a bootstrap goes. The default has the values the specifications give, where they do: start
 /// from it, and set the fields that differ.
@@ -98,16 +107,35 @@ pub struct Config {
     /// How much the bootstrap server may write in one session, in bytes: the payloads, and 64 for
     /// each instance in them, also when it is deleted again. A Bootstrap-Write past it is refused
     /// with 4.13. The default is 64 KiB.
+    ///
+    /// The answer to a Bootstrap-Discover is no longer than this either, and one to a
+    /// Bootstrap-Read has no more text and bytes, counted as they are in JSON: with more it is 5.00.
+    ///
+    /// Raise [`max_stored_size`](Self::max_stored_size) with it, which counts more for the same.
     pub max_configuration_size: usize,
     /// How many values the bootstrap server may write in one session, also those that are deleted
     /// again, and those of resources that the object does not have. A Bootstrap-Write past it is
-    /// refused with 4.13. The default is 10,000.
+    /// refused with 4.13. The default is 10,000. The answer to a Bootstrap-Read has no more than this
+    /// either: with more it is 5.00.
     ///
     /// It limits the memory that the session takes together with
     /// [`max_configuration_size`](Self::max_configuration_size), as a value can come in two
     /// bytes. For a heap of 64 KiB, 64 is a good limit, with a `max_configuration_size` of 2 KiB:
     /// the account of a server is some 20 values, and small when it has no certificates.
     pub max_values: usize,
+    /// How much the objects may hold once a bootstrap is done, about as it is in memory: 128 bytes
+    /// for each instance and for each resource that has instances, and 32 for each value with its
+    /// text or bytes. With more the configuration is refused as [`Inconsistency::TooLarge`]. The
+    /// default is 1 MiB.
+    ///
+    /// The other limits are for one session, and each can add to what is there. This one also counts
+    /// what the device had from before, of each object that a bootstrap server can write. It asks
+    /// an object of the application only for what a server can read. What that object holds beside
+    /// it, such as a key, is for its [`accepts`](crate::Object::accepts) to limit.
+    ///
+    /// What a session holds until it is done has the same limit, and a Bootstrap-Write past it is
+    /// refused with 4.13.
+    pub max_stored_size: usize,
 }
 
 impl Default for Config {
@@ -118,6 +146,7 @@ impl Default for Config {
             retry: Retry::default(),
             max_configuration_size: 64 * 1024,
             max_values: 10_000,
+            max_stored_size: 1024 * 1024,
         }
     }
 }
@@ -137,6 +166,9 @@ pub enum Event {
     /// A [`Client`](crate::Client) that is there from before has to look at the objects again
     /// ([`Client::objects_changed`](crate::Client::objects_changed)). If its server has no account
     /// any more, or another, it is of no use.
+    ///
+    /// After [`Bootstrap::store_first`] the objects are not that yet, and the server has no answer:
+    /// the application calls [`Bootstrap::stored`] or [`Bootstrap::not_stored`] for that.
     #[non_exhaustive]
     Finished {
         /// What changed, for the application to store. Store it before the next datagram is sent:
@@ -184,6 +216,8 @@ pub enum Failure {
     Unfinished,
     /// The connection to the bootstrap server ended.
     Disconnected,
+    /// The application did not store the changes: see [`Bootstrap::not_stored`].
+    NotStored,
     /// The Bootstrap-Request could not be sent.
     NotSent(SendError),
     /// The block-wise transfer of the Bootstrap-Request, or of the response, could not go on.
@@ -210,6 +244,8 @@ pub enum Inconsistency {
     /// This object does not take what is written to it: see
     /// [`Object::accepts`](crate::Object::accepts).
     Object(u16),
+    /// The objects would hold more than [`Config::max_stored_size`].
+    TooLarge,
 }
 
 /// The device has no account of a bootstrap server, or no Security object to have it in.
@@ -273,11 +309,7 @@ pub fn purge_account(objects: &mut dyn Objects) -> Option<Changes> {
     for (object, changes) in changes.objects() {
         find(objects, *object).filter(|object| object.accepts(changes))?;
     }
-    for (object, changes) in changes.objects() {
-        if let Some(object) = find(objects, *object) {
-            object.configure(changes.clone());
-        }
-    }
+    changes.apply(objects);
     Some(changes)
 }
 
@@ -290,6 +322,8 @@ enum State {
     Requesting(Pending),
     /// The bootstrap server configures the device. It has to go on until this time.
     Configuring(Session, Duration),
+    /// The application stores the changes. This is the Bootstrap-Finish, which has no answer yet.
+    Storing(Packet),
 }
 
 struct Pending {
@@ -334,6 +368,7 @@ pub struct Bootstrap<R> {
     /// The instance of the Security object that is about the bootstrap server.
     account: u16,
     events: VecDeque<Event>,
+    store_first: bool,
 }
 
 impl<R: Random> Bootstrap<R> {
@@ -354,7 +389,43 @@ impl<R: Random> Bootstrap<R> {
             attempts: Attempts::first(),
             account: 0,
             events: VecDeque::new(),
+            store_first: false,
         })
+    }
+
+    /// Has the objects change only once the changes are stored, so that a device that cannot store
+    /// them keeps what it has, with the account of the bootstrap server (LwM2M Core 1.1, section
+    /// 6.1.3.3).
+    ///
+    /// After [`Event::Finished`] the application stores its changes, and then calls
+    /// [`stored`](Self::stored) or [`not_stored`](Self::not_stored). Until then the bootstrap waits.
+    /// Without this the objects have the changes when there is that event, and the server's answer
+    /// is ready to be sent.
+    pub fn store_first(mut self) -> Self {
+        self.store_first = true;
+        self
+    }
+
+    /// Says that the changes of [`Event::Finished`] are stored. The objects get them, and the
+    /// bootstrap server its answer. It does nothing unless that is waited for: see
+    /// [`store_first`](Self::store_first).
+    pub fn stored(&mut self, changes: &Changes, objects: &mut dyn Objects) {
+        if let State::Storing(request) = &self.state {
+            changes.apply(objects);
+            let response = dispatch::response(ResponseType::Changed);
+            respond(&mut self.transfers, request, response);
+            self.state = State::Idle;
+        }
+    }
+
+    /// Says that the changes of [`Event::Finished`] could not be stored. The objects stay as they
+    /// are, and the bootstrap has failed ([`Failure::NotStored`]): it is tried again as
+    /// [`Config::retry`] says. The bootstrap server gets no answer. It does nothing unless that is
+    /// waited for: see [`store_first`](Self::store_first).
+    pub fn not_stored(&mut self, now: Duration) {
+        if let State::Storing(_) = self.state {
+            self.failed(Failure::NotStored, now);
+        }
     }
 
     /// Bootstraps, whatever was under way, and starts over the count of attempts.
@@ -386,7 +457,7 @@ impl<R: Random> Bootstrap<R> {
     /// A bootstrap that is under way fails, and is tried again as [`Config::retry`] says.
     pub fn disconnected(&mut self, now: Duration) {
         self.transfers = new_transfers(self.config.transfers, &mut self.random);
-        if matches!(self.state, State::Requesting(_) | State::Configuring(..)) {
+        if !matches!(self.state, State::Idle | State::Waiting(_)) {
             self.failed(Failure::Disconnected, now);
         }
     }
@@ -399,7 +470,9 @@ impl<R: Random> Bootstrap<R> {
         self.transfers = new_transfers(self.config.transfers, &mut self.random);
         match self.state {
             State::Requesting(_) => self.send_request(now),
-            State::Configuring(..) => self.failed(Failure::Disconnected, now),
+            State::Configuring(..) | State::Storing(_) => {
+                self.failed(Failure::Disconnected, now);
+            }
             State::Idle | State::Waiting(_) => {}
         }
     }
@@ -429,7 +502,7 @@ impl<R: Random> Bootstrap<R> {
     /// When to call [`handle_timeout`](Self::handle_timeout), if nothing happens before.
     pub fn poll_timeout(&self) -> Option<Duration> {
         let own = match &self.state {
-            State::Idle => None,
+            State::Idle | State::Storing(_) => None,
             State::Waiting(at) | State::Configuring(_, at) => Some(*at),
             State::Requesting(pending) => pending.respond_by,
         };
@@ -525,8 +598,11 @@ impl<R: Random> Bootstrap<R> {
                 self.account,
                 self.config.version,
                 self.parameters.preferred_format,
-                self.config.max_configuration_size,
-                self.config.max_values,
+                Limits {
+                    size: self.config.max_configuration_size,
+                    values: self.config.max_values,
+                    stored: self.config.max_stored_size,
+                },
             );
             self.state = State::Configuring(session, self.unfinished_at(now));
             self.events.push_back(Event::Started);
@@ -552,6 +628,9 @@ impl<R: Random> Bootstrap<R> {
                 match session.handle(request, objects) {
                     Answer::Done(response) => response,
                     Answer::Finished(Ok(outcome)) => {
+                        if !self.store_first {
+                            outcome.changes.apply(objects);
+                        }
                         let timeout = outcome.account_timeout;
                         self.events.push_back(Event::Finished {
                             changes: outcome.changes,
@@ -559,6 +638,10 @@ impl<R: Random> Bootstrap<R> {
                             account_timeout: timeout
                                 .map(|seconds| Duration::from_secs(seconds.into())),
                         });
+                        if self.store_first {
+                            self.state = State::Storing(request.clone());
+                            return;
+                        }
                         self.state = State::Idle;
                         dispatch::response(ResponseType::Changed)
                     }
@@ -569,14 +652,18 @@ impl<R: Random> Bootstrap<R> {
                 }
             }
             // One that overtook the answer to the Bootstrap-Request is sent again.
-            State::Requesting(_) => return self.transfers.ignore(request),
+            State::Requesting(_) | State::Storing(_) => return self.transfers.ignore(request),
             State::Idle | State::Waiting(_) => dispatch::response(ResponseType::Unauthorized),
         };
-        // The others are a response that is not wanted any more, or too many that wait to be
-        // acknowledged. Then the server gets none, as if this one were lost.
-        if let Err(SendError::TooLarge) = self.transfers.respond(request, response) {
-            let failed = dispatch::response(ResponseType::InternalServerError);
-            let _ = self.transfers.respond(request, failed);
-        }
+        respond(&mut self.transfers, request, response);
+    }
+}
+
+fn respond(transfers: &mut Transfers, request: &Packet, response: Packet) {
+    // The others are a response that is not wanted any more, or too many that wait to be
+    // acknowledged. Then the server gets none, as if this one were lost.
+    if let Err(SendError::TooLarge) = transfers.respond(request, response) {
+        let failed = dispatch::response(ResponseType::InternalServerError);
+        let _ = transfers.respond(request, failed);
     }
 }

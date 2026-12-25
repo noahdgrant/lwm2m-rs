@@ -33,7 +33,7 @@ use crate::time::{instant, now};
 const EVENT_CAPACITY: usize = 16;
 
 /// How many datagrams the socket holds, each way.
-const DATAGRAMS: usize = 4;
+pub(crate) const DATAGRAMS: usize = 4;
 
 /// The specifications' values, except that the client never gives up on registering, and keeps
 /// less than [`Config::default`] does.
@@ -75,9 +75,9 @@ pub fn default_client_config() -> Config {
 /// A `static` is the place for them, such as in a `ConstStaticCell` of `static_cell`. That way they
 /// are never on the stack, and as they are all zeros they take no flash.
 pub struct Buffers<const N: usize = 1280> {
-    received: [[u8; N]; 2],
-    sent: [[u8; N]; 2],
-    datagram: [u8; N],
+    pub(crate) received: [[u8; N]; 2],
+    pub(crate) sent: [[u8; N]; 2],
+    pub(crate) datagram: [u8; N],
 }
 
 impl<const N: usize> Buffers<N> {
@@ -453,6 +453,14 @@ impl<O: Objects, R: Random> Client<O, R> {
         self.state().client.is_registered()
     }
 
+    /// Ends the client, and gives back its objects. The server is not told.
+    ///
+    /// It is for a [`Bootstrap`](crate::Bootstrap), which changes them. Make a client for each
+    /// server that there is then.
+    pub fn into_objects(self) -> O {
+        self.state.into_inner().objects
+    }
+
     /// Waits for what happens next. [`instant`] gives the times in it.
     ///
     /// 16 events wait for this. After that each new one takes the place of the oldest. Any number
@@ -521,7 +529,7 @@ impl<O: Objects, R: Random> Client<O, R> {
     }
 }
 
-async fn until(time: Option<Duration>) {
+pub(crate) async fn until(time: Option<Duration>) {
     match time {
         Some(time) => Timer::at(instant(time)).await,
         None => pending().await,
@@ -529,7 +537,7 @@ async fn until(time: Option<Duration>) {
 }
 
 /// The address the device reaches the server from, if the network is up.
-fn own_address(stack: &Stack<'_>, server: &IpEndpoint) -> Option<IpAddress> {
+pub(crate) fn own_address(stack: &Stack<'_>, server: &IpEndpoint) -> Option<IpAddress> {
     if !stack.is_link_up() {
         return None;
     }
@@ -551,7 +559,11 @@ fn own_address(stack: &Stack<'_>, server: &IpEndpoint) -> Option<IpAddress> {
 }
 
 /// Waits until [`own_address`] is not this one.
-async fn until_changed(stack: &Stack<'_>, server: &IpEndpoint, address: Option<IpAddress>) {
+pub(crate) async fn until_changed(
+    stack: &Stack<'_>,
+    server: &IpEndpoint,
+    address: Option<IpAddress>,
+) {
     poll_fn(|cx| {
         if own_address(stack, server) != address {
             return Poll::Ready(());

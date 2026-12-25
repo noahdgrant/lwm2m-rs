@@ -38,7 +38,7 @@
 //!
 //! [`Bootstrap`] asks a bootstrap server for the servers to register with, and
 //! [`BootstrapServer`] is one. [`AccountConnector`] connects to a server that a device has an
-//! account of.
+//! account of. [`Bootstrap::run_with_store`] is for a device that may fail to store what it is given.
 //!
 //! What a bootstrap gives may be keys, so it should be over DTLS as well. The device then has a key
 //! for the bootstrap server from the start, and gets only the configuration of its own identity.
