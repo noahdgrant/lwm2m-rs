@@ -5,6 +5,7 @@
 mod bootstrap;
 mod dtls;
 mod json_1_0;
+mod notifications;
 mod observation;
 mod ours;
 mod queue_mode;

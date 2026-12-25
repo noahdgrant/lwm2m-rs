@@ -8,15 +8,15 @@ use lwm2m_client::{
 };
 use lwm2m_core::{
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
-    data::ValueType,
+    data::{Node, ValueType},
     observe,
     path::Path,
     registration::{Register, Update},
 };
 use lwm2m_server::{Config, Event};
 use lwm2m_tokio::{
-    Client, ClientDriver, ClientError, ClientEvent, Closed, Server, UdpConnector, UdpPeer,
-    UdpServer, default_client_config,
+    Client, ClientDriver, ClientError, ClientEvent, Closed, Notification, Server, UdpConnector,
+    UdpPeer, UdpServer, default_client_config,
 };
 use tokio::{
     net::UdpSocket,
@@ -487,6 +487,43 @@ async fn the_server_is_notified_of_what_it_observes() {
         |event| matches!(event, Said::Notified { path, .. } if *path == battery),
     )
     .await;
+}
+
+#[tokio::test]
+async fn our_server_observes_our_client() {
+    let (server, mut server_events, address) = serve("127.0.0.1:0").await;
+    let (client, mut events) = start(address, "device").await;
+    registered(&mut events).await;
+    assert!(matches!(
+        server_events.recv().await.unwrap(),
+        Event::Registered { .. }
+    ));
+    let manufacturer = Path::Resource(3, 0, 0);
+    let named = |name: &str| vec![Node::new(manufacturer, name.into())];
+    for path in [manufacturer, Path::Instance(3, 0)] {
+        let set = async |name: &str| {
+            let name = Some(name.to_owned());
+            (client.with_objects(move |(_, device, _)| device.manufacturer = name))
+                .await
+                .unwrap();
+            client.values_changed(manufacturer).await.unwrap();
+        };
+        set("Example").await;
+        let (first, mut notifications) = server.observe("device", path).await.unwrap();
+        assert!(first.contains(&named("Example")[0]));
+        wait_for(&mut events, |event| *event == Said::Observed(path)).await;
+
+        // The second takes several blocks.
+        for name in ["short", &"long".repeat(1000), "short again"] {
+            set(name).await;
+            match notifications.next().await {
+                Some(Notification::Values(nodes)) => assert!(nodes.contains(&named(name)[0])),
+                other => panic!("{other:?}"),
+            }
+        }
+        drop(notifications);
+        wait_for(&mut events, |event| *event == Said::ObservationEnded(path)).await;
+    }
 }
 
 #[tokio::test]

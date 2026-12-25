@@ -2681,7 +2681,7 @@ mod tests {
         observer
     }
 
-    fn notification(length: usize, sequence: u32) -> Packet {
+    fn to_send(length: usize, sequence: u32) -> Packet {
         let mut packet = response(ResponseType::Content, body(length));
         observe::set_sequence(&mut packet, sequence);
         packet
@@ -2695,7 +2695,7 @@ mod tests {
         let observer = observed(&mut server, &early);
         assert_eq!(observer.token(), b"icon");
 
-        let id = server.notify(&observer, notification(150, 5)).unwrap();
+        let id = server.notify(&observer, to_send(150, 5)).unwrap();
         let first = only(&mut server);
         assert_eq!(show(&first), "2.05 2:0/1/64");
         assert_eq!(first.header.message_id, id);
@@ -2727,7 +2727,7 @@ mod tests {
         let get = request(RequestType::Get, "a", vec![]);
         let observer = observed(&mut server, &get);
         for (length, is_kept) in [(100, true), (150, true), (64, false)] {
-            let mut large = notification(length, 1);
+            let mut large = to_send(length, 1);
             large.header.set_type(MessageType::NonConfirmable);
             server.notify(&observer, large).unwrap();
             let sent = only(&mut server);
@@ -2737,7 +2737,7 @@ mod tests {
             assert!(server.kept.len() <= 1);
         }
         // A reset of one that is not confirmable is told too.
-        let id = server.notify(&observer, notification(1, 2)).unwrap();
+        let id = server.notify(&observer, to_send(1, 2)).unwrap();
         only(&mut server);
         receive(&mut server, &empty(MessageType::Reset, id));
         assert_eq!(events(&mut server), [Event::Rejected(id)]);
