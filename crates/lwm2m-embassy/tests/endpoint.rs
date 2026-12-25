@@ -232,6 +232,27 @@ fn a_device_stores_what_it_is_given_and_then_registers_with_all_its_servers() {
 }
 
 #[test]
+fn an_address_and_a_port_say_where_a_server_is() {
+    let mut world = world();
+    let endpoint = endpoint(with_accounts(objects(), &[(1, PORT)]));
+    let (device, stack) = (Rc::clone(&endpoint), world.device);
+    world.spawn(async move {
+        let mut buffers = EndpointBuffers::<SOCKETS>::new();
+        let store = |_: &_, _: &_, _| ready(Ok::<_, ()>(()));
+        // The types of the parameters come from `run`.
+        let run = device.run(
+            stack,
+            &mut buffers,
+            |objects, instance| (objects.0.accounts.get(&instance)).map(|_| (SERVER, PORT)),
+            store,
+        );
+        run.await
+    });
+    endpoint.start().unwrap();
+    world.until(1, |_| endpoint.is_registered(1));
+}
+
+#[test]
 fn changes_that_are_not_stored_are_not_made_and_the_next_attempt_waits() {
     let mut world = world();
     let provisioning = Provisioning::start(&mut world, || Ok(configuration()));

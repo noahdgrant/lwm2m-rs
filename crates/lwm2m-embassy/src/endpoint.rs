@@ -450,10 +450,11 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
     /// Runs the endpoint, over CoAP without security.
     ///
     /// `address` gives the address of the server in this instance of the Security object, such as
-    /// with [`coap_server`](crate::coap_server). It is asked for each new connection, so also after
-    /// a server has not answered. `None` when it is not known: a datagram for that server is then
-    /// lost, and it is asked again when that is sent once more. So for a name, have another task do
-    /// `Stack::dns_query`, and give `None` until it is done.
+    /// with [`coap_server`](crate::coap_server), as an [`IpEndpoint`] or what makes one. It is
+    /// asked for each new connection, so also after a server has not answered. `None` when it is
+    /// not known: a datagram for that server is then lost, and it is asked again when that is sent
+    /// once more. So for a name, have another task do `Stack::dns_query`, and give `None` until it
+    /// is done.
     ///
     /// Once a bootstrap server has said that it is done, `store` gets the objects as they were, what
     /// changes, and for how long the account of the bootstrap server may be kept. It has to store
@@ -492,16 +493,18 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
     ///
     /// When `stack` has no room for `S` more sockets. When `address` or `store` call a method of
     /// this endpoint. The future of `store` may.
-    pub async fn run<const N: usize, F, E>(
+    pub async fn run<const N: usize, A, F, E>(
         &self,
         stack: Stack<'_>,
         buffers: &mut EndpointBuffers<S, N>,
-        mut address: impl FnMut(&O, u16) -> Option<IpEndpoint>,
+        mut address: impl FnMut(&O, u16) -> Option<A>,
         mut store: impl FnMut(&O, &Changes, Option<Duration>) -> F,
     ) -> !
     where
+        A: Into<IpEndpoint>,
         F: Future<Output = Result<(), E>>,
     {
+        let mut address = |objects: &O, instance| address(objects, instance).map(Into::into);
         let EndpointBuffers {
             received,
             sent,
