@@ -49,7 +49,7 @@ fn text(path: Path, text: &str) -> Node {
 /// The one request that has ended, and how.
 fn ended(server: &mut TestServer) -> (RequestId, Result<Answer, RequestError>) {
     match events(server).pop() {
-        Some(Event::Answered { id, result }) => {
+        Some(Event::Answered { id, result, .. }) => {
             assert_eq!(server.poll_event(), None);
             (id, result)
         }
@@ -60,7 +60,7 @@ fn ended(server: &mut TestServer) -> (RequestId, Result<Answer, RequestError>) {
 /// The IDs and the errors of the requests that ended.
 fn errors(events: &[Event<Address>]) -> Vec<(RequestId, RequestError)> {
     let error = |event: &Event<Address>| match event {
-        Event::Answered { id, result } => Some((*id, result.clone().unwrap_err())),
+        Event::Answered { id, result, .. } => Some((*id, result.clone().unwrap_err())),
         _ => None,
     };
     events.iter().filter_map(error).collect()
@@ -476,13 +476,14 @@ fn a_refusal_gives_its_code_and_what_it_says() {
     refusal.payload = b"no such thing".to_vec();
     let (_, result) = run(&mut world, &Request::read(DEVICE), refusal);
     let error = result.unwrap_err();
-    assert_eq!(
-        error,
-        RequestError::Refused {
-            code: MessageClass::Response(ResponseType::NotFound),
-            diagnostic: "no such thing".into(),
-        }
-    );
+    let RequestError::Refused {
+        code, diagnostic, ..
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(*code, MessageClass::Response(ResponseType::NotFound));
+    assert_eq!(diagnostic, "no such thing");
     assert_eq!(
         error.to_string(),
         "the device refused with 4.04: no such thing"
@@ -531,7 +532,7 @@ fn an_answer_that_cannot_be_read_is_given_as_it_is() {
         (&execute, no_content, Unreadable::Code),
     ] {
         let (_, result) = run(&mut world, request, answer.clone());
-        let Err(RequestError::Unreadable { packet, reason }) = result else {
+        let Err(RequestError::Unreadable { packet, reason, .. }) = result else {
             panic!("{result:?}");
         };
         assert_eq!((packet.payload, reason), (answer.payload, expected));
@@ -934,7 +935,9 @@ fn large_values_are_read_and_written_in_blocks() {
     let ends: Vec<_> = events(server)
         .into_iter()
         .map(|event| match event {
-            Event::Answered { id, result: Ok(_) } => id,
+            Event::Answered {
+                id, result: Ok(_), ..
+            } => id,
             other => panic!("{other:?}"),
         })
         .collect();

@@ -226,21 +226,19 @@ pub fn any_request(rng: &mut Rng) -> Packet {
 
 /// Limits that are easy to reach, and the default ones for the rest.
 pub fn params(rng: &mut Rng) -> Params {
-    let mut params = Params {
-        block_size: rng.pick(&[
-            BlockSize::B16,
-            BlockSize::B64,
-            BlockSize::B128,
-            BlockSize::B512,
-            BlockSize::B1024,
-        ]),
-        negotiate_early: rng.percent(30),
-        max_body: rng.pick(&[2048, 8192]),
-        max_request_body: rng.pick(&[2048, 8192]),
-        max_transfers: 1 + rng.below(4),
-        idle_timeout: Duration::from_secs(rng.pick(&[10, 247])),
-        ..Params::default()
-    };
+    let mut params = Params::default();
+    params.block_size = rng.pick(&[
+        BlockSize::B16,
+        BlockSize::B64,
+        BlockSize::B128,
+        BlockSize::B512,
+        BlockSize::B1024,
+    ]);
+    params.negotiate_early = rng.percent(30);
+    params.max_body = rng.pick(&[2048, 8192]);
+    params.max_request_body = rng.pick(&[2048, 8192]);
+    params.max_transfers = 1 + rng.below(4);
+    params.idle_timeout = Duration::from_secs(rng.pick(&[10, 247]));
     params.exchange.nstart = 1 + rng.below(3);
     params.exchange.max_outstanding = rng.pick(&[4, 16]);
     params.exchange.max_remembered = rng.pick(&[8, 32]);

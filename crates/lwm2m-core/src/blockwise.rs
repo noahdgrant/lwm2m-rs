@@ -68,6 +68,7 @@ impl BlockSize {
 
 /// The limits and preferences of block-wise transfers with one peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Params {
     /// Those of the messages that carry the blocks.
     pub exchange: exchange::Params,
@@ -136,6 +137,7 @@ pub enum Event {
     /// [`sequence`](observe::sequence) number, it is the last and the observation has ended.
     Notification(Packet),
     /// A large notification of the observation with this token could not be had whole.
+    #[non_exhaustive]
     NotificationLost {
         /// The token of the request that observes.
         token: Vec<u8>,

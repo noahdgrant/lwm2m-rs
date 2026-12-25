@@ -1803,9 +1803,15 @@ fn the_numbers_of_a_server_object_may_be_unsigned() {
     assert_eq!(peer.execute("/1/0/4", ""), "2.04");
     let deregister = peer.sent().unwrap();
     peer.accept(&deregister, ResponseType::Deleted);
-    let until = NOW + Duration::from_secs(60);
-    let executed = Event::Executed(path("/1/0/4"));
-    assert_eq!(peer.events(), [executed, Event::Disabled { until }]);
+    assert_disabled(&peer.events(), NOW + Duration::from_secs(60));
+}
+
+/// The events of a Disable, after which the client registers again at `until`.
+fn assert_disabled(events: &[Event], until: Duration) {
+    let [Event::Executed(executed), Event::Disabled { until: at, .. }] = events else {
+        panic!("{events:?}");
+    };
+    assert_eq!((*executed, *at), (path("/1/0/4"), until));
 }
 
 #[test]
@@ -1862,8 +1868,7 @@ fn a_server_that_disables_itself_is_left_alone_for_that_long() {
         }
         let until = now + Duration::from_secs(600);
         if answered {
-            let executed = Event::Executed(path("/1/0/4"));
-            assert_eq!(peer.events(), [executed, Event::Disabled { until }]);
+            assert_disabled(&peer.events(), until);
         }
         assert!(!peer.client.is_registered());
         assert_eq!(peer.client.poll_timeout(), Some(until));

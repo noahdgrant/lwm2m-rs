@@ -463,6 +463,7 @@ pub enum RequestError {
     /// brought together. The device may have acted on the request.
     Transfer(Failure),
     /// The device refuses.
+    #[non_exhaustive]
     Refused {
         /// The status code, such as 4.04.
         code: MessageClass,
@@ -471,6 +472,7 @@ pub enum RequestError {
     },
     /// The device's answer is not one to the request, or cannot be read. The device may have acted
     /// on the request.
+    #[non_exhaustive]
     Unreadable {
         /// The response.
         packet: Packet,
@@ -543,6 +545,15 @@ impl fmt::Display for RequestError {
 }
 
 impl core::error::Error for RequestError {}
+
+impl RequestError {
+    /// For `lwm2m-tokio`: the error for content of another operation, which no answer has.
+    #[doc(hidden)]
+    pub fn not_asked_for(packet: Packet) -> Self {
+        let reason = Unreadable::Code;
+        Self::Unreadable { packet, reason }
+    }
+}
 
 /// Whether the code is 2.xx.
 pub(crate) fn succeeded(response: &Packet) -> bool {

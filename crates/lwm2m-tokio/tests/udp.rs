@@ -146,7 +146,7 @@ async fn registers_at(bind: &str, host: &str) {
 
     let event = server_events.recv().await.unwrap();
     let device = server.by_endpoint("device").await.unwrap().unwrap();
-    assert!(matches!(event, Event::Registered { id, replaced: None } if id == device.id));
+    assert!(matches!(event, Event::Registered { id, replaced: None, .. } if id == device.id));
     assert!(
         device
             .objects

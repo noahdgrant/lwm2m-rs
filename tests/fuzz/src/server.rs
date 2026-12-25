@@ -620,7 +620,7 @@ impl Sim {
             Event::Updated(_) => "updated",
             Event::Deregistered(_) => "deregistered",
             Event::Expired(_) => "expired",
-            Event::Answered { id, result } => {
+            Event::Answered { id, result, .. } => {
                 assert!(self.open.remove(&id).is_some(), "{id:?} ends twice");
                 match result {
                     Ok(answer) => match answer.content {
@@ -636,7 +636,7 @@ impl Sim {
                     Err(_) => "other ends",
                 }
             }
-            Event::Observed { id, result } => {
+            Event::Observed { id, result, .. } => {
                 let begun = self.observed.get_mut(&id).expect("it has not ended");
                 assert!(!*begun, "{id:?} begins twice");
                 if result.is_ok() {
@@ -647,7 +647,7 @@ impl Sim {
                     "not observed"
                 }
             }
-            Event::Notified { id, result } => {
+            Event::Notified { id, result, .. } => {
                 assert_eq!(
                     self.observed.get(&id),
                     Some(&true),

@@ -116,6 +116,7 @@ impl Connection for AccountConnection {
 /// The server of an account cannot be reached here: its URI is malformed or of another scheme, or
 /// the credentials are not for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UnsupportedAccount {
     /// The URI of the account.
     pub uri: String,

@@ -136,6 +136,7 @@ pub enum Event {
     /// A [`Client`](crate::Client) that is there from before has to look at the objects again
     /// ([`Client::objects_changed`](crate::Client::objects_changed)). If its server has no account
     /// any more, or another, it is of no use.
+    #[non_exhaustive]
     Finished {
         /// What changed, for the application to store. Store it before the next datagram is sent:
         /// that tells the bootstrap server that the device has it.
@@ -150,6 +151,7 @@ pub enum Event {
         account_timeout: Option<Duration>,
     },
     /// The bootstrap failed. The objects are as they were before it.
+    #[non_exhaustive]
     Failed {
         /// Why.
         failure: Failure,
@@ -207,6 +209,7 @@ pub enum Inconsistency {
 
 /// The device has no account of a bootstrap server, or no Security object to have it in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NoAccount;
 
 impl fmt::Display for NoAccount {

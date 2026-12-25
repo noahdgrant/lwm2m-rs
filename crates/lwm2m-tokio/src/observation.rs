@@ -32,6 +32,7 @@ pub enum Notification {
 ///
 /// Dropping it ends the observation, and the device is told.
 #[derive(Debug)]
+#[must_use = "dropping it ends the observation"]
 pub struct Notifications {
     received: broadcast::Receiver<Notification>,
     ended: bool,

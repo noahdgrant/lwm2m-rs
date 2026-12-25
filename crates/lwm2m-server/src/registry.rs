@@ -35,6 +35,7 @@ impl RegistrationId {
 
 /// The text is not a [`RegistrationId`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ParseRegistrationIdError;
 
 impl fmt::Display for ParseRegistrationIdError {

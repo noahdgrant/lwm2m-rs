@@ -250,7 +250,10 @@ fn an_attempt_without_a_network_is_made_again_when_there_is_one() {
     world.plug(false);
     world.client.register();
     let failed = world.until_event(100);
-    let Event::RegisterFailed { failure, retry_at } = failed else {
+    let Event::RegisterFailed {
+        failure, retry_at, ..
+    } = failed
+    else {
         panic!("{failed:?}");
     };
     assert_eq!(failure, Failure::TimedOut);

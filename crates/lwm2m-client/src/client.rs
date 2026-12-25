@@ -186,6 +186,7 @@ pub enum Event {
     /// The server accepted an Update.
     Updated,
     /// A Register failed.
+    #[non_exhaustive]
     RegisterFailed {
         /// Why.
         failure: Failure,
@@ -208,6 +209,7 @@ pub enum Event {
     /// Whoever runs the client has to close the connection to the server once what
     /// [`Client::poll_transmit`] still has is sent, which ends the De-register, and open a new one
     /// then (LwM2M Core 1.1, table E.2-2).
+    #[non_exhaustive]
     Disabled {
         /// When the client registers again.
         until: Duration,

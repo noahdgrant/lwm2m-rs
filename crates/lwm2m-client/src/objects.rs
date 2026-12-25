@@ -43,6 +43,7 @@ const MAX_URI: usize = 255;
 ///
 /// The `Debug` output does not have the secret keys.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Security {
     /// Each server, by its instance ID.
     pub accounts: BTreeMap<u16, SecurityAccount>,
@@ -303,6 +304,7 @@ impl Object for Security {
 /// [`deregister`](crate::Client::deregister), and [`register`](crate::Client::register) when the
 /// time is over.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Server {
     /// Each server, by its instance ID.
     pub accounts: BTreeMap<u16, Account>,

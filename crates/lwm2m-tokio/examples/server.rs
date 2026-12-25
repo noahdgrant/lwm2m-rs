@@ -87,7 +87,7 @@ where
             // Only of devices in Queue Mode.
             Ok(Event::FellAsleep(id)) => println!("{id} sleeps: requests wait"),
             Ok(Event::Awoke(id)) => println!("{id} is awake"),
-            Ok(Event::Sent { id, nodes }) => print(&id.to_string(), nodes),
+            Ok(Event::Sent { id, nodes, .. }) => print(&id.to_string(), nodes),
             Ok(Event::Deregistered(device)) => println!("{} deregistered", device.endpoint),
             Ok(Event::Expired(device)) => println!("{} expired", device.endpoint),
             Ok(_) => {}

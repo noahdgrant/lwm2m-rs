@@ -82,7 +82,9 @@ where
     tokio::spawn(server.run());
     loop {
         match events.recv().await {
-            Ok(Event::Finished { address, endpoint }) => {
+            Ok(Event::Finished {
+                address, endpoint, ..
+            }) => {
                 println!("{endpoint} at {address} is configured");
             }
             Ok(event) => println!("{event:?}"),

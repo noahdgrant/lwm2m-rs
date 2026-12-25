@@ -401,7 +401,7 @@ async fn dropping_the_notifications_stops_the_device() {
     again.abort();
     assert!(again.await.unwrap_err().is_cancelled());
     devices.stopped(&asked).await;
-    devices.observed(&server).await;
+    let _ = devices.observed(&server).await;
 }
 
 #[tokio::test(start_paused = true)]

@@ -10,14 +10,13 @@ use std::{
 
 use lwm2m_core::{
     attributes::AttributeChanges,
-    coap::Packet,
     data::{Node, ValueType},
     discover::Link,
     path::Path,
 };
 use lwm2m_server::{
     Access, Answer, Config, Content, Event, Observe, Registration, RegistrationId, Request,
-    RequestError, RequestId, Unreadable,
+    RequestError, RequestId,
 };
 use tokio::{
     sync::{Notify, broadcast, mpsc, oneshot},
@@ -110,17 +109,11 @@ impl From<RequestError> for ServerError {
     }
 }
 
-/// The error for content of another operation, which the server does not give.
-fn not_asked_for(packet: Packet) -> RequestError {
-    let reason = Unreadable::Code;
-    RequestError::Unreadable { packet, reason }
-}
-
 /// The values in the answer to a Read or an Observe.
 pub(crate) fn nodes_of(answer: Answer) -> Result<Vec<Node>, RequestError> {
     match answer.content {
         Content::Nodes(nodes) => Ok(nodes),
-        _ => Err(not_asked_for(answer.packet)),
+        _ => Err(RequestError::not_asked_for(answer.packet)),
     }
 }
 
@@ -357,7 +350,7 @@ impl<A: Clone + Ord> Server<A> {
         let answer = self.send(device, Request::discover(path)).await?;
         match answer.content {
             Content::Links(links) => Ok(links),
-            _ => Err(not_asked_for(answer.packet).into()),
+            _ => Err(RequestError::not_asked_for(answer.packet).into()),
         }
     }
 
@@ -469,14 +462,14 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
         loop {
             while let Some(event) = self.server.poll_event() {
                 match event {
-                    Event::Answered { id, result } => {
+                    Event::Answered { id, result, .. } => {
                         if let Some(reply) = self.waiting.remove(&id) {
                             let _ = reply.send(result);
                         }
                     }
-                    Event::Observed { id, result } => self.observers.first(id, result),
-                    Event::Notified { id, result } => self.observers.next(id, result),
-                    Event::ObservationEnded { id, reason } => self.observers.end(id, reason),
+                    Event::Observed { id, result, .. } => self.observers.first(id, result),
+                    Event::Notified { id, result, .. } => self.observers.next(id, result),
+                    Event::ObservationEnded { id, reason, .. } => self.observers.end(id, reason),
                     // It fails when nobody listens.
                     event => drop(self.events.send(event)),
                 }

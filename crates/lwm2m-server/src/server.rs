@@ -117,10 +117,8 @@ impl Default for Config {
     /// device in Queue Mode is awake
     /// ([`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait)).
     fn default() -> Self {
-        let transfers = blockwise::Params {
-            max_request_body: 16 * 1024,
-            ..blockwise::Params::default()
-        };
+        let mut transfers = blockwise::Params::default();
+        transfers.max_request_body = 16 * 1024;
         Self {
             transfers,
             grace: transfers.exchange.max_transmit_wait(),
@@ -151,6 +149,7 @@ impl Config {
 #[non_exhaustive]
 pub enum Event<A> {
     /// A client registered.
+    #[non_exhaustive]
     Registered {
         /// The new registration: [`Server::by_id`] has the rest.
         id: RegistrationId,
@@ -171,6 +170,7 @@ pub enum Event<A> {
     FellAsleep(RegistrationId),
     /// A request to a device has ended. Each that [`Server::send`] accepts ends once, unless
     /// [`Server::cancel`] is called for it.
+    #[non_exhaustive]
     Answered {
         /// Which request.
         id: RequestId,
@@ -179,6 +179,7 @@ pub enum Event<A> {
     },
     /// The request that makes an observation has ended. Each that [`Server::observe`] accepts ends
     /// once, unless [`Server::stop_observing`] is called for it.
+    #[non_exhaustive]
     Observed {
         /// Which observation.
         id: ObservationId,
@@ -189,6 +190,7 @@ pub enum Event<A> {
     /// them, but not each has to arrive: the newest counts. A large one that is still being
     /// received when the next comes is dropped with no event. So while large ones come faster than
     /// they can be received, there is none.
+    #[non_exhaustive]
     Notified {
         /// Which observation.
         id: ObservationId,
@@ -198,6 +200,7 @@ pub enum Event<A> {
     },
     /// An observation that [`Observed`](Self::Observed) gave values of has ended, and nothing more
     /// of it follows. It is not for one that [`Server::stop_observing`] ended.
+    #[non_exhaustive]
     ObservationEnded {
         /// Which observation.
         id: ObservationId,
@@ -208,6 +211,7 @@ pub enum Event<A> {
     ///
     /// Only its address says who it is. Without a transport that is secure, a client that gets the
     /// address of another is taken for the one that is registered there.
+    #[non_exhaustive]
     Sent {
         /// The registration of the client.
         id: RegistrationId,
@@ -797,6 +801,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                     token,
                     failure,
                     last,
+                    ..
                 } => {
                     if let Some((id, _)) = self.observations.by_token(&token) {
                         let error = failure.map_or(RequestError::TimedOut, RequestError::Transfer);

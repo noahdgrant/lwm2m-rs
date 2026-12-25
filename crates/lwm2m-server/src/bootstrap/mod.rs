@@ -119,13 +119,12 @@ impl Default for Config {
     /// 1,000 clients at a time and 1,000 other addresses, 2 minutes for each request, and answers
     /// and requests of at most 4 KiB, as clients send little.
     fn default() -> Self {
+        let mut transfers = blockwise::Params::default();
+        transfers.max_body = 4096;
+        transfers.max_request_body = 4096;
+        transfers.max_transfers = 1;
         Self {
-            transfers: blockwise::Params {
-                max_body: 4096,
-                max_request_body: 4096,
-                max_transfers: 1,
-                ..blockwise::Params::default()
-            },
+            transfers,
             max_sessions: 1_000,
             max_idle: 1_000,
             request_timeout: Duration::from_secs(120),
@@ -151,6 +150,7 @@ pub enum Step {
 #[non_exhaustive]
 pub enum Event<A> {
     /// A client asked for its configuration, and is sent it.
+    #[non_exhaustive]
     Started {
         /// Where the client is.
         address: A,
@@ -158,6 +158,7 @@ pub enum Event<A> {
         endpoint: String,
     },
     /// The client has its configuration, and found it consistent.
+    #[non_exhaustive]
     Finished {
         /// Where the client is.
         address: A,
@@ -167,6 +168,7 @@ pub enum Event<A> {
     /// The client did not take its configuration. No more is sent to it, and it asks again if it
     /// wants to. There was no [`Started`](Self::Started) when the configuration cannot be sent at
     /// all: the client was answered 5.00.
+    #[non_exhaustive]
     Failed {
         /// Where the client is.
         address: A,
@@ -181,6 +183,7 @@ pub enum Event<A> {
     /// A client asked for its configuration again before it had all of it, from this address or
     /// another, and no more of the former one is sent. It starts from the beginning, or a
     /// [`Failed`](Self::Failed) follows when the new one cannot be sent.
+    #[non_exhaustive]
     Abandoned {
         /// Where the client was.
         address: A,

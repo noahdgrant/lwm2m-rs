@@ -153,11 +153,9 @@ impl Sim {
     fn new(seed: u64, link: Link) -> Self {
         let mut rng = Rng::new(seed);
         let ends = [0, 1].map(|_| {
-            let mut params = Params {
-                block_size: rng.pick(&SIZES),
-                negotiate_early: rng.percent(30),
-                ..Params::default()
-            };
+            let mut params = Params::default();
+            params.block_size = rng.pick(&SIZES);
+            params.negotiate_early = rng.percent(30);
             params.exchange.max_remembered = link.remembered;
             Transfers::new(params, rng.below(1 << 32) as u32)
         });
@@ -554,12 +552,10 @@ fn no_message_causes_a_panic_or_a_body_over_the_limit() {
     let (mut largest_request, mut largest_response, mut largest_notification) = (0, 0, 0);
     for seed in 1..=seeds(40) {
         let mut rng = Rng::new(seed);
-        let params = Params {
-            max_body: 200,
-            max_request_body: 100,
-            block_size: rng.pick(&[BlockSize::B16, BlockSize::B64]),
-            ..Params::default()
-        };
+        let mut params = Params::default();
+        params.max_body = 200;
+        params.max_request_body = 100;
+        params.block_size = rng.pick(&[BlockSize::B16, BlockSize::B64]);
         let mut transfers = Transfers::new(params, rng.below(1 << 32) as u32);
         let mut now = Duration::from_secs(1);
         let mut sent = vec![];

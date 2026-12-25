@@ -126,9 +126,15 @@ async fn a_device_registers_with_the_key_it_is_given() {
         panic!("it did not start");
     };
     assert_eq!(address.identity(), b"device");
-    let endpoint = String::from("device");
-    let finished = Event::Finished { address, endpoint };
-    assert_eq!(events.recv().await.unwrap(), finished);
+    let Event::Finished {
+        address: from,
+        endpoint,
+        ..
+    } = events.recv().await.unwrap()
+    else {
+        panic!("it did not finish");
+    };
+    assert_eq!((from, &*endpoint), (address, "device"));
 
     let account = &done.servers[0];
     let security = &objects.0.accounts[&account.security_instance];

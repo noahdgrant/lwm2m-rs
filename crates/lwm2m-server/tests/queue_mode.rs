@@ -102,7 +102,7 @@ fn read(server: &mut TestServer, id: &RegistrationId, path: Path) -> RequestId {
 /// How the requests ended, in that order.
 fn ended(events: &[Event<Address>]) -> Vec<(RequestId, Option<RequestError>)> {
     let ended = events.iter().filter_map(|event| match event {
-        Event::Answered { id, result } => Some((*id, result.as_ref().err().cloned())),
+        Event::Answered { id, result, .. } => Some((*id, result.as_ref().err().cloned())),
         _ => None,
     });
     ended.collect()
@@ -454,11 +454,17 @@ fn a_device_that_stops_during_a_large_first_value_is_asleep() {
         server.handle_timeout(now);
     };
     assert_eq!(blocks, 5);
-    let failed = Event::Observed {
-        id: observation,
-        result: Err(RequestError::TimedOut),
+    let [
+        Event::Observed {
+            id: failed, result, ..
+        },
+        Event::FellAsleep(asleep),
+    ] = &lost[..]
+    else {
+        panic!("{lost:?}");
     };
-    assert_eq!(lost, [failed, Event::FellAsleep(id)]);
+    assert_eq!((*failed, *asleep), (observation, id));
+    assert_eq!(result, &Err(RequestError::TimedOut));
     // Before the time from the first block on is over, which can be all but used up by then.
     assert!(now < START + seconds(1) + AWAKE);
 
@@ -493,12 +499,12 @@ fn what_waits_goes_on_when_the_device_registers_again() {
     assert_ne!(new, old);
     let events = events(&mut server);
     // An observation is of a registration.
-    let Event::Observed { id, result } = &events[0] else {
+    let Event::Observed { id, result, .. } = &events[0] else {
         panic!("{events:?}");
     };
     assert_eq!(*id, observation);
     assert_eq!(*result, Err(RequestError::NotRegistered));
-    assert!(matches!(&events[1], Event::Registered { id, replaced: Some(_) } if *id == new));
+    assert!(matches!(&events[1], Event::Registered { id, replaced: Some(_), .. } if *id == new));
     let ended = ended(&events);
     assert_eq!(ended, [(first, None), (second, None)]);
 }
@@ -632,12 +638,11 @@ fn an_observation_is_made_when_the_device_wakes_and_ends_with_its_registration()
     ));
 
     server.remove(&id, MORNING);
-    let reason = ObservationEnd::NotRegistered;
-    let ended = Event::ObservationEnded {
-        id: observation,
-        reason,
+    let ended = events(&mut server);
+    let [Event::ObservationEnded { id, reason, .. }] = &ended[..] else {
+        panic!("{ended:?}");
     };
-    assert_eq!(events(&mut server), [ended]);
+    assert_eq!((*id, reason), (observation, &ObservationEnd::NotRegistered));
 }
 
 #[test]
