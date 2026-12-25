@@ -9,12 +9,11 @@ use lwm2m_core::{
     registration::{ProtocolVersion, Register},
 };
 use lwm2m_interop::{LeshanClient, LeshanServer, Network, soon};
-use lwm2m_server::{Config, Event, Registration};
-use lwm2m_tokio::{Client, Server, UdpConnector, UdpPeer, UdpServer};
+use lwm2m_server::Event;
+use lwm2m_tokio::{Client, UdpConnector};
 use serde_json::json;
-use tokio::sync::broadcast::Receiver;
 
-const NAME: &str = "my-device";
+use crate::ours::{NAME, next, our_server, registered};
 
 /// Two IPSO Temperatures.
 struct Temperatures;
@@ -170,32 +169,4 @@ async fn leshans_client_expires_when_it_is_killed() {
         other => panic!("{other:?}"),
     }
     assert_eq!(server.registrations().await.unwrap(), []);
-}
-
-/// Our server, which ends a registration as soon as its lifetime does.
-async fn our_server(host: &str) -> (Server, Receiver<Event<UdpPeer>>) {
-    let transport = UdpServer::bind(format!("{host}:5683")).await.unwrap();
-    let mut config = Config::default();
-    config.grace = Duration::ZERO;
-    let (server, driver) = Server::new(transport, config);
-    let events = server.events().unwrap();
-    tokio::spawn(driver.run());
-    (server, events)
-}
-
-async fn next(events: &mut Receiver<Event<UdpPeer>>) -> Event<UdpPeer> {
-    soon("an event of our server", events.recv()).await.unwrap()
-}
-
-/// Waits for a client to register.
-async fn registered(
-    server: &Server,
-    events: &mut Receiver<Event<UdpPeer>>,
-) -> Registration<UdpPeer> {
-    match next(events).await {
-        Event::Registered { id, replaced: None } => {
-            (server.by_id(id).await.unwrap()).expect("it is registered")
-        }
-        other => panic!("{other:?}"),
-    }
 }
