@@ -946,7 +946,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 token: request.get_token().to_vec(),
                 until: self.forget_at(now),
             };
-            self.move_observations(&id, &moved.from, from);
+            self.move_observations(&id, &moved.from, from, &RequestError::Moved);
             self.moves.insert(id, moved);
         }
         let mut registration = self.registry.remove(&id).ok_or(ResponseType::NotFound)?;
@@ -1111,8 +1111,15 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         Some(registration)
     }
 
-    /// Expects the notifications of a device from its new address.
-    fn move_observations(&mut self, device: &RegistrationId, from: &A, to: &A) {
+    /// Expects the notifications of a device from its new address, which may be the same. The rest
+    /// of one that comes in blocks is not asked for any more, which `error` is for.
+    fn move_observations(
+        &mut self,
+        device: &RegistrationId,
+        from: &A,
+        to: &A,
+        error: &RequestError,
+    ) {
         for id in self.observations.of(device) {
             // Those that have no first answer yet are not known to the device's address.
             if let Some(observation) = self.observations.get(id)
@@ -1121,7 +1128,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 && let Some(peer) = self.peers.get_mut(to)
             {
                 if moved.was_interrupted() {
-                    let result = Err(RequestError::Moved);
+                    let result = Err(error.clone());
                     self.events.push_back(Event::Notified { id, result });
                 }
                 peer.transfers.resume(moved);
@@ -1145,7 +1152,17 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             self.forgetting.remove(&(at, address.clone()));
         }
         if let Some(last) = last.filter(|last| *last != id) {
-            self.finish_all(&last, false, &RequestError::AddressTaken);
+            self.silence(&last, address);
+        }
+    }
+
+    /// Stops all that is under way to the device that had this address until now.
+    fn silence(&mut self, device: &RegistrationId, address: &A) {
+        let error = RequestError::AddressTaken;
+        self.finish_all(device, false, &error);
+        self.move_observations(device, address, address, &error);
+        if let Some(peer) = self.peers.get_mut(address) {
+            peer.transfers.forget_cancels();
         }
     }
 
@@ -1155,7 +1172,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             && let Some(current) = peer.current()
         {
             peer.superseded = peer.registrations.len();
-            self.finish_all(&current, false, &RequestError::AddressTaken);
+            self.silence(&current, address);
         }
     }
 
@@ -1164,6 +1181,9 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     fn detach(&mut self, address: &A, id: &RegistrationId, left: bool, now: Duration) {
         let forget_at = self.forget_at(now);
         if let Some(peer) = self.peers.get_mut(address) {
+            if peer.current() == Some(*id) {
+                peer.transfers.forget_cancels();
+            }
             peer.take(id, left);
             if peer.registrations.is_empty() && peer.forget_at.is_none() {
                 peer.forget_at = Some(forget_at);

@@ -454,6 +454,43 @@ fn an_observation_stays_when_another_gets_the_address_but_sends_nothing_there() 
     assert_eq!(server.poll_transmit(START), None);
 }
 
+#[test]
+fn nothing_of_an_observation_is_sent_to_another_that_gets_the_address() {
+    for stopped in [false, true] {
+        let (mut server, mut device, _, observation, request) = observed();
+        if stopped {
+            server.stop_observing(observation);
+            device.asked(&mut server, START);
+        } else {
+            let mut first = content(0, vec![b'1'; 1024]);
+            observe::set_sequence(&mut first, 2);
+            first.add_option(CoapOption::Block2, vec![0b1110]);
+            notify(&mut server, &mut device, &request, first, START);
+        }
+        // The request to stop, or for the rest, is sent until there is an answer.
+        let repeated = server.poll_timeout().unwrap();
+        server.handle_timeout(repeated);
+        assert!(server.poll_transmit(repeated).is_some());
+
+        let mut other = Device::new(1);
+        other.transfers = lwm2m_core::blockwise::Transfers::new(Default::default(), 0x7000_0000);
+        other.register(&mut server, "ep=other&lt=0&lwm2m=1.1", OBJECTS);
+        let events = events(&mut server);
+        if stopped {
+            assert!(matches!(events[..], [Event::Registered { .. }]));
+        } else {
+            let [Event::Notified { result, .. }, Event::Registered { .. }] = &events[..] else {
+                panic!("{events:?}");
+            };
+            assert_eq!(*result, Err(RequestError::AddressTaken));
+        }
+        while let Some(at) = server.poll_timeout() {
+            server.handle_timeout(at);
+            assert_eq!(server.poll_transmit(at), None);
+        }
+    }
+}
+
 /// Sends values, and gives the code of the answer.
 fn send(server: &mut TestServer, device: &mut Device, format: u16, payload: &[u8]) -> String {
     let mut packet = Packet::new();

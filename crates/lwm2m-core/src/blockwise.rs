@@ -821,6 +821,15 @@ impl Transfers {
         }
     }
 
+    /// Sends the requests that end observations no more, for when another peer may have the address.
+    /// A peer that did not get its one is told when it sends its next notification, which is
+    /// rejected.
+    pub fn forget_cancels(&mut self) {
+        for (_, request) in self.cancels.drain(..) {
+            self.exchanges.forget(request.get_token());
+        }
+    }
+
     /// Gives up on the request with this token: no more of it is sent, and a response to it is
     /// rejected. If it observes, the observation ends once the peer sends a notification and that
     /// is rejected.
