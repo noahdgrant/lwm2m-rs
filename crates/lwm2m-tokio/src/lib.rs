@@ -5,7 +5,11 @@
 //! and not a task that is already running, so that the application picks where it runs, sees when
 //! it ends, and can ask for the events before the first can happen.
 //!
+//! The driver of a client has the application's objects ([`lwm2m_client::Object`]) and answers the
+//! server from them. The application changes them through the handle.
+//!
 //! ```no_run
+//! use lwm2m_client::objects::{Device, Server};
 //! use lwm2m_core::registration::Register;
 //! use lwm2m_tokio::{Client, UdpConnector};
 //!
@@ -13,13 +17,16 @@
 //! let (client, driver) = Client::new(
 //!     UdpConnector::new("leshan.example.com:5683")?,
 //!     Register::new("my-device", 300),
-//!     "</1/0>,</3/0>".parse()?,
+//!     (Server::new(1, 300), Device::default()),
 //! )?;
 //! let mut events = client.events()?;
 //! tokio::spawn(driver.run());
 //!
 //! client.register().await?;
 //! println!("{:?}", events.recv().await?);
+//! client
+//!     .with_objects(|(_, device)| device.battery_level = Some(80))
+//!     .await?;
 //! # Ok(())
 //! # }
 //! ```

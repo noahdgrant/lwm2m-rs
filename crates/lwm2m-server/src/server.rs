@@ -904,7 +904,7 @@ mod tests {
     use super::*;
     use crate::ParseRegistrationIdError;
     use alloc::{borrow::ToOwned, vec};
-    use lwm2m_client::{Client, Event as ClientEvent};
+    use lwm2m_client::{Client, Event as ClientEvent, objects};
 
     /// An address: a host and a port.
     type Address = (&'static str, u16);
@@ -1035,22 +1035,23 @@ mod tests {
     #[test]
     fn a_client_stays_registered_until_it_deregisters() {
         let mut server = server();
+        let mut objects = (objects::Server::new(1, 300), objects::Device::default());
         let mut client = Client::new(
             Register::new("dev", 300),
-            OBJECTS.parse().unwrap(),
+            &mut objects,
             lwm2m_client::Config::default(),
             count,
         )
         .unwrap();
         // Runs both until neither has anything to send.
-        let mut run = |client: &mut Client<_>, now| {
+        let mut run = |client: &mut Client<_>, objects: &mut (_, _), now| {
             loop {
                 let up: Vec<_> = core::iter::from_fn(|| client.poll_transmit(now)).collect();
                 up.iter()
                     .for_each(|datagram| server.receive(HOME, datagram, now));
                 let down = sent(&mut server, now);
                 down.iter()
-                    .for_each(|(_, datagram)| client.receive(datagram, now));
+                    .for_each(|(_, datagram)| client.receive(datagram, objects, now));
                 if up.is_empty() && down.is_empty() {
                     let from_client: Vec<_> = core::iter::from_fn(|| client.poll_event()).collect();
                     return (from_client, events(&mut server));
@@ -1060,7 +1061,7 @@ mod tests {
 
         let mut now = START;
         client.register(now);
-        let (from_client, from_server) = run(&mut client, now);
+        let (from_client, from_server) = run(&mut client, &mut objects, now);
         assert_eq!(from_client, [ClientEvent::Registered]);
         let [Event::Registered { id, replaced: None }] = from_server[..] else {
             panic!("not registered");
@@ -1068,8 +1069,8 @@ mod tests {
 
         for _ in 0..10 {
             now = client.poll_timeout().unwrap();
-            client.handle_timeout(now);
-            let events = run(&mut client, now);
+            client.handle_timeout(&mut objects, now);
+            let events = run(&mut client, &mut objects, now);
             assert_eq!(
                 events,
                 (vec![ClientEvent::Updated], vec![Event::Updated(id)])
@@ -1077,17 +1078,22 @@ mod tests {
         }
         assert!(now > START + seconds(300) + Config::default().grace);
 
-        let more = format!("{OBJECTS},</5/0>");
-        client.set_objects(more.parse().unwrap(), now).unwrap();
-        assert_eq!(run(&mut client, now).1, [Event::Updated(id)]);
+        let account = objects::Account::new(2, 300);
+        objects.0.accounts.insert(1, account);
+        client.objects_changed(&mut objects, now);
+        assert_eq!(run(&mut client, &mut objects, now).1, [Event::Updated(id)]);
 
         client.deregister(now);
-        let (from_client, from_server) = run(&mut client, now);
+        let (from_client, from_server) = run(&mut client, &mut objects, now);
         assert_eq!(from_client, [ClientEvent::Deregistered]);
         let [Event::Deregistered(registration)] = &from_server[..] else {
             panic!("not deregistered");
         };
-        assert_eq!(registration.objects.to_string(), more);
+        let links = registration.objects.to_string();
+        assert!(
+            links.ends_with(",</1>;ver=1.1,</1/0>,</1/1>,</3>;ver=1.1,</3/0>"),
+            "{links}"
+        );
         assert_eq!(server.registrations().len(), 0);
     }
 

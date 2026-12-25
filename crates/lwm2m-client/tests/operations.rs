@@ -1,0 +1,2002 @@
+//! What a registered client answers to the requests of its server, message by message.
+
+use std::{collections::BTreeMap, time::Duration};
+
+use lwm2m_client::{
+    Answer, Client, Config, Contents, Definition, Error, Event, Object, Objects, Request, Resource,
+    Ticket, Values,
+    objects::{Device, Server},
+};
+use lwm2m_core::{
+    arguments::Arguments,
+    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
+    data::{DataFormat, Node, Value, ValueType},
+    links::Version,
+    path::Path,
+    registration::{ProtocolVersion, Register},
+};
+
+const NOW: Duration = Duration::from_secs(1000);
+
+const LINK: u16 = 40;
+const TEXT: u16 = 0;
+const OPAQUE: u16 = 42;
+const CBOR: u16 = 60;
+const JSON: u16 = 110;
+const SENML_CBOR: u16 = 112;
+const TLV: u16 = 11542;
+
+/// An object with a resource of each kind.
+#[derive(Default)]
+struct Light {
+    lights: BTreeMap<u16, Lamp>,
+    /// What was executed.
+    calls: Vec<String>,
+    /// Whether it answers later, and for what.
+    busy: bool,
+    reads: Vec<Ticket<Contents>>,
+    tickets: Vec<Ticket>,
+    /// How many instances there may be.
+    limit: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Lamp {
+    on: bool,
+    dimmer: Option<i64>,
+    colors: BTreeMap<u16, String>,
+    link: Option<(u16, u16)>,
+}
+
+impl Lamp {
+    fn write(&mut self, values: Values) -> Result<(), Error> {
+        for (resource, contents) in values {
+            match (resource, contents) {
+                (1, Contents::Single(Value::Boolean(on))) => self.on = on,
+                (2, Contents::Single(Value::Integer(dimmer @ 0..=100))) => {
+                    self.dimmer = Some(dimmer);
+                }
+                (3, Contents::Multiple(colors)) => {
+                    let text = |value| match value {
+                        Value::String(text) => text,
+                        value => unreachable!("{value:?}"),
+                    };
+                    self.colors = colors
+                        .into_iter()
+                        .map(|(id, color)| (id, text(color)))
+                        .collect();
+                }
+                (6, Contents::Single(Value::String(_))) => {}
+                (7, Contents::Single(Value::ObjectLink(object, instance))) => {
+                    self.link = Some((object, instance));
+                }
+                (2, _) => return Err(Error::BadRequest),
+                other => unreachable!("{other:?}"),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Light {
+    /// What to answer when it is done, now or later.
+    fn done(&mut self, request: &mut Request) -> Result<(), Error> {
+        if !self.busy {
+            return Ok(());
+        }
+        self.tickets.push(request.later()?);
+        Err(Error::Later)
+    }
+}
+
+const LIGHT: Definition<'static> = Definition::new(
+    3311,
+    &[
+        Resource::read_write(1, ValueType::Boolean).mandatory(),
+        Resource::read_write(2, ValueType::Integer),
+        Resource::read_write(3, ValueType::String).multiple(),
+        Resource::execute(4),
+        Resource::read(5, ValueType::Opaque),
+        Resource::write(6, ValueType::String),
+        Resource::read_write(7, ValueType::ObjectLink),
+        Resource::read(8, ValueType::Float),
+    ],
+)
+.with_version(Version(2, 1))
+.multiple();
+
+impl Object for Light {
+    fn definition(&self) -> Definition<'_> {
+        LIGHT
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        self.lights.keys().copied().collect()
+    }
+
+    fn has(&self, instance: u16, resource: u16) -> bool {
+        let light = &self.lights[&instance];
+        match resource {
+            2 => light.dimmer.is_some(),
+            3 => !light.colors.is_empty(),
+            7 => light.link.is_some(),
+            _ => true,
+        }
+    }
+
+    fn read(
+        &mut self,
+        instance: u16,
+        resource: u16,
+        request: &mut Request<Contents>,
+    ) -> Result<Contents, Error> {
+        if self.busy {
+            self.reads.push(request.later()?);
+            return Err(Error::Later);
+        }
+        let light = &self.lights[&instance];
+        Ok(match resource {
+            1 => light.on.into(),
+            2 => light.dimmer.ok_or(Error::NotFound)?.into(),
+            3 => light.colors.clone().into_iter().collect(),
+            5 => vec![0xca, 0xfe].into(),
+            7 => {
+                let (object, instance) = light.link.ok_or(Error::NotFound)?;
+                Value::ObjectLink(object, instance).into()
+            }
+            8 => 0.5.into(),
+            // What can only be written is not asked for.
+            _ => unreachable!("/{instance}/{resource}"),
+        })
+    }
+
+    // It can do no more than say yes later: what it is told to do is done at once.
+    fn write(&mut self, instance: u16, values: Values, request: &mut Request) -> Result<(), Error> {
+        let mut light = self.lights[&instance].clone();
+        light.write(values)?;
+        let done = self.done(request);
+        self.lights.insert(instance, light);
+        done
+    }
+
+    fn replace(
+        &mut self,
+        instance: u16,
+        values: Values,
+        request: &mut Request,
+    ) -> Result<(), Error> {
+        let mut light = Lamp::default();
+        light.write(values)?;
+        self.lights.insert(instance, light);
+        self.done(request)
+    }
+
+    fn execute(
+        &mut self,
+        instance: u16,
+        resource: u16,
+        arguments: &Arguments,
+        request: &mut Request,
+    ) -> Result<(), Error> {
+        let done = self.done(request);
+        if let Ok(()) | Err(Error::Later) = done {
+            self.calls
+                .push(format!("/{instance}/{resource}?{arguments}"));
+        }
+        done
+    }
+
+    fn create(
+        &mut self,
+        instances: BTreeMap<u16, Values>,
+        request: &mut Request,
+    ) -> Result<(), Error> {
+        if self.lights.len() + instances.len() > self.limit {
+            return Err(Error::Unavailable);
+        }
+        let mut new = BTreeMap::new();
+        for (instance, values) in instances {
+            let mut light = Lamp::default();
+            light.write(values)?;
+            new.insert(instance, light);
+        }
+        self.calls.push(format!("create {:?}", new.keys()));
+        let done = self.done(request);
+        if done.is_ok() {
+            self.lights.append(&mut new);
+        }
+        done
+    }
+
+    fn delete(&mut self, instance: u16, request: &mut Request) -> Result<(), Error> {
+        self.lights.remove(&instance);
+        self.done(request)
+    }
+}
+
+type AllObjects = (Server, Device, Light);
+
+fn objects() -> AllObjects {
+    let lamp = Lamp {
+        on: true,
+        dimmer: Some(30),
+        colors: BTreeMap::from([(0, "red".into()), (4, "blue".into())]),
+        link: None,
+    };
+    let light = Light {
+        lights: BTreeMap::from([(0, lamp), (2, Lamp::default())]),
+        limit: 4,
+        ..Light::default()
+    };
+    let mut device = Device::default();
+    device.manufacturer = Some("Example".into());
+    (Server::new(1, 300), device, light)
+}
+
+/// A registered client, seen from its server.
+struct Peer<O> {
+    client: Client<fn(&mut [u8])>,
+    objects: O,
+    message_id: u16,
+}
+
+/// Not random, but different each time.
+fn count(bytes: &mut [u8]) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+    bytes[..4].copy_from_slice(&next);
+}
+
+fn request(method: RequestType, uri: &str) -> Packet {
+    let mut request = Packet::new();
+    request.header.set_type(MessageType::Confirmable);
+    request.header.code = MessageClass::Request(method);
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+        request.add_option(CoapOption::UriPath, segment.into());
+    }
+    for query in query.split('&').filter(|query| !query.is_empty()) {
+        request.add_option(CoapOption::UriQuery, query.into());
+    }
+    request
+}
+
+fn number(option: u16) -> Vec<u8> {
+    let bytes = option.to_be_bytes();
+    bytes.into_iter().skip_while(|byte| *byte == 0).collect()
+}
+
+fn options(packet: &Packet, option: CoapOption) -> Vec<String> {
+    let values = packet.get_option(option).into_iter().flatten();
+    values
+        .map(|value| String::from_utf8(value.clone()).unwrap())
+        .collect()
+}
+
+/// The code, such as `4.04`.
+fn code(packet: &Packet) -> String {
+    packet.header.get_code()
+}
+
+fn text(packet: &Packet) -> &str {
+    std::str::from_utf8(&packet.payload).unwrap()
+}
+
+impl<O: Objects> Peer<O> {
+    fn new(objects: O) -> Self {
+        Self::with(objects, Register::new("dev", 300), Config::default())
+    }
+
+    fn with(mut objects: O, parameters: Register, config: Config) -> Self {
+        let count = count as fn(&mut [u8]);
+        let client = Client::new(parameters, &mut objects, config, count).unwrap();
+        let mut peer = Self {
+            client,
+            objects,
+            message_id: 0,
+        };
+        peer.client.register(NOW);
+        let register = peer.sent().unwrap();
+        peer.accept(&register, ResponseType::Created);
+        assert_eq!(peer.events(), [Event::Registered]);
+        peer
+    }
+
+    fn sent_at(&mut self, now: Duration) -> Option<Packet> {
+        let datagram = self.client.poll_transmit(now)?;
+        Some(Packet::from_bytes(&datagram).unwrap())
+    }
+
+    fn sent(&mut self) -> Option<Packet> {
+        self.sent_at(NOW)
+    }
+
+    fn events(&mut self) -> Vec<Event> {
+        std::iter::from_fn(|| self.client.poll_event()).collect()
+    }
+
+    /// Answers a request of the client.
+    fn accept(&mut self, request: &Packet, code: ResponseType) {
+        let mut response = Packet::new();
+        response.header.set_type(MessageType::Acknowledgement);
+        response.header.message_id = request.header.message_id;
+        response.header.code = MessageClass::Response(code);
+        response.set_token(request.get_token().to_vec());
+        if code == ResponseType::Created {
+            response.add_option(CoapOption::LocationPath, b"rd".to_vec());
+        }
+        let datagram = response.to_bytes().unwrap();
+        self.client.receive(&datagram, &mut self.objects, NOW);
+    }
+
+    fn give(&mut self, mut request: Packet) -> u16 {
+        self.message_id += 1;
+        request.header.message_id = self.message_id;
+        request.set_token(self.message_id.to_be_bytes().to_vec());
+        let datagram = request.to_bytes().unwrap();
+        self.client.receive(&datagram, &mut self.objects, NOW);
+        self.message_id
+    }
+
+    /// The answer to a request, in its acknowledgement.
+    fn ask(&mut self, request: Packet) -> Packet {
+        let id = self.give(request);
+        let response = self.sent().expect("an answer");
+        assert_eq!(response.header.get_type(), MessageType::Acknowledgement);
+        assert_eq!(response.header.message_id, id);
+        assert_eq!(response.get_token(), id.to_be_bytes());
+        response
+    }
+
+    fn get(&mut self, uri: &str) -> Packet {
+        self.ask(request(RequestType::Get, uri))
+    }
+
+    fn get_as(&mut self, uri: &str, accept: u16) -> Packet {
+        let mut get = request(RequestType::Get, uri);
+        get.add_option(CoapOption::Accept, number(accept));
+        self.ask(get)
+    }
+
+    fn discover(&mut self, uri: &str) -> String {
+        let response = self.get_as(uri, LINK);
+        assert_eq!(code(&response), "2.05", "{uri}");
+        assert_eq!(format(&response), Some(LINK));
+        text(&response).into()
+    }
+
+    fn send(&mut self, method: RequestType, uri: &str, format: u16, payload: &[u8]) -> Packet {
+        let mut send = request(method, uri);
+        send.add_option(CoapOption::ContentFormat, number(format));
+        send.payload = payload.to_vec();
+        self.ask(send)
+    }
+
+    fn put(&mut self, uri: &str, format: u16, payload: impl AsRef<[u8]>) -> String {
+        code(&self.send(RequestType::Put, uri, format, payload.as_ref()))
+    }
+
+    fn post(&mut self, uri: &str, format: u16, payload: impl AsRef<[u8]>) -> String {
+        code(&self.send(RequestType::Post, uri, format, payload.as_ref()))
+    }
+
+    fn write_attributes(&mut self, uri: &str) -> String {
+        code(&self.ask(request(RequestType::Put, uri)))
+    }
+
+    fn execute(&mut self, uri: &str, arguments: &str) -> String {
+        let mut execute = request(RequestType::Post, uri);
+        execute.payload = arguments.into();
+        code(&self.ask(execute))
+    }
+
+    /// Has the object answer a ticket.
+    fn answer<T: Answer>(&mut self, ticket: Ticket<T>, result: Result<T, Error>) {
+        self.client.answer(ticket, result, &mut self.objects, NOW);
+    }
+
+    /// A request that is acknowledged, and answered later. Returns its token.
+    fn begin(&mut self, request: Packet) -> Vec<u8> {
+        let id = self.give(request);
+        let acknowledgement = self.sent().expect("an acknowledgement");
+        assert_eq!(acknowledgement.header.code, MessageClass::Empty);
+        assert_eq!(acknowledgement.header.message_id, id);
+        id.to_be_bytes().into()
+    }
+
+    /// The answer that comes later to the request with this token.
+    fn later(&mut self, token: &[u8]) -> Packet {
+        let response = self.sent().expect("an answer");
+        assert_eq!(response.header.get_type(), MessageType::Confirmable);
+        assert_eq!(response.get_token(), token);
+        // There is one confirmable message at a time.
+        let mut acknowledgement = Packet::new();
+        let header = &mut acknowledgement.header;
+        header.set_type(MessageType::Acknowledgement);
+        header.code = MessageClass::Empty;
+        header.message_id = response.header.message_id;
+        let datagram = acknowledgement.to_bytes().unwrap();
+        self.client.receive(&datagram, &mut self.objects, NOW);
+        response
+    }
+
+    fn delete(&mut self, uri: &str) -> String {
+        code(&self.ask(request(RequestType::Delete, uri)))
+    }
+}
+
+fn format(packet: &Packet) -> Option<u16> {
+    let value = packet.get_first_option(CoapOption::ContentFormat)?;
+    Some(
+        value
+            .iter()
+            .fold(0, |number, byte| number << 8 | u16::from(*byte)),
+    )
+}
+
+fn path(text: &str) -> Path {
+    text.parse().unwrap()
+}
+
+fn node(at: &str, value: impl Into<Value>) -> Node {
+    Node::new(path(at), value.into())
+}
+
+fn tlv(base: &str, nodes: &[Node]) -> Vec<u8> {
+    DataFormat::Tlv.encode(path(base), None, nodes).unwrap()
+}
+
+/// The paths and values of an answer, with the types the format gives them.
+fn values(base: &str, response: &Packet) -> Vec<Node> {
+    let types = |_, id| {
+        let resource = LIGHT.resources.iter().find(|resource| resource.id == id)?;
+        resource.value_type
+    };
+    assert_eq!(code(response), "2.05");
+    let format = DataFormat::from_content_format(format(response).unwrap()).unwrap();
+    format
+        .decode(path(base), None, &response.payload, types)
+        .unwrap()
+}
+
+#[test]
+fn a_resource_is_read_in_the_format_that_is_asked_for() {
+    let mut peer = Peer::new(objects());
+    for (uri, accept, payload) in [
+        ("/3311/0/2", TEXT, &b"30"[..]),
+        ("/3311/0/2", CBOR, &[0x18, 30]),
+        ("/3311/0/2", JSON, br#"[{"bn":"/3311/0/2","v":30}]"#),
+        ("/3311/0/2", TLV, &[0xc1, 2, 30]),
+        ("/3311/0/5", OPAQUE, &[0xca, 0xfe]),
+        ("/3311/0/5", TEXT, b"yv4="),
+        ("/3311/0/3/4", TEXT, b"blue"),
+    ] {
+        let response = peer.get_as(uri, accept);
+        assert_eq!(code(&response), "2.05", "{uri} {accept}");
+        assert_eq!(format(&response), Some(accept));
+        assert_eq!(response.payload, payload, "{uri} {accept}");
+    }
+    for accept in [JSON, SENML_CBOR, TLV] {
+        let response = peer.get_as("/3311/0/3", accept);
+        let expected = [node("/3311/0/3/0", "red"), node("/3311/0/3/4", "blue")];
+        assert_eq!(values("/3311/0/3", &response), expected);
+    }
+}
+
+#[test]
+fn an_instance_and_an_object_are_read_without_what_cannot_be_read() {
+    let mut peer = Peer::new(objects());
+    let instance = [
+        node("/3311/0/1", true),
+        node("/3311/0/2", 30i64),
+        node("/3311/0/3/0", "red"),
+        node("/3311/0/3/4", "blue"),
+        node("/3311/0/5", vec![0xca, 0xfe]),
+        node("/3311/0/8", 0.5),
+    ];
+    let mut all = instance.to_vec();
+    all.extend([
+        node("/3311/2/1", false),
+        node("/3311/2/5", vec![0xca, 0xfe]),
+        node("/3311/2/8", 0.5),
+    ]);
+    for accept in [JSON, SENML_CBOR, TLV] {
+        let response = peer.get_as("/3311/0", accept);
+        assert_eq!(values("/3311/0", &response), instance);
+        let response = peer.get_as("/3311", accept);
+        assert_eq!(values("/3311", &response), all);
+    }
+    // An object with no instance is not an error (LwM2M Transport 1.1, section 6.4.4).
+    peer.objects.2.lights.clear();
+    for accept in [JSON, SENML_CBOR, TLV] {
+        assert_eq!(values("/3311", &peer.get_as("/3311", accept)), []);
+    }
+}
+
+#[test]
+fn a_read_that_names_no_format_gets_one_that_fits() {
+    let mut peer = Peer::new(objects());
+    for (uri, expected) in [
+        ("/3311/0/1", TEXT),
+        ("/3311/0/5", OPAQUE),
+        ("/3311/0/3/0", TEXT),
+        ("/3311/0/3", SENML_CBOR),
+        ("/3311/0", SENML_CBOR),
+        ("/3311", SENML_CBOR),
+    ] {
+        assert_eq!(format(&peer.get(uri)), Some(expected), "{uri}");
+    }
+    let mut parameters = Register::new("dev", 300);
+    parameters.version = ProtocolVersion::V1_0;
+    let mut peer = Peer::with(objects(), parameters, Config::default());
+    assert_eq!(format(&peer.get("/3311/0")), Some(TLV));
+    assert_eq!(format(&peer.get("/3311/0/1")), Some(TEXT));
+}
+
+#[test]
+fn a_format_that_does_not_fit_is_not_acceptable() {
+    let mut peer = Peer::new(objects());
+    for (uri, accept) in [
+        ("/3311/0/1", OPAQUE),
+        ("/3311/0/3", TEXT),
+        ("/3311/0", CBOR),
+        ("/3311", OPAQUE),
+        ("/3311/0/1", 11543),
+        ("/3311/0/1", 9999),
+    ] {
+        assert_eq!(code(&peer.get_as(uri, accept)), "4.06", "{uri} {accept}");
+    }
+}
+
+#[test]
+fn what_is_not_there_or_cannot_be_read_says_so() {
+    let mut peer = Peer::new(objects());
+    for (uri, expected) in [
+        ("/", "4.05"),
+        ("/9", "4.04"),
+        ("/3311/1", "4.04"),
+        ("/3311/0/99", "4.04"),
+        // Of the definition, but not of this instance.
+        ("/3311/2/2", "4.04"),
+        ("/3311/0/3/1", "4.04"),
+        ("/3311/0/4", "4.05"),
+        ("/3311/0/6", "4.05"),
+        ("/3311/0/1/0", "4.05"),
+        ("/3311/0/3/0/0", "4.04"),
+        ("/3311/x", "4.04"),
+        ("/well-known", "4.04"),
+    ] {
+        assert_eq!(code(&peer.get(uri)), expected, "{uri}");
+    }
+}
+
+#[test]
+fn no_server_gets_to_the_security_and_oscore_objects() {
+    struct Secret(u16);
+    impl Object for Secret {
+        fn definition(&self) -> Definition<'_> {
+            const RESOURCES: &[Resource] = &[Resource::read_write(5, ValueType::Opaque)];
+            Definition::new(self.0, RESOURCES)
+        }
+
+        fn read(
+            &mut self,
+            _instance: u16,
+            _resource: u16,
+            _request: &mut Request<Contents>,
+        ) -> Result<Contents, Error> {
+            unreachable!("a server gets to the secret");
+        }
+    }
+    let mut peer = Peer::new((Server::new(1, 300), Secret(0), Secret(21)));
+    for object in [0, 21] {
+        for below in ["", "/0", "/0/5", "/7/7/7"] {
+            let uri = format!("/{object}{below}");
+            assert_eq!(code(&peer.get(&uri)), "4.01", "{uri}");
+            assert_eq!(code(&peer.get_as(&uri, LINK)), "4.01", "{uri}");
+            assert_eq!(peer.put(&uri, TEXT, "x"), "4.01", "{uri}");
+            assert_eq!(peer.write_attributes(&format!("{uri}?pmin=1")), "4.01");
+            assert_eq!(peer.execute(&uri, ""), "4.01", "{uri}");
+            assert_eq!(peer.delete(&uri), "4.01", "{uri}");
+        }
+    }
+}
+
+#[test]
+fn a_value_that_is_not_of_its_type_is_an_error_of_the_client() {
+    struct Wrong;
+    impl Object for Wrong {
+        fn definition(&self) -> Definition<'_> {
+            const RESOURCES: &[Resource] = &[
+                Resource::read(0, ValueType::Integer),
+                Resource::read(1, ValueType::Integer).multiple(),
+                Resource::read(2, ValueType::Float),
+                Resource::read(3, ValueType::Float),
+            ];
+            Definition::new(9, RESOURCES)
+        }
+
+        fn read(
+            &mut self,
+            _instance: u16,
+            resource: u16,
+            _request: &mut Request<Contents>,
+        ) -> Result<Contents, Error> {
+            match resource {
+                0 => Ok("text".into()),
+                1 => Ok(1i64.into()),
+                2 => Ok(f64::NAN.into()),
+                _ => Err(Error::Internal),
+            }
+        }
+    }
+    let mut peer = Peer::new([Wrong]);
+    for uri in ["/9/0/0", "/9/0/1", "/9/0/2", "/9/0/3", "/9"] {
+        assert_eq!(code(&peer.get(uri)), "5.00", "{uri}");
+    }
+}
+
+#[test]
+fn a_resource_is_written_in_each_format() {
+    let mut peer = Peer::new(objects());
+    let json = br#"[{"n":"/3311/0/2","v":11}]"#;
+    assert_eq!(peer.put("/3311/0/2", TEXT, "10"), "2.04");
+    assert_eq!(peer.objects.2.lights[&0].dimmer, Some(10));
+    assert_eq!(peer.put("/3311/0/2", JSON, json), "2.04");
+    assert_eq!(peer.objects.2.lights[&0].dimmer, Some(11));
+    assert_eq!(peer.put("/3311/0/2", CBOR, [12]), "2.04");
+    assert_eq!(peer.objects.2.lights[&0].dimmer, Some(12));
+    assert_eq!(peer.put("/3311/0/2", TLV, [0xc1, 2, 13]), "2.04");
+    assert_eq!(peer.objects.2.lights[&0].dimmer, Some(13));
+    // One the instance does not have yet.
+    assert_eq!(peer.put("/3311/2/2", TEXT, "1"), "2.04");
+    assert_eq!(peer.objects.2.lights[&2].dimmer, Some(1));
+    assert_eq!(peer.put("/3311/0/6", TEXT, "secret"), "2.04");
+    let written = [
+        "/3311/0/2",
+        "/3311/0/2",
+        "/3311/0/2",
+        "/3311/0/2",
+        "/3311/2/2",
+        "/3311/0/6",
+    ];
+    assert_eq!(
+        peer.events(),
+        written.map(|written| Event::Written(path(written)))
+    );
+}
+
+#[test]
+fn a_write_that_is_wrong_changes_nothing() {
+    let mut peer = Peer::new(objects());
+    let before = peer.objects.2.lights.clone();
+    for (uri, format, payload, expected) in [
+        ("/3311/0/2", TEXT, "x", "4.00"),
+        // Not of the right type, not what the object takes, and not of this resource.
+        ("/3311/0/2", CBOR, "\x61a", "4.00"),
+        ("/3311/0/2", TEXT, "101", "4.00"),
+        (
+            "/3311/0/2",
+            JSON,
+            r#"[{"n":"/3311/0/1","vb":false}]"#,
+            "4.00",
+        ),
+        ("/3311/0/2", JSON, "[]", "4.00"),
+        ("/3311/0/2", 11543, "{}", "4.15"),
+        ("/3311/0/2", 9999, "1", "4.15"),
+        ("/3311/0/3", TEXT, "red", "4.00"),
+        ("/3311/0", TEXT, "1", "4.00"),
+        ("/3311/0/8", TEXT, "1", "4.05"),
+        ("/3311/0/4", TEXT, "1", "4.05"),
+        ("/3311/0/1/0", TEXT, "1", "4.05"),
+        ("/3311/0/3/1", TEXT, "green", "4.04"),
+        ("/3311/0/99", TEXT, "1", "4.04"),
+        ("/3311/1/1", TEXT, "1", "4.04"),
+        ("/9/0/1", TEXT, "1", "4.04"),
+        ("/3311", TEXT, "1", "4.05"),
+        ("/", TEXT, "1", "4.05"),
+        // All of it, or nothing.
+        (
+            "/3311/0",
+            JSON,
+            r#"[{"bn":"/3311/0/","n":"1","vb":false},{"n":"2","v":101}]"#,
+            "4.00",
+        ),
+        (
+            "/3311/0",
+            JSON,
+            r#"[{"bn":"/3311/0/","n":"1","vb":false},{"n":"8","v":1}]"#,
+            "4.05",
+        ),
+        (
+            "/3311/0",
+            JSON,
+            r#"[{"bn":"/3311/0/","n":"1","vb":false},{"n":"1","vb":true}]"#,
+            "4.00",
+        ),
+    ] {
+        assert_eq!(peer.put(uri, format, payload), expected, "{uri} {payload}");
+        assert_eq!(peer.objects.2.lights, before, "{uri} {payload}");
+    }
+    let nothing = request(RequestType::Put, "/3311/0/2");
+    assert_eq!(code(&peer.ask(nothing)), "4.00");
+    assert_eq!(peer.events(), []);
+}
+
+#[test]
+fn an_instance_is_replaced_or_updated() {
+    let mut peer = Peer::new(objects());
+    // With an optional resource that the client does not know, which is ignored.
+    let some = [
+        node("/3311/0/1", false),
+        node("/3311/0/3/4", "green"),
+        node("/3311/0/3/5", "white"),
+        node("/3311/0/99", "what"),
+    ];
+    let some = tlv("/3311/0", &some);
+    assert_eq!(peer.post("/3311/0", TLV, &some), "2.04");
+    let colors = |colors: &[(u16, &str)]| -> BTreeMap<u16, String> {
+        colors.iter().map(|(id, c)| (*id, (*c).into())).collect()
+    };
+    let updated = Lamp {
+        on: false,
+        dimmer: Some(30),
+        colors: colors(&[(0, "red"), (4, "green"), (5, "white")]),
+        link: None,
+    };
+    assert_eq!(peer.objects.2.lights[&0], updated);
+
+    assert_eq!(peer.put("/3311/0", TLV, &some), "2.04");
+    let replaced = Lamp {
+        dimmer: None,
+        colors: colors(&[(4, "green"), (5, "white")]),
+        ..updated
+    };
+    assert_eq!(peer.objects.2.lights[&0], replaced);
+}
+
+#[test]
+fn instances_of_a_resource_are_written() {
+    let mut peer = Peer::new(objects());
+    let colors = |peer: &Peer<AllObjects>| {
+        let colors = &peer.objects.2.lights[&0].colors;
+        let colors: Vec<_> = colors.iter().map(|(id, c)| format!("{id}={c}")).collect();
+        colors.join(" ")
+    };
+    assert_eq!(peer.put("/3311/0/3/4", TEXT, "green"), "2.04");
+    assert_eq!(colors(&peer), "0=red 4=green");
+    let one = tlv("/3311/0/3", &[node("/3311/0/3/7", "white")]);
+    assert_eq!(peer.post("/3311/0/3", TLV, &one), "2.04");
+    assert_eq!(colors(&peer), "0=red 4=green 7=white");
+    assert_eq!(peer.put("/3311/0/3", TLV, &one), "2.04");
+    assert_eq!(colors(&peer), "7=white");
+    assert_eq!(peer.put("/3311/0/3", JSON, "[]"), "2.04");
+    assert_eq!(colors(&peer), "");
+    // An empty list beside values, before or after them, takes nothing from them.
+    let (empty, value) = (&[0x80, 3][..], &[0x83, 3, 0x41, 1, b'a'][..]);
+    for both in [[empty, value].concat(), [value, empty].concat()] {
+        assert_eq!(peer.put("/3311/0/3", TLV, &both), "2.04");
+        assert_eq!(colors(&peer), "1=a");
+    }
+    // Nothing is deleted with a partial update (LwM2M Core 1.1, section 6.3.3).
+    assert_eq!(peer.post("/3311/0/3", TLV, empty), "2.04");
+    assert_eq!(colors(&peer), "1=a");
+    assert_eq!(peer.put("/3311/0/3", TLV, empty), "2.04");
+    assert_eq!(colors(&peer), "");
+    // To one that has none yet.
+    assert_eq!(peer.post("/3311/0/3", TLV, &one), "2.04");
+    assert_eq!(colors(&peer), "7=white");
+}
+
+#[test]
+fn an_object_link_is_to_what_is_there_or_to_nothing() {
+    let mut peer = Peer::new(objects());
+    for (link, expected) in [
+        ("3:0", "2.04"),
+        ("3311:65535", "2.04"),
+        ("65535:65535", "2.04"),
+        ("3:1", "4.00"),
+        ("9:65535", "4.00"),
+        ("65535:0", "4.00"),
+    ] {
+        assert_eq!(peer.put("/3311/0/7", TEXT, link), expected, "{link}");
+    }
+}
+
+#[test]
+fn a_resource_is_executed_with_its_arguments() {
+    let mut peer = Peer::new(objects());
+    assert_eq!(peer.execute("/3311/0/4", ""), "2.04");
+    assert_eq!(peer.execute("/3311/0/4", "5,1='a b'"), "2.04");
+    assert_eq!(peer.post("/3311/2/4", TEXT, "2"), "2.04");
+    assert_eq!(peer.objects.2.calls, ["/0/4?", "/0/4?1='a b',5", "/2/4?2"]);
+    let executed = ["/3311/0/4", "/3311/0/4", "/3311/2/4"];
+    let executed = executed.map(|executed| Event::Executed(path(executed)));
+    assert_eq!(peer.events(), executed);
+
+    assert_eq!(peer.execute("/3311/0/4", "reboot"), "4.00");
+    assert_eq!(peer.post("/3311/0/4", OPAQUE, "1"), "4.00");
+    assert_eq!(peer.execute("/3311/0/4/0", ""), "4.05");
+    assert_eq!(peer.execute("/3311/0/5", ""), "4.05");
+    assert_eq!(peer.execute("/3311/1/4", ""), "4.04");
+    assert_eq!(peer.execute("/3/0/5", ""), "4.04");
+    assert_eq!(peer.objects.2.calls.len(), 3);
+}
+
+#[test]
+fn an_instance_is_created_and_the_server_told_of_it() {
+    let mut peer = Peer::new(objects());
+    // The client chooses the ID.
+    let new = tlv(
+        "/3311/0",
+        &[
+            node("/3311/0/1", true),
+            // Read-only, and not known: neither is an error.
+            node("/3311/0/8", 1.0),
+            node("/3311/0/99", 1.0),
+        ],
+    );
+    let created = peer.send(RequestType::Post, "/3311", TLV, &new);
+    assert_eq!(code(&created), "2.01");
+    assert_eq!(options(&created, CoapOption::LocationPath), ["3311", "1"]);
+    assert_eq!(
+        peer.objects.2.lights[&1],
+        Lamp {
+            on: true,
+            ..Lamp::default()
+        }
+    );
+    assert_eq!(peer.events(), [Event::Created(path("/3311/1"))]);
+    let update = peer.sent().expect("an Update");
+    assert!(
+        text(&update).ends_with(",</3311>;ver=2.1,</3311/0>,</3311/1>,</3311/2>"),
+        "{}",
+        text(&update)
+    );
+    peer.accept(&update, ResponseType::Changed);
+
+    // The server does.
+    let json = r#"[{"n":"/3311/7/1","vb":true},{"n":"/3311/7/2","v":5}]"#;
+    assert_eq!(peer.post("/3311", JSON, json), "2.01");
+    assert_eq!(peer.objects.2.lights[&7].dimmer, Some(5));
+    assert!(text(&peer.sent().unwrap()).ends_with("</3311/7>"));
+    // No more fit.
+    assert_eq!(peer.post("/3311", TLV, &new), "5.03");
+}
+
+#[test]
+fn a_create_that_is_wrong_creates_nothing() {
+    let mut peer = Peer::new(objects());
+    let two = |second: &str| {
+        format!(r#"[{{"n":"/3311/7/1","vb":true}},{{"n":"/3311/8/1","vb":true}},{second}]"#)
+    };
+    for (uri, format, payload, expected) in [
+        // Without the mandatory resource, of an instance that is there, and in no format for it.
+        ("/3311", JSON, r#"[{"n":"/3311/7/2","v":5}]"#.into(), "4.00"),
+        ("/3311", JSON, "[]".into(), "4.00"),
+        (
+            "/3311",
+            JSON,
+            r#"[{"n":"/3311/0/1","vb":true}]"#.into(),
+            "4.00",
+        ),
+        ("/3311", TEXT, "1".into(), "4.00"),
+        ("/3311", 11543, "{}".into(), "4.15"),
+        ("/3311", JSON, two(r#"{"n":"/3311/8/2","v":101}"#), "4.00"),
+        ("/3", JSON, "[]".into(), "4.00"),
+        ("/3", JSON, r#"[{"n":"/3/1/14","vs":""}]"#.into(), "4.00"),
+        ("/1", JSON, "[]".into(), "4.00"),
+        ("/9", JSON, "[]".into(), "4.04"),
+        ("/", JSON, "[]".into(), "4.05"),
+    ] {
+        assert_eq!(
+            peer.post(uri, format, &payload),
+            expected,
+            "{uri} {payload}"
+        );
+    }
+    assert_eq!(code(&peer.ask(request(RequestType::Post, "/3311"))), "4.00");
+    assert_eq!(peer.objects.2.lights.len(), 2);
+    assert_eq!(peer.events(), []);
+    assert!(peer.sent().is_none());
+
+    assert_eq!(
+        peer.post("/3311", JSON, two(r#"{"n":"/3311/8/2","v":1}"#)),
+        "2.01"
+    );
+    let created = ["/3311/7", "/3311/8"].map(|created| Event::Created(path(created)));
+    assert_eq!(peer.events(), created);
+}
+
+#[test]
+fn an_instance_is_deleted_and_the_server_told_of_it() {
+    let mut peer = Peer::new(objects());
+    assert_eq!(peer.write_attributes("/3311/2?pmin=5"), "2.04");
+    assert_eq!(peer.delete("/3311/2"), "2.02");
+    assert_eq!(peer.events(), [Event::Deleted(path("/3311/2"))]);
+    assert!(text(&peer.sent().unwrap()).ends_with("</3311>;ver=2.1,</3311/0>"));
+    for (uri, expected) in [
+        ("/3311/2", "4.04"),
+        // The Device object is not affected (LwM2M Core 1.1, section 6.3.7).
+        ("/3/0", "4.05"),
+        ("/1/0", "4.05"),
+        ("/3311", "4.05"),
+        ("/3311/0/1", "4.05"),
+        ("/", "4.05"),
+        ("/9/0", "4.04"),
+    ] {
+        assert_eq!(peer.delete(uri), expected, "{uri}");
+    }
+    assert_eq!(peer.objects.2.lights.len(), 1);
+
+    // One with the same ID is another.
+    let json = r#"[{"n":"/3311/2/1","vb":true}]"#;
+    assert_eq!(peer.post("/3311", JSON, json), "2.01");
+    assert!(peer.discover("/3311/2").starts_with("</3311/2>,"));
+}
+
+#[test]
+fn a_discover_lists_what_there_is() {
+    let mut peer = Peer::new(objects());
+    assert_eq!(
+        peer.discover("/3311/0"),
+        "</3311/0>,</3311/0/1>,</3311/0/2>,</3311/0/3>;dim=2,</3311/0/4>,</3311/0/5>,</3311/0/6>,</3311/0/8>"
+    );
+    assert_eq!(
+        peer.discover("/3311/0/3"),
+        "</3311/0/3>;dim=2,</3311/0/3/0>,</3311/0/3/4>"
+    );
+    assert!(
+        peer.discover("/3311")
+            .starts_with("</3311>;ver=2.1,</3311/0>,")
+    );
+    assert!(
+        peer.discover("/3311")
+            .contains(",</3311/2>,</3311/2/1>,</3311/2/4>,")
+    );
+    assert_eq!(
+        peer.discover("/3"),
+        "</3>;ver=1.1,</3/0>,</3/0/0>,</3/0/4>,</3/0/11>;dim=1,</3/0/12>,</3/0/16>"
+    );
+    for (uri, expected) in [
+        ("/3311/0/3/0", "4.05"),
+        ("/", "4.05"),
+        ("/3311/2/2", "4.04"),
+        ("/3311/0/99", "4.04"),
+        ("/3311/1", "4.04"),
+        ("/9", "4.04"),
+    ] {
+        assert_eq!(code(&peer.get_as(uri, LINK)), expected, "{uri}");
+    }
+}
+
+#[test]
+fn attributes_are_kept_where_they_are_written_and_discovered() {
+    let mut peer = Peer::new(objects());
+    for uri in [
+        "/3311?pmin=10",
+        "/3311/0?pmax=60&pmin=5",
+        "/3311/0/2?gt=50&lt=42.2",
+        "/3311/0/2?lt&st=1",
+        "/3311/0/3/4?epmin=1",
+    ] {
+        assert_eq!(peer.write_attributes(uri), "2.04", "{uri}");
+    }
+    // A resource has those from above too. Its instances, and all in a longer list, do not.
+    assert_eq!(
+        peer.discover("/3311/0/2"),
+        "</3311/0/2>;pmin=5;pmax=60;gt=50;st=1"
+    );
+    assert_eq!(
+        peer.discover("/3311/0/3"),
+        "</3311/0/3>;dim=2;pmin=5;pmax=60,</3311/0/3/0>,</3311/0/3/4>;epmin=1"
+    );
+    assert_eq!(peer.discover("/3311/2/1"), "</3311/2/1>;pmin=10");
+    let object = peer.discover("/3311");
+    assert!(object.starts_with("</3311>;ver=2.1;pmin=10,</3311/0>;pmin=5;pmax=60,</3311/0/1>,"));
+    assert!(object.contains(",</3311/0/2>;gt=50;st=1,"));
+
+    for (uri, expected) in [
+        ("/?pmin=1", "4.05"),
+        ("/9?pmin=1", "4.04"),
+        ("/3311/1?pmin=1", "4.04"),
+        ("/3311/2/2?pmin=1", "4.04"),
+        ("/3311/0/3/1?pmin=1", "4.04"),
+        ("/3311/0/1/0?pmin=1", "4.05"),
+        ("/3311/0/4?pmin=1", "4.05"),
+        ("/3311/0/6?pmin=1", "4.05"),
+        ("/3311/0?gt=1", "4.00"),
+        // Not a number.
+        ("/3311/0/1?gt=1", "4.00"),
+        ("/3311/0/2?lt=5&gt=5", "4.00"),
+        ("/3311/0/2?pmin=x", "4.00"),
+        ("/3311/0/2?what=1", "4.00"),
+    ] {
+        assert_eq!(peer.write_attributes(uri), expected, "{uri}");
+    }
+    let mut both = request(RequestType::Put, "/3311/0/2?pmin=1");
+    both.add_option(CoapOption::ContentFormat, Vec::new());
+    both.payload = b"1".to_vec();
+    assert_eq!(code(&peer.ask(both)), "4.00");
+}
+
+#[test]
+fn attributes_are_kept_at_so_many_paths() {
+    let mut config = Config::default();
+    config.max_attributes = 1;
+    let mut peer = Peer::with(objects(), Register::new("dev", 300), config);
+    assert_eq!(peer.write_attributes("/3311?pmin=1"), "2.04");
+    assert_eq!(peer.write_attributes("/3?pmin=1"), "5.00");
+    assert_eq!(peer.write_attributes("/3311?pmin=2"), "2.04");
+    assert_eq!(peer.write_attributes("/3311?pmin"), "2.04");
+    assert_eq!(peer.write_attributes("/3?pmin=1"), "2.04");
+}
+
+fn with_payload(method: RequestType, uri: &str, format: u16, payload: &[u8]) -> Packet {
+    let mut request = request(method, uri);
+    request.add_option(CoapOption::ContentFormat, number(format));
+    request.payload = payload.to_vec();
+    request
+}
+
+#[test]
+fn an_answer_that_comes_later_does_not_hold_up_others() {
+    let mut peer = Peer::new(objects());
+    peer.objects.2.busy = true;
+    let read = peer.begin(request(RequestType::Get, "/3311/0/2"));
+    let execute = peer.begin(request(RequestType::Post, "/3311/0/4"));
+    assert_eq!(text(&peer.get("/3/0/0")), "Example");
+    assert_eq!(peer.events(), []);
+
+    // In another order than they came.
+    let ticket = peer.objects.2.tickets.remove(0);
+    peer.answer(ticket, Ok(()));
+    assert_eq!(code(&peer.later(&execute)), "2.04");
+    assert_eq!(peer.events(), [Event::Executed(path("/3311/0/4"))]);
+    let ticket = peer.objects.2.reads.remove(0);
+    peer.answer(ticket, Ok(55.into()));
+    assert_eq!(text(&peer.later(&read)), "55");
+    assert_eq!(peer.objects.2.calls, ["/0/4?"]);
+    assert_eq!(
+        peer.client.poll_timeout(),
+        Some(NOW + Duration::from_secs(207))
+    );
+}
+
+#[test]
+fn each_operation_can_be_answered_later_and_is_asked_once() {
+    let mut peer = Peer::new(objects());
+    peer.objects.2.busy = true;
+    let some = tlv("/3311/0", &[node("/3311/0/1", false)]);
+    assert_eq!(peer.write_attributes("/3311/2?pmin=5"), "2.04");
+    for (asked, event, expected) in [
+        (
+            with_payload(RequestType::Put, "/3311/0/2", TEXT, b"70"),
+            Event::Written(path("/3311/0/2")),
+            "2.04",
+        ),
+        (
+            with_payload(RequestType::Put, "/3311/0", TLV, &some),
+            Event::Written(path("/3311/0")),
+            "2.04",
+        ),
+        (
+            request(RequestType::Delete, "/3311/2"),
+            Event::Deleted(path("/3311/2")),
+            "2.02",
+        ),
+    ] {
+        for error in [Some(Error::Unavailable), None] {
+            if error.is_some() && expected == "2.02" {
+                continue;
+            }
+            let token = peer.begin(asked.clone());
+            assert_eq!(peer.events(), []);
+            if expected == "2.02" {
+                // The instance is gone already, which the server is told first.
+                let update = peer.sent().unwrap();
+                peer.accept(&update, ResponseType::Changed);
+                assert_eq!(peer.events(), [Event::Updated]);
+            }
+            let ticket = peer.objects.2.tickets.remove(0);
+            assert!(peer.objects.2.tickets.is_empty());
+            peer.answer(ticket, error.map_or(Ok(()), Err));
+            let response = peer.later(&token);
+            if error.is_some() {
+                assert_eq!(code(&response), "5.03");
+                assert_eq!(peer.events(), []);
+            } else {
+                assert_eq!(code(&response), expected);
+                assert_eq!(peer.events(), std::slice::from_ref(&event));
+            }
+        }
+    }
+    // Its attributes went with it.
+    peer.objects.2.busy = false;
+    peer.objects.2.lights.insert(2, Lamp::default());
+    assert!(peer.discover("/3311/2").starts_with("</3311/2>,"));
+}
+
+#[test]
+fn a_read_of_much_waits_for_each_resource_once() {
+    let mut peer = Peer::new(objects());
+    peer.objects.2.busy = true;
+    let mut get = request(RequestType::Get, "/3311/0");
+    get.add_option(CoapOption::Accept, number(TLV));
+    let token = peer.begin(get);
+    let colors = [(7, "red")].into_iter().collect();
+    for answer in [
+        Ok(true.into()),
+        // Not there after all.
+        Err(Error::NotFound),
+        Ok(colors),
+        Ok(vec![1].into()),
+        // A whole number for a Float.
+    ] {
+        let ticket = peer.objects.2.reads.remove(0);
+        assert!(peer.objects.2.reads.is_empty());
+        peer.answer(ticket, answer);
+        assert!(peer.sent().is_none());
+    }
+    let ticket = peer.objects.2.reads.remove(0);
+    peer.answer(ticket, Ok(2.into()));
+    let response = peer.later(&token);
+    assert_eq!(
+        values("/3311/0", &response),
+        [
+            node("/3311/0/1", true),
+            node("/3311/0/3/7", "red"),
+            node("/3311/0/5", vec![1]),
+            node("/3311/0/8", 2.0),
+        ]
+    );
+    assert!(peer.objects.2.reads.is_empty());
+
+    // A Discover needs the instances of a resource.
+    let mut discover = request(RequestType::Get, "/3311/0/3");
+    discover.add_option(CoapOption::Accept, number(LINK));
+    let token = peer.begin(discover);
+    let ticket = peer.objects.2.reads.remove(0);
+    peer.answer(ticket, Ok([(4, "red")].into_iter().collect()));
+    let response = peer.later(&token);
+    assert_eq!(text(&response), "</3311/0/3>;dim=1,</3311/0/3/4>");
+
+    // Of the wrong type.
+    let token = peer.begin(request(RequestType::Get, "/3311/0/2"));
+    let ticket = peer.objects.2.reads.remove(0);
+    peer.answer(ticket, Ok("much".into()));
+    assert_eq!(code(&peer.later(&token)), "5.00");
+}
+
+#[test]
+fn a_write_that_adds_to_a_resource_is_merged_once() {
+    let mut peer = Peer::new(objects());
+    peer.objects.2.busy = true;
+    let json = r#"[{"n":"/3311/0/3/9","vs":"green"}]"#;
+    let write = with_payload(RequestType::Post, "/3311/0/3", JSON, json.as_bytes());
+    let token = peer.begin(write);
+    // First what it holds is read.
+    let ticket = peer.objects.2.reads.remove(0);
+    peer.answer(ticket, Ok([(1, "blue")].into_iter().collect()));
+    assert!(peer.sent().is_none());
+    let expected = BTreeMap::from([(1, "blue".into()), (9, "green".into())]);
+    assert_eq!(peer.objects.2.lights[&0].colors, expected);
+    let ticket = peer.objects.2.tickets.remove(0);
+    peer.answer(ticket, Ok(()));
+    assert_eq!(code(&peer.later(&token)), "2.04");
+    assert_eq!(peer.objects.2.lights[&0].colors, expected);
+}
+
+#[test]
+fn creates_that_wait_have_ids_of_their_own() {
+    let mut peer = Peer::new(objects());
+    peer.objects.2.busy = true;
+    peer.objects.2.limit = 9;
+    let new = tlv("/3311/0", &[node("/3311/0/1", true)]);
+    let create = with_payload(RequestType::Post, "/3311", TLV, &new);
+    let first = peer.begin(create.clone());
+    let second = peer.begin(create);
+    // The first has that ID.
+    let json = r#"[{"n":"/3311/1/1","vb":true}]"#;
+    assert_eq!(peer.post("/3311", JSON, json), "4.00");
+    assert_eq!(peer.objects.2.calls, ["create [1]", "create [3]"]);
+
+    for (index, id, token) in [(1, 3, second), (0, 1, first)] {
+        peer.objects.2.lights.insert(id, Lamp::default());
+        let ticket = peer.objects.2.tickets.remove(index);
+        peer.answer(ticket, Ok(()));
+        let id = id.to_string();
+        let created = peer.later(&token);
+        assert_eq!(options(&created, CoapOption::LocationPath), ["3311", &id]);
+        assert_eq!(
+            peer.events(),
+            [Event::Created(path(&format!("/3311/{id}")))]
+        );
+        let update = peer.sent().unwrap();
+        assert!(text(&update).contains(&format!("</3311/{id}>")));
+        peer.accept(&update, ResponseType::Changed);
+        peer.events();
+    }
+}
+
+/// An object that makes instances, and cannot delete them.
+#[derive(Default)]
+struct Notes {
+    notes: BTreeMap<u16, Values>,
+    making: Option<(Ticket, BTreeMap<u16, Values>)>,
+    slow: bool,
+}
+
+impl Object for Notes {
+    fn definition(&self) -> Definition<'_> {
+        const NOTES: Definition<'static> =
+            Definition::new(9, &[Resource::read_write(0, ValueType::String).mandatory()])
+                .multiple();
+        NOTES
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        self.notes.keys().copied().collect()
+    }
+
+    fn read(
+        &mut self,
+        instance: u16,
+        resource: u16,
+        _request: &mut Request<Contents>,
+    ) -> Result<Contents, Error> {
+        Ok(self.notes[&instance][&resource].clone())
+    }
+
+    fn create(
+        &mut self,
+        mut instances: BTreeMap<u16, Values>,
+        request: &mut Request,
+    ) -> Result<(), Error> {
+        if self.notes.len() + instances.len() > 3 {
+            return Err(Error::Unavailable);
+        }
+        if self.slow {
+            self.making = Some((request.later()?, instances));
+            return Err(Error::Later);
+        }
+        self.notes.append(&mut instances);
+        Ok(())
+    }
+}
+
+#[test]
+fn many_instances_are_created_at_once_or_not_at_all() {
+    let new = |ids: &[u16]| {
+        let note = |id| format!(r#"{{"n":"/9/{id}/0","vs":"note"}}"#);
+        let notes: Vec<_> = ids.iter().map(note).collect();
+        format!("[{}]", notes.join(","))
+    };
+    for slow in [false, true] {
+        let mut peer = Peer::new((Server::new(1, 300), Notes::default()));
+        peer.objects.1.slow = slow;
+        assert_eq!(peer.post("/9", JSON, new(&[1, 2, 3, 4])), "5.03");
+        assert!(peer.objects.1.notes.is_empty());
+        assert!(peer.sent().is_none());
+
+        let created = if slow {
+            let payload = new(&[1, 2]);
+            let create = with_payload(RequestType::Post, "/9", JSON, payload.as_bytes());
+            let token = peer.begin(create);
+            let (ticket, mut instances) = peer.objects.1.making.take().unwrap();
+            assert!(peer.objects.1.notes.is_empty());
+            peer.objects.1.notes.append(&mut instances);
+            peer.answer(ticket, Ok(()));
+            code(&peer.later(&token))
+        } else {
+            peer.post("/9", JSON, new(&[1, 2]))
+        };
+        assert_eq!(created, "2.01");
+        assert_eq!(peer.objects.1.instances(), [1, 2]);
+        let events = ["/9/1", "/9/2"].map(|created| Event::Created(path(created)));
+        assert_eq!(peer.events(), events);
+        assert_eq!(peer.post("/9", JSON, new(&[4, 5])), "5.03");
+        assert_eq!(peer.objects.1.instances(), [1, 2]);
+    }
+}
+
+#[test]
+fn a_ticket_that_was_given_up_answers_no_other_request() {
+    type GiveUp = fn(&mut Peer<AllObjects>);
+    fn register(peer: &mut Peer<AllObjects>) {
+        let mut now = NOW;
+        let register = loop {
+            let is_register = |sent: &Packet| {
+                sent.header.code == MessageClass::Request(RequestType::Post)
+                    && options(sent, CoapOption::UriPath) == ["rd"]
+            };
+            let sent: Vec<_> = std::iter::from_fn(|| peer.sent_at(now)).collect();
+            if let Some(register) = sent.into_iter().find(is_register) {
+                break register;
+            }
+            now = peer.client.poll_timeout().unwrap();
+            peer.client.handle_timeout(&mut peer.objects, now);
+        };
+        peer.accept(&register, ResponseType::Created);
+        assert!(peer.client.is_registered());
+        while peer.sent().is_some() {}
+    }
+    let ways: [(&str, GiveUp); 6] = [
+        ("time", |peer| {
+            let at = NOW + Duration::from_secs(93);
+            assert_eq!(peer.client.poll_timeout(), Some(at));
+            peer.client.handle_timeout(&mut peer.objects, at);
+            let response = peer.sent_at(at).unwrap();
+            assert_eq!(code(&response), "5.03");
+            peer.client.reconnected(NOW);
+            register(peer);
+        }),
+        ("reconnected", |peer| {
+            peer.client.reconnected(NOW);
+            register(peer);
+        }),
+        ("disconnected", |peer| {
+            peer.client.disconnected(NOW);
+            register(peer);
+        }),
+        ("register", |peer| {
+            peer.client.register(NOW);
+            register(peer);
+        }),
+        ("deregister", |peer| {
+            peer.client.deregister(NOW);
+            let deregister = peer.sent().unwrap();
+            peer.accept(&deregister, ResponseType::Deleted);
+            assert!(!peer.client.is_registered());
+            peer.client.register(NOW);
+            register(peer);
+        }),
+        ("disable", |peer| {
+            assert_eq!(peer.execute("/1/0/4", ""), "2.04");
+            let deregister = peer.sent().unwrap();
+            peer.accept(&deregister, ResponseType::Deleted);
+            register(peer);
+        }),
+    ];
+    for (way, give_up) in ways {
+        let mut peer = Peer::new(objects());
+        peer.objects.2.busy = true;
+        peer.begin(request(RequestType::Post, "/3311/0/4?"));
+        peer.begin(request(RequestType::Get, "/3311/0/2"));
+        give_up(&mut peer);
+        peer.events();
+
+        // The same again. The old work ends first.
+        let execute = peer.begin(request(RequestType::Post, "/3311/0/4"));
+        let read = peer.begin(request(RequestType::Get, "/3311/0/2"));
+        assert_eq!(peer.objects.2.calls.len(), 2, "{way}");
+        let ticket = peer.objects.2.tickets.remove(0);
+        peer.answer(ticket, Ok(()));
+        let ticket = peer.objects.2.reads.remove(0);
+        peer.answer(ticket, Ok(1.into()));
+        assert!(peer.sent().is_none(), "{way}");
+        assert_eq!(peer.events(), [], "{way}");
+
+        let ticket = peer.objects.2.tickets.remove(0);
+        peer.answer(ticket, Err(Error::Internal));
+        assert_eq!(code(&peer.later(&execute)), "5.00", "{way}");
+        let ticket = peer.objects.2.reads.remove(0);
+        peer.answer(ticket, Ok(2.into()));
+        assert_eq!(text(&peer.later(&read)), "2", "{way}");
+    }
+}
+
+#[test]
+fn a_ticket_is_for_one_client() {
+    let mut one = Peer::new(objects());
+    let mut other = Peer::new(objects());
+    for peer in [&mut one, &mut other] {
+        peer.objects.2.busy = true;
+        peer.begin(request(RequestType::Get, "/3311/0/2"));
+    }
+    let ticket = one.objects.2.reads.remove(0);
+    other.answer(ticket, Ok(1.into()));
+    assert!(other.sent().is_none());
+}
+
+#[test]
+fn an_object_does_not_begin_what_the_client_cannot_wait_for() {
+    let mut config = Config::default();
+    config.max_waiting = 1;
+    let mut peer = Peer::with(objects(), Register::new("dev", 300), config);
+    peer.objects.2.busy = true;
+    peer.begin(request(RequestType::Get, "/3311/0/2"));
+    assert_eq!(peer.execute("/3311/0/4", ""), "5.03");
+    assert!(peer.objects.2.calls.is_empty());
+    assert_eq!(text(&peer.get("/3/0/0")), "Example");
+}
+
+/// An object that does what this says to a Read and a Write, and may have resource 1.
+struct Odd {
+    read: fn(&mut Request<Contents>) -> Result<Contents, Error>,
+    write: fn(&mut Odd, Values) -> Result<(), Error>,
+    has: bool,
+}
+
+impl Object for Odd {
+    fn definition(&self) -> Definition<'_> {
+        const ODD: Definition<'static> = Definition::new(
+            9,
+            &[
+                Resource::read_write(0, ValueType::Integer).mandatory(),
+                Resource::read_write(1, ValueType::Integer),
+                Resource::read(2, ValueType::Unsigned),
+                Resource::read(3, ValueType::Float),
+                Resource::read(4, ValueType::Time),
+                Resource::read(5, ValueType::Boolean),
+            ],
+        );
+        ODD
+    }
+
+    fn has(&self, _instance: u16, resource: u16) -> bool {
+        resource != 1 || self.has
+    }
+
+    fn read(
+        &mut self,
+        _instance: u16,
+        _resource: u16,
+        request: &mut Request<Contents>,
+    ) -> Result<Contents, Error> {
+        (self.read)(request)
+    }
+
+    fn write(
+        &mut self,
+        _instance: u16,
+        values: Values,
+        _request: &mut Request,
+    ) -> Result<(), Error> {
+        (self.write)(self, values)
+    }
+}
+
+fn odd() -> Peer<(Server, Odd)> {
+    let odd = Odd {
+        read: |_| Ok(7.into()),
+        write: |_, _| Ok(()),
+        has: false,
+    };
+    Peer::new((Server::new(1, 300), odd))
+}
+
+#[test]
+fn later_without_a_ticket_is_an_error() {
+    let mut peer = odd();
+    peer.objects.1.read = |_| Err(Error::Later);
+    assert_eq!(code(&peer.get("/9/0/0")), "5.00");
+    peer.objects.1.read = |request| {
+        let _ticket = request.later()?;
+        // There is one.
+        assert_eq!(request.later(), Err(Error::Unavailable));
+        assert_eq!(request.server(), 0);
+        Ok(7.into())
+    };
+    assert_eq!(text(&peer.get("/9/0/0")), "7");
+}
+
+#[test]
+fn a_whole_number_is_of_any_type_that_holds_it() {
+    type Read = fn(&mut Request<Contents>) -> Result<Contents, Error>;
+    let mut peer = odd();
+    for (read, expected) in [
+        ((|_| Ok(7u64.into())) as Read, ["7", "7", "7", "7", "5.00"]),
+        (|_| Ok(7i64.into()), ["7", "7", "7", "7", "5.00"]),
+        (|_| Ok(7u32.into()), ["7", "7", "7", "7", "5.00"]),
+        (|_| Ok((-7i32).into()), ["-7", "5.00", "-7", "-7", "5.00"]),
+        (
+            |_| Ok(u64::MAX.into()),
+            ["5.00", "18446744073709551615", "5.00", "5.00", "5.00"],
+        ),
+        (
+            |_| Ok(0.5f32.into()),
+            ["5.00", "5.00", "0.5", "5.00", "5.00"],
+        ),
+    ] {
+        peer.objects.1.read = read;
+        for (id, expected) in [0, 2, 3, 4, 5].into_iter().zip(expected) {
+            let response = peer.get(&format!("/9/0/{id}"));
+            let answer = match code(&response).as_str() {
+                "2.05" => text(&response).to_owned(),
+                code => code.into(),
+            };
+            assert_eq!(answer, expected, "/9/0/{id}");
+        }
+    }
+}
+
+#[test]
+fn a_write_to_a_resource_that_is_not_there_has_to_make_it() {
+    let mut peer = odd();
+    assert_eq!(peer.put("/9/0/1", TEXT, "5"), "5.00");
+    assert_eq!(peer.events(), []);
+    assert_eq!(peer.put("/9/0/0", TEXT, "5"), "2.04");
+    peer.objects.1.write = |odd, _| {
+        odd.has = true;
+        Ok(())
+    };
+    assert_eq!(peer.put("/9/0/1", TEXT, "5"), "2.04");
+}
+
+#[test]
+fn a_replace_never_leaves_an_optional_resource_in_silence() {
+    let mut peer = odd();
+    let mandatory = r#"[{"n":"/9/0/0","v":1}]"#;
+    assert_eq!(peer.put("/9/0", JSON, mandatory), "2.04");
+    peer.objects.1.has = true;
+    assert_eq!(peer.put("/9/0", JSON, mandatory), "4.05");
+    assert_eq!(peer.post("/9/0", JSON, mandatory), "2.04");
+    let both = r#"[{"n":"/9/0/0","v":1},{"n":"/9/0/1","v":1}]"#;
+    assert_eq!(peer.put("/9/0", JSON, both), "2.04");
+
+    // The Device object clears them.
+    let mut peer = Peer::new(objects());
+    assert_eq!(peer.put("/3/0/14", TEXT, "+01:00"), "2.04");
+    let timezone = r#"[{"n":"/3/0/15","vs":"UTC"}]"#;
+    assert_eq!(peer.put("/3/0", JSON, timezone), "2.04");
+    assert_eq!(code(&peer.get("/3/0/14")), "4.04");
+    assert_eq!(text(&peer.get("/3/0/15")), "UTC");
+}
+
+#[test]
+fn a_post_without_a_format_is_an_execute() {
+    let mut peer = Peer::new(objects());
+    for uri in ["/1/0/1", "/3/0/0", "/3311/0/2"] {
+        assert_eq!(peer.execute(uri, ""), "4.05", "{uri}");
+        assert_eq!(peer.execute(uri, "5"), "4.05", "{uri}");
+    }
+}
+
+#[test]
+fn an_object_knows_which_server_asks() {
+    let mut objects = (Server::new(1, 300), {
+        let read = |request: &mut Request<Contents>| match request.server() {
+            5 => Ok(1.into()),
+            _ => Err(Error::Unauthorized),
+        };
+        Odd {
+            read,
+            write: |_, _| Ok(()),
+            has: false,
+        }
+    });
+    let account = lwm2m_client::objects::Account::new(2, 1000);
+    objects.0.accounts.insert(5, account);
+    for (server, expected) in [(0, "4.01"), (5, "2.05")] {
+        let mut config = Config::default();
+        config.server_instance = server;
+        let register = Register::new("dev", 300);
+        let mut peer = Peer::with(&mut objects, register, config);
+        assert_eq!(code(&peer.get("/9/0/0")), expected);
+    }
+}
+
+#[test]
+fn a_change_by_the_application_is_told_to_the_server() {
+    let mut peer = Peer::new(objects());
+    peer.client.objects_changed(&mut peer.objects, NOW);
+    assert!(peer.sent().is_none());
+    peer.objects.2.lights.remove(&2);
+    peer.objects.0.accounts.get_mut(&0).unwrap().lifetime = 60;
+    peer.client.objects_changed(&mut peer.objects, NOW);
+    let update = peer.sent().unwrap();
+    assert_eq!(options(&update, CoapOption::UriQuery), ["lt=60"]);
+    assert!(text(&update).ends_with("</3311/0>"));
+}
+
+#[test]
+fn a_register_has_the_lifetime_and_the_versions_of_the_objects() {
+    let mut objects = (Server::new(1, 77), Device::default(), Light::default());
+    let parameters = Register::new("dev", 300);
+    let count = count as fn(&mut [u8]);
+    let mut client = Client::new(parameters, &mut objects, Config::default(), count).unwrap();
+    client.register(NOW);
+    let register = Packet::from_bytes(&client.poll_transmit(NOW).unwrap()).unwrap();
+    assert!(options(&register, CoapOption::UriQuery).contains(&"lt=77".into()));
+    assert_eq!(
+        text(&register),
+        "</>;rt=\"oma.lwm2m\";ct=\"112 110 60 11542\",</1>;ver=1.1,</1/0>,</3>;ver=1.1,</3/0>,</3311>;ver=2.1"
+    );
+}
+
+#[test]
+fn the_server_changes_the_lifetime() {
+    let mut peer = Peer::new(objects());
+    assert_eq!(peer.put("/1/0/1", TEXT, "60"), "2.04");
+    let update = peer.sent().unwrap();
+    assert_eq!(options(&update, CoapOption::UriPath), ["rd"]);
+    assert_eq!(options(&update, CoapOption::UriQuery), ["lt=60"]);
+    assert!(update.payload.is_empty());
+    peer.accept(&update, ResponseType::Changed);
+    assert_eq!(
+        peer.client.poll_timeout(),
+        Some(NOW + Duration::from_secs(30))
+    );
+
+    assert_eq!(peer.put("/1/0/1", TEXT, "-1"), "4.00");
+    assert_eq!(peer.put("/1/0/7", TEXT, "T"), "4.00");
+    assert_eq!(peer.put("/1/0/7", TEXT, "U"), "2.04");
+    assert_eq!(peer.put("/1/0/0", TEXT, "5"), "4.05");
+    assert!(peer.sent().is_none());
+}
+
+#[test]
+fn the_numbers_of_a_server_object_may_be_unsigned() {
+    struct Unsigned {
+        lifetime: u64,
+    }
+    impl Object for Unsigned {
+        fn definition(&self) -> Definition<'_> {
+            const SERVER: Definition<'static> = Definition::new(
+                1,
+                &[
+                    Resource::read_write(1, ValueType::Integer).mandatory(),
+                    Resource::execute(4),
+                    Resource::read(5, ValueType::Integer),
+                ],
+            );
+            SERVER
+        }
+
+        fn read(
+            &mut self,
+            _instance: u16,
+            resource: u16,
+            _request: &mut Request<Contents>,
+        ) -> Result<Contents, Error> {
+            Ok(if resource == 1 { self.lifetime } else { 60 }.into())
+        }
+
+        fn execute(
+            &mut self,
+            _instance: u16,
+            _resource: u16,
+            _arguments: &Arguments,
+            _request: &mut Request,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    let mut objects = (Unsigned { lifetime: 600 },);
+    let parameters = Register::new("dev", 300);
+    let count = count as fn(&mut [u8]);
+    let mut client = Client::new(parameters, &mut objects, Config::default(), count).unwrap();
+    client.register(NOW);
+    let register = Packet::from_bytes(&client.poll_transmit(NOW).unwrap()).unwrap();
+    assert!(options(&register, CoapOption::UriQuery).contains(&"lt=600".into()));
+
+    let mut peer = Peer::new(objects);
+    peer.objects.0.lifetime = 900;
+    peer.client.objects_changed(&mut peer.objects, NOW);
+    let update = peer.sent().unwrap();
+    assert_eq!(options(&update, CoapOption::UriQuery), ["lt=900"]);
+    peer.accept(&update, ResponseType::Changed);
+    peer.events();
+
+    assert_eq!(peer.execute("/1/0/4", ""), "2.04");
+    let deregister = peer.sent().unwrap();
+    peer.accept(&deregister, ResponseType::Deleted);
+    let until = NOW + Duration::from_secs(60);
+    let executed = Event::Executed(path("/1/0/4"));
+    assert_eq!(peer.events(), [executed, Event::Disabled { until }]);
+}
+
+#[test]
+fn the_server_object_is_replaced_whole_or_not_at_all() {
+    let mut peer = Peer::new(objects());
+    assert_eq!(peer.put("/1/0/2", TEXT, "5"), "2.04");
+    assert_eq!(text(&peer.get("/1/0/2")), "5");
+    let wrong = r#"[{"bn":"/1/0/","n":"6","vb":false},{"n":"1","v":-1}]"#;
+    assert_eq!(peer.put("/1/0", JSON, wrong), "4.00");
+    assert_eq!(text(&peer.get("/1/0/2")), "5");
+    assert_eq!(text(&peer.get("/1/0/6")), "1");
+    let right = r#"[{"bn":"/1/0/","n":"6","vb":false},{"n":"3","v":9}]"#;
+    assert_eq!(peer.put("/1/0", JSON, right), "2.04");
+    assert_eq!(code(&peer.get("/1/0/2")), "4.04");
+    assert_eq!(text(&peer.get("/1/0/3")), "9");
+    assert_eq!(text(&peer.get("/1/0/1")), "300");
+}
+
+#[test]
+fn the_server_triggers_an_update() {
+    let mut peer = Peer::new(objects());
+    assert_eq!(peer.execute("/1/0/8", ""), "2.04");
+    let update = peer.sent().unwrap();
+    assert_eq!(options(&update, CoapOption::UriPath), ["rd"]);
+    assert!(update.get_option(CoapOption::UriQuery).is_none());
+    assert!(update.payload.is_empty());
+}
+
+#[test]
+fn a_server_that_disables_itself_is_left_alone_for_that_long() {
+    for answered in [true, false] {
+        let mut peer = Peer::new(objects());
+        assert_eq!(peer.put("/1/0/5", TEXT, "600"), "2.04");
+        peer.events();
+        assert_eq!(peer.execute("/1/0/4", ""), "2.04");
+        let deregister = peer.sent().unwrap();
+        assert_eq!(
+            deregister.header.code,
+            MessageClass::Request(RequestType::Delete)
+        );
+        let mut now = NOW;
+        if answered {
+            peer.accept(&deregister, ResponseType::Deleted);
+        } else {
+            while !peer
+                .events()
+                .iter()
+                .any(|event| matches!(event, Event::Disabled { .. }))
+            {
+                now = peer.client.poll_timeout().unwrap();
+                peer.client.handle_timeout(&mut peer.objects, now);
+                while peer.sent_at(now).is_some() {}
+            }
+        }
+        let until = now + Duration::from_secs(600);
+        if answered {
+            let executed = Event::Executed(path("/1/0/4"));
+            assert_eq!(peer.events(), [executed, Event::Disabled { until }]);
+        }
+        assert!(!peer.client.is_registered());
+        assert_eq!(peer.client.poll_timeout(), Some(until));
+        // Nothing is answered: no request, no repeated one, and no ping.
+        peer.give(request(RequestType::Get, "/3/0/0"));
+        peer.message_id -= 2;
+        peer.give(request(RequestType::Post, "/1/0/4"));
+        peer.client
+            .receive(&[0x40, 0, 9, 9], &mut peer.objects, now);
+        peer.client.handle_timeout(&mut peer.objects, now);
+        peer.client.objects_changed(&mut peer.objects, now);
+        assert!(peer.sent_at(now).is_none());
+
+        peer.client.handle_timeout(&mut peer.objects, until);
+        let register = peer.sent_at(until).unwrap();
+        assert_eq!(options(&register, CoapOption::UriPath), ["rd"]);
+        assert!(text(&register).contains("</3/0>"));
+    }
+}
+
+#[test]
+fn only_the_instance_of_this_server_is_about_its_registration() {
+    let mut objects = objects();
+    let account = lwm2m_client::objects::Account::new(2, 1000);
+    objects.0.accounts.insert(5, account);
+    let mut config = Config::default();
+    config.server_instance = 5;
+    let mut peer = Peer::with(objects, Register::new("dev", 300), config);
+    assert_eq!(peer.put("/1/0/1", TEXT, "60"), "2.04");
+    assert_eq!(peer.execute("/1/0/8", ""), "2.04");
+    assert_eq!(peer.execute("/1/0/4", ""), "2.04");
+    assert!(peer.sent().is_none());
+    assert_eq!(peer.put("/1/5/1", TEXT, "60"), "2.04");
+    let update = peer.sent().unwrap();
+    assert_eq!(options(&update, CoapOption::UriQuery), ["lt=60"]);
+}
+
+#[test]
+fn everything_is_under_the_alternate_path() {
+    let mut config = Config::default();
+    config.alternate_path = Some("/a/lwm2m".parse().unwrap());
+    let mut peer = Peer::with(objects(), Register::new("dev", 300), config);
+    assert_eq!(text(&peer.get("/a/lwm2m/3/0/0")), "Example");
+    assert_eq!(
+        text(&peer.get_as("/a/lwm2m/3311/0/2", JSON)),
+        r#"[{"bn":"/a/lwm2m/3311/0/2","v":30}]"#
+    );
+    assert_eq!(peer.discover("/a/lwm2m/3/0/0"), "</3/0/0>");
+    let json = r#"[{"n":"/a/lwm2m/3311/0/2","v":11}]"#;
+    assert_eq!(peer.put("/a/lwm2m/3311/0/2", JSON, json), "2.04");
+    let new = tlv("/3311/0", &[node("/3311/0/1", true)]);
+    let created = peer.send(RequestType::Post, "/a/lwm2m/3311", TLV, &new);
+    let location = options(&created, CoapOption::LocationPath);
+    assert_eq!(location, ["a", "lwm2m", "3311", "1"]);
+    let update = peer.sent().unwrap();
+    assert!(text(&update).starts_with("</a/lwm2m>;rt=\"oma.lwm2m\";ct="));
+    assert!(text(&update).ends_with(",</a/lwm2m/3311/2>"));
+    for uri in ["/3/0/0", "/a/3/0/0", "/lwm2m/3/0/0", "/a"] {
+        assert_eq!(code(&peer.get(uri)), "4.04", "{uri}");
+    }
+}
+
+#[test]
+fn the_device_object_has_what_it_is_given() {
+    let mut device = Device::default();
+    device.power_sources = BTreeMap::from([(0, 1), (3, 5)]);
+    device.battery_level = Some(80);
+    device.errors = vec![2, 5];
+    device.clock = Some(|| 1_800_000_000);
+    let mut peer = Peer::new((Server::new(1, 300), device));
+    assert_eq!(text(&peer.get("/3/0/6/3")), "5");
+    assert_eq!(text(&peer.get("/3/0/9")), "80");
+    assert_eq!(text(&peer.get("/3/0/11/1")), "5");
+    assert_eq!(text(&peer.get("/3/0/13")), "1800000000");
+    assert_eq!(code(&peer.get("/3/0/0")), "4.04");
+    assert_eq!(peer.execute("/3/0/12", ""), "2.04");
+    assert_eq!(text(&peer.get("/3/0/11/0")), "0");
+    assert_eq!(peer.execute("/3/0/5", ""), "4.04");
+    peer.events();
+    assert_eq!(peer.execute("/3/0/4", ""), "2.04");
+    assert_eq!(peer.events(), [Event::Executed(Device::REBOOT)]);
+    assert_eq!(peer.put("/3/0/15", TEXT, "Europe/Paris"), "2.04");
+    assert_eq!(peer.objects.1.timezone.as_deref(), Some("Europe/Paris"));
+    assert_eq!(peer.objects.1.utc_offset, None);
+}
+
+#[test]
+fn large_bodies_go_both_ways() {
+    #[derive(Default)]
+    struct File(Vec<u8>);
+    impl Object for File {
+        fn definition(&self) -> Definition<'_> {
+            const RESOURCES: &[Resource] = &[Resource::read_write(0, ValueType::Opaque)];
+            Definition::new(9, RESOURCES)
+        }
+
+        fn read(
+            &mut self,
+            _instance: u16,
+            _resource: u16,
+            _request: &mut Request<Contents>,
+        ) -> Result<Contents, Error> {
+            Ok(self.0.clone().into())
+        }
+
+        fn write(
+            &mut self,
+            _instance: u16,
+            values: Values,
+            _request: &mut Request,
+        ) -> Result<(), Error> {
+            for contents in values.into_values() {
+                if let Contents::Single(Value::Opaque(bytes)) = contents {
+                    self.0 = bytes;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let file: Vec<u8> = (0..3000).map(|at| at as u8).collect();
+    // Blocks of 1024 bytes, whose size exponent is 6.
+    let write = |peer: &mut Peer<_>| -> Vec<String> {
+        let blocks = file.chunks(1024).enumerate();
+        let blocks = blocks.map(|(num, block)| {
+            let more = num < 2;
+            let mut put = request(RequestType::Put, "/9/0/0");
+            put.add_option(CoapOption::ContentFormat, number(OPAQUE));
+            put.add_option(
+                CoapOption::Block1,
+                vec![(num << 4) as u8 | u8::from(more) << 3 | 6],
+            );
+            put.payload = block.to_vec();
+            code(&peer.ask(put))
+        });
+        blocks.collect()
+    };
+    let with_limit = |limit| {
+        let mut config = Config::default();
+        config.transfers.max_request_body = limit;
+        let objects = (Server::new(1, 300), File::default());
+        Peer::with(objects, Register::new("dev", 300), config)
+    };
+    let mut peer = with_limit(file.len() - 1);
+    assert_eq!(write(&mut peer), ["2.31", "2.31", "4.13"]);
+    assert!(peer.objects.1.0.is_empty());
+    assert_eq!(peer.events(), []);
+
+    let mut peer = with_limit(file.len());
+    assert_eq!(write(&mut peer), ["2.31", "2.31", "2.04"]);
+    assert_eq!(peer.objects.1.0, file);
+    assert_eq!(peer.events(), [Event::Written(path("/9/0/0"))]);
+
+    let mut read = Vec::new();
+    for num in 0..3u8 {
+        let mut get = request(RequestType::Get, "/9/0/0");
+        get.add_option(CoapOption::Block2, vec![num << 4 | 6]);
+        read.extend(peer.ask(get).payload);
+    }
+    assert_eq!(read, file);
+}
+
+#[test]
+fn a_register_with_many_objects_goes_in_blocks() {
+    struct Many;
+    impl Object for Many {
+        fn definition(&self) -> Definition<'_> {
+            Definition::new(9, &[]).multiple()
+        }
+
+        fn instances(&self) -> Vec<u16> {
+            (0..300).collect()
+        }
+
+        fn read(
+            &mut self,
+            _instance: u16,
+            _resource: u16,
+            _request: &mut Request<Contents>,
+        ) -> Result<Contents, Error> {
+            Err(Error::NotFound)
+        }
+    }
+    let mut objects = (Server::new(1, 300), Many);
+    let parameters = Register::new("dev", 300);
+    let count = count as fn(&mut [u8]);
+    let mut client = Client::new(parameters, &mut objects, Config::default(), count).unwrap();
+    client.register(NOW);
+    let mut body = Vec::new();
+    while let Some(datagram) = client.poll_transmit(NOW) {
+        let block = Packet::from_bytes(&datagram).unwrap();
+        assert_eq!(options(&block, CoapOption::UriPath), ["rd"]);
+        let option = block.get_first_option(CoapOption::Block1).unwrap().clone();
+        body.extend_from_slice(&block.payload);
+        let more = option.last().unwrap() & 8 != 0;
+        let mut answer = Packet::new();
+        answer.header.set_type(MessageType::Acknowledgement);
+        answer.header.message_id = block.header.message_id;
+        answer.header.code = MessageClass::Response(if more {
+            ResponseType::Continue
+        } else {
+            ResponseType::Created
+        });
+        answer.set_token(block.get_token().to_vec());
+        answer.add_option(CoapOption::Block1, option);
+        if !more {
+            answer.add_option(CoapOption::LocationPath, b"rd".to_vec());
+        }
+        client.receive(&answer.to_bytes().unwrap(), &mut objects, NOW);
+    }
+    assert!(client.is_registered());
+    assert!(body.len() > 2048);
+    assert!(body.ends_with(b"</9/299>"));
+}
+
+#[test]
+fn an_option_that_has_to_be_understood_and_is_not_refuses_the_request() {
+    let mut peer = Peer::new(objects());
+    for (option, expected) in [
+        (CoapOption::IfMatch, "4.02"),
+        (CoapOption::IfNoneMatch, "4.02"),
+        (CoapOption::Unknown(65001), "4.02"),
+        (CoapOption::ProxyUri, "5.05"),
+        // These may be ignored.
+        (CoapOption::Unknown(65000), "2.05"),
+        (CoapOption::Observe, "2.05"),
+        (CoapOption::UriHost, "2.05"),
+    ] {
+        let mut get = request(RequestType::Get, "/3/0/0");
+        get.add_option(option, Vec::new());
+        assert_eq!(code(&peer.ask(get)), expected, "{option:?}");
+    }
+    let mut get = request(RequestType::Get, "/3/0/0");
+    get.add_option(CoapOption::Accept, vec![1, 2, 3]);
+    assert_eq!(code(&peer.ask(get)), "4.02");
+    for method in [RequestType::Fetch, RequestType::IPatch, RequestType::Patch] {
+        assert_eq!(code(&peer.ask(request(method, "/3/0/0"))), "4.05");
+    }
+}
+
+#[test]
+fn objects_may_be_boxed_borrowed_or_in_a_list() {
+    let mut light = Light::default();
+    let mut boxed: Vec<Box<dyn Object + Send>> =
+        vec![Box::new(Server::new(1, 60)), Box::new(Device::default())];
+    let mut borrowed: [&mut dyn Object; 1] = [&mut light];
+    for objects in [&mut boxed as &mut dyn Objects, &mut borrowed] {
+        assert!(objects.get(0).is_some());
+        assert!(objects.get(2).is_none());
+    }
+    // What the object says prevails over the defaults of the trait.
+    assert!(borrowed.get(0).unwrap().instances().is_empty());
+    let mut peer = Peer::new(boxed);
+    assert_eq!(text(&peer.get("/1/0/1")), "60");
+}

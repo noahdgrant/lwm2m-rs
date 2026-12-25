@@ -2,9 +2,14 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use lwm2m_client::Event as Said;
+use lwm2m_client::{
+    Contents, Definition, Error, Event as Said, Object, Request, Resource, Ticket,
+    objects::{Device, Server as ServerObject},
+};
 use lwm2m_core::{
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
+    data::ValueType,
+    path::Path,
     registration::{Register, Update},
 };
 use lwm2m_server::{Config, Event};
@@ -16,11 +21,51 @@ use tokio::{
     net::UdpSocket,
     sync::{
         broadcast::{Receiver as Events, error::RecvError},
-        mpsc::error::TryRecvError,
+        mpsc,
     },
     task::JoinHandle,
-    time::timeout,
 };
+
+type Objects = (ServerObject, Device, Slow);
+type Driver = ClientDriver<UdpConnector, Objects>;
+
+/// An object that has each Read answered by who receives the ticket.
+struct Slow {
+    reads: mpsc::UnboundedSender<Ticket<Contents>>,
+    instances: Vec<u16>,
+}
+
+impl Object for Slow {
+    fn definition(&self) -> Definition<'_> {
+        const RESOURCES: &[Resource] = &[Resource::read(0, ValueType::Integer)];
+        Definition::new(9, RESOURCES).multiple()
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        self.instances.clone()
+    }
+
+    fn read(
+        &mut self,
+        _instance: u16,
+        _resource: u16,
+        request: &mut Request<Contents>,
+    ) -> Result<Contents, Error> {
+        let _ = self.reads.send(request.later()?);
+        Err(Error::Later)
+    }
+}
+
+fn objects() -> Objects {
+    let (reads, _) = mpsc::unbounded_channel();
+    let mut device = Device::default();
+    device.manufacturer = Some("Example".into());
+    let slow = Slow {
+        reads,
+        instances: vec![],
+    };
+    (ServerObject::new(1, 300), device, slow)
+}
 
 async fn serve(address: &str) -> (Server, Events<Event<UdpPeer>>, SocketAddr) {
     let transport = UdpServer::bind(address).await.unwrap();
@@ -31,38 +76,38 @@ async fn serve(address: &str) -> (Server, Events<Event<UdpPeer>>, SocketAddr) {
     (server, events, address)
 }
 
-fn client(server: impl ToString, endpoint: &str) -> (Client, ClientDriver<UdpConnector>) {
+fn client(server: impl ToString, endpoint: &str) -> (Client<Objects>, Driver) {
     Client::new(
         UdpConnector::new(&server.to_string()).unwrap(),
         Register::new(endpoint, 300),
-        "</1/0>,</3/0>".parse().unwrap(),
+        objects(),
     )
     .unwrap()
 }
 
-async fn start(server: impl ToString, endpoint: &str) -> (Client, Events<ClientEvent>) {
+async fn start(server: impl ToString, endpoint: &str) -> (Client<Objects>, Events<ClientEvent>) {
     run(client(server, endpoint)).await
 }
 
 /// Starts a client that gives up on an answer soon, for a server that is not there at first.
-async fn start_impatient(server: impl ToString) -> (Client, Events<ClientEvent>) {
+async fn start_impatient(server: impl ToString) -> (Client<Objects>, Events<ClientEvent>) {
     let mut config = default_client_config();
-    config.exchange.ack_timeout = Duration::from_millis(50);
-    config.exchange.max_retransmit = 2;
+    config.transfers.exchange.ack_timeout = Duration::from_millis(50);
+    config.transfers.exchange.max_retransmit = 2;
     config.retry.timer = Duration::from_millis(50);
     config.retry.sequence_delay = Duration::from_millis(50);
     let client = Client::with_config(
         UdpConnector::new(&server.to_string()).unwrap(),
         Register::new("device", 300),
-        "</1/0>,</3/0>".parse().unwrap(),
+        objects(),
         config,
     );
     run(client.unwrap()).await
 }
 
 async fn run(
-    (client, driver): (Client, ClientDriver<UdpConnector>),
-) -> (Client, Events<ClientEvent>) {
+    (client, driver): (Client<Objects>, Driver),
+) -> (Client<Objects>, Events<ClientEvent>) {
     let events = client.events().unwrap();
     tokio::spawn(driver.run());
     client.register().await.unwrap();
@@ -92,7 +137,12 @@ async fn registers_at(bind: &str, host: &str) {
     let event = server_events.recv().await.unwrap();
     let device = server.by_endpoint("device").await.unwrap().unwrap();
     assert!(matches!(event, Event::Registered { id, replaced: None } if id == device.id));
-    assert_eq!(device.objects.objects.len(), 2);
+    assert!(
+        device
+            .objects
+            .to_string()
+            .ends_with(",</1>;ver=1.1,</1/0>,</3>;ver=1.1,</3/0>,</9>")
+    );
 
     client.deregister().await.unwrap();
     assert!(!client.is_registered().await.unwrap());
@@ -138,9 +188,13 @@ async fn what_a_client_changes_reaches_the_server() {
     registered(&mut events).await;
     server_events.recv().await.unwrap();
 
-    let mut change = Update::default();
-    change.lifetime = Some(60);
-    client.change(change).await.unwrap();
+    client
+        .with_objects(|(server, _, slow)| {
+            server.accounts.get_mut(&0).unwrap().lifetime = 60;
+            slow.instances.push(4);
+        })
+        .await
+        .unwrap();
     let event = server_events.recv().await.unwrap();
     assert!(matches!(event, Event::Updated(_)));
     let device = server.by_endpoint("device").await.unwrap().unwrap();
@@ -148,8 +202,16 @@ async fn what_a_client_changes_reaches_the_server() {
     let expires = server.instant(device.expires_at.unwrap());
     assert!(expires > tokio::time::Instant::now() + Duration::from_secs(60));
 
-    let too_many = format!("</1/0>{}", ",</3/0>".repeat(1000));
-    let error = client.set_objects(too_many.parse().unwrap()).await;
+    assert!(device.objects.to_string().ends_with(",</9/4>"));
+
+    let mut change = Update::default();
+    change.sms_number = Some("123".into());
+    client.change(change).await.unwrap();
+    let event = server_events.recv().await.unwrap();
+    assert!(matches!(event, Event::Updated(_)));
+    let mut change = Update::default();
+    change.sms_number = Some("1".repeat(2000));
+    let error = client.change(change).await;
     assert!(matches!(error, Err(ClientError::Registration(_))));
 
     let id = device.id;
@@ -299,30 +361,24 @@ async fn a_question_that_is_called_off_leaves_the_driver_working() {
     assert!(server.registrations().await.unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn requests_can_be_asked_for_before_the_driver_runs() {
-    let (client, driver) = client("127.0.0.1:1", "device");
-    let mut requests = client.requests().await.unwrap();
-    // Another call that has to wait for room, and is dropped, does not end the first receiver.
-    while timeout(Duration::ZERO, client.update()).await.is_ok() {}
-    assert!(timeout(Duration::ZERO, client.requests()).await.is_err());
-    tokio::spawn(driver.run());
-    client.is_registered().await.unwrap();
-    assert_eq!(requests.try_recv(), Err(TryRecvError::Empty));
-}
-
 /// A server made of a socket, which accepts the client's Register. Returns where the client is.
 async fn accept(socket: &UdpSocket) -> SocketAddr {
     let (request, from) = receive(socket).await;
-    let mut created = Packet::new();
-    created.header.set_type(MessageType::Acknowledgement);
-    created.header.code = MessageClass::Response(ResponseType::Created);
-    created.header.message_id = request.header.message_id;
-    created.set_token(request.get_token().to_vec());
-    created.add_option(CoapOption::LocationPath, b"rd".to_vec());
-    let bytes = created.to_bytes().unwrap();
-    socket.send_to(&bytes, from).await.unwrap();
+    reply(socket, from, &request, ResponseType::Created).await;
     from
+}
+
+async fn reply(socket: &UdpSocket, client: SocketAddr, request: &Packet, code: ResponseType) {
+    let mut reply = Packet::new();
+    reply.header.set_type(MessageType::Acknowledgement);
+    reply.header.code = MessageClass::Response(code);
+    reply.header.message_id = request.header.message_id;
+    reply.set_token(request.get_token().to_vec());
+    if code == ResponseType::Created {
+        reply.add_option(CoapOption::LocationPath, b"rd".to_vec());
+    }
+    let bytes = reply.to_bytes().unwrap();
+    socket.send_to(&bytes, client).await.unwrap();
 }
 
 async fn receive(socket: &UdpSocket) -> (Packet, SocketAddr) {
@@ -331,55 +387,77 @@ async fn receive(socket: &UdpSocket) -> (Packet, SocketAddr) {
     (Packet::from_bytes(&buffer[..length]).unwrap(), from)
 }
 
-async fn read(socket: &UdpSocket, client: SocketAddr, id: u16) {
+async fn read(socket: &UdpSocket, client: SocketAddr, id: u16, path: &str) {
     let mut request = Packet::new();
     request.header.set_type(MessageType::Confirmable);
     request.header.code = MessageClass::Request(RequestType::Get);
     request.header.message_id = id;
     request.set_token(vec![7]);
-    request.add_option(CoapOption::UriPath, b"3".to_vec());
+    for segment in path.split('/').skip(1) {
+        request.add_option(CoapOption::UriPath, segment.into());
+    }
     let bytes = request.to_bytes().unwrap();
     socket.send_to(&bytes, client).await.unwrap();
 }
 
 #[tokio::test]
-async fn every_request_of_the_server_gets_an_answer() {
+async fn the_objects_answer_now_or_later() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let (client, mut events) = start(socket.local_addr().unwrap(), "device").await;
     let from = accept(&socket).await;
     registered(&mut events).await;
-    let code = |packet: &Packet| packet.header.code;
+    let content = MessageClass::Response(ResponseType::Content);
 
-    // Nobody takes requests.
-    read(&socket, from, 1).await;
+    read(&socket, from, 1, "/3/0/0").await;
     let (answer, _) = receive(&socket).await;
-    assert_eq!(
-        code(&answer),
-        MessageClass::Response(ResponseType::NotFound)
-    );
-
-    let mut requests = client.requests().await.unwrap();
-    // The driver has the receiver once it has answered something later.
-    client.is_registered().await.unwrap();
-    read(&socket, from, 2).await;
-    let request = requests.recv().await.unwrap();
-    let mut content = Packet::new();
-    content.header.code = MessageClass::Response(ResponseType::Content);
-    client.respond(&request, content.clone()).await.unwrap();
-    let (answer, _) = receive(&socket).await;
-    assert_eq!(code(&answer), MessageClass::Response(ResponseType::Content));
+    assert_eq!(answer.header.code, content);
     assert_eq!(answer.get_token(), [7]);
-    let again = client.respond(&request, content).await;
-    assert!(matches!(again, Err(ClientError::Response(_))));
+    assert_eq!(answer.payload, b"Example");
+    let changed = client
+        .with_objects(|(_, device, _)| device.manufacturer.replace("Other".into()))
+        .await;
+    assert_eq!(changed.unwrap().as_deref(), Some("Example"));
+    read(&socket, from, 2, "/3/0/0").await;
+    assert_eq!(receive(&socket).await.0.payload, b"Other");
 
-    // The application takes none of them, until there is no more room.
-    for id in 0..65 {
-        read(&socket, from, 100 + id).await;
-    }
+    let (reads, mut asked) = mpsc::unbounded_channel();
+    client
+        .with_objects(|(_, _, slow)| {
+            slow.reads = reads;
+            slow.instances.push(0);
+        })
+        .await
+        .unwrap();
+    // The new instance.
+    let (update, _) = receive(&socket).await;
+    assert!(update.payload.ends_with(b"</9/0>"));
+    reply(&socket, from, &update, ResponseType::Changed).await;
+    read(&socket, from, 3, "/9/0/0").await;
+    let (acknowledgement, _) = receive(&socket).await;
+    assert_eq!(acknowledgement.header.code, MessageClass::Empty);
+    let ticket = asked.recv().await.unwrap();
+    client.answer(ticket, Ok(5.into())).await.unwrap();
     let (answer, _) = receive(&socket).await;
-    assert_eq!(answer.header.message_id, 164);
-    let unavailable = MessageClass::Response(ResponseType::ServiceUnavailable);
-    assert_eq!(code(&answer), unavailable);
+    assert_eq!(answer.header.code, content);
+    assert_eq!(answer.payload, b"5");
+}
+
+#[tokio::test]
+async fn what_the_server_does_is_an_event() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (_client, mut events) = start(socket.local_addr().unwrap(), "device").await;
+    let from = accept(&socket).await;
+    registered(&mut events).await;
+    let mut reboot = Packet::new();
+    reboot.header.set_type(MessageType::Confirmable);
+    reboot.header.code = MessageClass::Request(RequestType::Post);
+    for segment in ["3", "0", "4"] {
+        reboot.add_option(CoapOption::UriPath, segment.into());
+    }
+    let bytes = reboot.to_bytes().unwrap();
+    socket.send_to(&bytes, from).await.unwrap();
+    let executed = Said::Executed(Path::Resource(3, 0, 4));
+    wait_for(&mut events, |event| *event == executed).await;
 }
 
 #[tokio::test]

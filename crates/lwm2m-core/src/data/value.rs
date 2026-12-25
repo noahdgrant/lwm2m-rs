@@ -26,6 +26,10 @@ pub enum Value {
     CoreLink(String),
     /// Nothing: an object instance that has no resources, or a multiple-instance resource that
     /// has no instances. It is of no type, and never the value of a single resource.
+    ///
+    /// In a Write that replaces, it leaves the resource with no instances. In one that updates it
+    /// changes nothing. It may stand beside values of the same instance or resource, before or
+    /// after them, and then says nothing.
     Empty,
 }
 
@@ -68,6 +72,76 @@ impl Value {
             Self::CoreLink(_) => ValueType::CoreLink,
             Self::Empty => return None,
         })
+    }
+}
+
+impl From<String> for Value {
+    /// [`Value::String`]
+    fn from(value: String) -> Self {
+        Self::String(value)
+    }
+}
+
+impl From<&str> for Value {
+    /// [`Value::String`]
+    fn from(value: &str) -> Self {
+        Self::String(value.into())
+    }
+}
+
+impl From<i32> for Value {
+    /// [`Value::Integer`]
+    fn from(value: i32) -> Self {
+        Self::Integer(value.into())
+    }
+}
+
+impl From<u32> for Value {
+    /// [`Value::Integer`], which holds every `u32`.
+    fn from(value: u32) -> Self {
+        Self::Integer(value.into())
+    }
+}
+
+impl From<f32> for Value {
+    /// [`Value::Float`], of exactly the same number: `0.1f32` is 0.10000000149011612.
+    fn from(value: f32) -> Self {
+        Self::Float(value.into())
+    }
+}
+
+impl From<i64> for Value {
+    /// [`Value::Integer`]
+    fn from(value: i64) -> Self {
+        Self::Integer(value)
+    }
+}
+
+impl From<u64> for Value {
+    /// [`Value::Unsigned`]
+    fn from(value: u64) -> Self {
+        Self::Unsigned(value)
+    }
+}
+
+impl From<f64> for Value {
+    /// [`Value::Float`]
+    fn from(value: f64) -> Self {
+        Self::Float(value)
+    }
+}
+
+impl From<bool> for Value {
+    /// [`Value::Boolean`]
+    fn from(value: bool) -> Self {
+        Self::Boolean(value)
+    }
+}
+
+impl From<Vec<u8>> for Value {
+    /// [`Value::Opaque`]
+    fn from(value: Vec<u8>) -> Self {
+        Self::Opaque(value)
     }
 }
 

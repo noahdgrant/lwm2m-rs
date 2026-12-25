@@ -5,6 +5,7 @@
 
 #![no_std]
 
+pub mod arguments;
 pub mod attributes;
 pub mod blockwise;
 pub mod discover;

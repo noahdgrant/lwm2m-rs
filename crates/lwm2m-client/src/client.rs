@@ -1,18 +1,39 @@
-use alloc::{borrow::ToOwned, collections::VecDeque, vec::Vec};
+use alloc::{
+    borrow::ToOwned,
+    collections::{BTreeMap, VecDeque},
+    vec::Vec,
+};
 use core::{fmt, mem, time::Duration};
 
 use lwm2m_core::{
+    blockwise::{self, Transfers},
     coap::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
     },
-    exchange::{self, Exchanges, SendError},
-    links::{ObjectId, ObjectLinks},
+    data::Value,
+    exchange::SendError,
+    links::{AlternatePath, ObjectLinks},
+    path::Path,
     random::Random,
     registration::{ParameterError, REGISTER_PATH, Register, Update},
 };
 
-/// The objects a client must not list (LwM2M Core 1.1, section 6.2.1): Security and OSCORE.
-const UNLISTED_OBJECTS: [u16; 2] = [0, 21];
+use crate::{
+    dispatch::{self, Asking, Dispatcher, Later, Outcome, Then},
+    later::{Answer, Answered, Request, Ticket, TicketId},
+    object::{Contents, Error, Objects},
+};
+
+/// The Server object, and those of its resources that are about the registration.
+const SERVER: u16 = 1;
+const LIFETIME: u16 = 1;
+const DISABLE: u16 = 4;
+const DISABLE_TIMEOUT: u16 = 5;
+const UPDATE_TRIGGER: u16 = 8;
+
+/// How long the server is left alone after a Disable, when the Server object does not say
+/// (LwM2M Core 1.1, table E.2-2).
+const DEFAULT_DISABLE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The longest location that is kept, in bytes. It goes in each Update.
 const MAX_LOCATION: usize = 512;
@@ -25,13 +46,36 @@ const TOKEN_LENGTH: usize = 8;
 
 /// How a client behaves. The default has the values the specifications give: start from it, and
 /// set the fields that differ.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Config {
-    /// How CoAP messages are sent.
-    pub exchange: exchange::Params,
+    /// How messages are sent, and how large ones are split.
+    pub transfers: blockwise::Params,
     /// When to try again to register.
     pub retry: Retry,
+    /// The instance of the Server object (1) that is about this server. The default is 0.
+    pub server_instance: u16,
+    /// Where the objects are, when that is not `/`.
+    pub alternate_path: Option<AlternatePath>,
+    /// At how many paths the server may set attributes. A Write-Attributes past it is refused
+    /// with 5.00. The default is 64.
+    pub max_attributes: usize,
+    /// How many requests may wait for a later answer of an object. An object that wants to answer
+    /// one more later is told that it cannot ([`Request::later`]). The default is 4.
+    pub max_waiting: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            transfers: blockwise::Params::default(),
+            retry: Retry::default(),
+            server_instance: 0,
+            alternate_path: None,
+            max_attributes: 64,
+            max_waiting: 4,
+        }
+    }
 }
 
 /// When to try again after a Register fails (LwM2M Core 1.1, section 6.2.1.1). These are
@@ -93,23 +137,24 @@ pub enum Event {
     /// A De-register failed. The client is done with the server, which may keep the
     /// registration until its lifetime ends.
     DeregisterFailed(Failure),
-    /// The server asks for something. Answer with [`Client::respond`].
-    Request(Request),
-}
-
-/// A request from the server.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Request {
-    packet: Packet,
-    /// The connection it came on.
-    connection: u32,
-}
-
-impl Request {
-    /// The CoAP message.
-    pub fn packet(&self) -> &Packet {
-        &self.packet
-    }
+    /// The server executed Disable, and the client is not registered any more. It drops each
+    /// datagram and sends nothing until `until`, when it registers again.
+    ///
+    /// Whoever runs the client has to close the connection to the server once what
+    /// [`Client::poll_transmit`] still has is sent, which ends the De-register, and open a new one
+    /// then (LwM2M Core 1.1, table E.2-2).
+    Disabled {
+        /// When the client registers again.
+        until: Duration,
+    },
+    /// The server wrote the instance, the resource or the resource instance.
+    Written(Path),
+    /// The server executed the resource. Its answer is still to be sent.
+    Executed(Path),
+    /// The server created the instance.
+    Created(Path),
+    /// The server deleted the instance.
+    Deleted(Path),
 }
 
 /// Why a Register, an Update or a De-register failed.
@@ -130,6 +175,8 @@ pub enum Failure {
     Disconnected,
     /// The message could not be sent.
     NotSent(SendError),
+    /// The block-wise transfer of the message, or of the response, could not go on.
+    Transfer(blockwise::Failure),
 }
 
 /// The registration cannot be sent.
@@ -138,7 +185,7 @@ pub enum Failure {
 pub enum RegistrationError {
     /// A parameter is wrong.
     Parameter(ParameterError),
-    /// It does not fit in a datagram.
+    /// The parameters do not fit in a datagram.
     TooLarge,
 }
 
@@ -184,7 +231,23 @@ enum State {
         location: Vec<Vec<u8>>,
         /// When to give up on it.
         until: Duration,
+        /// For how long the server is left alone after it, if it disabled itself.
+        disable: Option<Duration>,
     },
+    /// The server disabled itself. The next Register is at this time, and nothing is sent or
+    /// received before.
+    Disabled(Duration),
+}
+
+/// A request that an object answers later.
+struct Waiting {
+    request: Packet,
+    /// When it is refused.
+    expires: Duration,
+    /// What the object said later of other parts of it.
+    read: BTreeMap<(u16, u16), Result<Contents, Error>>,
+    /// What it waits for.
+    later: Later,
 }
 
 struct Registered {
@@ -210,7 +273,14 @@ struct Pending {
     registration: Registration,
 }
 
-/// A client's registration with one server.
+/// A client's registration with one server, and its answers to that server's requests.
+///
+/// The objects are the application's: it lends them to each call that may need them. A device with
+/// more than one server has a client for each, with the same objects. Each has an instance of the
+/// Server object of its own, which [`Config::server_instance`] names. What a server changes, its
+/// own client knows of. The others do not: call [`objects_changed`](Self::objects_changed) of each
+/// on [`Event::Written`], [`Event::Created`] and [`Event::Deleted`]. An object can ask which server
+/// it is with [`Request::server`].
 ///
 /// It is a state machine. The caller gives it each datagram from the server and the time, and
 /// after each call takes what it has to give until there is no more:
@@ -225,13 +295,21 @@ struct Pending {
 ///
 /// Once [`register`](Self::register) is called, the client sends each Update in time, and
 /// registers again when it has to.
+///
+/// The Server object is where the lifetime is, and it can execute Registration Update Trigger and
+/// Disable, all of which the client acts on. [`objects::Server`](crate::objects::Server) is one.
 pub struct Client<R> {
-    exchanges: Exchanges,
-    exchange_params: exchange::Params,
-    /// Counts the connections, to tell the requests of an earlier one.
-    connection: u32,
+    transfers: Transfers,
+    params: blockwise::Params,
     random: R,
     retry: Retry,
+    server_instance: u16,
+    dispatcher: Dispatcher,
+    /// Of the next question to an object.
+    next_ticket: TicketId,
+    /// The oldest first.
+    waiting: Vec<Waiting>,
+    max_waiting: usize,
     /// How long to wait for a response once the request is acknowledged, and how long before
     /// the lifetime ends an Update is sent.
     patience: Duration,
@@ -244,39 +322,55 @@ pub struct Client<R> {
     /// From 1.
     sequence: u32,
     events: VecDeque<Event>,
+    /// The datagrams that were still to be sent when the server disabled itself.
+    last: VecDeque<Vec<u8>>,
 }
 
 impl<R: Random> Client<R> {
     /// A client that is not registered yet.
     ///
     /// `objects` should have the Server object (1) and the Device object (3), which the
-    /// specification requires. The Security object (0) and the OSCORE object (21), which it
-    /// forbids, are left out.
+    /// specification requires. The lifetime in the Server object replaces the one in
+    /// `parameters`, as they have to be the same (LwM2M Core 1.1, section 6.2.1).
     pub fn new(
         parameters: Register,
-        objects: ObjectLinks,
+        objects: &mut dyn Objects,
         config: Config,
         mut random: R,
     ) -> Result<Self, RegistrationError> {
+        let root = config.alternate_path;
+        let dispatcher = Dispatcher::new(root, parameters.version, config.max_attributes);
         let wanted = Registration {
             parameters,
-            objects: listed(objects),
+            objects: ObjectLinks::default(),
         };
-        wanted.check()?;
-        Ok(Self {
-            exchanges: new_exchanges(config.exchange, &mut random),
-            exchange_params: config.exchange,
-            connection: 0,
+        let mut next_ticket = TicketId {
+            client: [0; 8],
+            number: 0,
+        };
+        random.fill(&mut next_ticket.client);
+        let mut client = Self {
+            transfers: new_transfers(config.transfers, &mut random),
+            params: config.transfers,
             random,
             retry: config.retry,
-            patience: config.exchange.max_transmit_wait(),
+            server_instance: config.server_instance,
+            dispatcher,
+            next_ticket,
+            waiting: Vec::new(),
+            max_waiting: config.max_waiting,
+            patience: config.transfers.exchange.max_transmit_wait(),
             wanted,
             state: State::Idle,
             pending: None,
             attempt: 1,
             sequence: 1,
             events: VecDeque::new(),
-        })
+            last: VecDeque::new(),
+        };
+        client.look_at(objects);
+        client.wanted.check()?;
+        Ok(client)
     }
 
     /// Registers now, whatever the client was doing, and starts over the count of attempts.
@@ -299,17 +393,13 @@ impl<R: Random> Client<R> {
     pub fn disconnected(&mut self, now: Duration) {
         self.drop_connection();
         match &self.state {
-            State::Idle | State::Retrying(_) => {}
+            State::Idle | State::Retrying(_) | State::Disabled(_) => {}
             State::Registering { leaving } => {
                 let leaving = leaving.is_some();
                 self.register_failed(Failure::Disconnected, leaving, now);
             }
             State::Registered(_) => self.registration_lost(Failure::Disconnected, now),
-            State::Deregistering { .. } => {
-                self.state = State::Idle;
-                let failed = Event::DeregisterFailed(Failure::Disconnected);
-                self.events.push_back(failed);
-            }
+            State::Deregistering { .. } => self.deregister_failed(Failure::Disconnected, now),
         }
     }
 
@@ -322,26 +412,28 @@ impl<R: Random> Client<R> {
     /// more frequent. A client that is doing nothing goes on doing nothing.
     ///
     /// Messages belong to the connection they were sent on (RFC 7252, section 9.1). Those not
-    /// sent yet are dropped, as are the server's requests: there is no event for one not yet
-    /// polled, and answering one does nothing.
+    /// sent yet are dropped, as are the requests that wait for an object.
     pub fn reconnected(&mut self, now: Duration) {
         self.drop_connection();
         match &mut self.state {
-            State::Idle | State::Retrying(_) => {}
+            State::Idle | State::Retrying(_) | State::Disabled(_) => {}
             State::Registering { leaving } => {
                 let leaving = *leaving;
                 self.send_register(leaving, now);
             }
             State::Registered(_) => self.register(now),
-            State::Deregistering { location, until } => {
-                let (location, until) = (mem::take(location), *until);
-                self.send_deregister(location, until, now);
+            State::Deregistering {
+                location,
+                until,
+                disable,
+            } => {
+                let (location, until, disable) = (mem::take(location), *until, *disable);
+                self.send_deregister(location, until, disable, now);
             }
         }
     }
 
-    /// Sends an Update even if nothing changed, such as when the server executes the
-    /// Registration Update Trigger. Does nothing when the client is not registered.
+    /// Sends an Update even if nothing changed. Does nothing when the client is not registered.
     pub fn update(&mut self, now: Duration) {
         if let State::Registered(registered) = &mut self.state {
             registered.refresh = true;
@@ -349,35 +441,82 @@ impl<R: Random> Client<R> {
         self.update_if_needed(now);
     }
 
-    /// Changes the parameters, and tells the server if the client is registered. That takes a new Register when
-    /// [`Register::update_to`] has no Update for it.
+    /// Changes the parameters, and tells the server if the client is registered. That takes a
+    /// new Register when [`Register::update_to`] has no Update for it.
+    ///
+    /// Change the lifetime in the Server object, if there is one, and not here: the client takes
+    /// it from there.
     pub fn change(&mut self, change: &Update, now: Duration) -> Result<(), RegistrationError> {
         let mut wanted = self.wanted.clone();
         wanted.parameters.apply(change);
-        self.want(wanted, now)
+        wanted.check()?;
+        self.wanted = wanted;
+        self.update_if_needed(now);
+        Ok(())
     }
 
-    /// Replaces the objects, as in [`new`](Self::new), and tells the server if the client is
-    /// registered.
-    pub fn set_objects(
+    /// Tells the client that something of the objects changed: their instances, or the lifetime in
+    /// the Server object. The server is told if the client is registered.
+    ///
+    /// Call it for what the application changed, and for what another server did. What this
+    /// client's own server does it knows of.
+    pub fn objects_changed(&mut self, objects: &mut dyn Objects, now: Duration) {
+        self.look_at(objects);
+        self.update_if_needed(now);
+    }
+
+    /// Answers the request that an object took this ticket for ([`Request::later`]).
+    ///
+    /// Contents of a wrong type are 5.00, as when the object returns them. When the client does
+    /// not wait for the answer any more, or the ticket is another client's, there is none. In
+    /// each case this does what [`objects_changed`](Self::objects_changed) does, so the instances
+    /// that a later Create makes should be there by now.
+    pub fn answer<T: Answer>(
         &mut self,
-        objects: ObjectLinks,
+        ticket: Ticket<T>,
+        result: Result<T, Error>,
+        objects: &mut dyn Objects,
         now: Duration,
-    ) -> Result<(), RegistrationError> {
-        let mut wanted = self.wanted.clone();
-        wanted.objects = listed(objects);
-        self.want(wanted, now)
+    ) {
+        let of_ticket = |waiting: &Waiting| waiting.later.id == ticket.id;
+        if let Some(index) = self.waiting.iter().position(of_ticket) {
+            let mut waiting = self.waiting.remove(index);
+            match (waiting.later.then, T::answered(result)) {
+                (Then::Read(place), Answered::Read(result)) => {
+                    waiting.read.insert(place, result);
+                    let Waiting {
+                        request, expires, ..
+                    } = waiting;
+                    self.ask(request, expires, Some(waiting.read), objects, now);
+                }
+                (Then::Conclude(done), Answered::Done(Ok(()))) => {
+                    let outcome = self.dispatcher.settle(*done, objects);
+                    if let Outcome::Answered(response, events) = outcome {
+                        self.conclude(&waiting.request, response, events, objects, now);
+                    }
+                }
+                (_, Answered::Done(Err(error)) | Answered::Read(Err(error))) => {
+                    self.respond(&waiting.request, Dispatcher::refuse(error));
+                }
+                // The type of the ticket excludes these.
+                (Then::Read(_), Answered::Done(Ok(()))) | (_, Answered::Read(Ok(_))) => {
+                    self.respond(&waiting.request, Dispatcher::refuse(Error::Internal));
+                }
+            }
+        }
+        self.look_at(objects);
+        self.update_if_needed(now);
     }
 
     /// Ends the registration. [`Event::Deregistered`] or [`Event::DeregisterFailed`] says when
     /// that is done, also when there was none. If the server does not answer, that is at most
-    /// [`max_transmit_wait`](exchange::Params::max_transmit_wait) from now, whatever happens to
+    /// [`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait) from now, whatever happens to
     /// the connection. A [`register`](Self::register) before then calls
     /// it off, and there is neither.
     pub fn deregister(&mut self, now: Duration) {
         let until = now.saturating_add(self.patience);
         match &mut self.state {
-            State::Idle | State::Retrying(_) => {
+            State::Idle | State::Retrying(_) | State::Disabled(_) => {
                 self.state = State::Idle;
                 self.events.push_back(Event::Deregistered);
             }
@@ -387,9 +526,9 @@ impl<R: Random> Client<R> {
             State::Registered(registered) => {
                 let location = mem::take(&mut registered.location);
                 self.drop_pending();
-                self.send_deregister(location, until, now);
+                self.send_deregister(location, until, None, now);
             }
-            State::Deregistering { .. } => {}
+            State::Deregistering { disable, .. } => *disable = None,
         }
     }
 
@@ -398,37 +537,39 @@ impl<R: Random> Client<R> {
         matches!(self.state, State::Registered(_))
     }
 
-    /// Answers an [`Event::Request`], with its token.
-    ///
-    /// The answer to a request from before [`reconnected`](Self::reconnected) is dropped, as the
-    /// server could not match it.
-    pub fn respond(&mut self, request: &Request, response: Packet) -> Result<(), SendError> {
-        if request.connection != self.connection {
-            return Ok(());
+    /// Takes a datagram from the server, and has `objects` do what it asks.
+    pub fn receive(&mut self, datagram: &[u8], objects: &mut dyn Objects, now: Duration) {
+        if matches!(self.state, State::Disabled(_)) {
+            return;
         }
-        self.exchanges.respond(&request.packet, response)?;
-        Ok(())
-    }
-
-    /// Tells the server its request arrived, when the response will take a while, so that it
-    /// does not send the request again.
-    pub fn acknowledge(&mut self, request: &Request) {
-        if request.connection == self.connection {
-            self.exchanges.acknowledge(&request.packet);
-        }
-    }
-
-    /// Takes a datagram from the server.
-    pub fn receive(&mut self, datagram: &[u8], now: Duration) {
-        self.exchanges.receive(datagram, now);
-        self.handle_exchanges(now);
+        self.transfers.receive(datagram, now);
+        self.handle_transfers(objects, now);
+        self.look_at(objects);
         self.update_if_needed(now);
     }
 
     /// Does what is due.
-    pub fn handle_timeout(&mut self, now: Duration) {
-        self.exchanges.handle_timeout(now);
-        self.handle_exchanges(now);
+    pub fn handle_timeout(&mut self, objects: &mut dyn Objects, now: Duration) {
+        if let State::Disabled(until) = self.state {
+            self.look_at(objects);
+            if until <= now {
+                self.send_register(None, now);
+            }
+            return;
+        }
+        self.transfers.handle_timeout(now);
+        self.handle_transfers(objects, now);
+        let (expired, waiting) = mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(|waiting: &Waiting| waiting.expires <= now);
+        self.waiting = waiting;
+        for Waiting { request, .. } in expired {
+            self.respond(
+                &request,
+                dispatch::response(ResponseType::ServiceUnavailable),
+            );
+        }
+        self.look_at(objects);
         let respond_by = self.pending.as_ref().and_then(|pending| pending.respond_by);
         if respond_by.is_some_and(|at| at <= now)
             && let Some(pending) = self.drop_pending()
@@ -437,9 +578,7 @@ impl<R: Random> Client<R> {
         }
         if self.leave_by().is_some_and(|at| at <= now) {
             self.drop_pending();
-            self.state = State::Idle;
-            let failed = Event::DeregisterFailed(Failure::TimedOut);
-            self.events.push_back(failed);
+            self.deregister_failed(Failure::TimedOut, now);
         }
         if matches!(self.state, State::Retrying(at) if at <= now) {
             self.send_register(None, now);
@@ -451,19 +590,30 @@ impl<R: Random> Client<R> {
     pub fn poll_timeout(&self) -> Option<Duration> {
         let own = match (&self.pending, &self.state) {
             (Some(pending), _) => pending.respond_by,
-            (None, State::Retrying(at)) => Some(*at),
+            (None, State::Retrying(at) | State::Disabled(at)) => Some(*at),
             (None, State::Registered(registered)) => registered.due.map(|(update_at, _)| update_at),
             (None, _) => None,
         };
-        [own, self.leave_by(), self.exchanges.poll_timeout()]
+        if matches!(self.state, State::Disabled(_)) {
+            return own;
+        }
+        let waiting = self.waiting.iter().map(|waiting| waiting.expires);
+        [own, self.leave_by(), self.transfers.poll_timeout()]
             .into_iter()
             .flatten()
+            .chain(waiting)
             .min()
     }
 
     /// The next datagram to send now.
     pub fn poll_transmit(&mut self, now: Duration) -> Option<Vec<u8>> {
-        self.exchanges.poll_transmit(now)
+        if let Some(datagram) = self.last.pop_front() {
+            return Some(datagram);
+        }
+        if matches!(self.state, State::Disabled(_)) {
+            return None;
+        }
+        self.transfers.poll_transmit(now)
     }
 
     /// What happened next.
@@ -471,37 +621,64 @@ impl<R: Random> Client<R> {
         self.events.pop_front()
     }
 
-    fn want(&mut self, wanted: Registration, now: Duration) -> Result<(), RegistrationError> {
-        wanted.check()?;
-        self.wanted = wanted;
-        self.update_if_needed(now);
-        Ok(())
+    /// Takes from the objects what the server should know, and drops what is about instances that
+    /// are gone.
+    fn look_at(&mut self, objects: &mut dyn Objects) {
+        if let Some(lifetime) = self.own_number(objects, LIFETIME) {
+            self.wanted.parameters.lifetime = lifetime;
+        }
+        self.wanted.objects = self.dispatcher.links(objects);
+        self.dispatcher.forget_missing(&self.wanted.objects);
     }
 
-    fn handle_exchanges(&mut self, now: Duration) {
-        while let Some(event) = self.exchanges.poll_event() {
-            let has_id = |id| move |pending: &mut Pending| pending.message_id == id;
-            let (pending, result) = match &event {
-                exchange::Event::Request(request) => {
-                    self.handle_request(request);
+    /// A number in this server's instance of the Server object, if it is there.
+    fn own_number(&self, objects: &mut dyn Objects, resource: u16) -> Option<u32> {
+        let mut index = 0;
+        while objects.get(index)?.definition().id != SERVER {
+            index += 1;
+        }
+        let object = objects.get(index)?;
+        let instance = self.server_instance;
+        let there = object.instances().contains(&instance) && object.has(instance, resource);
+        match there.then(|| object.read(instance, resource, &mut Request::new(instance, None)))? {
+            // An object may give either (see `Contents`).
+            Ok(Contents::Single(Value::Integer(number))) => number.try_into().ok(),
+            Ok(Contents::Single(Value::Unsigned(number))) => number.try_into().ok(),
+            _ => None,
+        }
+    }
+
+    fn handle_transfers(&mut self, objects: &mut dyn Objects, now: Duration) {
+        while let Some(event) = self.transfers.poll_event() {
+            let event = match event {
+                blockwise::Event::Request(request) => {
+                    self.handle_request(request, objects, now);
                     continue;
                 }
-                exchange::Event::Acknowledged(id) => {
+                event => event,
+            };
+            let has_id = |id| move |pending: &mut Pending| pending.message_id == id;
+            let (pending, result) = match &event {
+                blockwise::Event::Acknowledged(id) => {
                     if let Some(pending) = self.pending.as_mut().filter(|p| p.message_id == *id) {
                         pending.respond_by = Some(now.saturating_add(self.patience));
                     }
                     continue;
                 }
-                exchange::Event::Response(response) => {
+                blockwise::Event::Response(response) => {
                     let answers = |pending: &mut Pending| pending.token == response.get_token();
                     (self.pending.take_if(answers), Ok(response))
                 }
-                exchange::Event::Rejected(id) => {
+                blockwise::Event::Rejected(id) => {
                     (self.pending.take_if(has_id(*id)), Err(Failure::Reset))
                 }
-                exchange::Event::TimedOut(id) => {
+                blockwise::Event::TimedOut(id) => {
                     (self.pending.take_if(has_id(*id)), Err(Failure::TimedOut))
                 }
+                blockwise::Event::Failed(id, failure) => (
+                    self.pending.take_if(has_id(*id)),
+                    Err(Failure::Transfer(*failure)),
+                ),
                 _ => continue,
             };
             if let Some(pending) = pending {
@@ -512,17 +689,115 @@ impl<R: Random> Client<R> {
 
     /// Until the server has answered the Register, its requests have to be ignored (LwM2M Core
     /// 1.1, section 6.3). One that overtook the answer is sent again.
-    fn handle_request(&mut self, request: &Packet) {
+    fn handle_request(&mut self, request: Packet, objects: &mut dyn Objects, now: Duration) {
         match self.state {
             State::Registered(_) | State::Deregistering { .. } => {
-                self.events.push_back(Event::Request(Request {
-                    packet: request.clone(),
-                    connection: self.connection,
-                }));
+                self.ask(
+                    request,
+                    now.saturating_add(self.patience),
+                    None,
+                    objects,
+                    now,
+                );
             }
-            State::Idle | State::Retrying(_) | State::Registering { .. } => {
-                self.exchanges.ignore(request);
+            State::Idle | State::Retrying(_) | State::Disabled(_) | State::Registering { .. } => {
+                self.transfers.ignore(&request);
             }
+        }
+    }
+
+    /// Gives a request to the objects, and answers it if they can. It is refused when it `expires`.
+    /// `read` is what the objects said later of it, if it was given to them before.
+    fn ask(
+        &mut self,
+        mut request: Packet,
+        expires: Duration,
+        read: Option<BTreeMap<(u16, u16), Result<Contents, Error>>>,
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) {
+        let acknowledged = read.is_some();
+        let read = read.unwrap_or_default();
+        let waiting = &self.waiting;
+        let mut asking = Asking {
+            server: self.server_instance,
+            next: (waiting.len() < self.max_waiting).then_some(&mut self.next_ticket),
+            read: &read,
+            reserved: &|path| {
+                let mut waiting = waiting.iter().map(|waiting| &waiting.later.then);
+                waiting.any(|then| matches!(then, Then::Conclude(done) if done.creates(path)))
+            },
+        };
+        match self.dispatcher.handle(&mut request, &mut asking, objects) {
+            Outcome::Answered(response, events) => {
+                self.conclude(&request, response, events, objects, now);
+            }
+            Outcome::Later(later) => {
+                if !acknowledged {
+                    self.transfers.acknowledge(&request);
+                }
+                self.waiting.push(Waiting {
+                    request,
+                    expires,
+                    read,
+                    later,
+                });
+            }
+        }
+    }
+
+    /// Answers a request, and acts on what it did.
+    fn conclude(
+        &mut self,
+        request: &Packet,
+        response: Packet,
+        events: Vec<Event>,
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) {
+        self.respond(request, response);
+        for event in events {
+            let executed = match event {
+                Event::Executed(Path::Resource(SERVER, instance, resource))
+                    if instance == self.server_instance =>
+                {
+                    Some(resource)
+                }
+                _ => None,
+            };
+            self.events.push_back(event);
+            match executed {
+                Some(UPDATE_TRIGGER) => {
+                    if let State::Registered(registered) = &mut self.state {
+                        registered.refresh = true;
+                    }
+                }
+                Some(DISABLE) => {
+                    let timeout = self.own_number(objects, DISABLE_TIMEOUT);
+                    let timeout = timeout.map(|seconds| Duration::from_secs(seconds.into()));
+                    self.disable(timeout.unwrap_or(DEFAULT_DISABLE_TIMEOUT), now);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Ends the registration for that long.
+    fn disable(&mut self, timeout: Duration, now: Duration) {
+        if let State::Registered(registered) = &mut self.state {
+            let location = mem::take(&mut registered.location);
+            self.drop_pending();
+            let until = now.saturating_add(self.patience);
+            self.send_deregister(location, until, Some(timeout), now);
+        }
+    }
+
+    fn respond(&mut self, request: &Packet, response: Packet) {
+        // The others are a response that is not wanted any more, or too many that wait to be
+        // acknowledged. Then the server gets none, as if this one were lost.
+        if let Err(SendError::TooLarge) = self.transfers.respond(request, response) {
+            let failed = dispatch::response(ResponseType::InternalServerError);
+            let _ = self.transfers.respond(request, failed);
         }
     }
 
@@ -542,7 +817,7 @@ impl<R: Random> Client<R> {
                 match expect(ResponseType::Created).and_then(location) {
                     Ok(location) => {
                         if let Some(until) = leaving {
-                            return self.send_deregister(location, until, now);
+                            return self.send_deregister(location, until, None, now);
                         }
                         self.state = State::Registered(Registered {
                             location,
@@ -563,8 +838,13 @@ impl<R: Random> Client<R> {
                 }
                 Err(failure) => self.registration_lost(failure, now),
             },
-            State::Deregistering { .. } => {
+            State::Deregistering { disable, .. } => {
+                if let Some(timeout) = *disable {
+                    // Whatever came of the De-register, the server is to be left alone.
+                    return self.disabled(timeout, now);
+                }
                 self.state = State::Idle;
+                self.waiting.clear();
                 self.events.push_back(match expect(ResponseType::Deleted) {
                     // The server has no registration to end.
                     Ok(_)
@@ -574,8 +854,34 @@ impl<R: Random> Client<R> {
                     Err(failure) => Event::DeregisterFailed(failure),
                 });
             }
-            State::Idle | State::Retrying(_) => {}
+            State::Idle | State::Retrying(_) | State::Disabled(_) => {}
         }
+    }
+
+    fn disabled(&mut self, timeout: Duration, now: Duration) {
+        let until = now.saturating_add(timeout);
+        self.waiting.clear();
+        self.attempt = 1;
+        self.sequence = 1;
+        // Such as the acknowledgement of the server's answer to the De-register.
+        while let Some(datagram) = self.transfers.poll_transmit(now) {
+            self.last.push_back(datagram);
+        }
+        self.state = State::Disabled(until);
+        self.events.push_back(Event::Disabled { until });
+    }
+
+    fn deregister_failed(&mut self, failure: Failure, now: Duration) {
+        if let State::Deregistering {
+            disable: Some(timeout),
+            ..
+        } = self.state
+        {
+            return self.disabled(timeout, now);
+        }
+        self.waiting.clear();
+        self.state = State::Idle;
+        self.events.push_back(Event::DeregisterFailed(failure));
     }
 
     fn registration_lost(&mut self, failure: Failure, now: Duration) {
@@ -637,6 +943,8 @@ impl<R: Random> Client<R> {
     }
 
     fn send_register(&mut self, leaving: Option<Duration>, now: Duration) {
+        // Nothing is answered until the client is registered.
+        self.waiting.clear();
         self.state = State::Registering { leaving };
         let sent = match self.wanted.register_request() {
             Ok(request) => self.send(request, now),
@@ -648,13 +956,21 @@ impl<R: Random> Client<R> {
         }
     }
 
-    fn send_deregister(&mut self, location: Vec<Vec<u8>>, until: Duration, now: Duration) {
+    fn send_deregister(
+        &mut self,
+        location: Vec<Vec<u8>>,
+        until: Duration,
+        disable: Option<Duration>,
+        now: Duration,
+    ) {
         let request = request(RequestType::Delete, &location);
-        self.state = State::Deregistering { location, until };
+        self.state = State::Deregistering {
+            location,
+            until,
+            disable,
+        };
         if let Err(error) = self.send(request, now) {
-            self.state = State::Idle;
-            let failure = Failure::NotSent(error);
-            self.events.push_back(Event::DeregisterFailed(failure));
+            self.deregister_failed(Failure::NotSent(error), now);
         }
     }
 
@@ -663,7 +979,7 @@ impl<R: Random> Client<R> {
         let mut token = [0; TOKEN_LENGTH];
         self.random.fill(&mut token);
         request.set_token(token.to_vec());
-        let message_id = self.exchanges.send(request)?;
+        let message_id = self.transfers.send(request)?;
         self.pending = Some(Pending {
             token: token.to_vec(),
             message_id,
@@ -685,16 +1001,15 @@ impl<R: Random> Client<R> {
 
     /// Forgets the messages of the connection there was.
     fn drop_connection(&mut self) {
-        self.exchanges = new_exchanges(self.exchange_params, &mut self.random);
-        self.connection = self.connection.wrapping_add(1);
+        self.transfers = new_transfers(self.params, &mut self.random);
+        self.last.clear();
+        self.waiting.clear();
         self.pending = None;
-        self.events
-            .retain(|event| !matches!(event, Event::Request(_)));
     }
 
     fn drop_pending(&mut self) -> Option<Pending> {
         let pending = self.pending.take()?;
-        self.exchanges.forget(&pending.token);
+        self.transfers.forget(&pending.token);
         Some(pending)
     }
 }
@@ -711,6 +1026,8 @@ impl Registration {
     fn check(&self) -> Result<(), RegistrationError> {
         let mut request = self.register_request()?;
         request.set_token([0; TOKEN_LENGTH].to_vec());
+        // The objects go in blocks if they have to.
+        request.payload.clear();
         match request.to_bytes() {
             Ok(_) => Ok(()),
             Err(_) => Err(RegistrationError::TooLarge),
@@ -748,10 +1065,10 @@ fn due(accepted: &Pending, transmissions: Duration, now: Duration) -> Option<(Du
     Some((update_at, now.saturating_add(lifetime)))
 }
 
-fn new_exchanges(params: exchange::Params, random: &mut impl Random) -> Exchanges {
+fn new_transfers(params: blockwise::Params, random: &mut impl Random) -> Transfers {
     let mut seed = [0; 4];
     random.fill(&mut seed);
-    Exchanges::new(params, u32::from_ne_bytes(seed))
+    Transfers::new(params, u32::from_ne_bytes(seed))
 }
 
 /// The location a server gave in its answer to a Register.
@@ -765,15 +1082,6 @@ fn location(created: &Packet) -> Result<Vec<Vec<u8>>, Failure> {
         return Err(Failure::Location);
     }
     Ok(segments.iter().cloned().collect())
-}
-
-/// The objects without those that must not be listed.
-fn listed(mut objects: ObjectLinks) -> ObjectLinks {
-    objects.objects.retain(|link| {
-        let (ObjectId::Object(object) | ObjectId::Instance(object, _)) = link.id;
-        !UNLISTED_OBJECTS.contains(&object)
-    });
-    objects
 }
 
 /// A confirmable request, as all of this interface are (LwM2M Transport 1.1, section 6.4).
@@ -795,15 +1103,89 @@ fn set_objects(request: &mut Packet, objects: &ObjectLinks) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::{format, string::String, vec};
-    use lwm2m_core::registration::ProtocolVersion;
+    use crate::object::{Definition, Error, Object};
+    use alloc::{collections::BTreeMap, format, string::String, vec};
+    use core::ops::{Deref, DerefMut};
+    use lwm2m_core::{links::ObjectId, registration::ProtocolVersion};
 
     const START: Duration = Duration::from_secs(1000);
     const OBJECTS: &str = "</1/0>,</3/0>";
+    const ROOT: &str = "</>;rt=\"oma.lwm2m\";ct=\"112 110 60 11542\"";
     const EMPTY_ACK: u8 = 0x60;
     const RESET: u8 = 0x70;
 
-    type TestClient = Client<fn(&mut [u8])>;
+    /// An object with instances and no resources.
+    struct Plain {
+        id: u16,
+        instances: Vec<u16>,
+    }
+
+    impl Object for Plain {
+        fn definition(&self) -> Definition<'_> {
+            Definition::new(self.id, &[])
+        }
+
+        fn instances(&self) -> Vec<u16> {
+            self.instances.clone()
+        }
+
+        fn read(
+            &mut self,
+            _instance: u16,
+            _resource: u16,
+            _request: &mut Request<Contents>,
+        ) -> Result<Contents, Error> {
+            Err(Error::NotFound)
+        }
+    }
+
+    /// Objects such as `</1/0>,</5>`.
+    fn plain(links: &str) -> Vec<Plain> {
+        let mut objects = BTreeMap::<_, Vec<_>>::new();
+        for link in links.parse::<ObjectLinks>().unwrap().objects {
+            match link.id {
+                ObjectId::Object(id) => drop(objects.entry(id).or_default()),
+                ObjectId::Instance(id, instance) => objects.entry(id).or_default().push(instance),
+            }
+        }
+        let object = |(id, instances)| Plain { id, instances };
+        objects.into_iter().map(object).collect()
+    }
+
+    /// A client and its objects.
+    struct TestClient {
+        client: Client<fn(&mut [u8])>,
+        objects: Vec<Plain>,
+    }
+
+    impl Deref for TestClient {
+        type Target = Client<fn(&mut [u8])>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.client
+        }
+    }
+
+    impl DerefMut for TestClient {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.client
+        }
+    }
+
+    impl TestClient {
+        fn receive(&mut self, datagram: &[u8], now: Duration) {
+            self.client.receive(datagram, &mut self.objects, now);
+        }
+
+        fn handle_timeout(&mut self, now: Duration) {
+            self.client.handle_timeout(&mut self.objects, now);
+        }
+
+        fn set_objects(&mut self, links: &str, now: Duration) {
+            self.objects = plain(links);
+            self.client.objects_changed(&mut self.objects, now);
+        }
+    }
 
     fn seconds(seconds: u64) -> Duration {
         Duration::from_secs(seconds)
@@ -817,8 +1199,10 @@ mod tests {
             let next = NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes();
             bytes[..4].copy_from_slice(&next);
         }
-        let objects = OBJECTS.parse().unwrap();
-        Client::new(parameters, objects, config, count as fn(&mut [u8])).unwrap()
+        let mut objects = plain(OBJECTS);
+        let count = count as fn(&mut [u8]);
+        let client = Client::new(parameters, &mut objects, config, count).unwrap();
+        TestClient { client, objects }
     }
 
     fn client(lifetime: u32) -> TestClient {
@@ -923,7 +1307,7 @@ mod tests {
         let request = sent(&mut client, START);
         assert_eq!(
             text(&request),
-            "POST /rd?ep=dev&lt=300&lwm2m=1.1&b=U </1/0>,</3/0>"
+            format!("POST /rd?ep=dev&lt=300&lwm2m=1.1&b=U {ROOT},{OBJECTS}")
         );
         assert!(!client.is_registered());
         answer(
@@ -977,11 +1361,11 @@ mod tests {
         assert_eq!(text(&request), "POST /rd/5a3f?lt=60");
         // This one waits for the answer to the first.
         let objects = "</1/0>,</3/0>,</5/0>";
-        client.set_objects(objects.parse().unwrap(), START).unwrap();
+        client.set_objects(objects, START);
         assert_eq!(client.poll_transmit(START), None);
         answer(&mut client, &request, ResponseType::Changed, START);
         let request = sent(&mut client, START);
-        assert_eq!(text(&request), format!("POST /rd/5a3f? {objects}"));
+        assert_eq!(text(&request), format!("POST /rd/5a3f? {ROOT},{objects}"));
         answer(&mut client, &request, ResponseType::Changed, START);
         assert_eq!(events(&mut client), [Event::Updated, Event::Updated]);
 
@@ -1280,7 +1664,7 @@ mod tests {
                 client.register(START);
             }
             client.deregister(START);
-            let end = START + Config::default().exchange.max_transmit_wait();
+            let end = START + Config::default().transfers.exchange.max_transmit_wait();
             let mut now = START;
             while now < end {
                 client.reconnected(now);
@@ -1360,14 +1744,7 @@ mod tests {
         answer(&mut client, &register, ResponseType::Created, START);
         // The server sends it again.
         client.receive(&datagram, START);
-        let [Event::Registered, Event::Request(request)] = &events(&mut client)[..] else {
-            panic!("no request");
-        };
-        assert_eq!(*request.packet(), read);
-
-        let mut response = Packet::new();
-        response.header.code = MessageClass::Response(ResponseType::NotFound);
-        client.respond(request, response).unwrap();
+        assert_eq!(events(&mut client), [Event::Registered]);
         let response = sent(&mut client, START);
         assert_eq!(response.header.message_id, 7);
         assert_eq!(response.get_token(), [1, 2]);
@@ -1376,49 +1753,30 @@ mod tests {
     #[test]
     fn security_objects_are_not_listed() {
         let mut client = client(300);
-        let objects = "</0/0>,</0>,</1/0>,</3/0>,</21/0>".parse().unwrap();
-        client.set_objects(objects, START).unwrap();
+        client.set_objects("</0/0>,</0/1>,</1/0>,</3/0>,</21/0>", START);
         client.register(START);
-        assert_eq!(sent(&mut client, START).payload, OBJECTS.as_bytes());
+        let objects = format!("{ROOT},{OBJECTS}");
+        assert_eq!(sent(&mut client, START).payload, objects.as_bytes());
     }
 
     #[test]
     fn a_registration_that_cannot_be_sent_is_an_error() {
         let mut client = registered(300);
-        let many: Vec<_> = (0..200).map(|id| format!("</{}/0>", id + 1000)).collect();
-        let too_many = many.join(",").parse().unwrap();
-        let error = client.set_objects(too_many, START);
-        assert_eq!(error, Err(RegistrationError::TooLarge));
         let mut wrong = Update::default();
         wrong.sms_number = Some(String::new());
         let error = client.change(&wrong, START);
         let expected = RegistrationError::Parameter(ParameterError::Invalid("sms"));
         assert_eq!(error, Err(expected));
-        // Neither changed anything.
+        // It changed nothing.
         assert_eq!(client.poll_transmit(START), None);
 
         let mut unnamed = Register::new("dev", 300);
         unnamed.endpoint = None;
         unnamed.version = ProtocolVersion::V1_0;
         let random = |_: &mut [u8]| {};
-        let client = Client::new(unnamed, ObjectLinks::default(), Config::default(), random);
+        let client = Client::new(unnamed, &mut plain(""), Config::default(), random);
         let expected = RegistrationError::Parameter(ParameterError::Missing("ep"));
         assert_eq!(client.err(), Some(expected));
-    }
-
-    #[test]
-    fn an_update_that_does_not_fit_registers_again() {
-        let mut client = registered(300);
-        let State::Registered(registered) = &mut client.state else {
-            panic!("not registered");
-        };
-        registered.location = vec![vec![b'a'; 255]; 2];
-        let many: Vec<_> = (0..95).map(|id| format!("</{}/0>", id + 1000)).collect();
-        let objects = many.join(",").parse().unwrap();
-        client.set_objects(objects, START).unwrap();
-        let lost = Event::RegistrationLost(Failure::NotSent(SendError::TooLarge));
-        assert_eq!(events(&mut client), [lost]);
-        assert!(text(&sent(&mut client, START)).starts_with("POST /rd?ep=dev"));
     }
 
     #[test]
@@ -1456,35 +1814,13 @@ mod tests {
         response
     }
 
-    /// The only event, which is a request.
-    fn asked(client: &mut TestClient) -> Request {
-        match &events(client)[..] {
-            [Event::Request(request)] => request.clone(),
-            events => panic!("{events:?}"),
-        }
-    }
-
     #[test]
     fn a_new_connection_has_nothing_of_the_one_before() {
         let mut client = registered(300);
-        // One is answered, one is answered in a message of its own that is not acknowledged and
-        // so blocks others, one is not answered, and one is not even polled.
         client.receive(&read(1, b"a"), START);
-        let first = asked(&mut client);
-        client.respond(&first, content()).unwrap();
-        client.receive(&read(2, b"b"), START);
-        let second = asked(&mut client);
-        client.acknowledge(&second);
-        client.respond(&second, content()).unwrap();
-        while client.poll_transmit(START).is_some() {}
-        client.receive(&read(3, b"c"), START);
-        let third = asked(&mut client);
-        client.receive(&read(4, b"d"), START);
-
         client.reconnected(START);
         assert!(!client.is_registered());
-        client.acknowledge(&third);
-        client.respond(&third, content()).unwrap();
+        // The answer to the Read is gone.
         let register = sent(&mut client, START);
         assert!(text(&register).starts_with("POST /rd?ep=dev"));
         answer(&mut client, &register, ResponseType::Created, START);
@@ -1492,9 +1828,6 @@ mod tests {
 
         // The server may use an ID again.
         client.receive(&read(1, b"e"), START);
-        let request = asked(&mut client);
-        assert_eq!(request.packet().get_token(), b"e");
-        client.respond(&request, content()).unwrap();
         assert_eq!(sent(&mut client, START).get_token(), b"e");
     }
 

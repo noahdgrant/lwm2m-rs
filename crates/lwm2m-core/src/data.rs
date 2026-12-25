@@ -121,6 +121,9 @@ pub enum EncodeError {
     Path(Path),
     /// The format cannot hold the value of this path: it is too long for TLV, not a finite number
     /// for text or SenML JSON, not opaque for [`DataFormat::Opaque`], or [`Value::Empty`].
+    ///
+    /// The path is above those of the nodes when it is an instance or a multiple-instance resource
+    /// that is too long for TLV as a whole.
     Value(Path),
     /// The format has no times, or the time of this path is not a finite number.
     Time(Path),
@@ -138,7 +141,8 @@ pub enum DecodeError {
     Path,
     /// It is TLV for an object, and has resources without saying of which instance. A Create may
     /// leave the choice of the instance to the client this way (LwM2M Core 1.1, section 6.3.6):
-    /// choose one, and decode again with its path. SenML names have no such form.
+    /// choose one, and decode again with its path. SenML names have no such form. A Create with
+    /// no nodes at all, in any format, leaves the choice to the client too.
     NoInstance,
     /// The value of this path is not of the resource's type.
     Value(Path),

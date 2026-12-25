@@ -2,7 +2,10 @@
 
 use std::{collections::VecDeque, io, sync::Mutex, time::Duration};
 
-use lwm2m_client::{Event as Said, Failure};
+use lwm2m_client::{
+    Event as Said, Failure,
+    objects::{Device, Server as ServerObject},
+};
 use lwm2m_core::{
     coap::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
@@ -84,12 +87,17 @@ impl Connector for Script {
     }
 }
 
+type Objects = (ServerObject, Device);
+
+fn objects() -> Objects {
+    (ServerObject::new(1, 300), Device::default())
+}
+
 async fn start(
     connections: impl IntoIterator<Item = Option<Pipe>>,
-) -> (Client, broadcast::Receiver<ClientEvent>) {
+) -> (Client<Objects>, broadcast::Receiver<ClientEvent>) {
     let script = Script(Mutex::new(connections.into_iter().collect()));
-    let objects = "</1/0>,</3/0>".parse().unwrap();
-    let (client, driver) = Client::new(script, Register::new("device", 300), objects).unwrap();
+    let (client, driver) = Client::new(script, Register::new("device", 300), objects()).unwrap();
     let events = client.events().unwrap();
     tokio::spawn(driver.run());
     client.register().await.unwrap();
@@ -140,6 +148,40 @@ async fn a_client_whose_connection_ends_registers_again_at_once() {
     assert!(lost_at.elapsed() < Duration::from_secs(1));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_register_goes_on_when_it_could_not_connect_at_first() {
+    let (pipe, mut server) = pipe();
+    let start_time = Instant::now();
+    let (_client, mut events) = start([None, Some(pipe)]).await;
+    server.accept().await;
+    let event = events.recv().await.unwrap();
+    assert!(matches!(event, ClientEvent::Disconnected(_)), "{event:?}");
+    // It did not fail: a retransmission made the next connection.
+    let event = events.recv().await.unwrap();
+    assert!(is_registered(&event), "{event:?}");
+    assert!(start_time.elapsed() <= Duration::from_secs(3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_registered_client_that_cannot_reconnect_registers_again() {
+    let ((first, mut server), (second, mut next_server)) = (pipe(), pipe());
+    let (client, mut events) = start([Some(first), None, Some(second)]).await;
+    server.accept().await;
+    wait_for(&mut events, is_registered).await;
+
+    client.reconnect().await.unwrap();
+    let event = events.recv().await.unwrap();
+    assert!(matches!(event, ClientEvent::Disconnected(_)), "{event:?}");
+    let event = events.recv().await.unwrap();
+    let ClientEvent::Client(Said::RegistrationLost(failure)) = event else {
+        panic!("{event:?}");
+    };
+    assert_eq!(failure, Failure::Disconnected);
+    next_server.accept().await;
+    let event = events.recv().await.unwrap();
+    assert!(is_registered(&event), "{event:?}");
+}
+
 /// Makes connections that end once something was sent.
 struct Refusing;
 
@@ -171,9 +213,8 @@ impl Connection for Refused {
 
 #[tokio::test(start_paused = true)]
 async fn a_server_that_ends_each_connection_is_tried_less_and_less_often() {
-    let objects = "</1/0>,</3/0>".parse().unwrap();
     let parameters = Register::new("device", 300);
-    let (client, driver) = Client::new(Refusing, parameters, objects).unwrap();
+    let (client, driver) = Client::new(Refusing, parameters, objects()).unwrap();
     let mut events = client.events().unwrap();
     tokio::spawn(driver.run());
     client.register().await.unwrap();
@@ -201,6 +242,52 @@ async fn a_server_that_ends_each_connection_is_tried_less_and_less_often() {
     client.register().await.unwrap();
     let ended = timeout(Duration::from_secs(93), client.deregister()).await;
     assert!(ended.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_disables_itself_is_left_without_a_connection() {
+    let ((first, mut server), (second, mut next_server)) = (pipe(), pipe());
+    let (client, mut events) = start([Some(first), Some(second)]).await;
+    client
+        .with_objects(|(server, _)| {
+            server.accounts.get_mut(&0).unwrap().disable_timeout = Some(600);
+        })
+        .await
+        .unwrap();
+    server.accept().await;
+    wait_for(&mut events, is_registered).await;
+
+    let mut disable = Packet::new();
+    disable.header.set_type(MessageType::Confirmable);
+    disable.header.code = MessageClass::Request(RequestType::Post);
+    for segment in ["1", "0", "4"] {
+        disable.add_option(CoapOption::UriPath, segment.into());
+    }
+    server.received.send(disable.to_bytes().unwrap()).unwrap();
+    let executed = Packet::from_bytes(&server.sent.recv().await.unwrap()).unwrap();
+    let changed = MessageClass::Response(ResponseType::Changed);
+    assert_eq!(executed.header.code, changed);
+
+    // The answer to the De-register is a message of its own, which is still acknowledged.
+    let deregister = Packet::from_bytes(&server.sent.recv().await.unwrap()).unwrap();
+    let mut deleted = Packet::new();
+    deleted.header.set_type(MessageType::Confirmable);
+    deleted.header.code = MessageClass::Response(ResponseType::Deleted);
+    deleted.header.message_id = 77;
+    deleted.set_token(deregister.get_token().to_vec());
+    server.received.send(deleted.to_bytes().unwrap()).unwrap();
+    let acknowledgement = Packet::from_bytes(&server.sent.recv().await.unwrap()).unwrap();
+    assert_eq!(acknowledgement.header.message_id, 77);
+    assert_eq!(server.sent.recv().await, None);
+    wait_for(&mut events, |event| {
+        matches!(event, ClientEvent::Client(Said::Disabled { .. }))
+    })
+    .await;
+
+    let disabled_at = Instant::now();
+    next_server.accept().await;
+    wait_for(&mut events, is_registered).await;
+    assert!(disabled_at.elapsed() >= Duration::from_secs(599));
 }
 
 #[tokio::test(start_paused = true)]

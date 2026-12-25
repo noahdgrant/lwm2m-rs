@@ -5,7 +5,10 @@
 //! A client keeps the [`Attributes`] of each path they were set at, and reports a value with
 //! those of its own path, and [those above it](Attributes::or) for the rest.
 
-use alloc::{format, string::ToString};
+use alloc::{
+    format,
+    string::{String, ToString},
+};
 use core::{fmt, str::FromStr};
 
 use coap_lite::{CoapOption, Packet};
@@ -179,16 +182,22 @@ impl AttributeChanges {
         }
     }
 
-    /// Adds the query to a Write-Attributes.
+    /// Adds the query to a Write-Attributes. After an error the request is as it was.
     pub fn write(&self, request: &mut Packet) -> Result<(), AttributeError> {
         self.check()?;
-        add(request, MIN_PERIOD, self.min_period)?;
-        add(request, MAX_PERIOD, self.max_period)?;
-        add(request, GREATER_THAN, self.greater_than)?;
-        add(request, LESS_THAN, self.less_than)?;
-        add(request, STEP, self.step)?;
-        add(request, MIN_EVALUATION_PERIOD, self.min_evaluation_period)?;
-        add(request, MAX_EVALUATION_PERIOD, self.max_evaluation_period)
+        let queries = [
+            query(MIN_PERIOD, self.min_period)?,
+            query(MAX_PERIOD, self.max_period)?,
+            query(GREATER_THAN, self.greater_than)?,
+            query(LESS_THAN, self.less_than)?,
+            query(STEP, self.step)?,
+            query(MIN_EVALUATION_PERIOD, self.min_evaluation_period)?,
+            query(MAX_EVALUATION_PERIOD, self.max_evaluation_period)?,
+        ];
+        for query in queries.into_iter().flatten() {
+            request.add_option(CoapOption::UriQuery, query.into_bytes());
+        }
+        Ok(())
     }
 
     /// Reads the query of a Write-Attributes. Without a query nothing changes.
@@ -303,13 +312,12 @@ fn take<T: Number>(
     Ok(())
 }
 
-fn add<T: Number>(
-    request: &mut Packet,
+fn query<T: Number>(
     name: &'static str,
     change: Change<T>,
-) -> Result<(), AttributeError> {
+) -> Result<Option<String>, AttributeError> {
     let query = match change {
-        Change::Keep => return Ok(()),
+        Change::Keep => return Ok(None),
         Change::Unset => name.to_string(),
         Change::Set(value) if value.is_valid() => format!("{name}={value}"),
         Change::Set(_) => return Err(AttributeError::Invalid(name)),
@@ -317,14 +325,13 @@ fn add<T: Number>(
     if query.len() > MAX_QUERY {
         return Err(AttributeError::Invalid(name));
     }
-    request.add_option(CoapOption::UriQuery, query.into_bytes());
-    Ok(())
+    Ok(Some(query))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::{string::String, vec::Vec};
+    use alloc::vec::Vec;
 
     fn request(query: &str) -> Packet {
         let mut request = Packet::new();
@@ -471,10 +478,14 @@ mod tests {
     fn a_number_that_cannot_be_written_is_refused() {
         for value in [f64::NAN, f64::INFINITY, f64::MAX] {
             let changes = AttributeChanges {
+                min_period: Change::Set(1),
                 greater_than: Change::Set(value),
                 ..AttributeChanges::default()
             };
-            assert_eq!(written(&changes), Err(AttributeError::Invalid("gt")));
+            let mut request = Packet::new();
+            let error = Err(AttributeError::Invalid("gt"));
+            assert_eq!(changes.write(&mut request), error);
+            assert_eq!(request.get_option(CoapOption::UriQuery), None);
         }
     }
 }
