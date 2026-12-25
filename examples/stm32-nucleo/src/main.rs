@@ -148,10 +148,11 @@ mod client {
 
     #[global_allocator]
     static HEAP: Heap = Heap::empty();
-    /// With `bootstrap` for two servers and the bootstrap server, which leaves no more for their DTLS
-    /// sessions.
+    /// With `bootstrap` it is for two servers and the bootstrap server. The README says what was
+    /// measured.
     const HEAP_SIZE: usize = match (cfg!(feature = "bootstrap"), cfg!(feature = "dtls")) {
-        (true, _) => 128 * 1024,
+        (true, true) => 152 * 1024,
+        (true, false) => 128 * 1024,
         (false, true) => 80 * 1024,
         (false, false) => 64 * 1024,
     };

@@ -64,7 +64,7 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
 | With the client and DTLS (`--features dtls`) | 449 KiB | 86 KiB |
 | Only the network (`--no-default-features`) | 27 KiB | 14 KiB |
 
-Of the RAM, 56 KiB is the heap, and 64 KiB with DTLS. The README of the [STM32 example](../stm32-nucleo) says what DTLS takes of the heap and the stack, in an emulator. The rest of the chip's 128 KiB is for the stack.
+Of the RAM, 56 KiB is the heap, and 80 KiB with DTLS, as a handshake can take 15 KiB of it when someone forges datagrams. The README of the [STM32 example](../stm32-nucleo#with-dtls) says what DTLS takes of the heap and the stack, in an emulator. The rest of the chip's 128 KiB is for the stack.
 
 This is what it took on the board, with the `soak` feature, which measures it. The column on the right is from an emulated Cortex-M4F with the objects of the [STM32 example](../stm32-nucleo), whose README says how that was measured. The objects and the requests were not the same in both.
 

@@ -32,7 +32,7 @@ const LIFETIME: u32 = 300;
 pub static HEAP: Heap = Heap::empty();
 pub const HEAP_SIZE: usize = match cfg!(feature = "dtls") {
     false => 56 * 1024,
-    true => 64 * 1024,
+    true => 80 * 1024,
 };
 
 #[cfg(not(feature = "dtls"))]
