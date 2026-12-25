@@ -80,10 +80,6 @@ pub(super) fn read(
     payload: &[u8],
     sink: impl FnMut(Record<'static>) -> Result<(), DecodeError>,
 ) -> Result<(), DecodeError> {
-    // The answer when an object has no instances may be so (section 8.2.5).
-    if payload.is_empty() {
-        return Ok(());
-    }
     let mut deserializer = serde_json::Deserializer::from_slice(payload);
     let base = (&mut deserializer).deserialize_map(Base);
     let base = base.and_then(|base| deserializer.end().map(|()| base));

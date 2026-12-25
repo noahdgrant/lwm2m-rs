@@ -594,6 +594,21 @@ fn a_client_of_1_0_takes_its_json() {
     assert_eq!(peer.post("/3311", JSON_1_0, create), "2.01");
     assert!(peer.objects.2.lights[&1].on);
 
+    // Without an ID, which the client then says.
+    let create = r#"{"bn":"/3311/","e":[{"n":"3/1","sv":"red"},{"n":"1","bv":true}]}"#;
+    let created = peer.send(RequestType::Post, "/3311", JSON_1_0, create.as_bytes());
+    assert_eq!(code(&created), "2.01");
+    assert_eq!(options(&created, CoapOption::LocationPath), ["3311", "3"]);
+    assert_eq!(peer.objects.2.lights[&3].colors[&1], "red");
+
+    // No payload is no list of nothing, and leaves all as it is.
+    let before = peer.objects.2.lights.clone();
+    for uri in ["/3311/0", "/3311/0/3", "/3311/0/2"] {
+        assert_eq!(peer.put(uri, JSON_1_0, ""), "4.00");
+    }
+    assert_eq!(peer.post("/3311", JSON_1_0, ""), "4.00");
+    assert_eq!(peer.objects.2.lights, before);
+
     // Not of its type, of another instance, and not JSON.
     for payload in [
         r#"{"bn":"/3311/0/1","e":[{"sv":"on"}]}"#,

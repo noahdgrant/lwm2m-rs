@@ -83,6 +83,10 @@ pub struct Node {
     /// From 2^28 up it is since the Unix epoch. Below that it is relative to now, and
     /// negative for the past (RFC 8428, section 4.5.3). In [`DataFormat::Json`] any time above 0
     /// is since the Unix epoch (LwM2M 1.0.2, section 6.4.4).
+    ///
+    /// So a time of 0 or less, or from 2^28 up, means the same in every format, and one between
+    /// them does not. The seconds since a device started are between them: one that has no clock
+    /// has to give how long ago the value was so instead, as a negative time.
     pub time: Option<f64>,
     /// The value.
     pub value: Value,
@@ -148,10 +152,11 @@ pub enum DecodeError {
     Malformed,
     /// It names something that is not a resource, or not at or below the path it is for.
     Path,
-    /// It is TLV for an object, and has resources without saying of which instance. A Create may
-    /// leave the choice of the instance to the client this way (LwM2M Core 1.1, section 6.3.6):
-    /// choose one, and decode again with its path. The names in the other formats have no such
-    /// form. A Create with no nodes at all, in any format, leaves the choice to the client too.
+    /// It is TLV or [`DataFormat::Json`] for an object, and has resources without saying of which
+    /// instance. A Create may leave the choice of the instance to the client this way (LwM2M Core
+    /// 1.1, section 6.3.6, and LwM2M 1.0.2, section 5.4.6): choose one, and read it with
+    /// [`DataFormat::decode_unnumbered`]. The names in SenML have no such form. A Create with no
+    /// nodes at all, in any format, leaves the choice to the client too.
     NoInstance,
     /// The value of this path is not of the resource's type.
     Value(Path),
@@ -292,7 +297,8 @@ impl DataFormat {
     /// record for each time, and nothing stops a peer from repeating itself. An object instance or
     /// a multiple-instance resource that TLV lists with nothing in it is a node with
     /// [`Value::Empty`]. An empty payload of TLV, or an empty list of SenML, is no nodes.
-    /// Of [`Json`](Self::Json) both are.
+    /// So is an empty list of [`Json`](Self::Json). An empty payload of it is not a list, though
+    /// the answer to a Read may be one (LwM2M 1.0.2, section 8.2.5).
     ///
     /// One bad value refuses the whole payload. CBOR strings of indefinite length count as bad.
     /// The memory used is at most a fixed multiple of the payload's length, so limit that.
@@ -304,26 +310,18 @@ impl DataFormat {
         value_type: impl Fn(u16, u16) -> Option<ValueType>,
     ) -> Result<Vec<Node>, DecodeError> {
         match self {
-            Self::SenmlJson | Self::SenmlCbor | Self::Json => {
-                let mut nodes = Vec::new();
-                self.read_records(root, payload, |entry| {
-                    let path = entry.path;
-                    let value = entry.value.ok_or(DecodeError::Malformed)?;
-                    let expected = expect(&base, path, &value_type)?;
-                    let value = match value {
-                        Scalar::Text(text)
-                            if self == Self::Json && expected == Some(ValueType::Opaque) =>
-                        {
-                            text::decode(text.as_bytes(), expected)
-                        }
-                        value => value.into_value(expected),
-                    };
-                    let mut node = Node::new(path, value.ok_or(DecodeError::Value(path))?);
-                    node.time = entry.time;
-                    nodes.push(node);
-                    Ok(())
-                })?;
-                Ok(nodes)
+            Self::SenmlJson | Self::SenmlCbor => {
+                self.read_nodes(base, root, payload, &value_type, Some)
+            }
+            Self::Json => {
+                let nodes = self.read_nodes(base, root, payload, &value_type, Some);
+                // Any name may be the one that tells, and those before it can seem wrong.
+                nodes.map_err(|error| match base {
+                    Path::Object(object) if self.is_unnumbered(object, root, payload) => {
+                        DecodeError::NoInstance
+                    }
+                    _ => error,
+                })
             }
             Self::Tlv => tlv::decode(base, payload, &value_type),
             Self::Text | Self::Opaque | Self::Cbor => {
@@ -338,6 +336,72 @@ impl DataFormat {
                 Ok(Vec::from([Node::new(base, value)]))
             }
         }
+    }
+
+    /// Reads the payload of a Create that [`decode`](Self::decode) refuses with
+    /// [`DecodeError::NoInstance`], as the values of `instance`, which the client chose.
+    pub fn decode_unnumbered(
+        self,
+        instance: Path,
+        root: Option<&AlternatePath>,
+        payload: &[u8],
+        value_type: impl Fn(u16, u16) -> Option<ValueType>,
+    ) -> Result<Vec<Node>, DecodeError> {
+        if self != Self::Json {
+            return self.decode(instance, root, payload, value_type);
+        }
+        let Path::Instance(object, chosen) = instance else {
+            return Err(DecodeError::Path);
+        };
+        // The IDs in a name are one place further up than they seem.
+        self.read_nodes(instance, root, payload, &value_type, |path| match path {
+            Path::Instance(of, resource) if of == object => {
+                Some(Path::Resource(object, chosen, resource))
+            }
+            Path::Resource(of, resource, id) if of == object => {
+                Some(Path::ResourceInstance(object, chosen, resource, id))
+            }
+            _ => None,
+        })
+    }
+
+    /// Whether names of [`Json`](Self::Json) leave out the instance: one that has a value has
+    /// only two IDs. Names with three alone say an instance and a resource.
+    fn is_unnumbered(self, object: u16, root: Option<&AlternatePath>, payload: &[u8]) -> bool {
+        let mut unnumbered = false;
+        let read = self.read_records(root, payload, |entry| {
+            unnumbered |= matches!(entry.path, Path::Instance(of, _) if of == object);
+            Ok(())
+        });
+        read.is_ok() && unnumbered
+    }
+
+    /// Reads values by name. `place` gives the path that a name stands for.
+    fn read_nodes(
+        self,
+        base: Path,
+        root: Option<&AlternatePath>,
+        payload: &[u8],
+        value_type: &impl Fn(u16, u16) -> Option<ValueType>,
+        place: impl Fn(Path) -> Option<Path>,
+    ) -> Result<Vec<Node>, DecodeError> {
+        let mut nodes = Vec::new();
+        self.read_records(root, payload, |entry| {
+            let value = entry.value.ok_or(DecodeError::Malformed)?;
+            let path = place(entry.path).ok_or(DecodeError::Path)?;
+            let expected = expect(&base, path, value_type)?;
+            let value = match value {
+                Scalar::Text(text) if self == Self::Json && expected == Some(ValueType::Opaque) => {
+                    text::decode(text.as_bytes(), expected)
+                }
+                value => value.into_value(expected),
+            };
+            let mut node = Node::new(path, value.ok_or(DecodeError::Value(path))?);
+            node.time = entry.time;
+            nodes.push(node);
+            Ok(())
+        })?;
+        Ok(nodes)
     }
 
     /// Writes the paths a Read-Composite or an Observe-Composite is for. Only the SenML

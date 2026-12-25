@@ -1280,10 +1280,44 @@ fn names_in_the_json_of_1_0_are_read_with_the_alternate_path_and_without() {
 }
 
 #[test]
-fn an_empty_payload_is_an_answer_with_no_values_in_the_json_of_1_0() {
-    for payload in ["", r#"{"e":[]}"#, r#"{"bn":"/3442/","e":[]}"#] {
-        assert_eq!(decode(Json, "/3442", payload.as_bytes()), Ok(vec![]));
+fn a_create_in_the_json_of_1_0_may_leave_the_instance_to_the_client() {
+    let nodes = vec![
+        node("/3442/8/1110/2", string("b")),
+        node("/3442/8/110", string("a")),
+    ];
+    let root: AlternatePath = "/lwm2m".parse().unwrap();
+    // The first name alone could be of resource 2 of instance 1110.
+    for payload in [
+        r#"{"bn":"/3442/","e":[{"n":"1110/2","sv":"b"},{"n":"110","sv":"a"}]}"#,
+        r#"{"bn":"/lwm2m/3442","e":[{"n":"/1110/2","sv":"b"},{"n":"/110","sv":"a"}]}"#,
+    ] {
+        let payload = payload.as_bytes();
+        let read = Json.decode(path("/3442"), Some(&root), payload, types);
+        assert_eq!(read, Err(DecodeError::NoInstance));
+        let read = Json.decode_unnumbered(path("/3442/8"), Some(&root), payload, types);
+        assert_eq!(read, Ok(nodes.clone()));
+        // Only a Create leaves it out.
+        let read = Json.decode(path("/3442/110"), Some(&root), payload, types);
+        assert_eq!(read, Err(DecodeError::Path));
     }
+
+    // One before the name that tells may seem to be of the wrong type, or not.
+    let wrong = br#"{"bn":"/3442/","e":[{"n":"9/110","v":1},{"n":"110","sv":"a"}]}"#;
+    let read = decode(Json, "/3442", wrong);
+    assert_eq!(read, Err(DecodeError::NoInstance));
+
+    // Of another object, and with an instance after all.
+    for payload in [
+        r#"{"bn":"/3/","e":[{"n":"0","sv":"a"}]}"#,
+        r#"{"bn":"/3442/","e":[{"n":"8/1110/2","sv":"b"},{"n":"110","sv":"a"}]}"#,
+    ] {
+        let read = Json.decode_unnumbered(path("/3442/8"), None, payload.as_bytes(), types);
+        assert_eq!(read, Err(DecodeError::Path), "{payload}");
+    }
+
+    let tlv = hex("c36e6e6577");
+    let read = Tlv.decode_unnumbered(path("/3442/8"), None, &tlv, types);
+    assert_eq!(read, Ok(vec![node("/3442/8/110", string("new"))]));
 }
 
 #[test]
@@ -1306,6 +1340,7 @@ fn malformed_json_of_1_0_is_refused() {
     ];
     let entries = entries.map(|entry| format!(r#"{{"bn":"/3/0/9","e":[{entry}]}}"#));
     let whole = [
+        "",
         "{",
         "{}",
         "[]",
