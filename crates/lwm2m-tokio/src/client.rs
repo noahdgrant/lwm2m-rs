@@ -92,7 +92,7 @@ enum Command {
     Deregister(Deregistered),
     IsRegistered(oneshot::Sender<bool>),
     Reconnect,
-    Requests(oneshot::Sender<mpsc::Receiver<Request>>),
+    Requests(mpsc::Sender<Request>),
     Respond(Request, Packet, oneshot::Sender<Result<(), SendError>>),
     Acknowledge(Request),
 }
@@ -100,6 +100,11 @@ enum Command {
 type Deregistered = oneshot::Sender<Result<(), ClientError>>;
 
 /// A handle to a client that a [`ClientDriver`] runs.
+///
+/// The methods with an answer from the driver wait until it runs: [`change`](Self::change),
+/// [`set_objects`](Self::set_objects), [`deregister`](Self::deregister),
+/// [`is_registered`](Self::is_registered) and [`respond`](Self::respond). Spawn it before you
+/// await one, or that never ends.
 #[derive(Clone, Debug)]
 pub struct Client {
     commands: mpsc::Sender<Command>,
@@ -186,7 +191,7 @@ impl Client {
     }
 
     /// Ends the registration, and waits until that is done. When the server does not answer that
-    /// takes as long as all transmissions, 93 seconds by default. Without this the server keeps it until
+    /// takes as long as all transmissions, at most 93 seconds by default. Without this the server keeps it until
     /// its lifetime ends, also when the driver has ended.
     pub async fn deregister(&self) -> Result<(), ClientError> {
         ask(&self.commands, Command::Deregister).await?
@@ -210,8 +215,13 @@ impl Client {
     /// There is one receiver at a time: a new one ends the one before. While there is none, the
     /// driver answers each request with 4.04. When the receiver is slow and 64 requests wait in
     /// it, the driver answers the next ones with 5.03.
+    ///
+    /// To miss none, call this before [`register`](Self::register). It does not wait for the
+    /// driver to run.
     pub async fn requests(&self) -> Result<mpsc::Receiver<Request>, Closed> {
-        ask(&self.commands, Command::Requests).await
+        let (requests, received) = mpsc::channel(REQUEST_CAPACITY);
+        tell(&self.commands, Command::Requests(requests)).await?;
+        Ok(received)
     }
 
     /// Answers a request of the server, with its token. The answer to a request from an earlier
@@ -315,12 +325,16 @@ impl<C: Connector> ClientDriver<C> {
                             self.client.receive(datagram, now);
                         }
                         Incoming::Failed(error) => {
+                            let ended = matches!(self.link, Link::Up(_));
                             self.link = Link::Down;
                             let event = ClientEvent::Disconnected(Arc::new(error));
                             let _ = self.events.send(event);
-                            // The server cannot reach a client that is registered now, so there
-                            // has to be something to send.
-                            self.client.update(now);
+                            // Without a connection the server cannot reach a client that is
+                            // registered. One that is registering and could not connect goes on:
+                            // its retransmissions try again, until they end.
+                            if ended || self.client.is_registered() {
+                                self.client.disconnected(now);
+                            }
                         }
                     }
                 }
@@ -411,11 +425,7 @@ impl<C: Connector> ClientDriver<C> {
                 let _ = reply.send(self.client.is_registered());
             }
             Command::Reconnect => self.connect(),
-            Command::Requests(reply) => {
-                let (requests, received) = mpsc::channel(REQUEST_CAPACITY);
-                self.requests = Some(requests);
-                let _ = reply.send(received);
-            }
+            Command::Requests(requests) => self.requests = Some(requests),
             Command::Respond(request, response, reply) => {
                 let _ = reply.send(self.client.respond(&request, response));
             }

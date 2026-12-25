@@ -61,6 +61,37 @@ impl Clock {
     }
 }
 
+/// Keeps an error that does not go away from taking all of the processor: after several in a row
+/// there is a pause after each.
+#[derive(Debug, Default)]
+pub(crate) struct ErrorPause {
+    errors: u32,
+    until: Option<Instant>,
+}
+
+impl ErrorPause {
+    const TOLERATED: u32 = 16;
+    const PAUSE: Duration = Duration::from_millis(100);
+
+    pub fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn failed(&mut self) {
+        self.errors = self.errors.saturating_add(1);
+        if self.errors > Self::TOLERATED {
+            self.until = Some(Instant::now() + Self::PAUSE);
+        }
+    }
+
+    /// Waits for the end of the pause, if there is one. It can be dropped and called again.
+    pub async fn wait(&self) {
+        if let Some(until) = self.until {
+            tokio::time::sleep_until(until).await;
+        }
+    }
+}
+
 /// The operating system's randomness.
 pub(crate) struct OsRandom;
 

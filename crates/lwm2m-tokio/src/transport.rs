@@ -24,7 +24,8 @@ pub trait Connection: Send + 'static {
     /// Waits for the next datagram, puts it in `buffer` and returns its length.
     ///
     /// An error ends the connection. One that the next datagram may not have, such as that nobody
-    /// listens at the server's port yet, is not to be returned.
+    /// listens at the server's port yet, is not to be returned: a Register that waits for its
+    /// answer then fails, and the next one waits as [`Retry`](lwm2m_client::Retry) says.
     ///
     /// The future is dropped and made again often, which must lose nothing. It is always polled
     /// while the connection is in use, so a transport with timers of its own runs them here.

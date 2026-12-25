@@ -8,12 +8,8 @@ use tokio::{
 
 use crate::{
     Closed, ServerTransport, UdpPeer,
-    runtime::{COMMAND_CAPACITY, Clock, EVENT_CAPACITY, MAX_DATAGRAM, OsRandom, ask},
+    runtime::{COMMAND_CAPACITY, Clock, EVENT_CAPACITY, ErrorPause, MAX_DATAGRAM, OsRandom, ask},
 };
-
-/// After this many receive errors in a row, each further one is followed by a pause.
-const TOLERATED_ERRORS: u32 = 16;
-const ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 enum Command<A> {
     Registrations(oneshot::Sender<Vec<Registration<A>>>),
@@ -25,6 +21,9 @@ enum Command<A> {
 /// A handle to a server that a [`ServerDriver`] runs.
 ///
 /// `A` is what the transport has for a client's address ([`ServerTransport::Peer`]).
+///
+/// The `async` methods get their answer from the driver. Spawn it before you await one, or that
+/// never ends.
 #[derive(Debug)]
 pub struct Server<A = UdpPeer> {
     commands: mpsc::Sender<Command<A>>,
@@ -133,8 +132,7 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
     /// An error of the transport does not stop it.
     pub async fn run(mut self) {
         let mut buffer = vec![0; MAX_DATAGRAM];
-        let mut errors: u32 = 0;
-        let mut paused_until = None;
+        let mut pause = ErrorPause::default();
         loop {
             while let Some(event) = self.server.poll_event() {
                 // It fails when nobody listens.
@@ -146,9 +144,7 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
             }
 
             let received = async {
-                if paused_until.is_some() {
-                    self.clock.wait_until(paused_until).await;
-                }
+                pause.wait().await;
                 self.transport.receive(&mut buffer).await
             };
             tokio::select! {
@@ -158,20 +154,13 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
                 },
                 result = received => {
                     let now = self.clock.now();
-                    paused_until = None;
                     match result {
                         Ok((length, from)) => {
-                            errors = 0;
+                            pause.succeeded();
                             let datagram = buffer.get(..length).unwrap_or_default();
                             self.server.receive(from, datagram, now);
                         }
-                        Err(_) => {
-                            // One that does not go away must not take all of the processor.
-                            errors = errors.saturating_add(1);
-                            if errors > TOLERATED_ERRORS {
-                                paused_until = Some(now + ERROR_PAUSE);
-                            }
-                        }
+                        Err(_) => pause.failed(),
                     }
                 }
                 () = self.clock.wait_until(self.server.poll_timeout()) => {}

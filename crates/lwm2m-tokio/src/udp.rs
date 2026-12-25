@@ -1,42 +1,78 @@
 //! Plain UDP: nothing is encrypted, and nobody proves who they are.
 
 use std::{
-    fmt, io,
+    fmt,
+    future::poll_fn,
+    io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::atomic::{AtomicUsize, Ordering},
+    task::{Context, Poll},
 };
 
-use tokio::net::{ToSocketAddrs, UdpSocket, lookup_host};
+use tokio::{
+    io::ReadBuf,
+    net::{ToSocketAddrs, UdpSocket, lookup_host},
+};
 
-use crate::{Connection, Connector, ServerTransport};
+use crate::{Connection, Connector, ServerTransport, runtime::ErrorPause};
 
 /// Connects a client to its server over UDP.
 #[derive(Debug)]
 pub struct UdpConnector {
-    server: String,
+    host: String,
+    port: u16,
     /// How many connections were tried.
     tried: AtomicUsize,
 }
 
 impl UdpConnector {
-    /// `server` is a host name or an IP address, and a port, such as `leshan.example.com:5683` or
-    /// `[2001:db8::1]:5683`.
+    /// `server` is a host name or an IP address, and a port, such as `leshan.example.com:5683`,
+    /// `[2001:db8::1]:5683` or `[fe80::1%eth0]:5683`. It is an error if it is not of that form.
     ///
     /// A name is resolved for each connection. When it has several addresses, each connection
     /// starts with the one after the last one's, as UDP does not say which of them answers.
-    pub fn new(server: impl Into<String>) -> Self {
-        Self {
-            server: server.into(),
-            tried: AtomicUsize::new(0),
+    pub fn new(server: &str) -> Result<Self, InvalidServer> {
+        let (host, port) = server.rsplit_once(':').ok_or(InvalidServer)?;
+        let bracketed = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'));
+        // Without brackets, the last part of an IPv6 address would be taken for the port.
+        if bracketed.unwrap_or(host).is_empty()
+            || bracketed.is_none() && host.contains([':', '[', ']'])
+        {
+            return Err(InvalidServer);
         }
+        let port: u16 = port.parse().map_err(|_| InvalidServer)?;
+        if port == 0 {
+            return Err(InvalidServer);
+        }
+        Ok(Self {
+            host: bracketed.unwrap_or(host).to_owned(),
+            port,
+            tried: AtomicUsize::new(0),
+        })
     }
 }
+
+/// The text is not a host and a port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidServer;
+
+impl fmt::Display for InvalidServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("not a server's host and port, such as example.com:5683 or [::1]:5683")
+    }
+}
+
+impl std::error::Error for InvalidServer {}
 
 impl Connector for UdpConnector {
     type Connection = UdpConnection;
 
     async fn connect(&self) -> io::Result<UdpConnection> {
-        let mut addresses: Vec<SocketAddr> = lookup_host(&self.server).await?.collect();
+        let mut addresses: Vec<SocketAddr> = lookup_host((self.host.as_str(), self.port))
+            .await?
+            .collect();
         let tried = self.tried.fetch_add(1, Ordering::Relaxed);
         let first = tried.checked_rem(addresses.len()).unwrap_or(0);
         addresses.rotate_left(first);
@@ -62,25 +98,26 @@ async fn connect(server: SocketAddr) -> io::Result<UdpConnection> {
     let socket = UdpSocket::bind((any, 0)).await?;
     // From here on the socket only receives what comes from there.
     socket.connect(server).await?;
-    Ok(UdpConnection { socket })
+    let pause = ErrorPause::default();
+    Ok(UdpConnection { socket, pause })
 }
 
 /// A socket for one server, from a port of its own.
 #[derive(Debug)]
 pub struct UdpConnection {
     socket: UdpSocket,
+    pause: ErrorPause,
 }
 
 impl Connection for UdpConnection {
     async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        loop {
-            match self.socket.recv(buffer).await {
-                // An ICMP message about a datagram that was sent. The server may be back for the
-                // next one.
-                Err(error) if is_unreachable(error.kind()) => {}
-                result => return result,
-            }
-        }
+        let mut datagram = ReadBuf::new(buffer);
+        let socket = &self.socket;
+        receive(&mut self.pause, |context| {
+            socket.poll_recv(context, &mut datagram)
+        })
+        .await?;
+        Ok(datagram.filled().len())
     }
 
     async fn send(&mut self, datagram: &[u8]) -> io::Result<()> {
@@ -88,14 +125,27 @@ impl Connection for UdpConnection {
     }
 }
 
-fn is_unreachable(error: io::ErrorKind) -> bool {
-    matches!(
-        error,
-        io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::HostUnreachable
-            | io::ErrorKind::NetworkUnreachable
-    )
+/// Waits for a datagram, past the errors that do not end a connection.
+///
+/// Nearly none does. The system gives the socket an error for an ICMP message about a datagram that
+/// was sent, and there are many of those: which one depends on the system, and not all have an
+/// `ErrorKind`. Anyone on the way can send them, and the server may be back for the next datagram.
+async fn receive(
+    pause: &mut ErrorPause,
+    mut poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<()>>,
+) -> io::Result<()> {
+    loop {
+        pause.wait().await;
+        match poll_fn(&mut poll).await {
+            Ok(()) => {
+                pause.succeeded();
+                return Ok(());
+            }
+            // The socket has lost its server, as some systems do to one of a suspended application.
+            Err(error) if error.kind() == io::ErrorKind::NotConnected => return Err(error),
+            Err(_) => pause.failed(),
+        }
+    }
 }
 
 /// The socket of a server.
@@ -135,15 +185,21 @@ pub struct UdpPeer {
 }
 
 impl UdpPeer {
-    /// The client's address.
+    /// The client's address. For an IPv4 client that is an IPv4 one, also when the socket is an
+    /// IPv6 one that takes both.
     pub fn address(&self) -> SocketAddr {
-        self.address
+        let mut address = self.address;
+        // Leaves the scope of an IPv6 address as it is.
+        if let IpAddr::V4(ip) = address.ip().to_canonical() {
+            address.set_ip(ip.into());
+        }
+        address
     }
 }
 
 impl fmt::Display for UdpPeer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.address.fmt(f)
+        self.address().fmt(f)
     }
 }
 
@@ -275,5 +331,107 @@ mod local {
     fn socket_address(address: &SockaddrStorage) -> Option<SocketAddr> {
         let v4 = address.as_sockaddr_in().map(|v4| SocketAddr::from(*v4));
         v4.or_else(|| address.as_sockaddr_in6().map(|v6| SocketAddr::from(*v6)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::time::{Instant, timeout};
+
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn no_icmp_error_ends_a_connection() {
+        use nix::errno::Errno;
+        // What Linux makes of ICMP and ICMPv6 messages.
+        let mut errors = vec![
+            Errno::EACCES,
+            Errno::ECONNREFUSED,
+            Errno::EHOSTDOWN,
+            Errno::EHOSTUNREACH,
+            Errno::EMSGSIZE,
+            Errno::ENETUNREACH,
+            Errno::ENONET,
+            Errno::ENOPROTOOPT,
+            Errno::EOPNOTSUPP,
+            Errno::EPROTO,
+        ];
+        let mut pause = ErrorPause::default();
+        let result = receive(&mut pause, |_| {
+            Poll::Ready(errors.pop().map_or(Ok(()), |error| Err(error.into())))
+        });
+        assert!(result.await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_error_that_stays_does_not_take_all_of_the_processor() {
+        let mut pause = ErrorPause::default();
+        let mut calls = 0;
+        let fail = |_: &mut Context<'_>| {
+            calls += 1;
+            Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()))
+        };
+        let hour = Duration::from_secs(60 * 60);
+        assert!(timeout(hour, receive(&mut pause, fail)).await.is_err());
+        assert!(calls < 40_000, "{calls} calls");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_without_its_server_ends_the_connection() {
+        let start = Instant::now();
+        let mut pause = ErrorPause::default();
+        let result = receive(&mut pause, |_| {
+            Poll::Ready(Err(io::ErrorKind::NotConnected.into()))
+        });
+        assert!(result.await.is_err());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_server_is_a_host_and_a_port() {
+        for (text, host) in [
+            ("example.com:5683", "example.com"),
+            ("192.0.2.1:5683", "192.0.2.1"),
+            ("[2001:db8::1]:5683", "2001:db8::1"),
+            ("[fe80::1%eth0]:5683", "fe80::1%eth0"),
+        ] {
+            let connector = UdpConnector::new(text).unwrap();
+            assert_eq!((connector.host.as_str(), connector.port), (host, 5683));
+        }
+        for text in [
+            "",
+            "example.com",
+            "example.com:",
+            "example.com:coap",
+            "example.com:0",
+            "example.com:70000",
+            ":5683",
+            "[]:5683",
+            "::1",
+            "[::1]",
+            "2001:db8::1:5683",
+            "coap://example.com:5683",
+        ] {
+            assert_eq!(UdpConnector::new(text).err(), Some(InvalidServer), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_ipv4_client_of_an_ipv6_socket_has_an_ipv4_address() {
+        for (address, shown) in [
+            ("[::ffff:192.0.2.1]:7", "192.0.2.1:7"),
+            ("[2001:db8::1]:7", "[2001:db8::1]:7"),
+            ("[fe80::1%3]:7", "[fe80::1%3]:7"),
+        ] {
+            let address = address.parse().unwrap();
+            let peer = UdpPeer {
+                address,
+                local: None,
+            };
+            assert_eq!(peer.to_string(), shown);
+        }
     }
 }

@@ -14,7 +14,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let lifetime = args.next().map_or(Ok(300), |lifetime| lifetime.parse())?;
 
     let (client, driver) = Client::new(
-        UdpConnector::new(server),
+        UdpConnector::new(&server)?,
         Register::new(endpoint, lifetime),
         "</1/0>,</3/0>".parse()?,
     )?;

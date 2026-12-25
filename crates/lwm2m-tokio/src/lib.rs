@@ -11,7 +11,7 @@
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let (client, driver) = Client::new(
-//!     UdpConnector::new("leshan.example.com:5683"),
+//!     UdpConnector::new("leshan.example.com:5683")?,
 //!     Register::new("my-device", 300),
 //!     "</1/0>,</3/0>".parse()?,
 //! )?;
@@ -46,4 +46,4 @@ pub use client::{Client, ClientDriver, ClientError, ClientEvent, default_client_
 pub use runtime::{Closed, EVENT_CAPACITY};
 pub use server::{Server, ServerDriver};
 pub use transport::{Connection, Connector, ServerTransport};
-pub use udp::{UdpConnection, UdpConnector, UdpPeer, UdpServer};
+pub use udp::{InvalidServer, UdpConnection, UdpConnector, UdpPeer, UdpServer};

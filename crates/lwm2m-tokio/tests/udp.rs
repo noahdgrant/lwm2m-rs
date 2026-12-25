@@ -14,8 +14,12 @@ use lwm2m_tokio::{
 };
 use tokio::{
     net::UdpSocket,
-    sync::broadcast::{Receiver as Events, error::RecvError},
+    sync::{
+        broadcast::{Receiver as Events, error::RecvError},
+        mpsc::error::TryRecvError,
+    },
     task::JoinHandle,
+    time::timeout,
 };
 
 async fn serve(address: &str) -> (Server, Events<Event<UdpPeer>>, SocketAddr) {
@@ -29,7 +33,7 @@ async fn serve(address: &str) -> (Server, Events<Event<UdpPeer>>, SocketAddr) {
 
 fn client(server: impl ToString, endpoint: &str) -> (Client, ClientDriver<UdpConnector>) {
     Client::new(
-        UdpConnector::new(server.to_string()),
+        UdpConnector::new(&server.to_string()).unwrap(),
         Register::new(endpoint, 300),
         "</1/0>,</3/0>".parse().unwrap(),
     )
@@ -48,7 +52,7 @@ async fn start_impatient(server: impl ToString) -> (Client, Events<ClientEvent>)
     config.retry.timer = Duration::from_millis(50);
     config.retry.sequence_delay = Duration::from_millis(50);
     let client = Client::with_config(
-        UdpConnector::new(server.to_string()),
+        UdpConnector::new(&server.to_string()).unwrap(),
         Register::new("device", 300),
         "</1/0>,</3/0>".parse().unwrap(),
         config,
@@ -295,6 +299,18 @@ async fn a_question_that_is_called_off_leaves_the_driver_working() {
     assert!(server.registrations().await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn requests_can_be_asked_for_before_the_driver_runs() {
+    let (client, driver) = client("127.0.0.1:1", "device");
+    let mut requests = client.requests().await.unwrap();
+    // Another call that has to wait for room, and is dropped, does not end the first receiver.
+    while timeout(Duration::ZERO, client.update()).await.is_ok() {}
+    assert!(timeout(Duration::ZERO, client.requests()).await.is_err());
+    tokio::spawn(driver.run());
+    client.is_registered().await.unwrap();
+    assert_eq!(requests.try_recv(), Err(TryRecvError::Empty));
+}
+
 /// A server made of a socket, which accepts the client's Register. Returns where the client is.
 async fn accept(socket: &UdpSocket) -> SocketAddr {
     let (request, from) = receive(socket).await;
@@ -343,6 +359,8 @@ async fn every_request_of_the_server_gets_an_answer() {
     );
 
     let mut requests = client.requests().await.unwrap();
+    // The driver has the receiver once it has answered something later.
+    client.is_registered().await.unwrap();
     read(&socket, from, 2).await;
     let request = requests.recv().await.unwrap();
     let mut content = Packet::new();

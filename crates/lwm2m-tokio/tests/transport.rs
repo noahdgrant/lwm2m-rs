@@ -10,7 +10,9 @@ use lwm2m_core::{
     registration::Register,
 };
 use lwm2m_server::{Config, Event};
-use lwm2m_tokio::{Client, ClientEvent, Connection, Connector, Server, ServerTransport};
+use lwm2m_tokio::{
+    Client, ClientError, ClientEvent, Connection, Connector, Server, ServerTransport,
+};
 use tokio::{
     sync::{broadcast, mpsc},
     time::{Instant, timeout},
@@ -136,6 +138,84 @@ async fn a_client_whose_connection_ends_registers_again_at_once() {
     next_server.accept().await;
     wait_for(&mut events, is_registered).await;
     assert!(lost_at.elapsed() < Duration::from_secs(1));
+}
+
+/// Makes connections that end once something was sent.
+struct Refusing;
+
+struct Refused {
+    sent: bool,
+}
+
+impl Connector for Refusing {
+    type Connection = Refused;
+
+    async fn connect(&self) -> io::Result<Refused> {
+        Ok(Refused { sent: false })
+    }
+}
+
+impl Connection for Refused {
+    async fn receive(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        if self.sent {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        std::future::pending().await
+    }
+
+    async fn send(&mut self, _: &[u8]) -> io::Result<()> {
+        self.sent = true;
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_ends_each_connection_is_tried_less_and_less_often() {
+    let objects = "</1/0>,</3/0>".parse().unwrap();
+    let parameters = Register::new("device", 300);
+    let (client, driver) = Client::new(Refusing, parameters, objects).unwrap();
+    let mut events = client.events().unwrap();
+    tokio::spawn(driver.run());
+    client.register().await.unwrap();
+
+    let (mut connections, mut failures) = (0, 0);
+    let hour = tokio::time::sleep(Duration::from_secs(60 * 60));
+    tokio::pin!(hour);
+    loop {
+        tokio::select! {
+            () = &mut hour => break,
+            event = events.recv() => match event.unwrap() {
+                ClientEvent::Disconnected(_) => connections += 1,
+                ClientEvent::Client(Said::RegisterFailed { failure, .. }) => {
+                    assert_eq!(failure, Failure::Disconnected);
+                    failures += 1;
+                }
+                event => panic!("{event:?}"),
+            },
+        }
+    }
+    // At 0, 1, 3, 7, 15, 30, 31, 33, 37 and 45 minutes, and again from 60.
+    assert!((10..=11).contains(&failures), "{failures} failures");
+    assert_eq!(connections, failures);
+
+    client.register().await.unwrap();
+    let ended = timeout(Duration::from_secs(93), client.deregister()).await;
+    assert!(ended.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn deregistering_ends_when_the_connection_does() {
+    let (first, mut server) = pipe();
+    let (client, mut events) = start([Some(first)]).await;
+    server.accept().await;
+    wait_for(&mut events, is_registered).await;
+    let ending = async {
+        server.sent.recv().await.unwrap();
+        drop(server);
+    };
+    let (result, ()) = tokio::join!(client.deregister(), ending);
+    let failed = ClientError::Deregister(Failure::Disconnected);
+    assert_eq!(result, Err(failed));
 }
 
 #[tokio::test(start_paused = true)]
