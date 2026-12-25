@@ -459,7 +459,8 @@ fn a_device_that_stops_during_a_large_first_value_is_asleep() {
         result: Err(RequestError::TimedOut),
     };
     assert_eq!(lost, [failed, Event::FellAsleep(id)]);
-    assert!(now < START + AWAKE);
+    // Before the time from the first block on is over, which can be all but used up by then.
+    assert!(now < START + seconds(1) + AWAKE);
 
     assert_eq!(update(&mut server, &mut device, id, MORNING), ["3/0/1"]);
     assert_eq!(ended(&events(&mut server)), [(waiting, None)]);
