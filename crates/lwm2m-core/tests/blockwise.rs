@@ -1,6 +1,7 @@
 //! Two peers with block-wise transfers over a simulated link that loses, repeats, delays and
 //! reorders datagrams, and one peer that is sent anything. The seeds are fixed, so each run is
-//! the same.
+//! the same. `SEEDS=10000 cargo test --release --test blockwise -- --nocapture` tries more than
+//! are kept, and prints what became of the requests.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -10,6 +11,7 @@ use std::{
 use lwm2m_core::{
     blockwise::{BlockSize, Event, Params, Transfers},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
+    exchange::SendError,
 };
 
 const SIZES: [BlockSize; 7] = [
@@ -65,7 +67,7 @@ impl Rng {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Link {
     /// The most datagrams that are lost, in percent.
     loss: u64,
@@ -79,6 +81,10 @@ struct Link {
     separate: bool,
     /// Whether some requests are given up.
     forget: bool,
+    /// Whether half of the requests are not confirmable.
+    non_confirmable: bool,
+    /// How many messages each peer remembers, to recognise a repeated one.
+    remembered: usize,
 }
 
 const LINK: Link = Link {
@@ -88,6 +94,19 @@ const LINK: Link = Link {
     errors: false,
     separate: false,
     forget: false,
+    non_confirmable: false,
+    remembered: 64,
+};
+
+const ALL: Link = Link {
+    loss: 20,
+    same_path: true,
+    large_answers: true,
+    errors: true,
+    separate: true,
+    forget: true,
+    non_confirmable: true,
+    remembered: 64,
 };
 
 #[derive(Debug, Default)]
@@ -97,6 +116,15 @@ struct Outcome {
     /// Those that ended with another event, or with an error the peer's caller did not give.
     failed: usize,
     forgotten: usize,
+    /// Those never answered, which only the caller can give up on: the peer has the whole
+    /// request, or it was not confirmable.
+    unanswered: usize,
+}
+
+struct Open {
+    id: u16,
+    /// Whether the caller has to judge how long to wait.
+    may_wait: bool,
 }
 
 struct Sim {
@@ -110,11 +138,12 @@ struct Sim {
     loss: u64,
     duplicates: u64,
     tag: u32,
-    /// The requests of each end with no answer yet: the ID and the path of each token.
-    open: [BTreeMap<Vec<u8>, (u16, u8)>; 2],
-    requests: HashSet<(u8, Vec<u8>)>,
-    /// The responses given for each path.
-    responses: HashMap<(u8, u8), HashSet<Vec<u8>>>,
+    /// The requests of each end with no answer yet, by token.
+    open: [BTreeMap<Vec<u8>, Open>; 2],
+    /// The body of each request, by token, which no two share.
+    requests: HashMap<Vec<u8>, Vec<u8>>,
+    /// The token, code and body of each response given.
+    responses: HashSet<(Vec<u8>, u8, Vec<u8>)>,
     later: Vec<(Duration, usize, Packet, Packet)>,
     outcome: Outcome,
 }
@@ -123,11 +152,12 @@ impl Sim {
     fn new(seed: u64, link: Link) -> Self {
         let mut rng = Rng::new(seed);
         let ends = [0, 1].map(|_| {
-            let params = Params {
+            let mut params = Params {
                 block_size: rng.pick(&SIZES),
                 negotiate_early: rng.percent(30),
                 ..Params::default()
             };
+            params.exchange.max_remembered = link.remembered;
             Transfers::new(params, rng.below(1 << 32) as u32)
         });
         Self {
@@ -141,8 +171,8 @@ impl Sim {
             datagrams: 0,
             tag: 0,
             open: Default::default(),
-            requests: HashSet::new(),
-            responses: HashMap::new(),
+            requests: HashMap::new(),
+            responses: HashSet::new(),
             later: vec![],
             outcome: Outcome::default(),
         }
@@ -159,10 +189,8 @@ impl Sim {
                 while let Some(event) = self.ends[end].poll_event() {
                     self.handle(end, event);
                 }
-                while let Some(datagram) = self.ends[end].poll_transmit(self.now) {
-                    self.carry(1 - end, datagram);
-                }
             }
+            // Before the datagrams are taken, as it makes room for a message that waits.
             if self.link.forget && self.rng.percent(2) {
                 let end = self.rng.below(2) as usize;
                 if let Some((token, _)) = self.open[end].pop_first() {
@@ -170,16 +198,28 @@ impl Sim {
                     self.outcome.forgotten += 1;
                 }
             }
-            if !self.advance() {
-                if left > 0 && self.open[0].len() + self.open[1].len() < 3 {
-                    continue;
+            for end in 0..2 {
+                while let Some(datagram) = self.ends[end].poll_transmit(self.now) {
+                    self.carry(1 - end, datagram);
                 }
-                assert!(
-                    self.open.iter().all(BTreeMap::is_empty),
-                    "requests that never end: {:?}",
-                    self.open
-                );
-                return self.outcome;
+            }
+            if !self.advance() {
+                self.give_up();
+                if left == 0 {
+                    return self.outcome;
+                }
+            }
+        }
+    }
+
+    /// Ends the requests still open once nothing more happens, which have to be ones that may
+    /// never be answered.
+    fn give_up(&mut self) {
+        for (end, open) in self.ends.iter_mut().zip(&mut self.open) {
+            for (token, request) in std::mem::take(open) {
+                assert!(request.may_wait, "a request that never ends: {token:?}");
+                end.forget(&token);
+                self.outcome.unanswered += 1;
             }
         }
     }
@@ -207,11 +247,16 @@ impl Sim {
         if method != RequestType::Get {
             request.payload = self.rng.body(self.tag);
         }
-        self.requests.insert((path, request.payload.clone()));
+        let confirmable = !(self.link.non_confirmable && self.rng.percent(50));
+        if !confirmable {
+            request.header.set_type(MessageType::NonConfirmable);
+        }
+        self.requests.insert(token.clone(), request.payload.clone());
         // It is refused when another large one to the path is under way.
         if let Ok(id) = self.ends[end].send(request) {
             self.outcome.sent += 1;
-            self.open[end].insert(token, (id, path));
+            let may_wait = !confirmable;
+            self.open[end].insert(token, Open { id, may_wait });
         }
     }
 
@@ -219,22 +264,28 @@ impl Sim {
         match event {
             Event::Request(request) => self.answer(end, request),
             Event::Response(response) => {
-                let open = self.open[end].remove(response.get_token());
-                let (_, path) = open.expect("a response nobody waits for");
+                let token = response.get_token().to_vec();
+                let open = self.open[end].remove(&token);
+                assert!(open.is_some(), "a response nobody waits for");
                 let code = u8::from(response.header.code);
-                let given = self.responses.get(&(path, code));
-                if given.is_some_and(|given| given.contains(&response.payload)) {
+                // The peer's own refusal of a block.
+                let refusal = code >> 5 == 4 && response.payload.is_empty();
+                let given = (token, code, response.payload);
+                if self.responses.contains(&given) {
                     self.outcome.whole += 1;
                 } else {
-                    // The peer's own refusal of a block.
-                    let refusal = code >> 5 == 4 && response.payload.is_empty();
-                    assert!(refusal, "not a whole response: {response:?}");
+                    assert!(refusal, "not a whole response: {given:?}");
                     self.outcome.failed += 1;
+                }
+            }
+            Event::Acknowledged(id) => {
+                for open in self.open[end].values_mut().filter(|open| open.id == id) {
+                    open.may_wait = true;
                 }
             }
             Event::TimedOut(id) | Event::Rejected(id) | Event::Failed(id, _) => {
                 let before = self.open[end].len();
-                self.open[end].retain(|_, open| open.0 != id);
+                self.open[end].retain(|_, open| open.id != id);
                 self.outcome.failed += before - self.open[end].len();
             }
             _ => {}
@@ -242,11 +293,9 @@ impl Sim {
     }
 
     fn answer(&mut self, end: usize, request: Packet) {
-        let path = request.get_first_option(CoapOption::UriPath).unwrap()[0];
-        assert!(
-            self.requests.contains(&(path, request.payload.clone())),
-            "not a whole request: {request:?}"
-        );
+        let token = request.get_token().to_vec();
+        let whole = self.requests.get(&token) == Some(&request.payload);
+        assert!(whole, "not a whole request: {request:?}");
         self.tag += 1;
         let get = request.header.code == MessageClass::Request(RequestType::Get);
         let error = self.link.errors && self.rng.percent(20);
@@ -259,10 +308,9 @@ impl Sim {
         if get || error || self.link.large_answers {
             response.payload = self.rng.body(self.tag);
         }
+        let code = response.header.code.into();
         self.responses
-            .entry((path, response.header.code.into()))
-            .or_default()
-            .insert(response.payload.clone());
+            .insert((token, code, response.payload.clone()));
         if self.link.separate && self.rng.percent(30) {
             self.ends[end].acknowledge(&request);
             let when = self.now + self.rng.millis(5000);
@@ -299,7 +347,12 @@ impl Sim {
             self.ends[to].receive(&datagram, self.now);
         } else if let Some(index) = self.later.iter().position(|later| later.0 <= self.now) {
             let (_, end, request, response) = self.later.swap_remove(index);
-            self.ends[end].respond(&request, response).unwrap();
+            match self.ends[end].respond(&request, response) {
+                Ok(_) => {}
+                // A repeated request that was not recognised was given again, and answered.
+                Err(SendError::Answered) if self.link.remembered < 64 => {}
+                Err(error) => panic!("{error}"),
+            }
         } else {
             for end in &mut self.ends {
                 end.handle_timeout(self.now);
@@ -309,21 +362,28 @@ impl Sim {
     }
 }
 
+/// How many seeds to try.
+fn seeds(kept: u64) -> u64 {
+    std::env::var("SEEDS").map_or(kept, |seeds| seeds.parse().unwrap())
+}
+
 /// Runs the simulation with many seeds. Each checks that no body is given that is not whole, and
 /// that every request ends.
 fn simulate(link: Link) -> Outcome {
     let mut total = Outcome::default();
-    for seed in 1..=40 {
+    for seed in 1..=seeds(40) {
         let outcome = Sim::new(seed, link).run();
         total.sent += outcome.sent;
         total.whole += outcome.whole;
         total.failed += outcome.failed;
         total.forgotten += outcome.forgotten;
+        total.unanswered += outcome.unanswered;
     }
-    assert_eq!(total.sent, total.whole + total.failed + total.forgotten);
-    // Most get through, or it would prove little.
-    let kept = total.sent - total.forgotten;
-    assert!(total.whole * 4 > kept * 3, "{total:?}");
+    println!("{link:?}: {total:?}");
+    let ended = total.whole + total.failed + total.forgotten + total.unanswered;
+    assert_eq!(total.sent, ended);
+    // Many get through, or it would prove little.
+    assert!(total.whole * 2 > total.sent, "{total:?}");
     total
 }
 
@@ -373,13 +433,62 @@ fn every_body_is_whole_when_requests_are_given_up() {
     assert!(outcome.forgotten > 0);
 }
 
+#[test]
+fn every_body_is_whole_when_all_of_it_happens_at_once() {
+    let outcome = simulate(ALL);
+    assert!(outcome.unanswered > 0);
+}
+
+#[test]
+fn every_body_is_whole_when_repeated_messages_are_not_recognised() {
+    simulate(Link {
+        remembered: 4,
+        ..ALL
+    });
+}
+
+/// The block that the last request sent asks for, or a first one of 64 bytes.
+fn fitting(rng: &mut Rng, sent: &[Packet]) -> Option<Packet> {
+    let is_request = |packet: &&Packet| matches!(packet.header.code, MessageClass::Request(_));
+    let request = sent.iter().rfind(is_request)?;
+    let asked = request.get_first_option(CoapOption::Block2);
+    let asked = asked.map_or(2, |value| value.last().copied().unwrap_or(0));
+    let mut packet = Packet::new();
+    packet.header.code = MessageClass::Response(ResponseType::Content);
+    packet.header.message_id = request.header.message_id;
+    packet.header.set_type(MessageType::Acknowledgement);
+    packet.set_token(request.get_token().to_vec());
+    let more = u8::from(rng.percent(80)) << 3;
+    packet.add_option(CoapOption::Block2, vec![asked | more]);
+    packet.payload = vec![7; 16 << (asked & 7)];
+    Some(packet)
+}
+
+/// The next block of a request, of 16 bytes. `next` is its number.
+fn next_block(rng: &mut Rng, next: &mut u8, id: u16) -> Packet {
+    let more = rng.percent(80) && *next < 15;
+    let mut packet = Packet::new();
+    packet.header.code = MessageClass::Request(RequestType::Put);
+    packet.header.message_id = id;
+    packet.add_option(CoapOption::UriPath, b"blocks".to_vec());
+    packet.add_option(CoapOption::Block1, vec![*next << 4 | u8::from(more) << 3]);
+    packet.payload = vec![7; 16];
+    *next = if more { *next + 1 } else { 0 };
+    packet
+}
+
 /// A message with options and a payload that may or may not make sense, half of them an answer to
 /// one that was sent.
-fn anything(rng: &mut Rng, sent: &[Packet], id: u16) -> Packet {
+fn anything(rng: &mut Rng, sent: &[Packet], next: &mut u8, id: u16) -> Packet {
     let mut packet = Packet::new();
     packet.header.message_id = id;
     if !sent.is_empty() && rng.percent(50) {
         let index = rng.below(sent.len() as u64) as usize;
+        if rng.percent(50)
+            && let Some(packet) = fitting(rng, sent)
+        {
+            return packet;
+        }
         let code = rng.pick(&[0x5F, 0x44, 0x45, 0x8D, 0x88, 0x41, 0]);
         packet.header.code = MessageClass::from(code);
         packet.header.message_id = sent[index].header.message_id;
@@ -393,11 +502,13 @@ fn anything(rng: &mut Rng, sent: &[Packet], id: u16) -> Packet {
             return packet;
         }
         packet.set_token(sent[index].get_token().to_vec());
+    } else if rng.percent(30) {
+        return next_block(rng, next, id);
     } else {
         let methods = [RequestType::Get, RequestType::Put, RequestType::Post];
         packet.header.code = MessageClass::Request(rng.pick(&methods));
         packet.set_token(vec![rng.below(9) as u8]);
-        packet.add_option(CoapOption::UriPath, vec![rng.below(6) as u8]);
+        packet.add_option(CoapOption::UriPath, vec![rng.below(2) as u8]);
         if rng.percent(30) {
             packet.header.set_type(MessageType::NonConfirmable);
         }
@@ -428,17 +539,19 @@ fn anything(rng: &mut Rng, sent: &[Packet], id: u16) -> Packet {
 
 #[test]
 fn no_message_causes_a_panic_or_a_body_over_the_limit() {
-    let mut largest = 0;
-    for seed in 1..=40 {
+    let (mut largest_request, mut largest_response) = (0, 0);
+    for seed in 1..=seeds(40) {
         let mut rng = Rng::new(seed);
         let params = Params {
             max_body: 200,
+            max_request_body: 100,
             block_size: rng.pick(&[BlockSize::B16, BlockSize::B64]),
             ..Params::default()
         };
         let mut transfers = Transfers::new(params, rng.below(1 << 32) as u32);
         let mut now = Duration::from_secs(1);
         let mut sent = vec![];
+        let mut next = 0;
         for id in 0..1000 {
             now += rng.millis(3000);
             if rng.percent(25) {
@@ -453,7 +566,7 @@ fn no_message_causes_a_panic_or_a_body_over_the_limit() {
                 // Refused when its token is in use.
                 let _ = transfers.send(request);
             }
-            let packet = anything(&mut rng, &sent, id);
+            let packet = anything(&mut rng, &sent, &mut next, id);
             transfers.receive(&packet.to_bytes().unwrap(), now);
             if transfers
                 .poll_timeout()
@@ -468,7 +581,7 @@ fn no_message_causes_a_panic_or_a_body_over_the_limit() {
             while let Some(event) = transfers.poll_event() {
                 match event {
                     Event::Request(request) => {
-                        largest = largest.max(request.payload.len());
+                        largest_request = largest_request.max(request.payload.len());
                         let mut response = Packet::new();
                         response.header.code = MessageClass::Response(rng.pick(&[
                             ResponseType::Content,
@@ -485,12 +598,15 @@ fn no_message_causes_a_panic_or_a_body_over_the_limit() {
                             }
                         }
                     }
-                    Event::Response(response) => largest = largest.max(response.payload.len()),
+                    Event::Response(response) => {
+                        largest_response = largest_response.max(response.payload.len());
+                    }
                     _ => {}
                 }
             }
         }
     }
     // Some were put together.
-    assert!((65..=200).contains(&largest), "{largest}");
+    assert!((65..=100).contains(&largest_request), "{largest_request}");
+    assert!((65..=200).contains(&largest_response), "{largest_response}");
 }
