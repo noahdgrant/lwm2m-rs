@@ -27,8 +27,8 @@ client = ["dep:lwm2m-client"]
 embassy = ["client", "dep:lwm2m-embassy"]
 server = ["dep:lwm2m-server"]
 tokio = ["client", "server", "dep:lwm2m-tokio"]
-# coaps, with `tokio`.
-dtls = ["lwm2m-tokio?/dtls"]
+# coaps, with `tokio` or `embassy`.
+dtls = ["lwm2m-embassy?/dtls", "lwm2m-tokio?/dtls"]
 # The Access Control object, for a device with several servers.
 access-control = ["lwm2m-client?/access-control"]
 # The Firmware Update object, `client::firmware`, with `client`.

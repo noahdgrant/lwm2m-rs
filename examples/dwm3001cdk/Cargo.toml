@@ -13,6 +13,8 @@ publish = false
 default = ["client"]
 # Without it there is only the network, which shows what the client takes.
 client = ["dep:embassy-futures", "dep:embedded-alloc", "dep:lwm2m-client", "dep:lwm2m-core", "dep:lwm2m-embassy"]
+# coaps, with a pre-shared key: see the README.
+dtls = ["client", "lwm2m-embassy/dtls"]
 # The board registers in Queue Mode, and has no address while it may sleep.
 queue-mode = ["client"]
 # For a run of days: see src/soak.rs.

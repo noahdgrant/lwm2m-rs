@@ -396,6 +396,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "dimpl"
+version = "0.10.0"
+source = "git+https://github.com/noahdgrant/dimpl?rev=ecaeb0ecc497834dcabda39073a1708a24c156d5#ecaeb0ecc497834dcabda39073a1708a24c156d5"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "arrayvec",
+ "ccm",
+ "chacha20",
+ "chacha20poly1305",
+ "der",
+ "ecdsa",
+ "hkdf",
+ "hmac",
+ "log",
+ "ml-kem",
+ "nom",
+ "p256",
+ "p384",
+ "pkcs8",
+ "portable-atomic-util",
+ "rand",
+ "sec1",
+ "sha2",
+ "spki",
+ "subtle",
+ "x25519-dalek",
+ "x509-cert",
+ "zeroize",
+]
+
+[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -911,17 +943,23 @@ dependencies = [
 name = "lwm2m-embassy"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "ccm",
  "critical-section",
  "embassy-boot",
+ "dimpl 0.10.0 (git+https://github.com/noahdgrant/dimpl?rev=ecaeb0ecc497834dcabda39073a1708a24c156d5)",
  "embassy-futures",
  "embassy-net",
  "embassy-net-driver-channel",
  "embassy-sync 0.7.2",
  "embassy-time",
  "embedded-storage-async",
+ "hmac",
  "lwm2m-client",
  "lwm2m-core",
  "lwm2m-server",
+ "rand",
+ "sha2",
 ]
 
 [[package]]
@@ -960,7 +998,7 @@ dependencies = [
 name = "lwm2m-tokio"
 version = "0.1.0"
 dependencies = [
- "dimpl",
+ "dimpl 0.10.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "getrandom",
  "lwm2m-client",
  "lwm2m-core",
@@ -1166,6 +1204,21 @@ dependencies = [
  "cpubits",
  "cpufeatures",
  "universal-hash",
+]
+
+[[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
+name = "portable-atomic-util"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
+dependencies = [
+ "portable-atomic",
 ]
 
 [[package]]

@@ -3,4 +3,10 @@ target = "thumbv7em-none-eabihf"
 
 [target.thumbv7em-none-eabihf]
 runner = "probe-rs run --chip STM32F429ZITx"
-rustflags = ["-C", "link-arg=--nmagic", "-C", "link-arg=-Tlink.x"]
+rustflags = [
+  "-C", "link-arg=--nmagic",
+  "-C", "link-arg=-Tlink.x",
+  # For the feature dtls. A dependency has the crate getrandom, which has nothing for this target, and
+  # nothing calls it.
+  "--cfg", 'getrandom_backend="custom"',
+]

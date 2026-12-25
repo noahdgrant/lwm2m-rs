@@ -21,20 +21,31 @@ default = ["medium-ethernet", "proto-ipv4"]
 medium-ethernet = ["embassy-net/medium-ethernet"]
 proto-ipv4 = ["embassy-net/proto-ipv4"]
 proto-ipv6 = ["embassy-net/proto-ipv6"]
+# coaps: DTLS 1.2 with pre-shared keys.
+dtls = ["dep:aes", "dep:ccm", "dep:dimpl", "dep:hmac", "dep:rand", "dep:sha2"]
 
 [dependencies]
+aes = { version = "0.9", default-features = false, optional = true }
+ccm = { version = "0.6", default-features = false, optional = true }
+dimpl = { workspace = true, optional = true }
 embassy-futures = "0.1.2"
 # 0.9 needs a newer Rust than the workspace's rust-version.
 embassy-net = { version = "0.8.0", features = ["udp"] }
 # The one of embassy-net.
 embassy-sync = "0.7.2"
 embassy-time = "0.5.0"
+hmac = { version = "0.13", default-features = false, optional = true }
 lwm2m-client.workspace = true
 lwm2m-core.workspace = true
+# The generator of dimpl.
+rand = { version = "0.10", default-features = false, features = ["std_rng"], optional = true }
+sha2 = { version = "0.11", default-features = false, optional = true }
 
 [dev-dependencies]
 critical-section = { version = "1.2.0", features = ["std"] }
 embassy-boot = "0.6.1"
+# For the server of the tests, with cryptography that is not that of the client.
+dimpl = { workspace = true, features = ["rust-crypto"] }
 embassy-net-driver-channel = "0.4.0"
 embassy-time = { version = "0.5.0", features = ["generic-queue-64", "mock-driver"] }
 embedded-storage-async = "0.4.1"
