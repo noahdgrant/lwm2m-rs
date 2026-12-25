@@ -18,8 +18,8 @@ use lwm2m_core::{
     registration::{ProtocolVersion, Register},
 };
 use lwm2m_server::{
-    Config, Content, Event, ObservationId, Observe, RegistrationId, Request, RequestError,
-    RequestId, Server,
+    Config, Content, Event, ObservationId, Observe, Registration, RegistrationId, Request,
+    RequestError, RequestId, Server,
 };
 
 use crate::{
@@ -52,7 +52,11 @@ pub const TARGET: Target = Target {
         "refused",
         "unreadable",
         "timed out",
+        "slept too long",
         "other ends",
+        "fell asleep",
+        "awoke",
+        "sent to one asleep",
         "observed",
         "not observed",
         "notified",
@@ -112,6 +116,7 @@ fn run(case: &mut Case) {
     config.max_requests = 1 + rng.below(6);
     config.max_observations = 1 + rng.below(4);
     config.max_all_observations = 1 + rng.below(12);
+    config.awake_time = Duration::from_secs(rng.pick(&[5, 93]));
     config.grace = Duration::from_secs(rng.pick(&[0, 93]));
     let mut server = Server::new(config, rng.source());
     server.set_model(value_type);
@@ -382,6 +387,10 @@ impl Sim {
         }
         if let Ok(id) = self.server.send(&device, &request, self.now) {
             case.count("sent");
+            let registration = self.server.by_id(&device);
+            if registration.is_some_and(Registration::is_asleep) {
+                case.count("sent to one asleep");
+            }
             case.note(|| format!("{id:?} to {device}: {request:?}"));
             assert!(self.open.insert(id), "{id:?} is there twice");
         }
@@ -614,6 +623,7 @@ impl Sim {
                     Err(RequestError::Refused { .. }) => "refused",
                     Err(RequestError::Unreadable { .. }) => "unreadable",
                     Err(RequestError::TimedOut) => "timed out",
+                    Err(RequestError::Asleep) => "slept too long",
                     Err(_) => "other ends",
                 }
             }
@@ -648,6 +658,8 @@ impl Sim {
                 "observations ended"
             }
             Event::Sent { .. } => "values sent",
+            Event::Awoke(_) => "awoke",
+            Event::FellAsleep(_) => "fell asleep",
             other => panic!("{other:?}"),
         };
         case.count(what);

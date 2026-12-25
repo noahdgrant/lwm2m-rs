@@ -12,8 +12,8 @@
 //!   too. Over a link that loses, repeats and reorders datagrams each body has to arrive as it was
 //!   sent, and notifications in order. Over one that also changes them it has to go on working.
 //! - `client` has a client with a few objects, and a server that asks it anything.
-//! - `server` has a server and several devices, and an application that sends these requests and
-//!   observes them.
+//! - `server` has a server and several devices, some in Queue Mode, and an application that sends
+//!   these requests and observes them.
 //! - `bootstrap` has a bootstrap server and a device, whose accounts change only when all is done.
 //!
 //! In the last four nothing may be due in the past once it was done, the memory in use has a
