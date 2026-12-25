@@ -44,7 +44,7 @@ fn endpoint(device: Number) -> String {
 #[derive(Clone, Copy, PartialEq)]
 enum State {
     Registered,
-    /// It ended with no word from the device, which may still be at the address.
+    /// It ended, and the device may still be at the address.
     Dropped,
 }
 
@@ -205,16 +205,21 @@ impl World {
         }
     }
 
-    /// A device sends a De-register and is gone.
+    /// A device sends a De-register. If it was registered the answer is lost, so that it still
+    /// does what it is asked.
     fn deregister(&mut self, device: Number, from: Address) {
         self.place(device, from);
-        self.places.remove(&from);
         let id = self.last_ids[&device];
         let (code, _) = self.ask(from, RequestType::Delete, &format!("/rd/{id}"));
         let index = self.position(id);
         assert_eq!(code, if index.is_some() { "2.02" } else { "4.04" });
         if let Some(index) = index {
-            self.known.remove(index);
+            let mut known = self.known.remove(index);
+            known.address = from;
+            known.state = State::Dropped;
+            self.known.push(known);
+        } else {
+            self.places.remove(&from);
         }
     }
 
