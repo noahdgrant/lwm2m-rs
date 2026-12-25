@@ -5,7 +5,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use lwm2m_client::{
     Event as Said, SendValuesError,
-    bootstrap::Event as Bootstrapping,
+    bootstrap::{Event as Bootstrapping, Failure},
     endpoint::{Config, Event},
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
@@ -156,8 +156,16 @@ async fn a_device_from_the_factory_is_bootstrapped_and_registers_with_its_server
     let (endpoint, driver) = endpoint(objects(address), Config::default());
     let (stored, mut store) = mpsc::unbounded_channel();
     let driver = driver.with_store(move |objects, changes, account_timeout| {
-        let servers: Vec<_> = objects.1.accounts.keys().copied().collect();
-        let _ = stored.send((servers, changes.clone(), account_timeout));
+        // They do not have it yet.
+        assert_eq!(objects.1.accounts.len(), 0);
+        let what = (changes.clone(), account_timeout);
+        let stored = stored.clone();
+        async move {
+            // The bootstrap server is not told before.
+            tokio::task::yield_now().await;
+            let _ = stored.send(what);
+            Ok(())
+        }
     });
     let mut events = endpoint.events().unwrap();
     let driver = tokio::spawn(driver.run());
@@ -168,8 +176,8 @@ async fn a_device_from_the_factory_is_bootstrapped_and_registers_with_its_server
     let event = bootstrapped.recv().await.unwrap();
     assert!(matches!(event, BootstrapEvent::Finished { .. }));
     // It was stored before the bootstrap server was told.
-    let (servers, changes, account_timeout) = store.try_recv().unwrap();
-    assert_eq!((servers, account_timeout), (vec![1, 2], None));
+    let (changes, account_timeout) = store.try_recv().unwrap();
+    assert_eq!(account_timeout, None);
     assert_eq!(changes.iter().count(), 4);
 
     let mut order = Vec::new();
@@ -203,6 +211,80 @@ async fn a_device_from_the_factory_is_bootstrapped_and_registers_with_its_server
     }
     drop(endpoint);
     assert_eq!(driver.await.unwrap().1.accounts.len(), 2);
+}
+
+#[tokio::test]
+async fn the_device_keeps_what_it_has_when_the_application_cannot_store_the_changes() {
+    let mut server = TestServer::new(true).await;
+    let (_configuration, given) = watch::channel(Configuration::new().server(&server.account(1)));
+    let (address, _events) = bootstrap_server(given).await;
+    let mut config = Config::default();
+    // It is a second, which is the least.
+    config.bootstrap.retry.timer = Duration::ZERO;
+    let (endpoint, driver) = endpoint(objects(address), config);
+    let mut is_worn_out = true;
+    let driver = driver.with_store(move |_, _, _| {
+        let failed = std::mem::take(&mut is_worn_out);
+        std::future::ready(match failed {
+            true => Err(std::io::Error::other("the flash is worn out")),
+            false => Ok(()),
+        })
+    });
+    let mut events = endpoint.events().unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    let error = loop {
+        if let EndpointEvent::NotStored(error) = events.recv().await.unwrap() {
+            break error;
+        }
+    };
+    assert_eq!(error.to_string(), "the flash is worn out");
+    let accounts = endpoint.with_objects(|objects| (objects.0.accounts.len(), objects.1.clone()));
+    let (security, servers) = accounts.await.unwrap();
+    assert_eq!((security, servers.accounts.len()), (1, 0));
+    let failure = wait_for(&mut events, |event| match event {
+        Event::Bootstrap(Bootstrapping::Failed { failure, .. }) => Some(failure.clone()),
+        _ => None,
+    });
+    assert_eq!(failure.await, Failure::NotStored);
+    server.registered().await;
+}
+
+#[tokio::test]
+async fn the_handle_can_be_used_while_the_changes_are_stored() {
+    let mut server = TestServer::new(true).await;
+    let (_configuration, given) = watch::channel(Configuration::new().server(&server.account(1)));
+    let (address, _events) = bootstrap_server(given).await;
+    let (endpoint, driver) = endpoint(objects(address), Config::default());
+    let (begun, mut begins) = mpsc::unbounded_channel();
+    let (done, is_done) = watch::channel(false);
+    let driver = driver.with_store(move |_, _, _| {
+        let _ = begun.send(());
+        let mut is_done = is_done.clone();
+        async move {
+            let _ = is_done.wait_for(|done| *done).await;
+            Ok(())
+        }
+    });
+    let driver = tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    begins.recv().await.unwrap();
+    let accounts = endpoint.with_objects(|objects| objects.1.accounts.len());
+    assert_eq!(accounts.await.unwrap(), 0);
+    done.send_replace(true);
+    server.registered().await;
+
+    // It also comes to its end when nobody has a handle any more.
+    done.send_replace(false);
+    endpoint
+        .with_objects(|objects| objects.1.accounts.clear())
+        .await
+        .unwrap();
+    endpoint.bootstrap().await.unwrap();
+    begins.recv().await.unwrap();
+    drop(endpoint);
+    done.send_replace(true);
+    assert_eq!(driver.await.unwrap().1.accounts.len(), 1);
 }
 
 #[tokio::test]

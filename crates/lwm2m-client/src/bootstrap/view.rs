@@ -105,24 +105,32 @@ impl View<'_> {
         resource.fit(contents)
     }
 
-    /// What a resource holds, for how much that is. An object of the application is not asked for
-    /// what no server can read: it may not expect that.
-    pub fn countable(
+    /// How much a resource holds, when that is not in the changes and no server can read it. An
+    /// object of the application may not expect to be asked for its value.
+    pub fn hidden_size(
         &mut self,
         object: u16,
         instance: u16,
         resource: &Resource,
-    ) -> Option<Contents> {
-        let written = match self.changes.get(object, instance) {
-            Some(Change::Replace(_)) => true,
-            Some(Change::Update(values)) => values.contains_key(&resource.id),
-            Some(Change::Delete) | None => false,
-        };
-        let known = |definition: Definition<'_>| definition.counts_all;
-        if written || resource.is_readable() || self.definition(object, known)? {
-            return self.contents(object, instance, resource);
+    ) -> Option<usize> {
+        if matches!(
+            self.changes.get(object, instance),
+            Some(Change::Delete | Change::Replace(_))
+        ) {
+            return None;
         }
-        None
+        find(self.objects, object)?.hidden_size(instance, resource.id)
+    }
+
+    /// Whether it is known what a resource holds without that.
+    pub fn is_countable(&self, object: u16, instance: u16, resource: &Resource) -> bool {
+        resource.is_readable()
+            || match self.changes.get(object, instance) {
+                Some(Change::Replace(values) | Change::Update(values)) => {
+                    values.contains_key(&resource.id)
+                }
+                Some(Change::Delete) | None => false,
+            }
     }
 
     fn value(&mut self, object: u16, instance: u16, id: u16) -> Option<Value> {

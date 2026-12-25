@@ -3,7 +3,7 @@ use core::fmt;
 
 use lwm2m_core::path::Path;
 
-use super::view::find;
+use super::{Inconsistency, view::find};
 use crate::object::{Objects, Values};
 
 /// What a bootstrap server does to an instance of an object.
@@ -57,26 +57,34 @@ impl Changes {
         self.0.get(&object)
     }
 
-    /// Gives the objects the changes, as a bootstrap does. Each has to
-    /// [accept](crate::Object::accepts) them.
+    /// Gives the objects the changes, as a bootstrap does. They get all of them, or none when one
+    /// does not [accept](crate::Object::accepts) its own or is not there, which is the error.
     ///
     /// It is for an application that stores its objects whole: with
     /// [`Bootstrap::store_first`](super::Bootstrap::store_first) those do not have the changes yet
     /// when it stores them, but a copy can.
-    pub fn apply(&self, objects: &mut dyn Objects) {
+    pub fn apply(&self, objects: &mut dyn Objects) -> Result<(), Inconsistency> {
+        self.check(objects)?;
         for (id, changes) in &self.0 {
             if let Some(object) = find(objects, *id) {
                 object.configure(changes.clone());
             }
         }
+        Ok(())
+    }
+
+    /// Whether each object takes its changes.
+    pub(super) fn check(&self, objects: &mut dyn Objects) -> Result<(), Inconsistency> {
+        for (id, changes) in &self.0 {
+            if !find(objects, *id).is_some_and(|object| object.accepts(changes)) {
+                return Err(Inconsistency::Object(*id));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn get(&self, object: u16, instance: u16) -> Option<&Change> {
         self.0.get(&object)?.get(&instance)
-    }
-
-    pub(super) fn objects(&self) -> btree_map::Iter<'_, u16, BTreeMap<u16, Change>> {
-        self.0.iter()
     }
 
     /// Deletes an instance. `there` is whether the object has it without these changes.

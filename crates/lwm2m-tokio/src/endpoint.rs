@@ -1,5 +1,12 @@
 use std::{
-    collections::HashMap, error, fmt, future::poll_fn, io, sync::Arc, task::Poll, time::Duration,
+    collections::HashMap,
+    error, fmt,
+    future::{Future, pending, poll_fn, ready},
+    io,
+    pin::Pin,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
 };
 
 use lwm2m_client::{
@@ -31,15 +38,23 @@ type Action<O> = Box<dyn FnOnce(&mut Machine, &mut O, Duration) + Send>;
 /// Makes the connector for an instance of the Security object.
 type Connect<C, O> = Box<dyn FnMut(&O, u16) -> io::Result<C> + Send>;
 
-/// Stores what a bootstrap has changed.
-type Store<O> = Box<dyn FnMut(&mut O, &Changes, Option<Duration>) + Send>;
+/// Stores what a bootstrap changes.
+type Store<O> = Box<dyn FnMut(&O, &Changes, Option<Duration>) -> Storing + Send>;
+
+type Storing = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 /// What happened.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum EndpointEvent {
     /// The endpoint says so. [`Endpoint::instant`] turns a time in it into an [`Instant`].
+    ///
+    /// What a bootstrap came to ([`Finished`](lwm2m_client::bootstrap::Event::Finished)) is stored
+    /// by then, and the objects have it.
     Endpoint(Event),
+    /// The application did not store what a bootstrap changes, with this error: see
+    /// [`EndpointDriver::with_store`]. That attempt has failed.
+    NotStored(Arc<io::Error>),
     /// There is no connection to a server: one could not be made, or the one there was has failed.
     /// Another is made when there is next something to send.
     #[non_exhaustive]
@@ -95,8 +110,15 @@ type Reply = oneshot::Sender<Result<(), ClientError>>;
 ///     objects,
 ///     Config::default(),
 /// )?;
-/// let driver = driver.with_store(|objects, _changes, _account_timeout| {
-///     // Store `objects.0` and `objects.1` here.
+/// let driver = driver.with_store(|objects, changes, _account_timeout| {
+///     // The objects are as they were, and get the changes once they are stored.
+///     let mut after = (objects.0.clone(), objects.1.clone());
+///     let applied = changes.apply(&mut after);
+///     async move {
+///         applied.map_err(|_| std::io::Error::other("another object is configured too"))?;
+///         // Store `after` here, all or nothing.
+///         Ok(())
+///     }
 /// });
 /// let mut events = endpoint.events()?;
 /// tokio::spawn(driver.run());
@@ -133,8 +155,8 @@ impl<O: Objects> Endpoint<O> {
     ///
     /// `connect` gives the connector for an instance of the Security object, such as an
     /// [`AccountConnector`](crate::AccountConnector). It is asked for each connection, so it can
-    /// take the credentials from the objects as they are then. The instance is there. An error is as one of the
-    /// connection.
+    /// take the credentials from the objects as they are then. The instance is there. An error is as
+    /// one of the connection.
     ///
     /// Leave [`retry`](lwm2m_client::Config::retry) of the clients as [`Config::default`] has it,
     /// and do not take that of [`default_client_config`](crate::default_client_config): with that
@@ -171,7 +193,8 @@ impl<O: Objects> Endpoint<O> {
             connect: Box::new(move |objects, instance| {
                 connect(objects, instance).map_err(io::Error::other)
             }),
-            store: Box::new(|_, _, _| {}),
+            store: Box::new(|_, _, _| Box::pin(ready(Ok(())))),
+            storing: None,
             links: HashMap::new(),
             turn: 0,
             commands: received,
@@ -331,6 +354,8 @@ pub struct EndpointDriver<C: Connector, O> {
     objects: O,
     connect: Connect<C, O>,
     store: Store<O>,
+    /// What is being stored: the end of a bootstrap, which is an event once that is done.
+    storing: Option<(Event, Storing)>,
     links: HashMap<Peer, Line<C::Connection>>,
     /// Which connection is looked at first, so that a busy one does not hold up the others.
     turn: usize,
@@ -348,21 +373,35 @@ pub struct EndpointDriver<C: Connector, O> {
 }
 
 impl<C: Connector, O: Objects> EndpointDriver<C, O> {
-    /// Has `store` keep what each bootstrap changes, so that the device has it after a restart. The
-    /// bootstrap server is told that the bootstrap is done after it returns.
+    /// Has `store` keep what each bootstrap changes, so that the device has it after a restart. Only
+    /// once that is done do the objects change, and is the bootstrap server told. When it fails the
+    /// objects stay as they are, with the account of the bootstrap server, and that attempt has
+    /// failed: it is made again as the [`retry`](lwm2m_client::bootstrap::Config::retry) of the
+    /// bootstrap says. Without this nothing is stored.
     ///
-    /// It gets the objects, which are as the bootstrap server wants them, what changed, and for how
-    /// long the account of the bootstrap server may be kept. The application has to call
+    /// `store` gets the objects as they were, what changes, and for how long the account of the
+    /// bootstrap server may be kept. The application has to call
     /// [`purge_account`](lwm2m_client::bootstrap::purge_account) then
     /// ([`Endpoint::with_objects`]), also when the device has restarted since. `None` when it stays.
+    /// To store the objects whole, [apply](Changes::apply) the changes to a copy.
     ///
-    /// The driver does nothing else until it returns, so it should not take long.
-    pub fn with_store(
+    /// The future it returns has to end, and should within 2 seconds: the servers get no answers
+    /// meanwhile. It may be dropped half-way with that of [`run`](Self::run), so have it store all
+    /// or nothing. The handle can be used while it goes on. But when the application then changes the
+    /// instances of the objects, so that they do not take the changes any more, they get none of
+    /// them, and the bootstrap has failed ([`NotTaken`](lwm2m_client::bootstrap::Failure::NotTaken)).
+    /// The storage has something else then: store the objects as they are.
+    pub fn with_store<F>(
         self,
-        store: impl FnMut(&mut O, &Changes, Option<Duration>) + Send + 'static,
-    ) -> Self {
+        mut store: impl FnMut(&O, &Changes, Option<Duration>) -> F + Send + 'static,
+    ) -> Self
+    where
+        F: Future<Output = io::Result<()>> + Send + 'static,
+    {
         Self {
-            store: Box::new(store),
+            store: Box::new(move |objects, changes, account_timeout| {
+                Box::pin(store(objects, changes, account_timeout))
+            }),
             ..self
         }
     }
@@ -407,9 +446,18 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
             tokio::select! {
                 command = self.commands.recv() => match command {
                     Some(command) => self.handle(command),
-                    None => return self.objects,
+                    None => {
+                        // The storage may have it already.
+                        if self.storing.is_some() {
+                            let stored = stored(&mut self.storing).await;
+                            self.finish_store(stored);
+                        }
+                        return self.objects;
+                    }
                 },
-                (peer, incoming) = next(&mut self.links, self.turn) => {
+                stored = stored(&mut self.storing) => self.finish_store(stored),
+                // No server gets to the objects while they are being stored.
+                (peer, incoming) = next(&mut self.links, self.turn), if self.storing.is_none() => {
                     self.take(peer, incoming);
                 }
                 () = self.clock.wait_until(timeout) => {}
@@ -418,6 +466,27 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
             let now = self.clock.now();
             if self.endpoint.poll_timeout().is_some_and(|at| at <= now) {
                 self.endpoint.handle_timeout(&mut self.objects, now);
+            }
+        }
+    }
+
+    /// Has the objects change, or not, now that it is known whether that is stored.
+    fn finish_store(&mut self, stored: io::Result<()>) {
+        let now = self.clock.now();
+        let Some((event, _)) = self.storing.take() else {
+            return;
+        };
+        match stored {
+            Ok(()) => {
+                if let Event::Bootstrap(BootstrapSaid::Finished { changes, .. }) = &event
+                    && (self.endpoint.stored(changes, &mut self.objects, now)).is_ok()
+                {
+                    let _ = self.events.send(EndpointEvent::Endpoint(event));
+                }
+            }
+            Err(error) => {
+                let _ = self.events.send(EndpointEvent::NotStored(Arc::new(error)));
+                self.endpoint.not_stored(&mut self.objects, now);
             }
         }
     }
@@ -476,7 +545,11 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                     changes,
                     account_timeout,
                     ..
-                }) => (self.store)(&mut self.objects, changes, *account_timeout),
+                }) => {
+                    let storing = (self.store)(&self.objects, changes, *account_timeout);
+                    self.storing = Some((event, storing));
+                    continue;
+                }
                 Event::Server {
                     short_server_id,
                     event,
@@ -565,6 +638,14 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                 }
             }
         }
+    }
+}
+
+/// Waits until the changes are stored, if there are any. It can be dropped and called again.
+async fn stored(storing: &mut Option<(Event, Storing)>) -> io::Result<()> {
+    match storing {
+        Some((_, storing)) => storing.await,
+        None => pending().await,
     }
 }
 

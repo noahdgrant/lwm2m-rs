@@ -89,6 +89,9 @@ struct World {
     connected: BTreeMap<Peer, Option<u16>>,
     next_id: Cell<u16>,
     events: Vec<Event>,
+    /// Whether the test says when the changes of a bootstrap are stored, and those that are not.
+    stores_later: bool,
+    changes: Option<Changes>,
 }
 
 fn uri(id: u16) -> String {
@@ -121,6 +124,8 @@ impl World {
             connected: BTreeMap::new(),
             next_id: Cell::new(1000),
             events: Vec::new(),
+            stores_later: false,
+            changes: None,
         }
     }
 
@@ -199,11 +204,23 @@ impl World {
         (self.endpoint).receive(peer, &datagram, &mut self.objects, self.now);
     }
 
+    fn stored(&mut self) -> Result<(), StoredError> {
+        let changes = self.changes.take().unwrap();
+        (self.endpoint).stored(&changes, &mut self.objects, self.now)
+    }
+
     /// Lets everybody do what there is to do at this time.
     fn settle(&mut self) {
         loop {
-            self.events
-                .extend(core::iter::from_fn(|| self.endpoint.poll_event()));
+            while let Some(event) = self.endpoint.poll_event() {
+                if let Event::Bootstrap(bootstrap::Event::Finished { changes, .. }) = &event {
+                    self.changes = Some(changes.clone());
+                    if !self.stores_later {
+                        self.stored().unwrap();
+                    }
+                }
+                self.events.push(event);
+            }
             match self.endpoint.poll_transmit(self.now) {
                 Some(Transmit::Datagram(peer, datagram)) => {
                     let packet = Packet::from_bytes(&datagram).unwrap();
@@ -1376,6 +1393,154 @@ fn a_device_without_servers_bootstraps_and_registers_in_the_order_it_is_given() 
     assert_eq!(world.log(), ["9 register 2", "9 register 1"]);
     // The last answer had its time, and the connection is closed.
     assert_eq!(world.connected.len(), 2);
+}
+
+/// A device that is registered with 1, whose bootstrap server has given it 2 as well. The changes
+/// are being stored.
+fn storing() -> World {
+    let mut world = World::new().server(1, Accept, any);
+    world.stores_later = true;
+    world.configure(&[(2, &[])]);
+    let mut world = world.start();
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    assert!(world.changes.is_some());
+    assert_eq!(world.log(), ["0 register 1", "0 bootstrap"]);
+    world
+}
+
+#[test]
+fn nobody_changes_the_objects_while_the_changes_of_a_bootstrap_are_stored() {
+    let mut world = storing();
+    let first = world.peer(1);
+    let lifetime = [Node::new(Path::Resource(1, 1, 1), 700.into())];
+    world.ask(first, RequestType::Put, "/1/1/1", &lifetime);
+    world.settle();
+    assert_eq!(world.objects.1.accounts[&1].lifetime, 86_400);
+    assert_eq!(world.objects.1.accounts.len(), 1);
+    assert_eq!(world.endpoint.may_sleep(), None);
+    // The bootstrap server is not told either, however long that takes.
+    world.run(60);
+    assert_eq!(world.log(), [""; 0]);
+
+    world.stored().unwrap();
+    world.settle();
+    assert_eq!(world.log(), ["3600 register 2"]);
+    world.ask(first, RequestType::Put, "/1/1/1", &lifetime);
+    world.settle();
+    assert_eq!(world.objects.1.accounts[&1].lifetime, 700);
+    // That is done.
+    let again = (world.endpoint).stored(&Changes::default(), &mut world.objects, world.now);
+    assert_eq!(again, Err(StoredError::NotWaiting));
+}
+
+#[test]
+fn what_is_stored_gets_to_the_objects_whatever_happens_meanwhile() {
+    for what in ["disconnected", "start", "deregister", "deregister, start"] {
+        let mut world = storing();
+        let (now, objects) = (world.now, &mut world.objects);
+        if what == "disconnected" {
+            let mut peers = world.connected.keys();
+            let peer = *peers.find(|it| it.short_server_id().is_none()).unwrap();
+            world.connected.remove(&peer);
+            world.endpoint.disconnected(peer, objects, now);
+        }
+        if what.starts_with("deregister") {
+            world.endpoint.deregister(objects, now);
+        }
+        if what.ends_with("start") {
+            world.endpoint.start(objects, now).unwrap();
+        }
+        world.settle();
+        assert_eq!(world.stored(), Ok(()), "{what}");
+        assert_eq!(world.objects.1.accounts.len(), 2, "{what}");
+        world.settle();
+        world.run(1);
+        let is_on = what != "deregister";
+        assert_eq!(world.is_registered(1), is_on, "{what}");
+        assert_eq!(world.is_registered(2), is_on, "{what}");
+        assert_eq!(world.endpoint.is_active(), is_on, "{what}");
+    }
+}
+
+#[test]
+fn a_bootstrap_that_a_server_has_triggered_counts_when_the_application_starts_again_meanwhile() {
+    for what in [
+        "store",
+        "start, store",
+        "deregister, start, store",
+        "deregister, store, start",
+    ] {
+        let mut world = World::new().server(1, Accept, any);
+        world.objects.1.can_bootstrap = true;
+        world.stores_later = true;
+        let mut world = world.start();
+        let peer = world.peer(1);
+        world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+        world.settle();
+        assert!(world.changes.is_some());
+        for what in what.split(", ") {
+            let (now, objects) = (world.now, &mut world.objects);
+            match what {
+                "start" => world.endpoint.start(objects, now).unwrap(),
+                "deregister" => world.endpoint.deregister(objects, now),
+                _ => world.stored().unwrap(),
+            }
+            world.settle();
+        }
+        assert_eq!(world.bootstraps(), [0], "{what}");
+        // The answer to a Register was dropped, so it is sent again.
+        while !world.is_registered(1) {
+            world.now = world.endpoint.poll_timeout().unwrap();
+            (world.endpoint).handle_timeout(&mut world.objects, world.now);
+            world.settle();
+        }
+        assert!(world.now < Duration::from_secs(5));
+        let peer = world.peer(1);
+        world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+        world.settle();
+        world.run(1);
+        assert_eq!(world.bootstraps(), [60], "{what}");
+    }
+}
+
+#[test]
+fn changes_that_the_objects_do_not_take_any_more_are_an_error() {
+    let mut world = storing();
+    // More than it can have.
+    let account = world.objects.0.accounts[&1].clone();
+    for instance in 10..40 {
+        world.objects.0.accounts.insert(instance, account.clone());
+    }
+    let what = bootstrap::Inconsistency::Object(0);
+    assert_eq!(world.stored(), Err(StoredError::NotTaken(what.clone())));
+    world.settle();
+    assert_eq!(world.objects.1.accounts.len(), 1);
+    let Some(Event::Bootstrap(bootstrap::Event::Failed { failure, .. })) = world.events.last()
+    else {
+        panic!("{:?}", world.events);
+    };
+    assert_eq!(*failure, bootstrap::Failure::NotTaken(what));
+    assert!(world.is_registered(1));
+}
+
+#[test]
+fn a_bootstrap_whose_changes_are_not_stored_is_tried_again_unless_the_application_has_ended_it() {
+    for is_ended in [false, true] {
+        let mut world = storing();
+        if is_ended {
+            world.endpoint.deregister(&mut world.objects, world.now);
+        }
+        (world.endpoint).not_stored(&mut world.objects, world.now);
+        world.settle();
+        assert_eq!(world.objects.1.accounts.len(), 1);
+        world.log();
+        world.run(3);
+        let expected: &[&str] = if is_ended { &[] } else { &["60 bootstrap"] };
+        assert_eq!(world.log(), expected);
+    }
 }
 
 #[test]

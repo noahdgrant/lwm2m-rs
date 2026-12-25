@@ -1,6 +1,8 @@
 //! A device with several servers and a bootstrap server, that take it, refuse it, say nothing or hang
 //! up, and ask it anything. What it is configured with is random too.
 //!
+//! The application takes its time to store what a bootstrap changes, and may fail to.
+//!
 //! It checks that the device never goes round without a pause, and how many bootstraps there are in
 //! any ten days. That does not follow the rules by which the endpoint has a bootstrap wait longer
 //! and shorter. It is only what must not be exceeded, whatever those rules are.
@@ -51,6 +53,9 @@ pub const TARGET: Target = Target {
         "bootstraps triggered",
         "bootstraps for the application",
         "bootstraps finished",
+        "stored later",
+        "started while it was stored",
+        "not stored",
         "bootstraps failed",
         "too many servers",
         "deregistered",
@@ -132,6 +137,12 @@ fn most_in_ten_days(times: &[Duration]) -> usize {
     within.max().unwrap_or(0)
 }
 
+struct Storing {
+    changes: bootstrap::Changes,
+    servers: Vec<bootstrap::ServerAccount>,
+    objects: (Security, Server),
+}
+
 /// Who wanted a bootstrap.
 #[derive(Clone, Copy, PartialEq)]
 enum Cause {
@@ -171,6 +182,9 @@ struct Sim {
     /// Whether the account of the bootstrap server has been changed to one that has it wait, so
     /// that when a bootstrap begins does not show.
     is_blind: bool,
+    /// What the application stores: the changes, the servers there are then, and the objects as they
+    /// have to stay until it is done.
+    storing: Option<Storing>,
     /// Whether the application has ended all registrations.
     is_stopped: bool,
     /// Whether the bootstrap server gives the device what works.
@@ -407,6 +421,7 @@ fn run(case: &mut Case) {
         asked: BTreeSet::new(),
         is_asked: false,
         is_blind: false,
+        storing: None,
         is_stopped: false,
         is_sensible: false,
         habit,
@@ -435,6 +450,11 @@ fn run(case: &mut Case) {
 
 impl Sim {
     fn step(&mut self, case: &mut Case) {
+        if self.storing.is_some() && case.rng.percent(20) {
+            case.count("stored later");
+            self.store(case);
+            self.settle(case);
+        }
         let rng = &mut case.rng;
         match rng.below(40) {
             0 if rng.percent(30) => self.start(case),
@@ -552,6 +572,9 @@ impl Sim {
     }
 
     fn start(&mut self, case: &mut Case) {
+        if self.storing.is_some() {
+            case.count("started while it was stored");
+        }
         self.leave();
         self.ask(case, |sim| {
             (sim.device.endpoint)
@@ -562,12 +585,35 @@ impl Sim {
 
     /// Takes note that the endpoint is about to forget what is under way.
     fn leave(&mut self) {
-        if self.bootstrap.is_some() {
+        // What is being stored comes to its end.
+        if self.storing.is_none() && self.bootstrap.is_some() {
             self.bootstrap_ended();
         }
         self.asking.clear();
         // The application may have changed the accounts.
         self.not_before.clear();
+    }
+
+    /// The application has stored what a bootstrap changes, or has failed to.
+    fn store(&mut self, case: &mut Case) {
+        let Some(storing) = self.storing.take() else {
+            return;
+        };
+        let End { endpoint, objects } = &mut self.device;
+        let is_same = (&objects.0, &objects.1) == (&storing.objects.0, &storing.objects.1);
+        assert!(is_same, "a server has changed what is being stored");
+        if self.style.is_none() && !self.is_sensible && case.rng.percent(10) {
+            case.count("not stored");
+            return endpoint.not_stored(objects, self.now);
+        }
+        let stored = endpoint.stored(&storing.changes, objects, self.now);
+        assert_eq!(stored, Ok(()), "nobody has changed the objects");
+        let servers = bootstrap::servers(objects);
+        assert_eq!(servers, storing.servers, "they have what was stored");
+        let mut accounts = objects.0.accounts.values();
+        self.is_blind |= accounts.any(|account| account.is_bootstrap && account.hold_off.is_some());
+        self.bootstrap_ended();
+        self.configured(&storing.changes, &storing.servers);
     }
 
     fn bootstrap_ended(&mut self) {
@@ -771,6 +817,9 @@ impl Sim {
     /// What is to be so whenever the device is done.
     fn check(&mut self, case: &mut Case, due: Option<Duration>) {
         let endpoint = &self.device.endpoint;
+        if self.storing.is_some() {
+            assert_eq!(endpoint.may_sleep(), None, "it sleeps before it is stored");
+        }
         if let Some(sleep) = endpoint.may_sleep() {
             case.count("slept");
             assert_eq!(sleep.until, due, "it does not wake for what is due");
@@ -781,7 +830,7 @@ impl Sim {
             let client = endpoint.client(*id).expect("the client of a server");
             client.is_registered()
         };
-        if due.is_none() && endpoint.is_active() {
+        if due.is_none() && endpoint.is_active() && self.storing.is_none() {
             case.count("nothing more to do");
             assert!(!ids.is_empty(), "it does not bootstrap");
             assert!(
@@ -807,11 +856,15 @@ impl Sim {
                 } => {
                     case.count("bootstraps finished");
                     assert!(servers.len() <= self.config.bootstrap.max_servers);
-                    let accounts = &self.device.objects.0.accounts;
-                    let mut accounts = accounts.values().filter(|account| account.is_bootstrap);
-                    self.is_blind |= accounts.any(|account| account.hold_off.is_some());
-                    self.bootstrap_ended();
-                    self.configured(&changes, &servers);
+                    let objects = &self.device.objects;
+                    self.storing = Some(Storing {
+                        changes,
+                        servers,
+                        objects: (objects.0.clone(), objects.1.clone()),
+                    });
+                    if self.style.is_some() || self.is_sensible || case.rng.percent(60) {
+                        self.store(case);
+                    }
                 }
                 bootstrap::Event::Failed { retry_at: None, .. } => {
                     case.count("bootstraps failed");
@@ -976,6 +1029,7 @@ impl Sim {
         case.note(|| "all works from now on".to_owned());
         self.link.heal();
         self.is_sensible = true;
+        self.store(case);
         for answers in self.answers.values_mut() {
             *answers = Answers::Accept;
         }

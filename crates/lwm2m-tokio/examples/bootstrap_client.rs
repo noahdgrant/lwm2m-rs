@@ -50,6 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (path, change) in changes.iter() {
             println!("{path}: {change:?}");
         }
+        std::future::ready(Ok(()))
     });
     let mut events = endpoint.events()?;
     tokio::spawn(driver.run());

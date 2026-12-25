@@ -70,14 +70,13 @@ use lwm2m_core::{
 };
 
 pub use changes::{Change, Changes};
-pub(crate) use view::BOOTSTRAP_SERVER;
 
 use crate::{
     Retry,
     attempts::Attempts,
     bootstrap::{
         session::{Answer, Limits, Session},
-        view::{HOLD_OFF, OSCORE, SECURITY, View, find},
+        view::{HOLD_OFF, OSCORE, SECURITY, View},
     },
     client::{new_transfers, status},
     dispatch,
@@ -230,6 +229,9 @@ pub enum Failure {
     Disconnected,
     /// The application did not store the changes: see [`Bootstrap::not_stored`].
     NotStored,
+    /// The application stored the changes, but had changed its objects meanwhile, so that they do
+    /// not take them any more: see [`Bootstrap::stored`].
+    NotTaken(Inconsistency),
     /// The Bootstrap-Request could not be sent.
     NotSent(SendError),
     /// The block-wise transfer of the Bootstrap-Request, or of the response, could not go on.
@@ -261,6 +263,30 @@ pub enum Inconsistency {
     /// The objects would hold more than [`Config::max_stored_size`].
     TooLarge,
 }
+
+/// Why the objects do not have the changes that the application has stored. They are as they were.
+/// Store the objects as they are then, as the device would start with something else otherwise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StoredError {
+    /// No bootstrap waits for this. The application has started it again meanwhile, or has said
+    /// before what came of the changes.
+    NotWaiting,
+    /// The application has changed the objects meanwhile, so that this one does not take the
+    /// changes any more. The bootstrap has failed, with [`Failure::NotTaken`].
+    NotTaken(Inconsistency),
+}
+
+impl fmt::Display for StoredError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotWaiting => f.write_str("no bootstrap waits for changes to be stored"),
+            Self::NotTaken(what) => write!(f, "the objects do not take the changes: {what:?}"),
+        }
+    }
+}
+
+impl core::error::Error for StoredError {}
 
 /// The device has no account of a bootstrap server, or no Security object to have it in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -320,10 +346,7 @@ pub fn purge_account(objects: &mut dyn Objects) -> Option<Changes> {
     if let Some(instance) = oscore {
         changes.delete(OSCORE, instance, true);
     }
-    for (object, changes) in changes.objects() {
-        find(objects, *object).filter(|object| object.accepts(changes))?;
-    }
-    changes.apply(objects);
+    changes.apply(objects).ok()?;
     Some(changes)
 }
 
@@ -337,7 +360,8 @@ enum State {
     /// The bootstrap server configures the device. It has to go on until this time.
     Configuring(Session, Duration),
     /// The application stores the changes. This is the Bootstrap-Finish, which has no answer yet.
-    Storing(Packet),
+    /// `None` when the connection it came over has ended.
+    Storing(Option<Packet>),
 }
 
 struct Pending {
@@ -412,7 +436,10 @@ impl<R: Random> Bootstrap<R> {
     /// 6.1.3.3).
     ///
     /// After [`Event::Finished`] the application stores its changes, and then calls
-    /// [`stored`](Self::stored) or [`not_stored`](Self::not_stored). Until then the bootstrap waits.
+    /// [`stored`](Self::stored) or [`not_stored`](Self::not_stored). Until then the bootstrap waits,
+    /// also when the connection ends. Do not change the instances of the objects meanwhile: they may
+    /// not take the changes then.
+    ///
     /// Without this the objects have the changes when there is that event, and the server's answer
     /// is ready to be sent.
     pub fn store_first(mut self) -> Self {
@@ -420,16 +447,36 @@ impl<R: Random> Bootstrap<R> {
         self
     }
 
-    /// Says that the changes of [`Event::Finished`] are stored. The objects get them, and the
-    /// bootstrap server its answer. It does nothing unless that is waited for: see
-    /// [`store_first`](Self::store_first).
-    pub fn stored(&mut self, changes: &Changes, objects: &mut dyn Objects) {
-        if let State::Storing(request) = &self.state {
-            changes.apply(objects);
+    /// Says that the changes of [`Event::Finished`] are stored: see
+    /// [`store_first`](Self::store_first). The objects get all of them, and the bootstrap server its
+    /// answer, unless the connection has ended meanwhile. That server then takes the bootstrap as
+    /// failed, as when the answer is lost.
+    ///
+    /// After an error the objects have none of them, and the storage has something else.
+    pub fn stored(
+        &mut self,
+        changes: &Changes,
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) -> Result<(), StoredError> {
+        let State::Storing(request) = &self.state else {
+            return Err(StoredError::NotWaiting);
+        };
+        if let Err(what) = changes.apply(objects) {
+            self.failed(Failure::NotTaken(what.clone()), now);
+            return Err(StoredError::NotTaken(what));
+        }
+        if let Some(request) = request {
             let response = dispatch::response(ResponseType::Changed);
             respond(&mut self.transfers, request, response);
-            self.state = State::Idle;
         }
+        self.state = State::Idle;
+        Ok(())
+    }
+
+    /// Whether it waits for [`stored`](Self::stored) or [`not_stored`](Self::not_stored).
+    pub(crate) fn is_storing(&self) -> bool {
+        matches!(self.state, State::Storing(_))
     }
 
     /// Says that the changes of [`Event::Finished`] could not be stored. The objects stay as they
@@ -442,7 +489,8 @@ impl<R: Random> Bootstrap<R> {
         }
     }
 
-    /// Bootstraps, whatever was under way, and starts over the count of attempts.
+    /// Bootstraps, whatever was under way, and starts over the count of attempts. When it waits for
+    /// changes to be stored, call [`not_stored`](Self::not_stored) before.
     ///
     /// The Bootstrap-Request is sent once the time is over that the account of the bootstrap server
     /// says to wait (Client Hold Off Time, resource 11 of the Security object).
@@ -481,25 +529,30 @@ impl<R: Random> Bootstrap<R> {
     /// Tells it that the connection to the bootstrap server has ended, before there is a new one:
     /// call [`reconnected`](Self::reconnected) then.
     ///
-    /// A bootstrap that is under way fails, and is tried again as [`Config::retry`] says.
+    /// A bootstrap that is under way fails, and is tried again as [`Config::retry`] says. One whose
+    /// changes are being stored does not: the device has all of it.
     pub fn disconnected(&mut self, now: Duration) {
         self.transfers = new_transfers(self.config.transfers, &mut self.random);
-        if !matches!(self.state, State::Idle | State::Waiting(_)) {
-            self.failed(Failure::Disconnected, now);
+        match &mut self.state {
+            State::Idle | State::Waiting(_) => {}
+            State::Storing(request) => *request = None,
+            State::Requesting(_) | State::Configuring(..) => {
+                self.failed(Failure::Disconnected, now);
+            }
         }
     }
 
     /// Tells it that the connection to the bootstrap server is a new one.
     ///
     /// A Bootstrap-Request with no answer yet is sent again. A bootstrap that the server had begun
-    /// fails, as it belongs to the connection before. Messages that were not sent yet are dropped.
+    /// fails, as it belongs to the connection before, but not when its changes are being stored.
+    /// Messages that were not sent yet are dropped.
     pub fn reconnected(&mut self, now: Duration) {
         self.transfers = new_transfers(self.config.transfers, &mut self.random);
-        match self.state {
+        match &mut self.state {
             State::Requesting(_) => self.send_request(now),
-            State::Configuring(..) | State::Storing(_) => {
-                self.failed(Failure::Disconnected, now);
-            }
+            State::Configuring(..) => self.failed(Failure::Disconnected, now),
+            State::Storing(request) => *request = None,
             State::Idle | State::Waiting(_) => {}
         }
     }
@@ -657,7 +710,8 @@ impl<R: Random> Bootstrap<R> {
                     Answer::Done(response) => response,
                     Answer::Finished(Ok(outcome)) => {
                         if !self.store_first {
-                            outcome.changes.apply(objects);
+                            // The session has just asked them.
+                            let _ = outcome.changes.apply(objects);
                         }
                         let timeout = outcome.account_timeout;
                         self.events.push_back(Event::Finished {
@@ -667,7 +721,7 @@ impl<R: Random> Bootstrap<R> {
                                 .map(|seconds| Duration::from_secs(seconds.into())),
                         });
                         if self.store_first {
-                            self.state = State::Storing(request.clone());
+                            self.state = State::Storing(Some(request.clone()));
                             return;
                         }
                         self.state = State::Idle;

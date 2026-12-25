@@ -520,11 +520,7 @@ impl Session {
         if stored_size(&mut view) > self.max_stored {
             return Err(Inconsistency::TooLarge);
         }
-        for (id, changes) in changes.objects() {
-            if !find(objects, *id).is_some_and(|object| object.accepts(changes)) {
-                return Err(Inconsistency::Object(*id));
-            }
-        }
+        changes.check(objects)?;
         Ok((servers, account_timeout))
     }
 
@@ -637,8 +633,14 @@ fn stored_size(view: &mut View<'_>) -> usize {
         for instance in view.instances(object) {
             size = size.saturating_add(INSTANCE_SIZE);
             for resource in &resources {
-                let contents = view.countable(object, instance, resource);
-                size = size.saturating_add(contents.as_ref().map_or(0, size_of_contents));
+                let held = match view.is_countable(object, instance, resource) {
+                    true => {
+                        (view.contents(object, instance, resource).as_ref()).map(size_of_contents)
+                    }
+                    false => (view.hidden_size(object, instance, resource))
+                        .map(|length| length.saturating_add(VALUE_SIZE)),
+                };
+                size = size.saturating_add(held.unwrap_or(0));
             }
         }
     }

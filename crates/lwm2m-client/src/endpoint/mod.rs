@@ -81,7 +81,8 @@
 //! endpoint.start(&mut objects, now)?;
 //! while let Some(event) = endpoint.poll_event() {
 //!     if let Event::Bootstrap(bootstrap::Event::Finished { changes, .. }) = event {
-//!         // Store the changes.
+//!         // Store the changes, and then say so.
+//!         endpoint.stored(&changes, &mut objects, now)?;
 //!     }
 //! }
 //! while let Some(transmit) = endpoint.poll_transmit(now) {
@@ -120,7 +121,7 @@ use crate::{
     Answer, Client, Error, Failure, Objects, RegistrationError, Retry, SendValuesError, Sleep,
     Ticket,
     bootstrap::{
-        self, Bootstrap, Changes, NoAccount, ServerAccount,
+        self, Bootstrap, Changes, NoAccount, ServerAccount, StoredError,
         view::{SECURITY, SERVER, View},
     },
     objects::Device,
@@ -238,9 +239,11 @@ pub enum Event {
         /// What the client says.
         event: crate::Event,
     },
-    /// The bootstrap says so. What came of [`Event::Finished`](bootstrap::Event::Finished) is done
-    /// already, except to store it, and to purge the account of the bootstrap server when that is
-    /// due.
+    /// The bootstrap says so.
+    ///
+    /// After an [`Event::Finished`](bootstrap::Event::Finished) store the changes, and then call
+    /// [`Endpoint::stored`] or [`Endpoint::not_stored`]: it waits for that. The application also
+    /// purges the account of the bootstrap server when that is due.
     Bootstrap(bootstrap::Event),
 }
 
@@ -542,7 +545,12 @@ impl<R: Random + Clone> Endpoint<R> {
             let same = (known.iter()).find(|known| known.account.short_server_id == id);
             let is_blamed = same.is_some_and(|same| same.is_blamed && same.account == account);
             let triggers = same.map_or_else(Triggers::default, |same| same.triggers);
+            let has_asked = same.is_some_and(|same| same.has_asked);
             self.add(account, is_blamed, triggers, objects);
+            // The bootstrap that it is for may still be stored.
+            for server in &mut self.servers {
+                server.has_asked |= has_asked && server.account.short_server_id == id;
+            }
         }
         for server in before.into_iter().chain(mem::take(&mut self.leaving)) {
             self.discard(server);
@@ -583,6 +591,51 @@ impl<R: Random + Clone> Endpoint<R> {
         self.process(objects, now);
     }
 
+    /// Says that the changes of a bootstrap are stored
+    /// ([`Event::Finished`](bootstrap::Event::Finished)). The objects get all of them, the bootstrap
+    /// server its answer, and it goes on with the servers there are then.
+    ///
+    /// Until this or [`not_stored`](Self::not_stored) is called the objects are as they were, and
+    /// the bootstrap waits, whatever becomes of the connections. So that no server changes the
+    /// objects meanwhile, all datagrams that come are dropped: the servers send them again.
+    ///
+    /// The application should not change the instances of the objects meanwhile either. If they do
+    /// not take the changes any more, that is the error, and they have none of them: store the
+    /// objects as they are, as the storage has something else. The bootstrap has failed then
+    /// ([`Failure::NotTaken`](bootstrap::Failure::NotTaken)). It is
+    /// [`StoredError::NotWaiting`] when no bootstrap waits for this, also when this was called before.
+    pub fn stored(
+        &mut self,
+        changes: &Changes,
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) -> Result<(), StoredError> {
+        let configuring = self.bootstrap.as_mut().ok_or(StoredError::NotWaiting)?;
+        let stored = configuring.bootstrap.stored(changes, objects, now);
+        if stored.is_ok() {
+            configuring.until = Some(now.saturating_add(LINGER));
+            let is_own = configuring.is_own;
+            self.has_bootstrapped(now);
+            if self.is_started {
+                let accounts = bootstrap::servers(objects);
+                self.configured(changes, &accounts, is_own, objects, now);
+            }
+        }
+        self.process(objects, now);
+        stored
+    }
+
+    /// Says that the changes of a bootstrap could not be stored. The objects stay as they are, and
+    /// the bootstrap has failed ([`Failure::NotStored`](bootstrap::Failure::NotStored)): it is tried
+    /// again as its [`retry`](bootstrap::Config::retry) says. It does nothing unless that is waited
+    /// for: see [`stored`](Self::stored).
+    pub fn not_stored(&mut self, objects: &mut dyn Objects, now: Duration) {
+        if let Some(configuring) = &mut self.bootstrap {
+            configuring.bootstrap.not_stored(now);
+        }
+        self.process(objects, now);
+    }
+
     /// Whether it has a server to register or to deregister with, or to bootstrap from.
     pub fn is_active(&self) -> bool {
         self.is_started || !self.leaving.is_empty() || self.bootstrap.is_some()
@@ -611,6 +664,14 @@ impl<R: Random + Clone> Endpoint<R> {
         }
         let server = self.servers.iter().find(|server| server.peer == peer)?;
         Some(server.account.security_instance)
+    }
+
+    /// The peers that there are connections to, as the caller has told it.
+    pub fn peers(&self) -> impl Iterator<Item = Peer> {
+        let servers = self.servers.iter().chain(&self.leaving);
+        let servers = servers.filter(|server| server.connected);
+        let bootstrap = self.bootstrap.iter().filter(|it| it.connected);
+        (servers.map(|server| server.peer)).chain(bootstrap.map(|it| it.peer))
     }
 
     /// Tells it that there is a new connection to this peer, also in place of another
@@ -645,7 +706,8 @@ impl<R: Random + Clone> Endpoint<R> {
         self.process(objects, now);
     }
 
-    /// Takes a datagram from this peer, and has `objects` do what it asks.
+    /// Takes a datagram from this peer, and has `objects` do what it asks. It is dropped while the
+    /// changes of a bootstrap are being stored: see [`stored`](Self::stored).
     pub fn receive(
         &mut self,
         peer: Peer,
@@ -653,6 +715,9 @@ impl<R: Random + Clone> Endpoint<R> {
         objects: &mut dyn Objects,
         now: Duration,
     ) {
+        if self.is_storing() {
+            return;
+        }
         if let Some(server) = self.servers.iter_mut().find(|server| server.peer == peer) {
             server.client.receive(datagram, objects, now);
         } else if let Some(server) = self.leaving.iter_mut().find(|server| server.peer == peer) {
@@ -837,6 +902,11 @@ impl<R: Random + Clone> Endpoint<R> {
         stages.chain(until).chain(self.bootstrap_at()).min()
     }
 
+    fn is_storing(&self) -> bool {
+        let configuring = self.bootstrap.as_ref();
+        configuring.is_some_and(|configuring| configuring.bootstrap.is_storing())
+    }
+
     fn is_bootstrapping(&self) -> bool {
         let configuring = self.bootstrap.as_ref();
         configuring.is_some_and(|configuring| configuring.until.is_none())
@@ -1012,7 +1082,7 @@ impl<R: Random + Clone> Endpoint<R> {
             self.random.clone(),
         );
         // `new` has checked the parameters.
-        let mut bootstrap = bootstrap.map_err(|_| NoAccount)?;
+        let mut bootstrap = bootstrap.map_err(|_| NoAccount)?.store_first();
         bootstrap.start(objects, now)?;
         self.end_bootstrap(now);
         for server in &mut self.servers {
@@ -1072,16 +1142,24 @@ impl<R: Random + Clone> Endpoint<R> {
             let first = self.bootstrap_pause();
             self.bootstraps.double(first, LONGEST_PAUSE);
         }
-        for server in self.servers.iter_mut().filter(|server| server.has_asked) {
-            let limit = &mut server.triggers.limit;
+        // One that is stored after the application had the device deregister counts too.
+        let past = self.past.iter_mut();
+        let past = past.map(|known| (known.has_asked, &mut known.triggers));
+        let servers = self.servers.iter_mut();
+        let servers = servers.map(|server| (server.has_asked, &mut server.triggers));
+        for (_, triggers) in past.chain(servers).filter(|(has_asked, _)| *has_asked) {
+            let limit = &mut triggers.limit;
             limit.ended = Some(now);
             limit.double(TRIGGER_PAUSE, LONGEST_TRIGGER_PAUSE);
         }
     }
 
-    /// Does nothing more by itself but what the clients do.
+    /// Does nothing more by itself but what the clients do. What is being stored has to come to its
+    /// end, as the storage may have it already.
     fn stop(&mut self, now: Duration) {
-        self.end_bootstrap(now);
+        if !self.is_storing() {
+            self.end_bootstrap(now);
+        }
         for server in &mut self.servers {
             server.is_asking = false;
         }
@@ -1093,7 +1171,7 @@ impl<R: Random + Clone> Endpoint<R> {
         self.forgive(now);
         loop {
             let happened = self.take_client_events(objects, now);
-            let configured = self.take_bootstrap_events(objects, now);
+            let configured = self.take_bootstrap_events(now);
             let advanced = self.advance(now);
             let bootstraps = self.bootstrap_if_due(objects, now);
             if !happened && !configured && !advanced && !bootstraps {
@@ -1230,30 +1308,21 @@ impl<R: Random + Clone> Endpoint<R> {
     }
 
     /// Returns whether there were any.
-    fn take_bootstrap_events(&mut self, objects: &mut dyn Objects, now: Duration) -> bool {
+    fn take_bootstrap_events(&mut self, now: Duration) -> bool {
         let mut happened = false;
         while let Some(configuring) = &mut self.bootstrap
-            && let Some(event) = configuring.bootstrap.poll_event()
+            && let Some(mut event) = configuring.bootstrap.poll_event()
         {
             happened = true;
-            match &event {
-                bootstrap::Event::Finished {
-                    changes, servers, ..
-                } => {
-                    configuring.until = Some(now.saturating_add(LINGER));
-                    let is_own = configuring.is_own;
-                    self.has_bootstrapped(now);
-                    self.configured(changes, servers, is_own, objects, now);
+            if let bootstrap::Event::Failed { retry_at, .. } = &mut event {
+                // The application has ended it while it was being stored.
+                *retry_at = retry_at.filter(|_| self.is_started);
+                if retry_at.is_none() {
+                    self.end_bootstrap(now);
+                } else if mem::take(&mut configuring.connected) {
+                    // The server may have another address by now.
+                    self.closing.push_back(configuring.peer);
                 }
-                bootstrap::Event::Failed { retry_at, .. } => {
-                    if retry_at.is_none() {
-                        self.end_bootstrap(now);
-                    } else if mem::take(&mut configuring.connected) {
-                        // The server may have another address by now.
-                        self.closing.push_back(configuring.peer);
-                    }
-                }
-                _ => {}
             }
             self.events.push_back(Event::Bootstrap(event));
         }

@@ -224,6 +224,17 @@ pub trait Object {
         Err(Error::NotAllowed)
     }
 
+    /// How many bytes of text or of opaque value a resource holds that no server can read, such as
+    /// a key. A bootstrap counts it to the memory that the objects take
+    /// ([`bootstrap::Config::max_stored_size`](crate::bootstrap::Config::max_stored_size)). It
+    /// counts the others by reading them.
+    ///
+    /// Without this, or with `None`, the resource counts as nothing. An object that has the
+    /// [`Security`](crate::objects::Security) of this crate inside should pass this on to it.
+    fn hidden_size(&self, _instance: u16, _resource: u16) -> Option<usize> {
+        None
+    }
+
     /// Whether the object can take all of these changes of a bootstrap server, by instance.
     ///
     /// It is asked at the end of a bootstrap, of an object that is
@@ -312,9 +323,6 @@ pub struct Definition<'a> {
     /// [`Object::configure`]. The instances of an object that is not are fixed: a Bootstrap-Write
     /// to it is refused, and a Bootstrap-Delete of everything leaves it as it is.
     pub configurable: bool,
-    /// Whether a bootstrap may read all of its values to count them, also those that no server can
-    /// read. It is so for the objects of this crate that have such, and no others.
-    pub(crate) counts_all: bool,
 }
 
 /// A resource of a [`Definition`].
@@ -359,7 +367,6 @@ impl<'a> Definition<'a> {
             multiple: false,
             resources,
             configurable: false,
-            counts_all: false,
         }
     }
 
@@ -378,11 +385,6 @@ impl<'a> Definition<'a> {
     /// The same, but that a bootstrap server can configure.
     pub const fn configurable(mut self) -> Self {
         self.configurable = true;
-        self
-    }
-
-    pub(crate) const fn counts_all(mut self) -> Self {
-        self.counts_all = true;
         self
     }
 }
@@ -655,6 +657,9 @@ macro_rules! object_behind {
             }
             fn delete(&mut self, instance: u16, request: &mut Request) -> Result<(), Error> {
                 (**self).delete(instance, request)
+            }
+            fn hidden_size(&self, instance: u16, resource: u16) -> Option<usize> {
+                (**self).hidden_size(instance, resource)
             }
             fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {
                 (**self).accepts(changes)
