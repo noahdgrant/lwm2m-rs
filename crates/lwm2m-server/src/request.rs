@@ -69,7 +69,8 @@ impl Operation {
 }
 
 impl Request {
-    /// Reads an object, an instance, a resource or a resource instance.
+    /// Reads an object, an instance, a resource or a resource instance. A device of LwM2M 1.0 has
+    /// no paths of resource instances (LwM2M 1.0.2, section 5.4.1): read the resource.
     ///
     /// The answer has [`Content::Nodes`]. The device picks the format, unless
     /// [`with_format`](Self::with_format) does. In all but TLV the nodes may also have what an
@@ -87,6 +88,9 @@ impl Request {
 
     /// Replaces an instance, a resource or a resource instance with `nodes`: what these do not
     /// have is gone after it. See [`with_format`](Self::with_format).
+    ///
+    /// A device of LwM2M 1.0 has no paths of resource instances (LwM2M 1.0.2, section 5.4.3): to
+    /// write some and keep the others, use [`update`](Self::update).
     pub fn write(path: Path, nodes: impl Into<Vec<Node>>) -> Self {
         Self::new(Operation::Write(path, nodes.into()))
     }
@@ -117,8 +121,8 @@ impl Request {
     /// Creates an instance of the object, and lets the device pick its ID, which the answer has
     /// in [`Content::Created`].
     ///
-    /// The paths of `nodes` all need the same instance ID, whichever it is: it is not sent. Only
-    /// TLV can leave it out, which not every device from LwM2M 1.1 on takes.
+    /// The paths of `nodes` all need the same instance ID, whichever it is: it is not sent. The
+    /// format is TLV, which not every device from LwM2M 1.1 on takes.
     pub fn create_unnumbered(object: u16, nodes: impl Into<Vec<Node>>) -> Self {
         Self::new(Operation::CreateUnnumbered(object, nodes.into()))
     }
@@ -583,14 +587,18 @@ impl Expected {
             None => None,
         };
         Ok(match self {
-            Self::Nodes(..) if packet.payload.is_empty() && format.is_none() => {
-                Content::Nodes(Vec::new())
-            }
             Self::Nodes(path, asked) => {
                 let known = match format {
                     Some(number) => DataFormat::from_content_format(number),
                     None => asked,
                 };
+                // An object with no instances may have an empty answer (LwM2M Transport 1.1, section
+                // 6.4.4, and LwM2M 1.0.2, section 8.2.5), which is no JSON.
+                if packet.payload.is_empty()
+                    && (format.is_none() || known == Some(DataFormat::Json))
+                {
+                    return Ok(Content::Nodes(Vec::new()));
+                }
                 let format = known.ok_or(Unreadable::Format(format))?;
                 let base = match format {
                     // For what object links link to.

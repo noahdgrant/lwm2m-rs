@@ -637,7 +637,7 @@ impl Dispatcher {
                 return Err(Code(ResponseType::MethodNotAllowed));
             }
         }
-        let nodes = self.decode(path, request, &target.resources)?;
+        let nodes = self.decode(path, true, request, &target.resources)?;
         let mut values = match gather(nodes, &target.resources)?.pop_first() {
             Some((_, values)) => values,
             None => Values::new(),
@@ -714,14 +714,14 @@ impl Dispatcher {
         let free = free.ok_or(BAD_REQUEST)?;
 
         let path = Path::Object(object);
-        let decoded = self.decode(path, request, &target.resources);
+        let decoded = self.decode(path, true, request, &target.resources);
         // Whether the client chooses the ID, and has to say which.
         let (nodes, assigned) = match decoded {
             Ok(nodes) if nodes.is_empty() => (nodes, true),
             Ok(nodes) => (nodes, false),
             Err(DecodeFailure::NoInstance) => {
                 let path = Path::Instance(object, free);
-                (self.decode(path, request, &target.resources)?, true)
+                (self.decode(path, false, request, &target.resources)?, true)
             }
             Err(failure) => return Err(failure.into()),
         };
@@ -764,10 +764,12 @@ impl Dispatcher {
         asking.conclude(done, |request| target.object.create(new, request))
     }
 
-    /// Reads the values in the request.
+    /// Reads the values in the request. They are not `numbered` when it leaves the choice of the
+    /// instance, which `base` then is, to the client.
     fn decode(
         &self,
         base: Path,
+        numbered: bool,
         request: &Packet,
         resources: &[Resource],
     ) -> Result<Vec<Node>, DecodeFailure> {
@@ -780,12 +782,16 @@ impl Dispatcher {
             let resource = resources.iter().find(|resource| resource.id == id)?;
             resource.value_type
         };
-        format
-            .decode(base, self.root.as_ref(), &request.payload, value_type)
-            .map_err(|error| match error {
-                DecodeError::NoInstance => DecodeFailure::NoInstance,
-                _ => refuse(ResponseType::BadRequest),
-            })
+        let (root, payload) = (self.root.as_ref(), &request.payload);
+        let nodes = if numbered {
+            format.decode(base, root, payload, value_type)
+        } else {
+            format.decode_unnumbered(base, root, payload, value_type)
+        };
+        nodes.map_err(|error| match error {
+            DecodeError::NoInstance => DecodeFailure::NoInstance,
+            _ => refuse(ResponseType::BadRequest),
+        })
     }
 }
 
