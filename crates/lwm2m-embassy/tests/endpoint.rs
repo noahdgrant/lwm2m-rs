@@ -13,7 +13,10 @@ use common::{
     World, account, address, configuration, count, now,
 };
 use embassy_futures::select::select;
-use embassy_net::{ConfigV4, IpEndpoint, Ipv4Address};
+use embassy_net::{
+    ConfigV4, IpEndpoint, Ipv4Address,
+    udp::{PacketMetadata, UdpSocket},
+};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::{Duration, Instant};
 use lwm2m_client::{
@@ -112,6 +115,30 @@ fn run(world: &mut World, endpoint: &TestEndpoint) -> Events {
         run.await
     });
     events
+}
+
+/// Runs an endpoint whose flash is slow. The first says whether it stores, and the signal ends that.
+fn run_with_slow_flash(
+    world: &mut World,
+    endpoint: &TestEndpoint,
+) -> (Rc<Cell<bool>>, Rc<Signal<NoopRawMutex, ()>>) {
+    let begun = Rc::new(Cell::new(false));
+    let written = Rc::new(Signal::new());
+    let (device, stack) = (Rc::clone(endpoint), world.device);
+    let (begins, wait_for) = (Rc::clone(&begun), Rc::clone(&written));
+    world.spawn(async move {
+        let mut buffers = EndpointBuffers::<SOCKETS>::new();
+        let store = |_: &_, _: &_, _| {
+            begins.set(true);
+            let wait_for = Rc::clone(&wait_for);
+            async move {
+                wait_for.wait().await;
+                Ok::<_, ()>(())
+            }
+        };
+        device.run(stack, &mut buffers, server_address, store).await
+    });
+    (begun, written)
 }
 
 /// A device that is registered with two servers.
@@ -239,23 +266,7 @@ fn objects_that_do_not_take_the_changes_any_more_get_none_of_them() {
     let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
     let endpoint = endpoint(objects());
     let events = listen(&mut world, &endpoint);
-    let written = Rc::new(Signal::<NoopRawMutex, ()>::new());
-    let begun = Rc::new(Cell::new(false));
-    let (device, stack) = (Rc::clone(&endpoint), world.device);
-    let (begins, wait_for) = (Rc::clone(&begun), Rc::clone(&written));
-    world.spawn(async move {
-        let mut buffers = EndpointBuffers::<SOCKETS>::new();
-        let store = |_: &_, _: &_, _| {
-            begins.set(true);
-            let wait_for = Rc::clone(&wait_for);
-            async move {
-                wait_for.wait().await;
-                Ok::<_, ()>(())
-            }
-        };
-        let run = device.run(stack, &mut buffers, server_address, store);
-        run.await
-    });
+    let (begun, written) = run_with_slow_flash(&mut world, &endpoint);
     endpoint.start().unwrap();
     world.until(5, |_| begun.get());
     // There is no more room for the new one.
@@ -280,19 +291,7 @@ fn what_a_server_asks_while_the_changes_are_stored_is_answered_after_it() {
         Ok(Configuration::new().server(&account(2, SECOND)))
     });
     let endpoint = endpoint(with_accounts(objects(), &[(5, PORT)]));
-    let written = Rc::new(Signal::<NoopRawMutex, ()>::new());
-    let (device, stack, wait_for) = (Rc::clone(&endpoint), world.device, Rc::clone(&written));
-    world.spawn(async move {
-        let mut buffers = EndpointBuffers::<SOCKETS>::new();
-        let store = |_: &_, _: &_, _| {
-            let wait_for = Rc::clone(&wait_for);
-            async move {
-                wait_for.wait().await;
-                Ok::<_, ()>(())
-            }
-        };
-        device.run(stack, &mut buffers, server_address, store).await
-    });
+    let (_, written) = run_with_slow_flash(&mut world, &endpoint);
     endpoint.start().unwrap();
     world.until(1, |_| endpoint.is_registered(5));
     endpoint.bootstrap().unwrap();
@@ -337,6 +336,60 @@ fn a_bootstrap_goes_on_when_the_device_is_back_and_fails_when_it_has_another_add
         assert_eq!(events.borrow().iter().any(failed), other.is_some());
         assert_eq!(endpoint.is_registered(7), other.is_none());
     }
+}
+
+#[test]
+fn a_bootstrap_server_gets_its_last_answer_when_the_link_was_gone_while_the_changes_were_stored() {
+    for is_back_first in [true, false] {
+        let mut world = world();
+        let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
+        let endpoint = endpoint(objects());
+        let (begun, written) = run_with_slow_flash(&mut world, &endpoint);
+        endpoint.start().unwrap();
+        world.until(5, |_| begun.get());
+        world.plug(false);
+        world.pass(1);
+        if is_back_first {
+            world.plug(true);
+            world.settle();
+            written.signal(());
+        } else {
+            written.signal(());
+            world.settle();
+            world.plug(true);
+        }
+        world.until(20, |_| provisioning.has_finished());
+        assert!(endpoint.is_registered(7));
+        assert_eq!(provisioning.asked.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn datagrams_of_others_are_dropped() {
+    let mut world = world();
+    let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
+    // The device has all of it. The server does not know, and has not said that it is done.
+    provisioning.hears.set(Some(3));
+    let endpoint = endpoint(objects());
+    let events = run(&mut world, &endpoint);
+    endpoint.start().unwrap();
+    world.pass(1);
+    let (device, stack) = (provisioning.asked.borrow()[0].0, world.server_stack);
+    world.spawn(async move {
+        let (mut rx, mut tx) = ([0; 64], [0; 64]);
+        let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 1], [PacketMetadata::EMPTY; 1]);
+        let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
+        socket.bind(BOOTSTRAP_PORT + 1).unwrap();
+        // A Bootstrap-Finish.
+        let finish = b"\x40\x02\x77\x77\xb2bs";
+        socket.send_to(finish, device).await.unwrap();
+        socket.flush().await;
+    });
+    world.pass(6);
+    assert!(!has_finished(&events));
+    provisioning.hears.set(None);
+    world.until(20, |_| endpoint.is_registered(7));
+    assert!(has_finished(&events));
 }
 
 #[test]

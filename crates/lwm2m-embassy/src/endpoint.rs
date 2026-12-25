@@ -48,7 +48,14 @@ const GRACE: Duration = Duration::from_secs(2);
 /// go on to the next server, or bootstrap.
 ///
 /// Each server can make the device hold as much as the one of a [`Client`](crate::Client) can, and
-/// the bootstrap server its part at the same time. The heap has to have room for all.
+/// the bootstrap server its part at the same time. The heap has to have room for all: some 128 KiB
+/// for two servers and the bootstrap server, and 80 KiB for one and the bootstrap server, if all of
+/// them mean harm. That is what was measured, and no guarantee.
+///
+/// A device with less, such as 128 KiB of RAM in all, does best with one server. After that,
+/// `max_transfers` and `max_request_body` of `client.transfers` save the most, and then
+/// `max_remembered`. Smaller blocks do not save any. The README of the example for the STM32 Nucleo
+/// board has the figures.
 pub fn default_endpoint_config() -> Config {
     let mut config = Config::default();
     let (client, bootstrap) = (config.client.retry, config.bootstrap.retry);
@@ -205,7 +212,8 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
                 let client = self.endpoint.client(id).filter(|_| is_there);
                 client.is_some_and(|client| client.is_registered())
             }
-            None => self.is_configuring || !is_there,
+            // It also waits for its last answer, once the changes are stored.
+            None => self.is_configuring || self.finished.is_some() || !is_there,
         }
     }
 
@@ -472,7 +480,10 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
     ///
     /// The network may come and go. Without one nothing goes on, so that an outage is no failure of
     /// a server. Time does go on, and what was due meanwhile is done when it is back. With another
-    /// address the endpoint registers again, and with the same one it sends an Update. As for
+    /// address the endpoint registers again, and with the same one it sends an Update. A bootstrap
+    /// goes on with the same address, and fails with another. If the address changes while `store`
+    /// works, the device still takes what is stored, but the bootstrap server gets no answer and
+    /// takes it as failed: the answer belongs to the address that asked. As for
     /// [`Client::run`](crate::Client::run), nothing is sent to a server whose address is of a
     /// protocol that is off in this crate's [features](crate#features), and `stack` has room for one
     /// task that waits for its changes.
