@@ -31,6 +31,12 @@
 //! # }
 //! ```
 //!
+//! # Bootstrap
+//!
+//! [`Bootstrap`] asks a bootstrap server for the servers to register with, and
+//! [`BootstrapServer`] is one. [`AccountConnector`] connects to a server that a device has an
+//! account of.
+//!
 //! # Limits
 //!
 //! - A driver never waits for the application. Events go to each receiver of a
@@ -44,12 +50,20 @@
 //! - The driver ends once every handle is dropped. Then, or when the driver is dropped, the
 //!   events end after those already there, and what still waits for an answer gets [`Closed`].
 
+mod account;
+mod bootstrap;
+mod bootstrap_server;
 mod client;
 mod runtime;
 mod server;
 mod transport;
 mod udp;
 
+pub use account::{AccountConnection, AccountConnector, UnsupportedAccount};
+pub use bootstrap::{
+    Bootstrap, BootstrapError, BootstrapEvent, Bootstrapped, FinishAnswer, default_bootstrap_config,
+};
+pub use bootstrap_server::BootstrapServer;
 pub use client::{Client, ClientDriver, ClientError, ClientEvent, default_client_config};
 pub use runtime::{Closed, EVENT_CAPACITY};
 pub use server::{Device, Server, ServerDriver, ServerError};

@@ -1,0 +1,202 @@
+//! Devices that get their servers from a bootstrap server, over real sockets on this machine.
+
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use lwm2m_client::{
+    bootstrap::{self, Failure},
+    objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
+};
+use lwm2m_core::{
+    bootstrap::BootstrapRequest,
+    coap::{MessageClass, ResponseType},
+    path::Path,
+    registration::Register,
+};
+use lwm2m_server::{
+    Config as ServerConfig, Event as ServerEvent, Refusal,
+    bootstrap::{Account, Config, Configuration, Event, Provider},
+};
+use lwm2m_tokio::{
+    AccountConnector, Bootstrap, BootstrapError, BootstrapServer, Client, Connection, Connector,
+    Server, UdpPeer, UdpServer, default_bootstrap_config, default_client_config,
+};
+use tokio::sync::broadcast::Receiver;
+
+type Objects = (Security, ServerObject, Device);
+
+fn objects(bootstrap_server: SocketAddr) -> Objects {
+    let uri = format!("coap://{bootstrap_server}");
+    let account = SecurityAccount::bootstrap(uri, Credentials::None);
+    let security = Security::new(account);
+    (security, ServerObject::default(), Device::default())
+}
+
+fn connector(objects: &Objects) -> AccountConnector {
+    AccountConnector::new(&objects.0.accounts[&0]).unwrap()
+}
+
+fn configuration(server: SocketAddr) -> Configuration {
+    let account = Account::new(7, format!("coap://{server}"), Credentials::None);
+    Configuration::new().delete(Path::Root).server(&account)
+}
+
+async fn serve(
+    provider: impl Provider<UdpPeer> + Send + 'static,
+) -> (SocketAddr, Receiver<Event<UdpPeer>>) {
+    let transport = UdpServer::bind("127.0.0.1:0").await.unwrap();
+    let address = transport.local_addr().unwrap();
+    let mut config = Config::default();
+    config.transfers.exchange.ack_timeout = Duration::from_millis(50);
+    let server = BootstrapServer::new(transport, config, provider);
+    let events = server.events();
+    tokio::spawn(server.run());
+    (address, events)
+}
+
+fn anywhere() -> SocketAddr {
+    ([127, 0, 0, 1], 5683).into()
+}
+
+#[tokio::test]
+async fn a_device_registers_with_the_server_it_is_given() {
+    let transport = UdpServer::bind("127.0.0.1:0").await.unwrap();
+    let address = transport.local_addr().unwrap();
+    let (server, driver) = Server::new(transport, ServerConfig::default());
+    let mut registered = server.events().unwrap();
+    tokio::spawn(driver.run());
+    let provider = move |_: &UdpPeer, _: &BootstrapRequest| Ok(configuration(address));
+    let (bootstrap_server, mut events) = serve(provider).await;
+
+    let mut objects = objects(bootstrap_server);
+    let parameters = BootstrapRequest::new("device");
+    let bootstrap = Bootstrap::new(connector(&objects), parameters).unwrap();
+    let done = bootstrap.run(&mut objects).await.unwrap();
+    assert!(matches!(events.recv().await, Ok(Event::Started { .. })));
+    // The server is not told before the application has stored it.
+    assert!(events.is_empty());
+    assert_eq!(done.servers, bootstrap::servers(&mut objects));
+    tokio::spawn(done.answer.send());
+    assert!(matches!(events.recv().await, Ok(Event::Finished { .. })));
+
+    let account = &done.servers[0];
+    let mut config = default_client_config();
+    config.server_instance = account.server_instance;
+    let (client, driver) = Client::with_config(
+        AccountConnector::new(&objects.0.accounts[&account.security_instance]).unwrap(),
+        Register::new("device", 86_400),
+        objects,
+        config,
+    )
+    .unwrap();
+    let driver = tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    let Ok(ServerEvent::Registered { id, .. }) = registered.recv().await else {
+        panic!("it did not register");
+    };
+    let device = server.by_id(id).await.unwrap().unwrap();
+    assert_eq!(device.endpoint, "device");
+
+    // And the objects are there for the next bootstrap once it is over.
+    drop(client);
+    let mut objects = driver.await.unwrap();
+    assert_eq!(bootstrap::servers(&mut objects), done.servers);
+}
+
+#[tokio::test]
+async fn a_device_that_is_refused_tries_again_over_a_new_connection_until_it_gives_up() {
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&peers);
+    let provider = move |peer: &UdpPeer, _: &BootstrapRequest| {
+        seen.lock().unwrap().push(*peer);
+        Err(Refusal::UnknownEndpoint)
+    };
+    let (address, _events) = serve(provider).await;
+    let mut objects = objects(address);
+    let before = objects.0.clone();
+    let mut config = default_bootstrap_config();
+    config.retry.count = 3;
+    config.retry.timer = Duration::from_millis(1);
+    config.retry.sequence_count = 1;
+    let parameters = BootstrapRequest::new("stranger");
+    let bootstrap = Bootstrap::with_config(connector(&objects), parameters, config).unwrap();
+    let result = bootstrap.run(&mut objects).await;
+    let refused = Failure::Refused(MessageClass::Response(ResponseType::BadRequest));
+    assert_eq!(result.unwrap_err(), BootstrapError::Failed(refused));
+    assert_eq!(objects.0, before);
+    let peers = peers.lock().unwrap();
+    assert_eq!(peers.len(), 3);
+    assert!(peers[0] != peers[1] && peers[1] != peers[2], "{peers:?}");
+}
+
+/// Loses the next datagram that is sent while it is told to.
+struct Lossy {
+    connector: AccountConnector,
+    lose: Arc<AtomicBool>,
+}
+
+struct LossyConnection {
+    connection: <AccountConnector as Connector>::Connection,
+    lose: Arc<AtomicBool>,
+}
+
+impl Connector for Lossy {
+    type Connection = LossyConnection;
+
+    async fn connect(&self) -> io::Result<LossyConnection> {
+        Ok(LossyConnection {
+            connection: self.connector.connect().await?,
+            lose: Arc::clone(&self.lose),
+        })
+    }
+}
+
+impl Connection for LossyConnection {
+    async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.connection.receive(buffer).await
+    }
+
+    async fn send(&mut self, datagram: &[u8]) -> io::Result<()> {
+        if self.lose.swap(false, Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.connection.send(datagram).await
+    }
+}
+
+#[tokio::test]
+async fn the_last_answer_is_sent_again_when_it_is_lost() {
+    let provider = |_: &UdpPeer, _: &BootstrapRequest| Ok(configuration(anywhere()));
+    let (address, mut events) = serve(provider).await;
+    let mut objects = objects(address);
+    let lose = Arc::new(AtomicBool::new(false));
+    let lossy = Lossy {
+        connector: connector(&objects),
+        lose: Arc::clone(&lose),
+    };
+    let bootstrap = Bootstrap::new(lossy, BootstrapRequest::new("device")).unwrap();
+    let done = bootstrap.run(&mut objects).await.unwrap();
+    lose.store(true, Ordering::Relaxed);
+    tokio::spawn(done.answer.send());
+    assert!(matches!(events.recv().await, Ok(Event::Started { .. })));
+    let event = events.recv().await.unwrap();
+    assert!(matches!(event, Event::Finished { .. }), "{event:?}");
+    assert!(!lose.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn a_device_with_no_bootstrap_server_is_told_so() {
+    let mut objects = objects(anywhere());
+    let connector = connector(&objects);
+    objects.0.accounts.clear();
+    let bootstrap = Bootstrap::new(connector, BootstrapRequest::new("device")).unwrap();
+    let result = bootstrap.run(&mut objects).await;
+    assert_eq!(result.unwrap_err(), BootstrapError::NoAccount);
+}
