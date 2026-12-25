@@ -185,6 +185,8 @@ async fn leshans_client_is_configured_by_us_and_registers_with_us() {
         let configuration = Configuration::new()
             .delete(Path::Object(0))
             .delete(Path::Object(1))
+            // It has none.
+            .delete(Path::Instance(0, 99))
             .server(&account);
         // What it gets when the configuration does not say.
         assert_eq!(request.preferred_format, Some(DataFormat::SenmlCbor));

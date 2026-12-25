@@ -32,7 +32,7 @@ pub(super) struct Session {
     /// What a Read is answered in when it does not say.
     format: DataFormat,
     changes: Changes,
-    /// How much was written, as [`Config::max_configuration`](super::Config) counts it.
+    /// How much was written, also what was deleted since, as [`Config::max_configuration`](super::Config) counts it.
     size: usize,
     max_size: usize,
     /// Whether the server wrote access rights that this device cannot take.
@@ -340,8 +340,9 @@ impl Session {
         Ok(())
     }
 
-    /// A Bootstrap-Delete (LwM2M Core 1.1, section 6.1.7.6). What is fixed, and the account of
-    /// the bootstrap server, stays when it is among others, and is refused by itself.
+    /// A Bootstrap-Delete (LwM2M Core 1.1, section 6.1.7.6). The Device object, the account of the
+    /// bootstrap server and what is not configurable stay when they are among others, and are
+    /// refused by themselves.
     fn delete(&mut self, path: Path, objects: &mut dyn Objects) -> Result<(), ResponseType> {
         const BAD_REQUEST: ResponseType = ResponseType::BadRequest;
         let mut view = View {
@@ -349,8 +350,9 @@ impl Session {
             changes: &self.changes,
         };
         let own_oscore = view.oscore(self.account);
-        let is_own = |object, instance| {
-            object == SECURITY && instance == self.account
+        let stays = |object, instance| {
+            object == dispatch::DEVICE
+                || object == SECURITY && instance == self.account
                 || object == OSCORE && Some(instance) == own_oscore
         };
         let mut targets = Vec::new();
@@ -370,7 +372,7 @@ impl Session {
                 let mut instances = view.instances(object);
                 if let Path::Instance(_, instance) = path {
                     instances.retain(|there| *there == instance);
-                    if instances.is_empty() || is_own(object, instance) {
+                    if instances.is_empty() || stays(object, instance) {
                         return Err(BAD_REQUEST);
                     }
                 }
@@ -378,7 +380,7 @@ impl Session {
             }
             Path::Resource(..) | Path::ResourceInstance(..) => return Err(BAD_REQUEST),
         }
-        targets.retain(|(object, instance)| !is_own(*object, *instance));
+        targets.retain(|(object, instance)| !stays(*object, *instance));
 
         // An instance of the Server object goes with that of the Security object it is paired with
         // (LwM2M Transport 1.1, section 5.2.5).
@@ -397,9 +399,6 @@ impl Session {
             let there =
                 find(objects, object).is_some_and(|object| object.instances().contains(&instance));
             self.changes.delete(object, instance, there);
-        }
-        if path == Path::Root {
-            self.size = 0;
         }
         Ok(())
     }

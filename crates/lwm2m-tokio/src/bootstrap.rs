@@ -103,7 +103,7 @@ impl std::error::Error for BootstrapError {}
 /// ```
 #[derive(Debug)]
 pub struct Bootstrap<C> {
-    connector: C,
+    connector: Arc<C>,
     parameters: BootstrapRequest,
     config: Config,
     events: broadcast::Sender<BootstrapEvent>,
@@ -128,7 +128,7 @@ impl<C: Connector> Bootstrap<C> {
     ) -> Result<Self, ParameterError> {
         machine(&parameters, config)?;
         Ok(Self {
-            connector,
+            connector: Arc::new(connector),
             parameters,
             config,
             events: broadcast::channel(EVENT_CAPACITY).0,
@@ -137,7 +137,7 @@ impl<C: Connector> Bootstrap<C> {
     }
 
     /// What happens from now on. Each receiver gets every event, unless it is slow: see the
-    /// [limits](crate#limits).
+    /// [limits](crate#limits). They end when this is dropped, and not when it has run.
     pub fn events(&self) -> broadcast::Receiver<BootstrapEvent> {
         self.events.subscribe()
     }
@@ -152,7 +152,7 @@ impl<C: Connector> Bootstrap<C> {
     ///
     /// Dropping the future ends it. The objects have then nothing of what the server wrote.
     pub async fn run<O: Objects>(
-        self,
+        &self,
         objects: &mut O,
     ) -> Result<Bootstrapped<C::Connection>, BootstrapError> {
         let Ok(mut machine) = machine(&self.parameters, self.config) else {
@@ -160,7 +160,6 @@ impl<C: Connector> Bootstrap<C> {
             return Err(BootstrapError::NoAccount);
         };
         let clock = self.clock;
-        let connector = Arc::new(self.connector);
         let mut link = Link::Down;
         let mut buffer = vec![0; MAX_DATAGRAM];
         machine
@@ -202,7 +201,7 @@ impl<C: Connector> Bootstrap<C> {
                     // A datagram that is not sent is one that is lost.
                     Link::Up(connection) => drop(connection.send(&datagram).await),
                     // The Bootstrap-Request is sent again once there is a connection.
-                    Link::Down => link.connect(&connector),
+                    Link::Down => link.connect(&self.connector),
                     Link::Connecting(_) => {}
                 }
             }
@@ -251,6 +250,7 @@ fn machine(parameters: &BootstrapRequest, config: Config) -> Result<Machine, Par
 
 /// What a [`Bootstrap`] came to. The objects have it already.
 #[derive(Debug)]
+#[must_use = "the bootstrap server waits for `answer` until it is sent"]
 #[non_exhaustive]
 pub struct Bootstrapped<C: Connection> {
     /// What changed, for the application to store.
@@ -258,7 +258,8 @@ pub struct Bootstrapped<C: Connection> {
     /// The servers to register with, at least one.
     pub servers: Vec<ServerAccount>,
     /// How long the account of the bootstrap server may be kept from now on. The application has to
-    /// call [`purge_account`](lwm2m_client::bootstrap::purge_account) then. `None` when it stays.
+    /// call [`purge_account`](lwm2m_client::bootstrap::purge_account) then, also when the device has
+    /// restarted since: store when that is with the changes. `None` when it stays.
     pub account_timeout: Option<Duration>,
     /// What tells the bootstrap server that the device has it.
     pub answer: FinishAnswer<C>,

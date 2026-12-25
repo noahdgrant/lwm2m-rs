@@ -25,10 +25,11 @@ use lwm2m_server::{
     bootstrap::{Account, Config, Configuration, Event, Provider},
 };
 use lwm2m_tokio::{
-    AccountConnector, Bootstrap, BootstrapError, BootstrapServer, Client, Connection, Connector,
-    Server, UdpPeer, UdpServer, default_bootstrap_config, default_client_config,
+    AccountConnector, Bootstrap, BootstrapError, BootstrapEvent, BootstrapServer, Client,
+    Connection, Connector, Server, UdpPeer, UdpServer, default_bootstrap_config,
+    default_client_config,
 };
-use tokio::sync::broadcast::Receiver;
+use tokio::{sync::broadcast::Receiver, time::Instant};
 
 type Objects = (Security, ServerObject, Device);
 
@@ -126,8 +127,24 @@ async fn a_device_that_is_refused_tries_again_over_a_new_connection_until_it_giv
     config.retry.timer = Duration::from_millis(1);
     config.retry.sequence_count = 1;
     let parameters = BootstrapRequest::new("stranger");
+    let began = Instant::now();
     let bootstrap = Bootstrap::with_config(connector(&objects), parameters, config).unwrap();
-    let result = bootstrap.run(&mut objects).await;
+    let mut events = bootstrap.events();
+    let (result, retry_at) = tokio::join!(bootstrap.run(&mut objects), async {
+        loop {
+            // The time in it is for this.
+            if let BootstrapEvent::Bootstrap(bootstrap::Event::Failed {
+                retry_at: Some(at), ..
+            }) = events.recv().await.unwrap()
+            {
+                return bootstrap.instant(at);
+            }
+        }
+    });
+    assert!(
+        retry_at > began && retry_at <= Instant::now(),
+        "{retry_at:?}"
+    );
     let refused = Failure::Refused(MessageClass::Response(ResponseType::BadRequest));
     assert_eq!(result.unwrap_err(), BootstrapError::Failed(refused));
     assert_eq!(objects.0, before);

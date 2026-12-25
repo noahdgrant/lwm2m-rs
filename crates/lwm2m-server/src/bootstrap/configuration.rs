@@ -51,8 +51,8 @@ impl Configuration {
     /// Deletes an object instance, all those of an object, or with [`Path::Root`] all there are
     /// (LwM2M Core 1.1, section 6.1.7.6).
     ///
-    /// The client keeps the account of the bootstrap server and its Device object. It is no failure
-    /// when there is nothing to delete.
+    /// The client keeps the account of the bootstrap server and its Device object. The session
+    /// goes on when a client answers 4.00 or 4.04, as it does when there is nothing to delete.
     pub fn delete(mut self, path: Path) -> Self {
         self.parts.push(Part::Delete(path));
         self

@@ -23,7 +23,7 @@ use crate::{
 /// The objects no server gets to: Security and OSCORE.
 const HIDDEN_OBJECTS: [u16; 2] = [0, 21];
 
-const DEVICE: u16 = 3;
+pub(crate) const DEVICE: u16 = 3;
 
 /// The ID nothing may have.
 pub(crate) const RESERVED_ID: u16 = u16::MAX;

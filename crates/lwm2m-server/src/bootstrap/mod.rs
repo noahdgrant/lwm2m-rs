@@ -41,6 +41,9 @@ pub trait Provider<A> {
     /// that the transport authenticated (LwM2M Transport 1.1, section 5.2.6). For that, make the
     /// identity a part of the server's address type `A`, so that it is in `from`.
     ///
+    /// Over plain `coap` anyone on the path can also read those keys, and send the client to a
+    /// server of their own (LwM2M Core 1.1, section 6.1.5).
+    ///
     /// The name may be left out when the identity says it.
     fn configuration(
         &mut self,
@@ -185,8 +188,8 @@ struct Peer {
 ///
 /// A client asks with a Bootstrap-Request, and its [`Provider`] says what it gets. Each request of
 /// that is sent once the client has answered the one before it, and the Bootstrap-Finish last
-/// (LwM2M Core 1.1, section 6.1.4). The first that the client refuses ends it, but for a delete of
-/// what is not there.
+/// (LwM2M Core 1.1, section 6.1.3.3). The first that the client refuses ends it, but for a delete:
+/// a client answers 4.00 when there is nothing to delete, and does not say that this is why.
 ///
 /// It is a state machine as [`Server`](crate::Server) is, and `A` is the address of a client as
 /// there: over a secure transport it has the client's identity, and something new with each session
@@ -496,8 +499,12 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>> BootstrapServer<A, R, P> {
             return;
         }
         let step = sent.step;
+        // Clients answer 4.00 when there is nothing to delete, the only code there is for a
+        // failure of it (LwM2M Transport 1.1, table 6.4.2.-1). What it leaves shows at the Bootstrap-Finish.
         let is_missing = matches!(step, Step::Delete(_))
-            && response.header.code == MessageClass::Response(ResponseType::NotFound);
+            && [ResponseType::BadRequest, ResponseType::NotFound]
+                .map(MessageClass::Response)
+                .contains(&response.header.code);
         let expected = Expected::Nothing(match step {
             Step::Delete(_) => ResponseType::Deleted,
             Step::Write(_) | Step::Finish => ResponseType::Changed,

@@ -5,6 +5,9 @@
 //! [`Security`](crate::objects::Security) object. [`Bootstrap`] asks that server to configure the
 //! device, and does what it wants. [`servers`] says which servers the objects have accounts of.
 //!
+//! Use `coaps` for it. Over plain `coap` anyone on the path can read the keys that the device is
+//! given, and send it to a server of their own (LwM2M Core 1.1, section 6.1.5).
+//!
 //! When to bootstrap is for the application to say. The specification has this order (section
 //! 6.1.4): a device that has accounts of servers, from the factory or from an earlier bootstrap,
 //! registers with those. It bootstraps when it has none, when it could register with none of them,
@@ -92,8 +95,8 @@ pub struct Config {
     /// When to try again after a bootstrap fails, which the specification leaves open.
     pub retry: Retry,
     /// How much the bootstrap server may write in one session, in bytes: the payloads, and 64 for
-    /// each instance in them. A Bootstrap-Write past it is refused with 4.13. The default is
-    /// 64 KiB.
+    /// each instance in them, also when it is deleted again. A Bootstrap-Write past it is refused
+    /// with 4.13. The default is 64 KiB.
     pub max_configuration: usize,
 }
 
@@ -131,8 +134,9 @@ pub enum Event {
         /// least one.
         servers: Vec<ServerAccount>,
         /// How long the account of the bootstrap server may be kept from now on. The application
-        /// has to call [`purge_account`] then. `None` when it stays (Bootstrap-Server Account
-        /// Timeout, resource 12 of the Security object).
+        /// has to call [`purge_account`] then, also when the device has restarted since: store when
+        /// that is with the changes. `None` when it stays (Bootstrap-Server
+        /// Account Timeout, resource 12 of the Security object).
         account_timeout: Option<Duration>,
     },
     /// The bootstrap failed. The objects are as they were before it.

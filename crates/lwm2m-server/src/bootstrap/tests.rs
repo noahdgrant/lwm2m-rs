@@ -1,4 +1,4 @@
-use alloc::{format, vec};
+use alloc::format;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use lwm2m_client::{
@@ -19,6 +19,7 @@ type TestServer = BootstrapServer<Address, fn(&mut [u8]), Provide>;
 
 const START: Duration = Duration::from_secs(1000);
 const HOME: Address = 1;
+const BOOTSTRAP_URI: &str = "coap://bs.example.com";
 const SECURITY: Path = Path::Object(0);
 const SERVER: Path = Path::Object(1);
 
@@ -45,6 +46,10 @@ fn provide(_: &Address, request: &BootstrapRequest) -> Result<Configuration, Ref
     let new = Configuration::new;
     match request.endpoint.as_deref() {
         Some("dev") => Ok(new().delete(SECURITY).delete(SERVER).server(&account())),
+        Some("absent") => Ok(new()
+            .delete(Path::Instance(0, 9))
+            .delete(SERVER)
+            .server(&account())),
         Some("cbor") => Ok(new().server(&account()).with_format(DataFormat::SenmlCbor)),
         Some("nothing") => Ok(new()),
         Some("bad") => Ok(new().delete(SERVER).delete(Path::Resource(1, 0, 0))),
@@ -190,31 +195,33 @@ fn method(request: &Packet) -> RequestType {
 
 #[test]
 fn a_client_is_configured_in_order_and_each_step_waits_for_the_one_before() {
-    let mut server = server();
-    let mut peer = Peer::new(HOME);
-    let (code, asked) = peer.bootstrap(&mut server, &["ep=dev"], START);
-    assert_eq!(code, "2.04");
-    assert_eq!(events(&mut server), [started("dev")]);
-    assert_eq!(server.sessions(), 1);
+    for nothing in [ResponseType::BadRequest, ResponseType::NotFound] {
+        let mut server = server();
+        let mut peer = Peer::new(HOME);
+        let (code, asked) = peer.bootstrap(&mut server, &["ep=dev"], START);
+        assert_eq!(code, "2.04");
+        assert_eq!(events(&mut server), [started("dev")]);
+        assert_eq!(server.sessions(), 1);
 
-    let mut asked = asked.unwrap();
-    for (expected, code) in [
-        ("Delete /0", ResponseType::Deleted),
-        // There was nothing to delete.
-        ("Delete /1", ResponseType::NotFound),
-        ("Put /0/7", ResponseType::Changed),
-        ("Put /1/7", ResponseType::Changed),
-    ] {
-        assert_eq!(shown(&asked), expected);
-        asked = peer.answer(&mut server, &asked, code, START).unwrap();
-        assert_eq!(events(&mut server), []);
+        let mut asked = asked.unwrap();
+        for (expected, code) in [
+            ("Delete /0", ResponseType::Deleted),
+            // There was nothing to delete.
+            ("Delete /1", nothing),
+            ("Put /0/7", ResponseType::Changed),
+            ("Put /1/7", ResponseType::Changed),
+        ] {
+            assert_eq!(shown(&asked), expected);
+            asked = peer.answer(&mut server, &asked, code, START).unwrap();
+            assert_eq!(events(&mut server), []);
+        }
+        assert_eq!(shown(&asked), "Post /bs");
+        assert!(asked.payload.is_empty());
+        let next = peer.answer(&mut server, &asked, ResponseType::Changed, START);
+        assert_eq!(next, None);
+        assert_eq!(events(&mut server), [finished("dev")]);
+        assert_eq!(server.sessions(), 0);
     }
-    assert_eq!(shown(&asked), "Post /bs");
-    assert!(asked.payload.is_empty());
-    let next = peer.answer(&mut server, &asked, ResponseType::Changed, START);
-    assert_eq!(next, None);
-    assert_eq!(events(&mut server), [finished("dev")]);
-    assert_eq!(server.sessions(), 0);
 }
 
 #[test]
@@ -471,6 +478,45 @@ fn no_key_is_in_any_debug_output() {
     );
 }
 
+/// Has a server configure the client of this workspace, and gives what became of its objects.
+fn configure(
+    endpoint: &str,
+    version: ProtocolVersion,
+    preferred_format: Option<DataFormat>,
+) -> (Security, Server) {
+    let bootstrap = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    let mut objects = (
+        Security::new(bootstrap),
+        Server::new(3, 60),
+        Device::default(),
+    );
+    let mut parameters = BootstrapRequest::new(endpoint);
+    parameters.preferred_format = preferred_format;
+    let mut config = client::Config::default();
+    config.version = version;
+    let mut client = Bootstrap::new(parameters, config, count).unwrap();
+    client.start(&mut objects, START).unwrap();
+
+    let mut server = server();
+    loop {
+        let mut quiet = true;
+        while let Some(datagram) = client.poll_transmit(START) {
+            server.receive(HOME, &datagram, START);
+            quiet = false;
+        }
+        while let Some((_, datagram)) = server.poll_transmit(START) {
+            client.receive(&datagram, &mut objects, START);
+            quiet = false;
+        }
+        if quiet {
+            break;
+        }
+    }
+    let expected = [started(endpoint), finished(endpoint)];
+    assert_eq!(events(&mut server), expected);
+    (objects.0, objects.1)
+}
+
 #[test]
 fn the_client_of_this_workspace_ends_up_with_the_configuration() {
     for (version, preferred_format) in [
@@ -479,45 +525,27 @@ fn the_client_of_this_workspace_ends_up_with_the_configuration() {
         (ProtocolVersion::V1_1, Some(DataFormat::SenmlCbor)),
         (ProtocolVersion::V1_1, Some(DataFormat::SenmlJson)),
     ] {
-        let bootstrap = SecurityAccount::bootstrap("coap://bs.example.com", Credentials::None);
-        let mut objects = (
-            Security::new(bootstrap.clone()),
-            Server::new(3, 60),
-            Device::default(),
-        );
-        let mut parameters = BootstrapRequest::new("dev");
-        parameters.preferred_format = preferred_format;
-        let mut config = client::Config::default();
-        config.version = version;
-        let mut client = Bootstrap::new(parameters, config, count).unwrap();
-        client.start(&mut objects, START).unwrap();
-
-        let mut server = server();
-        loop {
-            let mut quiet = true;
-            while let Some(datagram) = client.poll_transmit(START) {
-                server.receive(HOME, &datagram, START);
-                quiet = false;
-            }
-            while let Some((_, datagram)) = server.poll_transmit(START) {
-                client.receive(&datagram, &mut objects, START);
-                quiet = false;
-            }
-            if quiet {
-                break;
-            }
-        }
-        assert_eq!(events(&mut server), [started("dev"), finished("dev")]);
-        let accounts = vec![
-            (0, bootstrap),
+        let (security, server) = configure("dev", version, preferred_format);
+        let credentials = account().credentials;
+        let accounts = [
+            (
+                0,
+                SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None),
+            ),
             (
                 7,
-                SecurityAccount::server(7, "coaps://example.com", account().credentials),
+                SecurityAccount::server(7, "coaps://example.com", credentials),
             ),
         ];
-        assert!(objects.0.accounts.into_iter().eq(accounts));
-        let ids: Vec<_> = objects.1.accounts.keys().collect();
+        assert!(security.accounts.into_iter().eq(accounts));
+        let ids: Vec<_> = server.accounts.keys().collect();
         assert_eq!(ids, [&7]);
-        assert_eq!(objects.1.accounts[&7].lifetime, 86_400);
+        assert_eq!(server.accounts[&7].lifetime, 86_400);
     }
+}
+
+#[test]
+fn a_client_without_the_instance_that_is_to_be_deleted_is_configured_all_the_same() {
+    let (security, _) = configure("absent", ProtocolVersion::V1_1, None);
+    assert!(security.accounts.contains_key(&7));
 }

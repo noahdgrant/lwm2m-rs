@@ -108,6 +108,33 @@ impl Object for AccessControl {
     }
 }
 
+/// A Device object whose UTC offset can be configured.
+#[derive(Default)]
+struct Clock {
+    changes: Vec<Change>,
+}
+
+const CLOCK: Definition<'static> =
+    Definition::new(3, &[Resource::read_write(14, ValueType::String)]).configurable();
+
+impl Object for Clock {
+    fn definition(&self) -> Definition<'_> {
+        CLOCK
+    }
+
+    fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+        Ok("+00:00".into())
+    }
+
+    fn accepts(&self, _: &BTreeMap<u16, Change>) -> bool {
+        true
+    }
+
+    fn configure(&mut self, changes: BTreeMap<u16, Change>) {
+        self.changes.extend(changes.into_values());
+    }
+}
+
 type Closure = fn(&mut [u8]);
 
 /// A device that bootstraps, with the bootstrap server's side of its connection.
@@ -116,6 +143,7 @@ struct Setup {
     security: Security,
     server: Server,
     access: Option<AccessControl>,
+    clock: Option<Clock>,
     now: Duration,
     next_id: u16,
 }
@@ -136,6 +164,7 @@ impl Setup {
             security: Security::new(account),
             server: Server::default(),
             access: None,
+            clock: None,
             now: START,
             next_id: 100,
         }
@@ -161,9 +190,12 @@ impl Setup {
         let mut objects: Vec<Box<dyn Object + '_>> = vec![
             Box::new(&mut self.security),
             Box::new(&mut self.server),
-            Box::new(Device::default()),
             Box::new(Sensor),
         ];
+        match &mut self.clock {
+            Some(clock) => objects.push(Box::new(clock)),
+            None => objects.push(Box::new(Device::default())),
+        }
         if let Some(access) = &mut self.access {
             objects.push(Box::new(access));
         }
@@ -549,6 +581,25 @@ fn a_delete_of_one_thing_is_refused_when_it_cannot_be_done() {
 }
 
 #[test]
+fn no_delete_reaches_a_device_object_that_can_be_configured() {
+    let mut setup = Setup::new();
+    setup.clock = Some(Clock::default());
+    let mut setup = setup.accepted();
+    assert_eq!(setup.delete("/"), ResponseType::Deleted);
+    assert_eq!(setup.delete("/3"), ResponseType::Deleted);
+    assert_eq!(setup.delete("/3/0"), ResponseType::BadRequest);
+    assert!(setup.discover("/3").contains("</3/0>"));
+
+    let offset = Node::new(Path::Resource(3, 0, 14), "+01:00".into());
+    assert_eq!(setup.write("/3/0/14", &[offset]), ResponseType::Changed);
+    assert_eq!(setup.delete("/"), ResponseType::Deleted);
+    setup.write_server(1, 101);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    let written = Values::from([(14, "+01:00".into())]);
+    assert_eq!(setup.clock.unwrap().changes, [Change::Update(written)]);
+}
+
+#[test]
 fn the_server_object_of_a_deleted_account_goes_with_it() {
     let mut setup = Setup::new();
     for id in [5, 6] {
@@ -682,8 +733,9 @@ fn how_much_can_be_written_is_limited() {
     }
     let too_large = ResponseType::RequestEntityTooLarge;
     assert_eq!(setup.write_in(tlv, "/1/3", &[]), too_large);
+    // It does not make room: what was written to the bootstrap account is still there.
     assert_eq!(setup.delete("/"), ResponseType::Deleted);
-    assert_eq!(setup.write_in(tlv, "/1/3", &[]), ResponseType::Changed);
+    assert_eq!(setup.write_in(tlv, "/1/3", &[]), too_large);
 }
 
 #[test]
