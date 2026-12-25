@@ -1852,3 +1852,71 @@ fn a_request_to_observe_several_paths_is_only_a_read() {
         peer.quiet(seconds(100));
     }
 }
+
+/// The message IDs come round after 65536 messages (RFC 7252, section 4.4), and by then the one of
+/// an old notification is that of another message.
+mod when_the_message_ids_come_round {
+    use super::*;
+
+    /// Has the name notified every 10 seconds, until a message has this ID. Returns that,
+    /// which is not acknowledged, and how long it took.
+    fn notify_until(peer: &mut Peer, id: u16) -> (Packet, Duration) {
+        let start = peer.now;
+        for count in 0..70_000 {
+            peer.now += seconds(10);
+            peer.meter().name = count.to_string();
+            peer.changed(path("/3300/0/1"));
+            for notification in peer.sent() {
+                if notification.header.message_id == id {
+                    return (notification, peer.now - start);
+                }
+                peer.acknowledge(&notification);
+            }
+            peer.events();
+        }
+        panic!("the IDs did not come round")
+    }
+
+    /// The value and the name are observed. The value was notified once, in a message with
+    /// the ID returned.
+    fn observed() -> (Peer, u16) {
+        let mut peer = Peer::new();
+        peer.observe("/3300/0/0", None, b"value");
+        peer.observe("/3300/0/1", None, b"name");
+        peer.now += seconds(10);
+        peer.set(21.0);
+        let old = peer.notified();
+        peer.events();
+        (peer, old.header.message_id)
+    }
+
+    #[test]
+    fn a_reset_ends_the_observation_whose_message_it_is_of() {
+        let (mut peer, old) = observed();
+        let (again, time) = notify_until(&mut peer, old);
+        assert!(time > seconds(7 * 24 * 3600));
+        assert_eq!(again.get_token(), b"name");
+        peer.events();
+        peer.empty(MessageType::Reset, &again);
+        let name = path("/3300/0/1");
+        assert_eq!(peer.events(), [Event::ObservationEnded(name)]);
+        peer.now += seconds(10);
+        peer.set(22.0);
+        assert_eq!(text(&peer.only()), "22");
+    }
+
+    #[test]
+    fn a_reset_of_an_update_ends_no_observation() {
+        let (mut peer, old) = observed();
+        let (before, _) = notify_until(&mut peer, old.wrapping_sub(1));
+        peer.acknowledge(&before);
+        peer.events();
+        peer.client.update(peer.now);
+        let update = peer.only();
+        assert_eq!(update.header.message_id, old);
+        peer.empty(MessageType::Reset, &update);
+        // The client registers again, as it does when an Update fails.
+        assert_eq!(peer.events(), [Event::RegistrationLost(Failure::Reset)]);
+        assert_eq!(code(&peer.only()), "0.02");
+    }
+}

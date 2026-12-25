@@ -130,6 +130,20 @@ fn a_device_is_observed_until_the_application_stops() {
     assert_eq!(server.poll_timeout(), expires_at);
 }
 
+/// RFC 7641, section 4.4.
+#[test]
+fn the_numbers_of_notifications_may_come_round() {
+    const LAST: u32 = 0xFF_FFFF;
+    let (mut server, mut device, _, observation, request) = observed();
+    let later = START + seconds(200);
+    for (sequence, text) in [(LAST - 1, "79"), (0, "77"), (LAST, "78"), (1, "76")] {
+        let packet = level(sequence, text);
+        notify(&mut server, &mut device, &request, packet, later);
+    }
+    // The one that was late is left out.
+    assert_eq!(levels(&mut server, observation), [Ok(79), Ok(77), Ok(76)]);
+}
+
 #[test]
 fn values_have_the_times_the_device_gives() {
     let (mut server, mut device, id) = registered(Config::default());

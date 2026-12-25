@@ -1152,6 +1152,67 @@ mod tests {
     }
 
     #[test]
+    fn ids_come_round_while_messages_wait() {
+        let mut exchanges = exchanges();
+        let in_flight = exchanges.send(request(b"a")).unwrap();
+        assert_eq!(sent(&mut exchanges, START).len(), 1);
+        let waiting = exchanges.send(request(b"b")).unwrap();
+        // One transmission, so that both wait all the time (RFC 7252, section 4.4).
+        for expected in 0..150_000u32 {
+            // Two of each round are in use.
+            let expected = (u32::from(waiting) + 1 + expected % 0xFFFE) as u16;
+            let notification = response(MessageType::NonConfirmable, 0, b"n");
+            assert_eq!(exchanges.send(notification), Ok(expected));
+            assert_eq!(sent(&mut exchanges, START).len(), 1);
+        }
+        assert_eq!(exchanges.unconfirmed.len(), 64);
+        // A reset is for the last message with the ID, and there is no other.
+        let last = exchanges.unconfirmed.back().unwrap().0;
+        for _ in 0..2 {
+            exchanges.receive(&header(RST, last), START);
+        }
+        assert_eq!(events(&mut exchanges), [Event::Rejected(last)]);
+
+        for (id, token) in [(in_flight, b"a"), (waiting, b"b")] {
+            let answer = response(MessageType::Acknowledgement, id, token);
+            assert!(exchanges.receive(&bytes(&answer), START));
+            assert_eq!(events(&mut exchanges), [Event::Response(answer)]);
+            sent(&mut exchanges, START);
+        }
+        assert!(exchanges.is_idle());
+    }
+
+    #[test]
+    fn each_request_is_new_when_the_ids_of_the_peer_come_round() {
+        // Every ID is remembered for its lifetime, and used again soon after that.
+        let params = Params {
+            max_remembered: usize::MAX,
+            ..Params::default()
+        };
+        let mut exchanges = Exchanges::new(params, 7);
+        let interval = params.exchange_lifetime() / 100;
+        let mut now = START;
+        let mut most = 0;
+        for count in 0..140_000u32 {
+            now += interval;
+            // Only the last 200 IDs, so that they come round often, and pass 65535.
+            let mut request = request(&count.to_be_bytes());
+            request.header.message_id = (0xFF9C + count % 200) as u16;
+            exchanges.receive(&bytes(&request), now);
+            assert_eq!(events(&mut exchanges), [Event::Request(request.clone())]);
+            let answer = response(MessageType::Acknowledgement, 0, b"");
+            exchanges.respond(&request, answer).unwrap();
+            let reply = sent(&mut exchanges, now);
+            // One that is repeated is answered as before, and not given again.
+            exchanges.receive(&bytes(&request), now);
+            assert_eq!(sent(&mut exchanges, now), reply);
+            assert!(events(&mut exchanges).is_empty());
+            most = most.max(exchanges.received.len());
+        }
+        assert_eq!(most, 100);
+    }
+
+    #[test]
     fn the_first_wait_is_random() {
         let mut waits: Vec<_> = (1..50)
             .map(|seed| {

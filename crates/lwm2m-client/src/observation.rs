@@ -429,6 +429,14 @@ impl Observations {
         self.remove(|link| link.observer.token() == token)
     }
 
+    /// Notes that a message was given this ID. IDs come round (RFC 7252, section 4.4), and a reset
+    /// is for the last message that had it, not for an old notification.
+    pub(crate) fn id_used(&mut self, id: u16) {
+        for link in self.list.iter_mut().filter_map(|o| o.link.as_mut()) {
+            link.recent.retain(|recent| *recent != id);
+        }
+    }
+
     /// The server rejected a message. Returns the path of the observation that it ends (RFC 7641,
     /// section 4.5).
     pub(crate) fn rejected(&mut self, id: u16) -> Option<Path> {
@@ -872,6 +880,7 @@ impl Observations {
             observation.stored.clear();
             observation.known = true;
         }
+        self.id_used(id);
         let large = context.transfers.is_kept(&observer);
         let number = self.note(index, nodes, !confirm, context);
         let link = self.list.get_mut(index).and_then(|o| o.link.as_mut());
@@ -912,6 +921,7 @@ impl Observations {
             let mut last = dispatch::response(code);
             last.header.set_type(MessageType::Confirmable);
             if let Ok(id) = context.transfers.notify(&observer, last) {
+                self.id_used(id);
                 self.adrift.push((id, context.now));
             }
             let ended = Event::ObservationEnded(observation.path);
@@ -1129,5 +1139,38 @@ fn number(value: &Value) -> Option<f64> {
         Value::Unsigned(number) => Some(number as f64),
         Value::Float(number) => Some(number),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lwm2m_core::observe::Order;
+
+    /// RFC 7641, section 4.4. It takes years to get there.
+    #[test]
+    fn the_numbers_of_notifications_go_on_when_they_come_round() {
+        let limits = Limits {
+            observations: 1,
+            stored: 0,
+            confirm_every: Duration::ZERO,
+            outstanding: 1,
+            grace: Duration::ZERO,
+            patience: Duration::ZERO,
+        };
+        // The end of the 24 bits that are sent, and of the number that is kept.
+        for before in [0xFF_FFFD, u32::MAX - 2] {
+            let mut observations = Observations::new(limits);
+            observations.sequence = before;
+            let mut order = Order::default();
+            let numbers = [0; 4].map(|_| {
+                let mut response = Packet::new();
+                observations.mark(&mut response, None);
+                let number = observe::sequence(&response).unwrap();
+                assert!(order.accept(number, Duration::ZERO), "{number}");
+                number
+            });
+            assert_eq!(numbers, [0xFF_FFFE, 0xFF_FFFF, 0, 1]);
+        }
     }
 }
