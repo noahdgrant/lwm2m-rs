@@ -417,9 +417,9 @@ pub enum RequestError {
     /// There is no such registration, or it has ended. If it ended after the request was sent,
     /// the device may have acted on it.
     NotRegistered,
-    /// Another client has registered or sent an Update from the device's address since the
-    /// device did, or a De-register, and may still be there. A request could reach that one. It
-    /// stays so when the registration of that client ends, until the device is heard again.
+    /// Another client has registered, or sent an Update or a De-register, from the device's address
+    /// since the device did, and may still be there. A request could reach that one. It stays so
+    /// when that client has no registration, until the device is heard again.
     AddressTaken,
     /// The device has another address since the request was sent. An answer from it would not
     /// count, and the device may have acted on the request.

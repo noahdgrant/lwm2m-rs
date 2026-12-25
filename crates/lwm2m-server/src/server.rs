@@ -11,7 +11,7 @@ use lwm2m_core::{
     blockwise::{self, Transfers},
     coap::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
-        option_value::OptionValueU16,
+        option_value::{OptionValueU16, OptionValueU32},
     },
     data::{DataFormat, Node, ValueType},
     exchange::SendError,
@@ -266,8 +266,9 @@ struct Move<A> {
 /// an Update is sent requests, and those to the others end with [`RequestError::AddressTaken`].
 /// When it sends an Update or registers from elsewhere, the one before it is sent requests again.
 /// When its registration ends by [`remove`](Self::remove) or because it expires, it may still be
-/// there. So it may after a De-register, until it has the answer. Then the others are sent none
-/// until they send an Update or register again.
+/// there. So may one that sent a De-register, or an Update of a registration that has ended, until
+/// it has the answer. Then the others are sent none until they send an Update or register again.
+/// One with a lifetime of 0 may never do so.
 ///
 /// # Observations
 ///
@@ -500,7 +501,14 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             self.add_peer(from.clone(), now);
         }
         if let Some(peer) = self.peers.get_mut(&from) {
-            peer.transfers.receive(datagram, now);
+            let objects = self.config.max_objects_size;
+            peer.transfers.receive_limited(datagram, now, |request| {
+                let path = request.get_first_option(CoapOption::UriPath);
+                match path.is_some_and(|segment| segment == REGISTER_PATH.as_bytes()) {
+                    true => objects,
+                    false => usize::MAX,
+                }
+            });
         }
         self.handle_transfers(&from, now);
     }
@@ -854,6 +862,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         Some(result.unwrap_or_else(|error| {
             let mut response = response(error.code);
             response.payload = error.diagnostic.into_bytes();
+            if let Some(size) = error.max_size {
+                // RFC 7959, section 2.9.3.
+                response.add_option_as(CoapOption::Size1, OptionValueU32(size));
+            }
             response
         }))
     }
@@ -908,8 +920,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         request: &Packet,
         now: Duration,
     ) -> Result<Packet, Error> {
-        let registration = self.owned(from, id)?;
-        let id = registration.id;
+        let id = self.owned(from, id)?;
         if let Some(moved) = self.moves.get(&id)
             && moved.until > now
             && moved.from == *from
@@ -951,7 +962,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
 
     /// Takes a De-register (LwM2M Core 1.1, section 6.2.3).
     fn deregister(&mut self, from: &A, id: &[u8], now: Duration) -> Result<Packet, Error> {
-        let id = self.owned(from, id)?.id;
+        let id = self.owned(from, id)?;
         let registration = self.end(&id, true, now);
         // The client is here, and carries out requests until it has the answer.
         self.hold(from);
@@ -966,8 +977,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let registration = registration.and_then(|id| self.registry.get(&id));
         let Some(registration) = registration else {
             return Err(Error {
-                code: ResponseType::NotFound,
                 diagnostic: "the client is not registered".into(),
+                ..ResponseType::NotFound.into()
             });
         };
         let format = request.get_first_option_as::<OptionValueU16>(CoapOption::ContentFormat);
@@ -993,8 +1004,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         };
         if let Some(node) = nodes.iter().find(|node| !is_registered(node)) {
             return Err(Error {
-                code: ResponseType::NotFound,
                 diagnostic: format!("{} is not of a registered instance", node.path),
+                ..ResponseType::NotFound.into()
             });
         }
         if !self.access.takes(registration, &nodes) {
@@ -1005,12 +1016,19 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         Ok(response(ResponseType::Changed))
     }
 
-    /// The registration with this ID, if it is of the client that sends this.
-    fn owned(&mut self, from: &A, id: &[u8]) -> Result<&Registration<A>, Error> {
-        self.registry
+    /// The registration with this ID, if it is of the client that sends this. If not, that is
+    /// another client than any that is registered here, and carries out requests until it has the
+    /// answer.
+    fn owned(&mut self, from: &A, id: &[u8]) -> Result<RegistrationId, Error> {
+        let owned = self
+            .registry
             .find(id)
             .filter(|registration| self.access.owns(from, registration))
-            .ok_or(ResponseType::NotFound.into())
+            .map(|registration| registration.id);
+        if owned.is_none() {
+            self.hold(from);
+        }
+        owned.ok_or(ResponseType::NotFound.into())
     }
 
     /// The objects in the payload of a Register or an Update, if it has one.
@@ -1032,7 +1050,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             return Err(ResponseType::UnsupportedContentFormat.into());
         }
         if request.payload.len() > self.config.max_objects_size {
-            return Err(ResponseType::RequestEntityTooLarge.into());
+            return Err(Error {
+                max_size: u32::try_from(self.config.max_objects_size).ok(),
+                ..ResponseType::RequestEntityTooLarge.into()
+            });
         }
         let text = core::str::from_utf8(&request.payload)
             .map_err(|_| Error::bad_request("the list of objects is not text"))?;
@@ -1157,21 +1178,26 @@ struct Error {
     code: ResponseType,
     /// For a person who reads the answer (RFC 7252, section 5.5.2).
     diagnostic: String,
+    /// The largest payload that is taken, when that is why.
+    max_size: Option<u32>,
 }
 
 impl Error {
     fn bad_request(diagnostic: impl ToString) -> Self {
         Self {
-            code: ResponseType::BadRequest,
             diagnostic: diagnostic.to_string(),
+            ..ResponseType::BadRequest.into()
         }
     }
 }
 
 impl From<ResponseType> for Error {
     fn from(code: ResponseType) -> Self {
-        let diagnostic = String::new();
-        Self { code, diagnostic }
+        Self {
+            code,
+            diagnostic: String::new(),
+            max_size: None,
+        }
     }
 }
 
@@ -1181,8 +1207,10 @@ impl From<ParameterError> for Error {
             ParameterError::UnsupportedVersion => ResponseType::PreconditionFailed,
             _ => ResponseType::BadRequest,
         };
-        let diagnostic = error.to_string();
-        Self { code, diagnostic }
+        Self {
+            diagnostic: error.to_string(),
+            ..code.into()
+        }
     }
 }
 
@@ -1319,6 +1347,12 @@ mod tests {
         let response = Packet::from_bytes(datagram).unwrap();
         assert_eq!(response.get_token(), request.get_token());
         response
+    }
+
+    /// The largest body that a refusal says is taken.
+    fn max_size(refusal: &Packet) -> Option<usize> {
+        let size = refusal.get_first_option_as::<OptionValueU32>(CoapOption::Size1)?;
+        Some(size.unwrap().0 as usize)
     }
 
     /// The code of the response, such as `4.04`.
@@ -1841,7 +1875,9 @@ mod tests {
         let id = register(&mut server, HOME, "dev", 60);
         let longer = format!("{OBJECTS},</5>");
         let request = update(&id, "", &longer);
-        assert_eq!(code(&mut server, HOME, &request, START), "4.13");
+        let refusal = exchange(&mut server, HOME, &request, START);
+        assert_eq!(refusal.header.get_code(), "4.13");
+        assert_eq!(max_size(&refusal), Some(OBJECTS.len()));
         assert_eq!(server.by_id(&id).unwrap().objects.to_string(), OBJECTS);
     }
 
@@ -1898,22 +1934,26 @@ mod tests {
     #[test]
     fn a_client_sends_bodies_in_blocks_up_to_a_limit() {
         let mut server = server();
+        let register = |endpoint| register_request(endpoint, 60);
+        let send = || request(CON, POST, "/dp", "x");
         // Of the last, the server has one body more than it takes at a time.
-        for (endpoint, size, expected) in [
-            ("a", 16 * 1024 + 1, "4.13"),
-            ("b", 16 * 1024, "2.31"),
-            ("c", 100, "2.31"),
-            ("d", 100, "2.31"),
-            ("e", 100, "2.31"),
-            ("f", 100, "4.13"),
+        for (mut block, size, expected, max) in [
+            (register("a"), 4097, "4.13", Some(4096)),
+            (register("b"), 4096, "2.31", None),
+            (send(), 16 * 1024 + 1, "4.13", Some(16 * 1024)),
+            (send(), 16 * 1024, "2.31", None),
+            (register("c"), 100, "2.31", None),
+            (register("d"), 100, "2.31", None),
+            (register("e"), 100, "4.13", None),
         ] {
-            let mut block = register_request(endpoint, 60);
             block.payload = vec![b' '; 64];
             // The first of 64 bytes, and more follow.
             block.add_option(CoapOption::Block1, vec![0b1010]);
             let size = u32::try_from(size).unwrap().to_be_bytes().to_vec();
             block.add_option(CoapOption::Size1, size);
-            assert_eq!(code(&mut server, HOME, &block, START), expected);
+            let answer = exchange(&mut server, HOME, &block, START);
+            assert_eq!(answer.header.get_code(), expected);
+            assert_eq!(max_size(&answer), max);
         }
     }
 

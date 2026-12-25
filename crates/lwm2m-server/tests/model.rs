@@ -202,11 +202,12 @@ impl World {
             known.address = from;
             known.expires_at = self.expires_at(known.lifetime);
             self.known.push(known);
+        } else {
+            self.stranger(id, from);
         }
     }
 
-    /// A device sends a De-register. If it was registered the answer is lost, so that it still
-    /// does what it is asked.
+    /// A device sends a De-register. The answer is lost, so that it still does what it is asked.
     fn deregister(&mut self, device: Number, from: Address) {
         self.place(device, from);
         let id = self.last_ids[&device];
@@ -219,8 +220,20 @@ impl World {
             known.state = State::Dropped;
             self.known.push(known);
         } else {
-            self.places.remove(&from);
+            self.stranger(id, from);
         }
+    }
+
+    /// One that is not registered was heard at an address.
+    fn stranger(&mut self, id: RegistrationId, address: Address) {
+        self.known.push(Known {
+            id,
+            device: Number::MAX,
+            state: State::Dropped,
+            address,
+            lifetime: 0,
+            expires_at: None,
+        });
     }
 
     /// The application ends a registration, and the device does not know.

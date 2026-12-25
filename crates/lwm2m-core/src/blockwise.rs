@@ -875,9 +875,21 @@ impl Transfers {
 
     /// Takes a datagram from the peer.
     pub fn receive(&mut self, datagram: &[u8], now: Duration) {
+        self.receive_limited(datagram, now, |_| usize::MAX);
+    }
+
+    /// Takes a datagram from the peer, as [`receive`](Self::receive) does. `limit` gives how large
+    /// the body of a request may be when it comes in blocks, from any one of its messages. It
+    /// counts where it is lower than [`Params::max_request_body`].
+    pub fn receive_limited(
+        &mut self,
+        datagram: &[u8],
+        now: Duration,
+        limit: impl Fn(&Packet) -> usize,
+    ) {
         self.drop_idle(now);
         self.exchanges.receive(datagram, now);
-        self.take_events(now);
+        self.take_events(now, &limit);
         self.send_due();
     }
 
@@ -885,7 +897,7 @@ impl Transfers {
     /// transfers the peer does not go on with.
     pub fn handle_timeout(&mut self, now: Duration) {
         self.exchanges.handle_timeout(now);
-        self.take_events(now);
+        self.take_events(now, &|_| usize::MAX);
         self.drop_idle(now);
         let (idle, requests) = core::mem::take(&mut self.requests)
             .into_iter()
@@ -1045,10 +1057,13 @@ impl Transfers {
         self.kept.retain(|kept| live(kept.expires));
     }
 
-    fn take_events(&mut self, now: Duration) {
+    fn take_events(&mut self, now: Duration, limit: &dyn Fn(&Packet) -> usize) {
         while let Some(event) = self.exchanges.poll_event() {
             match event {
-                exchange::Event::Request(packet) => self.receive_request(packet, now),
+                exchange::Event::Request(packet) => {
+                    let limit = limit(&packet).min(self.params.max_request_body);
+                    self.receive_request(packet, limit, now);
+                }
                 exchange::Event::Response(packet) => self.receive_response(packet, now),
                 exchange::Event::Notification(packet) => self.receive_notification(packet, now),
                 exchange::Event::Acknowledged(id) => self.receive_acknowledgement(id, now),
@@ -1239,7 +1254,7 @@ impl Transfers {
         }
     }
 
-    fn receive_request(&mut self, packet: Packet, now: Duration) {
+    fn receive_request(&mut self, packet: Packet, limit: usize, now: Duration) {
         let blocks = Block::read(&packet, CoapOption::Block1)
             .and_then(|block1| Ok((block1, Block::read(&packet, CoapOption::Block2)?)));
         let (block1, block2) = match blocks {
@@ -1259,7 +1274,7 @@ impl Transfers {
         let mut packet = match (block1, later) {
             (None, None) => packet,
             (Some(_), Some(_)) => return self.reply(&packet, bare(ResponseType::BadRequest)),
-            (Some(block), None) => match self.receive_upload(packet, block, now) {
+            (Some(block), None) => match self.receive_upload(packet, block, limit, now) {
                 Some(packet) => packet,
                 None => return,
             },
@@ -1308,7 +1323,13 @@ impl Transfers {
     }
 
     /// Takes a block of a request. Returns the request once it is whole.
-    fn receive_upload(&mut self, packet: Packet, block: Block, now: Duration) -> Option<Packet> {
+    fn receive_upload(
+        &mut self,
+        packet: Packet,
+        block: Block,
+        limit: usize,
+        now: Duration,
+    ) -> Option<Packet> {
         let key = Key::of(&packet);
         let index = self.uploads.iter().position(|upload| upload.key == key);
         // Put back when the block is one that goes on with it.
@@ -1336,13 +1357,9 @@ impl Transfers {
         }
         let size = received.saturating_add(packet.payload.len());
         let announced = size_option(&packet, CoapOption::Size1).unwrap_or(0);
-        if size.max(announced) > self.params.max_request_body {
+        if size.max(announced) > limit {
             let mut refusal = bare(ResponseType::RequestEntityTooLarge);
-            set_size_option(
-                &mut refusal,
-                CoapOption::Size1,
-                self.params.max_request_body,
-            );
+            set_size_option(&mut refusal, CoapOption::Size1, limit);
             self.reply(&packet, refusal);
             return None;
         }
