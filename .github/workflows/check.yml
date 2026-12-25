@@ -50,10 +50,26 @@ jobs:
           rustup toolchain install "$version" --profile minimal
           cargo "+$version" check --workspace --locked
 
+  leshan:
+    name: Tests against Leshan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Cache Leshan
+        uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
+        with:
+          path: ~/.cache/lwm2m-rs
+          key: leshan-${{ hashFiles('scripts/interop.sh') }}
+      # Ubuntu 24.04 keeps them from programs that AppArmor has no profile for.
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: scripts/interop.sh
+
   # Branch protection requires this one, so that a new job needs no change there.
   all-checks:
     name: All checks
-    needs: [check, msrv]
+    needs: [check, leshan, msrv]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

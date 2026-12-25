@@ -1,0 +1,163 @@
+use std::time::Duration;
+
+use lwm2m_client::Event as ClientEvent;
+use lwm2m_core::registration::{ProtocolVersion, Register, Update};
+use lwm2m_interop::{LeshanClient, LeshanServer, Network, soon};
+use lwm2m_server::{Config, Event, Registration};
+use lwm2m_tokio::{Client, Server, UdpConnector, UdpPeer, UdpServer};
+use serde_json::json;
+use tokio::sync::broadcast::Receiver;
+
+const NAME: &str = "my-device";
+
+#[tokio::test]
+async fn our_client_registers_with_leshan_over_ipv4() {
+    our_client_registers_with_leshan("127.0.0.1", ProtocolVersion::V1_1).await;
+}
+
+#[tokio::test]
+async fn our_client_registers_with_leshan_over_ipv6() {
+    our_client_registers_with_leshan("[::1]", ProtocolVersion::V1_1).await;
+}
+
+#[tokio::test]
+async fn our_client_registers_with_leshan_as_1_0_over_ipv4() {
+    our_client_registers_with_leshan("127.0.0.1", ProtocolVersion::V1_0).await;
+}
+
+#[tokio::test]
+async fn our_client_registers_with_leshan_as_1_0_over_ipv6() {
+    our_client_registers_with_leshan("[::1]", ProtocolVersion::V1_0).await;
+}
+
+async fn our_client_registers_with_leshan(host: &str, version: ProtocolVersion) {
+    let network = Network::new();
+    let mut leshan = LeshanServer::start(&network).await;
+    let path = format!("/api/clients/{NAME}");
+
+    let mut parameters = Register::new(NAME, 300);
+    parameters.version = version;
+    let objects = "</1/0>,</3/0>,</3303/0>,</3303/1>".parse().unwrap();
+    let connector = UdpConnector::new(&format!("{host}:5683")).unwrap();
+    let (client, driver) = Client::new(connector, parameters, objects).unwrap();
+    let mut events = client.events().unwrap();
+    tokio::spawn(driver.run());
+    let mut next = async || match soon("an event of our client", events.recv()).await {
+        Ok(lwm2m_tokio::ClientEvent::Client(event)) => event,
+        other => panic!("{other:?}"),
+    };
+
+    client.register().await.unwrap();
+    assert_eq!(next().await, ClientEvent::Registered);
+    let id = leshan.event("REGISTRATION", NAME).await["registrationId"].clone();
+    let (status, registration) = leshan.request("GET", &path, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(registration["registrationId"], id);
+    assert_eq!(registration["lwM2mVersion"], version.to_string());
+    assert_eq!(registration["lifetime"], 300);
+    assert_eq!(registration["bindingMode"], "U");
+    assert_eq!(
+        registration["availableInstances"],
+        json!({"1": [0], "3": [0], "3303": [0, 1]})
+    );
+
+    let mut change = Update::default();
+    change.lifetime = Some(600);
+    client.change(change).await.unwrap();
+    assert_eq!(next().await, ClientEvent::Updated);
+    leshan.event("UPDATED", NAME).await;
+    let (_, registration) = leshan.request("GET", &path, None).await;
+    assert_eq!(registration["registrationId"], id);
+    assert_eq!(registration["lifetime"], 600);
+
+    client.deregister().await.unwrap();
+    assert_eq!(next().await, ClientEvent::Deregistered);
+    leshan.event("DEREGISTRATION", NAME).await;
+    let gone = format!("No registered client with id '{NAME}'");
+    assert_eq!(leshan.request("GET", &path, None).await, (400, json!(gone)));
+}
+
+#[tokio::test]
+async fn leshans_client_registers_with_us_over_ipv4() {
+    leshans_client_registers_with_us("127.0.0.1").await;
+}
+
+#[tokio::test]
+async fn leshans_client_registers_with_us_over_ipv6() {
+    leshans_client_registers_with_us("[::1]").await;
+}
+
+async fn leshans_client_registers_with_us(host: &str) {
+    let network = Network::new();
+    let (server, mut events) = our_server(host).await;
+    let url = format!("coap://{host}:5683");
+    let mut leshan = LeshanClient::start(&network, &url, NAME, &["-l", "600"]);
+
+    let registration = registered(&server, &mut events).await;
+    assert_eq!(registration.endpoint, NAME);
+    assert_eq!(registration.parameters.version, ProtocolVersion::V1_1);
+    assert_eq!(registration.parameters.lifetime, 600);
+    // The objects the demo has. Its Security object is not for the server to see.
+    assert_eq!(
+        registration.objects.to_string(),
+        "</>;rt=\"oma.lwm2m\";ct=\"60 110 112 11542 11543\",</1/0>,</3>;ver=1.2,</3/0>,</6/0>,\
+         </3303>;ver=1.1,</3303/0>,</3442/0>"
+    );
+    leshan.wait_for_log("Registered with location").await;
+
+    leshan.command("update").await;
+    assert_eq!(next(&mut events).await, Event::Updated(registration.id));
+    leshan.wait_for_log("Registration update succeed").await;
+
+    leshan.stop().await;
+    match next(&mut events).await {
+        Event::Deregistered(ended) => assert_eq!(ended.id, registration.id),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(server.registrations().await.unwrap(), []);
+}
+
+#[tokio::test]
+async fn leshans_client_expires_when_it_is_killed() {
+    let network = Network::new();
+    let (server, mut events) = our_server("127.0.0.1").await;
+    // Longer than it takes to kill it, so that there is no Update.
+    let args = ["-l", "10"];
+    let leshan = LeshanClient::start(&network, "coap://127.0.0.1:5683", NAME, &args);
+
+    let registration = registered(&server, &mut events).await;
+    leshan.kill().await;
+    match next(&mut events).await {
+        Event::Expired(ended) => assert_eq!(ended.id, registration.id),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(server.registrations().await.unwrap(), []);
+}
+
+/// Our server, which ends a registration as soon as its lifetime does.
+async fn our_server(host: &str) -> (Server, Receiver<Event<UdpPeer>>) {
+    let transport = UdpServer::bind(format!("{host}:5683")).await.unwrap();
+    let mut config = Config::default();
+    config.grace = Duration::ZERO;
+    let (server, driver) = Server::new(transport, config);
+    let events = server.events().unwrap();
+    tokio::spawn(driver.run());
+    (server, events)
+}
+
+async fn next(events: &mut Receiver<Event<UdpPeer>>) -> Event<UdpPeer> {
+    soon("an event of our server", events.recv()).await.unwrap()
+}
+
+/// Waits for a client to register.
+async fn registered(
+    server: &Server,
+    events: &mut Receiver<Event<UdpPeer>>,
+) -> Registration<UdpPeer> {
+    match next(events).await {
+        Event::Registered { id, replaced: None } => {
+            (server.by_id(id).await.unwrap()).expect("it is registered")
+        }
+        other => panic!("{other:?}"),
+    }
+}

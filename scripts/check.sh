@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Every check of the repository, the same locally and in CI. Needs cargo-deny.
+# The checks of the repository, the same locally and in CI. Needs cargo-deny.
+# scripts/interop.sh has the tests against Leshan.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
