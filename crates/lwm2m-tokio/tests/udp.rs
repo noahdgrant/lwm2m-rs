@@ -568,6 +568,41 @@ async fn values_are_sent_and_the_answer_is_waited_for() {
 }
 
 #[tokio::test]
+async fn our_client_sends_our_server_values() {
+    let (server, mut server_events, address) = serve("127.0.0.1:0").await;
+    let (client, mut events) = start(address, "device").await;
+    registered(&mut events).await;
+    let Event::Registered { id: device, .. } = server_events.recv().await.unwrap() else {
+        panic!("it is not registered");
+    };
+    let battery = Path::Resource(3, 0, 9);
+    let muted = client
+        .send_values(vec![Node::new(battery, 80.into())], DataFormat::SenmlCbor)
+        .await;
+    assert_eq!(muted, Err(ClientError::Values(SendValuesError::Muted)));
+    let mute_send = Path::Resource(1, 0, 23);
+    let on = Node::new(mute_send, false.into());
+    server.write("device", mute_send, [on]).await.unwrap();
+
+    for format in [DataFormat::SenmlJson, DataFormat::SenmlCbor] {
+        // The second is a history that takes several blocks.
+        for minutes in [1, 200] {
+            let measured = (0..minutes).rev().map(|minute| {
+                let node = Node::new(battery, (minute % 100).into());
+                node.with_age(Duration::from_secs(60 * (minute as u64 + 1)))
+            });
+            let name = Node::new(Path::Resource(3, 0, 0), "Example".into());
+            let values: Vec<_> = measured.chain([name]).collect();
+            assert_eq!(client.send_values(values.clone(), format).await, Ok(()));
+            match server_events.recv().await.unwrap() {
+                Event::Sent { id, nodes, .. } => assert_eq!((id, nodes), (device, values)),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn what_the_server_does_is_an_event() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let (_client, mut events) = start(socket.local_addr().unwrap(), "device").await;
