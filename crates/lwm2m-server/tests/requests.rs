@@ -9,11 +9,12 @@ use lwm2m_core::{
     attributes::{AttributeChanges, AttributeError, Change},
     blockwise::Failure,
     coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
-    data::{DataFormat, EncodeError, Node, Value, ValueType},
+    data::{DataFormat, DecodeError, EncodeError, Node, Value, ValueType},
+    links::ParseLinksError,
     path::Path,
 };
 use lwm2m_server::{
-    Answer, Config, Content, Event, RegistrationId, Request, RequestError, RequestId,
+    Answer, Config, Content, Event, RegistrationId, Request, RequestError, RequestId, Unreadable,
     well_known_type,
 };
 
@@ -429,31 +430,50 @@ fn a_refusal_gives_its_code_and_what_it_says() {
 #[test]
 fn an_answer_that_cannot_be_read_is_given_as_it_is() {
     let mut world = registered(Config::default());
-    let mut critical = content(0, "x");
-    critical.add_option(CoapOption::Oscore, vec![]);
     let mut no_format = response(ResponseType::Content);
     no_format.payload = b"x".to_vec();
-    for answer in [
-        // Not JSON, not of the type of a battery level, a format that is not supported, and one
-        // that is not said.
-        content(110, "x"),
-        content(110, r#"[{"n":"/3/0/9","vs":"x"}]"#),
-        content(11543, "{}"),
-        no_format,
-        critical,
-        response(ResponseType::Changed),
+    // Without the option it can be read.
+    let read = Request::read(MANUFACTURER);
+    let (_, result) = run(&mut world, &read, content(0, "x"));
+    assert_eq!(result, Ok(Content::Nodes(vec![text(MANUFACTURER, "x")])));
+    let mut critical = content(0, "x");
+    critical.add_option(CoapOption::Oscore, vec![]);
+
+    let battery = Path::Resource(3, 0, 9);
+    let wrong_type = content(110, r#"[{"n":"/3/0/9","vs":"x"}]"#);
+    let malformed = Unreadable::Data(DecodeError::Malformed);
+    let links = Unreadable::Links(ParseLinksError::Format);
+    let read_all = Request::read(DEVICE);
+    let discover = Request::discover(DEVICE);
+    let execute = Request::execute(REBOOT, "");
+    let changed = response(ResponseType::Changed);
+    let no_content = response(ResponseType::Content);
+    for (request, answer, expected) in [
+        (&read, critical, Unreadable::Option(9)),
+        (&read_all, content(110, "x"), malformed),
+        (
+            &read_all,
+            wrong_type,
+            Unreadable::Data(DecodeError::Value(battery)),
+        ),
+        (
+            &read_all,
+            content(11543, "{}"),
+            Unreadable::Format(Some(11543)),
+        ),
+        (&read_all, no_format, Unreadable::Format(None)),
+        (&read_all, changed, Unreadable::Code),
+        (&discover, content(40, "</3"), links),
+        (&discover, content(40, [0xFF]), links),
+        (&discover, content(0, "</3>"), Unreadable::Format(Some(0))),
+        (&execute, no_content, Unreadable::Code),
     ] {
-        let (_, result) = run(&mut world, &Request::read(DEVICE), answer.clone());
-        let Err(RequestError::Unreadable(packet)) = result else {
+        let (_, result) = run(&mut world, request, answer.clone());
+        let Err(RequestError::Unreadable { packet, reason }) = result else {
             panic!("{result:?}");
         };
-        assert_eq!(packet.payload, answer.payload);
+        assert_eq!((packet.payload, reason), (answer.payload, expected));
     }
-    let (_, result) = run(&mut world, &Request::discover(DEVICE), content(40, "</3"));
-    assert!(matches!(result, Err(RequestError::Unreadable(_))));
-    let answer = response(ResponseType::Content);
-    let (_, result) = run(&mut world, &Request::execute(REBOOT, ""), answer);
-    assert!(matches!(result, Err(RequestError::Unreadable(_))));
 }
 
 #[test]
@@ -680,9 +700,61 @@ fn a_device_whose_address_another_has_is_not_sent_requests() {
     assert_eq!(result, Err(RequestError::AddressTaken));
     server.send(&other_id, &read, START).unwrap();
 
-    // Until the other is gone.
-    server.remove(&other_id, START);
+    // Until the other says that it left.
+    let uri = format!("/rd/{other_id}");
+    other.ask(&mut server, RequestType::Delete, &uri, "", START);
     server.send(&id, &read, START).unwrap();
+}
+
+#[test]
+fn a_device_is_not_sent_requests_while_another_may_still_have_its_address() {
+    type End = fn(&mut TestServer, &RegistrationId) -> Duration;
+    let ends: [End; 2] = [
+        |server, other| {
+            server.remove(other, START).unwrap();
+            START
+        },
+        |server, other| {
+            let end = server.by_id(other).unwrap().expires_at.unwrap();
+            server.handle_timeout(end);
+            assert_eq!(server.by_id(other), None);
+            end
+        },
+    ];
+    for end in ends {
+        let (mut server, mut device, id) = registered(Config::default());
+        let mut other = Device::new(1);
+        // Not the message IDs the server remembers.
+        other.transfers = lwm2m_core::blockwise::Transfers::new(Default::default(), 0x7000_0000);
+        let other_id = other.register(&mut server, "ep=other&lt=60&lwm2m=1.1", OBJECTS);
+        let now = end(&mut server, &other_id);
+
+        // The other was not told, and would do what this one is asked.
+        let reboot = Request::execute(REBOOT, "");
+        let result = server.send(&id, &reboot, now);
+        assert_eq!(result, Err(RequestError::AddressTaken));
+        assert_eq!(server.by_address(&1), None);
+        assert!(other.exchange(&mut server, now).is_empty());
+
+        // A third that comes and leaves changes nothing.
+        let mut third = Device::new(1);
+        third.transfers = lwm2m_core::blockwise::Transfers::new(Default::default(), 0x6000_0000);
+        let third_id = third.register(&mut server, "ep=third&lt=0&lwm2m=1.1", OBJECTS);
+        let uri = format!("/rd/{third_id}");
+        third.ask(&mut server, RequestType::Delete, &uri, "", now);
+        let result = server.send(&id, &reboot, now);
+        assert_eq!(result, Err(RequestError::AddressTaken));
+
+        device.ask(
+            &mut server,
+            RequestType::Post,
+            &format!("/rd/{id}"),
+            "",
+            now,
+        );
+        server.send(&id, &reboot, now).unwrap();
+        assert_eq!(show(&device.asked(&mut server, now)), "Post /3/0/4");
+    }
 }
 
 #[test]

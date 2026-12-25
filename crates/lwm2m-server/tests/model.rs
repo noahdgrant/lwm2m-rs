@@ -1,9 +1,13 @@
 //! Random steps, after each of which the server has to agree with a model of it that is only a
-//! list.
+//! list. The devices have a place of their own, so that a request which reaches another device than
+//! the one it is for is found too.
 
 mod common;
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use common::{Address, START, TestServer, content, events, seconds, server_with};
 use lwm2m_core::{
@@ -14,6 +18,9 @@ use lwm2m_server::{Config, Event, RegistrationId, Request, RequestError, Request
 
 const LIFETIMES: [u64; 3] = [0, 40, 300];
 const MAX_REQUESTS: usize = 5;
+/// The object that is read of the first device. Each device has another, which says whom a request
+/// is for.
+const FIRST_OBJECT: u16 = 1000;
 
 /// Xorshift, so that a failure comes again.
 struct Rng(u64);
@@ -27,9 +34,24 @@ impl Rng {
     }
 }
 
+/// The number of a device.
+type Number = u16;
+
+fn endpoint(device: Number) -> String {
+    format!("device-{device}")
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Registered,
+    /// It ended with no word from the device, which may still be at the address.
+    Dropped,
+}
+
 struct Known {
     id: RegistrationId,
-    endpoint: String,
+    device: Number,
+    state: State,
     address: Address,
     lifetime: u64,
     expires_at: Option<Duration>,
@@ -41,6 +63,16 @@ struct World {
     now: Duration,
     /// The one that was heard last is last.
     known: Vec<Known>,
+    /// Where each device really is, one at each address. One whose address another got is at none
+    /// until it sends something.
+    places: BTreeMap<Address, Number>,
+    /// The devices an Update of which came late from an address they are not at, until they are
+    /// heard again. The server cannot know, and its docs say so.
+    misplaced: BTreeSet<Number>,
+    /// The last registration each device made.
+    last_ids: BTreeMap<Number, RegistrationId>,
+    /// How many requests reached another device as one of the two was misplaced.
+    astray: usize,
     /// The requests that have not ended: the registration, and when they have to end.
     requests: BTreeMap<RequestId, (RegistrationId, Duration)>,
     message_id: u16,
@@ -56,6 +88,10 @@ impl World {
             config,
             now: START,
             known: Vec::new(),
+            places: BTreeMap::new(),
+            misplaced: BTreeSet::new(),
+            last_ids: BTreeMap::new(),
+            astray: 0,
             requests: BTreeMap::new(),
             message_id: 0,
         }
@@ -93,24 +129,73 @@ impl World {
         (answer.header.get_code(), location.unwrap_or_default())
     }
 
-    fn register(&mut self, endpoint: String, address: Address, lifetime: u64) {
+    /// The registrations that have not ended.
+    fn registered(&self) -> impl Iterator<Item = &Known> {
+        self.known
+            .iter()
+            .filter(|known| known.state == State::Registered)
+    }
+
+    fn position(&self, id: RegistrationId) -> Option<usize> {
+        self.known
+            .iter()
+            .position(|known| known.id == id && known.state == State::Registered)
+    }
+
+    /// Puts a device where it sends from.
+    fn place(&mut self, device: Number, address: Address) {
+        self.places.retain(|_, other| *other != device);
+        self.places.insert(address, device);
+        self.misplaced.remove(&device);
+    }
+
+    fn register(&mut self, device: Number, address: Address, lifetime: u64) {
+        self.place(device, address);
+        let endpoint = endpoint(device);
         let uri = format!("/rd?ep={endpoint}&lt={lifetime}&lwm2m=1.1");
         let (code, location) = self.ask(address, RequestType::Post, &uri);
         assert_eq!(code, "2.01");
         let id = location.as_slice().try_into().unwrap();
-        self.known.retain(|known| known.endpoint != endpoint);
+        self.known
+            .retain(|known| known.device != device || known.state == State::Dropped);
+        self.last_ids.insert(device, id);
         self.known.push(Known {
             id,
-            endpoint,
+            device,
+            state: State::Registered,
             address,
             lifetime,
             expires_at: self.expires_at(lifetime),
         });
     }
 
-    fn update(&mut self, id: RegistrationId, from: Address) {
+    /// A device sends an Update from where it is now. If it is not registered any more, it
+    /// registers.
+    fn update(&mut self, device: Number, from: Address) {
+        self.place(device, from);
+        let id = self.last_ids[&device];
+        self.receive_update(id, from);
+        if self.position(id).is_none() {
+            self.register(device, from, 300);
+        }
+    }
+
+    /// An Update comes from an address the device had before, or for a registration it had.
+    fn late_update(&mut self, id: RegistrationId, from: Address) {
+        self.receive_update(id, from);
+        if let Some(index) = self.position(id) {
+            let device = self.known[index].device;
+            if self.places.get(&from) == Some(&device) {
+                self.misplaced.remove(&device);
+            } else {
+                self.misplaced.insert(device);
+            }
+        }
+    }
+
+    fn receive_update(&mut self, id: RegistrationId, from: Address) {
         let (code, _) = self.ask(from, RequestType::Post, &format!("/rd/{id}"));
-        let index = self.known.iter().position(|known| known.id == id);
+        let index = self.position(id);
         assert_eq!(code, if index.is_some() { "2.04" } else { "4.04" });
         if let Some(index) = index {
             let mut known = self.known.remove(index);
@@ -120,29 +205,52 @@ impl World {
         }
     }
 
-    fn deregister(&mut self, id: RegistrationId, from: Address) {
+    /// A device sends a De-register and is gone.
+    fn deregister(&mut self, device: Number, from: Address) {
+        self.place(device, from);
+        self.places.remove(&from);
+        let id = self.last_ids[&device];
         let (code, _) = self.ask(from, RequestType::Delete, &format!("/rd/{id}"));
-        let found = self.known.iter().any(|known| known.id == id);
-        assert_eq!(code, if found { "2.02" } else { "4.04" });
-        self.known.retain(|known| known.id != id);
+        let index = self.position(id);
+        assert_eq!(code, if index.is_some() { "2.02" } else { "4.04" });
+        if let Some(index) = index {
+            self.known.remove(index);
+        }
     }
 
-    /// The registration that requests to an address go to.
+    /// The application ends a registration, and the device does not know.
+    fn remove(&mut self, id: RegistrationId) {
+        let removed = self.server.remove(&id, self.now).is_some();
+        let index = self.position(id);
+        assert_eq!(removed, index.is_some());
+        if let Some(index) = index {
+            self.known[index].state = State::Dropped;
+        }
+    }
+
+    /// The registration that requests to an address go to: that of the device that was heard
+    /// there last, if it has not ended.
     fn at(&self, address: Address) -> Option<&Known> {
         self.known
             .iter()
             .rev()
             .find(|known| known.address == address)
+            .filter(|known| known.state == State::Registered)
     }
 
     fn send(&mut self, id: RegistrationId, timeout: Duration) {
-        let request = Request::read(Path::Object(3)).with_timeout(timeout);
+        // One that is not registered is not sent any, whatever it is.
+        let device = self
+            .position(id)
+            .map_or(0, |index| self.known[index].device);
+        let path = Path::Object(FIRST_OBJECT + device);
+        let request = Request::read(path).with_timeout(timeout);
         let result = self.server.send(&id, &request, self.now);
-        let known = self.known.iter().find(|known| known.id == id);
+        let known = self.registered().find(|known| known.id == id);
         let count = self.requests.values().filter(|(of, _)| *of == id).count();
         let refused = match known {
             None => Some(RequestError::NotRegistered),
-            Some(known) if self.at(known.address).unwrap().id != id => {
+            Some(known) if self.at(known.address).map(|at| at.id) != Some(id) => {
                 Some(RequestError::AddressTaken)
             }
             Some(_) if count >= MAX_REQUESTS => Some(RequestError::TooManyRequests),
@@ -160,8 +268,29 @@ impl World {
         self.now += time;
         let now = self.now;
         self.server.handle_timeout(now);
-        self.known
-            .retain(|known| known.expires_at.is_none_or(|at| at > now));
+        for known in &mut self.known {
+            if known.expires_at.is_some_and(|at| at <= now) {
+                known.state = State::Dropped;
+            }
+        }
+    }
+
+    /// Checks that a request the server sends does not reach another device.
+    fn check_receiver(&mut self, to: Address, request: &Packet) {
+        let path = request.get_option(CoapOption::UriPath).unwrap();
+        let object: u16 = str::from_utf8(path.front().unwrap())
+            .unwrap()
+            .parse()
+            .unwrap();
+        let meant = object - FIRST_OBJECT;
+        let Some(receiver) = self.places.get(&to).filter(|device| **device != meant) else {
+            return;
+        };
+        assert!(
+            self.misplaced.contains(&meant) || self.misplaced.contains(receiver),
+            "device {receiver} got a request for device {meant}"
+        );
+        self.astray += 1;
     }
 
     /// Has the devices answer some of what they are sent, sometimes wrongly.
@@ -171,6 +300,7 @@ impl World {
             if !matches!(packet.header.code, MessageClass::Request(_)) {
                 continue;
             }
+            self.check_receiver(to, &packet);
             let [high, low] = packet.header.message_id.to_be_bytes();
             let mut answer = content(110, "[]");
             answer.set_token(packet.get_token().to_vec());
@@ -197,20 +327,22 @@ impl World {
         }
         // Each request that is left is one to a device it can still reach, and has time left.
         for (id, deadline) in self.requests.values() {
-            let known = self.known.iter().find(|known| known.id == *id);
+            let known = self.registered().find(|known| known.id == *id);
             let known = known.expect("a request outlived its registration");
-            assert_eq!(self.at(known.address).unwrap().id, *id);
+            assert_eq!(self.at(known.address).map(|at| at.id), Some(*id));
             assert!(*deadline > self.now);
         }
 
-        assert_eq!(self.server.registrations().len(), self.known.len());
-        for known in &self.known {
+        let count = self.registered().count();
+        assert_eq!(self.server.registrations().len(), count);
+        for known in self.registered() {
+            let endpoint = endpoint(known.device);
             let registration = self.server.by_id(&known.id).unwrap();
             assert_eq!(registration.id, known.id);
-            assert_eq!(registration.endpoint, known.endpoint);
+            assert_eq!(registration.endpoint, endpoint);
             assert_eq!(registration.address, known.address);
             assert_eq!(registration.expires_at, known.expires_at);
-            let by_endpoint = self.server.by_endpoint(&known.endpoint);
+            let by_endpoint = self.server.by_endpoint(&endpoint);
             assert_eq!(by_endpoint, Some(registration));
         }
         for address in 0..10 {
@@ -219,7 +351,7 @@ impl World {
             assert_eq!(found, expected);
         }
 
-        let expiries = self.known.iter().filter_map(|known| known.expires_at);
+        let expiries = self.registered().filter_map(|known| known.expires_at);
         let deadlines = self.requests.values().map(|(_, at)| *at);
         if let Some(next) = expiries.chain(deadlines).min() {
             assert!(self.server.poll_timeout().unwrap() <= next);
@@ -229,6 +361,7 @@ impl World {
 
 #[test]
 fn the_server_agrees_with_a_simple_model() {
+    let mut astray = 0;
     for seed in 1..=60 {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
         let mut world = World::new();
@@ -238,20 +371,17 @@ fn the_server_agrees_with_a_simple_model() {
             // One that was registered at some time, most often not long ago.
             let recent: Vec<_> = ids.iter().rev().take(12).copied().collect();
             let id = (!recent.is_empty()).then(|| recent[rng.below(recent.len())]);
-            match (rng.below(12), id) {
+            let device = rng.below(7) as Number;
+            let known = world.last_ids.contains_key(&device);
+            match (rng.below(13), id) {
                 (0 | 1, _) | (_, None) => {
-                    let endpoint = format!("device-{}", rng.below(7));
-                    world.register(endpoint, address, LIFETIMES[rng.below(3)]);
-                    ids.push(world.known.last().unwrap().id);
+                    world.register(device, address, LIFETIMES[rng.below(3)]);
                 }
-                (2 | 3, Some(id)) => world.update(id, address),
-                (4, Some(id)) => world.deregister(id, address),
-                (5, Some(id)) => {
-                    let removed = world.server.remove(&id, world.now).is_some();
-                    let count = world.known.len();
-                    world.known.retain(|known| known.id != id);
-                    assert_eq!(removed, world.known.len() < count);
-                }
+                (2 | 3, _) if known => world.update(device, address),
+                (4, _) if known => world.deregister(device, address),
+                (5, Some(id)) => world.remove(id),
+                // Not in all, so that the others show that nothing goes astray without it.
+                (12, Some(id)) if seed % 2 == 0 => world.late_update(id, address),
                 (6..=8, Some(id)) => world.send(id, seconds(1 + rng.below(200) as u64)),
                 (9, _) => {
                     let index = rng.below(world.requests.len().max(1));
@@ -262,14 +392,22 @@ fn the_server_agrees_with_a_simple_model() {
                 }
                 _ => world.pass(seconds(rng.below(60) as u64)),
             }
+            let last = world.known.last().map(|known| known.id);
+            if let Some(last) = last.filter(|last| !ids.contains(last)) {
+                ids.push(last);
+            }
             world.check();
             world.deliver(&mut rng);
             world.check();
         }
 
+        assert!(seed % 2 == 0 || world.astray == 0);
+        astray += world.astray;
+
         // Once all have gone, nothing is left to do.
-        for known in std::mem::take(&mut world.known) {
-            world.server.remove(&known.id, world.now);
+        let left: Vec<_> = world.registered().map(|known| known.id).collect();
+        for id in left {
+            world.remove(id);
         }
         world.check();
         assert!(world.requests.is_empty());
@@ -277,4 +415,6 @@ fn the_server_agrees_with_a_simple_model() {
             world.server.handle_timeout(at);
         }
     }
+    // The case that the docs have does happen here.
+    assert!(astray > 0);
 }

@@ -49,7 +49,10 @@ pub struct Config {
     ///
     /// [`max_body`](blockwise::Params::max_body) limits the answers of devices, and also what a
     /// client sends by itself. So each address, registered or not, can make the server hold
-    /// [`max_transfers`](blockwise::Params::max_transfers) bodies of that size.
+    /// [`max_transfers`](blockwise::Params::max_transfers) bodies of that size. Answers do not
+    /// count towards those: a registered device can make it hold one more for each request to it
+    /// that is under way, so up to [`max_requests`](Self::max_requests), which is 4 MiB by
+    /// default.
     pub transfers: blockwise::Params,
     /// How long after its lifetime a registration ends, for an Update that is late.
     pub grace: Duration,
@@ -74,8 +77,9 @@ pub struct Config {
 
 impl Default for Config {
     /// 10,000 registrations, 1,000 other addresses, 4096 bytes of objects, one body of 64 KiB
-    /// received in blocks from each address, 64 requests to a device, and 2 minutes for each. The grace is 93
-    /// seconds, which is how long the transmissions of an Update can take
+    /// received in blocks from each address besides answers, 64 requests to a device, and 2
+    /// minutes for each. The grace is 93 seconds, which is how long the transmissions of an
+    /// Update can take
     /// ([`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait)).
     fn default() -> Self {
         let transfers = blockwise::Params {
@@ -125,8 +129,11 @@ pub enum Event<A> {
 struct Peer {
     transfers: Transfers,
     /// The registrations that have this address. The last is the one that was made or updated
-    /// last, and the only one that requests are sent to.
+    /// last, and the only one that requests may be sent to: see [`Self::current`].
     registrations: Vec<RegistrationId>,
+    /// How many of them, from the first, were heard before a client whose registration ended
+    /// without a word from it. That client may still be here.
+    superseded: usize,
     /// When to forget the address. It is in [`Server::forgetting`] then. Only one with no
     /// registration is forgotten.
     forget_at: Option<Duration>,
@@ -134,6 +141,27 @@ struct Peer {
     timer: Option<Duration>,
     /// Whether it is in [`Server::ready`].
     ready: bool,
+}
+
+impl Peer {
+    /// The registration of the client that is at this address, as far as is known.
+    fn current(&self) -> Option<RegistrationId> {
+        self.registrations.get(self.superseded..)?.last().copied()
+    }
+
+    /// Takes a registration away. `left` is whether its client has said that it is not here any
+    /// more.
+    fn take(&mut self, id: &RegistrationId, left: bool) {
+        let Some(index) = self.registrations.iter().position(|other| other == id) else {
+            return;
+        };
+        self.registrations.remove(index);
+        if index < self.superseded {
+            self.superseded -= 1;
+        } else if !left {
+            self.superseded = index;
+        }
+    }
 }
 
 /// The Update that gave a registration its address.
@@ -165,7 +193,11 @@ struct Move<A> {
 ///
 /// A client that sends an Update from a new address, as happens behind a NAT, stays registered
 /// and has that address from then on. An Update that comes from an old address moves it back, as
-/// that is where it may be again. Only a late copy of the one that moved it does not.
+/// that is where it may be again. Only a late copy of the one that moved it does not. Nothing in
+/// CoAP tells an Update that the network delayed from one sent just now. So after a late one, and
+/// until the client's next Update, requests to it go to the old address, and those to a client
+/// that was at the other one before it go there again. If another device has that address by
+/// then, it gets them, and may act on them.
 ///
 /// # Requests to devices
 ///
@@ -178,6 +210,10 @@ struct Move<A> {
 /// Only the address that a request was sent to can answer it. When several registrations have the
 /// same address, a request to it could reach any of them. So only the last that sent a Register or
 /// an Update is sent requests, and those to the others end with [`RequestError::AddressTaken`].
+/// When it says that it left, with a De-register or an Update from elsewhere, the one before it is
+/// sent requests again. When its registration ends any other way, by [`remove`](Self::remove) or
+/// because it expires, it may still be there. Then the others are sent none until they send an
+/// Update or register again.
 pub struct Server<A, R, P = AllowAll> {
     config: Config,
     random: R,
@@ -249,17 +285,20 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     }
 
     /// The registration of the client that has this address. If several registered from it, it is
-    /// the last that sent a Register or an Update.
+    /// the last that sent a Register or an Update. There is none when the registration of that one
+    /// was removed or has expired, until another is heard: it may still be there.
     pub fn by_address(&self, address: &A) -> Option<&Registration<A>> {
-        self.registry
-            .get(self.peers.get(address)?.registrations.last()?)
+        self.registry.get(&self.peers.get(address)?.current()?)
     }
 
     /// Ends a registration, such as when the client is not allowed any more. No event says so,
     /// but the requests to it end with one each. The client is not told, and may register again:
     /// only [`Access`] keeps it out.
+    ///
+    /// Others that registered from its address before it are not sent requests until they are
+    /// heard again, as these could reach the client that was removed.
     pub fn remove(&mut self, id: &RegistrationId, now: Duration) -> Option<Registration<A>> {
-        self.end(id, now)
+        self.end(id, false, now)
     }
 
     /// Sends a request to a device. An [`Event::Answered`] with the ID that this returns says
@@ -389,6 +428,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let peer = Peer {
             transfers: Transfers::new(self.config.transfers, u32::from_ne_bytes(seed)),
             registrations: Vec::new(),
+            superseded: 0,
             forget_at: Some(forget_at),
             timer: None,
             ready: false,
@@ -432,7 +472,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             && let Some(event) = peer.transfers.poll_event()
         {
             // The only one that has sent requests from here.
-            let device = peer.registrations.last().copied();
+            let device = peer.current();
             let by_message = |id| self.requests.by_message(&device?, id);
             let (request, error) = match event {
                 blockwise::Event::Request(request) => {
@@ -491,8 +531,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     fn send_waiting(&mut self, address: &A) {
         let limit = self.config.transfers.exchange.nstart.max(1);
         while let Some(peer) = self.peers.get_mut(address)
-            && let Some(device) = peer.registrations.last()
-            && let Some(id) = self.requests.next_to_send(device, limit)
+            && let Some(device) = peer.current()
+            && let Some(id) = self.requests.next_to_send(&device, limit)
             && let Some(pending) = self.requests.get_mut(id)
             && let Stage::Waiting(packet) = &pending.stage
         {
@@ -606,7 +646,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             return Err(ResponseType::InternalServerError.into());
         }
 
-        let replaced = existing.and_then(|existing| self.end(&existing, now));
+        let replaced = existing.and_then(|existing| self.end(&existing, true, now));
         self.registry.insert(Registration {
             id,
             endpoint,
@@ -653,7 +693,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             let previous = registration.address.clone();
             // Those that wait are sent to the new address.
             self.finish_all(&id, true, &RequestError::Moved);
-            self.detach(&previous, &id, now);
+            self.detach(&previous, &id, true, now);
             let moved = Move {
                 from: previous,
                 message_id: request.header.message_id,
@@ -676,7 +716,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     /// Takes a De-register (LwM2M Core 1.1, section 6.2.3).
     fn deregister(&mut self, from: &A, id: &[u8], now: Duration) -> Result<Packet, Error> {
         let id = self.owned(from, id)?.id;
-        let registration = self.end(&id, now);
+        let registration = self.end(&id, true, now);
         self.events.extend(registration.map(Event::Deregistered));
         Ok(response(ResponseType::Deleted))
     }
@@ -740,16 +780,18 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
 
     fn expire(&mut self, now: Duration) {
         while let Some(id) = self.registry.expired(now) {
-            let registration = self.end(&id, now);
+            let registration = self.end(&id, false, now);
             self.events.extend(registration.map(Event::Expired));
         }
     }
 
-    fn end(&mut self, id: &RegistrationId, now: Duration) -> Option<Registration<A>> {
+    /// Ends a registration. `left` is whether its client has said that it is not at its address any
+    /// more, or registers again.
+    fn end(&mut self, id: &RegistrationId, left: bool, now: Duration) -> Option<Registration<A>> {
         self.finish_all(id, false, &RequestError::NotRegistered);
         self.moves.remove(id);
         let registration = self.registry.remove(id)?;
-        self.detach(&registration.address, id, now);
+        self.detach(&registration.address, id, left, now);
         Some(registration)
     }
 
@@ -759,9 +801,9 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let Some(peer) = self.peers.get_mut(address) else {
             return;
         };
-        let last = peer.registrations.last().copied();
+        let last = peer.current();
         if last != Some(id) {
-            peer.registrations.retain(|other| *other != id);
+            peer.take(&id, true);
             peer.registrations.push(id);
         }
         if let Some(at) = peer.forget_at.take() {
@@ -772,11 +814,12 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         }
     }
 
-    /// Notes that the client with this registration does not have this address any more.
-    fn detach(&mut self, address: &A, id: &RegistrationId, now: Duration) {
+    /// Notes that this registration does not have this address any more. `left` is whether its
+    /// client has said so.
+    fn detach(&mut self, address: &A, id: &RegistrationId, left: bool, now: Duration) {
         let forget_at = self.forget_at(now);
         if let Some(peer) = self.peers.get_mut(address) {
-            peer.registrations.retain(|other| other != id);
+            peer.take(id, left);
             if peer.registrations.is_empty() && peer.forget_at.is_none() {
                 peer.forget_at = Some(forget_at);
                 self.forgetting.insert((forget_at, address.clone()));
@@ -1532,7 +1575,7 @@ mod tests {
         let first = register(&mut server, HOME, "first", 60);
         let second = register(&mut server, HOME, "second", 60);
         let third = register(&mut server, HOME, "third", 60);
-        server.remove(&second, START).unwrap();
+        assert_eq!(code(&mut server, HOME, &deregister(&second), START), "2.02");
         assert_eq!(server.by_address(&HOME).unwrap().id, third);
         assert_eq!(code(&mut server, HOME, &deregister(&third), START), "2.02");
         assert_eq!(server.by_address(&HOME).unwrap().id, first);

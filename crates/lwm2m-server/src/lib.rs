@@ -19,5 +19,5 @@ pub use access::{Access, AllowAll, Refusal};
 pub use model::well_known_type;
 pub use pending::RequestId;
 pub use registry::{ParseRegistrationIdError, Registration, RegistrationId};
-pub use request::{Answer, Content, Request, RequestError};
+pub use request::{Answer, Content, Request, RequestError, Unreadable};
 pub use server::{Config, Event, Server};

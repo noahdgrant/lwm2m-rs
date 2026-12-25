@@ -85,7 +85,7 @@ pub struct Registration<A> {
     pub endpoint: String,
     /// Where the last Register or Update came from, which is where requests go. Another client may
     /// have the address since then: [`Server::by_address`](crate::Server::by_address) says who
-    /// has it now.
+    /// has it now, if that is known.
     pub address: A,
     /// The parameters, with the changes of each Update.
     pub parameters: Register,

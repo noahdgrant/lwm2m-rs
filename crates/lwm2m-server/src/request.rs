@@ -8,10 +8,10 @@ use lwm2m_core::{
         CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType,
         option_value::OptionValueU16,
     },
-    data::{DataFormat, EncodeError, Node, Value, ValueType},
+    data::{DataFormat, DecodeError, EncodeError, Node, Value, ValueType},
     discover::{self, Link},
     exchange::SendError,
-    links::AlternatePath,
+    links::{AlternatePath, ParseLinksError},
     path::Path,
     registration::ProtocolVersion,
 };
@@ -75,6 +75,10 @@ impl Request {
     /// [`with_format`](Self::with_format) does. In the SenML formats the nodes may also have what
     /// an object link in the answer links to (LwM2M Core 1.1, table 7.4.5.-4), so look at their
     /// paths.
+    ///
+    /// A client of LwM2M 1.0 may pick that version's own JSON format, 11543, which is not
+    /// supported: the Read then ends with [`Unreadable::Format`]. Every client of 1.0 has TLV
+    /// (LwM2M 1.0.2, section 6.4), so ask for that.
     pub fn read(path: Path) -> Self {
         Self::new(Operation::Read(path))
     }
@@ -418,7 +422,9 @@ pub enum RequestError {
     /// the device may have acted on it.
     NotRegistered,
     /// Another client has registered or sent an Update from the device's address since the
-    /// device did. A request would reach that one.
+    /// device did, and has not said that it left. A request could reach that one. It stays so
+    /// when the registration of that client is removed or expires, until the device is heard
+    /// again.
     AddressTaken,
     /// The device has another address since the request was sent. An answer from it would not
     /// count, and the device may have acted on the request.
@@ -452,9 +458,45 @@ pub enum RequestError {
         /// What the device says to a person, which is often nothing.
         diagnostic: String,
     },
-    /// The device's answer is not one to the request, or cannot be read, such as when it is in a
-    /// data format that is not supported or a value is not of its type. This is the response.
-    Unreadable(Packet),
+    /// The device's answer is not one to the request, or cannot be read. The device may have acted
+    /// on the request.
+    Unreadable {
+        /// The response.
+        packet: Packet,
+        /// What is wrong with it.
+        reason: Unreadable,
+    },
+}
+
+/// Why the answer of a device cannot be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Unreadable {
+    /// It is a success, but not one that this operation has.
+    Code,
+    /// It has the option with this number, which is critical and not understood (RFC 7252,
+    /// section 5.4.1).
+    Option(u16),
+    /// It is in the format with this number, which is not supported here. `None` when it does
+    /// not say which, and none was asked for.
+    Format(Option<u16>),
+    /// The values cannot be read, such as when one is not of its resource's type.
+    Data(DecodeError),
+    /// The links of a Discover cannot be read.
+    Links(ParseLinksError),
+}
+
+impl fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Code => f.write_str("its code is not one for the operation"),
+            Self::Option(number) => write!(f, "option {number} is not understood"),
+            Self::Format(Some(number)) => write!(f, "format {number} is not supported"),
+            Self::Format(None) => f.write_str("its format is not said"),
+            Self::Data(error) => error.fmt(f),
+            Self::Links(error) => error.fmt(f),
+        }
+    }
 }
 
 impl fmt::Display for RequestError {
@@ -479,7 +521,9 @@ impl fmt::Display for RequestError {
             Self::Refused { code, diagnostic } => {
                 write!(f, "the device refused with {code}: {diagnostic}")
             }
-            Self::Unreadable(_) => f.write_str("the answer of the device cannot be read"),
+            Self::Unreadable { reason, .. } => {
+                write!(f, "the answer of the device cannot be read: {reason}")
+            }
         }
     }
 }
@@ -513,13 +557,14 @@ impl Expected {
         }
         // One that is critical has an odd number, and none that is understood here is (RFC 7252,
         // section 5.4.1).
-        let understood = packet.options().all(|(number, _)| number % 2 == 0);
-        let content = understood
-            .then(|| self.content(&packet, root, value_type))
-            .flatten();
+        let unknown = packet.options().find(|(number, _)| *number % 2 == 1);
+        let content = match unknown {
+            Some((number, _)) => Err(Unreadable::Option(*number)),
+            None => self.content(&packet, root, value_type),
+        };
         match content {
-            Some(content) => Ok(Answer { content, packet }),
-            None => Err(RequestError::Unreadable(packet)),
+            Ok(content) => Ok(Answer { content, packet }),
+            Err(reason) => Err(RequestError::Unreadable { packet, reason }),
         }
     }
 
@@ -528,46 +573,48 @@ impl Expected {
         packet: &Packet,
         root: Option<&AlternatePath>,
         value_type: impl Fn(u16, u16) -> Option<ValueType>,
-    ) -> Option<Content> {
+    ) -> Result<Content, Unreadable> {
         let code = match self {
             Self::Nodes(..) | Self::Links => ResponseType::Content,
             Self::Created(_) => ResponseType::Created,
             Self::Nothing(code) => code,
         };
         if packet.header.code != MessageClass::Response(code) {
-            return None;
+            return Err(Unreadable::Code);
         }
         // The first, as it is not a critical option that must not be repeated.
         let format = match packet.get_first_option_as::<OptionValueU16>(CoapOption::ContentFormat) {
-            Some(number) => Some(number.ok()?.0),
+            Some(number) => Some(number.map_err(|_| Unreadable::Format(None))?.0),
             None => None,
         };
-        Some(match self {
+        Ok(match self {
             Self::Nodes(..) if packet.payload.is_empty() && format.is_none() => {
                 Content::Nodes(Vec::new())
             }
             Self::Nodes(path, asked) => {
-                let format = match format {
+                let known = match format {
                     Some(number) => DataFormat::from_content_format(number),
                     None => asked,
-                }?;
+                };
+                let format = known.ok_or(Unreadable::Format(format))?;
                 let base = match format {
                     // For what object links link to.
                     DataFormat::SenmlJson | DataFormat::SenmlCbor => Path::Root,
                     _ => path,
                 };
                 let nodes = format.decode(base, root, &packet.payload, value_type);
-                Content::Nodes(nodes.ok()?)
+                Content::Nodes(nodes.map_err(Unreadable::Data)?)
             }
             Self::Links => {
                 if format.is_some_and(|format| format != LINK_FORMAT) {
-                    return None;
+                    return Err(Unreadable::Format(format));
                 }
-                let text = core::str::from_utf8(&packet.payload).ok()?;
-                let mut links = discover::decode(root, text).ok()?;
+                let text = core::str::from_utf8(&packet.payload)
+                    .map_err(|_| Unreadable::Links(ParseLinksError::Format))?;
+                let mut links = discover::decode(root, text).map_err(Unreadable::Links)?;
                 if links.is_empty() && root.is_some() {
                     // Some devices leave out the alternate path.
-                    links = discover::decode(None, text).ok()?;
+                    links = discover::decode(None, text).map_err(Unreadable::Links)?;
                 }
                 Content::Links(links)
             }

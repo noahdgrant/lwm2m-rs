@@ -10,13 +10,14 @@ use std::{
 
 use lwm2m_core::{
     attributes::AttributeChanges,
+    coap::Packet,
     data::{Node, ValueType},
     discover::Link,
     path::Path,
 };
 use lwm2m_server::{
     Access, AllowAll, Answer, Config, Content, Event, Registration, RegistrationId, Request,
-    RequestError, RequestId,
+    RequestError, RequestId, Unreadable,
 };
 use tokio::{
     sync::{Notify, broadcast, mpsc, oneshot},
@@ -105,6 +106,12 @@ impl From<RequestError> for ServerError {
     fn from(error: RequestError) -> Self {
         Self::Request(error)
     }
+}
+
+/// The error for content of another operation, which the server does not give.
+fn not_asked_for(packet: Packet) -> ServerError {
+    let reason = Unreadable::Code;
+    RequestError::Unreadable { packet, reason }.into()
 }
 
 /// Waits for the answer to a request. When it is dropped before that, the driver is told to look
@@ -267,7 +274,7 @@ impl<A: Clone + Ord> Server<A> {
         let answer = self.send(device, Request::read(path)).await?;
         match answer.content {
             Content::Nodes(nodes) => Ok(nodes),
-            _ => Err(RequestError::Unreadable(answer.packet).into()),
+            _ => Err(not_asked_for(answer.packet)),
         }
     }
 
@@ -280,7 +287,7 @@ impl<A: Clone + Ord> Server<A> {
         let answer = self.send(device, Request::discover(path)).await?;
         match answer.content {
             Content::Links(links) => Ok(links),
-            _ => Err(RequestError::Unreadable(answer.packet).into()),
+            _ => Err(not_asked_for(answer.packet)),
         }
     }
 
