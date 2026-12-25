@@ -14,6 +14,8 @@ permissions:
 jobs:
   closes-unit:
     name: Closes a unit
+    # release-please's pull requests close no issue. A skipped job counts as passing.
+    if: ${{ !(github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'release-please--branches--')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

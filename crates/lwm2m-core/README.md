@@ -4,7 +4,11 @@ What a Lightweight M2M (LwM2M) client and server share: CoAP messages with their
 
 You need this crate by itself only to work with LwM2M payloads or to write a client or a server of your own. Otherwise start from [`lwm2m`](https://crates.io/crates/lwm2m).
 
+<!-- x-release-please-start-version -->
+
 The message layer may change in any release: `blockwise`, `exchange`, `coap`, `observe`, and what reads or writes a `Packet`. It is there for the crates of this repository, which take exactly the version of `lwm2m-core` they are released with. If you build on it, do the same: `lwm2m-core = "=0.1.0"`.
+
+<!-- x-release-please-end -->
 
 It is `no_std` with `alloc`, and does no I/O.
 

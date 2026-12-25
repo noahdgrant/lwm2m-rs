@@ -4,15 +4,19 @@ Runs a Lightweight M2M (LwM2M) client on a microcontroller with [Embassy](https:
 
 It registers with a server, answers its requests from the objects you give it, and registers again when the device has a new address.
 
+<!-- x-release-please-start-version -->
+
 ```toml
 [dependencies]
 embassy-futures = "0.1"
 embassy-net = "0.8"
 embassy-time = "0.5"
-lwm2m-client = "0.1"
-lwm2m-core = "0.1"
-lwm2m-embassy = "0.1"
+lwm2m-client = "0.1.0"
+lwm2m-core = "0.1.0"
+lwm2m-embassy = "0.1.0"
 ```
+
+<!-- x-release-please-end -->
 
 The versions of `embassy-net` and `embassy-time` have to be these: `Client::run` takes the network stack of `embassy-net` 0.8, which runs on the timers of `embassy-time` 0.5. `cargo add` gives a newer `embassy-net`, whose stack is another type.
 

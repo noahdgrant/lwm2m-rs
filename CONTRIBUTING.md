@@ -26,16 +26,13 @@ When it finds something it prints the command that does the same again, such as 
 
 Open an issue first: a pull request closes one, and its body ends with `Closes #<issue>`. Give the pull request a [Conventional Commits](https://www.conventionalcommits.org) title, `type(scope): subject`. It is squash-merged under that title.
 
-Add what matters to those who use the crates to the [changelog](CHANGELOG.md), and to the table in the [README](README.md#what-is-supported) when it is a feature.
+The title goes in the changelog when its type is `feat` or `fix`, so write it for those who use the crates. Mark a breaking change with `!`. Add a feature to the table in the [README](README.md#what-is-supported) too.
 
 ## Make a release
 
-All crates are released together, with one version. Only a person does this.
+[release-please](https://github.com/googleapis/release-please) keeps a pull request open with the next version and the changelog, from the titles of the pull requests on `main`. Before 1.0, a breaking change raises the second number of the version, and all else the third.
 
-1. In a pull request, raise the version in `Cargo.toml`: that of the workspace, and the `=` ones that the crates have of each other. Then in `crates/lwm2m-core/README.md`, which `scripts/publish.sh --dry-run` checks, and in the `[dependencies]` of the other READMEs when `0.1` is no longer right. `cargo check` in the workspace and in `examples/stm32-nucleo` updates both `Cargo.lock`.
-2. In the same one, put the date in [CHANGELOG.md](CHANGELOG.md), as `## [0.1.0] - 2026-01-31`, and the link for the version below.
-3. When it is merged and CI has passed on `main`, run `scripts/publish.sh` there. An upload cannot be taken back. With more than 5 new crates it stops after the fifth, as crates.io takes one more every 10 minutes: wait as long as it says, and run it again from the same commit.
-4. Make the release on GitHub from that commit, with the tag `v` and the version.
+Merging that pull request tags the release and publishes all crates on crates.io, once CI has passed on that commit. An upload cannot be taken back, so only a person merges it. If publishing fails, run the failed job again: it leaves out what is on crates.io already.
 
 ## Rules
 

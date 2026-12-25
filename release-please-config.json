@@ -1,0 +1,91 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "always-update": true,
+  "bootstrap-sha": "4de221d9388840e6dabd7957a772ec39c2850a3d",
+  "bump-minor-pre-major": true,
+  "bump-patch-for-minor-pre-major": true,
+  "include-component-in-tag": false,
+  "packages": {
+    ".": {
+      "release-type": "simple",
+      "initial-version": "0.1.0",
+      "extra-files": [
+        {
+          "type": "generic",
+          "path": "Cargo.toml"
+        },
+        {
+          "type": "generic",
+          "path": "README.md"
+        },
+        {
+          "type": "generic",
+          "path": "crates/lwm2m-core/README.md"
+        },
+        {
+          "type": "generic",
+          "path": "crates/lwm2m-embassy/README.md"
+        },
+        {
+          "type": "generic",
+          "path": "crates/lwm2m-tokio/README.md"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='lwm2m')].version"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='lwm2m-client')].version"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='lwm2m-core')].version"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='lwm2m-embassy')].version"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='lwm2m-fuzz')].version"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='lwm2m-interop')].version"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='lwm2m-server')].version"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='lwm2m-tokio')].version"
+        },
+        {
+          "type": "toml",
+          "path": "examples/stm32-nucleo/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='lwm2m-client')].version"
+        },
+        {
+          "type": "toml",
+          "path": "examples/stm32-nucleo/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='lwm2m-core')].version"
+        },
+        {
+          "type": "toml",
+          "path": "examples/stm32-nucleo/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='lwm2m-embassy')].version"
+        }
+      ]
+    }
+  }
+}

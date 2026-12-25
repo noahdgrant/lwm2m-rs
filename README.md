@@ -8,11 +8,15 @@ It is new. The API can change until 1.0.
 
 ## Start
 
+<!-- x-release-please-start-version -->
+
 ```toml
 [dependencies]
-lwm2m = "0.1"
+lwm2m = "0.1.0"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 ```
+
+<!-- x-release-please-end -->
 
 ### A server
 
@@ -252,13 +256,19 @@ It has not been run on a microcontroller. The protocol crates, `lwm2m-embassy` a
 | [`lwm2m-embassy`](https://docs.rs/lwm2m-embassy) | Sockets and timers for the client on a microcontroller, on Embassy | Yes |
 | [`lwm2m-tokio`](https://docs.rs/lwm2m-tokio) | Sockets, DTLS and timers for both, on Tokio | No |
 
+All crates are released together with one version, and take exactly that version of each other. They follow [Semantic Versioning](https://semver.org), except for the message layer of `lwm2m-core`, which [its documentation](https://docs.rs/lwm2m-core) names.
+
 Only `lwm2m-tokio` and `lwm2m-embassy` do I/O. The others are state machines: they take the bytes received and the time, and give back the bytes to send.
 
 `lwm2m` has a feature for each of the others, `client`, `server`, `tokio` and `embassy`, and `dtls`. All but `embassy` are on by default. For a device without an operating system, with `client` in place of `embassy` when it does not run Embassy:
 
+<!-- x-release-please-start-version -->
+
 ```toml
-lwm2m = { version = "0.1", default-features = false, features = ["embassy"] }
+lwm2m = { version = "0.1.0", default-features = false, features = ["embassy"] }
 ```
+
+<!-- x-release-please-end -->
 
 The oldest supported Rust is 1.89.
 
