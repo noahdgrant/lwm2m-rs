@@ -2,7 +2,7 @@
 
 The changes that matter to those who use the crates, in the format of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). All crates are released together with the same version, take exactly that version of each other, and follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html), except for the message layer of `lwm2m-core`, which [its documentation](https://docs.rs/lwm2m-core) names.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-25
 
 The first release.
 
