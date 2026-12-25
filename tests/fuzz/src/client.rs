@@ -14,7 +14,7 @@ use lwm2m_core::{
     discover,
     links::AlternatePath,
     path::Path,
-    registration::Register,
+    registration::{ProtocolVersion, Register},
 };
 use lwm2m_server::well_known_type;
 
@@ -276,6 +276,9 @@ fn run(case: &mut Case) {
     config.max_attributes = rng.below(6);
     config.max_waiting = rng.below(5);
     let mut parameters = Register::new("device", 300);
+    if rng.percent(30) {
+        parameters.version = ProtocolVersion::V1_0;
+    }
     parameters.apply(&update(rng));
     let mut servers = Server::default();
     for instance in 0..2 {

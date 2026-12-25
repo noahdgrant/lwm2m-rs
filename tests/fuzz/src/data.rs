@@ -20,12 +20,14 @@ pub const TARGET: Target = Target {
         "wrote Text",
         "wrote Opaque",
         "wrote Cbor",
+        "wrote Json",
         "wrote SenmlJson",
         "wrote SenmlCbor",
         "wrote Tlv",
         "read again Text",
         "read again Opaque",
         "read again Cbor",
+        "read again Json",
         "read again SenmlJson",
         "read again SenmlCbor",
         "read again Tlv",
@@ -48,6 +50,8 @@ const WORDS: &[&str] = &[
     r#""vd":"_-8","#,
     r#""vlo":"3:0","#,
     r#""vb":true,"#,
+    r#"{"e":[{"n":"1","sv":"a"},"#,
+    r#""ov":"3:0","#,
     r#""x_":0,"#,
     "[[[[[[[[",
     "e999",
@@ -146,8 +150,14 @@ fn there_and_back(
     nodes: &[Node],
     types: impl Fn(u16, u16) -> Option<ValueType> + Copy,
 ) -> Option<Vec<u8>> {
-    // Text with no type is read as the bytes it has, while bytes are written as Base64.
-    if format == DataFormat::Text && !is_known(nodes, types) {
+    // Bytes are written as Base64, which without a type is read as the text it is.
+    let is_opaque = |node: &Node| matches!(node.value, Value::Opaque(_));
+    let becomes_text = match format {
+        DataFormat::Text => true,
+        DataFormat::Json => nodes.iter().any(is_opaque),
+        _ => false,
+    };
+    if becomes_text && !is_known(nodes, types) {
         return None;
     }
     let written = format.encode(base, root, nodes);
@@ -205,12 +215,14 @@ fn can_hold(format: DataFormat, base: Path, nodes: &[Node]) -> bool {
     let timeless = nodes.iter().all(|node| node.time.is_none());
     match format {
         DataFormat::Tlv => base != Path::Root && timeless,
-        DataFormat::SenmlJson | DataFormat::SenmlCbor => nodes.iter().all(|node| {
-            // What is empty is left out, with its time.
-            (node.time.is_none_or(f64::is_finite) || node.value == Value::Empty)
-                && (node.path == base || !matches!(node.path, Path::Instance(..)))
-                && (finite(node) || format == DataFormat::SenmlCbor)
-        }),
+        DataFormat::Json | DataFormat::SenmlJson | DataFormat::SenmlCbor => {
+            nodes.iter().all(|node| {
+                // What is empty is left out, with its time.
+                (node.time.is_none_or(f64::is_finite) || node.value == Value::Empty)
+                    && (node.path == base || !matches!(node.path, Path::Instance(..)))
+                    && (finite(node) || format == DataFormat::SenmlCbor)
+            })
+        }
         _ => match nodes {
             [node] => {
                 node.path == base

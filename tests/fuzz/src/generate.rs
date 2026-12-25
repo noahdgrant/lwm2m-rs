@@ -9,10 +9,11 @@ use lwm2m_core::{
 
 use crate::rng::Rng;
 
-pub const FORMATS: [DataFormat; 6] = [
+pub const FORMATS: [DataFormat; 7] = [
     DataFormat::Text,
     DataFormat::Opaque,
     DataFormat::Cbor,
+    DataFormat::Json,
     DataFormat::SenmlJson,
     DataFormat::SenmlCbor,
     DataFormat::Tlv,
