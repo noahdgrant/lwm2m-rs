@@ -347,12 +347,19 @@ impl Sim {
                 }
                 let given = response.payload.clone();
                 if self.ends[end].respond(&request, response).is_ok()
-                    && let Some(open) = self.open.get_mut(request.get_token())
+                    && let Some(open) = self.open.get_mut(&self.asked_with(end, &request))
                 {
                     open.responses.push(given);
                 }
             }
         }
+    }
+
+    /// The token that a request which came to an end was given to the other with. A FETCH that is
+    /// sent again from the start has another.
+    fn asked_with(&self, end: usize, request: &Packet) -> Vec<u8> {
+        let sent = request.get_token();
+        self.ends[1 - end].token_of(sent).unwrap_or(sent).to_vec()
     }
 
     /// Answers a request for what is observed, if it is one.
@@ -479,7 +486,8 @@ impl Sim {
                     request.payload.len()
                         <= self.params[end].max_request_body.max(Packet::MAX_SIZE)
                 );
-                if let Some(open) = self.open.get(request.get_token()).filter(|_| honest) {
+                let token = self.asked_with(end, &request);
+                if let Some(open) = self.open.get(&token).filter(|_| honest) {
                     assert!(open.request == request.payload, "another request arrived");
                 }
                 if let Some(received) = self.received.as_mut().filter(|_| honest) {
