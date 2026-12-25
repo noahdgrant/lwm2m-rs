@@ -2,4 +2,5 @@
 //! them.
 #![cfg(target_os = "linux")]
 
+mod bootstrap;
 mod registration;
