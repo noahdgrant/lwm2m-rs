@@ -1205,3 +1205,130 @@ fn a_closure_that_asks_does_not_use_the_answers() {
     let next = provider.answered(&HOME, &request, &Answers::default());
     assert!(next == Ok(Configuration::new()));
 }
+
+/// Has the server start with a client at home, and gives its first request.
+fn start(server: &mut TestServer, peer: &mut Peer, name: &str) -> Packet {
+    let request = BootstrapRequest::new(name);
+    server.start(peer.address, &request, START).unwrap();
+    let events = peer.exchange(server, START);
+    let requests = events.into_iter().filter_map(|event| match event {
+        Received::Request(request) => Some(request),
+        _ => None,
+    });
+    let [request] = <[Packet; 1]>::try_from(requests.collect::<Vec<_>>()).unwrap();
+    request
+}
+
+#[test]
+fn the_server_starts_with_a_client_that_did_not_ask() {
+    let mut server = server();
+    let mut peer = Peer::new(HOME);
+    let mut asked = start(&mut server, &mut peer, "asked");
+    assert_eq!(events(&mut server), [started("asked")]);
+    assert_eq!(server.sessions(), 1);
+    assert_eq!(shown(&asked), "Get /");
+    // It is asked and answers as after a request of its own.
+    let links = content(40, b"</>;lwm2m=1.0,</0/0>");
+    asked = peer.reply(&mut server, &asked, links, START).unwrap();
+    for (path, code) in [
+        ("Get /1", ResponseType::NotFound),
+        ("Put /0/7", ResponseType::Changed),
+        ("Put /1/7", ResponseType::Changed),
+        ("Get /1", ResponseType::NotFound),
+        ("Get /1", ResponseType::NotFound),
+    ] {
+        assert_eq!(shown(&asked), path);
+        asked = peer.answer(&mut server, &asked, code, START).unwrap();
+    }
+    assert_eq!(shown(&asked), "Post /bs");
+    peer.answer(&mut server, &asked, ResponseType::Changed, START);
+    assert_eq!(events(&mut server), [finished("asked")]);
+    assert_eq!(server.provider.heard.len(), 2);
+}
+
+#[test]
+fn what_the_server_does_not_start_sends_nothing_and_leaves_nothing() {
+    let mut server = server_with(Config {
+        max_sessions: 1,
+        ..Config::default()
+    });
+    let path = Path::Resource(1, 0, 0);
+    let error = StartError::Configuration {
+        step: Step::Delete(path),
+        error: RequestError::Path(path),
+    };
+    let forbidden = StartError::Refused(Refusal::Forbidden);
+    let unknown = StartError::Refused(Refusal::UnknownEndpoint);
+    for (name, error) in [("bad", error), ("banned", forbidden), ("stranger", unknown)] {
+        let request = BootstrapRequest::new(name);
+        assert_eq!(server.start(HOME, &request, START), Err(error));
+        assert!(server.peers.is_empty());
+    }
+
+    let mut peer = Peer::new(HOME);
+    let asked = start(&mut server, &mut peer, "dev");
+    events(&mut server);
+    for (address, name, error) in [
+        (HOME, "dev", StartError::UnderWay),
+        (2, "dev", StartError::UnderWay),
+        (HOME, "nothing", StartError::UnderWay),
+        (2, "nothing", StartError::TooManySessions),
+    ] {
+        let request = BootstrapRequest::new(name);
+        assert_eq!(server.start(address, &request, START), Err(error));
+    }
+    assert_eq!(server.poll_transmit(START), None);
+    assert_eq!(events(&mut server), []);
+    // What is under way goes on.
+    let next = peer.answer(&mut server, &asked, ResponseType::Deleted, START);
+    assert_eq!(shown(&next.unwrap()), "Delete /1");
+}
+
+#[test]
+fn an_address_that_does_not_answer_costs_a_few_datagrams_and_is_forgotten() {
+    let mut server = server();
+    let request = BootstrapRequest::new("dev");
+    server.start(HOME, &request, START).unwrap();
+    let (mut now, mut sent, mut failed) = (START, 0, None);
+    loop {
+        while server.poll_transmit(now).is_some() {
+            sent += 1;
+        }
+        if failed.is_none() && server.sessions() == 0 {
+            failed = Some(now);
+        }
+        let Some(at) = server.poll_timeout() else {
+            break;
+        };
+        now = at;
+        server.handle_timeout(now);
+    }
+    let exchange = Params::default().exchange;
+    assert_eq!(sent, 1 + exchange.max_retransmit);
+    assert!(failed.unwrap() <= START + exchange.max_transmit_wait());
+    let ended = Event::Failed {
+        address: HOME,
+        endpoint: String::from("dev"),
+        step: Step::Delete(SECURITY),
+        error: RequestError::TimedOut,
+    };
+    assert_eq!(events(&mut server), [started("dev"), ended]);
+    assert!(server.peers.is_empty() && server.timers.is_empty());
+}
+
+#[test]
+fn a_client_that_asks_while_the_server_has_started_gets_the_whole_from_the_beginning() {
+    let mut server = server();
+    let mut peer = Peer::new(HOME);
+    let asked = start(&mut server, &mut peer, "dev");
+    peer.answer(&mut server, &asked, ResponseType::Deleted, START);
+    events(&mut server);
+    let (code, asked) = peer.bootstrap(&mut server, &["ep=dev"], START);
+    assert_eq!(code, "2.04");
+    assert_eq!(shown(&asked.unwrap()), "Delete /0");
+    let abandoned = Event::Abandoned {
+        address: HOME,
+        endpoint: String::from("dev"),
+    };
+    assert_eq!(events(&mut server), [abandoned, started("dev")]);
+}

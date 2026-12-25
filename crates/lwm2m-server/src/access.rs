@@ -42,6 +42,10 @@ pub trait Access<A> {
 }
 
 /// Why a Register or a Bootstrap-Request is refused (LwM2M Transport 1.1, section 6.7).
+///
+/// The answers named here are those to these two. When a bootstrap is refused later
+/// ([`Provider::answered`](crate::bootstrap::Provider::answered)), or was started by the server, there
+/// is nothing to answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Refusal {
