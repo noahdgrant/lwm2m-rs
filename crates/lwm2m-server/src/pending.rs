@@ -33,6 +33,8 @@ pub(crate) enum Stage {
         message_id: u16,
         /// Whether the device has it, and only its answer is still to come.
         acknowledged: bool,
+        /// When a message with its token was last sent, once one was.
+        last_sent: Option<Duration>,
     },
 }
 
@@ -124,6 +126,29 @@ impl Requests {
         }
         if !ids.is_empty() {
             self.by_device.insert(to, ids);
+        }
+    }
+
+    /// Notes that a datagram went to a device, which may be one of the transmissions of a request.
+    pub fn note_sent(&mut self, device: &RegistrationId, datagram: &[u8], now: Duration) {
+        let Some((&[first, code, ..], rest)) = datagram.split_first_chunk::<4>() else {
+            return;
+        };
+        // RFC 7252, section 3.
+        let token = rest.get(..usize::from(first & 0xF)).unwrap_or_default();
+        if (1..32).contains(&code)
+            && let Some(id) = self.by_token(device, token)
+            && let Some(pending) = self.all.get_mut(&id)
+            && let Stage::Sent { last_sent, .. } = &mut pending.stage
+        {
+            *last_sent = Some(now);
+        }
+    }
+
+    pub fn last_sent(&self, id: RequestId) -> Option<Duration> {
+        match self.all.get(&id)?.stage {
+            Stage::Sent { last_sent, .. } => last_sent,
+            Stage::Waiting(_) => None,
         }
     }
 

@@ -159,6 +159,7 @@ cargo run -p lwm2m-tokio --example bootstrap_client coaps://localhost:5784 my-de
 | LwM2M 1.0 and 1.1 | Yes | Yes |
 | Register, Update, Deregister | Yes | Yes |
 | Read, Write, Execute, Create, Delete, Discover, Write-Attributes | Yes | Yes |
+| Queue Mode | No | Yes |
 | Observe and Notify | No | Yes |
 | Send | No | Yes |
 | Bootstrap, over UDP and DTLS | Yes | Yes |
@@ -174,7 +175,7 @@ The client comes with the Security, Server and Device objects. You write the oth
 
 - LwM2M 1.2. A client that registers as 1.2 is refused.
 - Composite operations.
-- Queue Mode. The registration can say that a client uses it, but neither side acts on it.
+- Queue Mode in the client. Its registration can say that it uses it, but it does not act on it.
 - DTLS with raw public keys or certificates.
 - DTLS Connection ID. A client whose address changes, as behind a NAT, needs a new handshake.
 - The cipher suite TLS_PSK_WITH_AES_128_CBC_SHA256, which LwM2M 1.1 asks of a server. A client that has no other cannot connect.
@@ -184,7 +185,7 @@ DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), with the cryptography
 
 ## How it is tested
 
-- Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap. Observe and Send are tested from its client to our server.
+- Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap. Observe, Send and Queue Mode are tested from its client to our server.
 - With unit tests of the protocol crates. They read no clock, so each test sets the time itself, and does not wait.
 
 It has not been run on a microcontroller. The protocol crates are built for one, a Cortex-M4F, on each change.

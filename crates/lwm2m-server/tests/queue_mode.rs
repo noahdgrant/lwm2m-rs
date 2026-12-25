@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use common::{Address, Device, START, TestServer, content, events, seconds, server_with};
 use lwm2m_core::{
-    coap::{CoapOption, MessageType, Packet, RequestType},
+    blockwise::{Params, Transfers},
+    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType},
     observe::{self, Action},
     path::Path,
 };
@@ -42,6 +43,18 @@ fn asleep() -> (TestServer, Device, RegistrationId) {
     server.handle_timeout(NIGHT);
     assert_eq!(events(&mut server), [Event::FellAsleep(id)]);
     (server, device, id)
+}
+
+/// A Send of the battery level.
+fn data() -> Packet {
+    let mut data = Packet::new();
+    data.header.set_type(MessageType::Confirmable);
+    data.header.code = MessageClass::Request(RequestType::Post);
+    data.set_token(vec![9, 9, 9]);
+    data.add_option(CoapOption::UriPath, b"dp".to_vec());
+    data.add_option(CoapOption::ContentFormat, vec![110]);
+    data.payload = br#"[{"n":"/3/0/9","v":78}]"#.to_vec();
+    data
 }
 
 /// The device sends an Update. Gives the paths of the requests that the server sends it then, each
@@ -139,27 +152,124 @@ fn a_device_that_is_not_in_queue_mode_never_sleeps() {
 }
 
 #[test]
-fn each_message_of_the_device_keeps_it_awake() {
-    let (mut server, mut device, id) = registered();
-    // An answer.
-    let first = START + seconds(60);
-    server.send(&id, &Request::read(MODEL), first).unwrap();
-    assert_eq!(answer_all(&mut server, &mut device, first), ["3/0/1"]);
-    // An empty message, which a Reset answers.
-    let second = first + seconds(60);
-    server.receive(1, &[0x40, 0, 0, 9], second);
+fn what_answers_a_request_keeps_the_device_awake() {
+    let (mut server, _, id) = registered();
     let until = |server: &TestServer| server.by_id(&id).unwrap().awake_until;
-    assert_eq!(until(&server), Some(second + AWAKE));
-    // Not one of another, nor what is no message.
-    server.receive(2, &[0x40, 0, 0, 9], second + seconds(1));
-    server.receive(1, &[0xFF; 8], second + seconds(1));
-    server.receive(1, &[], second + seconds(1));
-    assert_eq!(until(&server), Some(second + AWAKE));
-
-    server.handle_timeout(second + AWAKE - seconds(1));
+    let mut now = START;
+    for kind in ["answer", "acknowledgement", "separate answer", "reset"] {
+        now += seconds(20);
+        let request = server.send(&id, &Request::read(MODEL), now).unwrap();
+        let (_, asked) = server.poll_transmit(now).unwrap();
+        let asked = Packet::from_bytes(&asked).unwrap();
+        let [high, low] = asked.header.message_id.to_be_bytes();
+        let mut answer = content(0, "80");
+        answer.set_token(asked.get_token().to_vec());
+        answer.header.message_id = asked.header.message_id;
+        answer.header.set_type(match kind {
+            "answer" => MessageType::Acknowledgement,
+            _ => MessageType::NonConfirmable,
+        });
+        let answer = match kind {
+            "acknowledgement" => vec![0x60, 0, high, low],
+            "reset" => vec![0x70, 0, high, low],
+            _ => answer.to_bytes().unwrap(),
+        };
+        now += seconds(1);
+        // Not one from another address.
+        server.receive(2, &answer, now);
+        assert_ne!(until(&server), Some(now + AWAKE), "{kind}");
+        server.receive(1, &answer, now);
+        assert_eq!(until(&server), Some(now + AWAKE), "{kind}");
+        server.cancel(request);
+        events(&mut server);
+    }
+    server.handle_timeout(now + AWAKE - seconds(1));
     assert!(!server.by_id(&id).unwrap().is_asleep());
-    server.handle_timeout(second + AWAKE);
+    server.handle_timeout(now + AWAKE);
     assert!(server.by_id(&id).unwrap().is_asleep());
+}
+
+/// A device at address 1 with its battery observed. Another registered there after it, and sleeps
+/// with a request waiting. Gives that one's registration, and first the other's with its request.
+fn succeeded() -> (TestServer, Device, RegistrationId, Packet, RegistrationId) {
+    let (mut server, device, before, _, observed) = observed();
+    let mut other = Device::new(1);
+    other.transfers = Transfers::new(Params::default(), 0x7000_0000);
+    let query = V1_1.replace("dev", "other");
+    let id = other.register(&mut server, &query, OBJECTS);
+    server.handle_timeout(NIGHT);
+    read(&mut server, &id, MODEL);
+    events(&mut server);
+    (server, device, before, observed, id)
+}
+
+#[test]
+fn what_is_of_another_at_the_address_does_not_wake_a_device() {
+    let (mut server, mut device, before, observed, id) = succeeded();
+    let mut now = MORNING;
+    let mut notification = content(0, "79");
+    observe::set_sequence(&mut notification, 2);
+    notification.set_token(observed.get_token().to_vec());
+    notification.header.set_type(MessageType::Confirmable);
+    device.transfers.send(notification).unwrap();
+    assert!(answer_all(&mut server, &mut device, now).is_empty());
+
+    let refused = "/rd?ep=new&lt=60&lwm2m=9.0".to_owned();
+    for (path, payload, code) in [
+        (refused, OBJECTS, "4.12"),
+        ("/rd?lt=60&lwm2m=1.1".to_owned(), OBJECTS, "4.00"),
+        (format!("/rd/{before}?lt=-1"), "", "4.00"),
+        ("/dp".to_owned(), "", "4.00"),
+        ("/3/0".to_owned(), "", "4.04"),
+    ] {
+        now += seconds(300);
+        let answer = device.ask(&mut server, RequestType::Post, &path, payload, now);
+        assert_eq!(answer.header.get_code(), code, "{path}");
+    }
+    // A ping, an acknowledgement of nothing, and what is no message.
+    for datagram in [&[0x40, 0, 0, 9][..], &[0x60, 0, 0, 9], &[0xFF; 8], &[]] {
+        server.receive(1, datagram, now);
+        assert!(answer_all(&mut server, &mut device, now).is_empty());
+    }
+    assert!(server.by_id(&id).unwrap().is_asleep());
+    assert!(!events(&mut server).contains(&Event::Awoke(id)));
+}
+
+#[test]
+fn a_late_copy_of_an_update_does_not_wake_another_at_the_address() {
+    let (mut server, mut device, _, _, id) = succeeded();
+    let moving = server.by_endpoint("dev").unwrap().id;
+    let mut packet = Packet::new();
+    packet.header.set_type(MessageType::Confirmable);
+    packet.header.code = MessageClass::Request(RequestType::Post);
+    packet.header.message_id = 0x3333;
+    for segment in ["rd".into(), moving.to_string()] {
+        packet.add_option(CoapOption::UriPath, segment.into_bytes());
+    }
+    let update = packet.to_bytes().unwrap();
+    // It was sent again from another address, and that one comes first.
+    server.receive(2, &update, MORNING);
+    assert_eq!(server.by_id(&moving).unwrap().address, 2);
+    server.receive(1, &update, MORNING + seconds(1));
+    assert_eq!(server.by_id(&moving).unwrap().address, 2);
+    assert!(answer_all(&mut server, &mut device, MORNING + seconds(1)).is_empty());
+    assert!(server.by_id(&id).unwrap().is_asleep());
+}
+
+#[test]
+fn a_notification_of_what_is_not_wanted_any_more_wakes_its_device() {
+    let (mut server, mut device, id, observation, request) = observed();
+    server.stop_observing(observation);
+    read(&mut server, &id, MODEL);
+    let mut notification = content(0, "79");
+    observe::set_sequence(&mut notification, 2);
+    notification.set_token(request.get_token().to_vec());
+    notification.header.set_type(MessageType::Confirmable);
+    device.transfers.send(notification).unwrap();
+    // First it is told to stop.
+    let paths = answer_all(&mut server, &mut device, MORNING);
+    assert_eq!(paths, ["3/0/9", "3/0/1"]);
+    assert_eq!(events(&mut server)[0], Event::Awoke(id));
 }
 
 #[test]
@@ -187,13 +297,7 @@ fn a_send_and_a_notification_wake_a_device() {
             notification.header.set_type(MessageType::Confirmable);
             device.transfers.send(notification).unwrap();
         } else {
-            let mut data = Packet::new();
-            data.header.set_type(MessageType::Confirmable);
-            data.header.code = lwm2m_core::coap::MessageClass::Request(RequestType::Post);
-            data.set_token(vec![9, 9, 9]);
-            data.add_option(CoapOption::UriPath, b"dp".to_vec());
-            data.add_option(CoapOption::ContentFormat, vec![110]);
-            data.payload = br#"[{"n":"/3/0/9","v":78}]"#.to_vec();
+            let data = data();
             device.transfers.send(data).unwrap();
         }
         assert_eq!(answer_all(&mut server, &mut device, now), ["3/0/1"]);
@@ -264,45 +368,65 @@ fn the_usual_time_counts_from_when_the_device_wakes() {
     assert_eq!(ended(&events(&mut server)), [timed_out]);
 }
 
-#[test]
-fn a_device_that_does_not_acknowledge_is_asleep() {
-    let (mut server, mut device, id) = registered();
+/// Has a device be asked for two things and not answer, and be heard at `heard`. Gives when the
+/// first was given up, and the paths asked for until then.
+fn unanswered(heard: Duration) -> (TestServer, Device, RegistrationId, Duration) {
+    let (mut server, device, id) = registered();
     let time = seconds(500);
-    let [first, second] = [MODEL, BATTERY].map(|path| {
+    let [first, _] = [MODEL, BATTERY].map(|path| {
         let request = Request::read(path).with_timeout(time);
         server.send(&id, &request, START).unwrap()
     });
-    // Not because of its awake time, which begins again just before.
-    let last = START + seconds(60);
     let mut now = START;
     let mut paths = Vec::new();
     loop {
+        let events = events(&mut server);
+        let is_heard = events
+            .iter()
+            .any(|event| matches!(event, Event::Sent { .. }));
+        assert_eq!(is_heard, now == heard);
+        let ended = ended(&events);
+        if !ended.is_empty() {
+            assert_eq!(ended, [(first, Some(RequestError::TimedOut))]);
+            break;
+        }
         while let Some((_, datagram)) = server.poll_transmit(now) {
             let packet = Packet::from_bytes(&datagram).unwrap();
             if packet.get_option(CoapOption::UriPath).is_some() {
                 paths.push(uri(&packet));
             }
         }
-        let ended = ended(&events(&mut server));
-        if !ended.is_empty() {
-            assert_eq!(ended, [(first, Some(RequestError::TimedOut))]);
-            break;
-        }
-        if now < last && server.poll_timeout().unwrap() >= last {
-            now = last;
-            server.receive(1, &[0x40, 0, 0, 9], now);
+        if now < heard && server.poll_timeout().unwrap() >= heard {
+            now = heard;
+            let data = data().to_bytes().unwrap();
+            server.receive(1, &data, now);
         } else {
             now = server.poll_timeout().unwrap();
             server.handle_timeout(now);
         }
     }
-    assert!(now < last + AWAKE);
-    assert!(server.by_id(&id).unwrap().is_asleep());
+    assert!(now < heard + AWAKE);
     assert_eq!(paths, ["3/0/1"; 5]);
+    (server, device, id, now)
+}
 
+#[test]
+fn a_device_that_does_not_acknowledge_is_asleep() {
+    // The last transmission is after 14 seconds or more.
+    let (mut server, mut device, id, now) = unanswered(START + seconds(10));
+    assert!(server.by_id(&id).unwrap().is_asleep());
     let later = now + seconds(100);
     assert_eq!(update(&mut server, &mut device, id, later), ["3/0/9"]);
-    assert_eq!(ended(&events(&mut server)), [(second, None)]);
+    assert_eq!(ended(&events(&mut server))[0].1, None);
+}
+
+#[test]
+fn a_device_that_was_heard_since_it_was_asked_is_awake() {
+    // The last transmission is within 45 seconds.
+    let (mut server, mut device, id, now) = unanswered(START + seconds(50));
+    let registration = server.by_id(&id).unwrap();
+    assert_eq!(registration.awake_until, Some(START + seconds(50) + AWAKE));
+    assert_eq!(answer_all(&mut server, &mut device, now), ["3/0/9"]);
 }
 
 #[test]
@@ -331,6 +455,24 @@ fn what_waits_goes_on_when_the_device_registers_again() {
     assert!(matches!(&events[1], Event::Registered { id, replaced: Some(_) } if *id == new));
     let ended = ended(&events);
     assert_eq!(ended, [(first, None), (second, None)]);
+}
+
+#[test]
+fn what_goes_on_with_a_new_registration_has_the_usual_time() {
+    let (mut server, mut device, old) = asleep();
+    let request = read(&mut server, &old, MODEL);
+    let objects = format!("/rd?{V1_1}");
+    device.send(RequestType::Post, &objects, OBJECTS);
+    let asked = device.asked(&mut server, MORNING);
+    // The device has it, and never answers.
+    device.transfers.acknowledge(&asked);
+    device.exchange(&mut server, MORNING);
+    events(&mut server);
+    server.handle_timeout(MORNING + seconds(119));
+    assert_eq!(ended(&events(&mut server)), []);
+    server.handle_timeout(MORNING + seconds(120));
+    let timed_out = (request, Some(RequestError::TimedOut));
+    assert_eq!(ended(&events(&mut server)), [timed_out]);
 }
 
 #[test]

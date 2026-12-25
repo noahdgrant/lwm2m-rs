@@ -87,8 +87,8 @@ pub struct Config {
     /// How many requests to one device may be under way or wait, also for it to wake. Past it, one
     /// more is [`RequestError::TooManyRequests`].
     pub max_requests: usize,
-    /// How long a device in Queue Mode is awake after each message that came from it. It has to be
-    /// at most what the devices do. [`Default`] has what is recommended to them:
+    /// How long a device in Queue Mode is awake after it was last [heard](Server#queue-mode). It has
+    /// to be at most what the devices do. [`Default`] has what is recommended to them:
     /// [`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait) (LwM2M Transport
     /// 1.1, section 6.5).
     pub awake_time: Duration,
@@ -166,8 +166,8 @@ pub enum Event<A> {
     /// A device in Queue Mode that slept was heard, and is sent the requests that waited. One that
     /// registers is awake too, and there is no such event for it.
     Awoke(RegistrationId),
-    /// A device in Queue Mode was not heard for [`Config::awake_time`], or did not acknowledge a
-    /// request. Requests to it wait from now on.
+    /// A device in Queue Mode was not heard for [`Config::awake_time`], or not since the last
+    /// transmission of a request that it did not acknowledge. Requests to it wait from now on.
     FellAsleep(RegistrationId),
     /// A request to a device has ended. Each that [`Server::send`] accepts ends once, unless
     /// [`Server::cancel`] is called for it.
@@ -323,9 +323,10 @@ struct Move<A> {
 /// # Queue Mode
 ///
 /// A device that registers in Queue Mode is not always there (LwM2M Transport 1.1, section 6.5).
-/// The server takes it to be awake for [`Config::awake_time`] after each message that comes from
-/// it: a Register, an Update, a Send, a notification or an answer. After that it sleeps, which
-/// [`Registration::is_asleep`] and [`Event::FellAsleep`] say.
+/// The server takes it to be awake for [`Config::awake_time`] after it was last heard: by a Register,
+/// an Update or a Send that is accepted, a notification of what is observed, or an answer or an
+/// acknowledgement to a request. After that it sleeps, which [`Registration::is_asleep`] and
+/// [`Event::FellAsleep`] say.
 ///
 /// Requests to a device that sleeps wait, as do the requests to observe it and those to stop. They
 /// are sent once it is heard, in the order they were made, and [`Event::Awoke`] says so. How long
@@ -345,7 +346,16 @@ struct Move<A> {
 /// to be heard again.
 ///
 /// Another client may get the address of a device that sleeps. The requests to it wait
-/// nevertheless, as it says where it is when it wakes.
+/// nevertheless, as it says where it is when it wakes. No other message from the address wakes it.
+/// But a Send does not say which registration it is of, so one of another client there that has not
+/// registered counts as the device's.
+///
+/// Over plain UDP anybody can send a datagram that seems to come from the device's address. One with
+/// a Send then wakes the device here while it sleeps. What waits is sent to its address, where it is
+/// lost if nobody answers: the first ends with [`RequestError::TimedOut`], and the others go on
+/// waiting. Whoever registers under the device's name, or knows the ID of its registration and sends
+/// an Update, is sent all that waits. DTLS prevents this, with an [`Access`] that goes by the
+/// identities it gives.
 pub struct Server<A, R, P = AllowAll> {
     config: Config,
     random: R,
@@ -574,15 +584,19 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         if !self.peers.contains_key(&from) {
             self.add_peer(from.clone(), now);
         }
+        let mut heard = None;
         if let Some(peer) = self.peers.get_mut(&from) {
             let objects = self.config.max_objects_size;
-            peer.transfers.receive_limited(datagram, now, |request| {
+            let answers = peer.transfers.receive_limited(datagram, now, |request| {
                 let path = request.get_first_option(CoapOption::UriPath);
                 match path.is_some_and(|segment| segment == REGISTER_PATH.as_bytes()) {
                     true => objects,
                     false => usize::MAX,
                 }
             });
+            // Before the message is handled, which can end the observation.
+            let current = peer.current();
+            heard = current.filter(|device| answers || self.is_notification_of(device, datagram));
         }
         self.handle_transfers(&from, now);
         // A late notification of a device whose address another has. The rest of it would be asked
@@ -593,14 +607,13 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         {
             self.move_observations(&device, &from, &from, &RequestError::AddressTaken);
         }
-        if is_message(datagram)
-            && let Some(Some(device)) = current
-        {
+        if let Some(device) = heard {
             self.heard(&device, now);
         }
     }
 
-    /// Notes that a message came from a device.
+    /// Notes that a message came which is of this registration, and not only from its address:
+    /// another client may be there.
     fn heard(&mut self, device: &RegistrationId, now: Duration) {
         let Some(registration) = self.registry.get(device) else {
             return;
@@ -684,6 +697,9 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             };
             peer.ready = false;
             if let Some(datagram) = peer.transfers.poll_transmit(now) {
+                if let Some(device) = peer.current() {
+                    self.requests.note_sent(&device, &datagram, now);
+                }
                 // Behind the others, so that none has to wait for all of another's.
                 self.schedule(&address);
                 return Some((address, datagram));
@@ -804,12 +820,15 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 _ => continue,
             };
             if let Some(request) = request {
+                let last_sent = self.requests.last_sent(request);
                 let is_gone = error == RequestError::TimedOut;
                 self.finish(request, Err(error));
                 if is_gone
                     && let Some(device) = device
                     && let Some(registration) = self.registry.get(&device)
-                    && registration.awake_until.is_some()
+                    && let Some(until) = registration.awake_until
+                    // One that was heard since is awake, though it missed this.
+                    && last_sent >= Some(until.saturating_sub(self.config.awake_time))
                 {
                     self.fall_asleep(&device);
                 }
@@ -820,14 +839,17 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
 
     /// The device whose observation this is a notification of, if it is one.
     fn notifying(&self, datagram: &[u8]) -> Option<RegistrationId> {
-        let (&[first, code, ..], rest) = datagram.split_first_chunk::<4>()?;
-        // A response that is confirmable or non-confirmable (RFC 7252, section 3).
-        if first >> 5 != 0b010 || !(64..192).contains(&code) {
-            return None;
-        }
-        let token = rest.get(..usize::from(first & 0xF))?;
-        let (_, observation) = self.observations.by_token(token)?;
+        let (_, observation) = self.observations.by_token(notification_token(datagram)?)?;
         Some(observation.device)
+    }
+
+    /// Whether it is a notification of this device, also of what it was not told yet to stop
+    /// observing.
+    fn is_notification_of(&self, device: &RegistrationId, datagram: &[u8]) -> bool {
+        let stopped = self.stopped.get(device).into_iter().flatten();
+        let mut stopped = stopped.map(|(token, _)| token.as_slice());
+        self.notifying(datagram) == Some(*device)
+            || notification_token(datagram).is_some_and(|of| stopped.any(|token| token == of))
     }
 
     /// Whether it is a notification that comes from another address than the device has. One that
@@ -950,7 +972,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             let Stage::Waiting(request) = &pending.stage else {
                 break;
             };
-            let (mut packet, expected) = match request.encode(registration) {
+            let (mut packet, _) = match request.encode(registration) {
                 Ok(encoded) => encoded,
                 Err(error) => {
                     self.finish(id, Err(error));
@@ -961,12 +983,12 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             if pending.observes {
                 observe::set_action(&mut packet, Action::Register);
             }
-            pending.expected = expected;
             match peer.transfers.send(packet) {
                 Ok(message_id) => {
                     pending.stage = Stage::Sent {
                         message_id,
                         acknowledged: false,
+                        last_sent: None,
                     };
                 }
                 // It is tried again when one of those that were sent ends.
@@ -1032,7 +1054,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 _ => Err(ResponseType::MethodNotAllowed.into()),
             },
             ([dp], method) if *dp == DATA_PATH.as_bytes() => match method {
-                MessageClass::Request(RequestType::Post) => self.receive_data(from, request),
+                MessageClass::Request(RequestType::Post) => self.receive_data(from, request, now),
                 _ => Err(ResponseType::MethodNotAllowed.into()),
             },
             ([rd, id], method) if *rd == REGISTER_PATH.as_bytes() => match method {
@@ -1169,7 +1191,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     }
 
     /// Takes a Send (LwM2M Core 1.1, section 6.4.6).
-    fn receive_data(&mut self, from: &A, request: &Packet) -> Result<Packet, Error> {
+    fn receive_data(&mut self, from: &A, request: &Packet, now: Duration) -> Result<Packet, Error> {
         // Nothing in the message says of which registration it is.
         let registration = self.by_address(from).map(|registration| registration.id);
         let registration = registration.and_then(|id| self.registry.get(&id));
@@ -1218,6 +1240,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         }
         let id = registration.id;
         self.events.push_back(Event::Sent { id, nodes });
+        self.heard(&id, now);
         Ok(response(ResponseType::Changed))
     }
 
@@ -1411,9 +1434,13 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     }
 }
 
-/// Whether it is a CoAP message (RFC 7252, section 3).
-fn is_message(datagram: &[u8]) -> bool {
-    matches!(datagram, [first, _, _, _, ..] if first >> 6 == 1)
+/// The token of a response that is confirmable or non-confirmable (RFC 7252, section 3).
+fn notification_token(datagram: &[u8]) -> Option<&[u8]> {
+    let (&[first, code, ..], rest) = datagram.split_first_chunk::<4>()?;
+    if first >> 5 != 0b010 || !(64..192).contains(&code) {
+        return None;
+    }
+    rest.get(..usize::from(first & 0xF))
 }
 
 /// What a request that is refused is answered.
@@ -2106,6 +2133,33 @@ mod tests {
         // The one it has may register again.
         register(&mut server, AWAY, "dev", 60);
         assert_eq!(server.registrations().len(), 1);
+    }
+
+    #[test]
+    fn what_a_sleeping_device_was_to_be_told_ends_with_its_registration() {
+        let mut server = server();
+        let mut request = register_request("dev", 86400);
+        request.add_option(CoapOption::UriQuery, b"Q".to_vec());
+        assert_eq!(code(&mut server, HOME, &request, START), "2.01");
+        let id = server.by_endpoint("dev").unwrap().id;
+        let battery = Path::Resource(3, 0, 9);
+        let observation = server.observe(&id, &battery.into(), START).unwrap();
+        let (_, asked) = server.poll_transmit(START).unwrap();
+        let asked = Packet::from_bytes(&asked).unwrap();
+        let mut answer = response(ResponseType::Content);
+        answer.header.set_type(MessageType::Acknowledgement);
+        answer.header.message_id = asked.header.message_id;
+        answer.set_token(asked.get_token().to_vec());
+        answer.add_option(CoapOption::ContentFormat, vec![]);
+        answer.payload = b"80".to_vec();
+        observe::set_sequence(&mut answer, 1);
+        server.receive(HOME, &answer.to_bytes().unwrap(), START);
+
+        server.handle_timeout(START + seconds(100));
+        server.stop_observing(observation);
+        assert_eq!(server.stopped.len(), 1);
+        server.remove(&id, START + seconds(100));
+        assert!(server.stopped.is_empty());
     }
 
     #[test]

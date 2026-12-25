@@ -95,6 +95,8 @@ struct Observed {
 /// What a device notifies of, until it is told not to.
 struct Notifying {
     device: Number,
+    /// The registration it was asked for.
+    registration: Option<RegistrationId>,
     token: Vec<u8>,
     path: String,
     /// The last large notification, with no block option.
@@ -145,6 +147,8 @@ struct World {
     lost: usize,
     /// The requests that were sent, to know those that are sent again.
     sent: BTreeSet<(Vec<u8>, u16)>,
+    /// When each device was last sent a request, or one again.
+    last_asked: BTreeMap<Number, Duration>,
     /// The messages that told a device to stop, by their token.
     cancels: BTreeMap<Vec<u8>, BTreeSet<u16>>,
     /// The most there were with one token.
@@ -175,6 +179,7 @@ impl World {
             put_together: 0,
             lost: 0,
             sent: BTreeSet::new(),
+            last_asked: BTreeMap::new(),
             cancels: BTreeMap::new(),
             most_cancels: 0,
             sequence: 0,
@@ -186,13 +191,49 @@ impl World {
         has_queue_mode(device).then_some(self.now + self.config.awake_time)
     }
 
-    /// Notes that a message came from an address.
-    fn heard(&mut self, address: Address) {
-        if let Some(id) = self.at(address).map(|known| known.id)
-            && let Some(index) = self.position(id)
-        {
-            self.known[index].awake_until = self.awake_until(self.known[index].device);
+    /// Notes that something came from a device. `surely` is whether the server has to know that it
+    /// did. Otherwise it may have forgotten what the message is about.
+    fn heard(&mut self, id: RegistrationId, surely: bool) {
+        if let Some(index) = self.position(id) {
+            let until = self.awake_until(self.known[index].device);
+            let registration = self.server.by_id(&id);
+            if surely || registration.is_some_and(|known| known.awake_until == until) {
+                self.known[index].awake_until = until;
+            }
         }
+    }
+
+    /// The registration at an address, if it is of the device that a request is for.
+    fn asked(&self, address: Address, request: &Packet) -> Option<RegistrationId> {
+        let known = self.at(address)?;
+        (known.device == meant(request)).then_some(known.id)
+    }
+
+    /// Someone who does not register sends something from an address, which says nothing of the
+    /// device that is known there.
+    fn intrude(&mut self, from: Address, what: usize, id: Option<RegistrationId>) {
+        let of_another = id.map(|id| format!("/rd/{id}?lt=-1"));
+        let (method, path) = match (what, &of_another) {
+            (0, _) => (RequestType::Post, "/rd?ep=new&lt=60&lwm2m=9.0"),
+            (1, Some(path)) => (RequestType::Post, path.as_str()),
+            // A Send with nothing in it.
+            (2, _) => (RequestType::Post, "/dp"),
+            _ => (RequestType::Get, "/3/0"),
+        };
+        let registered = id.filter(|id| what == 1 && self.position(*id).is_none());
+        let (code, _) = self.ask(from, method, path);
+        assert!(code.starts_with("4."), "{code}");
+        if let Some(id) = registered {
+            // One whose registration has ended.
+            self.stranger(id, from);
+        }
+        // Nor does a ping, nor an acknowledgement of nothing.
+        self.message_id += 1;
+        let [high, low] = self.message_id.to_be_bytes();
+        self.server.receive(from, &[0x40, 0, high, low], self.now);
+        // The IDs of the server's requests are low here.
+        self.server.receive(from, &[0x60, 0, 0xFF, low], self.now);
+        self.check();
     }
 
     fn expires_at(&self, lifetime: u64) -> Option<Duration> {
@@ -474,13 +515,13 @@ impl World {
         let current = known.iter().rev().find(|known| known.address == from);
         let current = current.filter(|known| known.state == State::Registered);
         let current = current.map(|known| known.id);
-        // The server may ignore it, and then does not hear another that is there.
-        let is_ignored = address.is_some_and(|address| address != from);
-        let is_current = |known: &&Known| Some(known.id) == current;
-        let mut there = known.iter().filter(is_current);
-        if is_ignored && there.any(|known| has_queue_mode(known.device)) {
-            return;
-        }
+        // It tells that the device is awake only if it is of what is known to be there.
+        let own = notifying
+            .registration
+            .filter(|registration| Some(*registration) == current);
+        let is_observed = observed
+            .as_ref()
+            .is_some_and(|observed| is_last && observed.deadline.is_none());
         let wanted = observed.filter(|_| address == Some(from));
 
         self.message_id += 1;
@@ -545,7 +586,9 @@ impl World {
         let before = (self.notified, self.lost);
         self.server
             .receive(from, &packet.to_bytes().unwrap(), self.now);
-        self.heard(from);
+        if let Some(own) = own {
+            self.heard(own, is_observed);
+        }
         self.check();
         assert!(values.contains(&(self.notified - before.0)));
         assert_eq!(self.lost - before.1, lost);
@@ -554,9 +597,10 @@ impl World {
     /// What a device answers to a request for a block, with no ETag to say of what.
     fn block(&self, to: Address, request: &Packet) -> Packet {
         let path = path_of(request);
-        let device = self.places.get(&to);
-        let mut notifying = self.notifying.iter().rev();
-        let notifying = notifying.find(|known| Some(&known.device) == device && known.path == path);
+        // Two were asked for the same when one of them was misplaced. The other has nothing to say
+        // that its blocks are not of this notification.
+        let notifying = self.notifying.iter().rev().find(|known| known.path == path);
+        let notifying = notifying.filter(|known| self.places.get(&to) == Some(&known.device));
         let Some(whole) = notifying.and_then(|notifying| notifying.large.as_ref()) else {
             return response(ResponseType::NotFound);
         };
@@ -586,13 +630,10 @@ impl World {
     }
 
     /// Checks that a request the server sends does not reach another device.
-    fn check_receiver(&mut self, to: Address, request: &Packet) {
-        let path = request.get_option(CoapOption::UriPath).unwrap();
-        let object: u16 = str::from_utf8(path.front().unwrap())
-            .unwrap()
-            .parse()
-            .unwrap();
-        let meant = object - FIRST_OBJECT;
+    /// Gives whether it was not sent before.
+    fn check_receiver(&mut self, to: Address, request: &Packet) -> bool {
+        let meant = meant(request);
+        self.last_asked.insert(meant, self.now);
         let message = (request.get_token().to_vec(), request.header.message_id);
         let is_new = self.sent.insert(message);
         // The rest of what a device began to send is asked for in any case, and a request to stop
@@ -604,13 +645,14 @@ impl World {
             assert!(!known.is_some_and(Known::sleeps), "{meant} sleeps");
         }
         let Some(receiver) = self.places.get(&to).filter(|device| **device != meant) else {
-            return;
+            return is_new;
         };
         assert!(
             self.misplaced.contains(&meant) || self.misplaced.contains(receiver),
             "device {receiver} got a request for device {meant}"
         );
         self.astray += 1;
+        is_new
     }
 
     /// Has the devices answer some of what they are sent, sometimes wrongly.
@@ -620,7 +662,8 @@ impl World {
             if !matches!(packet.header.code, MessageClass::Request(_)) {
                 continue;
             }
-            self.check_receiver(to, &packet);
+            let is_new = self.check_receiver(to, &packet);
+            let asked = self.asked(to, &packet);
             let [high, low] = packet.header.message_id.to_be_bytes();
             let mut answer = content(110, "[]");
             if packet.get_option(CoapOption::Block2).is_some() {
@@ -641,6 +684,7 @@ impl World {
                         let device = *device;
                         self.notifying.push(Notifying {
                             device,
+                            registration: asked,
                             token,
                             path,
                             large: None,
@@ -666,7 +710,9 @@ impl World {
                     answer.header.message_id = self.message_id;
                     self.server
                         .receive(to, &answer.to_bytes().unwrap(), self.now);
-                    self.heard(to);
+                    if let Some(asked) = asked {
+                        self.heard(asked, is_new);
+                    }
                     continue;
                 }
             }
@@ -680,7 +726,9 @@ impl World {
                 _ => continue,
             };
             self.server.receive(from, &answer, self.now);
-            self.heard(from);
+            if let Some(asked) = asked.filter(|_| from == to) {
+                self.heard(asked, is_new);
+            }
         }
     }
 
@@ -707,8 +755,13 @@ impl World {
                         let known = &mut self.known[index];
                         assert!(!known.is_asleep);
                         known.is_asleep = true;
-                        // Before its time only when it did not acknowledge something.
-                        assert!(known.awake_until.is_none() || timed_out.contains(&id));
+                        // Before its time only when it did not acknowledge something, and was not
+                        // heard since that was sent.
+                        if let Some(until) = known.awake_until {
+                            assert!(timed_out.contains(&id));
+                            let heard = until - self.config.awake_time;
+                            assert!(self.last_asked[&known.device] >= heard);
+                        }
                         known.awake_until = None;
                     }
                 }
@@ -819,6 +872,13 @@ fn large(path: &str, sequence: u32) -> Packet {
     packet
 }
 
+/// The device that a request is for.
+fn meant(request: &Packet) -> Number {
+    let path = path_of(request);
+    let object: Number = path.split('/').nth(1).unwrap().parse().unwrap();
+    object - FIRST_OBJECT
+}
+
 fn path_of(request: &Packet) -> String {
     let segments = request.get_option(CoapOption::UriPath).unwrap().iter();
     let segments = segments.map(|segment| str::from_utf8(segment).unwrap());
@@ -860,6 +920,7 @@ fn the_server_agrees_with_a_simple_model() {
                         world.server.cancel(id);
                     }
                 }
+                (10, id) => world.intrude(address, rng.below(4), id),
                 (13 | 14, Some(id)) => world.observe(id, rng.below(3) as u16),
                 (15, _) => {
                     let index = rng.below(world.observations.len().max(1));
