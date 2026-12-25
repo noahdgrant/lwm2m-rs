@@ -4,7 +4,7 @@ use core::marker::PhantomData;
 
 use crate::object::{Contents, Error};
 
-/// What the client asks an object, once: who asks, and how to answer later.
+/// What the client asks an object: who asks, and how to answer later.
 ///
 /// `T` is what the answer is: [`Contents`] of a read, and nothing of the others.
 ///
@@ -64,11 +64,15 @@ use crate::object::{Contents, Error};
 /// # Ok::<(), lwm2m_client::RegistrationError>(())
 /// ```
 ///
-/// The object is asked once for each request, however long it takes. The client stops waiting
-/// after 93 seconds by default, when the server gets 5.03, and when the registration or the
-/// connection ends. The object is not told, and need not know: the ticket then answers nothing,
-/// and never another request. What the work changed stays, and is for the application to undo if
-/// it has to.
+/// The object is not asked again for what it answers later, however long that takes. But a request
+/// that takes several reads, such as a Read of an instance, is handled again after each later
+/// answer: the resources that were read at once are then read again. See
+/// [`Object::read`](crate::Object::read).
+///
+/// The client stops waiting after 93 seconds by default, when the server gets 5.03, and when the
+/// registration or the connection ends. The object is not told, and need not know: the ticket then
+/// answers nothing, and never another request. What the work changed stays, and is for the
+/// application to undo if it has to.
 #[derive(Debug)]
 pub struct Request<T = ()> {
     server: u16,

@@ -641,7 +641,9 @@ impl<R: Random> Client<R> {
         let instance = self.server_instance;
         let there = object.instances().contains(&instance) && object.has(instance, resource);
         match there.then(|| object.read(instance, resource, &mut Request::new(instance, None)))? {
+            // An object may give either (see `Contents`).
             Ok(Contents::Single(Value::Integer(number))) => number.try_into().ok(),
+            Ok(Contents::Single(Value::Unsigned(number))) => number.try_into().ok(),
             _ => None,
         }
     }

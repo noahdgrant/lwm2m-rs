@@ -1628,6 +1628,68 @@ fn the_server_changes_the_lifetime() {
 }
 
 #[test]
+fn the_numbers_of_a_server_object_may_be_unsigned() {
+    struct Unsigned {
+        lifetime: u64,
+    }
+    impl Object for Unsigned {
+        fn definition(&self) -> Definition<'_> {
+            const SERVER: Definition<'static> = Definition::new(
+                1,
+                &[
+                    Resource::read_write(1, ValueType::Integer).mandatory(),
+                    Resource::execute(4),
+                    Resource::read(5, ValueType::Integer),
+                ],
+            );
+            SERVER
+        }
+
+        fn read(
+            &mut self,
+            _instance: u16,
+            resource: u16,
+            _request: &mut Request<Contents>,
+        ) -> Result<Contents, Error> {
+            Ok(if resource == 1 { self.lifetime } else { 60 }.into())
+        }
+
+        fn execute(
+            &mut self,
+            _instance: u16,
+            _resource: u16,
+            _arguments: &Arguments,
+            _request: &mut Request,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    let mut objects = (Unsigned { lifetime: 600 },);
+    let parameters = Register::new("dev", 300);
+    let count = count as fn(&mut [u8]);
+    let mut client = Client::new(parameters, &mut objects, Config::default(), count).unwrap();
+    client.register(NOW);
+    let register = Packet::from_bytes(&client.poll_transmit(NOW).unwrap()).unwrap();
+    assert!(options(&register, CoapOption::UriQuery).contains(&"lt=600".into()));
+
+    let mut peer = Peer::new(objects);
+    peer.objects.0.lifetime = 900;
+    peer.client.objects_changed(&mut peer.objects, NOW);
+    let update = peer.sent().unwrap();
+    assert_eq!(options(&update, CoapOption::UriQuery), ["lt=900"]);
+    peer.accept(&update, ResponseType::Changed);
+    peer.events();
+
+    assert_eq!(peer.execute("/1/0/4", ""), "2.04");
+    let deregister = peer.sent().unwrap();
+    peer.accept(&deregister, ResponseType::Deleted);
+    let until = NOW + Duration::from_secs(60);
+    let executed = Event::Executed(path("/1/0/4"));
+    assert_eq!(peer.events(), [executed, Event::Disabled { until }]);
+}
+
+#[test]
 fn the_server_object_is_replaced_whole_or_not_at_all() {
     let mut peer = Peer::new(objects());
     assert_eq!(peer.put("/1/0/2", TEXT, "5"), "2.04");

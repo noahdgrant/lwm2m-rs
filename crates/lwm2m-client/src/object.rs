@@ -78,8 +78,12 @@ pub trait Object {
     /// When the server reads a whole instance or object, a resource that is
     /// [`Error::NotFound`] is left out. Any other error is the answer to the whole Read.
     ///
-    /// The client reads the lifetime of the Server object (1) for itself, and does not wait for
-    /// that.
+    /// One request may read a resource more than once: when another resource of the instance or
+    /// the object is answered [later](Error::Later), those that were not are read again. So a read
+    /// should not change what the resource holds, such as clear a counter.
+    ///
+    /// The client reads the lifetime and the Disable Timeout of the Server object (1) for itself,
+    /// and does not wait for them.
     fn read(
         &mut self,
         instance: u16,
@@ -172,9 +176,14 @@ pub trait Object {
     /// Make all of them or none: when one cannot be made, make no other, and return why (LwM2M
     /// Core 1.1, section 6.3.6).
     ///
-    /// No ID is in use, or is of a Create that waits for a later answer. The ID is 0 when the
-    /// object has at most one instance. All mandatory resources that can be written are in the
-    /// values. Those that can only be read are for the object to set.
+    /// No ID is one of [`instances`](Self::instances). The ID is 0 when the object has at most one
+    /// instance. All mandatory resources that can be written are in the values. Those that can
+    /// only be read are for the object to set.
+    ///
+    /// An object that makes instances [later](Error::Later) has to check that it is not making one
+    /// with the same ID already, and refuse then, such as with [`Error::Unavailable`]. The client
+    /// only keeps apart the Creates that wait in it: it does not know of those of another server's
+    /// client, nor of one that it has given up and the object is still at.
     ///
     /// The object has to limit how many instances it takes.
     fn create(

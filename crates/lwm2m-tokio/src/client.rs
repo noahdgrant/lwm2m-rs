@@ -91,6 +91,68 @@ type Deregistered = oneshot::Sender<Result<(), ClientError>>;
 /// with [`with_objects`](Self::with_objects), and answers what they have put off with
 /// [`answer`](Self::answer).
 ///
+/// The driver does nothing else while a method of an object runs, so none may block or take long.
+/// An object that needs time takes a ticket ([`lwm2m_client::Request::later`]) and has the work
+/// done elsewhere. No event says that it took one, so it sends the ticket to who does the work:
+///
+/// ```no_run
+/// use lwm2m_client::{
+///     Contents, Definition, Error, Object, Request, Resource, Ticket,
+///     objects::{Device, Server},
+/// };
+/// use lwm2m_core::{data::ValueType, registration::Register};
+/// use lwm2m_tokio::{Client, UdpConnector};
+/// use tokio::sync::mpsc;
+///
+/// const HUMIDITY: Definition<'static> =
+///     Definition::new(3304, &[Resource::read(5700, ValueType::Float).mandatory()]);
+///
+/// /// A sensor that takes a while to measure.
+/// struct Humidity {
+///     asked: mpsc::UnboundedSender<Ticket<Contents>>,
+/// }
+///
+/// impl Object for Humidity {
+///     fn definition(&self) -> Definition<'_> {
+///         HUMIDITY
+///     }
+///
+///     fn read(
+///         &mut self,
+///         _instance: u16,
+///         _resource: u16,
+///         request: &mut Request<Contents>,
+///     ) -> Result<Contents, Error> {
+///         let sent = self.asked.send(request.later()?);
+///         sent.map_err(|_| Error::Internal)?;
+///         Err(Error::Later)
+///     }
+/// }
+///
+/// # async fn measure() -> f64 { 40.0 }
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let (asked, mut tickets) = mpsc::unbounded_channel();
+/// let (client, driver) = Client::new(
+///     UdpConnector::new("leshan.example.com:5683")?,
+///     Register::new("my-device", 300),
+///     (Server::new(1, 300), Device::default(), Humidity { asked }),
+/// )?;
+/// tokio::spawn(driver.run());
+/// client.register().await?;
+/// while let Some(ticket) = tickets.recv().await {
+///     let percent = measure().await;
+///     client.answer(ticket, Ok(percent.into())).await?;
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Do not keep a handle in an object. The driver ends with the last handle, and it has the
+/// objects, so it would never end.
+///
+/// A driver has its objects to itself. A device with several servers has a driver for each, and
+/// objects that they share have to lock what they share, for a short time.
+///
 /// The methods with an answer from the driver wait until it runs: [`change`](Self::change),
 /// [`with_objects`](Self::with_objects), [`deregister`](Self::deregister) and
 /// [`is_registered`](Self::is_registered). Spawn it before you await one, or that never ends.
@@ -197,6 +259,10 @@ impl<O: Objects> Client<O> {
     ///
     /// The driver does nothing else until `action` returns, so it should not take long. A panic in
     /// it ends the driver.
+    ///
+    /// When this future is dropped, `action` may still run, and what it returns is lost. If that is
+    /// a [`Ticket`] it took out of an object, the server gets 5.03 in the end. Send a ticket over a
+    /// channel in place of that.
     pub async fn with_objects<T: Send + 'static>(
         &self,
         action: impl FnOnce(&mut O) -> T + Send + 'static,
