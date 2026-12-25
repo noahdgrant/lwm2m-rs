@@ -20,7 +20,7 @@ use lwm2m_core::{
 use crate::{ObservationId, Registration};
 
 /// The CoAP Content-Format number of CoRE Link Format.
-const LINK_FORMAT: u16 = 40;
+pub(crate) const LINK_FORMAT: u16 = 40;
 
 /// What a device is asked to do (LwM2M Core 1.1, section 6.3).
 ///

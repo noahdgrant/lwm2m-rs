@@ -23,12 +23,13 @@ use lwm2m_core::{
     registration::ParameterError,
 };
 
-pub use configuration::{Account, Configuration, Credentials};
+pub use configuration::{Account, Answers, Configuration, Credentials};
 
 use crate::{
-    AllowAll, Refusal, RequestError,
+    AllowAll, Answer, Content, Refusal, RequestError,
     request::{Expected, message},
     server::{TOKEN_LENGTH, check_options, response, take_due},
+    well_known_type,
 };
 
 /// Says which endpoint a client is, as [`Access`](crate::Access) does for a client that registers.
@@ -72,7 +73,46 @@ impl<A> Access<A> for AllowAll {
 
 /// Gives each client its configuration.
 ///
-/// A closure that takes the same is one.
+/// A closure that takes the same as [`configuration`](Self::configuration) is one. What the client
+/// has does not matter to it.
+///
+/// One that asks first, to give an account to a client that has none and leave the others as they
+/// are:
+///
+/// ```
+/// use lwm2m_core::{bootstrap::BootstrapRequest, path::Path};
+/// use lwm2m_server::{
+///     Refusal,
+///     bootstrap::{Account, Answers, Configuration, Credentials, Provider},
+/// };
+///
+/// struct Careful;
+///
+/// impl<A> Provider<A> for Careful {
+///     fn configuration(
+///         &mut self,
+///         _: &A,
+///         _: &BootstrapRequest,
+///     ) -> Result<Configuration, Refusal> {
+///         Ok(Configuration::new().discover(Path::Root))
+///     }
+///
+///     fn answered(&mut self, _: &A, _: &BootstrapRequest, answers: &Answers) -> Configuration {
+///         let links = &answers.links;
+///         if links.iter().any(|link| link.short_server_id == Some(1)) {
+///             return Configuration::new();
+///         }
+///         let mut account = Account::new(1, "coap://example.com", Credentials::None);
+///         // Where the client has nothing, also not the account of the bootstrap server.
+///         let is_free = |id: &u16| {
+///             let used = [Path::Instance(0, *id), Path::Instance(1, *id)];
+///             !links.iter().any(|link| used.contains(&link.path))
+///         };
+///         account.instance = (0..u16::MAX).find(is_free).unwrap_or_default();
+///         Configuration::new().server(&account)
+///     }
+/// }
+/// ```
 pub trait Provider<A> {
     /// The configuration for the client that sent this Bootstrap-Request, or why it gets none.
     ///
@@ -86,6 +126,25 @@ pub trait Provider<A> {
         from: &A,
         request: &BootstrapRequest,
     ) -> Result<Configuration, Refusal>;
+
+    /// What to go on with, once the client has done all of a configuration that asks something
+    /// ([`Configuration::discover`] and [`Configuration::read`]). When this one asks nothing, the
+    /// Bootstrap-Finish follows it. The default changes nothing more.
+    ///
+    /// `request` is the one that [`configuration`](Self::configuration) got. `answers` has all that
+    /// the client said in this bootstrap: of what was asked twice, the last answer. It says nothing
+    /// of an object or an instance that the client does not have.
+    ///
+    /// When this asks again it is called again, with no limit, so it has to come to an end.
+    fn answered(
+        &mut self,
+        from: &A,
+        request: &BootstrapRequest,
+        answers: &Answers,
+    ) -> Configuration {
+        let _ = (from, request, answers);
+        Configuration::new()
+    }
 }
 
 impl<A, F> Provider<A> for F
@@ -111,6 +170,13 @@ pub struct Config {
     /// How many clients can be configured at a time. Past it a Bootstrap-Request is answered
     /// 5.03. Each holds what is still to be sent of its configuration.
     pub max_sessions: usize,
+    /// How many links and values a client that is asked what it has may answer with, in all answers
+    /// of a bootstrap together. Past it the bootstrap fails. They are held until its end, and each
+    /// is of up to 128 bytes where a pointer has 64 bits, besides its text.
+    ///
+    /// The length of one answer is limited by
+    /// [`max_response_body`](blockwise::Params::max_response_body) in [`transfers`](Self::transfers).
+    pub max_values: usize,
     /// How many addresses of clients that are not being configured are remembered, at least 1.
     /// When there is one more, the oldest is forgotten. Each is forgotten anyway after
     /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime): it is only
@@ -121,8 +187,8 @@ pub struct Config {
 }
 
 impl Default for Config {
-    /// 1,000 clients at a time and 1,000 other addresses, 2 minutes for each request, and answers
-    /// and requests of at most 4 KiB, as clients send little.
+    /// 1,000 clients at a time and 1,000 other addresses, 2 minutes for each request, answers and
+    /// requests of at most 4 KiB, as clients send little, and 500 links and values of each client.
     fn default() -> Self {
         let mut transfers = blockwise::Params::default();
         transfers.max_response_body = 4096;
@@ -131,6 +197,7 @@ impl Default for Config {
         Self {
             transfers,
             max_sessions: 1_000,
+            max_values: 500,
             max_unregistered_addresses: 1_000,
             request_timeout: Duration::from_secs(120),
         }
@@ -141,6 +208,10 @@ impl Default for Config {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Step {
+    /// A Bootstrap-Discover of this.
+    Discover(Path),
+    /// A Bootstrap-Read of this.
+    Read(Path),
     /// A Bootstrap-Delete of this.
     Delete(Path),
     /// A Bootstrap-Write to this.
@@ -170,9 +241,9 @@ pub enum Event<A> {
         /// Its name.
         endpoint: String,
     },
-    /// The client did not take its configuration. No more is sent to it, and it asks again if it
-    /// wants to. There was no [`Started`](Self::Started) when the configuration cannot be sent at
-    /// all: the client was answered 5.00.
+    /// The client did not take its configuration, or did not say what it was asked. No more is sent
+    /// to it, and it asks again if it wants to. There was no [`Started`](Self::Started) when the
+    /// first configuration cannot be sent at all: the client was answered 5.00.
     #[non_exhaustive]
     Failed {
         /// Where the client is.
@@ -202,11 +273,44 @@ type Encoded = Result<Vec<(Step, Packet)>, (Step, RequestError)>;
 
 /// A client that is being configured.
 struct Session {
-    endpoint: String,
-    /// What is still to be sent, the next first.
-    steps: VecDeque<(Step, Packet)>,
+    course: Course,
     /// What was sent and is not answered.
     sent: Sent,
+}
+
+/// What a session goes on with.
+struct Course {
+    endpoint: String,
+    request: BootstrapRequest,
+    /// What is still to be sent, the next first. The Bootstrap-Finish is last, unless the provider
+    /// is to say what follows.
+    steps: VecDeque<(Step, Packet)>,
+    answers: Answers,
+}
+
+impl Course {
+    fn new(endpoint: String, request: BootstrapRequest, steps: Vec<(Step, Packet)>) -> Self {
+        let mut course = Self {
+            endpoint,
+            request,
+            steps: VecDeque::new(),
+            answers: Answers::default(),
+        };
+        course.go_on(steps);
+        course
+    }
+
+    /// Sets the requests of the next configuration.
+    fn go_on(&mut self, steps: Vec<(Step, Packet)>) {
+        let asks = |(step, _): &(Step, Packet)| matches!(step, Step::Discover(_) | Step::Read(_));
+        let is_last = !steps.iter().any(asks);
+        self.steps = steps.into();
+        if is_last {
+            let mut finish = message(RequestType::Post, None, Path::Root);
+            finish.add_option(CoapOption::UriPath, BOOTSTRAP_PATH.into());
+            self.steps.push_back((Step::Finish, finish));
+        }
+    }
 }
 
 struct Sent {
@@ -234,6 +338,10 @@ struct Peer {
 /// (LwM2M Core 1.1, section 6.1.3.3). The first that the client refuses ends it, but for a delete:
 /// a client answers 4.00 when there is nothing to delete, and does not say that this is why.
 ///
+/// The configuration can depend on what the client has, which the provider can have it asked first:
+/// see [`Provider::answered`]. An answer that cannot be read ends the bootstrap too, but 4.04 says
+/// that the client has no such thing.
+///
 /// An endpoint is configured once at a time. When it asks again, as after a restart, what was under
 /// way ends. When that was at another address, it ends only if the new configuration can be sent.
 ///
@@ -241,8 +349,7 @@ struct Peer {
 /// there: over a secure transport it has the client's identity, and something new with each session
 /// of that transport.
 ///
-/// It sends no Bootstrap-Read or Bootstrap-Discover, and does not start a bootstrap by itself: only
-/// a client does.
+/// It does not start a bootstrap by itself: only a client does.
 pub struct BootstrapServer<A, R, P, C = AllowAll> {
     config: Config,
     random: R,
@@ -483,14 +590,14 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         if let Some(session) = self.end(address) {
             self.events.push_back(Event::Abandoned {
                 address: address.clone(),
-                endpoint: session.endpoint,
+                endpoint: session.course.endpoint,
             });
         }
     }
 
     /// Takes a Bootstrap-Request (LwM2M Core 1.1, section 6.1.7.1).
     fn handle_bootstrap(&mut self, address: &A, packet: &Packet, now: Duration) {
-        let (endpoint, encoded) = match self.configuration(address, packet) {
+        let (endpoint, request, encoded) = match self.configuration(address, packet) {
             Ok(accepted) => accepted,
             Err(refused) => return self.respond(address, packet, refused),
         };
@@ -522,11 +629,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             address: address.clone(),
             endpoint: endpoint.clone(),
         });
-        let mut finish = message(RequestType::Post, None, Path::Root);
-        finish.add_option(CoapOption::UriPath, BOOTSTRAP_PATH.into());
-        let mut steps = VecDeque::from(steps);
-        steps.push_back((Step::Finish, finish));
-        self.send_next(address, endpoint, steps, now);
+        self.send_next(address, Course::new(endpoint, request, steps), now);
         if let Some(former) = elsewhere {
             // This address first: it could be forgotten to make room for the other.
             self.settle(address, now);
@@ -534,9 +637,13 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         }
     }
 
-    /// Which endpoint the client is and the requests that configure it, or the answer when it is
-    /// refused.
-    fn configuration(&mut self, address: &A, packet: &Packet) -> Result<(String, Encoded), Packet> {
+    /// Which endpoint the client is, what it asked with and the requests that configure it, or the
+    /// answer when it is refused.
+    fn configuration(
+        &mut self,
+        address: &A,
+        packet: &Packet,
+    ) -> Result<(String, BootstrapRequest, Encoded), Packet> {
         let mut request = BootstrapRequest::read(packet).map_err(|error| {
             let mut refused = response(match error {
                 ParameterError::UnsupportedFormat => ResponseType::UnsupportedContentFormat,
@@ -559,54 +666,60 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         request.endpoint = Some(endpoint.clone());
         let configuration = self.provider.configuration(address, &request);
         let configuration = configuration.map_err(refuse)?;
-        Ok((endpoint, configuration.encode(request.preferred_format)))
+        let encoded = configuration.encode(request.preferred_format);
+        Ok((endpoint, request, encoded))
     }
 
     fn handle_response(&mut self, address: &A, response: Packet, now: Duration) {
-        let Some(sent) = self.sent(address) else {
+        let max_values = self.config.max_values;
+        let peer = self.peers.get_mut(address);
+        let Some(session) = peer.and_then(|peer| peer.session.as_mut()) else {
             return;
         };
-        if sent.token != response.get_token() {
+        if session.sent.token != response.get_token() {
             return;
         }
-        let step = sent.step;
-        // Clients answer 4.00 when there is nothing to delete, the only code there is for a
-        // failure of it (LwM2M Transport 1.1, table 6.4.2.-1). What it leaves shows at the Bootstrap-Finish.
-        let is_missing = matches!(step, Step::Delete(_))
-            && [ResponseType::BadRequest, ResponseType::NotFound]
-                .map(MessageClass::Response)
-                .contains(&response.header.code);
-        let expected = Expected::Nothing(match step {
-            Step::Delete(_) => ResponseType::Deleted,
-            Step::Write(_) | Step::Finish => ResponseType::Changed,
-        });
-        // There are no values to read.
-        let options = DecodeOptions::default();
-        if !is_missing && let Err(error) = expected.read(response, options, |_, _| None) {
-            return self.fail(address, error);
+        let step = session.sent.step;
+        let answers = &mut session.course.answers;
+        answers.forget(step);
+        let options =
+            DecodeOptions::default().with_max_values(max_values.saturating_sub(answers.len()));
+        match read_answer(step, response, options) {
+            Ok(content) => answers.add(step, content),
+            Err(error) => return self.fail(address, error),
         }
-        let Some(session) = self.end(address) else {
+        let Some(Session { mut course, .. }) = self.end(address) else {
             return;
         };
         if step == Step::Finish {
             self.events.push_back(Event::Finished {
                 address: address.clone(),
-                endpoint: session.endpoint,
+                endpoint: course.endpoint,
             });
-        } else {
-            self.send_next(address, session.endpoint, session.steps, now);
+            return;
         }
+        if course.steps.is_empty() {
+            let request = &course.request;
+            let configuration = self.provider.answered(address, request, &course.answers);
+            match configuration.encode(request.preferred_format) {
+                Ok(steps) => course.go_on(steps),
+                Err((step, error)) => {
+                    self.events.push_back(Event::Failed {
+                        address: address.clone(),
+                        endpoint: course.endpoint,
+                        step,
+                        error,
+                    });
+                    return;
+                }
+            }
+        }
+        self.send_next(address, course, now);
     }
 
     /// Sends the next request of a session, which goes on with it.
-    fn send_next(
-        &mut self,
-        address: &A,
-        endpoint: String,
-        mut steps: VecDeque<(Step, Packet)>,
-        now: Duration,
-    ) {
-        let Some((step, mut packet)) = steps.pop_front() else {
+    fn send_next(&mut self, address: &A, mut course: Course, now: Duration) {
+        let Some((step, mut packet)) = course.steps.pop_front() else {
             return;
         };
         let Some(peer) = self.peers.get_mut(address) else {
@@ -624,16 +737,13 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
                     token: token.to_vec(),
                     expires,
                 };
-                self.sessions.insert(endpoint.clone(), address.clone());
-                peer.session = Some(Session {
-                    endpoint,
-                    steps,
-                    sent,
-                });
+                let endpoint = course.endpoint.clone();
+                self.sessions.insert(endpoint, address.clone());
+                peer.session = Some(Session { course, sent });
             }
             Err(error) => self.events.push_back(Event::Failed {
                 address: address.clone(),
-                endpoint,
+                endpoint: course.endpoint,
                 step,
                 error: RequestError::NotSent(error),
             }),
@@ -644,7 +754,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         if let Some(session) = self.end(address) {
             self.events.push_back(Event::Failed {
                 address: address.clone(),
-                endpoint: session.endpoint,
+                endpoint: session.course.endpoint,
                 step: session.sent.step,
                 error,
             });
@@ -656,7 +766,39 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         let peer = self.peers.get_mut(address)?;
         let session = peer.session.take()?;
         peer.transfers.forget(&session.sent.token);
-        self.sessions.remove(&session.endpoint);
+        self.sessions.remove(&session.course.endpoint);
         Some(session)
     }
+}
+
+/// Reads the answer to a step.
+fn read_answer(
+    step: Step,
+    mut response: Packet,
+    options: DecodeOptions<'_>,
+) -> Result<Content, RequestError> {
+    let is = |code| response.header.code == MessageClass::Response(code);
+    let (is_missing, expected) = match step {
+        Step::Discover(_) => (is(ResponseType::NotFound), Expected::Links),
+        Step::Read(path) => (is(ResponseType::NotFound), Expected::Nodes(path, None)),
+        // Clients answer 4.00 when there is nothing to delete, the only code there is for a
+        // failure of it (LwM2M Transport 1.1, table 6.4.2.-1). What it leaves shows at the
+        // Bootstrap-Finish.
+        Step::Delete(_) => (
+            is(ResponseType::BadRequest) || is(ResponseType::NotFound),
+            Expected::Nothing(ResponseType::Deleted),
+        ),
+        Step::Write(_) | Step::Finish => (false, Expected::Nothing(ResponseType::Changed)),
+    };
+    if is_missing {
+        return Ok(Content::Done);
+    }
+    // The examples of LwM2M 1.0.2, section 5.2.7.3, have the version with no link, which a server
+    // may accept (LwM2M Core 1.1, section 6.1.7.3).
+    if matches!(step, Step::Discover(_)) && response.payload.starts_with(b"lwm2m=") {
+        response.payload.splice(..0, *b"</>;");
+    }
+    // The objects that can be read are among these.
+    let Answer { content, .. } = expected.read(response, options, well_known_type)?;
+    Ok(content)
 }

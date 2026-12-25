@@ -1,4 +1,4 @@
-use alloc::format;
+use alloc::{format, vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use lwm2m_client::{
@@ -6,16 +6,19 @@ use lwm2m_client::{
     objects::{Device, Security, SecurityAccount, Server},
 };
 use lwm2m_core::{
-    blockwise::{Event as Received, Params},
-    data::{DataFormat, DecodeOptions, Node, ValueType},
+    blockwise::{Event as Received, Failure, Params},
+    coap::option_value::OptionValueU16,
+    data::{DataFormat, DecodeError, DecodeOptions, Node, ValueType},
+    discover::Link,
+    links::{ParseLinksError, Version},
     registration::ProtocolVersion,
     status::StatusCode,
 };
 
 use super::*;
+use crate::{Unreadable, request::set_number};
 
 type Address = u16;
-type Provide = fn(&Address, &BootstrapRequest) -> Result<Configuration, Refusal>;
 type Name = fn(&Address, &BootstrapRequest) -> Result<String, Refusal>;
 type TestServer = BootstrapServer<Address, fn(&mut [u8]), Provide, Name>;
 
@@ -24,6 +27,32 @@ const HOME: Address = 1;
 const BOOTSTRAP_URI: &str = "coap://bs.example.com";
 const SECURITY: Path = Path::Object(0);
 const SERVER: Path = Path::Object(1);
+
+/// Gives what [`provide`] and [`answered`] say, and keeps what clients answered.
+#[derive(Default)]
+struct Provide {
+    heard: Vec<Answers>,
+}
+
+impl Provider<Address> for Provide {
+    fn configuration(
+        &mut self,
+        from: &Address,
+        request: &BootstrapRequest,
+    ) -> Result<Configuration, Refusal> {
+        provide(from, request)
+    }
+
+    fn answered(
+        &mut self,
+        _: &Address,
+        request: &BootstrapRequest,
+        answers: &Answers,
+    ) -> Configuration {
+        self.heard.push(answers.clone());
+        answered(request, self.heard.len())
+    }
+}
 
 /// Not random, but different each time.
 fn count(bytes: &mut [u8]) {
@@ -56,14 +85,27 @@ fn provide(from: &Address, request: &BootstrapRequest) -> Result<Configuration, 
         Some("nothing") => Ok(new()),
         Some("only at home") if *from == HOME => Ok(new().delete(SERVER)),
         Some("bad" | "only at home") => Ok(new().delete(SERVER).delete(Path::Resource(1, 0, 0))),
+        Some("asked" | "asked badly") => Ok(new().discover(Path::Root).read(SERVER)),
+        Some("asked twice") => Ok(new().discover(Path::Root).read(SERVER).read(SERVER)),
+        Some("bad question") => Ok(new().read(SECURITY)),
         Some("banned") => Err(Refusal::Forbidden),
         _ => Err(Refusal::UnknownEndpoint),
     }
 }
 
+/// What each endpoint gets once it has answered, for the first time or again.
+fn answered(request: &BootstrapRequest, times: usize) -> Configuration {
+    let new = Configuration::new();
+    match (request.endpoint.as_deref(), times) {
+        (Some("asked"), 1) => new.server(&account()).discover(SERVER).read(SERVER),
+        (Some("asked badly"), _) => new.delete(SERVER).discover(Path::Instance(0, 0)),
+        _ => new,
+    }
+}
+
 fn server_with(config: Config) -> TestServer {
     let access: Name = |from, request| AllowAll.endpoint(from, request);
-    BootstrapServer::with_access(config, count, provide, access)
+    BootstrapServer::with_access(config, count, Provide::default(), access)
 }
 
 fn server() -> TestServer {
@@ -168,13 +210,36 @@ impl Peer {
         code: ResponseType,
         now: Duration,
     ) -> Option<Packet> {
-        self.transfers.respond(request, response(code)).unwrap();
+        self.reply(server, request, response(code), now)
+    }
+
+    fn reply(
+        &mut self,
+        server: &mut TestServer,
+        request: &Packet,
+        response: Packet,
+        now: Duration,
+    ) -> Option<Packet> {
+        self.transfers.respond(request, response).unwrap();
         let events = self.exchange(server, now);
         events.into_iter().find_map(|event| match event {
             Received::Request(request) => Some(request),
             _ => None,
         })
     }
+}
+
+/// An answer with a payload in the format with this number.
+fn content(format: u16, payload: &[u8]) -> Packet {
+    let mut packet = response(ResponseType::Content);
+    set_number(&mut packet, CoapOption::ContentFormat, format);
+    packet.payload = payload.to_vec();
+    packet
+}
+
+fn accept(request: &Packet) -> u16 {
+    let number = request.get_first_option_as::<OptionValueU16>(CoapOption::Accept);
+    number.unwrap().unwrap().0
 }
 
 fn shown(request: &Packet) -> String {
@@ -502,7 +567,8 @@ fn a_client_gets_only_what_is_for_the_endpoint_that_it_is() {
         (&HOME, None | Some("alias")) => Ok("dev".into()),
         _ => Err(Refusal::UnknownEndpoint),
     };
-    let new = || BootstrapServer::with_access(Config::default(), count as _, provide as _, access);
+    let new =
+        || BootstrapServer::with_access(Config::default(), count as _, Provide::default(), access);
     for queries in [&[][..], &["ep=alias"]] {
         let mut server = new();
         let (code, asked) = Peer::new(HOME).bootstrap(&mut server, queries, START);
@@ -567,18 +633,33 @@ fn no_key_is_in_any_debug_output() {
     );
 }
 
-/// Has a server configure the client of this workspace, and gives what became of its objects.
 fn configure(
     endpoint: &str,
     version: ProtocolVersion,
     preferred_format: Option<DataFormat>,
 ) -> (Security, Server) {
+    let (security, server, _) = bootstrapped(endpoint, version, preferred_format);
+    (security, server)
+}
+
+/// Has a server configure the client of this workspace. Gives what became of its objects, and what
+/// it answered.
+fn bootstrapped(
+    endpoint: &str,
+    version: ProtocolVersion,
+    preferred_format: Option<DataFormat>,
+) -> (Security, Server, Vec<Answers>) {
     let bootstrap = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
     let mut objects = (
         Security::new(bootstrap),
         Server::new(3, 60),
         Device::default(),
     );
+    if endpoint == "asked" {
+        // It keeps the account it has, which is whole.
+        let account = SecurityAccount::server(3, "coap://old.example.com", Credentials::None);
+        objects.0.accounts.insert(3, account);
+    }
     let mut parameters = BootstrapRequest::new(endpoint);
     parameters.preferred_format = preferred_format;
     let mut config = client::Config::default();
@@ -603,7 +684,7 @@ fn configure(
     }
     let expected = [started(endpoint), finished(endpoint)];
     assert_eq!(events(&mut server), expected);
-    (objects.0, objects.1)
+    (objects.0, objects.1, server.provider.heard)
 }
 
 #[test]
@@ -689,4 +770,277 @@ fn an_endpoint_that_cannot_be_configured_elsewhere_keeps_its_session() {
     // Nothing of either address is kept for good.
     server.handle_timeout(START + Duration::from_secs(1000));
     assert!(server.peers.is_empty());
+}
+
+/// Has a client asked for its links, and gives the request for its values.
+fn asked_for_values(peer: &mut Peer, server: &mut TestServer, name: &str) -> Packet {
+    let asked = peer.bootstrap(server, &[name], START).1.unwrap();
+    assert_eq!((shown(&asked).as_str(), accept(&asked)), ("Get /", 40));
+    let links = content(40, b"</>;lwm2m=1.1,</0/0>,</1/0>;ssid=5");
+    peer.reply(server, &asked, links, START).unwrap()
+}
+
+fn paths(links: &[Link]) -> Vec<Path> {
+    links.iter().map(|link| link.path).collect()
+}
+
+#[test]
+fn a_client_is_asked_what_it_has_before_it_is_configured() {
+    let mut server = server();
+    let mut peer = Peer::new(HOME);
+    let asked = asked_for_values(&mut peer, &mut server, "ep=asked");
+    assert_eq!((shown(&asked).as_str(), accept(&asked)), ("Get /1", 11542));
+    let value = |instance, value: i64| Node::new(Path::Resource(1, instance, 0), value.into());
+    let tlv = |nodes: &[Node]| DataFormat::Tlv.encode(SERVER, None, nodes).unwrap();
+    assert!(server.provider.heard.is_empty());
+    let answer = content(11542, &tlv(&[value(0, 5)]));
+    let mut asked = peer.reply(&mut server, &asked, answer, START).unwrap();
+    let first = &server.provider.heard[0];
+    let before = [Path::Root, Path::Instance(0, 0), Path::Instance(1, 0)];
+    assert_eq!(paths(&first.links), before);
+    assert_eq!(first.links[2].short_server_id, Some(5));
+    assert_eq!(first.nodes, [value(0, 5)]);
+
+    for path in ["Put /0/7", "Put /1/7"] {
+        assert_eq!(shown(&asked), path);
+        let next = peer.answer(&mut server, &asked, ResponseType::Changed, START);
+        asked = next.unwrap();
+    }
+    // What is asked again takes the place of what was said of it, and of nothing else.
+    assert_eq!((shown(&asked).as_str(), accept(&asked)), ("Get /1", 40));
+    let links = content(40, b"</>;lwm2m=1.1,</1/7>;ssid=7");
+    let asked = peer.reply(&mut server, &asked, links, START).unwrap();
+    assert_eq!((shown(&asked).as_str(), accept(&asked)), ("Get /1", 11542));
+    let answer = content(11542, &tlv(&[value(7, 7)]));
+    let asked = peer.reply(&mut server, &asked, answer, START).unwrap();
+    let second = &server.provider.heard[1];
+    let after = [Path::Instance(0, 0), Path::Root, Path::Instance(1, 7)];
+    assert_eq!(paths(&second.links), after);
+    assert_eq!(second.nodes, [value(7, 7)]);
+
+    assert_eq!(shown(&asked), "Post /bs");
+    peer.answer(&mut server, &asked, ResponseType::Changed, START);
+    assert_eq!(events(&mut server), [started("asked"), finished("asked")]);
+}
+
+#[test]
+fn a_client_that_does_not_have_what_it_is_asked_for_goes_on() {
+    let mut server = server();
+    let mut peer = Peer::new(HOME);
+    let asked = asked_for_values(&mut peer, &mut server, "ep=asked");
+    let next = peer.answer(&mut server, &asked, ResponseType::NotFound, START);
+    assert_eq!(shown(&next.unwrap()), "Put /0/7");
+    let heard = &server.provider.heard[0];
+    assert_eq!((heard.links.len(), heard.nodes.len()), (3, 0));
+}
+
+#[test]
+fn the_version_of_lwm2m_is_read_as_the_examples_of_1_0_have_it() {
+    let mut server = server();
+    let mut peer = Peer::new(HOME);
+    let asked = peer.bootstrap(&mut server, &["ep=asked"], START).1;
+    let links = content(40, b"lwm2m=\"1.0\",</0/0>;ssid=101, </0/1/>");
+    let asked = peer.reply(&mut server, &asked.unwrap(), links, START);
+    peer.answer(&mut server, &asked.unwrap(), ResponseType::NotFound, START);
+    let links = &server.provider.heard[0].links;
+    let expected = [Path::Root, Path::Instance(0, 0), Path::Instance(0, 1)];
+    assert_eq!(paths(links), expected);
+    assert_eq!(links[0].enabler_version, Some(Version(1, 0)));
+}
+
+#[test]
+fn values_that_were_not_asked_for_are_left_out() {
+    let mut server = server();
+    let mut peer = Peer::new(HOME);
+    let asked = asked_for_values(&mut peer, &mut server, "ep=asked");
+    let json = br#"[{"n":"/1/0/0","v":5},{"n":"/3/0/9","v":100}]"#;
+    peer.reply(&mut server, &asked, content(110, json), START);
+    let expected = [Node::new(Path::Resource(1, 0, 0), 5.into())];
+    assert_eq!(server.provider.heard[0].nodes, expected);
+}
+
+#[test]
+fn a_wrong_answer_ends_the_bootstrap_of_that_client_only() {
+    let unreadable = |reason| RequestError::Unreadable { reason };
+    let refused = RequestError::Refused {
+        code: StatusCode::METHOD_NOT_ALLOWED,
+        diagnostic: String::new(),
+    };
+    let mut critical = content(11542, b"");
+    critical.add_option(CoapOption::Unknown(65001), Vec::new());
+    for (answer, error) in [
+        (response(ResponseType::MethodNotAllowed), refused),
+        (
+            response(ResponseType::Changed),
+            unreadable(Unreadable::Code),
+        ),
+        (critical, unreadable(Unreadable::Option(65001))),
+        (content(40, b""), unreadable(Unreadable::Format(Some(40)))),
+        (
+            content(11542, &[0xC8]),
+            unreadable(Unreadable::Data(DecodeError::Malformed)),
+        ),
+        (
+            content(11542, &[0xC0; 5000]),
+            RequestError::Transfer(Failure::TooLarge),
+        ),
+    ] {
+        let mut server = server();
+        let mut other = Peer::new(2);
+        let asked = other.bootstrap(&mut server, &["ep=dev"], START).1.unwrap();
+        events(&mut server);
+
+        let mut peer = Peer::new(HOME);
+        let values = asked_for_values(&mut peer, &mut server, "ep=asked");
+        assert_eq!(peer.reply(&mut server, &values, answer, START), None);
+        let failed = Event::Failed {
+            address: HOME,
+            endpoint: String::from("asked"),
+            step: Step::Read(SERVER),
+            error,
+        };
+        assert_eq!(events(&mut server), [started("asked"), failed]);
+        assert!(server.provider.heard.is_empty());
+        assert_eq!(server.sessions(), 1);
+
+        let next = other.answer(&mut server, &asked, ResponseType::Deleted, START);
+        assert_eq!(shown(&next.unwrap()), "Delete /1");
+    }
+}
+
+#[test]
+fn links_that_cannot_be_read_end_the_bootstrap() {
+    let mut server = server();
+    let mut peer = Peer::new(HOME);
+    let asked = peer.bootstrap(&mut server, &["ep=asked"], START).1.unwrap();
+    let answer = content(40, b"</0/0>;ssid=x");
+    assert_eq!(peer.reply(&mut server, &asked, answer, START), None);
+    let reason = Unreadable::Links(ParseLinksError::Attribute);
+    let failed = Event::Failed {
+        address: HOME,
+        endpoint: String::from("asked"),
+        step: Step::Discover(Path::Root),
+        error: RequestError::Unreadable { reason },
+    };
+    assert_eq!(events(&mut server), [started("asked"), failed]);
+}
+
+#[test]
+fn how_much_a_client_can_say_is_limited_for_all_answers_together() {
+    // The three links that it has, and this many values.
+    for (count, fits) in [(2, true), (3, false)] {
+        let mut server = server_with(Config {
+            max_values: 5,
+            ..Config::default()
+        });
+        let mut peer = Peer::new(HOME);
+        let mut asked = asked_for_values(&mut peer, &mut server, "ep=asked twice");
+        let nodes: Vec<_> = (0..count)
+            .map(|id| Node::new(Path::Resource(1, 0, id), 1.into()))
+            .collect();
+        let values = DataFormat::Tlv.encode(SERVER, None, &nodes).unwrap();
+        // The second answer takes the place of the first.
+        for _ in 0..2 {
+            match peer.reply(&mut server, &asked, content(11542, &values), START) {
+                Some(next) => asked = next,
+                None => break,
+            }
+        }
+        assert_eq!(server.sessions() == 1, fits, "{count}");
+        if fits {
+            assert_eq!(shown(&asked), "Post /bs");
+            assert_eq!(server.provider.heard[0].nodes, nodes);
+        } else {
+            let reason = Unreadable::Data(DecodeError::TooManyValues);
+            let error = RequestError::Unreadable { reason };
+            let ended = events(&mut server).pop();
+            assert!(
+                matches!(&ended, Some(Event::Failed { error: why, .. }) if *why == error),
+                "{ended:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn what_cannot_be_asked_is_an_error() {
+    let mut server = server();
+    let mut peer = Peer::new(HOME);
+    let answer = peer.bootstrap(&mut server, &["ep=bad question"], START);
+    assert_eq!(answer, ("5.00".into(), None));
+    let failed = |endpoint: &str, step, path| Event::Failed {
+        address: HOME,
+        endpoint: String::from(endpoint),
+        step,
+        error: RequestError::Path(path),
+    };
+    let expected = failed("bad question", Step::Read(SECURITY), SECURITY);
+    assert_eq!(events(&mut server), [expected]);
+
+    // Also when it comes after an answer. Nothing of that configuration is sent.
+    let asked = asked_for_values(&mut peer, &mut server, "ep=asked badly");
+    let next = peer.answer(&mut server, &asked, ResponseType::NotFound, START);
+    assert_eq!(next, None);
+    let path = Path::Instance(0, 0);
+    let expected = failed("asked badly", Step::Discover(path), path);
+    assert_eq!(events(&mut server), [started("asked badly"), expected]);
+    assert_eq!(server.sessions(), 0);
+
+    let encode = |configuration: Configuration| configuration.encode(None).is_ok();
+    let new = Configuration::new;
+    for path in [Path::Resource(1, 0, 0), Path::Object(u16::MAX)] {
+        assert!(!encode(new().discover(path)), "{path}");
+        assert!(!encode(new().read(path)), "{path}");
+    }
+    assert!(!encode(new().read(Path::Root)));
+    assert!(!encode(new().read(Path::Object(3))));
+    assert!(encode(new().read(Path::Instance(2, 0))));
+}
+
+#[test]
+fn the_client_of_this_workspace_says_what_it_has() {
+    for (version, preferred_format) in [
+        (ProtocolVersion::V1_0, None),
+        (ProtocolVersion::V1_1, None),
+        (ProtocolVersion::V1_1, Some(DataFormat::SenmlCbor)),
+        (ProtocolVersion::V1_1, Some(DataFormat::SenmlJson)),
+    ] {
+        let (_, server, heard) = bootstrapped("asked", version, preferred_format);
+        // The account it had is still there.
+        assert!(server.accounts.keys().eq([&0, &7]));
+        let expected = match version {
+            ProtocolVersion::V1_0 => Version(1, 0),
+            _ => Version(1, 1),
+        };
+        let is_root = |link: &&Link| link.path == Path::Root;
+        let is_server = |link: &&Link| link.short_server_id == Some(3);
+        // LwM2M 1.0 does not have the URI.
+        let uri = (version != ProtocolVersion::V1_0).then_some("coap://old.example.com");
+        let account_of_3 = [Path::Instance(0, 3), Path::Instance(1, 0)];
+        let mut of_servers = Vec::new();
+        for answers in &heard {
+            let root = answers.links.iter().find(is_root).unwrap();
+            assert_eq!(root.enabler_version, Some(expected));
+            let links: Vec<_> = answers.links.iter().filter(is_server).collect();
+            assert_eq!([links[0].path, links[1].path], account_of_3);
+            assert_eq!(links[0].server_uri.as_deref(), uri);
+            let ids = answers.nodes.iter().filter_map(|node| match node.path {
+                Path::Resource(1, instance, 0) => Some((instance, node.value.clone())),
+                _ => None,
+            });
+            of_servers.push(ids.collect::<Vec<_>>());
+        }
+        let expected = [vec![(0, 3.into())], vec![(0, 3.into()), (7, 7.into())]];
+        assert_eq!(of_servers, expected, "{version} {preferred_format:?}");
+    }
+}
+
+#[test]
+fn a_closure_that_asks_does_not_use_the_answers() {
+    let mut provider = |_: &Address, _: &BootstrapRequest| -> Result<Configuration, Refusal> {
+        Ok(Configuration::new().discover(Path::Root))
+    };
+    let request = BootstrapRequest::new("dev");
+    let next = provider.answered(&HOME, &request, &Answers::default());
+    assert!(next == Configuration::new());
 }

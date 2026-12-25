@@ -5,19 +5,22 @@ pub use lwm2m_core::bootstrap::Credentials;
 use lwm2m_core::{
     coap::{CoapOption, Packet, RequestType},
     data::{DataFormat, Node, Value},
+    discover::Link,
     path::Path,
 };
 
 use super::{Encoded, Step};
 use crate::{
-    RequestError,
-    request::{message, set_number},
+    Content, RequestError,
+    request::{LINK_FORMAT, message, set_number},
 };
 
 const SECURITY: u16 = 0;
 const SERVER: u16 = 1;
+const ACCESS_CONTROL: u16 = 2;
 
-/// What a client is given: what is deleted and written on it, in the order it is said here.
+/// What a client is given: what is deleted and written on it, in the order it is said here. It can
+/// also ask the client what it has: see [`Provider::answered`](super::Provider::answered).
 ///
 /// The `Debug` output has the paths and not the values, some of which may be keys.
 ///
@@ -38,6 +41,8 @@ pub struct Configuration {
 
 #[derive(Clone, PartialEq)]
 pub(super) enum Part {
+    Discover(Path),
+    Read(Path),
     Delete(Path),
     Write(Path, Vec<Node>),
 }
@@ -46,6 +51,29 @@ impl Configuration {
     /// One that changes nothing.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Asks which instances the client has of an object, or with [`Path::Root`] of all objects:
+    /// a Bootstrap-Discover (LwM2M Core 1.1, section 6.1.7.3). The answer goes to
+    /// [`Provider::answered`](super::Provider::answered), in [`Answers::links`].
+    ///
+    /// The instances of the Security and the Server object say which server they are for. The
+    /// account of the bootstrap server is the instance of the Security object that does not.
+    pub fn discover(mut self, path: Path) -> Self {
+        self.parts.push(Part::Discover(path));
+        self
+    }
+
+    /// Asks for the values of the Server object (1) or the Access Control object (2), or of one
+    /// instance of them, as no other can be read: a Bootstrap-Read (LwM2M Core 1.1, section
+    /// 6.1.7.4). The answer goes to [`Provider::answered`](super::Provider::answered), in
+    /// [`Answers::nodes`].
+    ///
+    /// LwM2M 1.0 does not have it, and a client that refuses it gets no configuration. The answer
+    /// to a [`discover`](Self::discover) of [`Path::Root`] says the version of the client.
+    pub fn read(mut self, path: Path) -> Self {
+        self.parts.push(Part::Read(path));
+        self
     }
 
     /// Deletes an object instance, all those of an object, or with [`Path::Root`] all there are
@@ -98,7 +126,7 @@ impl Configuration {
             .write(Path::Instance(SERVER, instance), server)
     }
 
-    /// Writes in this format, whatever the client prefers. Otherwise it is the one that the client
+    /// Writes and reads in this format, whatever the client prefers. Otherwise it is the one that the client
     /// prefers, and [`DataFormat::Tlv`] when it does not say, as LwM2M 1.0 does not.
     pub fn with_format(mut self, format: DataFormat) -> Self {
         self.format = Some(format);
@@ -124,6 +152,8 @@ impl Configuration {
 impl Part {
     fn step(&self) -> Step {
         match self {
+            Self::Discover(path) => Step::Discover(*path),
+            Self::Read(path) => Step::Read(*path),
             Self::Delete(path) => Step::Delete(*path),
             Self::Write(path, _) => Step::Write(*path),
         }
@@ -133,6 +163,26 @@ impl Part {
     /// section 6.4.2).
     fn encode(&self, format: DataFormat) -> Result<Packet, RequestError> {
         match self {
+            Self::Discover(path) => {
+                let right = matches!(path, Path::Root | Path::Object(_));
+                if !right || !path.is_valid() {
+                    return Err(RequestError::Path(*path));
+                }
+                let mut packet = message(RequestType::Get, None, *path);
+                set_number(&mut packet, CoapOption::Accept, LINK_FORMAT);
+                Ok(packet)
+            }
+            Self::Read(path) => {
+                let (Path::Object(object) | Path::Instance(object, _)) = path else {
+                    return Err(RequestError::Path(*path));
+                };
+                if !matches!(*object, SERVER | ACCESS_CONTROL) || !path.is_valid() {
+                    return Err(RequestError::Path(*path));
+                }
+                let mut packet = message(RequestType::Get, None, *path);
+                set_number(&mut packet, CoapOption::Accept, format.content_format());
+                Ok(packet)
+            }
             Self::Delete(path) => {
                 let right = matches!(path, Path::Root | Path::Object(_) | Path::Instance(..));
                 if !right || !path.is_valid() {
@@ -154,6 +204,53 @@ impl Part {
                 packet.payload = payload.map_err(RequestError::Encode)?;
                 Ok(packet)
             }
+        }
+    }
+}
+
+/// What a client said it has, when a [`Configuration`] asked: see
+/// [`Provider::answered`](super::Provider::answered).
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Answers {
+    /// The objects and the instances, from each [`Configuration::discover`].
+    pub links: Vec<Link>,
+    /// The values, from each [`Configuration::read`].
+    pub nodes: Vec<Node>,
+}
+
+impl Answers {
+    /// Drops what an earlier answer said of a path that is asked for again.
+    pub(super) fn forget(&mut self, asked: Step) {
+        match asked {
+            Step::Discover(path) => self.links.retain(|link| !path.contains(&link.path)),
+            Step::Read(path) => self.nodes.retain(|node| !path.contains(&node.path)),
+            _ => {}
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.links.len().saturating_add(self.nodes.len())
+    }
+
+    /// Takes the answer to a step, and leaves out what that did not ask for: a Bootstrap-Read may
+    /// also be answered with what an object link links to, as a Read (LwM2M Core 1.1, table
+    /// 7.4.5.-4).
+    pub(super) fn add(&mut self, asked: Step, content: Content) {
+        match (asked, content) {
+            (Step::Discover(path), Content::Links(mut links)) => {
+                // The root has the version of LwM2M in each answer.
+                links.retain(|link| link.path == Path::Root || path.contains(&link.path));
+                if links.iter().any(|link| link.path == Path::Root) {
+                    self.links.retain(|link| link.path != Path::Root);
+                }
+                self.links.append(&mut links);
+            }
+            (Step::Read(path), Content::Nodes(mut nodes)) => {
+                nodes.retain(|node| path.contains(&node.path));
+                self.nodes.append(&mut nodes);
+            }
+            _ => {}
         }
     }
 }
