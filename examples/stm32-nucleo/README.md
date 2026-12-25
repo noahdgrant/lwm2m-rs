@@ -30,8 +30,8 @@ The client takes less of the heap than that. Measured with the objects of this e
 |---|---|
 | Registered | 2.3 KiB |
 | The most while it is read and written | 4.2 KiB |
-| The most that was found with a server that means harm | 33 KiB |
+| The most that was found with a server that means harm | 37 KiB |
 
-For the last one, the server had the client keep all that its limits allow: a Write that never ends, an answer to an Update that never ends, a location of 500 bytes, attributes and the last 8 answers. It then sent some 25 kinds of requests at the limits, such as a Create of 32 instances in 4 KiB with 32 options, values of 2 bytes, and deeply nested JSON and CBOR. The client answered them all, also with a heap of 40 KiB. That is no guarantee that there is nothing worse, and objects that hold more, or have larger values to read, take more.
+For the last one, the server had the client keep all that its limits allow: a Write that never ends, an answer to an Update that never ends, a location of 500 bytes, attributes and the last 8 answers. It then sent some 25 kinds of requests at the limits, such as values of 2 bytes, 32 options, and deeply nested JSON and CBOR. The most came from a Create of 32 instances in 4 KiB of SenML JSON, one with a long string. The client answered them all, also with a heap of 40 KiB. That is no guarantee that there is nothing worse, and objects that hold more, or have larger values to read, take more.
 
 The stack was at most 7.2 KiB deeper than that of the task that runs the client. Interrupts, and objects with many resources, take more.

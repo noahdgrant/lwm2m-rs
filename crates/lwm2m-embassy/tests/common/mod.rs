@@ -14,7 +14,7 @@ use std::{
 
 use embassy_futures::select::select3;
 use embassy_net::{
-    IpEndpoint, Ipv4Address, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4,
+    IpAddress, IpEndpoint, Ipv4Address, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4,
     udp::{PacketMetadata, UdpSocket},
 };
 use embassy_net_driver_channel::{
@@ -63,6 +63,8 @@ const LIGHT: Definition<'static> = Definition::new(
 pub struct Light {
     pub on: bool,
     pub asked: Option<Ticket<Contents>>,
+    /// What it does when it is written, if anything.
+    pub on_write: Option<Box<dyn Fn()>>,
 }
 
 impl Object for Light {
@@ -89,6 +91,9 @@ impl Object for Light {
         mut values: Values,
         _request: &mut Request,
     ) -> Result<(), Error> {
+        if let Some(act) = &self.on_write {
+            act();
+        }
         if let Some(Contents::Single(lwm2m_core::data::Value::Boolean(on))) = values.remove(&5850) {
             self.on = on;
         }
@@ -120,6 +125,8 @@ impl Task {
 }
 
 pub struct World {
+    /// Where the client looks for the server.
+    pub server_address: IpAddress,
     tasks: Vec<Task>,
     client_task: Option<Task>,
     /// How often the client's task ran.
@@ -267,6 +274,7 @@ impl World {
             )),
         ];
         let mut world = Self {
+            server_address: SERVER.into(),
             tasks,
             client_task: None,
             client_runs: 0,
@@ -302,9 +310,10 @@ impl World {
 
     pub fn run_client(&mut self) {
         let (client, stack) = (Rc::clone(&self.client), self.device);
+        let server = (self.server_address, PORT);
         self.client_task = Some(Task::new(async move {
             let mut buffers = Buffers::<1280>::new();
-            client.run(stack, (SERVER, PORT), &mut buffers).await
+            client.run(stack, server, &mut buffers).await
         }));
     }
 

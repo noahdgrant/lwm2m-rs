@@ -15,6 +15,7 @@ run cargo clippy --workspace --all-targets --locked -- -D warnings
 run cargo clippy --package lwm2m-interop --test leshan --locked -- -D warnings
 run cargo clippy -p lwm2m-tokio --no-default-features --all-targets --locked -- -D warnings
 run cargo test --workspace --locked
+run cargo test -p lwm2m-embassy --features proto-ipv6 --test client --locked
 # Proves the crates a device uses build without std.
 run cargo build --locked --target thumbv7em-none-eabihf -p lwm2m-core -p lwm2m-client -p lwm2m-server -p lwm2m-embassy
 run cargo build --locked --target thumbv7em-none-eabihf -p lwm2m --no-default-features --features client

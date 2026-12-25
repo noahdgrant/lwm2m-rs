@@ -2,12 +2,16 @@
 
 mod common;
 
+use std::rc::Rc;
+
 use common::{DEVICE, LIFETIME, PORT, World, address};
 use embassy_futures::poll_once;
 use embassy_net::{
     ConfigV4, IpAddress, Ipv4Address,
     udp::{PacketMetadata, UdpSocket},
 };
+#[cfg(feature = "proto-ipv6")]
+use embassy_net::{ConfigV6, Ipv6Address, Ipv6Cidr, StaticConfigV6};
 use embassy_time::Instant;
 use lwm2m_client::{Event, Failure};
 use lwm2m_core::{
@@ -257,4 +261,50 @@ fn a_write_of_more_small_values_than_a_small_heap_has_room_for_is_refused() {
         assert_eq!(too_large, refused, "{count} values");
     }
     assert!(world.client.is_registered());
+}
+
+#[test]
+#[should_panic(expected = "no method of an object")]
+fn an_object_that_calls_a_method_of_its_client_panics() {
+    let mut world = World::registered();
+    let client = Rc::clone(&world.client);
+    let call = move || {
+        client.is_registered();
+    };
+    world
+        .client
+        .with_objects(|(_, light)| light.on_write = Some(Box::new(call)));
+    let on = Node::new(ON, Value::Boolean(true));
+    world.ask(&Request::write(ON, vec![on]));
+}
+
+#[test]
+#[cfg(feature = "proto-ipv6")]
+fn it_registers_over_ipv6_and_again_with_a_new_address() {
+    let address = |last| Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, last);
+    let config = |last| {
+        ConfigV6::Static(StaticConfigV6 {
+            address: Ipv6Cidr::new(address(last), 64),
+            gateway: None,
+            dns_servers: Default::default(),
+        })
+    };
+    let mut world = World::new();
+    world.server_stack.set_config_v6(config(1));
+    world.server_address = address(1).into();
+    world.run_client();
+    world.listen();
+    world.client.register();
+    // It has no address of that kind yet, only one for IPv4.
+    world.pass(1);
+    assert_eq!(world.registration(), None);
+
+    for last in [2, 77] {
+        world.device.set_config_v6(config(last));
+        assert_eq!(world.until_event(10), Event::Registered);
+        let registration = world.registration().unwrap();
+        assert_eq!(registration.address.addr, IpAddress::Ipv6(address(last)));
+    }
+    let on = Node::new(ON, Value::Boolean(false));
+    assert_eq!(world.ask(&Request::read(ON)), Content::Nodes(vec![on]));
 }

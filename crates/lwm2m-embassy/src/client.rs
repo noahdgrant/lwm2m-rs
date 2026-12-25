@@ -1,6 +1,6 @@
 use alloc::{collections::VecDeque, vec::Vec};
 use core::{
-    cell::RefCell,
+    cell::{RefCell, RefMut},
     future::{Future, pending, poll_fn},
     pin::pin,
     task::{Context, Poll, Waker},
@@ -51,8 +51,10 @@ pub fn default_client_config() -> Config {
 
 /// The memory of a socket: twice `N` bytes each way, and `N` for the datagram that is read.
 ///
-/// `N` is the longest datagram that can be sent or received. A longer one is lost. The default has
-/// room for a block of 1024 bytes and its options: with a smaller one, make
+/// `N` is the longest datagram that can be received. One that is sent can have twice that, if no
+/// other waits to be sent and the network takes it in one packet. A longer one is lost, each way.
+///
+/// The default has room for a block of 1024 bytes and its options: with a smaller one, make
 /// [`block_size`](lwm2m_core::blockwise::Params::block_size) smaller too.
 ///
 /// A `static` is the place for them, such as in a `ConstStaticCell` of `static_cell`. That way they
@@ -156,6 +158,10 @@ impl<O, R: Random> State<O, R> {
 /// so none may take long. An object that needs time takes a ticket
 /// ([`lwm2m_client::Request::later`]) and has a task do the work, which then calls
 /// [`answer`](Self::answer).
+///
+/// A method of an object must not call one of this client, which panics: a request of the server
+/// would then be enough to stop the device. It can leave a task to do so, such as with a `Signal`
+/// of `embassy-sync`.
 pub struct Client<O, R> {
     state: RefCell<State<O, R>>,
     /// Tells [`run`](Self::run) that there may be something to do.
@@ -167,6 +173,8 @@ impl<O: Objects, R: Random> Client<O, R> {
     /// and `objects` should have. Start from [`default_client_config`] for `config`: with
     /// [`Config::default`] the client gives up after 5 attempts, and the server can make it hold
     /// more than most microcontrollers have.
+    ///
+    /// No method of `objects` may call one of this client: that panics.
     ///
     /// `random` is the device's cryptographically secure source, such as its hardware one.
     pub fn new(
@@ -237,7 +245,7 @@ impl<O: Objects, R: Random> Client<O, R> {
         let bound = socket.bind(0);
         debug_assert!(bound.is_ok(), "a new socket can be bound to a free port");
         {
-            let mut state = self.state.borrow_mut();
+            let mut state = self.state();
             state.address = None;
             state.last_address = None;
         }
@@ -263,7 +271,7 @@ impl<O: Objects, R: Random> Client<O, R> {
         address: Option<IpAddress>,
         buffer: &mut [u8],
     ) -> Option<Duration> {
-        let mut state = self.state.borrow_mut();
+        let mut state = self.state();
         let state = &mut *state;
         state.network(address, now());
         while let Poll::Ready(received) = poll_once(socket.recv_from(buffer)) {
@@ -293,7 +301,7 @@ impl<O: Objects, R: Random> Client<O, R> {
         &self,
         action: impl FnOnce(&mut lwm2m_client::Client<R>, &mut O, Duration) -> T,
     ) -> T {
-        let mut state = self.state.borrow_mut();
+        let mut state = self.state();
         let state = &mut *state;
         let result = action(&mut state.client, &mut state.objects, now());
         state.collect();
@@ -301,15 +309,29 @@ impl<O: Objects, R: Random> Client<O, R> {
         result
     }
 
+    /// What a method of an object cannot have, as it is called from here.
+    fn state(&self) -> RefMut<'_, State<O, R>> {
+        let state = self.state.try_borrow_mut();
+        state.expect("no method of an object, nor `with_objects`, calls a method of its client")
+    }
+
     /// Registers now, and from then on keeps the client registered. The events say what comes of
     /// it.
+    ///
+    /// # Panics
+    ///
+    /// In a method of an object of this client.
     pub fn register(&self) {
         self.tell(|client, _, now| client.register(now));
         // This is the attempt that it stands for.
-        self.state.borrow_mut().failed_offline = false;
+        self.state().failed_offline = false;
     }
 
     /// Sends an Update even if nothing changed. Does nothing when the client is not registered.
+    ///
+    /// # Panics
+    ///
+    /// In a method of an object of this client.
     pub fn update(&self) {
         self.tell(|client, _, now| client.update(now));
     }
@@ -318,6 +340,10 @@ impl<O: Objects, R: Random> Client<O, R> {
     ///
     /// Change the lifetime in the Server object, with [`with_objects`](Self::with_objects), and not
     /// here: the client takes it from there.
+    ///
+    /// # Panics
+    ///
+    /// In a method of an object of this client.
     pub fn change(&self, change: &Update) -> Result<(), RegistrationError> {
         self.tell(|client, _, now| client.change(change, now))
     }
@@ -328,7 +354,7 @@ impl<O: Objects, R: Random> Client<O, R> {
     ///
     /// # Panics
     ///
-    /// When `action` calls a method of this client.
+    /// When `action` calls a method of this client, and in a method of an object of it.
     pub fn with_objects<T>(&self, action: impl FnOnce(&mut O) -> T) -> T {
         self.tell(|client, objects, now| {
             let result = action(objects);
@@ -343,6 +369,10 @@ impl<O: Objects, R: Random> Client<O, R> {
     ///
     /// Change the objects as the answer says before this, with
     /// [`with_objects`](Self::with_objects).
+    ///
+    /// # Panics
+    ///
+    /// In a method of an object of this client.
     pub fn answer<T: Answer>(&self, ticket: Ticket<T>, result: Result<T, Error>) {
         self.tell(|client, objects, now| client.answer(ticket, result, objects, now));
     }
@@ -350,21 +380,33 @@ impl<O: Objects, R: Random> Client<O, R> {
     /// Ends the registration. [`Event::Deregistered`] or [`Event::DeregisterFailed`] says when that
     /// is done, also when there was none. When the server does not answer that takes as long as all
     /// transmissions, at most 93 seconds by default. Go on with [`run`](Self::run) until then.
+    ///
+    /// # Panics
+    ///
+    /// In a method of an object of this client.
     pub fn deregister(&self) {
         self.tell(|client, _, now| client.deregister(now));
     }
 
     /// Whether the server has accepted a Register, and nothing says it has ended.
+    ///
+    /// # Panics
+    ///
+    /// In a method of an object of this client.
     pub fn is_registered(&self) -> bool {
-        self.state.borrow().client.is_registered()
+        self.state().client.is_registered()
     }
 
     /// Waits for what happens next. [`instant`] gives the times in it.
     ///
     /// 16 events wait for this. After that each new one takes the place of the oldest. Any number
     /// of tasks may wait, and one of them gets each event.
+    ///
+    /// # Panics
+    ///
+    /// In a method of an object of this client.
     pub async fn next_event(&self) -> Event {
-        poll_fn(|cx| self.state.borrow_mut().poll_event(cx)).await
+        poll_fn(|cx| self.state().poll_event(cx)).await
     }
 }
 
