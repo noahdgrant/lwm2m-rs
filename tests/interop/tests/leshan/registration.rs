@@ -1,7 +1,13 @@
 use std::time::{Duration, Instant};
 
-use lwm2m_client::Event as ClientEvent;
-use lwm2m_core::registration::{ProtocolVersion, Register, Update};
+use lwm2m_client::{
+    Contents, Definition, Error, Event as ClientEvent, Object, Request, Resource,
+    objects::{Device, Server as ServerObject},
+};
+use lwm2m_core::{
+    data::ValueType,
+    registration::{ProtocolVersion, Register},
+};
 use lwm2m_interop::{LeshanClient, LeshanServer, Network, soon};
 use lwm2m_server::{Config, Event, Registration};
 use lwm2m_tokio::{Client, Server, UdpConnector, UdpPeer, UdpServer};
@@ -9,6 +15,31 @@ use serde_json::json;
 use tokio::sync::broadcast::Receiver;
 
 const NAME: &str = "my-device";
+
+/// Two IPSO Temperatures.
+struct Temperatures;
+
+const TEMPERATURES: Definition<'static> =
+    Definition::new(3303, &[Resource::read(5700, ValueType::Float).mandatory()]).multiple();
+
+impl Object for Temperatures {
+    fn definition(&self) -> Definition<'_> {
+        TEMPERATURES
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        vec![0, 1]
+    }
+
+    fn read(
+        &mut self,
+        _instance: u16,
+        _resource: u16,
+        _request: &mut Request<Contents>,
+    ) -> Result<Contents, Error> {
+        Ok(21.5.into())
+    }
+}
 
 #[tokio::test]
 async fn our_client_registers_with_leshan_over_ipv4() {
@@ -37,7 +68,7 @@ async fn our_client_registers_with_leshan(host: &str, version: ProtocolVersion) 
 
     let mut parameters = Register::new(NAME, 300);
     parameters.version = version;
-    let objects = "</1/0>,</3/0>,</3303/0>,</3303/1>".parse().unwrap();
+    let objects = (ServerObject::new(1, 300), Device::default(), Temperatures);
     let connector = UdpConnector::new(&format!("{host}:5683")).unwrap();
     let (client, driver) = Client::new(connector, parameters, objects).unwrap();
     let mut events = client.events().unwrap();
@@ -61,9 +92,10 @@ async fn our_client_registers_with_leshan(host: &str, version: ProtocolVersion) 
         json!({"1": [0], "3": [0], "3303": [0, 1]})
     );
 
-    let mut change = Update::default();
-    change.lifetime = Some(600);
-    client.change(change).await.unwrap();
+    client
+        .with_objects(|(server, ..)| server.accounts.get_mut(&0).unwrap().lifetime = 600)
+        .await
+        .unwrap();
     assert_eq!(next().await, ClientEvent::Updated);
     leshan.event("UPDATED", NAME).await;
     let (_, registration) = leshan.request("GET", &path, None).await;
