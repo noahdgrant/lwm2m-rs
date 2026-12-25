@@ -246,3 +246,70 @@ async fn leshan_gets_what_was_stored_while_it_was_disabled(format: &str) {
     assert_eq!(observed.celsius().await, 3.0);
     observed.acknowledged(VALUE).await;
 }
+
+#[tokio::test]
+async fn leshan_observes_several_paths_in_one_request() {
+    let network = Network::new();
+    let mut observed = Observed::start(&network).await;
+    let paths = "/composite/observe?paths=/3303/0/5700,/1/0/1";
+    for format in ["SENML_JSON", "SENML_CBOR"] {
+        let query = format!("{paths}&pathformat={format}&nodeformat={format}");
+        let answer = observed.request("POST", &query).await;
+        assert_eq!(answer["status"], "CONTENT(205)", "{answer}");
+        for celsius in [1.5, 2.5] {
+            observed.set(celsius).await;
+            let event = observed.leshan.event("NOTIFICATION", NAME).await;
+            assert_eq!(event["kind"], "composite");
+            assert_eq!(
+                event["val"]["/3303/0/5700"]["value"],
+                celsius.to_string(),
+                "{event}"
+            );
+            assert_eq!(event["val"]["/1/0/1"]["value"], "300", "{event}");
+            observed
+                .wait_for(|event| matches!(event, Event::CompositeNotified { .. }))
+                .await;
+        }
+        let cancel = format!("{paths}&active");
+        observed.request("DELETE", &cancel).await;
+        observed
+            .wait_for(|event| matches!(event, Event::CompositeObservationEnded { .. }))
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn leshan_gets_what_was_stored_of_several_paths_and_in_blocks() {
+    let network = Network::new();
+    let mut observed = Observed::start(&network).await;
+    let observe = "/composite/observe?paths=/3303/0/5700,/3303/0/5750\
+                   &pathformat=SENML_CBOR&nodeformat=SENML_CBOR";
+    observed.request("POST", observe).await;
+    // As in the test of one path, what Leshan says does not count.
+    let disable = format!("/api/clients/{NAME}/1/0/4");
+    observed.leshan.request("POST", &disable, None).await;
+    observed
+        .wait_for(|event| matches!(event, Event::Disabled { .. }))
+        .await;
+    let long = "x".repeat(700);
+    let new = long.clone();
+    (observed.client)
+        .with_objects(move |(_, _, temperature)| temperature.application = new)
+        .await
+        .unwrap();
+    for celsius in [1.0, 2.0, 3.0] {
+        observed.set(celsius).await;
+    }
+    observed.registered().await;
+    observed.request("POST", observe).await;
+    // Of several paths the API shows the oldest, which Leshan takes for the newest.
+    for expected in ["1.0", "4.0"] {
+        let event = observed.leshan.event("NOTIFICATION", NAME).await;
+        assert_eq!(event["val"]["/3303/0/5700"]["value"], expected, "{event}");
+        assert_eq!(event["val"]["/3303/0/5750"]["value"], long, "{event}");
+        observed
+            .wait_for(|event| matches!(event, Event::CompositeNotified { .. }))
+            .await;
+        observed.set(4.0).await;
+    }
+}
