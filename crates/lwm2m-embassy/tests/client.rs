@@ -4,7 +4,7 @@ mod common;
 
 use std::rc::Rc;
 
-use common::{DEVICE, LIFETIME, PORT, World, address};
+use common::{DEVICE, LIFETIME, PORT, World, address, now};
 use embassy_futures::poll_once;
 use embassy_net::{
     ConfigV4, IpAddress, Ipv4Address,
@@ -20,7 +20,11 @@ use lwm2m_core::{
     path::Path,
 };
 use lwm2m_embassy::instant;
-use lwm2m_server::{Content, Request, RequestError};
+use lwm2m_server::{
+    Content,
+    Event::{Notified, Observed},
+    Observe, Request, RequestError,
+};
 
 const ON: Path = Path::Resource(3311, 0, 5850);
 const BRIGHTNESS: Path = Path::Resource(3311, 0, 5700);
@@ -38,6 +42,35 @@ fn it_registers_and_its_objects_answer_the_server() {
     assert_eq!(world.events(), [Event::Written(ON)]);
     assert!(world.client.with_objects(|(_, light)| light.on));
     assert_eq!(world.ask(&Request::read(ON)), Content::Nodes(vec![on]));
+}
+
+#[test]
+fn a_server_that_observes_is_notified_of_a_change() {
+    let mut world = World::registered();
+    let device = world.registration().unwrap().id;
+    let mut server = world.server.borrow_mut();
+    server.observe(&device, &Observe::new(ON), now()).unwrap();
+    drop(server);
+    world.poke.signal(());
+
+    for on in [false, true] {
+        if on {
+            world.client.with_objects(|(_, light)| light.on = true);
+            world.client.values_changed(ON);
+        }
+        let mut got = None;
+        world.until(10, |world| {
+            got = world.server.borrow_mut().poll_event();
+            matches!(got, Some(Observed { .. } | Notified { .. }))
+        });
+        let result = match got {
+            Some(Observed { result, .. }) if !on => result,
+            Some(Notified { result, .. }) if on => result,
+            other => panic!("{other:?}"),
+        };
+        let node = Node::new(ON, Value::Boolean(on));
+        assert_eq!(result.unwrap().content, Content::Nodes(vec![node]));
+    }
 }
 
 #[test]
