@@ -8,7 +8,7 @@ use lwm2m_core::{
         CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType,
         option_value::OptionValueU16,
     },
-    data::{DataFormat, DecodeError, EncodeError, Node, Value, ValueType},
+    data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     discover::{self, Link},
     exchange::SendError,
     links::{AlternatePath, ParseLinksError},
@@ -558,7 +558,7 @@ impl Expected {
     pub fn read(
         self,
         packet: Packet,
-        root: Option<&AlternatePath>,
+        options: DecodeOptions<'_>,
         value_type: impl Fn(u16, u16) -> Option<ValueType>,
     ) -> Result<Answer, RequestError> {
         if !succeeded(&packet) {
@@ -572,7 +572,7 @@ impl Expected {
         let unknown = packet.options().find(|(number, _)| *number % 2 == 1);
         let content = match unknown {
             Some((number, _)) => Err(Unreadable::Option(*number)),
-            None => self.content(&packet, root, value_type),
+            None => self.content(&packet, options, value_type),
         };
         match content {
             Ok(content) => Ok(Answer { content, packet }),
@@ -583,7 +583,7 @@ impl Expected {
     fn content(
         self,
         packet: &Packet,
-        root: Option<&AlternatePath>,
+        options: DecodeOptions<'_>,
         value_type: impl Fn(u16, u16) -> Option<ValueType>,
     ) -> Result<Content, Unreadable> {
         let code = match self {
@@ -618,7 +618,7 @@ impl Expected {
                     DataFormat::SenmlJson | DataFormat::SenmlCbor | DataFormat::Json => Path::Root,
                     _ => path,
                 };
-                let nodes = format.decode(base, root, &packet.payload, value_type);
+                let nodes = format.decode(base, &packet.payload, options, value_type);
                 Content::Nodes(nodes.map_err(Unreadable::Data)?)
             }
             Self::Links => {
@@ -627,14 +627,15 @@ impl Expected {
                 }
                 let text = core::str::from_utf8(&packet.payload)
                     .map_err(|_| Unreadable::Links(ParseLinksError::Format))?;
-                let mut links = discover::decode(root, text).map_err(Unreadable::Links)?;
-                if links.is_empty() && root.is_some() {
+                let mut links = discover::decode(text, options).map_err(Unreadable::Links)?;
+                if links.is_empty() && options.root.is_some() {
                     // Some devices leave out the alternate path.
-                    links = discover::decode(None, text).map_err(Unreadable::Links)?;
+                    links = discover::decode(text, options.with_root(None))
+                        .map_err(Unreadable::Links)?;
                 }
                 Content::Links(links)
             }
-            Self::Created(object) => Content::Created(created(packet, root, object)),
+            Self::Created(object) => Content::Created(created(packet, options.root, object)),
             Self::Nothing(_) => Content::Done,
         })
     }

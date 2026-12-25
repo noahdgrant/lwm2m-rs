@@ -77,7 +77,7 @@ fn types(object: u16, resource: u16) -> Option<ValueType> {
 }
 
 fn decode(format: DataFormat, base: &str, payload: &[u8]) -> Result<Vec<Node>, DecodeError> {
-    format.decode(path(base), None, payload, types)
+    format.decode(path(base), payload, DecodeOptions::default(), types)
 }
 
 fn encode(format: DataFormat, base: &str, nodes: &[Node]) -> Result<Vec<u8>, EncodeError> {
@@ -643,23 +643,32 @@ fn the_paths_of_a_composite_request_have_no_values() {
     let json = br#"[{"n":"/3/0/0"},{"n":"/1"},{"n":"/3442/0/1110"}]"#.to_vec();
     let cbor = hex("83a100662f332f302f30a100622f31a1006c2f333434322f302f31313130");
     for (format, payload) in [(SenmlJson, json), (SenmlCbor, cbor)] {
-        assert_eq!(format.decode_paths(None, &payload), Ok(paths.clone()));
+        assert_eq!(
+            format.decode_paths(&payload, DecodeOptions::default()),
+            Ok(paths.clone())
+        );
         assert_eq!(format.encode_paths(None, &paths), Ok(payload));
     }
 
     // LwM2M Core 1.1, tables 7.4.5.-8 and 7.4.5.-10.
     let payload = br#"[{"bn":"/4/0/", "n":"0"}, {"n":"1"}, {"n":"2"}, {"bn":"/6/", "n":"0"}]"#;
     let paths = ["/4/0/0", "/4/0/1", "/4/0/2", "/6/0"].map(path).to_vec();
-    assert_eq!(SenmlJson.decode_paths(None, payload), Ok(paths));
     assert_eq!(
-        SenmlJson.decode_paths(None, br#"[{"n":"/"}]"#),
+        SenmlJson.decode_paths(payload, DecodeOptions::default()),
+        Ok(paths)
+    );
+    assert_eq!(
+        SenmlJson.decode_paths(br#"[{"n":"/"}]"#, DecodeOptions::default()),
         Ok(vec![Path::Root])
     );
 
     let with_value = br#"[{"n":"/3/0/0","v":1}]"#;
     let malformed = Err(DecodeError::Malformed);
-    assert_eq!(SenmlJson.decode_paths(None, with_value), malformed);
-    assert_eq!(Tlv.decode_paths(None, &[]), malformed);
+    assert_eq!(
+        SenmlJson.decode_paths(with_value, DecodeOptions::default()),
+        malformed
+    );
+    assert_eq!(Tlv.decode_paths(&[], DecodeOptions::default()), malformed);
     assert_eq!(Tlv.encode_paths(None, &[]), Err(EncodeError::Format));
 }
 
@@ -753,16 +762,26 @@ fn names_may_lack_the_first_slash_and_have_the_alternate_path() {
         Ok(payload.clone())
     );
     assert_eq!(
-        SenmlJson.decode(base, Some(&root), &payload, types),
+        SenmlJson.decode(
+            base,
+            &payload,
+            DecodeOptions::default().with_root(Some(&root)),
+            types
+        ),
         Ok(nodes)
     );
     assert_eq!(
-        SenmlJson.decode(base, None, &payload, types),
+        SenmlJson.decode(base, &payload, DecodeOptions::default(), types),
         Err(DecodeError::Path)
     );
     let without = br#"[{"bn":"/3/0/9","v":5}]"#;
     assert_eq!(
-        SenmlJson.decode(base, Some(&root), without, types),
+        SenmlJson.decode(
+            base,
+            without,
+            DecodeOptions::default().with_root(Some(&root)),
+            types
+        ),
         Err(DecodeError::Path)
     );
 
@@ -772,14 +791,19 @@ fn names_may_lack_the_first_slash_and_have_the_alternate_path() {
         SenmlJson.encode_paths(Some(&root), &paths),
         Ok(payload.clone())
     );
-    assert_eq!(SenmlJson.decode_paths(Some(&root), &payload), Ok(paths));
+    assert_eq!(
+        SenmlJson.decode_paths(&payload, DecodeOptions::default().with_root(Some(&root))),
+        Ok(paths)
+    );
 }
 
 #[test]
 fn a_value_of_no_known_type_is_what_the_format_says() {
     let decode = |format: DataFormat, payload: &[u8]| {
         let base = path("/9/0/1");
-        let nodes = format.decode(base, None, payload, |_, _| None).unwrap();
+        let nodes = format
+            .decode(base, payload, DecodeOptions::default(), |_, _| None)
+            .unwrap();
         nodes[0].value.clone()
     };
     assert_eq!(decode(Text, b"12"), Value::Opaque(b"12".to_vec()));
@@ -1267,7 +1291,12 @@ fn names_in_the_json_of_1_0_are_read_with_the_alternate_path_and_without() {
         r#"{"e":[{"n":"/lwm2m/3/0/9","v":5}],"later":[{"e":1}]}"#,
         r#"{"bn":"3/0/9","e":[{"v":5,"u":"%"}]}"#,
     ] {
-        let read = Json.decode(path("/3/0"), Some(&root), payload.as_bytes(), types);
+        let read = Json.decode(
+            path("/3/0"),
+            payload.as_bytes(),
+            DecodeOptions::default().with_root(Some(&root)),
+            types,
+        );
         assert_eq!(read, Ok(nodes.clone()), "{payload}");
     }
     assert_eq!(
@@ -1275,7 +1304,12 @@ fn names_in_the_json_of_1_0_are_read_with_the_alternate_path_and_without() {
         Ok(br#"{"bn":"/3/0/","e":[{"n":"9","v":5}]}"#.to_vec())
     );
     let other = br#"{"bn":"/other/3/0/9","e":[{"v":5}]}"#;
-    let refused = Json.decode(path("/3/0"), Some(&root), other, types);
+    let refused = Json.decode(
+        path("/3/0"),
+        other,
+        DecodeOptions::default().with_root(Some(&root)),
+        types,
+    );
     assert_eq!(refused, Err(DecodeError::Path));
 }
 
@@ -1292,12 +1326,27 @@ fn a_create_in_the_json_of_1_0_may_leave_the_instance_to_the_client() {
         r#"{"bn":"/lwm2m/3442","e":[{"n":"/1110/2","sv":"b"},{"n":"/110","sv":"a"}]}"#,
     ] {
         let payload = payload.as_bytes();
-        let read = Json.decode(path("/3442"), Some(&root), payload, types);
+        let read = Json.decode(
+            path("/3442"),
+            payload,
+            DecodeOptions::default().with_root(Some(&root)),
+            types,
+        );
         assert_eq!(read, Err(DecodeError::NoInstance));
-        let read = Json.decode_unnumbered(path("/3442/8"), Some(&root), payload, types);
+        let read = Json.decode_unnumbered(
+            path("/3442/8"),
+            payload,
+            DecodeOptions::default().with_root(Some(&root)),
+            types,
+        );
         assert_eq!(read, Ok(nodes.clone()));
         // Only a Create leaves it out.
-        let read = Json.decode(path("/3442/110"), Some(&root), payload, types);
+        let read = Json.decode(
+            path("/3442/110"),
+            payload,
+            DecodeOptions::default().with_root(Some(&root)),
+            types,
+        );
         assert_eq!(read, Err(DecodeError::Path));
     }
 
@@ -1311,12 +1360,17 @@ fn a_create_in_the_json_of_1_0_may_leave_the_instance_to_the_client() {
         r#"{"bn":"/3/","e":[{"n":"0","sv":"a"}]}"#,
         r#"{"bn":"/3442/","e":[{"n":"8/1110/2","sv":"b"},{"n":"110","sv":"a"}]}"#,
     ] {
-        let read = Json.decode_unnumbered(path("/3442/8"), None, payload.as_bytes(), types);
+        let read = Json.decode_unnumbered(
+            path("/3442/8"),
+            payload.as_bytes(),
+            DecodeOptions::default(),
+            types,
+        );
         assert_eq!(read, Err(DecodeError::Path), "{payload}");
     }
 
     let tlv = hex("c36e6e6577");
-    let read = Tlv.decode_unnumbered(path("/3442/8"), None, &tlv, types);
+    let read = Tlv.decode_unnumbered(path("/3442/8"), &tlv, DecodeOptions::default(), types);
     assert_eq!(read, Ok(vec![node("/3442/8/110", string("new"))]));
 }
 
@@ -1435,7 +1489,7 @@ fn damaged_payloads_do_no_harm() {
                     Ok(nodes.len())
                 );
             }
-            let _ = format.decode_paths(None, payload);
+            let _ = format.decode_paths(payload, DecodeOptions::default());
         };
         for index in 0..payload.len() {
             read(&payload[..index]);
@@ -1450,4 +1504,83 @@ fn damaged_payloads_do_no_harm() {
             }
         }
     }
+}
+
+#[test]
+fn a_payload_past_the_limit_is_refused_in_every_format() {
+    let object = "/3/0";
+    let options = DecodeOptions::default().with_max_values(5);
+    // The same resource again and again counts each time, and so does one that is not known.
+    let json = |item: &str| format!("[{}]", [item; 5].join(","));
+    let json_1_0 = |item: &str| format!("{{\"e\":{}}}", json(item));
+    let cbor = |count: u8| {
+        [
+            vec![0x80 + count],
+            hex("a200662f332f302f390201").repeat(count.into()),
+        ]
+    };
+    for (format, fits, more) in [
+        (Tlv, hex("8009").repeat(5), hex("8009").repeat(6)),
+        (Tlv, hex("8063").repeat(5), hex("8063").repeat(6)),
+        (
+            Tlv,
+            hex("840640004001").repeat(2),
+            hex("840640004001").repeat(3),
+        ),
+        (
+            SenmlJson,
+            json(r#"{"n":"/3/0/9","v":1}"#).into(),
+            json(r#"{"n":"/3/0/9","v":1},{"n":"/3/0/9","v":1}"#).into(),
+        ),
+        (SenmlCbor, cbor(5).concat(), cbor(6).concat()),
+        (
+            Json,
+            json_1_0(r#"{"n":"/3/0/9","v":1}"#).into(),
+            json_1_0(r#"{"n":"/3/0/9","v":1},{"n":"/3/0/9","v":1}"#).into(),
+        ),
+    ] {
+        let nodes = format.decode(path(object), &fits, options, |_, _| None);
+        // A list that only grew by doubling would have room for 8.
+        let nodes = nodes.unwrap();
+        assert!(nodes.len() <= 5 && nodes.capacity() <= 5, "{format:?}");
+        let refused = format.decode(path(object), &more, options, |_, _| None);
+        assert_eq!(refused, Err(DecodeError::TooManyValues), "{format:?}");
+    }
+
+    let none = options.with_max_values(0);
+    for (format, payload) in [(Text, &b"1"[..]), (Opaque, b"1"), (Cbor, b"\x01")] {
+        let base = path("/3/0/9");
+        let nodes = format.decode(base, payload, options, |_, _| None);
+        assert_eq!(nodes.map(|nodes| nodes.len()), Ok(1));
+        let refused = format.decode(base, payload, none, |_, _| None);
+        assert_eq!(refused, Err(DecodeError::TooManyValues));
+    }
+
+    // A Create that leaves the instance to the client is still told apart.
+    let create = json_1_0(r#"{"n":"/3/9","v":1},{"n":"/3/9","v":1}"#);
+    let unsaid = Json.decode(path("/3"), create.as_bytes(), options, types);
+    assert_eq!(unsaid, Err(DecodeError::NoInstance));
+    let refused = Json.decode_unnumbered(path("/3/0"), create.as_bytes(), options, types);
+    assert_eq!(refused, Err(DecodeError::TooManyValues));
+
+    let paths = json(r#"{"n":"/3"}"#);
+    let read = SenmlJson.decode_paths(paths.as_bytes(), options);
+    assert_eq!(read.map(|paths| paths.len()), Ok(5));
+    let refused = SenmlJson.decode_paths(paths.as_bytes(), options.with_max_values(4));
+    assert_eq!(refused, Err(DecodeError::TooManyValues));
+}
+
+#[test]
+fn the_default_holds_a_thousand_instances() {
+    let of = |instance| (0..10).map(move |id| Path::Resource(3303, instance, id));
+    let paths = (0..1_000).flat_map(of);
+    let nodes: Vec<_> = paths
+        .map(|path| Node::new(path, Value::Integer(1)))
+        .collect();
+    let payload = encode(Tlv, "/3303", &nodes).unwrap();
+    let options = DecodeOptions::default();
+    let read = Tlv.decode(path("/3303"), &payload, options, |_, _| {
+        Some(ValueType::Integer)
+    });
+    assert_eq!(read, Ok(nodes));
 }

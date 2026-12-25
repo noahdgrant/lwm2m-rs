@@ -7,7 +7,7 @@ use lwm2m_client::{
 };
 use lwm2m_core::{
     blockwise::{Event as Received, Params},
-    data::{DataFormat, Node, ValueType},
+    data::{DataFormat, DecodeOptions, Node, ValueType},
     registration::ProtocolVersion,
 };
 
@@ -259,7 +259,7 @@ fn the_account_of_a_server_is_written_whole_in_the_format_the_client_prefers() {
                 };
                 written.extend(
                     format
-                        .decode(base, None, &asked.payload, value_type)
+                        .decode(base, &asked.payload, DecodeOptions::default(), value_type)
                         .unwrap(),
                 );
             }

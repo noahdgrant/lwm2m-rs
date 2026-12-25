@@ -17,6 +17,7 @@ pub use lwm2m_core::bootstrap::BootstrapRequest;
 use lwm2m_core::{
     blockwise::{self, Transfers},
     coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
+    data::DecodeOptions,
     path::Path,
     random::Random,
     registration::ParameterError,
@@ -509,7 +510,9 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>> BootstrapServer<A, R, P> {
             Step::Delete(_) => ResponseType::Deleted,
             Step::Write(_) | Step::Finish => ResponseType::Changed,
         });
-        if !is_missing && let Err(error) = expected.read(response, None, |_, _| None) {
+        // There are no values to read.
+        let options = DecodeOptions::default();
+        if !is_missing && let Err(error) = expected.read(response, options, |_, _| None) {
             return self.fail(address, error);
         }
         let Some(session) = self.end(address) else {

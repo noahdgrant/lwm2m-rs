@@ -10,7 +10,7 @@ use lwm2m_client::{
 use lwm2m_core::{
     arguments::Arguments,
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
-    data::{DataFormat, Node, Value, ValueType},
+    data::{DataFormat, DecodeOptions, Node, Value, ValueType},
     links::Version,
     path::Path,
     registration::{ProtocolVersion, Register},
@@ -458,7 +458,12 @@ fn values(base: &str, response: &Packet) -> Vec<Node> {
     assert_eq!(code(response), "2.05");
     let format = DataFormat::from_content_format(format(response).unwrap()).unwrap();
     format
-        .decode(path(base), None, &response.payload, types)
+        .decode(
+            path(base),
+            &response.payload,
+            DecodeOptions::default(),
+            types,
+        )
         .unwrap()
 }
 
@@ -1129,6 +1134,29 @@ fn with_payload(method: RequestType, uri: &str, format: u16, payload: &[u8]) -> 
     request.add_option(CoapOption::ContentFormat, number(format));
     request.payload = payload.to_vec();
     request
+}
+
+#[test]
+fn a_request_with_too_many_values_is_refused() {
+    let mut config = Config::default();
+    config.max_values = 32;
+    let mut peer = Peer::with(objects(), Register::new("dev", 300), config);
+    let put = RequestType::Put;
+    let post = RequestType::Post;
+    // Resource 99 is not known, and its values are left out. Each still takes memory first.
+    let unknown = [0xc0, 99];
+    let fits = with_payload(put, "/3311/0", 11542, &unknown.repeat(32));
+    assert_ne!(code(&peer.ask(fits)), "4.13");
+    for (method, uri, payload) in [
+        (put, "/3311/0", unknown.repeat(33)),
+        // As many as there are in one datagram.
+        (put, "/3311/0", [0x80, 9].repeat(550)),
+        (post, "/3311/0", unknown.repeat(33)),
+        (post, "/3311", [0x00, 7].repeat(33)),
+    ] {
+        let request = with_payload(method, uri, 11542, &payload);
+        assert_eq!(code(&peer.ask(request)), "4.13", "{method:?} {uri}");
+    }
 }
 
 #[test]

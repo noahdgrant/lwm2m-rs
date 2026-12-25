@@ -13,7 +13,7 @@ use lwm2m_core::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
         option_value::{OptionValueU16, OptionValueU32},
     },
-    data::{DataFormat, Node, ValueType},
+    data::{DataFormat, DecodeError, DecodeOptions, Node, ValueType},
     exchange::SendError,
     links::{ObjectId, ObjectLinks},
     observe::{self, Action},
@@ -91,12 +91,22 @@ pub struct Config {
     pub max_observations: usize,
     /// How many observations there may be of all devices together.
     pub max_all_observations: usize,
+    /// How many values an answer, a notification or a Send may have, and how many links the answer
+    /// to a Discover. An answer past it is [`Unreadable::Data`](crate::Unreadable::Data) with
+    /// [`DecodeError::TooManyValues`], or [`Unreadable::Links`](crate::Unreadable::Links) with
+    /// [`ParseLinksError::TooManyLinks`](lwm2m_core::links::ParseLinksError::TooManyLinks), and a
+    /// Send past it is answered 4.13.
+    ///
+    /// It limits the memory that one takes, which its length does not: a value can come in two
+    /// bytes, and is a [`Node`] of 64. A server on a small computer may want fewer.
+    pub max_values: usize,
 }
 
 impl Default for Config {
     /// 10,000 registrations, 1,000 other addresses, 4096 bytes of objects, 4 bodies of 16 KiB
     /// received in blocks from each address, answers of 64 KiB, 64 requests to a device, and 2
-    /// minutes for each, 64 observations of a device, and 100,000 of all. The grace is 93
+    /// minutes for each, 64 observations of a device, 100,000 of all, and 10,000 values in an
+    /// answer, which holds 1,000 object instances with 10 resources each. The grace is 93
     /// seconds, which is how long the transmissions of an Update can take
     /// ([`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait)).
     fn default() -> Self {
@@ -114,7 +124,17 @@ impl Default for Config {
             max_requests: 64,
             max_observations: 64,
             max_all_observations: 100_000,
+            max_values: 10_000,
         }
+    }
+}
+
+impl Config {
+    /// How to read the values that a device sends.
+    fn decode_options<'a, A>(&self, device: &'a Registration<A>) -> DecodeOptions<'a> {
+        DecodeOptions::default()
+            .with_root(device.objects.alternate_path())
+            .with_max_values(self.max_values)
     }
 }
 
@@ -735,8 +755,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             return;
         };
         let goes_on = succeeded(&notification) && observe::sequence(&notification).is_some();
-        let root = registration.objects.alternate_path();
-        let result = observation.expected.read(notification, root, &self.model);
+        let options = self.config.decode_options(registration);
+        let result = observation
+            .expected
+            .read(notification, options, &self.model);
         let reason = if let Err(RequestError::Refused { code, diagnostic }) = result {
             ObservationEnd::Refused { code, diagnostic }
         } else {
@@ -787,8 +809,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         {
             let observes = pending.observes;
             let goes_on = succeeded(&response) && observe::sequence(&response).is_some();
-            let root = registration.objects.alternate_path();
-            let result = pending.expected.read(response, root, &self.model);
+            let options = self.config.decode_options(registration);
+            let result = pending.expected.read(response, options, &self.model);
             if observes {
                 self.handle_observed(address, ObservationId(id), goes_on, result);
             } else {
@@ -1018,10 +1040,17 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let format = DataFormat::from_content_format(format)
             .filter(|format| matches!(format, DataFormat::SenmlJson | DataFormat::SenmlCbor))
             .ok_or(ResponseType::UnsupportedContentFormat)?;
-        let root = registration.objects.alternate_path();
+        let options = self.config.decode_options(registration);
         let nodes = format
-            .decode(Path::Root, root, &request.payload, &self.model)
-            .map_err(Error::bad_request)?;
+            .decode(Path::Root, &request.payload, options, &self.model)
+            .map_err(|error| match error {
+                // RFC 7252, section 5.9.2.9.
+                DecodeError::TooManyValues => Error {
+                    diagnostic: format!("{error}"),
+                    ..ResponseType::RequestEntityTooLarge.into()
+                },
+                _ => Error::bad_request(error),
+            })?;
         let is_registered = |node: &&Node| {
             let (Path::Instance(object, instance)
             | Path::Resource(object, instance, _)

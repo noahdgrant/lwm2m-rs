@@ -724,6 +724,18 @@ fn a_client_sends_values_of_what_it_registered() {
 }
 
 #[test]
+fn a_send_with_too_many_values_is_refused() {
+    let mut config = Config::default();
+    config.max_values = 2;
+    let (mut server, mut device, _) = registered(config);
+    for (count, expected) in [(3, "4.13"), (2, "2.04")] {
+        let payload = format!("[{}]", vec![r#"{"n":"/3/0/9","v":80}"#; count].join(","));
+        let answer = send(&mut server, &mut device, 110, payload.as_bytes());
+        assert_eq!(answer, expected);
+    }
+}
+
+#[test]
 fn a_send_that_is_wrong_is_refused() {
     let (mut server, mut device, _) = registered(Config::default());
     let battery = br#"[{"n":"/3/0/9","v":80}]"#;

@@ -2,9 +2,10 @@
 //! (LwM2M Core 1.1, section 6.3.2, and section 6.1.7.3 for a Bootstrap-Discover).
 //!
 //! ```
-//! use lwm2m_core::{discover, path::Path};
+//! use lwm2m_core::{data::DecodeOptions, discover, path::Path};
 //!
-//! let links = discover::decode(None, "</3/0/7>;dim=2;pmin=10,</3/0/7/0>,</3/0/7/1>;lt=45")?;
+//! let text = "</3/0/7>;dim=2;pmin=10,</3/0/7/0>,</3/0/7/1>;lt=45";
+//! let links = discover::decode(text, DecodeOptions::default())?;
 //! assert_eq!(links[0].path, Path::Resource(3, 0, 7));
 //! assert_eq!(links[0].dimension, Some(2));
 //! assert_eq!(links[0].attributes.min_period, Some(10));
@@ -12,11 +13,13 @@
 //! # Ok::<(), lwm2m_core::links::ParseLinksError>(())
 //! ```
 
-use alloc::{borrow::ToOwned, string::String, vec::Vec};
+use alloc::{borrow::Cow, string::String, vec::Vec};
 use core::fmt::Write;
 
 use crate::{
     attributes::{self, Attributes, Number},
+    data::DecodeOptions,
+    limit,
     links::{self, AlternatePath, ParseLinksError, Version},
     path::Path,
 };
@@ -115,16 +118,19 @@ pub fn encode(links: &[Link]) -> String {
     out
 }
 
-/// Reads the payload. `root` is the client's alternate path, if it has one: links are read with it
-/// in front, and without.
+/// Reads the payload. When the client has an alternate path, links are read with it in front, and
+/// without.
 ///
 /// The links are in the payload's order. Those that are not of something of LwM2M are left out,
-/// and so are attributes with a name that is not known. The memory used is at most a fixed
-/// multiple of the payload's length, so limit that.
-pub fn decode(root: Option<&AlternatePath>, text: &str) -> Result<Vec<Link>, ParseLinksError> {
+/// and so are attributes with a name that is not known. The memory used is limited by the payload's
+/// length and [`DecodeOptions::max_values`] together: a link can be of 5 bytes, and a [`Link`] is
+/// of some 200.
+pub fn decode(text: &str, options: DecodeOptions<'_>) -> Result<Vec<Link>, ParseLinksError> {
+    let root = options.root;
     let prefix = root.map_or("", AlternatePath::as_str);
     let mut found = Vec::new();
-    for link in links::parse(text)? {
+    for link in links::parse(text) {
+        let link = link?;
         let path = link.target.strip_prefix(prefix).unwrap_or(link.target);
         // Some of the specification's own examples end in a slash.
         let path = match path {
@@ -136,18 +142,21 @@ pub fn decode(root: Option<&AlternatePath>, text: &str) -> Result<Vec<Link>, Par
         let Ok(path) = path.parse() else {
             continue;
         };
-        let version = |name| link.attribute(name).map(str::parse).transpose();
+        let version = |name| {
+            let version = link.attribute(name);
+            version.map(|version| version.parse()).transpose()
+        };
         let id = |name| {
             let id = number::<u32>(&link, name)?.map(u16::try_from).transpose();
             id.map_err(|_| ParseLinksError::Attribute)
         };
-        found.push(Link {
+        let link = Link {
             path,
             enabler_version: version(ENABLER_VERSION)?,
             version: version(VERSION)?,
             dimension: id(DIMENSION)?,
             short_server_id: id(SHORT_SERVER_ID)?,
-            server_uri: link.attribute(SERVER_URI).map(ToOwned::to_owned),
+            server_uri: link.attribute(SERVER_URI).map(Cow::into_owned),
             attributes: Attributes {
                 min_period: number(&link, attributes::MIN_PERIOD)?,
                 max_period: number(&link, attributes::MAX_PERIOD)?,
@@ -157,7 +166,8 @@ pub fn decode(root: Option<&AlternatePath>, text: &str) -> Result<Vec<Link>, Par
                 min_evaluation_period: number(&link, attributes::MIN_EVALUATION_PERIOD)?,
                 max_evaluation_period: number(&link, attributes::MAX_EVALUATION_PERIOD)?,
             },
-        });
+        };
+        limit::push(&mut found, link, options.max_values).ok_or(ParseLinksError::TooManyLinks)?;
     }
     Ok(found)
 }
@@ -175,13 +185,17 @@ fn put_number<T: Number>(out: &mut String, name: &str, value: Option<T>) {
 
 fn number<T: Number>(link: &links::Link<'_>, name: &str) -> Result<Option<T>, ParseLinksError> {
     link.attribute(name)
-        .map(|value| T::read(value).ok_or(ParseLinksError::Attribute))
+        .map(|value| T::read(&value).ok_or(ParseLinksError::Attribute))
         .transpose()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read(text: &str) -> Result<Vec<Link>, ParseLinksError> {
+        decode(text, DecodeOptions::default())
+    }
 
     fn paths(links: &[Link]) -> Vec<Path> {
         links.iter().map(|link| link.path).collect()
@@ -191,7 +205,7 @@ mod tests {
     fn a_resource_and_its_instances_are_read_and_written_the_same() {
         // The example of LwM2M Core 1.1.1, section 6.3.2, without its spaces.
         let text = "</3/0/7>;dim=2;pmin=10;pmax=60;gt=50;lt=42.2,</3/0/7/0>,</3/0/7/1>;lt=45";
-        let links = decode(None, text).unwrap();
+        let links = read(text).unwrap();
         let mut resource = Link::new(Path::Resource(3, 0, 7));
         resource.dimension = Some(2);
         resource.attributes = Attributes {
@@ -211,11 +225,11 @@ mod tests {
     #[test]
     fn the_examples_of_a_discover_are_read() {
         let object = "</3>;pmin=10,</3/0>,</3/0/1>, </3/0/2>, </3/0/3>";
-        let links = decode(None, object).unwrap();
+        let links = read(object).unwrap();
         assert_eq!(links[0].attributes.min_period, Some(10));
         assert_eq!(links.len(), 5);
         let instance = "</3/0>;pmax=60, </3/0/1>, </3/0/6>;dim=2,</3/0/7>;dim=2;gt=50;lt=42.2";
-        let links = decode(None, instance).unwrap();
+        let links = read(instance).unwrap();
         assert_eq!(links[0].attributes.max_period, Some(60));
         assert_eq!(links[2].dimension, Some(2));
         assert_eq!(links[3].attributes.less_than, Some(42.2));
@@ -224,7 +238,7 @@ mod tests {
     #[test]
     fn an_answer_of_leshan_reads_back_the_same() {
         let text = "</3303>;ver=1.1,</3303/0>,</3303/0/5700>;gt=100000000;lt=-10.5;st=0.0001,</3303/0/5701>";
-        let links = decode(None, text).unwrap();
+        let links = read(text).unwrap();
         assert_eq!(links.len(), 4);
         assert_eq!(links[0].version, Some(Version(1, 1)));
         assert_eq!(links[2].attributes.greater_than, Some(1e8));
@@ -237,7 +251,7 @@ mod tests {
     fn the_examples_of_a_bootstrap_discover_are_read() {
         // From LwM2M Core 1.1.1, section 6.1.7.3, with their slashes at the end.
         let text = "</>;lwm2m=1.1,</0/0>;ssid=101;uri=\"coaps://server_1.example.com\", </0/1/>, </1/0/>;ssid=101, </3/0>,</5>,</55>;ver=1.9,</55/0>";
-        let links = decode(None, text).unwrap();
+        let links = read(text).unwrap();
         let expected = [
             Path::Root,
             Path::Instance(0, 0),
@@ -254,7 +268,7 @@ mod tests {
         let uri = links[1].server_uri.as_deref();
         assert_eq!(uri, Some("coaps://server_1.example.com"));
         assert_eq!(links[6].version, Some(Version(1, 9)));
-        assert_eq!(decode(None, &encode(&links)).unwrap(), links);
+        assert_eq!(read(&encode(&links)).unwrap(), links);
     }
 
     #[test]
@@ -271,29 +285,41 @@ mod tests {
         };
         link.server_uri = Some("a\"b\\c,d;e>é".into());
         let text = encode(core::slice::from_ref(&link));
-        assert_eq!(decode(None, &text).unwrap(), [link]);
+        assert_eq!(read(&text).unwrap(), [link]);
+    }
+
+    #[test]
+    fn links_past_the_limit_are_refused() {
+        let options = DecodeOptions::default().with_max_values(5);
+        // What is not of LwM2M is left out, and does not count.
+        let text = "</a>,</3>,</3>,</3>,</3>,</3>";
+        let links = decode(text, options).unwrap();
+        assert_eq!((links.len(), links.capacity()), (5, 5));
+        let more = decode(&alloc::format!("{text},</3>"), options);
+        assert_eq!(more, Err(ParseLinksError::TooManyLinks));
     }
 
     #[test]
     fn links_are_read_with_the_alternate_path_and_without() {
         let root: AlternatePath = "/lwm2m".parse().unwrap();
+        let options = DecodeOptions::default().with_root(Some(&root));
         let text = "</lwm2m>;lwm2m=1.1,</lwm2m/3>,</lwm2m/3/0>";
-        let links = decode(Some(&root), text).unwrap();
+        let links = decode(text, options).unwrap();
         let expected = [Path::Root, Path::Object(3), Path::Instance(3, 0)];
         assert_eq!(paths(&links), expected);
         let text = "</>;lwm2m=1.1,</3>,</3/0>";
         assert_eq!(encode(&links), text);
-        assert_eq!(decode(Some(&root), text).unwrap(), links);
-        assert_eq!(decode(Some(&root), "</lwm2m2/3>,</a/3>"), Ok(Vec::new()));
+        assert_eq!(decode(text, options).unwrap(), links);
+        assert_eq!(decode("</lwm2m2/3>,</a/3>", options), Ok(Vec::new()));
     }
 
     #[test]
     fn what_is_not_of_lwm2m_is_left_out() {
         let text = "</sensors>;pmin=x,</3/0/0/0/0>,</3/0//>,<//>,<>,</3/0>;obs;pmin=\"5\"";
-        let links = decode(None, text).unwrap();
+        let links = read(text).unwrap();
         assert_eq!(paths(&links), [Path::Instance(3, 0)]);
         assert_eq!(links[0].attributes.min_period, Some(5));
-        assert_eq!(decode(None, ""), Ok(Vec::new()));
+        assert_eq!(read(""), Ok(Vec::new()));
         assert_eq!(encode(&[]), "");
     }
 
@@ -319,7 +345,7 @@ mod tests {
             ("</3/0/9>;pmin=-1", Attribute),
             ("</3/0/9>;gt=inf", Attribute),
         ] {
-            assert_eq!(decode(None, text), Err(error), "{text:?}");
+            assert_eq!(read(text), Err(error), "{text:?}");
         }
     }
 
@@ -328,10 +354,10 @@ mod tests {
         let text = "</0/0>;ssid=1;uri=\"coap://é\\\"\",</3/0/7/>;dim=2;gt=50.5";
         for (at, character) in text.char_indices() {
             let (before, after) = text.split_at(at);
-            let _ = decode(None, before);
+            let _ = read(before);
             for new in ["\"", "\\", "<", ">", ";", ",", "=", "/", "é"] {
                 let changed = [before, new, &after[character.len_utf8()..]].concat();
-                let _ = decode(None, &changed);
+                let _ = read(&changed);
             }
         }
     }

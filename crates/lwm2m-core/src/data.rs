@@ -6,7 +6,7 @@
 //!
 //! ```
 //! use lwm2m_core::{
-//!     data::{DataFormat, Node, Value, ValueType},
+//!     data::{DataFormat, DecodeOptions, Node, Value, ValueType},
 //!     path::Path,
 //! };
 //!
@@ -22,7 +22,8 @@
 //!     (3, 7) => Some(ValueType::Integer),
 //!     _ => None,
 //! };
-//! assert_eq!(DataFormat::Tlv.decode(device, None, &payload, types)?, nodes);
+//! let options = DecodeOptions::default();
+//! assert_eq!(DataFormat::Tlv.decode(device, &payload, options, types)?, nodes);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
@@ -37,7 +38,7 @@ mod value;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::{links::AlternatePath, path::Path};
+use crate::{limit, links::AlternatePath, path::Path};
 use value::Scalar;
 pub use value::{Value, ValueType};
 
@@ -124,6 +125,47 @@ impl Node {
     }
 }
 
+/// How to read what a peer sends: here, and in [`discover`](crate::discover). Start from the
+/// default, and set what differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DecodeOptions<'a> {
+    /// The client's alternate path, if it has one.
+    pub root: Option<&'a AlternatePath>,
+    /// How many values, paths or links there may be. Those that are there twice count, and so do
+    /// those of a resource that is not known. The default is 10,000, which holds a list of 1,000
+    /// object instances with 10 resources each.
+    ///
+    /// A limit on the length of the payload does not do for this one: in TLV two bytes can be a
+    /// value, which is a [`Node`] of 48 bytes on a processor of 32 bits, and of 64 on one of 64
+    /// bits. While the list grows it takes up to twice that, and what the values have in strings
+    /// and bytes is besides, which the payload's length does limit.
+    pub max_values: usize,
+}
+
+impl Default for DecodeOptions<'_> {
+    fn default() -> Self {
+        Self {
+            root: None,
+            max_values: 10_000,
+        }
+    }
+}
+
+impl<'a> DecodeOptions<'a> {
+    /// The same, with this [`root`](Self::root).
+    pub fn with_root(mut self, root: Option<&'a AlternatePath>) -> Self {
+        self.root = root;
+        self
+    }
+
+    /// The same, with this [`max_values`](Self::max_values).
+    pub fn with_max_values(mut self, max_values: usize) -> Self {
+        self.max_values = max_values;
+        self
+    }
+}
+
 /// The values cannot be put in the format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -163,6 +205,9 @@ pub enum DecodeError {
     /// It uses a later version of SenML, or an extension that must not be ignored
     /// (RFC 8428, section 4.4).
     Unsupported,
+    /// It has more than [`DecodeOptions::max_values`]. A client or a server answers with 4.13
+    /// (RFC 7252, section 5.9.2.9).
+    TooManyValues,
 }
 
 impl fmt::Display for EncodeError {
@@ -186,6 +231,7 @@ impl fmt::Display for DecodeError {
             Self::NoInstance => f.write_str("the object instance is not said"),
             Self::Value(path) => write!(f, "the value of {path} is not of its type"),
             Self::Unsupported => f.write_str("a version or an extension of SenML not supported"),
+            Self::TooManyValues => f.write_str("too many values"),
         }
     }
 }
@@ -281,10 +327,10 @@ impl DataFormat {
 
     /// Reads the payload of a request to `base`, or of the response to one.
     ///
-    /// `base` and `root` are as for [`encode`](Self::encode). A payload with a value that is
-    /// not at or below `base` is refused, so a write reaches nothing but what it was sent to. The
-    /// answer to a read may also have what an object link in it links to (LwM2M Core 1.1,
-    /// table 7.4.5.-4): to take that, give [`Path::Root`], and look at the paths.
+    /// `base` and the `root` of the options are as for [`encode`](Self::encode). A payload with a
+    /// value that is not at or below `base` is refused, so a write reaches nothing but what it was
+    /// sent to. The answer to a read may also have what an object link in it links to (LwM2M Core
+    /// 1.1, table 7.4.5.-4): to take that, give [`Path::Root`], and look at the paths.
     ///
     /// `value_type` gives the type of a resource from the IDs of its object and of the
     /// resource itself. Without one, the value is what the format alone says: for
@@ -301,29 +347,33 @@ impl DataFormat {
     /// the answer to a Read may be one (LwM2M 1.0.2, section 8.2.5).
     ///
     /// One bad value refuses the whole payload. CBOR strings of indefinite length count as bad.
-    /// The memory used is at most a fixed multiple of the payload's length, so limit that.
+    /// The memory used is limited by the payload's length and [`DecodeOptions::max_values`]
+    /// together.
     pub fn decode(
         self,
         base: Path,
-        root: Option<&AlternatePath>,
         payload: &[u8],
+        options: DecodeOptions<'_>,
         value_type: impl Fn(u16, u16) -> Option<ValueType>,
     ) -> Result<Vec<Node>, DecodeError> {
         match self {
             Self::SenmlJson | Self::SenmlCbor => {
-                self.read_nodes(base, root, payload, &value_type, Some)
+                self.read_nodes(base, payload, options, &value_type, Some)
             }
             Self::Json => {
-                let nodes = self.read_nodes(base, root, payload, &value_type, Some);
+                let nodes = self.read_nodes(base, payload, options, &value_type, Some);
                 // Any name may be the one that tells, and those before it can seem wrong.
                 nodes.map_err(|error| match base {
-                    Path::Object(object) if self.is_unnumbered(object, root, payload) => {
+                    Path::Object(object)
+                        if error != DecodeError::TooManyValues
+                            && self.is_unnumbered(object, options.root, payload) =>
+                    {
                         DecodeError::NoInstance
                     }
                     _ => error,
                 })
             }
-            Self::Tlv => tlv::decode(base, payload, &value_type),
+            Self::Tlv => tlv::decode(base, payload, options.max_values, &value_type),
             Self::Text | Self::Opaque | Self::Cbor => {
                 let expected = expect(&base, base, &value_type)?;
                 let value = match self {
@@ -332,8 +382,11 @@ impl DataFormat {
                     _ => matches!(expected, None | Some(ValueType::Opaque))
                         .then(|| Value::Opaque(payload.to_vec())),
                 };
-                let value = value.ok_or(DecodeError::Value(base))?;
-                Ok(Vec::from([Node::new(base, value)]))
+                let node = Node::new(base, value.ok_or(DecodeError::Value(base))?);
+                let mut nodes = Vec::new();
+                limit::push(&mut nodes, node, options.max_values)
+                    .ok_or(DecodeError::TooManyValues)?;
+                Ok(nodes)
             }
         }
     }
@@ -343,18 +396,18 @@ impl DataFormat {
     pub fn decode_unnumbered(
         self,
         instance: Path,
-        root: Option<&AlternatePath>,
         payload: &[u8],
+        options: DecodeOptions<'_>,
         value_type: impl Fn(u16, u16) -> Option<ValueType>,
     ) -> Result<Vec<Node>, DecodeError> {
         if self != Self::Json {
-            return self.decode(instance, root, payload, value_type);
+            return self.decode(instance, payload, options, value_type);
         }
         let Path::Instance(object, chosen) = instance else {
             return Err(DecodeError::Path);
         };
         // The IDs in a name are one place further up than they seem.
-        self.read_nodes(instance, root, payload, &value_type, |path| match path {
+        self.read_nodes(instance, payload, options, &value_type, |path| match path {
             Path::Instance(of, resource) if of == object => {
                 Some(Path::Resource(object, chosen, resource))
             }
@@ -380,13 +433,13 @@ impl DataFormat {
     fn read_nodes(
         self,
         base: Path,
-        root: Option<&AlternatePath>,
         payload: &[u8],
+        options: DecodeOptions<'_>,
         value_type: &impl Fn(u16, u16) -> Option<ValueType>,
         place: impl Fn(Path) -> Option<Path>,
     ) -> Result<Vec<Node>, DecodeError> {
         let mut nodes = Vec::new();
-        self.read_records(root, payload, |entry| {
+        self.read_records(options.root, payload, |entry| {
             let value = entry.value.ok_or(DecodeError::Malformed)?;
             let path = place(entry.path).ok_or(DecodeError::Path)?;
             let expected = expect(&base, path, value_type)?;
@@ -398,8 +451,7 @@ impl DataFormat {
             };
             let mut node = Node::new(path, value.ok_or(DecodeError::Value(path))?);
             node.time = entry.time;
-            nodes.push(node);
-            Ok(())
+            limit::push(&mut nodes, node, options.max_values).ok_or(DecodeError::TooManyValues)
         })?;
         Ok(nodes)
     }
@@ -425,19 +477,19 @@ impl DataFormat {
     /// Reads the paths a Read-Composite or an Observe-Composite is for.
     pub fn decode_paths(
         self,
-        root: Option<&AlternatePath>,
         payload: &[u8],
+        options: DecodeOptions<'_>,
     ) -> Result<Vec<Path>, DecodeError> {
         if self == Self::Json {
             return Err(DecodeError::Malformed);
         }
         let mut paths = Vec::new();
-        self.read_records(root, payload, |entry| {
+        self.read_records(options.root, payload, |entry| {
             if entry.value.is_some() {
                 return Err(DecodeError::Malformed);
             }
-            paths.push(entry.path);
-            Ok(())
+            limit::push(&mut paths, entry.path, options.max_values)
+                .ok_or(DecodeError::TooManyValues)
         })?;
         Ok(paths)
     }

@@ -2,7 +2,7 @@ use alloc::{boxed::Box, collections::BTreeMap, format, string::ToString, vec};
 
 use lwm2m_core::{
     coap::option_value::OptionValueU16,
-    data::{DataFormat, Node, Value, ValueType},
+    data::{DataFormat, DecodeOptions, Node, Value, ValueType},
 };
 
 use super::*;
@@ -739,6 +739,30 @@ fn how_much_can_be_written_is_limited() {
 }
 
 #[test]
+fn how_many_values_can_be_written_is_limited() {
+    let config = Config {
+        max_values: 10,
+        ..Config::default()
+    };
+    let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    let mut setup = Setup::with(config, account).accepted();
+    let unknown = |count| [0xc0, 99].repeat(count);
+    let too_large = ResponseType::RequestEntityTooLarge;
+    // They count together, and one that is refused does not count.
+    for (count, expected) in [
+        (6, ResponseType::Changed),
+        (5, too_large),
+        (4, ResponseType::Changed),
+        (1, too_large),
+    ] {
+        let mut write = request(RequestType::Put, "/1/1");
+        write.add_option_as(CoapOption::ContentFormat, OptionValueU16(11542));
+        write.payload = unknown(count);
+        assert_eq!(code(&setup.ask(write)), expected, "{count}");
+    }
+}
+
+#[test]
 fn only_the_server_and_the_access_control_objects_can_be_read() {
     let mut setup = Setup::new();
     setup.access = Some(AccessControl::default());
@@ -766,7 +790,7 @@ fn only_the_server_and_the_access_control_objects_can_be_read() {
                 _ => Some(ValueType::Integer),
             };
             let base = path.parse().unwrap();
-            let nodes = format.decode(base, None, &answer.payload, value_type);
+            let nodes = format.decode(base, &answer.payload, DecodeOptions::default(), value_type);
             assert_eq!(nodes.unwrap(), expected, "{path} {format:?}");
         }
     }
