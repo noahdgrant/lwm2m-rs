@@ -1507,6 +1507,27 @@ fn a_bootstrap_that_a_server_has_triggered_counts_when_the_application_starts_ag
 }
 
 #[test]
+fn the_wait_after_a_bootstrap_begins_when_it_is_stored_however_late_that_is() {
+    let mut world = World::new().server(1, Accept, any);
+    world.objects.1.can_bootstrap = true;
+    world.stores_later = true;
+    let mut world = world.start();
+    let peer = world.peer(1);
+    world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+    world.settle();
+    let stored_at = (DAY + 1) * MINUTE;
+    // Nothing that the servers send gets to the device until then.
+    world.now = Duration::from_secs(stored_at);
+    world.stored().unwrap();
+    world.settle();
+    world.bootstraps();
+    world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+    world.settle();
+    world.run(1);
+    assert_eq!(world.bootstraps(), [stored_at + 60]);
+}
+
+#[test]
 fn changes_that_the_objects_do_not_take_any_more_are_an_error() {
     let mut world = storing();
     // More than it can have.

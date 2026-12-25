@@ -382,7 +382,8 @@ impl Triggers {
             .last
             .is_some_and(|last| last.saturating_add(QUIET) <= now)
         {
-            self.limit = Limit::default();
+            // The last one may have ended just now, if it took that long to store.
+            self.limit.pause = Duration::ZERO;
         }
         self.last = Some(now);
     }
