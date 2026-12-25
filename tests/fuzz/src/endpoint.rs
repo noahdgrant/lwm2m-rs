@@ -846,9 +846,33 @@ impl Sim {
         for answers in self.answers.values_mut() {
             *answers = Answers::Accept;
         }
+        // Each wait between attempts is twice as long as the last, so some values, and those that the
+        // network has changed, have a server left alone for years. That is what was asked for.
+        let mut waits_for_years = false;
+        for account in self.device.objects.1.accounts.values_mut() {
+            let count = account.retry_count.unwrap_or(1).max(1);
+            let timer = account.retry_timer.unwrap_or(60).max(1);
+            let longest = u64::from(timer) << (count - 1).min(31);
+            let delays = [
+                account.registration_delay,
+                account.sequence_delay.filter(|delay| *delay != u32::MAX),
+                account.disable_timeout,
+            ];
+            let delays = delays.into_iter().flatten().map(u64::from);
+            if delays
+                .chain([longest])
+                .any(|delay| delay > 2 * DAY.as_secs())
+            {
+                *account = ServerInstance::new(account.short_server_id, 600);
+                waits_for_years = true;
+            }
+        }
         // An application that wants no last resort has to do this. And without an account of
         // any server there is nothing it could do.
-        if self.is_stopped || !self.device.endpoint.is_active() || self.config.last_resort.is_none()
+        if waits_for_years
+            || self.is_stopped
+            || !self.device.endpoint.is_active()
+            || self.config.last_resort.is_none()
         {
             self.start(case);
             if !self.device.endpoint.is_active() {
