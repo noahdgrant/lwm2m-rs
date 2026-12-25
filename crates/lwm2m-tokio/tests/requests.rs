@@ -9,7 +9,7 @@ use lwm2m_core::{
     path::Path,
     registration::Register,
 };
-use lwm2m_server::{Config, Event, ObservationEnd, Request, RequestError};
+use lwm2m_server::{AllowAll, Config, Event, ObservationEnd, Request, RequestError};
 use lwm2m_tokio::{
     NOTIFICATION_CAPACITY, Notification, Notifications, Server, ServerError, ServerTransport,
 };
@@ -33,6 +33,7 @@ struct Devices {
 
 impl ServerTransport for Pipe {
     type Peer = u8;
+    type Access = AllowAll;
 
     async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<(usize, u8)> {
         let Some((from, packet)) = self.received.recv().await else {

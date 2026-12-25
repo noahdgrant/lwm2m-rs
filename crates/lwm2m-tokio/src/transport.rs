@@ -2,6 +2,8 @@
 
 use std::{fmt::Debug, future::Future, io};
 
+use lwm2m_server::Access;
+
 /// Makes a client's connections to its server.
 pub trait Connector: Send + Sync + 'static {
     /// What it makes.
@@ -32,6 +34,9 @@ pub trait Connection: Send + 'static {
     fn receive(&mut self, buffer: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
 
     /// Sends a datagram. If it fails the datagram is lost, as any can be.
+    ///
+    /// The driver does nothing else until this ends, not even for a time limit of its own. A
+    /// transport that would have to wait long drops the datagram instead.
     fn send(&mut self, datagram: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
 }
 
@@ -43,6 +48,11 @@ pub trait ServerTransport: Send + 'static {
     /// [`Access`](lwm2m_server::Access) checks, and something that is new with each session, as
     /// [`lwm2m_server::Server`] says.
     type Peer: Clone + Debug + Ord + Send + Sync + 'static;
+
+    /// Decides who may register, unless the application does
+    /// ([`Server::new`](crate::Server::new)). Over a secure transport it ties the endpoint name
+    /// to the identity (LwM2M Transport 1.1, section 5.2.6).
+    type Access: Access<Self::Peer> + Default + Send + 'static;
 
     /// Waits for the next datagram, puts it in `buffer`, and returns its length and where it came
     /// from.
@@ -58,6 +68,9 @@ pub trait ServerTransport: Send + 'static {
     ) -> impl Future<Output = io::Result<(usize, Self::Peer)>> + Send;
 
     /// Sends a datagram. If it fails the datagram is lost, as any can be.
+    ///
+    /// The driver does nothing else until this ends, not even for a time limit of its own. A
+    /// transport that would have to wait long drops the datagram instead.
     fn send(
         &mut self,
         to: &Self::Peer,

@@ -3,6 +3,7 @@
 #![cfg(target_os = "linux")]
 
 mod bootstrap;
+mod dtls;
 mod json_1_0;
 mod observation;
 mod ours;

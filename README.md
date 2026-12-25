@@ -20,7 +20,7 @@ A [Lightweight M2M](https://omaspecworks.org/what-is-oma-specworks/iot/lightweig
 | [`lwm2m-core`](crates/lwm2m-core) | What client and server share: CoAP exchanges, paths, data formats | Yes |
 | [`lwm2m-client`](crates/lwm2m-client) | The client: bootstrap, registration, and the objects of a device | Yes |
 | [`lwm2m-server`](crates/lwm2m-server) | The server: the device registry, requests to devices and observations, and a bootstrap server | Yes |
-| [`lwm2m-tokio`](crates/lwm2m-tokio) | Sockets and timers for both, on Tokio | No |
+| [`lwm2m-tokio`](crates/lwm2m-tokio) | Sockets, DTLS and timers for both, on Tokio | No |
 
 Only `lwm2m-tokio` does I/O. The others are state machines: they take the bytes received and the time, and give back the bytes to send.
 
@@ -38,6 +38,13 @@ With that server running, a bootstrap server, and a client that gets from it whi
 ```sh
 cargo run -p lwm2m-tokio --example bootstrap_server
 cargo run -p lwm2m-tokio --example bootstrap_client
+```
+
+The server and the client over DTLS, with a pre-shared key:
+
+```sh
+cargo run -p lwm2m-tokio --example server 'coaps://[::]:5684' my-device 000102030405060708090a0b0c0d0e0f
+cargo run -p lwm2m-tokio --example client coaps://localhost:5684 my-device 300 000102030405060708090a0b0c0d0e0f
 ```
 
 ## Contributing

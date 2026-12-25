@@ -4,7 +4,7 @@
 //! microcontroller, turn the default features off and `client` on.
 //!
 //! With an operating system, start from `tokio`: its `Client` and `Server` have the sockets and
-//! the timers, and take their parameters from the other modules.
+//! the timers, and take their parameters from the other modules. The feature `dtls` gives it coaps.
 
 #![no_std]
 

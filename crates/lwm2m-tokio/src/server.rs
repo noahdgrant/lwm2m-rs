@@ -16,8 +16,8 @@ use lwm2m_core::{
     path::Path,
 };
 use lwm2m_server::{
-    Access, AllowAll, Answer, Config, Content, Event, Observe, Registration, RegistrationId,
-    Request, RequestError, RequestId, Unreadable,
+    Access, Answer, Config, Content, Event, Observe, Registration, RegistrationId, Request,
+    RequestError, RequestId, Unreadable,
 };
 use tokio::{
     sync::{Notify, broadcast, mpsc, oneshot},
@@ -183,14 +183,16 @@ impl<A> Clone for Server<A> {
 }
 
 impl<A: Clone + Ord> Server<A> {
-    /// A server that any client can register with. [`AllowAll`] says what that means.
+    /// A server that any client the transport allows can register with: over UDP every client
+    /// ([`AllowAll`](lwm2m_server::AllowAll)), and over DTLS one whose endpoint name is its
+    /// identity.
     ///
     /// Nothing happens until the driver runs.
     pub fn new<T>(transport: T, config: Config) -> (Self, ServerDriver<T>)
     where
         T: ServerTransport<Peer = A>,
     {
-        Self::with_access(transport, config, AllowAll)
+        Self::with_access(transport, config, T::Access::default())
     }
 
     /// A server that `access` lets clients register with.
@@ -417,7 +419,7 @@ impl<A: Clone + Ord> Server<A> {
 
 /// Does the work of a [`Server`], while [`run`](Self::run) is polled.
 #[must_use = "the server does nothing until its driver runs"]
-pub struct ServerDriver<T: ServerTransport, P = AllowAll> {
+pub struct ServerDriver<T: ServerTransport, P = <T as ServerTransport>::Access> {
     server: lwm2m_server::Server<T::Peer, OsRandom, P>,
     transport: T,
     commands: mpsc::Receiver<Command<T::Peer>>,

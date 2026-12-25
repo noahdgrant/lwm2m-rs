@@ -15,10 +15,12 @@ lwm2m-server = { workspace = true, optional = true }
 lwm2m-tokio = { workspace = true, optional = true }
 
 [features]
-default = ["client", "server", "tokio"]
+default = ["client", "server", "tokio", "dtls"]
 client = ["dep:lwm2m-client"]
 server = ["dep:lwm2m-server"]
 tokio = ["client", "server", "dep:lwm2m-tokio"]
+# coaps, with `tokio`.
+dtls = ["lwm2m-tokio?/dtls"]
 
 [lints]
 workspace = true
