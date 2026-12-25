@@ -696,6 +696,10 @@ impl<R: Random> Client<R> {
     /// was so](Node::with_age). A Send that fails is not tried again, so keep the values until
     /// they are sent.
     ///
+    /// It takes a registration: after [`register`](Self::register), wait for
+    /// [`Event::Registered`]. When the server refuses the values with 4.04, it may have lost the
+    /// registration. The client then sends an Update, and registers again if that is refused too.
+    ///
     /// The server decides whether it wants any, with Mute Send (23) of the Server object. When that
     /// is not there it does not. The server has to know of the instances: one that is new it does
     /// after the next [`Event::Updated`].
@@ -1064,6 +1068,14 @@ impl<R: Random> Client<R> {
             _ => return false,
         };
         self.sending = None;
+        // It does not know the client, or not the object (LwM2M Transport 1.1, section 6.4.5). An
+        // Update finds out which, and ends no observations if it is the object.
+        let not_found = Failure::Refused(MessageClass::Response(ResponseType::NotFound));
+        if result == Err(not_found)
+            && let State::Registered(registered) = &mut self.state
+        {
+            registered.refresh = true;
+        }
         self.events
             .push_back(result.map_or_else(Event::SendFailed, |()| Event::Sent));
         true

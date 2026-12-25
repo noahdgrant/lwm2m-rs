@@ -110,7 +110,12 @@ impl Node {
     }
 
     /// The same, as it was this long ago. A payload has that as a [`time`](Self::time) relative to
-    /// when it arrives, so take the age when it is sent.
+    /// when it arrives, so take the age when it is sent. What it takes to arrive is not counted: when
+    /// messages are lost and sent again, the values look later than they were, by up to a minute
+    /// or more. [`with_time`](Self::with_time) and the time since the Unix epoch do not have that.
+    ///
+    /// The age has to count the time that the device slept. On Linux `std::time::Instant` does not
+    /// count the time a machine is suspended, and gives an age that is too small.
     ///
     /// It is kept in whole 256ths of a second, whose decimals are few enough for every peer:
     /// Leshan refuses more than 9. Two values of one resource less than that apart may get the same

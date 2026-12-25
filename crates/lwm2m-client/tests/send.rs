@@ -361,6 +361,90 @@ fn there_is_one_at_a_time_until_the_server_answers() {
     assert_eq!(peer.send(&[celsius(2.0)], SenmlJson), Ok(()));
 }
 
+fn refused(code: ResponseType) -> Event {
+    Event::SendFailed(Failure::Refused(MessageClass::Response(code)))
+}
+
+#[test]
+fn a_server_that_does_not_find_the_client_gets_an_update_and_then_a_register() {
+    for known in [true, false] {
+        let mut peer = Peer::new();
+        peer.send(&[celsius(1.0)], SenmlJson).unwrap();
+        let request = peer.only();
+        peer.answer(&request, ResponseType::NotFound);
+        assert_eq!(peer.events(), [refused(ResponseType::NotFound)]);
+        let update = peer.only();
+        assert_eq!(code(&update), "0.02");
+        let path = update.get_option(CoapOption::UriPath).unwrap();
+        assert_eq!(path.iter().collect::<Vec<_>>(), [b"rd"]);
+        assert!(update.payload.is_empty());
+        if known {
+            // It was about the object.
+            peer.answer(&update, ResponseType::Changed);
+            assert_eq!(peer.events(), [Event::Updated]);
+            assert_eq!(peer.sent(), []);
+        } else {
+            peer.answer(&update, ResponseType::NotFound);
+            let lost = Failure::Refused(MessageClass::Response(ResponseType::NotFound));
+            assert_eq!(peer.events(), [Event::RegistrationLost(lost)]);
+            peer.register();
+        }
+        assert_eq!(peer.send(&[celsius(1.0)], SenmlJson), Ok(()));
+    }
+}
+
+#[test]
+fn values_that_are_too_large_for_the_server_are_refused() {
+    let mut peer = Peer::new();
+    let history: Vec<_> = (0..500u32)
+        .map(|age| celsius(1.0).with_age(Duration::from_secs(age.into())))
+        .collect();
+    peer.send(&history, SenmlJson).unwrap();
+    let first = peer.only();
+    let block = first.get_first_option(CoapOption::Block1).unwrap();
+    assert_ne!(block.last().unwrap() & 8, 0, "there are more blocks");
+    peer.answer(&first, ResponseType::RequestEntityTooLarge);
+    assert_eq!(
+        peer.events(),
+        [refused(ResponseType::RequestEntityTooLarge)]
+    );
+    // The other blocks are not sent.
+    assert_eq!(peer.sent(), []);
+    assert!(peer.client.is_registered());
+
+    peer.send(&history[..1], SenmlJson).unwrap();
+    let request = peer.only();
+    assert_eq!(values(&request, SenmlJson), history[..1]);
+    peer.answer(&request, ResponseType::Changed);
+    assert_eq!(peer.events(), [Event::Sent]);
+}
+
+#[test]
+fn it_ends_when_the_server_disables_itself() {
+    let mut peer = Peer::new();
+    peer.send(&[celsius(1.0)], SenmlJson).unwrap();
+    let request = peer.only();
+    let mut disable = Packet::new();
+    disable.header.message_id = 1;
+    disable.header.code = MessageClass::Request(RequestType::Post);
+    for segment in ["1", "0", "4"] {
+        disable.add_option(CoapOption::UriPath, segment.into());
+    }
+    peer.receive(&disable);
+    let executed = Event::Executed(Path::Resource(1, 0, 4));
+    let failed = Event::SendFailed(Failure::Unregistered);
+    assert_eq!(peer.events(), [executed, failed]);
+    let sent = peer.sent();
+    let codes: Vec<_> = sent.iter().map(code).collect();
+    assert_eq!(codes, ["2.04", "0.04"]);
+    // The answer to the Send comes too late.
+    peer.answer(&request, ResponseType::Changed);
+    assert_eq!(peer.events(), []);
+    peer.answer(&sent[1], ResponseType::Deleted);
+    let events = peer.events();
+    assert!(matches!(events[..], [Event::Disabled { .. }]), "{events:?}");
+}
+
 #[test]
 fn a_failure_says_why_and_leaves_the_registration() {
     let mut peer = Peer::new();
@@ -369,9 +453,8 @@ fn a_failure_says_why_and_leaves_the_registration() {
         peer.only()
     };
     let request = send(&mut peer);
-    peer.answer(&request, ResponseType::NotFound);
-    let refused = Failure::Refused(MessageClass::Response(ResponseType::NotFound));
-    assert_eq!(peer.events(), [Event::SendFailed(refused)]);
+    peer.answer(&request, ResponseType::BadRequest);
+    assert_eq!(peer.events(), [refused(ResponseType::BadRequest)]);
 
     let request = send(&mut peer);
     peer.empty(MessageType::Reset, &request);

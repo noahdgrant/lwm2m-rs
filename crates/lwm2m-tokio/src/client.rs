@@ -321,11 +321,15 @@ impl<O: Objects> Client<O> {
     /// ([`lwm2m_client::Client::send_values`]). When the server does not answer that is an error
     /// in the end.
     ///
+    /// It fails at once with [`SendValuesError::NotRegistered`] until there is an
+    /// [`Event::Registered`], which [`register`](Self::register) does not wait for. So a device that
+    /// wakes up and registers has to wait for that event first.
+    ///
     /// There is one at a time. When this future is dropped the values are still sent, and until that
     /// is over another call fails with [`SendValuesError::InProgress`].
     ///
     /// ```no_run
-    /// use std::time::Instant;
+    /// use std::time::SystemTime;
     ///
     /// use lwm2m_client::objects::{Device, Server};
     /// use lwm2m_core::{data::{DataFormat, Node}, path::Path};
@@ -333,14 +337,17 @@ impl<O: Objects> Client<O> {
     ///
     /// const TEMPERATURE: Path = Path::Resource(3303, 0, 5700);
     ///
-    /// /// Sends what was measured while there was no connection.
+    /// /// Sends what was measured while there was no connection. The times are not of `Instant`,
+    /// /// which on Linux does not count the time a machine is suspended.
     /// async fn send_history<O: lwm2m_client::Objects>(
     ///     client: &Client<O>,
-    ///     measured: &[(Instant, f64)],
+    ///     measured: &[(SystemTime, f64)],
     /// ) -> Result<(), ClientError> {
-    ///     let values = measured
-    ///         .iter()
-    ///         .map(|(at, celsius)| Node::new(TEMPERATURE, (*celsius).into()).with_age(at.elapsed()));
+    ///     let values = measured.iter().map(|(at, celsius)| {
+    ///         // It is an error when the clock was set back to before then.
+    ///         let age = at.elapsed().unwrap_or_default();
+    ///         Node::new(TEMPERATURE, (*celsius).into()).with_age(age)
+    ///     });
     ///     client.send_values(values.collect(), DataFormat::SenmlCbor).await
     /// }
     /// ```
