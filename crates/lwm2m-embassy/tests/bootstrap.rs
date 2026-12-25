@@ -8,7 +8,10 @@ use std::{
     rc::Rc,
 };
 
-use common::{DEVICE, LIFETIME, PORT, Random, SERVER, World, address, count, now};
+use common::{
+    BOOTSTRAP_PORT, DEVICE, LIFETIME, PORT, Provisioning, Random, SERVER, World, address,
+    configuration, count,
+};
 use embassy_futures::select::select;
 use embassy_net::{
     ConfigV4, IpEndpoint, Ipv4Address,
@@ -30,14 +33,13 @@ use lwm2m_core::{
 };
 use lwm2m_embassy::{
     Bootstrap, BootstrapError, Bootstrapped, Buffers, Client, coap_server,
-    default_bootstrap_config, default_client_config, instant,
+    default_bootstrap_config, default_client_config,
 };
 use lwm2m_server::{
     Content, Refusal, Request, RequestError,
-    bootstrap::{Account, BootstrapServer, Config, Configuration, Event, Provider, Step},
+    bootstrap::{Account, Configuration, Event, Step},
 };
 
-const BOOTSTRAP_PORT: u16 = 5783;
 const TRIGGER: Path = Path::Resource(1, 0, 9);
 
 type Objects = (Security, Server, Device);
@@ -57,14 +59,6 @@ fn objects() -> Objects {
     (security, Server::default(), Device::default())
 }
 
-/// One server, which is the one of the [`World`].
-fn configuration() -> Configuration {
-    let uri = format!("coap://{SERVER}:{PORT}");
-    let mut account = Account::new(7, uri, Credentials::None);
-    account.lifetime = LIFETIME;
-    Configuration::new().delete(Path::Root).server(&account)
-}
-
 fn endpoint(account: &SecurityAccount) -> IpEndpoint {
     let (host, port) = coap_server(account).unwrap();
     (host.parse::<Ipv4Address>().unwrap(), port).into()
@@ -78,81 +72,6 @@ fn device() -> Bootstrap<Random> {
 async fn stored(_: &Bootstrapped, _: &Objects) -> Result<(), Infallible> {
     Ok(())
 }
-
-/// A bootstrap server on the stack of the other server.
-#[derive(Clone, Default)]
-struct Provisioning {
-    events: Rc<RefCell<Vec<Event<IpEndpoint>>>>,
-    /// Who asked, and when.
-    asked: Rc<RefCell<Vec<(IpEndpoint, Instant)>>>,
-    /// How many more datagrams it gets. The others are lost.
-    hears: Rc<Cell<Option<usize>>>,
-}
-
-impl Provisioning {
-    fn start(world: &mut World, mut configuration: impl FnMut() -> Answer + 'static) -> Self {
-        Self::start_at(world, BOOTSTRAP_PORT, move |_| configuration())
-    }
-
-    fn start_at(
-        world: &mut World,
-        port: u16,
-        mut configuration: impl FnMut(usize) -> Answer + 'static,
-    ) -> Self {
-        let this = Self::default();
-        let asked = Rc::clone(&this.asked);
-        let provider = move |from: &IpEndpoint, _: &BootstrapRequest| {
-            let mut asked = asked.borrow_mut();
-            asked.push((*from, Instant::now()));
-            configuration(asked.len())
-        };
-        let (stack, served) = (world.server_stack, this.clone());
-        world.spawn(async move { served.serve(stack, port, provider).await });
-        this
-    }
-
-    async fn serve(
-        self,
-        stack: embassy_net::Stack<'static>,
-        port: u16,
-        provider: impl Provider<IpEndpoint>,
-    ) {
-        let mut server = BootstrapServer::new(Config::default(), count as Random, provider);
-        let (mut rx, mut tx) = ([0; 4096], [0; 4096]);
-        let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 8], [PacketMetadata::EMPTY; 8]);
-        let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
-        socket.bind(port).unwrap();
-        let mut buffer = [0; 2048];
-        loop {
-            while let Some((to, datagram)) = server.poll_transmit(now()) {
-                socket.send_to(&datagram, to).await.unwrap();
-            }
-            self.events
-                .borrow_mut()
-                .extend(std::iter::from_fn(|| server.poll_event()));
-            let timer = Timer::at(server.poll_timeout().map_or(Instant::MAX, instant));
-            let received = select(socket.recv_from(&mut buffer), timer).await;
-            if let embassy_futures::select::Either::First(received) = received {
-                let (length, from) = received.unwrap();
-                let left = self.hears.get();
-                self.hears.set(left.map(|left| left.saturating_sub(1)));
-                if left != Some(0) {
-                    server.receive(from.endpoint, &buffer[..length], now());
-                }
-            }
-            server.handle_timeout(now());
-        }
-    }
-
-    fn has_finished(&self) -> bool {
-        let events = self.events.borrow();
-        events
-            .iter()
-            .any(|event| matches!(event, Event::Finished { .. }))
-    }
-}
-
-type Answer = Result<Configuration, Refusal>;
 
 /// What a task has when it is done.
 type Slot<T> = Rc<RefCell<Option<T>>>;
@@ -194,7 +113,7 @@ fn a_device_with_only_its_bootstrap_server_is_configured_and_registers() {
         let store = async |done: &Bootstrapped, objects: &Objects| {
             let mut after = objects.clone();
             assert!(bootstrap::servers(&mut after).is_empty());
-            done.changes.apply(&mut after);
+            done.changes.apply(&mut after).unwrap();
             *to.borrow_mut() = Some((done.clone(), after));
             wait_for.wait().await;
             Ok::<_, Infallible>(())

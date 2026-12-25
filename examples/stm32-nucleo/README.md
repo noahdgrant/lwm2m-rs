@@ -13,7 +13,7 @@ LWM2M_SERVER=192.168.1.10 cargo run --release
 
 The board gets its own address with DHCP.
 
-With `--features bootstrap`, `LWM2M_SERVER` is the address of a bootstrap server on port 5783, which gives the board the server to register with. That one has to be at an IPv4 address, not a name, and without a key. The board keeps it in memory only, and asks again after each reset.
+With `--features bootstrap`, `LWM2M_SERVER` is the address of a bootstrap server on port 5783, which gives the board one or two servers to register with. Those have to be at IPv4 addresses, not names, and without a key. A bootstrap server that gives the board more of them is told that it cannot have that. The green LED is on while the board is registered with any. The board keeps its servers in memory only, and asks again after each reset.
 
 ## Size
 
@@ -21,11 +21,11 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
 
 | | Flash | RAM that is set aside |
 |---|---|---|
-| With the client | 351 KiB | 85 KiB |
-| With bootstrap too (`--features bootstrap`) | 403 KiB | 86 KiB |
+| With the client | 351 KiB | 86 KiB |
+| With bootstrap and two servers (`--features bootstrap`) | 427 KiB | 144 KiB |
 | Only the network (`--no-default-features`) | 24 KiB | 13 KiB |
 
-Of the RAM, 64 KiB is the heap and 6 KiB the socket's buffers. The rest of the board's 192 KiB is for the stack.
+Of the RAM, 64 KiB is the heap and 6 KiB the socket's buffers. With bootstrap and two servers they are 112 KiB, and 16 KiB for three sockets. The rest of the board's 192 KiB is for the stack.
 
 The client takes less of the heap than that. Measured with the objects of this example in an emulated Cortex-M4F, with another program that has both ends of the network in it:
 
@@ -41,22 +41,29 @@ A third program, with the client alone, had a server do such things at random, 1
 
 Each observation keeps a copy of the values that it reports. The Device object takes no text of more than 64 bytes from a server for that reason. An object of your own should limit what a server can write to it too: without that limit, two strings of 4,000 bytes in the Device object, observed twice, used up the heap of 64 KiB.
 
-A bootstrap has the heap for itself here, as there is no client yet. Measured in the same way, with the limits of `default_bootstrap_config`:
+With bootstrap the board has an `Endpoint`, with a client for each server. Its heap was measured in the same way, with two servers and a bootstrap server, and with the limits of `default_endpoint_config`:
+
+| | Heap |
+|---|---|
+| The bootstrap server is about to configure the board | 2.7 KiB |
+| Registered with both servers | 8.6 KiB |
+| The most while both read, write and observe, and are sent values | 14.4 KiB |
+| The most while it bootstraps again meanwhile, and makes a copy of the objects to store | 21.7 KiB |
+| The most that was found when all three mean harm | 76.9 KiB |
+
+For the last one, both servers did what the one above did, while the bootstrap server filled what its own limits allow. That was tried on purpose, and 800 times 200 steps at random. The most came at random. With heaps of 80 and 84 KiB the memory ran out. One of 88 KiB was enough for the first 300 of those times, and one of 96 KiB for the other 500. The example has 112 KiB. That is no guarantee either.
+
+A `Bootstrap` without an `Endpoint`, which has the heap for itself, takes less:
 
 | | Heap |
 |---|---|
 | The bootstrap server is about to configure the board | 2.5 KiB |
 | The most while it gives the board one server with a pre-shared key | 5.7 KiB |
 | After that | 3.4 KiB |
-| The most that was found with a bootstrap server that means harm | 36.6 KiB |
+| The most that was found with a bootstrap server that means harm | 44.9 KiB |
 
-The last one is the worst that was found, not a bound. It was looked for in two ways, with everything that the limits allow kept at once: accounts from several bootstraps, many small instances, the last 8 answers, and a Write that never ends.
+The last one is the worst that was found, not a bound. A program filled the accounts in 15 bootstraps, had many small instances written, kept the last 8 answers and a Write that never ends, and padded its requests with options that nobody knows. The most came while it read all of it again and again. Heaps of 48, 50 and 52 KiB ran out of memory with that, as they are in pieces before they are full. One of 56 KiB did not, nor in 600 other courses at random. Have 64 KiB for it.
 
-- On purpose: a program filled the accounts, wrote as many instances of the Server object as were taken, with one to five numbers each and a text that JSON has to escape, and then read all of it again and again. This found the most, while it answered such a read.
-- At random: the program had the server do 100 things, 3,000 times, and 400 things, 600 times. Each time some things came often and others never: up to 15 bootstraps before, small and large writes, nested or malformed JSON and CBOR, reads and discovers in each format, deletes, and ends that are consistent or not, some of which the board could not store. The most was 35.6 KiB.
-
-With a heap of 48 KiB both ended too, 1,500 times at random. With one of 40 KiB the memory ran out.
-
-What `default_bootstrap_config` limits is what makes the difference. The accounts, and what a bootstrap server has written before it is done, may each take 4 KiB, where each value and each instance counts and not only its text. A Bootstrap-Read is refused when its answer has more than 64 values or 2 KiB of text. With only the text counted, 15 bootstraps with small accounts and a few reads used up a heap of 64 KiB. A client that runs meanwhile, for another server, takes its own share, and so does a `store` that copies the objects.
+What `default_bootstrap_config` limits is what makes the difference. The accounts, and what a bootstrap server has written before it is done, may each take 4 KiB, where each value and each instance counts and not only its text. A Bootstrap-Read is refused when its answer has more than 64 values or 2 KiB of text. With only the text counted, 15 bootstraps with small accounts and a few reads used up a heap of 64 KiB.
 
 The stack was at most 8.3 KiB deeper than that of the task that runs the client, without a bootstrap. Interrupts, and objects with many resources, take more.

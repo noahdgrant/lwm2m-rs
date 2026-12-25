@@ -14,7 +14,7 @@ use std::{
     task::{Context, Wake, Waker},
 };
 
-use embassy_futures::select::select3;
+use embassy_futures::select::{select, select3};
 use embassy_net::{
     IpAddress, IpEndpoint, Ipv4Address, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4,
     udp::{PacketMetadata, UdpSocket},
@@ -27,11 +27,16 @@ use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::{Duration, Instant, MockDriver, Timer};
 use lwm2m_client::{
     Config, Contents, Definition, Error, Event, Object, Request, Resource, Ticket, Values,
-    objects::Server,
+    objects::{Credentials, Server},
 };
-use lwm2m_core::{data::ValueType, registration::Register};
+use lwm2m_core::{
+    bootstrap::BootstrapRequest, data::ValueType, path::Path, registration::Register,
+};
 use lwm2m_embassy::{Buffers, Client, default_client_config, instant};
-use lwm2m_server::{Answer, Registration, RequestError};
+use lwm2m_server::{
+    Answer, Refusal, Registration, RequestError,
+    bootstrap::{self, Account, BootstrapServer, Configuration, Event as Bootstrapping, Provider},
+};
 
 const MTU: usize = 1514;
 pub const SERVER: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
@@ -172,7 +177,7 @@ fn stack(
     let hardware = HardwareAddress::Ethernet([2, 0, 0, 0, 0, mac]);
     let (cable, driver) = channel::new(state, hardware);
     let config = embassy_net::Config::ipv4_static(address(own));
-    let resources = Box::leak(Box::new(StackResources::<4>::new()));
+    let resources = Box::leak(Box::new(StackResources::<8>::new()));
     let (stack, runner) = embassy_net::new(driver, config, resources, u64::from(mac));
     (cable, stack, runner)
 }
@@ -192,6 +197,7 @@ async fn carry(mut from: TxRunner<'static, MTU>, mut to: RxRunner<'static, MTU>)
 
 async fn serve(
     stack: Stack<'static>,
+    port: u16,
     server: Rc<RefCell<TestServer>>,
     deaf: Rc<Cell<bool>>,
     poke: Rc<Signal<NoopRawMutex, ()>>,
@@ -199,7 +205,7 @@ async fn serve(
     let (mut rx, mut tx) = ([0; 4096], [0; 4096]);
     let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 8], [PacketMetadata::EMPTY; 8]);
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
-    socket.bind(PORT).unwrap();
+    socket.bind(port).unwrap();
     let mut buffer = [0; 2048];
     loop {
         while let Some((to, datagram)) = {
@@ -227,6 +233,44 @@ async fn serve(
     }
 }
 
+fn test_server() -> TestServer {
+    let mut server = TestServer::new(lwm2m_server::Config::default(), count);
+    server.set_model(|object, resource| {
+        let resources = LIGHT.resources.iter();
+        let mut found = resources.filter(|found| (object, found.id) == (LIGHT.id, resource));
+        found.next()?.value_type
+    });
+    server
+}
+
+/// Another server on the stack of the first.
+#[derive(Clone)]
+pub struct OtherServer {
+    pub server: Rc<RefCell<TestServer>>,
+    pub deaf: Rc<Cell<bool>>,
+    pub poke: Rc<Signal<NoopRawMutex, ()>>,
+}
+
+impl OtherServer {
+    pub fn start(world: &mut World, port: u16) -> Self {
+        let server = Rc::new(RefCell::new(test_server()));
+        let (deaf, poke) = (Rc::default(), Rc::new(Signal::new()));
+        let stack = world.server_stack;
+        world.spawn(serve(
+            stack,
+            port,
+            Rc::clone(&server),
+            Rc::clone(&deaf),
+            Rc::clone(&poke),
+        ));
+        Self { server, deaf, poke }
+    }
+
+    pub fn registration(&self) -> Option<Registration<IpEndpoint>> {
+        self.server.borrow().by_endpoint("device").cloned()
+    }
+}
+
 impl World {
     /// The client runs, and nothing else has happened.
     pub fn new() -> Self {
@@ -247,13 +291,7 @@ impl World {
         link.set_link_state(LinkState::Up);
         server_link.set_link_state(LinkState::Up);
 
-        let mut server = TestServer::new(lwm2m_server::Config::default(), count);
-        server.set_model(|object, resource| {
-            let resources = LIGHT.resources.iter();
-            let mut found = resources.filter(|found| (object, found.id) == (LIGHT.id, resource));
-            found.next()?.value_type
-        });
-        let server = Rc::new(RefCell::new(server));
+        let server = Rc::new(RefCell::new(test_server()));
         let (deaf, poke) = (Rc::default(), Rc::new(Signal::new()));
         let client = Rc::new(
             Client::new(
@@ -271,6 +309,7 @@ impl World {
             Task::new(carry(server_tx, device_rx)),
             Task::new(serve(
                 server_stack,
+                PORT,
                 Rc::clone(&server),
                 Rc::clone(&deaf),
                 Rc::clone(&poke),
@@ -435,3 +474,95 @@ impl World {
         })
     }
 }
+
+pub const BOOTSTRAP_PORT: u16 = 5783;
+
+/// One server, which is the one of the [`World`].
+pub fn configuration() -> Configuration {
+    Configuration::new()
+        .delete(Path::Root)
+        .server(&account(7, PORT))
+}
+
+pub fn account(short_server_id: u16, port: u16) -> Account {
+    let uri = format!("coap://{SERVER}:{port}");
+    let mut account = Account::new(short_server_id, uri, Credentials::None);
+    account.lifetime = LIFETIME;
+    account
+}
+
+/// A bootstrap server on the stack of the other server.
+#[derive(Clone, Default)]
+pub struct Provisioning {
+    pub events: Rc<RefCell<Vec<Bootstrapping<IpEndpoint>>>>,
+    /// Who asked, and when.
+    pub asked: Rc<RefCell<Vec<(IpEndpoint, Instant)>>>,
+    /// How many more datagrams it gets. The others are lost.
+    pub hears: Rc<Cell<Option<usize>>>,
+}
+
+impl Provisioning {
+    pub fn start(world: &mut World, mut configuration: impl FnMut() -> Provided + 'static) -> Self {
+        Self::start_at(world, BOOTSTRAP_PORT, move |_| configuration())
+    }
+
+    pub fn start_at(
+        world: &mut World,
+        port: u16,
+        mut configuration: impl FnMut(usize) -> Provided + 'static,
+    ) -> Self {
+        let this = Self::default();
+        let asked = Rc::clone(&this.asked);
+        let provider = move |from: &IpEndpoint, _: &BootstrapRequest| {
+            let mut asked = asked.borrow_mut();
+            asked.push((*from, Instant::now()));
+            configuration(asked.len())
+        };
+        let (stack, served) = (world.server_stack, this.clone());
+        world.spawn(async move { served.serve(stack, port, provider).await });
+        this
+    }
+
+    async fn serve(
+        self,
+        stack: embassy_net::Stack<'static>,
+        port: u16,
+        provider: impl Provider<IpEndpoint>,
+    ) {
+        let mut server =
+            BootstrapServer::new(bootstrap::Config::default(), count as Random, provider);
+        let (mut rx, mut tx) = ([0; 4096], [0; 4096]);
+        let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 8], [PacketMetadata::EMPTY; 8]);
+        let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
+        socket.bind(port).unwrap();
+        let mut buffer = [0; 2048];
+        loop {
+            while let Some((to, datagram)) = server.poll_transmit(now()) {
+                socket.send_to(&datagram, to).await.unwrap();
+            }
+            self.events
+                .borrow_mut()
+                .extend(std::iter::from_fn(|| server.poll_event()));
+            let timer = Timer::at(server.poll_timeout().map_or(Instant::MAX, instant));
+            let received = select(socket.recv_from(&mut buffer), timer).await;
+            if let embassy_futures::select::Either::First(received) = received {
+                let (length, from) = received.unwrap();
+                let left = self.hears.get();
+                self.hears.set(left.map(|left| left.saturating_sub(1)));
+                if left != Some(0) {
+                    server.receive(from.endpoint, &buffer[..length], now());
+                }
+            }
+            server.handle_timeout(now());
+        }
+    }
+
+    pub fn has_finished(&self) -> bool {
+        let events = self.events.borrow();
+        events
+            .iter()
+            .any(|event| matches!(event, Bootstrapping::Finished { .. }))
+    }
+}
+
+pub type Provided = Result<Configuration, Refusal>;

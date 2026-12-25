@@ -18,7 +18,7 @@ use embassy_net::{
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::{Instant, Timer};
 use lwm2m_client::{
-    Answer, Config, Error, Event, Objects, RegistrationError, SendValuesError, Ticket,
+    Answer, Config, Error, Event, Objects, RegistrationError, SendValuesError, Sleep, Ticket,
 };
 use lwm2m_core::{
     data::{DataFormat, Node},
@@ -97,22 +97,77 @@ impl<const N: usize> Default for Buffers<N> {
     }
 }
 
+/// What tasks wait for.
+pub(crate) struct Waiting<E> {
+    /// The oldest first, at most [`EVENT_CAPACITY`].
+    events: VecDeque<E>,
+    /// The tasks that wait for an event, each once.
+    listeners: Vec<Waker>,
+    /// Counts what was done, for the tasks that wait to sleep.
+    pub(crate) turn: u32,
+    sleepers: Vec<Waker>,
+}
+
+impl<E> Waiting<E> {
+    pub(crate) fn new() -> Self {
+        Self {
+            events: VecDeque::new(),
+            listeners: Vec::new(),
+            turn: 0,
+            sleepers: Vec::new(),
+        }
+    }
+
+    /// Adds an event, and wakes who waits for one.
+    pub(crate) fn push(&mut self, event: E) {
+        if self.events.len() == EVENT_CAPACITY {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+        // All of them, as one that is woken may be dropped before it takes the event.
+        self.listeners.drain(..).for_each(Waker::wake);
+    }
+
+    /// Says that something was done.
+    pub(crate) fn end_turn(&mut self) {
+        self.turn = self.turn.wrapping_add(1);
+        self.sleepers.drain(..).for_each(Waker::wake);
+    }
+
+    /// Waits until something was done since this turn.
+    pub(crate) fn poll_turn(&mut self, turn: u32, cx: &mut Context<'_>) -> Poll<()> {
+        if self.turn != turn {
+            return Poll::Ready(());
+        }
+        let waker = cx.waker();
+        if !self.sleepers.iter().any(|other| other.will_wake(waker)) {
+            self.sleepers.push(waker.clone());
+        }
+        Poll::Pending
+    }
+
+    pub(crate) fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<E> {
+        if let Some(event) = self.events.pop_front() {
+            return Poll::Ready(event);
+        }
+        let waker = cx.waker();
+        if !self.listeners.iter().any(|other| other.will_wake(waker)) {
+            self.listeners.push(waker.clone());
+        }
+        Poll::Pending
+    }
+}
+
 struct State<O, R> {
     client: lwm2m_client::Client<R>,
     objects: O,
-    /// The oldest first, at most [`EVENT_CAPACITY`].
-    events: VecDeque<Event>,
+    waiting: Waiting<Event>,
     /// The device's address, while it has one and the link is up.
     address: Option<IpAddress>,
     /// The last one it had, since [`Client::run`] was called.
     last_address: Option<IpAddress>,
     /// Whether the client waits to register again after an attempt that had no network.
     failed_offline: bool,
-    /// The tasks that wait for an event, each once.
-    listeners: Vec<Waker>,
-    /// Counts what the client did, for the tasks that wait to sleep.
-    turn: u32,
-    sleepers: Vec<Waker>,
 }
 
 impl<O, R: Random> State<O, R> {
@@ -145,38 +200,9 @@ impl<O, R: Random> State<O, R> {
             let retries =
                 matches!(&event, Event::RegisterFailed { retry_at, .. } if retry_at.is_some());
             self.failed_offline = retries && self.address.is_none();
-            if self.events.len() == EVENT_CAPACITY {
-                self.events.pop_front();
-            }
-            self.events.push_back(event);
-            // All of them, as one that is woken may be dropped before it takes the event.
-            self.listeners.drain(..).for_each(Waker::wake);
+            self.waiting.push(event);
         }
-        self.turn = self.turn.wrapping_add(1);
-        self.sleepers.drain(..).for_each(Waker::wake);
-    }
-
-    /// Waits until the client has done something since this turn.
-    fn poll_turn(&mut self, turn: u32, cx: &mut Context<'_>) -> Poll<()> {
-        if self.turn != turn {
-            return Poll::Ready(());
-        }
-        let waker = cx.waker();
-        if !self.sleepers.iter().any(|other| other.will_wake(waker)) {
-            self.sleepers.push(waker.clone());
-        }
-        Poll::Pending
-    }
-
-    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Event> {
-        if let Some(event) = self.events.pop_front() {
-            return Poll::Ready(event);
-        }
-        let waker = cx.waker();
-        if !self.listeners.iter().any(|other| other.will_wake(waker)) {
-            self.listeners.push(waker.clone());
-        }
-        Poll::Pending
+        self.waiting.end_turn();
     }
 }
 
@@ -220,13 +246,10 @@ impl<O: Objects, R: Random> Client<O, R> {
             state: RefCell::new(State {
                 client,
                 objects,
-                events: VecDeque::new(),
+                waiting: Waiting::new(),
                 address: None,
                 last_address: None,
                 failed_offline: false,
-                listeners: Vec::new(),
-                turn: 0,
-                sleepers: Vec::new(),
             }),
             changed: Signal::new(),
         })
@@ -471,7 +494,7 @@ impl<O: Objects, R: Random> Client<O, R> {
     ///
     /// In a method of an object of this client.
     pub async fn next_event(&self) -> Event {
-        poll_fn(|cx| self.state().poll_event(cx)).await
+        poll_fn(|cx| self.state().waiting.poll_event(cx)).await
     }
 
     /// Waits until the device may sleep, and returns until when. `None` is for as long as it likes
@@ -488,9 +511,9 @@ impl<O: Objects, R: Random> Client<O, R> {
     /// Register fail, each after some 93 seconds, and the device may sleep until the next attempt.
     /// To give up sooner, stop waiting for this, such as with `embassy_time::with_timeout`.
     ///
-    /// A device with several servers has a client for each. Wait for all of them, and then ask each
-    /// again, as one that was done first may have something to do by now. Those that may sleep answer
-    /// at once. Wake at the earliest time.
+    /// A device with several servers has an [`Endpoint`](crate::Endpoint), or a client for each. With
+    /// clients, wait for all of them, and then ask each again, as one that was done first may have
+    /// something to do by now. Those that may sleep answer at once. Wake at the earliest time.
     ///
     /// ```no_run
     /// # use lwm2m_client::Objects;
@@ -514,19 +537,29 @@ impl<O: Objects, R: Random> Client<O, R> {
     ///
     /// In a method of an object of this client.
     pub async fn may_sleep(&self) -> Option<Instant> {
-        loop {
-            let (sleep, turn) = {
-                let state = self.state();
-                (state.client.may_sleep(), state.turn)
-            };
-            // What is due by now is for `run` to do first.
-            let sleep = sleep.filter(|sleep| sleep.until.is_none_or(|until| until > now()));
-            if let Some(sleep) = sleep.filter(|sleep| sleep.from <= now()) {
-                return sleep.until.map(instant);
-            }
-            let another_turn = poll_fn(|cx| self.state().poll_turn(turn, cx));
-            select(until(sleep.map(|sleep| sleep.from)), another_turn).await;
+        let ask = || {
+            let state = self.state();
+            (state.client.may_sleep(), state.waiting.turn)
+        };
+        until_sleep(ask, |turn, cx| self.state().waiting.poll_turn(turn, cx)).await
+    }
+}
+
+/// Waits until `ask` says that the device may sleep, and returns until when. `ask` also gives the
+/// turn, and `poll_turn` waits for another.
+pub(crate) async fn until_sleep(
+    ask: impl Fn() -> (Option<Sleep>, u32),
+    poll_turn: impl Fn(u32, &mut Context<'_>) -> Poll<()>,
+) -> Option<Instant> {
+    loop {
+        let (sleep, turn) = ask();
+        // What is due by now is for `run` to do first.
+        let sleep = sleep.filter(|sleep| sleep.until.is_none_or(|until| until > now()));
+        if let Some(sleep) = sleep.filter(|sleep| sleep.from <= now()) {
+            return sleep.until.map(instant);
         }
+        let another_turn = poll_fn(|cx| poll_turn(turn, cx));
+        select(until(sleep.map(|sleep| sleep.from)), another_turn).await;
     }
 }
 
@@ -565,8 +598,13 @@ pub(crate) async fn until_changed(
     server: &IpEndpoint,
     address: Option<IpAddress>,
 ) {
+    until_network(stack, || own_address(stack, server) != address).await;
+}
+
+/// Waits until this is so, which only depends on the link and the configuration of the stack.
+pub(crate) async fn until_network(stack: &Stack<'_>, is_so: impl Fn() -> bool) {
     poll_fn(|cx| {
-        if own_address(stack, server) != address {
+        if is_so() {
             return Poll::Ready(());
         }
         // The stack wakes who waits for one change at each, and has no way to wait for any.
