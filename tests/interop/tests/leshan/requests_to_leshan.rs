@@ -293,7 +293,7 @@ async fn leshan_reads_and_writes_values_of_several_objects_at_once() {
     // It writes all or none.
     let write = Request::write_composite([node(offset, "Z"), node(manufacturer, "us")]);
     let code = device.refusal(write).await;
-    assert_eq!(code, ResponseType::MethodNotAllowed);
+    assert_eq!(code, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(read(&[offset], None).await, [node(offset, "+03:00")]);
 }
 

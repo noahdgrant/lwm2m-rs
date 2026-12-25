@@ -587,7 +587,7 @@ fn what_cannot_be_sent_is_refused_at_once() {
         // It would write nothing in place of the value.
         (
             Request::write_attributes(MANUFACTURER, AttributeChanges::default()),
-            RequestError::NoAttributes,
+            RequestError::Empty,
         ),
     ] {
         assert_eq!(server.send(&id, &request, START), Err(error));
@@ -781,7 +781,7 @@ fn composite_reads_of_a_device_go_one_at_a_time() {
         if !is_cancelled {
             let expected = Content::Nodes(vec![text(MANUFACTURER, &"x".repeat(3000))]);
             assert!(
-                matches!(&answered[..], [Event::Answered { id, result: Ok(answer) }]
+                matches!(&answered[..], [Event::Answered { id, result: Ok(answer), .. }]
                     if *id == first && answer.content == expected)
             );
         }

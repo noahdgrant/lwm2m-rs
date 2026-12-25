@@ -150,8 +150,9 @@ impl Request {
     /// were made after it.
     ///
     /// When one that was sent is given up, after its time-out or by
-    /// [`Server::cancel`](crate::Server::cancel), the device may still answer it while it is asked for the blocks of the next. If it sends no ETag option, a string or an
-    /// opaque value of the next can then be put together from both answers, with no error.
+    /// [`Server::cancel`](crate::Server::cancel), the device may still answer it while it is asked
+    /// for the blocks of the next. If it sends no ETag option, a string or an opaque value of the
+    /// next can then be put together from both answers, with no error.
     ///
     /// Not every device takes it: it is not in LwM2M 1.0, and a device of 1.1 need not have it.
     /// One that does not refuses it, which is [`RequestError::Refused`].
@@ -264,7 +265,7 @@ impl Request {
                     .map_err(RequestError::Attributes)?;
                 // With no query it would write an empty value.
                 if packet.get_option(CoapOption::UriQuery).is_none() {
-                    return Err(RequestError::NoAttributes);
+                    return Err(RequestError::Empty);
                 }
                 Ok(changed(packet))
             }
@@ -535,7 +536,7 @@ pub enum RequestError {
     /// The operation is not for what this path is of, or the path has an ID of 65535, which
     /// nothing has.
     Path(Path),
-    /// A composite operation with no path or no value.
+    /// A composite operation with no path or no value, or a Write-Attributes that changes nothing.
     Empty,
     /// The values, or the paths of a composite operation, cannot be put in the format.
     Encode(EncodeError),
@@ -543,8 +544,6 @@ pub enum RequestError {
     Arguments,
     /// The attributes cannot be written.
     Attributes(AttributeError),
-    /// A Write-Attributes that changes nothing.
-    NoAttributes,
     /// The message cannot be sent.
     NotSent(SendError),
     /// There was no answer in time. The device may have acted on the request, or may still.
@@ -615,11 +614,10 @@ impl fmt::Display for RequestError {
             Self::TooManyObservations => f.write_str("too many observations are being made"),
             Self::AlreadyObserved(_) => f.write_str("the same is observed already"),
             Self::Path(path) => write!(f, "the operation cannot be done on {path}"),
-            Self::Empty => f.write_str("no paths or no values"),
+            Self::Empty => f.write_str("there is nothing to read or write"),
             Self::Encode(error) => error.fmt(f),
             Self::Arguments => f.write_str("the arguments are malformed"),
             Self::Attributes(error) => error.fmt(f),
-            Self::NoAttributes => f.write_str("there are no attributes to write"),
             Self::NotSent(error) => error.fmt(f),
             Self::Asleep => f.write_str("the device slept, and the request was not sent"),
             Self::TimedOut => f.write_str("the device did not answer in time"),

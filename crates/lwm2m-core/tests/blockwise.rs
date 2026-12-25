@@ -12,7 +12,7 @@ use std::{
 use lwm2m_core::{
     blockwise::{BlockSize, Event, Params, Transfers},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
-    exchange::{self, SendError},
+    exchange::SendError,
     observe::{self, Action},
 };
 
@@ -696,15 +696,10 @@ fn answers_of_a_peer_that_keeps_one_are_never_mixed() {
     let (mut large, mut lost, mut held_up) = (0, 0, 0);
     for seed in 1..=seeds(300) {
         let mut rng = Rng::new(seed);
-        let params = Params {
-            block_size: BlockSize::B64,
-            exchange: exchange::Params {
-                // More than one could be under way.
-                nstart: 4,
-                ..exchange::Params::default()
-            },
-            ..Params::default()
-        };
+        let mut params = Params::default();
+        params.block_size = BlockSize::B64;
+        // More than one could be under way.
+        params.exchange.nstart = 4;
         let mut client = Transfers::new(params, rng.below(1 << 32) as u32);
         let mut peer = Forgetful::default();
         let mut now = Duration::from_secs(1);

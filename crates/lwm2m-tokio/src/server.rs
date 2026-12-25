@@ -433,7 +433,7 @@ impl<A: Clone + Ord> Server<A> {
     /// the device does not have is left out.
     pub async fn read_composite(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         paths: impl Into<Vec<Path>>,
     ) -> Result<Vec<Node>, ServerError> {
         let answer = self.send(device, Request::read_composite(paths)).await?;
@@ -443,7 +443,7 @@ impl<A: Clone + Ord> Server<A> {
     /// Writes all of these, or none, with one request: see [`Request::write_composite`].
     pub async fn write_composite(
         &self,
-        device: impl Into<Device>,
+        device: impl Into<DeviceId>,
         nodes: impl Into<Vec<Node>>,
     ) -> Result<(), ServerError> {
         self.send(device, Request::write_composite(nodes)).await?;
