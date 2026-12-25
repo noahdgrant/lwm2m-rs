@@ -14,7 +14,7 @@ use lwm2m_core::{
         option_value::{OptionValueU16, OptionValueU32},
     },
     data::{DataFormat, DecodeError, DecodeOptions, Node, ValueType},
-    exchange::SendError,
+    exchange::{self, SendError},
     links::{ObjectId, ObjectLinks},
     observe::{self, Action},
     path::Path,
@@ -237,9 +237,45 @@ struct Peer {
     timer: Option<Duration>,
     /// Whether it is in [`Server::ready`].
     ready: bool,
+    /// The IDs of the last requests that were sent and not acknowledged, and when each was first
+    /// sent. There are at most as many as may be outstanding.
+    unacknowledged: VecDeque<(u16, Duration)>,
 }
 
 impl Peer {
+    /// Notes that a datagram is sent, for the first time or again.
+    fn note_sent(&mut self, datagram: &[u8], params: &exchange::Params, now: Duration) {
+        let &[_, 1..32, high, low, ..] = datagram else {
+            return;
+        };
+        let id = u16::from_be_bytes([high, low]);
+        // Past that the ID may be of another message (RFC 7252, section 4.4).
+        let lifetime = params.exchange_lifetime();
+        self.unacknowledged
+            .retain(|(_, at)| now < at.saturating_add(lifetime));
+        if self.unacknowledged.iter().all(|(other, _)| *other != id) {
+            self.unacknowledged.push_back((id, now));
+            if self.unacknowledged.len() > params.max_outstanding {
+                self.unacknowledged.pop_front();
+            }
+        }
+    }
+
+    /// When the request was first sent that a datagram acknowledges or rejects, if it does.
+    fn take_sent(&mut self, datagram: &[u8]) -> Option<Duration> {
+        let &[first, _, high, low, ..] = datagram else {
+            return None;
+        };
+        // An Acknowledgement or a Reset (RFC 7252, section 3).
+        if first >> 4 & 3 < 2 {
+            return None;
+        }
+        let id = u16::from_be_bytes([high, low]);
+        let mut sent = self.unacknowledged.iter();
+        let index = sent.position(|(other, _)| *other == id)?;
+        self.unacknowledged.remove(index).map(|(_, at)| at)
+    }
+
     /// The registration of the client that is at this address, as far as is known.
     fn current(&self) -> Option<RegistrationId> {
         self.registrations.get(self.superseded..)?.last().copied()
@@ -331,7 +367,8 @@ struct Move<A> {
 /// The server takes it to be awake for [`Config::awake_time`] after it was last heard: by a Register,
 /// an Update or a Send that is accepted, a notification of what is observed, or an answer or an
 /// acknowledgement to a request. After that it sleeps, which [`Registration::is_asleep`] and
-/// [`Event::FellAsleep`] say.
+/// [`Event::FellAsleep`] say. For an acknowledgement, also with an answer in it, the time counts from
+/// when the request was first sent: the device counts from when it answered, which is not known.
 ///
 /// Requests to a device that sleeps wait, as do the requests to observe it and those to stop. They
 /// are sent once it is heard, in the order they were made, and [`Event::Awoke`] says so. How long
@@ -601,7 +638,12 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             });
             // Before the message is handled, which can end the observation.
             let current = peer.current();
-            heard = current.filter(|device| answers || self.is_notification_of(device, datagram));
+            // Nobody answers an acknowledgement, so the device counts from when it sent that. It
+            // is not known when, but not before it was asked.
+            let at = peer.take_sent(datagram).filter(|_| answers).unwrap_or(now);
+            heard = current
+                .filter(|device| answers || self.is_notification_of(device, datagram))
+                .map(|device| (device, at));
         }
         self.handle_transfers(&from, now);
         // A late notification of a device whose address another has. The rest of it would be asked
@@ -612,21 +654,26 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         {
             self.move_observations(&device, &from, &from, &RequestError::AddressTaken);
         }
-        if let Some(device) = heard {
-            self.heard(&device, now);
+        if let Some((device, at)) = heard {
+            self.heard(&device, at, now);
         }
     }
 
     /// Notes that a message came which is of this registration, and not only from its address:
-    /// another client may be there.
-    fn heard(&mut self, device: &RegistrationId, now: Duration) {
+    /// another client may be there. The device counts the time that it is awake from `at` or later.
+    fn heard(&mut self, device: &RegistrationId, at: Duration, now: Duration) {
         let Some(registration) = self.registry.get(device) else {
             return;
         };
         if registration.parameters.queue_mode {
             let slept = registration.is_asleep();
-            let until = now.saturating_add(self.config.awake_time);
-            self.registry.set_awake_until(device, Some(until));
+            let until = Some(at.saturating_add(self.config.awake_time));
+            let until = until.max(registration.awake_until);
+            if at < now && until <= Some(now) {
+                // It may sleep again by now.
+                return;
+            }
+            self.registry.set_awake_until(device, until);
             if slept {
                 self.wake(device, now);
             }
@@ -702,6 +749,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             };
             peer.ready = false;
             if let Some(datagram) = peer.transfers.poll_transmit(now) {
+                peer.note_sent(&datagram, &self.config.transfers.exchange, now);
                 if let Some(device) = peer.current() {
                     let transfers = &peer.transfers;
                     self.requests.note_sent(&device, &datagram, transfers, now);
@@ -737,6 +785,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             forget_at: Some(forget_at),
             timer: None,
             ready: false,
+            unacknowledged: VecDeque::new(),
         };
         self.peers.insert(address, peer);
     }
@@ -1249,7 +1298,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         }
         let id = registration.id;
         self.events.push_back(Event::Sent { id, nodes });
-        self.heard(&id, now);
+        self.heard(&id, now, now);
         Ok(response(ResponseType::Changed))
     }
 

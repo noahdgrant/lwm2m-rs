@@ -145,8 +145,8 @@ struct World {
     put_together: usize,
     /// How many could not be had whole.
     lost: usize,
-    /// The requests that were sent, to know those that are sent again.
-    sent: BTreeSet<(Vec<u8>, u16)>,
+    /// The requests that were sent, and when first, to know those that are sent again.
+    sent: BTreeMap<(Vec<u8>, u16), Duration>,
     /// When each device was last sent a request, or one again.
     last_asked: BTreeMap<Number, Duration>,
     /// The messages that told a device to stop, by their token.
@@ -178,7 +178,7 @@ impl World {
             notified: 0,
             put_together: 0,
             lost: 0,
-            sent: BTreeSet::new(),
+            sent: BTreeMap::new(),
             last_asked: BTreeMap::new(),
             cancels: BTreeMap::new(),
             most_cancels: 0,
@@ -192,10 +192,16 @@ impl World {
     }
 
     /// Notes that something came from a device. `surely` is whether the server has to know that it
-    /// did. Otherwise it may have forgotten what the message is about.
-    fn heard(&mut self, id: RegistrationId, surely: bool) {
+    /// did. Otherwise it may have forgotten what the message is about. The time that the device is
+    /// awake counts from `at`, unless it was heard since.
+    fn heard(&mut self, id: RegistrationId, at: Duration, surely: bool) {
         if let Some(index) = self.position(id) {
-            let until = self.awake_until(self.known[index].device);
+            let known = &self.known[index];
+            let until = has_queue_mode(known.device).then_some(at + self.config.awake_time);
+            let until = until.max(known.awake_until);
+            if until <= Some(self.now) {
+                return;
+            }
             let registration = self.server.by_id(&id);
             if surely || registration.is_some_and(|known| known.awake_until == until) {
                 self.known[index].awake_until = until;
@@ -587,7 +593,7 @@ impl World {
         self.server
             .receive(from, &packet.to_bytes().unwrap(), self.now);
         if let Some(own) = own {
-            self.heard(own, is_observed);
+            self.heard(own, self.now, is_observed);
         }
         self.check();
         assert!(values.contains(&(self.notified - before.0)));
@@ -635,7 +641,8 @@ impl World {
         let meant = meant(request);
         self.last_asked.insert(meant, self.now);
         let message = (request.get_token().to_vec(), request.header.message_id);
-        let is_new = self.sent.insert(message);
+        let is_new = !self.sent.contains_key(&message);
+        self.sent.entry(message).or_insert(self.now);
         // The rest of what a device began to send is asked for in any case, and a request to stop
         // may go when an earlier transmission of it did.
         let goes_on = request.get_option(CoapOption::Block2).is_some()
@@ -711,7 +718,7 @@ impl World {
                     self.server
                         .receive(to, &answer.to_bytes().unwrap(), self.now);
                     if let Some(asked) = asked {
-                        self.heard(asked, is_new);
+                        self.heard(asked, self.now, is_new);
                     }
                     continue;
                 }
@@ -727,7 +734,8 @@ impl World {
             };
             self.server.receive(from, &answer, self.now);
             if let Some(asked) = asked.filter(|_| from == to) {
-                self.heard(asked, is_new);
+                let message = (packet.get_token().to_vec(), packet.header.message_id);
+                self.heard(asked, self.sent[&message], is_new);
             }
         }
     }

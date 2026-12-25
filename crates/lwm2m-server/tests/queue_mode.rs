@@ -159,6 +159,7 @@ fn what_answers_a_request_keeps_the_device_awake() {
     let mut now = START;
     for kind in ["answer", "acknowledgement", "separate answer", "reset"] {
         now += seconds(20);
+        let sent = now;
         let request = server.send(&id, &Request::read(MODEL), now).unwrap();
         let (_, asked) = server.poll_transmit(now).unwrap();
         let asked = Packet::from_bytes(&asked).unwrap();
@@ -175,19 +176,66 @@ fn what_answers_a_request_keeps_the_device_awake() {
             "reset" => vec![0x70, 0, high, low],
             _ => answer.to_bytes().unwrap(),
         };
+        // It is sent again.
+        now += seconds(3);
+        server.handle_timeout(now);
+        server.poll_transmit(now).unwrap();
         now += seconds(1);
         // Not one from another address.
+        let before = until(&server);
         server.receive(2, &answer, now);
-        assert_ne!(until(&server), Some(now + AWAKE), "{kind}");
+        assert_eq!(until(&server), before, "{kind}");
         server.receive(1, &answer, now);
-        assert_eq!(until(&server), Some(now + AWAKE), "{kind}");
+        // The device may have acknowledged the first, and counts from then.
+        let from = match kind {
+            "separate answer" => now,
+            _ => sent,
+        };
+        assert_eq!(until(&server), Some(from + AWAKE), "{kind}");
         server.cancel(request);
         events(&mut server);
     }
-    server.handle_timeout(now + AWAKE - seconds(1));
+    let sleeps = until(&server).unwrap();
+    server.handle_timeout(sleeps - seconds(1));
     assert!(!server.by_id(&id).unwrap().is_asleep());
-    server.handle_timeout(now + AWAKE);
+    server.handle_timeout(sleeps);
     assert!(server.by_id(&id).unwrap().is_asleep());
+}
+
+#[test]
+fn an_acknowledgement_that_took_as_long_as_a_device_is_awake_does_not_wake_it() {
+    let mut config = Config::default();
+    config.awake_time = seconds(20);
+    let mut server = server_with(config);
+    let mut device = Device::new(1);
+    let id = device.register(&mut server, V1_1, OBJECTS);
+    events(&mut server);
+    let late = START + seconds(20);
+    server.send(&id, &Request::read(MODEL), START).unwrap();
+    let waiting = server.send(&id, &Request::read(BATTERY), START).unwrap();
+    let asked = device.asked(&mut server, START);
+    server.handle_timeout(late);
+    assert_eq!(events(&mut server), [Event::FellAsleep(id)]);
+    device.respond(&mut server, &asked, content(0, "x"), late);
+    assert_eq!(ended(&events(&mut server)).len(), 1);
+    assert!(server.by_id(&id).unwrap().is_asleep());
+    // What waits is sent when it is heard again.
+    assert_eq!(update(&mut server, &mut device, id, MORNING), ["3/0/9"]);
+    assert_eq!(ended(&events(&mut server)), [(waiting, None)]);
+}
+
+#[test]
+fn an_acknowledgement_does_not_shorten_the_time_a_device_is_awake() {
+    let (mut server, mut device, id) = registered();
+    server.send(&id, &Request::read(MODEL), START).unwrap();
+    let asked = device.asked(&mut server, START);
+    // The device sends something by itself before it answers, and that is acknowledged.
+    let now = START + seconds(5);
+    device.transfers.send(data()).unwrap();
+    device.exchange(&mut server, now);
+    device.respond(&mut server, &asked, content(0, "x"), now + seconds(1));
+    let until = server.by_id(&id).unwrap().awake_until;
+    assert_eq!(until, Some(now + AWAKE));
 }
 
 /// A device at address 1 with its battery observed. Another registered there after it, and sleeps
