@@ -8,15 +8,16 @@ use lwm2m_client::{
     objects::{Device, Server as ServerObject},
 };
 use lwm2m_core::{
-    coap::{MessageClass, ResponseType},
-    data::Value,
+    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
+    data::{Node, Value},
+    observe,
     path::Path,
     registration::Register,
 };
-use lwm2m_server::{Config, Event, Registration};
+use lwm2m_server::{Config, Event, ObservationEnd, Registration};
 use lwm2m_tokio::{
     Client, ClientEvent, Connection, Connector, DtlsConfig, DtlsConnector, DtlsPeer, DtlsServer,
-    PreSharedKey, Server, ServerTransport,
+    Notification, PreSharedKey, Server, ServerTransport,
 };
 use tokio::{net::UdpSocket, sync::broadcast::Receiver as Events, time::timeout};
 
@@ -219,4 +220,116 @@ async fn a_handshake_with_nobody_there_ends() {
         hellos += 1;
     }
     assert!(hellos > 3, "{hellos}");
+}
+
+/// A device made by hand.
+struct Peer {
+    connection: <DtlsConnector as Connector>::Connection,
+    message_id: u16,
+}
+
+impl Peer {
+    /// Registers in a session of its own.
+    async fn register(server: SocketAddr, identity: &str) -> Self {
+        let connector = connector(server, identity);
+        let mut peer = Self {
+            connection: timeout(SOON, connector.connect()).await.unwrap().unwrap(),
+            message_id: 0,
+        };
+        let mut register = Packet::new();
+        register.header.code = MessageClass::Request(RequestType::Post);
+        register.add_option(CoapOption::UriPath, b"rd".to_vec());
+        let parameters = Register::new(identity, 300);
+        parameters.write(&mut register).unwrap();
+        register.payload = b"</3/0>".to_vec();
+        let created = peer.confirm(register).await;
+        assert_eq!(created.header.get_code(), "2.01");
+        peer
+    }
+
+    async fn receive(&mut self) -> Packet {
+        let mut buffer = [0; 1500];
+        let length = timeout(SOON, self.connection.receive(&mut buffer)).await;
+        Packet::from_bytes(&buffer[..length.unwrap().unwrap()]).unwrap()
+    }
+
+    async fn send(&mut self, packet: &Packet) {
+        let datagram = packet.to_bytes().unwrap();
+        self.connection.send(&datagram).await.unwrap();
+    }
+
+    /// Sends a confirmable message, and gives its ID.
+    async fn confirmable(&mut self, mut packet: Packet) -> u16 {
+        self.message_id += 1;
+        packet.header.set_type(MessageType::Confirmable);
+        packet.header.message_id = self.message_id;
+        self.send(&packet).await;
+        self.message_id
+    }
+
+    /// Sends a confirmable message, and gives what the server says to it.
+    async fn confirm(&mut self, packet: Packet) -> Packet {
+        let id = self.confirmable(packet).await;
+        let answer = self.receive().await;
+        assert_eq!(answer.header.message_id, id);
+        answer
+    }
+
+    /// Answers the request to observe, and gives it.
+    async fn observed(&mut self) -> Packet {
+        let asked = self.receive().await;
+        assert_eq!(observe::action(&asked), Some(observe::Action::Register));
+        let mut answer = level(&asked, 100);
+        answer.header.set_type(MessageType::Acknowledgement);
+        answer.header.message_id = asked.header.message_id;
+        self.send(&answer).await;
+        asked
+    }
+}
+
+const BATTERY: Path = Path::Resource(3, 0, 9);
+
+/// The sequence number falls with the level.
+fn level(request: &Packet, level: u8) -> Packet {
+    let mut packet = Packet::new();
+    packet.header.code = MessageClass::Response(ResponseType::Content);
+    packet.set_token(request.get_token().to_vec());
+    observe::set_sequence(&mut packet, 100 - u32::from(level));
+    packet.add_option(CoapOption::ContentFormat, vec![]);
+    packet.payload = level.to_string().into();
+    packet
+}
+
+fn levels(level: i64) -> Vec<Node> {
+    vec![Node::new(BATTERY, Value::Integer(level))]
+}
+
+#[tokio::test]
+async fn an_observation_takes_values_only_from_its_session_and_ends_with_it() {
+    let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
+    let (server, _events, address) = serve(transport).await;
+    let mut device = Peer::register(address, "device").await;
+    let mut other = Peer::register(address, "other").await;
+
+    let (observed, asked) = tokio::join!(server.observe("device", BATTERY), device.observed());
+    let (first, mut notifications) = observed.unwrap();
+    assert_eq!(first, levels(100));
+
+    // Nothing answers it, and a ping after it (RFC 7252, section 1.2) shows that it was received.
+    other.confirmable(level(&asked, 50)).await;
+    let mut ping = Packet::new();
+    ping.header.code = MessageClass::Empty;
+    let answer = other.confirm(ping).await;
+    assert_eq!(answer.header.get_type(), MessageType::Reset);
+    let answer = device.confirm(level(&asked, 99)).await;
+    assert_eq!(answer.header.get_type(), MessageType::Acknowledgement);
+    let next = timeout(SOON, notifications.next()).await.unwrap();
+    assert_eq!(next, Some(Notification::Values(levels(99))));
+
+    let mut device = Peer::register(address, "device").await;
+    let next = timeout(SOON, notifications.next()).await.unwrap();
+    let ended = Notification::Ended(ObservationEnd::NotRegistered);
+    assert_eq!(next, Some(ended));
+    let (again, _) = tokio::join!(server.observe("device", BATTERY), device.observed());
+    assert_eq!(again.unwrap().0, levels(100));
 }
