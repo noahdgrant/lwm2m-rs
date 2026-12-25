@@ -18,19 +18,45 @@ use lwm2m_core::{
     random::Random,
     registration::Register,
 };
-use lwm2m_embassy::{Buffers, Client, default_client_config};
+use lwm2m_embassy::{Buffers, Client, Remote, default_client_config};
 use static_cell::ConstStaticCell;
 
 #[cfg(feature = "soak")]
 use crate::soak::{self, Heap};
 
-const SERVER: (Ipv4Address, u16) = (Ipv4Address::new(192, 168, 77, 1), 5683);
+const SERVER: Ipv4Address = Ipv4Address::new(192, 168, 77, 1);
 /// In seconds.
 const LIFETIME: u32 = 300;
 
 #[global_allocator]
 pub static HEAP: Heap = Heap::empty();
-pub const HEAP_SIZE: usize = 56 * 1024;
+pub const HEAP_SIZE: usize = match cfg!(feature = "dtls") {
+    false => 56 * 1024,
+    true => 64 * 1024,
+};
+
+#[cfg(not(feature = "dtls"))]
+fn remote() -> Remote {
+    (SERVER, 5683).into()
+}
+
+/// The board has the key of `LWM2M_IDENTITY` and `LWM2M_KEY`, in hex, when this is built. A product
+/// has one of its own in each device, where nobody can read it. Without them it is the one in the
+/// README of the repository, which everyone knows.
+#[cfg(feature = "dtls")]
+fn remote() -> Remote {
+    let identity = option_env!("LWM2M_IDENTITY").unwrap_or("my-device");
+    let key = option_env!("LWM2M_KEY").unwrap_or("000102030405060708090a0b0c0d0e0f");
+    let digit = |digit: &u8| char::from(*digit).to_digit(16);
+    let byte = |digits: &[u8]| match digits {
+        [high, low] => u8::try_from(digit(high)? * 16 + digit(low)?).ok(),
+        _ => None,
+    };
+    let key: Option<alloc::vec::Vec<_>> = key.as_bytes().chunks(2).map(byte).collect();
+    let key = key.expect("LWM2M_KEY is in hex");
+    let key = lwm2m_embassy::PreSharedKey::new(identity, key);
+    Remote::secure((SERVER, 5684), key.expect("the key has 1 to 256 bytes"))
+}
 
 const LIGHT: Definition<'static> = Definition::new(
     3311,
@@ -150,7 +176,7 @@ pub async fn application(
             pause(&client, stack).await;
         }
     };
-    let run = join3(client.run(stack, SERVER, BUFFERS.take()), show, measure);
+    let run = join3(client.run(stack, remote(), BUFFERS.take()), show, measure);
     #[cfg(feature = "soak")]
     let run = embassy_futures::join::join(run, soak::report(stack));
     run.await;

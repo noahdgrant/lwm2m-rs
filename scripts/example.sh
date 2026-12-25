@@ -25,5 +25,5 @@ build() {
   cd ..
 }
 
-build stm32-nucleo default bootstrap ""
-build dwm3001cdk default "" queue-mode soak soak,queue-mode
+build stm32-nucleo default bootstrap dtls bootstrap,dtls ""
+build dwm3001cdk default "" queue-mode soak soak,queue-mode dtls dtls,soak
