@@ -15,8 +15,11 @@
 //! - `server` has a server and several devices, some in Queue Mode, and an application that sends
 //!   these requests and observes them.
 //! - `bootstrap` has a bootstrap server and a device, whose accounts change only when all is done.
+//! - `endpoint` has a device with several servers and a bootstrap server, that take it, refuse it or
+//!   say nothing. It may not register or bootstrap again before its time, nor bootstrap too often in
+//!   ten days, and always has a next time to do something, unless it is to have none.
 //!
-//! In the last four nothing may be due in the past once it was done, the memory in use has a
+//! In the last five nothing may be due in the past once it was done, the memory in use has a
 //! limit, and whatever came before, everything ends and the next exchange works.
 //!
 //! It is plain Rust and not libFuzzer, which needs a nightly compiler and C++, and so could be
@@ -31,6 +34,7 @@ mod bootstrap;
 mod case;
 mod client;
 mod data;
+mod endpoint;
 mod generate;
 mod link;
 mod rng;
@@ -60,7 +64,7 @@ Usage: scripts/fuzz.sh [TARGET...] [--cases N | --minutes N] [--jobs N]
 
 Without TARGET it runs all of them. Without --cases and --minutes it runs what CI does.
 Targets: data, links, discover, attributes, arguments, registration, transfers, client, server,
-         bootstrap
+         bootstrap, endpoint
   --cases N    this many cases of each target, always the same ones
   --minutes N  as many cases as there is time for, other ones each time
   --jobs N     this many processes (default: one for each core)
@@ -94,6 +98,7 @@ const TARGETS: &[Target] = &[
     client::TARGET,
     server::TARGET,
     bootstrap::TARGET,
+    endpoint::TARGET,
 ];
 
 fn main() -> ExitCode {

@@ -1,0 +1,684 @@
+use std::{
+    collections::HashMap,
+    error, fmt,
+    future::{Future, pending, poll_fn, ready},
+    io,
+    pin::Pin,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
+
+use lwm2m_client::{
+    Answer, Error, Event as ClientSaid, Objects, RegistrationError, Ticket,
+    bootstrap::{Changes, Event as BootstrapSaid, NoAccount},
+    endpoint::{Config, Event, Peer, Transmit},
+};
+use lwm2m_core::{
+    data::{DataFormat, Node},
+    path::Path,
+    registration::Register,
+};
+use tokio::{
+    sync::{broadcast, mpsc, oneshot},
+    time::Instant,
+};
+
+use crate::{
+    ClientError, Closed, Connection, Connector,
+    client::{Incoming, Link},
+    runtime::{COMMAND_CAPACITY, Clock, EVENT_CAPACITY, MAX_DATAGRAM, OsRandom, ask, tell},
+};
+
+type Machine = lwm2m_client::endpoint::Endpoint<OsRandom>;
+
+/// Something to do with the endpoint and the application's objects, `O`.
+type Action<O> = Box<dyn FnOnce(&mut Machine, &mut O, Duration) + Send>;
+
+/// Makes the connector for an instance of the Security object.
+type Connect<C, O> = Box<dyn FnMut(&O, u16) -> io::Result<C> + Send>;
+
+/// Stores what a bootstrap changes.
+type Store<O> = Box<dyn FnMut(&O, &Changes, Option<Duration>) -> Storing + Send>;
+
+type Storing = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+
+/// What happened.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum EndpointEvent {
+    /// The endpoint says so. [`Endpoint::instant`] turns a time in it into an [`Instant`].
+    ///
+    /// What a bootstrap came to ([`Finished`](lwm2m_client::bootstrap::Event::Finished)) is stored
+    /// by then, and the objects have it.
+    Endpoint(Event),
+    /// The application did not store what a bootstrap changes, with this error: see
+    /// [`EndpointDriver::with_store`]. That attempt has failed.
+    NotStored(Arc<io::Error>),
+    /// There is no connection to a server: one could not be made, or the one there was has failed.
+    /// Another is made when there is next something to send.
+    #[non_exhaustive]
+    Disconnected {
+        /// The number the device knows the server by. `None` for the bootstrap server.
+        short_server_id: Option<u16>,
+        /// What went wrong.
+        error: Arc<io::Error>,
+    },
+}
+
+enum Command<O> {
+    Start(Reply),
+    Do(Action<O>),
+    Deregister(Reply),
+    Send(u16, Vec<Node>, DataFormat, Reply),
+    /// Answered once the device may sleep, with until when.
+    MaySleep(oneshot::Sender<Option<Duration>>),
+    Reconnect,
+}
+
+/// Where to say what came of it.
+type Reply = oneshot::Sender<Result<(), ClientError>>;
+
+/// A handle to all the servers of a device, and its bootstrap, which an [`EndpointDriver`] runs
+/// with the objects `O`. [`lwm2m_client::endpoint`] says which server it registers with when, and
+/// when it bootstraps.
+///
+/// It takes the place of a [`Client`](crate::Client) for each server and a
+/// [`Bootstrap`](crate::Bootstrap). What is said there of objects that answer later and of the
+/// methods that wait for the driver goes for this as well.
+///
+/// ```no_run
+/// use lwm2m_client::{
+///     endpoint::Config,
+///     objects::{Credentials, Device, Security, SecurityAccount, Server},
+/// };
+/// use lwm2m_core::registration::Register;
+/// use lwm2m_tokio::{AccountConnector, Endpoint};
+///
+/// type Objects = (Security, Server, Device);
+///
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// // From the factory: the bootstrap server, and no other. After that, what was stored.
+/// let account = SecurityAccount::bootstrap("coap://bootstrap.example.com", Credentials::None);
+/// let mut server = Server::default();
+/// server.can_bootstrap = true;
+/// let objects = (Security::new(account), server, Device::default());
+///
+/// let (endpoint, driver) = Endpoint::new(
+///     |objects: &Objects, instance| AccountConnector::new(&objects.0.accounts[&instance]),
+///     Register::new("my-device", 300),
+///     objects,
+///     Config::default(),
+/// )?;
+/// let driver = driver.with_store(|objects, changes, _account_timeout| {
+///     // The objects are as they were, and get the changes once they are stored.
+///     let mut after = (objects.0.clone(), objects.1.clone());
+///     let applied = changes.apply(&mut after);
+///     async move {
+///         applied.map_err(|_| std::io::Error::other("another object is configured too"))?;
+///         // Store `after` here, all or nothing.
+///         Ok(())
+///     }
+/// });
+/// let mut events = endpoint.events()?;
+/// tokio::spawn(driver.run());
+/// endpoint.start().await?;
+/// loop {
+///     println!("{:?}", events.recv().await?);
+/// }
+/// # }
+/// ```
+pub struct Endpoint<O> {
+    commands: mpsc::Sender<Command<O>>,
+    events: broadcast::WeakSender<EndpointEvent>,
+    clock: Clock,
+}
+
+impl<O> Clone for Endpoint<O> {
+    fn clone(&self) -> Self {
+        Self {
+            commands: self.commands.clone(),
+            events: self.events.clone(),
+            clock: self.clock,
+        }
+    }
+}
+
+impl<O> fmt::Debug for Endpoint<O> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Endpoint").finish_non_exhaustive()
+    }
+}
+
+impl<O: Objects> Endpoint<O> {
+    /// An endpoint that does nothing until its driver runs and [`start`](Self::start) is called.
+    ///
+    /// `connect` gives the connector for an instance of the Security object, such as an
+    /// [`AccountConnector`](crate::AccountConnector). It is asked for each connection, so it can
+    /// take the credentials from the objects as they are then. The instance is there. An error is as
+    /// one of the connection.
+    ///
+    /// Leave [`retry`](lwm2m_client::Config::retry) of the clients as [`Config::default`] has it,
+    /// and do not take that of [`default_client_config`](crate::default_client_config): with that
+    /// one an attempt to register never ends, and the device never bootstraps. The same goes for the
+    /// `retry` of a bootstrap and [`default_bootstrap_config`](crate::default_bootstrap_config): with
+    /// that one a bootstrap never ends when the bootstrap server is away, and what a server triggers
+    /// meanwhile does nothing.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
+    pub fn new<C, E>(
+        mut connect: impl FnMut(&O, u16) -> Result<C, E> + Send + 'static,
+        parameters: Register,
+        objects: O,
+        config: Config,
+    ) -> Result<(Self, EndpointDriver<C, O>), RegistrationError>
+    where
+        C: Connector,
+        E: Into<Box<dyn error::Error + Send + Sync>>,
+    {
+        let machine = Machine::new(parameters, config, OsRandom)?;
+        let clock = Clock::new();
+        let (commands, received) = mpsc::channel(COMMAND_CAPACITY);
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let endpoint = Self {
+            commands,
+            events: events.downgrade(),
+            clock,
+        };
+        let driver = EndpointDriver {
+            endpoint: machine,
+            objects,
+            connect: Box::new(move |objects, instance| {
+                connect(objects, instance).map_err(io::Error::other)
+            }),
+            store: Box::new(|_, _, _| Box::pin(ready(Ok(())))),
+            storing: None,
+            links: HashMap::new(),
+            turn: 0,
+            commands: received,
+            events,
+            deregistering: Vec::new(),
+            deregistered: Ok(()),
+            sending: HashMap::new(),
+            sleepers: Vec::new(),
+            clock,
+        };
+        Ok((endpoint, driver))
+    }
+
+    /// What happens from now on. Each receiver gets every event, unless it is slow: see the
+    /// [limits](crate#limits).
+    pub fn events(&self) -> Result<broadcast::Receiver<EndpointEvent>, Closed> {
+        let events = self.events.upgrade().ok_or(Closed)?;
+        Ok(events.subscribe())
+    }
+
+    /// Registers with the servers that the objects have accounts of, or bootstraps when there are
+    /// none, and goes on from there ([`lwm2m_client::endpoint::Endpoint::start`]). It does not wait
+    /// for the servers: the events say what comes of it.
+    ///
+    /// Call it again when the application has changed the accounts, and on Linux when the machine
+    /// was suspended for longer than a lifetime, as that time is not counted.
+    ///
+    /// It is [`ClientError::NoAccount`] when there is no server, nor a bootstrap server.
+    pub async fn start(&self) -> Result<(), ClientError> {
+        ask(&self.commands, Command::Start).await?
+    }
+
+    /// Bootstraps now, unless a bootstrap is under way. The registrations stay as they are until
+    /// it is done. It does not wait for that.
+    ///
+    /// It is [`ClientError::NoAccount`] when there is no bootstrap server.
+    pub async fn bootstrap(&self) -> Result<(), ClientError> {
+        let started = ask(&self.commands, |reply| {
+            Command::Do(Box::new(move |endpoint: &mut Machine, objects, now| {
+                let _ = reply.send(endpoint.bootstrap(objects, now));
+            }))
+        });
+        started
+            .await?
+            .map_err(|NoAccount { .. }| ClientError::NoAccount)
+    }
+
+    /// Has the driver do something with the objects, and returns what that gives: see
+    /// [`Client::with_objects`](crate::Client::with_objects). When it changes the accounts of the
+    /// servers, call [`start`](Self::start) after it.
+    pub async fn with_objects<T: Send + 'static>(
+        &self,
+        action: impl FnOnce(&mut O) -> T + Send + 'static,
+    ) -> Result<T, Closed> {
+        ask(&self.commands, |reply| {
+            Command::Do(Box::new(move |endpoint, objects, now| {
+                let result = action(objects);
+                endpoint.objects_changed(objects, now);
+                let _ = reply.send(result);
+            }))
+        })
+        .await
+    }
+
+    /// Says that values at this path or below it may have changed, for all servers that observe
+    /// them: see [`Client::values_changed`](crate::Client::values_changed).
+    pub async fn values_changed(&self, path: Path) -> Result<(), Closed> {
+        let changed = move |endpoint: &mut Machine, objects: &mut O, now| {
+            endpoint.values_changed(path, objects, now);
+        };
+        tell(&self.commands, Command::Do(Box::new(changed))).await
+    }
+
+    /// Sends values to the server with this Short Server ID, and waits until it has taken them: see
+    /// [`Client::send_values`](crate::Client::send_values).
+    pub async fn send_values(
+        &self,
+        short_server_id: u16,
+        values: Vec<Node>,
+        format: DataFormat,
+    ) -> Result<(), ClientError> {
+        ask(&self.commands, |reply| {
+            Command::Send(short_server_id, values, format, reply)
+        })
+        .await?
+    }
+
+    /// Answers the request that an object took this ticket for, whichever server's it is: see
+    /// [`Client::answer`](crate::Client::answer).
+    pub async fn answer<T: Answer + Send + 'static>(
+        &self,
+        ticket: Ticket<T>,
+        result: Result<T, Error>,
+    ) -> Result<(), Closed> {
+        let answer = move |endpoint: &mut Machine, objects: &mut O, now| {
+            endpoint.answer(ticket, result, objects, now);
+        };
+        tell(&self.commands, Command::Do(Box::new(answer))).await
+    }
+
+    /// Sends an Update to each server it is registered with, even if nothing changed.
+    pub async fn update(&self) -> Result<(), Closed> {
+        let update = |endpoint: &mut Machine, objects: &mut O, now| endpoint.update(objects, now);
+        tell(&self.commands, Command::Do(Box::new(update))).await
+    }
+
+    /// Ends all registrations and what else is under way, and waits until that is done. It does
+    /// nothing more until [`start`](Self::start).
+    ///
+    /// When a server does not answer that takes at most 93 seconds by default. It is an error when
+    /// it failed with one of them.
+    pub async fn deregister(&self) -> Result<(), ClientError> {
+        ask(&self.commands, Command::Deregister).await?
+    }
+
+    /// Whether the server with this Short Server ID has accepted a Register, and nothing says it has
+    /// ended.
+    pub async fn is_registered(&self, short_server_id: u16) -> Result<bool, Closed> {
+        ask(&self.commands, |reply| {
+            Command::Do(Box::new(move |endpoint: &mut Machine, _, _| {
+                let client = endpoint.client(short_server_id);
+                let _ = reply.send(client.is_some_and(|client| client.is_registered()));
+            }))
+        })
+        .await
+    }
+
+    /// Waits until the device may sleep by all of its servers, and returns until when: see
+    /// [`Client::may_sleep`](crate::Client::may_sleep).
+    pub async fn may_sleep(&self) -> Result<Option<Instant>, Closed> {
+        let until = ask(&self.commands, Command::MaySleep).await?;
+        Ok(until.map(|until| self.instant(until)))
+    }
+
+    /// Makes a new connection in place of each there is, such as when the device has moved to
+    /// another network. It registers again with the servers that it was registered with.
+    pub async fn reconnect(&self) -> Result<(), Closed> {
+        tell(&self.commands, Command::Reconnect).await
+    }
+
+    /// When a time in an event of this endpoint is.
+    pub fn instant(&self, time: Duration) -> Instant {
+        self.clock.instant(time)
+    }
+}
+
+/// A connection, and where its datagrams go.
+struct Line<C> {
+    link: Link<C>,
+    buffer: Vec<u8>,
+}
+
+/// Does the work of an [`Endpoint`], while [`run`](Self::run) is polled.
+#[must_use = "the endpoint does nothing until its driver runs"]
+pub struct EndpointDriver<C: Connector, O> {
+    endpoint: Machine,
+    objects: O,
+    connect: Connect<C, O>,
+    store: Store<O>,
+    /// What is being stored: the end of a bootstrap, which is an event once that is done.
+    storing: Option<(Event, Storing)>,
+    links: HashMap<Peer, Line<C::Connection>>,
+    /// Which connection is looked at first, so that a busy one does not hold up the others.
+    turn: usize,
+    commands: mpsc::Receiver<Command<O>>,
+    events: broadcast::Sender<EndpointEvent>,
+    /// Who waits for the end of all registrations.
+    deregistering: Vec<Reply>,
+    /// What came of them until now.
+    deregistered: Result<(), ClientError>,
+    /// Who waits for the end of a Send, by the server.
+    sending: HashMap<u16, Reply>,
+    /// Who waits until the device may sleep.
+    sleepers: Vec<oneshot::Sender<Option<Duration>>>,
+    clock: Clock,
+}
+
+impl<C: Connector, O: Objects> EndpointDriver<C, O> {
+    /// Has `store` keep what each bootstrap changes, so that the device has it after a restart. Only
+    /// once that is done do the objects change, and is the bootstrap server told. When it fails the
+    /// objects stay as they are, with the account of the bootstrap server, and that attempt has
+    /// failed: it is made again as the [`retry`](lwm2m_client::bootstrap::Config::retry) of the
+    /// bootstrap says. Without this nothing is stored.
+    ///
+    /// `store` gets the objects as they were, what changes, and for how long the account of the
+    /// bootstrap server may be kept. The application has to call
+    /// [`purge_account`](lwm2m_client::bootstrap::purge_account) then
+    /// ([`Endpoint::with_objects`]), also when the device has restarted since. `None` when it stays.
+    /// To store the objects whole, [apply](Changes::apply) the changes to a copy.
+    ///
+    /// The future it returns has to end, and should within 2 seconds: the servers get no answers
+    /// meanwhile. It may be dropped half-way with that of [`run`](Self::run), so have it store all
+    /// or nothing. The handle can be used while it goes on. But when the application then changes the
+    /// instances of the objects, so that they do not take the changes any more, they get none of
+    /// them, and the bootstrap has failed ([`NotTaken`](lwm2m_client::bootstrap::Failure::NotTaken)).
+    /// The storage has something else then: store the objects as they are.
+    pub fn with_store<F>(
+        self,
+        mut store: impl FnMut(&O, &Changes, Option<Duration>) -> F + Send + 'static,
+    ) -> Self
+    where
+        F: Future<Output = io::Result<()>> + Send + 'static,
+    {
+        Self {
+            store: Box::new(move |objects, changes, account_timeout| {
+                Box::pin(store(objects, changes, account_timeout))
+            }),
+            ..self
+        }
+    }
+
+    /// Runs the endpoint until every [`Endpoint`] handle is dropped, and gives the objects back.
+    /// Dropping the future stops it at once. Neither ends the registrations:
+    /// [`Endpoint::deregister`] does.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
+    pub async fn run(mut self) -> O {
+        loop {
+            self.publish();
+            while let Some(transmit) = self.endpoint.poll_transmit(self.clock.now()) {
+                match transmit {
+                    Transmit::Close(peer) => drop(self.links.remove(&peer)),
+                    Transmit::Datagram(peer, datagram) => match self.links.get_mut(&peer) {
+                        Some(Line {
+                            link: Link::Up(connection),
+                            ..
+                        }) => {
+                            // A datagram that is not sent is one that is lost.
+                            let _ = connection.send(&datagram).await;
+                        }
+                        // What matters is sent again once there is a connection.
+                        Some(_) => {}
+                        None => self.connect(peer),
+                    },
+                }
+            }
+            if !self.endpoint.is_active() {
+                for reply in self.deregistering.drain(..) {
+                    let _ = reply.send(self.deregistered.clone());
+                }
+            }
+
+            let may_sleep_at = self.let_sleep();
+            let timeout = self.endpoint.poll_timeout();
+            let timeout = timeout.into_iter().chain(may_sleep_at).min();
+            self.turn = self.turn.wrapping_add(1);
+            tokio::select! {
+                command = self.commands.recv() => match command {
+                    Some(command) => self.handle(command),
+                    None => {
+                        // The storage may have it already.
+                        if self.storing.is_some() {
+                            let stored = stored(&mut self.storing).await;
+                            self.finish_store(stored);
+                        }
+                        return self.objects;
+                    }
+                },
+                stored = stored(&mut self.storing) => self.finish_store(stored),
+                // No server gets to the objects while they are being stored.
+                (peer, incoming) = next(&mut self.links, self.turn), if self.storing.is_none() => {
+                    self.take(peer, incoming);
+                }
+                () = self.clock.wait_until(timeout) => {}
+            }
+            // Also when datagrams come without a break.
+            let now = self.clock.now();
+            if self.endpoint.poll_timeout().is_some_and(|at| at <= now) {
+                self.endpoint.handle_timeout(&mut self.objects, now);
+            }
+        }
+    }
+
+    /// Has the objects change, or not, now that it is known whether that is stored.
+    fn finish_store(&mut self, stored: io::Result<()>) {
+        let now = self.clock.now();
+        let Some((event, _)) = self.storing.take() else {
+            return;
+        };
+        match stored {
+            Ok(()) => {
+                if let Event::Bootstrap(BootstrapSaid::Finished { changes, .. }) = &event
+                    && (self.endpoint.stored(changes, &mut self.objects, now)).is_ok()
+                {
+                    let _ = self.events.send(EndpointEvent::Endpoint(event));
+                }
+            }
+            Err(error) => {
+                let _ = self.events.send(EndpointEvent::NotStored(Arc::new(error)));
+                self.endpoint.not_stored(&mut self.objects, now);
+            }
+        }
+    }
+
+    /// Starts to make a connection, unless there is to be none any more.
+    fn connect(&mut self, peer: Peer) {
+        let Some(instance) = self.endpoint.security_instance(peer) else {
+            return;
+        };
+        let connector = match has_account(&mut self.objects, instance) {
+            true => (self.connect)(&self.objects, instance),
+            // The application has deleted it.
+            false => Err(io::Error::other("the account is gone")),
+        };
+        let link = match connector {
+            Ok(connector) => {
+                let mut link = Link::Down;
+                link.connect(&Arc::new(connector));
+                link
+            }
+            Err(error) => Link::Connecting(Box::pin(async { Err(error) })),
+        };
+        let buffer = vec![0; MAX_DATAGRAM];
+        self.links.insert(peer, Line { link, buffer });
+    }
+
+    fn take(&mut self, peer: Peer, incoming: Incoming<C::Connection>) {
+        let now = self.clock.now();
+        let Some(line) = self.links.get_mut(&peer) else {
+            return;
+        };
+        match incoming {
+            Incoming::Connected(connection) => {
+                line.link = Link::Up(connection);
+                self.endpoint.connected(peer, &mut self.objects, now);
+            }
+            Incoming::Datagram(length) => {
+                let datagram = line.buffer.get(..length).unwrap_or_default();
+                (self.endpoint).receive(peer, datagram, &mut self.objects, now);
+            }
+            Incoming::Failed(error) => {
+                self.links.remove(&peer);
+                let _ = self.events.send(EndpointEvent::Disconnected {
+                    short_server_id: peer.short_server_id(),
+                    error: Arc::new(error),
+                });
+                (self.endpoint).disconnected(peer, &mut self.objects, now);
+            }
+        }
+    }
+
+    fn publish(&mut self) {
+        while let Some(event) = self.endpoint.poll_event() {
+            match &event {
+                Event::Bootstrap(BootstrapSaid::Finished {
+                    changes,
+                    account_timeout,
+                    ..
+                }) => {
+                    let storing = (self.store)(&self.objects, changes, *account_timeout);
+                    self.storing = Some((event, storing));
+                    continue;
+                }
+                Event::Server {
+                    short_server_id,
+                    event,
+                    ..
+                } => match event {
+                    ClientSaid::Sent => self.sent(*short_server_id, Ok(())),
+                    ClientSaid::SendFailed(failure) => {
+                        self.sent(*short_server_id, Err(ClientError::Send(failure.clone())));
+                    }
+                    ClientSaid::DeregisterFailed(failure) if !self.deregistering.is_empty() => {
+                        self.deregistered = Err(ClientError::Deregister(failure.clone()));
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            // It fails when nobody listens.
+            let _ = self.events.send(EndpointEvent::Endpoint(event));
+        }
+    }
+
+    fn sent(&mut self, short_server_id: u16, result: Result<(), ClientError>) {
+        if let Some(reply) = self.sending.remove(&short_server_id) {
+            let _ = reply.send(result);
+        }
+    }
+
+    /// Tells who waits for it that the device may sleep, or returns when it may.
+    fn let_sleep(&mut self) -> Option<Duration> {
+        self.sleepers.retain(|sleeper| !sleeper.is_closed());
+        if self.sleepers.is_empty() {
+            return None;
+        }
+        let is_connecting = |line: &Line<C::Connection>| matches!(line.link, Link::Connecting(_));
+        if self.links.values().any(is_connecting) {
+            // The endpoint only hears of a new connection once it is there.
+            return None;
+        }
+        let now = self.clock.now();
+        let sleep = self.endpoint.may_sleep()?;
+        if sleep.until.is_some_and(|until| until <= now) {
+            // That is to be done first.
+            return None;
+        }
+        if sleep.from > now {
+            return Some(sleep.from);
+        }
+        for sleeper in self.sleepers.drain(..) {
+            let _ = sleeper.send(sleep.until);
+        }
+        None
+    }
+
+    /// An answer that nobody waits for any more is dropped.
+    fn handle(&mut self, command: Command<O>) {
+        let now = self.clock.now();
+        let objects = &mut self.objects;
+        match command {
+            Command::Start(reply) => {
+                for waiting in self.deregistering.drain(..) {
+                    let _ = waiting.send(Err(ClientError::CalledOff));
+                }
+                let started = self.endpoint.start(objects, now);
+                let _ = reply.send(started.map_err(|NoAccount { .. }| ClientError::NoAccount));
+            }
+            Command::Do(action) => action(&mut self.endpoint, objects, now),
+            Command::Deregister(reply) => {
+                self.deregistering.retain(|waiting| !waiting.is_closed());
+                if self.deregistering.is_empty() {
+                    self.deregistered = Ok(());
+                }
+                self.deregistering.push(reply);
+                self.endpoint.deregister(objects, now);
+            }
+            Command::Send(server, values, format, reply) => {
+                match (self.endpoint).send_values(server, &values, format, objects, now) {
+                    Ok(()) => drop(self.sending.insert(server, reply)),
+                    Err(error) => drop(reply.send(Err(ClientError::Values(error)))),
+                }
+            }
+            Command::MaySleep(reply) => self.sleepers.push(reply),
+            Command::Reconnect => {
+                let peers: Vec<_> = self.links.keys().copied().collect();
+                for peer in peers {
+                    self.connect(peer);
+                }
+            }
+        }
+    }
+}
+
+/// Waits until the changes are stored, if there are any. It can be dropped and called again.
+async fn stored(storing: &mut Option<(Event, Storing)>) -> io::Result<()> {
+    match storing {
+        Some((_, storing)) => storing.await,
+        None => pending().await,
+    }
+}
+
+/// Whether the Security object (0) has this instance.
+fn has_account(objects: &mut dyn Objects, instance: u16) -> bool {
+    let mut index = 0;
+    while let Some(object) = objects.get(index) {
+        if object.definition().id == 0 {
+            return object.instances().contains(&instance);
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Waits for what comes next of any connection. It can be dropped and called again.
+async fn next<C: Connection>(
+    links: &mut HashMap<Peer, Line<C>>,
+    turn: usize,
+) -> (Peer, Incoming<C>) {
+    let waiting = links.iter_mut().map(|(peer, line)| {
+        Box::pin(async move { (*peer, line.link.next(&mut line.buffer).await) })
+    });
+    let mut waiting: Vec<_> = waiting.collect();
+    let first = turn.checked_rem(waiting.len()).unwrap_or(0);
+    waiting.rotate_left(first);
+    poll_fn(|context| {
+        for incoming in &mut waiting {
+            if let Poll::Ready(incoming) = incoming.as_mut().poll(context) {
+                return Poll::Ready(incoming);
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}

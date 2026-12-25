@@ -12,7 +12,7 @@ use embassy_net::{
 use embassy_time::{Instant, Timer};
 use lwm2m_client::{
     Objects,
-    bootstrap::{self, Changes, Config, Event, Failure, Inconsistency, ServerAccount},
+    bootstrap::{self, Changes, Config, Event, Failure, Inconsistency, ServerAccount, StoredError},
     objects::{Credentials, SecurityAccount},
 };
 use lwm2m_core::{bootstrap::BootstrapRequest, random::Random, registration::ParameterError};
@@ -118,7 +118,8 @@ pub struct Bootstrapped {
 }
 
 /// Has a bootstrap server configure a device: see [`lwm2m_client::bootstrap`], which says when a
-/// device does that.
+/// device does that. An [`Endpoint`](crate::Endpoint) does so by itself, and registers with the
+/// servers. This is for an application that does it in its own way.
 ///
 /// There is no DTLS in this crate yet. So the keys that a bootstrap server gives are sent in the
 /// clear, and anyone on the path can read them, or send the device to a server of their own.
@@ -147,7 +148,8 @@ pub struct Bootstrapped {
 /// async fn store(done: &Bootstrapped, objects: &Objects) -> Result<(), Infallible> {
 ///     // The objects are as they were, and get the changes once they are stored.
 ///     let mut after = objects.clone();
-///     done.changes.apply(&mut after);
+///     // They are all there, and have just said that they take them.
+///     let _ = done.changes.apply(&mut after);
 ///     // Write `after.0`, `after.1` and `done.account_timeout` to the flash here, all or nothing.
 ///     Ok(())
 /// }
@@ -299,6 +301,7 @@ impl<R: Random> Bootstrap<R> {
         let machine = &mut self.machine;
         // What is left of a run that was dropped. If the server had begun, that attempt failed, also
         // when it was being stored.
+        machine.not_stored(now());
         machine.reconnected(now());
         while machine.poll_event().is_some() {}
         if !machine.is_active() {
@@ -387,7 +390,8 @@ impl<R: Random> Bootstrap<R> {
             .await;
         };
 
-        if let Err(error) = store(&done, objects).await {
+        let stored = store(&done, objects).await;
+        if let Err(error) = stored {
             machine.not_stored(now());
             let retry_at = match machine.poll_event() {
                 Some(Event::Failed { retry_at, .. }) => retry_at.map(instant),
@@ -395,7 +399,18 @@ impl<R: Random> Bootstrap<R> {
             };
             return Err(BootstrapError::NotStored { error, retry_at });
         }
-        machine.stored(&done.changes, objects);
+        if let Err(StoredError::NotTaken(what)) = machine.stored(&done.changes, objects, now()) {
+            // An object is not what it was, though nobody else has it.
+            let retry_at = match machine.poll_event() {
+                Some(Event::Failed { retry_at, .. }) => retry_at.map(instant),
+                _ => None,
+            };
+            return Err(BootstrapError::Failed {
+                failure: Failure::NotTaken(what),
+                inconsistency,
+                retry_at,
+            });
+        }
         let end = Instant::now() + LINGER;
         while Instant::now() < end {
             // The server has no more rights, so nothing gets to any object.

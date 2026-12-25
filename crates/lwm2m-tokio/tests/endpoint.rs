@@ -1,0 +1,442 @@
+//! Devices that register with all of their servers in the order that the specification sets, and
+//! bootstrap when they have to, over real sockets on this machine.
+
+use std::{net::SocketAddr, time::Duration};
+
+use lwm2m_client::{
+    Event as Said, SendValuesError,
+    bootstrap::{Event as Bootstrapping, Failure},
+    endpoint::{Config, Event},
+    objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
+};
+use lwm2m_core::{
+    bootstrap::BootstrapRequest,
+    data::{DataFormat, Value},
+    path::Path,
+    registration::Register,
+};
+use lwm2m_server::{
+    Access, Config as ServerConfig, Event as ServerEvent, Refusal, Registration, RegistrationId,
+    bootstrap::{Account, Config as BootstrapConfig, Configuration, Event as BootstrapEvent},
+};
+use lwm2m_tokio::{
+    AccountConnector, BootstrapServer, ClientError, Endpoint, EndpointDriver, EndpointEvent,
+    Server, UdpPeer, UdpServer,
+};
+use tokio::sync::{broadcast::Receiver, mpsc, watch};
+
+type Objects = (Security, ServerObject, Device);
+
+fn anywhere() -> SocketAddr {
+    ([127, 0, 0, 1], 5683).into()
+}
+
+fn endpoint(
+    objects: Objects,
+    config: Config,
+) -> (Endpoint<Objects>, EndpointDriver<AccountConnector, Objects>) {
+    let connect =
+        |objects: &Objects, instance| AccountConnector::new(&objects.0.accounts[&instance]);
+    Endpoint::new(connect, Register::new("device", 300), objects, config).unwrap()
+}
+
+/// What a device has from the factory.
+fn objects(bootstrap_server: SocketAddr) -> Objects {
+    let uri = format!("coap://{bootstrap_server}");
+    let account = SecurityAccount::bootstrap(uri, Credentials::None);
+    let mut server = ServerObject::default();
+    server.can_bootstrap = true;
+    (Security::new(account), server, Device::default())
+}
+
+/// Lets clients register or not.
+struct Doorkeeper(watch::Receiver<bool>);
+
+impl Access<UdpPeer> for Doorkeeper {
+    fn register(&mut self, _: &UdpPeer, parameters: &Register) -> Result<String, Refusal> {
+        let endpoint = parameters.endpoint.clone().filter(|_| *self.0.borrow());
+        endpoint.ok_or(Refusal::Forbidden)
+    }
+
+    fn owns(&mut self, _: &UdpPeer, _: &Registration<UdpPeer>) -> bool {
+        true
+    }
+}
+
+struct TestServer {
+    server: Server<UdpPeer>,
+    events: Receiver<ServerEvent<UdpPeer>>,
+    address: SocketAddr,
+    open: watch::Sender<bool>,
+}
+
+impl TestServer {
+    async fn new(open: bool) -> Self {
+        let transport = UdpServer::bind("127.0.0.1:0").await.unwrap();
+        let address = transport.local_addr().unwrap();
+        let (open, is_open) = watch::channel(open);
+        let access = Doorkeeper(is_open);
+        let (server, driver) = Server::with_access(transport, ServerConfig::default(), access);
+        let events = server.events().unwrap();
+        tokio::spawn(driver.run());
+        Self {
+            server,
+            events,
+            address,
+            open,
+        }
+    }
+
+    async fn registered(&mut self) -> RegistrationId {
+        match self.events.recv().await.unwrap() {
+            ServerEvent::Registered { id, .. } => id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn account(&self, id: u16) -> Account {
+        Account::new(id, format!("coap://{}", self.address), Credentials::None)
+    }
+}
+
+/// Gives each device the last of the configurations.
+async fn bootstrap_server(
+    configuration: watch::Receiver<Configuration>,
+) -> (SocketAddr, Receiver<BootstrapEvent<UdpPeer>>) {
+    let transport = UdpServer::bind("127.0.0.1:0").await.unwrap();
+    let address = transport.local_addr().unwrap();
+    let provider =
+        move |_: &UdpPeer, _: &BootstrapRequest| Ok::<_, Refusal>(configuration.borrow().clone());
+    let server = BootstrapServer::new(transport, BootstrapConfig::default(), provider);
+    let events = server.events();
+    tokio::spawn(server.run());
+    (address, events)
+}
+
+/// Waits until the endpoint says something that `look` finds something in.
+async fn wait_for<T>(
+    events: &mut Receiver<EndpointEvent>,
+    mut look: impl FnMut(&Event) -> Option<T>,
+) -> T {
+    loop {
+        if let EndpointEvent::Endpoint(event) = events.recv().await.unwrap()
+            && let Some(found) = look(&event)
+        {
+            return found;
+        }
+    }
+}
+
+fn is_registered(with: u16) -> impl FnMut(&Event) -> Option<()> {
+    move |event| match event {
+        Event::Server {
+            short_server_id,
+            event: Said::Registered,
+            ..
+        } => (*short_server_id == with).then_some(()),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn a_device_from_the_factory_is_bootstrapped_and_registers_with_its_servers_in_order() {
+    let (mut first, mut second) = (TestServer::new(true).await, TestServer::new(true).await);
+    let order = |id, order| (Path::Resource(1, id, 13), Value::Unsigned(order));
+    let configuration = [order(1, 2), order(2, 1)].into_iter().fold(
+        Configuration::new()
+            .server(&first.account(1))
+            .server(&second.account(2)),
+        |configuration, (path, value)| {
+            configuration.write(path, [lwm2m_core::data::Node::new(path, value)])
+        },
+    );
+    let (_configuration, given) = watch::channel(configuration);
+    let (address, mut bootstrapped) = bootstrap_server(given).await;
+
+    let (endpoint, driver) = endpoint(objects(address), Config::default());
+    let (stored, mut store) = mpsc::unbounded_channel();
+    let driver = driver.with_store(move |objects, changes, account_timeout| {
+        // They do not have it yet.
+        assert_eq!(objects.1.accounts.len(), 0);
+        let what = (changes.clone(), account_timeout);
+        let stored = stored.clone();
+        async move {
+            // The bootstrap server is not told before.
+            tokio::task::yield_now().await;
+            let _ = stored.send(what);
+            Ok(())
+        }
+    });
+    let mut events = endpoint.events().unwrap();
+    let driver = tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+
+    let event = bootstrapped.recv().await.unwrap();
+    assert!(matches!(event, BootstrapEvent::Started { .. }));
+    let event = bootstrapped.recv().await.unwrap();
+    assert!(matches!(event, BootstrapEvent::Finished { .. }));
+    // It was stored before the bootstrap server was told.
+    let (changes, account_timeout) = store.try_recv().unwrap();
+    assert_eq!(account_timeout, None);
+    assert_eq!(changes.iter().count(), 4);
+
+    let mut order = Vec::new();
+    while order.len() < 2 {
+        let id = wait_for(&mut events, |event| match event {
+            Event::Server {
+                short_server_id,
+                event: Said::Registered,
+                ..
+            } => Some(*short_server_id),
+            _ => None,
+        });
+        order.push(id.await);
+    }
+    assert_eq!(order, [2, 1]);
+    let id = first.registered().await;
+    second.registered().await;
+    assert!(endpoint.is_registered(1).await.unwrap());
+    assert!(!endpoint.is_registered(3).await.unwrap());
+    let nodes = first.server.read(id, Path::Resource(3, 0, 16)).await;
+    assert_eq!(nodes.unwrap()[0].value, "U".into());
+
+    endpoint.deregister().await.unwrap();
+    for server in [&mut first, &mut second] {
+        let event = server.events.recv().await.unwrap();
+        let is_deregistered = matches!(event, ServerEvent::Deregistered(_));
+        assert!(
+            is_deregistered || matches!(event, ServerEvent::Answered { .. }),
+            "{event:?}"
+        );
+    }
+    drop(endpoint);
+    assert_eq!(driver.await.unwrap().1.accounts.len(), 2);
+}
+
+#[tokio::test]
+async fn the_device_keeps_what_it_has_when_the_application_cannot_store_the_changes() {
+    let mut server = TestServer::new(true).await;
+    let (_configuration, given) = watch::channel(Configuration::new().server(&server.account(1)));
+    let (address, _events) = bootstrap_server(given).await;
+    let mut config = Config::default();
+    // It is a second, which is the least.
+    config.bootstrap.retry.timer = Duration::ZERO;
+    let (endpoint, driver) = endpoint(objects(address), config);
+    let mut is_worn_out = true;
+    let driver = driver.with_store(move |_, _, _| {
+        let failed = std::mem::take(&mut is_worn_out);
+        std::future::ready(match failed {
+            true => Err(std::io::Error::other("the flash is worn out")),
+            false => Ok(()),
+        })
+    });
+    let mut events = endpoint.events().unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    let error = loop {
+        if let EndpointEvent::NotStored(error) = events.recv().await.unwrap() {
+            break error;
+        }
+    };
+    assert_eq!(error.to_string(), "the flash is worn out");
+    let accounts = endpoint.with_objects(|objects| (objects.0.accounts.len(), objects.1.clone()));
+    let (security, servers) = accounts.await.unwrap();
+    assert_eq!((security, servers.accounts.len()), (1, 0));
+    let failure = wait_for(&mut events, |event| match event {
+        Event::Bootstrap(Bootstrapping::Failed { failure, .. }) => Some(failure.clone()),
+        _ => None,
+    });
+    assert_eq!(failure.await, Failure::NotStored);
+    server.registered().await;
+}
+
+#[tokio::test]
+async fn the_handle_can_be_used_while_the_changes_are_stored() {
+    let mut server = TestServer::new(true).await;
+    let (_configuration, given) = watch::channel(Configuration::new().server(&server.account(1)));
+    let (address, _events) = bootstrap_server(given).await;
+    let (endpoint, driver) = endpoint(objects(address), Config::default());
+    let (begun, mut begins) = mpsc::unbounded_channel();
+    let (done, is_done) = watch::channel(false);
+    let driver = driver.with_store(move |_, _, _| {
+        let _ = begun.send(());
+        let mut is_done = is_done.clone();
+        async move {
+            let _ = is_done.wait_for(|done| *done).await;
+            Ok(())
+        }
+    });
+    let driver = tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    begins.recv().await.unwrap();
+    let accounts = endpoint.with_objects(|objects| objects.1.accounts.len());
+    assert_eq!(accounts.await.unwrap(), 0);
+    done.send_replace(true);
+    server.registered().await;
+
+    // It also comes to its end when nobody has a handle any more.
+    done.send_replace(false);
+    endpoint
+        .with_objects(|objects| objects.1.accounts.clear())
+        .await
+        .unwrap();
+    endpoint.bootstrap().await.unwrap();
+    begins.recv().await.unwrap();
+    drop(endpoint);
+    done.send_replace(true);
+    assert_eq!(driver.await.unwrap().1.accounts.len(), 1);
+}
+
+#[tokio::test]
+async fn a_server_that_refuses_has_the_device_bootstrapped_to_another() {
+    let (old, mut new) = (TestServer::new(false).await, TestServer::new(true).await);
+    let configuration = Configuration::new()
+        .delete(Path::Root)
+        .server(&new.account(2));
+    let (_configuration, given) = watch::channel(configuration);
+    let (address, _events) = bootstrap_server(given).await;
+    let mut objects = objects(address);
+    let account = SecurityAccount::server(1, old.account(1).uri, Credentials::None);
+    objects.0.accounts.insert(1, account);
+    let account = ServerObject::new(1, 300).accounts.remove(&0).unwrap();
+    objects.1.accounts.insert(1, account);
+
+    let (endpoint, driver) = endpoint(objects, Config::default());
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    new.registered().await;
+    let accounts = endpoint.with_objects(|objects| objects.1.accounts.len());
+    assert_eq!(accounts.await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_server_moves_the_device_to_another_with_the_bootstrap_trigger() {
+    let (mut old, mut new) = (TestServer::new(true).await, TestServer::new(true).await);
+    let first = Configuration::new().server(&old.account(1));
+    let (configuration, given) = watch::channel(first);
+    let (address, _events) = bootstrap_server(given).await;
+    let (endpoint, driver) = endpoint(objects(address), Config::default());
+    let mut events = endpoint.events().unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    let id = old.registered().await;
+    wait_for(&mut events, is_registered(1)).await;
+
+    let second = Configuration::new()
+        .delete(Path::Root)
+        .server(&new.account(2));
+    configuration.send_replace(second);
+    let trigger = Path::Resource(1, 1, 9);
+    old.server.execute(id, trigger, "").await.unwrap();
+    new.registered().await;
+    // The account with the old one is gone, and it is told so.
+    loop {
+        if let ServerEvent::Deregistered(registration) = old.events.recv().await.unwrap() {
+            assert_eq!(registration.id, id);
+            break;
+        }
+    }
+    assert!(!endpoint.is_registered(1).await.unwrap());
+    let sent = endpoint.send_values(1, Vec::new(), DataFormat::SenmlCbor);
+    let expected = ClientError::Values(SendValuesError::NotRegistered);
+    assert_eq!(sent.await.unwrap_err(), expected);
+
+    // Every connection is made anew.
+    wait_for(&mut events, is_registered(2)).await;
+    endpoint.reconnect().await.unwrap();
+    new.registered().await;
+    drop(old.open);
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_be_connected_to_is_an_event_with_its_id() {
+    let mut objects = objects(anywhere());
+    // The connector does not take this one.
+    let account = SecurityAccount::server(7, "coap+tcp://localhost", Credentials::None);
+    objects.0.accounts.insert(1, account);
+    let account = ServerObject::new(7, 300).accounts.remove(&0).unwrap();
+    objects.1.accounts.insert(1, account);
+    let (endpoint, driver) = endpoint(objects, Config::default());
+    let mut events = endpoint.events().unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    let event = events.recv().await.unwrap();
+    assert!(
+        matches!(
+            event,
+            EndpointEvent::Disconnected {
+                short_server_id: Some(7),
+                ..
+            }
+        ),
+        "{event:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_account_that_the_application_has_deleted_is_not_connected_to() {
+    let mut objects = objects(anywhere());
+    // The bootstrap waits before it begins.
+    objects.0.accounts.get_mut(&0).unwrap().hold_off = Some(1);
+    let (endpoint, driver) = endpoint(objects, Config::default());
+    let mut events = endpoint.events().unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    let delete = endpoint.with_objects(|objects| objects.0.accounts.clear());
+    delete.await.unwrap();
+    let event = events.recv().await.unwrap();
+    let is_expected = matches!(
+        event,
+        EndpointEvent::Disconnected {
+            short_server_id: None,
+            ..
+        }
+    );
+    assert!(is_expected, "{event:?}");
+}
+
+#[tokio::test]
+async fn a_device_with_no_accounts_is_told_so() {
+    let mut objects = objects(anywhere());
+    objects.0.accounts.clear();
+    let (endpoint, driver) = endpoint(objects, Config::default());
+    tokio::spawn(driver.run());
+    assert_eq!(endpoint.start().await, Err(ClientError::NoAccount));
+    assert_eq!(endpoint.bootstrap().await, Err(ClientError::NoAccount));
+    assert_eq!(endpoint.deregister().await, Ok(()));
+    assert_eq!(endpoint.may_sleep().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_bootstrap_that_is_refused_is_tried_again_over_a_new_connection() {
+    let transport = UdpServer::bind("127.0.0.1:0").await.unwrap();
+    let address = transport.local_addr().unwrap();
+    let (asked, mut requests) = mpsc::unbounded_channel();
+    let provider = move |peer: &UdpPeer, _: &BootstrapRequest| {
+        let _ = asked.send(*peer);
+        Err::<Configuration, _>(Refusal::Forbidden)
+    };
+    let server = BootstrapServer::new(transport, BootstrapConfig::default(), provider);
+    tokio::spawn(server.run());
+    let mut config = Config::default();
+    config.bootstrap.retry.timer = Duration::from_millis(1);
+    let (endpoint, driver) = endpoint(objects(address), config);
+    let mut events = endpoint.events().unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    let is_over = |event: &Event| match event {
+        Event::Bootstrap(Bootstrapping::Failed { retry_at, .. }) => {
+            retry_at.is_none().then_some(())
+        }
+        _ => None,
+    };
+    wait_for(&mut events, is_over).await;
+    let mut peers = Vec::new();
+    while let Ok(peer) = requests.try_recv() {
+        peers.push(peer);
+    }
+    assert_eq!(peers.len(), 5);
+    peers.sort_unstable();
+    peers.dedup();
+    assert_eq!(peers.len(), 5);
+}

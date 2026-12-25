@@ -684,8 +684,19 @@ fn several_instances_are_written_at_once_and_each_is_replaced() {
     ] {
         let mut nodes = [server(0, 101), server(1, 102)].concat();
         // Not one that this device has, and one with a value it does not hold.
-        nodes.push(Node::new(Path::Resource(1, 1, 13), 3.into()));
-        nodes.push(Node::new(Path::Resource(1, 1, 16), false.into()));
+        nodes.push(Node::new(Path::Resource(1, 1, 11), Value::Unsigned(3)));
+        for (resource, value) in [
+            (13, Value::Unsigned(u64::MAX)),
+            (14, Value::Unsigned(1)),
+            (15, true.into()),
+            (16, false.into()),
+            (17, Value::Unsigned(2)),
+            (18, Value::Unsigned(3)),
+            (19, Value::Unsigned(u64::MAX)),
+            (20, Value::Unsigned(4)),
+        ] {
+            nodes.push(Node::new(Path::Resource(1, 1, resource), value));
+        }
         let written = setup.write_in(format, "/1", &nodes);
         assert_eq!(written, ResponseType::Changed);
     }
@@ -694,7 +705,14 @@ fn several_instances_are_written_at_once_and_each_is_replaced() {
     assert_eq!(setup.finish(), ResponseType::Changed);
     assert_eq!(setup.server.accounts[&0], ServerInstance::new(101, 600));
     let mut second = ServerInstance::new(102, 600);
+    second.registration_order = Some(u64::MAX);
+    second.registration_delay = Some(1);
+    second.block_on_failure = Some(true);
     second.bootstrap_on_failure = Some(false);
+    second.retry_count = Some(2);
+    second.retry_timer = Some(3);
+    second.sequence_delay = Some(u32::MAX);
+    second.sequence_count = Some(4);
     assert_eq!(setup.server.accounts[&1], second);
 }
 
@@ -948,13 +966,12 @@ fn no_one_gets_the_secret_key_from_the_security_object() {
         },
     );
     let mut security = Security::new(account);
-    for server in [1, 101, 65534] {
+    for server in [view::BOOTSTRAP_SERVER, 1, 101, 65534] {
         let read = security.read(0, 5, &mut Request::new(server, None));
         assert_eq!(read, Err(Error::Unauthorized));
     }
     // A bootstrap counts how long it is.
-    let read = security.read(0, 5, &mut Request::new(BOOTSTRAP_SERVER, None));
-    assert_eq!(read, Ok(Value::Opaque(vec![0; 6]).into()));
+    assert_eq!(security.hidden_size(0, 5), Some(6));
 }
 
 #[test]
@@ -981,7 +998,8 @@ fn objects_change_once_the_changes_are_stored() {
     assert_eq!(setup.security.accounts.len(), 1);
     assert!(setup.bootstrap.is_active());
 
-    setup.call(|bootstrap, objects, _| bootstrap.stored(&changes, objects));
+    let stored = setup.call(|bootstrap, objects, now| bootstrap.stored(&changes, objects, now));
+    assert_eq!(stored, Ok(()));
     assert_eq!(code(&setup.sent()), ResponseType::Changed);
     assert_eq!(setup.security.accounts.len(), 2);
     assert_eq!(setup.server.accounts.len(), 1);
@@ -989,7 +1007,8 @@ fn objects_change_once_the_changes_are_stored() {
 
     // It says so once.
     setup.security.accounts.remove(&1);
-    setup.call(|bootstrap, objects, _| bootstrap.stored(&changes, objects));
+    let stored = setup.call(|bootstrap, objects, now| bootstrap.stored(&changes, objects, now));
+    assert_eq!(stored, Err(StoredError::NotWaiting));
     assert_eq!(setup.security.accounts.len(), 1);
 }
 
@@ -1024,16 +1043,168 @@ fn a_bootstrap_whose_changes_are_not_stored_has_failed() {
     assert_eq!(setup.security, before);
     assert!(setup.server.accounts.is_empty());
 
-    // It asks again then, and waits longer after that. Storing ends with the connection as well.
+    // It asks again then, and waits longer after that.
     setup.at(retry_at);
     let request = setup.sent();
     setup.receive(&reply(&request, ResponseType::Changed));
     assert_eq!(setup.event(), Event::Started);
     not_stored(&mut setup);
-    setup.bootstrap.reconnected(retry_at);
+    setup.bootstrap.not_stored(retry_at);
     let next = retry_at + Duration::from_secs(120);
-    assert_eq!(setup.event(), failed(Failure::Disconnected, next));
+    assert_eq!(setup.event(), failed(Failure::NotStored, next));
     assert_eq!(setup.security, before);
+}
+
+/// One whose bootstrap server has written an account and a renewed one of its own, with what the
+/// application has to store.
+fn storing() -> (Setup, Changes) {
+    let mut setup = Setup::new();
+    setup.bootstrap = setup.bootstrap.store_first();
+    let mut setup = setup.accepted();
+    setup.write_server(1, 101);
+    let renewed = Node::new(Path::Resource(0, 0, 11), 7.into());
+    assert_eq!(setup.write("/0/0/11", &[renewed]), ResponseType::Changed);
+    let mut finish = request(RequestType::Post, "/bs");
+    finish.header.message_id = 9;
+    setup.receive(&finish);
+    let Event::Finished { changes, .. } = setup.event() else {
+        panic!("it is not done");
+    };
+    (setup, changes)
+}
+
+#[test]
+fn objects_get_what_was_stored_also_when_the_connection_ended_meanwhile() {
+    for is_new in [false, true] {
+        let (mut setup, changes) = storing();
+        let now = setup.now;
+        match is_new {
+            true => setup.bootstrap.reconnected(now),
+            false => setup.bootstrap.disconnected(now),
+        }
+        assert_eq!(setup.bootstrap.poll_event(), None);
+        let stored = setup.call(|bootstrap, objects, now| bootstrap.stored(&changes, objects, now));
+        assert_eq!(stored, Ok(()));
+        assert_eq!(setup.security.accounts.len(), 2);
+        assert_eq!(setup.server.accounts.len(), 1);
+        // The answer belongs to the connection that is gone.
+        assert_eq!(setup.bootstrap.poll_transmit(now), None);
+        assert!(!setup.bootstrap.is_active());
+    }
+}
+
+#[test]
+fn objects_that_were_changed_while_the_changes_were_stored_get_all_of_them_or_none() {
+    let (mut setup, changes) = storing();
+    // The bootstrap server had renewed its account, which is not there any more.
+    setup.security.accounts.clear();
+    let stored = setup.call(|bootstrap, objects, now| bootstrap.stored(&changes, objects, now));
+    let what = Inconsistency::Object(0);
+    assert_eq!(stored, Err(StoredError::NotTaken(what.clone())));
+    assert!(setup.security.accounts.is_empty());
+    assert!(setup.server.accounts.is_empty());
+    let now = setup.now;
+    assert_eq!(setup.bootstrap.poll_transmit(now), None);
+    let Event::Failed { failure, retry_at } = setup.event() else {
+        panic!("it has not failed");
+    };
+    assert_eq!(failure, Failure::NotTaken(what));
+    assert!(retry_at.is_some());
+}
+
+#[test]
+fn changes_for_an_object_that_is_not_there_are_not_made_in_part() {
+    let (_, changes) = storing();
+    let mut objects = (Security::default(), Device::default());
+    let account = SecurityAccount::bootstrap(URI, Credentials::None);
+    objects.0.accounts.insert(0, account);
+    let before = objects.0.clone();
+    assert_eq!(changes.apply(&mut objects), Err(Inconsistency::Object(1)));
+    assert_eq!(objects.0, before);
+}
+
+/// An object of an application that has ours inside, and says so in its definition.
+struct Wrapped {
+    security: Security,
+    asked: Vec<u16>,
+}
+
+impl Object for Wrapped {
+    fn definition(&self) -> Definition<'_> {
+        self.security.definition()
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        self.security.instances()
+    }
+
+    fn has(&self, instance: u16, resource: u16) -> bool {
+        self.security.has(instance, resource)
+    }
+
+    fn read(
+        &mut self,
+        instance: u16,
+        resource: u16,
+        request: &mut Request<Contents>,
+    ) -> Result<Contents, Error> {
+        self.asked.push(resource);
+        self.security.read(instance, resource, request)
+    }
+
+    fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {
+        self.security.accepts(changes)
+    }
+
+    fn configure(&mut self, changes: BTreeMap<u16, Change>) {
+        self.security.configure(changes);
+    }
+}
+
+#[test]
+fn an_object_with_ours_inside_is_not_asked_for_keys() {
+    let account = SecurityAccount::bootstrap(URI, Credentials::None);
+    let object = Wrapped {
+        security: Security::new(account),
+        asked: Vec::new(),
+    };
+    let mut objects = (object, Server::default());
+    let parameters = BootstrapRequest::new("dev");
+    let mut next = 0;
+    let random = move |bytes: &mut [u8]| {
+        next += 1;
+        bytes.fill(next);
+    };
+    let mut bootstrap = Bootstrap::new(parameters, Config::default(), random).unwrap();
+    let now = START;
+    bootstrap.start(&mut objects, now).unwrap();
+    let asked = Packet::from_bytes(&bootstrap.poll_transmit(now).unwrap()).unwrap();
+    let mut requests = vec![reply(&asked, ResponseType::Changed)];
+    for (id, path, nodes) in [(1, "/0/1", security(1, 101)), (2, "/1/1", server(1, 101))] {
+        let mut write = request(RequestType::Put, path);
+        write.header.message_id = id;
+        let format = DataFormat::SenmlCbor;
+        write.payload = format.encode(path.parse().unwrap(), None, &nodes).unwrap();
+        write.add_option_as(
+            CoapOption::ContentFormat,
+            OptionValueU16(format.content_format()),
+        );
+        requests.push(write);
+    }
+    let mut finish = request(RequestType::Post, "/bs");
+    finish.header.message_id = 3;
+    requests.push(finish);
+    for packet in requests {
+        bootstrap.receive(&packet.to_bytes().unwrap(), &mut objects, now);
+    }
+    let events: Vec<_> = core::iter::from_fn(|| bootstrap.poll_event()).collect();
+    assert!(
+        matches!(events.last(), Some(Event::Finished { .. })),
+        "{events:?}"
+    );
+    assert!(objects.0.asked.contains(&1));
+    let keys = |resource: &u16| (3..=5).contains(resource);
+    assert!(!objects.0.asked.iter().any(keys), "{:?}", objects.0.asked);
 }
 
 #[test]
@@ -1100,6 +1271,24 @@ fn only_the_server_and_the_access_control_objects_can_be_read() {
     assert_eq!(code(&setup.get("/1", 0)), ResponseType::NotAcceptable);
     assert_eq!(code(&setup.get("/77", 40)), ResponseType::NotFound);
     assert_eq!(code(&setup.get("/1/1", 40)), ResponseType::BadRequest);
+}
+
+#[test]
+fn more_servers_than_the_device_can_have_are_refused() {
+    let config = Config {
+        max_servers: 2,
+        ..Config::default()
+    };
+    let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    let mut setup = Setup::with(config, account).accepted();
+    for id in 1..=3 {
+        setup.write_server(id, i64::from(id));
+    }
+    setup.refused_as(Inconsistency::TooManyServers);
+    assert_eq!(setup.security.accounts.len(), 1);
+    // The bootstrap server can take one back.
+    assert_eq!(setup.delete("/0/3"), ResponseType::Deleted);
+    assert_eq!(setup.finish(), ResponseType::Changed);
 }
 
 #[test]

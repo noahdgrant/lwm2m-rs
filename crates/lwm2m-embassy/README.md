@@ -1,6 +1,6 @@
 # lwm2m-embassy
 
-Runs a Lightweight M2M (LwM2M) client on a microcontroller with [Embassy](https://embassy.dev): the UDP socket and the timers. It is `no_std` with `alloc`, so it needs a heap.
+Runs a Lightweight M2M (LwM2M) client on a microcontroller with [Embassy](https://embassy.dev): the UDP sockets and the timers. It is `no_std` with `alloc`, so it needs a heap.
 
 It registers with a server, answers its requests from the objects you give it, and registers again when the device has a new address.
 
@@ -56,6 +56,8 @@ At most 16 events wait for `next_event`, and then each new one takes the place o
 With `queue_mode` in the registration, `client.may_sleep()` waits until the device may sleep and says until when. The server keeps its requests meanwhile.
 
 `Bootstrap` has a bootstrap server configure the device, for one that does not know its servers, or whose server tells it to do that again. The application stores what changes, and only then does the device have it and is the bootstrap server told. When it cannot be stored, the device keeps what it had and tries again later. The [documentation of `Bootstrap`](https://docs.rs/lwm2m-embassy/latest/lwm2m_embassy/struct.Bootstrap.html) has a device that does all of this. One that does not use it has none of it in its flash.
+
+`Endpoint` does all of this for a device with several servers, or with a bootstrap server: it registers with each in the order that the specification sets, and bootstraps when it has to. It runs in one task, with a socket for each server and one for the bootstrap server. The application says how many sockets there are, and a configuration with more servers than that is refused. The [documentation of `Endpoint`](https://docs.rs/lwm2m-embassy/latest/lwm2m_embassy/struct.Endpoint.html) has an example. It too costs no flash when it is not used.
 
 There are examples for a [DWM3001CDK](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/dwm3001cdk), with an nRF52833, and for an [STM32 Nucleo board](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/stm32-nucleo), which say how much flash and RAM they take. The first has run on its board, without bootstrap. The second only builds, and has not. The tests run on a computer.
 

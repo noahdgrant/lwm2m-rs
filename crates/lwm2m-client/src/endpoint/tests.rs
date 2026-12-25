@@ -1,0 +1,1865 @@
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::{String, ToString},
+    vec,
+};
+use core::{
+    cell::Cell,
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+use lwm2m_core::{
+    coap::{
+        CoapOption, MessageClass, MessageType, RequestType, ResponseType,
+        option_value::OptionValueU16,
+    },
+    data::Value,
+};
+
+use super::*;
+use crate::{
+    Contents, Definition, Object, Request, Resource,
+    objects::{Credentials, Security, SecurityAccount, Server as ServerObject, ServerInstance},
+};
+
+const MINUTE: u64 = 60;
+const DAY: u64 = 24 * 60;
+
+/// What a server does with a Register, or a bootstrap server with a Bootstrap-Request.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Answers {
+    Accept,
+    Refuse(ResponseType),
+    /// It answers nothing at all.
+    Nothing,
+    /// It ends the connection.
+    HangUp,
+}
+
+use Answers::{Accept, HangUp, Nothing, Refuse};
+
+/// One that fails at once, and not only once all transmissions are over.
+const BUSY: Answers = Refuse(ResponseType::ServiceUnavailable);
+const FORBIDDEN: Answers = Refuse(ResponseType::Forbidden);
+
+/// Counts, so that no two tokens are the same.
+fn count(bytes: &mut [u8]) {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+    bytes[..4].copy_from_slice(&next);
+}
+
+/// Asks to answer each read later.
+#[derive(Default)]
+struct Slow {
+    ticket: Option<Ticket<Contents>>,
+}
+
+const SLOW: Definition<'static> = Definition::new(
+    9,
+    &[Resource::read(0, lwm2m_core::data::ValueType::Integer)],
+);
+
+impl Object for Slow {
+    fn definition(&self) -> Definition<'_> {
+        SLOW
+    }
+
+    fn read(&mut self, _: u16, _: u16, request: &mut Request<Contents>) -> Result<Contents, Error> {
+        self.ticket = Some(request.later()?);
+        Err(Error::Later)
+    }
+}
+
+/// A device with its servers, whose clock only goes forward when there is nothing to do.
+struct World {
+    endpoint: Endpoint<fn(&mut [u8])>,
+    objects: (Security, ServerObject, Device, Slow),
+    now: Duration,
+    /// By short server ID. The bootstrap server is 0.
+    answers: BTreeMap<u16, Answers>,
+    /// What the bootstrap server asks for before it is done.
+    configuration: Vec<(RequestType, String, Vec<Node>)>,
+    /// What it asks for in every other bootstrap, if that is not the same.
+    other_configuration: Vec<(RequestType, String, Vec<Node>)>,
+    /// What the servers got, with when in seconds. No message is there twice.
+    log: Vec<(u64, String)>,
+    seen: BTreeSet<(Peer, u16)>,
+    connected: BTreeMap<Peer, Option<u16>>,
+    next_id: Cell<u16>,
+    events: Vec<Event>,
+    /// Whether the test says when the changes of a bootstrap are stored, and those that are not.
+    stores_later: bool,
+    changes: Option<Changes>,
+}
+
+fn uri(id: u16) -> String {
+    format!("coap://server-{id}.example.com")
+}
+
+impl World {
+    /// One with an account of the bootstrap server, as instance 0 of the Security object.
+    fn new() -> Self {
+        Self::with(Config::default())
+    }
+
+    fn with(config: Config) -> Self {
+        let account = SecurityAccount::bootstrap(uri(0), Credentials::None);
+        let endpoint = Endpoint::new(Register::new("dev", 300), config, count as fn(&mut [u8]));
+        Self {
+            endpoint: endpoint.unwrap(),
+            objects: (
+                Security::new(account),
+                ServerObject::default(),
+                Device::default(),
+                Slow::default(),
+            ),
+            now: Duration::ZERO,
+            answers: BTreeMap::new(),
+            configuration: Vec::new(),
+            other_configuration: Vec::new(),
+            log: Vec::new(),
+            seen: BTreeSet::new(),
+            connected: BTreeMap::new(),
+            next_id: Cell::new(1000),
+            events: Vec::new(),
+            stores_later: false,
+            changes: None,
+        }
+    }
+
+    /// With the account of a server, as the instance with its ID in both objects.
+    fn server(mut self, id: u16, answers: Answers, set: impl FnOnce(&mut ServerInstance)) -> Self {
+        let account = SecurityAccount::server(id, uri(id), Credentials::None);
+        self.objects.0.accounts.insert(id, account);
+        let mut instance = ServerInstance::new(id, 86_400);
+        set(&mut instance);
+        self.objects.1.accounts.insert(id, instance);
+        self.answers.insert(id, answers);
+        self
+    }
+
+    fn without_bootstrap_server(mut self) -> Self {
+        self.objects.0.accounts.remove(&0);
+        self
+    }
+
+    fn start(mut self) -> Self {
+        self.endpoint.start(&mut self.objects, self.now).unwrap();
+        self.settle();
+        self
+    }
+
+    /// Has the bootstrap server write the accounts of these servers.
+    fn configure(&mut self, servers: &[(u16, &[(u16, Value)])]) {
+        for (id, more) in servers {
+            let of =
+                |object, resource, value| Node::new(Path::Resource(object, *id, resource), value);
+            let security = vec![
+                of(0, 0, Value::String(uri(*id))),
+                of(0, 1, false.into()),
+                of(0, 2, 3.into()),
+                of(0, 3, Value::Opaque(Vec::new())),
+                of(0, 4, Value::Opaque(Vec::new())),
+                of(0, 5, Value::Opaque(Vec::new())),
+                of(0, 10, u32::from(*id).into()),
+            ];
+            let mut server = vec![
+                of(1, 0, u32::from(*id).into()),
+                of(1, 1, 600.into()),
+                of(1, 6, true.into()),
+                of(1, 7, "U".into()),
+            ];
+            server.extend((more.iter()).map(|(resource, value)| of(1, *resource, value.clone())));
+            for (object, nodes) in [(0, security), (1, server)] {
+                let path = format!("/{object}/{id}");
+                self.configuration.push((RequestType::Put, path, nodes));
+            }
+        }
+    }
+
+    /// Has it write the accounts of the Security object as this instance.
+    fn move_to(&mut self, instance: u16) {
+        for (_, path, nodes) in &mut self.configuration {
+            if path.starts_with("/0/") && !nodes.is_empty() {
+                *path = format!("/0/{instance}");
+                for node in nodes {
+                    let Path::Resource(object, _, resource) = node.path else {
+                        panic!("{node:?}");
+                    };
+                    node.path = Path::Resource(object, instance, resource);
+                }
+            }
+        }
+    }
+
+    fn delete(&mut self, path: &str) {
+        let delete = (RequestType::Delete, path.to_string(), Vec::new());
+        self.configuration.push(delete);
+    }
+
+    fn receive(&mut self, peer: Peer, packet: &Packet) {
+        let datagram = packet.to_bytes().unwrap();
+        (self.endpoint).receive(peer, &datagram, &mut self.objects, self.now);
+    }
+
+    fn stored(&mut self) -> Result<(), StoredError> {
+        let changes = self.changes.take().unwrap();
+        (self.endpoint).stored(&changes, &mut self.objects, self.now)
+    }
+
+    /// Lets everybody do what there is to do at this time.
+    fn settle(&mut self) {
+        loop {
+            while let Some(event) = self.endpoint.poll_event() {
+                if let Event::Bootstrap(bootstrap::Event::Finished { changes, .. }) = &event {
+                    self.changes = Some(changes.clone());
+                    if !self.stores_later {
+                        self.stored().unwrap();
+                    }
+                }
+                self.events.push(event);
+            }
+            match self.endpoint.poll_transmit(self.now) {
+                Some(Transmit::Datagram(peer, datagram)) => {
+                    let packet = Packet::from_bytes(&datagram).unwrap();
+                    if self.connected.contains_key(&peer) {
+                        self.serve(peer, &packet);
+                    } else if let Some(instance) = self.endpoint.security_instance(peer) {
+                        let account = &self.objects.0.accounts[&instance];
+                        assert_eq!(account.short_server_id, peer.short_server_id());
+                        self.connected.insert(peer, account.short_server_id);
+                        (self.endpoint).connected(peer, &mut self.objects, self.now);
+                    }
+                }
+                Some(Transmit::Close(peer)) => drop(self.connected.remove(&peer)),
+                None => return,
+            }
+        }
+    }
+
+    /// Does what a server does with a message.
+    fn serve(&mut self, peer: Peer, packet: &Packet) {
+        let MessageClass::Request(method) = packet.header.code else {
+            return;
+        };
+        let id = self.connected[&peer].unwrap_or(0);
+        let path = packet.get_option(CoapOption::UriPath).unwrap();
+        let path: Vec<_> = path
+            .iter()
+            .map(|it| core::str::from_utf8(it).unwrap())
+            .collect();
+        let (what, code) = match (method, path.as_slice()) {
+            (RequestType::Post, ["bs"]) => ("bootstrap".to_string(), ResponseType::Changed),
+            (RequestType::Post, ["rd"]) => (format!("register {id}"), ResponseType::Created),
+            (RequestType::Post, ["rd", _]) => (format!("update {id}"), ResponseType::Changed),
+            (RequestType::Delete, ["rd", _]) => (format!("deregister {id}"), ResponseType::Deleted),
+            other => panic!("{other:?}"),
+        };
+        if self.seen.insert((peer, packet.header.message_id)) {
+            self.log.push((self.now.as_secs(), what));
+        }
+        let code = match self.answers.get(&id).copied().unwrap_or(Accept) {
+            Accept => code,
+            Refuse(code) => code,
+            Nothing => return,
+            HangUp => {
+                self.connected.remove(&peer);
+                return (self.endpoint).disconnected(peer, &mut self.objects, self.now);
+            }
+        };
+        let mut answer = Packet::new();
+        answer.header.set_type(MessageType::Acknowledgement);
+        answer.header.message_id = packet.header.message_id;
+        answer.header.code = MessageClass::Response(code);
+        answer.set_token(packet.get_token().to_vec());
+        if code == ResponseType::Created {
+            answer.add_option(CoapOption::LocationPath, "rd".into());
+            answer.add_option(CoapOption::LocationPath, "1".into());
+        }
+        self.receive(peer, &answer);
+        if path == ["bs"] && code == ResponseType::Changed {
+            for (method, path, nodes) in self.configuration.clone() {
+                self.ask(peer, method, &path, &nodes);
+            }
+            self.ask(peer, RequestType::Post, "/bs", &[]);
+            if !self.other_configuration.is_empty() {
+                mem::swap(&mut self.configuration, &mut self.other_configuration);
+            }
+        }
+    }
+
+    /// Sends a request of a server.
+    fn ask(&mut self, peer: Peer, method: RequestType, path: &str, nodes: &[Node]) {
+        let mut request = Packet::new();
+        self.next_id.set(self.next_id.get() + 1);
+        request.header.message_id = self.next_id.get();
+        request.header.set_type(MessageType::Confirmable);
+        request.header.code = MessageClass::Request(method);
+        request.set_token(self.next_id.get().to_be_bytes().to_vec());
+        for segment in path.split('/').skip(1) {
+            request.add_option(CoapOption::UriPath, segment.into());
+        }
+        if !nodes.is_empty() {
+            let format = DataFormat::SenmlCbor;
+            request.payload = format.encode(path.parse().unwrap(), None, nodes).unwrap();
+            let format = OptionValueU16(format.content_format());
+            request.add_option_as(CoapOption::ContentFormat, format);
+        }
+        self.receive(peer, &request);
+    }
+
+    /// The code of the answer to a request of a server.
+    fn answer(&mut self, peer: Peer) -> ResponseType {
+        match self.endpoint.poll_transmit(self.now) {
+            Some(Transmit::Datagram(to, datagram)) if to == peer => {
+                match Packet::from_bytes(&datagram).unwrap().header.code {
+                    MessageClass::Response(code) => code,
+                    other => panic!("{other:?}"),
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn peer(&self, id: u16) -> Peer {
+        let mut peers = self.connected.iter();
+        *peers.find(|(_, server)| **server == Some(id)).unwrap().0
+    }
+
+    /// Goes on for so many minutes.
+    fn run(&mut self, minutes: u64) {
+        let end = self.now + Duration::from_secs(minutes * MINUTE);
+        while let Some(at) = self.endpoint.poll_timeout().filter(|at| *at <= end) {
+            assert!(at >= self.now, "it goes back in time");
+            self.now = at;
+            self.endpoint.handle_timeout(&mut self.objects, self.now);
+            self.settle();
+        }
+        self.now = end;
+    }
+
+    /// What the servers got since this was called last, without the Updates.
+    fn log(&mut self) -> Vec<String> {
+        let log = mem::take(&mut self.log).into_iter();
+        (log.filter(|(_, what)| !what.starts_with("update")))
+            .map(|(at, what)| format!("{at} {what}"))
+            .collect()
+    }
+
+    /// When the bootstrap server was asked.
+    fn bootstraps(&mut self) -> Vec<u64> {
+        let log = mem::take(&mut self.log).into_iter();
+        let bootstraps = log.filter(|(_, what)| what == "bootstrap");
+        bootstraps.map(|(at, _)| at).collect()
+    }
+
+    fn is_registered(&self, id: u16) -> bool {
+        (self.endpoint.client(id)).is_some_and(|client| client.is_registered())
+    }
+}
+
+fn ordered(order: u64) -> impl Fn(&mut ServerInstance) {
+    move |server| server.registration_order = Some(order)
+}
+
+fn blocking(order: u64) -> impl Fn(&mut ServerInstance) {
+    move |server| {
+        server.registration_order = Some(order);
+        server.block_on_failure = Some(true);
+    }
+}
+
+/// One that does not make the device bootstrap.
+fn patient(set: impl Fn(&mut ServerInstance)) -> impl Fn(&mut ServerInstance) {
+    move |server| {
+        set(server);
+        server.bootstrap_on_failure = Some(false);
+    }
+}
+
+fn any(_: &mut ServerInstance) {}
+
+fn order(value: u64) -> (u16, Value) {
+    (13, Value::Unsigned(value))
+}
+
+#[test]
+fn servers_register_in_their_order_and_those_without_one_at_once() {
+    let mut world = World::new()
+        .server(1, Accept, |server| {
+            ordered(7)(server);
+            server.registration_delay = Some(5);
+        })
+        .server(2, Accept, any)
+        .server(3, Accept, ordered(1))
+        .server(4, Accept, |server| server.registration_delay = Some(3))
+        .server(5, Accept, ordered(7))
+        .start();
+    world.run(1);
+    let expected = [
+        "0 register 2",
+        "0 register 3",
+        "3 register 4",
+        "5 register 1",
+        "5 register 5",
+    ];
+    assert_eq!(world.log(), expected);
+    let servers = world.endpoint.servers();
+    let servers: Vec<_> = servers.map(|server| server.short_server_id).collect();
+    assert_eq!(servers, [2, 4, 3, 1, 5]);
+}
+
+#[test]
+fn a_server_that_does_not_block_holds_up_the_next_for_one_sequence() {
+    let mut world = World::new()
+        .server(1, BUSY, |server| {
+            patient(ordered(1))(server);
+            server.retry_count = Some(2);
+            server.retry_timer = Some(10);
+            server.sequence_delay = Some(100);
+            server.sequence_count = Some(2);
+        })
+        .server(2, Accept, ordered(2))
+        .start();
+    world.run(3);
+    let expected = [
+        "0 register 1",
+        "10 register 1",
+        "10 register 2",
+        "110 register 1",
+        "120 register 1",
+    ];
+    assert_eq!(world.log(), expected);
+    assert!(world.is_registered(2));
+}
+
+#[test]
+fn a_server_that_blocks_holds_up_those_after_it_until_it_is_registered() {
+    let mut world = World::new()
+        .server(1, BUSY, |server| {
+            patient(blocking(1))(server);
+            server.retry_count = Some(1);
+            server.sequence_delay = Some(100);
+            server.sequence_count = Some(2);
+        })
+        .server(2, Accept, ordered(2))
+        .server(3, Accept, any)
+        .start();
+    world.run(10);
+    let expected = ["0 register 3", "0 register 1", "100 register 1"];
+    // As one server is registered, not all have failed.
+    assert_eq!(world.log(), expected);
+    let peer = world.peer(3);
+    world.answers.insert(3, BUSY);
+    world.answers.insert(1, Accept);
+    (world.endpoint).disconnected(peer, &mut world.objects, world.now);
+    world.connected.remove(&peer);
+    world.settle();
+    world.answers.insert(0, Nothing);
+    world.run(2 * DAY);
+    // Now they have, and it begins again.
+    let log = world.log();
+    let of_2 = log.iter().position(|what| what.ends_with("register 2"));
+    let of_2 = of_2.unwrap();
+    assert_eq!(
+        log[of_2 - 1..=of_2],
+        ["86500 register 1", "86500 register 2"]
+    );
+}
+
+#[test]
+fn a_failure_makes_the_device_bootstrap_unless_the_server_says_not_to() {
+    let mut world = World::new()
+        .server(1, BUSY, any)
+        .server(2, Accept, any)
+        .start();
+    world.answers.insert(0, Nothing);
+    world.run(16);
+    let attempts = [0, 60, 180, 420, 900].map(|at| format!("{at} register 1"));
+    let mut log = world.log();
+    assert_eq!(log.remove(1), "0 register 2");
+    assert_eq!(log.pop().unwrap(), "900 bootstrap");
+    assert_eq!(log, attempts);
+
+    let mut world = World::new()
+        .server(1, BUSY, patient(any))
+        .server(2, Accept, any)
+        .start();
+    world.run(16);
+    assert!(!world.log().contains(&"900 bootstrap".into()));
+}
+
+#[test]
+fn the_device_bootstraps_when_all_servers_fail_whatever_they_say() {
+    let mut world = World::new()
+        .server(1, BUSY, patient(any))
+        .server(2, BUSY, |server| {
+            patient(blocking(1))(server);
+            server.retry_timer = Some(120);
+        })
+        // It never has its turn.
+        .server(3, Accept, patient(ordered(2)))
+        .start();
+    world.answers.insert(0, Nothing);
+    world.run(29);
+    let is_bootstrap = |what: &String| what.ends_with("bootstrap");
+    assert!(!world.log().iter().any(is_bootstrap));
+    world.run(1);
+    assert_eq!(world.log(), ["1800 register 2", "1800 bootstrap"]);
+}
+
+#[test]
+fn a_refusal_makes_the_device_bootstrap_at_once_and_the_attempts_go_on() {
+    let mut world = World::new().server(1, FORBIDDEN, any).start();
+    // The bootstrap server leaves the account as it is, so it does not begin again.
+    world.run(16);
+    let expected = [
+        "0 register 1",
+        "0 bootstrap",
+        "60 register 1",
+        "180 register 1",
+        "420 register 1",
+        "900 register 1",
+        "900 bootstrap",
+    ];
+    assert_eq!(world.log(), expected);
+
+    // It has helped as much as it can.
+    world.run(DAY - 2);
+    assert!(world.log().is_empty());
+
+    // When it is given the account again, it does.
+    let mut world = World::new().server(1, FORBIDDEN, any);
+    world.configure(&[(1, &[])]);
+    let mut world = world.start();
+    world.run(1);
+    let expected = ["0 register 1", "0 bootstrap", "0 register 1"];
+    assert_eq!(world.log()[..3], expected);
+}
+
+#[test]
+fn a_server_that_cannot_do_it_now_has_not_refused() {
+    let codes = [
+        ResponseType::RequestEntityIncomplete,
+        ResponseType::TooManyRequests,
+        ResponseType::ServiceUnavailable,
+    ];
+    for code in codes {
+        let mut world = World::new().server(1, Refuse(code), any).start();
+        world.run(14);
+        assert_eq!(world.bootstraps(), [0; 0], "{code:?}");
+        world.run(1);
+        assert_eq!(world.bootstraps(), [900], "{code:?}");
+    }
+}
+
+#[test]
+fn bootstraps_that_do_not_help_are_less_and_less_often() {
+    let once = &[(17, Value::Unsigned(1))][..];
+    let once_and_patient = &[(17, Value::Unsigned(1)), (16, false.into())][..];
+    let at_once = &[(18, Value::Unsigned(0))][..];
+    let expected = [
+        0, 900, 1800, 3600, 7200, 14_400, 28_800, 57_600, 115_200, 201_600, 288_000,
+    ];
+    for (settings, answers, other) in [
+        (once, BUSY, 1),
+        (once, FORBIDDEN, 1),
+        (once, HangUp, 1),
+        (once_and_patient, BUSY, 1),
+        (at_once, BUSY, 1),
+        // The other bootstraps give it another server.
+        (&[], FORBIDDEN, 2),
+    ] {
+        let mut world = World::new();
+        world.answers.extend([(1, answers), (2, answers)]);
+        world.configure(&[(other, settings)]);
+        if other != 1 {
+            world
+                .configuration
+                .insert(0, (RequestType::Delete, "/0".to_string(), Vec::new()));
+            world.other_configuration = mem::take(&mut world.configuration);
+            world.delete("/0");
+            world.configure(&[(1, settings)]);
+        }
+        let mut world = world.start();
+        world.run(4 * DAY);
+        let what = format!("{settings:?} {answers:?} {other}");
+        assert_eq!(world.bootstraps(), expected, "{what}");
+    }
+}
+
+#[test]
+fn a_bootstrap_waits_whether_the_last_one_succeeded_or_not() {
+    let mut config = Config::default();
+    config.bootstrap.retry.count = 1;
+    config.bootstrap_pause = Duration::ZERO;
+    let mut world = World::with(config);
+    world.answers.insert(0, BUSY);
+    let mut world = world.start();
+    world.run(1);
+    // The least there is, and then twice as long each time.
+    assert_eq!(world.bootstraps(), [0, 1, 3, 7, 15, 31]);
+
+    let mut config = Config::default();
+    config.bootstrap.retry.count = 3;
+    config.bootstrap.retry.timer = Duration::ZERO;
+    let mut world = World::with(config);
+    world.answers.insert(0, BUSY);
+    let mut world = world.start();
+    world.run(1);
+    // These are the attempts of one bootstrap.
+    assert_eq!(world.bootstraps(), [0, 1, 3]);
+}
+
+#[test]
+fn only_a_registration_that_lasts_has_the_next_bootstrap_not_wait() {
+    // For how many minutes the server keeps the registration, and when the next two
+    // bootstraps are.
+    for (minutes, expected) in [
+        (20, [6300, 13_500]),
+        (59, [6300, 13_500]),
+        (60, [6300, 7200]),
+        (70, [6900, 7800]),
+    ] {
+        let mut world = World::new().server(1, FORBIDDEN, any);
+        world.configure(&[(1, &[])]);
+        let mut world = world.start();
+        world.run(15);
+        assert_eq!(world.bootstraps(), [0, 900]);
+        // The next would be at 2700, and the one after it an hour later.
+        world.run(29);
+        world.answers.insert(1, Accept);
+        world.run(1);
+        assert_eq!(world.bootstraps(), [2700]);
+        assert!(world.is_registered(1));
+        world.run(minutes);
+        world.answers.insert(1, FORBIDDEN);
+        world.endpoint.update(&mut world.objects, world.now);
+        world.settle();
+        world.run(3 * 60);
+        assert_eq!(world.bootstraps()[..2], expected, "{minutes}");
+    }
+}
+
+#[test]
+fn registrations_that_end_do_not_add_up_to_one_that_lasts() {
+    let hang_up = |world: &mut World| {
+        let peer = world.peer(1);
+        world.connected.remove(&peer);
+        (world.endpoint).disconnected(peer, &mut world.objects, world.now);
+    };
+    let refuse_once = |world: &mut World| {
+        let peer = world.peer(1);
+        world.answers.insert(1, BUSY);
+        (world.endpoint).connected(peer, &mut world.objects, world.now);
+        world.settle();
+        world.answers.insert(1, Accept);
+    };
+    let disable = |world: &mut World| {
+        world
+            .objects
+            .1
+            .accounts
+            .get_mut(&1)
+            .unwrap()
+            .disable_timeout = Some(1);
+        let peer = world.peer(1);
+        world.ask(peer, RequestType::Post, "/1/1/4", &[]);
+    };
+    for end in [hang_up, refuse_once, disable] as [fn(&mut World); 3] {
+        let mut world = World::new().server(1, FORBIDDEN, any);
+        world.configure(&[(1, &[])]);
+        let mut world = world.start();
+        world.run(44);
+        world.answers.insert(1, Accept);
+        world.run(1);
+        assert_eq!(world.bootstraps(), [0, 900, 2700]);
+        for _ in 0..5 {
+            world.run(30);
+            assert!(world.is_registered(1));
+            end(&mut world);
+            world.settle();
+        }
+        world.run(5);
+        assert!(world.is_registered(1));
+        world.answers.insert(1, FORBIDDEN);
+        world.endpoint.update(&mut world.objects, world.now);
+        world.settle();
+        let now = world.now.as_secs();
+        world.run(60);
+        assert_eq!(world.bootstraps(), [now]);
+    }
+}
+
+#[test]
+fn a_server_that_works_does_not_lift_the_limit_for_one_that_does_not() {
+    for answers in [FORBIDDEN, BUSY, HangUp] {
+        let mut world = World::new();
+        world.answers.extend([(1, Accept), (2, answers)]);
+        world.configure(&[(1, &[]), (2, &[])]);
+        let mut world = world.start();
+        world.run(10 * DAY);
+        let bootstraps = world.bootstraps().len();
+        assert!((10..20).contains(&bootstraps), "{answers:?} {bootstraps}");
+        // Once it works too, the next one is soon.
+        world.answers.insert(2, Accept);
+        world.run(2 * DAY);
+        assert!(world.is_registered(2));
+        world.bootstraps();
+        world.answers.insert(2, FORBIDDEN);
+        world.endpoint.update(&mut world.objects, world.now);
+        world.settle();
+        let now = world.now.as_secs();
+        world.run(DAY / 2);
+        assert_eq!(world.bootstraps()[..2], [now, now + 900], "{answers:?}");
+    }
+}
+
+#[test]
+fn bootstraps_that_went_well_do_not_hold_up_a_later_one() {
+    let mut world = World::new().server(1, Accept, any);
+    world.objects.1.can_bootstrap = true;
+    let mut world = world.start();
+    let peer = world.peer(1);
+    for _ in 0..8 {
+        world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+        world.settle();
+        world.run(7 * DAY);
+        assert!(world.is_registered(1));
+    }
+    world.bootstraps();
+    world.configure(&[(1, &[])]);
+    world.answers.insert(1, FORBIDDEN);
+    let now = world.now.as_secs();
+    world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+    world.settle();
+    world.run(DAY + 1);
+    assert_eq!(world.bootstraps()[..2], [now, now + 900]);
+}
+
+#[test]
+fn a_registration_that_stays_through_a_bootstrap_goes_on_to_show_that_it_works() {
+    let mut world = World::new().server(1, FORBIDDEN, any);
+    world.configure(&[(1, &[])]);
+    let mut world = world.start();
+    world.run(44);
+    world.answers.insert(1, Accept);
+    world.run(31);
+    assert_eq!(world.bootstraps(), [0, 900, 2700]);
+    assert!(world.is_registered(1));
+    world.configuration.clear();
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    world.run(30);
+    world.bootstraps();
+    world.configure(&[(1, &[])]);
+    world.answers.insert(1, FORBIDDEN);
+    world.endpoint.update(&mut world.objects, world.now);
+    world.settle();
+    world.run(60);
+    // An hour since it was registered, and not since the last bootstrap.
+    assert_eq!(world.bootstraps(), [6300, 7200, 9000]);
+}
+
+#[test]
+fn an_account_that_others_change_is_no_reason_to_wait_any_more() {
+    // What the bootstrap that a server triggers does to the account of the other, which refuses.
+    for (does, expected) in [
+        ("replaces", 900),
+        ("moves", 900),
+        ("repeats", 86_400),
+        ("leaves", 86_400),
+    ] {
+        let mut world = World::new()
+            .server(1, Accept, any)
+            .server(2, FORBIDDEN, any);
+        world.objects.1.can_bootstrap = true;
+        world.configure(&[(2, &[])]);
+        let mut world = world.start();
+        world.run(6 * DAY);
+        world.bootstraps();
+        match does {
+            "moves" => {
+                world.delete("/0/2");
+                world.configuration.rotate_right(1);
+                world.move_to(5);
+            }
+            "replaces" => {
+                world.answers.insert(3, FORBIDDEN);
+                world.configuration.clear();
+                world.delete("/0/2");
+                world.delete("/1/2");
+                world.configure(&[(3, &[])]);
+            }
+            "leaves" => world.configuration.clear(),
+            _ => {}
+        }
+        let peer = world.peer(1);
+        let now = world.now.as_secs();
+        world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+        world.settle();
+        world.run(2 * DAY);
+        let bootstraps = world.bootstraps();
+        assert_eq!(bootstraps[0], now);
+        assert_eq!(bootstraps[1], now + expected, "{does}");
+    }
+}
+
+#[test]
+fn an_account_that_a_bootstrap_took_away_is_forgotten_after_two_days() {
+    for (days, expected) in [(1, 1800), (3, 900)] {
+        let mut world = World::new()
+            .server(1, FORBIDDEN, any)
+            .server(2, Accept, any);
+        world.delete("/0/1");
+        let mut world = world.start();
+        assert_eq!(world.bootstraps(), [0]);
+        world.run(days * DAY);
+        world.answers.insert(2, FORBIDDEN);
+        world.configuration.clear();
+        world.configure(&[(2, &[])]);
+        world.endpoint.update(&mut world.objects, world.now);
+        world.settle();
+        let now = world.now.as_secs();
+        world.run(60);
+        assert_eq!(world.bootstraps()[..2], [now, now + expected], "{days}");
+    }
+}
+
+#[test]
+fn a_reason_to_bootstrap_that_is_gone_does_not_make_it_do_so_later() {
+    let mut world = World::new().server(1, FORBIDDEN, any).start();
+    assert_eq!(world.bootstraps(), [0]);
+    world.run(2);
+    world.answers.insert(1, Accept);
+    world.run(DAY);
+    assert!(world.is_registered(1));
+    assert_eq!(world.bootstraps(), [0; 0]);
+}
+
+#[test]
+fn what_a_server_triggers_has_a_limit_of_its_own() {
+    let mut world = World::new().server(1, Accept, any);
+    world.objects.1.can_bootstrap = true;
+    let mut world = world.start();
+    let peer = world.peer(1);
+    let mut end = 24 * 60;
+    while end > 0 {
+        world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+        world.settle();
+        world.run(1);
+        end -= 1;
+    }
+    let bootstraps = world.bootstraps();
+    let expected = [0, 60, 180, 420, 900, 1860, 3780, 7380, 10_980];
+    assert_eq!(bootstraps[..9], expected);
+    assert_eq!(bootstraps.len(), 29);
+
+    // After a day without any it begins again.
+    world.run(DAY);
+    world.bootstraps();
+    for _ in 0..3 {
+        world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+        world.settle();
+        world.run(1);
+    }
+    assert_eq!(world.bootstraps(), [172_800, 172_860, 172_980]);
+
+    // It does not have to wait for the others.
+    let mut world = World::new();
+    world.objects.1.can_bootstrap = true;
+    world.configure(&[(1, &[])]);
+    let mut world = world.start();
+    let peer = world.peer(1);
+    world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+    world.settle();
+    assert_eq!(world.bootstraps(), [0, 0]);
+}
+
+/// Has each server trigger a bootstrap each minute that it is registered.
+fn trigger_for(world: &mut World, days: u64) {
+    for _ in 0..days * DAY {
+        for id in 1..5 {
+            if world.is_registered(id) {
+                let peer = world.peer(id);
+                world.ask(peer, RequestType::Post, &format!("/1/{id}/9"), &[]);
+                world.settle();
+            }
+        }
+        world.run(1);
+    }
+}
+
+#[test]
+fn a_new_registration_does_not_lift_the_limit_of_what_a_server_triggers() {
+    // The bootstrap server writes the account each time, or gives it to another server.
+    for others in [vec![1], vec![1, 2]] {
+        let mut world = World::new();
+        world.objects.1.can_bootstrap = true;
+        world.delete("/0");
+        world.configure(&[(1, &[])]);
+        if others.len() > 1 {
+            world.other_configuration = mem::take(&mut world.configuration);
+            world.delete("/0");
+            world.configure(&[(2, &[])]);
+        }
+        let mut world = world.start();
+        trigger_for(&mut world, 3);
+        let bootstraps = world.bootstraps().len();
+        assert!((70..80).contains(&bootstraps), "{others:?} {bootstraps}");
+    }
+}
+
+#[test]
+fn a_new_server_waits_as_the_one_that_has_triggered_the_bootstrap_would() {
+    let mut world = World::new().server(1, Accept, any).server(2, Accept, any);
+    world.objects.1.can_bootstrap = true;
+    let mut world = world.start();
+    let [first, second] = [1, 2].map(|id| world.peer(id));
+    for _ in 0..60 {
+        world.ask(first, RequestType::Post, "/1/1/9", &[]);
+        world.settle();
+        world.run(1);
+    }
+    world.run(60);
+    world.configure(&[(3, &[])]);
+    world.bootstraps();
+    let now = world.now.as_secs();
+    world.ask(second, RequestType::Post, "/1/2/9", &[]);
+    world.settle();
+    let third = world.peer(3);
+    world.ask(third, RequestType::Post, "/1/3/9", &[]);
+    world.settle();
+    world.run(60);
+    assert_eq!(world.bootstraps(), [now, now + 60]);
+}
+
+#[test]
+fn a_new_start_does_not_lift_the_limits() {
+    let mut world = World::new()
+        .server(1, Accept, any)
+        .server(2, FORBIDDEN, any);
+    world.objects.1.can_bootstrap = true;
+    world.configure(&[(2, &[])]);
+    let mut world = world.start();
+    world.run(6 * DAY);
+    let last = *world.bootstraps().last().unwrap();
+    for deregisters in [false, false, true] {
+        if deregisters {
+            world.endpoint.deregister(&mut world.objects, world.now);
+            world.settle();
+        }
+        world.endpoint.start(&mut world.objects, world.now).unwrap();
+        world.settle();
+        world.run(1);
+    }
+    world.run(2 * DAY);
+    assert_eq!(world.bootstraps()[0], last + 86_400);
+
+    // The application gives it another account.
+    let mut account = world.objects.0.accounts.remove(&2).unwrap();
+    account.uri = uri(3);
+    world.objects.0.accounts.insert(2, account);
+    world.configuration.clear();
+    world.endpoint.start(&mut world.objects, world.now).unwrap();
+    world.settle();
+    world.bootstraps();
+    let now = world.now.as_secs();
+    world.run(DAY);
+    assert_eq!(world.bootstraps(), [now + 900]);
+
+    let mut world = World::new().server(1, Accept, any);
+    world.objects.1.can_bootstrap = true;
+    let mut world = world.start();
+    trigger_for(&mut world, 1);
+    let last = *world.bootstraps().last().unwrap();
+    world.endpoint.deregister(&mut world.objects, world.now);
+    world.settle();
+    world.endpoint.start(&mut world.objects, world.now).unwrap();
+    world.settle();
+    let peer = world.peer(1);
+    world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+    world.settle();
+    world.run(60);
+    assert_eq!(world.bootstraps(), [last + 3600]);
+}
+
+#[test]
+fn a_device_that_gets_its_first_servers_starts_from_the_shortest_wait() {
+    let mut world = World::new();
+    world.answers.insert(0, FORBIDDEN);
+    world.answers.insert(1, FORBIDDEN);
+    world.configure(&[(1, &[])]);
+    let mut world = world.start();
+    world.run(6 * DAY);
+    world.answers.insert(0, Accept);
+    world.bootstraps();
+    world.run(2 * DAY);
+    let bootstraps = world.bootstraps();
+    let waits: Vec<_> = bootstraps.windows(2).map(|at| at[1] - at[0]).collect();
+    assert_eq!(waits[..3], [900, 900, 1800]);
+}
+
+#[test]
+fn a_server_that_was_no_reason_for_a_bootstrap_does_not_hold_up_a_later_one() {
+    let mut world = World::new()
+        .server(1, Accept, any)
+        .server(2, FORBIDDEN, any)
+        .start();
+    world.run(3 * DAY);
+    world.answers.insert(2, Accept);
+    world.run(2 * DAY);
+    assert!(world.is_registered(2));
+    world.bootstraps();
+    // Both have been registered with for long, and one has a short break.
+    world.answers.insert(1, FORBIDDEN);
+    world.endpoint.update(&mut world.objects, world.now);
+    world.settle();
+    let now = world.now.as_secs();
+    world.run(DAY);
+    assert_eq!(world.bootstraps()[..1], [now]);
+}
+
+#[test]
+fn a_bootstrap_server_that_moves_an_account_each_time_does_not_lift_the_limit() {
+    let mut world = World::new().server(1, Accept, any);
+    world.answers.insert(2, FORBIDDEN);
+    world.delete("/0/5");
+    world.configure(&[(2, &[])]);
+    world.other_configuration = world.configuration.clone();
+    world.configuration.clear();
+    world.delete("/0/2");
+    world.configure(&[(2, &[])]);
+    world.move_to(5);
+    let mut world = world.server(2, FORBIDDEN, any).start();
+    world.run(10 * DAY);
+    let bootstraps = world.bootstraps();
+    assert!((10..20).contains(&bootstraps.len()), "{bootstraps:?}");
+}
+
+#[test]
+fn what_one_server_triggers_does_not_hold_up_another() {
+    let mut world = World::new().server(1, Accept, any).server(2, Accept, any);
+    world.objects.1.can_bootstrap = true;
+    let mut world = world.start();
+    let [first, second] = [1, 2].map(|id| world.peer(id));
+    for _ in 0..60 {
+        world.ask(first, RequestType::Post, "/1/1/9", &[]);
+        world.settle();
+        world.run(1);
+    }
+    world.bootstraps();
+    world.ask(second, RequestType::Post, "/1/2/9", &[]);
+    world.settle();
+    assert_eq!(world.bootstraps(), [3600]);
+}
+
+#[test]
+fn a_bootstrap_that_the_application_wants_does_not_wait() {
+    let mut world = World::new().server(1, Accept, any).start();
+    for _ in 0..3 {
+        (world.endpoint)
+            .bootstrap(&mut world.objects, world.now)
+            .unwrap();
+        world.settle();
+    }
+    assert_eq!(world.bootstraps(), [0, 0, 0]);
+    // But the next one of the device does.
+    world.answers.insert(1, FORBIDDEN);
+    world.endpoint.update(&mut world.objects, world.now);
+    world.settle();
+    world.run(DAY);
+    assert_eq!(world.bootstraps(), [900]);
+}
+
+#[test]
+fn there_is_a_pause_between_attempts_when_every_resource_is_zero() {
+    let zeros = |server: &mut ServerInstance| {
+        patient(any)(server);
+        server.registration_delay = Some(0);
+        server.retry_count = Some(0);
+        server.retry_timer = Some(0);
+        server.sequence_delay = Some(0);
+        server.sequence_count = Some(0);
+    };
+    for answers in [BUSY, HangUp] {
+        let mut world = World::new()
+            .without_bootstrap_server()
+            .server(1, answers, zeros)
+            .start();
+        world.run(DAY - 1);
+        assert_eq!(world.log(), ["0 register 1"]);
+
+        let mut world = World::new()
+            .without_bootstrap_server()
+            .server(1, answers, |server| {
+                zeros(server);
+                server.retry_count = Some(3);
+                server.sequence_count = Some(2);
+            })
+            .start();
+        world.run(DAY - 1);
+        let expected = [0, 1, 3, 4, 5, 7].map(|at| format!("{at} register 1"));
+        assert_eq!(world.log(), expected);
+    }
+}
+
+#[test]
+fn a_server_that_has_failed_is_tried_again_only_as_the_last_resort() {
+    let day = Some(Duration::from_secs(86_400));
+    for (last_resort, delay, count, expected) in [
+        (None, Some(u32::MAX), Some(9), &[0][..]),
+        (None, Some(86_400), Some(2), &[0, 86_400][..]),
+        (None, None, None, &[0][..]),
+        // An outage does not lose it for good.
+        (day, Some(u32::MAX), Some(9), &[0, 86_400, 172_800][..]),
+        (day, Some(100_000), None, &[0, 100_000, 200_000][..]),
+        (day, None, None, &[0, 86_400, 172_800][..]),
+    ] {
+        let config = Config {
+            last_resort,
+            ..Config::default()
+        };
+        let mut world = World::with(config)
+            .server(1, BUSY, |server| {
+                patient(any)(server);
+                server.retry_count = Some(1);
+                server.sequence_delay = delay;
+                server.sequence_count = count;
+            })
+            .server(2, Accept, any)
+            .start();
+        world.run(3 * DAY - 1);
+        let log = world.log.iter().filter(|(_, what)| what == "register 1");
+        let log: Vec<_> = log.map(|(at, _)| *at).collect();
+        assert_eq!(log, expected);
+        // It does not keep a connection for that.
+        assert_eq!(world.connected.len(), 1);
+    }
+}
+
+#[test]
+fn a_bootstrap_leaves_the_attempts_alone_with_servers_that_it_does_not_change() {
+    let mut world = World::new()
+        .server(1, BUSY, |server| {
+            patient(any)(server);
+            server.retry_count = Some(1);
+            server.sequence_delay = Some(86_400);
+            server.sequence_count = Some(3);
+        })
+        .server(2, BUSY, |server| {
+            server.retry_count = Some(1);
+        })
+        .server(3, BUSY, |server| {
+            patient(any)(server);
+            server.retry_count = Some(1);
+        });
+    world.configure(&[(2, &[(17, Value::Unsigned(1))])]);
+    let mut world = world.start();
+    world.run(DAY / 2);
+    let log = world.log();
+    let count = |what: &str| log.iter().filter(|it| it.ends_with(what)).count();
+    assert_eq!(count("bootstrap"), 6);
+    assert_eq!(count("register 2"), 7);
+    assert_eq!(count("register 1"), 1);
+    assert_eq!(count("register 3"), 1);
+    world.run(DAY / 2);
+    assert!(world.log().contains(&"86400 register 1".to_string()));
+
+    // What is written to the Server object changes when to try.
+    let count = Node::new(Path::Resource(1, 3, 17), 2.into());
+    world.configuration = vec![(RequestType::Put, "/1/3/17".to_string(), vec![count])];
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    assert_eq!(world.log(), ["86400 bootstrap", "86400 register 3"]);
+}
+
+#[test]
+fn when_all_have_failed_it_begins_again_after_a_day_unless_the_application_wants_otherwise() {
+    let once = |server: &mut ServerInstance| server.retry_count = Some(1);
+    let week = |server: &mut ServerInstance| {
+        once(server);
+        server.sequence_delay = Some(7 * 86_400);
+    };
+    let never = |server: &mut ServerInstance| {
+        once(server);
+        server.sequence_delay = Some(u32::MAX);
+    };
+    let mut world = World::new()
+        .without_bootstrap_server()
+        .server(1, BUSY, once)
+        .server(2, BUSY, week)
+        .server(3, BUSY, never)
+        .start();
+    world.log();
+    world.run(7 * DAY - 1);
+    let log = world.log();
+    assert_eq!(log[..2], ["86400 register 1", "86400 register 3"]);
+    assert_eq!(log.len(), 12);
+    world.run(1);
+    assert!(world.log().contains(&"604800 register 2".to_string()));
+
+    // It does so also while the bootstrap server is there but does not answer.
+    let mut world = World::new().server(1, BUSY, once);
+    world.answers.insert(0, Nothing);
+    let mut world = world.start();
+    world.run(DAY - 1);
+    assert!(!world.log()[1..].contains(&"0 register 1".to_string()));
+    world.answers.insert(1, Accept);
+    world.run(DAY);
+    assert!(world.is_registered(1));
+
+    let mut config = Config {
+        last_resort: None,
+        ..Config::default()
+    };
+    let mut world = World::with(config.clone())
+        .without_bootstrap_server()
+        .server(1, BUSY, once)
+        .start();
+    world.run(1);
+    assert_eq!(world.log(), ["0 register 1"]);
+    assert_eq!(world.endpoint.poll_timeout(), None);
+    assert!(world.endpoint.is_active());
+    // Less than a day is a day.
+    config.last_resort = Some(Duration::ZERO);
+    let mut world = World::with(config)
+        .without_bootstrap_server()
+        .server(1, BUSY, once)
+        .start();
+    world.run(DAY);
+    assert_eq!(world.log(), ["0 register 1", "86400 register 1"]);
+}
+
+#[test]
+fn a_server_that_is_registered_with_again_has_not_failed_any_more() {
+    let once = |server: &mut ServerInstance| {
+        patient(any)(server);
+        server.retry_count = Some(1);
+    };
+    let mut world = World::new()
+        .server(1, BUSY, once)
+        .server(2, BUSY, once)
+        .start();
+    world.answers.insert(0, BUSY);
+    world.run(DAY - 1);
+    world.answers.insert(1, Accept);
+    world.run(2);
+    assert!(world.is_registered(1) && !world.is_registered(2));
+    // The second has failed again, but the first has not.
+    world.log();
+    world.run(3 * DAY);
+    assert_eq!(world.bootstraps(), [0; 0]);
+}
+
+#[test]
+fn the_initial_delay_is_over_with_the_first_registration() {
+    let mut world = World::new()
+        .without_bootstrap_server()
+        .server(1, Accept, |server| {
+            server.registration_delay = Some(30);
+            server.retry_count = Some(1);
+        })
+        .start();
+    world.run(1);
+    assert_eq!(world.log(), ["30 register 1"]);
+    world.answers.insert(1, BUSY);
+    world.endpoint.update(&mut world.objects, world.now);
+    world.settle();
+    assert_eq!(world.log(), ["60 register 1"]);
+    world.run(DAY);
+    assert_eq!(world.log(), ["86460 register 1"]);
+}
+
+#[test]
+fn a_registration_that_stays_through_a_bootstrap_has_its_new_settings() {
+    let mut world = World::new().server(1, Accept, any).start();
+    let written = [
+        (16, Value::Boolean(false)),
+        (17, 3.into()),
+        (18, 7.into()),
+        (13, 5.into()),
+    ];
+    for (resource, value) in written {
+        let path = Path::Resource(1, 1, resource);
+        let node = Node::new(path, value);
+        (world.configuration).push((RequestType::Put, path.to_string(), vec![node]));
+    }
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    world.log();
+    world.answers.insert(1, FORBIDDEN);
+    world.endpoint.update(&mut world.objects, world.now);
+    world.settle();
+    world.run(1);
+    // It is refused, and does not bootstrap until all has failed.
+    let expected = ["0 register 1", "7 register 1", "21 register 1"];
+    assert_eq!(world.log(), expected);
+}
+
+#[test]
+fn a_server_that_disabled_itself_is_left_alone_through_a_bootstrap() {
+    let mut world = World::new()
+        .server(1, Accept, |server| server.disable_timeout = Some(1000))
+        .server(2, Accept, any)
+        .start();
+    let peer = world.peer(1);
+    world.ask(peer, RequestType::Post, "/1/1/4", &[]);
+    world.settle();
+    let lifetime = Node::new(Path::Resource(1, 1, 1), 700.into());
+    let written = (RequestType::Put, "/1/1/1".to_string(), vec![lifetime]);
+    world.configuration.push(written);
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    world.log();
+    world.run(30);
+    assert_eq!(world.log(), ["1000 register 1"]);
+}
+
+#[test]
+fn the_bootstrap_server_gets_the_last_answer_again_if_it_was_lost() {
+    let mut world = World::new().server(1, Accept, any).start();
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    let mut peers = world.connected.iter();
+    let (&peer, _) = peers.find(|(_, id)| id.is_none()).unwrap();
+    // The message with the Bootstrap-Finish was the last one.
+    world.now += Duration::from_secs(4);
+    (world.endpoint).handle_timeout(&mut world.objects, world.now);
+    world.next_id.set(world.next_id.get() - 1);
+    world.ask(peer, RequestType::Post, "/bs", &[]);
+    assert_eq!(world.answer(peer), ResponseType::Changed);
+    world.run(1);
+    assert!(!world.connected.contains_key(&peer));
+}
+
+#[test]
+fn the_bootstrap_speaks_the_version_of_the_register() {
+    use lwm2m_core::registration::ProtocolVersion::{V1_0, V1_1};
+    for (version, expected) in [(V1_1, 2), (V1_0, 1)] {
+        let mut parameters = Register::new("dev", 300);
+        parameters.version = version;
+        let config = Config {
+            preferred_format: Some(DataFormat::SenmlCbor),
+            ..Config::default()
+        };
+        let mut endpoint = Endpoint::new(parameters, config, count).unwrap();
+        let account = SecurityAccount::bootstrap(uri(0), Credentials::None);
+        let mut objects = (Security::new(account), ServerObject::default());
+        endpoint.start(&mut objects, Duration::ZERO).unwrap();
+        let Some(Transmit::Datagram(_, request)) = endpoint.poll_transmit(Duration::ZERO) else {
+            panic!("no request");
+        };
+        // LwM2M 1.0 cannot say which format it prefers.
+        let request = Packet::from_bytes(&request).unwrap();
+        let queries = request.get_option(CoapOption::UriQuery).unwrap();
+        assert_eq!(queries.len(), expected);
+    }
+}
+
+#[test]
+fn a_device_that_slept_past_its_lifetime_makes_a_new_connection() {
+    let mut world = World::new().server(1, Accept, any).start();
+    let peer = world.peer(1);
+    world.now += Duration::from_secs(10 * 86_400);
+    (world.endpoint).handle_timeout(&mut world.objects, world.now);
+    let closed = world.endpoint.poll_transmit(world.now);
+    assert_eq!(closed, Some(Transmit::Close(peer)));
+}
+
+#[test]
+fn a_device_without_servers_bootstraps_and_registers_in_the_order_it_is_given() {
+    let mut world = World::new();
+    world.configure(&[(1, &[order(2)]), (2, &[order(1), (14, Value::Unsigned(9))])]);
+    let mut world = world.start();
+    assert_eq!(world.log(), ["0 bootstrap"]);
+    assert!(matches!(
+        world.events.last(),
+        Some(Event::Bootstrap(bootstrap::Event::Finished { .. }))
+    ));
+    world.run(1);
+    assert_eq!(world.log(), ["9 register 2", "9 register 1"]);
+    // The last answer had its time, and the connection is closed.
+    assert_eq!(world.connected.len(), 2);
+}
+
+/// A device that is registered with 1, whose bootstrap server has given it 2 as well. The changes
+/// are being stored.
+fn storing() -> World {
+    let mut world = World::new().server(1, Accept, any);
+    world.stores_later = true;
+    world.configure(&[(2, &[])]);
+    let mut world = world.start();
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    assert!(world.changes.is_some());
+    assert_eq!(world.log(), ["0 register 1", "0 bootstrap"]);
+    world
+}
+
+#[test]
+fn nobody_changes_the_objects_while_the_changes_of_a_bootstrap_are_stored() {
+    let mut world = storing();
+    let first = world.peer(1);
+    let lifetime = [Node::new(Path::Resource(1, 1, 1), 700.into())];
+    world.ask(first, RequestType::Put, "/1/1/1", &lifetime);
+    world.settle();
+    assert_eq!(world.objects.1.accounts[&1].lifetime, 86_400);
+    assert_eq!(world.objects.1.accounts.len(), 1);
+    assert_eq!(world.endpoint.may_sleep(), None);
+    // The bootstrap server is not told either, however long that takes.
+    world.run(60);
+    assert_eq!(world.log(), [""; 0]);
+
+    world.stored().unwrap();
+    world.settle();
+    assert_eq!(world.log(), ["3600 register 2"]);
+    world.ask(first, RequestType::Put, "/1/1/1", &lifetime);
+    world.settle();
+    assert_eq!(world.objects.1.accounts[&1].lifetime, 700);
+    // That is done.
+    let again = (world.endpoint).stored(&Changes::default(), &mut world.objects, world.now);
+    assert_eq!(again, Err(StoredError::NotWaiting));
+}
+
+#[test]
+fn what_is_stored_gets_to_the_objects_whatever_happens_meanwhile() {
+    for what in ["disconnected", "start", "deregister", "deregister, start"] {
+        let mut world = storing();
+        let (now, objects) = (world.now, &mut world.objects);
+        if what == "disconnected" {
+            let mut peers = world.connected.keys();
+            let peer = *peers.find(|it| it.short_server_id().is_none()).unwrap();
+            world.connected.remove(&peer);
+            world.endpoint.disconnected(peer, objects, now);
+        }
+        if what.starts_with("deregister") {
+            world.endpoint.deregister(objects, now);
+        }
+        if what.ends_with("start") {
+            world.endpoint.start(objects, now).unwrap();
+        }
+        world.settle();
+        assert_eq!(world.stored(), Ok(()), "{what}");
+        assert_eq!(world.objects.1.accounts.len(), 2, "{what}");
+        world.settle();
+        world.run(1);
+        let is_on = what != "deregister";
+        assert_eq!(world.is_registered(1), is_on, "{what}");
+        assert_eq!(world.is_registered(2), is_on, "{what}");
+        assert_eq!(world.endpoint.is_active(), is_on, "{what}");
+    }
+}
+
+#[test]
+fn a_bootstrap_that_a_server_has_triggered_counts_when_the_application_starts_again_meanwhile() {
+    for what in [
+        "store",
+        "start, store",
+        "deregister, start, store",
+        "deregister, store, start",
+    ] {
+        let mut world = World::new().server(1, Accept, any);
+        world.objects.1.can_bootstrap = true;
+        world.stores_later = true;
+        let mut world = world.start();
+        let peer = world.peer(1);
+        world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+        world.settle();
+        assert!(world.changes.is_some());
+        for what in what.split(", ") {
+            let (now, objects) = (world.now, &mut world.objects);
+            match what {
+                "start" => world.endpoint.start(objects, now).unwrap(),
+                "deregister" => world.endpoint.deregister(objects, now),
+                _ => world.stored().unwrap(),
+            }
+            world.settle();
+        }
+        assert_eq!(world.bootstraps(), [0], "{what}");
+        // The answer to a Register was dropped, so it is sent again.
+        while !world.is_registered(1) {
+            world.now = world.endpoint.poll_timeout().unwrap();
+            (world.endpoint).handle_timeout(&mut world.objects, world.now);
+            world.settle();
+        }
+        assert!(world.now < Duration::from_secs(5));
+        let peer = world.peer(1);
+        world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+        world.settle();
+        world.run(1);
+        assert_eq!(world.bootstraps(), [60], "{what}");
+    }
+}
+
+#[test]
+fn the_wait_after_a_bootstrap_begins_when_it_is_stored_however_late_that_is() {
+    let mut world = World::new().server(1, Accept, any);
+    world.objects.1.can_bootstrap = true;
+    world.stores_later = true;
+    let mut world = world.start();
+    let peer = world.peer(1);
+    world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+    world.settle();
+    let stored_at = (DAY + 1) * MINUTE;
+    // Nothing that the servers send gets to the device until then.
+    world.now = Duration::from_secs(stored_at);
+    world.stored().unwrap();
+    world.settle();
+    world.bootstraps();
+    world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+    world.settle();
+    world.run(1);
+    assert_eq!(world.bootstraps(), [stored_at + 60]);
+}
+
+#[test]
+fn changes_that_the_objects_do_not_take_any_more_are_an_error() {
+    let mut world = storing();
+    // More than it can have.
+    let account = world.objects.0.accounts[&1].clone();
+    for instance in 10..40 {
+        world.objects.0.accounts.insert(instance, account.clone());
+    }
+    let what = bootstrap::Inconsistency::Object(0);
+    assert_eq!(world.stored(), Err(StoredError::NotTaken(what.clone())));
+    world.settle();
+    assert_eq!(world.objects.1.accounts.len(), 1);
+    let Some(Event::Bootstrap(bootstrap::Event::Failed { failure, .. })) = world.events.last()
+    else {
+        panic!("{:?}", world.events);
+    };
+    assert_eq!(*failure, bootstrap::Failure::NotTaken(what));
+    assert!(world.is_registered(1));
+}
+
+#[test]
+fn a_bootstrap_whose_changes_are_not_stored_is_tried_again_unless_the_application_has_ended_it() {
+    for is_ended in [false, true] {
+        let mut world = storing();
+        if is_ended {
+            world.endpoint.deregister(&mut world.objects, world.now);
+        }
+        (world.endpoint).not_stored(&mut world.objects, world.now);
+        world.settle();
+        assert_eq!(world.objects.1.accounts.len(), 1);
+        world.log();
+        world.run(3);
+        let expected: &[&str] = if is_ended { &[] } else { &["60 bootstrap"] };
+        assert_eq!(world.log(), expected);
+    }
+}
+
+#[test]
+fn the_retry_resources_say_when_a_server_has_failed() {
+    let mut world = World::new().server(1, BUSY, |server| {
+        server.retry_count = Some(3);
+        server.retry_timer = Some(7);
+        // There is to be no other sequence.
+        server.sequence_delay = Some(u32::MAX);
+        server.sequence_count = Some(9);
+    });
+    world.answers.insert(0, Nothing);
+    let mut world = world.start();
+    world.run(1);
+    let expected = [
+        "0 register 1",
+        "7 register 1",
+        "21 register 1",
+        "21 bootstrap",
+    ];
+    assert_eq!(world.log(), expected);
+}
+
+#[test]
+fn a_bootstrap_leaves_registrations_alone_when_their_accounts_stay() {
+    let mut world = World::new()
+        .server(1, Accept, any)
+        .server(2, Accept, any)
+        .server(3, Accept, any)
+        .server(4, BUSY, any)
+        .start();
+    world.log();
+    let kept = world.peer(1);
+    // Of 1 only the lifetime changes, and of 4 nothing. 2 is gone, 3 gets its account again, and 5
+    // is new.
+    let lifetime = Node::new(Path::Resource(1, 1, 1), 700.into());
+    let path = "/1/1/1".to_string();
+    let written = (RequestType::Put, path, vec![lifetime]);
+    world.configuration.push(written);
+    world.delete("/0/2");
+    world.delete("/1/2");
+    world.configure(&[(3, &[]), (5, &[])]);
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    let updates: Vec<_> = world.log.iter().filter(|it| it.1 == "update 1").collect();
+    assert_eq!(updates.len(), 1);
+    let expected = [
+        "0 bootstrap",
+        "0 register 3",
+        "0 register 5",
+        "0 deregister 2",
+    ];
+    assert_eq!(world.log(), expected);
+    assert_eq!(world.peer(1), kept);
+    assert!(world.is_registered(1) && world.endpoint.client(2).is_none());
+    world.run(1);
+    let open: Vec<_> = world.connected.values().flatten().copied().collect();
+    assert_eq!(open.len(), 4);
+    assert!(!open.contains(&2));
+}
+
+#[test]
+fn a_server_whose_account_is_gone_gets_to_nothing_any_more() {
+    let mut world = World::new().server(1, Accept, any).start();
+    let peer = world.peer(1);
+    // It does not answer the De-register.
+    world.answers.insert(1, Nothing);
+    world.delete("/0/1");
+    world.delete("/1/1");
+    world.configure(&[(2, &[])]);
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    world.ask(peer, RequestType::Get, "/3/0/16", &[]);
+    assert_eq!(world.answer(peer), ResponseType::NotFound);
+    assert!(world.is_registered(2));
+    assert_eq!(world.endpoint.security_instance(peer), None);
+    world.run(2);
+    assert!(!world.connected.contains_key(&peer));
+}
+
+#[test]
+fn a_send_to_a_server_that_goes_away_has_an_end() {
+    let world = World::new().server(1, Accept, |server| server.mute_send = Some(false));
+    let mut world = world.start();
+    let value = Node::new(Path::Resource(3, 0, 16), "U".into());
+    let format = DataFormat::SenmlCbor;
+    let sent = (world.endpoint).send_values(1, &[value], format, &mut world.objects, world.now);
+    assert_eq!(sent, Ok(()));
+    world.endpoint.start(&mut world.objects, world.now).unwrap();
+    let event = Event::Server {
+        short_server_id: 1,
+        event: crate::Event::SendFailed(Failure::Unregistered),
+    };
+    assert_eq!(world.endpoint.poll_event(), Some(event));
+}
+
+#[test]
+fn a_bootstrap_that_fails_changes_nothing_and_is_tried_again() {
+    let mut config = Config::default();
+    config.bootstrap.retry.count = 2;
+    config.client.retry.count = 1;
+    let mut world = World::with(config).server(1, BUSY, any);
+    world.answers.insert(0, FORBIDDEN);
+    let objects = (world.objects.0.clone(), world.objects.1.clone());
+    let mut world = world.start();
+    world.run(14);
+    let expected = ["0 register 1", "0 bootstrap", "60 bootstrap"];
+    assert_eq!(world.log(), expected);
+    assert_eq!(
+        (&world.objects.0, &world.objects.1),
+        (&objects.0, &objects.1)
+    );
+    world.answers.insert(1, Accept);
+    world.answers.insert(0, Accept);
+    world.configure(&[(1, &[])]);
+    world.run(15);
+    assert_eq!(world.log(), ["960 bootstrap", "960 register 1"]);
+}
+
+#[test]
+fn a_device_without_servers_never_gives_up_on_the_bootstrap_server() {
+    let mut config = Config::default();
+    config.bootstrap.retry.count = 1;
+    let mut world = World::with(config);
+    world.answers.insert(0, BUSY);
+    let mut world = world.start();
+    world.run(60);
+    let expected = ["0 bootstrap", "900 bootstrap", "2700 bootstrap"];
+    assert_eq!(world.log(), expected);
+    assert!(world.endpoint.is_active());
+}
+
+#[test]
+fn a_device_without_a_bootstrap_server_tries_its_servers_again() {
+    let mut world = World::new().without_bootstrap_server();
+    let started = world.endpoint.start(&mut world.objects, world.now);
+    assert_eq!(started, Err(NoAccount));
+    assert!(!world.endpoint.is_active());
+
+    let mut world = world.server(1, FORBIDDEN, |server| server.retry_count = Some(1));
+    world.endpoint.start(&mut world.objects, world.now).unwrap();
+    world.settle();
+    world.run(DAY);
+    assert_eq!(world.log(), ["0 register 1", "86400 register 1"]);
+    let asked = (world.endpoint).bootstrap(&mut world.objects, world.now);
+    assert_eq!(asked, Err(NoAccount));
+}
+
+#[test]
+fn a_server_can_have_the_device_bootstrap() {
+    let mut world = World::new()
+        .server(1, Accept, any)
+        .server(2, Accept, any)
+        .start();
+    world.log();
+    let peer = world.peer(1);
+    world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+    world.settle();
+    // Not unless the application lets it.
+    assert!(world.log().is_empty());
+
+    world.objects.1.can_bootstrap = true;
+    world.answers.insert(0, Nothing);
+    world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+    assert_eq!(world.answer(peer), ResponseType::Changed);
+    world.settle();
+    assert_eq!(world.log(), ["0 bootstrap"]);
+    // One more while it is under way changes nothing.
+    world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+    world.settle();
+    assert!(world.log().is_empty());
+    world.answers.insert(0, Accept);
+    world.run(60);
+    let finished =
+        |event: &Event| matches!(event, Event::Bootstrap(bootstrap::Event::Finished { .. }));
+    assert_eq!(world.events.iter().filter(|it| finished(it)).count(), 1);
+    assert!(world.is_registered(1) && world.is_registered(2));
+}
+
+#[test]
+fn what_a_server_does_to_the_account_of_another_the_other_client_does() {
+    let mut world = World::new()
+        .server(1, Accept, any)
+        .server(2, Accept, |server| server.disable_timeout = Some(30))
+        .start();
+    let peer = world.peer(1);
+    let updated = |world: &mut World| {
+        let log = mem::take(&mut world.log).into_iter();
+        log.map(|(_, what)| what).collect::<Vec<_>>()
+    };
+    updated(&mut world);
+    world.ask(peer, RequestType::Post, "/1/2/8", &[]);
+    world.settle();
+    assert_eq!(updated(&mut world), ["update 2"]);
+    let lifetime = Node::new(Path::Resource(1, 2, 1), 700.into());
+    world.ask(peer, RequestType::Put, "/1/2/1", &[lifetime]);
+    world.settle();
+    assert_eq!(updated(&mut world), ["update 2"]);
+    world.ask(peer, RequestType::Post, "/1/2/4", &[]);
+    world.settle();
+    assert_eq!(updated(&mut world), ["deregister 2"]);
+    // The connection is closed while the server is left alone.
+    assert_eq!(world.connected.len(), 1);
+    world.run(1);
+    assert_eq!(updated(&mut world), ["register 2"]);
+}
+
+#[test]
+fn an_answer_goes_to_the_server_that_asked() {
+    let mut world = World::new()
+        .server(1, Accept, any)
+        .server(2, Accept, any)
+        .start();
+    let peer = world.peer(2);
+    world.ask(peer, RequestType::Get, "/9/0/0", &[]);
+    let ticket = world.objects.3.ticket.take().unwrap();
+    // The acknowledgement.
+    assert!(world.endpoint.poll_transmit(world.now).is_some());
+    let result = Ok(Contents::from(5));
+    (world.endpoint).answer(ticket, result, &mut world.objects, world.now);
+    assert_eq!(world.answer(peer), ResponseType::Content);
+}
+
+#[test]
+fn a_new_connection_is_made_after_a_server_did_not_answer() {
+    let mut world = World::new().server(1, Nothing, any).start();
+    let first = world.peer(1);
+    world.run(2);
+    assert!(world.connected.is_empty());
+    assert_eq!(world.endpoint.security_instance(first), Some(1));
+    world.answers.insert(1, Accept);
+    world.run(2);
+    assert!(world.is_registered(1));
+    assert_eq!(world.peer(1), first);
+
+    // And when it ends.
+    world.log();
+    world.connected.clear();
+    (world.endpoint).disconnected(first, &mut world.objects, world.now);
+    world.settle();
+    assert_eq!(world.log(), ["240 register 1"]);
+}
+
+#[test]
+fn it_ends_all_registrations_and_can_start_again() {
+    let mut world = World::new()
+        .server(1, Accept, any)
+        .server(2, Accept, ordered(1))
+        .server(3, BUSY, ordered(2))
+        .server(4, Accept, ordered(3))
+        .start();
+    world.log();
+    (world.endpoint).deregister(&mut world.objects, world.now);
+    assert!(world.endpoint.is_active());
+    world.settle();
+    assert_eq!(world.log(), ["0 deregister 1", "0 deregister 2"]);
+    assert!(!world.endpoint.is_active());
+    assert!(world.connected.is_empty());
+    assert_eq!(world.endpoint.poll_timeout(), None);
+
+    world.endpoint.start(&mut world.objects, world.now).unwrap();
+    world.settle();
+    let expected = ["0 register 1", "0 register 2", "0 register 3"];
+    assert_eq!(world.log(), expected);
+}
+
+#[test]
+fn the_device_sleeps_when_all_servers_let_it() {
+    let mut world = World::new()
+        .server(1, Accept, any)
+        .server(2, Accept, |server| server.registration_delay = Some(40))
+        .start();
+    // The first is not in Queue Mode.
+    assert_eq!(world.endpoint.may_sleep(), None);
+
+    world.endpoint.parameters.queue_mode = true;
+    let mut world = world.start();
+    // It has to wake before the first server lets it sleep.
+    assert_eq!(world.endpoint.may_sleep(), None);
+    world.run(1);
+    let sleep = world.endpoint.may_sleep().unwrap();
+    assert_eq!(sleep.from, Duration::from_secs(40 + 93));
+    assert_eq!(sleep.until, world.endpoint.poll_timeout());
+
+    world.answers.insert(0, Nothing);
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    assert_eq!(world.endpoint.may_sleep(), None);
+}
+
+#[test]
+fn a_registration_that_cannot_be_sent_is_an_error_from_the_start() {
+    let parameters = Register::new("x".repeat(2000), 300);
+    assert!(Endpoint::new(parameters, Config::default(), count).is_err());
+}

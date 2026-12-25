@@ -32,6 +32,7 @@ pub(super) struct Limits {
     pub size: usize,
     pub values: usize,
     pub stored: usize,
+    pub servers: usize,
 }
 
 pub(super) struct Session {
@@ -50,6 +51,7 @@ pub(super) struct Session {
     /// How many values may still be written.
     values_left: usize,
     max_values: usize,
+    max_servers: usize,
     /// Whether the server wrote access rights that this device cannot take.
     lost_access_rights: bool,
 }
@@ -101,6 +103,7 @@ impl Session {
             max_stored: limits.stored,
             values_left: limits.values,
             max_values: limits.values,
+            max_servers: limits.servers,
             lost_access_rights: false,
         }
     }
@@ -508,17 +511,16 @@ impl Session {
         if servers.is_empty() {
             return Err(Inconsistency::NoServer);
         }
+        if servers.len() > self.max_servers {
+            return Err(Inconsistency::TooManyServers);
+        }
         if self.lost_access_rights && servers.len() > 1 {
             return Err(Inconsistency::AccessControl);
         }
         if stored_size(&mut view) > self.max_stored {
             return Err(Inconsistency::TooLarge);
         }
-        for (id, changes) in changes.objects() {
-            if !find(objects, *id).is_some_and(|object| object.accepts(changes)) {
-                return Err(Inconsistency::Object(*id));
-            }
-        }
+        changes.check(objects)?;
         Ok((servers, account_timeout))
     }
 
@@ -631,8 +633,14 @@ fn stored_size(view: &mut View<'_>) -> usize {
         for instance in view.instances(object) {
             size = size.saturating_add(INSTANCE_SIZE);
             for resource in &resources {
-                let contents = view.countable(object, instance, resource);
-                size = size.saturating_add(contents.as_ref().map_or(0, size_of_contents));
+                let held = match view.is_countable(object, instance, resource) {
+                    true => {
+                        (view.contents(object, instance, resource).as_ref()).map(size_of_contents)
+                    }
+                    false => (view.hidden_size(object, instance, resource))
+                        .map(|length| length.saturating_add(VALUE_SIZE)),
+                };
+                size = size.saturating_add(held.unwrap_or(0));
             }
         }
     }

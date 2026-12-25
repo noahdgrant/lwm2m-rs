@@ -9,17 +9,17 @@ use crate::{
     object::{Contents, Definition, Object, Objects, Operations, Resource},
 };
 
-pub(super) const SECURITY: u16 = 0;
-pub(super) const SERVER: u16 = 1;
-pub(super) const ACCESS_CONTROL: u16 = 2;
-pub(super) const OSCORE: u16 = 21;
+pub(crate) const SECURITY: u16 = 0;
+pub(crate) const SERVER: u16 = 1;
+pub(crate) const ACCESS_CONTROL: u16 = 2;
+pub(crate) const OSCORE: u16 = 21;
 
 /// Resources of the Security object (LwM2M Core 1.1, table E.1-2).
 const SERVER_URI: u16 = 0;
 const IS_BOOTSTRAP: u16 = 1;
 const SHORT_SERVER_ID: u16 = 10;
-pub(super) const HOLD_OFF: u16 = 11;
-pub(super) const ACCOUNT_TIMEOUT: u16 = 12;
+pub(crate) const HOLD_OFF: u16 = 11;
+pub(crate) const ACCOUNT_TIMEOUT: u16 = 12;
 const OSCORE_LINK: u16 = 17;
 
 /// The resource of the Server object with its Short Server ID (LwM2M Core 1.1, table E.2-2).
@@ -28,7 +28,7 @@ const OWN_SHORT_SERVER_ID: u16 = 0;
 /// What an object is told of who asks. No instance of the Server object has this ID.
 pub(crate) const BOOTSTRAP_SERVER: u16 = u16::MAX;
 
-pub(super) fn find(objects: &mut dyn Objects, id: u16) -> Option<&mut dyn Object> {
+pub(crate) fn find(objects: &mut dyn Objects, id: u16) -> Option<&mut dyn Object> {
     let mut index = 0;
     while objects.get(index)?.definition().id != id {
         index += 1;
@@ -37,7 +37,7 @@ pub(super) fn find(objects: &mut dyn Objects, id: u16) -> Option<&mut dyn Object
 }
 
 /// The objects as they are once the changes are made.
-pub(super) struct View<'a> {
+pub(crate) struct View<'a> {
     pub objects: &'a mut dyn Objects,
     pub changes: &'a Changes,
 }
@@ -105,24 +105,32 @@ impl View<'_> {
         resource.fit(contents)
     }
 
-    /// What a resource holds, for how much that is. An object of the application is not asked for
-    /// what no server can read: it may not expect that.
-    pub fn countable(
+    /// How much a resource holds, when that is not in the changes and no server can read it. An
+    /// object of the application may not expect to be asked for its value.
+    pub fn hidden_size(
         &mut self,
         object: u16,
         instance: u16,
         resource: &Resource,
-    ) -> Option<Contents> {
-        let written = match self.changes.get(object, instance) {
-            Some(Change::Replace(_)) => true,
-            Some(Change::Update(values)) => values.contains_key(&resource.id),
-            Some(Change::Delete) | None => false,
-        };
-        let known = |definition: Definition<'_>| definition.counts_all;
-        if written || resource.is_readable() || self.definition(object, known)? {
-            return self.contents(object, instance, resource);
+    ) -> Option<usize> {
+        if matches!(
+            self.changes.get(object, instance),
+            Some(Change::Delete | Change::Replace(_))
+        ) {
+            return None;
         }
-        None
+        find(self.objects, object)?.hidden_size(instance, resource.id)
+    }
+
+    /// Whether it is known what a resource holds without that.
+    pub fn is_countable(&self, object: u16, instance: u16, resource: &Resource) -> bool {
+        resource.is_readable()
+            || match self.changes.get(object, instance) {
+                Some(Change::Replace(values) | Change::Update(values)) => {
+                    values.contains_key(&resource.id)
+                }
+                Some(Change::Delete) | None => false,
+            }
     }
 
     fn value(&mut self, object: u16, instance: u16, id: u16) -> Option<Value> {
@@ -148,6 +156,22 @@ impl View<'_> {
     pub fn seconds(&mut self, instance: u16, resource: u16) -> Option<u32> {
         let seconds = self.number(SECURITY, instance, resource)?;
         u32::try_from(seconds).ok().filter(|seconds| *seconds > 0)
+    }
+
+    /// A number in an instance of the Server object that is not negative.
+    pub fn of_server(&mut self, instance: u16, resource: u16) -> Option<u64> {
+        match self.value(SERVER, instance, resource)? {
+            Value::Integer(number) => number.try_into().ok(),
+            Value::Unsigned(number) => Some(number),
+            _ => None,
+        }
+    }
+
+    pub fn is_true(&mut self, instance: u16, resource: u16) -> Option<bool> {
+        match self.value(SERVER, instance, resource)? {
+            Value::Boolean(value) => Some(value),
+            _ => None,
+        }
     }
 
     /// The instances of the Security object that are about a bootstrap server.

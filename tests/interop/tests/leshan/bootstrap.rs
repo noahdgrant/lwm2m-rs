@@ -1,5 +1,6 @@
 use lwm2m_client::{
     bootstrap::Failure,
+    endpoint::Config as EndpointConfig,
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{
@@ -16,7 +17,7 @@ use lwm2m_server::{
 };
 use lwm2m_tokio::{
     AccountConnection, AccountConnector, Bootstrap, BootstrapError, BootstrapServer, Bootstrapped,
-    Client, DtlsPeer, DtlsServer, PreSharedKey, Server, UdpPeer, UdpServer,
+    Client, DtlsPeer, DtlsServer, Endpoint, PreSharedKey, Server, UdpPeer, UdpServer,
     default_bootstrap_config, default_client_config,
 };
 use serde_json::{Value, json};
@@ -113,6 +114,36 @@ async fn our_client_is_configured_by_leshan_and_registers_with_leshan() {
     let path = format!("/api/clients/{NAME}");
     let (_, registration) = server.request("GET", &path, None).await;
     assert_eq!(registration["lifetime"], 600);
+}
+
+#[tokio::test]
+async fn our_endpoint_is_configured_by_leshan_whenever_leshan_says_so() {
+    let network = Network::new();
+    let mut leshan = LeshanBootstrapServer::start(&network).await;
+    let mut server = LeshanServer::start(&network).await;
+    leshan.configure(NAME, &configuration(false)).await;
+
+    let mut objects = objects();
+    objects.1.can_bootstrap = true;
+    let (endpoint, driver) = Endpoint::new(
+        |objects: &Objects, instance| AccountConnector::new(&objects.0.accounts[&instance]),
+        Register::new(NAME, 600),
+        objects,
+        EndpointConfig::default(),
+    )
+    .unwrap();
+    tokio::spawn(driver.run());
+    // Its one account of a server is not whole, so it bootstraps.
+    endpoint.start().await.unwrap();
+    leshan.session_event("finished", NAME).await;
+    server.event("REGISTRATION", NAME).await;
+
+    let path = format!("/api/clients/{NAME}/1/0/9");
+    let (_, answer) = server.request("POST", &path, None).await;
+    assert_eq!(answer["status"], "CHANGED(204)", "{answer}");
+    leshan.session_event("finished", NAME).await;
+    // Leshan wrote the credentials again, so it registers anew.
+    server.event("REGISTRATION", NAME).await;
 }
 
 #[tokio::test]

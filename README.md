@@ -186,7 +186,7 @@ cargo run -p lwm2m-tokio --example server 'coaps://[::]:5684' my-device 00010203
 cargo run -p lwm2m-tokio --example client coaps://localhost:5684 my-device 300 000102030405060708090a0b0c0d0e0f
 ```
 
-With the first of those servers running, a bootstrap server, and a client that gets from it which server to register with:
+With the first of those servers running, a bootstrap server, and a client that gets from it which servers to register with:
 
 ```sh
 cargo run -p lwm2m-tokio --example bootstrap_server
@@ -215,14 +215,15 @@ For a microcontroller there are examples for a [DWM3001CDK](https://github.com/n
 | Send | Yes | Yes |
 | Bootstrap, over UDP and DTLS | Yes | Yes |
 | Bootstrap-Discover and Bootstrap-Read | Yes | Yes |
+| Several servers in their order, and bootstrap when registration fails | Yes | |
 | Text, opaque, CBOR, TLV, SenML JSON and SenML CBOR | Yes | Yes |
 | The JSON of LwM2M 1.0 | Yes | Yes |
 | Block-wise transfers | Yes | Yes |
 | UDP over IPv4 and IPv6 | Yes | Yes |
 | DTLS 1.2 with pre-shared keys | Yes | Yes |
-| On a microcontroller with Embassy | Yes, with bootstrap, over UDP | No |
+| On a microcontroller with Embassy | Yes, with bootstrap and several servers, over UDP | No |
 
-The client comes with the Security, Server and Device objects. You write the others, as in the example above. A device with several servers runs a client for each.
+The client comes with the Security, Server and Device objects. You write the others, as in the example above. A device with several servers, or a bootstrap server, uses the `Endpoint` of `lwm2m-tokio` or of `lwm2m-embassy`: it registers with each in the order that the specification sets, and bootstraps when it has none, when registration fails, or when a server asks for it. Bootstraps that do not help are less and less often, down to one a day, also while another server is registered with. A server that all attempts have failed with is tried again after a day, where the specification has the device give up on it. That can be turned off. What a bootstrap changes is stored by the application first, and only then does the device have it and is the bootstrap server told. An application can also run a client for each by itself.
 
 ### What is not
 
@@ -238,11 +239,12 @@ DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), with the cryptography
 
 ## How it is tested
 
-- Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap. Observe is tested in both directions over UDP, with attributes, blocks and stored notifications from our client, and Send in both directions too, with a history and blocks from our client. Composite reads and writes are tested in both directions. Our bootstrap server also asks its client what it has, with Bootstrap-Discover and Bootstrap-Read. Queue Mode is tested in both directions as well: our client says when it may sleep, does not hear Leshan's server then, and gets the request that waited once it wakes.
+- Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap. Observe is tested in both directions over UDP, with attributes, blocks and stored notifications from our client, and Send in both directions too, with a history and blocks from our client. Composite reads and writes are tested in both directions. Our bootstrap server also asks its client what it has, with Bootstrap-Discover and Bootstrap-Read. Our client also bootstraps again when Leshan's server asks for it. Queue Mode is tested in both directions as well: our client says when it may sleep, does not hear Leshan's server then, and gets the request that waited once it wakes.
 - With unit tests of the protocol crates. They read no clock, so each test sets the time itself, and does not wait. Block-wise transfers also go over a simulated link that loses, repeats, delays and reorders datagrams.
+- With a device that has several servers and a bootstrap server, against servers of the test that accept, refuse or are silent: the order, the delays and retries, and what a bootstrap changes. It is run over UDP against our own servers too, on Tokio and on Embassy.
 - With a simulation of a client that is observed, on each change the same 400 random courses of lost messages, new connections, blocks and changes. A model says what the server has to get.
 - `lwm2m-embassy` on a computer, against our server and our bootstrap server, with two network stacks of Embassy and a time that the test sets.
-- With random input to the protocol crates, on each change the same: no payload, parameter or message may make them panic, stay behind their timers, or take more memory than their limits allow. That does not cover `lwm2m-embassy`, or `lwm2m-tokio` and its DTLS.
+- With random input to the protocol crates, on each change the same: no payload, parameter or message may make them panic, stay behind their timers, or take more memory than their limits allow. Nor may a device with several servers register or bootstrap again before its time, whatever they answer and configure, and there is a limit to how many bootstraps there may be in ten days. That does not cover `lwm2m-embassy`, or `lwm2m-tokio` and its DTLS.
 - On one microcontroller, by hand and not on each change: the [example for the DWM3001CDK](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/dwm3001cdk) over USB, with our server and with Leshan's, and without bootstrap. Its README says what was tried, and what it took of the memory.
 
 The example for the STM32 Nucleo board has not run on its board. The protocol crates, `lwm2m-embassy` and both examples are built for a Cortex-M4F on each change.
@@ -253,7 +255,7 @@ The example for the STM32 Nucleo board has not run on its board. The protocol cr
 |---|---|---|
 | [`lwm2m`](https://docs.rs/lwm2m) | The one to depend on: re-exports the others | With `client`, `server` or `embassy` on, and not `tokio` |
 | [`lwm2m-core`](https://docs.rs/lwm2m-core) | What client and server share: CoAP exchanges, paths, data formats | Yes |
-| [`lwm2m-client`](https://docs.rs/lwm2m-client) | The client: bootstrap, registration, the objects of a device, notifications and Send | Yes |
+| [`lwm2m-client`](https://docs.rs/lwm2m-client) | The client: bootstrap, registration with one or several servers, the objects of a device, notifications and Send | Yes |
 | [`lwm2m-server`](https://docs.rs/lwm2m-server) | The server: the device registry, requests to devices and observations, and a bootstrap server | Yes |
 | [`lwm2m-embassy`](https://docs.rs/lwm2m-embassy) | Sockets and timers for the client and its bootstrap on a microcontroller, on Embassy | Yes |
 | [`lwm2m-tokio`](https://docs.rs/lwm2m-tokio) | Sockets, DTLS and timers for both, on Tokio | No |

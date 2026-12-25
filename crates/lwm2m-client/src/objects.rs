@@ -14,7 +14,7 @@ use lwm2m_core::{
 };
 
 use crate::{
-    bootstrap::{BOOTSTRAP_SERVER, Change},
+    bootstrap::Change,
     later::Request,
     object::{CanWrite, Contents, Definition, Error, Object, Resource, Values},
 };
@@ -190,8 +190,7 @@ const SECURITY: Definition<'static> = Definition::new(
 )
 .with_version(Version(1, 1))
 .multiple()
-.configurable()
-.counts_all();
+.configurable();
 
 /// Does the changes to the accounts of an object. `values` gives what an account has, and `read` is
 /// the other way round. `None` when one cannot be, or there are too many.
@@ -261,23 +260,26 @@ impl Object for Security {
         })
     }
 
-    /// Only the client itself asks. Of the secret key it gets no more than how long it is, which a
-    /// bootstrap counts.
+    /// Only the client itself asks, and never for the secret key.
     fn read(
         &mut self,
         instance: u16,
         resource: u16,
-        request: &mut Request<Contents>,
+        _request: &mut Request<Contents>,
     ) -> Result<Contents, Error> {
-        if resource == 5 && request.server() != BOOTSTRAP_SERVER {
+        if resource == 5 {
             return Err(Error::Unauthorized);
         }
         let account = self.accounts.get(&instance).ok_or(Error::NotFound)?;
-        let mut contents = account.values().remove(&resource).ok_or(Error::NotFound)?;
-        if let (5, Contents::Single(Value::Opaque(key))) = (resource, &mut contents) {
-            key.fill(0);
+        account.values().remove(&resource).ok_or(Error::NotFound)
+    }
+
+    fn hidden_size(&self, instance: u16, resource: u16) -> Option<usize> {
+        match self.accounts.get(&instance)?.values().get(&resource)? {
+            Contents::Single(Value::Opaque(bytes)) => Some(bytes.len()),
+            Contents::Single(Value::String(text)) => Some(text.len()),
+            _ => Some(0),
         }
-        Ok(contents)
     }
 
     fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {
@@ -300,6 +302,8 @@ impl Object for Security {
 /// When [`can_bootstrap`](Self::can_bootstrap) is set, a server can also execute Bootstrap-Request
 /// Trigger (9). Then the application has to [bootstrap](crate::bootstrap) once it gets
 /// [`Event::Executed`](crate::Event::Executed) with it.
+///
+/// An [`Endpoint`](crate::endpoint::Endpoint) does that, and also what follows here.
 ///
 /// A server can do the same with the account of another. It is answered 2.04, but its client does
 /// not act on that, as it is not its registration: the application gets
@@ -341,10 +345,35 @@ pub struct ServerInstance {
     /// How the device is reached, as in the `b` of a Register. The server cannot write another
     /// one than this.
     pub binding: String,
+    /// The place of this server in the order that the device registers in, the lowest first
+    /// (Registration Priority Order, 13). Without it, or with [`Client`](crate::Client) alone, the
+    /// device registers with this server whatever comes of the others.
+    ///
+    /// This and the fields after it are for an [`Endpoint`](crate::endpoint::Endpoint), and only a
+    /// bootstrap server can write them (LwM2M Core 1.1, section 6.2.1.1).
+    pub registration_order: Option<u64>,
+    /// For how many seconds the device waits once it is this server's turn, until it has registered
+    /// with it (Initial Registration Delay Timer, 14). Without it that is 0.
+    pub registration_delay: Option<u32>,
+    /// Whether the servers after this one in the order have to wait until the device could register
+    /// with it (Registration Failure Block, 15). Without it that is not so.
+    pub block_on_failure: Option<bool>,
     /// Whether to bootstrap when the device cannot register with this server (Bootstrap on
-    /// Registration Failure, 16). Without it that is so (LwM2M Core 1.1, section 6.2.1.1). It is
-    /// for the application, and only a bootstrap server can write it.
+    /// Registration Failure, 16). Without it that is so.
     pub bootstrap_on_failure: Option<bool>,
+    /// [`Retry::count`](crate::Retry::count) for this server (Communication Retry Count, 17). Each
+    /// wait is twice the one before, so with a large count the attempts go on for years, and the
+    /// device does not take the server for failed before.
+    pub retry_count: Option<u32>,
+    /// [`Retry::timer`](crate::Retry::timer) for this server, in seconds (Communication Retry
+    /// Timer, 18).
+    pub retry_timer: Option<u32>,
+    /// [`Retry::sequence_delay`](crate::Retry::sequence_delay) for this server, in seconds
+    /// (Communication Sequence Delay Timer, 19). With the greatest value there is one sequence.
+    pub sequence_delay: Option<u32>,
+    /// [`Retry::sequence_count`](crate::Retry::sequence_count) for this server (Communication
+    /// Sequence Retry Count, 20).
+    pub sequence_count: Option<u32>,
 }
 
 impl ServerInstance {
@@ -359,7 +388,14 @@ impl ServerInstance {
             store_notifications: true,
             mute_send: None,
             binding: UDP.to_owned(),
+            registration_order: None,
+            registration_delay: None,
+            block_on_failure: None,
             bootstrap_on_failure: None,
+            retry_count: None,
+            retry_timer: None,
+            sequence_delay: None,
+            sequence_count: None,
         }
     }
 
@@ -379,8 +415,28 @@ impl ServerInstance {
             return None;
         };
         let mut account = Self::new(id, lifetime.try_into().ok()?);
-        if let Some(Value::Boolean(bootstrap)) = take(16) {
-            account.bootstrap_on_failure = Some(bootstrap);
+        for (resource, field) in [
+            (15, &mut account.block_on_failure),
+            (16, &mut account.bootstrap_on_failure),
+        ] {
+            if let Some(Value::Boolean(value)) = take(resource) {
+                *field = Some(value);
+            }
+        }
+        if let Some(Value::Unsigned(order)) = take(13) {
+            account.registration_order = Some(order);
+        }
+        for (resource, field) in [
+            (14, &mut account.registration_delay),
+            (17, &mut account.retry_count),
+            (18, &mut account.retry_timer),
+            (19, &mut account.sequence_delay),
+            (20, &mut account.sequence_count),
+        ] {
+            if let Some(Value::Unsigned(value)) = take(resource) {
+                // More than 136 years is as good as that.
+                *field = Some(value.try_into().unwrap_or(u32::MAX));
+            }
         }
         if let Some(Value::String(binding)) = take(7) {
             // The letters of LwM2M 1.0 and 1.1. This device needs the first.
@@ -394,6 +450,7 @@ impl ServerInstance {
     /// What [`read`](Self::read) reads.
     fn values(&self) -> Values {
         let number = |number: Option<u32>| number.map(|number| i64::from(number).into());
+        let unsigned = |number: Option<u32>| number.map(|number| unsigned(number.into()));
         [
             (0, number(Some(self.short_server_id.into()))),
             (1, number(Some(self.lifetime))),
@@ -402,7 +459,14 @@ impl ServerInstance {
             (5, number(self.disable_timeout)),
             (6, Some(self.store_notifications.into())),
             (7, Some(self.binding.clone().into())),
+            (13, self.registration_order.map(self::unsigned)),
+            (14, unsigned(self.registration_delay)),
+            (15, self.block_on_failure.map(Into::into)),
             (16, self.bootstrap_on_failure.map(Into::into)),
+            (17, unsigned(self.retry_count)),
+            (18, unsigned(self.retry_timer)),
+            (19, unsigned(self.sequence_delay)),
+            (20, unsigned(self.sequence_count)),
             (23, self.mute_send.map(Into::into)),
         ]
         .into_iter()
@@ -440,6 +504,10 @@ impl ServerInstance {
     }
 }
 
+fn unsigned(number: u64) -> Contents {
+    Value::Unsigned(number).into()
+}
+
 const SERVER: Definition<'static> = Definition::new(
     1,
     &[
@@ -453,7 +521,14 @@ const SERVER: Definition<'static> = Definition::new(
         Resource::read_write(7, ValueType::String).mandatory(),
         Resource::execute(8).mandatory(),
         Resource::execute(9),
+        Resource::bootstrap(13, ValueType::Unsigned),
+        Resource::bootstrap(14, ValueType::Unsigned),
+        Resource::bootstrap(15, ValueType::Boolean),
         Resource::bootstrap(16, ValueType::Boolean),
+        Resource::bootstrap(17, ValueType::Unsigned),
+        Resource::bootstrap(18, ValueType::Unsigned),
+        Resource::bootstrap(19, ValueType::Unsigned),
+        Resource::bootstrap(20, ValueType::Unsigned),
         Resource::read_write(23, ValueType::Boolean),
     ],
 )
@@ -502,7 +577,14 @@ impl Object for Server {
                 3 => account.default_max_period.is_some(),
                 5 => account.disable_timeout.is_some(),
                 9 => self.can_bootstrap,
+                13 => account.registration_order.is_some(),
+                14 => account.registration_delay.is_some(),
+                15 => account.block_on_failure.is_some(),
                 16 => account.bootstrap_on_failure.is_some(),
+                17 => account.retry_count.is_some(),
+                18 => account.retry_timer.is_some(),
+                19 => account.sequence_delay.is_some(),
+                20 => account.sequence_count.is_some(),
                 23 => account.mute_send.is_some(),
                 _ => true,
             })

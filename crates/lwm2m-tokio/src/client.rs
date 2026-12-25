@@ -21,7 +21,7 @@ use crate::{
 /// The specifications' values, except that the client never gives up on registering.
 ///
 /// The specification's client gives up after 5 attempts to be bootstrapped again, which this one
-/// cannot be. It waits 15 minutes after them, in place of 24 hours, and goes on for ever.
+/// cannot be, unless an [`Endpoint`](crate::Endpoint) runs it. It waits 15 minutes after them, in place of 24 hours, and goes on for ever.
 pub fn default_client_config() -> Config {
     let mut config = Config::default();
     config.retry.sequence_delay = Duration::from_secs(15 * 60);
@@ -53,6 +53,9 @@ pub enum ClientError {
     Deregister(Failure),
     /// The client was told to register while it was deregistering.
     CalledOff,
+    /// The device has no account of a bootstrap server, nor one of any other server if that would do
+    /// ([`Endpoint`](crate::Endpoint)).
+    NoAccount,
     /// The values were not sent.
     Values(SendValuesError),
     /// The server is not known to have taken the values. It has not with [`Failure::Refused`], and
@@ -67,6 +70,7 @@ impl fmt::Display for ClientError {
             Self::Registration(error) => write!(f, "the registration cannot be sent: {error}"),
             Self::Deregister(failure) => write!(f, "deregistering failed: {failure:?}"),
             Self::CalledOff => f.write_str("the client registers again"),
+            Self::NoAccount => f.write_str("the device has no account for that"),
             Self::Values(error) => write!(f, "the values cannot be sent: {error}"),
             Self::Send(failure) => write!(f, "sending the values failed: {failure:?}"),
         }
@@ -167,8 +171,9 @@ type Reply = oneshot::Sender<Result<(), ClientError>>;
 /// Do not keep a handle in an object. The driver ends with the last handle, and it has the
 /// objects, so it would never end.
 ///
-/// A driver has its objects to itself. A device with several servers has a driver for each, and
-/// objects that they share have to lock what they share, for a short time.
+/// A driver has its objects to itself. A device with several servers has an
+/// [`Endpoint`](crate::Endpoint), or a driver for each. Then objects that they share have to lock
+/// what they share, for a short time.
 ///
 /// The methods with an answer from the driver wait until it runs: [`change`](Self::change),
 /// [`with_objects`](Self::with_objects), [`send_values`](Self::send_values),

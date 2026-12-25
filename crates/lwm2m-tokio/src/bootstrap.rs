@@ -2,7 +2,7 @@ use std::{fmt, future::ready, io, sync::Arc, time::Duration};
 
 use lwm2m_client::{
     Objects,
-    bootstrap::{Changes, Config, Event, Failure, ServerAccount},
+    bootstrap::{Changes, Config, Event, Failure, ServerAccount, StoredError},
     objects::Device,
 };
 use lwm2m_core::{bootstrap::BootstrapRequest, registration::ParameterError};
@@ -67,7 +67,7 @@ impl fmt::Display for BootstrapError {
 impl std::error::Error for BootstrapError {}
 
 /// Has a bootstrap server configure a device: see [`lwm2m_client::bootstrap`], which says when a
-/// device does that.
+/// device does that. [`Endpoint`](crate::Endpoint) does it at the right time by itself.
 ///
 /// ```no_run
 /// use lwm2m_client::{
@@ -180,8 +180,8 @@ impl<C: Connector> Bootstrap<C> {
     /// `store` gets the objects as they were, what changes, and for how long the account of the
     /// bootstrap server may be kept ([`Bootstrapped::account_timeout`]). To store the objects whole,
     /// [apply](Changes::apply) the changes to a copy. The future it returns cannot borrow them, so
-    /// that all of this can be spawned: take what it needs before. It may be dropped half-way, so have it store
-    /// all or nothing. The bootstrap server asks again meanwhile, after pauses that double: when it
+    /// that all of this can be spawned: take what it needs before. It may be dropped half-way, so
+    /// have it store all or nothing. The bootstrap server asks again meanwhile, after pauses that double: when it
     /// takes more than 2 seconds and the answer is then lost, the server may take the bootstrap as
     /// failed.
     ///
@@ -234,7 +234,11 @@ impl<C: Connector> Bootstrap<C> {
                             machine.not_stored(clock.now());
                             continue;
                         }
-                        machine.stored(&changes, objects);
+                        let stored = machine.stored(&changes, objects, clock.now());
+                        // Without a `store` the objects have it already, and nothing is waited for.
+                        if let Err(StoredError::NotTaken(_)) = stored {
+                            continue;
+                        }
                         return Ok(Bootstrapped {
                             changes,
                             servers,
