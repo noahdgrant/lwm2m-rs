@@ -1,0 +1,875 @@
+//! A device with several servers and a bootstrap server, that take it, refuse it, say nothing or hang
+//! up, and ask it anything. What it is configured with is random too.
+//!
+//! It checks that the device never goes round without a pause. The limits are counted here once
+//! more, from what the endpoint says and sends.
+
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+    time::Duration,
+};
+
+use lwm2m_client::{
+    Event as ClientEvent,
+    bootstrap::{self, Inconsistency},
+    endpoint::{Config, Endpoint, Event, Peer, Transmit},
+    objects::{Credentials, Device, Security, SecurityAccount, Server, ServerInstance},
+};
+use lwm2m_core::{
+    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
+    data::{DataFormat, Node, Value},
+    path::Path,
+    random::Random,
+    registration::Register,
+};
+
+use crate::{
+    Target,
+    case::{Case, memory},
+    data::hex,
+    link::{self, Link, Quality, any_request, params, set, transfers_limit},
+    rng::Rng,
+};
+
+pub const TARGET: Target = Target {
+    name: "endpoint",
+    run,
+    cases: 6000,
+    reaches: &[
+        "registered",
+        "refused or failed",
+        "gave up on a server",
+        "began again after a day",
+        "disabled",
+        "bootstraps by itself",
+        "bootstraps after it waited",
+        "bootstraps after a registration that lasted",
+        "bootstraps triggered",
+        "bootstraps for the application",
+        "bootstraps finished",
+        "bootstraps failed",
+        "too many servers",
+        "deregistered",
+        "slept",
+        "nothing more to do",
+        "timeouts",
+    ],
+};
+
+const SECOND: Duration = Duration::from_secs(1);
+const MINUTE: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(3600);
+const DAY: Duration = Duration::from_secs(86_400);
+
+/// More than there is ever to do at one time, for all servers.
+const PATIENCE: usize = 2000;
+
+/// What a server does with a request of the device.
+#[derive(Clone, Copy, Debug)]
+enum Answers {
+    Accept,
+    Refuse(ResponseType),
+    Nothing,
+    HangUp,
+}
+
+/// All clients of an endpoint draw from the same source.
+#[derive(Clone)]
+struct Shared(Rc<RefCell<Rng>>);
+
+impl Random for Shared {
+    fn fill(&mut self, bytes: &mut [u8]) {
+        self.0.borrow_mut().fill(bytes);
+    }
+}
+
+struct End {
+    endpoint: Endpoint<Shared>,
+    objects: (Security, Server, Device),
+}
+
+/// Bootstraps of one kind, and how long the next has to wait.
+struct Waits {
+    /// How long after the first, and at most.
+    first: Duration,
+    longest: Duration,
+    /// How many have ended since a registration lasted, and when the last one did.
+    ended: u32,
+    last: Duration,
+}
+
+impl Waits {
+    fn new(first: Duration, longest: Duration) -> Self {
+        Self {
+            first,
+            longest,
+            ended: 0,
+            last: Duration::ZERO,
+        }
+    }
+
+    fn end(&mut self, now: Duration) {
+        self.ended += 1;
+        self.last = now;
+    }
+
+    fn until(&self) -> Duration {
+        match self.ended {
+            0 => Duration::ZERO,
+            ended => self.last + self.longest.min(self.first * (1 << (ended - 1).min(20))),
+        }
+    }
+}
+
+/// Who wanted a bootstrap.
+#[derive(Clone, Copy, PartialEq)]
+enum Cause {
+    Device,
+    Server,
+    Application,
+}
+
+struct Sim {
+    device: End,
+    config: Config,
+    link: Link,
+    now: Duration,
+    /// Each that there was. Its place says where a datagram goes: twice that to the device, and
+    /// one more to the server.
+    peers: Vec<Peer>,
+    connected: BTreeSet<Peer>,
+    /// By short server ID, and 0 for the bootstrap server.
+    answers: BTreeMap<u16, Answers>,
+    next_id: u16,
+    /// Before when there may be no Register, after one that failed, and whether that was the last.
+    not_before: BTreeMap<Peer, (Duration, bool)>,
+    /// Since when each server has kept a registration that it accepted after the last bootstrap.
+    accepted: BTreeMap<u16, Duration>,
+    own: Waits,
+    triggers: Waits,
+    /// Whether the last registration that lasted has had the limits start over.
+    is_proven: bool,
+    /// The bootstrap that is under way.
+    bootstrap: Option<Cause>,
+    is_triggered: bool,
+    is_asked: bool,
+    /// Whether the account of the bootstrap server has been changed to one that has it wait, so
+    /// that when a bootstrap begins does not show.
+    is_blind: bool,
+    /// Whether the application has ended all registrations.
+    is_stopped: bool,
+    /// Whether the bootstrap server gives the device what works.
+    is_sensible: bool,
+    limit: usize,
+    started: usize,
+}
+
+/// The resources of the Server object that say when to register.
+fn settings(rng: &mut Rng, instance: &mut ServerInstance) {
+    let number = |rng: &mut Rng, of: &[u32]| rng.maybe(50, |rng| rng.pick(of));
+    instance.registration_order = number(rng, &[0, 1, 2]).map(u64::from);
+    instance.registration_delay = number(rng, &[0, 5, 3600]);
+    instance.block_on_failure = rng.maybe(30, |rng| rng.percent(70));
+    instance.bootstrap_on_failure = rng.maybe(50, |rng| rng.percent(30));
+    instance.retry_count = number(rng, &[0, 1, 1, 2, 6]);
+    instance.retry_timer = number(rng, &[0, 1, 60, 3600]);
+    instance.sequence_delay = number(rng, &[0, 60, 86_400, 100_000, u32::MAX]);
+    instance.sequence_count = number(rng, &[0, 1, 2, u32::MAX]);
+    instance.disable_timeout = number(rng, &[0, 10, 4000]);
+}
+
+fn uri(id: u16) -> String {
+    format!("coap://server-{id}.example.com")
+}
+
+fn security_nodes(instance: u16, id: u16) -> Vec<Node> {
+    let of = |resource, value| Node::new(Path::Resource(0, instance, resource), value);
+    vec![
+        of(0, Value::String(uri(id))),
+        of(1, false.into()),
+        of(2, 3.into()),
+        of(3, Value::Opaque(Vec::new())),
+        of(4, Value::Opaque(Vec::new())),
+        of(5, Value::Opaque(Vec::new())),
+        of(10, u32::from(id).into()),
+    ]
+}
+
+fn server_nodes(rng: &mut Rng, instance: u16, id: u16) -> Vec<Node> {
+    let mut account = ServerInstance::new(id, 600);
+    settings(rng, &mut account);
+    let numbers = [
+        (0, Some(u64::from(id))),
+        (1, Some(rng.pick(&[30, 600, 86_400]))),
+        (5, account.disable_timeout.map(u64::from)),
+        (13, account.registration_order),
+        (14, account.registration_delay.map(u64::from)),
+        (17, account.retry_count.map(u64::from)),
+        (18, account.retry_timer.map(u64::from)),
+        (19, account.sequence_delay.map(u64::from)),
+        (20, account.sequence_count.map(u64::from)),
+    ];
+    let flags = [
+        (6, Some(true)),
+        (15, account.block_on_failure),
+        (16, account.bootstrap_on_failure),
+    ];
+    let of = |resource, value| Node::new(Path::Resource(1, instance, resource), value);
+    let numbers = numbers.into_iter();
+    let mut nodes: Vec<_> = numbers
+        .filter_map(|(resource, number)| Some(of(resource, Value::Unsigned(number?))))
+        .collect();
+    let flags = flags.into_iter();
+    nodes.extend(flags.filter_map(|(resource, flag)| Some(of(resource, flag?.into()))));
+    nodes.push(of(7, "U".into()));
+    nodes
+}
+
+type Asked = (RequestType, Path, Vec<Node>);
+
+/// Writes the account of a server, as the instance with its ID in both objects.
+fn account(rng: &mut Rng, id: u16) -> [Asked; 2] {
+    let server = server_nodes(rng, id, id);
+    [
+        (
+            RequestType::Put,
+            Path::Instance(0, id),
+            security_nodes(id, id),
+        ),
+        (RequestType::Put, Path::Instance(1, id), server),
+    ]
+}
+
+/// What the bootstrap server asks for: often an account that is there already, once more.
+fn configuration(rng: &mut Rng) -> Vec<Asked> {
+    let mut asked = Vec::new();
+    if rng.percent(40) {
+        let path = rng.pick(&[Path::Root, Path::Object(0), Path::Instance(0, 1)]);
+        asked.push((RequestType::Delete, path, Vec::new()));
+    }
+    for _ in 0..rng.pick(&[0, 1, 1, 2, 3]) {
+        let id = 1 + rng.below(4) as u16;
+        asked.extend(account(rng, id));
+    }
+    if rng.percent(30) {
+        // One value of an account that may be there.
+        let id = 1 + rng.below(4) as u16;
+        let resource = rng.pick(&[1, 14, 17, 18, 19, 20]);
+        let path = Path::Resource(1, id, resource);
+        let value = Value::Unsigned(rng.pick(&[0, 1, 5, 60, 86_400]));
+        asked.push((RequestType::Put, path, vec![Node::new(path, value)]));
+    }
+    asked
+}
+
+fn answers(rng: &mut Rng) -> Answers {
+    match rng.below(12) {
+        0..6 => Answers::Accept,
+        6..10 => Answers::Refuse(rng.pick(&[
+            ResponseType::BadRequest,
+            ResponseType::Forbidden,
+            ResponseType::TooManyRequests,
+            ResponseType::ServiceUnavailable,
+            ResponseType::ServiceUnavailable,
+        ])),
+        10 => Answers::Nothing,
+        _ => Answers::HangUp,
+    }
+}
+
+fn run(case: &mut Case) {
+    let started = memory();
+    let rng = &mut case.rng;
+    let mut config = Config::default();
+    config.client.transfers = params(rng);
+    config.client.retry.count = rng.below(4) as u32;
+    config.client.retry.timer = rng.pick(&[Duration::ZERO, MINUTE]);
+    config.client.retry.sequence_count = rng.below(3) as u32;
+    config.client.retry.sequence_delay = rng.pick(&[Duration::ZERO, HOUR, DAY]);
+    config.bootstrap.transfers = params(rng);
+    config.bootstrap.retry.count = rng.below(3) as u32;
+    config.bootstrap.retry.timer = rng.pick(&[Duration::ZERO, MINUTE]);
+    config.bootstrap.max_configuration_size = 4000;
+    config.bootstrap.max_values = 200;
+    config.bootstrap.max_servers = rng.pick(&[1, 2, usize::MAX]);
+    config.preferred_format = rng.pick(&[None, Some(DataFormat::SenmlCbor)]);
+    config.bootstrap_pause = rng.pick(&[Duration::ZERO, MINUTE, 15 * MINUTE]);
+    config.last_resort = rng.pick(&[None, Some(Duration::ZERO), Some(DAY), Some(2 * DAY)]);
+    let mut parameters = Register::new("device", 300);
+    parameters.queue_mode = rng.percent(40);
+
+    let mut objects = (Security::default(), Server::default(), Device::default());
+    objects.1.can_bootstrap = rng.percent(70);
+    if rng.percent(85) {
+        let account = SecurityAccount::bootstrap(uri(0), Credentials::None);
+        objects.0.accounts.insert(0, account);
+    }
+    for id in 1..=rng.pick(&[0, 1, 1, 2, 3]) {
+        let account = SecurityAccount::server(id, uri(id), Credentials::None);
+        objects.0.accounts.insert(id, account);
+        let mut instance = ServerInstance::new(id, rng.pick(&[30, 600, 86_400]));
+        settings(rng, &mut instance);
+        objects.1.accounts.insert(id, instance);
+    }
+    let random = Shared(Rc::new(RefCell::new(Rng::new(rng.next()))));
+    let endpoint = Endpoint::new(parameters, config.clone(), random).expect("valid parameters");
+    let quality = rng.pick(&[
+        Quality::Good,
+        Quality::Good,
+        Quality::Poor,
+        Quality::Hostile,
+    ]);
+    case.note(|| format!("{quality:?} {config:?} {objects:?}"));
+    let transfers =
+        transfers_limit(&config.client.transfers).max(transfers_limit(&config.bootstrap.transfers));
+    let mut sim = Sim {
+        device: End { endpoint, objects },
+        link: Link::new(quality),
+        now: link::start(&mut case.rng),
+        peers: Vec::new(),
+        connected: BTreeSet::new(),
+        answers: (0..5).map(|id| (id, answers(&mut case.rng))).collect(),
+        next_id: 0,
+        not_before: BTreeMap::new(),
+        accepted: BTreeMap::new(),
+        own: Waits::new(config.bootstrap_pause.max(SECOND), DAY),
+        triggers: Waits::new(MINUTE, HOUR),
+        is_proven: false,
+        bootstrap: None,
+        is_triggered: false,
+        is_asked: false,
+        is_blind: false,
+        is_stopped: false,
+        is_sensible: false,
+        // Those that it registers with, as many that it leaves, and the bootstrap server. Each
+        // client also has room for what it does not hold any more.
+        limit: 9 * (transfers + 16 * 1024) + 256 * 1024,
+        started,
+        config,
+    };
+    sim.ask(case, |sim| {
+        // Without any account it is an error.
+        (sim.device.endpoint)
+            .start(&mut sim.device.objects, sim.now)
+            .is_ok()
+    });
+    for _ in 0..case.rng.pick(&[50, 200, 400]) {
+        sim.step(case);
+    }
+    sim.finish(case);
+}
+
+impl Sim {
+    fn step(&mut self, case: &mut Case) {
+        let rng = &mut case.rng;
+        match rng.below(40) {
+            0 if rng.percent(30) => self.start(case),
+            1 if rng.percent(50) => self.ask(case, |sim| {
+                (sim.device.endpoint)
+                    .bootstrap(&mut sim.device.objects, sim.now)
+                    .is_ok()
+            }),
+            2 if rng.percent(15) => {
+                self.leave();
+                let End { endpoint, objects } = &mut self.device;
+                endpoint.deregister(objects, self.now);
+                self.is_stopped = true;
+            }
+            3 if !self.connected.is_empty() => {
+                let peers: Vec<_> = self.connected.iter().copied().collect();
+                let peer = rng.pick(&peers);
+                let End { endpoint, objects } = &mut self.device;
+                if rng.percent(50) {
+                    self.connected.remove(&peer);
+                    endpoint.disconnected(peer, objects, self.now);
+                } else {
+                    endpoint.connected(peer, objects, self.now);
+                }
+            }
+            4 => {
+                let End { endpoint, objects } = &mut self.device;
+                endpoint.update(objects, self.now);
+            }
+            5..8 => {
+                let id = rng.below(5) as u16;
+                self.answers.insert(id, answers(rng));
+            }
+            8..12 => self.request(case),
+            12..26 => {
+                // Mostly what is on its way arrives first.
+                if rng.percent(80) {
+                    self.deliver_all(case);
+                }
+                let rng = &mut case.rng;
+                let due = self.device.endpoint.poll_timeout();
+                self.now = match rng.below(10) {
+                    0 => link::pass(rng, self.now, due),
+                    1 => self.now + HOUR,
+                    _ => due.map_or(self.now, |due| due.max(self.now)),
+                };
+            }
+            _ => {
+                self.deliver(case);
+            }
+        }
+        self.settle(case);
+    }
+
+    /// Has the application do something that may bootstrap.
+    fn ask(&mut self, case: &mut Case, act: impl FnOnce(&mut Self) -> bool) {
+        self.prove();
+        self.is_asked = self.bootstrap.is_none();
+        self.is_stopped &= !act(self);
+        self.settle(case);
+        self.is_asked = false;
+    }
+
+    fn start(&mut self, case: &mut Case) {
+        self.leave();
+        self.ask(case, |sim| {
+            (sim.device.endpoint)
+                .start(&mut sim.device.objects, sim.now)
+                .is_ok()
+        });
+    }
+
+    /// Takes note that the endpoint is about to forget what is under way.
+    fn leave(&mut self) {
+        self.prove();
+        if self.bootstrap.is_some() {
+            self.bootstrap_ended();
+        }
+        self.is_triggered = false;
+        self.accepted.clear();
+    }
+
+    /// Has the limits start over if a registration has lasted.
+    fn prove(&mut self) {
+        let now = self.now;
+        if self.accepted.values().any(|at| *at + HOUR <= now) {
+            self.is_proven = self.own.ended > 0;
+            self.own.ended = 0;
+            self.triggers.ended = 0;
+        }
+    }
+
+    fn bootstrap_ended(&mut self) {
+        self.own.end(self.now);
+        if self.bootstrap.take() == Some(Cause::Server) {
+            self.triggers.end(self.now);
+        }
+        self.accepted.clear();
+        self.is_proven = false;
+    }
+
+    /// A server asks something, also one that is not registered with.
+    fn request(&mut self, case: &mut Case) {
+        let rng = &mut case.rng;
+        if self.peers.is_empty() {
+            return;
+        }
+        let connected: Vec<_> = (0..self.peers.len())
+            .filter(|index| self.connected.contains(&self.peers[*index]))
+            .collect();
+        let index = match connected.is_empty() {
+            true => rng.below(self.peers.len()),
+            false => rng.pick(&connected),
+        };
+        let id = 1 + rng.below(4) as u16;
+        let own = self.peers[index].short_server_id().unwrap_or(id);
+        let id = rng.pick(&[own, own, id]);
+        let mut request = match rng.below(10) {
+            0..4 => rng.request(RequestType::Post, Path::Resource(1, id, 9)),
+            4 => rng.request(RequestType::Post, Path::Resource(1, id, 4)),
+            5 => rng.request(RequestType::Post, Path::Resource(1, id, 8)),
+            6 => {
+                let path = Path::Resource(1, id, 1);
+                let value = Node::new(path, Value::Unsigned(rng.pick(&[1, 60, 600])));
+                return self.write(case, index, RequestType::Put, path, &[value]);
+            }
+            _ => any_request(rng),
+        };
+        self.send(case, index, &mut request);
+    }
+
+    fn write(
+        &mut self,
+        case: &mut Case,
+        index: usize,
+        method: RequestType,
+        path: Path,
+        nodes: &[Node],
+    ) {
+        let mut request = case.rng.request(method, path);
+        if !nodes.is_empty() {
+            let format = DataFormat::SenmlCbor;
+            request.payload = format.encode(path, None, nodes).expect("a payload");
+            let number = format.content_format();
+            set(&mut request, CoapOption::ContentFormat, number);
+        }
+        self.send(case, index, &mut request);
+    }
+
+    /// Sends a request of a server.
+    fn send(&mut self, case: &mut Case, index: usize, request: &mut Packet) {
+        self.next_id = self.next_id.wrapping_add(1);
+        request.header.message_id = self.next_id;
+        request.header.set_type(MessageType::Confirmable);
+        request.set_token(self.next_id.to_be_bytes().to_vec());
+        if let Ok(datagram) = request.to_bytes() {
+            self.link.send(&mut case.rng, 2 * index, datagram);
+        }
+    }
+
+    fn deliver(&mut self, case: &mut Case) -> bool {
+        let Some((to, datagram)) = self.link.arrive(&mut case.rng) else {
+            return false;
+        };
+        let peer = self.peers[to / 2];
+        case.note(|| format!("{peer:?} {} {} at {:?}", to % 2, hex(&datagram), self.now));
+        // What was sent over a connection is lost with it.
+        if self.connected.contains(&peer) {
+            if to % 2 == 0 {
+                let End { endpoint, objects } = &mut self.device;
+                endpoint.receive(peer, &datagram, objects, self.now);
+            } else if let Ok(packet) = Packet::from_bytes(&datagram) {
+                self.serve(case, to / 2, &packet);
+            }
+        }
+        true
+    }
+
+    fn deliver_all(&mut self, case: &mut Case) {
+        for _ in 0..PATIENCE {
+            if !self.deliver(case) {
+                break;
+            }
+            self.settle(case);
+        }
+    }
+
+    /// Does what a server does with a message of the device.
+    fn serve(&mut self, case: &mut Case, index: usize, packet: &Packet) {
+        let MessageClass::Request(method) = packet.header.code else {
+            return;
+        };
+        let peer = self.peers[index];
+        let answers = self.answers[&peer.short_server_id().unwrap_or(0)];
+        let path = packet.get_option(CoapOption::UriPath);
+        let is_register = path.is_some_and(|path| path.len() == 1);
+        let code = match answers {
+            Answers::Refuse(code) => code,
+            Answers::Nothing => return,
+            Answers::HangUp => {
+                self.connected.remove(&peer);
+                let End { endpoint, objects } = &mut self.device;
+                return endpoint.disconnected(peer, objects, self.now);
+            }
+            Answers::Accept => match method {
+                RequestType::Delete => ResponseType::Deleted,
+                RequestType::Post if is_register && peer.short_server_id().is_some() => {
+                    ResponseType::Created
+                }
+                _ => ResponseType::Changed,
+            },
+        };
+        let mut answer = Packet::new();
+        answer.header.set_type(MessageType::Acknowledgement);
+        answer.header.message_id = packet.header.message_id;
+        answer.header.code = MessageClass::Response(code);
+        answer.set_token(packet.get_token().to_vec());
+        if code == ResponseType::Created {
+            answer.add_option(CoapOption::LocationPath, "rd".into());
+            answer.add_option(CoapOption::LocationPath, "1".into());
+        }
+        let datagram = answer.to_bytes().expect("a small message");
+        self.link.send(&mut case.rng, 2 * index, datagram);
+        if peer.short_server_id().is_none() && code == ResponseType::Changed {
+            let asked = match self.is_sensible {
+                true => {
+                    let mut asked = vec![(RequestType::Delete, Path::Root, Vec::new())];
+                    asked.extend(account(&mut case.rng, 1));
+                    asked
+                }
+                false => configuration(&mut case.rng),
+            };
+            for (method, path, nodes) in asked {
+                self.write(case, index, method, path, &nodes);
+            }
+            if self.is_sensible || case.rng.percent(90) {
+                self.finish_bootstrap(case, index);
+            }
+        }
+    }
+
+    fn finish_bootstrap(&mut self, case: &mut Case, index: usize) {
+        let mut finish = case.rng.request(RequestType::Post, Path::Root);
+        finish.add_option(CoapOption::UriPath, "bs".into());
+        self.send(case, index, &mut finish);
+    }
+
+    /// Lets the device do all there is to do now.
+    fn settle(&mut self, case: &mut Case) {
+        self.prove();
+        for _ in 0..PATIENCE {
+            let End { endpoint, objects } = &mut self.device;
+            if endpoint.poll_timeout().is_some_and(|due| due <= self.now) {
+                case.count("timeouts");
+                endpoint.handle_timeout(objects, self.now);
+                // Another may be due at once, but not for ever.
+            }
+            let mut is_done = true;
+            while let Some(event) = self.device.endpoint.poll_event() {
+                is_done = false;
+                self.event(case, event);
+            }
+            if let Some(transmit) = self.device.endpoint.poll_transmit(self.now) {
+                is_done = false;
+                self.transmit(case, transmit);
+            }
+            let due = self.device.endpoint.poll_timeout();
+            if is_done && due.is_none_or(|due| due > self.now) {
+                return self.check(case, due);
+            }
+        }
+        panic!("it goes round without a pause");
+    }
+
+    /// What is to be so whenever the device is done.
+    fn check(&mut self, case: &mut Case, due: Option<Duration>) {
+        let endpoint = &self.device.endpoint;
+        if let Some(sleep) = endpoint.may_sleep() {
+            case.count("slept");
+            assert_eq!(sleep.until, due, "it does not wake for what is due");
+        }
+        let ids = endpoint.servers().map(|server| server.short_server_id);
+        let ids: Vec<_> = ids.collect();
+        let is_registered = |id: &u16| {
+            let client = endpoint.client(*id).expect("the client of a server");
+            client.is_registered()
+        };
+        if due.is_none() && endpoint.is_active() {
+            case.count("nothing more to do");
+            assert!(!ids.is_empty(), "it does not bootstrap");
+            assert!(
+                ids.iter().any(is_registered) || self.config.last_resort.is_none(),
+                "it is lost, and nothing says so"
+            );
+        }
+        let held = memory().saturating_sub(self.started);
+        case.check_memory("memory", held, self.limit);
+    }
+
+    fn event(&mut self, case: &mut Case, event: Event) {
+        case.note(|| format!("{event:?} at {:?}", self.now));
+        match event {
+            Event::Server {
+                short_server_id,
+                event,
+                ..
+            } => self.client_event(case, short_server_id, &event),
+            Event::Bootstrap(event) => match event {
+                bootstrap::Event::Finished { servers, .. } => {
+                    case.count("bootstraps finished");
+                    assert!(servers.len() <= self.config.bootstrap.max_servers);
+                    let accounts = &self.device.objects.0.accounts;
+                    let mut accounts = accounts.values().filter(|account| account.is_bootstrap);
+                    self.is_blind |= accounts.any(|account| account.hold_off.is_some());
+                    self.bootstrap_ended();
+                }
+                bootstrap::Event::Failed { retry_at: None, .. } => {
+                    case.count("bootstraps failed");
+                    self.bootstrap_ended();
+                }
+                bootstrap::Event::Inconsistent(Inconsistency::TooManyServers) => {
+                    case.count("too many servers");
+                }
+                _ => {}
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn client_event(&mut self, case: &mut Case, id: u16, event: &ClientEvent) {
+        let mut peers = self.peers.iter().rev();
+        let peer = peers.find(|peer| peer.short_server_id() == Some(id));
+        match event {
+            ClientEvent::Registered => {
+                case.count("registered");
+                self.accepted.entry(id).or_insert(self.now);
+                if let Some(peer) = peer {
+                    self.not_before.remove(peer);
+                }
+            }
+            ClientEvent::RegisterFailed { retry_at, .. } => {
+                case.count("refused or failed");
+                self.accepted.remove(&id);
+                let least = self.pause(id, retry_at.is_none());
+                if let Some(at) = retry_at {
+                    assert!(*at >= self.now + least, "it tries again too soon");
+                } else {
+                    case.count("gave up on a server");
+                }
+                if let Some(peer) = peer {
+                    let until = retry_at.unwrap_or(self.now + least);
+                    self.not_before.insert(*peer, (until, retry_at.is_none()));
+                }
+            }
+            ClientEvent::RegistrationLost(_) => drop(self.accepted.remove(&id)),
+            ClientEvent::Disabled { .. } => {
+                case.count("disabled");
+                self.accepted.remove(&id);
+            }
+            ClientEvent::Executed(Path::Resource(1, _, 9)) => {
+                self.is_triggered |= self.bootstrap.is_none();
+            }
+            ClientEvent::Deregistered => case.count("deregistered"),
+            _ => {}
+        }
+    }
+
+    /// The least there has to be between an attempt with this server and the next.
+    fn pause(&self, id: u16, is_last: bool) -> Duration {
+        let mut accounts = self.device.objects.1.accounts.values();
+        let account = accounts.find(|account| account.short_server_id == id);
+        let retry = &self.config.client.retry;
+        let seconds = |seconds: u32| Duration::from_secs(seconds.into());
+        let timer = account.and_then(|account| account.retry_timer);
+        let timer = timer.map_or(retry.timer, seconds);
+        let delay = account.and_then(|account| account.sequence_delay);
+        if is_last {
+            // With none it is never. The greatest value says only that there is no other sequence.
+            let delay = delay.filter(|delay| *delay != u32::MAX);
+            let resort = (self.config.last_resort).map_or(1000 * DAY, |resort| resort.max(DAY));
+            return delay.map_or(resort, |delay| seconds(delay).max(resort));
+        }
+        let delay = delay.map_or(retry.sequence_delay, seconds);
+        timer.min(delay).max(SECOND)
+    }
+
+    fn transmit(&mut self, case: &mut Case, transmit: Transmit) {
+        let (peer, datagram) = match transmit {
+            Transmit::Close(peer) => {
+                self.connected.remove(&peer);
+                return;
+            }
+            Transmit::Datagram(peer, datagram) => (peer, datagram),
+        };
+        let index = self.peers.iter().position(|known| *known == peer);
+        let index = index.unwrap_or_else(|| {
+            self.peers.push(peer);
+            if peer.short_server_id().is_none() {
+                self.bootstrap_began(case);
+            }
+            self.peers.len() - 1
+        });
+        self.check_register(case, peer, &datagram);
+        if self.connected.contains(&peer) {
+            return self.link.send(&mut case.rng, 2 * index + 1, datagram);
+        }
+        let End { endpoint, objects } = &mut self.device;
+        if let Some(instance) = endpoint.security_instance(peer) {
+            let account = &objects.0.accounts[&instance];
+            assert_eq!(account.short_server_id, peer.short_server_id());
+            if case.rng.percent(95) {
+                self.connected.insert(peer);
+                endpoint.connected(peer, objects, self.now);
+            } else {
+                endpoint.disconnected(peer, objects, self.now);
+            }
+        }
+    }
+
+    /// Never two attempts to a server closer than its pause.
+    fn check_register(&mut self, case: &mut Case, peer: Peer, datagram: &[u8]) {
+        let packet = Packet::from_bytes(datagram).expect("a message");
+        let path = packet.get_option(CoapOption::UriPath);
+        let is_register = packet.header.code == MessageClass::Request(RequestType::Post)
+            && path.is_some_and(|path| path.len() == 1)
+            && peer.short_server_id().is_some();
+        if is_register && let Some((until, was_last)) = self.not_before.remove(&peer) {
+            assert!(
+                self.now >= until,
+                "it registers at {:?} and not {until:?}",
+                self.now
+            );
+            if was_last {
+                case.count("began again after a day");
+            }
+        }
+    }
+
+    /// Never two bootstraps closer than the limit.
+    fn bootstrap_began(&mut self, case: &mut Case) {
+        let (own, triggered) = (self.own.until(), self.triggers.until());
+        let cause = if self.is_asked {
+            Cause::Application
+        } else if self.is_triggered {
+            Cause::Server
+        } else {
+            Cause::Device
+        };
+        let from = match cause {
+            Cause::Application => Duration::ZERO,
+            // It may also be the device's own turn.
+            Cause::Server => own.min(triggered),
+            Cause::Device => own,
+        };
+        assert!(
+            self.is_blind || self.now >= from,
+            "it bootstraps at {:?} and not {from:?}",
+            self.now
+        );
+        case.count(match cause {
+            Cause::Application => "bootstraps for the application",
+            Cause::Server => "bootstraps triggered",
+            Cause::Device => "bootstraps by itself",
+        });
+        if cause == Cause::Device && self.own.ended > 0 {
+            case.count("bootstraps after it waited");
+        }
+        if cause == Cause::Device && self.is_proven {
+            case.count("bootstraps after a registration that lasted");
+        }
+        self.bootstrap = Some(cause);
+        self.is_triggered = false;
+        self.is_asked = false;
+    }
+
+    /// Whatever came before, once all servers accept the device it registers with one by itself.
+    fn finish(&mut self, case: &mut Case) {
+        case.note(|| "all works from now on".to_owned());
+        self.link.heal();
+        self.is_sensible = true;
+        for answers in self.answers.values_mut() {
+            *answers = Answers::Accept;
+        }
+        // An application that wants no last resort has to do this. And without an account of
+        // any server there is nothing it could do.
+        if self.is_stopped || !self.device.endpoint.is_active() || self.config.last_resort.is_none()
+        {
+            self.start(case);
+            if !self.device.endpoint.is_active() {
+                return case.count("without any account");
+            }
+        }
+        let end = self.now + 5 * DAY;
+        loop {
+            self.deliver_all(case);
+            let endpoint = &self.device.endpoint;
+            let is_registered = |id| {
+                let client = endpoint.client(id);
+                client.is_some_and(lwm2m_client::Client::is_registered)
+            };
+            if (0..5).any(is_registered) {
+                return;
+            }
+            let due = endpoint.poll_timeout().expect("it is lost for ever");
+            assert!(due <= end, "it takes until {due:?}");
+            self.now = due.max(self.now);
+            self.settle(case);
+        }
+    }
+}

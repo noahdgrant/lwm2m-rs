@@ -137,6 +137,16 @@ pub struct Config {
     /// What a session holds until it is done has the same limit, and a Bootstrap-Write past it is
     /// refused with 4.13.
     pub max_stored_size: usize,
+    /// How many servers the device can have accounts of. When there are more at the end, the
+    /// Bootstrap-Finish is refused with 4.06 ([`Inconsistency::TooManyServers`]), and the bootstrap
+    /// server can delete some. There is no limit by default but that of the objects: with
+    /// [`Security`](crate::objects::Security) that is 15.
+    ///
+    /// It is for a device that has few connections. An [`Endpoint`](crate::endpoint::Endpoint) has
+    /// one to each server and to the bootstrap server, and for up to
+    /// [`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait) after a bootstrap also
+    /// one to each that it deregisters from.
+    pub max_servers: usize,
 }
 
 impl Default for Config {
@@ -148,6 +158,7 @@ impl Default for Config {
             max_configuration_size: 64 * 1024,
             max_values: 10_000,
             max_stored_size: 1024 * 1024,
+            max_servers: usize::MAX,
         }
     }
 }
@@ -231,6 +242,8 @@ pub enum Failure {
 pub enum Inconsistency {
     /// There is no server to register with.
     NoServer,
+    /// There are more servers than [`Config::max_servers`].
+    TooManyServers,
     /// There are accounts of several bootstrap servers.
     BootstrapServers,
     /// This instance of the Security or the Server object has no Short Server ID, has one that
@@ -616,6 +629,7 @@ impl<R: Random> Bootstrap<R> {
                     size: self.config.max_configuration_size,
                     values: self.config.max_values,
                     stored: self.config.max_stored_size,
+                    servers: self.config.max_servers,
                 },
             );
             self.state = State::Configuring(session, self.unfinished_at(now));

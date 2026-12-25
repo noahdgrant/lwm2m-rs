@@ -49,6 +49,8 @@ impl StatusCode {
     pub const REQUEST_ENTITY_TOO_LARGE: Self = Self::new(4, 13);
     /// 4.15
     pub const UNSUPPORTED_CONTENT_FORMAT: Self = Self::new(4, 15);
+    /// 4.29 Too Many Requests (RFC 8516, section 3).
+    pub const TOO_MANY_REQUESTS: Self = Self::new(4, 29);
     /// 5.00
     pub const INTERNAL_SERVER_ERROR: Self = Self::new(5, 0);
     /// 5.03

@@ -32,6 +32,7 @@ pub(super) struct Limits {
     pub size: usize,
     pub values: usize,
     pub stored: usize,
+    pub servers: usize,
 }
 
 pub(super) struct Session {
@@ -50,6 +51,7 @@ pub(super) struct Session {
     /// How many values may still be written.
     values_left: usize,
     max_values: usize,
+    max_servers: usize,
     /// Whether the server wrote access rights that this device cannot take.
     lost_access_rights: bool,
 }
@@ -101,6 +103,7 @@ impl Session {
             max_stored: limits.stored,
             values_left: limits.values,
             max_values: limits.values,
+            max_servers: limits.servers,
             lost_access_rights: false,
         }
     }
@@ -507,6 +510,9 @@ impl Session {
         let servers = server_accounts(&mut view)?;
         if servers.is_empty() {
             return Err(Inconsistency::NoServer);
+        }
+        if servers.len() > self.max_servers {
+            return Err(Inconsistency::TooManyServers);
         }
         if self.lost_access_rights && servers.len() > 1 {
             return Err(Inconsistency::AccessControl);

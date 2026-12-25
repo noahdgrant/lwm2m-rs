@@ -1121,6 +1121,24 @@ fn only_the_server_and_the_access_control_objects_can_be_read() {
 }
 
 #[test]
+fn more_servers_than_the_device_can_have_are_refused() {
+    let config = Config {
+        max_servers: 2,
+        ..Config::default()
+    };
+    let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    let mut setup = Setup::with(config, account).accepted();
+    for id in 1..=3 {
+        setup.write_server(id, i64::from(id));
+    }
+    setup.refused_as(Inconsistency::TooManyServers);
+    assert_eq!(setup.security.accounts.len(), 1);
+    // The bootstrap server can take one back.
+    assert_eq!(setup.delete("/0/3"), ResponseType::Deleted);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+}
+
+#[test]
 fn a_configuration_that_is_not_consistent_can_be_corrected() {
     let mut setup = Setup::started();
     setup.refused_as(Inconsistency::NoServer);

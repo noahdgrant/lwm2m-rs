@@ -15,27 +15,40 @@
 //!   [`start`](Endpoint::start).
 //! - It bootstraps when a server has failed whose Bootstrap on Registration Failure (16) is not
 //!   false, and when all have, whatever that says. A server has failed when all attempts have
-//!   ([`Retry::sequence_count`]).
-//! - Such a server also makes it bootstrap at once when it refuses a Register with a code of class
-//!   4 (table E.2-2). But it does so only once until it accepts one: when the bootstrap did not help,
-//!   the attempts have to fail first.
+//!   ([`Retry::sequence_count`]). It is not tried again then.
+//! - Such a server also makes it bootstrap when it refuses a Register with a code of class 4 (table
+//!   E.2-2), and not only once all attempts have failed. 4.08 and 4.29 do not count, which say that
+//!   the server cannot do it now.
 //! - It bootstraps when a server executes Bootstrap-Request Trigger
 //!   ([`Server::can_bootstrap`](crate::objects::Server::can_bootstrap)).
 //!
 //! What the specification leaves open, it does so:
 //!
 //! - Of servers with the same order the one with the lower instance is first.
-//! - A server that has failed, and the bootstrap when there is no server, is tried again after
-//!   [`Config::start_over_after`]. So the device is never lost for good.
-//! - The other servers are not disturbed by a bootstrap. When it is done, the registrations with
-//!   servers whose accounts are the same stay. Where an account is gone the device deregisters, and
-//!   the server has no access to the objects any more. With all others it starts from the beginning.
-//!   An account whose instance of the Security object was written is not the same: the device
-//!   cannot tell whether the key is.
+//! - A bootstrap that it starts by itself waits for [`Config::bootstrap_pause`] after the last one
+//!   has ended, whoever started that and whether it succeeded or not. The wait doubles with each, up
+//!   to a day. It is gone once a server has accepted a registration after the last bootstrap, and
+//!   kept it for an hour. If there is no more reason to bootstrap by then, it does not. If the
+//!   bootstrap failed, the reason stays.
+//! - What a server triggers does not wait for that. It waits for a minute after the last bootstrap
+//!   that was triggered has ended, and that doubles up to an hour, and is gone, in the same way.
+//! - The attempts to register with a server are at least a second apart, also when the resources
+//!   (18 and 19) say 0.
+//! - When a bootstrap is done, all goes on as before with the servers whose accounts are the same:
+//!   a registration stays, and a server that is tried again, or has failed, keeps its place in its
+//!   attempts. Where an account is gone the device deregisters, and the server has no access to the
+//!   objects any more. With all others it starts from the beginning. An account whose instance of
+//!   the Security object was written is not the same: the device cannot tell whether the key is.
+//!   One whose instance of the Server object was written is so only while it is registered with, or
+//!   has disabled itself, and then the new values count from then on.
 //! - A bootstrap that fails changes nothing.
+//! - When all servers have failed, those that wait behind them aside, there may be nothing left that
+//!   can succeed. So the device is not lost for good, it all begins again after
+//!   [`Config::last_resort`].
 //!
 //! It takes the accounts from the objects when it starts and after each bootstrap. An application
-//! that changes them by itself has to call [`start`](Endpoint::start) again.
+//! that changes them by itself has to call [`start`](Endpoint::start) again. That, and
+//! [`bootstrap`](Endpoint::bootstrap), do not wait for anything.
 //!
 //! An application can do all this by itself in place of it, with a [`Client`] for each server and
 //! a [`Bootstrap`].
@@ -124,9 +137,23 @@ const SEQUENCE_COUNT: u16 = 20;
 /// the next time.
 const LINGER: Duration = Duration::from_secs(5);
 
-/// The least that [`Config::start_over_after`] is, so that attempts that fail at once do not take
-/// all of the processor.
+/// The least there is between two attempts, so that those that fail at once do not take all of the
+/// processor and the battery.
 const LEAST_PAUSE: Duration = Duration::from_secs(1);
+
+const HOUR: Duration = Duration::from_secs(60 * 60);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The most that a bootstrap waits which the device starts by itself.
+const LONGEST_PAUSE: Duration = DAY;
+
+/// How long the first bootstrap that a server triggers has the next wait, and the most that it does.
+const TRIGGER_PAUSE: Duration = Duration::from_secs(60);
+const LONGEST_TRIGGER_PAUSE: Duration = HOUR;
+
+/// For how long a server has to keep a registration until the device takes it that the
+/// configuration works. A server that accepts, and then drops the device, does not get there.
+const PROOF: Duration = HOUR;
 
 /// How an [`Endpoint`] behaves. The default has the values the specifications give, where they do:
 /// start from it, and set the fields that differ.
@@ -146,10 +173,23 @@ pub struct Config {
     /// The format the device prefers to be configured in
     /// ([`BootstrapRequest::preferred_format`]). The default is none.
     pub preferred_format: Option<DataFormat>,
-    /// How long after the last attempt to register with a server has failed it all begins again for
-    /// that server, unless a bootstrap changes that. The same goes for a bootstrap that has failed
-    /// when there is no server. The default is 15 minutes, and less than a second counts as one.
-    pub start_over_after: Duration,
+    /// How long after the first bootstrap the next one waits that the endpoint starts by itself. It
+    /// doubles with each, up to a day, as the [module](self) says. The default is 15 minutes, and
+    /// less than a second counts as one.
+    ///
+    /// Each bootstrap that succeeds has the application store the configuration, so this also
+    /// saves its flash.
+    pub bootstrap_pause: Duration,
+    /// How long after all servers have failed, and none is registered with, it all begins again.
+    /// The default is a day, and less counts as one. No server is tried sooner than its
+    /// Communication Sequence Delay Timer (19) says.
+    ///
+    /// Only this has a server tried again whose resources say to give up. That the bootstrap server
+    /// is still asked does not matter, as that may fail for ever.
+    ///
+    /// With `None` it does not. A device whose bootstrap server does not help is then lost until
+    /// the application calls [`Endpoint::start`].
+    pub last_resort: Option<Duration>,
 }
 
 impl Default for Config {
@@ -158,7 +198,8 @@ impl Default for Config {
             client: crate::Config::default(),
             bootstrap: bootstrap::Config::default(),
             preferred_format: None,
-            start_over_after: Duration::from_secs(15 * 60),
+            bootstrap_pause: Duration::from_secs(15 * 60),
+            last_resort: Some(DAY),
         }
     }
 }
@@ -222,6 +263,8 @@ struct Settings {
     block: bool,
     bootstrap: bool,
     retry: Retry,
+    /// The least there has to be between two sequences, if the server says so.
+    sequence_delay: Duration,
 }
 
 impl Settings {
@@ -241,18 +284,51 @@ impl Settings {
         retry.count = number(RETRY_COUNT).unwrap_or(retry.count);
         retry.timer = number(RETRY_TIMER).map_or(retry.timer, seconds);
         retry.sequence_count = number(SEQUENCE_COUNT).unwrap_or(retry.sequence_count);
-        match number(SEQUENCE_DELAY) {
+        let sequence_delay = match number(SEQUENCE_DELAY) {
             // There is to be no other sequence.
-            Some(u32::MAX) => retry.sequence_count = 1,
-            delay => retry.sequence_delay = delay.map_or(retry.sequence_delay, seconds),
-        }
+            Some(u32::MAX) => {
+                retry.sequence_count = 1;
+                Duration::ZERO
+            }
+            Some(delay) => {
+                retry.sequence_delay = seconds(delay);
+                retry.sequence_delay
+            }
+            None => Duration::ZERO,
+        };
         Self {
             order: view.of_server(instance, PRIORITY_ORDER),
             delay,
             block: view.is_true(instance, FAILURE_BLOCK).unwrap_or(false),
             bootstrap: view.is_true(instance, BOOTSTRAP_ON_FAILURE).unwrap_or(true),
-            retry,
+            retry: with_pauses(retry),
+            sequence_delay,
         }
+    }
+}
+
+/// Whatever else it says, there is a pause between two attempts.
+fn with_pauses(mut retry: Retry) -> Retry {
+    retry.timer = retry.timer.max(LEAST_PAUSE);
+    retry.sequence_delay = retry.sequence_delay.max(LEAST_PAUSE);
+    retry
+}
+
+/// How often there may be a bootstrap.
+#[derive(Clone, Copy, Default)]
+struct Limit {
+    /// From when on there may be one.
+    from: Duration,
+    /// How long the next one that ends has the one after it wait. Zero before the first.
+    pause: Duration,
+}
+
+impl Limit {
+    /// Takes note that one has ended.
+    fn ended(&mut self, now: Duration, first: Duration, longest: Duration) {
+        let pause = self.pause.min(longest).max(first);
+        self.from = now.saturating_add(pause);
+        self.pause = pause.saturating_mul(2);
     }
 }
 
@@ -267,7 +343,7 @@ enum Stage {
     Trying,
     /// The servers after it can go on. The client is registered, or tries again.
     Settled,
-    /// All attempts have failed. It begins again at this time.
+    /// All attempts have failed, the last one at this time.
     Failed(Duration),
 }
 
@@ -283,8 +359,10 @@ struct Server<R> {
     has_failed: bool,
     /// Whether it was registered with since the endpoint has the account.
     was_registered: bool,
-    /// Whether the endpoint has bootstrapped because the server refused, and it still does.
-    was_refused: bool,
+    /// Whether it has failed or refused, and there was no bootstrap since that could have helped.
+    needs_help: bool,
+    /// Since when it is registered with, if that was accepted after the last bootstrap.
+    accepted_at: Option<Duration>,
     connected: bool,
     /// Whether to close the connection once all is sent.
     close: bool,
@@ -292,6 +370,8 @@ struct Server<R> {
 
 struct Configuring<R> {
     peer: Peer,
+    /// Whether a server has asked for it.
+    is_triggered: bool,
     bootstrap: Bootstrap<R>,
     connected: bool,
     /// When to forget it, once it is done.
@@ -325,8 +405,14 @@ pub struct Endpoint<R> {
     /// Those that are only there to deregister. They have no access to the objects.
     leaving: Vec<Server<R>>,
     bootstrap: Option<Configuring<R>>,
-    /// When to bootstrap again, as there is no server.
-    bootstrap_at: Option<Duration>,
+    /// Of the bootstraps that the endpoint starts by itself.
+    bootstraps: Limit,
+    /// Of those that a server triggers.
+    triggers: Limit,
+    /// Whether a server has triggered one that has not begun.
+    is_triggered: bool,
+    /// Whether to bootstrap when there is no server.
+    is_started: bool,
     next_peer: u32,
     /// The connections to close now.
     closing: VecDeque<Peer>,
@@ -354,12 +440,16 @@ impl<R: Random + Clone> Endpoint<R> {
             servers: Vec::new(),
             leaving: Vec::new(),
             bootstrap: None,
-            bootstrap_at: None,
+            bootstraps: Limit::default(),
+            triggers: Limit::default(),
+            is_triggered: false,
+            is_started: false,
             next_peer: 0,
             closing: VecDeque::new(),
             events: VecDeque::new(),
         };
         endpoint.config.bootstrap.version = endpoint.parameters.version;
+        endpoint.config.bootstrap.retry = with_pauses(endpoint.config.bootstrap.retry);
         (endpoint.bootstrap_request()).write(&mut Packet::new(), endpoint.parameters.version)?;
         Ok(endpoint)
     }
@@ -370,9 +460,12 @@ impl<R: Random + Clone> Endpoint<R> {
     /// Whatever was under way ends. The servers are not told that a registration ends, as a new one
     /// takes its place: call [`deregister`](Self::deregister) before when that is not so.
     ///
+    /// The first bootstrap does not wait. Those after it do as if this had not been called.
+    ///
     /// It is an error when the device has no account of any server, nor of a bootstrap server.
     pub fn start(&mut self, objects: &mut dyn Objects, now: Duration) -> Result<(), NoAccount> {
-        self.end_bootstrap();
+        self.take_proof(now);
+        self.stop(now);
         for server in mem::take(&mut self.servers)
             .into_iter()
             .chain(mem::take(&mut self.leaving))
@@ -380,19 +473,22 @@ impl<R: Random + Clone> Endpoint<R> {
             self.discard(server);
         }
         for account in bootstrap::servers(objects) {
-            self.add(account, false, objects);
+            self.add(account, objects);
         }
         if self.servers.is_empty() {
-            self.start_bootstrap(objects, now)?;
+            self.start_bootstrap(false, objects, now)?;
         }
+        self.is_started = true;
         self.process(objects, now);
         Ok(())
     }
 
-    /// Bootstraps now, while the registrations stay as they are. Does nothing when a bootstrap is
-    /// under way, or waits to be tried again.
+    /// Bootstraps now, while the registrations stay as they are, however short ago the last one was.
+    /// Does nothing when a bootstrap is under way, or waits to be tried again.
     pub fn bootstrap(&mut self, objects: &mut dyn Objects, now: Duration) -> Result<(), NoAccount> {
-        self.start_bootstrap(objects, now)?;
+        self.take_proof(now);
+        self.start_bootstrap(false, objects, now)?;
+        self.is_started = true;
         self.process(objects, now);
         Ok(())
     }
@@ -402,7 +498,8 @@ impl<R: Random + Clone> Endpoint<R> {
     /// [`Event::DeregisterFailed`](crate::Event::DeregisterFailed) of each server that it has a
     /// registration with, and a connection to. [`is_active`](Self::is_active) says when all is done.
     pub fn deregister(&mut self, objects: &mut dyn Objects, now: Duration) {
-        self.end_bootstrap();
+        self.take_proof(now);
+        self.stop(now);
         for server in mem::take(&mut self.servers) {
             self.leave(server, now);
         }
@@ -411,10 +508,7 @@ impl<R: Random + Clone> Endpoint<R> {
 
     /// Whether it has a server to register or to deregister with, or to bootstrap from.
     pub fn is_active(&self) -> bool {
-        !self.servers.is_empty()
-            || !self.leaving.is_empty()
-            || self.bootstrap.is_some()
-            || self.bootstrap_at.is_some()
+        self.is_started || !self.leaving.is_empty() || self.bootstrap.is_some()
     }
 
     /// The servers that it registers with, in their order. Those without one are the first.
@@ -510,18 +604,16 @@ impl<R: Random + Clone> Endpoint<R> {
                 configuring.bootstrap.handle_timeout(objects, now);
             }
             if is_due(configuring.until) {
-                self.end_bootstrap();
+                self.end_bootstrap(now);
             }
-        }
-        if is_due(self.bootstrap_at) {
-            self.bootstrap_at = None;
-            // Without an account there is nothing left to do.
-            let _ = self.start_bootstrap(objects, now);
         }
         self.process(objects, now);
     }
 
     /// When to call [`handle_timeout`](Self::handle_timeout), if nothing happens before.
+    ///
+    /// While it is active, `None` says that all servers have failed or have registrations that do
+    /// not end, and that neither a bootstrap nor a [last resort](Config::last_resort) is to come.
     pub fn poll_timeout(&self) -> Option<Duration> {
         let clients = self.servers.iter().chain(&self.leaving);
         let bootstrap = self.bootstrap.iter();
@@ -659,15 +751,76 @@ impl<R: Random + Clone> Endpoint<R> {
     /// When there is something to do that is not a client's, nor the bootstrap's.
     fn own_timeout(&self) -> Option<Duration> {
         let stages = self.servers.iter().filter_map(|server| match server.stage {
-            Stage::Delayed(at) | Stage::Failed(at) => Some(at),
-            Stage::Waiting | Stage::Trying | Stage::Settled => None,
+            Stage::Delayed(at) => Some(at),
+            Stage::Waiting | Stage::Trying | Stage::Settled | Stage::Failed(_) => None,
         });
         let until = self.bootstrap.as_ref().and_then(|it| it.until);
-        stages.chain(self.bootstrap_at).chain(until).min()
+        (stages.chain(until))
+            .chain(self.bootstrap_at())
+            .chain(self.last_resort_at())
+            .min()
     }
 
-    fn start_over_at(&self, now: Duration) -> Duration {
-        now.saturating_add(self.config.start_over_after.max(LEAST_PAUSE))
+    fn is_bootstrapping(&self) -> bool {
+        let configuring = self.bootstrap.as_ref();
+        configuring.is_some_and(|configuring| configuring.until.is_none())
+    }
+
+    /// Whether there is a reason to bootstrap that no server has asked for.
+    fn needs_bootstrap(&self) -> bool {
+        if self.servers.is_empty() {
+            return self.is_started;
+        }
+        // A server that has failed may be on its next attempts by now, and those that wait do so
+        // for one that has failed.
+        let is_lost = |server: &Server<R>| server.has_failed || server.stage == Stage::Waiting;
+        let are_lost = self.servers.iter().all(is_lost);
+        (self.servers.iter())
+            .any(|server| server.needs_help && (are_lost || server.settings.bootstrap))
+    }
+
+    /// When to bootstrap, if there is a reason to.
+    fn bootstrap_at(&self) -> Option<Duration> {
+        if self.is_bootstrapping() {
+            return None;
+        }
+        let proof = self.servers.iter().filter_map(Server::proven_at).min();
+        let earliest = |limit: &Limit| proof.map_or(limit.from, |proof| proof.min(limit.from));
+        let own = (self.needs_bootstrap()).then(|| earliest(&self.bootstraps));
+        let triggered = self.is_triggered.then(|| earliest(&self.triggers));
+        own.into_iter().chain(triggered).min()
+    }
+
+    /// When to begin again, if all servers have failed.
+    fn last_resort_at(&self) -> Option<Duration> {
+        let pause = self.config.last_resort?.max(DAY);
+        if self.is_bootstrapping() {
+            return None;
+        }
+        let (mut last, mut earliest) = (Duration::ZERO, None);
+        for server in &self.servers {
+            match server.stage {
+                Stage::Failed(at) => {
+                    last = last.max(at);
+                    let again = at.saturating_add(server.settings.sequence_delay);
+                    earliest =
+                        Some(earliest.map_or(again, |earliest: Duration| earliest.min(again)));
+                }
+                // For one that has failed.
+                Stage::Waiting => {}
+                Stage::Delayed(_) | Stage::Trying | Stage::Settled => return None,
+            }
+        }
+        Some(last.saturating_add(pause).max(earliest?))
+    }
+
+    /// Lifts the limits once a server has shown that the configuration works.
+    fn take_proof(&mut self, now: Duration) {
+        let mut proven = self.servers.iter().filter_map(Server::proven_at);
+        if proven.any(|at| at <= now) {
+            self.bootstraps = Limit::default();
+            self.triggers = Limit::default();
+        }
     }
 
     fn bootstrap_request(&self) -> BootstrapRequest {
@@ -678,7 +831,7 @@ impl<R: Random + Clone> Endpoint<R> {
     }
 
     /// Puts a server in its place in the order.
-    fn add(&mut self, account: ServerAccount, was_refused: bool, objects: &mut dyn Objects) {
+    fn add(&mut self, account: ServerAccount, objects: &mut dyn Objects) {
         let instance = account.server_instance;
         let settings = Settings::read(instance, self.config.client.retry, objects);
         let mut config = self.config.client.clone();
@@ -702,7 +855,8 @@ impl<R: Random + Clone> Endpoint<R> {
             failures: 0,
             has_failed: false,
             was_registered: false,
-            was_refused,
+            needs_help: false,
+            accepted_at: None,
             connected: false,
             close: false,
         });
@@ -736,12 +890,11 @@ impl<R: Random + Clone> Endpoint<R> {
     /// Bootstraps, unless a bootstrap is under way.
     fn start_bootstrap(
         &mut self,
+        is_triggered: bool,
         objects: &mut dyn Objects,
         now: Duration,
     ) -> Result<(), NoAccount> {
-        if let Some(configuring) = &self.bootstrap
-            && configuring.until.is_none()
-        {
+        if self.is_bootstrapping() {
             return Ok(());
         }
         let bootstrap = Bootstrap::new(
@@ -752,9 +905,12 @@ impl<R: Random + Clone> Endpoint<R> {
         // `new` has checked the parameters.
         let mut bootstrap = bootstrap.map_err(|_| NoAccount)?;
         bootstrap.start(objects, now)?;
-        self.end_bootstrap();
+        self.end_bootstrap(now);
+        // This is what it asked for too.
+        self.is_triggered = false;
         self.bootstrap = Some(Configuring {
             peer: self.new_peer(None),
+            is_triggered,
             bootstrap,
             connected: false,
             until: None,
@@ -762,27 +918,65 @@ impl<R: Random + Clone> Endpoint<R> {
         Ok(())
     }
 
-    fn end_bootstrap(&mut self) {
-        self.bootstrap_at = None;
+    /// Bootstraps if there is a reason to, and it may. Returns whether it does.
+    fn bootstrap_if_due(&mut self, objects: &mut dyn Objects, now: Duration) -> bool {
+        if self.bootstrap_at().is_none_or(|at| at > now) {
+            return false;
+        }
+        if self
+            .start_bootstrap(self.is_triggered, objects, now)
+            .is_ok()
+        {
+            return true;
+        }
+        // Without an account there is nobody to ask, until the application calls `start`.
+        self.is_triggered = false;
+        self.is_started = !self.servers.is_empty();
+        for server in &mut self.servers {
+            server.needs_help = false;
+        }
+        false
+    }
+
+    /// Forgets the bootstrap, whether it is done or not.
+    fn end_bootstrap(&mut self, now: Duration) {
+        if self.is_bootstrapping() {
+            self.has_bootstrapped(now);
+        }
         if let Some(configuring) = self.bootstrap.take() {
             self.closing.push_back(configuring.peer);
         }
     }
 
+    /// Has the next bootstrap wait.
+    fn has_bootstrapped(&mut self, now: Duration) {
+        let first = self.config.bootstrap_pause.max(LEAST_PAUSE);
+        self.bootstraps.ended(now, first, LONGEST_PAUSE);
+        if (self.bootstrap.as_ref()).is_some_and(|configuring| configuring.is_triggered) {
+            let longest = LONGEST_TRIGGER_PAUSE;
+            self.triggers.ended(now, TRIGGER_PAUSE, longest);
+        }
+        for server in &mut self.servers {
+            server.accepted_at = None;
+        }
+    }
+
+    /// Does nothing more by itself but what the clients do.
+    fn stop(&mut self, now: Duration) {
+        self.end_bootstrap(now);
+        self.is_triggered = false;
+        self.is_started = false;
+    }
+
     /// Goes on with what the clients and the bootstrap have done, until there is no more.
     fn process(&mut self, objects: &mut dyn Objects, now: Duration) {
+        self.take_proof(now);
         loop {
-            let (happened, has_failed) = self.take_client_events(objects, now);
+            let happened = self.take_client_events(objects, now);
             let configured = self.take_bootstrap_events(objects, now);
             let advanced = self.advance(now);
-            // A server that has failed may be on its next attempts by now, and those that wait do
-            // so for one that has failed.
-            let is_lost = |server: &Server<R>| server.has_failed || server.stage == Stage::Waiting;
-            if has_failed && self.servers.iter().all(is_lost) {
-                // Without an account they are only tried again.
-                let _ = self.start_bootstrap(objects, now);
-            }
-            if !happened && !configured && !advanced {
+            let bootstraps = self.bootstrap_if_due(objects, now);
+            if !happened && !configured && !advanced && !bootstraps {
                 return;
             }
         }
@@ -790,11 +984,15 @@ impl<R: Random + Clone> Endpoint<R> {
 
     /// Begins with the servers that have their turn. Returns whether there was one.
     fn advance(&mut self, now: Duration) -> bool {
+        let begins_again = self.last_resort_at().is_some_and(|at| at <= now);
         let mut is_blocked = false;
         let mut advanced = false;
         for server in &mut self.servers {
             let is_ordered = server.settings.order.is_some();
-            if matches!(server.stage, Stage::Failed(at) if at <= now) {
+            if begins_again
+                && let Stage::Failed(at) = server.stage
+                && at.saturating_add(server.settings.sequence_delay) <= now
+            {
                 server.stage = Stage::Waiting;
             }
             if server.stage == Stage::Waiting && !(is_ordered && is_blocked) {
@@ -820,10 +1018,10 @@ impl<R: Random + Clone> Endpoint<R> {
         advanced
     }
 
-    /// Returns whether there were any, and whether a server has failed.
-    fn take_client_events(&mut self, objects: &mut dyn Objects, now: Duration) -> (bool, bool) {
-        let start_over_at = self.start_over_at(now);
-        let (mut happened, mut has_failed) = (false, false);
+    /// Returns whether there were any.
+    fn take_client_events(&mut self, objects: &mut dyn Objects, now: Duration) -> bool {
+        let is_bootstrapping = self.is_bootstrapping();
+        let mut happened = false;
         let mut index = 0;
         while let Some(server) = self.servers.get_mut(index) {
             let Some(event) = server.client.poll_event() else {
@@ -832,22 +1030,28 @@ impl<R: Random + Clone> Endpoint<R> {
             };
             happened = true;
             let peer = server.peer;
-            let mut bootstrap = false;
+            let mut is_last = false;
             match &event {
                 crate::Event::Registered => {
                     server.stage = Stage::Settled;
                     server.failures = 0;
                     server.has_failed = false;
                     server.was_registered = true;
-                    server.was_refused = false;
+                    server.needs_help = false;
+                    server.accepted_at.get_or_insert(now);
                 }
                 crate::Event::RegisterFailed { failure, retry_at } => {
-                    bootstrap = server.failed(failure, retry_at.is_none(), start_over_at);
-                    has_failed |= retry_at.is_none();
+                    is_last = retry_at.is_none();
+                    server.failed(failure, is_last, now);
                 }
-                crate::Event::Disabled { .. } => server.close = true,
+                crate::Event::RegistrationLost(_) => server.accepted_at = None,
+                crate::Event::Disabled { .. } => {
+                    server.accepted_at = None;
+                    server.close = true;
+                }
+                // The one that is under way will do.
                 crate::Event::Executed(Path::Resource(SERVER, _, BOOTSTRAP_TRIGGER)) => {
-                    bootstrap = true;
+                    self.is_triggered |= !is_bootstrapping;
                 }
                 _ => {}
             }
@@ -859,12 +1063,10 @@ impl<R: Random + Clone> Endpoint<R> {
                 // The server may have another address by now.
                 self.closing.push_back(peer);
             }
+            // There is nothing to send for long, if ever.
+            server.close |= is_last && server.connected;
             self.tell_others(peer, &event, objects, now);
             self.events.extend(peer.event(event));
-            if bootstrap {
-                // A server that asks for it without an account has to do without.
-                let _ = self.start_bootstrap(objects, now);
-            }
         }
         for server in &mut self.leaving {
             while let Some(event) = server.client.poll_event() {
@@ -875,7 +1077,7 @@ impl<R: Random + Clone> Endpoint<R> {
                 self.events.extend(server.peer.event(event));
             }
         }
-        (happened, has_failed)
+        happened
     }
 
     /// Tells the other clients what this one's server did.
@@ -919,14 +1121,12 @@ impl<R: Random + Clone> Endpoint<R> {
                     changes, servers, ..
                 } => {
                     configuring.until = Some(now.saturating_add(LINGER));
+                    self.has_bootstrapped(now);
                     self.configured(changes, servers, objects, now);
                 }
                 bootstrap::Event::Failed { retry_at, .. } => {
                     if retry_at.is_none() {
-                        self.end_bootstrap();
-                        if self.servers.is_empty() {
-                            self.bootstrap_at = Some(self.start_over_at(now));
-                        }
+                        self.end_bootstrap(now);
                     } else if mem::take(&mut configuring.connected) {
                         // The server may have another address by now.
                         self.closing.push_back(configuring.peer);
@@ -953,24 +1153,24 @@ impl<R: Random + Clone> Endpoint<R> {
         }
         let mut before = mem::take(&mut self.servers);
         for account in accounts {
-            let is_same =
-                |server: &Server<R>| server.account.short_server_id == account.short_server_id;
-            let index = before.iter().position(is_same);
-            let was_refused = index
-                .and_then(|index| before.get(index))
-                .is_some_and(|server| server.was_refused);
-            let written = (changes.of(SECURITY))
-                .is_some_and(|instances| instances.contains_key(&account.security_instance));
+            let is_written = |object, instance| {
+                let instances = changes.of(object);
+                instances.is_some_and(|instances| instances.contains_key(&instance))
+            };
+            let is_other = is_written(SECURITY, account.security_instance);
+            let is_changed = is_written(SERVER, account.server_instance);
             let stays = |server: &mut Server<R>| {
-                server.account == *account && !written && server.client.is_settled()
+                server.account == *account
+                    && !is_other
+                    && (!is_changed || server.client.is_settled())
             };
             let Some(mut server) = before.extract_if(.., stays).next() else {
-                self.add(account.clone(), was_refused, objects);
+                self.add(account.clone(), objects);
                 continue;
             };
             let instance = account.server_instance;
             server.settings = Settings::read(instance, self.config.client.retry, objects);
-            server.stage = Stage::Settled;
+            server.needs_help = false;
             server.client.set_retry(server.settings.retry);
             server.client.objects_changed(objects, now);
             self.servers.push(server);
@@ -988,28 +1188,35 @@ impl<R: Random + Clone> Endpoint<R> {
 }
 
 impl<R> Server<R> {
-    /// Takes note of an attempt that has failed, the last one or not. Returns whether to bootstrap.
-    fn failed(&mut self, failure: &Failure, is_last: bool, start_over_at: Duration) -> bool {
+    /// Takes note of an attempt that has failed, the last one or not.
+    fn failed(&mut self, failure: &Failure, is_last: bool, now: Duration) {
+        self.accepted_at = None;
         self.failures = self.failures.saturating_add(1);
         if is_last {
             self.has_failed = true;
-            self.stage = Stage::Failed(start_over_at);
+            self.stage = Stage::Failed(now);
         } else if self.stage == Stage::Trying
             && !self.settings.block
             && self.failures >= self.settings.retry.count
         {
             self.stage = Stage::Settled;
         }
-        // With one of class 5 the server cannot do it now.
-        let is_refused = matches!(
-            failure,
-            Failure::Refused { code }
-                if (StatusCode::BAD_REQUEST..StatusCode::INTERNAL_SERVER_ERROR).contains(code)
-        );
-        let is_first_refusal = is_refused && !self.was_refused;
-        self.was_refused |= is_refused;
-        self.settings.bootstrap && (is_last || is_first_refusal)
+        let is_refused = matches!(failure, Failure::Refused { code } if is_rejection(*code));
+        self.needs_help |= is_last || is_refused && self.settings.bootstrap;
     }
+
+    /// When the registration will have lasted for long enough, if it does.
+    fn proven_at(&self) -> Option<Duration> {
+        Some(self.accepted_at?.saturating_add(PROOF))
+    }
+}
+
+/// Whether the server does not want the device, and does not only say that it cannot do it now, as
+/// it does with class 5.
+fn is_rejection(code: StatusCode) -> bool {
+    (StatusCode::BAD_REQUEST..StatusCode::INTERNAL_SERVER_ERROR).contains(&code)
+        && code != StatusCode::REQUEST_ENTITY_INCOMPLETE
+        && code != StatusCode::TOO_MANY_REQUESTS
 }
 
 impl Peer {
