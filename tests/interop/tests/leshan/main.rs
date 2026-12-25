@@ -3,4 +3,5 @@
 #![cfg(target_os = "linux")]
 
 mod bootstrap;
+mod json_1_0;
 mod registration;

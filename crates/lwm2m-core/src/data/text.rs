@@ -14,7 +14,7 @@ use base64::{
 use super::value::{Value, ValueType, parse_object_link};
 
 /// Written with padding, read with or without.
-const BASE64: GeneralPurpose = GeneralPurpose::new(
+pub(super) const BASE64: GeneralPurpose = GeneralPurpose::new(
     &alphabet::STANDARD,
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );

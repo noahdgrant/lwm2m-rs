@@ -234,6 +234,7 @@ fn what_is_written_is_in_the_payload() {
         DataFormat::Tlv,
         DataFormat::SenmlJson,
         DataFormat::SenmlCbor,
+        DataFormat::Json,
     ] {
         let request = Request::write(DEVICE, nodes.clone()).with_format(format);
         let (asked, _) = run(&mut world, &request, done());
@@ -289,6 +290,32 @@ fn the_alternate_path_is_before_every_path_and_not_in_the_answer() {
 }
 
 #[test]
+fn a_device_of_1_0_may_answer_in_its_json() {
+    // An object link in the answer brings what it links to (LwM2M 1.0.2, section 6.4.4).
+    let json = r#"{"bn":"/","e":[{"n":"3/0/0","sv":"Example"},{"n":"3/0/9","v":95.0},
+        {"n":"1/0/1","v":60}]}"#;
+    let nodes = vec![
+        text(MANUFACTURER, "Example"),
+        Node::new(Path::Resource(3, 0, 9), Value::Integer(95)),
+        Node::new(Path::Resource(1, 0, 1), Value::Integer(60)),
+    ];
+    let read = Request::read(DEVICE);
+    let objects = "</a>;rt=\"oma.lwm2m\";ct=11543,</a/3/0>";
+    for (objects, line) in [("</3/0>", "Get /3/0"), (objects, "Get /a/3/0")] {
+        let v1_0 = "ep=dev&lt=600&lwm2m=1.0";
+        let mut world = registered_with(Config::default(), v1_0, objects);
+        let (asked, result) = run(&mut world, &read, content(11543, json));
+        assert_eq!(show(&asked), line);
+        assert_eq!(result, Ok(Content::Nodes(nodes.clone())));
+
+        let read = read.clone().with_format(DataFormat::Json);
+        let (asked, result) = run(&mut world, &read, content(11543, ""));
+        assert_eq!(show(&asked), format!("{line} accept=11543"));
+        assert_eq!(result, Ok(Content::Nodes(vec![])));
+    }
+}
+
+#[test]
 fn a_write_is_in_a_format_the_device_has() {
     let key = Path::Resource(5, 0, 0);
     let opaque = [Node::new(key, Value::Opaque(vec![1, 2]))];
@@ -299,6 +326,13 @@ fn a_write_is_in_a_format_the_device_has() {
     for (query, listed, request, expected) in [
         (v1_0, "", Request::write(OFFSET, one.clone()), 11542),
         (v1_0, "110", Request::write(DEVICE, one.clone()), 11542),
+        (v1_0, "11543", Request::write(DEVICE, one.clone()), 11542),
+        (
+            v1_0,
+            "11543",
+            Request::write(DEVICE, one.clone()).with_format(DataFormat::Json),
+            11543,
+        ),
         (V1_1, "", Request::write(OFFSET, one.clone()), 0),
         (V1_1, "110", Request::write(OFFSET, one.clone()), 0),
         (V1_1, "110", Request::write(key, opaque), 42),
@@ -458,8 +492,8 @@ fn an_answer_that_cannot_be_read_is_given_as_it_is() {
         ),
         (
             &read_all,
-            content(11543, "{}"),
-            Unreadable::Format(Some(11543)),
+            content(1543, "{}"),
+            Unreadable::Format(Some(1543)),
         ),
         (&read_all, no_format, Unreadable::Format(None)),
         (&read_all, changed, Unreadable::Code),

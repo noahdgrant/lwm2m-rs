@@ -39,6 +39,10 @@ const OPTIONAL_FORMATS: [DataFormat; 4] = [
     DataFormat::Tlv,
 ];
 
+/// What a client of LwM2M 1.0 lists (LwM2M 1.0.2, section 5.3.1). That it has TLV is a matter of
+/// course.
+const OPTIONAL_FORMATS_1_0: [DataFormat; 1] = [DataFormat::Json];
+
 /// What became of a request.
 pub(crate) enum Outcome {
     /// It is answered with this, and these happened.
@@ -211,10 +215,14 @@ impl Dispatcher {
         if let Some(root) = &self.root {
             links = links.with_alternate_path(root.clone());
         }
-        // LwM2M 1.0 has TLV and none of the others, and its clients all have it.
-        if self.version != ProtocolVersion::V1_0 {
-            links.content_formats = OPTIONAL_FORMATS.map(DataFormat::content_format).into();
-        }
+        let formats: &[DataFormat] = match self.version {
+            ProtocolVersion::V1_0 => &OPTIONAL_FORMATS_1_0,
+            _ => &OPTIONAL_FORMATS,
+        };
+        links.content_formats = formats
+            .iter()
+            .map(|format| format.content_format())
+            .collect();
         let mut seen = Vec::from(HIDDEN_OBJECTS);
         let mut index = 0;
         while let Some(object) = objects.get(index) {
@@ -420,7 +428,7 @@ impl Dispatcher {
                 for instance in instances(target.object) {
                     target.read_instance(instance, asking, &mut nodes)?;
                 }
-                // SenML has no way to say that an instance is there and empty.
+                // The others have no way to say that an instance is there and empty.
                 if format != DataFormat::Tlv {
                     nodes.retain(|node| !matches!(node.path, Path::Instance(..)));
                 }
@@ -452,7 +460,7 @@ impl Dispatcher {
                 None => DataFormat::SenmlCbor,
             });
         };
-        DataFormat::from_content_format(accept)
+        known_format(accept, self.version)
             .filter(|format| match format {
                 DataFormat::Text | DataFormat::Cbor => single.is_some(),
                 DataFormat::Opaque => single == Some(ValueType::Opaque),
@@ -493,9 +501,13 @@ impl Dispatcher {
                     link.attributes = link.attributes.or(self.attributes_of(&above));
                 }
                 if resource.multiple {
-                    let ids = target.resource_instances(instance, id, asking)?;
+                    let mut ids = target.resource_instances(instance, id, asking)?;
                     link.dimension = u16::try_from(ids.len()).ok();
                     links.push(link);
+                    // LwM2M 1.0 has no such paths (LwM2M 1.0.2, section 5.4.2).
+                    if self.version == ProtocolVersion::V1_0 {
+                        ids.clear();
+                    }
                     links.extend(ids.into_iter().map(|resource_instance| {
                         self.link(Path::ResourceInstance(
                             object,
@@ -762,7 +774,7 @@ impl Dispatcher {
         let refuse = |code| DecodeFailure::Refused(Code(code));
         let format = number(request, CoapOption::ContentFormat).map_err(DecodeFailure::Refused)?;
         let format = format.ok_or(refuse(ResponseType::BadRequest))?;
-        let format = DataFormat::from_content_format(format)
+        let format = known_format(format, self.version)
             .ok_or(refuse(ResponseType::UnsupportedContentFormat))?;
         let value_type = |_, id| {
             let resource = resources.iter().find(|resource| resource.id == id)?;
@@ -1103,6 +1115,13 @@ fn object_id(path: &Path) -> Option<u16> {
         | Path::Resource(object, ..)
         | Path::ResourceInstance(object, ..) => Some(object),
     }
+}
+
+/// The format with this number, if a client of this version may use it. From LwM2M 1.1 on it must
+/// not use the JSON of 1.0 (LwM2M Core 1.1, section 7.4.5).
+pub(crate) fn known_format(number: u16, version: ProtocolVersion) -> Option<DataFormat> {
+    DataFormat::from_content_format(number)
+        .filter(|format| *format != DataFormat::Json || version == ProtocolVersion::V1_0)
 }
 
 pub(crate) fn response(code: ResponseType) -> Packet {

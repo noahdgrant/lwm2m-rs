@@ -293,7 +293,7 @@ impl Session {
 
         let format = dispatch::number(request, CoapOption::ContentFormat)?;
         let format = format.ok_or(BAD_REQUEST)?;
-        let format = DataFormat::from_content_format(format)
+        let format = dispatch::known_format(format, self.version)
             .ok_or(ResponseType::UnsupportedContentFormat)?;
         let value_type = |_, id| -> Option<ValueType> {
             resources

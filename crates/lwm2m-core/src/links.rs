@@ -212,12 +212,17 @@ impl fmt::Display for ObjectLinks {
                 .as_ref()
                 .map_or("/", |path| path.as_str());
             write!(f, "<{root}>;rt=\"{RESOURCE_TYPE}\"")?;
-            if let Some((first, others)) = self.content_formats.split_first() {
-                write!(f, ";ct=\"{first}")?;
-                for format in others {
-                    write!(f, " {format}")?;
+            // One is not in quotes in the examples of LwM2M 1.0, which an old server may go by.
+            match &self.content_formats[..] {
+                [] => {}
+                [one] => write!(f, ";ct={one}")?,
+                [first, others @ ..] => {
+                    write!(f, ";ct=\"{first}")?;
+                    for format in others {
+                        write!(f, " {format}")?;
+                    }
+                    f.write_str("\"")?;
                 }
-                f.write_str("\"")?;
             }
             separator = ",";
         }

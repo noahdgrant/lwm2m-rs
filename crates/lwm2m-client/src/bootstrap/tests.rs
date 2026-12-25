@@ -939,6 +939,9 @@ fn a_device_of_1_0_says_less() {
         setup.discover("/0"),
         "</>;lwm2m=1.0,</0>;ver=1.1,</0/0>,</0/1>;ssid=101"
     );
+    let lifetime = Node::new(Path::Resource(1, 0, 1), Value::Integer(60));
+    let written = setup.write_in(DataFormat::Json, "/1/0", &[lifetime]);
+    assert_eq!(written, ResponseType::Changed);
 }
 
 #[test]
