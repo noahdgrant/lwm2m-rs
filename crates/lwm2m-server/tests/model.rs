@@ -420,7 +420,7 @@ impl World {
         }
         if let Some(notifying) = self.notifying.get_mut(index) {
             packet.set_token(notifying.token.clone());
-            notifying.ended = packet.get_option(CoapOption::Observe).is_none();
+            notifying.ended = observe::sequence(&packet).is_none();
             if kind != Kind::Small {
                 notifying.large = Some(packet.clone());
                 packet.payload.truncate(BLOCK);
