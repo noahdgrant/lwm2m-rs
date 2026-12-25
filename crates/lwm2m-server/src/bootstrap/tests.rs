@@ -468,6 +468,21 @@ fn an_endpoint_that_asks_from_another_address_starts_over_there() {
 }
 
 #[test]
+fn an_endpoint_that_starts_over_elsewhere_is_not_forgotten_when_there_is_no_room() {
+    let mut server = server_with(Config {
+        max_idle: 1,
+        ..Config::default()
+    });
+    Peer::new(HOME).bootstrap(&mut server, &["ep=dev"], START);
+    // Refused, and so the oldest of those with no session when the other becomes one.
+    let mut after = Peer::new(2);
+    after.bootstrap(&mut server, &["ep=stranger"], START);
+    let (code, asked) = after.bootstrap(&mut server, &["ep=dev"], START);
+    assert_eq!((code.as_str(), asked.is_some()), ("2.04", true));
+    assert_eq!(server.sessions(), 1);
+}
+
+#[test]
 fn a_client_gets_only_what_is_for_the_endpoint_that_it_is() {
     let access: Name = |from, request| match (from, request.endpoint.as_deref()) {
         (&HOME, None | Some("alias")) => Ok("dev".into()),

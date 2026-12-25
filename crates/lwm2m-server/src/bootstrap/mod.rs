@@ -494,11 +494,10 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             }
         };
         let elsewhere = self.sessions.get(&endpoint).cloned();
-        for former in [Some(address.clone()), elsewhere].into_iter().flatten() {
-            if let Some(session) = self.end(&former) {
-                self.settle(&former, now);
+        for former in [Some(address), elsewhere.as_ref()].into_iter().flatten() {
+            if let Some(session) = self.end(former) {
                 self.events.push_back(Event::Abandoned {
-                    address: former,
+                    address: former.clone(),
                     endpoint: session.endpoint,
                 });
             }
@@ -513,6 +512,11 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         let mut steps = VecDeque::from(steps);
         steps.push_back((Step::Finish, finish));
         self.send_next(address, endpoint, steps, now);
+        if let Some(former) = elsewhere {
+            // This address first: it could be forgotten to make room for the other.
+            self.settle(address, now);
+            self.settle(&former, now);
+        }
     }
 
     /// Which endpoint the client is and the requests that configure it, or the answer when it is
