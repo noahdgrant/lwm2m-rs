@@ -66,10 +66,19 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: scripts/interop.sh
 
+  packages:
+    name: Packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # Nothing is uploaded.
+      - run: scripts/publish.sh --dry-run
+
   # Branch protection requires this one, so that a new job needs no change there.
   all-checks:
     name: All checks
-    needs: [check, leshan, msrv]
+    needs: [check, leshan, msrv, packages]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

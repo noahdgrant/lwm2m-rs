@@ -5,6 +5,8 @@
 //! [`BootstrapServer`](bootstrap::BootstrapServer) gives devices the servers to register with.
 //!
 //! It does no I/O and needs only `alloc`, as [`lwm2m_core`] does.
+//! [`lwm2m-tokio`](https://docs.rs/lwm2m-tokio) runs it on Tokio, and
+//! [`lwm2m-client`](https://docs.rs/lwm2m-client) is a client.
 
 #![no_std]
 
@@ -26,3 +28,8 @@ pub use pending::RequestId;
 pub use registry::{ParseRegistrationIdError, Registration, RegistrationId};
 pub use request::{Answer, Content, Request, RequestError, Unreadable};
 pub use server::{Config, Event, Server};
+
+/// Compiles and runs the example in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

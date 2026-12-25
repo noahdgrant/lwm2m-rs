@@ -3,19 +3,21 @@ resolver = "3"
 members = ["crates/*", "tests/interop"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/noahdgrant/lwm2m-rs"
-# Nothing is published until the first release.
-publish = false
+# scripts/publish.sh publishes every crate that has this.
+publish = true
+# In each crate, LICENSE is a link to that of the repository.
+include = ["/src", "/tests", "/examples", "/README.md", "/LICENSE"]
 
 [workspace.dependencies]
-lwm2m-core = { version = "0.0.0", path = "crates/lwm2m-core" }
-lwm2m-client = { version = "0.0.0", path = "crates/lwm2m-client" }
-lwm2m-server = { version = "0.0.0", path = "crates/lwm2m-server" }
-lwm2m-tokio = { version = "0.0.0", path = "crates/lwm2m-tokio", default-features = false }
+lwm2m-core = { version = "0.1.0", path = "crates/lwm2m-core" }
+lwm2m-client = { version = "0.1.0", path = "crates/lwm2m-client" }
+lwm2m-server = { version = "0.1.0", path = "crates/lwm2m-server" }
+lwm2m-tokio = { version = "0.1.0", path = "crates/lwm2m-tokio", default-features = false }
 # Without their default features these build with no_std.
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 coap-lite = { version = "0.13.3", default-features = false }

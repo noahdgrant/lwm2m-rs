@@ -58,6 +58,8 @@
 //! ```
 //!
 //! It does no I/O and needs only `alloc`, as [`lwm2m_core`] does.
+//! [`lwm2m-tokio`](https://docs.rs/lwm2m-tokio) runs it on Tokio, and
+//! [`lwm2m-server`](https://docs.rs/lwm2m-server) is a server.
 
 #![no_std]
 
@@ -74,3 +76,8 @@ pub mod objects;
 pub use client::{Client, Config, Event, Failure, RegistrationError, Retry};
 pub use later::{Answer, Request, Ticket};
 pub use object::{Contents, Definition, Error, Object, Objects, Operations, Resource, Values};
+
+/// Compiles and runs the example in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

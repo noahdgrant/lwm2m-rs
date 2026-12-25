@@ -1,0 +1,20 @@
+# Changelog
+
+The changes that matter to those who use the crates, in the format of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). All crates have the same version, and follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - Unreleased
+
+The first release.
+
+### Added
+
+- LwM2M 1.0 and 1.1 over UDP, as a client and as a server.
+- Register, Update and Deregister.
+- Read, Write, Execute, Create, Delete, Discover and Write-Attributes, with block-wise transfers.
+- The data formats text, opaque, CBOR, TLV, SenML JSON and SenML CBOR, and the JSON of LwM2M 1.0.
+- Observe, and values that devices send by themselves (Send), in the server.
+- Bootstrap over UDP and DTLS, as a client and as a bootstrap server.
+- DTLS 1.2 with pre-shared keys, on Tokio.
+- The Security, Server and Device objects for the client.
+
+[0.1.0]: https://github.com/noahdgrant/lwm2m-rs/releases/tag/v0.1.0

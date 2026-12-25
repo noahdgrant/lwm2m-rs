@@ -1,12 +1,18 @@
 [package]
 name = "lwm2m-tokio"
-description = "Runs the LwM2M client and server on Tokio"
+description = "LwM2M client and server on Tokio: sockets, timers and DTLS with pre-shared keys"
+keywords = ["lwm2m", "coap", "dtls", "iot", "tokio"]
+categories = ["asynchronous", "network-programming"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+include.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["dtls"]
