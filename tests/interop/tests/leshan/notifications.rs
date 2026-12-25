@@ -230,7 +230,10 @@ async fn leshan_gets_what_was_stored_while_it_was_disabled(format: &str) {
     let network = Network::new();
     let mut observed = Observed::start(&network).await;
     observed.observe("/3303/0/5700", format).await;
-    observed.request("POST", "/1/0/4").await;
+    // Leshan may see the De-register before it is done with the answer, and then says that the
+    // request was cancelled. So what it says does not count, but the event does.
+    let disable = format!("/api/clients/{NAME}/1/0/4");
+    observed.leshan.request("POST", &disable, None).await;
     observed
         .wait_for(|event| matches!(event, Event::Disabled { .. }))
         .await;
