@@ -7,7 +7,7 @@ use std::time::Duration;
 use common::{Address, Device, START, TestServer, content, events, response, seconds, server_with};
 use lwm2m_core::{
     attributes::{AttributeChanges, AttributeError, Change},
-    blockwise::Failure,
+    blockwise::{Event as Received, Failure},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     links::ParseLinksError,
@@ -762,9 +762,11 @@ fn a_request_may_wait_for_its_answer_until_the_message_ids_come_round() {
     device.exchange(&mut server, START);
 
     let mut ids = 0;
+    let mut now = START;
     for count in 0..70_000 {
-        let request = server.send(&id, &Request::read(OFFSET), START).unwrap();
-        let other = device.asked(&mut server, START);
+        now += Duration::from_millis(5);
+        let request = server.send(&id, &Request::read(OFFSET), now).unwrap();
+        let other = device.asked(&mut server, now);
         assert_ne!(other.header.message_id, asked.header.message_id);
         ids += usize::from(other.header.message_id < 10);
         if count % 1000 == 0 {
@@ -773,21 +775,57 @@ fn a_request_may_wait_for_its_answer_until_the_message_ids_come_round() {
             reset.header.set_type(MessageType::Reset);
             reset.header.code = MessageClass::Empty;
             reset.header.message_id = other.header.message_id;
-            server.receive(1, &reset.to_bytes().unwrap(), START);
+            server.receive(1, &reset.to_bytes().unwrap(), now);
             assert_eq!(ended(&mut server), (request, Err(RequestError::Rejected)));
             continue;
         }
-        device.respond(&mut server, &other, content(0, "+01:00"), START);
+        device.respond(&mut server, &other, content(0, "+01:00"), now);
         let (of, result) = ended(&mut server);
         assert!(of == request && result.is_ok());
     }
     assert!(ids >= 10, "they did not come round");
 
-    device.respond(&mut server, &asked, content(0, "maker"), START);
+    device.respond(&mut server, &asked, content(0, "maker"), now);
     let (of, result) = ended(&mut server);
     assert_eq!(of, patient);
     let expected = Content::Nodes(vec![text(MANUFACTURER, "maker")]);
     assert_eq!(result.unwrap().content, expected);
+}
+
+/// None may be used twice in 247 seconds (RFC 7252, section 4.4).
+#[test]
+fn requests_wait_when_the_message_ids_are_used_up() {
+    let (mut server, mut device, id) = registered(Config::default());
+    let read = Request::read(OFFSET);
+    let mut count = 0;
+    let waiting = loop {
+        let request = server.send(&id, &read, START).unwrap();
+        let asked = device.exchange(&mut server, START);
+        let [Received::Request(asked)] = &asked[..] else {
+            assert_eq!(asked, []);
+            break request;
+        };
+        device.respond(&mut server, asked, content(0, "+01:00"), START);
+        assert_eq!(ended(&mut server).0, request);
+        count += 1;
+    };
+    assert!((7 << 13..=1 << 16).contains(&count), "{count}");
+
+    // One that has no time for it ends, as others that wait do.
+    server.handle_timeout(START + seconds(120));
+    assert_eq!(ended(&mut server), (waiting, Err(RequestError::TimedOut)));
+
+    let request = server.send(&id, &read, START + seconds(200)).unwrap();
+    assert_eq!(device.exchange(&mut server, START + seconds(200)), []);
+    let at = server.poll_timeout().unwrap();
+    assert!(
+        at >= START + seconds(247) && at <= START + seconds(249),
+        "{at:?}"
+    );
+    server.handle_timeout(at);
+    let asked = device.asked(&mut server, at);
+    device.respond(&mut server, &asked, content(0, "+01:00"), at);
+    assert_eq!(ended(&mut server).0, request);
 }
 
 #[test]

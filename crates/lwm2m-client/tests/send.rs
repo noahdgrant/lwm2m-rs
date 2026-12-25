@@ -13,7 +13,7 @@ use lwm2m_core::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
     },
     data::{DataFormat, DecodeOptions, EncodeError, Node, Value, ValueType},
-    exchange::Params,
+    exchange::{Params, SendError},
     path::Path,
     registration::{ProtocolVersion, Register},
     status::StatusCode,
@@ -561,4 +561,50 @@ fn a_long_history_goes_in_blocks() {
         next.add_option(CoapOption::Block1, option);
         peer.receive(&next);
     }
+}
+
+/// The message IDs are used up for a while (RFC 7252, section 4.4).
+#[test]
+fn values_and_an_update_that_come_too_fast_leave_the_registration() {
+    // The Update is due long after, and is asked for here.
+    let mut peer = Peer::with(Register::new("dev", 86_400), Config::default());
+    let too_fast = Err(SendValuesError::NotSent(SendError::TooFast));
+    let mut count = 0;
+    while peer.send(&[celsius(1.0)], SenmlCbor) != too_fast {
+        let request = peer.only();
+        peer.answer(&request, ResponseType::Changed);
+        assert_eq!(peer.events(), [Event::Sent]);
+        count += 1;
+    }
+    assert!((7 << 13..=1 << 16).contains(&count), "{count}");
+    peer.client.update(peer.now);
+    assert_eq!(peer.sent(), []);
+
+    // The timers do not spin until the Update can be sent.
+    let mut turns = 0;
+    let update = loop {
+        peer.now = peer.client.poll_timeout().unwrap();
+        (peer.client).handle_timeout(&mut peer.objects, peer.now);
+        turns += 1;
+        if let Some(update) = peer.sent().pop() {
+            break update;
+        }
+        assert!(turns < 300);
+    };
+    assert!(peer.now >= START + Duration::from_secs(247));
+    assert!(peer.now <= START + Duration::from_secs(250));
+    assert_eq!(peer.events(), []);
+    peer.answer(&update, ResponseType::Changed);
+    assert_eq!(peer.events(), [Event::Updated]);
+    peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
+
+    // The time of the call counts, also when nothing told it before.
+    let request = peer.only();
+    peer.answer(&request, ResponseType::Changed);
+    while peer.send(&[celsius(1.0)], SenmlCbor) != too_fast {
+        let request = peer.only();
+        peer.answer(&request, ResponseType::Changed);
+    }
+    peer.now += Duration::from_secs(250);
+    peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
 }

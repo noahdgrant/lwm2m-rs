@@ -54,6 +54,9 @@ const MAX_SEGMENT: usize = 255;
 
 const TOKEN_LENGTH: usize = 8;
 
+/// How long an Update waits when too many messages were sent for one more.
+const LATER: Duration = Duration::from_secs(1);
+
 /// How a client behaves. The default has the values the specifications give: start from it, and
 /// set the fields that differ.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -835,6 +838,9 @@ impl<R: Random> Client<R> {
     /// lost the registration. The client then sends an Update, and registers again if that is refused
     /// too.
     ///
+    /// Some 230 messages a second is the most that can be sent for long, notifications included: see
+    /// [`SendError::TooFast`]. The values can be given again later then.
+    ///
     /// The server decides whether it wants any, with Mute Send (23) of the Server object. When that
     /// is not there it does not. The server has to know of the instances: one that is new it does
     /// after the next [`Event::Updated`].
@@ -885,6 +891,7 @@ impl<R: Random> Client<R> {
         request.payload = content.payload;
         let token = self.new_token();
         request.set_token(token.clone());
+        self.transfers.note_time(now);
         let sent = self.transfers.send(request);
         let message_id = sent.map_err(SendValuesError::NotSent)?;
         self.observations.id_used(message_id);
@@ -1717,8 +1724,18 @@ impl<R: Random> Client<R> {
         let Some(request) = registered.update_request(&self.wanted) else {
             return self.register(now);
         };
-        if let Err(error) = self.send(request, now) {
-            self.registration_lost(Failure::NotSent(error), now);
+        match self.send(request, now) {
+            Ok(()) => {}
+            // The registration is as good as before.
+            Err(SendError::TooFast) => {
+                if let State::Registered(registered) = &mut self.state {
+                    registered.refresh = true;
+                    if let Some((update_at, _)) = &mut registered.due {
+                        *update_at = now.saturating_add(LATER);
+                    }
+                }
+            }
+            Err(error) => self.registration_lost(Failure::NotSent(error), now),
         }
     }
 
@@ -1768,6 +1785,7 @@ impl<R: Random> Client<R> {
     fn send(&mut self, mut request: Packet, now: Duration) -> Result<(), SendError> {
         let token = self.new_token();
         request.set_token(token.clone());
+        self.transfers.note_time(now);
         let message_id = self.transfers.send(request)?;
         self.observations.id_used(message_id);
         self.pending = Some(Pending {

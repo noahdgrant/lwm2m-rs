@@ -496,6 +496,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     /// Sends a request to a device. An [`Event::Answered`] with the ID that this returns says
     /// what comes of it.
     ///
+    /// Some 230 messages a second is the most that one address can be sent for long, as message IDs
+    /// may not be used again too soon: see [`SendError::TooFast`]. Past it requests wait, which counts
+    /// to their time, and at most [`Config::max_requests`] do.
+    ///
     /// An error means that nothing was sent and no event follows.
     pub fn send(
         &mut self,
@@ -1051,6 +1055,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 }
                 // It is tried again when one of those that were sent ends.
                 Err(SendError::Full | SendError::InProgress) => break,
+                // The transfers say when it can be, and this is called again then.
+                Err(SendError::TooFast) => break,
                 Err(error) => {
                     self.finish(id, Err(RequestError::NotSent(error)));
                 }
