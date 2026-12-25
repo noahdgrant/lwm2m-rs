@@ -7,3 +7,8 @@
 
 /// CoAP messages: the types LwM2M messages are built from.
 pub use coap_lite as coap;
+
+extern crate alloc;
+
+pub mod links;
+pub mod path;

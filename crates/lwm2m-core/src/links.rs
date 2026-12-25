@@ -1,0 +1,458 @@
+//! The objects a client lists when it registers.
+//!
+//! They travel in CoRE Link Format (RFC 6690). `coap-lite` has a parser for it that repairs
+//! malformed links and can panic on a malformed quoted value, so this one is separate, and strict.
+
+use alloc::{borrow::ToOwned, string::String, vec::Vec};
+use core::{fmt, str::FromStr};
+
+use crate::path::Path;
+
+/// What marks the link of the path the objects are under (LwM2M Transport 1.1, section 6.4.1).
+const RESOURCE_TYPE: &str = "oma.lwm2m";
+
+/// The payload of a Register, or of an Update that changes the objects.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObjectLinks {
+    alternate_path: Option<AlternatePath>,
+    /// The content formats the client supports, by CoAP number, when it says (`ct`).
+    pub content_formats: Vec<u16>,
+    /// The objects and object instances.
+    pub objects: Vec<ObjectLink>,
+}
+
+/// One object or object instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectLink {
+    /// The object's or the instance's ID.
+    pub id: ObjectId,
+    /// The object's version, when the client says.
+    pub version: Option<Version>,
+}
+
+/// What an [`ObjectLink`] is of. No ID may be 65535, as for a [`Path`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ObjectId {
+    /// An object, which may have no instance.
+    Object(u16),
+    /// An object's instance.
+    Instance(u16, u16),
+}
+
+/// The version of an object: major, then minor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Version(pub u8, pub u8);
+
+/// A path the client keeps its objects under in place of `/`, such as `/lwm2m`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlternatePath(String);
+
+/// The text is not what it should be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ParseLinksError {
+    /// It is not CoRE Link Format.
+    Format,
+    /// An object's version is not two numbers with a point between.
+    Version,
+    /// The content formats are not numbers with a space between.
+    ContentFormat,
+    /// The alternate path is not one.
+    AlternatePath,
+}
+
+impl fmt::Display for ParseLinksError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Format => "not CoRE Link Format",
+            Self::Version => "not an object version",
+            Self::ContentFormat => "not a list of content formats",
+            Self::AlternatePath => "not an alternate path",
+        })
+    }
+}
+
+impl core::error::Error for ParseLinksError {}
+
+impl ObjectLinks {
+    /// Where the objects are, when that is not `/`.
+    pub fn alternate_path(&self) -> Option<&AlternatePath> {
+        self.alternate_path.as_ref()
+    }
+
+    /// The same links, with the objects under `path`.
+    pub fn with_alternate_path(mut self, path: AlternatePath) -> Self {
+        self.alternate_path = Some(path);
+        self
+    }
+}
+
+impl AlternatePath {
+    /// The path as text. It starts with `/` and does not end with one.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for AlternatePath {
+    type Err = ParseLinksError;
+
+    /// Takes a path with a leading `/` and no empty segment. No segment may be a number
+    /// (LwM2M Transport 1.1, section 6.4.1), and percent-encoding is not supported.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let segments = text
+            .strip_prefix('/')
+            .ok_or(ParseLinksError::AlternatePath)?;
+        let allowed =
+            |byte: u8| byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&byte);
+        let number = |segment: &str| segment.bytes().all(|byte| byte.is_ascii_digit());
+        // An empty segment counts as a number.
+        let valid = segments
+            .split('/')
+            .all(|segment| !number(segment) && segment.bytes().all(allowed));
+        valid
+            .then(|| Self(text.to_owned()))
+            .ok_or(ParseLinksError::AlternatePath)
+    }
+}
+
+impl From<ObjectId> for Path {
+    fn from(id: ObjectId) -> Self {
+        match id {
+            ObjectId::Object(object) => Self::Object(object),
+            ObjectId::Instance(object, instance) => Self::Instance(object, instance),
+        }
+    }
+}
+
+/// A decimal number with no sign, which `from_str` takes.
+fn number<T: FromStr>(text: &str) -> Option<T> {
+    text.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+impl FromStr for Version {
+    type Err = ParseLinksError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.split_once('.')
+            .and_then(|(major, minor)| Some(Self(number(major)?, number(minor)?)))
+            .ok_or(ParseLinksError::Version)
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.0, self.1)
+    }
+}
+
+impl FromStr for ObjectLinks {
+    type Err = ParseLinksError;
+
+    /// Links that are not to an object or an instance are left out: a client may list
+    /// resources of its own that are not LwM2M's.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let mut links = Vec::new();
+        let mut rest = Scanner(text);
+        while !rest.0.is_empty() {
+            links.push(rest.link()?);
+            if !rest.0.is_empty() {
+                rest.expect(',')?;
+                // The specification's own example has a space here, which RFC 6690 does not.
+                rest.0 = rest.0.trim_start_matches(' ');
+                if rest.0.is_empty() {
+                    return Err(ParseLinksError::Format);
+                }
+            }
+        }
+
+        let mut found = Self::default();
+        // The root may be listed after the objects under it, and need not have its type when
+        // it is `/`, as in the example of LwM2M Core 1.1, section 6.2.1.
+        let has_type = |link: &&Link<'_>| {
+            link.attribute("rt")
+                .is_some_and(|types| types.split(' ').any(|name| name == RESOURCE_TYPE))
+        };
+        let root = links
+            .iter()
+            .find(has_type)
+            .or_else(|| links.iter().find(|link| link.target == "/"));
+        if let Some(root) = root {
+            if root.target != "/" {
+                found.alternate_path = Some(root.target.parse()?);
+            }
+            if let Some(formats) = root.attribute("ct") {
+                found.content_formats = formats
+                    .split(' ')
+                    .map(|format| number(format).ok_or(ParseLinksError::ContentFormat))
+                    .collect::<Result<_, _>>()?;
+            }
+        }
+
+        let prefix = found
+            .alternate_path
+            .as_ref()
+            .map_or("", |path| path.as_str());
+        for link in &links {
+            let path = link.target.strip_prefix(prefix).map(str::parse);
+            let id = match path {
+                Some(Ok(Path::Object(object))) => ObjectId::Object(object),
+                Some(Ok(Path::Instance(object, instance))) => ObjectId::Instance(object, instance),
+                _ => continue,
+            };
+            let version = link.attribute("ver").map(str::parse).transpose()?;
+            found.objects.push(ObjectLink { id, version });
+        }
+        Ok(found)
+    }
+}
+
+impl fmt::Display for ObjectLinks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut separator = "";
+        if self.alternate_path.is_some() || !self.content_formats.is_empty() {
+            let root = self
+                .alternate_path
+                .as_ref()
+                .map_or("/", |path| path.as_str());
+            write!(f, "<{root}>;rt=\"{RESOURCE_TYPE}\"")?;
+            if let Some((first, others)) = self.content_formats.split_first() {
+                write!(f, ";ct=\"{first}")?;
+                for format in others {
+                    write!(f, " {format}")?;
+                }
+                f.write_str("\"")?;
+            }
+            separator = ",";
+        }
+        let prefix = self
+            .alternate_path
+            .as_ref()
+            .map_or("", |path| path.as_str());
+        for object in &self.objects {
+            write!(f, "{separator}<{prefix}{}>", Path::from(object.id))?;
+            if let Some(version) = object.version {
+                write!(f, ";ver={version}")?;
+            }
+            separator = ",";
+        }
+        Ok(())
+    }
+}
+
+/// A link: its target and its attributes.
+struct Link<'a> {
+    target: &'a str,
+    attributes: Vec<(&'a str, String)>,
+}
+
+impl Link<'_> {
+    /// The value of the attribute's first occurrence.
+    fn attribute(&self, name: &str) -> Option<&str> {
+        let (_, value) = self.attributes.iter().find(|(key, _)| *key == name)?;
+        Some(value)
+    }
+}
+
+/// What is left to read of CoRE Link Format (RFC 6690, section 2).
+struct Scanner<'a>(&'a str);
+
+impl<'a> Scanner<'a> {
+    fn eat(&mut self, expected: char) -> bool {
+        match self.0.strip_prefix(expected) {
+            Some(rest) => {
+                self.0 = rest;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn expect(&mut self, expected: char) -> Result<(), ParseLinksError> {
+        self.eat(expected)
+            .then_some(())
+            .ok_or(ParseLinksError::Format)
+    }
+
+    /// Everything before the first character `end` accepts, or all of it.
+    fn until(&mut self, end: impl Fn(char) -> bool) -> &'a str {
+        let (taken, rest) = self.0.split_at(self.0.find(end).unwrap_or(self.0.len()));
+        self.0 = rest;
+        taken
+    }
+
+    fn link(&mut self) -> Result<Link<'a>, ParseLinksError> {
+        self.expect('<')?;
+        let target = self.until(|c| c == '>');
+        self.expect('>')?;
+        let mut attributes = Vec::new();
+        while self.eat(';') {
+            let name = self.until(|c| matches!(c, '=' | ';' | ',' | '"' | '<' | '>' | ' '));
+            if name.is_empty() {
+                return Err(ParseLinksError::Format);
+            }
+            let value = if !self.eat('=') {
+                String::new()
+            } else if self.eat('"') {
+                self.quoted()?
+            } else {
+                self.until(|c| matches!(c, ';' | ',' | '"' | '\\' | ' '))
+                    .to_owned()
+            };
+            attributes.push((name, value));
+        }
+        Ok(Link { target, attributes })
+    }
+
+    /// The rest of a quoted string whose opening quote was read.
+    fn quoted(&mut self) -> Result<String, ParseLinksError> {
+        let mut value = String::new();
+        let mut chars = self.0.chars();
+        loop {
+            match chars.next().ok_or(ParseLinksError::Format)? {
+                '"' => break,
+                '\\' => value.push(chars.next().ok_or(ParseLinksError::Format)?),
+                other => value.push(other),
+            }
+        }
+        self.0 = chars.as_str();
+        Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::{string::ToString, vec};
+
+    fn object(object: u16, version: Option<Version>) -> ObjectLink {
+        let id = ObjectId::Object(object);
+        ObjectLink { id, version }
+    }
+
+    fn instance(object: u16, instance: u16) -> ObjectLink {
+        let id = ObjectId::Instance(object, instance);
+        ObjectLink { id, version: None }
+    }
+
+    /// The payload Leshan 2.0.0-M18's demo client registers with.
+    const LESHAN: &str = "</>;rt=\"oma.lwm2m\";ct=\"60 110 112 11542 11543\",</1/0>,</3>;ver=1.2,</3/0>,</6/0>,</3303>;ver=1.1,</3303/0>,</3442/0>";
+
+    #[test]
+    fn what_leshan_sends_is_read_and_written_the_same() {
+        let links: ObjectLinks = LESHAN.parse().unwrap();
+        let expected = ObjectLinks {
+            alternate_path: None,
+            content_formats: vec![60, 110, 112, 11542, 11543],
+            objects: vec![
+                instance(1, 0),
+                object(3, Some(Version(1, 2))),
+                instance(3, 0),
+                instance(6, 0),
+                object(3303, Some(Version(1, 1))),
+                instance(3303, 0),
+                instance(3442, 0),
+            ],
+        };
+        assert_eq!(links, expected);
+        assert_eq!(links.to_string(), LESHAN);
+    }
+
+    #[test]
+    fn objects_are_found_under_an_alternate_path() {
+        let text = "</lwm2m>;rt=\"oma.lwm2m\",</lwm2m/1/0>,</lwm2m/5>";
+        let links: ObjectLinks = text.parse().unwrap();
+        assert_eq!(links.alternate_path().unwrap().as_str(), "/lwm2m");
+        assert_eq!(links.objects, [instance(1, 0), object(5, None)]);
+        assert_eq!(links.to_string(), text);
+    }
+
+    #[test]
+    fn the_root_needs_no_type() {
+        // The example of LwM2M Core 1.1.1, section 6.2.1.
+        let text =
+            "</>;ct=110, </1/0>,</1/1>,</2/0>,</2/1>,</2/2>,</2/3>,</2/4>,</3/0>,</4/0>,</5>";
+        let links: ObjectLinks = text.parse().unwrap();
+        assert_eq!(links.content_formats, [110]);
+        assert_eq!(links.alternate_path(), None);
+        assert_eq!(links.objects.len(), 10);
+        // The typed link is the root when there is both.
+        let links: ObjectLinks = "</>;ct=110,</a>;rt=oma.lwm2m;ct=60,</a/3>".parse().unwrap();
+        assert_eq!(links.content_formats, [60]);
+        assert_eq!(links.objects, [object(3, None)]);
+    }
+
+    #[test]
+    fn an_attribute_nobody_knows_may_hold_any_token() {
+        let links: ObjectLinks = "</3>;x=a<b=c>d;ver=1.1".parse().unwrap();
+        assert_eq!(links.objects, [object(3, Some(Version(1, 1)))]);
+    }
+
+    #[test]
+    fn a_space_may_follow_a_comma() {
+        let links: ObjectLinks = "</1/0>, </5>".parse().unwrap();
+        assert_eq!(links.objects, [instance(1, 0), object(5, None)]);
+    }
+
+    #[test]
+    fn the_root_may_come_last_and_have_other_types() {
+        let links: ObjectLinks = "</a/3/0>,</a>;rt=\"x oma.lwm2m\";ct=112".parse().unwrap();
+        assert_eq!(links.objects, [instance(3, 0)]);
+        assert_eq!(links.content_formats, [112]);
+    }
+
+    #[test]
+    fn links_to_anything_but_objects_are_left_out() {
+        let text = "</sensors/temp>;obs;title=\"a, \\\"b\\\"; <c>\",</3/0/1>,</3/0>,<coap://x/3/0>";
+        let links: ObjectLinks = text.parse().unwrap();
+        assert_eq!(links.objects, [instance(3, 0)]);
+    }
+
+    #[test]
+    fn no_links_are_no_objects() {
+        assert_eq!("".parse(), Ok(ObjectLinks::default()));
+        assert_eq!(ObjectLinks::default().to_string(), "");
+    }
+
+    #[test]
+    fn malformed_text_is_an_error() {
+        use ParseLinksError::*;
+        for (text, error) in [
+            ("</3/0", Format),
+            ("/3/0", Format),
+            ("</3/0>,", Format),
+            ("</3/0>;", Format),
+            ("</3/0></4/0>", Format),
+            ("</3>;ver=\"", Format),
+            ("</3>;ver=\"1.0", Format),
+            ("</3>;ver=\"1.0\\", Format),
+            ("</3>;ver=1", Version),
+            ("</3>;ver=1.+1", Version),
+            ("</3>;ver", Version),
+            ("</>;rt=\"oma.lwm2m\";ct=\"60  110\"", ContentFormat),
+            ("</>;rt=\"oma.lwm2m\";ct=65536", ContentFormat),
+            ("</>;ct=+60", ContentFormat),
+            ("</a/>;rt=\"oma.lwm2m\"", AlternatePath),
+            ("</a b>;rt=\"oma.lwm2m\"", AlternatePath),
+            ("</1>;rt=\"oma.lwm2m\"", AlternatePath),
+            ("</a/1>;rt=\"oma.lwm2m\"", AlternatePath),
+        ] {
+            assert_eq!(text.parse::<ObjectLinks>(), Err(error), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_payload_cut_or_changed_anywhere_never_panics() {
+        for at in 0..LESHAN.len() {
+            let _ = LESHAN[..at].parse::<ObjectLinks>();
+            for byte in ["\"", "\\", "<", ">", ";", ",", "=", "é"] {
+                let mut text = LESHAN.to_string();
+                text.replace_range(at..=at, byte);
+                let _ = text.parse::<ObjectLinks>();
+            }
+        }
+    }
+}
