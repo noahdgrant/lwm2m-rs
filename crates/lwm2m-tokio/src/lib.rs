@@ -43,7 +43,16 @@
 #![cfg_attr(feature = "dtls", doc = "[`DtlsConnector`] and [`DtlsServer`]")]
 #![cfg_attr(not(feature = "dtls"), doc = "`DtlsConnector` and `DtlsServer`")]
 //! take the place of [`UdpConnector`] and [`UdpServer`]: DTLS 1.2, with a pre-shared key for each
-//! client.
+//! client. What to know of it:
+//!
+//! - There are no Connection IDs (RFC 9146) and sessions are not resumed. A client whose address
+//!   changes, as behind a NAT, finds out when its next Update gets no answer, and then does a full
+//!   handshake. Until then the server cannot reach it.
+//! - The server does not have TLS_PSK_WITH_AES_128_CBC_SHA256, which the specification asks of it
+//!   (LwM2M Transport 1.1, section 5.2.8.1). A client that has no other suite cannot connect.
+//! - The protocol is that of the crate `dimpl`, with the cryptography of the RustCrypto crates. No
+//!   independent audit of `dimpl` is known.
+//! - Keys are not wiped from memory after use, and are there for as long as a session is.
 //!
 //! # Limits
 //!
