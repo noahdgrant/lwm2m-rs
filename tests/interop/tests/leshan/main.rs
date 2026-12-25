@@ -8,6 +8,7 @@ mod json_1_0;
 mod observation;
 mod ours;
 mod queue_mode;
+mod notifications;
 mod registration;
 mod requests_from_leshan;
 mod requests_to_leshan;
