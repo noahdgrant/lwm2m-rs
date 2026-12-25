@@ -1,0 +1,855 @@
+//! Requests to devices, from the caller to the device and back.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{Address, Device, START, TestServer, content, events, response, seconds, server_with};
+use lwm2m_core::{
+    attributes::{AttributeChanges, AttributeError, Change},
+    blockwise::Failure,
+    coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
+    data::{DataFormat, DecodeError, EncodeError, Node, Value, ValueType},
+    links::ParseLinksError,
+    path::Path,
+};
+use lwm2m_server::{
+    Answer, Config, Content, Event, RegistrationId, Request, RequestError, RequestId, Unreadable,
+    well_known_type,
+};
+
+const OBJECTS: &str = "</>;ct=\"60 110 112 11542\",</1/0>,</3/0>,</5/0>";
+const V1_1: &str = "ep=dev&lt=600&lwm2m=1.1";
+const DEVICE: Path = Path::Instance(3, 0);
+const MANUFACTURER: Path = Path::Resource(3, 0, 0);
+const OFFSET: Path = Path::Resource(3, 0, 14);
+const REBOOT: Path = Path::Resource(3, 0, 4);
+
+/// A server with a device that is registered at address 1.
+fn registered(config: Config) -> (TestServer, Device, RegistrationId) {
+    registered_with(config, V1_1, OBJECTS)
+}
+
+fn registered_with(
+    config: Config,
+    query: &str,
+    objects: &str,
+) -> (TestServer, Device, RegistrationId) {
+    let mut server = server_with(config);
+    let mut device = Device::new(1);
+    let id = device.register(&mut server, query, objects);
+    events(&mut server);
+    (server, device, id)
+}
+
+fn text(path: Path, text: &str) -> Node {
+    Node::new(path, Value::String(text.into()))
+}
+
+/// The one request that has ended, and how.
+fn ended(server: &mut TestServer) -> (RequestId, Result<Answer, RequestError>) {
+    match events(server).pop() {
+        Some(Event::Answered { id, result }) => {
+            assert_eq!(server.poll_event(), None);
+            (id, result)
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The IDs and the errors of the requests that ended.
+fn errors(events: &[Event<Address>]) -> Vec<(RequestId, RequestError)> {
+    let error = |event: &Event<Address>| match event {
+        Event::Answered { id, result } => Some((*id, result.clone().unwrap_err())),
+        _ => None,
+    };
+    events.iter().filter_map(error).collect()
+}
+
+/// A request as a line, such as `PUT /3/0?pmin=1 ct=0 'text'`.
+fn show(packet: &Packet) -> String {
+    let join = |option, separator: &str| {
+        let values = packet.get_option(option).into_iter().flatten();
+        let values = values.map(|value| format!("{separator}{}", str::from_utf8(value).unwrap()));
+        values.collect::<String>()
+    };
+    let MessageClass::Request(method) = packet.header.code else {
+        panic!("not a request");
+    };
+    let mut line = format!("{method:?} {}", join(CoapOption::UriPath, "/"));
+    line += &join(CoapOption::UriQuery, "?");
+    for (name, option) in [
+        ("accept", CoapOption::Accept),
+        ("ct", CoapOption::ContentFormat),
+    ] {
+        if let Some(value) = packet.get_first_option(option) {
+            let number = value
+                .iter()
+                .fold(0, |sum, byte| sum << 8 | u32::from(*byte));
+            line += &format!(" {name}={number}");
+        }
+    }
+    line
+}
+
+/// Sends a request, has the device answer it, and gives the request and the result.
+fn run(
+    (server, device, id): &mut (TestServer, Device, RegistrationId),
+    request: &Request,
+    answer: Packet,
+) -> (Packet, Result<Content, RequestError>) {
+    let sent = server.send(id, request, START).unwrap();
+    let asked = device.asked(server, START);
+    device.respond(server, &asked, answer, START);
+    let (ended, result) = ended(server);
+    assert_eq!(ended, sent);
+    (asked, result.map(|answer| answer.content))
+}
+
+#[test]
+fn each_operation_is_sent_and_answered_as_the_specification_has_it() {
+    let mut world = registered(Config::default());
+    let mut attributes = AttributeChanges::default();
+    attributes.min_period = Change::Set(1);
+    attributes.max_period = Change::Unset;
+    let nodes = [text(OFFSET, "+01:00")];
+    let server_node = Node::new(Path::Resource(1, 7, 1), Value::Integer(60));
+    let mut created = response(ResponseType::Created);
+    created.add_option(CoapOption::LocationPath, b"1".to_vec());
+    created.add_option(CoapOption::LocationPath, b"7".to_vec());
+    let changed = || response(ResponseType::Changed);
+
+    for (request, answer, line, expected) in [
+        (
+            Request::read(MANUFACTURER),
+            content(0, "Example"),
+            "Get /3/0/0",
+            Content::Nodes(vec![text(MANUFACTURER, "Example")]),
+        ),
+        (
+            Request::read(DEVICE).with_format(DataFormat::SenmlJson),
+            content(
+                110,
+                r#"[{"bn":"/3/0/","n":"0","vs":"Example"},{"n":"9","v":95}]"#,
+            ),
+            "Get /3/0 accept=110",
+            Content::Nodes(vec![
+                text(MANUFACTURER, "Example"),
+                Node::new(Path::Resource(3, 0, 9), Value::Integer(95)),
+            ]),
+        ),
+        (
+            // An object with no instance (LwM2M Transport 1.1, section 6.4.4).
+            Request::read(Path::Object(2)),
+            response(ResponseType::Content),
+            "Get /2",
+            Content::Nodes(vec![]),
+        ),
+        (
+            Request::write(DEVICE, nodes.clone()),
+            changed(),
+            "Put /3/0 ct=112",
+            Content::Done,
+        ),
+        (
+            Request::write(OFFSET, nodes.clone()),
+            changed(),
+            "Put /3/0/14 ct=0",
+            Content::Done,
+        ),
+        (
+            Request::update(DEVICE, nodes).with_format(DataFormat::Tlv),
+            changed(),
+            "Post /3/0 ct=11542",
+            Content::Done,
+        ),
+        (
+            Request::write_attributes(DEVICE, attributes),
+            changed(),
+            "Put /3/0?pmin=1?pmax",
+            Content::Done,
+        ),
+        (
+            Request::execute(REBOOT, ""),
+            changed(),
+            "Post /3/0/4",
+            Content::Done,
+        ),
+        (
+            Request::execute(REBOOT, "2='10.3',0"),
+            changed(),
+            "Post /3/0/4 ct=0",
+            Content::Done,
+        ),
+        (
+            Request::create(1, [server_node.clone()]),
+            created.clone(),
+            "Post /1 ct=112",
+            Content::Created(Some(7)),
+        ),
+        (
+            Request::create_unnumbered(1, [server_node]),
+            created,
+            "Post /1 ct=11542",
+            Content::Created(Some(7)),
+        ),
+        (
+            Request::create_unnumbered(1, []),
+            response(ResponseType::Created),
+            "Post /1 ct=11542",
+            Content::Created(None),
+        ),
+        (
+            Request::delete(Path::Instance(1, 7)),
+            response(ResponseType::Deleted),
+            "Delete /1/7",
+            Content::Done,
+        ),
+    ] {
+        let (asked, result) = run(&mut world, &request, answer);
+        assert_eq!(show(&asked), line);
+        assert_eq!(result, Ok(expected), "{line}");
+    }
+
+    let links = content(40, "</3/0>;pmin=10,</3/0/7>;dim=2");
+    let (asked, result) = run(&mut world, &Request::discover(DEVICE), links);
+    assert_eq!(show(&asked), "Get /3/0 accept=40");
+    let Ok(Content::Links(links)) = result else {
+        panic!("not links");
+    };
+    assert_eq!(links[0].attributes.min_period, Some(10));
+    assert_eq!(links[1].path, Path::Resource(3, 0, 7));
+    assert_eq!(links[1].dimension, Some(2));
+}
+
+#[test]
+fn what_is_written_is_in_the_payload() {
+    let mut world = registered(Config::default());
+    let done = || response(ResponseType::Changed);
+    let nodes = [
+        Node::new(Path::ResourceInstance(3, 0, 7, 1), Value::Integer(3800)),
+        text(OFFSET, "+01:00"),
+    ];
+    for format in [
+        DataFormat::Tlv,
+        DataFormat::SenmlJson,
+        DataFormat::SenmlCbor,
+    ] {
+        let request = Request::write(DEVICE, nodes.clone()).with_format(format);
+        let (asked, _) = run(&mut world, &request, done());
+        let payload = asked.payload;
+        let decoded = format.decode(DEVICE, None, &payload, well_known_type);
+        assert_eq!(decoded.unwrap(), nodes);
+    }
+    let (asked, _) = run(&mut world, &Request::execute(REBOOT, "1,2='a'"), done());
+    assert_eq!(asked.payload, b"1,2='a'");
+
+    // The instance ID that only the caller made up is not there.
+    let request = Request::create_unnumbered(3, [text(OFFSET, "x")]);
+    let (asked, _) = run(&mut world, &request, response(ResponseType::Created));
+    let instance = DataFormat::Tlv.encode(DEVICE, None, &[text(OFFSET, "x")]);
+    assert_eq!(asked.payload, instance.unwrap());
+}
+
+#[test]
+fn the_alternate_path_is_before_every_path_and_not_in_the_answer() {
+    let objects = "</a/b>;rt=\"oma.lwm2m\";ct=110,</a/b/3/0>";
+    let mut world = registered_with(Config::default(), V1_1, objects);
+    let senml = r#"[{"bn":"/a/b/3/0/0","vs":"Example"}]"#;
+    let (asked, result) = run(&mut world, &Request::read(DEVICE), content(110, senml));
+    assert_eq!(show(&asked), "Get /a/b/3/0");
+    let expected = Content::Nodes(vec![text(MANUFACTURER, "Example")]);
+    assert_eq!(result, Ok(expected));
+
+    for links in ["</a/b/3/0>,</a/b/3/0/1>", "</3/0>,</3/0/1>"] {
+        let (_, result) = run(&mut world, &Request::discover(DEVICE), content(40, links));
+        let Ok(Content::Links(links)) = result else {
+            panic!("not links");
+        };
+        let paths: Vec<_> = links.iter().map(|link| link.path).collect();
+        assert_eq!(paths, [DEVICE, Path::Resource(3, 0, 1)]);
+    }
+
+    let request = Request::write(DEVICE, [text(MANUFACTURER, "Example")]);
+    let (asked, _) = run(&mut world, &request, response(ResponseType::Changed));
+    let root = "/a/b".parse().unwrap();
+    let decoded = DataFormat::SenmlJson.decode(DEVICE, Some(&root), &asked.payload, |_, _| None);
+    assert_eq!(decoded.unwrap(), [text(MANUFACTURER, "Example")]);
+
+    for location in ["a/b/5/2", "5/2"] {
+        let mut created = response(ResponseType::Created);
+        for segment in location.split('/') {
+            created.add_option(CoapOption::LocationPath, segment.into());
+        }
+        let request = Request::create(5, [text(Path::Resource(5, 2, 1), "x")]);
+        let (asked, result) = run(&mut world, &request, created);
+        assert_eq!(show(&asked), "Post /a/b/5 ct=110");
+        assert_eq!(result, Ok(Content::Created(Some(2))));
+    }
+}
+
+#[test]
+fn a_write_is_in_a_format_the_device_has() {
+    let key = Path::Resource(5, 0, 0);
+    let opaque = [Node::new(key, Value::Opaque(vec![1, 2]))];
+    let timed = [text(OFFSET, "x").with_time(5.0)];
+    let one = [text(OFFSET, "x")];
+    let one_object = [Node::new(Path::Instance(5, 1), Value::Empty)];
+    let v1_0 = "ep=dev&lt=600&lwm2m=1.0";
+    for (query, listed, request, expected) in [
+        (v1_0, "", Request::write(OFFSET, one.clone()), 11542),
+        (v1_0, "110", Request::write(DEVICE, one.clone()), 11542),
+        (V1_1, "", Request::write(OFFSET, one.clone()), 0),
+        (V1_1, "110", Request::write(OFFSET, one.clone()), 0),
+        (V1_1, "110", Request::write(key, opaque), 42),
+        (V1_1, "11542 110", Request::write(OFFSET, timed), 110),
+        (V1_1, "", Request::write(DEVICE, one.clone()), 112),
+        (
+            V1_1,
+            "11543 11542",
+            Request::update(DEVICE, one.clone()),
+            11542,
+        ),
+        (V1_1, "11542 110", Request::update(DEVICE, one.clone()), 110),
+        // SenML has no empty instance.
+        (V1_1, "110 11542", Request::create(5, one_object), 11542),
+        (
+            V1_1,
+            "110",
+            Request::write(OFFSET, one).with_format(DataFormat::Cbor),
+            60,
+        ),
+    ] {
+        let objects = match listed {
+            "" => "</3/0>".to_owned(),
+            listed => format!("</>;ct=\"{listed}\",</3/0>"),
+        };
+        let (mut server, mut device, id) = registered_with(Config::default(), query, &objects);
+        server.send(&id, &request, START).unwrap();
+        let asked = device.asked(&mut server, START);
+        let line = show(&asked);
+        assert!(line.ends_with(&format!(" ct={expected}")), "{line}");
+    }
+}
+
+#[test]
+fn what_cannot_be_sent_is_refused_at_once() {
+    let (mut server, mut device, id) = registered(Config::default());
+    let nodes = [text(MANUFACTURER, "x")];
+    let instance = Path::ResourceInstance(3, 0, 7, 0);
+    let mut threshold = AttributeChanges::default();
+    threshold.step = Change::Set(1.0);
+    let mut negative = AttributeChanges::default();
+    negative.step = Change::Set(-1.0);
+    for (request, error) in [
+        (Request::read(Path::Root), RequestError::Path(Path::Root)),
+        (
+            Request::read(Path::Instance(3, 65535)),
+            RequestError::Path(Path::Instance(3, 65535)),
+        ),
+        (
+            Request::discover(Path::Root),
+            RequestError::Path(Path::Root),
+        ),
+        (Request::discover(instance), RequestError::Path(instance)),
+        (
+            Request::write(Path::Object(3), nodes.clone()),
+            RequestError::Path(Path::Object(3)),
+        ),
+        // It would execute the resource.
+        (
+            Request::update(MANUFACTURER, nodes.clone()),
+            RequestError::Path(MANUFACTURER),
+        ),
+        (Request::execute(DEVICE, ""), RequestError::Path(DEVICE)),
+        (Request::execute(instance, ""), RequestError::Path(instance)),
+        (Request::delete(REBOOT), RequestError::Path(REBOOT)),
+        (
+            Request::write(DEVICE, [text(Path::Resource(4, 0, 0), "x")]),
+            RequestError::Encode(EncodeError::Path(Path::Resource(4, 0, 0))),
+        ),
+        (
+            Request::write(DEVICE, nodes.clone()).with_format(DataFormat::Text),
+            RequestError::Encode(EncodeError::Path(MANUFACTURER)),
+        ),
+        (
+            Request::create_unnumbered(3, nodes).with_format(DataFormat::SenmlJson),
+            RequestError::Encode(EncodeError::Format),
+        ),
+        (
+            Request::write_attributes(DEVICE, threshold),
+            RequestError::Path(DEVICE),
+        ),
+        (
+            Request::write_attributes(MANUFACTURER, negative),
+            RequestError::Attributes(AttributeError::Invalid("st")),
+        ),
+        // It would write nothing in place of the value.
+        (
+            Request::write_attributes(MANUFACTURER, AttributeChanges::default()),
+            RequestError::NoAttributes,
+        ),
+    ] {
+        assert_eq!(server.send(&id, &request, START), Err(error));
+    }
+    for arguments in [
+        "a", "10", "1,", ",1", "1=", "1='", "1='a", "1=a", "1='a b'", "1=''2", "0, 1",
+    ] {
+        let request = Request::execute(REBOOT, arguments);
+        let result = server.send(&id, &request, START);
+        assert_eq!(result, Err(RequestError::Arguments), "{arguments}");
+    }
+    assert!(device.exchange(&mut server, START).is_empty());
+    assert_eq!(server.poll_event(), None);
+
+    server.remove(&id, START);
+    let result = server.send(&id, &Request::read(DEVICE), START);
+    assert_eq!(result, Err(RequestError::NotRegistered));
+}
+
+#[test]
+fn a_refusal_gives_its_code_and_what_it_says() {
+    let mut world = registered(Config::default());
+    let mut refusal = response(ResponseType::NotFound);
+    refusal.payload = b"no such thing".to_vec();
+    let (_, result) = run(&mut world, &Request::read(DEVICE), refusal);
+    let error = result.unwrap_err();
+    assert_eq!(
+        error,
+        RequestError::Refused {
+            code: MessageClass::Response(ResponseType::NotFound),
+            diagnostic: "no such thing".into(),
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "the device refused with 4.04: no such thing"
+    );
+}
+
+#[test]
+fn an_answer_that_cannot_be_read_is_given_as_it_is() {
+    let mut world = registered(Config::default());
+    let mut no_format = response(ResponseType::Content);
+    no_format.payload = b"x".to_vec();
+    // Without the option it can be read.
+    let read = Request::read(MANUFACTURER);
+    let (_, result) = run(&mut world, &read, content(0, "x"));
+    assert_eq!(result, Ok(Content::Nodes(vec![text(MANUFACTURER, "x")])));
+    let mut critical = content(0, "x");
+    critical.add_option(CoapOption::Oscore, vec![]);
+
+    let battery = Path::Resource(3, 0, 9);
+    let wrong_type = content(110, r#"[{"n":"/3/0/9","vs":"x"}]"#);
+    let malformed = Unreadable::Data(DecodeError::Malformed);
+    let links = Unreadable::Links(ParseLinksError::Format);
+    let read_all = Request::read(DEVICE);
+    let discover = Request::discover(DEVICE);
+    let execute = Request::execute(REBOOT, "");
+    let changed = response(ResponseType::Changed);
+    let no_content = response(ResponseType::Content);
+    for (request, answer, expected) in [
+        (&read, critical, Unreadable::Option(9)),
+        (&read_all, content(110, "x"), malformed),
+        (
+            &read_all,
+            wrong_type,
+            Unreadable::Data(DecodeError::Value(battery)),
+        ),
+        (
+            &read_all,
+            content(11543, "{}"),
+            Unreadable::Format(Some(11543)),
+        ),
+        (&read_all, no_format, Unreadable::Format(None)),
+        (&read_all, changed, Unreadable::Code),
+        (&discover, content(40, "</3"), links),
+        (&discover, content(40, [0xFF]), links),
+        (&discover, content(0, "</3>"), Unreadable::Format(Some(0))),
+        (&execute, no_content, Unreadable::Code),
+    ] {
+        let (_, result) = run(&mut world, request, answer.clone());
+        let Err(RequestError::Unreadable { packet, reason }) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!((packet.payload, reason), (answer.payload, expected));
+    }
+}
+
+#[test]
+fn the_types_of_values_come_from_the_model() {
+    let mut world = registered(Config::default());
+    let path = Path::Resource(3300, 0, 5700);
+    let read = Request::read(path);
+    let (_, result) = run(&mut world, &read, content(0, "21.5"));
+    let untyped = Node::new(path, Value::Opaque(b"21.5".to_vec()));
+    assert_eq!(result, Ok(Content::Nodes(vec![untyped])));
+
+    world
+        .0
+        .set_model(|object, resource| match (object, resource) {
+            (3300, 5700) => Some(ValueType::Float),
+            _ => well_known_type(object, resource),
+        });
+    let (_, result) = run(&mut world, &read, content(0, "21.5"));
+    let typed = Node::new(path, Value::Float(21.5));
+    assert_eq!(result, Ok(Content::Nodes(vec![typed])));
+    let (_, result) = run(&mut world, &Request::read(MANUFACTURER), content(0, "x"));
+    assert_eq!(result, Ok(Content::Nodes(vec![text(MANUFACTURER, "x")])));
+}
+
+#[test]
+fn requests_to_a_device_go_in_order_and_do_not_hold_up_another() {
+    let (mut server, mut device, id) = registered(Config::default());
+    let mut other = Device::new(2);
+    let other_id = other.register(&mut server, "ep=other&lt=600&lwm2m=1.1", OBJECTS);
+    events(&mut server);
+    let sent: Vec<_> = (0..3)
+        .map(|resource| {
+            let request = Request::read(Path::Resource(3, 0, resource));
+            server.send(&id, &request, START).unwrap()
+        })
+        .collect();
+    let read = Request::read(DEVICE);
+    server.send(&other_id, &read, START).unwrap();
+
+    // One for each, though neither has answered.
+    let datagrams: Vec<_> = std::iter::from_fn(|| server.poll_transmit(START)).collect();
+    assert_eq!(
+        datagrams.iter().map(|(to, _)| *to).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    device.transfers.receive(&datagrams[0].1, START);
+
+    let mut asked = device.asked(&mut server, START);
+    for (resource, id) in sent.iter().enumerate() {
+        assert_eq!(show(&asked), format!("Get /3/0/{resource}"));
+        device.transfers.respond(&asked, content(0, "x")).unwrap();
+        let next = device.exchange(&mut server, START);
+        assert_eq!(ended(&mut server).0, *id);
+        if resource < 2 {
+            let [lwm2m_core::blockwise::Event::Request(next)] = &next[..] else {
+                panic!("not the next request");
+            };
+            asked = next.clone();
+        }
+    }
+}
+
+#[test]
+fn a_request_that_is_acknowledged_makes_way_for_the_next() {
+    let (mut server, mut device, id) = registered(Config::default());
+    let first = server.send(&id, &Request::read(DEVICE), START).unwrap();
+    let second = server.send(&id, &Request::read(OFFSET), START).unwrap();
+    let slow = device.asked(&mut server, START);
+    device.transfers.acknowledge(&slow);
+    let fast = device.asked(&mut server, START);
+    device.respond(&mut server, &fast, content(0, "+01:00"), START);
+    assert_eq!(ended(&mut server).0, second);
+    device.respond(&mut server, &slow, content(110, "[]"), START);
+    assert_eq!(ended(&mut server).0, first);
+}
+
+#[test]
+fn a_request_with_no_answer_ends_in_the_time_it_was_given() {
+    for acknowledged in [false, true] {
+        let (mut server, mut device, id) = registered(Config::default());
+        let request = Request::read(DEVICE).with_timeout(seconds(10));
+        let sent = server.send(&id, &request, START).unwrap();
+        let asked = device.asked(&mut server, START);
+        if acknowledged {
+            device.transfers.acknowledge(&asked);
+            device.exchange(&mut server, START);
+        }
+        let end = START + seconds(10);
+        while let Some(at) = server.poll_timeout().filter(|at| *at < end) {
+            server.handle_timeout(at);
+        }
+        assert_eq!(server.poll_event(), None);
+        assert_eq!(server.poll_timeout(), Some(end));
+        server.handle_timeout(end);
+        assert_eq!(ended(&mut server), (sent, Err(RequestError::TimedOut)));
+
+        // The answer comes too late.
+        device.respond(&mut server, &asked, content(110, "[]"), end);
+        assert_eq!(server.poll_event(), None);
+        // Nothing of it is left but the registration.
+        let expires_at = server.by_id(&id).unwrap().expires_at;
+        assert_eq!(server.poll_timeout(), expires_at);
+    }
+}
+
+#[test]
+fn requests_to_a_device_that_is_gone_all_end() {
+    let (mut server, _, id) = registered(Config::default());
+    let sent: Vec<_> = (0..5)
+        .map(|_| server.send(&id, &Request::read(DEVICE), START).unwrap())
+        .collect();
+    let end = START + Config::default().request_timeout;
+    while let Some(at) = server.poll_timeout().filter(|at| *at <= end) {
+        while server.poll_transmit(at).is_some() {}
+        server.handle_timeout(at);
+    }
+    let expected: Vec<_> = sent
+        .iter()
+        .map(|id| (*id, RequestError::TimedOut))
+        .collect();
+    assert_eq!(errors(&events(&mut server)), expected);
+}
+
+#[test]
+fn a_request_ends_when_the_registration_does() {
+    type End = fn(&mut TestServer, &mut Device, &RegistrationId);
+    let ends: [End; 4] = [
+        |server, device, id| {
+            let uri = format!("/rd/{id}");
+            device.ask(server, RequestType::Delete, &uri, "", START);
+        },
+        |server, _, id| {
+            let end = server.by_id(id).unwrap().expires_at.unwrap();
+            server.handle_timeout(end);
+        },
+        |server, _, id| {
+            server.remove(id, START);
+        },
+        // The device starts again somewhere else.
+        |server, _, _| {
+            Device::new(2).register(server, V1_1, OBJECTS);
+        },
+    ];
+    for end in ends {
+        let (mut server, mut device, id) = registered(Config::default());
+        let request = Request::read(DEVICE).with_timeout(seconds(10_000));
+        let first = server.send(&id, &request, START).unwrap();
+        let second = server.send(&id, &request, START).unwrap();
+        let asked = device.asked(&mut server, START);
+        device.transfers.acknowledge(&asked);
+        device.exchange(&mut server, START);
+        end(&mut server, &mut device, &id);
+        let expected = [first, second].map(|id| (id, RequestError::NotRegistered));
+        assert_eq!(errors(&events(&mut server)), expected);
+    }
+}
+
+#[test]
+fn when_a_device_moves_what_waits_goes_to_its_new_address() {
+    let (mut server, mut device, id) = registered(Config::default());
+    let first = server.send(&id, &Request::read(DEVICE), START).unwrap();
+    let second = server.send(&id, &Request::read(OFFSET), START).unwrap();
+    let old = device.asked(&mut server, START);
+
+    let mut moved = Device::new(2);
+    moved.send(RequestType::Post, &format!("/rd/{id}"), "");
+    let received = moved.exchange(&mut server, START);
+    let [_, lwm2m_core::blockwise::Event::Request(asked)] = &received[..] else {
+        panic!("{received:?}");
+    };
+    assert_eq!(show(asked), "Get /3/0/14");
+    let ends = errors(&events(&mut server));
+    assert_eq!(ends, [(first, RequestError::Moved)]);
+    device.respond(&mut server, &old, content(110, "[]"), START);
+    assert_eq!(server.poll_event(), None);
+    moved.respond(&mut server, asked, content(0, "x"), START);
+    let (id, result) = ended(&mut server);
+    assert_eq!(id, second);
+    assert!(result.is_ok());
+}
+
+#[test]
+fn an_answer_from_another_address_does_not_count() {
+    let (mut server, mut device, id) = registered(Config::default());
+    // Another device, so that its address is known.
+    let mut other = Device::new(2);
+    other.register(&mut server, "ep=other&lt=600&lwm2m=1.1", OBJECTS);
+    events(&mut server);
+    let sent = server.send(&id, &Request::read(DEVICE), START).unwrap();
+    let asked = device.asked(&mut server, START);
+
+    let mut forged = content(110, "[]");
+    forged.set_token(asked.get_token().to_vec());
+    forged.header.message_id = asked.header.message_id;
+    for kind in [0x40, 0x50, 0x60] {
+        let mut datagram = forged.to_bytes().unwrap();
+        datagram[0] = kind | asked.get_token().len() as u8;
+        server.receive(2, &datagram, START);
+        server.receive(3, &datagram, START);
+    }
+    // A Reset, and an answer from the right address with another token.
+    let [high, low] = asked.header.message_id.to_be_bytes();
+    server.receive(2, &[0x70, 0, high, low], START);
+    forged.set_token(vec![1; 8]);
+    server.receive(1, &forged.to_bytes().unwrap(), START);
+    assert_eq!(server.poll_event(), None);
+
+    device.respond(&mut server, &asked, content(110, "[]"), START);
+    assert_eq!(ended(&mut server).0, sent);
+}
+
+#[test]
+fn a_device_whose_address_another_has_is_not_sent_requests() {
+    let (mut server, _, id) = registered(Config::default());
+    let read = Request::read(DEVICE);
+    let sent = server.send(&id, &read, START).unwrap();
+    let mut other = Device::new(1);
+    // Not the message IDs the server remembers.
+    other.transfers = lwm2m_core::blockwise::Transfers::new(Default::default(), 0x7000_0000);
+    let other_id = other.register(&mut server, "ep=other&lt=600&lwm2m=1.1", OBJECTS);
+    let ends = errors(&events(&mut server));
+    assert_eq!(ends, [(sent, RequestError::AddressTaken)]);
+    let result = server.send(&id, &read, START);
+    assert_eq!(result, Err(RequestError::AddressTaken));
+    server.send(&other_id, &read, START).unwrap();
+
+    // Until the other says that it left.
+    let uri = format!("/rd/{other_id}");
+    other.ask(&mut server, RequestType::Delete, &uri, "", START);
+    server.send(&id, &read, START).unwrap();
+}
+
+#[test]
+fn a_device_is_not_sent_requests_while_another_may_still_have_its_address() {
+    type End = fn(&mut TestServer, &RegistrationId) -> Duration;
+    let ends: [End; 2] = [
+        |server, other| {
+            server.remove(other, START).unwrap();
+            START
+        },
+        |server, other| {
+            let end = server.by_id(other).unwrap().expires_at.unwrap();
+            server.handle_timeout(end);
+            assert_eq!(server.by_id(other), None);
+            end
+        },
+    ];
+    for end in ends {
+        let (mut server, mut device, id) = registered(Config::default());
+        let mut other = Device::new(1);
+        // Not the message IDs the server remembers.
+        other.transfers = lwm2m_core::blockwise::Transfers::new(Default::default(), 0x7000_0000);
+        let other_id = other.register(&mut server, "ep=other&lt=60&lwm2m=1.1", OBJECTS);
+        let now = end(&mut server, &other_id);
+
+        // The other was not told, and would do what this one is asked.
+        let reboot = Request::execute(REBOOT, "");
+        let result = server.send(&id, &reboot, now);
+        assert_eq!(result, Err(RequestError::AddressTaken));
+        assert_eq!(server.by_address(&1), None);
+        assert!(other.exchange(&mut server, now).is_empty());
+
+        // A third that comes and leaves changes nothing.
+        let mut third = Device::new(1);
+        third.transfers = lwm2m_core::blockwise::Transfers::new(Default::default(), 0x6000_0000);
+        let third_id = third.register(&mut server, "ep=third&lt=0&lwm2m=1.1", OBJECTS);
+        let uri = format!("/rd/{third_id}");
+        third.ask(&mut server, RequestType::Delete, &uri, "", now);
+        let result = server.send(&id, &reboot, now);
+        assert_eq!(result, Err(RequestError::AddressTaken));
+
+        device.ask(
+            &mut server,
+            RequestType::Post,
+            &format!("/rd/{id}"),
+            "",
+            now,
+        );
+        server.send(&id, &reboot, now).unwrap();
+        assert_eq!(show(&device.asked(&mut server, now)), "Post /3/0/4");
+    }
+}
+
+#[test]
+fn a_device_has_a_limited_number_of_requests() {
+    let mut config = Config::default();
+    config.max_requests = 2;
+    let (mut server, _, id) = registered(config);
+    let read = Request::read(DEVICE);
+    let first = server.send(&id, &read, START).unwrap();
+    server.send(&id, &read, START).unwrap();
+    let result = server.send(&id, &read, START);
+    assert_eq!(result, Err(RequestError::TooManyRequests));
+    server.cancel(first);
+    server.send(&id, &read, START).unwrap();
+}
+
+#[test]
+fn a_request_that_is_cancelled_is_forgotten() {
+    let (mut server, mut device, id) = registered(Config::default());
+    let first = server.send(&id, &Request::read(DEVICE), START).unwrap();
+    let second = server
+        .send(&id, &Request::read(MANUFACTURER), START)
+        .unwrap();
+    let third = server.send(&id, &Request::read(OFFSET), START).unwrap();
+    let asked = device.asked(&mut server, START);
+    server.cancel(second);
+    server.cancel(first);
+    // The one that waited for it goes out.
+    let next = device.asked(&mut server, START);
+    assert_eq!(show(&next), "Get /3/0/14");
+    device.respond(&mut server, &asked, content(110, "[]"), START);
+    assert_eq!(server.poll_event(), None);
+    device.respond(&mut server, &next, content(0, "x"), START);
+    assert_eq!(ended(&mut server).0, third);
+    server.cancel(third);
+}
+
+#[test]
+fn large_values_are_read_and_written_in_blocks() {
+    let mut world = registered(Config::default());
+    let path = Path::Resource(5, 0, 0);
+    let body: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
+    let nodes = vec![Node::new(path, Value::Opaque(body.clone()))];
+    let (_, result) = run(&mut world, &Request::read(path), content(42, body.clone()));
+    assert_eq!(result, Ok(Content::Nodes(nodes.clone())));
+
+    // Both are sent whole, though to one resource only one can go at a time.
+    let (server, device, id) = &mut world;
+    let write = Request::write(path, nodes);
+    let sent = [(); 2].map(|()| server.send(id, &write, START).unwrap());
+    let first = device.asked(server, START);
+    assert_eq!(first.payload, body);
+    device.transfers.acknowledge(&first);
+    device.exchange(server, START);
+    device
+        .transfers
+        .respond(&first, response(ResponseType::Changed))
+        .unwrap();
+    let second = device.asked(server, START);
+    assert_eq!(second.payload, body);
+    device.respond(server, &second, response(ResponseType::Changed), START);
+    let ends: Vec<_> = events(server)
+        .into_iter()
+        .map(|event| match event {
+            Event::Answered { id, result: Ok(_) } => id,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(ends, sent);
+}
+
+#[test]
+fn an_answer_that_is_too_large_is_given_up() {
+    let mut config = Config::default();
+    config.transfers.max_body = 4000;
+    let mut world = registered(config);
+    let request = Request::read(Path::Resource(5, 0, 0));
+    let (_, result) = run(&mut world, &request, content(42, vec![0; 5000]));
+    assert_eq!(result, Err(RequestError::Transfer(Failure::TooLarge)));
+}
+
+#[test]
+fn a_reset_ends_a_request() {
+    let (mut server, _, id) = registered(Config::default());
+    let sent = server.send(&id, &Request::read(DEVICE), START).unwrap();
+    let (_, datagram) = server.poll_transmit(START).unwrap();
+    server.receive(1, &[0x70, 0, datagram[2], datagram[3]], START);
+    assert_eq!(ended(&mut server), (sent, Err(RequestError::Rejected)));
+}
+
+#[test]
+fn a_timeout_that_never_ends_does_no_harm() {
+    let (mut server, _, id) = registered(Config::default());
+    let request = Request::read(DEVICE).with_timeout(Duration::MAX);
+    server.send(&id, &request, START).unwrap();
+    server.handle_timeout(START);
+    assert_eq!(server.poll_event(), None);
+}

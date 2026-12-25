@@ -56,6 +56,13 @@ impl Path {
         })
     }
 
+    /// Whether something can have this path: none of its IDs is 65535, which is reserved (LwM2M
+    /// Core 1.1, section 7.3). One that was parsed always is.
+    pub fn is_valid(&self) -> bool {
+        let (ids, len) = self.ids();
+        !ids.iter().take(len).any(|id| *id == RESERVED_ID)
+    }
+
     /// Whether `other` is this path or one below it.
     pub fn contains(&self, other: &Self) -> bool {
         let (ids, len) = self.ids();
@@ -126,6 +133,19 @@ mod tests {
         ] {
             assert_eq!(text.parse(), Ok(path));
             assert_eq!(path.to_string(), text);
+        }
+    }
+
+    #[test]
+    fn a_path_with_the_reserved_id_is_not_valid() {
+        assert!(Path::Root.is_valid() && Path::ResourceInstance(0, 0, 0, 65534).is_valid());
+        for path in [
+            Path::Object(65535),
+            Path::Instance(3, 65535),
+            Path::Resource(3, 0, 65535),
+            Path::ResourceInstance(3, 65535, 0, 0),
+        ] {
+            assert!(!path.is_valid(), "{path}");
         }
     }
 

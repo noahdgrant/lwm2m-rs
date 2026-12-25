@@ -153,8 +153,8 @@ async fn what_a_client_changes_reaches_the_server() {
     assert!(matches!(error, Err(ClientError::Registration(_))));
 
     let id = device.id;
-    assert!(server.remove(id.as_str()).await.unwrap().is_some());
-    assert!(server.by_id(id.as_str()).await.unwrap().is_none());
+    assert!(server.remove(id).await.unwrap().is_some());
+    assert!(server.by_id(id).await.unwrap().is_none());
     // The server does not know the next Update, so the client registers again.
     client.update().await.unwrap();
     wait_for(&mut events, |event| {

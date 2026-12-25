@@ -1,6 +1,6 @@
 //! The LwM2M server: the devices that registered, and the requests sent to them.
 //!
-//! [`Server`] accepts registrations, and keeps the devices registered.
+//! [`Server`] accepts registrations, keeps the devices registered, and sends them [`Request`]s.
 //!
 //! It does no I/O and needs only `alloc`, as [`lwm2m_core`] does.
 
@@ -9,9 +9,15 @@
 extern crate alloc;
 
 mod access;
+mod model;
+mod pending;
 mod registry;
+mod request;
 mod server;
 
 pub use access::{Access, AllowAll, Refusal};
-pub use registry::{Registration, RegistrationId};
+pub use model::well_known_type;
+pub use pending::RequestId;
+pub use registry::{ParseRegistrationIdError, Registration, RegistrationId};
+pub use request::{Answer, Content, Request, RequestError, Unreadable};
 pub use server::{Config, Event, Server};

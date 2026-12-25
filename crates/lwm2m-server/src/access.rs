@@ -45,6 +45,10 @@ pub enum Refusal {
 /// Whoever knows a registration's ID may update and end it. The ID cannot be guessed, but without
 /// a secure transport it can be read on the network, and anyone can register under a name that is
 /// in use.
+///
+/// Anyone can also fill the server, up to [`Config::max_registrations`](crate::Config), and keep
+/// it full: a registration with a lifetime of 0 does not end by itself. Where that matters, refuse
+/// such lifetimes and names that are not known in an [`Access`] of your own.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AllowAll;
 

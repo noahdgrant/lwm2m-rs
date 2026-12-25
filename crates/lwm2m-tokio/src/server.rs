@@ -1,21 +1,148 @@
-use std::time::Duration;
+use std::{
+    collections::BTreeMap,
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
-use lwm2m_server::{Access, AllowAll, Config, Event, Registration};
+use lwm2m_core::{
+    attributes::AttributeChanges,
+    coap::Packet,
+    data::{Node, ValueType},
+    discover::Link,
+    path::Path,
+};
+use lwm2m_server::{
+    Access, AllowAll, Answer, Config, Content, Event, Registration, RegistrationId, Request,
+    RequestError, RequestId, Unreadable,
+};
 use tokio::{
-    sync::{broadcast, mpsc, oneshot},
+    sync::{Notify, broadcast, mpsc, oneshot},
     time::Instant,
 };
 
 use crate::{
     Closed, ServerTransport, UdpPeer,
-    runtime::{COMMAND_CAPACITY, Clock, EVENT_CAPACITY, ErrorPause, MAX_DATAGRAM, OsRandom, ask},
+    runtime::{
+        COMMAND_CAPACITY, Clock, EVENT_CAPACITY, ErrorPause, MAX_DATAGRAM, OsRandom, ask, tell,
+    },
 };
+
+type Answered = oneshot::Sender<Result<Answer, RequestError>>;
 
 enum Command<A> {
     Registrations(oneshot::Sender<Vec<Registration<A>>>),
     ByEndpoint(String, oneshot::Sender<Option<Registration<A>>>),
-    ById(String, oneshot::Sender<Option<Registration<A>>>),
-    Remove(String, oneshot::Sender<Option<Registration<A>>>),
+    ById(RegistrationId, oneshot::Sender<Option<Registration<A>>>),
+    Remove(RegistrationId, oneshot::Sender<Option<Registration<A>>>),
+    Send(Device, Request, Answered),
+}
+
+/// Which device a request goes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Device {
+    /// The one that is registered under this name when the request is made.
+    Endpoint(String),
+    /// The one with this registration. A new registration of the same device is another.
+    Registration(RegistrationId),
+}
+
+impl From<&str> for Device {
+    fn from(endpoint: &str) -> Self {
+        Self::Endpoint(endpoint.to_owned())
+    }
+}
+
+impl From<String> for Device {
+    fn from(endpoint: String) -> Self {
+        Self::Endpoint(endpoint)
+    }
+}
+
+impl From<&String> for Device {
+    fn from(endpoint: &String) -> Self {
+        Self::Endpoint(endpoint.clone())
+    }
+}
+
+impl From<RegistrationId> for Device {
+    fn from(id: RegistrationId) -> Self {
+        Self::Registration(id)
+    }
+}
+
+/// Why a request to a device has no answer.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum ServerError {
+    /// The driver has ended.
+    Closed,
+    /// The request failed.
+    Request(RequestError),
+}
+
+impl fmt::Display for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => Closed.fmt(f),
+            Self::Request(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ServerError {}
+
+impl From<Closed> for ServerError {
+    fn from(_: Closed) -> Self {
+        Self::Closed
+    }
+}
+
+impl From<RequestError> for ServerError {
+    fn from(error: RequestError) -> Self {
+        Self::Request(error)
+    }
+}
+
+/// The error for content of another operation, which the server does not give.
+fn not_asked_for(packet: Packet) -> ServerError {
+    let reason = Unreadable::Code;
+    RequestError::Unreadable { packet, reason }.into()
+}
+
+/// Waits for the answer to a request. When it is dropped before that, the driver is told to look
+/// for what nobody waits for any more.
+struct Waiting {
+    answer: oneshot::Receiver<Result<Answer, RequestError>>,
+    answered: bool,
+    abandoned: Arc<Notify>,
+}
+
+impl Future for Waiting {
+    type Output = Result<Answer, ServerError>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let answer = std::task::ready!(Pin::new(&mut self.answer).poll(context));
+        self.answered = true;
+        Poll::Ready(match answer {
+            Ok(result) => result.map_err(ServerError::Request),
+            Err(_) => Err(ServerError::Closed),
+        })
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if !self.answered {
+            // First, so that the driver finds it closed.
+            self.answer.close();
+            self.abandoned.notify_one();
+        }
+    }
 }
 
 /// A handle to a server that a [`ServerDriver`] runs.
@@ -28,6 +155,8 @@ enum Command<A> {
 pub struct Server<A = UdpPeer> {
     commands: mpsc::Sender<Command<A>>,
     events: broadcast::WeakSender<Event<A>>,
+    /// Tells the driver that a request's future was dropped.
+    abandoned: Arc<Notify>,
     clock: Clock,
 }
 
@@ -37,6 +166,7 @@ impl<A> Clone for Server<A> {
         Self {
             commands: self.commands.clone(),
             events: self.events.clone(),
+            abandoned: Arc::clone(&self.abandoned),
             clock: self.clock,
         }
     }
@@ -62,9 +192,11 @@ impl<A: Clone + Ord> Server<A> {
         let clock = Clock::new();
         let (commands, received) = mpsc::channel(COMMAND_CAPACITY);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let abandoned = Arc::new(Notify::new());
         let server = Self {
             commands,
             events: events.downgrade(),
+            abandoned: Arc::clone(&abandoned),
             clock,
         };
         let driver = ServerDriver {
@@ -72,13 +204,16 @@ impl<A: Clone + Ord> Server<A> {
             transport,
             commands: received,
             events,
+            waiting: BTreeMap::new(),
+            abandoned,
             clock,
         };
         (server, driver)
     }
 
     /// What happens from now on. Each receiver gets every event, unless it is slow: see the
-    /// [limits](crate#limits).
+    /// [limits](crate#limits). [`Event::Answered`] is not among them: it goes to who made the
+    /// request.
     pub fn events(&self) -> Result<broadcast::Receiver<Event<A>>, Closed> {
         let events = self.events.upgrade().ok_or(Closed)?;
         Ok(events.subscribe())
@@ -96,17 +231,132 @@ impl<A: Clone + Ord> Server<A> {
     }
 
     /// The registration with this ID.
-    pub async fn by_id(&self, id: &str) -> Result<Option<Registration<A>>, Closed> {
-        ask(&self.commands, |reply| Command::ById(id.to_owned(), reply)).await
+    pub async fn by_id(&self, id: RegistrationId) -> Result<Option<Registration<A>>, Closed> {
+        ask(&self.commands, |reply| Command::ById(id, reply)).await
     }
 
     /// Ends a registration and returns it, as [`lwm2m_server::Server::remove`] says: no event
     /// follows, and the client is not told.
-    pub async fn remove(&self, id: &str) -> Result<Option<Registration<A>>, Closed> {
-        ask(&self.commands, |reply| {
-            Command::Remove(id.to_owned(), reply)
-        })
-        .await
+    pub async fn remove(&self, id: RegistrationId) -> Result<Option<Registration<A>>, Closed> {
+        ask(&self.commands, |reply| Command::Remove(id, reply)).await
+    }
+
+    /// Sends a request to a device, and waits for its answer. The other methods for one operation
+    /// each do this with what [`Request`] has for it.
+    ///
+    /// The device is its endpoint name or the ID of its registration. It always ends, after
+    /// [`Config::request_timeout`] or [`Request::with_timeout`] at the latest once the driver has
+    /// the request.
+    ///
+    /// Dropping the future forgets the request. If it was sent the device may have acted on it,
+    /// or may still.
+    pub async fn send(
+        &self,
+        device: impl Into<Device>,
+        request: Request,
+    ) -> Result<Answer, ServerError> {
+        let (reply, answer) = oneshot::channel();
+        tell(&self.commands, Command::Send(device.into(), request, reply)).await?;
+        let waiting = Waiting {
+            answer,
+            answered: false,
+            abandoned: Arc::clone(&self.abandoned),
+        };
+        waiting.await
+    }
+
+    /// Reads an object, an instance, a resource or a resource instance: see [`Request::read`].
+    pub async fn read(
+        &self,
+        device: impl Into<Device>,
+        path: Path,
+    ) -> Result<Vec<Node>, ServerError> {
+        let answer = self.send(device, Request::read(path)).await?;
+        match answer.content {
+            Content::Nodes(nodes) => Ok(nodes),
+            _ => Err(not_asked_for(answer.packet)),
+        }
+    }
+
+    /// Asks what there is at a path and below it, and its attributes: see [`Request::discover`].
+    pub async fn discover(
+        &self,
+        device: impl Into<Device>,
+        path: Path,
+    ) -> Result<Vec<Link>, ServerError> {
+        let answer = self.send(device, Request::discover(path)).await?;
+        match answer.content {
+            Content::Links(links) => Ok(links),
+            _ => Err(not_asked_for(answer.packet)),
+        }
+    }
+
+    /// Replaces what is at a path: see [`Request::write`].
+    pub async fn write(
+        &self,
+        device: impl Into<Device>,
+        path: Path,
+        nodes: impl Into<Vec<Node>>,
+    ) -> Result<(), ServerError> {
+        self.send(device, Request::write(path, nodes)).await?;
+        Ok(())
+    }
+
+    /// Writes to some resources of an instance: see [`Request::update`].
+    pub async fn update(
+        &self,
+        device: impl Into<Device>,
+        instance: Path,
+        nodes: impl Into<Vec<Node>>,
+    ) -> Result<(), ServerError> {
+        self.send(device, Request::update(instance, nodes)).await?;
+        Ok(())
+    }
+
+    /// Sets and unsets notification attributes: see [`Request::write_attributes`].
+    pub async fn write_attributes(
+        &self,
+        device: impl Into<Device>,
+        path: Path,
+        changes: AttributeChanges,
+    ) -> Result<(), ServerError> {
+        let request = Request::write_attributes(path, changes);
+        self.send(device, request).await?;
+        Ok(())
+    }
+
+    /// Executes a resource. The arguments are empty for none: see [`Request::execute`].
+    pub async fn execute(
+        &self,
+        device: impl Into<Device>,
+        resource: Path,
+        arguments: &str,
+    ) -> Result<(), ServerError> {
+        self.send(device, Request::execute(resource, arguments))
+            .await?;
+        Ok(())
+    }
+
+    /// Creates the instances that the nodes are of: see [`Request::create`]. To let the device
+    /// pick the ID, [`send`](Self::send) a [`Request::create_unnumbered`].
+    pub async fn create(
+        &self,
+        device: impl Into<Device>,
+        object: u16,
+        nodes: impl Into<Vec<Node>>,
+    ) -> Result<(), ServerError> {
+        self.send(device, Request::create(object, nodes)).await?;
+        Ok(())
+    }
+
+    /// Deletes an instance.
+    pub async fn delete(
+        &self,
+        device: impl Into<Device>,
+        instance: Path,
+    ) -> Result<(), ServerError> {
+        self.send(device, Request::delete(instance)).await?;
+        Ok(())
     }
 
     /// When a time in what this server gives is, such as [`Registration::expires_at`].
@@ -122,10 +372,22 @@ pub struct ServerDriver<T: ServerTransport, P = AllowAll> {
     transport: T,
     commands: mpsc::Receiver<Command<T::Peer>>,
     events: broadcast::Sender<Event<T::Peer>>,
+    /// Who waits for the answers to the requests.
+    waiting: BTreeMap<RequestId, Answered>,
+    abandoned: Arc<Notify>,
     clock: Clock,
 }
 
 impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
+    /// Sets what gives the types of resources, as [`lwm2m_server::Server::set_model`] says.
+    pub fn with_model(
+        mut self,
+        model: impl Fn(u16, u16) -> Option<ValueType> + Send + Sync + 'static,
+    ) -> Self {
+        self.server.set_model(model);
+        self
+    }
+
     /// Runs the server until every [`Server`] handle is dropped. Dropping the future stops it at
     /// once. Neither tells the clients.
     ///
@@ -135,6 +397,12 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
         let mut pause = ErrorPause::default();
         loop {
             while let Some(event) = self.server.poll_event() {
+                if let Event::Answered { id, result } = event {
+                    if let Some(reply) = self.waiting.remove(&id) {
+                        let _ = reply.send(result);
+                    }
+                    continue;
+                }
                 // It fails when nobody listens.
                 let _ = self.events.send(event);
             }
@@ -152,6 +420,7 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
                     Some(command) => self.handle(command),
                     None => return,
                 },
+                () = self.abandoned.notified() => self.forget_abandoned(),
                 result = received => {
                     let now = self.clock.now();
                     match result {
@@ -173,6 +442,17 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
         }
     }
 
+    fn forget_abandoned(&mut self) {
+        let server = &mut self.server;
+        self.waiting.retain(|id, reply| {
+            let abandoned = reply.is_closed();
+            if abandoned {
+                server.cancel(*id);
+            }
+            !abandoned
+        });
+    }
+
     /// An answer that nobody waits for any more is dropped.
     fn handle(&mut self, command: Command<T::Peer>) {
         let server = &mut self.server;
@@ -188,6 +468,26 @@ impl<T: ServerTransport, P: Access<T::Peer>> ServerDriver<T, P> {
             }
             Command::Remove(id, reply) => {
                 let _ = reply.send(server.remove(&id, self.clock.now()));
+            }
+            Command::Send(.., reply) if reply.is_closed() => {}
+            Command::Send(device, request, reply) => {
+                let id = match device {
+                    Device::Endpoint(endpoint) => {
+                        server.by_endpoint(&endpoint).map(|known| known.id)
+                    }
+                    Device::Registration(id) => Some(id),
+                };
+                let result = id
+                    .ok_or(RequestError::NotRegistered)
+                    .and_then(|id| server.send(&id, &request, self.clock.now()));
+                match result {
+                    Ok(id) => {
+                        self.waiting.insert(id, reply);
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
             }
         }
     }
