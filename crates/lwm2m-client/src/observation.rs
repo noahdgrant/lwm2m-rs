@@ -285,6 +285,11 @@ impl Observations {
         self.list.is_empty()
     }
 
+    /// Whether an object is still to say what it holds.
+    pub(crate) fn is_looking(&self) -> bool {
+        self.list.iter().any(|o| o.look.is_some())
+    }
+
     /// Notes that what is at this path, above it or below it may have changed.
     pub(crate) fn changed(&mut self, path: Path) {
         for observation in &mut self.list {

@@ -505,6 +505,11 @@ impl Exchanges {
         self.waiting.len() + self.in_flight.len() < self.params.nstart.max(1)
     }
 
+    /// Whether no message waits to be sent, or to be acknowledged.
+    pub fn is_idle(&self) -> bool {
+        self.ready.is_empty() && self.waiting.is_empty() && self.in_flight.is_empty()
+    }
+
     /// When to call [`handle_timeout`](Self::handle_timeout), if nothing happens before.
     pub fn poll_timeout(&self) -> Option<Duration> {
         self.in_flight.iter().map(|sent| sent.deadline).min()

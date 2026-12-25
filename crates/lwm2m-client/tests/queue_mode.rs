@@ -1,0 +1,393 @@
+//! When a device may sleep, message by message (LwM2M Transport 1.1, section 6.5).
+
+use std::time::Duration;
+
+use lwm2m_client::{
+    Client, Config, Contents, Definition, Error, Event, Failure, Object, Request, Resource, Sleep,
+    Ticket,
+    objects::{Device, Server},
+};
+use lwm2m_core::{
+    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
+    data::{DataFormat, Node, ValueType},
+    observe::{self, Action},
+    path::Path,
+    registration::{Register, Update},
+};
+
+const START: Duration = Duration::from_secs(1000);
+/// `MAX_TRANSMIT_WAIT` (RFC 7252, section 4.8.2).
+const AWAKE: Duration = Duration::from_secs(93);
+/// An Update is sent this long after the last, with the lifetime of these tests.
+const UPDATE: Duration = Duration::from_secs(3600 - 93);
+const BATTERY: Path = Path::Resource(3, 0, 9);
+
+/// Says later what it holds.
+#[derive(Default)]
+struct Slow(Vec<Ticket<Contents>>);
+
+impl Object for Slow {
+    fn definition(&self) -> Definition<'_> {
+        const RESOURCES: &[Resource] = &[Resource::read(0, ValueType::Integer)];
+        Definition::new(9, RESOURCES)
+    }
+
+    fn read(&mut self, _: u16, _: u16, request: &mut Request<Contents>) -> Result<Contents, Error> {
+        self.0.push(request.later()?);
+        Err(Error::Later)
+    }
+}
+
+/// A client, seen from its server.
+struct Peer {
+    client: Client<fn(&mut [u8])>,
+    objects: (Server, Device, Slow),
+    now: Duration,
+    message_id: u16,
+}
+
+/// Not random, but different each time.
+fn count(bytes: &mut [u8]) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+    bytes[..4].copy_from_slice(&next);
+}
+
+fn seconds(seconds: u64) -> Duration {
+    Duration::from_secs(seconds)
+}
+
+fn code(packet: &Packet) -> String {
+    packet.header.get_code()
+}
+
+impl Peer {
+    /// Registered in Queue Mode, at [`START`].
+    fn new() -> Self {
+        Self::with(true, 3600, Config::default())
+    }
+
+    fn with(queue_mode: bool, lifetime: u32, config: Config) -> Self {
+        let mut device = Device::default();
+        device.battery_level = Some(80);
+        let mut objects = (Server::new(1, lifetime), device, Slow::default());
+        objects.0.accounts.get_mut(&0).unwrap().mute_send = Some(false);
+        let mut parameters = Register::new("dev", 0);
+        parameters.queue_mode = queue_mode;
+        let random = count as fn(&mut [u8]);
+        let client = Client::new(parameters, &mut objects, config, random).unwrap();
+        let mut peer = Self {
+            client,
+            objects,
+            now: START,
+            message_id: 0,
+        };
+        assert_eq!(peer.sleep(), Some((Duration::ZERO, None)));
+        peer.client.register(START);
+        peer.register();
+        peer
+    }
+
+    /// From when on it may sleep, and until when.
+    fn sleep(&self) -> Option<(Duration, Option<Duration>)> {
+        let sleep = self.client.may_sleep();
+        sleep.map(|Sleep { from, until, .. }| (from, until))
+    }
+
+    /// Accepts the Register that is sent next.
+    fn register(&mut self) {
+        assert_eq!(self.sleep(), None);
+        let register = self.only();
+        assert_eq!(code(&register), "0.02");
+        assert!(register.get_option(CoapOption::UriQuery).is_some());
+        assert_eq!(self.sleep(), None);
+        self.answer(&register, ResponseType::Created);
+        assert_eq!(self.events(), [Event::Registered]);
+    }
+
+    /// Accepts the Update that is sent next.
+    fn update(&mut self) {
+        assert_eq!(self.sleep(), None);
+        let update = self.only();
+        assert_eq!(update.header.get_type(), MessageType::Confirmable);
+        assert_eq!(self.sleep(), None);
+        self.answer(&update, ResponseType::Changed);
+        assert_eq!(self.events(), [Event::Updated]);
+    }
+
+    fn sent(&mut self) -> Vec<Packet> {
+        std::iter::from_fn(|| self.client.poll_transmit(self.now))
+            .map(|datagram| Packet::from_bytes(&datagram).unwrap())
+            .collect()
+    }
+
+    fn only(&mut self) -> Packet {
+        let mut sent = self.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        sent.remove(0)
+    }
+
+    fn events(&mut self) -> Vec<Event> {
+        std::iter::from_fn(|| self.client.poll_event()).collect()
+    }
+
+    fn receive(&mut self, packet: &Packet) {
+        let datagram = packet.to_bytes().unwrap();
+        (self.client).receive(&datagram, &mut self.objects, self.now);
+    }
+
+    /// Answers in the acknowledgement.
+    fn answer(&mut self, request: &Packet, code: ResponseType) {
+        let id = request.header.message_id;
+        self.answer_in(MessageType::Acknowledgement, id, request, code);
+    }
+
+    fn answer_in(&mut self, kind: MessageType, id: u16, request: &Packet, code: ResponseType) {
+        let mut response = Packet::new();
+        response.header.set_type(kind);
+        response.header.message_id = id;
+        response.header.code = MessageClass::Response(code);
+        response.set_token(request.get_token().to_vec());
+        if code == ResponseType::Created {
+            response.add_option(CoapOption::LocationPath, b"rd".to_vec());
+        }
+        self.receive(&response);
+    }
+
+    fn acknowledge(&mut self, message: &Packet) {
+        let mut packet = Packet::new();
+        packet.header.set_type(MessageType::Acknowledgement);
+        packet.header.code = MessageClass::Empty;
+        packet.header.message_id = message.header.message_id;
+        self.receive(&packet);
+    }
+
+    /// Has the server send a request.
+    fn ask(&mut self, method: RequestType, path: &str, change: impl FnOnce(&mut Packet)) {
+        let mut request = Packet::new();
+        self.message_id += 1;
+        request.header.message_id = self.message_id;
+        request.header.code = MessageClass::Request(method);
+        request.set_token(vec![1]);
+        for segment in path.split('/') {
+            request.add_option(CoapOption::UriPath, segment.into());
+        }
+        change(&mut request);
+        self.receive(&request);
+    }
+
+    /// Observes the battery, with these attributes.
+    fn observe(&mut self, attributes: &str) {
+        self.ask(RequestType::Put, "3/0/9", |request| {
+            for attribute in attributes.split('&') {
+                request.add_option(CoapOption::UriQuery, attribute.into());
+            }
+        });
+        assert_eq!(code(&self.only()), "2.04");
+        self.ask(RequestType::Get, "3/0/9", |request| {
+            observe::set_action(request, Action::Register);
+        });
+        assert_eq!(code(&self.only()), "2.05");
+        assert_eq!(self.events(), [Event::Observed(BATTERY)]);
+    }
+
+    fn set_battery(&mut self, level: u8) {
+        self.objects.1.battery_level = Some(level);
+        (self.client).values_changed(BATTERY, &mut self.objects, self.now);
+    }
+
+    /// Lets the device sleep as long as it may. Nothing is received, and nobody looks at the time.
+    fn sleep_through(&mut self) {
+        let (from, until) = self.sleep().expect("it may sleep");
+        self.now = from;
+        assert_eq!(self.sent(), []);
+        self.now = until.expect("it has to wake");
+        (self.client).handle_timeout(&mut self.objects, self.now);
+    }
+}
+
+#[test]
+fn it_may_sleep_some_time_after_the_last_message_until_the_next_update() {
+    let mut peer = Peer::new();
+    assert_eq!(peer.sleep(), Some((START + AWAKE, Some(START + UPDATE))));
+
+    // Each message from the server, and the answer to it, has it stay awake.
+    peer.now += seconds(50);
+    peer.ask(RequestType::Get, "3/0/9", |_| {});
+    assert_eq!(peer.sleep(), None);
+    peer.only();
+    let from = START + seconds(50) + AWAKE;
+    assert_eq!(peer.sleep(), Some((from, Some(START + UPDATE))));
+
+    for _ in 0..3 {
+        peer.sleep_through();
+        let woke = peer.now;
+        peer.now += seconds(1);
+        peer.update();
+        let from = peer.now + AWAKE;
+        assert_eq!(peer.sleep(), Some((from, Some(woke + UPDATE))));
+    }
+}
+
+#[test]
+fn it_stays_awake_until_the_server_has_answered() {
+    let mut peer = Peer::new();
+    peer.sleep_through();
+    let first = peer.only();
+    // The first is lost.
+    peer.now = peer.client.poll_timeout().unwrap();
+    (peer.client).handle_timeout(&mut peer.objects, peer.now);
+    assert_eq!(peer.sleep(), None);
+    assert_eq!(peer.only().header.message_id, first.header.message_id);
+    // The answer comes later than its acknowledgement.
+    peer.acknowledge(&first);
+    assert_eq!(peer.sleep(), None);
+    peer.now += seconds(5);
+    peer.answer_in(
+        MessageType::NonConfirmable,
+        7,
+        &first,
+        ResponseType::Changed,
+    );
+    assert_eq!(peer.sleep().unwrap().0, peer.now + AWAKE);
+}
+
+#[test]
+fn it_wakes_to_notify() {
+    let mut peer = Peer::new();
+    peer.observe("pmin=200&pmax=1000");
+    let pmax = START + seconds(1000);
+    assert_eq!(peer.sleep(), Some((START + AWAKE, Some(pmax))));
+
+    // A change waits for `pmin`.
+    peer.set_battery(70);
+    let pmin = START + seconds(200);
+    assert_eq!(peer.sleep(), Some((START + AWAKE, Some(pmin))));
+    peer.sleep_through();
+    let notification = peer.only();
+    assert_eq!(notification.payload, b"70");
+    assert_eq!(peer.sleep(), None);
+    peer.now += seconds(1);
+    peer.acknowledge(&notification);
+    let pmax = pmin + seconds(1000);
+    assert_eq!(peer.sleep(), Some((peer.now + AWAKE, Some(pmax))));
+
+    peer.sleep_through();
+    assert_eq!(peer.only().payload, b"70");
+}
+
+#[test]
+fn it_stays_awake_while_an_object_or_a_send_is_not_done() {
+    let mut peer = Peer::new();
+    let sleep = peer.sleep();
+    peer.ask(RequestType::Get, "9/0/0", |_| {});
+    // The acknowledgement, as the answer comes later.
+    peer.only();
+    assert_eq!(peer.sleep(), None);
+    let ticket = peer.objects.2.0.pop().unwrap();
+    (peer.client).answer(ticket, Ok(5.into()), &mut peer.objects, peer.now);
+    let answer = peer.only();
+    assert_eq!(peer.sleep(), None);
+    peer.acknowledge(&answer);
+    assert_eq!(peer.sleep(), sleep);
+
+    // What is observed is read later too.
+    peer.ask(RequestType::Get, "9/0/0", |request| {
+        observe::set_action(request, Action::Register);
+    });
+    peer.only();
+    let ticket = peer.objects.2.0.pop().unwrap();
+    (peer.client).answer(ticket, Ok(5.into()), &mut peer.objects, peer.now);
+    let answer = peer.only();
+    peer.acknowledge(&answer);
+    assert_eq!(peer.sleep(), sleep);
+    let path = Path::Resource(9, 0, 0);
+    (peer.client).values_changed(path, &mut peer.objects, peer.now);
+    assert_eq!(peer.sleep(), None);
+    let ticket = peer.objects.2.0.pop().unwrap();
+    (peer.client).answer(ticket, Ok(5.into()), &mut peer.objects, peer.now);
+    assert_eq!(peer.sleep(), sleep);
+
+    let values = [Node::new(BATTERY, 80.into())];
+    let sent =
+        (peer.client).send_values(&values, DataFormat::SenmlCbor, &mut peer.objects, peer.now);
+    assert_eq!(sent, Ok(()));
+    let send = peer.only();
+    assert_eq!(peer.sleep(), None);
+    peer.answer(&send, ResponseType::Changed);
+    assert_eq!(peer.sleep(), sleep);
+}
+
+#[test]
+fn it_never_sleeps_when_the_server_does_not_know_of_queue_mode() {
+    let mut peer = Peer::with(false, 3600, Config::default());
+    assert_eq!(peer.sleep(), None);
+    let mut change = Update::default();
+    change.queue_mode = Some(true);
+    peer.client.change(&change, peer.now).unwrap();
+    peer.update();
+    assert_eq!(peer.sleep(), Some((START + AWAKE, Some(START + UPDATE))));
+}
+
+#[test]
+fn it_never_sleeps_when_an_update_is_due_before_it_may() {
+    for (lifetime, sleeps) in [(60, false), (180, false), (300, true)] {
+        let peer = Peer::with(true, lifetime, Config::default());
+        assert_eq!(peer.sleep().is_some(), sleeps, "{lifetime}");
+    }
+    let mut config = Config::default();
+    config.awake_time = seconds(5);
+    let peer = Peer::with(true, 60, config);
+    let expected = (START + seconds(5), Some(START + seconds(30)));
+    assert_eq!(peer.sleep(), Some(expected));
+    // One without an end needs no Update.
+    let peer = Peer::with(true, 0, Config::default());
+    assert_eq!(peer.sleep(), Some((START + AWAKE, None)));
+}
+
+#[test]
+fn it_registers_again_when_it_slept_for_longer_than_the_lifetime() {
+    let mut peer = Peer::new();
+    peer.observe("pmax=1000");
+    peer.now += seconds(100_000);
+    (peer.client).handle_timeout(&mut peer.objects, peer.now);
+    assert_eq!(peer.events(), [Event::RegistrationLost(Failure::Expired)]);
+    peer.register();
+    let expected = (peer.now + AWAKE, Some(peer.now + UPDATE));
+    assert_eq!(peer.sleep(), Some(expected));
+}
+
+#[test]
+fn it_may_sleep_at_once_when_the_server_expects_nothing() {
+    // The server refuses it, and disables itself. Queue Mode does not matter.
+    let mut peer = Peer::with(false, 3600, Config::default());
+    peer.client.register(peer.now);
+    let register = peer.only();
+    peer.answer(&register, ResponseType::ServiceUnavailable);
+    let [Event::RegisterFailed { retry_at, .. }] = peer.events()[..] else {
+        panic!("it is refused");
+    };
+    assert!(retry_at.is_some());
+    assert_eq!(peer.sleep(), Some((peer.now, retry_at)));
+    peer.sleep_through();
+    peer.register();
+
+    peer.objects.0.accounts.get_mut(&0).unwrap().disable_timeout = Some(500);
+    peer.ask(RequestType::Post, "1/0/4", |_| {});
+    assert_eq!(peer.sleep(), None);
+    let sent = peer.sent();
+    assert_eq!(sent.iter().map(code).collect::<Vec<_>>(), ["2.04", "0.04"]);
+    peer.answer(&sent[1], ResponseType::Deleted);
+    let until = peer.now + seconds(500);
+    assert_eq!(peer.sleep(), Some((peer.now, Some(until))));
+    peer.events();
+    peer.sleep_through();
+    peer.register();
+
+    peer.client.deregister(peer.now);
+    let deregister = peer.only();
+    assert_eq!(peer.sleep(), None);
+    peer.answer(&deregister, ResponseType::Deleted);
+    assert_eq!(peer.sleep(), Some((peer.now, None)));
+}
