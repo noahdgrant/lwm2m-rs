@@ -523,6 +523,12 @@ impl<R: Random> Bootstrap<R> {
         })
     }
 
+    /// Fills this from the source of randomness that it was made with, such as for the handshake of
+    /// the connection it is used on.
+    pub fn fill_random(&mut self, bytes: &mut [u8]) {
+        self.random.fill(bytes);
+    }
+
     /// Has the objects change only once the changes are stored, so that a device that cannot store
     /// them keeps what it has, with the account of the bootstrap server (LwM2M Core 1.1, section
     /// 6.1.3.3).

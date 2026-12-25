@@ -970,6 +970,12 @@ impl<R: Random> Client<R> {
         Ok(client)
     }
 
+    /// Fills this from the source of randomness that it was made with, such as for the handshake of
+    /// the connection it is used on.
+    pub fn fill_random(&mut self, bytes: &mut [u8]) {
+        self.random.fill(bytes);
+    }
+
     /// Registers now, whatever the client was doing, and starts over the count of attempts.
     ///
     /// When the connection to the server is a new one, call [`reconnected`](Self::reconnected).

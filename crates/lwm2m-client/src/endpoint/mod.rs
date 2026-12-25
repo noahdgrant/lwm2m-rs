@@ -762,6 +762,12 @@ impl<R: Random + Clone> Endpoint<R> {
         Ok(endpoint)
     }
 
+    /// Fills this from the source of randomness that it was made with, such as for the handshake of
+    /// the connection it is used on.
+    pub fn fill_random(&mut self, bytes: &mut [u8]) {
+        self.random.fill(bytes);
+    }
+
     /// Registers with the servers that the objects have accounts of, in their order, or bootstraps
     /// when there are none. From then on it goes on by itself.
     ///
