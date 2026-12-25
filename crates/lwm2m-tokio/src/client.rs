@@ -295,8 +295,8 @@ impl<O: Objects> Client<O> {
     }
 
     /// Ends the registration, and waits until that is done. When the server does not answer that
-    /// takes as long as all transmissions, at most 93 seconds by default. Without this the server keeps it until
-    /// its lifetime ends, also when the driver has ended.
+    /// takes as long as all transmissions, at most 93 seconds by default. Without this the server
+    /// keeps it until its lifetime ends, also when the driver has ended.
     pub async fn deregister(&self) -> Result<(), ClientError> {
         ask(&self.commands, Command::Deregister).await?
     }

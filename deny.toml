@@ -4,6 +4,11 @@ allow = ["MIT", "Apache-2.0"]
 exceptions = [
   # The Unicode tables of Tokio's macros. It is permissive, and none of it is in what is built.
   { crate = "unicode-ident", allow = ["Unicode-3.0"] },
+  # Of the cryptography of DTLS. It asks for no more than MIT does, but for not using the authors'
+  # names to advertise.
+  { crate = "curve25519-dalek", allow = ["BSD-3-Clause"] },
+  { crate = "subtle", allow = ["BSD-3-Clause"] },
+  { crate = "x25519-dalek", allow = ["BSD-3-Clause"] },
 ]
 
 [bans]

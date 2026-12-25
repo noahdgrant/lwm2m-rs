@@ -1,9 +1,18 @@
 //! Accepts registrations, prints what happens and what devices send, and observes the Device object
-//! of each device that registers: `server [address]`.
+//! of each device that registers: `server [address] [identity] [key]`.
+//!
+//! The address is `coap://address:port`, or `coaps://address:port` for DTLS. That needs the
+//! identity of the one client that may register, and its key, in hex.
+
+mod hex;
+
+use std::{error::Error, fmt::Display};
 
 use lwm2m_core::{data::Node, path::Path};
 use lwm2m_server::{Config, Event, RegistrationId};
-use lwm2m_tokio::{Notification, Server, ServerError, UdpServer};
+use lwm2m_tokio::{
+    DtlsServer, Notification, PreSharedKey, Server, ServerError, ServerTransport, UdpServer,
+};
 use tokio::sync::broadcast::error::RecvError;
 
 /// The only instance of the Device object.
@@ -15,7 +24,10 @@ fn print(from: &str, nodes: Vec<Node>) {
     }
 }
 
-async fn show(server: Server, id: RegistrationId) -> Result<(), ServerError> {
+async fn show<A>(server: Server<A>, id: RegistrationId) -> Result<(), ServerError>
+where
+    A: Clone + Ord + Display,
+{
     let Some(device) = server.by_id(id).await? else {
         return Ok(());
     };
@@ -40,11 +52,29 @@ async fn show(server: Server, id: RegistrationId) -> Result<(), ServerError> {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let address = std::env::args().nth(1);
-    let transport = UdpServer::bind(address.as_deref().unwrap_or("[::]:5683")).await?;
-    println!("listening on {}", transport.local_addr()?);
+async fn main() -> Result<(), Box<dyn Error>> {
+    let mut args = std::env::args().skip(1);
+    let address = args.next().unwrap_or("coap://[::]:5683".into());
+    if let Some(address) = address.strip_prefix("coaps://") {
+        let identity = args.next().ok_or("coaps needs an identity and a key")?;
+        let key = args.next().ok_or("coaps needs a key")?;
+        let key = PreSharedKey::new(hex::decode(&key)?)?;
+        let keys = move |asked: &[u8]| (asked == identity.as_bytes()).then(|| key.clone());
+        let transport = DtlsServer::bind(address, keys).await?;
+        println!("listening on {} with DTLS", transport.local_addr()?);
+        run(transport).await
+    } else {
+        let address = address.strip_prefix("coap://").unwrap_or(&address);
+        let transport = UdpServer::bind(address).await?;
+        println!("listening on {}", transport.local_addr()?);
+        run(transport).await
+    }
+}
 
+async fn run<T>(transport: T) -> Result<(), Box<dyn Error>>
+where
+    T: ServerTransport<Peer: Display>,
+{
     let (server, driver) = Server::new(transport, Config::default());
     let mut events = server.events()?;
     tokio::spawn(driver.run());

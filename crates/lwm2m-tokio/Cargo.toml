@@ -8,7 +8,14 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = ["dtls"]
+# coaps: DTLS 1.2 with pre-shared keys.
+dtls = ["dep:dimpl"]
+
 [dependencies]
+# Its default features build C.
+dimpl = { version = "0.10.0", default-features = false, features = ["rust-crypto"], optional = true }
 getrandom = "0.4"
 lwm2m-client.workspace = true
 lwm2m-core.workspace = true
@@ -21,6 +28,14 @@ nix = { version = "0.32", features = ["net", "socket", "uio"] }
 
 [dev-dependencies]
 tokio = { version = "1.44", features = ["signal", "test-util"] }
+
+[[example]]
+name = "client"
+required-features = ["dtls"]
+
+[[example]]
+name = "server"
+required-features = ["dtls"]
 
 [lints]
 workspace = true

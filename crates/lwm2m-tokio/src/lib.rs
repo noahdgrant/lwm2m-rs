@@ -37,6 +37,14 @@
 //! [`BootstrapServer`] is one. [`AccountConnector`] connects to a server that a device has an
 //! account of.
 //!
+//! # Security
+//!
+//! Over UDP alone anyone can read and forge everything. With the feature `dtls`, on by default,
+#![cfg_attr(feature = "dtls", doc = "[`DtlsConnector`] and [`DtlsServer`]")]
+#![cfg_attr(not(feature = "dtls"), doc = "`DtlsConnector` and `DtlsServer`")]
+//! take the place of [`UdpConnector`] and [`UdpServer`]: DTLS 1.2, with a pre-shared key for each
+//! client.
+//!
 //! # Limits
 //!
 //! - A driver never waits for the application. Events go to each receiver of a
@@ -59,6 +67,8 @@ mod account;
 mod bootstrap;
 mod bootstrap_server;
 mod client;
+#[cfg(feature = "dtls")]
+mod dtls;
 mod observation;
 mod runtime;
 mod server;
@@ -71,6 +81,11 @@ pub use bootstrap::{
 };
 pub use bootstrap_server::BootstrapServer;
 pub use client::{Client, ClientDriver, ClientError, ClientEvent, default_client_config};
+#[cfg(feature = "dtls")]
+pub use dtls::{
+    DtlsConfig, DtlsConnection, DtlsConnector, DtlsError, DtlsPeer, DtlsServer, EndpointIsIdentity,
+    PreSharedKey,
+};
 pub use observation::{NOTIFICATION_CAPACITY, Notification, Notifications};
 pub use runtime::{Closed, EVENT_CAPACITY};
 pub use server::{Device, Server, ServerDriver, ServerError};

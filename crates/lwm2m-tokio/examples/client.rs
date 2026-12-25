@@ -1,7 +1,12 @@
-//! Registers with a server until Ctrl-C: `client [server] [endpoint] [lifetime]`.
+//! Registers with a server until Ctrl-C: `client [server] [endpoint] [lifetime] [key]`.
+//!
+//! The server is `coap://host:port`, or `coaps://host:port` for DTLS. That needs the key, in hex,
+//! and has the endpoint name as the identity.
 //!
 //! It has a temperature that changes (`/3303/0/5700`), and a light that the server can switch
 //! (`/3311/0/5850`).
+
+mod hex;
 
 use std::time::Duration;
 
@@ -13,7 +18,7 @@ use lwm2m_core::{
     data::{Value, ValueType},
     registration::Register,
 };
-use lwm2m_tokio::{Client, UdpConnector};
+use lwm2m_tokio::{Client, Connector, DtlsConnector, PreSharedKey, UdpConnector};
 use tokio::{sync::broadcast::error::RecvError, time::timeout};
 
 /// An IPSO Temperature.
@@ -89,22 +94,34 @@ impl Object for Light {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let server = args.next().unwrap_or("localhost:5683".into());
+    let server = args.next().unwrap_or("coap://localhost:5683".into());
     let endpoint = args.next().unwrap_or("lwm2m-rs".into());
     let lifetime = args.next().map_or(Ok(300), |lifetime| lifetime.parse())?;
 
+    let parameters = Register::new(endpoint.clone(), lifetime);
+    if let Some(server) = server.strip_prefix("coaps://") {
+        let key = args.next().ok_or("coaps needs a key")?;
+        let key = PreSharedKey::new(hex::decode(&key)?)?;
+        run(DtlsConnector::new(server, endpoint, key)?, parameters).await
+    } else {
+        let server = server.strip_prefix("coap://").unwrap_or(&server);
+        run(UdpConnector::new(server)?, parameters).await
+    }
+}
+
+async fn run(
+    connector: impl Connector,
+    parameters: Register,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut device = Device::default();
     device.manufacturer = Some("lwm2m-rs".into());
-    let (client, driver) = Client::new(
-        UdpConnector::new(&server)?,
-        Register::new(endpoint, lifetime),
-        (
-            Server::new(1, lifetime),
-            device,
-            Temperature { celsius: 20.0 },
-            Light { on: false },
-        ),
-    )?;
+    let objects = (
+        Server::new(1, parameters.lifetime),
+        device,
+        Temperature { celsius: 20.0 },
+        Light { on: false },
+    );
+    let (client, driver) = Client::new(connector, parameters, objects)?;
     let mut events = client.events()?;
     tokio::spawn(driver.run());
     tokio::spawn(async move {

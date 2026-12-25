@@ -1,0 +1,205 @@
+use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
+
+use tokio::{
+    net::ToSocketAddrs,
+    time::{Instant, sleep_until},
+};
+
+use super::{EndpointIsIdentity, PreSharedKey, session::MAX_DATAGRAM, sessions::Sessions};
+use crate::{ServerTransport, UdpPeer, UdpServer, udp::copy};
+
+/// How much clients can make a [`DtlsServer`] keep: about 9 kB for each session, and 7 for a
+/// handshake. Start from the default, and set the fields that differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DtlsConfig {
+    /// How many handshakes can be under way, at least 1. Past it the oldest is dropped. Only a
+    /// client that has shown that it receives what is sent to its address counts.
+    pub max_handshakes: usize,
+    /// How many sessions there can be. Past it a new one is closed as soon as its handshake is
+    /// done, and those that there are stay. Only a client with a key counts, and once: its next
+    /// session replaces the one before.
+    pub max_sessions: usize,
+    /// How long a client may send nothing before its session ends. It should be longer than the
+    /// lifetime of registrations: a client whose session has ended is not told if it sleeps, and
+    /// finds out when its next Update gets no answer.
+    pub idle_timeout: Duration,
+}
+
+impl Default for DtlsConfig {
+    /// 1,000 handshakes, 10,000 sessions and 25 hours, for the 24 of a registration that does not
+    /// say its lifetime.
+    fn default() -> Self {
+        Self {
+            max_handshakes: 1_000,
+            max_sessions: 10_000,
+            idle_timeout: Duration::from_secs(25 * 60 * 60),
+        }
+    }
+}
+
+/// The socket of a server that clients connect to over DTLS 1.2, with pre-shared keys.
+///
+/// A client has one session. When it does another handshake, from the same address or another, the
+/// new session replaces the old one once the client has proved that it has the key. Until then the
+/// old one goes on, whatever anyone sends from the client's address. So each client needs an
+/// identity and a key of its own, as the specification says (LwM2M Transport 1.1, section 5.2.1):
+/// two that share one end each other's sessions.
+///
+/// The server keeps nothing for a client until that has sent back a cookie it got at its address
+/// (RFC 6347, section 4.2.1). It does not answer an identity it does not know, nor a wrong key.
+///
+/// The cipher suites are TLS_PSK_WITH_AES_128_CCM_8 and
+/// TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. There is no TLS_PSK_WITH_AES_128_CBC_SHA256, which
+/// LwM2M 1.1 also asks of a server and tells clients not to use. A client has to support the
+/// Extended Master Secret (RFC 7627), and its ClientHello has to come in one piece.
+///
+/// Dropping it ends all sessions, and tells the clients.
+pub struct DtlsServer {
+    udp: UdpServer,
+    sessions: Sessions,
+    buffer: Vec<u8>,
+}
+
+impl fmt::Debug for DtlsServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DtlsServer")
+            .field("udp", &self.udp)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DtlsServer {
+    /// Opens a socket at `address`, as [`UdpServer::bind`] does. The port of LwM2M over DTLS is
+    /// 5684.
+    ///
+    /// `keys` gives the key of an identity. It is called in the middle of each handshake, with
+    /// what anyone may have sent, and all clients wait for it: it should look in memory, and not
+    /// ask a database. What it reads there can change at any time. A session that was made with a
+    /// key goes on when that key is gone.
+    pub async fn bind(
+        address: impl ToSocketAddrs,
+        keys: impl Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        Self::bind_with_config(address, keys, DtlsConfig::default()).await
+    }
+
+    /// The same with other limits.
+    pub async fn bind_with_config(
+        address: impl ToSocketAddrs,
+        keys: impl Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync + 'static,
+        config: DtlsConfig,
+    ) -> io::Result<Self> {
+        let udp = UdpServer::bind(address).await?;
+        let sessions = Sessions::new(config, keys, Instant::now().into_std());
+        let buffer = vec![0; MAX_DATAGRAM];
+        Ok(Self {
+            udp,
+            sessions,
+            buffer,
+        })
+    }
+
+    /// The address of the socket, with the port the system picked if the one asked for was 0.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.udp.local_addr()
+    }
+
+    /// Can be dropped and called again.
+    async fn flush(&mut self) {
+        while let Some((to, datagram)) = self.sessions.next_to_send() {
+            // A datagram that is not sent is one that is lost.
+            let _ = self.udp.send(to, datagram).await;
+            self.sessions.sent();
+        }
+    }
+}
+
+/// A client's session with a [`DtlsServer`]. The next session of the same client is another.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DtlsPeer {
+    pub(super) session: u64,
+    pub(super) address: UdpPeer,
+    pub(super) identity: Arc<[u8]>,
+}
+
+impl DtlsPeer {
+    /// The client's address, as [`UdpPeer::address`] gives it.
+    pub fn address(&self) -> SocketAddr {
+        self.address.address()
+    }
+
+    /// The identity whose key the client has.
+    pub fn identity(&self) -> &[u8] {
+        &self.identity
+    }
+}
+
+impl fmt::Debug for DtlsPeer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DtlsPeer")
+            .field("session", &self.session)
+            .field("address", &self.address())
+            .field(
+                "identity",
+                &format_args!("\"{}\"", self.identity.escape_ascii()),
+            )
+            .finish()
+    }
+}
+
+/// The address, as for a [`UdpPeer`].
+impl fmt::Display for DtlsPeer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.address.fmt(f)
+    }
+}
+
+impl ServerTransport for DtlsServer {
+    type Peer = DtlsPeer;
+    type Access = EndpointIsIdentity;
+
+    async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<(usize, DtlsPeer)> {
+        loop {
+            self.flush().await;
+            if let Some((from, data)) = self.sessions.poll_received() {
+                return Ok((copy(&data, buffer), from));
+            }
+            let timeout = self.sessions.poll_timeout();
+            let timeout = async {
+                match timeout {
+                    Some(at) => sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                received = self.udp.receive(&mut self.buffer) => {
+                    let (length, from) = received?;
+                    let datagram = self.buffer.get(..length).unwrap_or_default();
+                    let now = Instant::now().into_std();
+                    self.sessions.receive(from, datagram, now);
+                }
+                () = timeout => {}
+            }
+            // Also when datagrams come without a break.
+            self.sessions.handle_timeout(Instant::now().into_std());
+        }
+    }
+
+    async fn send(&mut self, to: &DtlsPeer, datagram: &[u8]) -> io::Result<()> {
+        let now = Instant::now().into_std();
+        self.sessions.send(to, datagram, now)?;
+        self.flush().await;
+        Ok(())
+    }
+}
+
+impl Drop for DtlsServer {
+    fn drop(&mut self) {
+        self.sessions.close();
+        while let Some((to, datagram)) = self.sessions.next_to_send() {
+            self.udp.send_now(to, datagram);
+            self.sessions.sent();
+        }
+    }
+}

@@ -12,7 +12,7 @@ use lwm2m_core::{
     },
     registration::Register,
 };
-use lwm2m_server::{Config, Event};
+use lwm2m_server::{AllowAll, Config, Event};
 use lwm2m_tokio::{
     Client, ClientError, ClientEvent, Connection, Connector, Server, ServerTransport,
 };
@@ -182,6 +182,38 @@ async fn a_registered_client_that_cannot_reconnect_registers_again() {
     assert!(is_registered(&event), "{event:?}");
 }
 
+/// Accepts each Register, and then ends the connection.
+struct Fickle;
+
+impl Connector for Fickle {
+    type Connection = Pipe;
+
+    async fn connect(&self) -> io::Result<Pipe> {
+        let (pipe, mut server) = pipe();
+        tokio::spawn(async move { server.accept().await });
+        Ok(pipe)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_ends_each_connection_once_registered_is_tried_less_and_less_often() {
+    let (client, driver) = Client::new(Fickle, Register::new("device", 300), objects()).unwrap();
+    let mut events = client.events().unwrap();
+    tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    let mut registered = 0;
+    let hour = Duration::from_secs(60 * 60);
+    let _ = timeout(hour, async {
+        loop {
+            wait_for(&mut events, is_registered).await;
+            registered += 1;
+        }
+    })
+    .await;
+    // Twice at 0, then at 1, 3, 7, 15, 30, 31, 33, 37 and 45 minutes, and again from 60.
+    assert!((11..=12).contains(&registered), "{registered} times");
+}
+
 /// Makes connections that end once something was sent.
 struct Refusing;
 
@@ -341,6 +373,7 @@ struct Failing {
 
 impl ServerTransport for Failing {
     type Peer = u8;
+    type Access = AllowAll;
 
     async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<(usize, u8)> {
         if self.errors > 0 {

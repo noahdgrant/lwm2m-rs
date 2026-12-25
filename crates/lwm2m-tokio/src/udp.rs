@@ -9,6 +9,7 @@ use std::{
     task::{Context, Poll},
 };
 
+use lwm2m_server::AllowAll;
 use tokio::{
     io::ReadBuf,
     net::{ToSocketAddrs, UdpSocket, lookup_host},
@@ -130,6 +131,24 @@ impl Connection for UdpConnection {
     }
 }
 
+impl UdpConnection {
+    /// Sends a datagram without waiting, where that may be. If it fails the datagram is lost.
+    #[cfg(feature = "dtls")]
+    pub(crate) fn send_now(&self, datagram: &[u8]) {
+        if self.socket.try_send(datagram).is_err() {
+            let _ = self.socket.try_send(datagram);
+        }
+    }
+}
+
+/// Copies as much of the data as fits, and returns how much that is.
+#[cfg(feature = "dtls")]
+pub(crate) fn copy(data: &[u8], buffer: &mut [u8]) -> usize {
+    let length = data.len().min(buffer.len());
+    buffer[..length].copy_from_slice(&data[..length]);
+    length
+}
+
 /// Waits for a datagram, past the errors that do not end a connection.
 ///
 /// Nearly none does. The system gives the socket an error for an ICMP message about a datagram that
@@ -179,6 +198,15 @@ impl UdpServer {
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
+
+    /// Sends a datagram without waiting. If it fails the datagram is lost.
+    #[cfg(feature = "dtls")]
+    pub(crate) fn send_now(&self, to: &UdpPeer, datagram: &[u8]) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let _ = local::send_now(&self.socket, to, datagram);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = self.socket.try_send_to(datagram, to.address);
+    }
 }
 
 /// A client of a [`UdpServer`].
@@ -190,6 +218,12 @@ pub struct UdpPeer {
 }
 
 impl UdpPeer {
+    #[cfg(all(test, feature = "dtls"))]
+    pub(crate) fn at(address: SocketAddr) -> Self {
+        let local = None;
+        Self { address, local }
+    }
+
     /// The client's address. For an IPv4 client that is an IPv4 one, also when the socket is an
     /// IPv6 one that takes both.
     pub fn address(&self) -> SocketAddr {
@@ -210,6 +244,7 @@ impl fmt::Display for UdpPeer {
 
 impl ServerTransport for UdpServer {
     type Peer = UdpPeer;
+    type Access = AllowAll;
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<(usize, UdpPeer)> {
@@ -296,6 +331,12 @@ mod local {
     }
 
     pub async fn send(socket: &UdpSocket, to: &UdpPeer, datagram: &[u8]) -> io::Result<()> {
+        let send = || send_now(socket, to, datagram);
+        socket.async_io(Interest::WRITABLE, send).await
+    }
+
+    /// Fails when it would have to wait.
+    pub fn send_now(socket: &UdpSocket, to: &UdpPeer, datagram: &[u8]) -> io::Result<()> {
         let (v4, v6);
         let control = match to.local {
             Some(IpAddr::V4(local)) => {
@@ -320,17 +361,14 @@ mod local {
             None => None,
         };
         let address = SockaddrStorage::from(to.address);
-        let send = || {
-            sendmsg(
-                socket.as_raw_fd(),
-                &[IoSlice::new(datagram)],
-                control.as_slice(),
-                MsgFlags::empty(),
-                Some(&address),
-            )?;
-            Ok(())
-        };
-        socket.async_io(Interest::WRITABLE, send).await
+        sendmsg(
+            socket.as_raw_fd(),
+            &[IoSlice::new(datagram)],
+            control.as_slice(),
+            MsgFlags::empty(),
+            Some(&address),
+        )?;
+        Ok(())
     }
 
     fn socket_address(address: &SockaddrStorage) -> Option<SocketAddr> {

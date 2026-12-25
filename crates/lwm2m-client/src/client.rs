@@ -131,7 +131,8 @@ pub enum Event {
         retry_at: Option<Duration>,
     },
     /// An Update failed, or was too late. The client is registering again. What the server
-    /// observed, it no longer does.
+    /// observed, it no longer does. When an [`Event::RegisterFailed`] follows at once, that says
+    /// when it registers again: [`Client::disconnected`] has the reason.
     RegistrationLost(Failure),
     /// The client is not registered any more, as [`Client::deregister`] asked.
     Deregistered,
@@ -252,6 +253,8 @@ struct Waiting {
 }
 
 struct Registered {
+    /// When the server accepted the Register.
+    since: Duration,
     /// The Location-Path options of the server's answer.
     location: Vec<Vec<u8>>,
     /// What the server knows.
@@ -319,6 +322,8 @@ pub struct Client<R> {
     state: State,
     pending: Option<Pending>,
     attempts: Attempts,
+    /// Whether the connection of the last registration ended soon after it was made.
+    was_brief: bool,
     events: VecDeque<Event>,
     /// The datagrams that were still to be sent when the server disabled itself.
     last: VecDeque<Vec<u8>>,
@@ -362,6 +367,7 @@ impl<R: Random> Client<R> {
             state: State::Idle,
             pending: None,
             attempts: Attempts::first(),
+            was_brief: false,
             events: VecDeque::new(),
             last: VecDeque::new(),
         };
@@ -376,6 +382,7 @@ impl<R: Random> Client<R> {
     pub fn register(&mut self, now: Duration) {
         self.drop_pending();
         self.attempts = Attempts::first();
+        self.was_brief = false;
         self.send_register(None, now);
     }
 
@@ -384,8 +391,9 @@ impl<R: Random> Client<R> {
     ///
     /// What waits for an answer fails with [`Failure::Disconnected`]. A Register counts as an
     /// attempt, so a server that ends each connection is tried less and less often. A client that
-    /// was registered has to register again on the next connection, and does so now. As in
-    /// [`reconnected`](Self::reconnected), messages of the old connection are dropped.
+    /// was registered has to register again on the next connection, and does so now, unless it was
+    /// registered for less than [`Retry::timer`] twice in a row: then that is a failed attempt
+    /// too. As in [`reconnected`](Self::reconnected), messages of the old connection are dropped.
     pub fn disconnected(&mut self, now: Duration) {
         self.drop_connection();
         match &self.state {
@@ -394,7 +402,17 @@ impl<R: Random> Client<R> {
                 let leaving = leaving.is_some();
                 self.register_failed(Failure::Disconnected, leaving, now);
             }
-            State::Registered(_) => self.registration_lost(Failure::Disconnected, now),
+            State::Registered(registered) => {
+                let brief = now.saturating_sub(registered.since) < self.retry.timer;
+                if brief && self.was_brief {
+                    let lost = Event::RegistrationLost(Failure::Disconnected);
+                    self.events.push_back(lost);
+                    self.register_failed(Failure::Disconnected, false, now);
+                } else {
+                    self.registration_lost(Failure::Disconnected, now);
+                    self.was_brief = brief;
+                }
+            }
             State::Deregistering { .. } => self.deregister_failed(Failure::Disconnected, now),
         }
     }
@@ -816,6 +834,7 @@ impl<R: Random> Client<R> {
                             return self.send_deregister(location, until, None, now);
                         }
                         self.state = State::Registered(Registered {
+                            since: now,
                             location,
                             due: due(&pending, self.patience, now),
                             known: pending.registration,
@@ -1638,6 +1657,42 @@ mod tests {
             let failed = Event::DeregisterFailed(Failure::Disconnected);
             assert_eq!(events(&mut client), [failed]);
             assert_eq!(client.poll_timeout(), None);
+        }
+    }
+
+    #[test]
+    fn a_server_that_ends_each_connection_once_registered_is_tried_less_and_less_often() {
+        let failure = Failure::Disconnected;
+        let lost = Event::RegistrationLost(failure);
+        let mut client = registered(300);
+        let mut now = START;
+        client.disconnected(now);
+        assert_eq!(events(&mut client), core::slice::from_ref(&lost));
+        for wait in [Some(60), Some(120), Some(240), Some(480), None] {
+            let register = sent(&mut client, now);
+            answer(&mut client, &register, ResponseType::Created, now);
+            assert_eq!(events(&mut client), [Event::Registered]);
+            now += seconds(59);
+            client.disconnected(now);
+            let retry_at = wait.map(|wait| now + seconds(wait));
+            let failed = Event::RegisterFailed { failure, retry_at };
+            assert_eq!(events(&mut client), [lost.clone(), failed]);
+            assert_eq!(client.poll_transmit(now), None);
+            assert_eq!(client.poll_timeout(), retry_at);
+            now = retry_at.unwrap_or(now);
+            client.handle_timeout(now);
+        }
+
+        // One that holds for longer is not counted with those before it.
+        let mut client = registered(300);
+        let mut now = START;
+        for held in [0, 60, 0, 60, 60] {
+            now += seconds(held);
+            client.disconnected(now);
+            assert_eq!(events(&mut client), core::slice::from_ref(&lost));
+            let register = sent(&mut client, now);
+            answer(&mut client, &register, ResponseType::Created, now);
+            assert_eq!(events(&mut client), [Event::Registered]);
         }
     }
 
