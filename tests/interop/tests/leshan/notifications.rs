@@ -10,12 +10,12 @@ use lwm2m_tokio::{Client, ClientEvent, UdpConnector};
 use serde_json::Value;
 use tokio::sync::broadcast::Receiver;
 
-const NAME: &str = "my-device";
-const VALUE: Path = Path::Resource(3303, 0, 5700);
-const TYPE: Path = Path::Resource(3303, 0, 5750);
+pub const NAME: &str = "my-device";
+pub const VALUE: Path = Path::Resource(3303, 0, 5700);
+pub const TYPE: Path = Path::Resource(3303, 0, 5750);
 
 /// An IPSO Temperature, with an Application Type.
-struct Temperature {
+pub struct Temperature {
     celsius: f64,
     application: String,
 }
@@ -42,17 +42,17 @@ impl Object for Temperature {
     }
 }
 
-type Objects = (ServerObject, Device, Temperature);
+pub type Objects = (ServerObject, Device, Temperature);
 
-struct Observed {
-    leshan: LeshanServer,
-    client: Client<Objects>,
+pub struct Observed {
+    pub leshan: LeshanServer,
+    pub client: Client<Objects>,
     events: Receiver<ClientEvent>,
 }
 
 impl Observed {
     /// Our client, registered with Leshan.
-    async fn start(network: &Network) -> Self {
+    pub async fn start(network: &Network) -> Self {
         let leshan = LeshanServer::start(network).await;
         let mut server = ServerObject::new(1, 300);
         server.accounts.get_mut(&0).unwrap().disable_timeout = Some(3);
