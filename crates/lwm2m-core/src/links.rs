@@ -59,6 +59,8 @@ pub enum ParseLinksError {
     ContentFormat,
     /// The alternate path is not one.
     AlternatePath,
+    /// Another attribute has a value it cannot have.
+    Attribute,
 }
 
 impl fmt::Display for ParseLinksError {
@@ -68,6 +70,7 @@ impl fmt::Display for ParseLinksError {
             Self::Version => "not an object version",
             Self::ContentFormat => "not a list of content formats",
             Self::AlternatePath => "not an alternate path",
+            Self::Attribute => "not a value of the attribute",
         })
     }
 }
@@ -155,20 +158,7 @@ impl FromStr for ObjectLinks {
     /// Links that are not to an object or an instance are left out: a client may list
     /// resources of its own that are not LwM2M's.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let mut links = Vec::new();
-        let mut rest = Scanner(text);
-        while !rest.0.is_empty() {
-            links.push(rest.link()?);
-            if !rest.0.is_empty() {
-                rest.expect(',')?;
-                // The specification's own example has a space here, which RFC 6690 does not.
-                rest.0 = rest.0.trim_start_matches(' ');
-                if rest.0.is_empty() {
-                    return Err(ParseLinksError::Format);
-                }
-            }
-        }
-
+        let links = parse(text)?;
         let mut found = Self::default();
         // The root may be listed after the objects under it, and need not have its type when
         // it is `/`, as in the example of LwM2M Core 1.1, section 6.2.1.
@@ -246,15 +236,33 @@ impl fmt::Display for ObjectLinks {
     }
 }
 
+/// Reads a list of links.
+pub(crate) fn parse(text: &str) -> Result<Vec<Link<'_>>, ParseLinksError> {
+    let mut links = Vec::new();
+    let mut rest = Scanner(text);
+    while !rest.0.is_empty() {
+        links.push(rest.link()?);
+        if !rest.0.is_empty() {
+            rest.expect(',')?;
+            // The specification's own example has a space here, which RFC 6690 does not.
+            rest.0 = rest.0.trim_start_matches(' ');
+            if rest.0.is_empty() {
+                return Err(ParseLinksError::Format);
+            }
+        }
+    }
+    Ok(links)
+}
+
 /// A link: its target and its attributes.
-struct Link<'a> {
-    target: &'a str,
+pub(crate) struct Link<'a> {
+    pub(crate) target: &'a str,
     attributes: Vec<(&'a str, String)>,
 }
 
 impl Link<'_> {
     /// The value of the attribute's first occurrence.
-    fn attribute(&self, name: &str) -> Option<&str> {
+    pub(crate) fn attribute(&self, name: &str) -> Option<&str> {
         let (_, value) = self.attributes.iter().find(|(key, _)| *key == name)?;
         Some(value)
     }
