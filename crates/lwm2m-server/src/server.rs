@@ -698,7 +698,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             peer.ready = false;
             if let Some(datagram) = peer.transfers.poll_transmit(now) {
                 if let Some(device) = peer.current() {
-                    self.requests.note_sent(&device, &datagram, now);
+                    let transfers = &peer.transfers;
+                    self.requests.note_sent(&device, &datagram, transfers, now);
                 }
                 // Behind the others, so that none has to wait for all of another's.
                 self.schedule(&address);

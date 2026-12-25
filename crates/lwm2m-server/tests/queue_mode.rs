@@ -12,7 +12,7 @@ use lwm2m_core::{
     path::Path,
 };
 use lwm2m_server::{
-    Config, Event, ObservationEnd, ObservationId, Registration, RegistrationId, Request,
+    Config, Event, ObservationEnd, ObservationId, Observe, Registration, RegistrationId, Request,
     RequestError, RequestId,
 };
 
@@ -418,6 +418,51 @@ fn a_device_that_does_not_acknowledge_is_asleep() {
     let later = now + seconds(100);
     assert_eq!(update(&mut server, &mut device, id, later), ["3/0/9"]);
     assert_eq!(ended(&events(&mut server))[0].1, None);
+}
+
+#[test]
+fn a_device_that_stops_during_a_large_first_value_is_asleep() {
+    let (mut server, mut device, id) = registered();
+    let observe = Observe::new(BATTERY).with_timeout(seconds(500));
+    let observation = server.observe(&id, &observe, START).unwrap();
+    let request = device.asked(&mut server, START);
+    let mut first = content(0, vec![b'7'; 1024]);
+    observe::set_sequence(&mut first, 1);
+    // Block 0 of 1024 bytes, and more follow.
+    first.add_option(CoapOption::Block2, vec![0b1110]);
+    first.header.set_type(MessageType::Acknowledgement);
+    first.header.message_id = request.header.message_id;
+    first.set_token(request.get_token().to_vec());
+    // Later than the request was sent, so that only what asks for the next block is as late.
+    let mut now = START + seconds(1);
+    server.receive(1, &first.to_bytes().unwrap(), now);
+    let waiting = server.send(&id, &Request::read(MODEL), now).unwrap();
+
+    let mut blocks = 0;
+    let lost = loop {
+        while let Some((_, datagram)) = server.poll_transmit(now) {
+            let packet = Packet::from_bytes(&datagram).unwrap();
+            assert_eq!(uri(&packet), "3/0/9");
+            assert_ne!(packet.get_token(), request.get_token());
+            blocks += 1;
+        }
+        let events = events(&mut server);
+        if !events.is_empty() {
+            break events;
+        }
+        now = server.poll_timeout().unwrap();
+        server.handle_timeout(now);
+    };
+    assert_eq!(blocks, 5);
+    let failed = Event::Observed {
+        id: observation,
+        result: Err(RequestError::TimedOut),
+    };
+    assert_eq!(lost, [failed, Event::FellAsleep(id)]);
+    assert!(now < START + AWAKE);
+
+    assert_eq!(update(&mut server, &mut device, id, MORNING), ["3/0/1"]);
+    assert_eq!(ended(&events(&mut server)), [(waiting, None)]);
 }
 
 #[test]

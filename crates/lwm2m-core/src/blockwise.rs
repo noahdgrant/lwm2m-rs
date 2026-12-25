@@ -992,6 +992,13 @@ impl Transfers {
         self.events.pop_front()
     }
 
+    /// The token that the caller gave the request under way that is now sent with this one. They
+    /// differ while the rest of a large response to a request that observes is asked for (RFC 7959,
+    /// section 3.4).
+    pub fn token_of(&self, sent: &[u8]) -> Option<&[u8]> {
+        Some(self.requests[self.outgoing(sent)?].token())
+    }
+
     /// The request whose next response has this token.
     fn outgoing(&self, token: &[u8]) -> Option<usize> {
         self.requests
@@ -3143,7 +3150,10 @@ mod tests {
         assert_eq!(block.get_option(CoapOption::Observe), None);
         assert_ne!(block.get_token(), b"status");
         assert_eq!(block.get_token().len(), 8);
+        assert_eq!(client.token_of(block.get_token()), Some(&b"status"[..]));
+        assert_eq!(client.token_of(b"status"), None);
         answer(&mut client, &block, last_block(7));
+        assert_eq!(client.token_of(block.get_token()), None);
         let whole = answered(&mut client);
         assert_eq!(
             (&whole.payload, whole.get_token()),
