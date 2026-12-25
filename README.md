@@ -165,7 +165,7 @@ For a microcontroller there is an example for an [STM32 Nucleo board](https://gi
 | Read, Write, Execute, Create, Delete, Discover, Write-Attributes | Yes | Yes |
 | Queue Mode | No | Yes |
 | Observe and Notify | Yes | Yes |
-| Send | No | Yes |
+| Send | Yes | Yes |
 | Bootstrap, over UDP and DTLS | Yes | Yes |
 | Text, opaque, CBOR, TLV, SenML JSON and SenML CBOR | Yes | Yes |
 | The JSON of LwM2M 1.0 | Yes | Yes |
@@ -191,7 +191,7 @@ DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), with the cryptography
 
 ## How it is tested
 
-- Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap. Observe is tested in both directions over UDP, with attributes, blocks and stored notifications from our client. Send and Queue Mode are tested from its client to our server.
+- Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap. Observe is tested in both directions over UDP, with attributes, blocks and stored notifications from our client, and Send in both directions too, with a history and blocks from our client. Queue Mode is tested from its client to our server.
 - With unit tests of the protocol crates. They read no clock, so each test sets the time itself, and does not wait.
 - With a simulation of a client that is observed, on each change the same 400 random courses of lost messages, new connections, blocks and changes. A model says what the server has to get.
 - `lwm2m-embassy` on a computer, against our server, with two network stacks of Embassy and a time that the test sets.
@@ -205,7 +205,7 @@ It has not been run on a microcontroller. The protocol crates, `lwm2m-embassy` a
 |---|---|---|
 | [`lwm2m`](https://docs.rs/lwm2m) | The one to depend on: re-exports the others | With `client`, `server` or `embassy` on, and not `tokio` |
 | [`lwm2m-core`](https://docs.rs/lwm2m-core) | What client and server share: CoAP exchanges, paths, data formats | Yes |
-| [`lwm2m-client`](https://docs.rs/lwm2m-client) | The client: bootstrap, registration, the objects of a device, and notifications | Yes |
+| [`lwm2m-client`](https://docs.rs/lwm2m-client) | The client: bootstrap, registration, the objects of a device, notifications and Send | Yes |
 | [`lwm2m-server`](https://docs.rs/lwm2m-server) | The server: the device registry, requests to devices and observations, and a bootstrap server | Yes |
 | [`lwm2m-embassy`](https://docs.rs/lwm2m-embassy) | Sockets and timers for the client on a microcontroller, on Embassy | Yes |
 | [`lwm2m-tokio`](https://docs.rs/lwm2m-tokio) | Sockets, DTLS and timers for both, on Tokio | No |
