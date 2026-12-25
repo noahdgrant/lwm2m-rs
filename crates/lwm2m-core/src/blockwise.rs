@@ -13,6 +13,11 @@
 //! response, whole and in order: a late one is ignored, and so is the rest of a large one when a
 //! newer one comes. The one that is observed sends each with [`Transfers::notify`], which keeps the
 //! rest of a large one for the peer to fetch.
+//!
+//! A peer keeps one large response for each URI (RFC 7959, section 2.4), and the answers to two
+//! FETCH requests to one URI are of different things. So there is one such request at a time. A
+//! FETCH that observes has no such care: its large notifications can be mixed with the response to
+//! another, unless the blocks have an ETag option.
 
 use alloc::{
     collections::{LinkedList, VecDeque},
@@ -750,6 +755,14 @@ impl Transfers {
                 return Err(SendError::InProgress);
             }
             self.tag(&mut outgoing.request);
+        }
+        let is_fetch = |code| code == MessageClass::Request(RequestType::Fetch);
+        if is_fetch(outgoing.request.header.code)
+            && self.requests.iter().any(|other| {
+                is_fetch(other.request.header.code) && other.resource == outgoing.resource
+            })
+        {
+            return Err(SendError::InProgress);
         }
         let message = outgoing
             .message(self.params.negotiate_early)

@@ -291,6 +291,115 @@ fn the_alternate_path_is_before_every_path_and_not_in_the_answer() {
     }
 }
 
+const LIFETIME: Path = Path::Resource(1, 0, 1);
+
+#[test]
+fn values_of_several_objects_are_read_at_once() {
+    let paths = [MANUFACTURER, OFFSET, LIFETIME];
+    let senml = r#"[{"n":"/3/0/0","vs":"Example"},{"n":"/1/0/1","v":60}]"#;
+    // The device does not have the other.
+    let expected = [
+        text(MANUFACTURER, "Example"),
+        Node::new(LIFETIME, Value::Integer(60)),
+    ];
+    let mut world = registered(Config::default());
+    for (format, sent) in [
+        (None, DataFormat::SenmlCbor),
+        (Some(DataFormat::SenmlJson), DataFormat::SenmlJson),
+        (Some(DataFormat::SenmlCbor), DataFormat::SenmlCbor),
+    ] {
+        let mut request = Request::read_composite(paths);
+        if let Some(format) = format {
+            request = request.with_format(format);
+        }
+        let payload = sent.encode(Path::Root, None, &expected).unwrap();
+        // The answer need not say its format when it is the one that was asked for.
+        let mut unsaid = response(ResponseType::Content);
+        unsaid.payload = payload.clone();
+        for answer in [content(sent.content_format(), payload), unsaid] {
+            let (asked, result) = run(&mut world, &request, answer);
+            let number = sent.content_format();
+            assert_eq!(show(&asked), format!("Fetch  accept={number} ct={number}"));
+            let read = sent.decode_paths(&asked.payload, DecodeOptions::default());
+            assert_eq!(read.unwrap(), paths);
+            assert_eq!(result, Ok(Content::Nodes(expected.to_vec())));
+        }
+    }
+
+    // All objects, of which there may be nothing to read.
+    let request = Request::read_composite([Path::Root]).with_format(DataFormat::SenmlJson);
+    for answer in [content(110, "[]"), response(ResponseType::Content)] {
+        let (asked, result) = run(&mut world, &request, answer);
+        assert_eq!(asked.payload, br#"[{"n":"/"}]"#);
+        assert_eq!(result, Ok(Content::Nodes(vec![])));
+    }
+    let (_, result) = run(&mut world, &request, content(110, senml));
+    assert_eq!(result, Ok(Content::Nodes(expected.to_vec())));
+}
+
+#[test]
+fn values_of_several_objects_are_written_at_once() {
+    let mut world = registered(Config::default());
+    let nodes = [
+        text(OFFSET, "+01:00"),
+        Node::new(LIFETIME, Value::Integer(60)),
+        text(Path::ResourceInstance(9, 0, 1, 2), "one of several"),
+    ];
+    for format in [DataFormat::SenmlCbor, DataFormat::SenmlJson] {
+        let request = Request::write_composite(nodes.clone()).with_format(format);
+        let changed = response(ResponseType::Changed);
+        let (asked, result) = run(&mut world, &request, changed);
+        let line = format!("IPatch  ct={}", format.content_format());
+        assert_eq!(show(&asked), line);
+        let written = format.decode(
+            Path::Root,
+            &asked.payload,
+            DecodeOptions::default(),
+            well_known_type,
+        );
+        assert_eq!(written.unwrap(), nodes);
+        assert_eq!(result, Ok(Content::Done));
+    }
+    let refusal = response(ResponseType::MethodNotAllowed);
+    let (_, result) = run(&mut world, &Request::write_composite(nodes), refusal);
+    assert!(matches!(result, Err(RequestError::Refused { .. })));
+}
+
+#[test]
+fn a_composite_operation_has_the_format_and_the_alternate_path_of_the_device() {
+    for (formats, expected) in [
+        ("", 112),
+        (";ct=110", 110),
+        (";ct=112", 112),
+        (";ct=\"110 112\"", 112),
+        (";ct=11542", 112),
+    ] {
+        let objects = format!("</a/b>;rt=\"oma.lwm2m\"{formats},</a/b/3/0>");
+        let mut world = registered_with(Config::default(), V1_1, &objects);
+        let format = DataFormat::from_content_format(expected).unwrap();
+        let root = "/a/b".parse().unwrap();
+        let options = DecodeOptions::default().with_root(Some(&root));
+
+        let values = [text(MANUFACTURER, "Example")];
+        let payload = format.encode(Path::Root, Some(&root), &values).unwrap();
+        let request = Request::read_composite([MANUFACTURER]);
+        let (asked, result) = run(&mut world, &request, content(expected, payload));
+        assert_eq!(
+            show(&asked),
+            format!("Fetch /a/b accept={expected} ct={expected}")
+        );
+        let paths = format.decode_paths(&asked.payload, options);
+        assert_eq!(paths.unwrap(), [MANUFACTURER]);
+        assert_eq!(result, Ok(Content::Nodes(values.to_vec())));
+
+        let request = Request::write_composite(values.clone());
+        let (asked, _) = run(&mut world, &request, response(ResponseType::Changed));
+        assert_eq!(show(&asked), format!("IPatch /a/b ct={expected}"));
+        let written = format.decode(Path::Root, &asked.payload, options, |_, _| None);
+        assert_eq!(written.unwrap(), values);
+    }
+}
+
 #[test]
 fn an_answer_with_too_many_values_or_links_is_an_error() {
     let mut config = Config::default();
@@ -452,10 +561,33 @@ fn what_cannot_be_sent_is_refused_at_once() {
             Request::write_attributes(MANUFACTURER, negative),
             RequestError::Attributes(AttributeError::Invalid("st")),
         ),
+        (Request::read_composite([]), RequestError::Empty),
+        (Request::write_composite([]), RequestError::Empty),
+        (
+            Request::read_composite([DEVICE, Path::Object(65535)]),
+            RequestError::Path(Path::Object(65535)),
+        ),
+        (
+            Request::read_composite([DEVICE]).with_format(DataFormat::Tlv),
+            RequestError::Encode(EncodeError::Format),
+        ),
+        (
+            Request::write_composite([text(OFFSET, "x")]).with_format(DataFormat::Text),
+            RequestError::Encode(EncodeError::Format),
+        ),
+        (
+            Request::write_composite([text(DEVICE, "x")]),
+            RequestError::Encode(EncodeError::Path(DEVICE)),
+        ),
+        // It would be left out, and seem to be written.
+        (
+            Request::write_composite([text(OFFSET, "x"), Node::new(REBOOT, Value::Empty)]),
+            RequestError::Encode(EncodeError::Value(REBOOT)),
+        ),
         // It would write nothing in place of the value.
         (
             Request::write_attributes(MANUFACTURER, AttributeChanges::default()),
-            RequestError::NoAttributes,
+            RequestError::Empty,
         ),
     ] {
         assert_eq!(server.send(&id, &request, START), Err(error));
@@ -617,6 +749,45 @@ fn a_request_that_is_acknowledged_makes_way_for_the_next() {
     assert_eq!(ended(&mut server).0, second);
     device.respond(&mut server, &slow, content(110, "[]"), START);
     assert_eq!(ended(&mut server).0, first);
+}
+
+#[test]
+fn composite_reads_of_a_device_go_one_at_a_time() {
+    for is_cancelled in [false, true] {
+        let (mut server, mut device, id) = registered(Config::default());
+        let read = |path| Request::read_composite([path]).with_format(DataFormat::SenmlJson);
+        let first = server.send(&id, &read(MANUFACTURER), START).unwrap();
+        server.send(&id, &read(OFFSET), START).unwrap();
+        server.send(&id, &Request::read(DEVICE), START).unwrap();
+
+        // The device has the first, which makes way for others, but not for these.
+        let asked = device.asked(&mut server, START);
+        assert_eq!(asked.payload, br#"[{"n":"/3/0/0"}]"#);
+        device.transfers.acknowledge(&asked);
+        assert!(device.exchange(&mut server, START).is_empty());
+        if is_cancelled {
+            server.cancel(first);
+        } else {
+            // In several blocks.
+            let long = format!(r#"[{{"n":"/3/0/0","vs":"{}"}}]"#, "x".repeat(3000));
+            device
+                .transfers
+                .respond(&asked, content(110, long))
+                .unwrap();
+        }
+        let next = device.asked(&mut server, START);
+        assert_eq!(next.payload, br#"[{"n":"/3/0/14"}]"#);
+        let answered = events(&mut server);
+        if !is_cancelled {
+            let expected = Content::Nodes(vec![text(MANUFACTURER, &"x".repeat(3000))]);
+            assert!(
+                matches!(&answered[..], [Event::Answered { id, result: Ok(answer), .. }]
+                    if *id == first && answer.content == expected)
+            );
+        }
+        device.transfers.acknowledge(&next);
+        assert_eq!(show(&device.asked(&mut server, START)), "Get /3/0");
+    }
 }
 
 #[test]

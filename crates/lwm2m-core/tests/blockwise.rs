@@ -1,7 +1,8 @@
 //! Two peers with block-wise transfers over a simulated link that loses, repeats, delays and
-//! reorders datagrams, and one peer that is sent anything. The seeds are fixed, so each run is
-//! the same. `SEEDS=10000 cargo test --release --test blockwise -- --nocapture` tries more than
-//! are kept, and prints what became of the requests.
+//! reorders datagrams, one with a peer that keeps a single response, and one that is sent
+//! anything. The seeds are fixed, so each run is the same. `SEEDS=10000 cargo test --release
+//! --test blockwise -- --nocapture` tries more than are kept, and prints what became of the
+//! requests.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -501,11 +502,12 @@ fn anything(rng: &mut Rng, sent: &[Packet], next: &mut u8, id: u16) -> Packet {
             return packet;
         }
         packet.set_token(sent[index].get_token().to_vec());
-        if rng.percent(25) {
+        if rng.percent(50) {
             observe::set_sequence(&mut packet, rng.below(1 << 24) as u32);
             // Not taken for one that is repeated.
             packet.header.message_id = id | 0x8000;
-            if rng.percent(50) {
+            if rng.percent(75) {
+                packet.header.code = MessageClass::Response(ResponseType::Content);
                 // The first of several blocks of 64 bytes.
                 packet.add_option(CoapOption::Block2, vec![0b1010]);
                 packet.payload = vec![7; 64];
@@ -567,6 +569,9 @@ fn no_message_causes_a_panic_or_a_body_over_the_limit() {
                 let methods = [RequestType::Get, RequestType::Put, RequestType::Fetch];
                 request.header.code = MessageClass::Request(rng.pick(&methods));
                 request.set_token(vec![rng.below(6) as u8]);
+                // One FETCH goes to each at a time.
+                let path = vec![b'0' + rng.below(4) as u8];
+                request.add_option(CoapOption::UriPath, path);
                 request.payload = vec![1; rng.below(200) as usize];
                 if rng.percent(30) {
                     request.header.set_type(MessageType::NonConfirmable);
@@ -633,4 +638,135 @@ fn no_message_causes_a_panic_or_a_body_over_the_limit() {
     assert!((65..=200).contains(&largest_response), "{largest_response}");
     let notification = largest_notification;
     assert!((65..=200).contains(&notification), "{notification}");
+}
+
+/// A peer that keeps one large response to a FETCH, sends no ETag option, and answers a repeated
+/// message as it did the first time. Bodies are of the letter that was asked for.
+#[derive(Default)]
+struct Forgetful {
+    kept: Vec<u8>,
+    answers: BTreeMap<u16, Packet>,
+}
+
+impl Forgetful {
+    /// The block with this number of a body.
+    fn block(body: &[u8], num: usize) -> Packet {
+        let mut packet = Packet::new();
+        let Some(rest) = body.get(num * 64..).filter(|rest| !rest.is_empty()) else {
+            packet.header.code = MessageClass::Response(ResponseType::BadRequest);
+            return packet;
+        };
+        packet.header.code = MessageClass::Response(ResponseType::Content);
+        packet.payload = rest[..rest.len().min(64)].to_vec();
+        let more = u8::from(rest.len() > 64);
+        if more == 1 || num > 0 {
+            let value = (num as u8) << 4 | more << 3 | 2;
+            packet.add_option(CoapOption::Block2, vec![value]);
+        }
+        packet
+    }
+
+    fn answer(&mut self, request: &Packet, length: usize) -> Packet {
+        let id = request.header.message_id;
+        if let Some(answer) = self.answers.get(&id) {
+            return answer.clone();
+        }
+        let mut answer = match request.get_first_option(CoapOption::Block2) {
+            Some(block) => Self::block(&self.kept, usize::from(block[0] >> 4)),
+            None => {
+                let body = vec![request.payload[0]; length];
+                let first = Self::block(&body, 0);
+                if length > 64 {
+                    self.kept = body;
+                }
+                first
+            }
+        };
+        answer.header.set_type(MessageType::Acknowledgement);
+        answer.header.message_id = id;
+        answer.set_token(request.get_token().to_vec());
+        self.answers.insert(id, answer.clone());
+        answer
+    }
+}
+
+#[test]
+fn answers_of_a_peer_that_keeps_one_are_never_mixed() {
+    const READS: u8 = 20;
+    let (mut large, mut lost, mut held_up) = (0, 0, 0);
+    for seed in 1..=seeds(300) {
+        let mut rng = Rng::new(seed);
+        let mut params = Params::default();
+        params.block_size = BlockSize::B64;
+        // More than one could be under way.
+        params.exchange.nstart = 4;
+        let mut client = Transfers::new(params, rng.below(1 << 32) as u32);
+        let mut peer = Forgetful::default();
+        let mut now = Duration::from_secs(1);
+        // What is on its way, by when it arrives, and whether to the peer.
+        let mut network: BTreeMap<(Duration, usize), (bool, Vec<u8>)> = BTreeMap::new();
+        let mut count = 0;
+        let (mut asked, mut ended) = (0, 0);
+        while ended < READS {
+            while asked < READS {
+                let mut fetch = Packet::new();
+                fetch.header.code = MessageClass::Request(RequestType::Fetch);
+                fetch.set_token(vec![b'a' + asked]);
+                fetch.payload = vec![b'a' + asked];
+                match client.send(fetch) {
+                    Ok(_) => asked += 1,
+                    Err(error) => {
+                        assert_eq!(error, SendError::InProgress);
+                        held_up += 1;
+                        break;
+                    }
+                }
+            }
+            while let Some(datagram) = client.poll_transmit(now) {
+                count += 1;
+                if !rng.percent(10) {
+                    network.insert((now + rng.millis(300), count), (true, datagram));
+                }
+            }
+            while let Some(event) = client.poll_event() {
+                match event {
+                    Event::Response(packet) => {
+                        assert_eq!(packet.header.get_code(), "2.05");
+                        let letter = packet.get_token()[0];
+                        let whole = packet.payload.iter().all(|byte| *byte == letter);
+                        assert!(whole, "seed {seed}: {packet:?}");
+                        large += usize::from(packet.payload.len() > 64);
+                    }
+                    Event::TimedOut(_) => lost += 1,
+                    other => panic!("seed {seed}: {other:?}"),
+                }
+                ended += 1;
+            }
+            let arrives = network.keys().next().map(|(at, _)| *at);
+            let Some(next) = arrives.into_iter().chain(client.poll_timeout()).min() else {
+                continue;
+            };
+            now = now.max(next);
+            if arrives.is_some_and(|at| at <= now) {
+                let (_, (to_peer, datagram)) = network.pop_first().unwrap();
+                if !to_peer {
+                    client.receive(&datagram, now);
+                    continue;
+                }
+                let packet = Packet::from_bytes(&datagram).unwrap();
+                if packet.header.code == MessageClass::Request(RequestType::Fetch) {
+                    let answer = peer.answer(&packet, rng.pick(&[10, 70, 130, 190]));
+                    count += 1;
+                    if !rng.percent(10) {
+                        let at = now + rng.millis(300);
+                        network.insert((at, count), (false, answer.to_bytes().unwrap()));
+                    }
+                }
+            } else {
+                client.handle_timeout(now);
+            }
+        }
+    }
+    assert!(large > 3000 && held_up > 3000, "{large} {held_up}");
+    assert!(lost < large / 100, "{lost} of {large}");
 }

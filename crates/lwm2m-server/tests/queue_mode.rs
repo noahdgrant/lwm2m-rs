@@ -7,13 +7,14 @@ use std::time::Duration;
 use common::{Address, Device, START, TestServer, content, events, seconds, server_with};
 use lwm2m_core::{
     blockwise::{Params, Transfers},
-    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType},
+    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
+    data::{Node, Value},
     observe::{self, Action},
     path::Path,
 };
 use lwm2m_server::{
-    Config, Event, ObservationEnd, ObservationId, Observe, Registration, RegistrationId, Request,
-    RequestError, RequestId,
+    Config, Content, Event, ObservationEnd, ObservationId, Observe, Registration, RegistrationId,
+    Request, RequestError, RequestId,
 };
 
 const OBJECTS: &str = "</1/0>,</3/0>,</5/0>";
@@ -507,6 +508,29 @@ fn what_waits_goes_on_when_the_device_registers_again() {
     assert!(matches!(&events[1], Event::Registered { id, replaced: Some(_), .. } if *id == new));
     let ended = ended(&events);
     assert_eq!(ended, [(first, None), (second, None)]);
+}
+
+#[test]
+fn what_waits_is_sent_and_read_in_the_format_the_device_has_when_it_wakes() {
+    let (mut server, mut device, old) = asleep();
+    let request = Request::read_composite([BATTERY]);
+    server.send(&old, &request, NIGHT).unwrap();
+    device.send(
+        RequestType::Post,
+        &format!("/rd?{V1_1}"),
+        "</>;ct=110,</3/0>",
+    );
+    let asked = device.asked(&mut server, MORNING);
+    assert_eq!(asked.payload, br#"[{"n":"/3/0/9"}]"#);
+    // The answer does not say its format, so it is the one that was asked for.
+    let mut answer = common::response(ResponseType::Content);
+    answer.payload = br#"[{"n":"/3/0/9","v":80}]"#.to_vec();
+    device.respond(&mut server, &asked, answer, MORNING);
+    let Some(Event::Answered { result, .. }) = events(&mut server).pop() else {
+        panic!("no answer");
+    };
+    let expected = Node::new(BATTERY, Value::Integer(80));
+    assert_eq!(result.unwrap().content, Content::Nodes(vec![expected]));
 }
 
 #[test]

@@ -429,6 +429,27 @@ impl<A: Clone + Ord> Server<A> {
         Ok(())
     }
 
+    /// Reads what is at each of these paths with one request: see [`Request::read_composite`]. What
+    /// the device does not have is left out.
+    pub async fn read_composite(
+        &self,
+        device: impl Into<DeviceId>,
+        paths: impl Into<Vec<Path>>,
+    ) -> Result<Vec<Node>, ServerError> {
+        let answer = self.send(device, Request::read_composite(paths)).await?;
+        Ok(nodes_of(answer)?)
+    }
+
+    /// Writes all of these, or none, with one request: see [`Request::write_composite`].
+    pub async fn write_composite(
+        &self,
+        device: impl Into<DeviceId>,
+        nodes: impl Into<Vec<Node>>,
+    ) -> Result<(), ServerError> {
+        self.send(device, Request::write_composite(nodes)).await?;
+        Ok(())
+    }
+
     /// When a time in what this server gives is, such as [`Registration::expires_at`].
     pub fn instant(&self, time: Duration) -> Instant {
         self.clock.instant(time)
