@@ -28,7 +28,7 @@ use crate::{
 };
 
 /// The longest a token may be (RFC 7252, section 3). It is random, so that nobody can guess it.
-const TOKEN_LENGTH: usize = 8;
+pub(crate) const TOKEN_LENGTH: usize = 8;
 
 /// The critical options that are understood. A request with another is refused (RFC 7252, section
 /// 5.4.1). Those of block-wise transfers do not get here.
@@ -594,17 +594,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
 
     /// The response to a request, if it gets one.
     fn handle_request(&mut self, from: &A, request: &Packet, now: Duration) -> Option<Packet> {
-        // Whatever else it has (RFC 7252, section 5.10.2).
-        if [CoapOption::ProxyUri, CoapOption::ProxyScheme]
-            .into_iter()
-            .any(|option| request.get_option(option).is_some())
-        {
-            return Some(response(ResponseType::ProxyingNotSupported));
-        }
-        if has_unknown_critical_option(request) {
-            // One that is not confirmable is ignored (RFC 7252, section 5.4.1).
-            return (request.header.get_type() == MessageType::Confirmable)
-                .then(|| response(ResponseType::BadOption));
+        if let Err(refused) = check_options(request) {
+            return refused;
         }
         let path = request.get_option(CoapOption::UriPath);
         let path: Vec<&[u8]> = path.into_iter().flatten().map(Vec::as_slice).collect();
@@ -878,10 +869,27 @@ impl From<ParameterError> for Error {
     }
 }
 
-fn response(code: ResponseType) -> Packet {
+pub(crate) fn response(code: ResponseType) -> Packet {
     let mut response = Packet::new();
     response.header.code = MessageClass::Response(code);
     response
+}
+
+/// Refuses a request that has options no server here takes, with the response it gets if any.
+pub(crate) fn check_options(request: &Packet) -> Result<(), Option<Packet>> {
+    // Whatever else it has (RFC 7252, section 5.10.2).
+    if [CoapOption::ProxyUri, CoapOption::ProxyScheme]
+        .into_iter()
+        .any(|option| request.get_option(option).is_some())
+    {
+        return Err(Some(response(ResponseType::ProxyingNotSupported)));
+    }
+    if has_unknown_critical_option(request) {
+        // One that is not confirmable is ignored (RFC 7252, section 5.4.1).
+        let answered = request.header.get_type() == MessageType::Confirmable;
+        return Err(answered.then(|| response(ResponseType::BadOption)));
+    }
+    Ok(())
 }
 
 fn has_unknown_critical_option(request: &Packet) -> bool {
@@ -892,7 +900,7 @@ fn has_unknown_critical_option(request: &Packet) -> bool {
 }
 
 /// Takes the address of a timer that has passed, if one has.
-fn take_due<A: Ord>(timers: &mut BTreeSet<(Duration, A)>, now: Duration) -> Option<A> {
+pub(crate) fn take_due<A: Ord>(timers: &mut BTreeSet<(Duration, A)>, now: Duration) -> Option<A> {
     if timers.first()?.0 > now {
         return None;
     }

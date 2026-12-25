@@ -329,7 +329,7 @@ fn default_formats<A>(registration: &Registration<A>, single: bool) -> Vec<DataF
     formats
 }
 
-fn message(method: RequestType, root: Option<&AlternatePath>, path: Path) -> Packet {
+pub(crate) fn message(method: RequestType, root: Option<&AlternatePath>, path: Path) -> Packet {
     let mut packet = Packet::new();
     // As all of this interface are, but that an Execute need not be (LwM2M Transport 1.1,
     // section 6.4).
@@ -343,7 +343,7 @@ fn message(method: RequestType, root: Option<&AlternatePath>, path: Path) -> Pac
     packet
 }
 
-fn set_number(packet: &mut Packet, option: CoapOption, number: u16) {
+pub(crate) fn set_number(packet: &mut Packet, option: CoapOption, number: u16) {
     packet.add_option_as(option, OptionValueU16(number));
 }
 
