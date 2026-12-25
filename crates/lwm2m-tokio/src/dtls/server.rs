@@ -8,17 +8,28 @@ use tokio::{
 use super::{EndpointIsIdentity, PreSharedKey, session::MAX_DATAGRAM, sessions::Sessions};
 use crate::{ServerTransport, UdpPeer, UdpServer, udp::copy};
 
-/// How much clients can make a [`DtlsServer`] keep: about 9 kB for each session, and 7 for a
-/// handshake. Start from the default, and set the fields that differ.
+/// How much clients can make a [`DtlsServer`] keep. Start from the default, and set the fields
+/// that differ.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DtlsConfig {
-    /// How many handshakes can be under way, at least 1. Past it the oldest is dropped. Only a
-    /// client that has shown that it receives what is sent to its address counts.
+    /// How many handshakes can be under way, at least 1. Only a client that has shown that it
+    /// receives what is sent to its address counts, but it needs no key.
+    ///
+    /// Each takes about 7 kB, and up to 100 kB when a client sends what is of no use: 20 MB for
+    /// the default of 200.
+    ///
+    /// Past it one is dropped, and its client has to start again: the oldest of the network that
+    /// has the most, which is an IPv4 address or an IPv6 prefix of 64 bits. So one host does not
+    /// keep the others from connecting, but one with many addresses can, and one behind the same
+    /// NAT. With many clients that connect at once over a slow network, allow more.
     pub max_handshakes: usize,
     /// How many sessions there can be. Past it a new one is closed as soon as its handshake is
     /// done, and those that there are stay. Only a client with a key counts, and once: its next
     /// session replaces the one before.
+    ///
+    /// Each takes about 9 kB, and up to 50 kB after large messages, or when someone forges the
+    /// address of a client.
     pub max_sessions: usize,
     /// How long a client may send nothing before its session ends. It should be longer than the
     /// lifetime of registrations: a client whose session has ended is not told if it sleeps, and
@@ -27,11 +38,11 @@ pub struct DtlsConfig {
 }
 
 impl Default for DtlsConfig {
-    /// 1,000 handshakes, 10,000 sessions and 25 hours, for the 24 of a registration that does not
+    /// 200 handshakes, 10,000 sessions and 25 hours, for the 24 of a registration that does not
     /// say its lifetime.
     fn default() -> Self {
         Self {
-            max_handshakes: 1_000,
+            max_handshakes: 200,
             max_sessions: 10_000,
             idle_timeout: Duration::from_secs(25 * 60 * 60),
         }
@@ -51,8 +62,9 @@ impl Default for DtlsConfig {
 ///
 /// The cipher suites are TLS_PSK_WITH_AES_128_CCM_8 and
 /// TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. There is no TLS_PSK_WITH_AES_128_CBC_SHA256, which
-/// LwM2M 1.1 also asks of a server and tells clients not to use. A client has to support the
-/// Extended Master Secret (RFC 7627), and its ClientHello has to come in one piece.
+/// LwM2M 1.1 also asks of a server and tells clients not to use (LwM2M Transport 1.1, section
+/// 5.2.8.1). A client has to support the Extended Master Secret (RFC 7627). Its ClientHello has to
+/// come in one piece, and its other messages in 4 at most.
 ///
 /// Dropping it ends all sessions, and tells the clients.
 pub struct DtlsServer {

@@ -1,8 +1,10 @@
 //! The sessions of a server with all its clients, with no socket and no clock.
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
+    net::{IpAddr, Ipv6Addr},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -21,6 +23,11 @@ use crate::UdpPeer;
 /// pre-shared key fits in it.
 const MAX_HANDSHAKE_DATAGRAM: usize = 2048;
 
+/// How many records a datagram may have during a handshake. The library takes 5 kB for each, however
+/// small it is. The most a client has to send at once are three: a ClientKeyExchange, a
+/// ChangeCipherSpec and a Finished.
+const MAX_HANDSHAKE_RECORDS: usize = 4;
+
 /// How many HelloVerifyRequests a client may have been sent before the ClientHello that has a
 /// cookie. It gets another when the cookie was too old, or lost with a server that restarted.
 const MAX_VERIFY_REQUESTS: u16 = 4;
@@ -35,8 +42,8 @@ pub struct Sessions {
     /// There is at most one for an address, beside the session it may have. That one goes on until
     /// the handshake is done, as anyone can start one (RFC 6347, section 4.2.8).
     handshakes: BTreeMap<UdpPeer, Handshake>,
-    /// The handshakes from the oldest.
-    oldest: BTreeSet<(u64, UdpPeer)>,
+    /// The handshakes of each network, from the oldest.
+    by_network: BTreeMap<Ipv6Addr, BTreeSet<(u64, UdpPeer)>>,
     sessions: BTreeMap<u64, Established>,
     by_address: BTreeMap<UdpPeer, u64>,
     by_identity: BTreeMap<Arc<[u8]>, u64>,
@@ -79,7 +86,8 @@ impl Sessions {
         now: Instant,
     ) -> Self {
         let keys = Arc::new(Keys::new(move |identity: &[u8]| {
-            (identity.len() <= MAX_IDENTITY)
+            (1..=MAX_IDENTITY)
+                .contains(&identity.len())
                 .then(|| keys(identity))
                 .flatten()
         }));
@@ -93,7 +101,7 @@ impl Sessions {
             keys,
             cookies: Cookies::new(now),
             handshakes: BTreeMap::new(),
-            oldest: BTreeSet::new(),
+            by_network: BTreeMap::new(),
             sessions: BTreeMap::new(),
             by_address: BTreeMap::new(),
             by_identity: BTreeMap::new(),
@@ -231,15 +239,17 @@ impl Sessions {
 
         self.drop_handshake(&from);
         while self.handshakes.len() >= self.limits.max_handshakes.max(1) {
-            // Those that will be completed mostly are, before it is their turn.
-            let Some((_, oldest)) = self.oldest.first().copied() else {
+            let Some(address) = self.least_needed() else {
                 break;
             };
-            self.drop_handshake(&oldest);
+            self.drop_handshake(&address);
         }
         self.count += 1;
         let timer = session.timeout;
-        self.oldest.insert((self.count, from));
+        self.by_network
+            .entry(network(&from))
+            .or_default()
+            .insert((self.count, from));
         self.timers.insert((timer, Timer::Handshake(from)));
         let handshake = Handshake {
             number: self.count,
@@ -253,7 +263,9 @@ impl Sessions {
     }
 
     fn handshake(&mut self, from: UdpPeer, datagram: &[u8], now: Instant) {
-        if datagram.len() > MAX_HANDSHAKE_DATAGRAM {
+        if datagram.len() > MAX_HANDSHAKE_DATAGRAM
+            || records(datagram).count() > MAX_HANDSHAKE_RECORDS
+        {
             return;
         }
         if let Some(handshake) = self.handshakes.get_mut(&from) {
@@ -287,9 +299,26 @@ impl Sessions {
         }
     }
 
+    /// The handshake that makes room for another: the oldest of the network that has the most, so
+    /// that one host cannot keep the others from connecting. The oldest, as those that will be
+    /// completed mostly are before it is their turn.
+    fn least_needed(&self) -> Option<UdpPeer> {
+        self.by_network
+            .values()
+            .filter_map(|handshakes| Some((handshakes.len(), handshakes.first()?)))
+            .max_by_key(|(count, (number, _))| (*count, Reverse(*number)))
+            .map(|(_, (_, address))| *address)
+    }
+
     fn drop_handshake(&mut self, address: &UdpPeer) -> Option<Handshake> {
         let handshake = self.handshakes.remove(address)?;
-        self.oldest.remove(&(handshake.number, *address));
+        let network = network(address);
+        if let Some(others) = self.by_network.get_mut(&network) {
+            others.remove(&(handshake.number, *address));
+            if others.is_empty() {
+                self.by_network.remove(&network);
+            }
+        }
         self.timers
             .remove(&(handshake.timer, Timer::Handshake(*address)));
         Some(handshake)
@@ -355,7 +384,11 @@ impl Sessions {
         let Some(established) = self.sessions.get_mut(&number) else {
             return;
         };
-        if datagram.len() > MAX_DATAGRAM {
+        // The library keeps the buffers it copies records to, also of those that are forged. So a
+        // large record has to come alone, or each of its buffers could be made that large.
+        if datagram.len() > MAX_DATAGRAM
+            || datagram.len() > MAX_HANDSHAKE_DATAGRAM && records(datagram).count() > 1
+        {
             return;
         }
         // Nothing that is not encrypted with the session's key is an error.
@@ -408,5 +441,13 @@ impl Sessions {
             self.send
                 .extend(sent.into_iter().map(|sent| (*address, sent)));
         }
+    }
+}
+
+/// What one host has to itself: an IPv4 address, or an IPv6 prefix of 64 bits.
+fn network(address: &UdpPeer) -> Ipv6Addr {
+    match address.address().ip() {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+        IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() >> 64 << 64),
     }
 }

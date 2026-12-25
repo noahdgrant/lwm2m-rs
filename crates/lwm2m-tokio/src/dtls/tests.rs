@@ -538,6 +538,164 @@ fn handshakes_and_sessions_have_limits() {
 }
 
 #[test]
+fn one_host_cannot_keep_the_others_from_connecting() {
+    let now = Instant::now();
+    let limits = DtlsConfig {
+        max_handshakes: 4,
+        ..DtlsConfig::default()
+    };
+    // With IPv6 a host has all the addresses of its network.
+    for (victim, attacker) in [
+        ("192.0.2.1:7", "192.0.2.2:"),
+        ("[2001:db8:0:1::1]:7", "[2001:db8:0:2::1]:"),
+        ("[2001:db8:0:1::1]:7", "[2001:db8:0:2::x]:7"),
+    ] {
+        let mut server = server(limits, now);
+        let mut start = |from: &str| {
+            let mut device = Device::new(from, "device", now);
+            for _ in 0..2 {
+                for datagram in device.take_sent() {
+                    server.receive(device.address, &datagram, now);
+                }
+                for (_, datagram) in take_sent(&mut server) {
+                    device.receive(&datagram, now);
+                }
+            }
+            device
+        };
+        let mut device = start(victim);
+        for n in 1..=9 {
+            let from = match attacker.split_once('x') {
+                Some((before, after)) => format!("{before}{n}{after}"),
+                None => format!("{attacker}{n}"),
+            };
+            start(&from);
+        }
+        exchange(&mut server, &mut device, now);
+        assert!(device.connected, "{attacker}");
+    }
+}
+
+#[test]
+fn the_key_exchange_can_come_in_fragments() {
+    for reversed in [false, true] {
+        let mut now = Instant::now();
+        let mut server = server(DtlsConfig::default(), now);
+        let mut device = Device::new("192.0.2.1:7", "device", now);
+        let mut fragmented = false;
+        while !device.connected {
+            let mut sent = Vec::new();
+            for datagram in device.take_sent() {
+                // A ClientKeyExchange.
+                if message(&datagram).0 != 16 {
+                    sent.push(datagram);
+                    continue;
+                }
+                fragmented = true;
+                let first = records(&datagram).next().unwrap().fragment;
+                sent.extend(in_fragments(first, 4));
+                sent.push(datagram[13 + first.len()..].to_vec());
+            }
+            if reversed {
+                sent.reverse();
+            }
+            for datagram in &sent {
+                server.receive(device.address, datagram, now);
+            }
+            for (_, datagram) in take_sent(&mut server) {
+                device.receive(&datagram, now);
+            }
+            if device.sent.is_empty() && !device.connected {
+                now = device.session.timeout;
+                let output = device.session.handle_timeout(now);
+                device.take(output);
+            }
+        }
+        assert!(fragmented);
+        let peer = connect(&mut server, &mut device, now);
+        assert!(works(&mut server, &mut device, &peer, now));
+    }
+}
+
+/// A handshake message as datagrams that each have a part of it.
+fn in_fragments(message: &[u8], count: usize) -> Vec<Vec<u8>> {
+    let (header, body) = message.split_at(12);
+    let size = body.len().div_ceil(count);
+    let fragments = body.chunks(size).enumerate().map(|(n, part)| {
+        let number = |n: usize| u32::try_from(n).unwrap().to_be_bytes();
+        let (offset, length) = (number(n * size), number(part.len()));
+        let sequence = [0, 0, 0, 0, 1, u8::try_from(n).unwrap()];
+        [
+            &[HANDSHAKE, 0xFE, 0xFD, 0, 0][..],
+            &sequence,
+            &number(12 + part.len())[2..],
+            &header[..6],
+            &offset[1..],
+            &length[1..],
+            part,
+        ]
+        .concat()
+    });
+    let fragments: Vec<_> = fragments.collect();
+    assert_eq!(fragments.len(), count);
+    fragments
+}
+
+#[test]
+fn a_large_record_has_to_come_alone() {
+    let now = Instant::now();
+    let mut server = server(DtlsConfig::default(), now);
+    let mut device = Device::new("192.0.2.1:7", "device", now);
+    connect(&mut server, &mut device, now);
+    let mut received = |sizes: [usize; 2]| {
+        for size in sizes {
+            device.send(&vec![1; size], now);
+        }
+        let joined = device.take_sent().concat();
+        server.receive(device.address, &joined, now);
+        std::iter::from_fn(|| server.poll_received()).count()
+    };
+    assert_eq!(received([500, 1000]), 2);
+    assert_eq!(received([500, 2000]), 0);
+}
+
+#[test]
+fn a_client_asks_for_no_srtp() {
+    let hello = Device::new("192.0.2.1:7", "device", Instant::now()).take_sent();
+    // The headers, the version, the random, an empty session ID and an empty cookie.
+    let mut rest = &hello[0][13 + 12 + 2 + 32 + 2..];
+    let mut take = |length: usize| rest.split_off(..length).unwrap();
+    let number = |bytes: &[u8]| usize::from(u16::from_be_bytes(bytes.try_into().unwrap()));
+    let suites = number(take(2));
+    take(suites);
+    let compression = take(1)[0];
+    take(compression.into());
+    let mut left = number(take(2));
+    let mut extensions = Vec::new();
+    while left > 0 {
+        extensions.push(number(take(2)));
+        let length = number(take(2));
+        take(length);
+        left -= 4 + length;
+    }
+    // The Extended Master Secret is there (RFC 7627), and use_srtp is not (RFC 5764).
+    assert!(extensions.contains(&23) && !extensions.contains(&14));
+}
+
+#[test]
+fn an_empty_identity_is_not_looked_up() {
+    let now = Instant::now();
+    let keys = |identity: &[u8]| {
+        assert!(!identity.is_empty());
+        Some(key(&KEY))
+    };
+    let mut server = Sessions::new(DtlsConfig::default(), keys, now);
+    let mut device = Device::new("192.0.2.1:7", "", now);
+    exchange(&mut server, &mut device, now);
+    assert!(!device.connected);
+}
+
+#[test]
 fn a_session_with_nothing_from_the_client_ends() {
     let now = Instant::now();
     let limits = DtlsConfig {

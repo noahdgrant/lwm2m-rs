@@ -22,8 +22,9 @@ pub const MAX_DATAGRAM: usize = MAX_PLAINTEXT + 2048;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const RETRANSMISSIONS: usize = 5;
 
-/// How many datagrams of a handshake are kept until those before them arrive.
-const MAX_QUEUED: usize = 10;
+/// How many datagrams of a handshake are kept until those before them arrive. A message in more
+/// fragments than this never gets through, and each one kept can cost 20 kB.
+const MAX_QUEUED: usize = 4;
 
 /// The part of the configuration that a client and a server share.
 ///
@@ -35,6 +36,8 @@ pub fn configure() -> ConfigBuilder {
         .handshake_timeout(HANDSHAKE_TIMEOUT)
         .flight_retries(RETRANSMISSIONS)
         .max_queue_rx(MAX_QUEUED)
+        // It is on by default, and of no use here.
+        .srtp_profiles(&[])
 }
 
 type Lookup = dyn Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync;
