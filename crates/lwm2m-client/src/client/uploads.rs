@@ -5,11 +5,12 @@ use core::{mem, time::Duration};
 
 use lwm2m_core::{
     blockwise::{Body, Event},
+    coap::Packet,
     path::Path,
     random::Random,
 };
 
-use super::{Client, State};
+use super::Client;
 use crate::{
     dispatch::{Dispatcher, Place},
     object::{Error, Objects, Piece},
@@ -35,25 +36,18 @@ struct Upload {
     length: Option<usize>,
 }
 
-impl<R: Random> Client<R> {
-    /// Takes a datagram.
-    pub(super) fn receive_pieces(
-        &mut self,
-        datagram: &[u8],
-        objects: &mut dyn Objects,
-        now: Duration,
-    ) {
-        // Any server may begin again with this one.
-        self.end_lost_uploads(objects);
-        let dispatcher = &self.dispatcher;
-        self.transfers.receive_as(datagram, now, |request| {
-            match dispatcher.in_pieces(request, objects) {
-                Some(_) => Body::Pieces,
-                None => Body::Whole(usize::MAX),
-            }
-        });
+/// What to do with a request that comes in blocks.
+pub(super) fn body(
+    dispatcher: &Dispatcher,
+    objects: &mut dyn Objects,
+) -> impl FnMut(&Packet) -> Body {
+    |request| match dispatcher.in_pieces(request, objects) {
+        Some(_) => Body::Pieces,
+        None => Body::Whole(usize::MAX),
     }
+}
 
+impl<R: Random> Client<R> {
     pub(super) fn handle_upload(&mut self, event: Event, objects: &mut dyn Objects, now: Duration) {
         match event {
             Event::Piece {
@@ -64,10 +58,7 @@ impl<R: Random> Client<R> {
                 mut request,
             } => {
                 // As for any other request.
-                if !matches!(
-                    self.state,
-                    State::Registered(_) | State::Deregistering { .. }
-                ) {
+                if !self.is_answering() {
                     return self.transfers.ignore(&request);
                 }
                 if offset == 0

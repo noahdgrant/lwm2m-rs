@@ -9,7 +9,7 @@ use lwm2m_client::{
 };
 use lwm2m_core::{
     arguments::Arguments,
-    blockwise::{self, Params, Transfers},
+    blockwise::{self, ECHO, Params, Transfers},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{DataFormat, DecodeOptions, Node, Value, ValueType},
     discover,
@@ -397,6 +397,9 @@ fn run(case: &mut Case) {
     config.max_observations = rng.below(5);
     config.max_stored_notifications = rng.below(4);
     config.awake_time = Duration::from_secs(rng.pick(&[0, 5, 93]));
+    config.fresh_within = rng
+        .pick(&[None, Some(0), Some(10), Some(1000)])
+        .map(Duration::from_secs);
     config.confirm_every = Duration::from_secs(rng.pick(&[0, 0, 100]));
     // Each has the values it was sent, those to send, and those that are stored.
     let copies = config.max_observations * (config.max_stored_notifications + 2);
@@ -1062,6 +1065,10 @@ impl Sim {
             MessageClass::Request(RequestType::Delete) => ResponseType::Deleted,
             _ => ResponseType::BadRequest,
         });
+        if !good && rng.percent(20) {
+            response.header.code = MessageClass::Response(ResponseType::Unauthorized);
+            response.add_option(ECHO, rng.bytes(50));
+        }
         if good && segments == 1 && !is_send {
             self.locations += 1;
             for segment in ["rd".to_owned(), self.locations.to_string()] {

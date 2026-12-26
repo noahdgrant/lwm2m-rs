@@ -5,7 +5,7 @@ use alloc::{borrow::ToOwned, collections::VecDeque, vec::Vec};
 use core::{fmt, mem, time::Duration};
 
 use lwm2m_core::{
-    blockwise::{self, Transfers},
+    blockwise::{self, Admission, Transfers},
     coap::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
     },
@@ -24,6 +24,7 @@ use crate::{
     attempts::Attempts,
     bootstrap::view,
     dispatch::{self, Asking, BINDING, Dispatcher, Later, Outcome, Reading, Reply, Then},
+    fresh::Fresh,
     later::{Answer, Answered, Request, Ticket, TicketId},
     object::{Contents, Error, Objects},
     observation::{Answers, Context, Defaults, Limits, Observations, Sent},
@@ -128,6 +129,32 @@ pub struct Config {
     /// as this has passed since the last confirmation, as it may have been lost. More than 24 hours
     /// counts as 24 hours (RFC 7641, section 4.5).
     pub confirm_every: Duration,
+    /// Has the server show that a Write, an Execute, a Create or a Delete is no older than this. The
+    /// default is `None`: a request counts whenever it arrives.
+    ///
+    /// DTLS does not say when a message was sent. Someone on the path can hold one back and deliver
+    /// it later, such as an Execute that opens a valve. With this the client answers such a request
+    /// with 4.01 and an Echo option, and does it when the server sends it again with that option
+    /// (LwM2M Transport 1.1, section 5.7, and RFC 9175, section 2.3). So:
+    ///
+    /// - Each such request takes two round trips.
+    /// - A server that does not know the option can write, execute, create and delete nothing any
+    ///   more. It gets 4.01 each time. The server of this project knows it.
+    /// - It is worth nothing without DTLS, as anyone can then answer for the server.
+    ///
+    /// The value in the option counts for this long, and may be in several requests. The server may
+    /// get one that is half as old, so set it to more than twice what a round trip can take, with
+    /// the messages that are lost and sent again. With 0 no request is ever new enough. The client
+    /// keeps no more than two values, however many requests come.
+    ///
+    /// A request that comes in blocks shows it with its first, before the client takes any of it,
+    /// and so does a firmware package. The later ones are not asked for it, but each has to follow
+    /// the one before within [`Params::idle_timeout`](blockwise::Params::idle_timeout).
+    ///
+    /// The 4.01 comes before anything else is looked at, so it does not tell whether the server has
+    /// a right, or whether there is what it asks for. Reads, observations and Write-Attributes are
+    /// answered at once. What a bootstrap server asks is not covered.
+    pub fresh_within: Option<Duration>,
     /// How long a device in Queue Mode stays awake after its last message to or from the server
     /// ([`Client::may_sleep`]). The default is what is recommended, `MAX_TRANSMIT_WAIT` (LwM2M
     /// Transport 1.1, section 6.5), which is 93 seconds.
@@ -164,6 +191,7 @@ impl Default for Config {
             max_observations: 32,
             max_stored_notifications: 16,
             confirm_every: Duration::ZERO,
+            fresh_within: None,
             awake_time: transfers.exchange.max_transmit_wait(),
         }
     }
@@ -709,6 +737,7 @@ pub struct Client<R> {
     /// The oldest first.
     waiting: Vec<Waiting>,
     max_waiting_requests: usize,
+    fresh: Fresh,
     observations: Observations,
     /// How long to wait for a response once the request is acknowledged, and how long before
     /// the lifetime ends an Update is sent.
@@ -817,6 +846,7 @@ impl<R: Random> Client<R> {
             next_ticket,
             waiting: Vec::new(),
             max_waiting_requests: config.max_waiting_requests,
+            fresh: Fresh::new(config.fresh_within),
             observations,
             patience,
             awake_time: config.awake_time,
@@ -1298,10 +1328,22 @@ impl<R: Random> Client<R> {
             return;
         }
         self.active_at = now;
+        // Any server may begin again with one that was lost.
         #[cfg(feature = "firmware-update")]
-        self.receive_pieces(datagram, objects, now);
+        self.end_lost_uploads(objects);
+        let is_registered = self.is_answering();
+        let (fresh, random) = (&mut self.fresh, &mut self.random);
+        let admit = |request: &Packet| match fresh.has_to_ask(request, now) {
+            false => Admission::Take,
+            true if is_registered => Admission::Echo(fresh.value(random, now)),
+            // As all it asks until it has answered the Register.
+            true => Admission::Ignore,
+        };
+        #[cfg(feature = "firmware-update")]
+        let body = uploads::body(&self.dispatcher, objects);
         #[cfg(not(feature = "firmware-update"))]
-        self.transfers.receive(datagram, now);
+        let body = |_: &Packet| blockwise::Body::Whole(usize::MAX);
+        self.transfers.receive_as(datagram, now, admit, body);
         self.handle_transfers(objects, now);
         self.look_at(objects);
         self.update_if_prompted(now);
@@ -1731,6 +1773,14 @@ impl<R: Random> Client<R> {
             }
             _ => false,
         }
+    }
+
+    /// Whether the server may ask something.
+    fn is_answering(&self) -> bool {
+        matches!(
+            self.state,
+            State::Registered(_) | State::Deregistering { .. }
+        )
     }
 
     /// Until the server has answered the Register, its requests have to be ignored (LwM2M Core
@@ -2198,6 +2248,7 @@ impl<R: Random> Client<R> {
     /// Forgets the messages of the connection there was.
     fn drop_connection(&mut self) {
         self.forget_requests();
+        self.fresh.forget();
         self.transfers = new_transfers(self.params, &mut self.random);
         self.last.clear();
         self.observations.disconnected();

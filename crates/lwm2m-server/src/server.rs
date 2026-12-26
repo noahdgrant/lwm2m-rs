@@ -430,6 +430,10 @@ struct Move<A> {
 /// [`RequestError::TimedOut`], as the device may have had it. Those behind it wait for the device
 /// to be heard again.
 ///
+/// A device may ask for the Echo option, to know that a request was made just now (RFC 9175, section
+/// 2.3). It is then sent once more with that by itself, in the time that it has anyway, and at once,
+/// as the device is awake. It ends with what the device answers to that.
+///
 /// Another client may get the address of a device that sleeps. The requests to it wait
 /// nevertheless, as it says where it is when it wakes. No other message from the address wakes it.
 /// But a Send does not say which registration it is of, so one of another client there that has not

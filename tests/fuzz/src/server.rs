@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use lwm2m_core::{
-    blockwise::{self, Params, Transfers},
+    blockwise::{self, ECHO, Params, Transfers},
     coap::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
     },
@@ -886,8 +886,13 @@ fn respond(rng: &mut Rng, request: &Packet) -> Packet {
         response.header.code = MessageClass::from(rng.pick(&codes));
     }
     if rng.percent(5) {
-        let option = CoapOption::from(rng.pick(&[4, 6, 8, 12, 14, 9, 2049]));
+        let option = CoapOption::from(rng.pick(&[4, 6, 8, 12, 14, 9, 252, 2049]));
         response.add_option(option, link::option_value(rng));
+    }
+    if rng.percent(5) {
+        // To be asked again. Also when it was already, and with a value of any length.
+        response.header.code = MessageClass::Response(ResponseType::Unauthorized);
+        response.add_option(ECHO, rng.bytes(50));
     }
     response
 }
