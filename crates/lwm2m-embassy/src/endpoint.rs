@@ -510,8 +510,10 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
     /// After the time that `store` got, the endpoint deletes the account of the bootstrap server by
     /// itself. `store` is then called with that change and `None`. The objects have it already, and
     /// applying it to a copy changes nothing more. If it is not stored the account is only back after a
-    /// restart, and is deleted again: [`lwm2m_client::endpoint`] says when, and what to do for a device
-    /// that restarts often. [`Event::AccountPurged`] comes after `store`, also when that is an error.
+    /// restart, and is deleted again. [`Event::AccountPurged`] comes after `store`, also when that is an
+    /// error. After a restart say how much of the time is left, with
+    /// [`keep_account_for`](Self::keep_account_for). Otherwise the whole time begins again
+    /// ([`lwm2m_client::endpoint`]).
     ///
     /// It never returns, and may be dropped at any time, also half-way through `store`: have that
     /// store all or nothing, such as with a mark that is written last. The servers are not told. Run
@@ -738,6 +740,16 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
         let state = self.state();
         let client = state.endpoint.client(short_server_id);
         client.is_some_and(|client| client.is_registered())
+    }
+
+    /// Says for how much longer the account of the bootstrap server may be kept, for a device that has
+    /// restarted since the bootstrap. Call it before [`start`](Self::start).
+    ///
+    /// The `store` of [`run`](Self::run) gets the time when a bootstrap has succeeded. How much is left
+    /// takes a clock that goes on over the restart, or a time that is stored now and then:
+    /// [`lwm2m_client::endpoint::Endpoint::keep_account_for`].
+    pub fn keep_account_for(&self, left: Duration) {
+        self.tell(|endpoint, objects, now| endpoint.keep_account_for(left, objects, now));
     }
 
     /// Sends an Update to each server that it is registered with, even if nothing changed.

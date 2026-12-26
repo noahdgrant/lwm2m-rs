@@ -3655,6 +3655,30 @@ fn after_a_restart_the_time_begins_once_a_server_has_accepted_the_device() {
 }
 
 #[test]
+fn the_time_goes_on_over_a_restart_when_the_application_says_how_much_is_left() {
+    let after = |left: u64, kept: Option<u32>| {
+        let mut world = World::new().server(1, Accept, any);
+        world
+            .objects
+            .0
+            .accounts
+            .get_mut(&0)
+            .unwrap()
+            .account_timeout = kept;
+        let left = Duration::from_secs(left);
+        (world.endpoint).keep_account_for(left, &mut world.objects, world.now);
+        let mut world = world.start();
+        world.run(10);
+        world.log()
+    };
+    assert_eq!(after(30, Some(100)), ["0 register 1", "30 purged"]);
+    assert_eq!(after(0, Some(100)), ["0 purged", "0 register 1"]);
+    // It is not kept for longer than it says itself.
+    assert_eq!(after(900, Some(100)), ["0 register 1", "100 purged"]);
+    assert_eq!(after(30, None), ["0 register 1"]);
+}
+
+#[test]
 fn the_time_goes_on_when_the_device_has_deregistered() {
     let mut world = kept_for(100, Config::default());
     world.configure(&[(1, &[])]);
