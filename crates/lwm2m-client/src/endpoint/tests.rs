@@ -2951,6 +2951,22 @@ fn the_bootstrap_server_can_be_first_during_the_hold_off_time() {
 }
 
 #[test]
+fn the_bootstrap_server_is_only_awaited_while_it_may_start() {
+    let mut world = World::new().server(1, Accept, any).start();
+    world.settle();
+    assert_eq!(world.endpoint.listening(), None);
+
+    let mut world = World::listening().server(1, Accept, any).start();
+    world.log();
+    let peer = world.bootstrap_peer().unwrap();
+    assert_eq!(world.endpoint.listening(), Some(peer));
+    world.ask(peer, RequestType::Delete, "/1", &[]);
+    world.settle();
+    // Another connection would end what is under way.
+    assert_eq!(world.endpoint.listening(), None);
+}
+
+#[test]
 fn a_bootstrap_that_the_server_started_and_that_fails_leaves_all_as_it_was() {
     let mut world = World::listening().server(1, Accept, any).start();
     world.log();

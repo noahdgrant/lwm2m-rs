@@ -46,6 +46,18 @@
 //! What a bootstrap gives may be keys, so it should be over DTLS as well. The device then has a key
 //! for the bootstrap server from the start, and gets only the configuration of its own identity.
 //!
+//! LwM2M 1.0 lets the bootstrap server start one, with [`BootstrapServer::handle`], when the
+//! device's [`Config::listen`](lwm2m_client::endpoint::Config::listen) allows it. That needs a connection
+//! that the device has made,
+#![cfg_attr(
+    feature = "dtls",
+    doc = "or one that the server makes: [`DtlsHandle`] connects to a device with a [`DtlsListener`]."
+)]
+#![cfg_attr(
+    not(feature = "dtls"),
+    doc = "or with the feature `dtls` one that the server makes."
+)]
+//!
 //! # Security
 //!
 //! Over UDP alone anyone can read and forge everything. A server takes each client for the endpoint
@@ -115,6 +127,7 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod accept;
 mod account;
 #[cfg(all(test, target_os = "linux"))]
 mod address_tests;
@@ -142,8 +155,8 @@ pub use client::{Client, ClientDriver, ClientError, ClientEvent, default_client_
 #[cfg(feature = "dtls")]
 pub use dtls::{
     Certificate, CertificateChecks, CertificateKeyPair, DtlsConfig, DtlsConnection, DtlsConnector,
-    DtlsCredentials, DtlsError, DtlsIdentity, DtlsPeer, DtlsServer, EndpointIsIdentity,
-    PreSharedKey, RawKeyPair, RawPublicKey, ServerCertificate,
+    DtlsCredentials, DtlsDevice, DtlsError, DtlsHandle, DtlsIdentity, DtlsListener, DtlsPeer,
+    DtlsServer, EndpointIsIdentity, PreSharedKey, RawKeyPair, RawPublicKey, ServerCertificate,
 };
 pub use endpoint::{Endpoint, EndpointDriver, EndpointEvent};
 #[cfg(feature = "dtls")]

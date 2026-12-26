@@ -6,11 +6,12 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use dimpl::{PeerRejected, PeerVerifier, PskResolver};
+use dimpl::{PeerRejected, PeerVerifier, PskResolver, crypto::Dtls12CipherSuite};
 
 use super::{
     Certificate, CertificateChecks, CertificateKeyPair, MAX_IDENTITY, PreSharedKey, RawKeyPair,
-    raw::Hex, trust::Shown,
+    raw::Hex,
+    trust::{Shown, Verifier},
 };
 
 type FindKey = dyn Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync;
@@ -46,6 +47,8 @@ pub struct DtlsCredentials {
     pub(super) raw_public_keys: Option<(RawKeyPair, Box<FindEndpoint>)>,
     pub(super) certificate: Option<CertificateKeyPair>,
     pub(super) owners: Owners,
+    /// What is taken in place of all that go with these.
+    pub(super) suites: Option<Vec<Dtls12CipherSuite>>,
     /// Whether clients that have nothing better get a cipher suite with CBC.
     #[cfg(feature = "cbc")]
     pub(super) cbc: bool,
@@ -58,6 +61,8 @@ pub struct Owners {
     known: AssertUnwindSafe<Option<Box<FindOwner>>>,
     /// Those that lead to an authority.
     signed: AssertUnwindSafe<Option<(CertificateChecks, Box<FindOwner>)>>,
+    /// The one there is, for a device that lets its bootstrap server connect to it.
+    pub(super) server: Option<Verifier>,
 }
 
 impl DtlsCredentials {
@@ -171,6 +176,17 @@ impl DtlsCredentials {
     ) -> Self {
         self.certificate = Some(own);
         self.owners.signed = AssertUnwindSafe(Some((checks, Box::new(endpoints))));
+        self
+    }
+
+    /// Takes the one server that a device knows, when that is the one that connects.
+    pub(super) fn with_server_certificate(
+        mut self,
+        own: CertificateKeyPair,
+        server: Verifier,
+    ) -> Self {
+        self.certificate = Some(own);
+        self.owners.server = Some(server);
         self
     }
 
@@ -308,11 +324,27 @@ impl Clients {
     fn note(&self, claim: Claim) {
         *self.found.lock().unwrap_or_else(PoisonError::into_inner) = Some(claim);
     }
+
+    /// The key of this identity, and who proves to have it.
+    pub fn find_key(&self, identity: &[u8]) -> Option<(PreSharedKey, Claim)> {
+        if !(1..=MAX_IDENTITY).contains(&identity.len()) {
+            return None;
+        }
+        let key = self.pre_shared_keys.as_ref()?(identity)?;
+        let claim = Claim {
+            identity: Identity::PreSharedKey(identity.into()),
+            endpoint: str::from_utf8(identity).ok().map(Arc::from),
+        };
+        Some((key, claim))
+    }
 }
 
 impl Owners {
     /// The endpoint name of the client that has shown this.
     fn endpoint(&self, shown: &Shown) -> Result<String, PeerRejected> {
+        if let Some(server) = &self.server {
+            return server.check(shown).map(|()| String::new());
+        }
         let signed = self.signed.as_ref();
         let known = self.known.as_ref();
         if let Some(endpoint) = known.and_then(|known| known(&shown.own)) {
@@ -332,14 +364,8 @@ impl PskResolver for Clients {
     /// For an identity with no key `dimpl` goes on with a random one. The handshake then fails as
     /// it does with a wrong key, so that nobody can find out which identities there are.
     fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>> {
-        if !(1..=MAX_IDENTITY).contains(&identity.len()) {
-            return None;
-        }
-        let key = self.pre_shared_keys.as_ref()?(identity)?;
-        self.note(Claim {
-            identity: Identity::PreSharedKey(identity.into()),
-            endpoint: str::from_utf8(identity).ok().map(Arc::from),
-        });
+        let (key, claim) = self.find_key(identity)?;
+        self.note(claim);
         Some(key.to_vec())
     }
 }
@@ -364,5 +390,34 @@ impl PeerVerifier for Clients {
             endpoint: Some(endpoint.into()),
         });
         Ok(())
+    }
+}
+
+/// Takes a device to be the one that the server connects to, and no other that it knows.
+pub struct Expected {
+    pub clients: Arc<Clients>,
+    pub endpoint: Arc<str>,
+}
+
+impl Expected {
+    fn compare(&self, checked: Result<(), PeerRejected>) -> Result<(), PeerRejected> {
+        checked?;
+        match self.clients.take_found() {
+            Some(claim) if claim.endpoint.as_ref() == Some(&self.endpoint) => {
+                self.clients.note(claim);
+                Ok(())
+            }
+            _ => Err(PeerRejected::AccessDenied),
+        }
+    }
+}
+
+impl PeerVerifier for Expected {
+    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<(), PeerRejected> {
+        self.compare(self.clients.verify_raw_public_key(public_key))
+    }
+
+    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<(), PeerRejected> {
+        self.compare(self.clients.verify_certificate(chain))
     }
 }

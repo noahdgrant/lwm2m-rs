@@ -165,6 +165,14 @@ impl Setup {
         }
     }
 
+    /// Of a server that connects to a device, which `device` decides on. It asks for this name.
+    pub fn to_device(own: Own, device: Arc<dyn PeerVerifier>, name: Option<String>) -> Self {
+        Self {
+            server_name: name,
+            ..Self::new(configure(), Some((own, device)))
+        }
+    }
+
     fn make(&self, now: Instant) -> Result<Dtls, Error> {
         let config = self.config.clone();
         let Some((own, verifier)) = &self.own else {
@@ -329,21 +337,21 @@ pub fn io_error(error: Error) -> io::Error {
     }
 }
 
-/// Why a client does not go on with its server.
+/// Why whoever has started a handshake does not go on with the other side.
 fn refused(reason: PeerRejected) -> &'static str {
     match reason {
-        PeerRejected::BadCertificate => "a certificate of the server is malformed or forged",
+        PeerRejected::BadCertificate => "a certificate of the other side is malformed or forged",
         PeerRejected::UnsupportedCertificate => {
-            "a certificate of the server is not for this, or signed in a way that is not supported"
+            "a certificate of the other side is not for this, or signed in a way that is not supported"
         }
         PeerRejected::CertificateExpired => {
-            "a certificate of the server is expired or not valid yet, or the time is not known"
+            "a certificate of the other side is expired or not valid yet, or the time is not known"
         }
         PeerRejected::UnknownCa => {
-            "no authority that is trusted has signed the server's certificate"
+            "no authority that is trusted has signed the certificate of the other side"
         }
         _ => {
-            "the server has another public key, certificate or name than is expected, or one that its \
+            "the other side has another public key, certificate or name than is expected, or one that its \
              authority may not sign"
         }
     }

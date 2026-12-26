@@ -75,11 +75,11 @@ impl<A> BootstrapHandle<A> {
     /// default, and when this server restarts. Until then each device that keeps one takes one of the
     /// sessions that the server has room for.
     ///
-    /// Over DTLS it is the `DtlsPeer` of an event, and the device has to have a session, as only a
-    /// device can start one. So a device that has bootstrapped can be configured again for as long
-    /// as it keeps that connection, or over a new one that it has made since. One that has never
-    /// connected cannot, and nor can one that has closed its session, as many do once they are
-    /// configured. That is [`NotReachable`](BootstrapStartError::NotReachable) at once, unless the
+    /// Over DTLS it is the `DtlsPeer` of an event, and the device has to have a session. So a device
+    /// that has bootstrapped can be configured again for as long as it keeps that connection, or over a
+    /// new one that it has made since. One that has never connected, or has closed its session, as many
+    /// do once they are configured, needs another first: `DtlsHandle::connect` makes one with a device
+    /// that lets it, and gives the `DtlsPeer`. Without a session that is [`NotReachable`](BootstrapStartError::NotReachable) at once, unless the
     /// device has gone without a word: then there is an event when it does not answer.
     pub async fn start(
         &self,

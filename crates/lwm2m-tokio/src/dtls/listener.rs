@@ -1,0 +1,242 @@
+use std::{
+    collections::VecDeque,
+    fmt, io,
+    net::{Ipv6Addr, SocketAddr},
+    time::Duration,
+};
+
+use tokio::{
+    net::ToSocketAddrs,
+    time::{Instant, sleep_until},
+};
+
+use super::{
+    DtlsCredentials, DtlsPeer,
+    session::MAX_DATAGRAM,
+    sessions::{Sessions, network},
+};
+use crate::{ServerTransport, UdpPeer, UdpServer, accept::Arrived, runtime::ErrorPause, udp::copy};
+
+/// How many handshakes can be under way. The true one gets a place whatever a single host does.
+const MAX_HANDSHAKES: usize = 4;
+
+/// How long the bootstrap server may send nothing. A bootstrap ends sooner than that
+/// ([`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime), 247 seconds).
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How many handshakes may begin in this time, in all and from one network. Each has the device
+/// compute with its keys for somebody who has shown no more than an address.
+const PERIOD: Duration = Duration::from_secs(10);
+const MOST_IN_PERIOD: usize = 20;
+const MOST_OF_NETWORK: usize = 5;
+
+/// A port where a device lets its bootstrap server connect to it over DTLS 1.2: the device is then the
+/// DTLS server (LwM2M 1.0.2, section 7.1.6). Give it to
+/// [`EndpointDriver::with_dtls_listener`](crate::EndpointDriver::with_dtls_listener). Without that no
+/// device takes a connection.
+///
+/// Only somebody with the key of the bootstrap server's account gets through a handshake. Anyone who
+/// reaches the port can begin one, so there are limits to what that costs the device:
+///
+/// - **Memory**: nothing is kept for an address until it has sent back a cookie that was sent there
+///   (RFC 6347, section 4.2.1). After that there are 4 handshakes at most, each for 60 seconds. They
+///   take some 50 kB each at worst, as [`DtlsConfig`](crate::DtlsConfig) says. When there is another
+///   the oldest of the network that has the most is dropped, which is an IPv4 address or an IPv6 prefix
+///   of 64 bits.
+/// - **Sessions**: there is one, and only another handshake with the key replaces it. It ends after 5
+///   minutes in which the bootstrap server sends nothing.
+/// - **Computing**: at most 20 handshakes begin in 10 seconds, and 5 of them from one network. So the
+///   key is used no more often than that. Before that a datagram costs a few hashes, and gets an answer
+///   that is shorter than it is. That has no limit, as whoever forges addresses could use it up.
+///
+/// Somebody with many addresses, or behind the same NAT, can use up the handshakes, and so keep the
+/// bootstrap server out for as long as they go on. The device can still ask that server by itself.
+///
+/// Dropping it ends the session, and tells the server.
+pub struct DtlsListener {
+    udp: UdpServer,
+    sessions: Sessions,
+    /// The one that has sent something last.
+    session: Option<DtlsPeer>,
+    /// A datagram that a handshake can begin with, until the credentials for it are there.
+    waiting: Option<(UdpPeer, Vec<u8>)>,
+    pace: Pace,
+    pause: ErrorPause,
+    buffer: Vec<u8>,
+}
+
+impl fmt::Debug for DtlsListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DtlsListener")
+            .field("udp", &self.udp)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DtlsListener {
+    /// Opens a socket at `address`, as [`UdpServer::bind`] does. The bootstrap server has to know the
+    /// address and the port, and to reach them: a NAT on the way mostly does not let it.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
+    pub async fn bind(address: impl ToSocketAddrs) -> io::Result<Self> {
+        let udp = UdpServer::bind(address).await?;
+        let now = Instant::now().into_std();
+        Ok(Self {
+            udp,
+            sessions: Sessions::of_device(MAX_HANDSHAKES, IDLE_TIMEOUT, now),
+            session: None,
+            waiting: None,
+            pace: Pace::default(),
+            pause: ErrorPause::default(),
+            buffer: vec![0; MAX_DATAGRAM],
+        })
+    }
+
+    /// The address of the socket, with the port the system picked if the one asked for was 0.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.udp.local_addr()
+    }
+
+    /// Waits for what comes next. No handshake begins unless it `is_open`. It can be dropped and
+    /// called again.
+    pub(crate) async fn next(&mut self, is_open: bool, buffer: &mut [u8]) -> Arrived {
+        loop {
+            self.flush().await;
+            if let Some((from, data)) = self.sessions.poll_received() {
+                let is_new = self.session.as_ref() != Some(&from);
+                self.session = Some(from);
+                let length = copy(&data, buffer);
+                return Arrived::Datagram { length, is_new };
+            }
+            if let Some(session) = &self.session
+                && !self.sessions.is_there(session)
+            {
+                self.session = None;
+                return Arrived::Ended;
+            }
+            let timeout = self.sessions.poll_timeout();
+            let timeout = async {
+                match timeout {
+                    Some(at) => sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let received = async {
+                self.pause.wait().await;
+                self.udp.receive(&mut self.buffer).await
+            };
+            tokio::select! {
+                received = received => {
+                    // An error is mostly of a datagram that was sent before.
+                    let Ok((length, from)) = received else {
+                        self.pause.failed();
+                        continue;
+                    };
+                    self.pause.succeeded();
+                    let datagram = self.buffer.get(..length).unwrap_or_default();
+                    let now = Instant::now();
+                    if self.sessions.begins(&from, datagram, now.into_std()) {
+                        if is_open && self.pace.allows(network(&from), now) {
+                            self.waiting = Some((from, datagram.to_vec()));
+                            return Arrived::Handshake;
+                        }
+                    } else {
+                        self.sessions.receive(from, datagram, now.into_std());
+                    }
+                }
+                () = timeout => {}
+            }
+            // Also when datagrams come without a break.
+            self.sessions.handle_timeout(Instant::now().into_std());
+        }
+    }
+
+    /// Goes on with the handshake that [`Self::next`] has told of.
+    pub(crate) fn begin(&mut self, credentials: Option<DtlsCredentials>) {
+        if let Some((from, datagram)) = self.waiting.take()
+            && let Some(credentials) = credentials
+        {
+            let now = Instant::now().into_std();
+            self.sessions.begin(from, &datagram, credentials, now);
+        }
+    }
+
+    /// Sends in the session that a datagram came from last. If it fails the datagram is lost.
+    pub(crate) async fn send(&mut self, datagram: &[u8]) {
+        if let Some(session) = &self.session {
+            let now = Instant::now().into_std();
+            let _ = self.sessions.send(session, datagram, now);
+            self.flush().await;
+        }
+    }
+
+    /// Ends the session, and tells the server.
+    pub(crate) fn close(&mut self) {
+        self.session = None;
+        self.sessions.close();
+    }
+
+    /// Can be dropped and called again.
+    async fn flush(&mut self) {
+        while let Some((to, datagram)) = self.sessions.next_to_send() {
+            // A datagram that is not sent is one that is lost.
+            let _ = self.udp.send(to, datagram).await;
+            self.sessions.sent();
+        }
+    }
+}
+
+impl Drop for DtlsListener {
+    fn drop(&mut self) {
+        self.sessions.close();
+        while let Some((to, datagram)) = self.sessions.next_to_send() {
+            self.udp.send_now(to, datagram);
+            self.sessions.sent();
+        }
+    }
+}
+
+/// Which handshakes have begun of late.
+#[derive(Default)]
+struct Pace(VecDeque<(Instant, Ipv6Addr)>);
+
+impl Pace {
+    /// Whether another may begin, which then counts.
+    fn allows(&mut self, network: Ipv6Addr, now: Instant) -> bool {
+        while (self.0.front()).is_some_and(|(at, _)| now.duration_since(*at) >= PERIOD) {
+            self.0.pop_front();
+        }
+        let of_network = self.0.iter().filter(|(_, other)| *other == network);
+        let is_allowed = self.0.len() < MOST_IN_PERIOD && of_network.count() < MOST_OF_NETWORK;
+        if is_allowed {
+            self.0.push_back((now, network));
+        }
+        is_allowed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshakes_begin_no_more_often_than_a_device_can_bear() {
+        let mut pace = Pace::default();
+        let start = Instant::now();
+        let mut begin = |network: u128, times, after| {
+            let network = Ipv6Addr::from_bits(network);
+            let allowed = (0..times).filter(|_| pace.allows(network, start + after));
+            allowed.count()
+        };
+        assert_eq!(begin(1, 100, Duration::ZERO), MOST_OF_NETWORK);
+        // One host does not use up what the others have.
+        assert_eq!(begin(2, 1, Duration::ZERO), 1);
+        let all: usize = (3..100).map(|network| begin(network, 1, PERIOD / 2)).sum();
+        assert_eq!(all, MOST_IN_PERIOD - MOST_OF_NETWORK - 1);
+        // Those of the start do not count any more.
+        assert_eq!(begin(1, 100, PERIOD), MOST_OF_NETWORK);
+        assert_eq!(begin(2, 100, PERIOD), 1);
+    }
+}

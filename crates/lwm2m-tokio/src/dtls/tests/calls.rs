@@ -1,0 +1,365 @@
+//! Handshakes that the server starts, with a device that lets it.
+
+use std::io;
+
+use super::{
+    certificates::{own, servers, with_certificates},
+    *,
+};
+
+const IDLE: Duration = Duration::from_secs(300);
+const DEVICE_AT: &str = "192.0.2.1:7";
+const SERVER_AT: &str = "192.0.2.9:5684";
+const HOST: &str = "localhost:5684";
+
+/// A server with all kinds of credentials.
+fn server(now: Instant) -> Sessions {
+    let credentials = with_certificates(with_raw_public_keys(pre_shared_keys()));
+    Sessions::new(DtlsConfig::default(), credentials, now)
+}
+
+type Account = Box<dyn Fn() -> DtlsConnector>;
+
+/// A device that lets the server of an account connect.
+struct Listening {
+    sessions: Sessions,
+    account: Account,
+}
+
+impl Listening {
+    fn new(account: impl Fn() -> DtlsConnector + 'static, now: Instant) -> Self {
+        Self {
+            sessions: Sessions::of_device(4, IDLE, now),
+            account: Box::new(account),
+        }
+    }
+
+    fn receive(&mut self, from: UdpPeer, datagram: &[u8], now: Instant) {
+        if self.sessions.begins(&from, datagram, now) {
+            let credentials = (self.account)().into_credentials();
+            self.sessions.begin(from, datagram, credentials, now);
+        } else {
+            self.sessions.receive(from, datagram, now);
+        }
+    }
+}
+
+fn with_key(identity: &'static str, secret: [u8; 16]) -> impl Fn() -> DtlsConnector {
+    move || DtlsConnector::new(HOST, identity, key(&secret)).unwrap()
+}
+
+fn with_public_key(own: &'static Keys, server: &'static Keys) -> impl Fn() -> DtlsConnector {
+    move || DtlsConnector::with_raw_public_key(HOST, pair(own), public_key(server)).unwrap()
+}
+
+fn with_certificate() -> DtlsConnector {
+    let server = servers().certificate().clone();
+    DtlsConnector::with_certificate(HOST, own("my device", &DEVICE), server).unwrap()
+}
+
+fn of_key(identity: &str) -> DtlsDevice {
+    DtlsDevice::with_pre_shared_key(DEVICE_AT.parse().unwrap(), identity)
+}
+
+fn of_public_key(endpoint: &str) -> DtlsDevice {
+    DtlsDevice::with_raw_public_key(DEVICE_AT.parse().unwrap(), endpoint)
+}
+
+fn of_certificate(endpoint: &str) -> DtlsDevice {
+    DtlsDevice::with_certificate(DEVICE_AT.parse().unwrap(), endpoint)
+}
+
+/// Delivers everything at once until there is no more.
+fn exchange(server: &mut Sessions, device: &mut Listening, now: Instant) {
+    loop {
+        let down = take_sent(server);
+        for (to, datagram) in &down {
+            assert_eq!(*to, address(DEVICE_AT));
+            device.receive(address(SERVER_AT), datagram, now);
+        }
+        let up = take_sent(&mut device.sessions);
+        for (_, datagram) in &up {
+            server.receive(address(DEVICE_AT), datagram, now);
+        }
+        if up.is_empty() && down.is_empty() {
+            return;
+        }
+    }
+}
+
+/// Lets time pass until something has come of the handshake.
+fn outcome(
+    server: &mut Sessions,
+    device: &mut Listening,
+    start: Instant,
+) -> (Duration, io::Result<DtlsPeer>) {
+    let mut now = start;
+    loop {
+        exchange(server, device, now);
+        if let Some((_, result)) = server.poll_called() {
+            return (now - start, result);
+        }
+        now = server.poll_timeout().unwrap();
+        server.handle_timeout(now);
+        device.sessions.handle_timeout(now);
+    }
+}
+
+fn call(server: &mut Sessions, device: &DtlsDevice, now: Instant) {
+    server.call(address(DEVICE_AT), device, now).unwrap();
+}
+
+fn error(result: io::Result<DtlsPeer>) -> io::Error {
+    result.expect_err("they should not connect")
+}
+
+/// Whether messages go both ways.
+fn talk(server: &mut Sessions, device: &mut Listening, peer: &DtlsPeer, now: Instant) -> bool {
+    server.send(peer, b"down", now).unwrap();
+    exchange(server, device, now);
+    let (from, down) = device.sessions.poll_received().unwrap();
+    device.sessions.send(&from, b"up", now).unwrap();
+    exchange(server, device, now);
+    down == b"down" && server.poll_received() == Some((peer.clone(), b"up".to_vec()))
+}
+
+#[test]
+fn a_server_connects_to_a_device_with_each_kind_of_credentials() {
+    let now = Instant::now();
+    let accounts: [(DtlsDevice, Account); 3] = [
+        (of_key("device"), Box::new(with_key("device", KEY))),
+        (
+            of_public_key("device"),
+            Box::new(with_public_key(&DEVICE, &SERVER)),
+        ),
+        (of_certificate("device"), Box::new(with_certificate)),
+    ];
+    for (called, account) in accounts {
+        let mut server = server(now);
+        let mut device = Listening::new(account, now);
+        call(&mut server, &called, now);
+        let (after, peer) = outcome(&mut server, &mut device, now);
+        let peer = peer.unwrap();
+        assert_eq!(after, Duration::ZERO, "{called:?}");
+        assert_eq!(peer.endpoint(), Some("device"), "{called:?}");
+        assert_eq!(peer.address(), DEVICE_AT.parse().unwrap());
+        assert!(talk(&mut server, &mut device, &peer, now), "{called:?}");
+        // Nothing is left but the end of the sessions.
+        assert_eq!(
+            server.poll_timeout(),
+            Some(now + DtlsConfig::default().idle_timeout)
+        );
+        assert_eq!(device.sessions.poll_timeout(), Some(now + IDLE));
+    }
+}
+
+#[test]
+fn a_device_has_the_same_identity_whoever_connects() {
+    let now = Instant::now();
+    let mut server = server(now);
+    let mut client = Device::new("192.0.2.1:8", "device", now);
+    let before = connect(&mut server, &mut client, now);
+
+    let mut device = Listening::new(with_key("device", KEY), now);
+    call(&mut server, &of_key("device"), now);
+    let after = outcome(&mut server, &mut device, now).1.unwrap();
+    assert_eq!(after.identity(), before.identity());
+    assert_eq!(after.endpoint(), before.endpoint());
+    // It is in the place of the session before.
+    assert!(!server.is_there(&before));
+    assert_eq!(server.current(&before), Some(after));
+}
+
+#[test]
+fn nobody_without_the_key_of_the_account_connects_to_a_device() {
+    let now = Instant::now();
+    // Another key, another identity, and another kind of key.
+    let accounts: [(DtlsDevice, Account); 4] = [
+        (of_key("device"), Box::new(with_key("device", [8; 16]))),
+        (of_key("other"), Box::new(with_key("device", KEY))),
+        (
+            of_key("device"),
+            Box::new(with_public_key(&DEVICE, &SERVER)),
+        ),
+        (
+            of_public_key("device"),
+            Box::new(with_public_key(&DEVICE, &OTHER)),
+        ),
+    ];
+    for (called, account) in accounts {
+        let mut server = server(now);
+        let mut device = Listening::new(account, now);
+        call(&mut server, &called, now);
+        let (_, result) = outcome(&mut server, &mut device, now);
+        let error = error(result);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{called:?} {error}");
+        assert_eq!(device.sessions.poll_received(), None);
+        // Nor is anything of it left there after a minute.
+        device.sessions.handle_timeout(now + 2 * HANDSHAKE_TIMEOUT);
+        assert_eq!(device.sessions.poll_timeout(), None, "{called:?}");
+    }
+}
+
+#[test]
+fn a_server_takes_no_other_device_than_the_one_it_connects_to() {
+    let now = Instant::now();
+    // The server knows both, and by a pre-shared key the device would not answer.
+    for called in [of_public_key("p384"), of_public_key("nobody")] {
+        let mut server = server(now);
+        let mut device = Listening::new(with_public_key(&DEVICE, &SERVER), now);
+        call(&mut server, &called, now);
+        let error = error(outcome(&mut server, &mut device, now).1);
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert_eq!(server.poll_timeout(), None);
+    }
+    let mut server = server(now);
+    let mut device = Listening::new(with_certificate, now);
+    call(&mut server, &of_certificate("p384"), now);
+    let error = error(outcome(&mut server, &mut device, now).1);
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+}
+
+#[test]
+fn a_server_needs_the_credentials_to_connect_with() {
+    let now = Instant::now();
+    let mut server = Sessions::new(DtlsConfig::default(), pre_shared_keys(), now);
+    for device in [
+        of_key("stranger"),
+        of_public_key("device"),
+        of_certificate("device"),
+    ] {
+        let error = server.call(address(DEVICE_AT), &device, now).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{device:?}");
+    }
+    assert!(server.next_to_send().is_none());
+}
+
+#[test]
+fn nobody_can_stop_a_handshake_of_the_server_with_a_forged_alert() {
+    let now = Instant::now();
+    let alert = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2, 2, 40];
+    let mut server = server(now);
+    call(&mut server, &of_key("device"), now);
+    server.receive(address(DEVICE_AT), &alert, now);
+    let mut device = Listening::new(with_key("device", KEY), now);
+    assert!(outcome(&mut server, &mut device, now).1.is_ok());
+
+    // It is the reason when nothing better comes.
+    call(&mut server, &of_key("other"), now);
+    server.receive(address(DEVICE_AT), &alert, now);
+    let error = error(outcome(&mut server, &mut device, now).1);
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(Alert::of(&error), Some(Alert(40)));
+}
+
+#[test]
+fn the_handshakes_that_a_server_starts_have_a_limit() {
+    let now = Instant::now();
+    let limits = DtlsConfig {
+        max_handshakes: 2,
+        ..DtlsConfig::default()
+    };
+    let mut server = Sessions::new(limits, pre_shared_keys(), now);
+    let mut call = |to, identity| server.call(address(to), &of_key(identity), now);
+    let first = call("192.0.2.1:7", "first").unwrap();
+    call("192.0.2.2:7", "second").unwrap();
+    let error = call("192.0.2.3:7", "third").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::QuotaExceeded);
+    // One that is under way goes on, and only one with another device takes its place.
+    assert_eq!(call("192.0.2.1:7", "first").unwrap(), first);
+    assert_ne!(call("192.0.2.1:7", "another").unwrap(), first);
+    let (number, result) = server.poll_called().unwrap();
+    assert_eq!(number, first);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+}
+
+#[test]
+fn a_device_has_only_the_last_session_of_its_bootstrap_server() {
+    let now = Instant::now();
+    let mut device = Listening::new(with_key("device", KEY), now);
+    let mut before = server(now);
+    call(&mut before, &of_key("device"), now);
+    let peer = outcome(&mut before, &mut device, now).1.unwrap();
+    assert!(talk(&mut before, &mut device, &peer, now));
+    // The server has restarted, and knows nothing of that session.
+    let mut server = server(now);
+    call(&mut server, &of_key("device"), now);
+    let peer = outcome(&mut server, &mut device, now).1.unwrap();
+    assert!(talk(&mut server, &mut device, &peer, now));
+    device.sessions.close();
+    exchange(&mut server, &mut device, now);
+    assert!(!server.is_there(&peer));
+}
+
+#[test]
+fn a_host_without_the_key_does_not_keep_the_bootstrap_server_out() {
+    let now = Instant::now();
+    let mut device = Listening::new(with_key("device", KEY), now);
+    // Each goes as far as it gets, and stops there.
+    let attack = |device: &mut Listening, port| {
+        let from = format!("192.0.2.66:{port}");
+        let mut attacker = Device::with(&from, "device", &[9; 16], None, now);
+        for _ in 0..4 {
+            for datagram in attacker.take_sent() {
+                device.receive(attacker.address, &datagram, now);
+            }
+            for (to, datagram) in take_sent(&mut device.sessions) {
+                assert_eq!(to, attacker.address);
+                attacker.receive(&datagram, now);
+            }
+        }
+        assert!(!attacker.connected);
+    };
+    for port in 1..20 {
+        attack(&mut device, port);
+    }
+    // It has kept 4 of the 19, and repeats its last message to those.
+    let mut later = Listening::new(with_key("device", KEY), now);
+    for port in 1..20 {
+        attack(&mut later, port);
+    }
+    later
+        .sessions
+        .handle_timeout(now + Duration::from_millis(1500));
+    let repeated: std::collections::BTreeSet<_> = take_sent(&mut later.sessions)
+        .into_iter()
+        .map(|(to, _)| to)
+        .collect();
+    assert_eq!(repeated.len(), 4);
+    let mut server = server(now);
+    call(&mut server, &of_key("device"), now);
+    // Up to where the device has a handshake with it, and then there are more of the others.
+    for _ in 0..2 {
+        for (_, datagram) in take_sent(&mut server) {
+            device.receive(address(SERVER_AT), &datagram, now);
+        }
+        for (_, datagram) in take_sent(&mut device.sessions) {
+            server.receive(address(DEVICE_AT), &datagram, now);
+        }
+    }
+    for port in 20..40 {
+        attack(&mut device, port);
+    }
+    let (after, peer) = outcome(&mut server, &mut device, now);
+    assert_eq!(after, Duration::ZERO);
+    assert!(talk(&mut server, &mut device, &peer.unwrap(), now));
+}
+
+#[test]
+fn a_device_sends_no_more_than_it_gets_until_an_address_is_proved() {
+    let now = Instant::now();
+    let mut device = Listening::new(with_key("device", KEY), now);
+    let mut server = server(now);
+    call(&mut server, &of_key("device"), now);
+    let hello = take_sent(&mut server).remove(0).1;
+    for port in 1..1000 {
+        let from = address(&format!("198.51.100.1:{port}"));
+        assert!(!device.sessions.begins(&from, &hello, now));
+        device.receive(from, &hello, now);
+        let sent = take_sent(&mut device.sessions);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].1.len() < hello.len());
+    }
+    // And it keeps nothing.
+    assert_eq!(device.sessions.poll_timeout(), None);
+}

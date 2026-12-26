@@ -2,7 +2,7 @@
 //! machine.
 #![cfg(feature = "dtls")]
 
-use std::{net::SocketAddr, time::Duration};
+use std::{io, net::SocketAddr, time::Duration};
 
 use lwm2m_client::{
     bootstrap::Failure,
@@ -17,11 +17,12 @@ use lwm2m_server::{
     bootstrap::{Access, Account, Config, Configuration, Event},
 };
 use lwm2m_tokio::{
-    AccountConnection, AccountConnector, Alert, Bootstrap, BootstrapError, BootstrapServer,
-    BootstrapStartError, Bootstrapped, Certificate, CertificateChecks, CertificateKeyPair,
-    CertificateUsage, Client, Connection, Connector, DtlsConfig, DtlsCredentials, DtlsIdentity,
-    DtlsPeer, DtlsServer, Endpoint, EndpointEvent, EndpointIsIdentity, PreSharedKey, RawKeyPair,
-    RawPublicKey, Server, default_bootstrap_config, default_client_config,
+    AccountConnection, AccountConnector, Alert, Bootstrap, BootstrapError, BootstrapHandle,
+    BootstrapServer, BootstrapStartError, Bootstrapped, Certificate, CertificateChecks,
+    CertificateKeyPair, CertificateUsage, Client, Connection, Connector, DtlsConfig,
+    DtlsCredentials, DtlsDevice, DtlsHandle, DtlsIdentity, DtlsListener, DtlsPeer, DtlsServer,
+    Endpoint, EndpointEvent, EndpointIsIdentity, PreSharedKey, RawKeyPair, RawPublicKey, Server,
+    default_bootstrap_config, default_client_config,
 };
 use tokio::{net::UdpSocket, sync::broadcast::Receiver, time::timeout};
 
@@ -606,4 +607,217 @@ async fn a_device_whose_server_does_not_know_its_key_gets_another_from_the_boots
     );
     let event = registered.recv().await.unwrap();
     assert!(matches!(event, ServerEvent::Registered { .. }), "{event:?}");
+}
+
+/// A server that a device registers with, and a bootstrap server that gives it the account for that,
+/// each time with a longer lifetime. The bootstrap server knows the device by all its credentials.
+struct Servers {
+    registered: Receiver<ServerEvent<DtlsPeer>>,
+    server: Server<DtlsPeer>,
+    bootstrapped: Receiver<Event<DtlsPeer>>,
+    bootstrap: BootstrapHandle<DtlsPeer>,
+    dtls: DtlsHandle,
+    address: SocketAddr,
+}
+
+impl Servers {
+    async fn new() -> Self {
+        let (transport, address) = bind(MANAGEMENT).await;
+        let (server, driver) = Server::new(transport, ServerConfig::default());
+        let registered = server.events().unwrap();
+        tokio::spawn(driver.run());
+
+        let (transport, bootstrap_address) = bind_for_all(&SERVER, &DEVICE).await;
+        let dtls = transport.handle();
+        let mut lifetime = 1000;
+        let provider = move |_: &DtlsPeer, _: &BootstrapRequest| {
+            let credentials = credentials(MANAGEMENT, "device");
+            let mut account = Account::new(7, format!("coaps://{address}"), credentials);
+            lifetime += 1;
+            account.lifetime = lifetime;
+            Ok(Configuration::new().delete(Path::Root).server(&account))
+        };
+        let bootstrap_server = BootstrapServer::new(transport, Config::default(), provider);
+        let (bootstrapped, bootstrap) = (bootstrap_server.events(), bootstrap_server.handle());
+        tokio::spawn(bootstrap_server.run());
+        Self {
+            registered,
+            server,
+            bootstrapped,
+            bootstrap,
+            dtls,
+            address: bootstrap_address,
+        }
+    }
+
+    async fn start(&mut self, peer: &DtlsPeer) {
+        let request = BootstrapRequest::new("device");
+        self.bootstrap.start(peer.clone(), request).await.unwrap();
+        let event = self.bootstrapped.recv().await.unwrap();
+        assert!(matches!(event, Event::Started { .. }), "{event:?}");
+        let event = timeout(SOON, self.bootstrapped.recv()).await.unwrap();
+        let event = event.unwrap();
+        assert!(
+            matches!(&event, Event::Finished { address, .. } if address == peer),
+            "{event:?}"
+        );
+    }
+
+    async fn lifetime(&mut self) -> u32 {
+        let event = timeout(SOON, self.registered.recv()).await.unwrap();
+        let event = event.unwrap();
+        let ServerEvent::Registered { id, .. } = event else {
+            panic!("{event:?}");
+        };
+        let device = self.server.by_id(id).await.unwrap().unwrap();
+        device.parameters.lifetime
+    }
+}
+
+/// A device that only has its bootstrap server, and would not ask that for hours. Gives where it lets
+/// that connect.
+async fn waiting(
+    bootstrap_server: SocketAddr,
+    credentials: Credentials,
+    listens: bool,
+) -> (Endpoint<Objects>, SocketAddr) {
+    let mut config = EndpointConfig::default();
+    config.listen = listens;
+    let mut objects = objects(bootstrap_server, credentials);
+    objects.0.accounts.get_mut(&0).unwrap().hold_off = Some(100_000);
+    let connect =
+        |objects: &Objects, instance| AccountConnector::new(&objects.0.accounts[&instance]);
+    let (endpoint, driver) =
+        Endpoint::new(connect, Register::new("device", 300), objects, config).unwrap();
+    let listener = DtlsListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(driver.with_dtls_listener(listener).run());
+    endpoint.start().await.unwrap();
+    (endpoint, address)
+}
+
+#[tokio::test]
+async fn a_bootstrap_server_connects_to_a_device_that_has_no_session() {
+    type Called = fn(SocketAddr) -> DtlsDevice;
+    let kinds: [(Credentials, Called); 3] = [
+        (credentials(BOOTSTRAP, "device"), |device| {
+            DtlsDevice::with_pre_shared_key(device, "device")
+        }),
+        (raw_credentials(&DEVICE, &SERVER), |device| {
+            DtlsDevice::with_raw_public_key(device, "device")
+        }),
+        (certified_credentials(&DEVICE, &SERVER), |device| {
+            DtlsDevice::with_certificate(device, "device")
+        }),
+    ];
+    for (credentials, called) in kinds {
+        let mut servers = Servers::new().await;
+        let (_endpoint, device) = waiting(servers.address, credentials.clone(), true).await;
+        let peer = servers.dtls.connect(called(device)).await.unwrap();
+        assert!(has_proved(&peer, &credentials), "{peer:?}");
+        assert_eq!(peer.address(), device);
+        servers.start(&peer).await;
+        assert_eq!(servers.lifetime().await, 1001);
+
+        // The same once more, in a session that takes the place of the one before.
+        let next = servers.dtls.connect(called(device)).await.unwrap();
+        assert_ne!(next, peer);
+        assert_eq!(next.identity(), peer.identity());
+        servers.start(&next).await;
+        assert_eq!(servers.lifetime().await, 1002);
+    }
+}
+
+#[tokio::test]
+async fn a_bootstrap_server_that_restarts_connects_to_a_device_with_a_session() {
+    let mut before = Servers::new().await;
+    let key = credentials(BOOTSTRAP, "device");
+    let (_endpoint, device) = waiting(before.address, key, true).await;
+    let called = DtlsDevice::with_pre_shared_key(device, "device");
+    let peer = before.dtls.connect(called.clone()).await.unwrap();
+    before.start(&peer).await;
+    assert_eq!(before.lifetime().await, 1001);
+
+    // It has the keys, and knows nothing of that session, nor does the device know of it.
+    let mut after = Servers::new().await;
+    let peer = after.dtls.connect(called).await.unwrap();
+    after.start(&peer).await;
+    assert_eq!(after.lifetime().await, 1001);
+}
+
+/// On a clock that is paused, as this takes the 60 seconds of a handshake.
+async fn does_not_connect(dtls: &DtlsHandle, device: DtlsDevice) {
+    let error = dtls.connect(device).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_takes_no_handshake_until_the_application_lets_it() {
+    let servers = Servers::new().await;
+    let key = credentials(BOOTSTRAP, "device");
+    let (_endpoint, device) = waiting(servers.address, key, false).await;
+    let called = DtlsDevice::with_pre_shared_key(device, "device");
+    does_not_connect(&servers.dtls, called).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_takes_no_handshake_with_the_key_of_another_account() {
+    let mut servers = Servers::new().await;
+    // Of the bootstrap server the device knows another key.
+    let key = credentials(MANAGEMENT, "device");
+    let (_endpoint, device) = waiting(servers.address, key, true).await;
+    let called = DtlsDevice::with_pre_shared_key(device, "device");
+    does_not_connect(&servers.dtls, called).await;
+    let called = DtlsDevice::with_pre_shared_key(device, "other");
+    does_not_connect(&servers.dtls, called).await;
+    assert!(servers.registered.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_goes_by_the_key_that_its_account_has_now() {
+    let mut servers = Servers::new().await;
+    let key = credentials(MANAGEMENT, "device");
+    let (endpoint, device) = waiting(servers.address, key, true).await;
+    let called = DtlsDevice::with_pre_shared_key(device, "device");
+    does_not_connect(&servers.dtls, called.clone()).await;
+    let renewed = endpoint.with_objects(|objects| {
+        let account = objects.0.accounts.get_mut(&0).unwrap();
+        account.credentials = credentials(BOOTSTRAP, "device");
+    });
+    renewed.await.unwrap();
+    let peer = servers.dtls.connect(called.clone()).await.unwrap();
+    servers.start(&peer).await;
+
+    // Without the account nobody gets through.
+    let deleted = endpoint.with_objects(|objects| objects.0.accounts.remove(&0));
+    deleted.await.unwrap();
+    does_not_connect(&servers.dtls, called).await;
+}
+
+#[tokio::test]
+async fn a_handshake_with_a_device_goes_on_when_nobody_waits_for_it() {
+    let mut servers = Servers::new().await;
+    let key = credentials(BOOTSTRAP, "device");
+    let (_endpoint, device) = waiting(servers.address, key, true).await;
+    let called = DtlsDevice::with_pre_shared_key(device, "device");
+    // It is polled until it has asked for the handshake.
+    let dtls = servers.dtls.clone();
+    tokio::select! {
+        biased;
+        _ = dtls.connect(called.clone()) => panic!("a handshake takes more than one step"),
+        () = tokio::task::yield_now() => {}
+    }
+    // The next takes it over.
+    let peer = servers.dtls.connect(called).await.unwrap();
+    servers.start(&peer).await;
+}
+
+#[tokio::test]
+async fn a_server_that_is_gone_connects_to_no_device() {
+    let (transport, address) = bind(BOOTSTRAP).await;
+    let handle = transport.handle();
+    drop(transport);
+    let called = DtlsDevice::with_pre_shared_key(address, "device");
+    let error = handle.connect(called).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
 }

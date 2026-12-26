@@ -4,8 +4,8 @@ use dimpl::{Error, crypto::Dtls12CipherSuite};
 use tokio::time::{Instant, sleep_until};
 
 use super::{
-    CertificateKeyPair, DtlsError, MAX_IDENTITY, PreSharedKey, RawKeyPair, RawPublicKey,
-    ServerCertificate,
+    CertificateKeyPair, DtlsCredentials, DtlsError, MAX_IDENTITY, PreSharedKey, RawKeyPair,
+    RawPublicKey, ServerCertificate,
     record::take_plain_fatal_alert,
     session::{MAX_DATAGRAM, Output, Proof, Session, Setup, io_error},
     trust::Stored,
@@ -130,6 +130,21 @@ impl DtlsConnector {
         }
         let suites = Some(suites);
         Ok(Self { suites, ..self })
+    }
+
+    /// The same with the roles of DTLS the other way round: what this side takes when that server
+    /// connects to it.
+    pub(crate) fn into_credentials(self) -> DtlsCredentials {
+        let credentials = DtlsCredentials::new();
+        let mut credentials = match self.proof {
+            Proof::PreSharedKey(identity, key) => credentials
+                .with_pre_shared_keys(move |asked| (asked == identity).then(|| key.clone())),
+            Proof::RawPublicKey(own, server) => credentials
+                .with_raw_public_keys(own, move |key| server.is_key(key).then(String::new)),
+            Proof::Certificate(own, server) => credentials.with_server_certificate(own, server),
+        };
+        credentials.suites = self.suites;
+        credentials
     }
 
     /// How often a connection checks whether the device has another address: see

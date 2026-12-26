@@ -1,9 +1,11 @@
 //! DTLS 1.2 with pre-shared keys, raw public keys and certificates: what coaps is on UDP.
 
+mod calls;
 mod certificate;
 mod client;
 mod cookie;
 mod credentials;
+mod listener;
 mod names;
 mod path;
 mod raw;
@@ -19,11 +21,13 @@ use lwm2m_core::{bootstrap::BootstrapRequest, registration::Register};
 use lwm2m_server::{Access, Refusal, Registration, bootstrap};
 use zeroize::Zeroizing;
 
+pub use calls::DtlsDevice;
 pub use certificate::{Certificate, CertificateKeyPair};
 pub use client::{DtlsConnection, DtlsConnector};
 pub use credentials::{DtlsCredentials, DtlsIdentity};
+pub use listener::DtlsListener;
 pub use raw::{RawKeyPair, RawPublicKey};
-pub use server::{DtlsConfig, DtlsPeer, DtlsServer};
+pub use server::{DtlsConfig, DtlsHandle, DtlsPeer, DtlsServer};
 pub(crate) use trust::Stored;
 pub use trust::{CertificateChecks, ServerCertificate};
 

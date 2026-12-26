@@ -286,6 +286,9 @@ pub struct Config {
     ///
     /// It needs a connection to that server all the time, and the server has to know the address
     /// that it comes from, such as from the last bootstrap. A device that sleeps does not hear it.
+    /// A caller can also let that server make the connection when it needs one
+    /// ([`Endpoint::listening`]), as `lwm2m-tokio` can. Then what follows of a connection that is idle
+    /// does not hold.
     ///
     /// Nothing is sent over that connection while it is idle, so the device can become deaf without
     /// noticing: a NAT on the way forgets the address, often within minutes, or the bootstrap server
@@ -971,6 +974,14 @@ impl<R: Random + Clone> Endpoint<R> {
     pub fn is_listening(&self, peer: Peer) -> bool {
         let mut configuring = self.bootstrap.iter();
         configuring.any(|it| it.peer == peer && it.listens && it.is_waiting())
+    }
+
+    /// The bootstrap server, while that may start a bootstrap ([`Config::listen`]). It is for a caller
+    /// that lets that server make the connection: one that it makes at another time is of no use.
+    pub fn listening(&self) -> Option<Peer> {
+        let mut configuring = self.bootstrap.iter();
+        let found = configuring.find(|it| it.goes_on() && it.is_waiting());
+        found.map(|it| it.peer)
     }
 
     /// Tells it that there is a new connection to this peer, also in place of another

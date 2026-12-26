@@ -20,6 +20,8 @@ pub(crate) const NEW_ADDRESS: io::ErrorKind = io::ErrorKind::AddrNotAvailable;
 /// on it ([`lwm2m_client::endpoint::Endpoint::alert_received`]), and a [`Client`](crate::Client)
 /// only notes it in its Server object.
 ///
+/// It can also be a device that a server connects to (`DtlsHandle`).
+///
 /// Before a handshake is done anyone can forge one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Alert(pub u8);
@@ -33,7 +35,11 @@ impl Alert {
 
 impl fmt::Display for Alert {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the server ended the DTLS session with alert {}", self.0)
+        write!(
+            f,
+            "the other side ended the DTLS session with alert {}",
+            self.0
+        )
     }
 }
 

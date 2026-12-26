@@ -5,8 +5,8 @@ use lwm2m_client::objects::{Credentials, SecurityAccount};
 #[cfg(feature = "dtls")]
 use crate::{
     Certificate, CertificateChecks, CertificateKeyPair, CertificateUsage, DtlsConnection,
-    DtlsConnector, DtlsError, PreSharedKey, RawKeyPair, RawPublicKey, ServerCertificate,
-    dtls::Stored,
+    DtlsConnector, DtlsCredentials, DtlsError, PreSharedKey, RawKeyPair, RawPublicKey,
+    ServerCertificate, dtls::Stored,
 };
 use crate::{Connection, Connector, UdpConnection, UdpConnector};
 
@@ -188,6 +188,17 @@ impl AccountConnector {
             #[cfg(feature = "dtls")]
             Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.check_address(every))),
         })
+    }
+}
+
+#[cfg(feature = "dtls")]
+impl AccountConnector {
+    /// What to take when the server of the account connects to the device, if it has credentials.
+    pub(crate) fn into_credentials(self) -> Option<DtlsCredentials> {
+        match self.0 {
+            Kind::Udp(_) => None,
+            Kind::Dtls(connector) => Some(connector.into_credentials()),
+        }
     }
 }
 

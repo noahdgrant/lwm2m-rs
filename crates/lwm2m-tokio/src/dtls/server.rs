@@ -1,15 +1,16 @@
-use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, fmt, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use tokio::{
     net::ToSocketAddrs,
+    sync::{mpsc, oneshot},
     time::{Instant, sleep_until},
 };
 
 use super::{
-    DtlsCredentials, DtlsIdentity, EndpointIsIdentity, PreSharedKey, credentials::Identity,
-    session::MAX_DATAGRAM, sessions::Sessions,
+    DtlsCredentials, DtlsDevice, DtlsIdentity, EndpointIsIdentity, PreSharedKey, calls::replaced,
+    credentials::Identity, session::MAX_DATAGRAM, sessions::Sessions,
 };
-use crate::{ServerTransport, UdpPeer, UdpServer, udp::copy};
+use crate::{ServerTransport, UdpPeer, UdpServer, runtime::COMMAND_CAPACITY, udp::copy};
 
 /// How much clients can make a [`DtlsServer`] keep. Start from the default, and set the fields
 /// that differ.
@@ -96,6 +97,8 @@ impl Default for DtlsConfig {
 /// and `DtlsCredentials::with_weak_cbc_cipher_suites`, which says why. A client that has no suite in
 /// common with the server gets no answer.
 ///
+/// A server can also be the one that connects, to a device that lets it: see [`DtlsHandle`].
+///
 /// A client has to support the Extended Master Secret (RFC 7627). Its ClientHello has to come in one
 /// piece, and its other messages in 5 at most, which is not reliable on a bad network. So its
 /// certificate should have 4,000 bytes at most, with those of authorities that it shows. Until it has
@@ -106,6 +109,66 @@ pub struct DtlsServer {
     udp: UdpServer,
     sessions: Sessions,
     buffer: Vec<u8>,
+    /// For the handles. It also keeps the other end from closing.
+    handle: DtlsHandle,
+    connects: mpsc::Receiver<Connect>,
+    /// Who waits for the end of a handshake, by its number.
+    connecting: BTreeMap<u64, Reply>,
+}
+
+struct Connect {
+    device: DtlsDevice,
+    reply: Reply,
+}
+
+type Reply = oneshot::Sender<io::Result<DtlsPeer>>;
+
+/// Has a [`DtlsServer`] connect to devices, while something receives from that, as a
+/// [`BootstrapServer`](crate::BootstrapServer) that runs does.
+#[derive(Clone, Debug)]
+pub struct DtlsHandle(mpsc::Sender<Connect>);
+
+impl DtlsHandle {
+    /// Does a handshake with a device that waits for one, and gives the session. The device is the
+    /// DTLS server then, as LwM2M 1.0 has it when the bootstrap server starts (LwM2M 1.0.2, section
+    /// 7.1.6). On this project's side of a device that is a [`DtlsListener`](crate::DtlsListener).
+    ///
+    /// Give the session to [`BootstrapHandle::start`](crate::BootstrapHandle::start) soon: a device may
+    /// end one in which nothing is sent. It is as one that the device has made: it counts for
+    /// [`max_sessions`](DtlsConfig::max_sessions), and replaces the one there is with that device.
+    /// Neither the server nor the device needs another key for it.
+    ///
+    /// The server and the device prove to each other who they are. Whoever answers at the address
+    /// without the device's key learns the identity that is asked for, or the server's public key or
+    /// certificate, and no more. The address still has to come from a source you trust, as datagrams
+    /// are sent to it. The server's handshakes with devices are at most
+    /// [`max_handshakes`](DtlsConfig::max_handshakes), beside those that clients start.
+    ///
+    /// A server that has raw public keys or certificates asks the device for its endpoint name (Server
+    /// Name Indication, RFC 6066), when that is a DNS name.
+    ///
+    /// A handshake has 60 seconds. The error is of the kind
+    ///
+    /// - [`NotFound`](io::ErrorKind::NotFound) when the server does not have the credentials that the
+    ///   device has to be known by,
+    /// - [`TimedOut`](io::ErrorKind::TimedOut) when the device does not answer, has another key, or
+    ///   does not let the server connect now. It has the [`Alert`](crate::Alert) if one came,
+    /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied) when something else is there than the
+    ///   server expects,
+    /// - [`QuotaExceeded`](io::ErrorKind::QuotaExceeded) when a limit is reached,
+    /// - [`NotConnected`](io::ErrorKind::NotConnected) when the server is gone, and
+    /// - [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) when another call for the same address
+    ///   has taken its place, and when the handshake fails in another way.
+    ///
+    /// When this is dropped before it is done the handshake goes on, and the next call for the same
+    /// device gets what comes of it. Without one the session is closed if it comes to that.
+    pub async fn connect(&self, device: DtlsDevice) -> io::Result<DtlsPeer> {
+        let gone = || io::Error::new(io::ErrorKind::NotConnected, "the server is gone");
+        let (reply, answer) = oneshot::channel();
+        let connect = Connect { device, reply };
+        self.0.send(connect).await.map_err(|_| gone())?;
+        answer.await.map_err(|_| gone())?
+    }
 }
 
 impl fmt::Debug for DtlsServer {
@@ -162,16 +225,54 @@ impl DtlsServer {
         let udp = UdpServer::bind(address).await?;
         let sessions = Sessions::new(config, credentials, Instant::now().into_std());
         let buffer = vec![0; MAX_DATAGRAM];
+        let (sender, connects) = mpsc::channel(COMMAND_CAPACITY);
         Ok(Self {
             udp,
             sessions,
             buffer,
+            handle: DtlsHandle(sender),
+            connects,
+            connecting: BTreeMap::new(),
         })
+    }
+
+    /// A handle to have it connect to devices.
+    pub fn handle(&self) -> DtlsHandle {
+        self.handle.clone()
     }
 
     /// The address of the socket, with the port the system picked if the one asked for was 0.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.udp.local_addr()
+    }
+
+    fn connect(&mut self, connect: Connect) {
+        let Connect { device, reply } = connect;
+        let now = Instant::now().into_std();
+        let started = (self.udp.find(device.address.into()))
+            .and_then(|address| self.sessions.call(address, &device, now));
+        match started {
+            Ok(number) => {
+                if let Some(before) = self.connecting.insert(number, reply) {
+                    let _ = before.send(Err(replaced()));
+                }
+            }
+            Err(error) => drop(reply.send(Err(error))),
+        }
+    }
+
+    /// Tells who waits for a handshake what came of it.
+    fn tell_connected(&mut self) {
+        while let Some((number, result)) = self.sessions.poll_called() {
+            let reply = self.connecting.remove(&number);
+            let unheard = match reply {
+                Some(reply) => reply.send(result).err(),
+                None => Some(result),
+            };
+            if let Some(Ok(peer)) = unheard {
+                self.sessions.end_session(&peer);
+            }
+        }
     }
 
     /// Can be dropped and called again.
@@ -236,7 +337,7 @@ impl ServerTransport for DtlsServer {
     type Access = EndpointIsIdentity;
 
     /// Gives the session that the client has now, also when `peer` is an earlier one of it. It is an
-    /// error when there is none: only the client can start a handshake.
+    /// error when there is none: [`DtlsHandle::connect`] can make one with a device that lets it.
     fn find(&mut self, peer: DtlsPeer) -> io::Result<DtlsPeer> {
         self.sessions
             .current(&peer)
@@ -245,6 +346,7 @@ impl ServerTransport for DtlsServer {
 
     async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<(usize, DtlsPeer)> {
         loop {
+            self.tell_connected();
             self.flush().await;
             if let Some((from, data)) = self.sessions.poll_received() {
                 return Ok((copy(&data, buffer), from));
@@ -263,6 +365,7 @@ impl ServerTransport for DtlsServer {
                     let now = Instant::now().into_std();
                     self.sessions.receive(from, datagram, now);
                 }
+                Some(connect) = self.connects.recv() => self.connect(connect),
                 () = timeout => {}
             }
             // Also when datagrams come without a break.

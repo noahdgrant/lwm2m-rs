@@ -351,7 +351,7 @@ impl Verifier {
         self.name.to_ask_for().filter(|_| self.name.is_dns_name())
     }
 
-    fn check(&self, shown: &Shown) -> Result<(), PeerRejected> {
+    pub fn check(&self, shown: &Shown) -> Result<(), PeerRejected> {
         let ServerCertificate {
             usage,
             stored,

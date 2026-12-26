@@ -15,7 +15,8 @@ use dimpl::PeerVerifier;
 use super::session::with_cbc;
 use super::{
     DtlsConfig, DtlsCredentials, DtlsPeer,
-    cookie::{Cookies, with_secret},
+    calls::Call,
+    cookie::{Cookies, Secret, with_secret},
     credentials::{Claim, Clients, Identity},
     record::{ClientHello, records},
     session::{MAX_DATAGRAM, Output, Own, Session, Setup, configure},
@@ -23,7 +24,7 @@ use super::{
 use crate::UdpPeer;
 
 /// The largest datagram that is taken for a handshake. All that a client sends in one fits in it.
-const MAX_HANDSHAKE_DATAGRAM: usize = 2048;
+pub const MAX_HANDSHAKE_DATAGRAM: usize = 2048;
 
 /// How many records a datagram may have during a handshake. Each takes the library memory and time,
 /// however small it is. A client with a pre-shared key never has more to send at once than a
@@ -46,63 +47,47 @@ const MAX_VERIFY_REQUESTS: u16 = 4;
 /// A session is found by the address its datagrams come from. With Connection IDs (RFC 9146) it
 /// will be found by those as well, and move: only this type would change.
 pub struct Sessions {
-    limits: DtlsConfig,
-    setup: Setup,
-    clients: Arc<Clients>,
-    max_records: usize,
+    pub(super) limits: DtlsConfig,
+    /// `None` while no handshake is taken.
+    pub(super) trust: Option<Arc<Trust>>,
+    /// Whether all clients are the same one, so that a new session replaces any other.
+    has_one_client: bool,
     cookies: Cookies,
     /// There is at most one for an address, beside the session it may have. That one goes on until
     /// the handshake is done, as anyone can start one (RFC 6347, section 4.2.8).
     handshakes: BTreeMap<UdpPeer, Handshake>,
+    /// The handshakes that this side has started, with a device at each address.
+    pub(super) calls: BTreeMap<UdpPeer, Call>,
+    /// What came of them.
+    pub(super) called: VecDeque<(u64, io::Result<DtlsPeer>)>,
     /// The handshakes of each network, from the oldest.
     by_network: BTreeMap<Ipv6Addr, BTreeSet<(u64, UdpPeer)>>,
     sessions: BTreeMap<u64, Established>,
     by_address: BTreeMap<UdpPeer, u64>,
     by_identity: BTreeMap<Identity, u64>,
-    timers: BTreeSet<(Instant, Timer)>,
+    pub(super) timers: BTreeSet<(Instant, Timer)>,
     /// How many handshakes there were. Each has its number, and so has the session it becomes.
-    count: u64,
-    send: VecDeque<(UdpPeer, Vec<u8>)>,
+    pub(super) count: u64,
+    pub(super) send: VecDeque<(UdpPeer, Vec<u8>)>,
     received: VecDeque<(DtlsPeer, Vec<u8>)>,
 }
 
-struct Handshake {
-    number: u64,
-    /// The client's, which tells one handshake from the next.
-    random: [u8; 32],
-    /// Who the client says it is.
-    claim: Option<Claim>,
-    session: Session,
-    /// How much the client has sent.
-    bytes: usize,
-    /// When it has something to do. It is in [`Sessions::timers`].
-    timer: Instant,
+/// Whom the server trusts, and what it shows them.
+pub struct Trust {
+    setup: Setup,
+    pub clients: Arc<Clients>,
+    pub own: Own,
+    max_records: usize,
 }
 
-struct Established {
-    peer: DtlsPeer,
-    random: [u8; 32],
-    session: Session,
-    /// Whether the client has sent any data. It then has the end of the handshake, and nothing left
-    /// to send that is not encrypted.
-    heard: bool,
-    /// When it ends unless the client sends something. It is in [`Sessions::timers`].
-    ends_at: Option<Instant>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Timer {
-    Handshake(UdpPeer),
-    Session(u64),
-}
-
-impl Sessions {
-    pub fn new(limits: DtlsConfig, credentials: DtlsCredentials, now: Instant) -> Self {
+impl Trust {
+    fn new(credentials: DtlsCredentials) -> Self {
         let DtlsCredentials {
             pre_shared_keys,
             raw_public_keys,
             certificate,
             owners,
+            suites,
             #[cfg(feature = "cbc")]
             cbc,
         } = credentials;
@@ -119,6 +104,9 @@ impl Sessions {
         if has_pre_shared_keys {
             config = config.with_psk_server(None, clients.clone());
         }
+        if let Some(suites) = suites {
+            config = config.dtls12_cipher_suites(&suites);
+        }
         #[cfg(feature = "cbc")]
         if cbc {
             config = with_cbc(config);
@@ -128,14 +116,77 @@ impl Sessions {
         } else {
             MAX_HANDSHAKE_RECORDS
         };
-        let own = has_own.then(|| (own, clients.clone() as Arc<dyn PeerVerifier>));
+        let shown = has_own.then(|| (own.clone(), clients.clone() as Arc<dyn PeerVerifier>));
+        Self {
+            setup: Setup::new(config, shown),
+            clients,
+            own,
+            max_records,
+        }
+    }
+}
+
+struct Handshake {
+    number: u64,
+    /// The client's, which tells one handshake from the next.
+    random: [u8; 32],
+    trust: Arc<Trust>,
+    /// Who the client says it is.
+    claim: Option<Claim>,
+    session: Session,
+    /// How much the client has sent.
+    bytes: usize,
+    /// When it has something to do. It is in [`Sessions::timers`].
+    timer: Instant,
+}
+
+struct Established {
+    peer: DtlsPeer,
+    /// The client's in the handshake, when it has started that.
+    random: Option<[u8; 32]>,
+    session: Session,
+    /// Whether the client has sent any data. It then has the end of the handshake, and nothing left
+    /// to send that is not encrypted.
+    heard: bool,
+    /// When it ends unless the client sends something. It is in [`Sessions::timers`].
+    ends_at: Option<Instant>,
+}
+
+/// A handshake that is done.
+pub struct Made {
+    pub number: u64,
+    pub random: Option<[u8; 32]>,
+    pub session: Session,
+    pub claim: Claim,
+}
+
+enum Hello {
+    /// It does not have a cookie that is good.
+    NoCookie,
+    /// It is of a handshake that is under way.
+    Repeated,
+    Useless,
+    /// A handshake can begin with it. Its cookie was made with this.
+    New(Secret),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Timer {
+    Handshake(UdpPeer),
+    Call(UdpPeer),
+    Session(u64),
+}
+
+impl Sessions {
+    pub fn new(limits: DtlsConfig, credentials: DtlsCredentials, now: Instant) -> Self {
         Self {
             limits,
-            setup: Setup::new(config, own),
-            clients,
-            max_records,
+            trust: Some(Arc::new(Trust::new(credentials))),
+            has_one_client: false,
             cookies: Cookies::new(now),
             handshakes: BTreeMap::new(),
+            calls: BTreeMap::new(),
+            called: VecDeque::new(),
             by_network: BTreeMap::new(),
             sessions: BTreeMap::new(),
             by_address: BTreeMap::new(),
@@ -145,6 +196,43 @@ impl Sessions {
             send: VecDeque::new(),
             received: VecDeque::new(),
         }
+    }
+
+    /// Of a device that lets its bootstrap server connect. It has at most one session, the last that
+    /// was made. A handshake only begins with [`Self::begin`].
+    pub fn of_device(max_handshakes: usize, idle_timeout: Duration, now: Instant) -> Self {
+        let limits = DtlsConfig {
+            max_handshakes,
+            max_sessions: 1,
+            idle_timeout,
+        };
+        Self {
+            trust: None,
+            has_one_client: true,
+            ..Self::new(limits, DtlsCredentials::new(), now)
+        }
+    }
+
+    /// Has a handshake begin with this datagram, for which [`Self::begins`] says that it can. It goes
+    /// by these credentials, and the others go on with their own.
+    pub fn begin(
+        &mut self,
+        from: UdpPeer,
+        datagram: &[u8],
+        credentials: DtlsCredentials,
+        now: Instant,
+    ) {
+        self.trust = Some(Arc::new(Trust::new(credentials)));
+        self.receive(from, datagram, now);
+        self.trust = None;
+    }
+
+    /// Whether a handshake would begin with this datagram, from a client that is at this address.
+    pub fn begins(&self, from: &UdpPeer, datagram: &[u8], now: Instant) -> bool {
+        let first = records(datagram).next();
+        let hello = first.as_ref().and_then(ClientHello::read);
+        datagram.len() <= MAX_HANDSHAKE_DATAGRAM
+            && hello.is_some_and(|hello| matches!(self.look(from, &hello, now), Hello::New(_)))
     }
 
     /// Takes a datagram that came from this address.
@@ -158,6 +246,13 @@ impl Sessions {
             }
             return;
         }
+        let calling = self.calls.contains_key(&from);
+        if calling {
+            self.answered(from, datagram, now);
+            if !self.calls.contains_key(&from) {
+                return;
+            }
+        }
         // An alert that is not encrypted may be from anyone. A client that gives up on a handshake
         // starts another, or it ends by itself.
         if records(datagram).any(|record| record.is_plain_alert()) {
@@ -166,7 +261,7 @@ impl Sessions {
         // Until a new handshake is done the session before it goes on. What is encrypted may be of
         // either, and each drops what is not its own.
         let handshaking = self.handshakes.contains_key(&from);
-        if !handshaking || first.epoch != 0 {
+        if !(handshaking || calling) || first.epoch != 0 {
             self.session(from, datagram, now);
         }
         if handshaking {
@@ -198,6 +293,7 @@ impl Sessions {
             self.timers.pop_first();
             match timer {
                 Timer::Session(number) => self.end(number, true),
+                Timer::Call(address) => self.call_again(address, now),
                 Timer::Handshake(address) => {
                     if let Some(handshake) = self.handshakes.get_mut(&address) {
                         let output = handshake.session.handle_timeout(now);
@@ -227,6 +323,16 @@ impl Sessions {
         self.received.pop_front()
     }
 
+    /// Whether this session has not ended.
+    pub fn is_there(&self, peer: &DtlsPeer) -> bool {
+        self.sessions.contains_key(&peer.session)
+    }
+
+    /// Ends this session, and tells the client.
+    pub fn end_session(&mut self, peer: &DtlsPeer) {
+        self.end(peer.session, true);
+    }
+
     /// Ends every session, and tells the clients.
     pub fn close(&mut self) {
         while let Some((&number, _)) = self.sessions.first_key_value() {
@@ -234,36 +340,47 @@ impl Sessions {
         }
     }
 
+    /// What there is to do with a ClientHello.
+    fn look(&self, from: &UdpPeer, hello: &ClientHello<'_>, now: Instant) -> Hello {
+        let Some(secret) = self.cookies.check(from, hello, now) else {
+            return Hello::NoCookie;
+        };
+        if (self.handshakes.get(from)).is_some_and(|known| known.random == hello.random) {
+            return Hello::Repeated;
+        }
+        // One that is late, of the handshake that made the session.
+        let session = (self.by_address.get(from)).and_then(|number| self.sessions.get(number));
+        // A client that has a cookie has had a HelloVerifyRequest for each message before this.
+        if session.is_some_and(|known| known.random == Some(hello.random))
+            || !(1..=MAX_VERIFY_REQUESTS).contains(&hello.message)
+        {
+            return Hello::Useless;
+        }
+        Hello::New(secret)
+    }
+
     /// Takes a ClientHello. Nothing is kept until it has a cookie that was sent to its address.
     fn hello(&mut self, from: UdpPeer, hello: &ClientHello<'_>, datagram: &[u8], now: Instant) {
         if datagram.len() > MAX_HANDSHAKE_DATAGRAM {
             return;
         }
-        let Some(secret) = self.cookies.check(&from, hello, now) else {
-            if hello.message < MAX_VERIFY_REQUESTS
-                && let Some(cookie) = self.cookies.make(&from, hello, now)
-            {
-                self.send.push_back((from, hello.verify_request(&cookie)));
+        let secret = match self.look(&from, hello, now) {
+            Hello::New(secret) => secret,
+            Hello::Repeated => return self.handshake(from, datagram, now),
+            Hello::Useless => return,
+            Hello::NoCookie => {
+                if hello.message < MAX_VERIFY_REQUESTS
+                    && let Some(cookie) = self.cookies.make(&from, hello, now)
+                {
+                    self.send.push_back((from, hello.verify_request(&cookie)));
+                }
+                return;
             }
+        };
+        let Some(trust) = self.trust.clone() else {
             return;
         };
-        if (self.handshakes.get(&from)).is_some_and(|known| known.random == hello.random) {
-            return self.handshake(from, datagram, now);
-        }
-        // One that is late, of the handshake that made the session.
-        if self
-            .by_address
-            .get(&from)
-            .and_then(|number| self.sessions.get(number))
-            .is_some_and(|known| known.random == hello.random)
-        {
-            return;
-        }
-        // A client that has a cookie has had a HelloVerifyRequest for each message before this.
-        if !(1..=MAX_VERIFY_REQUESTS).contains(&hello.message) {
-            return;
-        }
-        let Ok(mut session) = Session::server(&self.setup, now) else {
+        let Ok(mut session) = Session::server(&trust.setup, now) else {
             return;
         };
         let answered = with_secret(secret, || {
@@ -294,6 +411,7 @@ impl Sessions {
         let handshake = Handshake {
             number: self.count,
             random: hello.random,
+            trust,
             claim: None,
             session,
             bytes: 0,
@@ -304,10 +422,12 @@ impl Sessions {
     }
 
     fn handshake(&mut self, from: UdpPeer, datagram: &[u8], now: Instant) {
-        if datagram.len() > MAX_HANDSHAKE_DATAGRAM || records(datagram).count() > self.max_records {
-            return;
-        }
         if let Some(handshake) = self.handshakes.get_mut(&from) {
+            if datagram.len() > MAX_HANDSHAKE_DATAGRAM
+                || records(datagram).count() > handshake.trust.max_records
+            {
+                return;
+            }
             handshake.bytes += datagram.len();
             if handshake.bytes > MAX_HANDSHAKE_BYTES {
                 return;
@@ -319,8 +439,8 @@ impl Sessions {
 
     fn after_handshake(&mut self, from: UdpPeer, output: Output, now: Instant) {
         // Whoever was found is of this handshake, and must not be left there for the next.
-        if let Some(claim) = self.clients.take_found()
-            && let Some(handshake) = self.handshakes.get_mut(&from)
+        if let Some(handshake) = self.handshakes.get_mut(&from)
+            && let Some(claim) = handshake.trust.clients.take_found()
         {
             handshake.claim = Some(claim);
         }
@@ -332,7 +452,18 @@ impl Sessions {
             return;
         }
         if output.connected {
-            return self.establish(from, output, now);
+            if let Some(handshake) = self.drop_handshake(&from)
+                && let Some(claim) = handshake.claim
+            {
+                let made = Made {
+                    number: handshake.number,
+                    random: Some(handshake.random),
+                    session: handshake.session,
+                    claim,
+                };
+                self.establish(from, made, output, now);
+            }
+            return;
         }
         self.send
             .extend(output.send.into_iter().map(|sent| (from, sent)));
@@ -373,14 +504,21 @@ impl Sessions {
         Some(handshake)
     }
 
-    /// Makes a session of a handshake that is done: the client has proved that it has the key.
-    fn establish(&mut self, from: UdpPeer, output: Output, now: Instant) {
-        let Some(mut handshake) = self.drop_handshake(&from) else {
-            return;
-        };
-        let Some(Claim { identity, endpoint }) = handshake.claim.take() else {
-            return;
-        };
+    /// Makes a session of a handshake that is done: the client has proved that it has the key. `None`
+    /// when there is no room for it.
+    pub(super) fn establish(
+        &mut self,
+        from: UdpPeer,
+        made: Made,
+        output: Output,
+        now: Instant,
+    ) -> Option<DtlsPeer> {
+        let Made {
+            number,
+            random,
+            mut session,
+            claim: Claim { identity, endpoint },
+        } = made;
         // This one takes the place of the client's last session, and of the address's. They are
         // not told: the client is not there any more, or it would not have started this one.
         let replaced = [
@@ -390,18 +528,22 @@ impl Sessions {
         for number in replaced.into_iter().flatten() {
             self.end(number, false);
         }
+        if self.has_one_client {
+            while let Some((&number, _)) = self.sessions.first_key_value() {
+                self.end(number, false);
+            }
+        }
         let mut send = output.send;
         let full = self.sessions.len() >= self.limits.max_sessions;
         if full {
             // It has to have the end of the handshake to understand that it is over.
-            send.extend(handshake.session.close());
+            send.extend(session.close());
         }
         self.send.extend(send.into_iter().map(|sent| (from, sent)));
         if full {
-            return;
+            return None;
         }
 
-        let number = handshake.number;
         let peer = DtlsPeer {
             session: number,
             address: from,
@@ -415,9 +557,9 @@ impl Sessions {
         self.timers
             .extend(ends_at.map(|at| (at, Timer::Session(number))));
         let established = Established {
-            peer,
-            random: handshake.random,
-            session: handshake.session,
+            peer: peer.clone(),
+            random,
+            session,
             heard: false,
             ends_at,
         };
@@ -426,6 +568,7 @@ impl Sessions {
         if output.closed {
             self.end(number, false);
         }
+        Some(peer)
     }
 
     fn session(&mut self, from: UdpPeer, datagram: &[u8], now: Instant) {
@@ -504,7 +647,7 @@ impl Sessions {
 }
 
 /// What one host has to itself: an IPv4 address, or an IPv6 prefix of 64 bits.
-fn network(address: &UdpPeer) -> Ipv6Addr {
+pub fn network(address: &UdpPeer) -> Ipv6Addr {
     match address.address().ip() {
         IpAddr::V4(ip) => ip.to_ipv6_mapped(),
         IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() >> 64 << 64),

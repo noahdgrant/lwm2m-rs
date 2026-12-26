@@ -21,13 +21,13 @@ fn certificate(der: Vec<u8>) -> Certificate {
 }
 
 /// A certificate that nobody else has signed.
-fn own(subject: &str, keys: &Keys) -> CertificateKeyPair {
+pub fn own(subject: &str, keys: &Keys) -> CertificateKeyPair {
     let certificate = certificate(Template::new(subject, keys).self_signed(keys));
     CertificateKeyPair::new(certificate, keys.private()).unwrap()
 }
 
 /// As Leshan makes its own: also that of an authority.
-fn servers() -> CertificateKeyPair {
+pub fn servers() -> CertificateKeyPair {
     let template = Template::new("localhost", &SERVER).authority();
     let certificate = certificate(template.self_signed(&SERVER));
     CertificateKeyPair::new(certificate, SERVER.private()).unwrap()

@@ -26,9 +26,13 @@ use tokio::{
 
 use crate::{
     Alert, ClientError, Closed, Connection, Connector,
+    accept::{Accept, Arrived},
     client::{Incoming, Link},
     runtime::{COMMAND_CAPACITY, Clock, EVENT_CAPACITY, MAX_DATAGRAM, OsRandom, ask, tell},
 };
+
+#[cfg(feature = "dtls")]
+use crate::{AccountConnector, DtlsListener};
 
 type Machine = lwm2m_client::endpoint::Endpoint<OsRandom>;
 
@@ -204,6 +208,9 @@ impl<O: Objects> Endpoint<O> {
             store: Box::new(|_, _, _| Box::pin(ready(Ok(())))),
             storing: None,
             links: HashMap::new(),
+            accept: None,
+            accepted: None,
+            accept_buffer: Vec::new(),
             turn: 0,
             commands: received,
             events,
@@ -384,6 +391,11 @@ pub struct EndpointDriver<C: Connector, O> {
     /// event once that is done.
     storing: Option<(Event, Storing)>,
     links: HashMap<Peer, Line<C::Connection>>,
+    /// Where the bootstrap server can connect to the device, if the application lets it.
+    accept: Option<Accept<C>>,
+    /// The bootstrap server, while it has a session there. It has no other connection then.
+    accepted: Option<Peer>,
+    accept_buffer: Vec<u8>,
     /// Which connection is looked at first, so that a busy one does not hold up the others.
     turn: usize,
     commands: mpsc::Receiver<Command<O>>,
@@ -397,6 +409,37 @@ pub struct EndpointDriver<C: Connector, O> {
     /// Who waits until the device may sleep.
     sleepers: Vec<oneshot::Sender<Option<Duration>>>,
     clock: Clock,
+}
+
+#[cfg(feature = "dtls")]
+impl<O: Objects> EndpointDriver<AccountConnector, O> {
+    /// Lets the bootstrap server connect to the device over DTLS, at this port, to start a bootstrap
+    /// (LwM2M 1.0.2, sections 5.2.3.4 and 7.1.6). Without this it can only start one over a connection
+    /// that the device has made.
+    ///
+    /// It also needs [`Config::listen`], which says when that server may start: only then does a
+    /// handshake begin. The keys are those of the account of the bootstrap server, as they are when
+    /// one begins, and no other server gets through one. So the bootstrap server shows what it would
+    /// show if the device had connected to it. With a pre-shared key it sends the identity of the
+    /// account. The documentation of [`DtlsListener`] says what somebody without the key can cost the
+    /// device.
+    ///
+    /// With such an account the device does not keep a connection to that server while it waits. It
+    /// still makes one to ask for a bootstrap itself, and one that is there stays until it ends. For an
+    /// account without DTLS nobody can connect here, and all is as without this.
+    ///
+    /// A device that sleeps does not hear that server, as for [`Config::listen`].
+    pub fn with_dtls_listener(self, listener: DtlsListener) -> Self {
+        let credentials = AccountConnector::into_credentials;
+        Self {
+            accept: Some(Accept {
+                listener,
+                credentials,
+            }),
+            accept_buffer: vec![0; MAX_DATAGRAM],
+            ..self
+        }
+    }
 }
 
 impl<C: Connector, O: Objects> EndpointDriver<C, O> {
@@ -451,11 +494,16 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
             self.publish();
             while let Some(transmit) = self.endpoint.poll_transmit(self.clock.now()) {
                 match transmit {
-                    Transmit::Close(peer) => drop(self.links.remove(&peer)),
+                    Transmit::Close(peer) => self.close(peer),
                     Transmit::Connect(peer) => {
-                        // One may be on its way.
-                        if !self.links.contains_key(&peer) {
+                        // One may be on its way, or that server makes it.
+                        if !self.links.contains_key(&peer) && !self.is_awaited(peer) {
                             self.connect(peer);
+                        }
+                    }
+                    Transmit::Datagram(peer, datagram) if self.accepted == Some(peer) => {
+                        if let Some(accept) = &mut self.accept {
+                            accept.send(&datagram).await;
                         }
                     }
                     Transmit::Datagram(peer, datagram) => match self.links.get_mut(&peer) {
@@ -483,6 +531,7 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
             let timeout = self.endpoint.poll_timeout();
             let timeout = timeout.into_iter().chain(may_sleep_at).min();
             self.turn = self.turn.wrapping_add(1);
+            let is_open = self.endpoint.listening().is_some();
             tokio::select! {
                 command = self.commands.recv() => match command {
                     Some(command) => self.handle(command),
@@ -500,6 +549,11 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                 // No server gets to the objects while they are being stored.
                 (peer, incoming) = next(&mut self.links, self.turn), if self.storing.is_none() => {
                     self.take(peer, incoming);
+                }
+                arrived = arrived(&mut self.accept, is_open, &mut self.accept_buffer),
+                    if self.storing.is_none() =>
+                {
+                    self.take_arrived(arrived);
                 }
                 () = self.clock.wait_until(timeout) => {}
             }
@@ -535,15 +589,81 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
         let _ = self.events.send(EndpointEvent::Endpoint(event));
     }
 
-    /// Starts to make a connection, unless there is to be none any more.
-    fn connect(&mut self, peer: Peer) {
-        let Some(instance) = self.endpoint.security_instance(peer) else {
-            return;
-        };
-        let connector = match has_account(&mut self.objects, instance) {
+    /// The connector for this peer, unless there is to be no connection any more.
+    fn connector(&mut self, peer: Peer) -> Option<io::Result<C>> {
+        let instance = self.endpoint.security_instance(peer)?;
+        Some(match has_account(&mut self.objects, instance) {
             true => (self.connect)(&self.objects, instance),
             // The application has deleted it.
             false => Err(io::Error::other("the account is gone")),
+        })
+    }
+
+    /// Whether this is the bootstrap server, and the one that makes the connection.
+    fn is_awaited(&mut self, peer: Peer) -> bool {
+        if self.accept.is_none() {
+            return false;
+        }
+        let connector = self.connector(peer).and_then(Result::ok);
+        let accept = self.accept.as_ref();
+        accept.is_some_and(|accept| connector.is_some_and(|connector| accept.takes(connector)))
+    }
+
+    fn close(&mut self, peer: Peer) {
+        self.links.remove(&peer);
+        if self.accepted == Some(peer) {
+            self.accepted = None;
+            if let Some(accept) = &mut self.accept {
+                accept.close();
+            }
+        }
+    }
+
+    /// Takes what came at the port where the bootstrap server can connect.
+    fn take_arrived(&mut self, arrived: Arrived) {
+        let now = self.clock.now();
+        match arrived {
+            Arrived::Handshake => {
+                let peer = self.endpoint.listening();
+                let connector = peer.and_then(|peer| self.connector(peer));
+                if let Some(accept) = &mut self.accept {
+                    accept.begin(connector.and_then(Result::ok));
+                }
+            }
+            Arrived::Datagram { length, is_new } => {
+                if is_new {
+                    let Some(peer) = self.endpoint.listening() else {
+                        // The device does something else since, or has another account.
+                        if let Some(accept) = &mut self.accept {
+                            accept.close();
+                        }
+                        return self.has_hung_up();
+                    };
+                    self.links.remove(&peer);
+                    self.accepted = Some(peer);
+                    self.endpoint.connected(peer, &mut self.objects, now);
+                }
+                if let Some(peer) = self.accepted {
+                    let datagram = self.accept_buffer.get(..length).unwrap_or_default();
+                    (self.endpoint).receive(peer, datagram, &mut self.objects, now);
+                }
+            }
+            Arrived::Ended => self.has_hung_up(),
+        }
+    }
+
+    /// The bootstrap server does not have its session with the device any more.
+    fn has_hung_up(&mut self) {
+        if let Some(peer) = self.accepted.take() {
+            let now = self.clock.now();
+            self.endpoint.disconnected(peer, &mut self.objects, now);
+        }
+    }
+
+    /// Starts to make a connection, unless there is to be none any more.
+    fn connect(&mut self, peer: Peer) {
+        let Some(connector) = self.connector(peer) else {
+            return;
         };
         let link = match connector {
             Ok(connector) => {
@@ -712,6 +832,10 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                 for peer in peers {
                     self.connect(peer);
                 }
+                if let Some(peer) = self.accepted {
+                    self.close(peer);
+                    self.endpoint.disconnected(peer, &mut self.objects, now);
+                }
             }
         }
     }
@@ -721,6 +845,15 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
 async fn stored(storing: &mut Option<(Event, Storing)>) -> io::Result<()> {
     match storing {
         Some((_, storing)) => storing.await,
+        None => pending().await,
+    }
+}
+
+/// Waits for what comes next at the port where the bootstrap server can connect, if there is one. It can
+/// be dropped and called again.
+async fn arrived<C>(accept: &mut Option<Accept<C>>, is_open: bool, buffer: &mut [u8]) -> Arrived {
+    match accept {
+        Some(accept) => accept.next(is_open, buffer).await,
         None => pending().await,
     }
 }

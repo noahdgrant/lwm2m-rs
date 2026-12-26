@@ -20,6 +20,7 @@ use crate::keys::{DEVICE, Keys, OTHER, P384, SERVER};
 use crate::{Alert, UdpPeer};
 
 mod authorities;
+mod calls;
 #[cfg(feature = "cbc")]
 mod cbc;
 mod certificates;
