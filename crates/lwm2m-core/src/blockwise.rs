@@ -232,8 +232,9 @@ pub enum Failure {
     /// repeated an old message so late that it is no longer remembered.
     Invalid,
     /// The response to a FETCH comes in blocks with no ETag option, and the peer observes with a
-    /// FETCH, or has not confirmed that it does not any more. It may have put a notification in the place of the response, or the other way
-    /// round, and nothing would tell. So the rest was not asked for.
+    /// FETCH, or has not confirmed that it does not any more. It may have put a notification in the
+    /// place of the response, or the other way round, and nothing would tell. So the rest was not
+    /// asked for.
     Untagged,
 }
 
@@ -814,7 +815,8 @@ pub struct Transfers {
     next_fetch: u32,
     /// How many FETCH requests may have the peer notify. Each counts from when it is sent until the
     /// peer says that it does not observe, or not any more: its answer has no sequence number, or
-    /// the one to the cancellation. When that is lost it counts for good.
+    /// the one to the cancellation, or it ends the observation with a notification. When that is
+    /// lost, or such a notification comes while another FETCH is under way, it counts for good.
     fetch_observes: usize,
     events: VecDeque<Event>,
     /// What there is to note when a request is answered with an error.
@@ -1710,8 +1712,13 @@ impl Transfers {
         let is_over = !was_fetched
             && sequence.is_none()
             && is_fetch(&request.request)
-            && (request.notification
-                || observe::action(&request.request) == Some(Action::Register));
+            && if request.notification {
+                // The answer to another FETCH may be from before this, and a notification may have
+                // taken the place of its rest.
+                !self.is_fetching(&request.resource)
+            } else {
+                observe::action(&request.request) == Some(Action::Register)
+            };
         let observes = self.fetch_observes.saturating_sub(is_over.into());
         let tagged = observes > 0 && is_fetch(&request.request);
         let next = request.receive(response, &self.params, tagged);

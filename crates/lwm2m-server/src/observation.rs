@@ -65,11 +65,18 @@ impl Observe {
     ///   ETag option, which would tell. Then what does not fit in one block cannot be observed so,
     ///   and gives this error each time. Large [composite reads](crate::Request::read_composite) of
     ///   such a device end so too while it is observed, and work again once it has answered that it
-    ///   is not any more. They go on to fail when the server does not get that answer, or when the
-    ///   device registers anew while it is observed, as it may still notify then.
+    ///   is not any more.
     ///
-    /// In an [`Event::Notified`](crate::Event::Notified) the observation goes on after either. To
-    /// have the values, read the paths one by one, or observe them so.
+    /// Those reads go on to fail when the server cannot be sure that nothing from the observation is
+    /// in their place: when it does not get that answer, when the observation is stopped before its
+    /// first values come, when the device ends it during another composite request, and when the
+    /// device registers anew while it is observed. That is over once the device has had no
+    /// registration for
+    /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime), 247 seconds by
+    /// default.
+    ///
+    /// In an [`Event::Notified`](crate::Event::Notified) the observation goes on after either
+    /// error. To have the values, read the paths one by one, or observe them so.
     ///
     /// When it is stopped and its paths do not fit in one block, the device is told only when it
     /// sends its next notification.

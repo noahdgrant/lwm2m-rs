@@ -349,7 +349,16 @@ impl Forgetful {
 
     fn notify(&mut self, length: usize) {
         let packet = self.begin(Observed, length);
-        let mut packet = numbered(packet, self.bodies.into());
+        self.say(numbered(packet, self.bodies.into()));
+    }
+
+    /// Ends the observation with this, which has no sequence number (RFC 7641, section 4.2).
+    fn end(&mut self, packet: Packet) {
+        self.say(packet);
+        self.tokens.remove(0);
+    }
+
+    fn say(&mut self, mut packet: Packet) {
         packet.set_token(self.tokens[0].clone());
         packet.header.set_type(MessageType::Confirmable);
         self.message_id += 1;
@@ -515,6 +524,98 @@ fn large_composite_reads_work_when_the_device_does_not_observe_or_not_any_more()
         let read = device.exchange(LARGE);
         assert_eq!(read, [said(Read, device.bodies, LARGE)], "{says:?}");
     }
+}
+
+/// RFC 7641, section 4.2.
+#[test]
+fn large_composite_reads_work_when_the_device_has_ended_the_observation() {
+    let mut device = Forgetful::new(false);
+    device.observe();
+    device.exchange(1);
+    device.end(response(ResponseType::NotFound));
+    device.deliver(START);
+    let ended = events(&mut device.server);
+    assert!(matches!(ended[..], [Event::ObservationEnded { .. }]));
+    device.read();
+    assert_eq!(device.exchange(LARGE), [said(Read, 2, LARGE)]);
+}
+
+/// The first block of its answer may be from before the last notifications, and the rest not.
+#[test]
+fn a_composite_read_is_not_mixed_when_the_device_ends_the_observation_meanwhile() {
+    // The answer is lost, and then repeated.
+    let mut device = Forgetful::new(false);
+    device.observe();
+    device.exchange(1);
+    device.read();
+    assert!(device.answer(LARGE, START));
+    device.up.clear();
+    device.notify(LARGE);
+    device.end(response(ResponseType::NotFound));
+    while device.deliver(START) {}
+    events(&mut device.server);
+    let timeout = device.server.poll_timeout().unwrap();
+    device.server.handle_timeout(timeout);
+    while device.deliver(timeout) || device.answer(LARGE, timeout) {}
+    assert_eq!(results(&mut device.server), [lost(Failure::Untagged)]);
+
+    // Nothing is lost, and the last notification has values.
+    let mut device = Forgetful::new(false);
+    device.observe();
+    device.exchange(1);
+    device.read();
+    let read = device.asked();
+    let last = device.begin(Observed, LARGE);
+    device.end(last);
+    device.respond(&read[0], LARGE);
+    while device.deliver(START) || device.answer(LARGE, START) {}
+    let mut happened = events(&mut device.server);
+    happened.retain(|event| !matches!(event, Event::ObservationEnded { .. }));
+    let untagged = RequestError::Transfer(Failure::Untagged);
+    assert!(
+        matches!(
+            &happened[..],
+            [
+                Event::Notified { result: Err(last), .. },
+                Event::Answered { result: Err(read), .. },
+            ] if *last == untagged && *read == untagged
+        ),
+        "{happened:?}"
+    );
+}
+
+/// Neither 4.13 nor 2.31 says whether it observes (RFC 7959, section 2.9).
+#[test]
+fn a_device_that_wants_the_request_in_blocks_may_still_notify() {
+    let mut device = Forgetful::new(false);
+    device.observe();
+    let mut blocks = 0;
+    while let Some(request) = device.asked().pop() {
+        let block = request.get_first_option(CoapOption::Block1);
+        let block = block.map(|block| block.last().copied().unwrap_or(0));
+        let code = match block {
+            None => ResponseType::RequestEntityTooLarge,
+            Some(block) if block & 0b1000 != 0 => ResponseType::Continue,
+            Some(_) => {
+                device.respond(&request, 1);
+                device.deliver(START);
+                break;
+            }
+        };
+        blocks += 1;
+        let mut answer = response(code);
+        // Blocks of 16 bytes.
+        answer.add_option(CoapOption::Block1, vec![block.unwrap_or(0)]);
+        answer.set_token(request.get_token().to_vec());
+        answer.header.set_type(MessageType::Acknowledgement);
+        answer.header.message_id = request.header.message_id;
+        let answer = answer.to_bytes().unwrap();
+        device.server.receive(1, &answer, START);
+    }
+    assert!(blocks > 1);
+    assert_eq!(results(&mut device.server), [said(Observed, 1, 1)]);
+    device.read();
+    assert_eq!(device.exchange(LARGE), [lost(Failure::Untagged)]);
 }
 
 /// Its values are lost, so the device is told to stop, and then there is no doubt any more.
@@ -703,7 +804,7 @@ fn a_large_notification_that_takes_the_place_of_a_composite_read_is_not_mixed_wi
 fn values_are_never_put_together_from_two() {
     // Of devices without tags, and with.
     let mut whole = [0, 0];
-    let mut failed = 0;
+    let (mut failed, mut ended) = (0, 0);
     for seed in 1..400_u64 {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut below = |limit: u64| {
@@ -763,6 +864,14 @@ fn values_are_never_put_together_from_two() {
                         device.take(&datagram, length);
                     }
                 }
+                14 if !device.tokens.is_empty() && device.bodies < 200 && below(2) == 0 => {
+                    ended += 1;
+                    let last = match below(4) {
+                        0 => device.begin(Observed, length),
+                        _ => response(ResponseType::NotFound),
+                    };
+                    device.end(last);
+                }
                 _ => drop(device.deliver(now)),
             }
             for event in events(&mut device.server) {
@@ -798,7 +907,7 @@ fn values_are_never_put_together_from_two() {
         }
     }
     assert!(
-        whole.iter().all(|whole| *whole > 200) && failed > 200,
-        "{whole:?} whole, {failed} failed"
+        whole.iter().all(|whole| *whole > 200) && failed > 200 && ended > 100,
+        "{whole:?} whole, {failed} failed, {ended} ended by the device"
     );
 }
