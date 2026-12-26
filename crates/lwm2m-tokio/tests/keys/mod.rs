@@ -1,5 +1,10 @@
-//! Raw public keys for the tests.
+//! Raw public keys for the tests, and certificates.
 #![allow(dead_code)] // Each test has some of it.
+
+mod certificates;
+
+#[allow(unused_imports)]
+pub use certificates::Template;
 
 /// A key pair, in hex.
 pub struct Keys {

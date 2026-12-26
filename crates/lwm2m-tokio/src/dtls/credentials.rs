@@ -8,10 +8,11 @@ use std::{
 
 use dimpl::{PeerRejected, PeerVerifier, PskResolver};
 
-use super::{MAX_IDENTITY, PreSharedKey, RawKeyPair, raw::Hex};
+use super::{Certificate, CertificateKeyPair, MAX_IDENTITY, PreSharedKey, RawKeyPair, raw::Hex};
 
 type FindKey = dyn Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync;
 type FindEndpoint = dyn Fn(&[u8]) -> Option<String> + Send + Sync;
+type FindOwner = dyn Fn(&Certificate) -> Option<String> + Send + Sync;
 
 /// How a [`DtlsServer`](crate::DtlsServer) and its clients prove to each other who they are. A
 /// server can take several kinds on one port, and each client picks one that it has.
@@ -40,6 +41,7 @@ type FindEndpoint = dyn Fn(&[u8]) -> Option<String> + Send + Sync;
 pub struct DtlsCredentials {
     pub(super) pre_shared_keys: Option<Box<FindKey>>,
     pub(super) raw_public_keys: Option<(RawKeyPair, Box<FindEndpoint>)>,
+    pub(super) certificates: Option<(CertificateKeyPair, Box<FindOwner>)>,
 }
 
 impl DtlsCredentials {
@@ -88,6 +90,27 @@ impl DtlsCredentials {
             ..self
         }
     }
+
+    /// Takes clients with a certificate that the application knows (LwM2M Transport 1.1, section
+    /// 5.2.8.3). `own` is what the server shows them: each needs its certificate.
+    ///
+    /// `endpoints` gives the endpoint name of the client with this certificate, and `None` for one
+    /// that is not known, which is refused. It is called as in
+    /// [`with_raw_public_keys`](Self::with_raw_public_keys), and the name is used as there.
+    ///
+    /// **Nothing else is checked**: not who signed the certificate, nor its dates, nor what it is
+    /// for. So look for the whole certificate, or its whole public key, and never for a name in it:
+    /// anyone can make a certificate with any name.
+    pub fn with_certificates(
+        self,
+        own: CertificateKeyPair,
+        endpoints: impl Fn(&Certificate) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            certificates: Some((own, Box::new(endpoints))),
+            ..self
+        }
+    }
 }
 
 impl fmt::Debug for DtlsCredentials {
@@ -97,6 +120,10 @@ impl fmt::Debug for DtlsCredentials {
             .field(
                 "raw_public_keys",
                 &self.raw_public_keys.as_ref().map(|(own, _)| own),
+            )
+            .field(
+                "certificates",
+                &self.certificates.as_ref().map(|(own, _)| own),
             )
             .finish()
     }
@@ -110,6 +137,9 @@ pub enum DtlsIdentity<'a> {
     PreSharedKey(&'a [u8]),
     /// The private key of this raw public key, a SubjectPublicKeyInfo in DER.
     RawPublicKey(&'a [u8]),
+    /// The private key of this certificate. When a client gets a new certificate that is another
+    /// identity, also with the same name and key.
+    Certificate(&'a Certificate),
 }
 
 impl fmt::Debug for DtlsIdentity<'_> {
@@ -119,6 +149,7 @@ impl fmt::Debug for DtlsIdentity<'_> {
                 write!(f, "PreSharedKey(\"{}\")", identity.escape_ascii())
             }
             Self::RawPublicKey(key) => write!(f, "RawPublicKey({})", Hex(key)),
+            Self::Certificate(certificate) => certificate.fmt(f),
         }
     }
 }
@@ -128,6 +159,7 @@ impl fmt::Debug for DtlsIdentity<'_> {
 pub enum Identity {
     PreSharedKey(Arc<[u8]>),
     RawPublicKey(Arc<[u8]>),
+    Certificate(Arc<Certificate>),
 }
 
 impl Identity {
@@ -135,6 +167,7 @@ impl Identity {
         match self {
             Self::PreSharedKey(identity) => DtlsIdentity::PreSharedKey(identity),
             Self::RawPublicKey(key) => DtlsIdentity::RawPublicKey(key),
+            Self::Certificate(certificate) => DtlsIdentity::Certificate(certificate),
         }
     }
 }
@@ -151,6 +184,7 @@ pub struct Claim {
 pub struct Clients {
     pre_shared_keys: AssertUnwindSafe<Option<Box<FindKey>>>,
     endpoints: AssertUnwindSafe<Option<Box<FindEndpoint>>>,
+    owners: AssertUnwindSafe<Option<Box<FindOwner>>>,
     found: Mutex<Option<Claim>>,
 }
 
@@ -158,10 +192,12 @@ impl Clients {
     pub fn new(
         pre_shared_keys: Option<Box<FindKey>>,
         endpoints: Option<Box<FindEndpoint>>,
+        owners: Option<Box<FindOwner>>,
     ) -> Self {
         Self {
             pre_shared_keys: AssertUnwindSafe(pre_shared_keys),
             endpoints: AssertUnwindSafe(endpoints),
+            owners: AssertUnwindSafe(owners),
             found: Mutex::new(None),
         }
     }
@@ -203,6 +239,22 @@ impl PeerVerifier for Clients {
             .ok_or(PeerRejected::CertificateUnknown)?;
         self.note(Claim {
             identity: Identity::RawPublicKey(public_key.into()),
+            endpoint: Some(endpoint.into()),
+        });
+        Ok(())
+    }
+    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<(), PeerRejected> {
+        let [certificate, ..] = chain else {
+            return Err(PeerRejected::BadCertificate);
+        };
+        let certificate =
+            Certificate::new(*certificate).map_err(|_| PeerRejected::BadCertificate)?;
+        let owners = self.owners.as_ref();
+        let endpoint = owners
+            .and_then(|owners| owners(&certificate))
+            .ok_or(PeerRejected::CertificateUnknown)?;
+        self.note(Claim {
+            identity: Identity::Certificate(certificate.into()),
             endpoint: Some(endpoint.into()),
         });
         Ok(())

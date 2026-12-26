@@ -9,18 +9,18 @@ The specifications list what an implementation has to have in their appendix B, 
 - LwM2M 1.0.2, OMA-TS-LightweightM2M-V1_0_2-20180209-A
 - LwM2M 1.1.1, in two parts: Core and Transport
 
-**We do not conform in full.** Some mandatory items are there in part or not at all, and [some rules in the text](#rules-of-the-text-that-we-do-not-meet) are not met.
+**We do not conform in full.** Some mandatory items are there only in part, and [some rules in the text](#rules-of-the-text-that-we-do-not-meet) are not met.
 
 | | Mandatory: yes | partly | no | Optional: yes | partly | no |
 |---|---|---|---|---|---|---|
-| Client, LwM2M 1.0.2 | 29 | 1 | 0 | 28 | 1 | 9 |
+| Client, LwM2M 1.0.2 | 29 | 1 | 0 | 28 | 2 | 8 |
 | Client, Core 1.1.1 | 35 | 2 | 0 | 34 | 1 | 8 |
-| Client, Transport 1.1.1 | 4 | 1 | 0 | 10 | 1 | 5 |
-| Server, LwM2M 1.0.2 | 33 | 6 | 1 | 5 | 0 | 1 |
+| Client, Transport 1.1.1 | 4 | 1 | 0 | 10 | 2 | 4 |
+| Server, LwM2M 1.0.2 | 33 | 7 | 0 | 5 | 0 | 1 |
 | Server, Core 1.1.1 | 45 | 1 | 0 | 11 | 0 | 2 |
-| Server, Transport 1.1.1 | 0 | 4 | 1 | 0 | 0 | 0 |
+| Server, Transport 1.1.1 | 0 | 5 | 0 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 147 | 15 | 2 | 88 | 3 | 25 |
+| All | 147 | 17 | 0 | 88 | 5 | 23 |
 
 An item that is in the lists of Core and of Transport counts in both. The headings below say where that is so, and an item without a word about it is in Core's. `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
@@ -60,7 +60,7 @@ An item that is in the lists of Core and of Transport counts in both. The headin
 | Taking the bootstrap information that is sent | BOOT-008-C-M | BOOT-008-C-M | Yes | `our_client_is_configured_by_leshan_in_each_format`, `a_resource_is_written_where_it_is_and_where_it_is_not`, `a_bootstrap_server_writes_what_the_others_can_only_read`. On purpose not the values of Firmware Update. An object that the application writes takes them when it says that it is `configurable`. |
 | The bootstrap sequence, in 1.0.2 | BOOT-009-C-M | – | Yes | `a_device_without_servers_bootstraps_and_registers_in_the_order_it_is_given`, `the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts`, `a_bootstrap_waits_for_the_hold_off_time`, `a_device_of_1_0_bootstraps_only_when_all_servers_fail`. A device that registers as 1.0 goes by all its servers, unless it has the resource of 1.1 (`/1/x/16`) all the same. |
 | The bootstrap sequence, in 1.1.1 | – | BOOT-009-C-M | Yes | `a_device_without_servers_bootstraps_and_registers_in_the_order_it_is_given`, `the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts`, `a_bootstrap_waits_for_the_hold_off_time`, `a_failure_makes_the_device_bootstrap_unless_the_server_says_not_to`. 6.1.4 has the same words as 1.0.2, with all servers. But 6.2.1.1 has a resource for each server (`/1/x/16`), which says whether to bootstrap when that one fails, and is true by default. We go by that. |
-| Bootstrap security | BOOT-010-C-M | BOOT-010-C-M | Partly | `our_client_is_configured_by_leshan_over_dtls_and_registers_with_the_key_it_got`, `a_server_with_a_key_is_not_reached_without_it`, `a_server_whose_key_a_bootstrap_changes_gets_a_new_connection`, `a_device_gets_its_keys_whichever_datagram_is_lost_repeated_or_late`, `our_client_with_a_pre_shared_key_gets_raw_public_keys_from_leshan`, `a_device_can_change_from_a_pre_shared_key_to_a_raw_public_key`, `a_device_can_change_from_a_raw_public_key_to_a_pre_shared_key`. DTLS with a pre-shared key, and on Tokio also with raw public keys. There are no certificates. When a bootstrap writes the instance of the Security object of a server, the endpoint closes the connection to it, and registers over a new one, which is a new DTLS session with the new key. An application that uses a `Client` without the endpoint has to do that itself. |
+| Bootstrap security | BOOT-010-C-M | BOOT-010-C-M | Partly | `our_client_is_configured_by_leshan_over_dtls_and_registers_with_the_key_it_got`, `a_server_with_a_key_is_not_reached_without_it`, `a_server_whose_key_a_bootstrap_changes_gets_a_new_connection`, `a_device_gets_its_keys_whichever_datagram_is_lost_repeated_or_late`, `our_client_with_a_pre_shared_key_gets_raw_public_keys_from_leshan`, `a_device_can_change_from_a_pre_shared_key_to_a_raw_public_key`, `a_device_can_change_from_a_raw_public_key_to_a_pre_shared_key`, `our_client_with_a_pre_shared_key_gets_a_certificate_from_leshan`, `our_client_with_a_certificate_is_configured_by_leshan`, `a_device_can_change_from_a_pre_shared_key_to_a_certificate`. DTLS with a pre-shared key, and on Tokio also with raw public keys, and with certificates that both sides know. No certificate is followed to an authority. When a bootstrap writes the instance of the Security object of a server, the endpoint closes the connection to it, and registers over a new one, which is a new DTLS session with the new key. An application that uses a `Client` without the endpoint has to do that itself. |
 | Bootstrap-Request | BOOT-014-C-O | BOOT-014-C-O | Yes | `the_parameters_are_written_as_each_version_has_them`, `a_request_that_fails_is_tried_again_as_often_as_the_configuration_says` |
 | Bootstrap-Finish, -Discover, -Write and -Delete, and in 1.1 -Read | BOOT-015-C-O | BOOT-015-C-O | Yes | `deleting_everything_leaves_the_bootstrap_account_and_what_is_fixed`, `a_delete_of_everything_takes_the_instances_of_all_our_objects_but_the_device`, `leshan_deletes_everything_our_client_has_but_the_device`, `only_the_server_and_the_access_control_objects_can_be_read`, `several_instances_are_written_at_once_and_each_is_replaced`, `the_client_of_this_workspace_says_what_it_has`. **The yes is for the objects of this project.** An object that the application writes is neither written nor deleted, on purpose, until it says that it is `configurable`. A device with one that does not say so does not meet 6.1.7.5 and 6.1.7.6 of Core in full. No other implementation has written our Device, Connectivity Monitoring, Location or Connectivity Statistics object in a bootstrap, as Leshan's bootstrap server cannot. |
 | Finding and reporting a configuration that is not consistent | BOOT-016-C-O | BOOT-016-C-O | Yes | `a_configuration_that_is_not_consistent_can_be_corrected` |
@@ -133,12 +133,12 @@ An item that is in the lists of Core and of Transport counts in both. The headin
 
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
-| At least one key mode | SEC-001-C-M | SEC-001-C-M | Yes | `our_client_talks_with_leshan_over_dtls_and_ipv4`, `it_registers_with_its_key_and_the_server_gets_to_the_objects`. Pre-shared keys, and on Tokio raw public keys. |
+| At least one key mode | SEC-001-C-M | SEC-001-C-M | Yes | `our_client_talks_with_leshan_over_dtls_and_ipv4`, `it_registers_with_its_key_and_the_server_gets_to_the_objects`. Pre-shared keys, and on Tokio raw public keys and certificates. |
 | Pre-shared keys | SEC-002-C-O | SEC-002-C-O | Yes | `a_client_and_a_server_talk_with_each_cipher_suite`, `our_client_talks_with_leshan_over_dtls_and_ipv4`, `an_endpoint_bootstraps_and_each_server_gets_its_own_key`. On Embassy there is only the cipher suite `TLS_PSK_WITH_AES_128_CCM_8`, which is the one that a client has to have. |
 | Raw public keys | SEC-003-C-O | SEC-003-C-O | Yes | `our_client_talks_with_leshan_with_raw_public_keys`, `a_client_and_a_server_talk_with_raw_public_keys`, `a_client_refuses_a_server_with_another_raw_public_key`, `an_account_with_a_key_of_no_use_names_its_resource`. On Tokio. On Embassy there are none, and an account with them is refused. |
-| X.509 certificates | SEC-004-C-O | SEC-004-C-O | No | `an_account_with_a_key_is_supported_when_its_uri_is_secure`. Being worked on, and not released. The Security object can hold them, but the drivers refuse the account. |
+| X.509 certificates | SEC-004-C-O | SEC-004-C-O | Partly | `our_client_talks_with_leshan_with_certificates`, `a_client_and_a_server_talk_with_certificates`, `a_client_refuses_a_server_with_another_certificate`, `an_account_with_certificates_is_supported_when_its_uri_is_secure`. On Tokio, and only the certificate that is in the Security object is taken from the server, which is usage 3. Its dates are not looked at, nothing is followed to an authority, and there is no Server Name Indication. On Embassy there are none. |
 | NoSec | SEC-005-C-O | SEC-005-C-O | Yes | `a_client_registers_and_deregisters_over_ipv4`, `it_registers_and_its_objects_answer_the_server` |
-| UDP channel security | SEC-006-C-O | SEC-006-C-O | Partly | `our_client_talks_with_leshan_over_dtls_and_ipv4`, `it_registers_whichever_datagram_is_lost_repeated_or_late`. DTLS 1.2 with pre-shared keys, and on Tokio with raw public keys. Without certificates. |
+| UDP channel security | SEC-006-C-O | SEC-006-C-O | Partly | `our_client_talks_with_leshan_over_dtls_and_ipv4`, `it_registers_whichever_datagram_is_lost_repeated_or_late`. DTLS 1.2 with pre-shared keys, and on Tokio with raw public keys and with certificates that both sides know. |
 | Smartcard secure channel | SEC-007-C-O, SEC-009-C-O | SEC-007-C-O, SEC-009-C-O | No | No smartcard. |
 | Access control | SEC-008-C-O | SEC-008-C-O | Yes | `each_operation_on_an_instance_takes_its_right_and_no_other`, `no_request_gets_to_an_object_without_a_right`, `no_server_gets_a_right_that_nobody_gave_it`, `a_server_is_not_notified_of_what_it_may_not_read_any_more`. With the feature `access-control`. It [differs](#where-we-differ-on-purpose) in when rights go. |
 
@@ -184,7 +184,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 |---|---|---|---|---|
 | Server initiated bootstrap in 1.0.2, which the bootstrap server starts | BOOT-005-S-M | – | Partly | `the_server_starts_with_a_client_that_did_not_ask`, `the_bootstrap_server_moves_a_device_that_lets_it_to_another_server`, `a_server_cannot_start_with_a_device_that_has_no_session`. Over DTLS only with a device that has a session with it already. Tested with our own client only. |
 | Server initiated bootstrap in 1.1.1, which is an Execute of `/1/x/9` | – | BOOT-005-S-M | Yes | `leshans_client_bootstraps_again_when_we_say_so`, `a_server_moves_the_device_to_another_with_the_bootstrap_trigger` |
-| Bootstrap security | BOOT-010-S-M | BOOT-010-S-M | Partly | `leshans_client_is_configured_by_us_over_dtls_and_registers_with_the_key_it_got`, `leshans_client_with_a_raw_public_key_is_configured_by_us`, `a_device_gets_only_the_configuration_of_its_identity`. Pre-shared keys and raw public keys. The specification also wants certificates. |
+| Bootstrap security | BOOT-010-S-M | BOOT-010-S-M | Partly | `leshans_client_is_configured_by_us_over_dtls_and_registers_with_the_key_it_got`, `leshans_client_with_a_raw_public_key_is_configured_by_us`, `leshans_client_with_a_certificate_is_configured_by_us`, `a_device_gets_only_the_configuration_of_its_identity`. Pre-shared keys, raw public keys, and certificates that the server knows. No certificate is followed to an authority. |
 
 ### Registration
 
@@ -243,10 +243,10 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
 | Pre-shared keys | SEC-002-S-M | SEC-002-S-M | Partly | `leshans_client_registers_with_us_over_dtls_and_ipv4`, `a_client_and_a_server_talk_with_each_cipher_suite`. Without TLS_PSK_WITH_AES_128_CBC_SHA256, which a server has to have too. |
-| Raw public keys | SEC-003-S-M | SEC-003-S-M | Partly | `leshans_clients_register_with_us_with_both_kinds_of_keys_on_one_port`, `a_client_whose_raw_public_key_is_not_known_is_told_so_at_once`, `a_client_with_a_raw_public_key_registers_only_under_its_name`, `a_registration_ends_with_the_name_that_its_raw_public_key_had`. Without TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, which a server has to have too. |
-| X.509 certificates | SEC-004-S-M | SEC-004-S-M | No | Being worked on, and not released. |
+| Raw public keys | SEC-003-S-M | SEC-003-S-M | Partly | `leshans_clients_register_with_us_with_every_kind_of_credentials_on_one_port`, `a_client_whose_raw_public_key_is_not_known_is_told_so_at_once`, `a_client_with_a_raw_public_key_registers_only_under_its_name`, `a_registration_ends_with_the_name_that_its_raw_public_key_had`. Without TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, which a server has to have too. |
+| X.509 certificates | SEC-004-S-M | SEC-004-S-M | Partly | `leshans_clients_register_with_us_with_every_kind_of_credentials_on_one_port`, `a_client_whose_certificate_is_not_known_is_told_so_at_once`, `a_client_with_a_certificate_registers_only_under_the_name_the_application_gives`, `a_registration_ends_with_the_name_that_its_certificate_had`. Only certificates that the server knows: none is followed to an authority, and the dates are not looked at. Without TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, which a server has to have too. |
 | NoSec | SEC-005-S-M | SEC-005-S-M | Partly | `leshans_client_registers_with_us_over_ipv4`, `a_name_from_an_address_it_may_not_come_from_is_refused`, `a_device_is_bootstrapped_only_from_an_address_of_its_name`. The endpoint name is compared with what the network has authenticated only when the application gives the server a `NamesByAddress`, which says what names may come from what addresses. |
-| UDP channel security | SEC-006-S-M | SEC-006-S-M | Partly | `leshans_client_registers_with_us_over_dtls_and_ipv4`, `leshans_clients_register_with_us_with_both_kinds_of_keys_on_one_port`. DTLS 1.2 with pre-shared keys and raw public keys, without certificates. |
+| UDP channel security | SEC-006-S-M | SEC-006-S-M | Partly | `leshans_client_registers_with_us_over_dtls_and_ipv4`, `leshans_clients_register_with_us_with_every_kind_of_credentials_on_one_port`. DTLS 1.2 with pre-shared keys, raw public keys, and certificates that the server knows. |
 
 ### Mechanisms (1.1.1: in Core only)
 
@@ -289,10 +289,10 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Section | The rule | What we do |
 |---|---|---|
 | Transport 5.2.8.1; 1.0.2, 7.1.7 | A server has the cipher suites TLS_PSK_WITH_AES_128_CCM_8 and TLS_PSK_WITH_AES_128_CBC_SHA256 | Only the first of the two, and TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. A device that has only the one with CBC cannot connect. The specification itself tells clients not to use it |
-| Transport 5.2.4; 1.0.2, 7.1.4 | A bootstrap server takes pre-shared keys, raw public keys and certificates | Pre-shared keys and raw public keys |
+| Transport 5.2.4; 1.0.2, 7.1.4 | A bootstrap server takes pre-shared keys, raw public keys and certificates | Of certificates only those that it knows |
 | Transport 5.7 | A server can verify that an operation is fresh | It cannot. It only answers a client that asks for the Echo option (`a_request_is_sent_once_more_with_the_echo_option_and_ends_once`) |
 | Transport 5.3; 1.0.2, 7.1.10 | Without DTLS a server compares the endpoint name with what the network has authenticated | Only when the application says which names may come from which addresses, with `NamesByAddress`, as the library cannot know what the network has authenticated. If it does not, any name is taken. The same goes for the bootstrap server |
-| Transport 5.2.8.2; 1.0.2, 7.1.8 | A server with raw public keys has the cipher suites TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8 and TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256 | Not the second. A device that has only that one cannot connect |
+| Transport 5.2.8.2 and 5.2.8.3; 1.0.2, 7.1.8 and 7.1.9 | A server with raw public keys or certificates has the cipher suites TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8 and TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256 | Not the second. A device that has only that one cannot connect |
 | 1.0.2, 5.2.3.4 and 5.2.5 | A bootstrap server can start a bootstrap, over a secure session | Over DTLS only with a device that has a session with it (`a_server_cannot_start_with_a_device_that_has_no_session`) |
 
 ### Not tested

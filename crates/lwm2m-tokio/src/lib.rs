@@ -55,8 +55,8 @@
 //! section 5.3). It encrypts nothing. With the feature `dtls`, on by default,
 #![cfg_attr(feature = "dtls", doc = "[`DtlsConnector`] and [`DtlsServer`]")]
 #![cfg_attr(not(feature = "dtls"), doc = "`DtlsConnector` and `DtlsServer`")]
-//! take the place of [`UdpConnector`] and [`UdpServer`]: DTLS 1.2, with a pre-shared key or a raw
-//! public key for each client, and no certificates. What to know of it:
+//! take the place of [`UdpConnector`] and [`UdpServer`]: DTLS 1.2, with a pre-shared key, a raw
+//! public key or a certificate for each client. What to know of it:
 //!
 //! - There are no Connection IDs (RFC 9146) and sessions are not resumed. A client whose address
 //!   changes does a full handshake. It [notices](UdpConnector#when-the-device-gets-another-address)
@@ -64,7 +64,9 @@
 //!   answer. Until then the server cannot reach it.
 //! - The server does not have TLS_PSK_WITH_AES_128_CBC_SHA256 and
 //!   TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, which the specification asks of it (LwM2M Transport
-//!   1.1, sections 5.2.8.1 and 5.2.8.2). A client that has no other suite cannot connect.
+//!   1.1, sections 5.2.8.1 to 5.2.8.3). A client that has no other suite cannot connect.
+//! - A certificate has to be exactly the one that the other side knows. It is not followed to an
+//!   authority, and its dates are not looked at.
 //! - The protocol is that of the crate `dimpl`, with the cryptography of the RustCrypto crates. No
 //!   independent audit of `dimpl` is known.
 //! - Before a handshake is done anyone can forge an [`Alert`], so one that is not encrypted does not
@@ -127,8 +129,9 @@ pub use bootstrap_server::{BootstrapHandle, BootstrapServer, BootstrapStartError
 pub use client::{Client, ClientDriver, ClientError, ClientEvent, default_client_config};
 #[cfg(feature = "dtls")]
 pub use dtls::{
-    DtlsConfig, DtlsConnection, DtlsConnector, DtlsCredentials, DtlsError, DtlsIdentity, DtlsPeer,
-    DtlsServer, EndpointIsIdentity, PreSharedKey, RawKeyPair, RawPublicKey,
+    Certificate, CertificateKeyPair, DtlsConfig, DtlsConnection, DtlsConnector, DtlsCredentials,
+    DtlsError, DtlsIdentity, DtlsPeer, DtlsServer, EndpointIsIdentity, PreSharedKey, RawKeyPair,
+    RawPublicKey,
 };
 pub use endpoint::{Endpoint, EndpointDriver, EndpointEvent};
 pub use observation::{NOTIFICATION_CAPACITY, Notification, Notifications};

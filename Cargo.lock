@@ -946,6 +946,8 @@ dependencies = [
  "lwm2m-server",
  "lwm2m-tokio",
  "nix",
+ "p256",
+ "p384",
  "serde_json",
  "tokio",
 ]
@@ -969,7 +971,10 @@ dependencies = [
  "lwm2m-core",
  "lwm2m-server",
  "nix",
+ "p256",
+ "p384",
  "tokio",
+ "x509-cert",
  "zeroize",
 ]
 

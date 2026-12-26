@@ -8,12 +8,13 @@ use lwm2m_core::{data::Node, path::Path, registration::Register, status::StatusC
 use lwm2m_interop::{ClientCredentials, LeshanClient, LeshanServer, Network, file, soon};
 use lwm2m_server::{Config, Event};
 use lwm2m_tokio::{
-    Client, ClientEvent, Connector, DtlsConfig, DtlsConnector, DtlsCredentials, DtlsIdentity,
-    DtlsPeer, DtlsServer, PreSharedKey, RawKeyPair, RawPublicKey, Server,
+    Certificate, CertificateKeyPair, Client, ClientEvent, Connector, DtlsConfig, DtlsConnector,
+    DtlsCredentials, DtlsIdentity, DtlsPeer, DtlsServer, PreSharedKey, RawKeyPair, RawPublicKey,
+    Server,
 };
 use tokio::sync::broadcast::Receiver;
 
-use crate::keys::{DEVICE, Keys, OTHER, SERVER};
+use crate::keys::{DEVICE, Keys, OTHER, SERVER, Template};
 
 const NAME: &str = "my-device";
 const KEY: [u8; 16] = [0xAB; 16];
@@ -198,8 +199,46 @@ async fn our_client_talks_with_leshan_with_raw_public_keys() {
 }
 
 #[tokio::test]
-async fn leshans_clients_register_with_us_with_both_kinds_of_keys_on_one_port() {
+async fn our_client_talks_with_leshan_with_certificates() {
     let network = Network::new();
+    let mut leshan = LeshanServer::start(&network).await;
+    let leshans = Certificate::new(leshan.certificate().await).unwrap();
+    leshan
+        .set_credentials(NAME, &ClientCredentials::Certificate)
+        .await;
+
+    let own = certified(NAME, &DEVICE);
+    let connector = |expected| {
+        DtlsConnector::with_certificate("127.0.0.1:5684", own.clone(), expected).unwrap()
+    };
+    // One that expects another server does not go on with this one.
+    let wrong = connector(certified("localhost", &OTHER).certificate().clone());
+    let error = soon("the refusal", wrong.connect()).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error}");
+
+    let (client, mut events) = client_with(connector(leshans));
+    client.register().await.unwrap();
+    registered(&mut events).await;
+    leshan.event("REGISTRATION", NAME).await;
+    let path = format!("/api/clients/{NAME}/3/0/0");
+    let (status, read) = leshan.request("GET", &path, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(read["content"]["value"], "ACME");
+    client.deregister().await.unwrap();
+    leshan.event("DEREGISTRATION", NAME).await;
+}
+
+/// A certificate with this Common Name, which nobody else has signed.
+fn certified(name: &str, keys: &Keys) -> CertificateKeyPair {
+    let certificate = Template::new(name, keys).self_signed(keys);
+    CertificateKeyPair::new(Certificate::new(certificate).unwrap(), keys.private()).unwrap()
+}
+
+#[tokio::test]
+async fn leshans_clients_register_with_us_with_every_kind_of_credentials_on_one_port() {
+    let network = Network::new();
+    let known = certified("certified", &OTHER);
+    let own = known.certificate().clone();
     let credentials = DtlsCredentials::new()
         .with_pre_shared_keys(|identity| {
             let key = PreSharedKey::new(KEY).ok();
@@ -207,6 +246,9 @@ async fn leshans_clients_register_with_us_with_both_kinds_of_keys_on_one_port() 
         })
         .with_raw_public_keys(pair(&SERVER), |key| {
             (key == OTHER.public()).then(|| "raw".into())
+        })
+        .with_certificates(certified("localhost", &SERVER), move |shown| {
+            (*shown == own).then(|| "certified".into())
         });
     let config = DtlsConfig::default();
     let transport = DtlsServer::bind_with_credentials("127.0.0.1:5684", credentials, config).await;
@@ -215,10 +257,21 @@ async fn leshans_clients_register_with_us_with_both_kinds_of_keys_on_one_port() 
     let (own, secret) = (file(&OTHER.public()), file(&OTHER.private()));
     let expected = file(&SERVER.public());
     let raw = ["-cpubk", &own, "-cprik", &secret, "-spubk", &expected];
+    let certificate = file(known.certificate().as_der());
+    let expected = file(certified("localhost", &SERVER).certificate().as_der());
+    let certified = [
+        "-ccert",
+        &certificate,
+        "-cprik",
+        &secret,
+        "-scert",
+        &expected,
+    ];
     let mut clients = Vec::new();
     for (name, args) in [
         ("shared", &["-i", "shared", "-p", HEX_KEY][..]),
         ("raw", &raw),
+        ("certified", &certified),
     ] {
         let leshan = LeshanClient::start(&network, "coaps://127.0.0.1:5684", name, args);
         let Event::Registered { id, .. } = next(&mut events).await else {
@@ -238,5 +291,10 @@ async fn leshans_clients_register_with_us_with_both_kinds_of_keys_on_one_port() 
     assert_eq!(
         raw.address.identity(),
         DtlsIdentity::RawPublicKey(&OTHER.public())
+    );
+    let certified = server.by_endpoint("certified").await.unwrap().unwrap();
+    assert_eq!(
+        certified.address.identity(),
+        DtlsIdentity::Certificate(known.certificate())
     );
 }

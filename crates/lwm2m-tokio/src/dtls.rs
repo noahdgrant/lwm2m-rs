@@ -1,5 +1,6 @@
-//! DTLS 1.2 with pre-shared keys and raw public keys: what coaps is on UDP.
+//! DTLS 1.2 with pre-shared keys, raw public keys and certificates: what coaps is on UDP.
 
+mod certificate;
 mod client;
 mod cookie;
 mod credentials;
@@ -15,6 +16,7 @@ use lwm2m_core::{bootstrap::BootstrapRequest, registration::Register};
 use lwm2m_server::{Access, Refusal, Registration, bootstrap};
 use zeroize::Zeroizing;
 
+pub use certificate::{Certificate, CertificateKeyPair};
 pub use client::{DtlsConnection, DtlsConnector};
 pub use credentials::{DtlsCredentials, DtlsIdentity};
 pub use raw::{RawKeyPair, RawPublicKey};
@@ -71,10 +73,13 @@ pub enum DtlsError {
     Key,
     /// The public key is not a SubjectPublicKeyInfo in DER, or not of the curve P-256 or P-384.
     PublicKey,
+    /// The certificate is not one of X.509, version 3, in DER, or its key is not of the curve P-256
+    /// or P-384.
+    Certificate,
     /// The private key is not a OneAsymmetricKey or an ECPrivateKey in DER, or not of one of these
     /// curves.
     PrivateKey,
-    /// The private key is not that of the public key.
+    /// The private key is not that of the public key, or of the certificate.
     KeyPair,
 }
 
@@ -85,6 +90,9 @@ impl fmt::Display for DtlsError {
             Self::Identity => write!(f, "an identity has 1 to {MAX_IDENTITY} bytes"),
             Self::Key => write!(f, "a key has 1 to {MAX_KEY} bytes"),
             Self::PublicKey => f.write_str("not a public key of P-256 or P-384 in DER"),
+            Self::Certificate => {
+                f.write_str("not a certificate of X.509 in DER, with a key of P-256 or P-384")
+            }
             Self::PrivateKey => f.write_str("not a private key of P-256 or P-384 in DER"),
             Self::KeyPair => f.write_str("the private key is not that of the public key"),
         }
@@ -102,10 +110,10 @@ impl From<InvalidServer> for DtlsError {
 /// Lets a client register and be bootstrapped under the [name](DtlsPeer::endpoint) that its
 /// identity has, and no other. A client that sends no name gets that one.
 ///
-/// For a pre-shared key the name is the identity, and for a raw public key it is what the
-/// application [says](DtlsCredentials::with_raw_public_keys). It is what it says in the handshake of
-/// the session: once a key has another name, a client with a new session has to register under that,
-/// and can no longer update or end its registration under the old one.
+/// For a pre-shared key the name is the identity. For a raw public key and a certificate it is what
+/// the application says: see [`DtlsCredentials`]. It is what it says in the handshake of the session:
+/// once a key has another name, a client with a new session has to register under that, and can no
+/// longer update or end its registration under the old one.
 ///
 /// It is what [`Server::new`](crate::Server::new) and
 /// [`BootstrapServer::new`](crate::BootstrapServer::new) use for a [`DtlsServer`]. The

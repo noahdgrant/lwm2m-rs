@@ -11,7 +11,7 @@ use dimpl::{
     PskResolver, SecurityError,
 };
 
-use super::{PreSharedKey, RawKeyPair, RawPublicKey, cookie};
+use super::{Certificate, CertificateKeyPair, PreSharedKey, RawKeyPair, RawPublicKey, cookie};
 use crate::Alert;
 
 /// The most a record can carry (RFC 6347, section 4.1.1).
@@ -29,8 +29,9 @@ const RETRANSMISSIONS: usize = 5;
 /// fragments than this never gets through.
 const MAX_QUEUED: usize = 5;
 
-/// The most memory for them, and for the buffers that wait to be used again. All that a client or a
-/// server sends at once fits in it many times, as nobody sends a certificate.
+/// The most memory for them, and for the buffers that wait to be used again. A message larger than
+/// this never gets through. With certificates of 4,000 bytes on both sides nine of ten handshakes
+/// were done over a network that loses a quarter of all datagrams, and more room did not help.
 const MAX_QUEUED_BYTES: usize = 8 * 1024;
 
 /// The part of the configuration that a client and a server share.
@@ -52,14 +53,21 @@ pub fn configure() -> ConfigBuilder {
 #[derive(Clone)]
 pub struct Setup {
     config: Arc<Config>,
-    /// The key pair to show, and who decides on that of the peer. Without it there are only
-    /// pre-shared keys.
-    raw: Option<(RawKeyPair, Arc<dyn PeerVerifier>)>,
+    /// What to show, and who decides on what the peer shows. Without it there are only pre-shared
+    /// keys.
+    own: Option<(Own, Arc<dyn PeerVerifier>)>,
+}
+
+/// What this side can show, of which it has at least one. It takes the same kinds of the peer.
+#[derive(Clone)]
+pub struct Own {
+    pub raw_public_key: Option<RawKeyPair>,
+    pub certificate: Option<CertificateKeyPair>,
 }
 
 impl Setup {
     /// `config` has the pre-shared keys, if there are any.
-    pub fn new(config: ConfigBuilder, raw: Option<(RawKeyPair, Arc<dyn PeerVerifier>)>) -> Self {
+    pub fn new(config: ConfigBuilder, own: Option<(Own, Arc<dyn PeerVerifier>)>) -> Self {
         let config = config
             // It is so by default. A server must not take a client that shows no key.
             .require_client_certificate(true)
@@ -67,7 +75,7 @@ impl Setup {
             .expect("the configuration does not depend on the parameters");
         Self {
             config: Arc::new(config),
-            raw,
+            own,
         }
     }
 
@@ -82,17 +90,38 @@ impl Setup {
     /// Of a client with a raw public key, and no other way: with a pre-shared key beside it, a
     /// server could pick that and never show its own public key.
     pub fn raw_public_key(own: RawKeyPair, server: RawPublicKey) -> Self {
+        let own = Own {
+            raw_public_key: Some(own),
+            certificate: None,
+        };
+        let server = server.as_der().to_vec();
+        Self::new(configure(), Some((own, Arc::new(Pinned(server)))))
+    }
+
+    /// Of a client with a certificate, and no other way.
+    pub fn certificate(own: CertificateKeyPair, server: Certificate) -> Self {
+        let own = Own {
+            raw_public_key: None,
+            certificate: Some(own),
+        };
+        let server = server.as_der().to_vec();
         Self::new(configure(), Some((own, Arc::new(Pinned(server)))))
     }
 
     fn make(&self, now: Instant) -> Result<Dtls, Error> {
         let config = self.config.clone();
-        let Some((own, verifier)) = &self.raw else {
+        let Some((own, verifier)) = &self.own else {
             return Ok(Dtls::new_12_psk(config, now));
         };
-        let public_key = own.public_key().as_der().to_vec();
-        let credentials = Credentials::new(verifier.clone())
-            .with_raw_public_key(public_key, own.private_key().to_vec());
+        let mut credentials = Credentials::new(verifier.clone());
+        if let Some(keys) = &own.raw_public_key {
+            let public_key = keys.public_key().as_der().to_vec();
+            credentials = credentials.with_raw_public_key(public_key, keys.private_key().to_vec());
+        }
+        if let Some(keys) = &own.certificate {
+            let chain = vec![keys.certificate().as_der().to_vec()];
+            credentials = credentials.with_certificate_chain(chain, keys.private_key().to_vec());
+        }
         Dtls::new_12_with_credentials(config, credentials, now)
     }
 }
@@ -106,16 +135,29 @@ impl PskResolver for Only {
     }
 }
 
-/// The key that a client's server has to show (LwM2M Transport 1.1, section 5.2.8.2).
-struct Pinned(RawPublicKey);
+/// What a client's server has to show: its raw public key or its certificate, of which the client has
+/// all (LwM2M Transport 1.1, sections 5.2.8.2 and 5.2.8.7). A client only takes the kind that it
+/// shows itself.
+struct Pinned(Vec<u8>);
 
-impl PeerVerifier for Pinned {
-    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<(), PeerRejected> {
-        if public_key == self.0.as_der() {
+impl Pinned {
+    fn check(&self, shown: &[u8]) -> Result<(), PeerRejected> {
+        if shown == self.0 {
             Ok(())
         } else {
             Err(PeerRejected::CertificateUnknown)
         }
+    }
+}
+
+impl PeerVerifier for Pinned {
+    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<(), PeerRejected> {
+        self.check(public_key)
+    }
+
+    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<(), PeerRejected> {
+        // What comes after the server's own is for those who follow it to an authority.
+        self.check(chain.first().copied().unwrap_or_default())
     }
 }
 
@@ -234,7 +276,7 @@ pub fn io_error(error: Error) -> io::Error {
         }
         Error::CertificateError(CertificateError::PeerRejected(_)) => io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "the server has another public key than the one that is known",
+            "the server has another public key or certificate than the one that is known",
         ),
         error => io::Error::new(io::ErrorKind::ConnectionAborted, error.to_string()),
     }

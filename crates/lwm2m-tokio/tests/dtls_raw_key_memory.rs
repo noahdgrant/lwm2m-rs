@@ -5,7 +5,7 @@
 mod attack;
 mod keys;
 
-use attack::{Probe, grown_by_handshakes};
+use attack::{Probe, grown_by_handshakes, raw_public_key};
 use keys::{DEVICE, Keys, SERVER};
 use lwm2m_tokio::{
     DtlsConfig, DtlsConnector, DtlsCredentials, DtlsServer, PreSharedKey, RawKeyPair, RawPublicKey,
@@ -38,6 +38,7 @@ async fn handshakes_with_the_public_key_of_another_take_little_memory() {
         DtlsConnector::with_raw_public_key(&silent.to_string(), pair(&DEVICE), server).unwrap()
     };
     let probe = Probe::new(address, connector).await;
-    let grown = grown_by_handshakes(address, &probe, Some(&DEVICE.public()), 5).await;
+    let shown = raw_public_key(&DEVICE.public());
+    let grown = grown_by_handshakes(address, &probe, Some(&shown), 5).await;
     assert!(grown < MOST, "{grown} bytes");
 }

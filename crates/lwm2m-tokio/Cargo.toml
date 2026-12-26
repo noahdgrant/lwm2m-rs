@@ -1,6 +1,6 @@
 [package]
 name = "lwm2m-tokio"
-description = "LwM2M client and server on Tokio: sockets, timers and DTLS with pre-shared and raw public keys"
+description = "LwM2M client and server on Tokio: sockets, timers and DTLS with pre-shared keys, raw public keys and certificates"
 keywords = ["lwm2m", "coap", "dtls", "iot", "tokio"]
 categories = ["asynchronous", "network-programming"]
 version.workspace = true
@@ -16,8 +16,8 @@ all-features = true
 
 [features]
 default = ["dtls"]
-# coaps: DTLS 1.2 with pre-shared keys and raw public keys.
-dtls = ["dep:dimpl", "dep:zeroize"]
+# coaps: DTLS 1.2 with pre-shared keys, raw public keys and certificates.
+dtls = ["dep:dimpl", "dep:x509-cert", "dep:zeroize"]
 
 [dependencies]
 # Its default features build C. With `std` its curves are faster.
@@ -27,6 +27,8 @@ lwm2m-client.workspace = true
 lwm2m-core.workspace = true
 lwm2m-server.workspace = true
 tokio = { version = "1.44", features = ["macros", "net", "rt", "sync", "time"] }
+# Reads certificates. DTLS has it in any case.
+x509-cert = { version = "0.3", default-features = false, optional = true }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"], optional = true }
 
 # For the address a datagram was sent to, which neither std nor Tokio gives.
@@ -35,6 +37,9 @@ nix = { version = "0.32", features = ["net", "socket", "uio"] }
 
 [dev-dependencies]
 lwm2m-client = { workspace = true, features = ["access-control", "firmware-update"] }
+# For the certificates of the tests. DTLS has the two in any case.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 tokio = { version = "1.44", features = ["signal", "test-util"] }
 
 [[example]]

@@ -18,15 +18,16 @@ use lwm2m_server::{
 };
 use lwm2m_tokio::{
     AccountConnection, AccountConnector, Alert, Bootstrap, BootstrapError, BootstrapServer,
-    BootstrapStartError, Bootstrapped, Client, Connection, Connector, DtlsConfig, DtlsCredentials,
-    DtlsIdentity, DtlsPeer, DtlsServer, Endpoint, EndpointEvent, EndpointIsIdentity, PreSharedKey,
-    RawKeyPair, RawPublicKey, Server, default_bootstrap_config, default_client_config,
+    BootstrapStartError, Bootstrapped, Certificate, CertificateKeyPair, Client, Connection,
+    Connector, DtlsConfig, DtlsCredentials, DtlsIdentity, DtlsPeer, DtlsServer, Endpoint,
+    EndpointEvent, EndpointIsIdentity, PreSharedKey, RawKeyPair, RawPublicKey, Server,
+    default_bootstrap_config, default_client_config,
 };
 use tokio::{net::UdpSocket, sync::broadcast::Receiver, time::timeout};
 
 mod keys;
 
-use keys::{DEVICE, Keys, SERVER};
+use keys::{DEVICE, Keys, SERVER, Template};
 
 /// For what should happen at once, on a machine that is busy.
 const SOON: Duration = Duration::from_secs(20);
@@ -163,16 +164,34 @@ fn raw_credentials(own: &Keys, server: &Keys) -> Credentials {
     }
 }
 
-/// A server with keys of its own that knows the raw public key of one device. It also takes
-/// pre-shared keys.
-async fn bind_raw(own: &Keys, device: &'static Keys) -> (DtlsServer, SocketAddr) {
+fn certificate(keys: &Keys) -> Vec<u8> {
+    Template::new("my name", keys).self_signed(keys)
+}
+
+/// The same with certificates.
+fn certified_credentials(own: &Keys, server: &Keys) -> Credentials {
+    Credentials::Certificate {
+        certificate: certificate(own),
+        private_key: own.private(),
+        server_certificate: certificate(server),
+    }
+}
+
+/// A server with keys of its own that knows the raw public key and the certificate of one device. It
+/// also takes pre-shared keys.
+async fn bind_for_all(own: &Keys, device: &'static Keys) -> (DtlsServer, SocketAddr) {
+    let certified = Certificate::new(certificate(own)).unwrap();
+    let certified = CertificateKeyPair::new(certified, own.private()).unwrap();
     let own = RawKeyPair::new(RawPublicKey::new(own.public()).unwrap(), own.private()).unwrap();
     let endpoints = |key: &[u8]| (key == device.public()).then(|| "device".to_owned());
     let credentials = DtlsCredentials::new()
         .with_pre_shared_keys(|identity| {
             PreSharedKey::new(key(BOOTSTRAP, str::from_utf8(identity).ok()?)).ok()
         })
-        .with_raw_public_keys(own, endpoints);
+        .with_raw_public_keys(own, endpoints)
+        .with_certificates(certified, |shown| {
+            (shown.as_der() == certificate(device)).then(|| "device".to_owned())
+        });
     let transport =
         DtlsServer::bind_with_credentials("127.0.0.1:0", credentials, DtlsConfig::default())
             .await
@@ -207,6 +226,18 @@ async fn a_device_can_change_from_a_raw_public_key_to_a_pre_shared_key() {
     a_device_can_change(raw, credentials(BOOTSTRAP, "device")).await;
 }
 
+#[tokio::test]
+async fn a_device_can_change_from_a_pre_shared_key_to_a_certificate() {
+    let certified = certified_credentials(&DEVICE, &SERVER);
+    a_device_can_change(credentials(BOOTSTRAP, "device"), certified).await;
+}
+
+#[tokio::test]
+async fn a_device_can_change_from_a_certificate_to_a_raw_public_key() {
+    let certified = certified_credentials(&DEVICE, &SERVER);
+    a_device_can_change(certified, raw_credentials(&DEVICE, &SERVER)).await;
+}
+
 /// Whether a client has proved to have these.
 fn has_proved(peer: &DtlsPeer, credentials: &Credentials) -> bool {
     match (peer.identity(), credentials) {
@@ -216,6 +247,9 @@ fn has_proved(peer: &DtlsPeer, credentials: &Credentials) -> bool {
         (DtlsIdentity::RawPublicKey(proved), Credentials::RawPublicKey { public_key, .. }) => {
             proved == public_key
         }
+        (DtlsIdentity::Certificate(proved), Credentials::Certificate { certificate, .. }) => {
+            proved.as_der() == certificate
+        }
         _ => false,
     }
 }
@@ -223,11 +257,11 @@ fn has_proved(peer: &DtlsPeer, credentials: &Credentials) -> bool {
 /// A device that has `before` for its bootstrap server gets `given` for that and for its server.
 async fn a_device_can_change(before: Credentials, given: Credentials) {
     // Both servers have the same keys, and know the device by either of its credentials.
-    let (transport, address) = bind_raw(&SERVER, &DEVICE).await;
+    let (transport, address) = bind_for_all(&SERVER, &DEVICE).await;
     let (server, driver) = Server::new(transport, ServerConfig::default());
     let mut registered = server.events().unwrap();
     tokio::spawn(driver.run());
-    let (transport, bootstrap_address) = bind_raw(&SERVER, &DEVICE).await;
+    let (transport, bootstrap_address) = bind_for_all(&SERVER, &DEVICE).await;
     let keys = given.clone();
     let provider = move |_: &DtlsPeer, _: &BootstrapRequest| {
         let account = Account::new(7, format!("coaps://{address}"), keys.clone());

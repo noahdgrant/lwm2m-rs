@@ -16,7 +16,7 @@ use super::{
     cookie::{Cookies, with_secret},
     credentials::{Claim, Clients, Identity},
     record::{ClientHello, records},
-    session::{MAX_DATAGRAM, Output, Session, Setup, configure},
+    session::{MAX_DATAGRAM, Output, Own, Session, Setup, configure},
 };
 use crate::UdpPeer;
 
@@ -28,12 +28,13 @@ const MAX_HANDSHAKE_DATAGRAM: usize = 2048;
 /// ClientKeyExchange, a ChangeCipherSpec and a Finished.
 const MAX_HANDSHAKE_RECORDS: usize = 3;
 
-/// The same for a server that takes raw public keys. Such a client also has a Certificate and a
-/// CertificateVerify.
+/// The same for a server that takes raw public keys or certificates. Such a client also has a
+/// Certificate and a CertificateVerify.
 const MAX_HANDSHAKE_RECORDS_WITH_KEYS: usize = 5;
 
 /// How many bytes a client may send in all for one handshake. With the longest identity a client
-/// needs 1.5 kB, and less with a raw public key, and it repeats that 5 times at most.
+/// needs 1.5 kB, less with a raw public key, and 0.5 kB more than its certificate has. It repeats
+/// that 5 times at most, and mostly not once.
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 
 /// How many HelloVerifyRequests a client may have been sent before the ClientHello that has a
@@ -98,23 +99,31 @@ impl Sessions {
         let DtlsCredentials {
             pre_shared_keys,
             raw_public_keys,
+            certificates,
         } = credentials;
-        let (own, endpoints) = raw_public_keys.unzip();
+        let (raw_public_key, endpoints) = raw_public_keys.unzip();
+        let (certificate, owners) = certificates.unzip();
+        let own = Own {
+            raw_public_key,
+            certificate,
+        };
+        let has_own = own.raw_public_key.is_some() || own.certificate.is_some();
         // The library needs one of the two. Without any, no key is found.
-        let has_pre_shared_keys = pre_shared_keys.is_some() || own.is_none();
-        let clients = Arc::new(Clients::new(pre_shared_keys, endpoints));
+        let has_pre_shared_keys = pre_shared_keys.is_some() || !has_own;
+        let clients = Arc::new(Clients::new(pre_shared_keys, endpoints, owners));
         let mut config = configure();
         if has_pre_shared_keys {
             config = config.with_psk_server(None, clients.clone());
         }
-        let max_records = match own {
-            Some(_) => MAX_HANDSHAKE_RECORDS_WITH_KEYS,
-            None => MAX_HANDSHAKE_RECORDS,
+        let max_records = if has_own {
+            MAX_HANDSHAKE_RECORDS_WITH_KEYS
+        } else {
+            MAX_HANDSHAKE_RECORDS
         };
-        let raw = own.map(|own| (own, clients.clone() as Arc<dyn PeerVerifier>));
+        let own = has_own.then(|| (own, clients.clone() as Arc<dyn PeerVerifier>));
         Self {
             limits,
-            setup: Setup::new(config, raw),
+            setup: Setup::new(config, own),
             clients,
             max_records,
             cookies: Cookies::new(now),

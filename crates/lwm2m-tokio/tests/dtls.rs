@@ -21,15 +21,15 @@ use lwm2m_core::{
 };
 use lwm2m_server::{Config, Event, Registration};
 use lwm2m_tokio::{
-    Alert, Client, ClientEvent, Connection, Connector, DtlsConfig, DtlsConnector, DtlsCredentials,
-    DtlsIdentity, DtlsPeer, DtlsServer, Notification, PreSharedKey, RawKeyPair, RawPublicKey,
-    Server, ServerTransport,
+    Alert, Certificate, CertificateKeyPair, Client, ClientEvent, Connection, Connector, DtlsConfig,
+    DtlsConnector, DtlsCredentials, DtlsIdentity, DtlsPeer, DtlsServer, Notification, PreSharedKey,
+    RawKeyPair, RawPublicKey, Server, ServerTransport,
 };
 use tokio::{net::UdpSocket, sync::broadcast::Receiver as Events, time::timeout};
 
 mod keys;
 
-use keys::{DEVICE, Keys, OTHER, SERVER};
+use keys::{DEVICE, Keys, OTHER, SERVER, Template};
 
 /// For what should happen at once, on a machine that is busy.
 const SOON: Duration = Duration::from_secs(20);
@@ -62,12 +62,29 @@ fn raw_connector(server: SocketAddr, own: &Keys, expected: &Keys) -> DtlsConnect
     DtlsConnector::with_raw_public_key(&server.to_string(), pair(own), expected).unwrap()
 }
 
-/// A server that takes both kinds of keys, and knows one raw public key.
-async fn bind_for_both() -> DtlsServer {
+/// A certificate that nobody else has signed.
+fn certified(name: &str, keys: &Keys) -> CertificateKeyPair {
+    let certificate = Certificate::new(Template::new(name, keys).self_signed(keys)).unwrap();
+    CertificateKeyPair::new(certificate, keys.private()).unwrap()
+}
+
+/// A client that has the certificate `own`, and expects that of `expected`.
+fn certified_connector(server: SocketAddr, own: &Keys, expected: &Keys) -> DtlsConnector {
+    let expected = certified("server", expected).certificate().clone();
+    let own = certified("own", own);
+    DtlsConnector::with_certificate(&server.to_string(), own, expected).unwrap()
+}
+
+/// A server that takes every kind of credentials, and knows one raw public key and one certificate.
+async fn bind_for_all() -> DtlsServer {
+    let known = certified("own", &DEVICE).certificate().clone();
     let endpoints = |key: &[u8]| (key == DEVICE.public()).then(|| "raw".to_owned());
     let credentials = DtlsCredentials::new()
         .with_pre_shared_keys(key)
-        .with_raw_public_keys(pair(&SERVER), endpoints);
+        .with_raw_public_keys(pair(&SERVER), endpoints)
+        .with_certificates(certified("server", &SERVER), move |certificate| {
+            (*certificate == known).then(|| "certified".to_owned())
+        });
     DtlsServer::bind_with_credentials("127.0.0.1:0", credentials, DtlsConfig::default())
         .await
         .unwrap()
@@ -174,8 +191,19 @@ async fn a_client_registers_only_under_the_name_of_its_identity() {
 
 #[tokio::test]
 async fn a_client_with_a_raw_public_key_registers_only_under_its_name() {
-    let (server, _events, address) = serve(bind_for_both().await).await;
-    let connector = || raw_connector(address, &DEVICE, &SERVER);
+    registers_only_under_its_name("raw", raw_connector).await;
+}
+
+#[tokio::test]
+async fn a_client_with_a_certificate_registers_only_under_the_name_the_application_gives() {
+    registers_only_under_its_name("certified", certified_connector).await;
+}
+
+type MakeConnector = fn(SocketAddr, &Keys, &Keys) -> DtlsConnector;
+
+async fn registers_only_under_its_name(name: &str, connector: MakeConnector) {
+    let (server, _events, address) = serve(bind_for_all().await).await;
+    let connector = || connector(address, &DEVICE, &SERVER);
     // The name of a client with a pre-shared key, on the same port.
     let (_other, mut events) = start(address, "other", Register::new("other", 300)).await;
     registered(&mut events).await;
@@ -191,13 +219,16 @@ async fn a_client_with_a_raw_public_key_registers_only_under_its_name() {
     .await;
     assert_eq!(device(&server, "other").await, before);
 
-    let (client, mut events) = start_with(connector(), Register::new("raw", 300)).await;
+    let (client, mut events) = start_with(connector(), Register::new(name, 300)).await;
     registered(&mut events).await;
-    let registration = device(&server, "raw").await;
-    assert_eq!(
-        registration.address.identity(),
-        DtlsIdentity::RawPublicKey(&DEVICE.public())
-    );
+    let registration = device(&server, name).await;
+    match registration.address.identity() {
+        DtlsIdentity::RawPublicKey(key) => assert_eq!(key, DEVICE.public()),
+        DtlsIdentity::Certificate(certificate) => {
+            assert_eq!(certificate, certified("own", &DEVICE).certificate());
+        }
+        other => panic!("{other:?}"),
+    }
     client.update().await.unwrap();
     wait_for(&mut events, |event| *event == Said::Updated).await;
     client.deregister().await.unwrap();
@@ -209,9 +240,18 @@ async fn a_client_with_a_raw_public_key_registers_only_under_its_name() {
 
 #[tokio::test(start_paused = true)]
 async fn a_raw_public_key_that_is_not_the_one_expected_is_refused_on_each_side() {
-    let (server, _events, address) = serve(bind_for_both().await).await;
+    is_refused_on_each_side(raw_connector).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_certificate_that_is_not_the_one_expected_is_refused_on_each_side() {
+    is_refused_on_each_side(certified_connector).await;
+}
+
+async fn is_refused_on_each_side(connector: MakeConnector) {
+    let (server, _events, address) = serve(bind_for_all().await).await;
     let attempt = async |own, expected| {
-        let connector = raw_connector(address, own, expected);
+        let connector = connector(address, own, expected);
         connector.connect().await.unwrap_err()
     };
     // The server does not know the client, and says so. Anyone could have, so the client waits.
@@ -226,15 +266,28 @@ async fn a_raw_public_key_that_is_not_the_one_expected_is_refused_on_each_side()
 
 #[tokio::test]
 async fn a_registration_ends_with_the_name_that_its_raw_public_key_had() {
+    ends_with_its_name(raw_connector).await;
+}
+
+#[tokio::test]
+async fn a_registration_ends_with_the_name_that_its_certificate_had() {
+    ends_with_its_name(certified_connector).await;
+}
+
+async fn ends_with_its_name(connector: MakeConnector) {
     let name = Arc::new(Mutex::new("first"));
-    let table = name.clone();
-    let endpoints =
-        move |key: &[u8]| (key == DEVICE.public()).then(|| table.lock().unwrap().to_string());
-    let credentials = DtlsCredentials::new().with_raw_public_keys(pair(&SERVER), endpoints);
+    let (table, other_table) = (name.clone(), name.clone());
+    let credentials = DtlsCredentials::new()
+        .with_raw_public_keys(pair(&SERVER), move |_| {
+            Some(table.lock().unwrap().to_string())
+        })
+        .with_certificates(certified("server", &SERVER), move |_| {
+            Some(other_table.lock().unwrap().to_string())
+        });
     let config = DtlsConfig::default();
     let transport = DtlsServer::bind_with_credentials("127.0.0.1:0", credentials, config).await;
     let (server, _events, address) = serve(transport.unwrap()).await;
-    let connector = raw_connector(address, &DEVICE, &SERVER);
+    let connector = connector(address, &DEVICE, &SERVER);
     let mut peer = Peer::connect(&connector).await;
     let first = peer.register_as("first").await;
     assert_eq!(first.header.get_code(), "2.01");

@@ -19,6 +19,7 @@ use super::{
 use crate::keys::{DEVICE, Keys, OTHER, P384, SERVER};
 use crate::{Alert, UdpPeer};
 
+mod certificates;
 mod raw_public_keys;
 
 const KEY: [u8; 16] = [7; 16];
@@ -357,18 +358,18 @@ impl Trouble {
 #[test]
 fn a_handshake_survives_a_bad_network() {
     // A quarter of all datagrams is lost.
-    let connected = connected_over_a_bad_network(&configuration("device", &KEY, None));
-    assert!(connected > RUNS * 9 / 10, "{connected}");
-    let connected = connected_over_a_bad_network(&raw(&DEVICE));
-    assert!(connected > RUNS * 9 / 10, "{connected}");
+    for setup in [configuration("device", &KEY, None), raw(&DEVICE)] {
+        let server = server_of_both(DtlsConfig::default(), Instant::now());
+        let connected = connected_over_a_bad_network(server, &setup);
+        assert!(connected > RUNS * 9 / 10, "{connected}");
+    }
 }
 
 const RUNS: u32 = 200;
 
 /// How many of the handshakes with this get to their end.
-fn connected_over_a_bad_network(setup: &Setup) -> u32 {
+fn connected_over_a_bad_network(mut server: Sessions, setup: &Setup) -> u32 {
     let mut now = Instant::now();
-    let mut server = server_of_both(DtlsConfig::default(), now);
     let mut connected = 0;
     for seed in 0..RUNS {
         let mut trouble = Trouble(seed);

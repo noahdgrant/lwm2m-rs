@@ -2,9 +2,12 @@ use std::{fmt, io, time::Duration};
 
 use lwm2m_client::objects::{Credentials, SecurityAccount};
 
-use crate::{Connection, Connector, UdpConnection, UdpConnector};
 #[cfg(feature = "dtls")]
-use crate::{DtlsConnection, DtlsConnector, DtlsError, PreSharedKey, RawKeyPair, RawPublicKey};
+use crate::{
+    Certificate, CertificateKeyPair, DtlsConnection, DtlsConnector, DtlsError, PreSharedKey,
+    RawKeyPair, RawPublicKey,
+};
+use crate::{Connection, Connector, UdpConnection, UdpConnector};
 
 /// The port of a `coap` URI that has none (RFC 7252, section 6.1).
 const COAP_PORT: u16 = 5683;
@@ -26,7 +29,8 @@ const SECRET_KEY: u16 = 5;
 /// what credentials.
 ///
 /// It takes `coap` URIs with [`Credentials::None`], and with the feature `dtls` also `coaps` URIs
-/// with [`Credentials::PreSharedKey`] and [`Credentials::RawPublicKey`]. A URI without security
+/// with each of the others. The server has to show exactly the certificate that is in
+/// [`Credentials::Certificate`]. A URI without security
 /// never goes with a key, nor the other way round. An account has one kind of keys, and only that
 /// one is used.
 #[derive(Debug)]
@@ -88,6 +92,22 @@ impl AccountConnector {
                 let server_public_key =
                     RawPublicKey::new(&server_public_key[..]).map_err(wrong(SERVER_PUBLIC_KEY))?;
                 let connector = DtlsConnector::with_raw_public_key(&server, own, server_public_key);
+                Kind::Dtls(connector.map_err(|_| unsupported())?)
+            }
+            #[cfg(feature = "dtls")]
+            Credentials::Certificate {
+                certificate,
+                private_key,
+                server_certificate,
+            } if scheme.eq_ignore_ascii_case("coaps") => {
+                let server = with_port(authority, COAPS_PORT);
+                let certificate =
+                    Certificate::new(&certificate[..]).map_err(wrong(PUBLIC_KEY_OR_IDENTITY))?;
+                let own = CertificateKeyPair::new(certificate, &private_key[..])
+                    .map_err(wrong(SECRET_KEY))?;
+                let server_certificate =
+                    Certificate::new(&server_certificate[..]).map_err(wrong(SERVER_PUBLIC_KEY))?;
+                let connector = DtlsConnector::with_certificate(&server, own, server_certificate);
                 Kind::Dtls(connector.map_err(|_| unsupported())?)
             }
             _ => return Err(unsupported()),
@@ -167,7 +187,7 @@ pub struct UnsupportedAccount {
     pub uri: String,
     /// The resource of the Security object (0) whose value is of no use, when it is one of the
     /// keys: 3 for the Public Key or Identity, 4 for the Server Public Key and 5 for the Secret
-    /// Key. It is 5 too when that is not the private key of the public key in 3.
+    /// Key. It is 5 too when that is not the private key of the public key or certificate in 3.
     pub resource: Option<u16>,
 }
 
@@ -180,9 +200,9 @@ impl fmt::Display for UnsupportedAccount {
         )?;
         match self.resource {
             Some(5) => f.write_str(
-                ": the Secret Key (/0/x/5) is malformed, or not that of the Public Key (/0/x/3)",
+                ": the Secret Key (/0/x/5) is malformed, or not that of what is in /0/x/3",
             ),
-            Some(resource) => write!(f, ": the key in /0/x/{resource} is malformed"),
+            Some(resource) => write!(f, ": what is in /0/x/{resource} is malformed"),
             None => Ok(()),
         }
     }
@@ -194,7 +214,7 @@ impl std::error::Error for UnsupportedAccount {}
 mod tests {
     use super::*;
     #[cfg(feature = "dtls")]
-    use crate::keys::{DEVICE, OTHER, SERVER};
+    use crate::keys::{DEVICE, OTHER, SERVER, Template};
 
     fn is_supported(uri: &str, credentials: Credentials) -> bool {
         AccountConnector::new(&SecurityAccount::server(1, uri, credentials)).is_ok()
@@ -216,11 +236,12 @@ mod tests {
         }
     }
 
-    fn certificate() -> Credentials {
+    #[cfg(feature = "dtls")]
+    fn certificate(certificate: &[u8], private_key: &[u8], server: &[u8]) -> Credentials {
         Credentials::Certificate {
-            certificate: vec![1; 300],
-            private_key: vec![2; 121],
-            server_certificate: vec![3; 300],
+            certificate: certificate.to_vec(),
+            private_key: private_key.to_vec(),
+            server_certificate: server.to_vec(),
         }
     }
 
@@ -295,9 +316,6 @@ mod tests {
             ("coaps://localhost", pre_shared_key(b"", 16)),
             ("coaps://localhost", pre_shared_key(b"dev", 0)),
             ("coaps://localhost", pre_shared_key(b"dev", 1000)),
-            // This is in the Security object, and DTLS does not have it.
-            ("coaps://localhost", certificate()),
-            ("coap://localhost", certificate()),
         ] {
             assert!(
                 !is_supported(uri, credentials.clone()),
@@ -315,6 +333,17 @@ mod tests {
         assert!(is_supported("coaps://[::1]:1234/", right.clone()));
         assert!(!is_supported("coap://localhost", right.clone()));
         assert!(!is_supported("coaps://localhost/rd", right));
+    }
+
+    #[cfg(feature = "dtls")]
+    #[test]
+    fn an_account_with_certificates_is_supported_when_its_uri_is_secure() {
+        let own = Template::new("device", &DEVICE).self_signed(&DEVICE);
+        let server = Template::new("server", &SERVER).self_signed(&SERVER);
+        let right = certificate(&own, &DEVICE.private(), &server);
+        assert!(is_supported("coaps://localhost", right.clone()));
+        assert!(is_supported("coaps://[::1]:1234/", right.clone()));
+        assert!(!is_supported("coap://localhost", right));
     }
 
     #[cfg(feature = "dtls")]
@@ -346,6 +375,19 @@ mod tests {
             (4, &public, &private, &ed25519),
         ] {
             let credentials = raw_public_key(public, private, server);
+            assert_eq!(resource("coaps://localhost", &credentials), Some(expected));
+        }
+        let certified = Template::new("device", &DEVICE).self_signed(&DEVICE);
+        for (expected, own, private, server) in [
+            (3, &b""[..], &private[..], &certified[..]),
+            // A raw public key, which is not in a certificate.
+            (3, &public, &private, &certified),
+            (5, &certified, &OTHER.private(), &certified),
+            (5, &certified, &private[..100], &certified),
+            (4, &certified, &private, b""),
+            (4, &certified, &private, &server),
+        ] {
+            let credentials = certificate(own, private, server);
             assert_eq!(resource("coaps://localhost", &credentials), Some(expected));
         }
         for (expected, identity, length) in [(3, &b""[..], 16), (5, b"dev", 0), (5, b"dev", 1000)] {

@@ -4,7 +4,8 @@ use dimpl::Error;
 use tokio::time::{Instant, sleep_until};
 
 use super::{
-    DtlsError, MAX_IDENTITY, PreSharedKey, RawKeyPair, RawPublicKey,
+    Certificate, CertificateKeyPair, DtlsError, MAX_IDENTITY, PreSharedKey, RawKeyPair,
+    RawPublicKey,
     record::take_plain_fatal_alert,
     session::{MAX_DATAGRAM, Output, Session, Setup, io_error},
 };
@@ -13,21 +14,21 @@ use crate::{Alert, Connection, Connector, UdpConnection, UdpConnector, udp::copy
 /// The alert that says that the session is over (RFC 5246, section 7.2.1).
 const CLOSE_NOTIFY: Alert = Alert(0);
 
-/// Connects a client to its server over DTLS 1.2, with a pre-shared key or with raw public keys. It
-/// has one of the two, and connects to no server that has only the other.
+/// Connects a client to its server over DTLS 1.2, with a pre-shared key, raw public keys or
+/// certificates. It has one of the three, and connects to no server that has only the others.
 ///
 /// Each connection starts with a full handshake, which has 60 seconds. A server that does not
 /// know the identity of a pre-shared key, or has another key for it, may answer nothing at all, as
 /// [`DtlsServer`](crate::DtlsServer) does: then it ends after that time. One that refuses with an
-/// alert, as it does a raw public key that it does not know, does not end it sooner, as anyone can
-/// forge that. The error then has the [`Alert`]. It ends at once when the server has another raw
-/// public key than the client expects, with an error of the kind
+/// alert, as it does a raw public key or a certificate that it does not know, does not end it sooner,
+/// as anyone can forge that. The error then has the [`Alert`]. It ends at once when the server shows
+/// something else than the client expects, with an error of the kind
 /// [`PermissionDenied`](io::ErrorKind::PermissionDenied), and with
-/// [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) when it shows the right key and does not
+/// [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) when it shows the right thing and does not
 /// prove that it has the private key.
 ///
 /// The cipher suites with a pre-shared key are TLS_PSK_WITH_AES_128_CCM_8, which every server has
-/// to support, and TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. With raw public keys they are
+/// to support, and TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. With the others they are
 /// TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8, which every server has to support, and those with
 /// AES_128_GCM_SHA256, AES_256_GCM_SHA384 and CHACHA20_POLY1305_SHA256 in its place. The server has
 /// to support the Extended Master Secret (RFC 7627).
@@ -76,6 +77,25 @@ impl DtlsConnector {
     ) -> Result<Self, DtlsError> {
         let udp = UdpConnector::new(server)?;
         let setup = Setup::raw_public_key(own, server_public_key);
+        Ok(Self { udp, setup })
+    }
+
+    /// Connects with certificates (LwM2M Transport 1.1, section 5.2.8.3). `server` is as in
+    /// [`new`](Self::new).
+    ///
+    /// The client shows the server its certificate and proves that it has the private key. The server
+    /// has to do the same with exactly `server_certificate`, and no other is accepted: that is the
+    /// certificate usage "domain-issued certificate" (section 5.2.8.7).
+    ///
+    /// **Nothing else is checked**: not who signed the certificate, nor its dates, nor whether it has
+    /// the name of the server.
+    pub fn with_certificate(
+        server: &str,
+        own: CertificateKeyPair,
+        server_certificate: Certificate,
+    ) -> Result<Self, DtlsError> {
+        let udp = UdpConnector::new(server)?;
+        let setup = Setup::certificate(own, server_certificate);
         Ok(Self { udp, setup })
     }
 

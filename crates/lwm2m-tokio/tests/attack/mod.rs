@@ -91,6 +91,26 @@ const CLIENTS: usize = 300;
 const SERVER_HELLO: u8 = 2;
 const CERTIFICATE: u8 = 11;
 
+/// How much of a Certificate message comes in one datagram.
+const PART: usize = 1000;
+
+/// A length of a handshake message, which has 3 bytes.
+fn length(length: usize) -> [u8; 3] {
+    let [_, high, middle, low] = u32::try_from(length).unwrap().to_be_bytes();
+    [high, middle, low]
+}
+
+/// The body of a Certificate message with a raw public key (RFC 7250, section 3).
+pub fn raw_public_key(key: &[u8]) -> Vec<u8> {
+    [&length(key.len()), key].concat()
+}
+
+/// The body of a Certificate message with these (RFC 5246, section 7.4.2).
+pub fn certificates(chain: &[&[u8]]) -> Vec<u8> {
+    let list = chain.iter().flat_map(|one| raw_public_key(one));
+    raw_public_key(&list.collect::<Vec<_>>())
+}
+
 /// The hello once more, with a cookie.
 fn with_cookie(hello: &[u8], cookie: &[u8]) -> Vec<u8> {
     let mut hello = hello.to_vec();
@@ -123,12 +143,12 @@ fn useless(message: u8, number: u16, offset: u16, sizes: &[usize]) -> Vec<u8> {
 }
 
 /// The memory that a server in this process takes more once many clients have sent it what makes a
-/// handshake as large as it can be. `records` is how many it takes in a datagram. With a public key
-/// they first show that.
+/// handshake as large as it can be. `records` is how many it takes in a datagram. They first show
+/// what is `shown`, the body of a Certificate message.
 pub async fn grown_by_handshakes(
     server: SocketAddr,
     probe: &Probe,
-    public_key: Option<&[u8]>,
+    shown: Option<&[u8]>,
     records: usize,
 ) -> usize {
     let before = memory();
@@ -142,17 +162,15 @@ pub async fn grown_by_handshakes(
         client.send(&hello).await.unwrap();
         answer(&client, SERVER_HELLO).await;
         let (mut message, mut number, mut offset) = (2, 2, 60_000);
-        if let Some(key) = public_key {
-            let length = u8::try_from(key.len()).unwrap();
-            let body = length + 3;
-            let header = [CERTIFICATE, 0, 0, body, 0, 2, 0, 0, 0, 0, 0, body];
-            let content = [&header[..], &[0, 0, length], key].concat();
-            client
-                .send(&record(HANDSHAKE, 0, number, &content))
-                .await
-                .unwrap();
+        if let Some(shown) = shown {
+            for (at, part) in (0..).step_by(PART).zip(shown.chunks(PART)) {
+                let (whole, at, length) = (length(shown.len()), length(at), length(part.len()));
+                let content = [&[CERTIFICATE], &whole[..], &[0, 2], &at, &length, part].concat();
+                let datagram = record(HANDSHAKE, 0, number, &content);
+                client.send(&datagram).await.unwrap();
+                number += 1;
+            }
             message += 1;
-            number += 1;
         }
         for records in [records, records + 1] {
             // The first round only fills the queue. The sizes of the others are such that a buffer

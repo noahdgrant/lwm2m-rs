@@ -16,7 +16,7 @@ use crate::{ServerTransport, UdpPeer, UdpServer, udp::copy};
 ///
 /// **It does not limit how much they can make it compute.** A client that receives what is sent to
 /// its address, and needs no key, can start one handshake after another with small datagrams. In each
-/// a server with raw public keys makes a signature: 0.2 ms were measured on a laptop, against 0.025
+/// a server with raw public keys or certificates makes a signature: 0.2 ms were measured on a laptop, against 0.025
 /// ms with pre-shared keys only. So some 5,000 such datagrams a second keep the server busy, which
 /// does all its work in one task. Where that matters, limit the datagrams of an address in front of
 /// it.
@@ -30,8 +30,9 @@ pub struct DtlsConfig {
     /// receives what is sent to its address counts, but it needs no key.
     ///
     /// Each takes about 10 kB. When a client sends what is of no use 22 kB were measured, also with
-    /// a raw public key that the client knows and does not have the private key of. The library's
-    /// own limits come to some 50 kB: 10 MB for the default of 200.
+    /// a raw public key that the client knows and does not have the private key of, and 31 kB with
+    /// such a certificate and 4 kB after it. The library's own limits come to some 50 kB: 10 MB for
+    /// the default of 200.
     ///
     /// Past it one is dropped, and its client has to start again: the oldest of the network that
     /// has the most, which is an IPv4 address or an IPv6 prefix of 64 bits. So one host does not
@@ -66,7 +67,7 @@ impl Default for DtlsConfig {
 }
 
 /// The socket of a server that clients connect to over DTLS 1.2, with pre-shared keys, raw public
-/// keys, or both on one port: see [`DtlsCredentials`].
+/// keys and certificates, or some of them on one port: see [`DtlsCredentials`].
 ///
 /// A client has one session. When it does another handshake, from the same address or another, the
 /// new session replaces the old one once the client has proved that it has the key. Until then the
@@ -76,18 +77,18 @@ impl Default for DtlsConfig {
 ///
 /// The server keeps nothing for a client until that has sent back a cookie it got at its address
 /// (RFC 6347, section 4.2.1). For a pre-shared key it does not answer an identity it does not know,
-/// nor a wrong key. A client whose raw public key it does not know is told so, with the alert
-/// `certificate_unknown`, and one that cannot prove that it has the private key with
+/// nor a wrong key. A client whose raw public key or certificate it does not know is told so, with
+/// the alert `certificate_unknown`, and one that cannot prove that it has the private key with
 /// `decrypt_error`.
 ///
 /// The cipher suites with a pre-shared key are TLS_PSK_WITH_AES_128_CCM_8 and
-/// TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. With raw public keys they are
+/// TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. With the others they are
 /// TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8, and those with AES_128_GCM_SHA256, AES_256_GCM_SHA384 and
 /// CHACHA20_POLY1305_SHA256 in its place. There is no TLS_PSK_WITH_AES_128_CBC_SHA256 and no
 /// TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, which LwM2M 1.1 also asks of a server (LwM2M Transport
-/// 1.1, sections 5.2.8.1 and 5.2.8.2). A client has to support the Extended Master Secret (RFC
+/// 1.1, sections 5.2.8.1 to 5.2.8.3). A client has to support the Extended Master Secret (RFC
 /// 7627). Its ClientHello has to come in one piece, and its other messages in 5 at most, which is
-/// not reliable on a bad network. Until it has sent data once, its datagrams can have 2048 bytes.
+/// not reliable on a bad network. So its certificate should have 4,000 bytes at most. Until it has sent data once, its datagrams can have 2048 bytes.
 ///
 /// Dropping it ends all sessions, and tells the clients.
 pub struct DtlsServer {
@@ -137,7 +138,7 @@ impl DtlsServer {
         Self::bind_with_credentials(address, credentials, config).await
     }
 
-    /// The same for clients with raw public keys, or with these and pre-shared keys on one port.
+    /// The same for clients with other credentials, or with several kinds of them on one port.
     ///
     /// # Panics
     ///
@@ -194,8 +195,8 @@ impl DtlsPeer {
     }
 
     /// The endpoint name that this identity has. For a pre-shared key that is the identity itself,
-    /// if it is text, and for a raw public key what the application
-    /// [said](DtlsCredentials::with_raw_public_keys) in the handshake.
+    /// if it is text, and for a raw public key or a certificate what the application said in the
+    /// handshake: see [`DtlsCredentials`].
     pub fn endpoint(&self) -> Option<&str> {
         self.endpoint.as_deref()
     }

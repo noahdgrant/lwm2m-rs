@@ -18,7 +18,7 @@ const CERTIFICATE: u8 = 11;
 const SERVER_KEY_EXCHANGE: u8 = 12;
 const CERTIFICATE_VERIFY: u8 = 15;
 
-const HERE: &str = "192.0.2.1:7";
+pub const HERE: &str = "192.0.2.1:7";
 
 /// Believes whatever server there is.
 struct Anyone;
@@ -34,7 +34,7 @@ impl PeerVerifier for Anyone {
 }
 
 /// A client that shows this, and trusts anyone.
-fn careless(show: impl FnOnce(Credentials) -> Credentials, now: Instant) -> Device {
+pub fn careless(show: impl FnOnce(Credentials) -> Credentials, now: Instant) -> Device {
     let config = Arc::new(configure().build().unwrap());
     let credentials = show(Credentials::new(Arc::new(Anyone)));
     let dtls = Dtls::new_12_with_credentials(config, credentials, now).unwrap();
@@ -48,7 +48,7 @@ fn server_of_raw(now: Instant) -> Sessions {
 }
 
 /// The alert that ended this device's handshake, if one did.
-fn alert(device: &Device) -> Option<u8> {
+pub fn alert(device: &Device) -> Option<u8> {
     match device.failed {
         Some(dimpl::Error::SecurityError(SecurityError::FatalAlert { description })) => {
             Some(description)
@@ -58,7 +58,7 @@ fn alert(device: &Device) -> Option<u8> {
 }
 
 /// What a device sends once it has the hello of the server, with which its handshake would be done.
-fn flight(server: &mut Sessions, device: &mut Device, now: Instant) -> Vec<u8> {
+pub fn flight(server: &mut Sessions, device: &mut Device, now: Instant) -> Vec<u8> {
     for _ in 0..2 {
         for datagram in device.take_sent() {
             server.receive(device.address, &datagram, now);
@@ -72,7 +72,7 @@ fn flight(server: &mut Sessions, device: &mut Device, now: Instant) -> Vec<u8> {
 }
 
 /// Goes on until there is nothing more to wait for, and checks that nobody has connected.
-fn never_connects(server: &mut Sessions, device: &mut Device, now: Instant) {
+pub fn never_connects(server: &mut Sessions, device: &mut Device, now: Instant) {
     let mut time = now;
     exchange(server, device, time);
     while device.failed.is_none() && time < now + HANDSHAKE_TIMEOUT {
