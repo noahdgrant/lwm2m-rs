@@ -18,7 +18,7 @@ use super::{
     calls::Call,
     cookie::{Cookies, Secret, with_secret},
     credentials::{Claim, Clients, Identity},
-    record::{ClientHello, records},
+    record::{ClientHello, begins_with_server_hello, first_record, records},
     session::{MAX_DATAGRAM, Output, Own, Session, Setup, configure},
 };
 use crate::UdpPeer;
@@ -366,7 +366,7 @@ impl Sessions {
         };
         // It is this side's own, which somebody has sent back. With a pre-shared key both sides have
         // the same, so this side would take itself for the device.
-        if (self.calls.values()).any(|call| call.random() == Some(hello.random)) {
+        if (self.calls.values()).any(|call| call.random() == hello.random) {
             return Hello::Useless;
         }
         if (self.handshakes.get(from)).is_some_and(|known| known.random == hello.random) {
@@ -417,6 +417,17 @@ impl Sessions {
         if !answered {
             return;
         }
+        // The library takes what it can read, and drops the rest without a word. It only gets the hello
+        // that was looked at, and has to take that now: so it cannot go by another one later, such as
+        // this side's own behind something else.
+        let Some(record) = first_record(datagram) else {
+            return;
+        };
+        let output = session.receive(record, now);
+        let takes = (output.send.first()).is_some_and(|sent| begins_with_server_hello(sent));
+        if !takes && output.failed.is_none() {
+            return;
+        }
 
         self.drop_handshake(&from);
         while self.handshakes.len() >= self.limits.max_handshakes.max(1) {
@@ -438,11 +449,11 @@ impl Sessions {
             trust,
             claim: None,
             session,
-            bytes: 0,
+            bytes: record.len(),
             timer,
         };
         self.handshakes.insert(from, handshake);
-        self.handshake(from, datagram, now);
+        self.after_handshake(from, output, now);
     }
 
     fn handshake(&mut self, from: UdpPeer, datagram: &[u8], now: Instant) {

@@ -37,7 +37,9 @@ enum Who {
 
 impl DtlsDevice {
     /// The one with the pre-shared key of this identity, which is that in the device's account of the
-    /// bootstrap server. The server sends it, without encryption, and both have to have the key.
+    /// bootstrap server. The server sends it, without encryption, and both have to have the key. No
+    /// other server should have that key: [`DtlsHandle::connect`](crate::DtlsHandle::connect) says what
+    /// can come of it.
     pub fn with_pre_shared_key(address: SocketAddr, identity: impl Into<Vec<u8>>) -> Self {
         let who = Who::PreSharedKey(identity.into());
         Self { address, who }
@@ -64,7 +66,7 @@ pub struct Call {
     number: u64,
     device: DtlsDevice,
     /// That of its ClientHello, which is the same in the second.
-    random: Option<[u8; 32]>,
+    random: [u8; 32],
     session: Session,
     /// Who it is, once that is known.
     claim: Option<Claim>,
@@ -75,7 +77,7 @@ pub struct Call {
 }
 
 impl Call {
-    pub fn random(&self) -> Option<[u8; 32]> {
+    pub fn random(&self) -> [u8; 32] {
         self.random
     }
 }
@@ -102,7 +104,9 @@ impl Sessions {
         let (session, output) = Session::client(&setup, now).map_err(io_error)?;
         let first = output.send.first().and_then(|sent| records(sent).next());
         let hello = first.as_ref().and_then(ClientHello::read);
-        let random = hello.map(|hello| hello.random);
+        let random =
+            hello.ok_or_else(|| io::Error::other("the ClientHello is not in one record"))?;
+        let random = random.random;
         self.count += 1;
         let number = self.count;
         let timer = session.timeout;

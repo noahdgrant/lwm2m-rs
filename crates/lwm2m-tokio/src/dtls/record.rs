@@ -4,7 +4,10 @@ pub use lwm2m_core::dtls::{HANDSHAKE, Record, records, take_plain_fatal_alert};
 
 use lwm2m_core::dtls::CLIENT_HELLO;
 
+const SERVER_HELLO: u8 = 2;
 const HELLO_VERIFY_REQUEST: u8 = 3;
+/// How long a record is without its fragment (RFC 6347, section 4.1).
+const RECORD_HEADER: usize = 13;
 const DTLS_1_0: [u8; 2] = [0xFE, 0xFF];
 const DTLS_1_2: [u8; 2] = [0xFE, 0xFD];
 
@@ -74,6 +77,21 @@ impl<'a> ClientHello<'a> {
             &body,
         )
     }
+}
+
+/// Whether this datagram of a server begins with a ServerHello, by which it has taken a ClientHello.
+pub fn begins_with_server_hello(datagram: &[u8]) -> bool {
+    records(datagram).next().is_some_and(|first| {
+        first.epoch == 0
+            && first.content_type == HANDSHAKE
+            && first.fragment.first() == Some(&SERVER_HELLO)
+    })
+}
+
+/// The first record of a datagram, whole.
+pub fn first_record(datagram: &[u8]) -> Option<&[u8]> {
+    let length = records(datagram).next()?.fragment.len();
+    datagram.get(..RECORD_HEADER + length)
 }
 
 /// A record with one handshake message, which is no longer than a datagram.

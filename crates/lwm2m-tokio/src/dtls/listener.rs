@@ -52,6 +52,10 @@ const MOST_OF_NETWORK: usize = 5;
 /// Somebody with many addresses, or behind the same NAT, can use up the handshakes, and so keep the
 /// bootstrap server out for as long as they go on. The device can still ask that server by itself.
 ///
+/// With a pre-shared key, give each bootstrap server its own.
+/// [`DtlsHandle::connect`](crate::DtlsHandle::connect) says what somebody without a key can do between
+/// two servers that have the same one.
+///
 /// Dropping it ends the session, and tells the server.
 pub struct DtlsListener {
     udp: UdpServer,

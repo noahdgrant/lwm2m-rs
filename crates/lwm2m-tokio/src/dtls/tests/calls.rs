@@ -455,6 +455,138 @@ fn nobody_passes_for_a_device_by_sending_the_server_its_own_handshake() {
     assert!(works(&mut server, &mut client, &true_one, time));
 }
 
+/// The server's own hello with another random and a cookie for that, as somebody at `relay` gets one.
+/// The body is one byte longer than the hello if it `is_malformed`.
+fn hello_of_relay(
+    server: &mut Sessions,
+    relay: UdpPeer,
+    own: &[u8],
+    is_malformed: bool,
+    now: Instant,
+) -> Vec<u8> {
+    let mut hello = own.to_vec();
+    hello[13 + 12 + 2] ^= 1;
+    if is_malformed {
+        hello.push(0);
+        // The record, the message and its fragment.
+        for at in [11, 15, 23] {
+            let length = u16::from_be_bytes([hello[at], hello[at + 1]]) + 1;
+            hello[at..at + 2].copy_from_slice(&length.to_be_bytes());
+        }
+    }
+    server.receive(relay, &hello, now);
+    let sent = take_sent(server);
+    let (_, verify) = sent.iter().find(|(to, _)| *to == relay).unwrap();
+    let cookie = verify.last_chunk().unwrap();
+    let first = records(&hello).next().unwrap();
+    with_cookie(&ClientHello::read(&first).unwrap(), 1, cookie)
+}
+
+#[test]
+fn a_server_finds_its_own_handshake_behind_anything_else() {
+    // What comes before the server's own hello: first a hello of somebody else in the same datagram, in
+    // a record of this version, and then a record that is no hello once such a hello has come by itself.
+    let nothing = vec![22, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+    let cases = [
+        ([254, 253], false, None),
+        ([0, 0], false, None),
+        ([254, 253], true, None),
+        ([254, 253], true, Some(nothing.clone())),
+        ([0, 0], false, Some(nothing.clone())),
+        ([254, 253], false, Some(nothing)),
+    ];
+    for (version, is_malformed, then) in cases {
+        let case = format!("{version:?} {is_malformed} {then:?}");
+        let now = Instant::now();
+        let mut server = server(now);
+        let mut client = Device::new("192.0.2.1:8", "device", now);
+        let true_one = connect(&mut server, &mut client, now);
+        call(&mut server, &of_key("device"), now);
+        let relay = address("192.0.2.66:9");
+        let mut before: Option<Vec<u8>> = None;
+        let mut time = now;
+        let result = loop {
+            for (to, datagram) in take_sent(&mut server) {
+                if to == relay {
+                    server.receive(address(DEVICE_AT), &datagram, time);
+                    continue;
+                }
+                let is_hello = records(&datagram).next().unwrap().is_client_hello();
+                if is_hello && before.is_none() {
+                    let mut hello =
+                        hello_of_relay(&mut server, relay, &datagram, is_malformed, now);
+                    hello[1..3].copy_from_slice(&version);
+                    if then.is_some() {
+                        server.receive(relay, &hello, now);
+                        // The answer to that is not for the server.
+                        take_sent(&mut server);
+                    }
+                    before = Some(then.clone().unwrap_or(hello));
+                    // To get the cookie for its own.
+                    server.receive(relay, &datagram, now);
+                } else if is_hello {
+                    let both = [before.as_deref().unwrap(), &datagram].concat();
+                    server.receive(relay, &both, time);
+                } else {
+                    server.receive(relay, &datagram, time);
+                }
+            }
+            if let Some((_, result)) = server.poll_called() {
+                break result;
+            }
+            time = server.poll_timeout().unwrap();
+            server.handle_timeout(time);
+        };
+        assert!(result.is_err(), "{case}: {result:?}");
+        assert!(server.is_there(&true_one), "{case}");
+    }
+}
+
+#[test]
+fn a_handshake_only_begins_with_a_hello_that_can_be_read() {
+    let now = Instant::now();
+    let mut server = server(now);
+    let mut client = Device::new("192.0.2.1:8", "device", now);
+    let own = client.take_sent().remove(0);
+    let malformed = hello_of_relay(&mut server, client.address, &own, true, now);
+    server.receive(client.address, &malformed, now);
+    assert_eq!(server.poll_timeout(), None);
+    assert!(take_sent(&mut server).is_empty());
+    // What comes behind a good one does not matter.
+    let mut good = hello_of_relay(&mut server, client.address, &own, false, now);
+    good.extend(&own);
+    server.receive(client.address, &good, now);
+    assert_eq!(message(&take_sent(&mut server)[0].1), (2, 1));
+}
+
+#[test]
+fn an_account_is_the_same_only_with_the_same_credentials() {
+    let certificate = |keys: &'static Keys| {
+        move || expects_certificate(own("localhost", keys).certificate().clone().into())
+    };
+    let accounts: [Account; 10] = [
+        Box::new(with_key("device", KEY)),
+        Box::new(with_key("other", KEY)),
+        Box::new(with_key("device", [9; 16])),
+        Box::new(with_public_key(&DEVICE, &SERVER)),
+        Box::new(with_public_key(&DEVICE, &OTHER)),
+        Box::new(with_public_key(&OTHER, &SERVER)),
+        Box::new(certificate(&SERVER)),
+        Box::new(certificate(&OTHER)),
+        Box::new(with_authority),
+        Box::new(|| {
+            let root = Template::new("root", &P384).authority().self_signed(&P384);
+            let root = Certificate::new(root).unwrap();
+            expects_certificate(ServerCertificate::signed_by(root).unwrap())
+        }),
+    ];
+    for (a, one) in accounts.iter().enumerate() {
+        for (b, other) in accounts.iter().enumerate() {
+            assert_eq!(one().is_same(&other()), a == b, "{a} {b}");
+        }
+    }
+}
+
 #[test]
 fn a_handshake_of_the_server_survives_the_loss_of_any_datagram() {
     let now = Instant::now();

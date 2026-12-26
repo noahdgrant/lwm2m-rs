@@ -945,6 +945,10 @@ async fn a_bootstrap_server_that_is_replaced_cannot_come_back() {
     assert!(matches!(event, Event::Started { .. }), "{event:?}");
     let event = timeout(SOON, events.recv()).await.unwrap().unwrap();
     assert!(matches!(event, Event::Finished { .. }), "{event:?}");
+    // For some seconds more it only sends that server its last answer again. After that it listens.
+    tokio::time::pause();
+    tokio::time::advance(SOON).await;
+    tokio::time::resume();
     is_shut_out(&mut old, &peer).await;
 }
 
