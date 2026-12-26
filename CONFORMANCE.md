@@ -13,14 +13,14 @@ The specifications list what an implementation has to have in their appendix B, 
 
 | | Mandatory: yes | partly | no | Optional: yes | partly | no |
 |---|---|---|---|---|---|---|
-| Client, LwM2M 1.0.2 | 22 | 8 | 0 | 23 | 5 | 10 |
+| Client, LwM2M 1.0.2 | 23 | 7 | 0 | 23 | 5 | 10 |
 | Client, Core 1.1.1 | 30 | 7 | 0 | 30 | 3 | 10 |
 | Client, Transport 1.1.1 | 1 | 4 | 0 | 8 | 2 | 6 |
 | Server, LwM2M 1.0.2 | 33 | 5 | 2 | 5 | 0 | 1 |
 | Server, Core 1.1.1 | 44 | 2 | 0 | 9 | 0 | 4 |
 | Server, Transport 1.1.1 | 0 | 3 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 131 | 29 | 4 | 75 | 10 | 31 |
+| All | 132 | 28 | 4 | 75 | 10 | 31 |
 
 An item that is in the lists of Core and of Transport counts in both.
 
@@ -70,12 +70,12 @@ An item that is in the lists of Core and of Transport counts in both.
 
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
-| Register | CR-001-C-M | CR-001-C-M | Yes | `it_registers_and_updates_at_the_location_it_is_given`, `our_client_registers_with_leshan_over_ipv4`, `our_client_registers_with_leshan_as_1_0_over_ipv4`. What is missing of its binding mode is in the row of that. |
+| Register | CR-001-C-M | CR-001-C-M | Yes | `it_registers_and_updates_at_the_location_it_is_given`, `our_client_registers_with_leshan_over_ipv4`, `our_client_registers_with_leshan_as_1_0_over_ipv4`. |
 | Endpoint Client Name | CR-002-C-M | CR-002-C-M | Yes | `a_register_is_written_as_each_version_has_it`, `only_lwm2m_1_0_requires_the_endpoint_name` |
 | Lifetime | CR-003-C-M | CR-003-C-M | Yes | `a_register_has_the_lifetime_and_the_versions_of_the_objects`, `the_server_changes_the_lifetime` |
 | LwM2M Version | CR-004-C-M | CR-004-C-M | Yes | `a_register_is_written_as_each_version_has_it` |
-| Binding Mode, in 1.0.2 | CR-005-C-M | – | Partly | `each_version_has_its_bindings`. The application gives it. Nothing makes it the value of `/1/x/7`, as 1.0.2 wants. |
-| Binding Mode, in 1.1.1 | – | CR-005-C-M | Yes | `each_version_has_its_bindings`, `a_register_is_written_as_each_version_has_it` |
+| Binding Mode, in 1.0.2 | CR-005-C-M | – | Yes | `each_version_has_its_bindings`, `a_client_registers_with_the_binding_of_the_server_object`, `a_server_of_1_0_turns_queue_mode_on_and_off`, `our_client_of_1_0_takes_and_gives_what_leshan_asks_for`. It is what `/1/x/7` has, without what the device does not support. When it supports nothing of that, which only the application or a bootstrap server can have put there, it is what the application gives. |
+| Binding Mode, in 1.1.1 | – | CR-005-C-M | Yes | `each_version_has_its_bindings`, `a_register_is_written_as_each_version_has_it`, `a_binding_of_1_1_is_a_list_that_does_not_change_the_registration`. It is what the device supports, which the application gives, here and for `/3/0/16`. |
 | SMS Number | CR-006-C-O | CR-006-C-O | Yes | `a_register_is_written_as_each_version_has_it`. The parameter, not the binding. |
 | Objects and Object Instances | CR-007-C-M | CR-007-C-M | Yes | `a_register_has_the_lifetime_and_the_versions_of_the_objects`, `a_large_registration_is_sent_in_blocks`, `a_client_without_a_mandatory_object_is_an_error_that_names_it`, `a_device_without_a_mandatory_object_does_not_start` |
 | Update | CR-008-C-M | CR-008-C-M | Yes | `an_update_has_only_what_changed`, `an_instance_is_created_and_the_server_told_of_it` |
@@ -154,9 +154,9 @@ An item that is in the lists of Core and of Transport counts in both.
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
 | Security | OBJ-001-C-M | OBJ-001-C-M | Partly | `credentials_are_what_their_resources_say`, `a_device_from_the_factory_gets_a_server_to_register_with`. Without the resources for SMS (6 to 9), and those of 1.1.1 for certificates and cipher suites (13 to 16). The link to an OSCORE object (17) can only say that there is none. The application has to purge the account of the bootstrap server when the time in 12 is over. |
-| Server | OBJ-002-C-M | OBJ-002-C-M | Partly | `the_server_object_is_replaced_whole_or_not_at_all`, `the_server_changes_the_lifetime`, `a_server_that_disables_itself_is_left_alone_for_that_long`, `the_server_triggers_an_update`, `the_server_object_has_the_last_alert_and_other_servers_are_told`. Binding (`/1/x/7`) can only be written with the value that it has. These are not there, and optional: APN Link (10), Last Bootstrapped (12), Trigger (21) and Preferred Transport (22). |
+| Server | OBJ-002-C-M | OBJ-002-C-M | Partly | `the_server_object_is_replaced_whole_or_not_at_all`, `the_server_changes_the_lifetime`, `a_server_that_disables_itself_is_left_alone_for_that_long`, `the_server_triggers_an_update`, `the_server_object_has_the_last_alert_and_other_servers_are_told`, `a_binding_that_the_device_cannot_work_with_is_refused`. These are not there, and optional: APN Link (10), Last Bootstrapped (12), Trigger (21) and Preferred Transport (22). |
 | Access Control | OBJ-003-C-O | OBJ-003-C-O | Yes | `an_owner_manages_the_rights_to_what_it_owns`, `a_bootstrap_server_writes_and_reads_access_rights`, `rights_that_cannot_be_are_refused`. With the feature `access-control`. It [differs](#where-we-differ-on-purpose) in when its last instance goes. |
-| Device | OBJ-004-C-M | OBJ-004-C-M | Partly | `the_device_object_has_what_it_is_given`. Current Time (`/3/0/13`), which is optional, can be read and not written. ExtDevInfo (`/3/0/22`) is not there. |
+| Device | OBJ-004-C-M | OBJ-004-C-M | Partly | `the_device_object_has_what_it_is_given`, `a_server_sets_the_clock_when_the_application_takes_the_time`. The application sets its clock when a server writes the Current Time (`/3/0/13`), or does not let it, which is 4.05. ExtDevInfo (`/3/0/22`), which is optional, is not there. |
 | Connectivity Monitoring | OBJ-005-C-O | OBJ-005-C-O | Yes | `a_server_sees_of_the_network_what_the_device_knows`, `leshan_reads_and_observes_the_network_of_our_client`. The application gives the values. |
 | Firmware Update | OBJ-006-C-O | OBJ-006-C-O | Yes | `a_package_is_stored_piece_by_piece_and_installed`, `leshan_pushes_a_package_of_several_hundred_kib_and_has_it_installed`, `leshan_gives_a_uri_and_our_client_says_how_it_went`. With the feature `firmware-update`. The application stores, checks and installs the package, and fetches it when it gets a URI. |
 | Location | OBJ-007-C-O | OBJ-007-C-O | Yes | `a_server_learns_of_the_location_when_the_device_knows_it`, `leshan_learns_where_our_client_is`. The application gives the values. |
@@ -282,9 +282,6 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Transport 5.1; 1.0.2, 7.1.1 | A client authenticates its server, and encrypts what it sends | Only on Tokio, with DTLS. On Embassy all is sent in the clear, also the keys that a bootstrap server gives |
 | Transport 5.7 | A client can verify that an operation is fresh, for which it should have the Echo option | It cannot. Someone on the path who holds back a Write can deliver it later, for as long as the DTLS session lasts and its window allows |
 | Core E.2 | The TLS-DTLS Alert Code (`/1/x/11`), when it is there, has the most recent alert that came from the server | It has the last that ended a session or a handshake. One that ends nothing, such as a warning, is not in it: `dimpl`, the DTLS library, does not say that it came. Nor is a forged one that comes before a handshake that succeeds |
-| 1.0.2, 5.3.1 | The binding mode at Register is that of `/1/x/7` | It is what the application gives. Nothing compares the two, or the one of the Device object (`/3/0/16`) |
-| Core E.2; 1.0.2, E.2 | A server can write the Binding (`/1/x/7`) | Only the value that it has. Any other gets 4.00 |
-| Core E.4; 1.0.2, E.4 | A server can write the Current Time (`/3/0/13`) | 4.05 |
 | Core 6.1.3.3; 1.0.2, 5.2.3.3 and 5.2.3.4 | A client purges the account of its bootstrap server after the time in `/0/x/12` | Our drivers tell the application the time, which has to call `purge_account` then. If it does not, the account stays |
 | Core 6.1.7.5 and 6.1.2; 1.0.2, 5.2.7.4 and 5.2.2 | A client writes what a Bootstrap-Write has | Only to an object that says it is `configurable`. Of ours those are Security, Server and Access Control. For any other, such as Device, it is 4.00 |
 | Core 6.1.7.6; 1.0.2, 5.2.7.5 | A Bootstrap-Delete of everything removes all instances of all objects, but for the account of the bootstrap server and the Device object. It can also be for any one object or instance | Only what is of a `configurable` object is removed, so the instances of all others stay, such as those of a sensor. A Delete of such an object or instance by itself gets 4.00 |

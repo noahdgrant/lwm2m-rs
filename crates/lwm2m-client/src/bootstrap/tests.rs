@@ -336,6 +336,13 @@ fn queries(request: &Packet) -> Vec<&str> {
         .collect()
 }
 
+/// The account that [`server`] writes.
+fn bootstrapped(short_server_id: u16) -> ServerInstance {
+    let mut account = ServerInstance::new(short_server_id, 600);
+    account.binding = Some("U".into());
+    account
+}
+
 #[test]
 fn a_device_from_the_factory_gets_a_server_to_register_with() {
     let mut setup = Setup::new();
@@ -385,7 +392,7 @@ fn a_device_from_the_factory_gets_a_server_to_register_with() {
     let account = SecurityAccount::server(101, URI, credentials);
     assert_eq!(setup.security.accounts[&1], account);
     assert!(setup.security.accounts[&0].is_bootstrap);
-    assert_eq!(setup.server.accounts[&1], ServerInstance::new(101, 600));
+    assert_eq!(setup.server.accounts[&1], bootstrapped(101));
     assert!(!setup.bootstrap.is_active());
 }
 
@@ -798,7 +805,7 @@ fn a_resource_is_written_where_it_is_and_where_it_is_not() {
     expected.disable_timeout = Some(9);
     assert_eq!(setup.server.accounts[&0], expected);
     assert_eq!(setup.security.accounts[&1].short_server_id, Some(7));
-    assert_eq!(setup.server.accounts[&2], ServerInstance::new(8, 600));
+    assert_eq!(setup.server.accounts[&2], bootstrapped(8));
     let Event::Finished { changes, .. } = setup.event() else {
         panic!("it is finished")
     };
@@ -838,8 +845,8 @@ fn several_instances_are_written_at_once_and_each_is_replaced() {
     let nodes = [security(1, 101), security(2, 102)].concat();
     assert_eq!(setup.write("/0", &nodes), ResponseType::Changed);
     assert_eq!(setup.finish(), ResponseType::Changed);
-    assert_eq!(setup.server.accounts[&0], ServerInstance::new(101, 600));
-    let mut second = ServerInstance::new(102, 600);
+    assert_eq!(setup.server.accounts[&0], bootstrapped(101));
+    let mut second = bootstrapped(102);
     second.registration_order = Some(u64::MAX);
     second.registration_delay = Some(1);
     second.block_on_failure = Some(true);

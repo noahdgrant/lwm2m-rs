@@ -157,9 +157,13 @@ impl Bindings {
         non_ip: false,
     };
 
-    /// The value of `b`. LwM2M 1.0 has Queue Mode in it (LwM2M 1.0, section 5.3.1.1), and
+    /// The value of `b`. It is an error when the version has none for these. LwM2M 1.0 has Queue Mode in it (LwM2M 1.0, section 5.3.1.1), and
     /// later versions do not (LwM2M Core 1.1, section 6.2.1.2).
-    fn write(self, version: ProtocolVersion, queue_mode: bool) -> Result<String, ParameterError> {
+    pub fn write(
+        self,
+        version: ProtocolVersion,
+        queue_mode: bool,
+    ) -> Result<String, ParameterError> {
         const INVALID: ParameterError = ParameterError::Invalid(BINDINGS);
         if self == Self::NONE {
             return Err(INVALID);
@@ -189,8 +193,9 @@ impl Bindings {
             .collect())
     }
 
-    /// The bindings in a value of `b`, and whether Queue Mode is in it.
-    fn read(text: &str, version: ProtocolVersion) -> Result<(Self, bool), ParameterError> {
+    /// The bindings in a value of `b`, or of the Binding of the Server object (`/1/x/7`), and
+    /// whether Queue Mode is in it, which only LwM2M 1.0 has there.
+    pub fn read(text: &str, version: ProtocolVersion) -> Result<(Self, bool), ParameterError> {
         const INVALID: ParameterError = ParameterError::Invalid(BINDINGS);
         let mut bindings = Self::NONE;
         let mut queue_mode = false;

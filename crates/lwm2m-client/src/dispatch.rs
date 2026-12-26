@@ -15,7 +15,7 @@ use lwm2m_core::{
     discover::{self, Link},
     links::{AlternatePath, ObjectId, ObjectLink, ObjectLinks, Version},
     path::Path,
-    registration::ProtocolVersion,
+    registration::{Bindings, ProtocolVersion},
 };
 
 #[cfg(feature = "firmware-update")]
@@ -29,6 +29,10 @@ use crate::{
 
 /// The objects no server gets to: Security and OSCORE.
 const HIDDEN_OBJECTS: [u16; 2] = [0, 21];
+
+/// The Server object, and its Binding.
+const SERVER: u16 = 1;
+pub(crate) const BINDING: u16 = 7;
 
 pub(crate) const DEVICE: u16 = 3;
 
@@ -248,6 +252,8 @@ enum Mode {
 pub(crate) struct Dispatcher {
     root: Option<AlternatePath>,
     version: ProtocolVersion,
+    /// What the application says that the device can be reached over.
+    supported: Bindings,
     /// By the path they were set at. None is empty.
     attributes: BTreeMap<Path, Attributes>,
     max_attribute_paths: usize,
@@ -260,17 +266,23 @@ impl Dispatcher {
     pub(crate) fn new(
         root: Option<AlternatePath>,
         version: ProtocolVersion,
+        supported: Bindings,
         max_attribute_paths: usize,
         max_values: usize,
     ) -> Self {
         Self {
             root,
             version,
+            supported,
             attributes: BTreeMap::new(),
             max_attribute_paths,
             max_values,
             revision: 0,
         }
+    }
+
+    pub(crate) fn set_supported(&mut self, supported: Bindings) {
+        self.supported = supported;
     }
 
     /// Another number each time an attribute changed.
@@ -856,8 +868,11 @@ impl Dispatcher {
             }
             writes.push((object, changes));
         }
-        for values in writes.iter().flat_map(|(_, changes)| changes.values()) {
-            check_object_links(values, objects)?;
+        for (object, changes) in &writes {
+            for (instance, values) in changes {
+                check_object_links(values, objects)?;
+                self.check_binding((*object, *instance), values, asking.server, objects)?;
+            }
         }
         // The values are read, and may be large.
         request.payload = Vec::new();
@@ -1177,6 +1192,7 @@ impl Dispatcher {
             target.merge(instance, &mut values, asking)?;
         }
         check_object_links(&values, objects)?;
+        self.check_binding((object, instance), &values, asking.server, objects)?;
         // The values are read, and may be large.
         request.payload = Vec::new();
 
@@ -1272,6 +1288,44 @@ impl Dispatcher {
         asking.conclude(done, |request| target.object.create(new, request))
     }
 
+    /// Refuses a Binding of the Server object that is not one the LwM2M version has, or that the
+    /// device cannot work with (LwM2M Core 1.1 and LwM2M 1.0.2, appendix E.2: the client has to use
+    /// what is there if it supports it).
+    ///
+    /// In LwM2M 1.0 the device is reached over all that it says (section 5.3.1.1). Later it is a list
+    /// that one is picked from (LwM2M Core 1.1, section 6.2.1.2). The one that is there may always be
+    /// written back.
+    fn check_binding(
+        &self,
+        (object, instance): (u16, u16),
+        values: &Values,
+        server: u16,
+        objects: &mut dyn Objects,
+    ) -> Result<(), Refusal> {
+        let Some(Contents::Single(Value::String(text))) = values.get(&BINDING) else {
+            return Ok(());
+        };
+        if object != SERVER {
+            return Ok(());
+        }
+        let is_usable = Bindings::read(text, self.version).is_ok_and(|(new, _)| {
+            let common = common(new, self.supported);
+            match self.version {
+                ProtocolVersion::V1_0 => common == Some(new),
+                _ => common.is_some(),
+            }
+        });
+        if is_usable {
+            return Ok(());
+        }
+        let target = Target::find(objects, SERVER, Some(instance), Need::Nothing)?;
+        let mut request = Request::new(server, None);
+        match target.object.read(instance, BINDING, &mut request) {
+            Ok(Contents::Single(Value::String(held))) if held == *text => Ok(()),
+            _ => Err(Code(ResponseType::BadRequest)),
+        }
+    }
+
     /// Reads the values in the request. They are not `numbered` when it leaves the choice of the
     /// instance, which `base` then is, to the client.
     fn decode(
@@ -1339,6 +1393,16 @@ impl From<DecodeFailure> for Refusal {
             DecodeFailure::Refused(refusal) => refusal,
         }
     }
+}
+
+/// The bindings that are in both, if there is one.
+pub(crate) fn common(one: Bindings, other: Bindings) -> Option<Bindings> {
+    let mut common = one;
+    common.udp &= other.udp;
+    common.tcp &= other.tcp;
+    common.sms &= other.sms;
+    common.non_ip &= other.non_ip;
+    (common.udp || common.tcp || common.sms || common.non_ip).then_some(common)
 }
 
 /// An object that a request is about.

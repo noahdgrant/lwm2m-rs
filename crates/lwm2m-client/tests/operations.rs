@@ -3,8 +3,8 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use lwm2m_client::{
-    Answer, CanWrite, Client, Config, Contents, Definition, Error, Event, Object, Objects, Request,
-    Resource, Ticket, Values,
+    Answer, CanWrite, Client, Config, Contents, Definition, Error, Event, Object, Objects,
+    RegistrationError, Request, Resource, Ticket, Values,
     objects::{
         ConnectivityMonitoring, ConnectivityStatistics, Device, Location, NetworkBearer, Position,
         Server,
@@ -17,7 +17,7 @@ use lwm2m_core::{
     links::Version,
     observe::{self, Action},
     path::Path,
-    registration::{ProtocolVersion, Register},
+    registration::{ProtocolVersion, Register, Update},
 };
 
 const NOW: Duration = Duration::from_secs(1000);
@@ -1956,6 +1956,150 @@ fn the_server_object_is_replaced_whole_or_not_at_all() {
     assert_eq!(text(&peer.get("/1/0/1")), "300");
 }
 
+/// A client that is not registered, with these parameters and this Binding in the Server object.
+fn bound(version: ProtocolVersion, queue_mode: bool, binding: Option<&str>) -> Peer<AllObjects> {
+    let mut objects = objects();
+    objects.0.accounts.get_mut(&0).unwrap().binding = binding.map(Into::into);
+    let mut parameters = Register::new("dev", 300);
+    parameters.version = version;
+    parameters.queue_mode = queue_mode;
+    let count = count as fn(&mut [u8]);
+    let client = Client::new(parameters, &mut objects, Config::default(), count).unwrap();
+    Peer {
+        client,
+        objects,
+        message_id: 0,
+    }
+}
+
+fn peer_of_1_0(queue_mode: bool) -> Peer<AllObjects> {
+    let mut parameters = Register::new("dev", 300);
+    parameters.version = ProtocolVersion::V1_0;
+    parameters.queue_mode = queue_mode;
+    Peer::with(objects(), parameters, Config::default())
+}
+
+#[test]
+fn a_client_registers_with_the_binding_of_the_server_object() {
+    use ProtocolVersion::{V1_0, V1_1};
+    for (version, queue_mode, stored, registered, held) in [
+        // What is not set is what the application gives.
+        (V1_0, false, None, "b=U", "U"),
+        (V1_0, true, None, "b=UQ", "UQ"),
+        (V1_0, false, Some("UQ"), "b=UQ", "UQ"),
+        (V1_0, true, Some("U"), "b=U", "U"),
+        // The device has no SMS.
+        (V1_0, false, Some("UQS"), "b=UQ", "UQS"),
+        // These are of no use, so what the application gives counts.
+        (V1_0, true, Some("S"), "b=UQ", "S"),
+        (V1_0, true, Some("QU"), "b=UQ", "QU"),
+        (V1_0, true, Some(""), "b=UQ", ""),
+        // This one says what the device has, and Queue Mode is not in it.
+        (V1_1, true, None, "b=U", "U"),
+        (V1_1, false, Some("TU"), "b=U", "TU"),
+    ] {
+        let case = format!("{version} {queue_mode} {stored:?}");
+        let mut peer = bound(version, queue_mode, stored);
+        peer.client.register(NOW);
+        let register = peer.sent().unwrap();
+        let query = options(&register, CoapOption::UriQuery);
+        assert!(query.contains(&registered.into()), "{case}: {query:?}");
+        let in_1_1 = version == V1_1 && queue_mode;
+        assert_eq!(query.contains(&"Q".into()), in_1_1, "{case}");
+        let binding = peer.objects.0.accounts[&0].binding.as_deref();
+        assert_eq!(binding, Some(held), "{case}");
+    }
+}
+
+#[test]
+fn a_server_of_1_0_turns_queue_mode_on_and_off() {
+    let mut peer = peer_of_1_0(false);
+    assert!(peer.client.may_sleep().is_none());
+    for (binding, sleeps) in [("UQ", true), ("U", false)] {
+        assert_eq!(peer.put("/1/0/7", TEXT, binding), "2.04");
+        let update = peer.sent().unwrap();
+        let expected = format!("b={binding}");
+        assert_eq!(options(&update, CoapOption::UriQuery), [expected]);
+        peer.accept(&update, ResponseType::Changed);
+        assert_eq!(peer.client.may_sleep().is_some(), sleeps, "{binding}");
+        assert_eq!(text(&peer.get("/1/0/7")), binding);
+        assert!(peer.sent().is_none());
+    }
+}
+
+#[test]
+fn a_binding_that_the_device_cannot_work_with_is_refused() {
+    let mut peer = peer_of_1_0(true);
+    for binding in ["S", "US", "UQS", "SQ", "T", "UT", "QU", "UU", "Q", "u", "x"] {
+        assert_eq!(peer.put("/1/0/7", TEXT, binding), "4.00", "{binding}");
+        let values = format!(r#"[{{"n":"/1/0/7","vs":"{binding}"}},{{"n":"/1/0/1","v":900}}]"#);
+        assert_eq!(peer.put("/1/0", JSON, &values), "4.00", "{binding}");
+    }
+    assert_eq!(text(&peer.get("/1/0/7")), "UQ");
+    assert!(peer.sent().is_none());
+
+    let mut peer = Peer::new(objects());
+    for binding in ["T", "S", "UQ", "UU", "x"] {
+        assert_eq!(peer.put("/1/0/7", TEXT, binding), "4.00", "{binding}");
+        let values = format!(r#"[{{"n":"/1/0/7","vs":"{binding}"}},{{"n":"/1/0/1","v":900}}]"#);
+        assert_eq!(peer.put("/1/0", JSON, &values), "4.00", "{binding}");
+        assert_eq!(peer.write_all(&values), "4.00", "{binding}");
+    }
+    assert_eq!(text(&peer.get("/1/0/7")), "U");
+    assert_eq!(text(&peer.get("/1/0/1")), "300");
+    assert!(peer.sent().is_none());
+}
+
+#[test]
+fn a_binding_that_is_there_can_be_written_back() {
+    let mut peer = bound(ProtocolVersion::V1_0, false, Some("US"));
+    peer.client.register(NOW);
+    let register = peer.sent().unwrap();
+    peer.accept(&register, ResponseType::Created);
+    peer.events();
+    assert_eq!(peer.put("/1/0/7", TEXT, "US"), "2.04");
+    assert_eq!(peer.put("/1/0/7", TEXT, "UQS"), "4.00");
+    assert!(peer.sent().is_none());
+}
+
+#[test]
+fn a_binding_of_1_1_is_a_list_that_does_not_change_the_registration() {
+    let mut peer = Peer::new(objects());
+    assert_eq!(peer.put("/1/0/7", TEXT, "UT"), "2.04");
+    assert_eq!(text(&peer.get("/1/0/7")), "UT");
+    let values = r#"[{"n":"/1/0/7","vs":"NU"},{"n":"/3/0/14","vs":"+01:00"}]"#;
+    assert_eq!(peer.write_all(values), "2.04");
+    assert_eq!(text(&peer.get("/1/0/7")), "NU");
+    assert!(peer.sent().is_none());
+}
+
+#[test]
+fn queue_mode_of_1_0_that_the_server_object_does_not_have_is_an_error() {
+    let queue_mode = |on| {
+        let mut change = Update::default();
+        change.queue_mode = Some(on);
+        change
+    };
+    let mut peer = peer_of_1_0(false);
+    let error = peer.client.change(&queue_mode(true), NOW);
+    assert_eq!(error, Err(RegistrationError::Binding));
+    assert!(peer.sent().is_none());
+    assert_eq!(peer.client.change(&queue_mode(false), NOW), Ok(()));
+
+    peer.objects.0.accounts.get_mut(&0).unwrap().binding = Some("UQ".into());
+    peer.client.objects_changed(&mut peer.objects, NOW);
+    let update = peer.sent().unwrap();
+    assert_eq!(options(&update, CoapOption::UriQuery), ["b=UQ"]);
+    peer.accept(&update, ResponseType::Changed);
+
+    // What a server has written does not stand in the way of another change.
+    let mut change = Update::default();
+    change.sms_number = Some("491234".into());
+    assert_eq!(peer.client.change(&change, NOW), Ok(()));
+    let update = peer.sent().unwrap();
+    assert_eq!(options(&update, CoapOption::UriQuery), ["sms=491234"]);
+}
+
 #[test]
 fn the_server_triggers_an_update() {
     let mut peer = Peer::new(objects());
@@ -2079,6 +2223,68 @@ fn the_device_object_has_what_it_is_given() {
     assert_eq!(peer.put("/3/0/15", TEXT, "Europe/Paris"), "2.04");
     assert_eq!(peer.objects.1.timezone.as_deref(), Some("Europe/Paris"));
     assert_eq!(peer.objects.1.utc_offset, None);
+}
+
+#[test]
+fn a_server_sets_the_clock_when_the_application_takes_the_time() {
+    use std::cell::Cell;
+    thread_local!(static CLOCK: Cell<i64> = const { Cell::new(1_700_000_000) });
+    let mut device = Device::default();
+    device.clock = Some(|| CLOCK.get());
+    device.set_clock = Some(|time| {
+        if time < 1_700_000_000 {
+            return Err(Error::BadRequest);
+        }
+        CLOCK.set(time);
+        Ok(())
+    });
+    let mut peer = Peer::new((Server::new(1, 300), device));
+    assert_eq!(peer.put("/3/0/13", TEXT, "1800000000"), "2.04");
+    assert_eq!(peer.events(), [Event::Written(path("/3/0/13"))]);
+    assert_eq!(text(&peer.get("/3/0/13")), "1800000000");
+    assert_eq!(peer.put("/3/0/13", TEXT, "-5"), "4.00");
+
+    // All of it or nothing.
+    let write = |time: i64, zone: &str| {
+        format!(r#"[{{"n":"/3/0/13","v":{time}}},{{"n":"/3/0/15","vs":"{zone}"}}]"#)
+    };
+    let too_long = "y".repeat(65);
+    for wrong in [write(5, "Europe/Paris"), write(1_900_000_000, &too_long)] {
+        assert_eq!(peer.post("/3/0", JSON, &wrong), "4.00", "{wrong}");
+        assert_eq!(peer.put("/3/0", JSON, &wrong), "4.00", "{wrong}");
+        let more = wrong.replace(']', r#",{"n":"/1/0/1","v":900}]"#);
+        assert_eq!(peer.write_all(&more), "4.00", "{more}");
+    }
+    assert_eq!(CLOCK.get(), 1_800_000_000);
+    assert_eq!(peer.objects.1.timezone, None);
+    assert_eq!(text(&peer.get("/1/0/1")), "300");
+
+    let right = write(1_900_000_000, "Europe/Paris");
+    assert_eq!(peer.put("/3/0", JSON, &right), "2.04");
+    assert_eq!(CLOCK.get(), 1_900_000_000);
+    assert_eq!(peer.objects.1.timezone.as_deref(), Some("Europe/Paris"));
+    let both = r#"[{"n":"/1/0/2","v":7},{"n":"/3/0/13","v":2000000000}]"#;
+    assert_eq!(peer.write_all(both), "2.04");
+    assert_eq!(CLOCK.get(), 2_000_000_000);
+    assert_eq!(text(&peer.get("/1/0/2")), "7");
+}
+
+#[test]
+fn a_server_cannot_set_a_clock_that_the_application_keeps_for_itself() {
+    let mut without_clock = Device::default();
+    without_clock.set_clock = Some(|_| panic!("there is no clock"));
+    let mut read_only = Device::default();
+    read_only.clock = Some(|| 1_800_000_000);
+    for device in [Device::default(), without_clock, read_only] {
+        let mut peer = Peer::new((Server::new(1, 300), device));
+        assert_eq!(peer.put("/3/0/13", TEXT, "1900000000"), "4.05");
+        let both = r#"[{"n":"/3/0/13","v":1900000000},{"n":"/3/0/14","vs":"+01:00"}]"#;
+        assert_eq!(peer.post("/3/0", JSON, both), "4.05");
+        let more = r#"[{"n":"/3/0/13","v":1900000000},{"n":"/1/0/1","v":900}]"#;
+        assert_eq!(peer.write_all(more), "4.05");
+        assert_eq!(peer.objects.1.utc_offset, None);
+        assert!(peer.sent().is_none());
+    }
 }
 
 #[test]
