@@ -95,6 +95,9 @@ pub enum ObservationEnd {
     /// The device registered again, but the observation could not be started again. This says why,
     /// such as [`RequestError::TimedOut`]. When the device refuses, it is
     /// [`Refused`](Self::Refused).
+    ///
+    /// The registration stands, so no [`Event::Registered`](crate::Event::Registered) follows:
+    /// observe again if it is still wanted.
     NotRestarted(RequestError),
     /// The device sent an error in place of a value, such as 4.04 when what was observed is gone.
     #[non_exhaustive]
@@ -132,7 +135,6 @@ impl ObservationEnd {
     pub(crate) fn not_restarted(error: RequestError) -> Self {
         match error {
             RequestError::NotRegistered => Self::NotRegistered,
-            RequestError::Refused { code, diagnostic } => Self::Refused { code, diagnostic },
             error => Self::NotRestarted(error),
         }
     }

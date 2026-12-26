@@ -839,6 +839,11 @@ impl World {
                     assert!(observed.begun);
                     if let ObservationEnd::NotRestarted(error) = reason {
                         assert!(observed.deadline.is_some());
+                        // It goes on wherever the device is.
+                        assert!(
+                            !matches!(error, RequestError::Moved | RequestError::AddressTaken),
+                            "{error}"
+                        );
                         if error == RequestError::TimedOut {
                             timed_out.insert(observed.device);
                         }
@@ -862,7 +867,7 @@ impl World {
             let known = known.expect("an observation outlived its registration");
             if let Some(deadline) = observed.deadline {
                 let is_at = self.at(known.address).map(|at| at.id) == Some(known.id);
-                assert!(is_at || known.sleeps());
+                assert!(is_at || known.sleeps() || observed.begun);
                 assert!(deadline > self.now);
             }
         }

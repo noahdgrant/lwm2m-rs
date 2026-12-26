@@ -323,7 +323,9 @@ impl<A: Clone + Ord> Server<A> {
     /// comes after them. They end when the registration does in another way, such as when it
     /// expires. To have a device observed whenever it is there, observe at each
     /// [`Event::Registered`]: when the observation goes on, that is
-    /// [`RequestError::AlreadyObserved`]. [Observations](lwm2m_server::Server#observations) says more, also
+    /// [`RequestError::AlreadyObserved`]. Do so after
+    /// [`ObservationEnd::NotRestarted`](lwm2m_server::ObservationEnd::NotRestarted) too: the device
+    /// registered but did not answer, and no such event follows. [Observations](lwm2m_server::Server#observations) says more, also
     /// when it ends and how to turn this off, and that attributes are not written again.
     ///
     /// Dropping the future or the [`Notifications`] ends the observation, and the device is told.

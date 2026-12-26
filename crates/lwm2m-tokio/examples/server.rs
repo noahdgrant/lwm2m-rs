@@ -9,7 +9,7 @@ mod hex;
 use std::{error::Error, fmt::Display};
 
 use lwm2m_core::{data::Node, path::Path};
-use lwm2m_server::{Config, Event, RegistrationId, RequestError};
+use lwm2m_server::{Config, Event, ObservationEnd, RegistrationId, RequestError};
 use lwm2m_tokio::{
     DtlsServer, Notification, PreSharedKey, Server, ServerError, ServerTransport, UdpServer,
 };
@@ -33,24 +33,32 @@ where
     };
     let (name, address) = (&device.endpoint, device.address);
     println!("{name} registered from {address} with {}", device.objects);
-    let (first, mut notifications) = match server.observe(id, DEVICE).await {
-        Ok(observed) => observed,
-        // It goes on from the registration before.
-        Err(ServerError::Request(RequestError::AlreadyObserved(_))) => return Ok(()),
-        Err(error) => {
-            println!("{name} {DEVICE}: {error}");
+    loop {
+        // By name, as the device may have registered again since.
+        let (first, mut notifications) = match server.observe(name, DEVICE).await {
+            Ok(observed) => observed,
+            // It goes on from the registration before.
+            Err(ServerError::Request(RequestError::AlreadyObserved(_))) => return Ok(()),
+            Err(error) => {
+                println!("{name} {DEVICE}: {error}");
+                return Ok(());
+            }
+        };
+        print(name, first);
+        let end = loop {
+            match notifications.next().await {
+                Some(Notification::Values(nodes)) => print(name, nodes),
+                Some(Notification::Ended(reason)) => break reason,
+                Some(other) => println!("{name} {DEVICE}: {other:?}"),
+                None => return Ok(()),
+            }
+        };
+        println!("{name} {DEVICE}: {end}");
+        // The device registered, so no event says when to observe it again.
+        if !matches!(end, ObservationEnd::NotRestarted(_)) {
             return Ok(());
         }
-    };
-    print(name, first);
-    while let Some(notification) = notifications.next().await {
-        match notification {
-            Notification::Values(nodes) => print(name, nodes),
-            Notification::Ended(reason) => println!("{name} {DEVICE}: {reason}"),
-            other => println!("{name} {DEVICE}: {other:?}"),
-        }
     }
-    Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]

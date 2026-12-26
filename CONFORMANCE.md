@@ -217,7 +217,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
-| Observe | IR-001-S-M | IR-001-S-M | Yes | `a_device_is_observed_until_the_application_stops`, `we_observe_leshans_client`, and when a client registers again `an_observation_goes_on_with_the_next_registration_and_takes_nothing_of_the_last`, `an_observation_goes_on_when_leshans_client_starts_again` |
+| Observe | IR-001-S-M | IR-001-S-M | Yes | `a_device_is_observed_until_the_application_stops`, `we_observe_leshans_client`, and when a client registers again `an_observation_goes_on_with_the_next_registration_and_takes_nothing_of_the_last`, `an_observation_goes_on_when_leshans_client_starts_again`. When a registration has expired, its observations have ended, as Core 6.2 has it, and the application has to observe the device again when it is back. |
 | Notify | IR-002-S-M | IR-002-S-M | Yes | `values_have_the_times_the_device_gives`, `notifications_come_once_and_in_order`, `we_observe_leshans_client` |
 | Cancel Observation | IR-003-S-M | IR-003-S-M | Yes | `a_device_is_observed_until_the_application_stops`, `an_observation_is_cancelled_with_its_token`, `we_observe_leshans_client` |
 | Observe-Composite, and its cancel | – | IR-004-S-O, IR-005-S-O | No |  |

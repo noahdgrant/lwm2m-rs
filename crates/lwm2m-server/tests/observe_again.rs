@@ -394,7 +394,7 @@ fn a_device_that_leaves_expires_or_is_removed_is_not_observed_again() {
         |server, _, id| {
             server.remove(id, START);
         },
-        // It counts as a De-register (LwM2M Core 1.1, section 6.2.2).
+        // It counts as a De-register (LwM2M Core 1.1, section 6.2).
         |server, _, id| {
             // Of a lifetime so short that the device is still asked.
             let end = server.by_id(id).unwrap().expires_at.unwrap();
@@ -549,4 +549,158 @@ fn a_device_in_queue_mode_is_asked_when_it_registers_and_the_rest_when_it_wakes(
     let request = device.asked(&mut server, morning);
     assert_eq!(uri(&request), "3/0/1");
     assert_eq!(observe::action(&request), Some(Action::Register));
+}
+
+/// A device whose answer comes late sleeps when it does.
+#[test]
+fn a_late_answer_does_not_limit_what_waits_for_a_device_that_sleeps() {
+    let mut config = Config::default();
+    config.awake_time = seconds(5);
+    let (mut server, mut device, id, ..) = observed_with(config);
+    let paths = [1, 2].map(|resource| Path::Resource(3, 0, resource));
+    observe_more(&mut server, &mut device, &id, &paths);
+    let query = "ep=dev&lt=60000&lwm2m=1.1&Q";
+    send_register(&mut device, query, OBJECTS);
+    let request = device.asked(&mut server, START);
+    let id = server.by_endpoint("dev").unwrap().id;
+    server.handle_timeout(START + seconds(5));
+    let late = START + seconds(7);
+    let next = answer(&mut server, &mut device, &request, level(1, 80), late);
+    assert!(next.is_empty());
+    assert!(server.by_id(&id).unwrap().is_asleep());
+    server.handle_timeout(START + seconds(1000));
+    assert!(!events(&mut server).iter().any(is_end));
+
+    let morning = START + seconds(30_000);
+    device.send(RequestType::Post, &format!("/rd/{id}"), "");
+    let request = device.asked(&mut server, morning);
+    assert_eq!(uri(&request), "3/0/1");
+}
+
+#[test]
+fn a_restart_has_the_time_that_the_application_gives() {
+    let (mut server, mut device, id, ..) = observed();
+    let what = Observe::new(Path::Resource(3, 0, 1)).with_timeout(seconds(10));
+    let limited = server.observe(&id, &what, START).unwrap();
+    let request = device.asked(&mut server, START);
+    let mut first = content(0, "x");
+    observe::set_sequence(&mut first, 1);
+    device.respond(&mut server, &request, first, START);
+
+    // The time of the first answer was over long ago, so this one is new.
+    let later = START + seconds(100);
+    send_register(&mut device, NAME, OBJECTS);
+    device.exchange(&mut server, later);
+    events(&mut server);
+    server.handle_timeout(later + seconds(9));
+    assert_eq!(events(&mut server), []);
+    server.handle_timeout(later + seconds(10));
+    let timed_out = ObservationEnd::NotRestarted(RequestError::TimedOut);
+    assert_eq!(ended(&events(&mut server)), [(limited, timed_out)]);
+}
+
+#[test]
+fn a_restart_follows_the_device_to_its_new_address_and_has_no_more_time_there() {
+    for answers in [true, false] {
+        let (mut server, mut device, _, observation, _) = observed();
+        send_register(&mut device, NAME, OBJECTS);
+        let before = device.asked(&mut server, START);
+        let id = server.by_endpoint("dev").unwrap().id;
+        events(&mut server);
+
+        let later = START + seconds(60);
+        let mut moved = Device::new(2);
+        moved.send(RequestType::Post, &format!("/rd/{id}"), "");
+        let request = moved.asked(&mut server, later);
+        assert_eq!(uri(&request), "3/0/9");
+        assert_ne!(request.get_token(), before.get_token());
+        assert_eq!(events(&mut server), [Event::Updated(id)]);
+        if answers {
+            moved.respond(&mut server, &request, level(1, 70), later);
+            assert_eq!(notified(&events(&mut server)), (observation, 70));
+        } else {
+            server.handle_timeout(START + seconds(119));
+            assert_eq!(events(&mut server), []);
+            server.handle_timeout(START + seconds(120));
+            let timed_out = ObservationEnd::NotRestarted(RequestError::TimedOut);
+            assert_eq!(ended(&events(&mut server)), [(observation, timed_out)]);
+        }
+    }
+}
+
+#[test]
+fn a_restart_waits_while_another_client_has_the_address() {
+    let (mut server, mut device, _, observation, _) = observed();
+    send_register(&mut device, NAME, OBJECTS);
+    device.asked(&mut server, START);
+    let id = server.by_endpoint("dev").unwrap().id;
+    let mut other = Device::new(1);
+    other.transfers = lwm2m_core::blockwise::Transfers::new(Default::default(), 0x7000_0000);
+    send_register(&mut other, "ep=other&lt=600&lwm2m=1.1", OBJECTS);
+    let received = other.exchange(&mut server, START);
+    assert!(matches!(received[..], [Received::Response(_)]));
+    assert!(!events(&mut server).iter().any(is_end));
+
+    let mut moved = Device::new(2);
+    moved.send(RequestType::Post, &format!("/rd/{id}"), "");
+    let request = moved.asked(&mut server, START);
+    events(&mut server);
+    moved.respond(&mut server, &request, level(1, 70), START);
+    assert_eq!(notified(&events(&mut server)), (observation, 70));
+}
+
+#[test]
+fn one_with_no_values_yet_is_asked_for_whatever_is_listed() {
+    let (mut server, mut device, id, ..) = observed();
+    let object = server.observe(&id, &Path::Object(5).into(), START).unwrap();
+    device.asked(&mut server, START);
+    events(&mut server);
+    send_register(&mut device, NAME, "</3/0>");
+    let request = device.asked(&mut server, START);
+    assert_eq!(uri(&request), "5");
+    let missing = response(ResponseType::NotFound);
+    device.respond(&mut server, &request, missing, START);
+    let happened = events(&mut server);
+    let [Event::Registered { .. }, Event::Observed { id, result, .. }] = &happened[..] else {
+        panic!("{happened:?}");
+    };
+    assert_eq!((*id, result.is_err()), (object, true));
+}
+
+#[test]
+fn any_answer_gives_the_restarts_more_time_but_not_the_requests() {
+    let (mut server, mut device, id, ..) = observed();
+    observe_more(&mut server, &mut device, &id, &[Path::Resource(3, 0, 1)]);
+    send_register(&mut device, NAME, OBJECTS);
+    let mut request = device.asked(&mut server, START);
+    let id = server.by_endpoint("dev").unwrap().id;
+    let read = Request::read(BATTERY);
+    let reads = [(); 3].map(|()| server.send(&id, &read, START).unwrap());
+    events(&mut server);
+
+    // The last of what the application asks is sent at 119 seconds, and has one left.
+    for (time, sequence) in [(40, Some(1)), (80, None), (119, None)] {
+        let now = START + seconds(time);
+        server.handle_timeout(now);
+        let level = sequence.map_or(content(0, "80"), |sequence| level(sequence, 80));
+        let mut next = answer(&mut server, &mut device, &request, level, now);
+        request = next.pop().unwrap();
+        assert_eq!(observe::action(&request), None);
+    }
+    events(&mut server);
+    let end = START + seconds(120);
+    server.handle_timeout(end);
+    let happened = events(&mut server);
+    let [Event::Answered { id, result, .. }] = &happened[..] else {
+        panic!("{happened:?}");
+    };
+    assert_eq!((*id, result), (reads[2], &Err(RequestError::TimedOut)));
+
+    let request = device.asked(&mut server, end);
+    assert_eq!(uri(&request), "3/0/1");
+    let later = START + seconds(165);
+    server.handle_timeout(later);
+    assert_eq!(events(&mut server), []);
+    device.respond(&mut server, &request, level(1, 1), later);
+    assert!(matches!(events(&mut server)[..], [Event::Notified { .. }]));
 }

@@ -374,18 +374,24 @@ struct Move<A> {
 /// registration does not count, and is rejected.
 ///
 /// - The requests go out one after the other, like any others, but let those of the application go
-///   first, and do not count to [`Config::max_requests`]. Each has [`Config::request_timeout`] from
-///   the answer to the one before it, or the time that [`Observe::with_timeout`] gives, from the
-///   Register.
+///   first, and do not count to [`Config::max_requests`]. They have [`Config::request_timeout`]
+///   from the last answer of the device to any request, or the time that
+///   [`Observe::with_timeout`] gives, from the Register.
+/// - When the address of the device changes before it has answered, it is asked at the new one in
+///   the time that is left. When another client gets the address, the same happens once the device
+///   is heard again.
 /// - An observation ends with [`ObservationEnd::NotListed`] when the device listed what it is of
 ///   and does not any more, with [`ObservationEnd::Refused`] when the device refuses, and with
-///   [`ObservationEnd::NotRestarted`] when there is no answer.
+///   [`ObservationEnd::NotRestarted`] when there is no answer. One that had no values yet is asked
+///   for whatever the device lists, and fails with an [`Event::Observed`].
 /// - All end with [`ObservationEnd::NotRegistered`] when the registration ends in another way: the
 ///   device sends a De-register, the lifetime is over, which counts as one (LwM2M Core 1.1, section
-///   6.2.2), or the application calls [`remove`](Self::remove). So they do when the client that
-///   registers under the name does not own the registration before ([`Access::owns`]). When the
-///   device is back after that, the application has to observe it again. It can do so at each
-///   [`Event::Registered`], as what goes on is [`RequestError::AlreadyObserved`].
+///   6.2), or the application calls [`remove`](Self::remove). So they do when the client that
+///   registers under the name does not own the registration before ([`Access::owns`]).
+/// - So to have a device observed whenever it is there, observe at each [`Event::Registered`], where
+///   [`RequestError::AlreadyObserved`] says that it goes on. Do so after
+///   [`ObservationEnd::NotRestarted`] too: the registration stands, and no such event follows. If
+///   that fails as well, try when the device is heard again, such as at an [`Event::Updated`].
 /// - Attributes are not written again. A device that has forgotten them notifies as it does without
 ///   any, until the application writes them once more, such as at each [`Event::Registered`].
 ///
@@ -1047,15 +1053,21 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let Some(id) = id else {
             return;
         };
+        if let Some(pending) = self.requests.get(id)
+            && let Some(registration) = self.registry.get(&pending.device)
+        {
+            // While it sleeps they wait with no limit.
+            if !registration.is_asleep() {
+                let expires = now.saturating_add(self.config.request_timeout);
+                self.requests.extend_restarts(&registration.id, expires);
+            }
+        }
         if let Some(pending) = self.requests.get_mut(id)
             && let Some(registration) = self.registry.get(&pending.device)
         {
             let observes = pending.observes;
             if pending.again {
-                let device = pending.device;
                 self.requests.remove(id);
-                let expires = now.saturating_add(self.config.request_timeout);
-                self.requests.extend_restarts(&device, expires);
                 self.take_values(ObservationId(id), response);
                 return;
             }
@@ -1162,16 +1174,27 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         Some(address)
     }
 
-    /// Ends the requests to a device, or only those that were sent.
-    fn finish_all(&mut self, device: &RegistrationId, only_sent: bool, error: &RequestError) {
-        let ids: Vec<_> = self
-            .requests
-            .of(device)
-            .filter(|(_, pending)| !only_sent || matches!(pending.stage, Stage::Sent { .. }))
-            .map(|(id, _)| id)
+    /// Ends the requests to a device whose address is not its own any more, or only those that were
+    /// sent. Those that start an observation again go on in the time they have left, and are sent
+    /// once more when the device has an address.
+    fn interrupt(&mut self, device: &RegistrationId, only_sent: bool, error: &RequestError) {
+        let was_sent = |pending: &Pending| matches!(pending.stage, Stage::Sent { .. });
+        let asleep = (self.registry.get(device)).is_some_and(Registration::is_asleep);
+        let requests = self.requests.of(device).filter(|(_, pending)| {
+            let only_sent = only_sent || pending.again;
+            !only_sent || was_sent(pending)
+        });
+        let requests: Vec<_> = requests
+            .map(|(id, pending)| (id, pending.again, pending.expires, pending.limited))
             .collect();
-        for id in ids {
-            self.finish(id, Err(error.clone()));
+        for (id, again, expires, limited) in requests {
+            if again {
+                // While it sleeps they wait with no limit.
+                let expires = expires.filter(|_| limited || !asleep);
+                self.ask_again(ObservationId(id), *device, expires, limited);
+            } else {
+                self.finish(id, Err(error.clone()));
+            }
         }
     }
 
@@ -1292,7 +1315,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         if registration.address != *from {
             let previous = registration.address.clone();
             // Those that wait are sent to the new address.
-            self.finish_all(&id, true, &RequestError::Moved);
+            self.interrupt(&id, true, &RequestError::Moved);
             self.detach(&previous, &id, true, now);
             let moved = Move {
                 from: previous,
@@ -1470,7 +1493,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     /// Ends a registration. `left` is whether its client has said that it is not at its address any
     /// more, or registers again.
     fn end(&mut self, id: &RegistrationId, left: bool, now: Duration) -> Option<Registration<A>> {
-        self.finish_all(id, false, &RequestError::NotRegistered);
+        let requests: Vec<_> = self.requests.of(id).map(|(id, _)| id).collect();
+        for request in requests {
+            self.finish(request, Err(RequestError::NotRegistered));
+        }
         self.moves.remove(id);
         self.stopped.remove(id);
         for observation in self.observations.of(id) {
@@ -1515,53 +1541,68 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         }
         let ids = self.observations.of(&last.id).into_iter();
         let observations: Vec<_> = ids
-            .map(|id| {
-                let path = self.observations.get(id).map(|known| known.what.path());
+            .filter_map(|id| {
+                let observation = self.observations.get(id)?;
+                let path = observation.what.path();
                 let is_gone =
-                    path.is_some_and(|path| lists(&last.objects, path) && !lists(objects, path));
-                (id, is_gone)
+                    observation.begun && lists(&last.objects, path) && !lists(objects, path);
+                // Those with no time of their own get it with the others that wait.
+                let expires = match observation.begun {
+                    true => (observation.what.timeout()).map(|limit| now.saturating_add(limit)),
+                    false => observation.first_until,
+                };
+                Some((id, is_gone, expires))
             })
             .collect();
-        for (id, is_gone) in observations {
-            self.withdraw(id);
-            let Some(mut observation) = self.observations.remove(id) else {
-                continue;
-            };
-            let mut token = [0; TOKEN_LENGTH];
-            self.random.fill(&mut token);
-            if is_gone && observation.begun {
+        for (id, is_gone, expires) in observations {
+            if is_gone {
+                self.withdraw(id);
+                self.observations.remove(id);
                 let reason = ObservationEnd::NotListed;
                 self.events
                     .push_back(Event::ObservationEnded { id, reason });
-                continue;
+            } else {
+                self.ask_again(id, to, expires, expires.is_some());
             }
-            if self.observations.by_token(&token).is_some() {
-                // The source of randomness is broken.
-                let error = RequestError::NotSent(SendError::TokenInUse);
-                self.events
-                    .push_back(not_observed(id, observation.begun, error));
-                continue;
-            }
-            let expires = match observation.begun {
-                true => (observation.what.timeout()).map(|limit| now.saturating_add(limit)),
-                false => observation.first_until,
-            };
-            let pending = Pending {
-                device: to,
-                // Those with no time of their own get it with the others that wait.
-                expires,
-                limited: expires.is_some(),
-                token: token.to_vec(),
-                expected: observation.expected,
-                observes: true,
-                again: observation.begun,
-                stage: Stage::Waiting(observation.what.as_read()),
-            };
-            self.requests.add_as(id.0, pending);
-            observation.device = to;
-            observation.token = token.to_vec();
-            self.observations.add(id, observation);
         }
+    }
+
+    /// Asks for an observation with a new request, in place of any there was, once the device can be
+    /// sent one.
+    fn ask_again(
+        &mut self,
+        id: ObservationId,
+        device: RegistrationId,
+        expires: Option<Duration>,
+        limited: bool,
+    ) {
+        self.withdraw(id);
+        let Some(mut observation) = self.observations.remove(id) else {
+            return;
+        };
+        let mut token = [0; TOKEN_LENGTH];
+        self.random.fill(&mut token);
+        if self.observations.by_token(&token).is_some() {
+            // The source of randomness is broken.
+            let error = RequestError::NotSent(SendError::TokenInUse);
+            self.events
+                .push_back(not_observed(id, observation.begun, error));
+            return;
+        }
+        let pending = Pending {
+            device,
+            expires,
+            limited,
+            token: token.to_vec(),
+            expected: observation.expected,
+            observes: true,
+            again: observation.begun,
+            stage: Stage::Waiting(observation.what.as_read()),
+        };
+        self.requests.add_as(id.0, pending);
+        observation.device = device;
+        observation.token = token.to_vec();
+        self.observations.add(id, observation);
     }
 
     /// Expects the notifications of a device from its new address, which may be the same. The rest
@@ -1614,7 +1655,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let error = RequestError::AddressTaken;
         // What waits for one that sleeps is sent to where it is when it wakes.
         let asleep = (self.registry.get(device)).is_some_and(Registration::is_asleep);
-        self.finish_all(device, asleep, &error);
+        self.interrupt(device, asleep, &error);
         self.move_observations(device, address, address, &error);
         if let Some(peer) = self.peers.get_mut(address) {
             peer.transfers.forget_cancels();
