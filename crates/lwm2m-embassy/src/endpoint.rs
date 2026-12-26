@@ -171,7 +171,8 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
                     continue;
                 }
             }
-            self.waiting.push(event);
+            let gives_way = matches!(&event, Event::Server { event, .. } if event.is_of_message());
+            self.waiting.push(event, gives_way);
         }
         self.waiting.end_turn();
     }
@@ -659,12 +660,12 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
         let state = &mut *state;
         let (endpoint, objects) = (&mut state.endpoint, &mut state.objects);
         match state.finished.take() {
-            Some(event @ Event::AccountPurged { .. }) => state.waiting.push(event),
+            Some(event @ Event::AccountPurged { .. }) => state.waiting.push(event, false),
             Some(event) if is_stored => {
                 if let Event::Bootstrap(BootstrapSaid::Finished { changes, .. }) = &event
                     && endpoint.stored(changes, objects, now()).is_ok()
                 {
-                    state.waiting.push(event);
+                    state.waiting.push(event, false);
                 }
             }
             _ => endpoint.not_stored(objects, now()),
@@ -792,8 +793,9 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
     /// The [end of a bootstrap](BootstrapSaid::Finished) comes once its changes are stored, and the
     /// objects have them.
     ///
-    /// 16 events wait for this. After that each new one takes the place of the oldest. Any number
-    /// of tasks may wait, and one of them gets each event.
+    /// 16 events wait for this. When there are more, those about a message of a server give way
+    /// first: see [`Client::next_event`](crate::Client::next_event), which says what can be missing.
+    /// Any number of tasks may wait, and one of them gets each event.
     pub async fn next_event(&self) -> Event {
         poll_fn(|cx| self.state().waiting.poll_event(cx)).await
     }
