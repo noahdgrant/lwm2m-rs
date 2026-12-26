@@ -24,9 +24,15 @@ pub trait Access<A> {
     /// each Update and De-register. When it is not, the answer is 4.04, as if there were no
     /// such registration.
     ///
-    /// It is also called for a Register under the name of a registration in
-    /// [Queue Mode](crate::Server#queue-mode) that has requests. When it is not from the same
-    /// client, that one is not sent those that wait: they end.
+    /// It is also called for a Register under the name of `registration`, which this ends. When it is
+    /// not from the same client, that one is not sent the requests that wait for a device in
+    /// [Queue Mode](crate::Server#queue-mode): they end. The client before it may still be at its
+    /// address then, so others that registered from there are not sent requests until they are
+    /// heard again.
+    ///
+    /// [`register`](Self::register) has allowed that Register before this is called. So an `Access`
+    /// that notes there who has a name now has to answer for the client that made `registration`,
+    /// and not from that note.
     ///
     /// The address may have changed since, such as behind a NAT, so compare identities and not
     /// addresses.

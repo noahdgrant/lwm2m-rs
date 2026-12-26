@@ -345,10 +345,11 @@ struct Move<A> {
 /// same address, a request to it could reach any of them. So only the last that sent a Register or
 /// an Update is sent requests, and those to the others end with [`RequestError::AddressTaken`].
 /// When it sends an Update or registers from elsewhere, the one before it is sent requests again.
-/// When its registration ends by [`remove`](Self::remove) or because it expires, it may still be
-/// there. So may one that sent a De-register, or an Update of a registration that has ended, until
-/// it has the answer. Then the others are sent none until they send an Update or register again.
-/// One with a lifetime of 0 may never do so.
+/// When its registration ends by [`remove`](Self::remove), because it expires, or because another
+/// client registers under its name ([`Access::owns`]), it may still be there. So may one that sent
+/// a De-register, or an Update of a registration that has ended, until it has the answer. Then the
+/// others are sent none until they send an Update or register again. One with a lifetime of 0 may
+/// never do so.
 ///
 /// # Observations
 ///
@@ -1168,15 +1169,15 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             return Err(ResponseType::InternalServerError.into());
         }
 
-        if let Some(existing) = existing
-            && let Some(registration) = self.registry.get(&existing)
-            && registration.parameters.queue_mode
-            && self.requests.count(&existing) > 0
-            && self.access.owns(from, registration)
-        {
-            self.requests.hand_over(&existing, id);
-        }
-        let replaced = existing.and_then(|existing| self.end(&existing, true, now));
+        let replaced = existing.and_then(|existing| {
+            let registration = self.registry.get(&existing)?;
+            let is_same = self.access.owns(from, registration);
+            if is_same && registration.parameters.queue_mode {
+                self.requests.hand_over(&existing, id);
+            }
+            // Another client does not say where the one before it is.
+            self.end(&existing, is_same, now)
+        });
         self.registry.insert(Registration {
             id,
             endpoint,
@@ -2366,6 +2367,46 @@ mod tests {
             code(&mut server, HOME, &update(&first, "", ""), START),
             "2.04"
         );
+    }
+
+    /// Lets any client have any name. The host says who it is.
+    struct AnyName;
+
+    impl Access<Address> for AnyName {
+        fn register(&mut self, _: &Address, register: &Register) -> Result<String, Refusal> {
+            register.endpoint.clone().ok_or(Refusal::UnknownEndpoint)
+        }
+
+        fn owns(&mut self, from: &Address, registration: &Registration<Address>) -> bool {
+            from.0 == registration.address.0
+        }
+    }
+
+    #[test]
+    fn a_client_whose_name_another_takes_may_still_be_at_its_address() {
+        // The same client at another port, and another client.
+        for (from, is_same) in [((HOME.0, 99), true), (AWAY, false)] {
+            let config = Config::default();
+            let mut server = Server::with_access(config, count as fn(&mut [u8]), AnyName);
+            let first = register(&mut server, HOME, "first", 60);
+            let second = register(&mut server, HOME, "second", 60);
+            let third = register(&mut server, from, "second", 60);
+            assert!(server.by_id(&second).is_none());
+            assert_eq!(server.by_address(&from).unwrap().id, third);
+
+            let at_home = server.by_address(&HOME).map(|registration| registration.id);
+            assert_eq!(at_home, is_same.then_some(first));
+            let read = Request::read(Path::Resource(3, 0, 9));
+            let asked = server.send(&first, &read, START);
+            assert_eq!(asked.is_ok(), is_same, "{asked:?}");
+            assert_eq!(sent(&mut server, START).len(), usize::from(is_same));
+            // Its client says that it is there.
+            assert_eq!(
+                code(&mut server, HOME, &update(&first, "", ""), START),
+                "2.04"
+            );
+            assert_eq!(server.by_address(&HOME).unwrap().id, first);
+        }
     }
 
     #[test]
