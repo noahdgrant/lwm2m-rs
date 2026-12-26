@@ -191,6 +191,10 @@ fn a_server_with_the_public_key_of_another_is_refused() {
     damage_signature(&mut flight, SERVER_KEY_EXCHANGE);
     device.receive(&flight, now);
     assert!(!device.connected);
+    // The server is told why, in an alert that is fatal.
+    let sent = device.take_sent().concat();
+    let sent: Vec<_> = records(&sent).map(|record| record.fragment).collect();
+    assert_eq!(sent, [[2, DECRYPT_ERROR]]);
     let error = io_error(device.failed.take().unwrap());
     assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
 }

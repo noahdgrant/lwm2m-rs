@@ -58,8 +58,7 @@ pub struct RawKeyPair {
 impl RawKeyPair {
     /// `private_key` is in DER. That is a OneAsymmetricKey (PKCS #8, RFC 5958), as LwM2M asks for
     /// and `openssl pkcs8 -topk8 -nocrypt -outform DER` writes, or an ECPrivateKey (RFC 5915),
-    /// which is what the example in LwM2M Core 1.1, table F.-4 has. The first is better: a copy of an
-    /// ECPrivateKey may stay in memory each time that it is used.
+    /// which is what the example in LwM2M Core 1.1, table F.-4 has.
     ///
     /// It is [`DtlsError::PrivateKey`] when it is neither, and [`DtlsError::KeyPair`] when it is
     /// the private key of another public key.

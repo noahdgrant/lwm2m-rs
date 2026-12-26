@@ -61,7 +61,7 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
 | | Flash | RAM that is set aside |
 |---|---|---|
 | With the client | 366 KiB | 78 KiB |
-| With the client and DTLS (`--features dtls`) | 459 KiB | 103 KiB |
+| With the client and DTLS (`--features dtls`) | 458 KiB | 103 KiB |
 | Only the network (`--no-default-features`) | 27 KiB | 14 KiB |
 
 Of the RAM, 56 KiB is the heap, and 80 KiB with DTLS, as a handshake can take 15 KiB of it when someone forges datagrams. The README of the [STM32 example](../stm32-nucleo#with-dtls) says what DTLS takes of the heap and the stack, in an emulator. The rest of the chip's 128 KiB is for the stack.
