@@ -457,7 +457,7 @@ fn a_device_that_registers_all_the_time_gets_little_and_makes_nothing_grow() {
     assert!(sent <= 10, "{sent}");
 }
 
-/// Goes by the address, as if that were an identity.
+/// Goes by the last digit of the address, as if that were an identity.
 struct Known;
 
 impl Access<Address> for Known {
@@ -466,7 +466,7 @@ impl Access<Address> for Known {
     }
 
     fn owns(&mut self, from: &Address, registration: &Registration<Address>) -> bool {
-        *from == registration.address
+        from % 10 == registration.address % 10
     }
 }
 
@@ -687,6 +687,52 @@ fn a_restart_is_sent_when_another_client_leaves_the_address() {
         answer.header.message_id = request.header.message_id;
         answer.set_token(request.get_token().to_vec());
         server.receive(1, &answer.to_bytes().unwrap(), START);
+        assert_eq!(notified(&events(&mut server)), (observation, 70));
+    }
+}
+
+/// The one that had the address may still be there when another client takes its name.
+#[test]
+fn a_restart_is_not_sent_where_a_client_may_be_whose_name_another_took() {
+    let other = "ep=other&lt=600&lwm2m=1.1";
+    // The same client from elsewhere, and another.
+    for (from, is_same) in [(11, true), (2, false)] {
+        let random = count as fn(&mut [u8]);
+        let mut server = Server::with_access(Config::default(), random, Known);
+        let mut device = Device::new(1);
+        send_register(&mut device, NAME, OBJECTS);
+        device.exchange(&mut server, START);
+        let id = server.by_endpoint("dev").unwrap().id;
+        let observation = server.observe(&id, &BATTERY.into(), START).unwrap();
+        let request = device.asked(&mut server, START);
+        device.respond(&mut server, &request, level(1, 80), START);
+        send_register(&mut device, NAME, OBJECTS);
+        device.asked(&mut server, START);
+        let mut second = Device::new(1);
+        second.transfers = lwm2m_core::blockwise::Transfers::new(Default::default(), 0x7000_0000);
+        send_register(&mut second, other, OBJECTS);
+        second.exchange(&mut server, START);
+
+        let mut third = Device::new(from);
+        send_register(&mut third, other, OBJECTS);
+        let datagram = third.transfers.poll_transmit(START).unwrap();
+        server.receive(from, &datagram, START);
+        let sent: Vec<_> = std::iter::from_fn(|| server.poll_transmit(START)).collect();
+        assert_eq!(sent.iter().any(|(to, _)| *to == 1), is_same);
+        assert_eq!(sent.len(), 1 + usize::from(is_same));
+        assert!(!events(&mut server).iter().any(is_end));
+        if is_same {
+            continue;
+        }
+
+        // It is sent once its device is heard there.
+        let id = server.by_endpoint("dev").unwrap().id;
+        let mut device = Device::new(1);
+        device.transfers = lwm2m_core::blockwise::Transfers::new(Default::default(), 0x6000_0000);
+        device.send(RequestType::Post, &format!("/rd/{id}"), "");
+        let request = device.asked(&mut server, START);
+        events(&mut server);
+        device.respond(&mut server, &request, level(1, 70), START);
         assert_eq!(notified(&events(&mut server)), (observation, 70));
     }
 }

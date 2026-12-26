@@ -379,7 +379,8 @@ struct Move<A> {
 ///   [`Observe::with_timeout`] gives, from the Register.
 /// - When the address of the device changes before it has answered, it is asked at the new one in
 ///   the time that is left. When another client gets the address, the same happens once that one
-///   says that it has left it, or the device is heard again. But one that had no values yet ends
+///   says that it has left it, or the device is heard again. Another client that registers under
+///   the name of that one does not say so. But one that had no values yet ends
 ///   with [`RequestError::Moved`] or [`RequestError::AddressTaken`], as a request does.
 /// - An observation ends with [`ObservationEnd::NotListed`] when the device listed what it is of
 ///   and does not any more, with [`ObservationEnd::Refused`] when the device refuses, and with
@@ -1283,7 +1284,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         // Of those handed over, and of the observations that start again.
         let expires = now.saturating_add(self.config.request_timeout);
         self.requests.set_expiry(&id, Some(expires));
-        if let Some(left) = left.filter(|left| left != from) {
+        if let Some(left) = left.filter(|left| is_same && left != from) {
             // The client that was there before is sent what waits for it.
             self.send_waiting(&left);
         }
@@ -1548,12 +1549,12 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         objects: &ObjectLinks,
         now: Duration,
     ) {
-        let Some(last) = self.registry.get(last) else {
-            return;
-        };
         if !self.config.restart_observations {
             return;
         }
+        let Some(last) = self.registry.get(last) else {
+            return;
+        };
         let ids = self.observations.of(&last.id).into_iter();
         let observations: Vec<_> = ids
             .filter_map(|id| {
