@@ -55,6 +55,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+Over DTLS a device can only register, and be bootstrapped, under the name that is its identity. With `UdpServer` in place of `DtlsServer` there is no identity: `Server::new` and `BootstrapServer::new` then take any name from anyone, and the bootstrap server gives the keys of that device. If your network authenticates the devices, and none can send from the address of another, say which names may come from which addresses. A name from elsewhere is answered with 4.00. `BootstrapServer::with_access` takes the same.
+
+```rust,no_run
+use std::{collections::BTreeMap, net::IpAddr};
+
+use lwm2m_server::{Config, NamesByAddress};
+use lwm2m_tokio::{Server, UdpPeer, UdpServer};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let table = BTreeMap::from([("my-device", IpAddr::from([192, 0, 2, 1]))]);
+    let access = NamesByAddress::new(move |from: &UdpPeer, name: &str| {
+        table.get(name) == Some(&from.address().ip())
+    });
+    let transport = UdpServer::bind("[::]:5683").await?;
+    let (_server, driver) = Server::with_access(transport, Config::default(), access);
+    driver.run().await;
+    Ok(())
+}
+```
+
 A device in Queue Mode, with `queue_mode` in its registration, sleeps between its messages, and the server keeps the requests to it meanwhile. `client.may_sleep()` waits until the device may sleep, and says until when.
 
 When the device gets another IP address the client registers again, over DTLS after a new handshake. It asks the system for its address every 30 seconds, which sends nothing, and before it sends. `check_address` of the connectors changes that, such as for a device in Queue Mode, which only needs the second.

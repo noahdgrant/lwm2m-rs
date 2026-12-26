@@ -1,8 +1,8 @@
 use alloc::string::String;
 
-use lwm2m_core::{data::Node, registration::Register};
+use lwm2m_core::{bootstrap::BootstrapRequest, data::Node, registration::Register};
 
-use crate::Registration;
+use crate::{Registration, bootstrap};
 
 /// Decides who may register, and who a registration belongs to.
 ///
@@ -10,6 +10,9 @@ use crate::Registration;
 /// to be checked against the identity the transport authenticated (LwM2M Transport 1.1, section
 /// 5.2.6). For that, make the identity a part of the server's address type `A`, so that it is in
 /// each `from` and in [`Registration::address`].
+///
+/// Without one it has to be checked against what the network authenticated (section 5.3), which only
+/// the application knows: see [`NamesByAddress`].
 pub trait Access<A> {
     /// Gives the endpoint name a client registers under, or refuses it.
     ///
@@ -36,7 +39,8 @@ pub trait Access<A> {
     /// and not from that note.
     ///
     /// The address may have changed since, such as behind a NAT, so compare identities and not
-    /// addresses.
+    /// addresses. Without identities, [`NamesByAddress`] asks whether the name may come from where
+    /// the client is now.
     fn owns(&mut self, from: &A, registration: &Registration<A>) -> bool;
 
     /// Whether to take the values that a client sends by itself (LwM2M Core 1.1, section 6.4.6).
@@ -67,7 +71,11 @@ pub enum Refusal {
     Forbidden,
 }
 
-/// Lets every client register, under the name it sends.
+/// Lets every client register, under the name it sends. Nothing checks that the name is its own.
+///
+/// Without a secure transport the specification wants the name compared with what the network
+/// authenticated (LwM2M Transport 1.1, section 5.3; LwM2M 1.0.2, section 7.1.10). This does not do
+/// that. [`NamesByAddress`] does, with what the application knows of its network.
 ///
 /// Whoever knows a registration's ID may update and end it. The ID cannot be guessed, but without
 /// a secure transport it can be read on the network, and anyone can register under a name that is
@@ -86,5 +94,103 @@ impl<A> Access<A> for AllowAll {
 
     fn owns(&mut self, _: &A, _: &Registration<A>) -> bool {
         true
+    }
+}
+
+/// Lets a client register and be bootstrapped only under a name that may come from its address. It is
+/// for a server without DTLS, on a network that authenticates its devices.
+///
+/// Such a server has to compare the endpoint name with what the network authenticated (LwM2M
+/// Transport 1.1, section 5.3; LwM2M 1.0.2, section 7.1.10). Only the application knows what that is,
+/// such as the addresses that a private mobile network gives to its SIM cards. So it gives a function
+/// that says whether a name may come from an address. Any other name is answered with 4.00.
+///
+/// ```
+/// use std::{collections::BTreeMap, net::{IpAddr, SocketAddr}};
+///
+/// use lwm2m_server::NamesByAddress;
+///
+/// let table = BTreeMap::from([
+///     ("pump-1", IpAddr::from([192, 0, 2, 1])),
+///     ("pump-2", IpAddr::from([192, 0, 2, 2])),
+/// ]);
+/// let access = NamesByAddress::new(move |from: &SocketAddr, name: &str| {
+///     // An IPv6 socket that also takes IPv4 has the address of an IPv4 client as an IPv6 one.
+///     let ip = from.ip().to_canonical();
+///     // The port is not compared, as it can change.
+///     match ip {
+///         // A network where each meter may have any address.
+///         IpAddr::V4(ip) if matches!(ip.octets(), [198, 51, 100, _]) => name.starts_with("meter-"),
+///         _ => table.get(name) == Some(&ip),
+///     }
+/// });
+/// # use lwm2m_core::registration::Register;
+/// # let mut access = access;
+/// # let mut may = |ip: &str, name: &str| {
+/// #     let from = SocketAddr::new(ip.parse().unwrap(), 5683);
+/// #     lwm2m_server::Access::register(&mut access, &from, &Register::new(name, 60)).is_ok()
+/// # };
+/// # assert!(may("192.0.2.1", "pump-1") && may("::ffff:192.0.2.1", "pump-1"));
+/// # assert!(may("198.51.100.7", "meter-7"));
+/// # assert!(!may("192.0.2.2", "pump-1") && !may("198.51.100.7", "pump-1"));
+/// # assert!(!may("192.0.2.1", "meter-7") && !may("192.0.2.1", "pump-3"));
+/// ```
+///
+/// It is as good as the network is. An address proves something only where nobody can send from the
+/// address of another. Devices behind one NAT have the same address, so each can take the name of
+/// another there. So can those in a network where any name may come from any address. And nothing is
+/// encrypted: whoever is on the path can read and change it all.
+///
+/// - A client that sends no name is refused with 4.00 too. It may leave it out only when it is the
+///   same as an identity that the server has from the security protocol (LwM2M Core 1.1, section
+///   7.3.1), and here there is none. If your network does say the name of a client, implement
+///   [`Access`] and [`bootstrap::Access`] to give it.
+/// - A registered device that moves to another address from which its name may come stays registered
+///   with its next Update. If it registers again there, its observations and the requests that wait
+///   for it go on.
+/// - One that moves to any other address is answered 4.04 to an Update, as if it were not registered,
+///   and 4.00 when it registers again. Its registration stays where it was until its lifetime is
+///   over.
+/// - The function is called for each Register, Update, De-register and Bootstrap-Request, and before
+///   a bootstrap that the server [starts](bootstrap::BootstrapServer::start). It holds up the server,
+///   so it may not block. When what it says changes, the registrations there are do not end:
+///   [`remove`](crate::Server::remove) those that should.
+#[derive(Clone, Copy, Debug)]
+pub struct NamesByAddress<F>(F);
+
+impl<F> NamesByAddress<F> {
+    /// `may_come_from` gets the address and the name that a client sent, and says whether the one
+    /// may have the other.
+    pub fn new<A>(may_come_from: F) -> Self
+    where
+        F: FnMut(&A, &str) -> bool,
+    {
+        Self(may_come_from)
+    }
+
+    /// The name that a client sent, if it may come from there.
+    fn check<A>(&mut self, from: &A, sent: Option<&str>) -> Result<String, Refusal>
+    where
+        F: FnMut(&A, &str) -> bool,
+    {
+        sent.filter(|name| self.0(from, name))
+            .map(String::from)
+            .ok_or(Refusal::UnknownEndpoint)
+    }
+}
+
+impl<A, F: FnMut(&A, &str) -> bool> Access<A> for NamesByAddress<F> {
+    fn register(&mut self, from: &A, parameters: &Register) -> Result<String, Refusal> {
+        self.check(from, parameters.endpoint.as_deref())
+    }
+
+    fn owns(&mut self, from: &A, registration: &Registration<A>) -> bool {
+        self.0(from, &registration.endpoint)
+    }
+}
+
+impl<A, F: FnMut(&A, &str) -> bool> bootstrap::Access<A> for NamesByAddress<F> {
+    fn endpoint(&mut self, from: &A, request: &BootstrapRequest) -> Result<String, Refusal> {
+        self.check(from, request.endpoint.as_deref())
     }
 }

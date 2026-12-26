@@ -14,8 +14,8 @@ use lwm2m_core::{
     registration::Register,
 };
 use lwm2m_server::{
-    Access, Config, Content, Event, ObservationEnd, ObservationId, Observe, Refusal, Registration,
-    RegistrationId, Request, RequestError, RequestId, Server,
+    Access, Config, Content, Event, NamesByAddress, ObservationEnd, ObservationId, Observe,
+    Refusal, Registration, RegistrationId, Request, RequestError, RequestId, Server,
 };
 
 const OBJECTS: &str = "</1/0>,</3/0>,</5/0>";
@@ -623,6 +623,34 @@ fn what_waits_goes_only_to_the_client_it_is_for() {
             assert!(matches!(happened[..], [Event::Registered { .. }]));
         }
     }
+}
+
+#[test]
+fn what_waits_goes_on_when_the_name_may_come_from_the_new_address() {
+    let access = NamesByAddress::new(|from: &Address, name: &str| name == "dev" && *from != 3);
+    let random = count as fn(&mut [u8]);
+    let mut server = Server::with_access(Config::default(), random, access);
+    let mut device = Device::new(1);
+    let register = format!("/rd?{V1_1}");
+    device.send(RequestType::Post, &register, OBJECTS);
+    device.exchange(&mut server, START);
+    let old = server.by_endpoint("dev").unwrap().id;
+    server.handle_timeout(NIGHT);
+    let request = server.send(&old, &Request::read(MODEL), NIGHT).unwrap();
+    events(&mut server);
+
+    // Refused, so nothing changes for the device.
+    let mut other = Device::new(3);
+    other.send(RequestType::Post, &register, OBJECTS);
+    let asked = answer_all(&mut server, &mut other, MORNING);
+    assert_eq!(asked, Vec::<String>::new());
+    assert_eq!(events(&mut server), []);
+
+    let mut moved = Device::new(2);
+    moved.send(RequestType::Post, &register, OBJECTS);
+    let asked = answer_all(&mut server, &mut moved, MORNING);
+    assert_eq!(asked, ["3/0/1"]);
+    assert_eq!(ended(&events(&mut server)), [(request, None)]);
 }
 
 /// A battery level with a sequence number, as the answer to one who observes it.

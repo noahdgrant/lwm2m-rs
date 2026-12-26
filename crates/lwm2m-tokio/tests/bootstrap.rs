@@ -2,7 +2,7 @@
 
 use std::{
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -18,7 +18,7 @@ use lwm2m_core::{
     bootstrap::BootstrapRequest, path::Path, registration::Register, status::StatusCode,
 };
 use lwm2m_server::{
-    Config as ServerConfig, Event as ServerEvent, Refusal, RequestError,
+    Config as ServerConfig, Event as ServerEvent, NamesByAddress, Refusal, RequestError,
     bootstrap::{Account, Config, Configuration, Event, Provider, StartError},
 };
 use lwm2m_tokio::{
@@ -196,6 +196,41 @@ impl Connection for LossyConnection {
             return Ok(());
         }
         self.connection.send(datagram).await
+    }
+}
+
+#[tokio::test]
+async fn a_device_without_dtls_gets_nothing_under_a_name_that_is_not_of_its_address() {
+    let access = NamesByAddress::new(|from: &UdpPeer, name: &str| {
+        name == "device" && from.address().ip() == IpAddr::from([127, 0, 0, 1])
+    });
+    let transport = UdpServer::bind("127.0.0.1:0").await.unwrap();
+    let address = transport.local_addr().unwrap();
+    let provider = |_: &UdpPeer, _: &BootstrapRequest| Ok(configuration(anywhere()));
+    let server = BootstrapServer::with_access(transport, Config::default(), provider, access);
+    tokio::spawn(server.run());
+
+    let mut config = default_bootstrap_config();
+    config.retry.timer = Duration::from_millis(10);
+    config.retry.count = 1;
+    config.retry.sequence_count = 1;
+    for (name, is_allowed) in [("device", true), ("another", false)] {
+        let mut objects = objects(address);
+        let parameters = BootstrapRequest::new(name);
+        let bootstrap =
+            Bootstrap::with_config(connector(&objects), parameters, config.clone()).unwrap();
+        match bootstrap.run(&mut objects).await {
+            Ok(done) => assert!(is_allowed && done.servers.len() == 1),
+            Err(error) => assert!(
+                !is_allowed
+                    && matches!(
+                        &error,
+                        BootstrapError::Failed(Failure::Refused { code, .. })
+                            if *code == StatusCode::BAD_REQUEST
+                    ),
+                "{error:?}"
+            ),
+        }
     }
 }
 

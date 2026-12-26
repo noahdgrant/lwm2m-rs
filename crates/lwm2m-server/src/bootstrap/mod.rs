@@ -37,7 +37,9 @@ use crate::{
 /// A name proves nothing: any client can send any name, and gets the keys that are in the
 /// configuration of that endpoint. Over a secure transport the name has to be checked against the
 /// identity that the transport authenticated (LwM2M Transport 1.1, section 5.2.6). For that, make
-/// the identity a part of the server's address type `A`, so that it is in `from`.
+/// the identity a part of the server's address type `A`, so that it is in `from`. Without one it has
+/// to be checked against what the network authenticated (section 5.3), for which there is
+/// [`NamesByAddress`](crate::NamesByAddress).
 ///
 /// A closure that takes the same is one, such as one that looks the identity up in a table. Then:
 ///
@@ -63,8 +65,9 @@ where
 
 /// Every client is the endpoint it says it is, and one that does not say is refused.
 ///
-/// Over plain `coap` there is nothing else to go by. Anyone who knows a name then gets the
-/// configuration of that endpoint, and can end a bootstrap of it that is under way.
+/// Anyone who knows a name then gets the configuration of that endpoint, with the keys in it, and can
+/// end a bootstrap of it that is under way. Over plain `coap` only the network can say more of a
+/// client, and [`NamesByAddress`](crate::NamesByAddress) compares the name with that.
 impl<A> Access<A> for AllowAll {
     fn endpoint(&mut self, _: &A, request: &BootstrapRequest) -> Result<String, Refusal> {
         request.endpoint.clone().ok_or(Refusal::UnknownEndpoint)
@@ -470,7 +473,9 @@ pub struct BootstrapServer<A, R, P, C = AllowAll> {
 
 impl<A: Clone + Ord, R: Random, P: Provider<A>> BootstrapServer<A, R, P> {
     /// A server that configures clients as `provider` says, and takes each for the endpoint it says
-    /// it is: see [`AllowAll`]. That is for plain `coap` only.
+    /// it is: see [`AllowAll`]. That is for plain `coap` only, and there the specification wants the
+    /// name compared with what the network authenticated (LwM2M Transport 1.1, section 5.3):
+    /// [`with_access`](Self::with_access) and [`NamesByAddress`](crate::NamesByAddress) do that.
     pub fn new(config: Config, random: R, provider: P) -> Self {
         Self::with_access(config, random, provider, AllowAll)
     }

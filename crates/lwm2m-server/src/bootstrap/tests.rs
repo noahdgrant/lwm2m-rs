@@ -16,10 +16,11 @@ use lwm2m_core::{
 };
 
 use super::*;
-use crate::{Unreadable, request::set_number};
+use crate::{NamesByAddress, Unreadable, request::set_number};
 
 type Address = u16;
 type Name = fn(&Address, &BootstrapRequest) -> Result<String, Refusal>;
+type Provided = fn(&Address, &BootstrapRequest) -> Result<Configuration, Refusal>;
 type TestServer = BootstrapServer<Address, fn(&mut [u8]), Provide, Name>;
 
 const START: Duration = Duration::from_secs(1000);
@@ -587,6 +588,39 @@ fn a_client_gets_only_what_is_for_the_endpoint_that_it_is() {
         assert_eq!(answer, ("4.00".into(), None), "{address} {queries:?}");
     }
     assert_eq!(events(&mut server), []);
+}
+
+#[test]
+fn a_device_is_bootstrapped_only_from_an_address_of_its_name() {
+    let access =
+        NamesByAddress::new(|from: &Address, name: &str| *from == HOME && name != "nothing");
+    let random = count as fn(&mut [u8]);
+    let mut server =
+        BootstrapServer::with_access(Config::default(), random, provide as Provided, access);
+    let bootstrap = |id: u16, queries: &[&str]| {
+        let mut request = message(RequestType::Post, None, Path::Root);
+        request.header.message_id = id;
+        request.add_option(CoapOption::UriPath, BOOTSTRAP_PATH.into());
+        for query in queries {
+            request.add_option(CoapOption::UriQuery, query.as_bytes().to_vec());
+        }
+        request.to_bytes().unwrap()
+    };
+    let refused = [(2, &["ep=dev"][..]), (HOME, &["ep=nothing"]), (HOME, &[])];
+    for (id, (from, queries)) in (1..).zip(refused) {
+        server.receive(from, &bootstrap(id, queries), START);
+        let (to, answer) = server.poll_transmit(START).unwrap();
+        let answer = Packet::from_bytes(&answer).unwrap();
+        assert_eq!((to, answer.header.get_code().as_str()), (from, "4.00"));
+        assert_eq!(server.poll_event(), None);
+    }
+    // Nor does the server start one there.
+    let request = BootstrapRequest::new("dev");
+    let refused = Err(StartError::Refused(Refusal::UnknownEndpoint));
+    assert_eq!(server.start(2, &request, START), refused);
+
+    server.receive(HOME, &bootstrap(9, &["ep=dev"]), START);
+    assert_eq!(server.poll_event(), Some(started("dev")));
 }
 
 #[test]
