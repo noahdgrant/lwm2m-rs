@@ -6,13 +6,14 @@ use std::{
     cell::{Cell, RefCell},
     future::ready,
     rc::Rc,
+    task::Poll,
 };
 
 use common::{
     BOOTSTRAP_PORT, DEVICE, LIFETIME, OtherServer, PORT, Provided, Provisioning, Random, SERVER,
     World, account, address, configuration, count, now,
 };
-use embassy_futures::select::select;
+use embassy_futures::{poll_once, select::select};
 use embassy_net::{
     ConfigV4, IpEndpoint, Ipv4Address,
     udp::{PacketMetadata, UdpSocket},
@@ -26,7 +27,7 @@ use lwm2m_client::{
     objects::{Credentials, Device, Security, SecurityAccount, Server},
 };
 use lwm2m_core::{
-    data::{DataFormat, Node},
+    data::{DataFormat, Node, Value},
     path::Path,
     registration::Register,
     status::StatusCode,
@@ -112,9 +113,15 @@ fn listen(world: &mut World, endpoint: &TestEndpoint) -> Events {
     events
 }
 
-/// Runs an endpoint that stores nothing.
+/// Runs an endpoint that stores nothing, with a task that takes the events.
 fn run(world: &mut World, endpoint: &TestEndpoint) -> Events {
     let events = listen(world, endpoint);
+    run_unheard(world, endpoint);
+    events
+}
+
+/// Runs an endpoint that stores nothing, and leaves its events.
+fn run_unheard(world: &mut World, endpoint: &TestEndpoint) {
     let (endpoint, stack) = (Rc::clone(endpoint), world.device);
     world.spawn(async move {
         let mut buffers = EndpointBuffers::<SOCKETS>::new();
@@ -122,7 +129,6 @@ fn run(world: &mut World, endpoint: &TestEndpoint) -> Events {
         let run = endpoint.run(stack, &mut buffers, server_address, store);
         run.await
     });
-    events
 }
 
 /// Runs an endpoint whose flash is slow. The first says whether it stores, and the signal ends that.
@@ -184,6 +190,35 @@ fn has_finished(events: &Events) -> bool {
     let finished =
         |event: &Event| matches!(event, Event::Bootstrap(BootstrapSaid::Finished { .. }));
     events.borrow().iter().any(finished)
+}
+
+#[test]
+fn a_flood_of_requests_does_not_hide_that_the_device_registered() {
+    let mut world = world();
+    let endpoint = endpoint(with_accounts(objects(), &[(1, PORT)]));
+    run_unheard(&mut world, &endpoint);
+    endpoint.start().unwrap();
+    world.until(1, |_| endpoint.is_registered(1));
+    let timeout = Path::Resource(1, 1, 5);
+    for _ in 0..20 {
+        let node = Node::new(timeout, Value::Integer(60));
+        let written = world.ask(&Request::write(timeout, vec![node]));
+        assert_eq!(written, Content::Done);
+    }
+    endpoint.update();
+    world.pass(1);
+
+    let mut expected = vec![ClientSaid::Registered];
+    expected.extend(vec![ClientSaid::Written(timeout); 14]);
+    expected.push(ClientSaid::Updated);
+    for said in expected {
+        let next = poll_once(endpoint.next_event());
+        let Poll::Ready(Event::Server { event, .. }) = next else {
+            panic!("{next:?}");
+        };
+        assert_eq!(event, said);
+    }
+    assert!(poll_once(endpoint.next_event()).is_pending());
 }
 
 #[test]

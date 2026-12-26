@@ -51,7 +51,7 @@ async fn lwm2m(stack: Stack<'static>, server: IpEndpoint, random: fn(&mut [u8]))
 
 When a value changes, say so with `client.values_changed(path)`. Without that, a server that observes it is notified only when an attribute, such as `pmax`, has the client look. `client.send_values` sends values that the server did not ask for.
 
-At most 16 events wait for `next_event`, and then each new one takes the place of the oldest. There is one for each notification that the server has, so take them all the time, as above.
+At most 16 events wait for `next_event`. Then a new one takes the place of the oldest that is about a message of the server, such as a write or a notification, or of the oldest of all if there is none of these. An event about a message never takes the place of another kind. There is one for each notification that the server has, so take them all the time, as above.
 
 With `queue_mode` in the registration, `client.may_sleep()` waits until the device may sleep and says until when. The server keeps its requests meanwhile.
 

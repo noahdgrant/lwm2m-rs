@@ -78,6 +78,9 @@ const PROMPTED: Allowance = Allowance::new(8, Duration::from_secs(10));
 
 /// The same for the registrations after a Disable. Each costs a De-register, all of the objects and
 /// maybe a handshake, so there are fewer.
+///
+/// Each client has its own, and an endpoint begins a new one when it makes a client anew: when it is
+/// started, or a bootstrap changes the account. The bootstraps that servers cause are limited.
 const REENABLED: Allowance = Allowance::new(4, Duration::from_secs(60));
 
 /// How a client behaves. The default has the values the specifications give: start from it, and

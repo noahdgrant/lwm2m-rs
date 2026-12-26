@@ -33,7 +33,8 @@ use lwm2m_core::{
 use crate::{
     bootstrap::default_bootstrap_config,
     client::{
-        DATAGRAMS, Waiting, default_client_config, own_address, until, until_network, until_sleep,
+        DATAGRAMS, Waiting, Waits, default_client_config, own_address, until, until_network,
+        until_sleep,
     },
     time::now,
 };
@@ -153,6 +154,12 @@ struct State<O, R> {
     finished: Option<Event>,
 }
 
+impl Waits for Event {
+    fn gives_way(&self) -> bool {
+        matches!(self, Self::Server { event, .. } if event.gives_way())
+    }
+}
+
 impl<O: Objects, R: Random + Clone> State<O, R> {
     /// Takes the events, and wakes who waits for one.
     fn collect(&mut self) {
@@ -171,8 +178,7 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
                     continue;
                 }
             }
-            let gives_way = matches!(&event, Event::Server { event, .. } if event.is_of_message());
-            self.waiting.push(event, gives_way);
+            self.waiting.push(event);
         }
         self.waiting.end_turn();
     }
@@ -660,12 +666,12 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
         let state = &mut *state;
         let (endpoint, objects) = (&mut state.endpoint, &mut state.objects);
         match state.finished.take() {
-            Some(event @ Event::AccountPurged { .. }) => state.waiting.push(event, false),
+            Some(event @ Event::AccountPurged { .. }) => state.waiting.push(event),
             Some(event) if is_stored => {
                 if let Event::Bootstrap(BootstrapSaid::Finished { changes, .. }) = &event
                     && endpoint.stored(changes, objects, now()).is_ok()
                 {
-                    state.waiting.push(event, false);
+                    state.waiting.push(event);
                 }
             }
             _ => endpoint.not_stored(objects, now()),
