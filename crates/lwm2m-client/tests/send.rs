@@ -479,6 +479,9 @@ fn a_failure_says_why_and_leaves_the_registration() {
     assert_eq!(peer.wait(), [Event::SendFailed(Failure::TimedOut)]);
     let longest = Params::default().max_transmit_wait();
     assert!(peer.now <= sent + longest);
+    let update = peer.only();
+    peer.answer(&update, ResponseType::Changed);
+    assert_eq!(peer.events(), [Event::Updated]);
 
     // Nothing comes after the acknowledgement.
     let request = send(&mut peer);
@@ -494,6 +497,76 @@ fn a_failure_says_why_and_leaves_the_registration() {
     peer.answer(&next, ResponseType::Changed);
     assert_eq!(peer.events(), [Event::Sent]);
     assert!(peer.client.is_registered());
+}
+
+/// A Send that times out, with or without an acknowledgement before.
+fn time_out(peer: &mut Peer, is_acknowledged: bool) {
+    peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
+    let request = peer.only();
+    if is_acknowledged {
+        peer.empty(MessageType::Acknowledgement, &request);
+    }
+    assert_eq!(peer.wait(), [Event::SendFailed(Failure::TimedOut)]);
+}
+
+#[test]
+fn an_update_follows_when_sends_begin_to_time_out() {
+    for is_acknowledged in [false, true] {
+        let mut peer = Peer::new();
+        let refused = ResponseType::InternalServerError;
+        for answered in [refused, ResponseType::Changed, refused] {
+            time_out(&mut peer, is_acknowledged);
+            // It goes before the values that are sent again at once, which go once.
+            peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
+            let update = peer.only();
+            assert_eq!(update.get_option(CoapOption::UriPath).unwrap().len(), 1);
+            assert!(update.payload.is_empty());
+            peer.answer(&update, ResponseType::Changed);
+            assert_eq!(peer.events(), [Event::Updated]);
+            values(&peer.only(), SenmlCbor);
+            assert_eq!(peer.wait(), [Event::SendFailed(Failure::TimedOut)]);
+
+            // The server answers no Send, and is not asked each time.
+            for _ in 0..10 {
+                assert_eq!(peer.sent(), []);
+                time_out(&mut peer, is_acknowledged);
+            }
+            assert_eq!(peer.sent(), []);
+
+            // Until it has answered one again.
+            peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
+            let request = peer.only();
+            peer.answer(&request, answered);
+            assert_eq!(peer.events().len(), 1);
+            assert_eq!(peer.sent(), []);
+        }
+    }
+}
+
+#[test]
+fn a_registration_that_was_lost_is_noticed_when_a_send_times_out() {
+    let mut peer = Peer::new();
+    for _ in 0..2 {
+        time_out(&mut peer, false);
+        let update = peer.only();
+        peer.answer(&update, ResponseType::NotFound);
+        assert!(matches!(peer.events()[..], [Event::RegistrationLost(_)]));
+        // The next registration begins anew.
+        peer.register();
+    }
+}
+
+#[test]
+fn an_update_that_waits_when_a_send_times_out_is_enough() {
+    let mut peer = Peer::new();
+    peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
+    peer.only();
+    peer.client.update(peer.now);
+    assert_eq!(peer.wait(), [Event::SendFailed(Failure::TimedOut)]);
+    let update = peer.only();
+    peer.answer(&update, ResponseType::Changed);
+    assert_eq!(peer.events(), [Event::Updated]);
+    assert_eq!(peer.sent(), []);
 }
 
 #[test]

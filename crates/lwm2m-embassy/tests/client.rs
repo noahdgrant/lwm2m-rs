@@ -119,6 +119,29 @@ fn a_send_that_was_lost_with_the_link_is_given_up_for_an_update() {
 }
 
 #[test]
+fn an_update_follows_when_sends_begin_to_time_out() {
+    let mut world = World::registered();
+    world.client.with_objects(|(server, _)| {
+        server.accounts.get_mut(&0).unwrap().mute_send = Some(false);
+    });
+    let nodes = [Node::new(ON, Value::Boolean(true))];
+    let time_out = |world: &mut World| {
+        world.deaf.set(true);
+        let sent = world.client.send_values(&nodes, DataFormat::SenmlCbor);
+        assert_eq!(sent, Ok(()));
+        let failed = Event::SendFailed(Failure::TimedOut);
+        assert_eq!(world.until_event(94), failed);
+        world.deaf.set(false);
+    };
+    time_out(&mut world);
+    assert_eq!(world.until_event(12), Event::Updated);
+    // The registration is still there, so there is no other for the next.
+    time_out(&mut world);
+    world.pass(12);
+    assert_eq!(world.events(), []);
+}
+
+#[test]
 fn a_device_in_queue_mode_sleeps_and_the_server_waits_for_it() {
     let mut world = World::registered();
     let mut change = Update::default();

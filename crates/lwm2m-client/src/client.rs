@@ -451,6 +451,8 @@ struct Registered {
     due: Option<(Duration, Duration)>,
     /// Whether an Update is wanted that need not change anything.
     refresh: bool,
+    /// Whether a Send timed out, and the server has answered none since.
+    unanswered: bool,
 }
 
 /// The request that waits for the server's response. There is one at a time.
@@ -877,7 +879,8 @@ impl<R: Random> Client<R> {
     /// It takes a registration: after [`register`](Self::register), wait for
     /// [`Event::Registered`]. When the server refuses the values with 4.04 or 4.00, it may have
     /// lost the registration. The client then sends an Update, and registers again if that is refused
-    /// too.
+    /// too. It does the same when a Send times out, but only once until the server answers a Send
+    /// again or the client registers again: a server that never answers one is not asked each time.
     ///
     /// Some 230 messages a second can be sent for long, notifications included, and fewer to a server
     /// that acknowledges nothing: see [`Exchanges::send`](lwm2m_core::exchange::Exchanges::send).
@@ -1140,6 +1143,7 @@ impl<R: Random> Client<R> {
         let respond_by = self.sending.as_ref().and_then(|sending| sending.respond_by);
         if respond_by.is_some_and(|at| at <= now) {
             self.drop_sending(Failure::TimedOut);
+            self.send_timed_out();
         }
         if self.leave_by().is_some_and(|at| at <= now) {
             self.drop_pending();
@@ -1387,6 +1391,13 @@ impl<R: Random> Client<R> {
             _ => return false,
         };
         self.sending = None;
+        match (&result, &mut self.state) {
+            (Err(Failure::TimedOut), _) => self.send_timed_out(),
+            (Ok(()) | Err(Failure::Refused { .. }), State::Registered(registered)) => {
+                registered.unanswered = false;
+            }
+            _ => {}
+        }
         // It does not know the client, or not the object (LwM2M Transport 1.1, section 6.4.5). An
         // Update finds out which, and ends no observations if it is the object. Leshan says 4.00 when
         // it does not know the client, as after it has restarted.
@@ -1399,6 +1410,17 @@ impl<R: Random> Client<R> {
         self.events
             .push_back(result.map_or_else(Event::SendFailed, |()| Event::Sent));
         true
+    }
+
+    /// The server may have lost the registration, or the session. An Update finds out. There is one
+    /// when Sends begin to time out, and not for each: the server may just not answer them.
+    fn send_timed_out(&mut self) {
+        if let State::Registered(registered) = &mut self.state
+            && !mem::replace(&mut registered.unanswered, true)
+        {
+            // One that is pending finds out too.
+            registered.refresh |= self.pending.is_none();
+        }
     }
 
     pub(crate) fn drop_sending(&mut self, failure: Failure) {
@@ -1699,6 +1721,7 @@ impl<R: Random> Client<R> {
                             due: due(&pending, self.patience, now),
                             known: pending.registration,
                             refresh: false,
+                            unanswered: false,
                         });
                         self.observations.registered();
                         self.events.push_back(Event::Registered);
