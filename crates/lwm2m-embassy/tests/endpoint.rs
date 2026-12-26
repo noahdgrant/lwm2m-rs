@@ -457,6 +457,83 @@ fn a_run_that_is_dropped_while_the_changes_are_stored_makes_none() {
     assert_eq!(provisioning.asked.borrow().len(), 2);
 }
 
+/// A device whose bootstrap server may be kept for so many seconds.
+fn kept_for(seconds: u32) -> Objects {
+    let mut objects = objects();
+    let account = objects.0.accounts.get_mut(&0).unwrap();
+    account.account_timeout = Some(seconds);
+    objects
+}
+
+fn is_purged(event: &Event) -> bool {
+    matches!(event, Event::AccountPurged { .. })
+}
+
+#[test]
+fn the_account_of_the_bootstrap_server_goes_by_itself_and_that_is_stored() {
+    let mut world = world();
+    let _provisioning = Provisioning::start(&mut world, || Ok(configuration()));
+    let endpoint = endpoint(kept_for(100));
+    let events = listen(&mut world, &endpoint);
+    let stored = Rc::new(RefCell::new(Vec::new()));
+    let (device, stack, to) = (Rc::clone(&endpoint), world.device, Rc::clone(&stored));
+    world.spawn(async move {
+        let mut buffers = EndpointBuffers::<SOCKETS>::new();
+        let store = |objects: &Objects, changes: &bootstrap::Changes, timeout: Option<_>| {
+            let mut after = objects.clone();
+            changes.apply(&mut after).unwrap();
+            to.borrow_mut().push((after.0.accounts.len(), timeout));
+            // It is gone also when that cannot be stored.
+            ready(timeout.map(|_| ()).ok_or(()))
+        };
+        device.run(stack, &mut buffers, server_address, store).await
+    });
+    endpoint.start().unwrap();
+    world.until(5, |_| endpoint.is_registered(7));
+    let timeout = core::time::Duration::from_secs(100);
+    assert_eq!(*stored.borrow(), [(2, Some(timeout))]);
+    world.pass(90);
+    assert!(!events.borrow().iter().any(is_purged));
+    world.until(11, |_| events.borrow().iter().any(is_purged));
+    assert_eq!(*stored.borrow(), [(2, Some(timeout)), (1, None)]);
+    assert_eq!(endpoint.with_objects(|objects| objects.0.accounts.len()), 1);
+    assert!(endpoint.is_registered(7));
+    assert_eq!(endpoint.bootstrap(), Err(StartError::NoAccount));
+}
+
+#[test]
+fn a_run_after_one_that_was_dropped_stores_that_the_account_is_gone() {
+    let mut world = world();
+    let endpoint = endpoint(with_accounts(kept_for(10), &[(1, PORT)]));
+    let events = listen(&mut world, &endpoint);
+    let begun = Rc::new(Cell::new(0));
+    let stop = Rc::new(Signal::<NoopRawMutex, ()>::new());
+    let (device, stack) = (Rc::clone(&endpoint), world.device);
+    let (stopped, begins) = (Rc::clone(&stop), Rc::clone(&begun));
+    world.spawn(async move {
+        let mut buffers = EndpointBuffers::<SOCKETS>::new();
+        let never = |_: &_, _: &_, _| {
+            begins.set(1);
+            std::future::pending::<Result<(), ()>>()
+        };
+        let run = device.run(stack, &mut buffers, server_address, never);
+        select(run, stopped.wait()).await;
+        let store = |_: &_, _: &_, _| {
+            begins.set(2);
+            ready(Ok::<_, ()>(()))
+        };
+        device.run(stack, &mut buffers, server_address, store).await
+    });
+    endpoint.start().unwrap();
+    // It has the accounts from before a restart, and the time begins with the registration.
+    world.until(12, |_| begun.get() == 1);
+    world.pass(1);
+    assert!(!events.borrow().iter().any(is_purged));
+    stop.signal(());
+    world.until(1, |_| events.borrow().iter().any(is_purged));
+    assert_eq!(begun.get(), 2);
+}
+
 #[test]
 fn a_run_after_one_that_was_dropped_registers_again() {
     let mut world = world();

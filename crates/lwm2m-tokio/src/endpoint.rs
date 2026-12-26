@@ -50,10 +50,12 @@ pub enum EndpointEvent {
     /// The endpoint says so. [`Endpoint::instant`] turns a time in it into an [`Instant`].
     ///
     /// What a bootstrap came to ([`Finished`](lwm2m_client::bootstrap::Event::Finished)) is stored
-    /// by then, and the objects have it.
+    /// by then, and the objects have it. That the account of the bootstrap server is gone
+    /// ([`Event::AccountPurged`]) comes after the attempt to store it.
     Endpoint(Event),
     /// The application did not store what a bootstrap changes, with this error: see
-    /// [`EndpointDriver::with_store`]. That attempt has failed.
+    /// [`EndpointDriver::with_store`]. That attempt has failed. When it is followed by
+    /// [`Event::AccountPurged`], it is about that.
     NotStored(Arc<io::Error>),
     /// There is no connection to a server: one could not be made, or the one there was has failed.
     /// Another is made when there is next something to send, or at once if the device has another
@@ -365,7 +367,8 @@ pub struct EndpointDriver<C: Connector, O> {
     objects: O,
     connect: Connect<C, O>,
     store: Store<O>,
-    /// What is being stored: the end of a bootstrap, which is an event once that is done.
+    /// What is being stored: the end of a bootstrap, or of the bootstrap server's account, which is an
+    /// event once that is done.
     storing: Option<(Event, Storing)>,
     links: HashMap<Peer, Line<C::Connection>>,
     /// Which connection is looked at first, so that a busy one does not hold up the others.
@@ -391,10 +394,13 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
     /// bootstrap says. Without this nothing is stored.
     ///
     /// `store` gets the objects as they were, what changes, and for how long the account of the
-    /// bootstrap server may be kept. The application has to call
-    /// [`purge_account`](lwm2m_client::bootstrap::purge_account) then
-    /// ([`Endpoint::with_objects`]), also when the device has restarted since. `None` when it stays.
-    /// To store the objects whole, [apply](Changes::apply) the changes to a copy.
+    /// bootstrap server may be kept. `None` when it stays. To store the objects whole,
+    /// [apply](Changes::apply) the changes to a copy.
+    ///
+    /// When that time is over the endpoint deletes the account by itself, and `store` is called with
+    /// that change and `None`. The objects have it already, and applying it to a copy changes nothing
+    /// more. If it is not stored the account is only back after a restart, and is deleted again:
+    /// [`lwm2m_client::endpoint`] says when, and what to do for a device that restarts often.
     ///
     /// The future it returns has to end, and should within 2 seconds: the servers get no answers
     /// meanwhile. It may be dropped half-way with that of [`run`](Self::run), so have it store all
@@ -498,16 +504,19 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
         match stored {
             Ok(()) => {
                 if let Event::Bootstrap(BootstrapSaid::Finished { changes, .. }) = &event
-                    && (self.endpoint.stored(changes, &mut self.objects, now)).is_ok()
+                    && (self.endpoint.stored(changes, &mut self.objects, now)).is_err()
                 {
-                    let _ = self.events.send(EndpointEvent::Endpoint(event));
+                    return;
                 }
             }
             Err(error) => {
                 let _ = self.events.send(EndpointEvent::NotStored(Arc::new(error)));
-                self.endpoint.not_stored(&mut self.objects, now);
+                if let Event::Bootstrap(_) = event {
+                    return self.endpoint.not_stored(&mut self.objects, now);
+                }
             }
         }
+        let _ = self.events.send(EndpointEvent::Endpoint(event));
     }
 
     /// Starts to make a connection, unless there is to be none any more.
@@ -596,6 +605,11 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                     self.storing = Some((event, storing));
                     continue;
                 }
+                Event::AccountPurged { changes, .. } => {
+                    let storing = (self.store)(&self.objects, changes, None);
+                    self.storing = Some((event, storing));
+                    continue;
+                }
                 Event::Server {
                     short_server_id,
                     event,
@@ -630,7 +644,7 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
             return None;
         }
         let is_connecting = |line: &Line<C::Connection>| matches!(line.link, Link::Connecting(_));
-        if self.links.values().any(is_connecting) {
+        if self.storing.is_some() || self.links.values().any(is_connecting) {
             // The endpoint only hears of a new connection once it is there.
             return None;
         }

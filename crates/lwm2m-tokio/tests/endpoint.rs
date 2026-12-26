@@ -282,6 +282,73 @@ async fn the_device_keeps_what_it_has_when_the_application_cannot_store_the_chan
     server.registered().await;
 }
 
+/// Has the time go on, and then as it does.
+async fn pass(time: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(time).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn the_account_of_the_bootstrap_server_goes_by_itself_and_that_is_stored() {
+    for is_worn_out in [false, true] {
+        let mut server = TestServer::new(true).await;
+        let configuration = Configuration::new().server(&server.account(1));
+        let (_configuration, given) = watch::channel(configuration);
+        let (address, _events) = bootstrap_server(given).await;
+        let mut objects = objects(address);
+        let account = objects.0.accounts.get_mut(&0).unwrap();
+        account.account_timeout = Some(100);
+        let (endpoint, driver) = endpoint(objects, Config::default());
+        let (stored, mut store) = mpsc::unbounded_channel();
+        let driver = driver.with_store(move |objects: &Objects, changes, timeout| {
+            let mut after = objects.clone();
+            changes.apply(&mut after).unwrap();
+            let ids: Vec<_> = after.0.accounts.into_keys().collect();
+            stored.send((ids, timeout)).unwrap();
+            std::future::ready(match is_worn_out && timeout.is_none() {
+                true => Err(std::io::Error::other("the flash is worn out")),
+                false => Ok(()),
+            })
+        });
+        let mut events = endpoint.events().unwrap();
+        tokio::spawn(driver.run());
+        endpoint.start().await.unwrap();
+        let id = server.registered().await;
+        let (ids, timeout) = store.recv().await.unwrap();
+        assert_eq!((ids.len(), timeout), (2, Some(Duration::from_secs(100))));
+
+        pass(Duration::from_secs(90)).await;
+        let count = endpoint.with_objects(|objects| objects.0.accounts.len());
+        assert_eq!(count.await.unwrap(), 2);
+        pass(Duration::from_secs(10)).await;
+        let mut is_not_stored = false;
+        loop {
+            match events.recv().await.unwrap() {
+                EndpointEvent::NotStored(_) => is_not_stored = true,
+                EndpointEvent::Endpoint(Event::AccountPurged { changes, .. }) => {
+                    assert_eq!(changes.iter().count(), 1);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(is_not_stored, is_worn_out);
+        let (ids, timeout) = store.recv().await.unwrap();
+        assert_eq!((ids.len(), timeout), (1, None));
+        let is_there = endpoint.with_objects(|objects| {
+            let mut accounts = objects.0.accounts.values();
+            accounts.any(|account| account.is_bootstrap)
+        });
+        assert!(!is_there.await.unwrap());
+        let error = endpoint.bootstrap().await.unwrap_err();
+        assert!(matches!(error, ClientError::NoAccount), "{error:?}");
+        // Its server still gets its answers.
+        let nodes = server.server.read(id, Path::Resource(3, 0, 16)).await;
+        assert_eq!(nodes.unwrap()[0].value, "U".into());
+    }
+}
+
 #[tokio::test]
 async fn the_handle_can_be_used_while_the_changes_are_stored() {
     let mut server = TestServer::new(true).await;

@@ -864,7 +864,7 @@ impl Run {
                 Event::Bootstrap(
                     bootstrap::Event::Finished { .. } | bootstrap::Event::Failed { .. },
                 ) => self.world.asked_by = None,
-                Event::Bootstrap(_) => {}
+                Event::Bootstrap(_) | Event::AccountPurged { .. } => {}
             }
         }
     }
