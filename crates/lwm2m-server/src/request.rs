@@ -152,7 +152,7 @@ impl Request {
     /// When one that was sent is given up, after its time-out or by
     /// [`Server::cancel`](crate::Server::cancel), the device may still answer it while it is asked
     /// for the blocks of the next. If it sends no ETag option, a string or an opaque value of the
-    /// next can then be put together from both answers, with no error. Not so once the device was
+    /// next can then be put together from both answers, with no error. Not so while the device is
     /// observed at [several paths](crate::Observe::composite): then what is large ends with an error
     /// when it cannot be told from another.
     ///

@@ -350,6 +350,13 @@ impl Observations {
             !over
         });
         let own = size_of_values(&reading.scope, &reading.values.nodes);
+        // Those that the server observes stay, and nothing makes room for one that does not fit
+        // beside them.
+        let stay = self.list.iter();
+        let stay = stay.filter(|other| other.link.is_some() && !other.is_of(reading));
+        let size = (stay.clone()).fold(own, |size, other| size.saturating_add(other.last_size()));
+        let can_fit =
+            stay.count() < self.limits.observations && (own == 0 || size <= self.limits.composite);
         loop {
             let others = self.list.iter().filter(|other| !other.is_of(reading));
             let is_full = others.clone().count() >= self.limits.observations;
@@ -362,7 +369,7 @@ impl Observations {
                 let helps = is_full || other.scope.is_composite();
                 helps && other.link.is_none() && !other.is_of(reading)
             };
-            if let Some(unused) = self.list.iter().position(unused) {
+            if can_fit && let Some(unused) = self.list.iter().position(unused) {
                 self.list.remove(unused);
                 continue;
             }
@@ -428,6 +435,7 @@ impl Observations {
         };
         observation.take_periods(dispatcher, self.defaults);
         self.list.push(observation);
+        self.make_room();
 
         let Some(before) = before else {
             return;

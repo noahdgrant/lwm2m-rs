@@ -552,7 +552,7 @@ fn anything(rng: &mut Rng, sent: &[Packet], next: &mut u8, id: u16) -> Packet {
 #[test]
 fn no_message_causes_a_panic_or_a_body_over_the_limit() {
     let (mut largest_request, mut largest_response, mut largest_notification) = (0, 0, 0);
-    for seed in 1..=seeds(40) {
+    for seed in 1..=seeds(100) {
         let mut rng = Rng::new(seed);
         let mut params = Params::default();
         params.max_response_body = 200;

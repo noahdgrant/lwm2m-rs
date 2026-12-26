@@ -119,6 +119,12 @@ async fn we_observe_several_values_of_leshans_client_at_once() {
         assert_eq!(sorted(values(&mut both).await), last);
         drop(both);
         leshan.wait_for_log("remove observe relation").await;
+
+        // It has said that it does not notify any more.
+        let long = node(TEXT, &"again".repeat(1000));
+        server.write(NAME, TEXT, [long.clone()]).await.unwrap();
+        let read = server.read_composite(NAME, [TEXT]).await;
+        assert_eq!(read, Ok(vec![long]));
     }
 }
 

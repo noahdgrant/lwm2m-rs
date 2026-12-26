@@ -1184,7 +1184,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         if let Stage::Sent { .. } = pending.stage
             && let Some(peer) = self.peers.get_mut(&address)
         {
-            peer.transfers.forget(&pending.token);
+            // The device may observe though its first values are lost, and is told to stop.
+            if !peer.transfers.is_cancelling(&pending.token) {
+                peer.transfers.forget(&pending.token);
+            }
             self.schedule(&address);
         }
         Some(address)
@@ -1294,7 +1297,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         });
         self.attach(from, id);
         let left = replaced.as_ref().map(|replaced| replaced.address.clone());
-        if let Some(left) = &left {
+        if let Some(left) = left.as_ref().filter(|left| *left != from) {
             self.expect_as_before(left, from);
         }
         self.events.push_back(Event::Registered { id, replaced });
@@ -1668,13 +1671,13 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     }
 
     /// Notes that a device has another address. It may still notify of what it was observed at from
-    /// the one before, whatever it was told since.
+    /// the one before. That keeps its count, as another device may be there too: at worst a device
+    /// that goes back soon is taken to notify when it does not.
     fn expect_as_before(&mut self, before: &A, now: &A) {
         let before = self.peers.get(before);
-        if before.is_some_and(|peer| peer.transfers.fetch_observes())
-            && let Some(peer) = self.peers.get_mut(now)
-        {
-            peer.transfers.expect_fetch_notifications();
+        let requests = before.map_or(0, |peer| peer.transfers.fetch_observes());
+        if let Some(peer) = self.peers.get_mut(now) {
+            peer.transfers.expect_fetch_notifications(requests);
         }
     }
 

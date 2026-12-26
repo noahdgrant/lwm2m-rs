@@ -2113,6 +2113,93 @@ fn a_composite_that_grows_too_large_ends() {
     assert!(observe::sequence(&answer).is_some());
 }
 
+/// Has the network gone while the first of two observations stores something.
+fn with_one_that_stores(size: usize) -> Peer {
+    let mut peer = with_two_observed(limited(size));
+    peer.client.disconnected(peer.now);
+    for value in 1..=9 {
+        peer.now += seconds(10);
+        peer.set(value.into());
+    }
+    peer.reconnect();
+    peer
+}
+
+/// The values of the first that the server gets when it observes that again.
+fn stored_of_the_first(peer: &mut Peer) -> usize {
+    let request = composite(&["/3300/0/0", "/3300/1/0"], Action::Register);
+    peer.give(request, b"t");
+    let mut sent = peer.sent();
+    peer.pass(seconds(10));
+    sent.extend(peer.sent());
+    let all: String = sent.iter().map(text).collect();
+    let is_there = |value: &i32| all.contains(&format!("\"v\":{value}.0"));
+    (1..=9).filter(is_there).count()
+}
+
+#[test]
+fn a_new_composite_takes_the_room_of_what_others_store_and_then_of_others() {
+    let first = |length| {
+        let mut peer = with_one_that_stores(2500);
+        peer.meter().name = "x".repeat(length);
+        let answer = peer.ask(composite(&["/3300/0/1"], Action::Register), b"n");
+        let is_observed = observe::sequence(&answer).is_some();
+        // It makes room at once, and not only when more is stored.
+        peer.ask(composite(&["/3300/0/1"], Action::Deregister), b"n");
+        (is_observed, stored_of_the_first(&mut peer))
+    };
+    let (is_observed, all) = first(1);
+    assert!(is_observed && all > 2, "{all}");
+    let (is_observed, some) = first(1500);
+    assert!(is_observed && some < all, "{some} of {all}");
+    // The first is gone, so only what is read now is there, and that does not fit beside it.
+    assert_eq!(first(2250), (true, 1));
+    // One that can never fit takes nothing from it.
+    assert_eq!(first(2600), (false, all));
+}
+
+/// RFC 7641, section 4.1.
+#[test]
+fn a_composite_that_is_observed_again_and_does_not_fit_any_more_ends() {
+    let mut peer = Peer::with(limited(2000));
+    let request = composite(&["/3300/0/1"], Action::Register);
+    peer.ask(request.clone(), b"t");
+    peer.events();
+    peer.meter().name = "x".repeat(2000);
+    let answer = peer.ask(request, b"u");
+    assert_eq!(observe::sequence(&answer), None);
+    assert!(matches!(
+        &peer.events()[..],
+        [Event::CompositeObservationEnded { .. }]
+    ));
+    peer.changed(path("/3300/0/1"));
+    peer.quiet(seconds(100));
+}
+
+/// The server keeps asking for the rest by the URI, so a notification would take its place (RFC
+/// 7959, section 2.4).
+#[test]
+fn a_large_answer_that_was_just_sent_is_not_replaced_by_a_notification() {
+    let mut peer = Peer::new();
+    peer.meter().name = "a".repeat(1500);
+    let first = peer.observe("/3300/0/1", None, b"t");
+    peer.whole("/3300/0/1", None, &first);
+    peer.events();
+    peer.now += seconds(400);
+    let read = peer.ask(request(RequestType::Get, "/3300/0/1"), b"r");
+    assert!(has_more(&read));
+    peer.meter().name = "b".repeat(1500);
+    peer.changed(path("/3300/0/1"));
+    assert_eq!(peer.sent(), []);
+
+    let read = peer.whole("/3300/0/1", None, &read);
+    assert_eq!(text(&read), "a".repeat(1500));
+    peer.pass(seconds(100));
+    let notification = peer.notified();
+    assert_eq!(notification.get_token(), b"t");
+    assert!(text(&notification).starts_with('b'));
+}
+
 /// How many values of the time without a network the server gets, with a limit.
 fn stored(size: usize) -> usize {
     let mut peer = with_two_observed(limited(size));

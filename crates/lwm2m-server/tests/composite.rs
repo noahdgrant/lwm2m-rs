@@ -3,7 +3,10 @@
 
 mod common;
 
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Duration,
+};
 
 use common::{Device, START, TestServer, content, events, response, seconds, server_with};
 use lwm2m_core::{
@@ -138,6 +141,34 @@ fn several_paths_are_observed_with_one_request_until_the_application_stops() {
     assert_eq!(results(&mut server), []);
 }
 
+/// The format is one that the device lists when it is asked, not when the application asks.
+#[test]
+fn values_without_a_content_format_are_in_the_one_that_was_asked_for() {
+    let (mut server, mut device, id) = registered(Config::default());
+    server.send(&id, &Request::read(LIFETIME), START).unwrap();
+    let read = device.asked(&mut server, START);
+    let what = Observe::composite([BATTERY, ZONE]);
+    server.observe(&id, &what, START).unwrap();
+    let objects = "</>;ct=110,</1/0>,</3/0>";
+    device.send(RequestType::Post, &format!("/rd/{id}"), objects);
+    device.exchange(&mut server, START);
+    device.transfers.respond(&read, content(0, "600")).unwrap();
+    let request = requests(device.exchange(&mut server, START)).remove(0);
+    let format = request.get_first_option(CoapOption::ContentFormat);
+    assert_eq!(format, Some(&vec![110]));
+    events(&mut server);
+
+    let bare = |level, sequence| {
+        let mut packet = numbered(values(level, 'a', 1), sequence);
+        packet.clear_option(CoapOption::ContentFormat);
+        packet
+    };
+    device.respond(&mut server, &request, bare(80, 1), START);
+    notify(&mut server, &mut device, &request, bare(79, 2));
+    let expected = [Ok(nodes(80, 'a', 1)), Ok(nodes(79, 'a', 1))];
+    assert_eq!(results(&mut server), expected);
+}
+
 #[test]
 fn a_device_has_one_composite_observation_at_a_time() {
     let (mut server, mut device, id, first, _) = observed();
@@ -230,6 +261,17 @@ fn said(kind: Kind, body: u8, length: usize) -> Result<Content, RequestError> {
     Ok(nodes(body, letter(kind, body), length))
 }
 
+/// What a [`Forgetful`] device answers an Observe-Composite with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Says {
+    /// The values, and it observes them.
+    Observes,
+    /// The values without the Observe option (RFC 7641, section 4.1).
+    Reads,
+    /// 4.05.
+    Refuses,
+}
+
 /// A device that keeps the last large body of all composite operations and no other, as those of
 /// Californium do. Leshan's client is one.
 struct Forgetful {
@@ -242,16 +284,25 @@ struct Forgetful {
     tag: u8,
     /// How many it has said.
     bodies: u8,
-    /// The token of the request that observes it.
-    token: Vec<u8>,
+    /// The tokens of the requests that observe it, the last first.
+    tokens: Vec<Vec<u8>>,
     /// What is on its way to the server.
     up: VecDeque<Vec<u8>>,
+    /// What it answered each message with, and the token of each notification it sent.
+    answered: BTreeMap<u16, Vec<u8>>,
+    notified: BTreeMap<u16, Vec<u8>>,
+    /// What it does when it is asked to be observed.
+    says: Says,
     message_id: u16,
 }
 
 impl Forgetful {
     fn new(tags: bool) -> Self {
-        let (server, _, id) = registered(Config::default());
+        Self::with(tags, Config::default())
+    }
+
+    fn with(tags: bool, config: Config) -> Self {
+        let (server, _, id) = registered(config);
         Self {
             server,
             id,
@@ -259,8 +310,11 @@ impl Forgetful {
             kept: vec![],
             tag: 0,
             bodies: 0,
-            token: vec![],
+            tokens: vec![],
             up: VecDeque::new(),
+            answered: BTreeMap::new(),
+            notified: BTreeMap::new(),
+            says: Says::Observes,
             message_id: 0x5000,
         }
     }
@@ -296,10 +350,11 @@ impl Forgetful {
     fn notify(&mut self, length: usize) {
         let packet = self.begin(Observed, length);
         let mut packet = numbered(packet, self.bodies.into());
-        packet.set_token(self.token.clone());
+        packet.set_token(self.tokens[0].clone());
         packet.header.set_type(MessageType::Confirmable);
         self.message_id += 1;
         packet.header.message_id = self.message_id;
+        (self.notified).insert(self.message_id, self.tokens[0].clone());
         self.up.push_back(packet.to_bytes().unwrap());
     }
 
@@ -317,11 +372,25 @@ impl Forgetful {
         let Some((_, datagram)) = self.server.poll_transmit(now) else {
             return false;
         };
-        let request = Packet::from_bytes(&datagram).unwrap();
-        if request.header.code == MessageClass::Request(RequestType::Fetch) {
-            self.respond(&request, length);
-        }
+        self.take(&datagram, length);
         true
+    }
+
+    fn take(&mut self, datagram: &[u8], length: usize) {
+        let packet = Packet::from_bytes(datagram).unwrap();
+        let id = packet.header.message_id;
+        if packet.header.code == MessageClass::Request(RequestType::Fetch) {
+            self.respond(&packet, length);
+        } else if packet.header.get_type() == MessageType::Reset {
+            let token = self.notified.get(&id);
+            self.tokens.retain(|other| Some(other) != token);
+        }
+    }
+
+    /// Whether what the server sends next ends the observation. That is lost.
+    fn cancel_is_lost(&mut self) -> bool {
+        let asked = self.asked();
+        matches!(&asked[..], [cancel] if observe::action(cancel) == Some(Action::Deregister))
     }
 
     /// The composite requests that the server sends now.
@@ -333,21 +402,37 @@ impl Forgetful {
     }
 
     fn respond(&mut self, request: &Packet, length: usize) {
+        let id = request.header.message_id;
+        if let Some(answer) = self.answered.get(&id) {
+            return self.up.push_back(answer.clone());
+        }
         let block = request.get_first_option(CoapOption::Block2);
         let num = block.map_or(0, |block| block.last().map_or(0, |byte| byte >> 4));
+        let token = request.get_token().to_vec();
         let mut answer = match (num, observe::action(request)) {
-            (0, Some(Action::Register)) => {
-                self.token = request.get_token().to_vec();
-                let first = self.begin(Observed, length);
-                numbered(first, self.bodies.into())
+            (0, Some(Action::Register)) => match self.says {
+                Says::Observes => {
+                    self.tokens.insert(0, token.clone());
+                    let first = self.begin(Observed, length);
+                    numbered(first, self.bodies.into())
+                }
+                Says::Reads => self.begin(Observed, length),
+                Says::Refuses => response(ResponseType::MethodNotAllowed),
+            },
+            (0, action) => {
+                if action.is_some() {
+                    self.tokens.retain(|other| *other != token);
+                }
+                self.begin(Read, length)
             }
-            (0, _) => self.begin(Read, length),
             (num, _) => self.block(num.into()),
         };
-        answer.set_token(request.get_token().to_vec());
+        answer.set_token(token);
         answer.header.set_type(MessageType::Acknowledgement);
-        answer.header.message_id = request.header.message_id;
-        self.up.push_back(answer.to_bytes().unwrap());
+        answer.header.message_id = id;
+        let answer = answer.to_bytes().unwrap();
+        self.answered.insert(id, answer.clone());
+        self.up.push_back(answer);
     }
 
     fn deliver(&mut self, now: Duration) -> bool {
@@ -379,47 +464,197 @@ fn what_is_large_and_has_no_tag_is_said_to_be_lost() {
     device.observe();
     assert_eq!(device.exchange(LARGE), [lost(Failure::Untagged)]);
     let observation = device.observe();
-    assert_eq!(device.exchange(1).pop(), Some(said(Observed, 3, 1)));
+    assert_eq!(device.exchange(1).pop(), Some(said(Observed, 4, 1)));
     device.notify(LARGE);
     assert_eq!(device.exchange(1), [lost(Failure::Untagged)]);
     // It goes on.
     device.notify(1);
-    assert_eq!(device.exchange(1), [said(Observed, 5, 1)]);
+    assert_eq!(device.exchange(1), [said(Observed, 6, 1)]);
     device.read();
     assert_eq!(device.exchange(LARGE), [lost(Failure::Untagged)]);
     device.read();
-    assert_eq!(device.exchange(1), [said(Read, 7, 1)]);
+    assert_eq!(device.exchange(1), [said(Read, 8, 1)]);
 
-    // The device may not have heard of the end.
+    // Until the device confirms the end it may still notify.
     device.server.stop_observing(observation);
-    device.exchange(1);
+    assert!(device.cancel_is_lost());
     device.read();
+    // The cancellation is sent again, and answered.
+    let timeout = device.server.poll_timeout().unwrap();
+    device.server.handle_timeout(timeout);
+    while device.deliver(timeout) || device.answer(LARGE, timeout) {}
+    assert_eq!(results(&mut device.server), [said(Read, 10, LARGE)]);
+}
+
+/// RFC 7641, sections 3.6 and 4.1.
+#[test]
+fn large_composite_reads_work_when_the_device_does_not_observe_or_not_any_more() {
+    for says in [Says::Observes, Says::Reads, Says::Refuses] {
+        let mut device = Forgetful::new(false);
+        device.says = says;
+        let observation = device.observe();
+        let length = if says == Says::Observes { 1 } else { LARGE };
+        let mut happened = Vec::new();
+        while device.deliver(START) || device.answer(length, START) {}
+        for event in events(&mut device.server) {
+            if let Event::Observed { result, .. } = event {
+                happened.push(content_of(result));
+            }
+        }
+        match says {
+            Says::Observes => {
+                assert_eq!(happened, [said(Observed, 1, 1)]);
+                device.server.stop_observing(observation);
+                assert_eq!(device.exchange(LARGE), []);
+                assert!(device.tokens.is_empty());
+            }
+            Says::Reads => assert_eq!(happened, [said(Observed, 1, LARGE)]),
+            Says::Refuses => assert!(matches!(happened[..], [Err(RequestError::Refused { .. })])),
+        }
+        device.read();
+        let read = device.exchange(LARGE);
+        assert_eq!(read, [said(Read, device.bodies, LARGE)], "{says:?}");
+    }
+}
+
+/// Its values are lost, so the device is told to stop, and then there is no doubt any more.
+#[test]
+fn a_device_whose_first_values_are_lost_is_told_to_stop() {
+    let mut device = Forgetful::new(false);
+    device.observe();
     assert_eq!(device.exchange(LARGE), [lost(Failure::Untagged)]);
+    assert!(device.tokens.is_empty());
+    device.read();
+    assert_eq!(device.exchange(LARGE), [said(Read, 3, LARGE)]);
 }
 
 #[test]
-fn a_device_that_was_observed_is_still_not_trusted_at_another_address() {
-    let (mut server, _, id, observation, _) = observed();
-    server.stop_observing(observation);
-    let mut device = Device::new(2);
-    let update = format!("/rd/{id}");
-    let updated = device.ask(&mut server, RequestType::Post, &update, "", START);
-    assert_eq!(updated.header.get_code(), "2.04");
-    events(&mut server);
-
-    let read = Request::read_composite([ZONE]).with_format(DataFormat::SenmlJson);
-    server.send(&id, &read, START).unwrap();
-    while let Some((to, datagram)) = server.poll_transmit(START) {
-        let request = Packet::from_bytes(&datagram).unwrap();
-        let mut first = values(1, 'b', LARGE);
-        first.payload.truncate(1024);
-        first.add_option(CoapOption::Block2, vec![0b1110]);
-        first.header.set_type(MessageType::Acknowledgement);
-        first.header.message_id = request.header.message_id;
-        first.set_token(request.get_token().to_vec());
-        server.receive(to, &first.to_bytes().unwrap(), START);
+fn an_end_that_is_not_confirmed_leaves_large_composite_reads_in_doubt() {
+    for case in ["acknowledged", "refused", "before the request"] {
+        let mut device = Forgetful::new(false);
+        let observation = device.observe();
+        let delayed = match case {
+            "before the request" => device.asked(),
+            _ => {
+                device.exchange(1);
+                vec![]
+            }
+        };
+        device.server.stop_observing(observation);
+        let cancel = device.asked();
+        assert_eq!(observe::action(&cancel[0]), Some(Action::Deregister));
+        if case == "before the request" {
+            device.respond(&cancel[0], 1);
+            // This makes the device observe, though it was told to stop.
+            device.respond(&delayed[0], 1);
+            device.up.pop_back();
+        } else {
+            let mut answer = Packet::new();
+            answer.header.set_type(MessageType::Acknowledgement);
+            answer.header.message_id = cancel[0].header.message_id;
+            answer.header.code = MessageClass::Empty;
+            if case == "refused" {
+                answer.header.code = MessageClass::Response(ResponseType::ServiceUnavailable);
+                answer.set_token(cancel[0].get_token().to_vec());
+            }
+            device.up.push_back(answer.to_bytes().unwrap());
+        }
+        while device.deliver(START) {}
+        events(&mut device.server);
+        assert_eq!(device.tokens.len(), 1, "{case}");
+        device.read();
+        assert_eq!(device.exchange(LARGE), [lost(Failure::Untagged)], "{case}");
     }
-    assert_eq!(results(&mut server), [lost(Failure::Untagged)]);
+}
+
+/// An Update from there, or a Register that takes the place of the one before.
+#[test]
+fn a_device_that_is_observed_may_notify_from_another_address_too() {
+    for registers in [false, true] {
+        let (mut server, _, mut id, _, _) = observed();
+        let mut device = Device::new(2);
+        if registers {
+            device.send(RequestType::Post, &format!("/rd?{NAME}"), OBJECTS);
+            let request = device.asked(&mut server, START);
+            let refusal = response(ResponseType::MethodNotAllowed);
+            device.respond(&mut server, &request, refusal, START);
+            id = server.by_endpoint("dev").unwrap().id;
+        } else {
+            let update = format!("/rd/{id}");
+            let updated = device.ask(&mut server, RequestType::Post, &update, "", START);
+            assert_eq!(updated.header.get_code(), "2.04");
+        }
+        events(&mut server);
+
+        let read = Request::read_composite([ZONE]).with_format(DataFormat::SenmlJson);
+        server.send(&id, &read, START).unwrap();
+        while let Some((to, datagram)) = server.poll_transmit(START) {
+            let request = Packet::from_bytes(&datagram).unwrap();
+            let mut first = values(1, 'b', LARGE);
+            first.payload.truncate(1024);
+            first.add_option(CoapOption::Block2, vec![0b1110]);
+            first.header.set_type(MessageType::Acknowledgement);
+            first.header.message_id = request.header.message_id;
+            first.set_token(request.get_token().to_vec());
+            server.receive(to, &first.to_bytes().unwrap(), START);
+        }
+        assert_eq!(results(&mut server), [lost(Failure::Untagged)]);
+    }
+}
+
+/// An acknowledgement of a request, whose answer comes later.
+fn acknowledgement(request: &Packet) -> Vec<u8> {
+    let mut packet = Packet::new();
+    packet.header.set_type(MessageType::Acknowledgement);
+    packet.header.code = MessageClass::Empty;
+    packet.header.message_id = request.header.message_id;
+    packet.to_bytes().unwrap()
+}
+
+/// There is room for another message then, so only these rules keep the two apart.
+#[test]
+fn composite_requests_wait_for_one_that_is_only_acknowledged() {
+    // The rest of a notification.
+    let mut device = Forgetful::new(true);
+    let observation = device.observe();
+    device.exchange(1);
+    device.read();
+    let read = device.asked();
+    device.up.push_back(acknowledgement(&read[0]));
+    device.notify(LARGE);
+    while device.deliver(START) {}
+    assert_eq!(device.asked(), []);
+
+    // A cancellation.
+    device.server.stop_observing(observation);
+    assert_eq!(device.asked(), []);
+    device.respond(&read[0], 1);
+    let mut answer = Packet::from_bytes(&device.up.pop_back().unwrap()).unwrap();
+    answer.header.set_type(MessageType::Confirmable);
+    answer.header.message_id = 0x7000;
+    device.up.push_back(answer.to_bytes().unwrap());
+    device.deliver(START);
+    let cancel = device.asked();
+    assert_eq!(observe::action(&cancel[0]), Some(Action::Deregister));
+}
+
+/// With two messages at a time a request could go beside the cancellation.
+#[test]
+fn a_composite_read_waits_for_a_cancellation() {
+    let mut config = Config::default();
+    config.transfers.exchange.nstart = 2;
+    let mut device = Forgetful::with(true, config);
+    let observation = device.observe();
+    device.exchange(1);
+    device.server.stop_observing(observation);
+    device.read();
+    let cancel = device.asked();
+    assert_eq!(cancel.len(), 1);
+    assert_eq!(observe::action(&cancel[0]), Some(Action::Deregister));
+    device.respond(&cancel[0], 1);
+    device.deliver(START);
+    let read = device.asked();
+    assert!(matches!(&read[..], [read] if observe::action(read).is_none()));
 }
 
 #[test]
@@ -466,7 +701,8 @@ fn a_large_notification_that_takes_the_place_of_a_composite_read_is_not_mixed_wi
 /// Whatever is lost, late or repeated, the application has what the device said, or an error.
 #[test]
 fn values_are_never_put_together_from_two() {
-    let mut whole = 0;
+    // Of devices without tags, and with.
+    let mut whole = [0, 0];
     let mut failed = 0;
     for seed in 1..400_u64 {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -476,14 +712,16 @@ fn values_are_never_put_together_from_two() {
             state ^= state << 17;
             state % limit
         };
-        let mut device = Forgetful::new(seed % 4 != 0);
+        let tags = seed % 2 == 0;
+        let mut device = Forgetful::new(tags);
         let mut now = START;
-        device.observe();
-        for _ in 0..150 {
+        let mut down = VecDeque::new();
+        let mut observation = device.observe();
+        for _ in 0..250 {
             let length = [1, 1500, LARGE][below(3) as usize];
-            match below(12) {
-                0 if !device.token.is_empty() && device.bodies < 250 => device.notify(length),
-                1 => match device.server.send(
+            match below(20) {
+                0 | 1 if !device.tokens.is_empty() && device.bodies < 200 => device.notify(length),
+                2 | 3 => match device.server.send(
                     &device.id,
                     &Request::read_composite([BATTERY, ZONE]).with_format(DataFormat::SenmlJson),
                     now,
@@ -491,15 +729,40 @@ fn values_are_never_put_together_from_two() {
                     Ok(_) | Err(RequestError::TooManyRequests) => {}
                     Err(error) => panic!("{error}"),
                 },
-                // Lost, late and repeated.
-                2 => drop(device.up.pop_front()),
-                3 => device.up.rotate_left(usize::from(device.up.len() > 1)),
-                4 => device.up.extend(device.up.front().cloned()),
+                4 => {
+                    device.server.stop_observing(observation);
+                    device.says = [Says::Observes, Says::Reads, Says::Refuses][below(3) as usize];
+                }
                 5 => {
+                    // It fails while there is one.
+                    if let Ok(id) = device.server.observe(&device.id, &both(), now) {
+                        observation = id;
+                    }
+                }
+                // Lost, late and repeated, each way.
+                6 => match below(6) {
+                    0 => drop(device.up.pop_front()),
+                    1 => drop(down.pop_front()),
+                    2 => device.up.rotate_left(usize::from(device.up.len() > 1)),
+                    3 => down.rotate_left(usize::from(down.len() > 1)),
+                    4 => device.up.extend(device.up.front().cloned()),
+                    _ => down.extend(down.front().cloned()),
+                },
+                7 => {
                     now += seconds(below(4));
                     device.server.handle_timeout(now);
                 }
-                6..9 => drop(device.answer(length, now)),
+                8..14 => {
+                    down.extend(
+                        device
+                            .server
+                            .poll_transmit(now)
+                            .map(|(_, datagram)| datagram),
+                    );
+                    if let Some(datagram) = down.pop_front() {
+                        device.take(&datagram, length);
+                    }
+                }
                 _ => drop(device.deliver(now)),
             }
             for event in events(&mut device.server) {
@@ -530,12 +793,12 @@ fn values_are_never_put_together_from_two() {
                 assert!([1, 1500, LARGE].contains(&zone.len()), "{}", zone.len());
                 let letter = letter(kind, *body as u8);
                 assert!(zone.chars().all(|own| own == letter), "seed {seed}");
-                whole += usize::from(zone.len() > 1);
+                whole[usize::from(tags)] += usize::from(zone.len() > 1);
             }
         }
     }
     assert!(
-        whole > 200 && failed > 200,
-        "{whole} whole, {failed} failed"
+        whole.iter().all(|whole| *whole > 200) && failed > 200,
+        "{whole:?} whole, {failed} failed"
     );
 }

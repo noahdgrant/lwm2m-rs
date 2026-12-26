@@ -63,9 +63,10 @@ impl Observe {
     ///   between. It happens when a large composite read and a large notification meet.
     /// - With [`Failure::Untagged`](lwm2m_core::blockwise::Failure::Untagged), the device sends no
     ///   ETag option, which would tell. Then what does not fit in one block cannot be observed so,
-    ///   and gives this error each time. Once such a device was observed at several paths, large
-    ///   [composite reads](crate::Request::read_composite) of it end so too, also after the
-    ///   observation, as long as its registration goes on or is renewed.
+    ///   and gives this error each time. Large [composite reads](crate::Request::read_composite) of
+    ///   such a device end so too while it is observed, and work again once it has answered that it
+    ///   is not any more. They go on to fail when the server does not get that answer, or when the
+    ///   device registers anew while it is observed, as it may still notify then.
     ///
     /// In an [`Event::Notified`](crate::Event::Notified) the observation goes on after either. To
     /// have the values, read the paths one by one, or observe them so.
