@@ -79,6 +79,11 @@ pub struct Order {
 }
 
 impl Order {
+    /// Whether there was one, which shows that the peer observes.
+    pub(crate) fn has_begun(&self) -> bool {
+        self.newest.is_some()
+    }
+
     /// Whether the notification with this [`sequence`] number, which comes now, was sent after
     /// all that came before. If so it is the newest from now on. If not it is to be ignored.
     pub fn accept(&mut self, sequence: u32, now: Duration) -> bool {

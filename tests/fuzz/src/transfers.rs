@@ -173,7 +173,8 @@ impl Sim {
         let by = case.rng.below(2);
         let token = self.token();
         let mut request = Packet::new();
-        request.header.code = MessageClass::Request(RequestType::Get);
+        let method = case.rng.pick(&[RequestType::Get, RequestType::Fetch]);
+        request.header.code = MessageClass::Request(method);
         request.set_token(token.clone());
         request.add_option(CoapOption::UriPath, b"observed".to_vec());
         request.add_option(CoapOption::UriPath, token.clone());

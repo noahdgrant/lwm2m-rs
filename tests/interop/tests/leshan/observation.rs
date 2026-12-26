@@ -1,12 +1,16 @@
 use lwm2m_core::{
+    blockwise::Failure,
     data::{DataFormat, Node, Value},
     path::Path,
 };
 use lwm2m_interop::{LeshanClient, Network, soon};
-use lwm2m_server::{Event, ObservationEnd, Observe};
-use lwm2m_tokio::{Notification, Notifications};
+use lwm2m_server::{Event, ObservationEnd, Observe, RequestError};
+use lwm2m_tokio::{Notification, Notifications, ServerError};
 
-use crate::ours::{NAME, next, our_server, registered};
+use crate::{
+    ours::{NAME, next, our_server, registered},
+    test_object::sorted,
+};
 
 const URL: &str = "coap://127.0.0.1:5683";
 /// The demo notifies of it every few seconds.
@@ -73,6 +77,55 @@ async fn we_observe_leshans_client() {
         }
     };
     assert_eq!(end().await, ObservationEnd::NotRegistered);
+}
+
+/// Its client keeps one large answer to all composite operations, and sends no ETag option that
+/// would tell it from another.
+#[tokio::test]
+async fn we_observe_several_values_of_leshans_client_at_once() {
+    const OFFSET: Path = Path::Resource(3, 0, 14);
+    let network = Network::new();
+    let (server, mut events) = our_server("127.0.0.1").await;
+    let mut leshan = LeshanClient::start(&network, URL, NAME, &["-v"]);
+    registered(&server, &mut events).await;
+    let node = |path, text: &str| Node::new(path, Value::String(text.into()));
+    for format in [DataFormat::SenmlJson, DataFormat::SenmlCbor] {
+        let mut last = vec![node(OFFSET, "+01:00"), node(TEXT, "short")];
+        server.write_composite(NAME, last.clone()).await.unwrap();
+        let what = Observe::composite([OFFSET, TEXT]).with_format(format);
+        let (first, mut both) = server.observe(NAME, what).await.unwrap();
+        assert_eq!(sorted(first), last);
+
+        // Each comes with the other.
+        for (index, text) in [(0, "+02:00"), (1, "other"), (0, "+03:00")] {
+            last[index] = node(last[index].path, text);
+            let changed = last[index].clone();
+            server.write(NAME, changed.path, [changed]).await.unwrap();
+            assert_eq!(sorted(values(&mut both).await), last);
+        }
+
+        let long = node(TEXT, &"long".repeat(1000));
+        server.write(NAME, TEXT, [long.clone()]).await.unwrap();
+        let untagged = RequestError::Transfer(Failure::Untagged);
+        let lost = soon("a notification", both.next()).await;
+        assert_eq!(lost, Some(Notification::Failed(untagged.clone())));
+        let read = server.read_composite(NAME, [TEXT]).await;
+        assert_eq!(read, Err(ServerError::Request(untagged)));
+        // One by one there is no doubt.
+        assert_eq!(server.read(NAME, TEXT).await.unwrap(), [long]);
+
+        last[1] = node(TEXT, "short");
+        server.write(NAME, TEXT, [last[1].clone()]).await.unwrap();
+        assert_eq!(sorted(values(&mut both).await), last);
+        drop(both);
+        leshan.wait_for_log("remove observe relation").await;
+
+        // It has said that it does not notify any more.
+        let long = node(TEXT, &"again".repeat(1000));
+        server.write(NAME, TEXT, [long.clone()]).await.unwrap();
+        let read = server.read_composite(NAME, [TEXT]).await;
+        assert_eq!(read, Ok(vec![long]));
+    }
 }
 
 #[tokio::test]

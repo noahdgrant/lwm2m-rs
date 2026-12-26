@@ -27,6 +27,8 @@ struct Meters {
     meters: BTreeMap<u16, Meter>,
     /// What to answer in place of a value.
     error: Option<Error>,
+    /// The same for the values of one instance.
+    fails: Option<(u16, Error)>,
     /// Whether to answer later.
     busy: bool,
     tickets: Vec<Ticket<Contents>>,
@@ -78,6 +80,9 @@ impl Object for Meters {
             return Err(Error::Later);
         }
         if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if let Some((_, error)) = self.fails.as_ref().filter(|(of, _)| *of == instance) {
             return Err(error.clone());
         }
         let meter = &self.meters[&instance];
@@ -209,6 +214,7 @@ impl Peer {
         let meters = Meters {
             meters: BTreeMap::from([(0, meter)]),
             error: None,
+            fails: None,
             busy: false,
             tickets: vec![],
             reads: 0,
@@ -1829,28 +1835,397 @@ fn bytes_from_the_server_never_panic() {
     }
 }
 
+const TWO: [Path; 2] = [VALUE, Path::Resource(3300, 1, 0)];
+
+/// Asks for these paths in one request, to observe them or not to any more.
+fn composite(paths: &[&str], action: Action) -> Packet {
+    let paths: Vec<_> = paths.iter().copied().map(path).collect();
+    let mut fetch = request(RequestType::Fetch, "/");
+    observe::set_action(&mut fetch, action);
+    fetch.add_option(CoapOption::ContentFormat, vec![JSON]);
+    fetch.payload = DataFormat::SenmlJson.encode_paths(None, &paths).unwrap();
+    fetch
+}
+
+/// The client with two instances, whose values the server observes with one request.
+fn with_two_observed(config: Config) -> Peer {
+    let mut peer = Peer::with(config);
+    let other = peer.meter().clone();
+    peer.objects.2.meters.insert(1, other);
+    (peer.client).objects_changed(&mut peer.objects, peer.now);
+    let update = peer.only();
+    peer.accept(&update, ResponseType::Changed);
+    peer.events();
+    let paths = ["/3300/0/0", "/3300/1/0"];
+    let answer = peer.ask(composite(&paths, Action::Register), b"t");
+    assert_eq!(text(&answer), both(20.0, 20.0));
+    assert!(observe::sequence(&answer).is_some());
+    assert!(matches!(
+        &peer.events()[..],
+        [Event::CompositeObserved { paths, .. }] if *paths == TWO
+    ));
+    peer
+}
+
+fn both(one: f64, other: f64) -> String {
+    format!(r#"[{{"bn":"/","n":"3300/0/0","v":{one:?}}},{{"n":"3300/1/0","v":{other:?}}}]"#)
+}
+
 #[test]
-fn a_request_to_observe_several_paths_is_only_a_read() {
-    let mut peer = Peer::new();
-    let paths = [VALUE, path("/3/0/16")];
-    for action in [Action::Register, Action::Deregister] {
-        let mut fetch = request(RequestType::Fetch, "/");
-        observe::set_action(&mut fetch, action);
-        fetch.add_option(CoapOption::ContentFormat, vec![JSON]);
-        fetch.payload = DataFormat::SenmlJson.encode_paths(None, &paths).unwrap();
-        peer.set(20.0);
-        let answer = peer.ask(fetch, b"t");
-        assert_eq!(code(&answer), "2.05");
+fn a_change_of_one_path_of_a_composite_notifies_all_of_them() {
+    let mut peer = with_two_observed(Config::default());
+    peer.set(21.0);
+    let notification = peer.notified();
+    assert_eq!(notification.get_token(), b"t");
+    assert!(observe::sequence(&notification).is_some());
+    assert_eq!(text(&notification), both(21.0, 20.0));
+    assert!(matches!(
+        &peer.events()[..],
+        [Event::CompositeNotified { paths, at: START, .. }] if *paths == TWO
+    ));
+    // What is beside them is not observed.
+    peer.meter().name = "b".into();
+    peer.changed(path("/3300/0/1"));
+    assert_eq!(peer.sent(), []);
+}
+
+#[test]
+fn each_path_of_a_composite_has_attributes_of_its_own() {
+    let mut peer = with_two_observed(Config::default());
+    peer.write_attributes("/3300/0/0?gt=30");
+    peer.write_attributes("/3300/1/0?pmin=10");
+    peer.set(25.0);
+    peer.quiet(seconds(100));
+    peer.objects.2.meters.get_mut(&1).unwrap().value = 5.0;
+    peer.changed(path("/3300/1"));
+    assert_eq!(peer.value(), both(25.0, 5.0));
+    peer.objects.2.meters.get_mut(&1).unwrap().value = 6.0;
+    peer.changed(path("/3300/1"));
+    peer.quiet(seconds(9));
+    peer.set(31.0);
+    assert_eq!(peer.value(), both(31.0, 6.0));
+}
+
+#[test]
+fn a_composite_observation_is_cancelled_with_its_token() {
+    let mut peer = with_two_observed(Config::default());
+    let paths = ["/3300/0/0", "/3300/1/0"];
+    let answer = peer.ask(composite(&paths, Action::Deregister), b"t");
+    assert_eq!(text(&answer), both(20.0, 20.0));
+    assert_eq!(observe::sequence(&answer), None);
+    assert!(matches!(
+        &peer.events()[..],
+        [Event::CompositeObservationEnded { paths, .. }] if *paths == TWO
+    ));
+    peer.set(21.0);
+    assert_eq!(peer.sent(), []);
+}
+
+#[test]
+fn a_composite_goes_on_without_what_is_deleted() {
+    let mut peer = with_two_observed(Config::default());
+    peer.objects.2.meters.remove(&1);
+    (peer.client).objects_changed(&mut peer.objects, peer.now);
+    let sent = peer.sent();
+    let update = sent.iter().find(|packet| code(packet) == "0.02").unwrap();
+    peer.accept(update, ResponseType::Changed);
+    let sent = [sent, peer.sent()].concat();
+    let notification = sent.iter().find(|packet| code(packet) == "2.05");
+    assert_eq!(
+        text(notification.unwrap()),
+        r#"[{"bn":"/","n":"3300/0/0","v":20.0}]"#
+    );
+}
+
+#[test]
+fn composites_of_other_paths_are_other_observations() {
+    let mut peer = with_two_observed(Config::default());
+    let one = composite(&["/3300/0/0"], Action::Register);
+    peer.ask(one.clone(), b"u");
+    // The same again takes the place of the one before.
+    peer.ask(one, b"v");
+    peer.events();
+    peer.set(21.0);
+    let mut tokens = vec![peer.notified().get_token().to_vec()];
+    tokens.push(peer.notified().get_token().to_vec());
+    tokens.sort();
+    assert_eq!(tokens, [b"t", b"v"]);
+    assert_eq!(peer.sent(), []);
+}
+
+#[test]
+fn a_large_composite_notification_waits_for_another_that_is_fetched() {
+    let mut peer = Peer::with({
+        let mut config = Config::default();
+        config.transfers.exchange.max_outstanding = 8;
+        config
+    });
+    peer.ask(composite(&["/3300/0/1"], Action::Register), b"t");
+    let paths = ["/3300/0/0", "/3300/0/1"];
+    peer.ask(composite(&paths, Action::Register), b"u");
+    peer.events();
+    peer.meter().name = "x".repeat(1500);
+    peer.changed(Path::Object(3300));
+    for _ in 0..2 {
+        // The blocks of both have the same URI, so there is one at a time.
+        let first = peer.notified();
+        assert!(has_more(&first));
+        assert_eq!(peer.sent(), []);
+        let mut rest = request(RequestType::Fetch, "/");
+        rest.add_option(CoapOption::ContentFormat, vec![JSON]);
+        rest.add_option(CoapOption::Block2, vec![1 << 4 | 6]);
+        peer.give(rest, b"rest");
+        let datagram = peer.client.poll_transmit(peer.now).unwrap();
+        let rest = Packet::from_bytes(&datagram).unwrap();
         assert_eq!(
-            text(&answer),
-            r#"[{"bn":"/","n":"3/0/16","vs":"U"},{"n":"3300/0/0","v":20.0}]"#
+            rest.get_first_option(CoapOption::ETag),
+            first.get_first_option(CoapOption::ETag)
         );
-        // That tells the server that it observes nothing (RFC 7641, section 4.1).
-        assert_eq!(answer.get_first_option(CoapOption::Observe), None);
-        assert_eq!(peer.events(), []);
-        peer.set(21.0);
-        peer.quiet(seconds(100));
+        let whole = [first.payload, rest.payload].concat();
+        let nodes = DataFormat::SenmlJson
+            .decode(Path::Root, &whole, DecodeOptions::default(), |_, _| None)
+            .unwrap();
+        assert!(nodes.contains(&lwm2m_core::data::Node::new(
+            path("/3300/0/1"),
+            "x".repeat(1500).into()
+        )));
     }
+    assert_eq!(peer.sent(), []);
+}
+
+#[test]
+fn a_composite_is_not_observed_when_too_many_requests_wait() {
+    let mut config = Config::default();
+    config.max_waiting_requests = 1;
+    let mut peer = Peer::with(config);
+    peer.objects.2.busy = true;
+    peer.give(request(RequestType::Get, "/3300/0/0"), b"w");
+    peer.sent();
+    let answer = peer.ask(composite(&["/3300/0/0"], Action::Register), b"t");
+    assert_eq!(code(&answer), "5.03");
+    assert_eq!(peer.events(), []);
+}
+
+#[test]
+fn a_reset_ends_a_composite_observation() {
+    let mut peer = with_two_observed(Config::default());
+    peer.set(21.0);
+    let notification = peer.only();
+    peer.empty(MessageType::Reset, &notification);
+    assert!(matches!(
+        &peer.events()[..],
+        [Event::CompositeObservationEnded { paths, .. }] if *paths == TWO
+    ));
+    peer.set(22.0);
+    assert_eq!(peer.sent(), []);
+}
+
+/// The values of both, without that of the first.
+fn other(value: f64) -> String {
+    format!(r#"[{{"bn":"/","n":"3300/1/0","v":{value:?}}}]"#)
+}
+
+#[test]
+fn a_value_that_cannot_be_read_now_does_not_keep_the_others_from_the_server() {
+    for error in [Error::Unavailable, Error::Internal] {
+        let mut peer = with_two_observed(Config::default());
+        peer.objects.2.fails = Some((0, error));
+        peer.set(21.0);
+        assert_eq!(peer.value(), other(20.0));
+        // It looks again by itself, and says nothing while that is so.
+        peer.quiet(seconds(3599));
+        peer.objects.2.fails = None;
+        peer.pass(seconds(1));
+        assert_eq!(peer.value(), both(21.0, 20.0));
+        let reads = peer.objects.2.reads;
+        peer.quiet(seconds(100));
+        assert_eq!(peer.objects.2.reads, reads);
+    }
+}
+
+#[test]
+fn a_composite_can_begin_without_a_value_that_comes_later() {
+    let mut peer = Peer::new();
+    peer.objects.2.fails = Some((0, Error::Unavailable));
+    let request = composite(&["/3300/0/0", "/3/0/16"], Action::Register);
+    let answer = peer.ask(request, b"t");
+    assert_eq!(text(&answer), r#"[{"bn":"/","n":"3/0/16","vs":"U"}]"#);
+    assert!(observe::sequence(&answer).is_some());
+    peer.objects.2.fails = None;
+    peer.pass(seconds(30));
+    assert!(peer.value().contains(r#"{"n":"3300/0/0","v":20.0}"#));
+}
+
+#[test]
+fn a_value_that_never_comes_does_not_keep_the_others_from_the_server() {
+    let mut peer = with_two_observed(Config::default());
+    peer.objects.2.busy = true;
+    peer.set(21.0);
+    assert_eq!(peer.sent(), []);
+    // The second is there, and nobody answers for the first.
+    peer.objects.2.busy = false;
+    peer.objects.2.meters.get_mut(&1).unwrap().value = 5.0;
+    peer.pass(seconds(300));
+    let sent = peer.sent();
+    assert_eq!(text(&sent[0]), other(5.0));
+}
+
+fn limited(size: usize) -> Config {
+    let mut config = Config::default();
+    config.max_composite_observations_size = size;
+    config
+}
+
+/// RFC 7641, section 4.1.
+#[test]
+fn a_composite_that_is_too_large_is_only_a_read() {
+    for (size, length) in [(0, 1), (1000, 1000)] {
+        let mut peer = Peer::with(limited(size));
+        peer.meter().name = "x".repeat(length);
+        let request = composite(&["/3300/0/1"], Action::Register);
+        let answer = peer.ask(request.clone(), b"t");
+        assert_eq!(code(&answer), "2.05");
+        assert_eq!(observe::sequence(&answer), None);
+        assert_eq!(peer.events(), []);
+        // Those of one path do not count.
+        peer.observe("/3300/0/1", None, b"one");
+    }
+}
+
+#[test]
+fn a_composite_that_grows_too_large_ends() {
+    let mut peer = Peer::with(limited(2000));
+    peer.ask(composite(&["/3300/0/1"], Action::Register), b"t");
+    peer.events();
+    peer.meter().name = "x".repeat(2000);
+    peer.changed(path("/3300/0/1"));
+    let last = peer.notified();
+    assert_eq!(code(&last), "5.00");
+    assert_eq!(last.get_token(), b"t");
+    assert_eq!(observe::sequence(&last), None);
+    assert!(matches!(
+        &peer.events()[..],
+        [Event::CompositeObservationEnded { .. }]
+    ));
+    // There is room for another then.
+    peer.meter().name = "x".into();
+    let answer = peer.ask(composite(&["/3300/0/1"], Action::Register), b"u");
+    assert!(observe::sequence(&answer).is_some());
+}
+
+/// Has the network gone while the first of two observations stores something.
+fn with_one_that_stores(size: usize) -> Peer {
+    let mut peer = with_two_observed(limited(size));
+    peer.client.disconnected(peer.now);
+    for value in 1..=9 {
+        peer.now += seconds(10);
+        peer.set(value.into());
+    }
+    peer.reconnect();
+    peer
+}
+
+/// The values of the first that the server gets when it observes that again.
+fn stored_of_the_first(peer: &mut Peer) -> usize {
+    let request = composite(&["/3300/0/0", "/3300/1/0"], Action::Register);
+    peer.give(request, b"t");
+    let mut sent = peer.sent();
+    peer.pass(seconds(10));
+    sent.extend(peer.sent());
+    let all: String = sent.iter().map(text).collect();
+    let is_there = |value: &i32| all.contains(&format!("\"v\":{value}.0"));
+    (1..=9).filter(is_there).count()
+}
+
+#[test]
+fn a_new_composite_takes_the_room_of_what_others_store_and_then_of_others() {
+    let first = |length| {
+        let mut peer = with_one_that_stores(2500);
+        peer.meter().name = "x".repeat(length);
+        let answer = peer.ask(composite(&["/3300/0/1"], Action::Register), b"n");
+        let is_observed = observe::sequence(&answer).is_some();
+        // It makes room at once, and not only when more is stored.
+        peer.ask(composite(&["/3300/0/1"], Action::Deregister), b"n");
+        (is_observed, stored_of_the_first(&mut peer))
+    };
+    let (is_observed, all) = first(1);
+    assert!(is_observed && all > 2, "{all}");
+    let (is_observed, some) = first(1500);
+    assert!(is_observed && some < all, "{some} of {all}");
+    // The first is gone, so only what is read now is there, and that does not fit beside it.
+    assert_eq!(first(2250), (true, 1));
+    // One that can never fit takes nothing from it.
+    assert_eq!(first(2600), (false, all));
+}
+
+/// RFC 7641, section 4.1.
+#[test]
+fn a_composite_that_is_observed_again_and_does_not_fit_any_more_ends() {
+    let mut peer = Peer::with(limited(2000));
+    let request = composite(&["/3300/0/1"], Action::Register);
+    peer.ask(request.clone(), b"t");
+    peer.events();
+    peer.meter().name = "x".repeat(2000);
+    let answer = peer.ask(request, b"u");
+    assert_eq!(observe::sequence(&answer), None);
+    assert!(matches!(
+        &peer.events()[..],
+        [Event::CompositeObservationEnded { .. }]
+    ));
+    peer.changed(path("/3300/0/1"));
+    peer.quiet(seconds(100));
+}
+
+/// The server keeps asking for the rest by the URI, so a notification would take its place (RFC
+/// 7959, section 2.4).
+#[test]
+fn a_large_answer_that_was_just_sent_is_not_replaced_by_a_notification() {
+    let mut peer = Peer::new();
+    peer.meter().name = "a".repeat(1500);
+    let first = peer.observe("/3300/0/1", None, b"t");
+    peer.whole("/3300/0/1", None, &first);
+    peer.events();
+    peer.now += seconds(400);
+    let read = peer.ask(request(RequestType::Get, "/3300/0/1"), b"r");
+    assert!(has_more(&read));
+    peer.meter().name = "b".repeat(1500);
+    peer.changed(path("/3300/0/1"));
+    assert_eq!(peer.sent(), []);
+
+    let read = peer.whole("/3300/0/1", None, &read);
+    assert_eq!(text(&read), "a".repeat(1500));
+    peer.pass(seconds(100));
+    let notification = peer.notified();
+    assert_eq!(notification.get_token(), b"t");
+    assert!(text(&notification).starts_with('b'));
+}
+
+/// How many values of the time without a network the server gets, with a limit.
+fn stored(size: usize) -> usize {
+    let mut peer = with_two_observed(limited(size));
+    peer.client.disconnected(peer.now);
+    for value in 1..=10 {
+        peer.now += seconds(10);
+        peer.set(value.into());
+    }
+    peer.reconnect();
+    let request = composite(&["/3300/0/0", "/3300/1/0"], Action::Register);
+    let first = peer.ask(request, b"t");
+    assert!(text(&first).contains("10.0"));
+    peer.pass(seconds(10));
+    let mut all = text(&first).to_owned();
+    all.extend(peer.sent().iter().map(|packet| text(packet).to_owned()));
+    (1..=10)
+        .filter(|value| all.contains(&format!("\"v\":{value}.0")))
+        .count()
+}
+
+#[test]
+fn what_a_composite_stores_is_within_the_limit_and_the_newest_stays() {
+    let all = stored(16 * 1024);
+    assert_eq!(all, 10);
+    let some = stored(1000);
+    assert!((1..10).contains(&some), "{some}");
 }
 
 /// The message IDs come round after 65536 messages (RFC 7252, section 4.4), and by then the one of

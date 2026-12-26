@@ -441,6 +441,18 @@ impl World {
         answer
     }
 
+    /// The same for several paths in one observation.
+    fn observe_composite(&mut self, server: usize, paths: &[&str]) -> Packet {
+        let paths: Vec<_> = paths.iter().copied().map(path).collect();
+        let mut fetch = request(RequestType::Fetch, "/");
+        fetch.add_option(CoapOption::ContentFormat, number(JSON));
+        observe::set_action(&mut fetch, Action::Register);
+        fetch.payload = DataFormat::SenmlJson.encode_paths(None, &paths).unwrap();
+        let answer = self.ask(server, fetch);
+        self.events(server);
+        answer
+    }
+
     /// Has the device change a light, and gives what a server is notified of.
     fn light(&mut self, instance: u16, level: i64, server: usize) -> Vec<Packet> {
         // What is sent leaves room for the next.
@@ -838,10 +850,50 @@ fn a_server_is_not_notified_of_what_it_may_not_read_any_more() {
     assert_eq!(values(&sent[0])[0], "/3311/1/1=31");
 }
 
+/// LwM2M Core 1.1, sections 6.4.4 and 8.2.1.
+#[test]
+fn a_composite_observation_leaves_out_what_the_server_may_not_read_until_that_is_all() {
+    let mut world = World::new([shared(0, READ), shared(1, READ), shared(2, WRITE)]);
+    let paths = ["/3311/0/1", "/3311/1/1", "/3311/2/1"];
+    let answer = world.observe_composite(2, &paths);
+    let token = answer.get_token().to_vec();
+    assert_eq!(values(&answer).len(), 2);
+    assert_eq!(code(&world.observe_composite(3, &paths)), "4.01");
+    let sent = world.light(0, 20, 2);
+    assert_eq!(values(&sent[0])[0], "/3311/0/1=20");
+
+    let nothing = r#"[{"n":"/2/0/2/2","v":0}]"#;
+    assert_eq!(world.put(1, "/2/0/2", nothing), "2.04");
+    let sent = world.light(1, 30, 2);
+    assert_eq!(values(&sent[0]), ["/3311/1/1=30"]);
+    assert_eq!(world.light(0, 40, 2), []);
+
+    assert_eq!(
+        world.put(1, "/2/1/2", nothing.replace("/2/0", "/2/1").as_str()),
+        "2.04"
+    );
+    let sent = world.light(1, 50, 2);
+    assert_eq!(code(&sent[0]), "4.01");
+    assert_eq!(sent[0].get_token(), token);
+    assert!(matches!(
+        &world.events(2)[..],
+        [.., Event::CompositeObservationEnded { .. }]
+    ));
+}
+
 #[test]
 fn a_value_that_was_stored_is_not_sent_once_the_right_to_it_is_gone() {
+    for paths in [&["/3311"][..], &["/3311/0/1", "/3311/1/1"]] {
+        stored_without_the_right(paths);
+    }
+}
+
+fn stored_without_the_right(paths: &[&str]) {
     let mut world = World::new([shared(0, READ), shared(1, READ)]);
-    world.observe(2, "/3311");
+    match paths {
+        [path] => world.observe(2, path),
+        paths => world.observe_composite(2, paths),
+    };
     // The server does not acknowledge what it is sent for a while.
     for level in [90, 91, 92] {
         world.now += Duration::from_secs(20);
@@ -888,10 +940,13 @@ fn a_value_that_is_read_too_late_is_not_sent() {
 /// waits for its turn, and is not read again.
 #[test]
 fn a_value_that_waits_for_its_turn_is_not_sent_once_the_right_to_it_is_gone() {
-    for uri in ["/3311/0/1", "/3311"] {
+    for uri in ["/3311/0/1", "/3311", "composite"] {
         let mut world = World::new([shared(0, READ), shared(1, READ), Rights::new(3, 0, 2)]);
         world.things.device.utc_offset = Some("+01:00".into());
-        world.observe(2, uri);
+        match uri {
+            "composite" => world.observe_composite(2, &["/3311/0/1", "/3311/1/1"]),
+            uri => world.observe(2, uri),
+        };
         world.observe(2, "/3/0/14");
         world.now += Duration::from_secs(300);
         world.things.lights.busy = true;

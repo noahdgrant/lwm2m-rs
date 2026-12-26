@@ -41,7 +41,7 @@ use lwm2m_core::{
 use crate::{
     Event,
     access::Permitted,
-    dispatch::{self, Asking, Dispatcher, Later, Place, Reading, Refusal, Then},
+    dispatch::{self, Asking, Dispatcher, Later, Place, Reading, Refusal, Scope, Then},
     later::TicketId,
     object::{Contents, Error, Objects},
 };
@@ -69,6 +69,8 @@ const MAX_RECENT: usize = 8;
 pub(crate) struct Limits {
     pub(crate) observations: usize,
     pub(crate) stored: usize,
+    /// How many bytes the composite ones may take together: see [`Observation::size`].
+    pub(crate) composite: usize,
     /// How often a notification is confirmable.
     pub(crate) confirm_every: Duration,
     /// How many notifications may be outstanding.
@@ -174,7 +176,7 @@ struct Link {
 }
 
 struct Observation {
-    path: Path,
+    scope: Scope,
     format: DataFormat,
     last: Report,
     /// Whether the server has the last report, as far as is known.
@@ -189,6 +191,8 @@ struct Observation {
     /// Whether it may have changed since the last look, and when that was.
     told: bool,
     looked_at: Duration,
+    /// Whether an object could not say all of it at the last look. It is asked again in a while.
+    lacks_some: bool,
     /// Nothing is done before this, such as after an object could not say what it holds.
     not_before: Duration,
     look: Option<Look>,
@@ -296,8 +300,7 @@ impl Observations {
     /// Notes that what is at this path, above it or below it may have changed.
     pub(crate) fn changed(&mut self, path: Path) {
         for observation in &mut self.list {
-            let of = observation.path;
-            observation.told |= path.contains(&of) || of.contains(&path);
+            observation.told |= observation.scope.touches(&path);
         }
     }
 
@@ -320,14 +323,14 @@ impl Observations {
 
     /// Makes the answer to a request to observe the first notification, if there is room for one
     /// more. Otherwise the answer is that to a Read (RFC 7641, section 4.1). Returns whether there
-    /// is, and the path of the observation that had the token and is over.
+    /// is, and the event of the observation that had the token or was of the same, and is over.
     pub(crate) fn accept(
         &mut self,
         observer: &Observer,
         reading: &Reading,
         dispatcher: &Dispatcher,
         response: &mut Packet,
-    ) -> (bool, Option<Path>) {
+    ) -> (bool, Option<Event>) {
         // The server has one for each token, and is not to have two of the same (RFC 7641, sections
         // 4.1 and 3.1).
         let with_token = |link: &Link| link.observer.token() == observer.token();
@@ -342,19 +345,42 @@ impl Observations {
             }
             if over {
                 adrift.extend(other.unlink());
-                ended = Some(other.path);
+                ended = Some(other.scope.ended());
             }
             !over
         });
-        let others = |list: &[Observation]| list.iter().filter(|o| !o.is_of(reading)).count();
-        while others(&self.list) >= self.limits.observations {
-            let unused = |other: &Observation| other.link.is_none() && !other.is_of(reading);
-            let Some(unused) = self.list.iter().position(unused) else {
-                return (false, ended);
+        let own = size_of_values(&reading.scope, &reading.values.nodes);
+        // Those that the server observes stay, and nothing makes room for one that does not fit
+        // beside them.
+        let stay = self.list.iter();
+        let stay = stay.filter(|other| other.link.is_some() && !other.is_of(reading));
+        let size = (stay.clone()).fold(own, |size, other| size.saturating_add(other.last_size()));
+        let can_fit =
+            stay.count() < self.limits.observations && (own == 0 || size <= self.limits.composite);
+        loop {
+            let others = self.list.iter().filter(|other| !other.is_of(reading));
+            let is_full = others.clone().count() >= self.limits.observations;
+            // Without what they store, which makes room.
+            let size = others.fold(own, |size, other| size.saturating_add(other.last_size()));
+            if !is_full && (own == 0 || size <= self.limits.composite) {
+                break;
+            }
+            let unused = |other: &Observation| {
+                let helps = is_full || other.scope.is_composite();
+                helps && other.link.is_none() && !other.is_of(reading)
             };
-            self.list.remove(unused);
+            if can_fit && let Some(unused) = self.list.iter().position(unused) {
+                self.list.remove(unused);
+                continue;
+            }
+            // The server takes the one before for over, if there was one.
+            if let Some(same) = self.list.iter().position(|other| other.is_of(reading)) {
+                ended = Some(self.list.remove(same).scope.ended());
+            }
+            return (false, ended);
         }
-        let periods = Periods::of(reading.path, &reading.nodes, dispatcher, self.defaults);
+        let (path, nodes) = (reading.scope.base(), &reading.values.nodes);
+        let periods = Periods::of(path, nodes, dispatcher, self.defaults);
         self.mark(response, periods.max);
         (true, ended)
     }
@@ -386,12 +412,12 @@ impl Observations {
             unfetched: 0,
         };
         let mut observation = Observation {
-            path: reading.path,
+            scope: reading.scope,
             format: reading.format,
             last: Report {
                 number,
                 at: now,
-                nodes: reading.nodes,
+                nodes: reading.values.nodes,
                 repeats: false,
             },
             known: link.sent.id.is_none() && link.sent.whole,
@@ -400,6 +426,7 @@ impl Observations {
             passed_over: false,
             told,
             looked_at: now,
+            lacks_some: reading.values.lacks_some,
             not_before: Duration::ZERO,
             look: None,
             fresh: None,
@@ -408,6 +435,7 @@ impl Observations {
         };
         observation.take_periods(dispatcher, self.defaults);
         self.list.push(observation);
+        self.make_room();
 
         let Some(before) = before else {
             return;
@@ -427,8 +455,8 @@ impl Observations {
         }
     }
 
-    /// Ends the observation made with this token, if there is one. Returns its path.
-    pub(crate) fn cancel(&mut self, token: &[u8]) -> Option<Path> {
+    /// Ends the observation made with this token, if there is one. Returns the event of that.
+    pub(crate) fn cancel(&mut self, token: &[u8]) -> Option<Event> {
         self.remove(|link| link.observer.token() == token)
     }
 
@@ -440,21 +468,21 @@ impl Observations {
         }
     }
 
-    /// The server rejected a message. Returns the path of the observation that it ends (RFC 7641,
+    /// The server rejected a message. Returns the event of the observation that it ends (RFC 7641,
     /// section 4.5).
-    pub(crate) fn rejected(&mut self, id: u16) -> Option<Path> {
+    pub(crate) fn rejected(&mut self, id: u16) -> Option<Event> {
         let ended = self.remove(|link| link.recent.contains(&id));
         // It is not on its way any more. One that was sent after it still is.
         self.settled(id);
         ended
     }
 
-    fn remove(&mut self, wanted: impl Fn(&Link) -> bool) -> Option<Path> {
+    fn remove(&mut self, wanted: impl Fn(&Link) -> bool) -> Option<Event> {
         let wanted = |observation: &Observation| observation.link.as_ref().is_some_and(&wanted);
         let index = self.list.iter().position(wanted)?;
         let mut observation = self.list.remove(index);
         self.adrift.extend(observation.unlink());
-        Some(observation.path)
+        Some(observation.scope.ended())
     }
 
     /// The server acknowledged a message. Returns whether it is one of an observation.
@@ -561,13 +589,16 @@ impl Observations {
         // Each once: whatever is due again at once is so at the next call.
         let mut due: Vec<_> = (self.list.iter())
             .filter(|o| self.is_due(o, context))
-            .map(|o| (o.link.as_ref().map(|link| link.sent.at), o.path, o.format))
+            .map(|o| {
+                let sent_at = o.link.as_ref().map(|link| link.sent.at);
+                (sent_at, o.scope.clone(), o.format)
+            })
             .collect();
         // Who was sent least recently is first, so that each has a turn.
         due.sort_by_key(|(sent_at, ..)| *sent_at);
-        for (_, path, format) in due {
+        for (_, scope, format) in due {
             let mut list = self.list.iter();
-            let found = list.position(|o| (o.path, o.format) == (path, format));
+            let found = list.position(|o| (&o.scope, o.format) == (&scope, format));
             // One before it may have taken the turn of this one.
             if let Some(index) = found
                 && let Some(observation) = self.list.get(index)
@@ -722,7 +753,13 @@ impl Observations {
         let Some(observation) = self.list.get_mut(index) else {
             return;
         };
+        let is_composite = observation.scope.is_composite();
         let (read, expires) = match observation.look.take() {
+            Some(mut look) if look.expires <= now && is_composite => {
+                // One that says nothing does not keep the others from the server.
+                look.read.insert(look.place, Err(Error::Unavailable));
+                (look.read, now.saturating_add(self.limits.patience))
+            }
             Some(look) if look.expires <= now => return observation.put_off(now),
             Some(look) => (look.read, look.expires),
             None => {
@@ -739,10 +776,13 @@ impl Observations {
             reserved: &|_| false,
             touched: Vec::new(),
         };
-        let (path, format) = (observation.path, observation.format);
-        let nodes = (context.dispatcher).read_again(path, format, &mut asking, context.objects);
-        let nodes = match nodes {
-            Ok(nodes) => nodes,
+        let (scope, format) = (&observation.scope, observation.format);
+        let found = (context.dispatcher).read_again(scope, format, &mut asking, context.objects);
+        let nodes = match found {
+            Ok(found) => {
+                observation.lacks_some = found.lacks_some;
+                found.nodes
+            }
             Err(Refusal::Later(Later {
                 id: ticket,
                 then: Then::Read(place),
@@ -763,6 +803,13 @@ impl Observations {
             Err(_) => return observation.put_off(now),
         };
         observation.looked_at = now;
+        if is_composite && !self.fits(index, &nodes) {
+            // It has grown. The server is told that it gets no more.
+            return self.end(index, ResponseType::InternalServerError, context);
+        }
+        let Some(observation) = self.list.get_mut(index) else {
+            return;
+        };
         observation.compare(&nodes, context.dispatcher, self.defaults);
         observation.fresh = None;
 
@@ -786,14 +833,14 @@ impl Observations {
     fn act(&mut self, index: usize, mut nodes: Vec<Node>, context: &mut Context<'_>) {
         // They may have been read before the server lost the right to (LwM2M Core 1.1, section
         // 8.2.4).
-        if let Some(observation) = self.list.get(index) {
-            let path = observation.path;
-            let readable = observation.readable(context);
-            if matches!(path, Path::Object(_)) {
-                retain(&mut nodes, &readable);
-            } else if !is_permitted(&path, &readable) {
+        match self.list.get(index).map(|observation| &observation.scope) {
+            Some(Scope::One(Path::Object(_)) | Scope::Composite(_)) => {
+                keep_readable(&mut nodes, context);
+            }
+            Some(Scope::One(path)) if !is_readable(*path, context) => {
                 return self.end(index, ResponseType::Unauthorized, context);
             }
+            _ => {}
         }
         let way = self.list.get(index).and_then(|o| self.way(o, context));
         match way {
@@ -831,6 +878,8 @@ impl Observations {
         if !was_known && !before.repeats {
             self.store(index, before, context.dispatcher);
         }
+        // The new values may be larger than those before.
+        self.make_room();
         Some(number)
     }
 
@@ -851,6 +900,31 @@ impl Observations {
         if let Some(observation) = self.list.get_mut(index) {
             observation.stored.push_back(report);
         }
+        self.make_room();
+    }
+
+    /// Whether a composite observation may hold these values, beside the last of the others.
+    fn fits(&self, index: usize, nodes: &[Node]) -> bool {
+        let sizes = self.list.iter().enumerate().map(|(at, other)| match at {
+            at if at == index => size_of_values(&other.scope, nodes),
+            _ => other.last_size(),
+        });
+        sizes.fold(0, usize::saturating_add) <= self.limits.composite
+    }
+
+    /// Drops the oldest of what the composite observations store, until they take no more than they
+    /// may.
+    fn make_room(&mut self) {
+        while (self.list.iter().map(Observation::size)).fold(0, usize::saturating_add)
+            > self.limits.composite
+        {
+            let list = self.list.iter_mut();
+            let with = list.filter(|o| o.scope.is_composite() && !o.stored.is_empty());
+            let oldest = with.min_by_key(|o| o.stored.front().map(|report| report.at));
+            if oldest.and_then(|o| o.stored.pop_front()).is_none() {
+                return;
+            }
+        }
     }
 
     /// Notifies the server of these values, and of the reports that it is not known to have.
@@ -866,16 +940,15 @@ impl Observations {
         let left = link.sent.id.is_none() && !link.sent.whole;
         let unfetched = link.unfetched.saturating_add(left.into());
         let alone = unfetched >= MAX_UNFETCHED;
-        let content =
-            |nodes: &[Node]| dispatcher.content(observation.path, observation.format, nodes);
+        let base = observation.scope.base();
+        let content = |nodes: &[Node]| dispatcher.content(base, observation.format, nodes);
         let mut message = None;
         #[cfg(feature = "access-control")]
         let mut origins = crate::access::Origins::of(&nodes);
-        let readable = observation.readable(context);
         if self.stores(observation) && !alone {
             let mut history = observation.history(&nodes, dispatcher, now);
             if let Some(history) = &mut history {
-                retain(history, &readable);
+                keep_readable(history, context);
             }
             message = history.and_then(|history| {
                 let message = content(&history).ok()?;
@@ -965,8 +1038,7 @@ impl Observations {
                 self.id_used(id);
                 self.adrift.push((id, context.now));
             }
-            let ended = Event::ObservationEnded(observation.path);
-            context.events.push_back(ended);
+            context.events.push_back(observation.scope.ended());
         }
     }
 }
@@ -982,24 +1054,69 @@ fn is_permitted(path: &Path, permitted: &Permitted) -> bool {
         }
 }
 
-/// Leaves out the values of other instances than these.
-fn retain(nodes: &mut Vec<Node>, permitted: &Permitted) {
-    if !permitted.is_all() {
-        nodes.retain(|node| is_permitted(&node.path, permitted));
-    }
+/// Whether the server may read what is at this path now.
+fn is_readable(path: Path, context: &mut Context<'_>) -> bool {
+    dispatch::object_id(&path).is_none_or(|object| {
+        let (server, objects) = (context.server, &mut *context.objects);
+        let permitted = (context.dispatcher).readable_instances(object, server, objects);
+        is_permitted(&path, &permitted)
+    })
+}
+
+/// Leaves out the values of instances that the server may not read now.
+fn keep_readable(nodes: &mut Vec<Node>, context: &mut Context<'_>) {
+    // Those of one object follow each other.
+    let mut last: Option<(u16, Permitted)> = None;
+    nodes.retain(|node| {
+        let Some(object) = dispatch::object_id(&node.path) else {
+            return true;
+        };
+        let (_, permitted) = match last.take().filter(|(of, _)| *of == object) {
+            Some(same) => last.insert(same),
+            None => {
+                let (server, objects) = (context.server, &mut *context.objects);
+                let permitted = (context.dispatcher).readable_instances(object, server, objects);
+                last.insert((object, permitted))
+            }
+        };
+        is_permitted(&node.path, permitted)
+    });
+}
+
+/// How many bytes a composite observation takes for its paths and these values. It is 0 for one of a
+/// single path, which has no such limit.
+fn size_of_values(scope: &Scope, nodes: &[Node]) -> usize {
+    let Scope::Composite(paths) = scope else {
+        return 0;
+    };
+    // A set has some room to spare.
+    let paths = paths.len().saturating_mul(2 * size_of::<Path>());
+    nodes.iter().fold(paths, |size, node| {
+        let own = match &node.value {
+            Value::String(text) | Value::CoreLink(text) => text.len(),
+            Value::Opaque(bytes) => bytes.len(),
+            _ => 0,
+        };
+        size.saturating_add(size_of::<Node>()).saturating_add(own)
+    })
 }
 
 impl Observation {
-    /// The instances of its object that the server may read now.
-    fn readable(&self, context: &mut Context<'_>) -> Permitted {
-        let (server, objects) = (context.server, &mut *context.objects);
-        dispatch::object_id(&self.path).map_or(Permitted::ALL, |object| {
-            (context.dispatcher).readable_instances(object, server, objects)
+    /// What its last values take, if it is composite.
+    fn last_size(&self) -> usize {
+        size_of_values(&self.scope, &self.last.nodes)
+    }
+
+    /// The same with what it stores.
+    fn size(&self) -> usize {
+        let stored = self.stored.iter();
+        stored.fold(self.last_size(), |size, report| {
+            size.saturating_add(size_of_values(&self.scope, &report.nodes))
         })
     }
 
     fn is_of(&self, reading: &Reading) -> bool {
-        (self.path, self.format) == (reading.path, reading.format)
+        (&self.scope, self.format) == (&reading.scope, reading.format)
     }
 
     fn waits_for(&self, id: u16) -> bool {
@@ -1028,8 +1145,7 @@ impl Observation {
         self.known |= self.last.number <= report;
         // Once for each message.
         if mem::take(&mut link.sent.is_awaited) {
-            let path = self.path;
-            events.push_back(Event::Notified { path, at });
+            events.push_back(self.scope.notified(at));
         }
     }
 
@@ -1079,7 +1195,8 @@ impl Observation {
     /// When to look whether something has changed.
     fn look_at(&self) -> Option<Duration> {
         let told = self.told.then_some(self.periods.min_evaluation);
-        let wait = earliest([told, self.periods.max_evaluation])?;
+        let again = self.lacks_some.then_some(RETRY);
+        let wait = earliest([told, again, self.periods.max_evaluation])?;
         Some(self.looked_at.saturating_add(wait))
     }
 
@@ -1124,12 +1241,12 @@ impl Observation {
         let change = change.map(|attributes| min_period(&attributes, defaults));
         self.periods = Periods {
             min: change.unwrap_or_default(),
-            ..Periods::of(self.path, &self.last.nodes, dispatcher, defaults)
+            ..Periods::of(self.scope.base(), &self.last.nodes, dispatcher, defaults)
         };
     }
 
     fn can_hold(&self, nodes: &[Node], dispatcher: &Dispatcher) -> bool {
-        (dispatcher.content(self.path, self.format, nodes)).is_ok()
+        (dispatcher.content(self.scope.base(), self.format, nodes)).is_ok()
     }
 
     /// The reports that the server is not known to have, each with how long ago it was so, and then
@@ -1220,6 +1337,7 @@ mod tests {
         let limits = Limits {
             observations: 1,
             stored: 0,
+            composite: 0,
             confirm_every: Duration::ZERO,
             outstanding: 1,
             grace: Duration::ZERO,
