@@ -229,8 +229,7 @@ fn a_send_that_gets_no_answer_does_not_end_a_session_that_works() {
     assert_eq!(world.until_event(94), Event::SendFailed(Failure::TimedOut));
     front.to_server.set(|_| Fate::Arrives);
     world.pass(100);
-    let is_update = |event: &Event| *event == Event::Updated;
-    assert!(world.events().iter().all(is_update));
+    assert_eq!(world.events(), [Event::Updated]);
     assert_eq!(world.registration().unwrap().id, before);
     assert_eq!(front.connected.borrow().len(), 1);
     assert_works(&mut world, &front);
@@ -245,8 +244,9 @@ fn an_update_after_a_send_finds_out_that_the_session_is_lost() {
     world.settle();
     send(&world);
     assert_eq!(world.until_event(94), Event::SendFailed(Failure::TimedOut));
+    // The Update that is due by itself comes later.
     let lost = Event::RegistrationLost(Failure::TimedOut);
-    assert_eq!(world.until_event(u64::from(LIFETIME) + 100), lost);
+    assert_eq!(world.until_event(94), lost);
     assert_eq!(world.until_event(5), Event::Registered);
     assert_ne!(world.registration().unwrap().id, before);
     assert_eq!(front.connected.borrow().len(), 2);
@@ -798,8 +798,8 @@ fn an_endpoint_finds_out_with_the_update_after_a_send_that_a_session_is_lost() {
     let sent = (it.endpoint).send_values(2, &values, DataFormat::SenmlCbor);
     sent.unwrap();
     let second = &it.second;
-    let time = u64::from(LIFETIME) + 200;
-    (it.world).until(time, |_| second.connected.borrow().len() == 2);
+    // The Send and the Update after it time out. The Update that is due by itself comes later.
+    (it.world).until(195, |_| second.connected.borrow().len() == 2);
     it.until_registered(5);
     it.world.settle();
     let events = it.events.take();

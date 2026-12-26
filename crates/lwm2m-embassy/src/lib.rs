@@ -81,8 +81,11 @@
 //!   again in a new one. With the same address as before the session goes on.
 //! - A server that has lost the session, such as in a restart, says nothing, or what it says cannot
 //!   be trusted. That is noticed when a Register, an Update or a confirmable notification gets no
-//!   answer, after 93 seconds by default. The client then registers again in a new session. Until it
-//!   has one of these to send the server cannot reach it. A Send without an answer changes nothing.
+//!   answer, after 93 seconds by default. The client then registers again in a new session. A Send
+//!   that gets no answer leads to an Update, which finds out after another 93 seconds. While Sends
+//!   go on without an answer there is not an Update for each: see
+//!   [`lwm2m_client::Client::send_values`].
+//!   Until the client has one of these to send the server cannot reach it.
 //! - Once the client has deregistered, or a bootstrap is over, the server is told that the session
 //!   has ended. When the future of a `run` is dropped it is not.
 //!
