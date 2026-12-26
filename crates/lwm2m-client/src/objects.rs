@@ -78,7 +78,8 @@ pub struct SecurityAccount {
     /// For how many seconds a bootstrap waits before it begins (Client Hold Off Time).
     pub hold_off: Option<u32>,
     /// For how many seconds the account of a bootstrap server is kept after a bootstrap. Without it,
-    /// or with 0, that is for ever.
+    /// or with 0, that is for ever. An [`Endpoint`](crate::endpoint::Endpoint) then
+    /// [deletes it](crate::endpoint).
     pub account_timeout: Option<u32>,
 }
 

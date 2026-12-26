@@ -202,8 +202,9 @@ pub enum Event {
         servers: Vec<ServerAccount>,
         /// How long the account of the bootstrap server may be kept from now on. The application
         /// has to call [`purge_account`] then, also when the device has restarted since: store when
-        /// that is with the changes. `None` when it stays (Bootstrap-Server
-        /// Account Timeout, resource 12 of the Security object).
+        /// that is with the changes. An [`Endpoint`](crate::endpoint::Endpoint) does it by itself.
+        /// `None` when it stays (Bootstrap-Server Account Timeout, resource 12 of the Security
+        /// object).
         account_timeout: Option<Duration>,
     },
     /// The bootstrap failed. The objects are as they were before it.
@@ -352,7 +353,8 @@ pub fn servers(objects: &mut dyn Objects) -> Vec<ServerAccount> {
 /// store. The device cannot bootstrap any more after it.
 ///
 /// It is for when [`Event::Finished`] says that the account may not be kept (LwM2M Core 1.1,
-/// section 6.1.3.3). `None` when there is no account, or an object does not do this.
+/// section 6.1.3.3). An [`Endpoint`](crate::endpoint::Endpoint) does it by itself. `None` when there
+/// is no account, or an object does not do this.
 pub fn purge_account(objects: &mut dyn Objects) -> Option<Changes> {
     let mut changes = Changes::default();
     let mut view = View {

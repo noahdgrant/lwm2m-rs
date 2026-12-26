@@ -332,7 +332,7 @@ impl World {
         let events = mem::take(&mut self.events).into_iter();
         let events = events.filter_map(|event| match event {
             Event::Bootstrap(event) => Some(event),
-            Event::Server { .. } => None,
+            Event::Server { .. } | Event::AccountPurged { .. } => None,
         });
         events.collect()
     }
@@ -426,6 +426,12 @@ impl World {
                     if !self.stores_later {
                         self.stored().unwrap();
                     }
+                }
+                if let Event::AccountPurged { changes, .. } = &event {
+                    let gone = Changes::of(changes, 0).unwrap();
+                    assert!(gone.values().eq([&bootstrap::Change::Delete]));
+                    assert_eq!(bootstrap::first_account(&mut self.objects), None);
+                    self.log.push((self.now.as_secs(), "purged".to_string()));
                 }
                 self.events.push(event);
             }
@@ -3428,4 +3434,249 @@ fn a_server_that_stays_is_told_what_a_bootstrap_wrote() {
     assert_eq!(world.objects.2.timezone.as_deref(), Some("Europe/Rome"));
     assert!(world.is_registered(1));
     assert_eq!(world.notifications([1]), [1]);
+}
+
+/// A device whose bootstrap server may be kept for so many seconds after a bootstrap.
+fn kept_for(seconds: u32, config: Config) -> World {
+    let mut world = World::with(config);
+    let account = world.objects.0.accounts.get_mut(&0).unwrap();
+    account.account_timeout = Some(seconds);
+    world
+}
+
+#[test]
+fn the_account_of_the_bootstrap_server_goes_when_its_time_is_over() {
+    for listen in [false, true] {
+        let config = Config {
+            listen,
+            ..Config::default()
+        };
+        let mut world = kept_for(150, config);
+        world.configure(&[(1, &[])]);
+        let mut world = world.start();
+        assert_eq!(world.log(), ["0 bootstrap", "0 register 1"]);
+        world.run(1);
+        assert_eq!(world.bootstrap_peer().is_some(), listen);
+        assert!(world.objects.0.accounts.contains_key(&0));
+        world.run(2);
+        assert_eq!(world.log(), ["150 purged"]);
+        assert_eq!(world.bootstrap_peer(), None);
+        // The other server is as it was, and nothing more is due but its Update.
+        assert!(world.is_registered(1));
+        assert_eq!(world.objects.0.accounts.len(), 1);
+        world.run(2 * DAY);
+        assert_eq!(world.log(), [""; 0]);
+        let started = (world.endpoint).bootstrap(&mut world.objects, world.now);
+        assert_eq!(started, Err(StartError::NoAccount));
+    }
+}
+
+#[test]
+fn an_account_without_a_timeout_stays() {
+    for timeout in [None, Some(0)] {
+        let mut world = World::new();
+        world.configure(&[(1, &[])]);
+        let account = world.objects.0.accounts.get_mut(&0).unwrap();
+        account.account_timeout = timeout;
+        let mut world = world.start();
+        world.run(10 * DAY);
+        assert_eq!(world.log(), ["0 bootstrap", "0 register 1"]);
+        assert!(world.objects.0.accounts.contains_key(&0));
+    }
+}
+
+#[test]
+fn the_last_answer_can_be_sent_again_after_the_account_is_gone() {
+    let config = Config {
+        listen: true,
+        ..Config::default()
+    };
+    let mut world = kept_for(1, config);
+    world.configure(&[(1, &[])]);
+    let mut world = world.start();
+    world.log();
+    let peer = world.bootstrap_peer().unwrap();
+    world.now += Duration::from_secs(1);
+    (world.endpoint).handle_timeout(&mut world.objects, world.now);
+    world.settle();
+    assert_eq!(world.log(), ["1 purged"]);
+    assert_eq!(world.bootstrap_peer(), Some(peer));
+    // There is nothing to connect to any more.
+    assert_eq!(world.endpoint.security_instance(peer), None);
+    world.run(1);
+    assert_eq!(world.bootstrap_peer(), None);
+}
+
+#[test]
+fn an_account_does_not_go_during_a_bootstrap_and_its_time_begins_again_after_it() {
+    for finishes in [true, false] {
+        let mut world = kept_for(100, Config::default());
+        world.configure(&[(1, &[])]);
+        let mut world = world.start();
+        world.now += Duration::from_secs(90);
+        world.is_by_hand = true;
+        (world.endpoint)
+            .bootstrap(&mut world.objects, world.now)
+            .unwrap();
+        world.settle();
+        world.log();
+        world.now += Duration::from_secs(20);
+        (world.endpoint).handle_timeout(&mut world.objects, world.now);
+        world.settle();
+        assert!(world.objects.0.accounts.contains_key(&0));
+        if finishes {
+            let peer = world.asked_by.unwrap();
+            world.ask(peer, RequestType::Post, "/bs", &[]);
+            world.settle();
+        }
+        world.run(10);
+        let log = world.log();
+        if finishes {
+            assert_eq!(log, ["210 purged"]);
+        } else {
+            // Once that server has not gone on for as long as it may. There is no other attempt.
+            assert_eq!(log, ["337 purged"]);
+        }
+        assert!(!world.objects.0.accounts.contains_key(&0));
+        assert!(world.is_registered(1));
+    }
+}
+
+#[test]
+fn an_account_does_not_go_while_the_changes_of_a_bootstrap_are_stored() {
+    let mut world = kept_for(100, Config::default());
+    world.configure(&[(1, &[])]);
+    let mut world = world.start();
+    world.stores_later = true;
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    world.log();
+    world.run(3);
+    assert_eq!(world.log(), [""; 0]);
+    (world.endpoint).not_stored(&mut world.objects, world.now);
+    world.settle();
+    // It would be tried again, but the time is over.
+    assert_eq!(world.log(), ["180 purged"]);
+}
+
+#[test]
+fn an_account_goes_while_a_bootstrap_waits_for_its_next_attempt() {
+    let mut config = Config::default();
+    // It never ends by itself.
+    config.bootstrap.retry.count = u32::MAX;
+    config.bootstrap.retry.timer = Duration::from_secs(60);
+    let mut world = kept_for(100, config);
+    world.configure(&[(1, &[])]);
+    let mut world = world.start();
+    world.answers.insert(0, BUSY);
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    world.run(60);
+    assert_eq!(world.log().last().unwrap(), "100 purged");
+    assert!(world.is_registered(1));
+    assert!(
+        world
+            .endpoint
+            .may_sleep()
+            .is_none_or(|sleep| sleep.until > Some(world.now))
+    );
+}
+
+#[test]
+fn after_a_restart_the_time_begins_once_a_server_has_accepted_the_device() {
+    let mut world = kept_for(100, Config::default())
+        .server(1, BUSY, patient(any))
+        .start();
+    world.run(1);
+    // Such as from the factory, with an account that does not work.
+    world.run(10);
+    assert!(world.objects.0.accounts.contains_key(&0));
+    world.answers.insert(1, Accept);
+    (world.endpoint)
+        .start(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    world.log();
+    // To start again does not have it begin again.
+    world.run(1);
+    (world.endpoint)
+        .start(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    world.run(10);
+    assert_eq!(world.log(), ["720 register 1", "760 purged"]);
+}
+
+#[test]
+fn the_time_goes_on_when_the_device_has_deregistered() {
+    let mut world = kept_for(100, Config::default());
+    world.configure(&[(1, &[])]);
+    let mut world = world.start();
+    (world.endpoint).deregister(&mut world.objects, world.now);
+    world.settle();
+    world.log();
+    world.run(10);
+    assert_eq!(world.log(), ["100 purged"]);
+    assert!(!world.endpoint.is_active());
+}
+
+#[test]
+fn what_the_application_does_to_the_account_counts() {
+    let start = || {
+        let mut world = kept_for(100, Config::default());
+        world.configure(&[(1, &[])]);
+        let mut world = world.start();
+        world.log();
+        world
+    };
+    // It may stay after all, or for longer.
+    let mut world = start();
+    (world.objects.0.accounts.get_mut(&0).unwrap()).account_timeout = None;
+    world.run(DAY);
+    assert_eq!(world.log(), [""; 0]);
+    let mut world = start();
+    (world.objects.0.accounts.get_mut(&0).unwrap()).account_timeout = Some(200);
+    world.run(DAY);
+    assert_eq!(world.log(), ["300 purged"]);
+    // It has deleted it itself.
+    let mut world = start();
+    assert!(bootstrap::purge_account(&mut world.objects).is_some());
+    (world.endpoint).objects_changed(&mut world.objects, world.now);
+    world.run(DAY);
+    assert_eq!(world.log(), [""; 0]);
+    // It has deleted the other, and the device would have none left.
+    let mut world = start();
+    world.objects.0.accounts.remove(&1);
+    world.objects.1.accounts.clear();
+    world.run(5);
+    assert_eq!(world.log(), [""; 0]);
+    assert!(world.objects.0.accounts.contains_key(&0));
+}
+
+#[test]
+fn a_bootstrap_that_the_application_wants_does_not_come_once_the_account_is_gone() {
+    let config = Config {
+        listen: true,
+        ..Config::default()
+    };
+    let mut world = kept_for(100, config);
+    world.configure(&[(1, &[])]);
+    let mut world = world.start();
+    world.run(1);
+    world.bootstrap_events();
+    begin(&mut world);
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.log();
+    world.run(10);
+    // The one of the bootstrap server has failed, and the time was over by then.
+    assert_eq!(world.log(), ["307 purged"]);
+    assert_eq!(world.bootstrap_peer(), None);
+    let next = world.endpoint.poll_timeout();
+    assert!(next.is_none_or(|at| at > world.now), "{next:?}");
 }

@@ -6,6 +6,9 @@
 //! The servers also write a value in pieces, which only one of them can at a time. When one goes away
 //! before the last piece, the object has to be told, or no other could.
 //!
+//! The account of the bootstrap server may have a time after which it has to go. It may not go before,
+//! nor while that server configures the device, and has to go then.
+//!
 //! It checks that the device never goes round without a pause, and how many bootstraps there are in
 //! any ten days. That does not follow the rules by which the endpoint has a bootstrap wait longer
 //! and shorter. It is only what must not be exceeded, whatever those rules are.
@@ -71,6 +74,7 @@ pub const TARGET: Target = Target {
         "written in pieces",
         "pieces that ended",
         "refused, as another writes",
+        "purged the account of the bootstrap server",
     ],
 };
 
@@ -266,6 +270,8 @@ struct Sim {
     /// What the application stores: the changes, the servers there are then, and the objects as they
     /// have to stay until it is done.
     storing: Option<Storing>,
+    /// When the account of the bootstrap server has to go, if that is known.
+    purge_at: Option<Duration>,
     /// Whether the application has ended all registrations.
     is_stopped: bool,
     /// Whether the bootstrap server gives the device what works.
@@ -460,7 +466,10 @@ fn run(case: &mut Case) {
     );
     objects.1.can_bootstrap = style.map_or(rng.percent(70), |style| style == Style::Eager);
     if style.is_some() || rng.percent(85) {
-        let account = SecurityAccount::bootstrap(uri(0), Credentials::None);
+        let mut account = SecurityAccount::bootstrap(uri(0), Credentials::None);
+        if style.is_none() {
+            account.account_timeout = rng.maybe(30, |rng| rng.pick(&[0, 1, 60, 3600, 86_400]));
+        }
         objects.0.accounts.insert(0, account);
     }
     for id in 1..=rng.pick(&[0, 1, 1, 2, 3]) {
@@ -512,6 +521,7 @@ fn run(case: &mut Case) {
         is_asked: false,
         is_blind: false,
         storing: None,
+        purge_at: None,
         is_stopped: false,
         is_sensible: false,
         habit,
@@ -733,8 +743,32 @@ impl Sim {
             self.asked.append(&mut self.asking);
             self.is_wanted = false;
         }
+        self.purge_at = self.timeout().map(|timeout| self.now + timeout);
         self.bootstrap_ended();
         self.configured(&storing.changes, &storing.servers);
+    }
+
+    /// For how long the account of the bootstrap server may be kept.
+    fn timeout(&self) -> Option<Duration> {
+        let mut accounts = self.device.objects.0.accounts.values();
+        let account = accounts.find(|account| account.is_bootstrap)?;
+        let seconds = account.account_timeout.filter(|seconds| *seconds > 0)?;
+        Some(Duration::from_secs(seconds.into()))
+    }
+
+    /// The device has deleted the account of the bootstrap server.
+    fn purged(&mut self, case: &mut Case) {
+        case.count("purged the account of the bootstrap server");
+        let at = self.purge_at.take().expect("nobody has said when");
+        assert!(at <= self.now, "it had until {at:?}");
+        assert!(self.storing.is_none() && !self.by_server, "it is in use");
+        let accounts = &self.device.objects.0.accounts;
+        assert!(accounts.values().all(|account| !account.is_bootstrap));
+        assert!(!accounts.is_empty(), "it has no server left");
+        self.asking.clear();
+        if self.bootstrap.is_some() {
+            self.bootstrap_ended();
+        }
     }
 
     fn bootstrap_ended(&mut self) {
@@ -982,6 +1016,14 @@ impl Sim {
 
     /// What is to be so whenever the device is done.
     fn check(&mut self, case: &mut Case, due: Option<Duration>) {
+        if self.bootstrap.is_none()
+            && !self.by_server
+            && self.purge_at.is_some_and(|at| at <= self.now)
+        {
+            let servers = bootstrap::servers(&mut self.device.objects);
+            assert!(servers.is_empty(), "the bootstrap server is still there");
+            self.purge_at = None;
+        }
         let endpoint = &self.device.endpoint;
         if self.storing.is_some() {
             assert_eq!(endpoint.may_sleep(), None, "it sleeps before it is stored");
@@ -1063,6 +1105,7 @@ impl Sim {
                 }
                 _ => {}
             },
+            Event::AccountPurged { .. } => self.purged(case),
             other => panic!("{other:?}"),
         }
     }
@@ -1072,6 +1115,9 @@ impl Sim {
             ClientEvent::Registered => {
                 case.count("registered");
                 self.not_before.remove(&id);
+                if self.purge_at.is_none() {
+                    self.purge_at = self.timeout().map(|timeout| self.now + timeout);
+                }
             }
             ClientEvent::RegisterFailed { retry_at, .. } => {
                 case.count("refused or failed");

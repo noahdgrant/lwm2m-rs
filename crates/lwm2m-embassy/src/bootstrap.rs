@@ -113,7 +113,8 @@ pub struct Bootstrapped {
     pub servers: Vec<ServerAccount>,
     /// How long the account of the bootstrap server may be kept from now on. The application has to
     /// call [`purge_account`](lwm2m_client::bootstrap::purge_account) then, also when the device has
-    /// restarted since: store when that is with the changes. `None` when it stays.
+    /// restarted since: store when that is with the changes. An [`Endpoint`](crate::Endpoint) does
+    /// it by itself. `None` when it stays.
     pub account_timeout: Option<Duration>,
 }
 
