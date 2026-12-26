@@ -72,6 +72,10 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(60 * 60);
 /// How long a Register or an Update waits at least when too many messages were sent for one more.
 const LATER: Duration = Duration::from_secs(1);
 
+/// The least time from one Update that only renews the registration to the next. A server that sets a
+/// very short lifetime can cause no more of them for long than one that triggers them.
+pub(crate) const RENEWAL: Duration = Duration::from_secs(10);
+
 /// How many Updates servers can cause at once, and how long after that until each of the next. The
 /// peer decides how often it asks, and can be anyone who forges the server's address.
 const PROMPTED: Allowance = Allowance::new(8, Duration::from_secs(10));
@@ -759,7 +763,7 @@ const MAX_TOUCHED: usize = 16;
 /// [`reconnected`](Self::reconnected).
 ///
 /// The lifetime decides how long it can sleep: an Update is sent some 93 seconds before its end, or
-/// at half of it when it is short. With one below some 3 minutes the device never sleeps. `pmax`
+/// at half of it when it is short, but at most one each 10 seconds. With one below some 3 minutes the device never sleeps. `pmax`
 /// wakes it too.
 ///
 /// A device with several servers has a client for each. It may sleep once it may by all of them, and
@@ -2352,6 +2356,9 @@ impl Registered {
 /// The server counts from when the request arrived, which is after it was sent and before now.
 /// The Update counts on the first, and leaves time for all its transmissions. It leaves more in
 /// a long lifetime, for a clock that is up to 1% slow, and in a short one no more than half.
+///
+/// It is no sooner than [`RENEWAL`]. When the lifetime is over by then, the registration counts as
+/// lost then and not before, so that no request in between has the client register again.
 fn due(accepted: &Pending, transmissions: Duration, now: Duration) -> Option<(Duration, Duration)> {
     let seconds = accepted.registration.parameters.lifetime;
     if seconds == 0 {
@@ -2359,8 +2366,8 @@ fn due(accepted: &Pending, transmissions: Duration, now: Duration) -> Option<(Du
     }
     let lifetime = Duration::from_secs(seconds.into());
     let margin = transmissions.max(lifetime / 100).min(lifetime / 2);
-    let update_at = accepted.sent.saturating_add(lifetime - margin);
-    Some((update_at, now.saturating_add(lifetime)))
+    let update_at = accepted.sent.saturating_add(RENEWAL.max(lifetime - margin));
+    Some((update_at, update_at.max(now.saturating_add(lifetime))))
 }
 
 /// When to try again to send a request that was refused with [`SendError::TooFast`].
@@ -2653,7 +2660,9 @@ mod tests {
     #[test]
     fn an_update_leaves_time_whatever_the_lifetime_is() {
         for (lifetime, due) in [
-            (1, Some(Duration::from_millis(500))),
+            (1, Some(seconds(10))),
+            (15, Some(seconds(10))),
+            (20, Some(seconds(10))),
             (60, Some(seconds(30))),
             (86_400, Some(seconds(86_400 - 864))),
             (u32::MAX, Some(seconds(u64::from(u32::MAX)) * 99 / 100)),

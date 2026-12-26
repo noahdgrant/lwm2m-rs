@@ -1258,6 +1258,20 @@ fn a_resource_is_written_where_it_is_and_where_it_is_not() {
 }
 
 #[test]
+fn a_bootstrap_server_can_set_a_very_short_lifetime() {
+    let mut setup = Setup::new();
+    let account = SecurityAccount::server(5, URI, Credentials::None);
+    setup.security.accounts.insert(1, account);
+    setup.server = Server::new(5, 60);
+    let mut setup = setup.accepted();
+    let write = [Node::new(Path::Resource(1, 0, 1), 1.into())];
+    let written = setup.write_in(DataFormat::Text, "/1/0/1", &write);
+    assert_eq!(written, ResponseType::Changed);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    assert_eq!(setup.server.accounts[&0].lifetime, 1);
+}
+
+#[test]
 fn several_instances_are_written_at_once_and_each_is_replaced() {
     let mut setup = Setup::new();
     setup.server = Server::new(5, 60);

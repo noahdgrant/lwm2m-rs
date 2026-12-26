@@ -28,6 +28,7 @@ use lwm2m_core::{
 
 use crate::{
     bootstrap::Change,
+    client::RENEWAL,
     later::Request,
     object::{CanWrite, Contents, Definition, Error, Object, Resource, Values},
 };
@@ -316,6 +317,9 @@ impl Object for Security {
 /// writing false to Mute Send (23). No server can create or delete an account, but a bootstrap server
 /// can.
 ///
+/// A lifetime below 20 seconds, other than 0, is refused with 4.00 when a server writes it, as it would
+/// have the device send Updates all the time.
+///
 /// The Updates that servers cause have a limit: 8 at once, and then one each 10 seconds. What they
 /// ask for past that is in the next one.
 ///
@@ -349,7 +353,11 @@ pub struct Server {
 pub struct ServerInstance {
     /// The number the device knows the server by, from 1 to 65534.
     pub short_server_id: u16,
-    /// For how many seconds a registration lasts without an Update.
+    /// For how many seconds a registration lasts without an Update. With 0 it does not end.
+    ///
+    /// The client renews it at half the time or later, but at most once each 10 seconds. A lifetime of
+    /// 10 seconds or less, which only the application or a bootstrap server can set, is over by then:
+    /// the client registers again each time.
     pub lifetime: u32,
     /// The `pmin` of an observation that has none, in seconds.
     pub default_min_period: Option<u32>,
@@ -524,7 +532,11 @@ impl ServerInstance {
         for (resource, contents) in values {
             match (resource, contents) {
                 (1, Contents::Single(Value::Integer(seconds))) => {
-                    self.lifetime = seconds.try_into().map_err(|_| Error::BadRequest)?;
+                    let seconds = seconds.try_into().map_err(|_| Error::BadRequest)?;
+                    if (1..SHORTEST_LIFETIME).contains(&seconds) && seconds != self.lifetime {
+                        return Err(Error::BadRequest);
+                    }
+                    self.lifetime = seconds;
                 }
                 (6, Contents::Single(Value::Boolean(store))) => self.store_notifications = store,
                 (23, Contents::Single(Value::Boolean(mute))) => self.mute_send = Some(mute),
@@ -543,6 +555,9 @@ impl ServerInstance {
         Ok(())
     }
 }
+
+/// The shortest lifetime that a server can write. It is renewed at half of it.
+const SHORTEST_LIFETIME: u32 = 2 * RENEWAL.as_secs() as u32;
 
 /// Whether a server can have this as the Binding of a device that is reached over UDP: the letters
 /// of LwM2M 1.0 and 1.1, each once at most, with the one for UDP.
