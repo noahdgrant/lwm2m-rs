@@ -10,6 +10,7 @@ use std::{
 use dimpl::{Config, ConfigBuilder, Dtls, Error, PskResolver, SecurityError};
 
 use super::{PreSharedKey, cookie};
+use crate::Alert;
 
 /// The most a record can carry (RFC 6347, section 4.1.1).
 pub const MAX_PLAINTEXT: usize = 1 << 14;
@@ -165,10 +166,9 @@ pub fn io_error(error: Error) -> io::Error {
             io::ErrorKind::TimedOut,
             "the DTLS handshake was not completed in time",
         ),
-        Error::SecurityError(SecurityError::FatalAlert { description }) => io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            format!("the peer ended the DTLS session with alert {description}"),
-        ),
+        Error::SecurityError(SecurityError::FatalAlert { description }) => {
+            io::Error::new(io::ErrorKind::ConnectionAborted, Alert(description))
+        }
         error => io::Error::new(io::ErrorKind::ConnectionAborted, error.to_string()),
     }
 }

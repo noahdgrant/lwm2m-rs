@@ -9,12 +9,12 @@ use std::{
 use dimpl::{Config, crypto::Dtls12CipherSuite};
 
 use super::{
-    record::{ClientHello, HANDSHAKE, records},
-    session::{HANDSHAKE_TIMEOUT, Keys, MAX_PLAINTEXT, Output, Session, configure},
+    record::{ClientHello, HANDSHAKE, records, take_plain_fatal_alert},
+    session::{HANDSHAKE_TIMEOUT, Keys, MAX_PLAINTEXT, Output, Session, configure, io_error},
     sessions::Sessions,
     *,
 };
-use crate::UdpPeer;
+use crate::{Alert, UdpPeer};
 
 const KEY: [u8; 16] = [7; 16];
 
@@ -938,5 +938,53 @@ fn keys_and_identities_have_a_size() {
         let mut device = Device::with("192.0.2.1:7", &identity, &secret, None, now);
         let peer = connect(&mut server, &mut device, now);
         assert_eq!(peer.identity(), identity.as_bytes());
+    }
+}
+
+#[test]
+fn an_alert_is_found_in_the_error_of_a_session_and_in_a_datagram() {
+    let error = dimpl::SecurityError::FatalAlert { description: 49 };
+    let error = io_error(dimpl::Error::SecurityError(error));
+    assert_eq!(Alert::of(&error), Some(Alert(49)));
+    assert_eq!(Alert::of(&std::io::ErrorKind::TimedOut.into()), None);
+
+    let record = |content_type, epoch, fragment: &[u8]| {
+        let length = u8::try_from(fragment.len()).unwrap();
+        let mut record = vec![
+            content_type,
+            254,
+            253,
+            0,
+            epoch,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            length,
+        ];
+        record.extend(fragment);
+        record
+    };
+    let alone = take_plain_fatal_alert(&record(21, 0, &[2, 115]));
+    assert_eq!(alone, Some((115, vec![])));
+    // What is beside it stays.
+    let (first, last) = (record(22, 0, &[2, 0]), record(22, 0, &[14, 0, 0]));
+    let alerts = [115, 40].map(|alert| record(21, 0, &[2, alert]));
+    let mixed = [&*first, &alerts[0], &last, &alerts[1], &[22, 254]].concat();
+    let rest = [&*first, &last, &[22, 254]].concat();
+    assert_eq!(take_plain_fatal_alert(&mixed), Some((40, rest)));
+    // A warning, one that is encrypted, none, and what is cut short.
+    for datagram in [
+        record(21, 0, &[1, 112]),
+        record(21, 1, &[2, 115]),
+        record(22, 0, &[2, 115]),
+        record(21, 0, &[2]),
+        record(21, 0, &[2, 115])[..14].to_vec(),
+        vec![],
+    ] {
+        assert_eq!(take_plain_fatal_alert(&datagram), None, "{datagram:?}");
     }
 }

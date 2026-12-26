@@ -67,6 +67,7 @@
 
 extern crate alloc;
 
+mod alert;
 mod attempts;
 pub mod bootstrap;
 mod client;
@@ -79,6 +80,7 @@ mod object;
 pub mod objects;
 mod observation;
 
+pub use alert::needs_credentials;
 pub use client::{
     Client, Config, Event, Failure, RegistrationError, Retry, SendValuesError, Sleep,
 };

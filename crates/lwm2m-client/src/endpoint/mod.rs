@@ -23,6 +23,10 @@
 //! - Such a server also makes it bootstrap when it refuses a Register with a code of class 4 (table
 //!   E.2-2), and not only once all attempts have failed. 4.08 and 4.29 do not count, which say that
 //!   the server cannot do it now.
+//! - It also makes it bootstrap when it ends a DTLS handshake or session with an alert that says that
+//!   the credentials are wrong ([`needs_credentials`]). The alerts after which the specification has
+//!   the device try again change nothing: the attempts and their pauses are as after any failure
+//!   (LwM2M Transport 1.1, section 5.2.9).
 //! - It bootstraps when a server executes Bootstrap-Request Trigger
 //!   ([`Server::can_bootstrap`](crate::objects::Server::can_bootstrap)).
 //!
@@ -43,6 +47,20 @@
 //!   not count, nor does the same account written once more. When such a bootstrap itself takes the
 //!   account away, the wait is short again after two days. If there is no more reason to bootstrap
 //!   by the time, it does not. If the bootstrap failed, the reason stays.
+//! - Before a DTLS handshake is done anyone can forge an alert, so none is trusted
+//!   ([`Endpoint::alert_received`]). By itself it changes no account and no attempt to register. What
+//!   it can do is have the device bootstrap in an outage before all attempts have failed. The
+//!   accounts then change only as the bootstrap server says, over a connection of its own.
+//! - Such a bootstrap costs what any does. A server whose account it writes again starts from the
+//!   beginning, so the next Register waits for the Initial Registration Delay Timer (14) that is
+//!   written, however short the outage is. The device also registers anew with servers that
+//!   work, when it writes their instance of the Security object. Each one that succeeds writes the
+//!   flash, when the application stores what a bootstrap changes.
+//! - The waits above hold for these bootstraps too, so while the server cannot be registered with
+//!   there is soon one a day at most. But the wait is short again after an hour of registration.
+//!   With outages at the worst times there can be some 40 a day, where without alerts there may be
+//!   none. An application that has to spare its flash can set a longer [`Config::bootstrap_pause`],
+//!   or Bootstrap on Registration Failure (16) to false.
 //! - What a server triggers does not wait for that. It waits for a minute after the last bootstrap
 //!   that this server has triggered has ended, and that doubles up to an hour. It is a minute again
 //!   once the server has not triggered any for a day. A server that is new in the place of
@@ -151,11 +169,13 @@ use crate::{
         self, Bootstrap, Changes, NoAccount, ServerAccount, Starts, StoredError,
         view::{SECURITY, SERVER, View},
     },
+    needs_credentials,
     objects::Device,
 };
 
 /// Resources of the Server object (LwM2M Core 1.1, table E.2-2).
 const BOOTSTRAP_TRIGGER: u16 = 9;
+const TLS_ALERT: u16 = 11;
 const PRIORITY_ORDER: u16 = 13;
 const INITIAL_DELAY: u16 = 14;
 const FAILURE_BLOCK: u16 = 15;
@@ -520,6 +540,8 @@ struct Server<R> {
     is_asking: bool,
     /// Whether it has triggered the last one that has begun.
     has_asked: bool,
+    /// The last DTLS alert, until the Server object has it.
+    alert: Option<u8>,
     connected: bool,
     /// Whether to close the connection once all is sent.
     close: bool,
@@ -868,6 +890,37 @@ impl<R: Random + Clone> Endpoint<R> {
             configuring.bootstrap.disconnected(now);
             self.listening.wait(now);
         }
+        self.process(objects, now);
+    }
+
+    /// Tells it that this peer has ended the DTLS session, or has refused the handshake, with the
+    /// alert of this number (RFC 5246, section 7.2). Call [`disconnected`](Self::disconnected) after
+    /// it, as without an alert.
+    ///
+    /// The Server object has the alert from then on (`/1/x/11`), also for the other servers. While
+    /// the changes of a bootstrap are being stored it gets it only after that. When the alert is one
+    /// that [`needs_credentials`], the device bootstraps, unless Bootstrap on Registration Failure
+    /// (16) of that server is false. The [module](self) says how long that waits, and what a
+    /// forged alert can cost. Do not end a handshake because of one that is not encrypted: the true
+    /// answer may come after it.
+    ///
+    /// Nothing comes of one from the bootstrap server, which has no instance of the Server object.
+    pub fn alert_received(
+        &mut self,
+        peer: Peer,
+        alert: u8,
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) {
+        self.forgive(now);
+        let Some(server) = self.servers.iter_mut().find(|server| server.peer == peer) else {
+            return;
+        };
+        if needs_credentials(alert) {
+            server.accepted_at = None;
+            server.needs_help |= server.settings.bootstrap;
+        }
+        server.alert = Some(alert);
         self.process(objects, now);
     }
 
@@ -1233,6 +1286,7 @@ impl<R: Random + Clone> Endpoint<R> {
             triggers,
             is_asking: false,
             has_asked: false,
+            alert: None,
             connected: false,
             close: false,
         });
@@ -1439,6 +1493,7 @@ impl<R: Random + Clone> Endpoint<R> {
     /// Goes on with what the clients and the bootstrap have done, until there is no more.
     fn process(&mut self, objects: &mut dyn Objects, now: Duration) {
         self.forgive(now);
+        self.note_alerts(objects, now);
         loop {
             let happened = self.take_client_events(objects, now);
             let configured = self.take_bootstrap_events(now);
@@ -1447,6 +1502,23 @@ impl<R: Random + Clone> Endpoint<R> {
             self.listen(objects);
             if !happened && !configured && !advanced && !bootstraps {
                 return;
+            }
+        }
+    }
+
+    /// Has the Server object take the alerts that came, once nobody stores what is in it.
+    fn note_alerts(&mut self, objects: &mut dyn Objects, now: Duration) {
+        if self.is_storing() {
+            return;
+        }
+        let mut index = 0;
+        while let Some(server) = self.servers.get_mut(index) {
+            index += 1;
+            if let Some(alert) = server.alert.take() {
+                server.client.alert_received(alert, objects, now);
+                let path = Path::Resource(SERVER, server.account.server_instance, TLS_ALERT);
+                let peer = server.peer;
+                self.tell_changed(peer, &[path], objects, now);
             }
         }
     }

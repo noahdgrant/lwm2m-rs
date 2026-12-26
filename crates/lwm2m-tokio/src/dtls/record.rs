@@ -2,6 +2,9 @@
 
 pub const HANDSHAKE: u8 = 22;
 const ALERT: u8 = 21;
+const FATAL: u8 = 2;
+/// How long a record is without its fragment.
+const HEADER: usize = 13;
 const CLIENT_HELLO: u8 = 1;
 const HELLO_VERIFY_REQUEST: u8 = 3;
 const DTLS_1_0: [u8; 2] = [0xFE, 0xFF];
@@ -28,6 +31,23 @@ impl Record<'_> {
             && self.content_type == HANDSHAKE
             && self.fragment.first() == Some(&CLIENT_HELLO)
     }
+}
+
+/// The last fatal alert in a datagram that anyone could have sent, if it has one, and the datagram
+/// without all of these.
+pub fn take_plain_fatal_alert(datagram: &[u8]) -> Option<(u8, Vec<u8>)> {
+    let mut alert = None;
+    let mut rest = Vec::new();
+    let mut after = datagram;
+    for record in records(datagram) {
+        let whole = take(&mut after, HEADER + record.fragment.len())?;
+        match record.fragment {
+            [FATAL, description, ..] if record.is_plain_alert() => alert = Some(*description),
+            _ => rest.extend(whole),
+        }
+    }
+    rest.extend(after);
+    Some((alert?, rest))
 }
 
 /// The records of a datagram, up to the first that is cut short.

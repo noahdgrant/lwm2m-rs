@@ -1,4 +1,5 @@
 use alloc::{
+    boxed::Box,
     collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
@@ -35,9 +36,11 @@ enum Answers {
     Nothing,
     /// It ends the connection.
     HangUp,
+    /// It ends the connection with this DTLS alert.
+    Alert(u8),
 }
 
-use Answers::{Accept, HangUp, Nothing, Refuse};
+use Answers::{Accept, Alert, HangUp, Nothing, Refuse};
 
 /// One that fails at once, and not only once all transmissions are over.
 const BUSY: Answers = Refuse(ResponseType::ServiceUnavailable);
@@ -461,6 +464,11 @@ impl World {
                 self.connected.remove(&peer);
                 return (self.endpoint).disconnected(peer, &mut self.objects, self.now);
             }
+            Alert(alert) => {
+                self.connected.remove(&peer);
+                (self.endpoint).alert_received(peer, alert, &mut self.objects, self.now);
+                return (self.endpoint).disconnected(peer, &mut self.objects, self.now);
+            }
         };
         let mut answer = Packet::new();
         answer.header.set_type(MessageType::Acknowledgement);
@@ -778,6 +786,292 @@ fn a_refusal_makes_the_device_bootstrap_at_once_and_the_attempts_go_on() {
     world.run(1);
     let expected = ["0 register 1", "0 bootstrap", "0 register 1"];
     assert_eq!(world.log()[..3], expected);
+}
+
+/// The server does not know the identity (`unknown_psk_identity`).
+const UNKNOWN: u8 = 115;
+
+#[test]
+fn an_alert_about_the_credentials_makes_the_device_bootstrap_at_once_and_the_attempts_go_on() {
+    let mut world = World::new().server(1, Alert(UNKNOWN), any).start();
+    // The bootstrap server leaves the account as it is.
+    world.run(16);
+    let expected = [
+        "0 register 1",
+        "0 bootstrap",
+        "60 register 1",
+        "180 register 1",
+        "420 register 1",
+        "900 register 1",
+        "900 bootstrap",
+    ];
+    assert_eq!(world.log(), expected);
+
+    // The new key works.
+    let mut world = World::new().server(1, Alert(UNKNOWN), any);
+    world.configure(&[(1, &[])]);
+    let mut world = world.start();
+    world.answers.insert(1, Accept);
+    world.run(16);
+    let expected = ["0 register 1", "0 bootstrap", "0 register 1"];
+    assert_eq!(world.log()[..3], expected);
+    world.run(DAY);
+    assert!(world.is_registered(1));
+}
+
+#[test]
+fn after_an_alert_that_can_pass_the_attempts_are_as_after_any_failure() {
+    let courses = [
+        HangUp,
+        Alert(0),
+        Alert(40),
+        Alert(51),
+        Alert(110),
+        Alert(255),
+    ]
+    .map(|answers| {
+        let mut world = World::new().server(1, answers, any).start();
+        world.run(2 * DAY);
+        world.log()
+    });
+    assert_eq!(courses[0][5], "900 bootstrap");
+    assert!(courses.iter().all(|course| *course == courses[0]));
+}
+
+#[test]
+fn an_alert_about_the_credentials_never_ends_the_attempts() {
+    let courses = [HangUp, Alert(UNKNOWN)].map(|answers| {
+        // The server says not to bootstrap for it.
+        let mut world = World::new()
+            .server(1, answers, patient(any))
+            .server(2, Accept, any)
+            .start();
+        world.run(3 * DAY);
+        let patient = world.log();
+        assert!(!patient.iter().any(|what| what.ends_with("bootstrap")));
+
+        // There is nobody to ask.
+        let world = World::new().server(1, answers, any);
+        let mut world = world.without_bootstrap_server().start();
+        world.run(3 * DAY);
+        let alone = world.log();
+        assert_eq!(alone.len(), 3 * 5);
+        world.answers.insert(1, Accept);
+        world.run(DAY);
+        assert!(world.is_registered(1));
+        [patient, alone]
+    });
+    assert_eq!(courses[0], courses[1]);
+}
+
+#[test]
+fn alerts_that_somebody_forges_change_neither_the_accounts_nor_the_attempts() {
+    let mut courses = [None, Some(UNKNOWN)].map(|forged| {
+        let mut world = World::new().server(1, HangUp, any).start();
+        let accounts = world.objects.0.clone();
+        for _ in 0..5 * DAY {
+            if let Some(alert) = forged {
+                // No handshake is ever done.
+                let peer = world.endpoint.servers[0].peer;
+                (world.endpoint).alert_received(peer, alert, &mut world.objects, world.now);
+                world.settle();
+            }
+            world.run(1);
+        }
+        assert_eq!(world.objects.0, accounts);
+        let log = mem::take(&mut world.log).into_iter();
+        let (bootstraps, registers): (Vec<_>, Vec<_>) =
+            log.partition(|(_, what)| what == "bootstrap");
+        // The server is there after all.
+        world.answers.insert(1, Accept);
+        world.run(DAY);
+        assert!(world.is_registered(1));
+        let bootstraps: Vec<_> = bootstraps.into_iter().map(|(at, _)| at / 60).collect();
+        (registers, bootstraps)
+    });
+    assert_eq!(courses[0].0, courses[1].0);
+    // However many there are, each bootstrap waits twice as long as the one before, up to a day.
+    let waits: Vec<_> = (courses[1].1).windows(2).map(|at| at[1] - at[0]).collect();
+    assert_eq!(waits, [15, 30, 60, 120, 240, 480, 960, DAY, DAY, DAY]);
+    assert_eq!(courses[1].1.remove(0), 0);
+}
+
+#[test]
+fn a_bootstrap_after_a_forged_alert_costs_what_any_does() {
+    let courses = [None, Some(UNKNOWN)].map(|forged| {
+        let mut world = World::new()
+            .server(1, Accept, any)
+            .server(2, Accept, any)
+            .start();
+        world.configure(&[(1, &[(14, Value::Unsigned(3600))]), (2, &[])]);
+        world.log();
+        // A short outage of the first.
+        let peer = world.peer(1);
+        world.answers.insert(1, HangUp);
+        world.connected.remove(&peer);
+        if let Some(alert) = forged {
+            (world.endpoint).alert_received(peer, alert, &mut world.objects, world.now);
+        }
+        (world.endpoint).disconnected(peer, &mut world.objects, world.now);
+        world.settle();
+        world.run(1);
+        world.answers.insert(1, Accept);
+        world.run(2 * 60);
+        assert!(world.is_registered(1) && world.is_registered(2));
+        world.log()
+    });
+    assert_eq!(
+        courses[0],
+        ["0 register 1", "60 register 1", "180 register 1"]
+    );
+    let registers = |id| {
+        let what = format!("register {id}");
+        let course = courses[1].iter().filter(move |at| at.ends_with(&what));
+        course.cloned().collect::<Vec<_>>()
+    };
+    assert!(courses[1].contains(&"0 bootstrap".to_string()));
+    assert_eq!(registers(1).last().unwrap(), "3600 register 1");
+    assert!(!registers(1).contains(&"180 register 1".to_string()));
+    // This one had no outage.
+    assert_eq!(registers(2), ["0 register 2"]);
+}
+
+#[test]
+fn forged_alerts_in_outages_at_the_worst_times_have_the_device_bootstrap_40_times_a_day() {
+    let mut world = World::new().server(1, Accept, any).start();
+    world.configure(&[(1, &[])]);
+    world.run(1);
+    let end = world.now + Duration::from_secs(10 * DAY * MINUTE);
+    while world.now < end {
+        // Three bootstraps, and then an hour in which the registration lasts.
+        world.answers.insert(1, HangUp);
+        let peer = world.peer(1);
+        world.connected.remove(&peer);
+        (world.endpoint).disconnected(peer, &mut world.objects, world.now);
+        for minute in 0..=45 {
+            if minute == 45 {
+                world.answers.insert(1, Accept);
+            }
+            let peer = world.endpoint.servers[0].peer;
+            (world.endpoint).alert_received(peer, UNKNOWN, &mut world.objects, world.now);
+            world.settle();
+            world.run(1);
+        }
+        world.run(60);
+        assert!(world.is_registered(1));
+    }
+    let a_day = world.bootstraps().len() / 10;
+    assert!((36..=42).contains(&a_day), "{a_day}");
+}
+
+#[test]
+fn an_alert_of_a_server_that_wants_no_bootstrap_does_not_bring_one_forward() {
+    let courses = [HangUp, Alert(UNKNOWN)].map(|answers| {
+        let mut world = World::new().server(1, answers, patient(any)).start();
+        world.run(3 * DAY);
+        world.log()
+    });
+    // There is one once all attempts have failed, also when they begin again after a day.
+    assert!(courses[0].contains(&"900 bootstrap".to_string()));
+    assert_eq!(courses[0], courses[1]);
+}
+
+#[test]
+fn a_server_is_told_of_its_own_alert() {
+    let mut world = World::new().server(1, Accept, any).start();
+    world.objects.1.accounts.get_mut(&1).unwrap().tls_alert = Some(0);
+    world.observe(1, "/1/1/11");
+    world.notifications([1]);
+    let peer = world.peer(1);
+    (world.endpoint).alert_received(peer, 40, &mut world.objects, world.now);
+    world.settle();
+    assert_eq!(world.notifications([1]), [1]);
+}
+
+#[test]
+fn an_alert_gets_to_an_object_behind_a_pointer() {
+    let mut boxed: Box<dyn Object> = Box::new(ServerObject::new(1, 300));
+    assert!(!boxed.has(0, 11));
+    Object::alert_received(&mut boxed, 0, 40);
+    assert!(boxed.has(0, 11));
+    let mut server = ServerObject::new(1, 300);
+    let mut borrowed: &mut dyn Object = &mut server;
+    Object::alert_received(&mut borrowed, 0, 40);
+    assert_eq!(server.accounts[&0].tls_alert, Some(40));
+}
+
+#[test]
+fn the_server_object_has_the_last_alert_and_other_servers_are_told() {
+    let mut world = World::new()
+        .server(1, HangUp, patient(any))
+        .server(2, Accept, any)
+        .start();
+    let peer = world.peer(2);
+    let read = world.request(RequestType::Get, "/1/1/11");
+    world.receive(peer, &read);
+    assert_eq!(world.answer(peer), ResponseType::NotFound);
+
+    world.answers.insert(1, Alert(40));
+    world.run(2);
+    assert_eq!(world.objects.1.accounts[&1].tls_alert, Some(40));
+    world.observe(2, "/1/1/11");
+    assert_eq!(world.notifications([2]), [0]);
+    world.answers.insert(1, Alert(UNKNOWN));
+    world.run(10);
+    assert_eq!(world.objects.1.accounts[&1].tls_alert, Some(UNKNOWN));
+    assert_eq!(world.notifications([2]), [1]);
+    assert_eq!(world.objects.1.accounts[&2].tls_alert, None);
+
+    // It is for whoever looks for the cause, also once it works again.
+    world.answers.insert(1, Accept);
+    world.run(DAY);
+    assert!(world.is_registered(1));
+    assert_eq!(world.objects.1.accounts[&1].tls_alert, Some(UNKNOWN));
+}
+
+#[test]
+fn an_alert_gets_to_the_server_object_only_once_a_bootstrap_is_stored() {
+    let mut world = World::new()
+        .server(1, Alert(UNKNOWN), any)
+        .server(2, Accept, any);
+    world.configure(&[(2, &[])]);
+    world.stores_later = true;
+    world.objects.1.accounts.get_mut(&1).unwrap().retry_timer = Some(10);
+    let mut world = world.start();
+    assert!(world.changes.is_some());
+    let before = world.objects.1.clone();
+    world.answers.insert(1, Alert(49));
+    world.run(1);
+    assert_eq!(world.objects.1, before);
+    world.stored().unwrap();
+    assert_eq!(world.objects.1.accounts[&1].tls_alert, Some(49));
+}
+
+#[test]
+fn an_alert_of_the_bootstrap_server_is_as_any_end_of_the_connection() {
+    let courses = [HangUp, Alert(UNKNOWN)].map(|answers| {
+        let mut world = World::new();
+        world.answers.insert(0, answers);
+        let mut world = world.start();
+        world.run(DAY);
+        world.log()
+    });
+    assert!(courses[0].len() > 5);
+    assert_eq!(courses[0], courses[1]);
+}
+
+#[test]
+fn a_bootstrap_server_can_write_back_the_alert_that_it_has_read() {
+    for (alert, expected) in [(255, Some(255)), (256, None)] {
+        let mut world = World::new();
+        world.configure(&[(1, &[(11, Value::Unsigned(alert))])]);
+        let mut world = world.start();
+        world.run(1);
+        let instance = world.objects.1.accounts.get(&1);
+        assert_eq!(instance.and_then(|instance| instance.tls_alert), expected);
+        // What is no alert is refused with all else.
+        assert_eq!(world.is_registered(1), expected.is_some());
+    }
 }
 
 #[test]

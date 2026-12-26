@@ -17,8 +17,8 @@ use lwm2m_core::{
 };
 use lwm2m_server::{Config, Event, Registration};
 use lwm2m_tokio::{
-    Client, ClientEvent, Connection, Connector, DtlsConfig, DtlsConnector, DtlsPeer, DtlsServer,
-    Notification, PreSharedKey, Server, ServerTransport,
+    Alert, Client, ClientEvent, Connection, Connector, DtlsConfig, DtlsConnector, DtlsPeer,
+    DtlsServer, Notification, PreSharedKey, Server, ServerTransport,
 };
 use tokio::{net::UdpSocket, sync::broadcast::Receiver as Events, time::timeout};
 
@@ -223,6 +223,125 @@ async fn a_handshake_with_nobody_there_ends() {
         hellos += 1;
     }
     assert!(hellos > 3, "{hellos}");
+}
+
+/// A fatal alert with this description that is not encrypted (RFC 6347, section 4.1).
+fn plain_alert(description: u8) -> [u8; 15] {
+    [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2, 2, description]
+}
+
+/// Answers whatever comes with this alert.
+async fn refuse_with(alert: u8) -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buffer = [0; 2048];
+        loop {
+            let (_, from) = socket.recv_from(&mut buffer).await.unwrap();
+            socket.send_to(&plain_alert(alert), from).await.unwrap();
+        }
+    });
+    address
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_alert_is_why_a_handshake_failed_but_does_not_end_it() {
+    let start = tokio::time::Instant::now();
+    let connector = connector(refuse_with(115).await, "device");
+    let error = connector.connect().await.unwrap_err();
+    assert_eq!(Alert::of(&error), Some(Alert(115)));
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    // The server might still have answered.
+    assert!(start.elapsed() > Duration::from_secs(30));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forged_alert_does_not_hide_why_a_handshake_failed() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (_, from) = socket.recv_from(&mut [0; 2048]).await.unwrap();
+        socket.send_to(&plain_alert(115), from).await.unwrap();
+        // A ServerHello with TLS_RSA_WITH_NULL_MD5, which nobody has asked for.
+        let mut hello = vec![22, 254, 253, 0, 0, 0, 0, 0, 0, 0, 1, 0, 50];
+        hello.extend([2, 0, 0, 38, 0, 0, 0, 0, 0, 0, 0, 38, 254, 253]);
+        hello.extend([7; 32]);
+        hello.extend([0, 0, 1, 0]);
+        socket.send_to(&hello, from).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let error = connector(address, "device").connect().await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+    assert_eq!(Alert::of(&error), None, "{error}");
+}
+
+#[tokio::test]
+async fn nobody_can_stop_a_handshake_with_a_forged_alert() {
+    let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
+    let (_server, _events, address) = serve(transport).await;
+    // Somebody whose alert is there before each answer of the server.
+    let near = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let far = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    far.connect(address).await.unwrap();
+    let relay = near.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut sent, mut answered) = ([0; 2048], [0; 2048]);
+        let mut client = None;
+        loop {
+            tokio::select! {
+                received = near.recv_from(&mut sent) => {
+                    let (length, from) = received.unwrap();
+                    client = Some(from);
+                    near.send_to(&plain_alert(115), from).await.unwrap();
+                    far.send(&sent[..length]).await.unwrap();
+                }
+                received = far.recv(&mut answered) => {
+                    let answer = &answered[..received.unwrap()];
+                    near.send_to(&plain_alert(49), client.unwrap()).await.unwrap();
+                    // Another is in the same datagram.
+                    let answer = [answer, &plain_alert(48)].concat();
+                    near.send_to(&answer, client.unwrap()).await.unwrap();
+                }
+            }
+        }
+    });
+    let (client, mut events) = start(relay, "device", Register::new("device", 300)).await;
+    // Nothing happens before it.
+    let first = timeout(SOON, events.recv()).await.unwrap().unwrap();
+    assert!(
+        matches!(first, ClientEvent::Client(Said::Registered)),
+        "{first:?}"
+    );
+    client.update().await.unwrap();
+    wait_for(&mut events, |event| *event == Said::Updated).await;
+    let alert = client.with_objects(|objects| objects.0.accounts[&0].tls_alert);
+    assert_eq!(alert.await.unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_server_object_of_a_client_has_the_alert() {
+    let address = refuse_with(48).await;
+    let (client, mut events) = start(address, "device", Register::new("device", 300)).await;
+    let event = events.recv().await.unwrap();
+    let ClientEvent::Disconnected(error) = event else {
+        panic!("{event:?}");
+    };
+    assert_eq!(Alert::of(&error), Some(Alert(48)));
+    let alert = client.with_objects(|objects| objects.0.accounts[&0].tls_alert);
+    assert_eq!(alert.await.unwrap(), Some(48));
+}
+
+#[tokio::test]
+async fn a_server_that_closes_the_session_has_sent_an_alert_too() {
+    let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
+    let address = transport.local_addr().unwrap();
+    let (server, driver) = Server::new(transport, Config::default());
+    let driver = tokio::spawn(driver.run());
+    let mut device = Peer::register(address, "device").await;
+    drop(server);
+    driver.await.unwrap();
+    let closed = timeout(SOON, device.connection.receive(&mut [0; 100])).await;
+    assert_eq!(Alert::of(&closed.unwrap().unwrap_err()), Some(Alert(0)));
 }
 
 /// A device made by hand.
