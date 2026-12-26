@@ -1718,7 +1718,7 @@ impl<R: Random + Clone> Endpoint<R> {
             {
                 other.client.executed(resource, objects, now);
             }
-            other.client.objects_changed(objects, now);
+            other.client.changed_by_another(objects, now);
         }
     }
 

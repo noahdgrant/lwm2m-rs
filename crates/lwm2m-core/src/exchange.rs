@@ -436,7 +436,9 @@ impl Exchanges {
     /// The response to a request that is not confirmable takes a message ID of ours, and the peer
     /// decides how many of those there are. So that it cannot use up the IDs, the last 16,384 are kept
     /// for other messages, and such a response is refused with [`SendError::TooFast`] before that. This
-    /// leaves some 165 a second, and 66 for the others whatever the peer does.
+    /// leaves some 165 a second, and 66 for the others however many requests there are. As with
+    /// [`send`](Self::send), both can be far fewer while confirmable messages wait to be sent, as when
+    /// the peer acknowledges nothing.
     /// [`poll_timeout`](Self::poll_timeout) does not say when the next can be sent.
     pub fn respond(
         &mut self,

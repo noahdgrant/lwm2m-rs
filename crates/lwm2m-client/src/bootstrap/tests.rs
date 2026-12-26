@@ -674,6 +674,46 @@ fn a_server_that_acknowledges_the_request_and_never_answers_is_given_up_on() {
 }
 
 #[test]
+fn a_request_that_comes_too_fast_is_no_failed_attempt() {
+    let mut config = Config::default();
+    // There is only one.
+    config.retry.count = 1;
+    config.retry.sequence_count = 1;
+    let mut setup = Setup::with(
+        config,
+        SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None),
+    );
+    let failed = loop {
+        setup.start().unwrap();
+        if let Some(event) = setup.bootstrap.poll_event() {
+            break event;
+        }
+        setup.sent();
+    };
+    let Event::Failed {
+        failure: Failure::NotSent(SendError::TooFast),
+        retry_at: Some(retry_at),
+    } = failed
+    else {
+        panic!("{failed:?}");
+    };
+    // No ID is used twice in 247 seconds (RFC 7252, section 4.4).
+    let wait = (retry_at - START).as_secs();
+    assert!((247..=249).contains(&wait), "{wait}");
+    assert_eq!(setup.bootstrap.poll_timeout(), Some(retry_at));
+    setup.at(retry_at);
+    let request = setup.sent();
+    setup.receive(&reply(&request, ResponseType::NotFound));
+    let refused = Event::Failed {
+        failure: Failure::Refused {
+            code: StatusCode::NOT_FOUND,
+        },
+        retry_at: None,
+    };
+    assert_eq!(setup.event(), refused);
+}
+
+#[test]
 fn a_new_connection_repeats_the_request_and_ends_a_session() {
     let mut setup = Setup::new();
     setup.start().unwrap();
