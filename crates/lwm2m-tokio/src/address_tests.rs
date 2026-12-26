@@ -4,13 +4,17 @@
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr, UdpSocket as StdSocket},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
 use lwm2m_client::{
     Event as Said,
-    endpoint::Config as EndpointConfig,
+    bootstrap::Event as Bootstrapping,
+    endpoint::{Config as EndpointConfig, Event as EndpointSaid},
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{bootstrap::BootstrapRequest, registration::Register};
@@ -24,8 +28,8 @@ use tokio::{
 };
 
 use crate::{
-    Bootstrap, Client, ClientEvent, Connection, Connector, Endpoint, Server, ServerTransport,
-    UdpConnector, UdpPeer, UdpServer, transport::NEW_ADDRESS,
+    Bootstrap, BootstrapEvent, Client, ClientEvent, Connection, Connector, Endpoint, EndpointEvent,
+    Server, ServerTransport, UdpConnector, UdpPeer, UdpServer, transport::NEW_ADDRESS,
 };
 
 const HOME: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 10);
@@ -71,8 +75,7 @@ impl Network {
     }
 
     fn connector(&self, server: SocketAddr) -> UdpConnector {
-        let connector = UdpConnector::new(&server.to_string()).unwrap();
-        connector.in_network(self.open())
+        often(UdpConnector::new(&server.to_string()).unwrap()).in_network(self.open())
     }
 
     /// Waits until a connection has asked for the address this many times from now on.
@@ -82,6 +85,12 @@ impl Network {
             self.asked.recv().await.unwrap();
         }
     }
+}
+
+/// Has it check all the time, so that no test waits long.
+fn often(mut connector: UdpConnector) -> UdpConnector {
+    connector.check_every = Some(Duration::from_millis(5));
+    connector
 }
 
 struct TestServer<T: ServerTransport> {
@@ -130,6 +139,19 @@ async fn start(connector: impl Connector) -> (Client<Objects>, Receiver<ClientEv
     (client, events)
 }
 
+/// Waits for a request from the new address. It may be sent again from the first one meanwhile.
+async fn asked_from_away(server: &UdpSocket) {
+    let mut buffer = [0; 1024];
+    while server.recv_from(&mut buffer).await.unwrap().1.ip() != AWAY {}
+}
+
+async fn bootstrap_failed(events: &mut Receiver<BootstrapEvent>) {
+    while !matches!(
+        events.recv().await.unwrap(),
+        BootstrapEvent::Bootstrap(Bootstrapping::Failed { .. })
+    ) {}
+}
+
 async fn until(events: &mut Receiver<ClientEvent>, wanted: Said) {
     loop {
         if matches!(events.recv().await.unwrap(), ClientEvent::Client(said) if said == wanted) {
@@ -172,7 +194,7 @@ async fn a_device_with_a_new_address_registers_again_in_a_new_session() {
     let mut server = TestServer::new(transport);
     let network = Network::new();
     let mut connector = DtlsConnector::new(&address.to_string(), "device", key).unwrap();
-    connector.udp = connector.udp.in_network(network.open());
+    connector.udp = often(connector.udp).in_network(network.open());
     let (_client, _events) = start(connector).await;
     let before = server.registered().await;
 
@@ -220,8 +242,11 @@ async fn a_system_that_picks_one_of_several_addresses_each_time_has_no_new_one()
     let before = server.registered().await;
     until(&mut events, Said::Registered).await;
 
-    network.set(&[AWAY, HOME]);
-    network.is_asked(20).await;
+    // The old one comes late, as it can when the system picks by chance.
+    let mut picks = vec![AWAY; 100];
+    picks.push(HOME);
+    network.set(&picks);
+    network.is_asked(500).await;
     assert!(client.is_registered().await.unwrap());
     assert!(events.try_recv().is_err());
     assert_eq!(server.device().await.id, before.id);
@@ -253,12 +278,20 @@ async fn a_register_that_is_under_way_is_sent_again_from_the_new_address() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut buffer = [0; 1024];
     let connector = network.connector(server.local_addr().unwrap());
-    let (_client, _events) = start(connector).await;
+    let (_client, mut events) = start(connector).await;
     let (_, from) = server.recv_from(&mut buffer).await.unwrap();
     assert_eq!(from.ip(), HOME);
     network.set(&[AWAY]);
-    // The Register may have been sent again from the first address meanwhile.
-    while server.recv_from(&mut buffer).await.unwrap().1.ip() != AWAY {}
+    let failed = async {
+        while !matches!(
+            events.recv().await.unwrap(),
+            ClientEvent::Client(Said::RegisterFailed { .. })
+        ) {}
+    };
+    tokio::select! {
+        () = asked_from_away(&server) => {}
+        () = failed => panic!("the attempt has failed"),
+    }
 }
 
 #[tokio::test]
@@ -282,7 +315,7 @@ async fn a_device_registers_again_only_with_the_server_that_it_has_another_addre
         let address = [first_address, second_address][usize::from(instance)];
         let open = Arc::clone(&opens[usize::from(instance)]);
         let connector = UdpConnector::new(&address.to_string())?;
-        Ok::<_, crate::InvalidServer>(connector.in_network(move |server| open(server)))
+        Ok::<_, crate::InvalidServer>(often(connector).in_network(move |server| open(server)))
     };
     let parameters = Register::new("device", 300);
     let config = EndpointConfig::default();
@@ -308,12 +341,16 @@ async fn a_bootstrap_that_is_under_way_asks_again_from_the_new_address() {
     let uri = "coap://127.0.0.1";
     let account = SecurityAccount::bootstrap(uri, Credentials::None);
     let mut objects = (Security::new(account), ServerObject::default());
+    let mut events = bootstrap.events();
     tokio::spawn(async move { bootstrap.run(&mut objects).await.map(drop) });
     let mut buffer = [0; 1024];
     let (_, from) = server.recv_from(&mut buffer).await.unwrap();
     assert_eq!(from.ip(), HOME);
     network.set(&[AWAY]);
-    while server.recv_from(&mut buffer).await.unwrap().1.ip() != AWAY {}
+    tokio::select! {
+        () = asked_from_away(&server) => {}
+        () = bootstrap_failed(&mut events) => panic!("the attempt has failed"),
+    }
 }
 
 #[tokio::test]
@@ -326,5 +363,197 @@ async fn a_connection_has_the_address_that_the_system_picks() {
     for _ in 0..3 {
         tokio::time::advance(Duration::from_secs(60)).await;
         connection.send(b"").await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_checks_as_often_as_it_is_told_and_at_most_once_a_second() {
+    let (_server, address) = udp_server().await;
+    let new = || UdpConnector::new(&address.to_string()).unwrap();
+    let every = |seconds| new().check_address(Some(Duration::from_secs(seconds)));
+    for (connector, expected) in [
+        (new(), 2),
+        (every(10), 6),
+        (every(0), 60),
+        (every(u64::MAX), 0),
+        (new().check_address(None), 0),
+    ] {
+        let mut network = Network::new();
+        let connector = connector.in_network(network.open());
+        let mut connection = connector.connect().await.unwrap();
+        network.asked.recv().await.unwrap();
+        let minute = Duration::from_millis(60_500);
+        let received = tokio::time::timeout(minute, connection.receive(&mut [0; 16])).await;
+        assert!(received.is_err());
+        assert_eq!(network.asked.len(), expected, "{connector:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_datagrams_in_a_row_have_one_check() {
+    let (_server, address) = udp_server().await;
+    let network = Network::new();
+    let mut connection = network.connector(address).connect().await.unwrap();
+    for asked in 1..4 {
+        for _ in 0..5 {
+            connection.send(b"").await.unwrap();
+            assert_eq!(network.asked.len(), asked);
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+}
+
+/// What comes of a connection.
+#[derive(Clone, Copy)]
+enum Fate {
+    /// It cannot be made.
+    None,
+    /// It ends with this error once something was sent.
+    Ends(io::ErrorKind),
+    /// Nobody answers.
+    Silent,
+}
+
+/// Has a connection for each of these fates, and then for the last one again.
+struct Scripted {
+    fates: Vec<Fate>,
+    connected: Arc<AtomicU32>,
+}
+
+struct ScriptedConnection {
+    fate: Fate,
+    has_sent: bool,
+}
+
+impl Connector for Scripted {
+    type Connection = ScriptedConnection;
+
+    async fn connect(&self) -> io::Result<ScriptedConnection> {
+        let number = self.connected.fetch_add(1, Ordering::Relaxed);
+        assert!(number < 100, "it tries again without a pause");
+        let number = usize::try_from(number).unwrap();
+        let fate = *self.fates.get(number).or(self.fates.last()).unwrap();
+        match fate {
+            // As some systems say when there is no address to connect from.
+            Fate::None => Err(io::ErrorKind::AddrNotAvailable.into()),
+            _ => Ok(ScriptedConnection {
+                fate,
+                has_sent: false,
+            }),
+        }
+    }
+}
+
+impl Connection for ScriptedConnection {
+    async fn receive(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        match self.fate {
+            Fate::Ends(kind) if self.has_sent => Err(kind.into()),
+            _ => std::future::pending().await,
+        }
+    }
+
+    async fn send(&mut self, _: &[u8]) -> io::Result<()> {
+        self.has_sent = true;
+        Ok(())
+    }
+}
+
+/// How many connections there were when a Register has failed for the first time.
+async fn connections_of_an_endpoint(fates: &[Fate]) -> u32 {
+    let account = SecurityAccount::server(1, "coap://192.0.2.1", Credentials::None);
+    let mut objects = (
+        Security::default(),
+        ServerObject::new(1, 300),
+        Device::default(),
+    );
+    objects.0.accounts.insert(0, account);
+    let connected = Arc::new(AtomicU32::new(0));
+    let (fates, counter) = (fates.to_vec(), Arc::clone(&connected));
+    let connect = move |_: &(Security, ServerObject, Device), _| {
+        io::Result::Ok(Scripted {
+            fates: fates.clone(),
+            connected: Arc::clone(&counter),
+        })
+    };
+    let parameters = Register::new("device", 300);
+    let config = EndpointConfig::default();
+    let (endpoint, driver) = Endpoint::new(connect, parameters, objects, config).unwrap();
+    let mut events = endpoint.events().unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    while !matches!(
+        events.recv().await.unwrap(),
+        EndpointEvent::Endpoint(EndpointSaid::Server {
+            event: Said::RegisterFailed { .. },
+            ..
+        })
+    ) {}
+    connected.load(Ordering::Relaxed)
+}
+
+async fn connections_of_a_client(fates: &[Fate]) -> u32 {
+    let connected = Arc::new(AtomicU32::new(0));
+    let connector = Scripted {
+        fates: fates.to_vec(),
+        connected: Arc::clone(&connected),
+    };
+    let (_client, mut events) = start(connector).await;
+    while !matches!(
+        events.recv().await.unwrap(),
+        ClientEvent::Client(Said::RegisterFailed { .. })
+    ) {}
+    connected.load(Ordering::Relaxed)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_is_no_failed_attempt_to_register() {
+    let moves = Fate::Ends(NEW_ADDRESS);
+    for fates in [
+        &[moves, Fate::Silent][..],
+        &[moves, moves, Fate::Silent],
+        // A second move, before there is a new connection.
+        &[moves, Fate::None, Fate::Silent],
+    ] {
+        // It has failed only once the last one was silent.
+        let expected = u32::try_from(fates.len()).unwrap();
+        assert_eq!(connections_of_a_client(fates).await, expected);
+        assert_eq!(connections_of_an_endpoint(fates).await, expected);
+    }
+    // Any other end is one.
+    let ends = [Fate::Ends(io::ErrorKind::ConnectionAborted), Fate::Silent];
+    assert_eq!(connections_of_a_client(&ends).await, 1);
+    assert_eq!(connections_of_an_endpoint(&ends).await, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_cannot_be_made_is_tried_again_with_pauses_whatever_the_error() {
+    // The Register, and its four retransmissions.
+    assert_eq!(connections_of_a_client(&[Fate::None]).await, 5);
+    assert_eq!(connections_of_an_endpoint(&[Fate::None]).await, 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bootstrap_fails_when_its_connection_ends_and_not_when_the_device_moves() {
+    let moves = Fate::Ends(NEW_ADDRESS);
+    let ends = Fate::Ends(io::ErrorKind::ConnectionAborted);
+    for (fates, expected) in [
+        (&[moves, Fate::Silent][..], 2),
+        // The bootstrap server may have begun on the first one, which cannot go on.
+        (&[moves, Fate::None, Fate::Silent], 2),
+        (&[ends, Fate::Silent], 1),
+        (&[Fate::None], 5),
+    ] {
+        let connected = Arc::new(AtomicU32::new(0));
+        let connector = Scripted {
+            fates: fates.to_vec(),
+            connected: Arc::clone(&connected),
+        };
+        let bootstrap = Bootstrap::new(connector, BootstrapRequest::new("device")).unwrap();
+        let account = SecurityAccount::bootstrap("coap://192.0.2.1", Credentials::None);
+        let mut objects = (Security::new(account), ServerObject::default());
+        let mut events = bootstrap.events();
+        tokio::spawn(async move { bootstrap.run(&mut objects).await.map(drop) });
+        bootstrap_failed(&mut events).await;
+        assert_eq!(connected.load(Ordering::Relaxed), expected);
     }
 }

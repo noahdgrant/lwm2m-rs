@@ -419,6 +419,10 @@ impl<O: Objects> Client<O> {
     /// sleep once an attempt to register has failed, which takes some minutes, and until the next
     /// one. To give up sooner, stop waiting for this, such as with [`tokio::time::timeout`].
     ///
+    /// The connection wakes every 30 seconds to see whether the device has another address. Have it
+    /// do so only before it sends, with [`check_address(None)`](crate::UdpConnector::check_address)
+    /// of the connector.
+    ///
     /// A device with several servers has a client for each. Wait for all of them, and then ask each
     /// again, as one that was done first may have something to do by now. Those that may sleep answer
     /// at once. Wake at the earliest time.

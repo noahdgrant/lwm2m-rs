@@ -189,6 +189,23 @@ mod tests {
     }
 
     #[test]
+    fn how_often_the_address_is_checked_goes_to_the_connector() {
+        let every = Some(Duration::from_secs(7));
+        let connector = |uri, credentials| {
+            let account = SecurityAccount::server(1, uri, credentials);
+            let connector = AccountConnector::new(&account).unwrap();
+            connector.check_address(every)
+        };
+        let udp = connector("coap://localhost", Credentials::None);
+        assert!(matches!(udp.0, Kind::Udp(udp) if udp.check_every == every));
+        #[cfg(feature = "dtls")]
+        {
+            let dtls = connector("coaps://localhost", pre_shared_key(b"dev", 16));
+            assert!(matches!(dtls.0, Kind::Dtls(dtls) if dtls.udp.check_every == every));
+        }
+    }
+
+    #[test]
     fn an_account_is_supported_when_its_uri_and_credentials_go_together() {
         for uri in ["coap://localhost", "COAP://127.0.0.1:1234/", "coap://[::1]"] {
             assert!(is_supported(uri, Credentials::None), "{uri}");

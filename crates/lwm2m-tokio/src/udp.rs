@@ -29,8 +29,11 @@ const CHECK_EVERY: Duration = Duration::from_secs(30);
 const LEAST_PAUSE: Duration = Duration::from_secs(1);
 
 /// How often the system is asked before another address counts as a change. One that spreads its
-/// traffic over several ways can pick another address for each socket.
-const TIMES_ASKED: usize = 8;
+/// traffic over several ways can pick another address for each socket, and the first answer with the
+/// old one ends the asking. With 8 ways that are as likely, all answers are another once in 10^14
+/// checks. Whether a socket with the old address can still connect says nothing: it can as well
+/// after a move to another network, for as long as the one before is up.
+const TIMES_ASKED: usize = 256;
 
 /// Connects a client to its server over UDP.
 ///
@@ -44,9 +47,12 @@ const TIMES_ASKED: usize = 8;
 ///
 /// - Without a network there is no address, and nothing changes. When the device then has the
 ///   address from before, the connection goes on.
+/// - An address that only works on the link, or on the device itself, is no new one for a server that
+///   is further away. A system can pick one for a moment when a network comes up.
 /// - What counts is the address that the system picks for this server. Others may come and go. One
 ///   that is still there and not picked any more, such as of the network that the device was in
-///   before, or a temporary IPv6 address after its time, counts as changed.
+///   before, or a temporary IPv6 address after its time, counts as changed. With temporary
+///   addresses that is about once a day, and the server has to observe again each time.
 /// - The device cannot see that a NAT on the way gives it another address outside. It finds out when
 ///   its next Update gets no answer.
 /// - A client that has already given up on its server for a while, such as after a long time without
@@ -60,7 +66,7 @@ pub struct UdpConnector {
     port: u16,
     /// How many connections were tried.
     tried: AtomicUsize,
-    check_every: Option<Duration>,
+    pub(crate) check_every: Option<Duration>,
     open: Open,
 }
 
@@ -110,8 +116,8 @@ impl UdpConnector {
     /// How often a connection checks whether the device has another address, at most once a second.
     /// It is 30 seconds without this.
     ///
-    /// With `None` it only does so before it sends. That is for a device in Queue Mode, which then
-    /// does not wake for it: its server sends nothing before the device does. Any other device
+    /// `None` does not turn it off: the connection then only checks before it sends. That is for a
+    /// device in Queue Mode, which then does not wake for it: its server sends nothing before the device does. Any other device
     /// cannot be reached from the change of its address until its next message, which may be an
     /// Update.
     pub fn check_address(self, every: Option<Duration>) -> Self {
@@ -121,14 +127,13 @@ impl UdpConnector {
         }
     }
 
-    /// A connector in the network of a test, which checks all the time if at all.
+    /// A connector in the network of a test.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn in_network(
         self,
         open: impl Fn(SocketAddr) -> io::Result<std::net::UdpSocket> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            check_every: self.check_every.map(|_| Duration::from_millis(5)),
             open: Open(Arc::new(open)),
             ..self
         }
@@ -263,7 +268,9 @@ impl UdpConnection {
     fn check_address(&mut self) {
         let is_other = || {
             let picked = (self.open.0)(self.server).and_then(|socket| socket.local_addr());
-            picked.is_ok_and(|picked| !picked.ip().is_unspecified() && picked.ip() != self.local)
+            picked.is_ok_and(|picked| {
+                picked.ip() != self.local && reaches(picked.ip(), self.server.ip())
+            })
         };
         self.has_moved = (0..TIMES_ASKED).all(|_| is_other());
         self.checked_at = Instant::now();
@@ -276,6 +283,26 @@ impl UdpConnection {
             let _ = self.socket.try_send(datagram);
         }
     }
+}
+
+/// Whether a server can answer to this address of the device. It cannot to one of a smaller scope
+/// than its own (RFC 4007, section 9), such as a link-local one, unless it is on that link itself.
+fn reaches(address: IpAddr, server: IpAddr) -> bool {
+    /// How far an address goes: nowhere, on the device, on the link, or further.
+    fn scope(address: IpAddr) -> u8 {
+        let (is_on_link, address) = match address.to_canonical() {
+            IpAddr::V4(v4) => (v4.is_link_local(), IpAddr::V4(v4)),
+            IpAddr::V6(v6) => (v6.is_unicast_link_local(), IpAddr::V6(v6)),
+        };
+        match address {
+            _ if address.is_unspecified() => 0,
+            _ if address.is_loopback() => 1,
+            _ if is_on_link => 2,
+            _ => 3,
+        }
+    }
+    let scope_of_address = scope(address);
+    scope_of_address > 0 && scope_of_address >= scope(server)
 }
 
 /// Copies as much of the data as fits, and returns how much that is.
@@ -639,6 +666,31 @@ mod tests {
             "coap://example.com:5683",
         ] {
             assert_eq!(UdpConnector::new(text).err(), Some(InvalidServer), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_address_that_the_server_cannot_answer_to_is_no_new_one() {
+        for (address, server, expected) in [
+            ("192.0.2.7", "198.51.100.1", true),
+            ("10.0.0.7", "198.51.100.1", true),
+            ("169.254.0.7", "198.51.100.1", false),
+            ("169.254.0.7", "169.254.0.1", true),
+            ("127.0.0.1", "198.51.100.1", false),
+            ("127.0.0.7", "127.0.0.1", true),
+            ("0.0.0.0", "198.51.100.1", false),
+            ("0.0.0.0", "127.0.0.1", false),
+            ("2001:db8::7", "2001:db8:1::1", true),
+            ("fe80::7", "2001:db8:1::1", false),
+            ("fe80::7", "fe80::1", true),
+            ("2001:db8::7", "fe80::1", true),
+            ("::1", "2001:db8:1::1", false),
+            ("::", "::1", false),
+            ("::ffff:192.0.2.7", "::ffff:198.51.100.1", true),
+            ("::ffff:169.254.0.7", "::ffff:198.51.100.1", false),
+        ] {
+            let reaches = reaches(address.parse().unwrap(), server.parse().unwrap());
+            assert_eq!(reaches, expected, "{address} for {server}");
         }
     }
 

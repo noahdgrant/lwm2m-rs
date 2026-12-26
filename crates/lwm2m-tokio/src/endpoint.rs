@@ -324,7 +324,9 @@ impl<O: Objects> Endpoint<O> {
     }
 
     /// Waits until the device may sleep by all of its servers, and returns until when: see
-    /// [`Client::may_sleep`](crate::Client::may_sleep).
+    /// [`Client::may_sleep`](crate::Client::may_sleep). Each connection wakes every 30 seconds to see
+    /// whether the device has another address, unless its connector has
+    /// [`check_address(None)`](crate::AccountConnector::check_address).
     pub async fn may_sleep(&self) -> Result<Option<Instant>, Closed> {
         let until = ask(&self.commands, Command::MaySleep).await?;
         Ok(until.map(|until| self.instant(until)))
@@ -541,6 +543,7 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
             }
             Incoming::Failed(error) => {
                 let has_moved = line.link.has_moved(&error);
+                let was_connecting = matches!(line.link, Link::Connecting(_));
                 self.links.remove(&peer);
                 let _ = self.events.send(EndpointEvent::Disconnected {
                     short_server_id: peer.short_server_id(),
@@ -552,9 +555,25 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                         return;
                     }
                 }
+                // Such as after a second move. The endpoint may still take it that there is the
+                // connection before, and what waits for an answer would fail. As for a client, its
+                // retransmissions try again, until they end.
+                if was_connecting && self.is_under_way(peer) {
+                    return;
+                }
                 (self.endpoint).disconnected(peer, &mut self.objects, now);
             }
         }
+    }
+
+    /// Whether a Register or a De-register with this server waits for its answer, or for its time.
+    fn is_under_way(&self, peer: Peer) -> bool {
+        // One that leaves can have the number of another.
+        let is_there = self.endpoint.security_instance(peer).is_some();
+        let client = peer
+            .short_server_id()
+            .and_then(|id| self.endpoint.client(id));
+        is_there && client.is_some_and(|client| !client.is_registered())
     }
 
     fn publish(&mut self) {
