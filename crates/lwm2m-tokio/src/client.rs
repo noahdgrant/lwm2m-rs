@@ -14,7 +14,7 @@ use tokio::{
 };
 
 use crate::{
-    Closed, Connection, Connector,
+    Alert, Closed, Connection, Connector,
     runtime::{COMMAND_CAPACITY, Clock, EVENT_CAPACITY, MAX_DATAGRAM, OsRandom, ask, tell},
     transport::NEW_ADDRESS,
 };
@@ -588,6 +588,9 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                             let ended = matches!(self.link, Link::Up(_));
                             let has_moved = self.link.has_moved(&error);
                             self.link = Link::Down;
+                            if let Some(Alert(alert)) = Alert::of(&error) {
+                                self.client.alert_received(alert, &mut self.objects, now);
+                            }
                             let event = ClientEvent::Disconnected(Arc::new(error));
                             let _ = self.events.send(event);
                             // Without a connection the server cannot reach a client that is

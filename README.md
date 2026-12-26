@@ -228,6 +228,7 @@ Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https:/
 | UDP over IPv4 and IPv6 | Yes | Yes |
 | DTLS 1.2 with pre-shared keys | Yes | Yes |
 | Without DTLS, only names that may come from the client's address | | Yes, when the application says which. By default any name is taken |
+| A bootstrap when a DTLS alert says that the credentials are wrong | Yes, on Tokio | |
 | On a microcontroller with Embassy | Yes, with bootstrap and several servers, over UDP | No |
 
 The client comes with the Security, Server and Device objects, Connectivity Monitoring, Location and Connectivity Statistics, and Firmware Update. You write the others, as in the example above. Your code gives the values, and an object that a device does not use takes no flash. On the STM32 example Connectivity Monitoring takes 1.7 KB, Location 1.0 KB and Connectivity Statistics 0.8 KB. With [Firmware Update](https://docs.rs/lwm2m-client/latest/lwm2m_client/firmware/index.html) a package goes piece by piece to your code, which stores and installs it, such as with `embassy-boot` or in a file, and the package is never in memory as a whole. **Your code has to check its signature.** A device with several servers, or a bootstrap server, uses the `Endpoint` of `lwm2m-tokio` or of `lwm2m-embassy`: it registers with each in the order that the specification sets, and bootstraps when it has none, when registration fails, or when a server asks for it. Bootstraps that do not help are less and less often, down to one a day, also while another server is registered with. A server that all attempts have failed with is tried again after a day, where the specification has the device give up on it. That can be turned off. What a bootstrap changes is stored by the application first, and only then does the device have it and is the bootstrap server told. An application can also run a client for each by itself.
@@ -244,6 +245,7 @@ LwM2M 1.0 also lets a bootstrap server configure a device that did not ask. `Boo
 - DTLS with raw public keys or certificates.
 - Access Control. Each server of a device may do everything.
 - DTLS Connection ID. A client whose address changes needs a new handshake. It does that by itself when the address is its own. One that a NAT gives it, it cannot see, and it finds out when its next Update gets no answer.
+- DTLS alerts for a client whose credentials are wrong. Our server answers nothing, so that nobody can find out which identities there are, and nor does Leshan's. A client takes that as a server that is away, and bootstraps only once all attempts have failed.
 - The cipher suite TLS_PSK_WITH_AES_128_CBC_SHA256, which LwM2M 1.1 asks of a server. A client that has no other cannot connect.
 - CoAP over TCP, SMS and non-IP transports, and OSCORE.
 
@@ -255,6 +257,7 @@ DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), with the cryptography
 - With unit tests of the protocol crates. They read no clock, so each test sets the time itself, and does not wait. Block-wise transfers also go over a simulated link that loses, repeats, delays and reorders datagrams.
 - With a device that has several servers and a bootstrap server, against servers of the test that accept, refuse or are silent: the order, the delays and retries, and what a bootstrap changes. It is run over UDP against our own servers too, on Tokio and on Embassy. There the bootstrap server also starts by itself, and on Tokio over DTLS as well.
 - With a device on Tokio that gets another address, loses its network or has two servers, over UDP and DTLS on Linux. The test says which address the system picks. That a device notices it on macOS and Windows was not tested.
+- With DTLS alerts made by hand, forged ones too, against our client on Tokio. None of another implementation was tried, as Leshan's server sends none for wrong credentials.
 - With a simulation of a client that is observed, on each change the same 400 random courses of lost messages, new connections, blocks and changes. A model says what the server has to get. In some of the courses with losses the client also sends Updates and values of its own, and no more messages may wait for an acknowledgement than RFC 7252 allows.
 - With our client and our server for eight days in the time of the test, on each change: the message IDs of both come round, and what they keep in memory does not grow.
 - `lwm2m-embassy` on a computer, against our server and our bootstrap server, with two network stacks of Embassy and a time that the test sets. Our server also pushes a firmware package there, which `embassy-boot` writes to a flash in memory that takes long to erase. The bootloader itself is not run, and no firmware was updated on a real device.

@@ -6,7 +6,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use lwm2m_client::{
     bootstrap::Failure,
-    endpoint::Config as EndpointConfig,
+    endpoint::{Config as EndpointConfig, Event as EndpointSaid},
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{
@@ -17,12 +17,12 @@ use lwm2m_server::{
     bootstrap::{Access, Account, Config, Configuration, Event},
 };
 use lwm2m_tokio::{
-    AccountConnection, AccountConnector, Bootstrap, BootstrapError, BootstrapServer,
+    AccountConnection, AccountConnector, Alert, Bootstrap, BootstrapError, BootstrapServer,
     BootstrapStartError, Bootstrapped, Client, Connection, Connector, DtlsPeer, DtlsServer,
-    Endpoint, EndpointIsIdentity, PreSharedKey, Server, default_bootstrap_config,
+    Endpoint, EndpointEvent, EndpointIsIdentity, PreSharedKey, Server, default_bootstrap_config,
     default_client_config,
 };
-use tokio::{sync::broadcast::Receiver, time::timeout};
+use tokio::{net::UdpSocket, sync::broadcast::Receiver, time::timeout};
 
 /// For what should happen at once, on a machine that is busy.
 const SOON: Duration = Duration::from_secs(20);
@@ -303,4 +303,59 @@ async fn a_server_starts_with_a_device_that_keeps_its_session() {
         "{event:?}"
     );
     assert_eq!(lifetime().await, 1002);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_whose_server_does_not_know_its_key_gets_another_from_the_bootstrap_server() {
+    let (transport, address) = bind(MANAGEMENT).await;
+    let (server, driver) = Server::new(transport, ServerConfig::default());
+    let mut registered = server.events().unwrap();
+    tokio::spawn(driver.run());
+    let (address, _events) = serve(address, EndpointIsIdentity).await;
+
+    // The server of before answers whatever comes with unknown_psk_identity.
+    let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let old_address = old.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buffer = [0; 2048];
+        loop {
+            let (_, from) = old.recv_from(&mut buffer).await.unwrap();
+            let alert = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2, 2, 115];
+            old.send_to(&alert, from).await.unwrap();
+        }
+    });
+    let mut objects = objects(address, credentials(BOOTSTRAP, "device"));
+    let uri = format!("coaps://{old_address}");
+    let account = SecurityAccount::server(7, uri, credentials(MANAGEMENT, "device"));
+    objects.0.accounts.insert(1, account);
+    objects.1 = ServerObject::new(7, 300);
+    let (endpoint, driver) = Endpoint::new(
+        |objects: &Objects, instance| AccountConnector::new(&objects.0.accounts[&instance]),
+        Register::new("device", 300),
+        objects,
+        EndpointConfig::default(),
+    )
+    .unwrap();
+    let mut events = endpoint.events().unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+
+    // Before the first Register has failed, and long before all attempts have.
+    let first = events.recv().await.unwrap();
+    let EndpointEvent::Disconnected {
+        short_server_id: Some(7),
+        error,
+        ..
+    } = first
+    else {
+        panic!("{first:?}");
+    };
+    assert_eq!(Alert::of(&error), Some(Alert(115)));
+    let next = events.recv().await.unwrap();
+    assert!(
+        matches!(next, EndpointEvent::Endpoint(EndpointSaid::Bootstrap(_))),
+        "{next:?}"
+    );
+    let event = registered.recv().await.unwrap();
+    assert!(matches!(event, ServerEvent::Registered { .. }), "{event:?}");
 }

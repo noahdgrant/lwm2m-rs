@@ -1,11 +1,43 @@
 //! What carries the datagrams.
 
-use std::{fmt::Debug, future::Future, io};
+use std::{
+    error::Error,
+    fmt::{self, Debug},
+    future::Future,
+    io,
+};
 
 use lwm2m_server::{Access, bootstrap};
 
 /// The kind of the error with which a connection ends because the device has another address.
 pub(crate) const NEW_ADDRESS: io::ErrorKind = io::ErrorKind::AddrNotAvailable;
+
+/// The server has ended a DTLS session, or refused a handshake, with the alert of this number
+/// (RFC 5246, section 7.2), such as 115 for an identity that it does not know.
+///
+/// It is inside the [`io::Error`] of the connection, where [`of`](Self::of) finds it. A transport of
+/// your own can put it there too, with `io::Error::new`. An [`Endpoint`](crate::Endpoint) then acts
+/// on it ([`lwm2m_client::endpoint::Endpoint::alert_received`]), and a [`Client`](crate::Client)
+/// only notes it in its Server object.
+///
+/// Before a handshake is done anyone can forge one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Alert(pub u8);
+
+impl Alert {
+    /// The alert that is the reason for this error, if one is.
+    pub fn of(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref().copied()
+    }
+}
+
+impl fmt::Display for Alert {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the server ended the DTLS session with alert {}", self.0)
+    }
+}
+
+impl Error for Alert {}
 
 /// Makes a client's connections to its server.
 pub trait Connector: Send + Sync + 'static {
@@ -15,9 +47,9 @@ pub trait Connector: Send + Sync + 'static {
     /// Makes a new connection, with nothing left of the one before: it finds the server's address
     /// again, and a secure transport does its handshake.
     ///
-    /// It has to end, with an error if the server does not answer. The client then tries again
-    /// when it next has something to send, which its retransmissions and
-    /// [`Retry`](lwm2m_client::Retry) space out.
+    /// It has to end, with an error if the server does not answer, which has the [`Alert`] if one
+    /// came. The client then tries again when it next has something to send, which its
+    /// retransmissions and [`Retry`](lwm2m_client::Retry) space out.
     fn connect(&self) -> impl Future<Output = io::Result<Self::Connection>> + Send;
 }
 

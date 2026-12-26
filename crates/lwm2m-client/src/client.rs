@@ -21,6 +21,7 @@ use lwm2m_core::{
 
 use crate::{
     attempts::Attempts,
+    bootstrap::view,
     dispatch::{self, Asking, Dispatcher, Later, Outcome, Reading, Reply, Then},
     later::{Answer, Answered, Request, Ticket, TicketId},
     object::{Contents, Error, Objects},
@@ -36,6 +37,7 @@ const DISABLE: u16 = 4;
 const DISABLE_TIMEOUT: u16 = 5;
 const STORE_NOTIFICATIONS: u16 = 6;
 const UPDATE_TRIGGER: u16 = 8;
+const TLS_ALERT: u16 = 11;
 const MUTE_SEND: u16 = 23;
 
 /// Where a server takes a Send (LwM2M Transport 1.1, section 6.4.5).
@@ -748,6 +750,20 @@ impl<R: Random> Client<R> {
             }
             State::Deregistering { .. } => self.deregister_failed(Failure::Disconnected, now),
         }
+    }
+
+    /// Tells the client that its server has ended the DTLS session, or has refused the handshake,
+    /// with the alert of this number (RFC 5246, section 7.2). The Server object has it from then on
+    /// (`/1/x/11`), and that is all this does: call [`disconnected`](Self::disconnected) as after
+    /// any other end. [`needs_credentials`](crate::needs_credentials) says whether the next attempt
+    /// can succeed.
+    pub fn alert_received(&mut self, alert: u8, objects: &mut dyn Objects, now: Duration) {
+        let instance = self.server_instance;
+        if let Some(server) = view::find(objects, SERVER) {
+            server.alert_received(instance, alert);
+        }
+        let path = Path::Resource(SERVER, instance, TLS_ALERT);
+        self.values_changed(path, objects, now);
     }
 
     /// Tells the client that its connection to the server is a new one: there is a new security

@@ -66,6 +66,11 @@
 //!   (LwM2M Transport 1.1, section 5.2.8.1). A client that has no other suite cannot connect.
 //! - The protocol is that of the crate `dimpl`, with the cryptography of the RustCrypto crates. No
 //!   independent audit of `dimpl` is known.
+//! - Before a handshake is done anyone can forge an [`Alert`], so one that is not encrypted does not
+//!   end the handshake. It goes on for its 60 seconds, as the server may still answer, and only when
+//!   it fails is the alert the reason. An [`Endpoint`] whose server says that the credentials are
+//!   wrong bootstraps, no more often than its limits say, and goes on trying with those it has.
+//! - `dimpl` does not say which alerts it gets that end nothing, such as a warning.
 //! - Keys are not wiped from memory after use, and are there for as long as a session is.
 //!
 //! # Limits
@@ -122,7 +127,7 @@ pub use endpoint::{Endpoint, EndpointDriver, EndpointEvent};
 pub use observation::{NOTIFICATION_CAPACITY, Notification, Notifications};
 pub use runtime::{Closed, EVENT_CAPACITY};
 pub use server::{DeviceId, Server, ServerDriver, ServerError};
-pub use transport::{Connection, Connector, ServerTransport};
+pub use transport::{Alert, Connection, Connector, ServerTransport};
 pub use udp::{InvalidServer, UdpConnection, UdpConnector, UdpPeer, UdpServer};
 
 /// Compiles and runs the example in the README.

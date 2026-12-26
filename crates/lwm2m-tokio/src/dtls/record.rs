@@ -2,6 +2,7 @@
 
 pub const HANDSHAKE: u8 = 22;
 const ALERT: u8 = 21;
+const FATAL: u8 = 2;
 const CLIENT_HELLO: u8 = 1;
 const HELLO_VERIFY_REQUEST: u8 = 3;
 const DTLS_1_0: [u8; 2] = [0xFE, 0xFF];
@@ -28,6 +29,16 @@ impl Record<'_> {
             && self.content_type == HANDSHAKE
             && self.fragment.first() == Some(&CLIENT_HELLO)
     }
+}
+
+/// The fatal alert in a datagram that anyone could have sent, if it has one.
+pub fn plain_fatal_alert(datagram: &[u8]) -> Option<u8> {
+    records(datagram)
+        .filter(Record::is_plain_alert)
+        .find_map(|record| match record.fragment {
+            [FATAL, description, ..] => Some(*description),
+            _ => None,
+        })
 }
 
 /// The records of a datagram, up to the first that is cut short.

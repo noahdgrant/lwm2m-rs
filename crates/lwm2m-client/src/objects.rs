@@ -355,6 +355,12 @@ pub struct ServerInstance {
     /// How the device is reached, as in the `b` of a Register. The server cannot write another
     /// one than this.
     pub binding: String,
+    /// The number of the last DTLS alert with which this server ended a session or a handshake
+    /// (TLS-DTLS Alert Code, 11), such as 115 for an identity that it does not know. The client sets
+    /// it ([`Client::alert_received`](crate::Client::alert_received)), and servers can read it.
+    ///
+    /// Before a handshake is done anyone can forge an alert, so it is a hint and no proof.
+    pub tls_alert: Option<u8>,
     /// The place of this server in the order that the device registers in, the lowest first
     /// (Registration Priority Order, 13). Without it, or with [`Client`](crate::Client) alone, the
     /// device registers with this server whatever comes of the others.
@@ -398,6 +404,7 @@ impl ServerInstance {
             store_notifications: true,
             mute_send: None,
             binding: UDP.to_owned(),
+            tls_alert: None,
             registration_order: None,
             registration_delay: None,
             block_on_failure: None,
@@ -432,6 +439,10 @@ impl ServerInstance {
             if let Some(Value::Boolean(value)) = take(resource) {
                 *field = Some(value);
             }
+        }
+        // It is the client's to set, but a bootstrap server may write back what it has read.
+        if let Some(Value::Unsigned(alert)) = take(11) {
+            account.tls_alert = Some(alert.try_into().ok()?);
         }
         if let Some(Value::Unsigned(order)) = take(13) {
             account.registration_order = Some(order);
@@ -469,6 +480,7 @@ impl ServerInstance {
             (5, number(self.disable_timeout)),
             (6, Some(self.store_notifications.into())),
             (7, Some(self.binding.clone().into())),
+            (11, unsigned(self.tls_alert.map(u32::from))),
             (13, self.registration_order.map(self::unsigned)),
             (14, unsigned(self.registration_delay)),
             (15, self.block_on_failure.map(Into::into)),
@@ -531,6 +543,7 @@ const SERVER: Definition<'static> = Definition::new(
         Resource::read_write(7, ValueType::String).mandatory(),
         Resource::execute(8).mandatory(),
         Resource::execute(9),
+        Resource::read(11, ValueType::Unsigned),
         Resource::bootstrap(13, ValueType::Unsigned),
         Resource::bootstrap(14, ValueType::Unsigned),
         Resource::bootstrap(15, ValueType::Boolean),
@@ -587,6 +600,7 @@ impl Object for Server {
                 3 => account.default_max_period.is_some(),
                 5 => account.disable_timeout.is_some(),
                 9 => self.can_bootstrap,
+                11 => account.tls_alert.is_some(),
                 13 => account.registration_order.is_some(),
                 14 => account.registration_delay.is_some(),
                 15 => account.block_on_failure.is_some(),
@@ -668,6 +682,12 @@ impl Object for Server {
     fn configure(&mut self, changes: BTreeMap<u16, Change>) {
         if let Some(accounts) = self.configured(&changes) {
             self.accounts = accounts;
+        }
+    }
+
+    fn alert_received(&mut self, instance: u16, alert: u8) {
+        if let Some(account) = self.accounts.get_mut(&instance) {
+            account.tls_alert = Some(alert);
         }
     }
 }

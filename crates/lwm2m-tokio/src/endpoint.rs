@@ -25,7 +25,7 @@ use tokio::{
 };
 
 use crate::{
-    ClientError, Closed, Connection, Connector,
+    Alert, ClientError, Closed, Connection, Connector,
     client::{Incoming, Link},
     runtime::{COMMAND_CAPACITY, Clock, EVENT_CAPACITY, MAX_DATAGRAM, OsRandom, ask, tell},
 };
@@ -545,6 +545,9 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                 let has_moved = line.link.has_moved(&error);
                 let was_connecting = matches!(line.link, Link::Connecting(_));
                 self.links.remove(&peer);
+                if let Some(Alert(alert)) = Alert::of(&error) {
+                    (self.endpoint).alert_received(peer, alert, &mut self.objects, now);
+                }
                 let _ = self.events.send(EndpointEvent::Disconnected {
                     short_server_id: peer.short_server_id(),
                     error: Arc::new(error),

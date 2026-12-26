@@ -46,6 +46,7 @@ pub const TARGET: Target = Target {
     reaches: &[
         "registered",
         "refused or failed",
+        "ended with an alert",
         "gave up on a server",
         "began again after a day",
         "disabled",
@@ -88,6 +89,14 @@ enum Answers {
     Refuse(ResponseType),
     Nothing,
     HangUp,
+}
+
+/// Mostly one that says that the credentials are wrong.
+fn alert(rng: &mut Rng) -> u8 {
+    match rng.percent(70) {
+        true => rng.pick(&[48, 49, 115]),
+        false => rng.below(256) as u8,
+    }
 }
 
 /// All clients of an endpoint draw from the same source.
@@ -574,6 +583,9 @@ impl Sim {
                 let End { endpoint, objects } = &mut self.device;
                 if rng.percent(50) {
                     self.connected.remove(&peer);
+                    if rng.percent(50) {
+                        endpoint.alert_received(peer, alert(rng), objects, self.now);
+                    }
                     endpoint.disconnected(peer, objects, self.now);
                 } else {
                     endpoint.connected(peer, objects, self.now);
@@ -892,6 +904,10 @@ impl Sim {
             Answers::HangUp => {
                 self.connected.remove(&peer);
                 let End { endpoint, objects } = &mut self.device;
+                if case.rng.percent(50) {
+                    case.count("ended with an alert");
+                    endpoint.alert_received(peer, alert(&mut case.rng), objects, self.now);
+                }
                 return endpoint.disconnected(peer, objects, self.now);
             }
             Answers::Accept => match method {
@@ -1141,6 +1157,10 @@ impl Sim {
                 self.connected.insert(peer);
                 endpoint.connected(peer, objects, self.now);
             } else {
+                // It may be forged.
+                if case.rng.percent(50) {
+                    endpoint.alert_received(peer, alert(&mut case.rng), objects, self.now);
+                }
                 endpoint.disconnected(peer, objects, self.now);
             }
         }

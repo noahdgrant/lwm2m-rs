@@ -4,15 +4,20 @@ use tokio::time::{Instant, sleep_until};
 
 use super::{
     DtlsError, MAX_IDENTITY, PreSharedKey,
+    record::plain_fatal_alert,
     session::{Keys, MAX_DATAGRAM, Output, Session, configure, io_error},
 };
-use crate::{Connection, Connector, UdpConnection, UdpConnector, udp::copy};
+use crate::{Alert, Connection, Connector, UdpConnection, UdpConnector, udp::copy};
+
+/// The alert that says that the session is over (RFC 5246, section 7.2.1).
+const CLOSE_NOTIFY: Alert = Alert(0);
 
 /// Connects a client to its server over DTLS 1.2, with a pre-shared key.
 ///
 /// Each connection starts with a full handshake, which has 60 seconds. A server that does not
 /// know the identity, or has another key for it, may answer nothing at all, as
-/// [`DtlsServer`](crate::DtlsServer) does: then it ends after that time.
+/// [`DtlsServer`](crate::DtlsServer) does: then it ends after that time. One that refuses with an
+/// alert does not end it sooner, as anyone can forge that. The error then has the [`Alert`].
 ///
 /// The cipher suites are TLS_PSK_WITH_AES_128_CCM_8, which every server has to support, and
 /// TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. The server has to support the Extended Master
@@ -78,10 +83,17 @@ impl Connector for DtlsConnector {
             received: VecDeque::new(),
             connected: false,
             closed: false,
+            alert: None,
             buffer: vec![0; MAX_DATAGRAM],
         };
         while !connection.connected {
-            connection.step().await?;
+            let step = connection.step().await;
+            step.map_err(|error| match connection.alert {
+                Some(alert) if error.kind() == io::ErrorKind::TimedOut => {
+                    io::Error::new(error.kind(), alert)
+                }
+                _ => error,
+            })?;
         }
         connection.flush().await;
         Ok(connection)
@@ -96,6 +108,8 @@ pub struct DtlsConnection {
     received: VecDeque<Vec<u8>>,
     connected: bool,
     closed: bool,
+    /// The last that came during the handshake and was not encrypted, so that it may be forged.
+    alert: Option<Alert>,
     buffer: Vec<u8>,
 }
 
@@ -114,12 +128,17 @@ impl DtlsConnection {
         if self.closed {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
-                "the server ended the DTLS session",
+                CLOSE_NOTIFY,
             ));
         }
         let output = tokio::select! {
             length = self.udp.receive(&mut self.buffer) => {
                 let datagram = self.buffer.get(..length?).unwrap_or_default();
+                // The library would end the handshake.
+                if !self.connected && let Some(alert) = plain_fatal_alert(datagram) {
+                    self.alert = Some(Alert(alert));
+                    return Ok(());
+                }
                 self.session.receive(datagram, Instant::now().into_std())
             }
             () = sleep_until(self.session.timeout.into()) => {

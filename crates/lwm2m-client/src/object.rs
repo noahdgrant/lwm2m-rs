@@ -290,6 +290,14 @@ pub trait Object {
 
     /// Does what a bootstrap server wants, which [`accepts`](Self::accepts) has just said yes to.
     fn configure(&mut self, _changes: BTreeMap<u16, Change>) {}
+
+    /// Takes note that the server of this instance has sent a DTLS alert, by the number of its
+    /// description. Only the Server object (1) is told, for its TLS-DTLS Alert Code (11). One that
+    /// does not have that resource needs nothing here.
+    ///
+    /// Anyone on the network can forge one, as often as they like. So do not store it in flash each
+    /// time.
+    fn alert_received(&mut self, _instance: u16, _alert: u8) {}
 }
 
 /// What an object answers to [`Object::can_write`]. It can be made from a `Result`.
@@ -758,6 +766,9 @@ macro_rules! object_behind {
             }
             fn configure(&mut self, changes: BTreeMap<u16, Change>) {
                 (**self).configure(changes);
+            }
+            fn alert_received(&mut self, instance: u16, alert: u8) {
+                (**self).alert_received(instance, alert);
             }
         }
     };

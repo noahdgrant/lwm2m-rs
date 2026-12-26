@@ -814,7 +814,7 @@ fn several_instances_are_written_at_once_and_each_is_replaced() {
     ] {
         let mut nodes = [server(0, 101), server(1, 102)].concat();
         // Not one that this device has, and one with a value it does not hold.
-        nodes.push(Node::new(Path::Resource(1, 1, 11), Value::Unsigned(3)));
+        nodes.push(Node::new(Path::Resource(1, 1, 12), Value::Unsigned(3)));
         for (resource, value) in [
             (13, Value::Unsigned(u64::MAX)),
             (14, Value::Unsigned(1)),
