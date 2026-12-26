@@ -221,10 +221,10 @@ impl<O: Objects, R: Random> Machine for State<O, R> {
                 failure,
             } => {
                 self.dtls_failure = Some(failure);
-                // Without a session the server cannot reach a client that is registered. One that
-                // is registering and could not connect goes on: its retransmissions try again,
-                // until they end.
-                if was_connected || self.client.is_registered() {
+                // A client that could not connect is not registered: that needs a session, and
+                // each new one has it register again. Its retransmissions try again, until they
+                // end.
+                if was_connected {
                     self.client.disconnected(now());
                 }
             }
@@ -423,18 +423,8 @@ impl<O: Objects, R: Random> Client<O, R> {
         if !link.is_plain() {
             // They say whether what comes next needs a new session.
             state.collect();
-            let is_unanswered = mem::take(&mut state.ending.unanswered);
             if mem::take(&mut state.ending.now) {
                 link.renew(buffer);
-            } else if is_unanswered
-                && link.is_up
-                && link.is_connected()
-                && state.client.is_registered()
-            {
-                // Nothing else would tell for up to a lifetime that the server has lost the session,
-                // and until then it does not reach the client.
-                link.close(buffer);
-                state.client.disconnected(now());
             }
         }
         state.transmit(link, buffer);

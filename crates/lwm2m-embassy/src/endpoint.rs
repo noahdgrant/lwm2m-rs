@@ -169,9 +169,6 @@ struct State<O, R> {
     finished: Option<Event>,
     /// Whether there is a handshake.
     is_connecting: bool,
-    /// The Short Server IDs of those that did not answer a Send.
-    #[cfg(feature = "dtls")]
-    unanswered: Vec<u16>,
     /// Of those that the device has now, by their Short Server ID.
     #[cfg(feature = "dtls")]
     dtls_failures: Vec<(Option<u16>, DtlsFailure)>,
@@ -247,16 +244,6 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
                     self.finished = Some(event);
                     continue;
                 }
-            }
-            #[cfg(feature = "dtls")]
-            if let Event::Server {
-                short_server_id,
-                event: lwm2m_client::Event::SendFailed(lwm2m_client::Failure::TimedOut),
-                ..
-            } = &event
-                && !self.unanswered.contains(short_server_id)
-            {
-                self.unanswered.push(*short_server_id);
             }
             self.waiting.push(event);
         }
@@ -354,7 +341,7 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
                 }
                 Transmit::Connect(peer) => {
                     if !lines.iter().any(|line| line.peer == Some(peer)) {
-                        self.connect(peer, stack, lines, address);
+                        self.connect(peer, stack, lines, address, buffer);
                     }
                 }
                 Transmit::Datagram(peer, datagram) => {
@@ -442,30 +429,6 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
             }
         }
         false
-    }
-
-    /// Ends the sessions with servers that did not answer a Send, and registers again in new ones.
-    /// Nothing else would tell for up to a lifetime that such a server has lost its session, and until
-    /// then it does not reach the device.
-    #[cfg(feature = "dtls")]
-    fn renew_unanswered(&mut self, lines: &mut [Line<'_>], buffer: &mut [u8]) {
-        for id in core::mem::take(&mut self.unanswered) {
-            let of_server = |line: &&mut Line<'_>| {
-                (line.peer).is_some_and(|peer| peer.short_server_id() == Some(id))
-                    && !line.link.is_plain()
-                    && line.link.is_connected()
-            };
-            let Some(line) = lines.iter_mut().find(of_server) else {
-                continue;
-            };
-            let Some(peer) = line.peer else { continue };
-            if line.link.is_up && self.is_settled(peer) {
-                line.link.close(buffer);
-                line.give_up();
-                (self.endpoint).disconnected(peer, &mut self.objects, now());
-            }
-        }
-        self.collect();
     }
 
     /// Does what is due in the sessions.
@@ -603,8 +566,6 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
                 is_configuring: false,
                 finished: None,
                 is_connecting: false,
-                #[cfg(feature = "dtls")]
-                unanswered: Vec::new(),
                 #[cfg(feature = "dtls")]
                 dtls_failures: Vec::new(),
             }),
@@ -760,8 +721,6 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
         }
         loop {
             state.collect();
-            #[cfg(feature = "dtls")]
-            state.renew_unanswered(lines, buffer);
             state.transmit(stack, lines, address, buffer);
             // No server gets to the objects while they are being stored.
             if !may_receive || state.finished.is_some() || !state.receive(lines, buffer) {

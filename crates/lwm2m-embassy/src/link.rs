@@ -97,6 +97,8 @@ struct Secure {
     session: Option<Box<Session>>,
     /// Whether the last session has ended, or could not be made, and nobody has asked yet.
     has_failed: bool,
+    /// Whether a handshake from this port has come to nothing.
+    needs_port: bool,
 }
 
 pub(crate) struct Link<'a> {
@@ -133,6 +135,7 @@ fn step(
         let was_connected = session.is_connected;
         secure.session = None;
         secure.has_failed = true;
+        secure.needs_port |= !was_connected;
         machine.arrived(Arrived::Failed {
             was_connected,
             failure,
@@ -168,9 +171,7 @@ impl<'a> Link<'a> {
 
     /// Goes to this server from now on, from a new port.
     pub fn open(&mut self, server: Remote) {
-        self.socket.close();
-        let bound = self.socket.bind(0);
-        debug_assert!(bound.is_ok(), "a closed socket can be bound to a free port");
+        self.bind();
         self.server = server.endpoint;
         #[cfg(feature = "dtls")]
         {
@@ -178,8 +179,16 @@ impl<'a> Link<'a> {
                 config: configure(key),
                 session: None,
                 has_failed: false,
+                needs_port: false,
             });
         }
+    }
+
+    /// Has a new port, and nothing that came to the one before.
+    fn bind(&mut self) {
+        self.socket.close();
+        let bound = self.socket.bind(0);
+        debug_assert!(bound.is_ok(), "a closed socket can be bound to a free port");
     }
 
     /// Where to send to, while there is a network.
@@ -266,7 +275,8 @@ impl<'a> Link<'a> {
 /// What only DTLS has.
 #[cfg(feature = "dtls")]
 impl Link<'_> {
-    /// Begins a handshake, if there is a network and no session.
+    /// Begins a handshake, if there is a network and no session. After one that came to nothing it is
+    /// from a new port, so that late datagrams of the earlier handshake do not reach the new one.
     pub fn connect(&mut self, buffer: &mut [u8], machine: &mut impl Machine) {
         let to = self.to();
         if let Some(secure) = &mut self.secure
@@ -276,6 +286,9 @@ impl Link<'_> {
             let config = secure.config.clone();
             let session = Session::new(config, |seed| machine.random(seed), now());
             secure.session = Some(session);
+            if core::mem::take(&mut secure.needs_port) {
+                self.bind();
+            }
             self.handle_timeout(buffer, machine);
         }
     }
@@ -314,9 +327,11 @@ impl Link<'_> {
     /// the server knows it by the address. So does a handshake, which had no time meanwhile.
     pub fn network_is_back(&mut self, is_same_address: bool) {
         let goes_on = is_same_address && self.is_connected();
+        let is_connecting = self.is_connecting();
         if let Some(secure) = &mut self.secure
             && !goes_on
         {
+            secure.needs_port |= is_connecting;
             secure.session = None;
         }
     }
@@ -385,8 +400,6 @@ pub(crate) struct Ending {
     pub now: bool,
     /// It has to end once all is sent.
     pub then: bool,
-    /// A Send got no answer. The client does nothing about that by itself.
-    pub unanswered: bool,
 }
 
 impl Ending {
@@ -398,7 +411,6 @@ impl Ending {
             Event::RegisterFailed { failure, .. } | Event::RegistrationLost(failure) => {
                 self.now |= matches!(failure, TimedOut | Expired);
             }
-            Event::SendFailed(TimedOut) => self.unanswered = true,
             Event::Disabled { .. } | Event::Deregistered | Event::DeregisterFailed(_) => {
                 self.then = true;
             }

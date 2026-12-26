@@ -218,22 +218,55 @@ fn a_session_that_the_server_has_lost_is_noticed_and_there_is_another() {
     assert_works(&mut world, &front);
 }
 
-/// Without that the server could not reach it until the next Update, which may be a day away.
+/// The server may just not have got it. A new session would cost a handshake and a Register, and the
+/// server would have to observe again.
 #[test]
-fn a_send_that_gets_no_answer_finds_out_that_the_session_is_lost() {
+fn a_send_that_gets_no_answer_does_not_end_a_session_that_works() {
+    let (mut world, front) = registered();
+    let before = world.registration().unwrap().id;
+    front.to_server.set(|_| Fate::Lost);
+    send(&world);
+    assert_eq!(world.until_event(94), Event::SendFailed(Failure::TimedOut));
+    front.to_server.set(|_| Fate::Arrives);
+    world.pass(100);
+    let is_update = |event: &Event| *event == Event::Updated;
+    assert!(world.events().iter().all(is_update));
+    assert_eq!(world.registration().unwrap().id, before);
+    assert_eq!(front.connected.borrow().len(), 1);
+    assert_works(&mut world, &front);
+}
+
+/// A Send does not tell why it got no answer, but the Update after it does.
+#[test]
+fn an_update_after_a_send_finds_out_that_the_session_is_lost() {
     let (mut world, front) = registered();
     let before = world.registration().unwrap().id;
     front.order.signal(Order::Forget);
     world.settle();
     send(&world);
     assert_eq!(world.until_event(94), Event::SendFailed(Failure::TimedOut));
-    let lost = Event::RegistrationLost(Failure::Disconnected);
-    assert_eq!(world.until_event(1), lost);
+    let lost = Event::RegistrationLost(Failure::TimedOut);
+    assert_eq!(world.until_event(u64::from(LIFETIME) + 100), lost);
     assert_eq!(world.until_event(5), Event::Registered);
     assert_ne!(world.registration().unwrap().id, before);
     assert_eq!(front.connected.borrow().len(), 2);
     send(&world);
     assert_eq!(world.until_event(5), Event::Sent);
+}
+
+#[test]
+fn a_handshake_after_one_that_failed_has_a_new_port() {
+    let (mut world, front) = with_key(KEY);
+    front.to_device.set(|_| Fate::Lost);
+    world.client.register();
+    world.pass(1);
+    front.order.signal(Order::Forge(ALERT.into()));
+    world.settle();
+    front.to_device.set(|_| Fate::Arrives);
+    assert_eq!(world.until_event(30), Event::Registered);
+    let peers = front.to_server.peers.borrow().clone();
+    assert_eq!(peers.len(), 2);
+    assert_eq!(*front.connected.borrow(), peers[1..]);
 }
 
 /// What the client had to say to nobody does not end the session of a later run.
@@ -590,14 +623,12 @@ fn a_bootstrap_server_gets_its_last_answer_after_a_handshake_that_failed() {
     world.pass(1);
     front.order.signal(Order::Forge(ALERT.into()));
     world.settle();
-    // Otherwise it can send again what it said to the first handshake, and hold up the second.
-    front.order.signal(Order::Forget);
-    world.settle();
     front.to_device.set(|_| Fate::Arrives);
     world.until(100, |_| outcome.borrow().is_some());
     let (ended, failure, _) = outcome.take().unwrap();
     assert!(ended.is_ok(), "{ended:?}");
     assert_eq!(failure, None);
+    assert_eq!(front.to_server.peers.borrow().len(), 2, "the same port");
     world.settle();
     assert!(has_finished(&events), "{:?}", events.borrow());
 }
@@ -633,10 +664,10 @@ struct Several {
 impl Several {
     /// A device from the factory, and three servers.
     fn new() -> Self {
-        Self::with(Register::new("device", LIFETIME))
+        Self::with(Register::new("device", LIFETIME), default_endpoint_config())
     }
 
-    fn with(parameters: Register) -> Self {
+    fn with(parameters: Register, config: lwm2m_client::endpoint::Config) -> Self {
         let mut world = quiet_world();
         let provisioning = provision(&mut world);
         world.server = Rc::new(RefCell::new(test_server()));
@@ -645,7 +676,6 @@ impl Several {
         let second_server = Rc::new(RefCell::new(test_server()));
         let server = Rc::clone(&second_server);
         let second = Front::start(&mut world, SECOND_PORT, IDENTITY, SECOND_KEY, server);
-        let config = default_endpoint_config();
         let endpoint = Endpoint::new(parameters, objects(), config, count as Random);
         let endpoint: TestEndpoint = Rc::new(endpoint.unwrap());
 
@@ -750,7 +780,7 @@ fn an_endpoint_goes_on_with_the_others_when_one_session_ends() {
 }
 
 #[test]
-fn an_endpoint_finds_out_with_a_send_too_that_a_session_is_lost() {
+fn an_endpoint_finds_out_with_the_update_after_a_send_that_a_session_is_lost() {
     let mut it = Several::new();
     it.until_registered(5);
     it.world.pass(10);
@@ -768,7 +798,8 @@ fn an_endpoint_finds_out_with_a_send_too_that_a_session_is_lost() {
     let sent = (it.endpoint).send_values(2, &values, DataFormat::SenmlCbor);
     sent.unwrap();
     let second = &it.second;
-    (it.world).until(100, |_| second.connected.borrow().len() == 2);
+    let time = u64::from(LIFETIME) + 200;
+    (it.world).until(time, |_| second.connected.borrow().len() == 2);
     it.until_registered(5);
     it.world.settle();
     let events = it.events.take();
@@ -777,13 +808,13 @@ fn an_endpoint_finds_out_with_a_send_too_that_a_session_is_lost() {
             short_server_id: 2,
             event,
             ..
-        } => event,
-        other => panic!("{other:?}"),
+        } => Some(event),
+        _ => None,
     };
-    let events = Vec::from_iter(events.into_iter().map(of_second));
+    let events = Vec::from_iter(events.into_iter().filter_map(of_second));
     let expected = [
         Event::SendFailed(Failure::TimedOut),
-        Event::RegistrationLost(Failure::Disconnected),
+        Event::RegistrationLost(Failure::TimedOut),
         Event::Registered,
     ];
     assert_eq!(events, expected);
@@ -795,7 +826,7 @@ fn an_endpoint_finds_out_with_a_send_too_that_a_session_is_lost() {
 fn an_endpoint_does_not_sleep_in_a_handshake() {
     let mut parameters = Register::new("device", LIFETIME);
     parameters.queue_mode = true;
-    let mut it = Several::with(parameters);
+    let mut it = Several::with(parameters, default_endpoint_config());
     it.second.to_device.set(|_| Fate::Lost);
     it.world.pass(20);
     it.second.order.signal(Order::Forge(ALERT.into()));
@@ -824,6 +855,22 @@ fn an_endpoint_does_not_sleep_in_a_handshake() {
     // The first server lets it sleep before the second handshake is given up.
     it.world.until(100, |_| slept.get());
     assert_eq!(failure(), Some(DtlsFailure::TimedOut));
+}
+
+/// There is nothing to send over it, so only the session itself says that it is there.
+#[test]
+fn an_endpoint_that_listens_keeps_a_session_with_the_bootstrap_server() {
+    let mut config = default_endpoint_config();
+    config.listen = true;
+    let mut it = Several::with(Register::new("device", LIFETIME), config);
+    it.until_registered(5);
+    it.world.pass(60);
+    assert_eq!(it.provisioning.connected.borrow().len(), 1);
+    assert!(it.provisioning.closed.borrow().is_empty());
+
+    it.provisioning.order.signal(Order::Close);
+    let provisioning = &it.provisioning;
+    (it.world).until(100, |_| provisioning.connected.borrow().len() == 2);
 }
 
 #[test]

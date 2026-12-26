@@ -85,6 +85,8 @@ pub struct Way {
     pub count: Cell<usize>,
     fate: RefCell<Option<Fates>>,
     held: RefCell<Option<(IpEndpoint, Vec<u8>)>>,
+    /// The devices, or the ports of one, in the order in which they came.
+    pub peers: RefCell<Vec<IpEndpoint>>,
 }
 
 impl Way {
@@ -98,6 +100,10 @@ impl Way {
     fn pass(&self, peer: IpEndpoint, datagram: &[u8]) -> Vec<(IpEndpoint, Vec<u8>)> {
         let is_record = matches!(datagram, [20..=23, 254, 253 | 255, ..]);
         assert!(is_record, "in the clear: {datagram:?}");
+        let mut peers = self.peers.borrow_mut();
+        if !peers.contains(&peer) {
+            peers.push(peer);
+        }
         let index = self.count.replace(self.count.get() + 1);
         let fate = self.fate.borrow();
         let fate = fate.as_ref().map_or(Fate::Arrives, |fate| fate(index));
