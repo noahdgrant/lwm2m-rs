@@ -173,7 +173,8 @@ pub enum SendError {
     Full,
     /// Its message ID was used less than [`Params::exchange_lifetime`] ago, and may not be used
     /// again for the same peer until then (RFC 7252, section 4.4). It can be sent at
-    /// [`Exchanges::poll_timeout`]. See [`Exchanges::send`] for how many messages that allows.
+    /// [`Exchanges::poll_timeout`]. See [`Exchanges::send`] for how many messages that allows, and
+    /// [`Exchanges::respond`] for the responses that are refused earlier.
     TooFast,
     /// Another large request to the same URI, whatever its method, is being sent in blocks, which
     /// the peer may not tell from this one. Or both are FETCH requests, and the peer keeps only one
@@ -235,6 +236,9 @@ struct Reuse {
 
 impl Reuse {
     const PARTS: usize = 8;
+    /// How many parts after the current one are kept back from responses to requests that are not
+    /// confirmable. The peer decides how many of those there are.
+    const KEPT: usize = 2;
 
     fn part(id: u16) -> usize {
         usize::from(id >> 13)
@@ -263,6 +267,17 @@ impl Reuse {
         let allowed = part == self.current || free_at <= self.clock;
         self.wait = (!allowed).then_some(free_at);
         allowed
+    }
+
+    /// Whether there are enough left for a message to have this ID that others go before.
+    fn has_spare(&self, id: u16) -> bool {
+        let part = Self::part(id);
+        let is_free = |part: usize| {
+            let free_at = self.free_at.get(part % Self::PARTS);
+            free_at.is_some_and(|free_at| *free_at <= self.clock)
+        };
+        (part == self.current || is_free(part))
+            && (1..=Self::KEPT).all(|ahead| is_free(part + ahead))
     }
 }
 
@@ -416,6 +431,12 @@ impl Exchanges {
     /// Answers a request, with its token. Returns the message ID when the response goes in a
     /// message of its own, whose events carry it, and `None` when it goes in the request's
     /// acknowledgement, which has none.
+    ///
+    /// The response to a request that is not confirmable takes a message ID of ours, and the peer
+    /// decides how many of those there are. So that it cannot use up the IDs, the last 16,384 are kept
+    /// for other messages, and such a response is refused with [`SendError::TooFast`] before that. This
+    /// leaves some 165 a second, and 66 for the others whatever the peer does.
+    /// [`poll_timeout`](Self::poll_timeout) does not say when the next can be sent.
     pub fn respond(
         &mut self,
         request: &Packet,
@@ -445,6 +466,9 @@ impl Exchanges {
                 } else {
                     MessageType::NonConfirmable
                 });
+                if !confirmable && !self.reuse.has_spare(self.free_id()) {
+                    return Err(SendError::TooFast);
+                }
                 Some(self.send(response)?)
             }
         };
@@ -1340,6 +1364,75 @@ mod tests {
             }
             assert_eq!(refused > 0, interval < SLOWLY);
         }
+    }
+
+    /// Answers a request that is not confirmable. Gives the ID of the answer.
+    fn answer(exchanges: &mut Exchanges, count: u16, now: Duration) -> Result<u16, SendError> {
+        let mut asked = message(
+            MessageType::NonConfirmable,
+            MessageClass::Request(RequestType::Get),
+            b"r",
+        );
+        asked.header.message_id = count;
+        exchanges.receive(&bytes(&asked), now);
+        assert_eq!(events(exchanges), [Event::Request(asked.clone())]);
+        let content = response(MessageType::Acknowledgement, 0, b"");
+        let id = exchanges.respond(&asked, content)?.unwrap();
+        assert_eq!(sent(exchanges, now).len(), 1);
+        Ok(id)
+    }
+
+    #[test]
+    fn answers_do_not_use_up_the_ids_of_other_messages() {
+        for first in [0, 1, 0x1234, 0x1FFF, 0xFFFF] {
+            let mut exchanges = Exchanges::new(Params::default(), first << 16);
+            let mut count = 0u16;
+            while answer(&mut exchanges, count, START).is_ok() {
+                count += 1;
+            }
+            assert!(count >= 5 << 13, "{count}");
+            // Nothing waits for a time at which there may be more.
+            assert_eq!(exchanges.poll_timeout(), None);
+            // One to a confirmable request is not among them.
+            let asked = request(b"later");
+            exchanges.receive(&bytes(&asked), START);
+            assert_eq!(events(&mut exchanges), [Event::Request(asked.clone())]);
+            exchanges.acknowledge(&asked);
+            let content = response(MessageType::Acknowledgement, 0, b"");
+            assert!(matches!(exchanges.respond(&asked, content), Ok(Some(_))));
+            sent(&mut exchanges, START);
+            for _ in 1..2 << 13 {
+                notify(&mut exchanges, START).unwrap();
+            }
+            let refused = answer(&mut exchanges, count + 1, START);
+            assert_eq!(refused, Err(SendError::TooFast));
+        }
+    }
+
+    #[test]
+    fn a_peer_that_never_stops_asking_leaves_ids_for_other_messages() {
+        let lifetime = Params::default().exchange_lifetime();
+        let mut exchanges = exchanges();
+        let mut last = vec![None; 1 << 16];
+        let (mut answered, mut asked) = (0, 0u16);
+        let end = START + 8 * lifetime;
+        let mut now = START;
+        while now < end {
+            // 60 a second of our own, and 600 requests.
+            now += Duration::from_micros(1_000_000 / 60);
+            let mut ids = vec![notify(&mut exchanges, now).unwrap()];
+            for _ in 0..10 {
+                asked = asked.wrapping_add(1);
+                ids.extend(answer(&mut exchanges, asked, now));
+            }
+            answered += ids.len() - 1;
+            for id in ids {
+                let before = last[usize::from(id)].replace(now);
+                assert!(before.is_none_or(|before| now - before >= lifetime));
+            }
+        }
+        // It does not go without answers either.
+        assert!(answered > 8 * 24_000, "{answered}");
     }
 
     #[test]

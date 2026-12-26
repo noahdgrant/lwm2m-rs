@@ -660,6 +660,23 @@ fn a_server_that_does_not_block_holds_up_the_next_for_one_sequence() {
 }
 
 #[test]
+fn a_register_that_was_not_sent_is_no_failure_of_the_server() {
+    let mut world = World::new()
+        .server(1, Nothing, |server| {
+            ordered(1)(server);
+            server.retry_count = Some(1);
+        })
+        .start();
+    world.run(0);
+    let server = &mut world.endpoint.servers[0];
+    let now = Duration::from_secs(1);
+    server.failed(&Failure::NotSent(SendError::TooFast), false, now);
+    assert!(server.stage == Stage::Trying && server.failures == 0);
+    server.failed(&Failure::TimedOut, false, now);
+    assert!(server.stage == Stage::Settled && server.failures == 1);
+}
+
+#[test]
 fn a_server_that_blocks_holds_up_those_after_it_until_it_is_registered() {
     let mut world = World::new()
         .server(1, BUSY, |server| {

@@ -616,3 +616,60 @@ fn values_and_an_update_that_come_too_fast_leave_the_registration() {
     peer.client.update(peer.now);
     peer.only();
 }
+
+#[test]
+fn a_register_that_comes_too_fast_is_no_failed_attempt() {
+    let mut config = Config::default();
+    // There is only one.
+    config.retry.count = 1;
+    config.retry.sequence_count = 1;
+    let mut peer = Peer::with(Register::new("dev", 0), config);
+    let too_fast = Err(SendValuesError::NotSent(SendError::TooFast));
+    while peer.send(&[celsius(1.0)], SenmlCbor) != too_fast {
+        let request = peer.only();
+        peer.answer(&request, ResponseType::Changed);
+        peer.events();
+    }
+    peer.client.register(peer.now);
+    assert_eq!(peer.sent(), []);
+    let events = peer.events();
+    let [
+        Event::RegisterFailed {
+            failure: Failure::NotSent(SendError::TooFast),
+            retry_at: Some(at),
+            ..
+        },
+    ] = events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert!(at >= START + Duration::from_secs(247) && at <= START + Duration::from_secs(249));
+    assert_eq!(peer.client.poll_timeout(), Some(at));
+    peer.now = at;
+    (peer.client).handle_timeout(&mut peer.objects, at);
+    peer.register();
+}
+
+/// Requests that are not confirmable, as whoever forges the address of the server can send them.
+#[test]
+fn a_flood_of_requests_leaves_ids_for_the_client() {
+    let mut peer = Peer::new();
+    let mut answers = 0;
+    for id in 0..=u16::MAX {
+        let mut request = Packet::new();
+        request.header.set_type(MessageType::NonConfirmable);
+        request.header.code = MessageClass::Request(RequestType::Get);
+        request.header.message_id = id;
+        request.add_option(CoapOption::UriPath, b"3".to_vec());
+        peer.receive(&request);
+        answers += peer.sent().len();
+        peer.events();
+    }
+    assert!((5 << 13..=6 << 13).contains(&answers), "{answers}");
+    peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
+    let request = peer.only();
+    peer.answer(&request, ResponseType::Changed);
+    assert_eq!(peer.events(), [Event::Sent]);
+    peer.client.register(peer.now);
+    peer.register();
+}
