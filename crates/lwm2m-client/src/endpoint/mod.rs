@@ -101,9 +101,9 @@
 //! - The endpoint does not know how much of the time was over before a restart, nor whether the device
 //!   was ever bootstrapped. When it has an account with a timeout, the whole time begins once a server
 //!   has accepted a Register. So the account goes also then, unless the device restarts again before.
-//!   An application that does so often, or has to keep to the time, stores when the time is over and
-//!   calls [`purge_account`](bootstrap::purge_account) itself, before [`start`](Endpoint::start) if it
-//!   is by then.
+//!   For the time to go on over a restart, as the specification has it, the application stores when it
+//!   is over, and after a restart says how much is left:
+//!   [`keep_account_for`](Endpoint::keep_account_for).
 //! - The account stays while the device has none of another server.
 //!
 //! It takes the accounts from the objects when it starts and after each bootstrap. An application
@@ -1166,6 +1166,24 @@ impl<R: Random + Clone> Endpoint<R> {
         for server in &mut self.servers {
             server.client.update(now);
         }
+        self.process(objects, now);
+    }
+
+    /// Says for how much longer the account of the bootstrap server may be kept, for a device that has
+    /// restarted since the bootstrap. Call it before [`start`](Self::start). With 0 the account goes at
+    /// once.
+    ///
+    /// The time that was left is what [`Event::Finished`](bootstrap::Event::Finished) gave, less the
+    /// time that has passed since, which only the application can know: with a clock that goes on, or by
+    /// what it stores now and then.
+    ///
+    /// It is never longer than the account itself says. When that has no timeout the account stays, and
+    /// this does nothing. The next bootstrap that succeeds has the whole time begin.
+    pub fn keep_account_for(&mut self, left: Duration, objects: &mut dyn Objects, now: Duration) {
+        self.purge = Timed::find(objects).map(|account| {
+            let timeout = Duration::from_secs(account.timeout.into());
+            (account, now.saturating_add(left.min(timeout)))
+        });
         self.process(objects, now);
     }
 

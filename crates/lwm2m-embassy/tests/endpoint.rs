@@ -537,6 +537,19 @@ fn the_account_of_the_bootstrap_server_goes_by_itself_and_that_is_stored() {
 }
 
 #[test]
+fn after_a_restart_the_account_goes_when_the_application_says() {
+    let mut world = world();
+    let endpoint = endpoint(with_accounts(kept_for(100), &[(1, PORT)]));
+    let events = run(&mut world, &endpoint);
+    endpoint.keep_account_for(core::time::Duration::from_secs(30));
+    endpoint.start().unwrap();
+    world.pass(28);
+    assert!(endpoint.is_registered(1));
+    assert!(!events.borrow().iter().any(is_purged));
+    world.until(3, |_| events.borrow().iter().any(is_purged));
+}
+
+#[test]
 fn a_run_after_one_that_was_dropped_stores_that_the_account_is_gone() {
     let mut world = world();
     let endpoint = endpoint(with_accounts(kept_for(10), &[(1, PORT)]));

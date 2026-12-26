@@ -290,6 +290,26 @@ async fn pass(time: Duration) {
 }
 
 #[tokio::test]
+async fn after_a_restart_the_account_goes_when_the_application_says() {
+    let mut server = TestServer::new(true).await;
+    let mut objects = objects(server.address);
+    objects.0.accounts.get_mut(&0).unwrap().account_timeout = Some(100);
+    let uri = format!("coap://{}", server.address);
+    let account = SecurityAccount::server(1, uri, Credentials::None);
+    objects.0.accounts.insert(1, account);
+    objects.1.accounts = ServerObject::new(1, 300).accounts;
+    let (endpoint, driver) = endpoint(objects, Config::default());
+    let mut events = endpoint.events().unwrap();
+    tokio::spawn(driver.run());
+    endpoint.keep_account_for(Duration::ZERO).await.unwrap();
+    endpoint.start().await.unwrap();
+    server.registered().await;
+    let purged = events.recv().await.unwrap();
+    let purged = matches!(purged, EndpointEvent::Endpoint(Event::AccountPurged { .. }));
+    assert!(purged);
+}
+
+#[tokio::test]
 async fn the_account_of_the_bootstrap_server_goes_by_itself_and_that_is_stored() {
     for is_worn_out in [false, true] {
         let mut server = TestServer::new(true).await;

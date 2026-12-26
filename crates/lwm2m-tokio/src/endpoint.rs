@@ -303,6 +303,19 @@ impl<O: Objects> Endpoint<O> {
         tell(&self.commands, Command::Do(Box::new(answer))).await
     }
 
+    /// Says for how much longer the account of the bootstrap server may be kept, for a device that has
+    /// restarted since the bootstrap. Call it before [`start`](Self::start).
+    ///
+    /// The application stores when that time is over, which it gets from
+    /// [`with_store`](EndpointDriver::with_store), as a [`SystemTime`](std::time::SystemTime):
+    /// [`lwm2m_client::endpoint::Endpoint::keep_account_for`].
+    pub async fn keep_account_for(&self, left: Duration) -> Result<(), Closed> {
+        let keep = move |endpoint: &mut Machine, objects: &mut O, now| {
+            endpoint.keep_account_for(left, objects, now);
+        };
+        tell(&self.commands, Command::Do(Box::new(keep))).await
+    }
+
     /// Sends an Update to each server it is registered with, even if nothing changed.
     pub async fn update(&self) -> Result<(), Closed> {
         let update = |endpoint: &mut Machine, objects: &mut O, now| endpoint.update(objects, now);
@@ -399,8 +412,11 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
     ///
     /// When that time is over the endpoint deletes the account by itself, and `store` is called with
     /// that change and `None`. The objects have it already, and applying it to a copy changes nothing
-    /// more. If it is not stored the account is only back after a restart, and is deleted again:
-    /// [`lwm2m_client::endpoint`] says when, and what to do for a device that restarts often.
+    /// more. If it is not stored the account is only back after a restart, and is deleted again.
+    ///
+    /// Store when that time is over as well, and tell the endpoint after a restart how much is left,
+    /// with [`Endpoint::keep_account_for`]. Otherwise the whole time begins again then
+    /// ([`lwm2m_client::endpoint`]).
     ///
     /// The future it returns has to end, and should within 2 seconds: the servers get no answers
     /// meanwhile. It may be dropped half-way with that of [`run`](Self::run), so have it store all
