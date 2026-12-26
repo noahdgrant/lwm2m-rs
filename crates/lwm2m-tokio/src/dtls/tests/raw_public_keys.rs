@@ -15,6 +15,7 @@ const DECRYPT_ERROR: u8 = 51;
 
 /// The types of handshake messages.
 const CERTIFICATE: u8 = 11;
+const SERVER_KEY_EXCHANGE: u8 = 12;
 const CERTIFICATE_VERIFY: u8 = 15;
 
 const HERE: &str = "192.0.2.1:7";
@@ -147,12 +148,7 @@ fn a_public_key_without_its_private_key_is_of_no_use() {
     let mut device = Device::start(HERE, &raw(&DEVICE), now);
     // Whoever has seen a handshake can show the public key, and has to sign with some other key.
     let mut flight = flight(&mut server, &mut device, now);
-    let mut at = 0;
-    while flight[at + 13] != CERTIFICATE_VERIFY {
-        at += 13 + usize::from(u16::from_be_bytes([flight[at + 11], flight[at + 12]]));
-    }
-    let end = at + 13 + usize::from(u16::from_be_bytes([flight[at + 11], flight[at + 12]]));
-    flight[end - 1] ^= 1;
+    damage_signature(&mut flight, CERTIFICATE_VERIFY);
     server.receive(device.address, &flight, now);
     for (_, datagram) in take_sent(&mut server) {
         device.receive(&datagram, now);
@@ -160,6 +156,43 @@ fn a_public_key_without_its_private_key_is_of_no_use() {
     assert!(!device.connected);
     assert_eq!(alert(&device), Some(DECRYPT_ERROR));
     assert_eq!(server.poll_timeout(), None);
+}
+
+/// Changes the end of the message of this type, where its signature is.
+fn damage_signature(flight: &mut [u8], message: u8) {
+    let mut at = 0;
+    loop {
+        let length = u16::from_be_bytes([flight[at + 11], flight[at + 12]]);
+        let end = at + 13 + usize::from(length);
+        if flight[at + 13] == message {
+            flight[end - 1] ^= 1;
+            return;
+        }
+        at = end;
+    }
+}
+
+#[test]
+fn a_server_with_the_public_key_of_another_is_refused() {
+    let now = Instant::now();
+    let mut server = server_of_raw(now);
+    let mut device = Device::start(HERE, &raw(&DEVICE), now);
+    for datagram in device.take_sent() {
+        server.receive(device.address, &datagram, now);
+    }
+    for (_, datagram) in take_sent(&mut server) {
+        device.receive(&datagram, now);
+    }
+    for datagram in device.take_sent() {
+        server.receive(device.address, &datagram, now);
+    }
+    let sent = take_sent(&mut server).into_iter();
+    let mut flight = sent.flat_map(|(_, datagram)| datagram).collect::<Vec<_>>();
+    damage_signature(&mut flight, SERVER_KEY_EXCHANGE);
+    device.receive(&flight, now);
+    assert!(!device.connected);
+    let error = io_error(device.failed.take().unwrap());
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
 }
 
 #[test]

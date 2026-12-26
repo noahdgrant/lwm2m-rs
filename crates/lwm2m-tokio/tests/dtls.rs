@@ -1,7 +1,11 @@
 //! The client and the server over DTLS, on real sockets on this machine.
 #![cfg(feature = "dtls")]
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use lwm2m_client::{
     Event as Said, Failure,
@@ -218,6 +222,37 @@ async fn a_raw_public_key_that_is_not_the_one_expected_is_refused_on_each_side()
     let error = attempt(&DEVICE, &OTHER).await;
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     assert!(server.registrations().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_registration_ends_with_the_name_that_its_raw_public_key_had() {
+    let name = Arc::new(Mutex::new("first"));
+    let table = name.clone();
+    let endpoints =
+        move |key: &[u8]| (key == DEVICE.public()).then(|| table.lock().unwrap().to_string());
+    let credentials = DtlsCredentials::new().with_raw_public_keys(pair(&SERVER), endpoints);
+    let config = DtlsConfig::default();
+    let transport = DtlsServer::bind_with_credentials("127.0.0.1:0", credentials, config).await;
+    let (server, _events, address) = serve(transport.unwrap()).await;
+    let connector = raw_connector(address, &DEVICE, &SERVER);
+    let mut peer = Peer::connect(&connector).await;
+    let first = peer.register_as("first").await;
+    assert_eq!(first.header.get_code(), "2.01");
+
+    // The session that there is goes on with the name that it has.
+    *name.lock().unwrap() = "second";
+    assert_eq!(peer.change(RequestType::Post, &first).await, "2.04");
+    let before = device(&server, "first").await;
+
+    let mut peer = Peer::connect(&connector).await;
+    for method in [RequestType::Post, RequestType::Delete] {
+        assert_eq!(peer.change(method, &first).await, "4.04");
+    }
+    assert_eq!(peer.register_as("first").await.header.get_code(), "4.00");
+    assert_eq!(device(&server, "first").await.address, before.address);
+    let second = peer.register_as("second").await;
+    assert_eq!(second.header.get_code(), "2.01");
+    assert_eq!(peer.change(RequestType::Post, &second).await, "2.04");
 }
 
 #[tokio::test]
@@ -445,20 +480,37 @@ struct Peer {
 impl Peer {
     /// Registers in a session of its own.
     async fn register(server: SocketAddr, identity: &str) -> Self {
-        let connector = connector(server, identity);
-        let mut peer = Self {
+        let mut peer = Self::connect(&connector(server, identity)).await;
+        let created = peer.register_as(identity).await;
+        assert_eq!(created.header.get_code(), "2.01");
+        peer
+    }
+
+    async fn connect(connector: &DtlsConnector) -> Self {
+        Self {
             connection: timeout(SOON, connector.connect()).await.unwrap().unwrap(),
             message_id: 0,
-        };
+        }
+    }
+
+    async fn register_as(&mut self, name: &str) -> Packet {
         let mut register = Packet::new();
         register.header.code = MessageClass::Request(RequestType::Post);
         register.add_option(CoapOption::UriPath, b"rd".to_vec());
-        let parameters = Register::new(identity, 300);
+        let parameters = Register::new(name, 300);
         parameters.write(&mut register).unwrap();
         register.payload = b"</3/0>".to_vec();
-        let created = peer.confirm(register).await;
-        assert_eq!(created.header.get_code(), "2.01");
-        peer
+        self.confirm(register).await
+    }
+
+    /// An Update of the registration that this answer made, or a De-register.
+    async fn change(&mut self, method: RequestType, created: &Packet) -> String {
+        let mut request = Packet::new();
+        request.header.code = MessageClass::Request(method);
+        for part in created.get_option(CoapOption::LocationPath).unwrap() {
+            request.add_option(CoapOption::UriPath, part.clone());
+        }
+        self.confirm(request).await.header.get_code()
     }
 
     async fn receive(&mut self) -> Packet {

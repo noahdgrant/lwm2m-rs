@@ -74,8 +74,9 @@
 //!   What a forged one can cost is in [`lwm2m_client::endpoint`].
 //! - `dimpl` does not say which alerts it gets that end nothing, such as a warning.
 //! - The pre-shared keys and the private keys that this crate holds are wiped from memory when it is
-//!   done with them, and so is a private key that `dimpl` has for a session. Its copy of a
-//!   pre-shared key may not be, and those in the Security object are not.
+//!   done with them, and so is a private key that `dimpl` has for a session, if it is a
+//!   OneAsymmetricKey. Copies of an ECPrivateKey and of a pre-shared key may not be, and those in the
+//!   Security object are not.
 //!
 //! # Limits
 //!

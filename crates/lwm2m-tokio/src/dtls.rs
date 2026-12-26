@@ -103,7 +103,9 @@ impl From<InvalidServer> for DtlsError {
 /// identity has, and no other. A client that sends no name gets that one.
 ///
 /// For a pre-shared key the name is the identity, and for a raw public key it is what the
-/// application [says](DtlsCredentials::with_raw_public_keys).
+/// application [says](DtlsCredentials::with_raw_public_keys). It is what it says in the handshake of
+/// the session: once a key has another name, a client with a new session has to register under that,
+/// and can no longer update or end its registration under the old one.
 ///
 /// It is what [`Server::new`](crate::Server::new) and
 /// [`BootstrapServer::new`](crate::BootstrapServer::new) use for a [`DtlsServer`]. The
@@ -134,7 +136,9 @@ impl Access<DtlsPeer> for EndpointIsIdentity {
     }
 
     fn owns(&mut self, from: &DtlsPeer, registration: &Registration<DtlsPeer>) -> bool {
+        // The name too: the application may have given the identity another one since.
         from.identity() == registration.address.identity()
+            && from.endpoint() == Some(&registration.endpoint)
     }
 }
 

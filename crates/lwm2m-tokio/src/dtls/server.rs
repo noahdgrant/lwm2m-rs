@@ -14,6 +14,13 @@ use crate::{ServerTransport, UdpPeer, UdpServer, udp::copy};
 /// How much clients can make a [`DtlsServer`] keep. Start from the default, and set the fields
 /// that differ.
 ///
+/// **It does not limit how much they can make it compute.** A client that receives what is sent to
+/// its address, and needs no key, can start one handshake after another with small datagrams. In each
+/// a server with raw public keys makes a signature: 0.2 ms were measured on a laptop, against 0.025
+/// ms with pre-shared keys only. So some 5,000 such datagrams a second keep the server busy, which
+/// does all its work in one task. Where that matters, limit the datagrams of an address in front of
+/// it.
+///
 /// The sizes are what the fork of the crate `dimpl` that is used here was measured to take under
 /// the worst attacks that were found, with room to spare. They are no guarantee.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -197,13 +197,37 @@ fn bootstrap_account(server: SocketAddr, credentials: &Credentials) -> [Node; 6]
 
 #[tokio::test]
 async fn a_device_can_change_from_a_pre_shared_key_to_a_raw_public_key() {
-    // Both servers have the same keys, and know the device by the raw public key it is given.
+    let raw = raw_credentials(&DEVICE, &SERVER);
+    a_device_can_change(credentials(BOOTSTRAP, "device"), raw).await;
+}
+
+#[tokio::test]
+async fn a_device_can_change_from_a_raw_public_key_to_a_pre_shared_key() {
+    let raw = raw_credentials(&DEVICE, &SERVER);
+    a_device_can_change(raw, credentials(BOOTSTRAP, "device")).await;
+}
+
+/// Whether a client has proved to have these.
+fn has_proved(peer: &DtlsPeer, credentials: &Credentials) -> bool {
+    match (peer.identity(), credentials) {
+        (DtlsIdentity::PreSharedKey(proved), Credentials::PreSharedKey { identity, .. }) => {
+            proved == identity
+        }
+        (DtlsIdentity::RawPublicKey(proved), Credentials::RawPublicKey { public_key, .. }) => {
+            proved == public_key
+        }
+        _ => false,
+    }
+}
+
+/// A device that has `before` for its bootstrap server gets `given` for that and for its server.
+async fn a_device_can_change(before: Credentials, given: Credentials) {
+    // Both servers have the same keys, and know the device by either of its credentials.
     let (transport, address) = bind_raw(&SERVER, &DEVICE).await;
     let (server, driver) = Server::new(transport, ServerConfig::default());
     let mut registered = server.events().unwrap();
     tokio::spawn(driver.run());
     let (transport, bootstrap_address) = bind_raw(&SERVER, &DEVICE).await;
-    let given = raw_credentials(&DEVICE, &SERVER);
     let keys = given.clone();
     let provider = move |_: &DtlsPeer, _: &BootstrapRequest| {
         let account = Account::new(7, format!("coaps://{address}"), keys.clone());
@@ -217,21 +241,17 @@ async fn a_device_can_change_from_a_pre_shared_key_to_a_raw_public_key() {
     let mut events = bootstrap_server.events();
     tokio::spawn(bootstrap_server.run());
 
-    let mut objects = objects(bootstrap_address, credentials(BOOTSTRAP, "device"));
-    let public_key = DEVICE.public();
+    let mut objects = objects(bootstrap_address, before.clone());
     let mut account = None;
     // The second time it has only what it was given the first time.
-    for identity in [
-        DtlsIdentity::PreSharedKey(b"device"),
-        DtlsIdentity::RawPublicKey(&public_key),
-    ] {
+    for shown in [&before, &given] {
         let done = bootstrap(&mut objects, BootstrapRequest::new("device"));
         let done = done.await.unwrap();
         tokio::spawn(done.answer.send());
         let Event::Started { address, .. } = events.recv().await.unwrap() else {
             panic!("it did not start");
         };
-        assert_eq!(address.identity(), identity);
+        assert!(has_proved(&address, shown), "{address:?}");
         assert!(matches!(events.recv().await, Ok(Event::Finished { .. })));
         assert_eq!(objects.0.accounts[&0].credentials, given);
         account = Some(done.servers[0].clone());
@@ -250,10 +270,7 @@ async fn a_device_can_change_from_a_pre_shared_key_to_a_raw_public_key() {
     let event = timeout(SOON, registered.recv()).await.unwrap().unwrap();
     assert!(matches!(event, ServerEvent::Registered { .. }), "{event:?}");
     let registration = server.by_endpoint("device").await.unwrap().unwrap();
-    assert_eq!(
-        registration.address.identity(),
-        DtlsIdentity::RawPublicKey(&public_key)
-    );
+    assert!(has_proved(&registration.address, &given));
 }
 
 #[tokio::test]

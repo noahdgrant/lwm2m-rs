@@ -20,9 +20,11 @@ const CLOSE_NOTIFY: Alert = Alert(0);
 /// know the identity of a pre-shared key, or has another key for it, may answer nothing at all, as
 /// [`DtlsServer`](crate::DtlsServer) does: then it ends after that time. One that refuses with an
 /// alert, as it does a raw public key that it does not know, does not end it sooner, as anyone can
-/// forge that. The error then has the [`Alert`]. It ends at once when it is the client that refuses
-/// the key of its server, with an error of the kind
-/// [`PermissionDenied`](io::ErrorKind::PermissionDenied).
+/// forge that. The error then has the [`Alert`]. It ends at once when the server has another raw
+/// public key than the client expects, with an error of the kind
+/// [`PermissionDenied`](io::ErrorKind::PermissionDenied), and with
+/// [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) when it shows the right key and does not
+/// prove that it has the private key.
 ///
 /// The cipher suites with a pre-shared key are TLS_PSK_WITH_AES_128_CCM_8, which every server has
 /// to support, and TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. With raw public keys they are

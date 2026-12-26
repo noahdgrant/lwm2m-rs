@@ -65,13 +65,19 @@ impl DtlsCredentials {
     ///
     /// `endpoints` gives the endpoint name of the client with this public key, a
     /// SubjectPublicKeyInfo in DER, and `None` for a key that is not known, which is refused. Look
-    /// for the whole key, and not for a part of it. The name is the only one that the client can
+    /// for the whole key, and not for a part of it. A key has two forms, with a compressed point and
+    /// with an uncompressed one, as LwM2M devices have it (RFC 7925, section 4.4). They are not the
+    /// same bytes, and so two keys here and two [identities](DtlsIdentity). The name is the only one that the client can
     /// register under, unless the application has an [`Access`](lwm2m_server::Access) of its own
     /// (section 5.2.6).
     ///
     /// It is called as `keys` is for pre-shared keys: in the middle of a handshake, before the
     /// client has proved that it has the private key. Public keys are not secret, and whoever shows
     /// one learns from the answer whether the server knows it.
+    ///
+    /// It is only asked in a handshake. When a key is removed, or gets another name, a session that
+    /// was made with it goes on as it was, until it ends by itself or the client does another
+    /// handshake.
     pub fn with_raw_public_keys(
         self,
         own: RawKeyPair,
