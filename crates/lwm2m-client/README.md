@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-It has the Device object ready made, and those about the network of the device and where it is: Connectivity Monitoring, Location and Connectivity Statistics. Your code gives the values.
+It has the Device object ready made, and those about the network of the device and where it is: Connectivity Monitoring, Location and Connectivity Statistics. Your code gives the values. Each client has to have the Server and the Device object, and without one of them it is not built.
 
 With the feature `firmware-update` it has the [Firmware Update object](https://docs.rs/lwm2m-client/latest/lwm2m_client/firmware/index.html). A server pushes a package, which goes to your code piece by piece, or gives the URI of one. Your code stores the package, checks its signature and installs it. Without the feature none of that is in the flash of a device.
 

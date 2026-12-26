@@ -111,6 +111,7 @@ pub async fn application(
         account.mute_send = Some(false);
     }
     let temperature = Temperature { celsius: 0.0 };
+    // Every device has to have the Server and the Device object.
     #[cfg(not(feature = "soak"))]
     let objects = (temperature, server, Device::default(), Light(light));
     #[cfg(feature = "soak")]

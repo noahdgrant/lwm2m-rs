@@ -714,9 +714,9 @@ fn what_is_not_there_or_cannot_be_read_says_so() {
         ("/3311/0/4", "4.05"),
         ("/3311/0/6", "4.05"),
         ("/3311/0/1/0", "4.05"),
-        ("/3311/0/3/0/0", "4.04"),
-        ("/3311/x", "4.04"),
-        ("/well-known", "4.04"),
+        ("/3311/0/3/0/0", "4.05"),
+        ("/3311/x", "4.05"),
+        ("/well-known", "4.05"),
     ] {
         assert_eq!(code(&peer.get(uri)), expected, "{uri}");
     }
@@ -740,7 +740,12 @@ fn no_server_gets_to_the_security_and_oscore_objects() {
             unreachable!("a server gets to the secret");
         }
     }
-    let mut peer = Peer::new((Server::new(1, 300), Secret(0), Secret(21)));
+    let mut peer = Peer::new((
+        Server::new(1, 300),
+        Secret(0),
+        Secret(21),
+        Device::default(),
+    ));
     for object in [0, 21] {
         for below in ["", "/0", "/0/5", "/7/7/7"] {
             let uri = format!("/{object}{below}");
@@ -782,7 +787,7 @@ fn a_value_that_is_not_of_its_type_is_an_error_of_the_client() {
             }
         }
     }
-    let mut peer = Peer::new([Wrong]);
+    let mut peer = Peer::new((Wrong, Server::new(1, 300), Device::default()));
     for uri in ["/9/0/0", "/9/0/1", "/9/0/2", "/9/0/3", "/9"] {
         assert_eq!(code(&peer.get(uri)), "5.00", "{uri}");
     }
@@ -976,6 +981,52 @@ fn a_resource_is_executed_with_its_arguments() {
 }
 
 #[test]
+fn an_execute_of_anything_but_a_resource_is_not_allowed() {
+    let mut peer = Peer::new(objects());
+    for (uri, expected) in [
+        ("/", "4.05"),
+        ("/3311", "4.05"),
+        ("/9", "4.05"),
+        ("/3311/0", "4.05"),
+        ("/3311/1", "4.04"),
+        ("/9/0", "4.04"),
+        ("/3311/0/99", "4.04"),
+        // One that can be written, so that it is not refused for that.
+        ("/3311/0/3/0", "4.05"),
+    ] {
+        assert_eq!(peer.execute(uri, ""), expected, "{uri}");
+    }
+    for uri in ["/3311", "/3311/0"] {
+        assert_eq!(peer.post(uri, TEXT, "1"), "4.05", "{uri}");
+    }
+    assert!(peer.objects.2.calls.is_empty());
+    assert_eq!(peer.events(), []);
+}
+
+#[test]
+fn nothing_is_allowed_at_a_path_that_breaks_the_rules() {
+    let mut peer = Peer::new(objects());
+    for uri in [
+        "/3311/x",
+        "/x",
+        "/3311/-1",
+        "/3311/00",
+        "/3311/65535",
+        "/3311/70000",
+        "/3311/0/3/0/0",
+        "/0/x",
+    ] {
+        assert_eq!(code(&peer.get(uri)), "4.05", "{uri}");
+        assert_eq!(peer.put(uri, TEXT, "1"), "4.05", "{uri}");
+        assert_eq!(peer.post(uri, TEXT, "1"), "4.05", "{uri}");
+        assert_eq!(peer.execute(uri, ""), "4.05", "{uri}");
+        assert_eq!(peer.delete(uri), "4.05", "{uri}");
+        assert_eq!(peer.write_attributes(&format!("{uri}?pmin=1")), "4.05");
+    }
+    assert_eq!(peer.events(), []);
+}
+
+#[test]
 fn an_instance_is_created_and_the_server_told_of_it() {
     let mut peer = Peer::new(objects());
     // The client chooses the ID.
@@ -1032,7 +1083,7 @@ fn a_create_that_is_wrong_creates_nothing() {
             r#"[{"n":"/3311/0/1","vb":true}]"#.into(),
             "4.00",
         ),
-        ("/3311", TEXT, "1".into(), "4.00"),
+        ("/3311", TLV, "1".into(), "4.00"),
         ("/3311", JSON_1_0, "{}".into(), "4.15"),
         ("/3311", JSON, two(r#"{"n":"/3311/8/2","v":101}"#), "4.00"),
         ("/3", JSON, "[]".into(), "4.00"),
@@ -1047,7 +1098,6 @@ fn a_create_that_is_wrong_creates_nothing() {
             "{uri} {payload}"
         );
     }
-    assert_eq!(code(&peer.ask(request(RequestType::Post, "/3311"))), "4.00");
     assert_eq!(peer.objects.2.lights.len(), 2);
     assert_eq!(peer.events(), []);
     assert!(peer.sent().is_none());
@@ -1448,7 +1498,7 @@ fn many_instances_are_created_at_once_or_not_at_all() {
         format!("[{}]", notes.join(","))
     };
     for slow in [false, true] {
-        let mut peer = Peer::new((Server::new(1, 300), Notes::default()));
+        let mut peer = Peer::new((Server::new(1, 300), Notes::default(), Device::default()));
         peer.objects.1.slow = slow;
         assert_eq!(peer.post("/9", JSON, new(&[1, 2, 3, 4])), "5.03");
         assert!(peer.objects.1.notes.is_empty());
@@ -1632,13 +1682,13 @@ impl Object for Odd {
     }
 }
 
-fn odd() -> Peer<(Server, Odd)> {
+fn odd() -> Peer<(Server, Odd, Device)> {
     let odd = Odd {
         read: |_| Ok(7.into()),
         write: |_, _| Ok(()),
         has: false,
     };
-    Peer::new((Server::new(1, 300), odd))
+    Peer::new((Server::new(1, 300), odd, Device::default()))
 }
 
 #[test]
@@ -1730,17 +1780,16 @@ fn a_post_without_a_format_is_an_execute() {
 
 #[test]
 fn an_object_knows_which_server_asks() {
-    let mut objects = (Server::new(1, 300), {
-        let read = |request: &mut Request<Contents>| match request.server() {
-            5 => Ok(1.into()),
-            _ => Err(Error::Unauthorized),
-        };
-        Odd {
-            read,
-            write: |_, _| Ok(()),
-            has: false,
-        }
-    });
+    let read = |request: &mut Request<Contents>| match request.server() {
+        5 => Ok(1.into()),
+        _ => Err(Error::Unauthorized),
+    };
+    let odd = Odd {
+        read,
+        write: |_, _| Ok(()),
+        has: false,
+    };
+    let mut objects = (Server::new(1, 300), odd, Device::default());
     let account = lwm2m_client::objects::ServerInstance::new(2, 1000);
     objects.0.accounts.insert(5, account);
     for (server, expected) in [(0, "4.01"), (5, "2.05")] {
@@ -1861,7 +1910,7 @@ fn the_numbers_of_a_server_object_may_be_unsigned() {
         }
     }
 
-    let mut objects = (Unsigned { lifetime: 600 },);
+    let mut objects = (Unsigned { lifetime: 600 }, Device::default());
     let parameters = Register::new("dev", 300);
     let count = count as fn(&mut [u8]);
     let mut client = Client::new(parameters, &mut objects, Config::default(), count).unwrap();
@@ -2052,6 +2101,7 @@ fn everywhere() -> (
     ConnectivityMonitoring,
     Location,
     ConnectivityStatistics,
+    Device,
 ) {
     let mut network = ConnectivityMonitoring::new(NetworkBearer::NbIot, -97);
     network.available_bearers = vec![NetworkBearer::NbIot, NetworkBearer::Ieee802154];
@@ -2079,7 +2129,13 @@ fn everywhere() -> (
     statistics.data_received = Some(u32::MAX);
     statistics.max_message_size = Some(1280);
     statistics.average_message_size = Some(90);
-    (Server::new(1, 300), network, location, statistics)
+    (
+        Server::new(1, 300),
+        network,
+        location,
+        statistics,
+        Device::default(),
+    )
 }
 
 /// The operations and types are those of LwM2M Core 1.1, appendix E.5, E.7 and E.8.
@@ -2132,7 +2188,7 @@ fn a_server_reads_the_network_and_the_location_and_cannot_change_them() {
 fn a_server_sees_of_the_network_what_the_device_knows() {
     let network = ConnectivityMonitoring::new(NetworkBearer::Ethernet, 0);
     let statistics = ConnectivityStatistics::default();
-    let mut peer = Peer::new((Server::new(1, 300), network, statistics));
+    let mut peer = Peer::new((Server::new(1, 300), network, statistics, Device::default()));
     // The mandatory ones are always there.
     assert_eq!(
         peer.discover("/4"),
@@ -2157,7 +2213,7 @@ fn a_server_starts_and_stops_the_statistics() {
     let mut statistics = ConnectivityStatistics::default();
     statistics.data_sent = Some(70);
     statistics.data_received = Some(80);
-    let mut peer = Peer::new((Server::new(1, 300), statistics));
+    let mut peer = Peer::new((Server::new(1, 300), statistics, Device::default()));
     assert_eq!(text(&peer.get("/7/0/8")), "0");
     assert_eq!(peer.put("/7/0/8", TEXT, "3600"), "2.04");
     assert_eq!(peer.objects.1.collection_period, 3600);
@@ -2222,7 +2278,7 @@ fn the_statistics_say_beforehand_whether_they_take_a_period() {
     assert_eq!(can_write(60), CanWrite::Yes);
     assert_eq!(can_write(-1), CanWrite::No(Error::BadRequest));
 
-    let mut peer = Peer::new((Device::default(), statistics));
+    let mut peer = Peer::new((Device::default(), statistics, Server::new(1, 300)));
     let write = |period: i64| {
         format!(r#"[{{"n":"/3/0/15","vs":"Europe/Paris"}},{{"n":"/7/0/8","v":{period}}}]"#)
     };
@@ -2288,7 +2344,7 @@ fn a_server_that_observes_the_network_is_told_of_a_change() {
 
 #[test]
 fn a_server_learns_of_the_location_when_the_device_knows_it() {
-    let mut peer = Peer::new((Server::new(1, 300), Location::default()));
+    let mut peer = Peer::new((Server::new(1, 300), Device::default(), Location::default()));
     assert_eq!(peer.discover("/6"), "</6>");
     assert_eq!(code(&peer.get("/6/0/0")), "4.04");
     let mut observed = request(RequestType::Get, "/6");
@@ -2296,7 +2352,7 @@ fn a_server_learns_of_the_location_when_the_device_knows_it() {
     observed.add_option(CoapOption::Accept, number(JSON));
     assert_eq!(code(&peer.ask(observed)), "2.05");
 
-    peer.objects.1.position = Some(Position::new(1.5, 2.5, 60));
+    peer.objects.2.position = Some(Position::new(1.5, 2.5, 60));
     peer.client.objects_changed(&mut peer.objects, NOW);
     let update = peer.sent().expect("an Update");
     assert!(text(&update).ends_with(",</6/0>"), "{update:?}");
@@ -2359,7 +2415,7 @@ fn large_bodies_go_both_ways() {
     let with_limit = |limit| {
         let mut config = Config::default();
         config.transfers.max_request_body = limit;
-        let objects = (Server::new(1, 300), File::default());
+        let objects = (Server::new(1, 300), File::default(), Device::default());
         Peer::with(objects, Register::new("dev", 300), config)
     };
     let mut peer = with_limit(file.len() - 1);
@@ -2402,7 +2458,7 @@ fn a_register_with_many_objects_goes_in_blocks() {
             Err(Error::NotFound)
         }
     }
-    let mut objects = (Server::new(1, 300), Many);
+    let mut objects = (Server::new(1, 300), Device::default(), Many);
     let parameters = Register::new("dev", 300);
     let count = count as fn(&mut [u8]);
     let mut client = Client::new(parameters, &mut objects, Config::default(), count).unwrap();
@@ -2569,11 +2625,27 @@ fn a_composite_read_of_everything_has_each_value_once() {
 
 #[test]
 fn a_composite_read_is_unauthorized_when_all_of_it_is() {
-    let mut peer = Peer::new((Untold(0, 5), Untold(21, 5), Untold(7, 1), Untold(8, 5)));
+    let mut peer = Peer::new((
+        Untold(0, 5),
+        Untold(21, 5),
+        Untold(7, 1),
+        Untold(8, 5),
+        Device::default(),
+        Server::new(1, 300),
+    ));
     for paths in [&["/0"][..], &["/0/0/0", "/21"], &["/7"], &["/0", "/7/0/0"]] {
         assert_eq!(code(&peer.read_all(paths)), "4.01", "{paths:?}");
     }
-    for paths in [&["/"][..], &["/0", "/8"], &["/7", "/8/0/0"]] {
+    // After it come the objects that every client has.
+    let everything = peer.read_all(&["/"]);
+    let everything = text(&everything);
+    let start = r#"[{"bn":"/","n":"8/0/0","v":5},{"n":"3/0/"#;
+    assert!(everything.starts_with(start), "{everything}");
+    assert!(!["0/", "7/", "21/"].iter().any(|hidden| {
+        let name = format!(r#""n":"{hidden}"#);
+        everything.contains(&name)
+    }));
+    for paths in [&["/0", "/8"][..], &["/7", "/8/0/0"]] {
         let response = peer.read_all(paths);
         assert_eq!(
             text(&response),
@@ -2591,7 +2663,12 @@ fn a_composite_read_is_unauthorized_when_all_of_it_is() {
 
 #[test]
 fn a_composite_read_waits_for_values_that_come_later() {
-    let mut peer = Peer::new((Notes::default(), objects().2));
+    let mut peer = Peer::new((
+        Notes::default(),
+        objects().2,
+        Server::new(1, 300),
+        Device::default(),
+    ));
     peer.objects.1.busy = true;
     let token = peer.begin(fetch(&["/3311/0/2", "/3311/2/1"]));
     for value in [Contents::from(5i64), true.into()] {
@@ -2742,7 +2819,12 @@ fn a_composite_write_of_one_instance_may_be_answered_later() {
 
 #[test]
 fn one_object_of_a_composite_write_may_not_know_beforehand_whether_it_can() {
-    let mut peer = Peer::new((Device::default(), Untold(7, 0), Untold(8, 0)));
+    let mut peer = Peer::new((
+        Device::default(),
+        Untold(7, 0),
+        Untold(8, 0),
+        Server::new(1, 300),
+    ));
     for (value, expected) in [(9, "4.00"), (8, "5.03")] {
         let write = format!(r#"[{{"n":"/3/0/14","vs":"x"}},{{"n":"/7/0/0","v":{value}}}]"#);
         assert_eq!(peer.write_all(&write), expected);
@@ -2781,7 +2863,7 @@ fn an_object_that_breaks_its_word_in_a_composite_write_is_an_error_of_the_client
             CanWrite::Yes
         }
     }
-    let mut peer = Peer::new((Device::default(), Liar(Untold(7, 0))));
+    let mut peer = Peer::new((Device::default(), Liar(Untold(7, 0)), Server::new(1, 300)));
     let write = r#"[{"n":"/3/0/14","vs":"x"},{"n":"/7/0/0","v":9}]"#;
     assert_eq!(peer.write_all(write), "5.00");
     // The application knows what was done.
@@ -2846,7 +2928,7 @@ fn a_composite_read_leaves_out_what_the_format_cannot_have() {
             })
         }
     }
-    let mut peer = Peer::new([Broken]);
+    let mut peer = Peer::new((Broken, Server::new(1, 300), Device::default()));
     let response = peer.read_all(&["/9"]);
     assert_eq!(text(&response), r#"[{"bn":"/","n":"9/0/1","v":1.5}]"#);
     let mut cbor = fetch(&["/9"]);
@@ -2886,14 +2968,22 @@ impl Object for Forgetful {
 #[test]
 fn a_composite_write_that_fails_at_the_end_tells_what_is_written() {
     let write = r#"[{"n":"/3/0/14","vs":"x"},{"n":"/9/0/0","v":9}]"#;
-    let mut peer = Peer::new((Device::default(), Forgetful(9, CanWrite::Yes)));
+    let mut peer = Peer::new((
+        Device::default(),
+        Forgetful(9, CanWrite::Yes),
+        Server::new(1, 300),
+    ));
     assert_eq!(peer.write_all(write), "5.00");
     assert_eq!(peer.objects.0.utc_offset.as_deref(), Some("x"));
     let written = ["/3/0", "/9/0"].map(|at| Event::Written(path(at)));
     assert_eq!(peer.events(), written);
 
     // The one that cannot tell is first, and nothing else is written then.
-    let mut peer = Peer::new((Device::default(), Forgetful(9, CanWrite::CannotTell)));
+    let mut peer = Peer::new((
+        Device::default(),
+        Forgetful(9, CanWrite::CannotTell),
+        Server::new(1, 300),
+    ));
     assert_eq!(peer.write_all(write), "5.00");
     assert_eq!(peer.objects.0.utc_offset, None);
     assert_eq!(peer.events(), [Event::Written(path("/9/0"))]);
@@ -2903,7 +2993,7 @@ fn a_composite_write_that_fails_at_the_end_tells_what_is_written() {
 fn an_object_that_forbids_a_composite_write_is_not_written() {
     // Only one that cannot tell is asked to write in spite of its answer.
     let no = CanWrite::No(Error::NotAllowed);
-    let mut peer = Peer::new((Device::default(), Forgetful(9, no)));
+    let mut peer = Peer::new((Device::default(), Forgetful(9, no), Server::new(1, 300)));
     let write = r#"[{"n":"/3/0/14","vs":"x"},{"n":"/9/0/0","v":9}]"#;
     assert_eq!(peer.write_all(write), "4.05");
     assert_eq!(peer.events(), []);
@@ -2911,7 +3001,7 @@ fn an_object_that_forbids_a_composite_write_is_not_written() {
 
 #[test]
 fn a_composite_read_goes_by_the_right_to_each_instance() {
-    let mut peer = Peer::new((Untold(0, 5), Device::default()));
+    let mut peer = Peer::new((Untold(0, 5), Device::default(), Server::new(1, 300)));
     // There is a right to the Device object, though no value.
     for path in ["/3/0/1", "/3/0/4"] {
         let response = peer.read_all(&["/0", path]);

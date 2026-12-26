@@ -2,6 +2,7 @@ use std::{fmt, future::Future, io, mem, pin::Pin, sync::Arc, time::Duration};
 
 use lwm2m_client::{
     Answer, Config, Error, Event, Failure, Objects, RegistrationError, SendValuesError, Ticket,
+    endpoint::StartError,
 };
 use lwm2m_core::{
     data::{DataFormat, Node},
@@ -58,6 +59,9 @@ pub enum ClientError {
     /// The device has no account of a bootstrap server, nor one of any other server if that would do
     /// ([`Endpoint`](crate::Endpoint)).
     NoAccount,
+    /// The object with this ID is not there: the Server object (1) or the Device object (3), which a
+    /// device has to have ([`Endpoint`](crate::Endpoint)).
+    NoObject(u16),
     /// The values were not sent.
     Values(SendValuesError),
     /// The server is not known to have taken the values. It has not with [`Failure::Refused`], and
@@ -73,6 +77,7 @@ impl fmt::Display for ClientError {
             Self::Deregister(failure) => write!(f, "deregistering failed: {failure:?}"),
             Self::CalledOff => f.write_str("the client registers again"),
             Self::NoAccount => f.write_str("the device has no account for that"),
+            Self::NoObject(id) => StartError::NoObject(*id).fmt(f),
             Self::Values(error) => write!(f, "the values cannot be sent: {error}"),
             Self::Send(failure) => write!(f, "sending the values failed: {failure:?}"),
         }
@@ -84,6 +89,15 @@ impl std::error::Error for ClientError {}
 impl From<Closed> for ClientError {
     fn from(_: Closed) -> Self {
         Self::Closed
+    }
+}
+
+impl From<StartError> for ClientError {
+    fn from(error: StartError) -> Self {
+        match error {
+            StartError::NoObject(id) => Self::NoObject(id),
+            _ => Self::NoAccount,
+        }
     }
 }
 
@@ -205,7 +219,7 @@ impl<O> fmt::Debug for Client<O> {
 
 impl<O: Objects> Client<O> {
     /// A client with [`default_client_config`]. [`lwm2m_client::Client::new`] says what
-    /// `parameters` and `objects` should have.
+    /// `parameters` and `objects` have to have.
     ///
     /// Nothing happens until the driver runs and [`register`](Self::register) is called.
     ///

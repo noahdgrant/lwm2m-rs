@@ -228,7 +228,7 @@ pub struct Client<O, R> {
 
 impl<O: Objects, R: Random> Client<O, R> {
     /// A client that is not registered yet. [`lwm2m_client::Client::new`] says what `parameters`
-    /// and `objects` should have. Start from [`default_client_config`] for `config`: with
+    /// and `objects` have to have. Start from [`default_client_config`] for `config`: with
     /// [`Config::default`] the client gives up after 5 attempts, and the server can make it hold
     /// more than most microcontrollers have.
     ///

@@ -149,7 +149,7 @@
 mod tests;
 
 use alloc::{collections::VecDeque, vec::Vec};
-use core::{mem, time::Duration};
+use core::{fmt, mem, time::Duration};
 
 use lwm2m_core::{
     bootstrap::BootstrapRequest,
@@ -171,6 +171,7 @@ use crate::{
         self, Bootstrap, Changes, NoAccount, ServerAccount, Starts, StoredError,
         view::{SECURITY, SERVER, View},
     },
+    client::{missing_object, no_object},
     needs_credentials,
     objects::Device,
 };
@@ -299,6 +300,42 @@ impl Default for Config {
             last_resort: Some(DAY),
             listen: false,
         }
+    }
+}
+
+/// Why an [`Endpoint`] does not start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StartError {
+    /// The device has no account of a bootstrap server, nor one of any other server if that would
+    /// do.
+    NoAccount,
+    /// The object with this ID is not there: the Server object (1) or the Device object (3), which
+    /// have to be in each Register (LwM2M Core 1.1, section 6.2.1).
+    NoObject(u16),
+}
+
+impl From<NoAccount> for StartError {
+    fn from(_: NoAccount) -> Self {
+        Self::NoAccount
+    }
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NoAccount => "the device has no account for that",
+            Self::NoObject(id) => no_object(*id),
+        })
+    }
+}
+
+impl core::error::Error for StartError {}
+
+fn check_objects(objects: &mut dyn Objects) -> Result<(), StartError> {
+    match missing_object(objects) {
+        Some(id) => Err(StartError::NoObject(id)),
+        None => Ok(()),
     }
 }
 
@@ -605,8 +642,9 @@ impl Listening {
 /// - [`poll_timeout`](Self::poll_timeout), when to call
 ///   [`handle_timeout`](Self::handle_timeout).
 ///
-/// The Security object has to be among the objects, and says who the servers are. What one server
-/// changes, the clients of the others are told.
+/// The Security object has to be among the objects, and says who the servers are. So have the Server
+/// and the Device object, without which it does not [`start`](Self::start). What one server changes,
+/// the clients of the others are told.
 ///
 /// Each client has a clone of `R`. All clones have to draw from the same source. A generator that is
 /// copied with its state would give each server the same tokens, and so let one guess those of
@@ -646,7 +684,7 @@ impl<R: Random + Clone> Endpoint<R> {
     pub fn new(parameters: Register, config: Config, random: R) -> Result<Self, RegistrationError> {
         let mut longest = parameters.clone();
         longest.lifetime = u32::MAX;
-        Client::new(
+        Client::with_any(
             longest,
             &mut no_objects(),
             config.client.clone(),
@@ -684,8 +722,11 @@ impl<R: Random + Clone> Endpoint<R> {
     /// The first bootstrap does not wait. Those after it do as if this had not been called, but for
     /// servers that the application has given another number, address or instance.
     ///
-    /// It is an error when the device has no account of any server, nor of a bootstrap server.
-    pub fn start(&mut self, objects: &mut dyn Objects, now: Duration) -> Result<(), NoAccount> {
+    /// It is an error when the device has no account of any server, nor of a bootstrap server. So it
+    /// is when the Server (1) or the Device object (3) is not among the objects, and then nothing has
+    /// changed. The Server object need not have instances before a bootstrap.
+    pub fn start(&mut self, objects: &mut dyn Objects, now: Duration) -> Result<(), StartError> {
+        check_objects(objects)?;
         self.forgive(now);
         self.stop(now);
         self.listening = Listening {
@@ -723,8 +764,14 @@ impl<R: Random + Clone> Endpoint<R> {
 
     /// Bootstraps now, while the registrations stay as they are, however short ago the last one was.
     /// Does nothing when a bootstrap is under way, or waits to be tried again. When the bootstrap
-    /// server has started the one that is under way, this one begins if that fails.
-    pub fn bootstrap(&mut self, objects: &mut dyn Objects, now: Duration) -> Result<(), NoAccount> {
+    /// server has started the one that is under way, this one begins if that fails. The errors are
+    /// those of [`start`](Self::start).
+    pub fn bootstrap(
+        &mut self,
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) -> Result<(), StartError> {
+        check_objects(objects)?;
         self.forgive(now);
         self.start_bootstrap(objects, now)?;
         self.is_wanted = self.is_configured_by_server();
@@ -1268,7 +1315,7 @@ impl<R: Random + Clone> Endpoint<R> {
         let mut config = self.config.client.clone();
         config.server_instance = instance;
         config.retry = settings.retry;
-        let client = Client::new(
+        let client = Client::with_any(
             self.parameters.clone(),
             objects,
             config,

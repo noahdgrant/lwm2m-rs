@@ -50,9 +50,9 @@ use crate::object::{Contents, Error};
 /// }
 ///
 /// # use core::time::Duration;
-/// # use lwm2m_client::{Client, Config};
+/// # use lwm2m_client::{Client, Config, objects::{Device, Server}};
 /// # use lwm2m_core::registration::Register;
-/// # let mut objects = (Valve::default(),);
+/// # let mut objects = (Valve::default(), Server::new(1, 300), Device::default());
 /// # let random = |bytes: &mut [u8]| bytes.fill(4);
 /// # let now = Duration::ZERO;
 /// # let parameters = Register::new("my-device", 300);

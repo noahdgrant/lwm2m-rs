@@ -419,6 +419,18 @@ async fn an_account_that_the_application_has_deleted_is_not_connected_to() {
 }
 
 #[tokio::test]
+async fn a_device_without_a_mandatory_object_is_told_which() {
+    let (security, server, _) = objects(anywhere());
+    let connect = |_: &(Security, ServerObject), _| UdpConnector::new("127.0.0.1:5683");
+    let parameters = Register::new("device", 300);
+    let built = Endpoint::new(connect, parameters, (security, server), Config::default());
+    let (endpoint, driver) = built.unwrap();
+    tokio::spawn(driver.run());
+    assert_eq!(endpoint.start().await, Err(ClientError::NoObject(3)));
+    assert_eq!(endpoint.bootstrap().await, Err(ClientError::NoObject(3)));
+}
+
+#[tokio::test]
 async fn a_device_with_no_accounts_is_told_so() {
     let mut objects = objects(anywhere());
     objects.0.accounts.clear();

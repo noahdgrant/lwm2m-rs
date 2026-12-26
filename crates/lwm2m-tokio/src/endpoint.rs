@@ -11,7 +11,7 @@ use std::{
 
 use lwm2m_client::{
     Answer, Error, Event as ClientSaid, Objects, RegistrationError, Ticket,
-    bootstrap::{Changes, Event as BootstrapSaid, NoAccount},
+    bootstrap::{Changes, Event as BootstrapSaid},
     endpoint::{Config, Event, Peer, Transmit},
 };
 use lwm2m_core::{
@@ -223,7 +223,8 @@ impl<O: Objects> Endpoint<O> {
     /// Call it again when the application has changed the accounts, and on Linux when the machine
     /// was suspended for longer than a lifetime, as that time is not counted.
     ///
-    /// It is [`ClientError::NoAccount`] when there is no server, nor a bootstrap server.
+    /// It is [`ClientError::NoAccount`] when there is no server, nor a bootstrap server, and
+    /// [`ClientError::NoObject`] when the Server or the Device object is not among the objects.
     pub async fn start(&self) -> Result<(), ClientError> {
         ask(&self.commands, Command::Start).await?
     }
@@ -231,16 +232,15 @@ impl<O: Objects> Endpoint<O> {
     /// Bootstraps now, unless a bootstrap is under way. The registrations stay as they are until
     /// it is done. It does not wait for that.
     ///
-    /// It is [`ClientError::NoAccount`] when there is no bootstrap server.
+    /// It is [`ClientError::NoAccount`] when there is no bootstrap server, and
+    /// [`ClientError::NoObject`] as for [`start`](Self::start).
     pub async fn bootstrap(&self) -> Result<(), ClientError> {
         let started = ask(&self.commands, |reply| {
             Command::Do(Box::new(move |endpoint: &mut Machine, objects, now| {
                 let _ = reply.send(endpoint.bootstrap(objects, now));
             }))
         });
-        started
-            .await?
-            .map_err(|NoAccount { .. }| ClientError::NoAccount)
+        Ok(started.await??)
     }
 
     /// Has the driver do something with the objects, and returns what that gives: see
@@ -654,7 +654,7 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                     let _ = waiting.send(Err(ClientError::CalledOff));
                 }
                 let started = self.endpoint.start(objects, now);
-                let _ = reply.send(started.map_err(|NoAccount { .. }| ClientError::NoAccount));
+                let _ = reply.send(started.map_err(ClientError::from));
             }
             Command::Do(action) => action(&mut self.endpoint, objects, now),
             Command::Deregister(reply) => {

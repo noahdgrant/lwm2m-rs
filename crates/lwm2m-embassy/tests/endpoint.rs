@@ -491,6 +491,20 @@ fn a_device_with_accounts_of_more_servers_than_sockets_does_not_start() {
 }
 
 #[test]
+fn a_device_without_a_mandatory_object_does_not_start() {
+    let (security, server, _) = objects();
+    let endpoint = Endpoint::<_, _, SOCKETS>::new(
+        Register::new("device", LIFETIME),
+        (security, server),
+        default_endpoint_config(),
+        count as Random,
+    );
+    let endpoint = endpoint.unwrap();
+    assert_eq!(endpoint.start(), Err(StartError::NoObject(3)));
+    assert_eq!(endpoint.bootstrap(), Err(StartError::NoObject(3)));
+}
+
+#[test]
 fn a_bootstrap_server_that_gives_more_servers_than_there_are_sockets_is_refused() {
     let mut world = world();
     let provisioning = Provisioning::start(&mut world, || {

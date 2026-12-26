@@ -41,7 +41,7 @@ fn it_registers_and_its_objects_answer_the_server() {
     let written = world.ask(&Request::write(ON, vec![on.clone()]));
     assert_eq!(written, Content::Done);
     assert_eq!(world.events(), [Event::Written(ON)]);
-    assert!(world.client.with_objects(|(_, light)| light.on));
+    assert!(world.client.with_objects(|(_, light, _)| light.on));
     assert_eq!(world.ask(&Request::read(ON)), Content::Nodes(vec![on]));
 }
 
@@ -56,7 +56,7 @@ fn a_server_that_observes_is_notified_of_a_change() {
 
     for on in [false, true] {
         if on {
-            world.client.with_objects(|(_, light)| light.on = true);
+            world.client.with_objects(|(_, light, _)| light.on = true);
             world.client.values_changed(ON);
         }
         let mut got = None;
@@ -81,7 +81,7 @@ fn a_server_gets_the_values_that_the_client_sends() {
     let muted = world.client.send_values(&nodes, DataFormat::SenmlCbor);
     assert_eq!(muted, Err(SendValuesError::Muted));
 
-    world.client.with_objects(|(server, _)| {
+    world.client.with_objects(|(server, ..)| {
         server.accounts.get_mut(&0).unwrap().mute_send = Some(false);
     });
     let sent = world.client.send_values(&nodes, DataFormat::SenmlCbor);
@@ -99,7 +99,7 @@ fn a_server_gets_the_values_that_the_client_sends() {
 #[test]
 fn a_send_that_was_lost_with_the_link_is_given_up_for_an_update() {
     let mut world = World::registered();
-    world.client.with_objects(|(server, _)| {
+    world.client.with_objects(|(server, ..)| {
         server.accounts.get_mut(&0).unwrap().mute_send = Some(false);
     });
     // The Update is due 93 seconds before the lifetime ends.
@@ -121,7 +121,7 @@ fn a_send_that_was_lost_with_the_link_is_given_up_for_an_update() {
 #[test]
 fn an_update_follows_when_sends_begin_to_time_out() {
     let mut world = World::registered();
-    world.client.with_objects(|(server, _)| {
+    world.client.with_objects(|(server, ..)| {
         server.accounts.get_mut(&0).unwrap().mute_send = Some(false);
     });
     let nodes = [Node::new(ON, Value::Boolean(true))];
@@ -214,7 +214,9 @@ fn an_object_answers_later_from_another_task() {
     world.pass(3);
     assert_eq!(world.answer(), None);
 
-    let ticket = world.client.with_objects(|(_, light)| light.asked.take());
+    let ticket = world
+        .client
+        .with_objects(|(_, light, _)| light.asked.take());
     world.client.answer(ticket.unwrap(), Ok(0.5.into()));
     let mut answer = None;
     world.until(1, |world| {
@@ -242,7 +244,7 @@ fn it_stays_registered_and_sleeps_in_between() {
 #[test]
 fn a_lifetime_that_the_application_changes_is_told_to_the_server() {
     let mut world = World::registered();
-    world.client.with_objects(|(server, _)| {
+    world.client.with_objects(|(server, ..)| {
         server.accounts.get_mut(&0).unwrap().lifetime = 600;
     });
     assert_eq!(world.until_event(1), Event::Updated);
@@ -443,7 +445,7 @@ fn an_object_that_calls_a_method_of_its_client_panics() {
     };
     world
         .client
-        .with_objects(|(_, light)| light.on_write = Some(Box::new(call)));
+        .with_objects(|(_, light, _)| light.on_write = Some(Box::new(call)));
     let on = Node::new(ON, Value::Boolean(true));
     world.ask(&Request::write(ON, vec![on]));
 }

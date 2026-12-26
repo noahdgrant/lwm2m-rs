@@ -13,14 +13,14 @@ The specifications list what an implementation has to have in their appendix B, 
 
 | | Mandatory: yes | partly | no | Optional: yes | partly | no |
 |---|---|---|---|---|---|---|
-| Client, LwM2M 1.0.2 | 20 | 10 | 0 | 23 | 5 | 10 |
-| Client, Core 1.1.1 | 29 | 8 | 0 | 30 | 3 | 10 |
+| Client, LwM2M 1.0.2 | 22 | 8 | 0 | 23 | 5 | 10 |
+| Client, Core 1.1.1 | 30 | 7 | 0 | 30 | 3 | 10 |
 | Client, Transport 1.1.1 | 1 | 4 | 0 | 8 | 2 | 6 |
 | Server, LwM2M 1.0.2 | 33 | 5 | 2 | 5 | 0 | 1 |
 | Server, Core 1.1.1 | 44 | 2 | 0 | 9 | 0 | 4 |
 | Server, Transport 1.1.1 | 0 | 3 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 128 | 32 | 4 | 75 | 10 | 31 |
+| All | 131 | 29 | 4 | 75 | 10 | 31 |
 
 An item that is in the lists of Core and of Transport counts in both.
 
@@ -70,14 +70,14 @@ An item that is in the lists of Core and of Transport counts in both.
 
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
-| Register | CR-001-C-M | CR-001-C-M | Yes | `it_registers_and_updates_at_the_location_it_is_given`, `our_client_registers_with_leshan_over_ipv4`, `our_client_registers_with_leshan_as_1_0_over_ipv4`. What is missing of its binding mode and its list of objects is in the rows of those. |
+| Register | CR-001-C-M | CR-001-C-M | Yes | `it_registers_and_updates_at_the_location_it_is_given`, `our_client_registers_with_leshan_over_ipv4`, `our_client_registers_with_leshan_as_1_0_over_ipv4`. What is missing of its binding mode is in the row of that. |
 | Endpoint Client Name | CR-002-C-M | CR-002-C-M | Yes | `a_register_is_written_as_each_version_has_it`, `only_lwm2m_1_0_requires_the_endpoint_name` |
 | Lifetime | CR-003-C-M | CR-003-C-M | Yes | `a_register_has_the_lifetime_and_the_versions_of_the_objects`, `the_server_changes_the_lifetime` |
 | LwM2M Version | CR-004-C-M | CR-004-C-M | Yes | `a_register_is_written_as_each_version_has_it` |
 | Binding Mode, in 1.0.2 | CR-005-C-M | – | Partly | `each_version_has_its_bindings`. The application gives it. Nothing makes it the value of `/1/x/7`, as 1.0.2 wants. |
 | Binding Mode, in 1.1.1 | – | CR-005-C-M | Yes | `each_version_has_its_bindings`, `a_register_is_written_as_each_version_has_it` |
 | SMS Number | CR-006-C-O | CR-006-C-O | Yes | `a_register_is_written_as_each_version_has_it`. The parameter, not the binding. |
-| Objects and Object Instances | CR-007-C-M | CR-007-C-M | Partly | `a_register_has_the_lifetime_and_the_versions_of_the_objects`, `a_large_registration_is_sent_in_blocks`. Nothing checks that the application has the Server and the Device object, which have to be in the list. |
+| Objects and Object Instances | CR-007-C-M | CR-007-C-M | Yes | `a_register_has_the_lifetime_and_the_versions_of_the_objects`, `a_large_registration_is_sent_in_blocks`, `a_client_without_a_mandatory_object_is_an_error_that_names_it`, `a_device_without_a_mandatory_object_does_not_start` |
 | Update | CR-008-C-M | CR-008-C-M | Yes | `an_update_has_only_what_changed`, `an_instance_is_created_and_the_server_told_of_it` |
 | De-register | CR-009-C-O | CR-009-C-O | Yes | `it_deregisters` |
 | Bootstrap information of the smartcard at Register and Update | CR-010-C-O | CR-010-C-O | No | No smartcard. |
@@ -97,7 +97,8 @@ An item that is in the lists of Core and of Transport counts in both.
 | `pmax` | DMSE-006-C-O | DMSE-006-C-O | Yes | `pmax_notifies_without_a_change` |
 | `gt`, `lt` and `st` | DMSE-007-C-O, DMSE-008-C-O, DMSE-009-C-O | DMSE-007-C-O, DMSE-008-C-O, DMSE-009-C-O | Yes | `thresholds_and_steps_decide_what_is_a_change`, `a_step_counts_from_the_last_value_notified` |
 | Cancel parameter: an attribute without a value is unset | DMSE-010-C-O | DMSE-010-C-O | Yes | `a_change_sets_unsets_or_keeps_each_attribute`, `attributes_are_kept_where_they_are_written_and_discovered`. Only this is meant as far as we can tell: 6.3.4 (5.4.4 in 1.0.2) has no parameter of that name. |
-| Execute | DMSE-011-C-M | DMSE-011-C-M | Partly | `a_resource_is_executed_with_its_arguments`, `our_client_executes_with_arguments`. An Execute of an object or an object instance gets 4.00 and not 4.05. Arguments in SenML, which 1.1.1 has, are refused. |
+| Execute, in 1.0.2 | DMSE-011-C-M | – | Yes | `a_resource_is_executed_with_its_arguments`, `an_execute_of_anything_but_a_resource_is_not_allowed`, `our_client_executes_with_arguments` |
+| Execute, in 1.1.1 | – | DMSE-011-C-M | Partly | `a_resource_is_executed_with_its_arguments`, `an_execute_of_anything_but_a_resource_is_not_allowed`, `our_client_executes_with_arguments`. Arguments in SenML are refused. |
 | Create | DMSE-012-C-M | DMSE-012-C-M | Yes | `an_instance_is_created_and_the_server_told_of_it`, `a_create_that_is_wrong_creates_nothing`, `our_client_creates_and_deletes_instances`, `a_server_owns_what_it_creates_until_it_is_deleted` |
 | Delete | DMSE-013-C-M | DMSE-013-C-M | Yes | `an_instance_is_deleted_and_the_server_told_of_it`, `our_client_creates_and_deletes_instances` |
 | Read-Composite | – | DMSE-014-C-O | Yes | `a_composite_read_has_the_values_of_all_its_paths`, `leshan_reads_and_writes_at_several_paths_in_one_request` |
@@ -281,15 +282,12 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Transport 5.1; 1.0.2, 7.1.1 | A client authenticates its server, and encrypts what it sends | Only on Tokio, with DTLS. On Embassy all is sent in the clear, also the keys that a bootstrap server gives |
 | Transport 5.7 | A client can verify that an operation is fresh, for which it should have the Echo option | It cannot. Someone on the path who holds back a Write can deliver it later, for as long as the DTLS session lasts and its window allows |
 | Core E.2 | The TLS-DTLS Alert Code (`/1/x/11`), when it is there, has the most recent alert that came from the server | It has the last that ended a session or a handshake. One that ends nothing, such as a warning, is not in it: `dimpl`, the DTLS library, does not say that it came. Nor is a forged one that comes before a handshake that succeeds |
-| Transport 6.4.4 | 4.05 when a path breaks the rules for paths | 4.04 when a path is too long, or has something else than a number |
-| Core 8.2.2 and 8.2.3; 1.0.2, 7.3.2.3 and 7.3.2.4 | An Execute of an object or an object instance is answered that this is not allowed, which is 4.05 | It is refused, with 4.00. So is one of an instance of a resource that is not for Execute |
 | 1.0.2, 5.3.1 | The binding mode at Register is that of `/1/x/7` | It is what the application gives. Nothing compares the two, or the one of the Device object (`/3/0/16`) |
 | Core E.2; 1.0.2, E.2 | A server can write the Binding (`/1/x/7`) | Only the value that it has. Any other gets 4.00 |
 | Core E.4; 1.0.2, E.4 | A server can write the Current Time (`/3/0/13`) | 4.05 |
 | Core 6.1.3.3; 1.0.2, 5.2.3.3 and 5.2.3.4 | A client purges the account of its bootstrap server after the time in `/0/x/12` | Our drivers tell the application the time, which has to call `purge_account` then. If it does not, the account stays |
 | Core 6.1.7.5 and 6.1.2; 1.0.2, 5.2.7.4 and 5.2.2 | A client writes what a Bootstrap-Write has | Only to an object that says it is `configurable`. Of ours those are Security, Server and Access Control. For any other, such as Device, it is 4.00 |
 | Core 6.1.7.6; 1.0.2, 5.2.7.5 | A Bootstrap-Delete of everything removes all instances of all objects, but for the account of the bootstrap server and the Device object. It can also be for any one object or instance | Only what is of a `configurable` object is removed, so the instances of all others stay, such as those of a sensor. A Delete of such an object or instance by itself gets 4.00 |
-| Core 6.2.1; 1.0.2, 5.3.1 | The Server and the Device object are in each Register | They are when the application has them among its objects. Nothing checks that |
 
 ### Server and bootstrap server
 
