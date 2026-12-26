@@ -185,6 +185,16 @@ async fn a_registered_client_that_cannot_reconnect_registers_again() {
 }
 
 impl ServerEnd {
+    /// Answers with 2.04.
+    fn change(&self, request: &Packet) {
+        let mut changed = Packet::new();
+        changed.header.set_type(MessageType::Acknowledgement);
+        changed.header.code = MessageClass::Response(ResponseType::Changed);
+        changed.header.message_id = request.header.message_id;
+        changed.set_token(request.get_token().to_vec());
+        self.received.send(changed.to_bytes().unwrap()).unwrap();
+    }
+
     /// Takes what is sent, and answers nothing until then. Answers the next request with 2.04, and
     /// gives its path.
     async fn answer_from(&mut self, from: Instant) -> Vec<u8> {
@@ -193,12 +203,7 @@ impl ServerEnd {
             if Instant::now() < from {
                 continue;
             }
-            let mut changed = Packet::new();
-            changed.header.set_type(MessageType::Acknowledgement);
-            changed.header.code = MessageClass::Response(ResponseType::Changed);
-            changed.header.message_id = request.header.message_id;
-            changed.set_token(request.get_token().to_vec());
-            self.received.send(changed.to_bytes().unwrap()).unwrap();
+            self.change(&request);
             let path = request.get_first_option(CoapOption::UriPath).unwrap();
             return path.clone();
         }
@@ -227,6 +232,45 @@ async fn a_send_that_was_lost_is_given_up_for_an_update() {
     );
     assert_eq!(sent, Err(ClientError::Send(Failure::GivenUp)));
     assert_eq!(answered, b"rd");
+}
+
+/// The server serves all but Sends, and the application sends again whenever it can.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_never_answers_a_send_costs_one_update_and_no_connection() {
+    let (first, mut server) = pipe();
+    // There is no other connection to be had.
+    let (client, mut events) = start([Some(first)]).await;
+    server.accept().await;
+    wait_for(&mut events, is_registered).await;
+    let unmute = |objects: &mut Objects| {
+        objects.0.accounts.get_mut(&0).unwrap().mute_send = Some(false);
+    };
+    client.with_objects(unmute).await.unwrap();
+    let served = tokio::spawn(async move {
+        let mut updates = 0;
+        while let Some(datagram) = server.sent.recv().await {
+            let request = Packet::from_bytes(&datagram).unwrap();
+            let path = request.get_first_option(CoapOption::UriPath).unwrap();
+            if path == b"rd" {
+                let post = MessageClass::Request(RequestType::Post);
+                updates += u32::from(request.header.code == post);
+                server.change(&request);
+            }
+        }
+        updates
+    });
+    // The lifetime of 300 seconds asks for an Update after 207.
+    let mut failures = Vec::new();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(100) {
+        let nodes = vec![Node::new(Path::Resource(1, 0, 1), 300.into())];
+        let sent = client.send_values(nodes, DataFormat::SenmlCbor).await;
+        failures.push(sent);
+    }
+    let timed_out = Err(ClientError::Send(Failure::TimedOut));
+    assert_eq!(failures, [timed_out.clone(), timed_out]);
+    drop((client, events));
+    assert_eq!(served.await.unwrap(), 1);
 }
 
 #[tokio::test(start_paused = true)]
