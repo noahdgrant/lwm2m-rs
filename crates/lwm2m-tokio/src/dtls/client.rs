@@ -4,7 +4,7 @@ use tokio::time::{Instant, sleep_until};
 
 use super::{
     DtlsError, MAX_IDENTITY, PreSharedKey,
-    record::plain_fatal_alert,
+    record::take_plain_fatal_alert,
     session::{Keys, MAX_DATAGRAM, Output, Session, configure, io_error},
 };
 use crate::{Alert, Connection, Connector, UdpConnection, UdpConnector, udp::copy};
@@ -135,10 +135,17 @@ impl DtlsConnection {
             length = self.udp.receive(&mut self.buffer) => {
                 let datagram = self.buffer.get(..length?).unwrap_or_default();
                 // The library would end the handshake.
-                if !self.connected && let Some(alert) = plain_fatal_alert(datagram) {
-                    self.alert = Some(Alert(alert));
-                    return Ok(());
-                }
+                let alert = take_plain_fatal_alert(datagram).filter(|_| !self.connected);
+                let datagram = match &alert {
+                    Some((alert, rest)) => {
+                        self.alert = Some(Alert(*alert));
+                        if rest.is_empty() {
+                            return Ok(());
+                        }
+                        rest
+                    }
+                    None => datagram,
+                };
                 self.session.receive(datagram, Instant::now().into_std())
             }
             () = sleep_until(self.session.timeout.into()) => {

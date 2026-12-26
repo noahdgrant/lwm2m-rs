@@ -48,10 +48,19 @@
 //!   account away, the wait is short again after two days. If there is no more reason to bootstrap
 //!   by the time, it does not. If the bootstrap failed, the reason stays.
 //! - Before a DTLS handshake is done anyone can forge an alert, so none is trusted
-//!   ([`Endpoint::alert_received`]). It never changes an account, and the attempts to register go on
-//!   as if it had not come. The most it does is that the device bootstraps before all attempts have
-//!   failed, which waits as said above. The accounts then change only if the bootstrap server says
-//!   so, over a connection of its own.
+//!   ([`Endpoint::alert_received`]). By itself it changes no account and no attempt to register. What
+//!   it can do is have the device bootstrap in an outage before all attempts have failed. The
+//!   accounts then change only as the bootstrap server says, over a connection of its own.
+//! - Such a bootstrap costs what any does. A server whose account it writes again starts from the
+//!   beginning, so the next Register waits for the Initial Registration Delay Timer (14) that is
+//!   written, however short the outage is. The device also registers anew with servers that
+//!   work, when it writes their instance of the Security object. Each one that succeeds writes the
+//!   flash, when the application stores what a bootstrap changes.
+//! - The waits above hold for these bootstraps too, so while the server cannot be registered with
+//!   there is soon one a day at most. But the wait is short again after an hour of registration.
+//!   With outages at the worst times there can be some 40 a day, where without alerts there may be
+//!   none. An application that has to spare its flash can set a longer [`Config::bootstrap_pause`],
+//!   or Bootstrap on Registration Failure (16) to false.
 //! - What a server triggers does not wait for that. It waits for a minute after the last bootstrap
 //!   that this server has triggered has ended, and that doubles up to an hour. It is a minute again
 //!   once the server has not triggered any for a day. A server that is new in the place of
@@ -891,9 +900,9 @@ impl<R: Random + Clone> Endpoint<R> {
     /// The Server object has the alert from then on (`/1/x/11`), also for the other servers. While
     /// the changes of a bootstrap are being stored it gets it only after that. When the alert is one
     /// that [`needs_credentials`], the device bootstraps, unless Bootstrap on Registration Failure
-    /// (16) of that server is false. The [module](self) says how long that waits, and why a forged
-    /// alert does no harm. Still, do not end a handshake because of one that is not encrypted: the
-    /// true answer may come after it.
+    /// (16) of that server is false. The [module](self) says how long that waits, and what a
+    /// forged alert can cost. Do not end a handshake because of one that is not encrypted: the true
+    /// answer may come after it.
     ///
     /// Nothing comes of one from the bootstrap server, which has no instance of the Server object.
     pub fn alert_received(

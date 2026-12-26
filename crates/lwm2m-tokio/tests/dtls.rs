@@ -255,6 +255,26 @@ async fn an_alert_is_why_a_handshake_failed_but_does_not_end_it() {
     assert!(start.elapsed() > Duration::from_secs(30));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_forged_alert_does_not_hide_why_a_handshake_failed() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (_, from) = socket.recv_from(&mut [0; 2048]).await.unwrap();
+        socket.send_to(&plain_alert(115), from).await.unwrap();
+        // A ServerHello with TLS_RSA_WITH_NULL_MD5, which nobody has asked for.
+        let mut hello = vec![22, 254, 253, 0, 0, 0, 0, 0, 0, 0, 1, 0, 50];
+        hello.extend([2, 0, 0, 38, 0, 0, 0, 0, 0, 0, 0, 38, 254, 253]);
+        hello.extend([7; 32]);
+        hello.extend([0, 0, 1, 0]);
+        socket.send_to(&hello, from).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let error = connector(address, "device").connect().await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+    assert_eq!(Alert::of(&error), None, "{error}");
+}
+
 #[tokio::test]
 async fn nobody_can_stop_a_handshake_with_a_forged_alert() {
     let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
@@ -278,7 +298,9 @@ async fn nobody_can_stop_a_handshake_with_a_forged_alert() {
                 received = far.recv(&mut answered) => {
                     let answer = &answered[..received.unwrap()];
                     near.send_to(&plain_alert(49), client.unwrap()).await.unwrap();
-                    near.send_to(answer, client.unwrap()).await.unwrap();
+                    // Another is in the same datagram.
+                    let answer = [answer, &plain_alert(48)].concat();
+                    near.send_to(&answer, client.unwrap()).await.unwrap();
                 }
             }
         }

@@ -70,6 +70,7 @@
 //!   end the handshake. It goes on for its 60 seconds, as the server may still answer, and only when
 //!   it fails is the alert the reason. An [`Endpoint`] whose server says that the credentials are
 //!   wrong bootstraps, no more often than its limits say, and goes on trying with those it has.
+//!   What a forged one can cost is in [`lwm2m_client::endpoint`].
 //! - `dimpl` does not say which alerts it gets that end nothing, such as a warning.
 //! - Keys are not wiped from memory after use, and are there for as long as a session is.
 //!

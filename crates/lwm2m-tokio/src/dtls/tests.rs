@@ -9,7 +9,7 @@ use std::{
 use dimpl::{Config, crypto::Dtls12CipherSuite};
 
 use super::{
-    record::{ClientHello, HANDSHAKE, plain_fatal_alert, records},
+    record::{ClientHello, HANDSHAKE, records, take_plain_fatal_alert},
     session::{HANDSHAKE_TIMEOUT, Keys, MAX_PLAINTEXT, Output, Session, configure, io_error},
     sessions::Sessions,
     *,
@@ -968,9 +968,14 @@ fn an_alert_is_found_in_the_error_of_a_session_and_in_a_datagram() {
         record.extend(fragment);
         record
     };
-    assert_eq!(plain_fatal_alert(&record(21, 0, &[2, 115])), Some(115));
-    let second = [record(22, 0, &[2, 0]), record(21, 0, &[2, 40])].concat();
-    assert_eq!(plain_fatal_alert(&second), Some(40));
+    let alone = take_plain_fatal_alert(&record(21, 0, &[2, 115]));
+    assert_eq!(alone, Some((115, vec![])));
+    // What is beside it stays.
+    let (first, last) = (record(22, 0, &[2, 0]), record(22, 0, &[14, 0, 0]));
+    let alerts = [115, 40].map(|alert| record(21, 0, &[2, alert]));
+    let mixed = [&*first, &alerts[0], &last, &alerts[1], &[22, 254]].concat();
+    let rest = [&*first, &last, &[22, 254]].concat();
+    assert_eq!(take_plain_fatal_alert(&mixed), Some((40, rest)));
     // A warning, one that is encrypted, none, and what is cut short.
     for datagram in [
         record(21, 0, &[1, 112]),
@@ -980,6 +985,6 @@ fn an_alert_is_found_in_the_error_of_a_session_and_in_a_datagram() {
         record(21, 0, &[2, 115])[..14].to_vec(),
         vec![],
     ] {
-        assert_eq!(plain_fatal_alert(&datagram), None, "{datagram:?}");
+        assert_eq!(take_plain_fatal_alert(&datagram), None, "{datagram:?}");
     }
 }

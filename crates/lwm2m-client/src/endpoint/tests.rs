@@ -1,4 +1,5 @@
 use alloc::{
+    boxed::Box,
     collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
@@ -893,6 +894,110 @@ fn alerts_that_somebody_forges_change_neither_the_accounts_nor_the_attempts() {
     let waits: Vec<_> = (courses[1].1).windows(2).map(|at| at[1] - at[0]).collect();
     assert_eq!(waits, [15, 30, 60, 120, 240, 480, 960, DAY, DAY, DAY]);
     assert_eq!(courses[1].1.remove(0), 0);
+}
+
+#[test]
+fn a_bootstrap_after_a_forged_alert_costs_what_any_does() {
+    let courses = [None, Some(UNKNOWN)].map(|forged| {
+        let mut world = World::new()
+            .server(1, Accept, any)
+            .server(2, Accept, any)
+            .start();
+        world.configure(&[(1, &[(14, Value::Unsigned(3600))]), (2, &[])]);
+        world.log();
+        // A short outage of the first.
+        let peer = world.peer(1);
+        world.answers.insert(1, HangUp);
+        world.connected.remove(&peer);
+        if let Some(alert) = forged {
+            (world.endpoint).alert_received(peer, alert, &mut world.objects, world.now);
+        }
+        (world.endpoint).disconnected(peer, &mut world.objects, world.now);
+        world.settle();
+        world.run(1);
+        world.answers.insert(1, Accept);
+        world.run(2 * 60);
+        assert!(world.is_registered(1) && world.is_registered(2));
+        world.log()
+    });
+    assert_eq!(
+        courses[0],
+        ["0 register 1", "60 register 1", "180 register 1"]
+    );
+    let registers = |id| {
+        let what = format!("register {id}");
+        let course = courses[1].iter().filter(move |at| at.ends_with(&what));
+        course.cloned().collect::<Vec<_>>()
+    };
+    assert!(courses[1].contains(&"0 bootstrap".to_string()));
+    assert_eq!(registers(1).last().unwrap(), "3600 register 1");
+    assert!(!registers(1).contains(&"180 register 1".to_string()));
+    // This one had no outage.
+    assert_eq!(registers(2), ["0 register 2"]);
+}
+
+#[test]
+fn forged_alerts_in_outages_at_the_worst_times_have_the_device_bootstrap_40_times_a_day() {
+    let mut world = World::new().server(1, Accept, any).start();
+    world.configure(&[(1, &[])]);
+    world.run(1);
+    let end = world.now + Duration::from_secs(10 * DAY * MINUTE);
+    while world.now < end {
+        // Three bootstraps, and then an hour in which the registration lasts.
+        world.answers.insert(1, HangUp);
+        let peer = world.peer(1);
+        world.connected.remove(&peer);
+        (world.endpoint).disconnected(peer, &mut world.objects, world.now);
+        for minute in 0..=45 {
+            if minute == 45 {
+                world.answers.insert(1, Accept);
+            }
+            let peer = world.endpoint.servers[0].peer;
+            (world.endpoint).alert_received(peer, UNKNOWN, &mut world.objects, world.now);
+            world.settle();
+            world.run(1);
+        }
+        world.run(60);
+        assert!(world.is_registered(1));
+    }
+    let a_day = world.bootstraps().len() / 10;
+    assert!((36..=42).contains(&a_day), "{a_day}");
+}
+
+#[test]
+fn an_alert_of_a_server_that_wants_no_bootstrap_does_not_bring_one_forward() {
+    let courses = [HangUp, Alert(UNKNOWN)].map(|answers| {
+        let mut world = World::new().server(1, answers, patient(any)).start();
+        world.run(3 * DAY);
+        world.log()
+    });
+    // There is one once all attempts have failed, also when they begin again after a day.
+    assert!(courses[0].contains(&"900 bootstrap".to_string()));
+    assert_eq!(courses[0], courses[1]);
+}
+
+#[test]
+fn a_server_is_told_of_its_own_alert() {
+    let mut world = World::new().server(1, Accept, any).start();
+    world.objects.1.accounts.get_mut(&1).unwrap().tls_alert = Some(0);
+    world.observe(1, "/1/1/11");
+    world.notifications([1]);
+    let peer = world.peer(1);
+    (world.endpoint).alert_received(peer, 40, &mut world.objects, world.now);
+    world.settle();
+    assert_eq!(world.notifications([1]), [1]);
+}
+
+#[test]
+fn an_alert_gets_to_an_object_behind_a_pointer() {
+    let mut boxed: Box<dyn Object> = Box::new(ServerObject::new(1, 300));
+    assert!(!boxed.has(0, 11));
+    Object::alert_received(&mut boxed, 0, 40);
+    assert!(boxed.has(0, 11));
+    let mut server = ServerObject::new(1, 300);
+    let mut borrowed: &mut dyn Object = &mut server;
+    Object::alert_received(&mut borrowed, 0, 40);
+    assert_eq!(server.accounts[&0].tls_alert, Some(40));
 }
 
 #[test]
