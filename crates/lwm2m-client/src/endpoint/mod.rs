@@ -91,6 +91,23 @@
 //!   is registered with or not. So an outage does not lose a server for good. This goes beyond the
 //!   specification, by which the device gives up on it. With `None` it does.
 //!
+//! It deletes the account of the bootstrap server when its time is over: the Bootstrap-Server Account
+//! Timeout (12) of the Security object, after a bootstrap that has succeeded (LwM2M Core 1.1, section
+//! 6.1.3.3). Without the resource, or with 0, the account stays. The device cannot bootstrap any more
+//! after it, also when it can register with none of its servers.
+//!
+//! - The time begins again with each bootstrap that succeeds. One that is under way by then goes on
+//!   to its end first, but not one that only waits for its next attempt.
+//! - The application is told with [`Event::AccountPurged`], so that it can store that. If it does not,
+//!   the account is there again after a restart, with its keys.
+//! - The endpoint does not know how much of the time was over before a restart, nor whether the device
+//!   was ever bootstrapped. When it has an account with a timeout, the whole time begins once a server
+//!   has accepted a Register. So the account goes also then, unless the device restarts again before.
+//!   An application that does so often, or has to keep to the time, stores when the time is over and
+//!   calls [`purge_account`](bootstrap::purge_account) itself, before [`start`](Endpoint::start) if it
+//!   is by then.
+//! - The account stays while the device has none of another server.
+//!
 //! It takes the accounts from the objects when it starts and after each bootstrap. An application
 //! that changes them by itself has to call [`start`](Endpoint::start) again. That, and
 //! [`bootstrap`](Endpoint::bootstrap), do not wait for anything.
@@ -167,7 +184,7 @@ use crate::{
     Ticket,
     bootstrap::{
         self, Bootstrap, Changes, NoAccount, ServerAccount, Starts, StoredError,
-        view::{SECURITY, SERVER, View},
+        view::{ACCOUNT_TIMEOUT, SECURITY, SERVER, View},
     },
     client::{missing_object, no_object},
     needs_credentials,
@@ -357,9 +374,18 @@ pub enum Event {
     /// The bootstrap says so.
     ///
     /// After an [`Event::Finished`](bootstrap::Event::Finished) store the changes, and then call
-    /// [`Endpoint::stored`] or [`Endpoint::not_stored`]: it waits for that. The application also
-    /// purges the account of the bootstrap server when that is due.
+    /// [`Endpoint::stored`] or [`Endpoint::not_stored`]: it waits for that.
     Bootstrap(bootstrap::Event),
+    /// The time of the bootstrap server's account was over (LwM2M Core 1.1, section 6.1.3.3), and the
+    /// objects do not have it any more. The [module](self) says when that is.
+    ///
+    /// No bootstrap is possible from now on. The application may set
+    /// [`Server::can_bootstrap`](crate::objects::Server::can_bootstrap) to false.
+    #[non_exhaustive]
+    AccountPurged {
+        /// What was deleted, for the application to store. The endpoint does not wait for that.
+        changes: Changes,
+    },
 }
 
 /// One connection of an [`Endpoint`]: to a server, or to the bootstrap server.
@@ -601,6 +627,27 @@ struct Configuring<R> {
     is_outdated: bool,
 }
 
+/// An account of a bootstrap server that may not stay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Timed {
+    /// The instance of the Security object.
+    instance: u16,
+    /// For how many seconds it may be kept.
+    timeout: u32,
+}
+
+impl Timed {
+    fn find(objects: &mut dyn Objects) -> Option<Self> {
+        let instance = bootstrap::first_account(objects)?;
+        let mut view = View {
+            objects,
+            changes: &Changes::default(),
+        };
+        let timeout = view.seconds(instance, ACCOUNT_TIMEOUT)?;
+        Some(Self { instance, timeout })
+    }
+}
+
 /// When to make the connection over which the bootstrap server can start.
 #[derive(Clone, Copy, Default)]
 struct Listening {
@@ -657,6 +704,8 @@ pub struct Endpoint<R> {
     leaving: Vec<Server<R>>,
     bootstrap: Option<Configuring<R>>,
     listening: Listening,
+    /// The account of the bootstrap server that has to go, and when.
+    purge: Option<(Timed, Duration)>,
     /// Whether the application wants one after that which the bootstrap server has started, unless
     /// that finishes.
     is_wanted: bool,
@@ -696,6 +745,7 @@ impl<R: Random + Clone> Endpoint<R> {
             leaving: Vec::new(),
             bootstrap: None,
             listening: Listening::default(),
+            purge: None,
             is_wanted: false,
             bootstraps: Limit::default(),
             is_wary_until: None,
@@ -731,6 +781,8 @@ impl<R: Random + Clone> Endpoint<R> {
             starts: self.listening.starts,
             ..Listening::default()
         };
+        let timed = Timed::find(objects);
+        self.purge = self.purge.filter(|(account, _)| Some(*account) == timed);
         let known = self.records();
         let before = mem::take(&mut self.servers);
         for account in bootstrap::servers(objects) {
@@ -778,8 +830,8 @@ impl<R: Random + Clone> Endpoint<R> {
         Ok(())
     }
 
-    /// Ends all registrations, and does nothing more until [`start`](Self::start) is called. There
-    /// is an [`Event::Deregistered`](crate::Event::Deregistered) or
+    /// Ends all registrations, and does nothing more until [`start`](Self::start) is called, but
+    /// delete the account of the bootstrap server when its time is over. There is an [`Event::Deregistered`](crate::Event::Deregistered) or
     /// [`Event::DeregisterFailed`](crate::Event::DeregisterFailed) of each server that it has a
     /// registration with, and a connection to. [`is_active`](Self::is_active) says when all is done.
     pub fn deregister(&mut self, objects: &mut dyn Objects, now: Duration) {
@@ -823,6 +875,8 @@ impl<R: Random + Clone> Endpoint<R> {
                 .of(SECURITY)
                 .is_some_and(|instances| instances.contains_key(&account));
             self.listening.has_nobody = false;
+            // The time begins again.
+            self.purge = None;
             configuring.until = Some(now.saturating_add(LINGER));
             let is_by_server = mem::take(&mut configuring.is_by_server);
             configuring.is_own &= !is_by_server;
@@ -835,6 +889,7 @@ impl<R: Random + Clone> Endpoint<R> {
                 }
             }
             self.has_bootstrapped(now);
+            self.time_account(objects, now);
             if self.is_started {
                 let accounts = bootstrap::servers(objects);
                 self.configured(changes, &accounts, is_own, objects, now);
@@ -1205,6 +1260,7 @@ impl<R: Random + Clone> Endpoint<R> {
             .map(|_| self.listening.at);
         (stages.chain(until).chain(connect_at))
             .chain(self.bootstrap_at())
+            .chain(self.purge_at())
             .min()
     }
 
@@ -1479,11 +1535,61 @@ impl<R: Random + Clone> Endpoint<R> {
         }
         // Without an account there is nobody to ask, until the application calls `start`.
         self.is_started = !self.servers.is_empty();
+        self.is_wanted = false;
         for server in &mut self.servers {
             server.needs_help = false;
             server.is_asking = false;
         }
         false
+    }
+
+    /// Has the time of the bootstrap server's account begin, unless it has.
+    fn time_account(&mut self, objects: &mut dyn Objects, now: Duration) {
+        let timed = Timed::find(objects);
+        if self.purge.map(|(account, _)| account) != timed {
+            self.purge = timed.map(|account| {
+                let timeout = Duration::from_secs(account.timeout.into());
+                (account, now.saturating_add(timeout))
+            });
+        }
+    }
+
+    /// When to delete the account of the bootstrap server. `None` also while that server configures
+    /// the device, or is asked to.
+    fn purge_at(&self) -> Option<Duration> {
+        let configuring = self.bootstrap.as_ref();
+        let is_in_use = configuring.is_some_and(|configuring| !configuring.is_waiting());
+        self.purge.filter(|_| !is_in_use).map(|(_, at)| at)
+    }
+
+    /// Deletes the account of the bootstrap server if its time is over (LwM2M Core 1.1, section
+    /// 6.1.3.3). Returns whether it did.
+    fn purge_if_due(&mut self, objects: &mut dyn Objects, now: Duration) -> bool {
+        if self.purge_at().is_none_or(|at| at > now) {
+            return false;
+        }
+        let account = self.purge.take().map(|(account, _)| account);
+        if Timed::find(objects) != account {
+            // The application has changed it.
+            self.time_account(objects, now);
+            return false;
+        }
+        if bootstrap::servers(objects).is_empty() {
+            return false;
+        }
+        let Some(changes) = bootstrap::purge_account(objects) else {
+            return false;
+        };
+        match &mut self.bootstrap {
+            // The last answer may still have to be sent again.
+            Some(configuring) if configuring.until.is_some() => configuring.is_outdated = true,
+            _ => self.end_bootstrap(now),
+        }
+        for server in &mut self.servers {
+            server.client.objects_changed(objects, now);
+        }
+        self.events.push_back(Event::AccountPurged { changes });
+        true
     }
 
     /// Forgets the bootstrap, whether it is done or not.
@@ -1549,9 +1655,10 @@ impl<R: Random + Clone> Endpoint<R> {
             let happened = self.take_client_events(objects, now);
             let configured = self.take_bootstrap_events(now);
             let advanced = self.advance(now);
+            let purged = self.purge_if_due(objects, now);
             let bootstraps = self.bootstrap_if_due(objects, now);
             self.listen(objects);
-            if !happened && !configured && !advanced && !bootstraps {
+            if !happened && !configured && !advanced && !purged && !bootstraps {
                 return;
             }
         }
@@ -1614,6 +1721,7 @@ impl<R: Random + Clone> Endpoint<R> {
         // One that the bootstrap server has started may fail, and is not tried again.
         let is_asked = self.is_bootstrapping() && !self.is_configured_by_server();
         let mut happened = false;
+        let mut is_accepted = false;
         let mut index = 0;
         while let Some(server) = self.servers.get_mut(index) {
             let peer = server.peer;
@@ -1637,6 +1745,7 @@ impl<R: Random + Clone> Endpoint<R> {
                     server.was_registered = true;
                     server.needs_help = false;
                     server.accepted_at.get_or_insert(now);
+                    is_accepted = true;
                 }
                 crate::Event::RegisterFailed { failure, retry_at } => {
                     is_last = retry_at.is_none();
@@ -1666,6 +1775,9 @@ impl<R: Random + Clone> Endpoint<R> {
             server.close |= is_last && server.connected;
             self.tell_others(peer, &event, objects, now);
             self.events.extend(peer.event(event));
+        }
+        if is_accepted {
+            self.time_account(objects, now);
         }
         for server in &mut self.leaving {
             while let Some(event) = server.client.poll_event() {

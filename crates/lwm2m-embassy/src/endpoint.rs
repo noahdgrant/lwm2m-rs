@@ -149,7 +149,7 @@ struct State<O, R> {
     waiting: Waiting<Event>,
     /// Whether the bootstrap server configures the device.
     is_configuring: bool,
-    /// The end of a bootstrap whose changes are not stored yet.
+    /// The end of a bootstrap, or of the bootstrap server's account, that is not stored yet.
     finished: Option<Event>,
 }
 
@@ -157,6 +157,10 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
     /// Takes the events, and wakes who waits for one.
     fn collect(&mut self) {
         while let Some(event) = self.endpoint.poll_event() {
+            if let Event::AccountPurged { .. } = event {
+                self.finished = Some(event);
+                continue;
+            }
             if let Event::Bootstrap(said) = &event {
                 self.is_configuring = matches!(
                     said,
@@ -174,7 +178,8 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
 
     /// Begins with new sockets. Those of a run that was dropped are gone.
     fn restart(&mut self) {
-        self.finished = None;
+        // The objects have what is not a bootstrap, so it still has to be stored.
+        self.finished = (self.finished.take()).filter(|it| !matches!(it, Event::Bootstrap(_)));
         self.endpoint.not_stored(&mut self.objects, now());
         let peers: Vec<_> = self.endpoint.peers().collect();
         for peer in peers {
@@ -495,9 +500,11 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
     /// failed ([`Failure::NotTaken`](bootstrap::Failure::NotTaken)). The storage has something else
     /// then: store the objects as they are.
     ///
-    /// The account of the bootstrap server may have to go after the time that `store` got. Call
-    /// [`purge_account`](bootstrap::purge_account) then, with [`with_objects`](Self::with_objects),
-    /// also when the device has restarted since.
+    /// After the time that `store` got, the endpoint deletes the account of the bootstrap server by
+    /// itself. `store` is then called with that change and `None`. The objects have it already, and
+    /// applying it to a copy changes nothing more. If it is not stored the account is only back after a
+    /// restart, and is deleted again: [`lwm2m_client::endpoint`] says when, and what to do for a device
+    /// that restarts often. [`Event::AccountPurged`] comes after `store`, also when that is an error.
     ///
     /// It never returns, and may be dropped at any time, also half-way through `store`: have that
     /// store all or nothing, such as with a mark that is written last. The servers are not told. Run
@@ -639,6 +646,9 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
                 account_timeout,
                 ..
             })) => Some(store(&state.objects, changes, *account_timeout)),
+            Some(Event::AccountPurged { changes, .. }) => {
+                Some(store(&state.objects, changes, None))
+            }
             _ => None,
         }
     }
@@ -649,6 +659,7 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
         let state = &mut *state;
         let (endpoint, objects) = (&mut state.endpoint, &mut state.objects);
         match state.finished.take() {
+            Some(event @ Event::AccountPurged { .. }) => state.waiting.push(event),
             Some(event) if is_stored => {
                 if let Event::Bootstrap(BootstrapSaid::Finished { changes, .. }) = &event
                     && endpoint.stored(changes, objects, now()).is_ok()
@@ -796,7 +807,9 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
     pub async fn may_sleep(&self) -> Option<Instant> {
         let ask = || {
             let state = self.state();
-            (state.endpoint.may_sleep(), state.waiting.turn)
+            let may_sleep = state.endpoint.may_sleep();
+            let may_sleep = may_sleep.filter(|_| state.finished.is_none());
+            (may_sleep, state.waiting.turn)
         };
         until_sleep(ask, |turn, cx| self.state().waiting.poll_turn(turn, cx)).await
     }
