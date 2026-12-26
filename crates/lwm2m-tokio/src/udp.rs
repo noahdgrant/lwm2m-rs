@@ -5,25 +5,82 @@ use std::{
     future::poll_fn,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
+    time::Duration,
 };
 
 use lwm2m_server::AllowAll;
 use tokio::{
     io::ReadBuf,
     net::{ToSocketAddrs, UdpSocket, lookup_host},
+    time::{Instant, sleep_until},
 };
 
-use crate::{Connection, Connector, ServerTransport, runtime::ErrorPause};
+use crate::{Connection, Connector, ServerTransport, runtime::ErrorPause, transport::NEW_ADDRESS};
+
+/// How often a connection asks for the device's address, unless the application says otherwise.
+const CHECK_EVERY: Duration = Duration::from_secs(30);
+
+/// The least there is between two checks, so that many datagrams in a row do not each have one.
+const LEAST_PAUSE: Duration = Duration::from_secs(1);
+
+/// How often the system is asked before another address counts as a change. One that spreads its
+/// traffic over several ways can pick another address for each socket, and the first answer with the
+/// old one ends the asking. With 8 ways that are as likely, all answers are another once in 10^14
+/// checks. Whether a socket with the old address can still connect says nothing: it can as well
+/// after a move to another network, for as long as the one before is up.
+const TIMES_ASKED: usize = 256;
 
 /// Connects a client to its server over UDP.
+///
+/// # When the device gets another address
+///
+/// The server sends to the address that the device registered from, so the client has to register
+/// again from a new one (LwM2M Transport 1.1, section 6.4.3). A connection asks the system which
+/// address it would use for the server now, every 30 seconds and before it sends, though not more
+/// than once a second. That sends nothing. When it is another address than that of the connection,
+/// the connection ends, and the client makes a new one at once.
+///
+/// - Without a network there is no address, and nothing changes. When the device then has the
+///   address from before, the connection goes on.
+/// - An address that only works on the link, or on the device itself, is no new one for a server that
+///   is further away. A system can pick one for a moment when a network comes up.
+/// - What counts is the address that the system picks for this server. Others may come and go. One
+///   that is still there and not picked any more, such as of the network that the device was in
+///   before, or a temporary IPv6 address after its time, counts as changed. With temporary
+///   addresses that is about once a day, and the server has to observe again each time.
+/// - The device cannot see that a NAT on the way gives it another address outside. It finds out when
+///   its next Update gets no answer.
+/// - A client that has already given up on its server for a while, such as after a long time without
+///   a network, has no connection. It registers when it would have tried again, from the address it
+///   has then.
+///
+/// [`check_address`](Self::check_address) changes how often it asks.
 #[derive(Debug)]
 pub struct UdpConnector {
     host: String,
     port: u16,
     /// How many connections were tried.
     tried: AtomicUsize,
+    pub(crate) check_every: Option<Duration>,
+    open: Open,
+}
+
+/// Opens a socket that is connected to a server, from the address that the system picks for it.
+/// That sends nothing.
+#[derive(Clone)]
+struct Open(Arc<OpenSocket>);
+
+type OpenSocket = dyn Fn(SocketAddr) -> io::Result<std::net::UdpSocket> + Send + Sync;
+
+impl fmt::Debug for Open {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Open(..)")
+    }
 }
 
 impl UdpConnector {
@@ -51,7 +108,35 @@ impl UdpConnector {
             host: bracketed.unwrap_or(host).to_owned(),
             port,
             tried: AtomicUsize::new(0),
+            check_every: Some(CHECK_EVERY),
+            open: Open(Arc::new(open)),
         })
+    }
+
+    /// How often a connection checks whether the device has another address, at most once a second.
+    /// It is 30 seconds without this.
+    ///
+    /// `None` does not turn it off: the connection then only checks before it sends. That is for a
+    /// device in Queue Mode, which then does not wake for it: its server sends nothing before the device does. Any other device
+    /// cannot be reached from the change of its address until its next message, which may be an
+    /// Update.
+    pub fn check_address(self, every: Option<Duration>) -> Self {
+        Self {
+            check_every: every.map(|every| every.max(LEAST_PAUSE)),
+            ..self
+        }
+    }
+
+    /// A connector in the network of a test.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn in_network(
+        self,
+        open: impl Fn(SocketAddr) -> io::Result<std::net::UdpSocket> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            open: Open(Arc::new(open)),
+            ..self
+        }
     }
 }
 
@@ -83,7 +168,7 @@ impl Connector for UdpConnector {
             "the server's name has no address",
         ));
         for address in addresses {
-            result = connect(address).await;
+            result = self.connect_to(address);
             if result.is_ok() {
                 break;
             }
@@ -92,16 +177,34 @@ impl Connector for UdpConnector {
     }
 }
 
-async fn connect(server: SocketAddr) -> io::Result<UdpConnection> {
+impl UdpConnector {
+    fn connect_to(&self, server: SocketAddr) -> io::Result<UdpConnection> {
+        let socket = (self.open.0)(server)?;
+        // Kept, as some systems give a socket another address later.
+        let local = socket.local_addr()?.ip();
+        Ok(UdpConnection {
+            socket: UdpSocket::from_std(socket)?,
+            pause: ErrorPause::default(),
+            server,
+            local,
+            check_every: self.check_every,
+            checked_at: Instant::now(),
+            has_moved: false,
+            open: self.open.clone(),
+        })
+    }
+}
+
+fn open(server: SocketAddr) -> io::Result<std::net::UdpSocket> {
     let any: IpAddr = match server {
         SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
         SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
     };
-    let socket = UdpSocket::bind((any, 0)).await?;
+    let socket = std::net::UdpSocket::bind((any, 0))?;
+    socket.set_nonblocking(true)?;
     // From here on the socket only receives what comes from there.
-    socket.connect(server).await?;
-    let pause = ErrorPause::default();
-    Ok(UdpConnection { socket, pause })
+    socket.connect(server)?;
+    Ok(socket)
 }
 
 /// A socket for one server, from a port of its own.
@@ -109,20 +212,47 @@ async fn connect(server: SocketAddr) -> io::Result<UdpConnection> {
 pub struct UdpConnection {
     socket: UdpSocket,
     pause: ErrorPause,
+    server: SocketAddr,
+    /// The address of the device that the server knows.
+    local: IpAddr,
+    check_every: Option<Duration>,
+    checked_at: Instant,
+    /// Whether the device has another address now, which ends the connection.
+    has_moved: bool,
+    open: Open,
 }
 
 impl Connection for UdpConnection {
     async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let mut datagram = ReadBuf::new(buffer);
-        let socket = &self.socket;
-        receive(&mut self.pause, |context| {
-            socket.poll_recv(context, &mut datagram)
-        })
-        .await?;
-        Ok(datagram.filled().len())
+        while !self.has_moved {
+            let check_at = (self.check_every).and_then(|every| self.checked_at.checked_add(every));
+            let socket = &self.socket;
+            tokio::select! {
+                received = receive(&mut self.pause, |context| {
+                    socket.poll_recv(context, &mut datagram)
+                }) => {
+                    received?;
+                    return Ok(datagram.filled().len());
+                }
+                () = sleep_until(check_at.unwrap_or(self.checked_at)), if check_at.is_some() => {}
+            }
+            self.check_address();
+        }
+        Err(io::Error::new(
+            NEW_ADDRESS,
+            "the device has another address now",
+        ))
     }
 
     async fn send(&mut self, datagram: &[u8]) -> io::Result<()> {
+        // The server would not know who it is from, and could not answer.
+        if self.checked_at.elapsed() >= LEAST_PAUSE {
+            self.check_address();
+        }
+        if self.has_moved {
+            return Err(NEW_ADDRESS.into());
+        }
         // An error may be of an ICMP message about the datagram before. The system reports it in place
         // of sending this one, and only once.
         if self.socket.send(datagram).await.is_err() {
@@ -133,6 +263,19 @@ impl Connection for UdpConnection {
 }
 
 impl UdpConnection {
+    /// Finds out whether the system would use another address for the server now. When it has none,
+    /// such as without a network, that is no other.
+    fn check_address(&mut self) {
+        let is_other = || {
+            let picked = (self.open.0)(self.server).and_then(|socket| socket.local_addr());
+            picked.is_ok_and(|picked| {
+                picked.ip() != self.local && reaches(picked.ip(), self.server.ip())
+            })
+        };
+        self.has_moved = (0..TIMES_ASKED).all(|_| is_other());
+        self.checked_at = Instant::now();
+    }
+
     /// Sends a datagram without waiting, where that may be. If it fails the datagram is lost.
     #[cfg(feature = "dtls")]
     pub(crate) fn send_now(&self, datagram: &[u8]) {
@@ -140,6 +283,26 @@ impl UdpConnection {
             let _ = self.socket.try_send(datagram);
         }
     }
+}
+
+/// Whether a server can answer to this address of the device. It cannot to one of a smaller scope
+/// than its own (RFC 4007, section 9), such as a link-local one, unless it is on that link itself.
+fn reaches(address: IpAddr, server: IpAddr) -> bool {
+    /// How far an address goes: nowhere, on the device, on the link, or further.
+    fn scope(address: IpAddr) -> u8 {
+        let (is_on_link, address) = match address.to_canonical() {
+            IpAddr::V4(v4) => (v4.is_link_local(), IpAddr::V4(v4)),
+            IpAddr::V6(v6) => (v6.is_unicast_link_local(), IpAddr::V6(v6)),
+        };
+        match address {
+            _ if address.is_unspecified() => 0,
+            _ if address.is_loopback() => 1,
+            _ if is_on_link => 2,
+            _ => 3,
+        }
+    }
+    let scope_of_address = scope(address);
+    scope_of_address > 0 && scope_of_address >= scope(server)
 }
 
 /// Copies as much of the data as fits, and returns how much that is.
@@ -410,9 +573,7 @@ mod local {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use tokio::time::{Instant, timeout};
+    use tokio::time::timeout;
 
     use super::*;
 
@@ -445,7 +606,8 @@ mod tests {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = server.local_addr().unwrap();
         drop(server);
-        let mut connection = connect(address).await.unwrap();
+        let connector = UdpConnector::new(&address.to_string()).unwrap();
+        let mut connection = connector.connect().await.unwrap();
         connection.send(b"refused").await.unwrap();
         let server = UdpSocket::bind(address).await.unwrap();
         connection.send(b"taken").await.unwrap();
@@ -504,6 +666,31 @@ mod tests {
             "coap://example.com:5683",
         ] {
             assert_eq!(UdpConnector::new(text).err(), Some(InvalidServer), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_address_that_the_server_cannot_answer_to_is_no_new_one() {
+        for (address, server, expected) in [
+            ("192.0.2.7", "198.51.100.1", true),
+            ("10.0.0.7", "198.51.100.1", true),
+            ("169.254.0.7", "198.51.100.1", false),
+            ("169.254.0.7", "169.254.0.1", true),
+            ("127.0.0.1", "198.51.100.1", false),
+            ("127.0.0.7", "127.0.0.1", true),
+            ("0.0.0.0", "198.51.100.1", false),
+            ("0.0.0.0", "127.0.0.1", false),
+            ("2001:db8::7", "2001:db8:1::1", true),
+            ("fe80::7", "2001:db8:1::1", false),
+            ("fe80::7", "fe80::1", true),
+            ("2001:db8::7", "fe80::1", true),
+            ("::1", "2001:db8:1::1", false),
+            ("::", "::1", false),
+            ("::ffff:192.0.2.7", "::ffff:198.51.100.1", true),
+            ("::ffff:169.254.0.7", "::ffff:198.51.100.1", false),
+        ] {
+            let reaches = reaches(address.parse().unwrap(), server.parse().unwrap());
+            assert_eq!(reaches, expected, "{address} for {server}");
         }
     }
 

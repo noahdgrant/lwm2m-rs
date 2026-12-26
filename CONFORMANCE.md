@@ -281,7 +281,6 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Transport 5.1; 1.0.2, 7.1.1 | A client authenticates its server, and encrypts what it sends | Only on Tokio, with DTLS. On Embassy all is sent in the clear, also the keys that a bootstrap server gives |
 | Transport 5.7 | A client can verify that an operation is fresh, for which it should have the Echo option | It cannot. Someone on the path who holds back a Write can deliver it later, for as long as the DTLS session lasts and its window allows |
 | Transport 5.2.9 | After some DTLS alerts a client may try again, and after others it cannot recover by itself | All failures of a handshake are treated the same, as attempts that failed. The alert is not in the Server object (`/1/x/11`) either |
-| Transport 6.4.3; 1.0.2, 8.2.4 | A client without DTLS registers again when its IP address changes | On Embassy it does (`a_new_address_registers_again`). On Tokio it finds out when its next Update gets no answer, or when the application calls `reconnect` |
 | Transport 6.4.4 | 4.05 when a path breaks the rules for paths | 4.04 when a path is too long, or has something else than a number |
 | Core 8.2.2 and 8.2.3; 1.0.2, 7.3.2.3 and 7.3.2.4 | An Execute of an object or an object instance is answered that this is not allowed, which is 4.05 | It is refused, with 4.00. So is one of an instance of a resource that is not for Execute |
 | 1.0.2, 5.3.1 | The binding mode at Register is that of `/1/x/7` | It is what the application gives. Nothing compares the two, or the one of the Device object (`/3/0/16`) |
@@ -306,7 +305,7 @@ The text of the specifications has more rules than appendix B. These are the MUS
 
 ### Not tested
 
-- What a device on Tokio does when its IP address changes. Only what it does when it gets no answer is tested: `a_client_that_gets_no_answer_makes_a_new_connection`.
+- That a device on Tokio notices a new IP address on macOS and Windows. A client without DTLS has to register again then (Transport 6.4.3; 1.0.2, 8.2.4), and ours does, over DTLS too: `a_device_with_a_new_address_registers_again`, `a_device_with_a_new_address_registers_again_in_a_new_session`, and on Embassy `a_new_address_registers_again`. In the tests on Tokio, which run on Linux, the test says which address the system picks. It notices within 30 seconds, or when it next sends. It cannot see an address that a NAT gives it, and finds that out when its next Update gets no answer.
 - That the new connection to a server whose key a bootstrap has changed is a new DTLS session. The test of the new connection has no network.
 - Bootstrap that a bootstrap server starts, with an implementation that is not ours. Leshan does not have it.
 - That our server can write the Access Control, Connectivity Monitoring, Location and Connectivity Statistics objects of a device.

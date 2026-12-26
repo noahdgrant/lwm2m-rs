@@ -1,4 +1,4 @@
-use std::{fmt, future::ready, io, sync::Arc, time::Duration};
+use std::{fmt, future::ready, io, mem, sync::Arc, time::Duration};
 
 use lwm2m_client::{
     Objects,
@@ -214,6 +214,8 @@ impl<C: Connector> Bootstrap<C> {
     {
         let clock = self.clock;
         let mut link = Link::Down;
+        // Whether the machine takes it that there is one.
+        let mut is_connected = false;
         let mut buffer = vec![0; MAX_DATAGRAM];
         machine
             .start(objects, clock.now())
@@ -274,6 +276,7 @@ impl<C: Connector> Bootstrap<C> {
             if failed {
                 // The server may have another address by now.
                 link = Link::Down;
+                is_connected = false;
             }
 
             tokio::select! {
@@ -282,6 +285,7 @@ impl<C: Connector> Bootstrap<C> {
                     match incoming {
                         Incoming::Connected(connection) => {
                             link = Link::Up(connection);
+                            is_connected = true;
                             machine.reconnected(now);
                         }
                         Incoming::Datagram(length) => {
@@ -289,12 +293,15 @@ impl<C: Connector> Bootstrap<C> {
                             machine.receive(datagram, objects, now);
                         }
                         Incoming::Failed(error) => {
-                            // One that could not be made is tried again with the next transmission
-                            // of the Bootstrap-Request, until they end.
-                            if matches!(link, Link::Up(_)) {
+                            let has_moved = link.has_moved(&error);
+                            link = Link::Down;
+                            if has_moved {
+                                link.connect(&self.connector);
+                            } else if mem::take(&mut is_connected) {
                                 machine.disconnected(now);
                             }
-                            link = Link::Down;
+                            // One that could not be made is tried again with the next transmission
+                            // of the Bootstrap-Request, until they end.
                             let event = BootstrapEvent::Disconnected(Arc::new(error));
                             let _ = self.events.send(event);
                         }
