@@ -56,7 +56,8 @@ pub enum EndpointEvent {
     /// [`EndpointDriver::with_store`]. That attempt has failed.
     NotStored(Arc<io::Error>),
     /// There is no connection to a server: one could not be made, or the one there was has failed.
-    /// Another is made when there is next something to send.
+    /// Another is made when there is next something to send, or at once if the device has another
+    /// address now ([`UdpConnector`](crate::UdpConnector)).
     #[non_exhaustive]
     Disconnected {
         /// The number the device knows the server by. `None` for the bootstrap server.
@@ -331,6 +332,9 @@ impl<O: Objects> Endpoint<O> {
 
     /// Makes a new connection in place of each there is, such as when the device has moved to
     /// another network. It registers again with the servers that it was registered with.
+    ///
+    /// It does so by itself with each server that the device has another address for
+    /// ([`UdpConnector`](crate::UdpConnector) says how it notices).
     pub async fn reconnect(&self) -> Result<(), Closed> {
         tell(&self.commands, Command::Reconnect).await
     }
@@ -536,11 +540,18 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                 (self.endpoint).receive(peer, datagram, &mut self.objects, now);
             }
             Incoming::Failed(error) => {
+                let has_moved = line.link.has_moved(&error);
                 self.links.remove(&peer);
                 let _ = self.events.send(EndpointEvent::Disconnected {
                     short_server_id: peer.short_server_id(),
                     error: Arc::new(error),
                 });
+                if has_moved {
+                    self.connect(peer);
+                    if self.links.contains_key(&peer) {
+                        return;
+                    }
+                }
                 (self.endpoint).disconnected(peer, &mut self.objects, now);
             }
         }

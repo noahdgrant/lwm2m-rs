@@ -55,8 +55,9 @@
 //! client. What to know of it:
 //!
 //! - There are no Connection IDs (RFC 9146) and sessions are not resumed. A client whose address
-//!   changes, as behind a NAT, finds out when its next Update gets no answer, and then does a full
-//!   handshake. Until then the server cannot reach it.
+//!   changes does a full handshake. It [notices](UdpConnector#when-the-device-gets-another-address)
+//!   a new address of its own soon, but one that a NAT gives it only when its next Update gets no
+//!   answer. Until then the server cannot reach it.
 //! - The server does not have TLS_PSK_WITH_AES_128_CBC_SHA256, which the specification asks of it
 //!   (LwM2M Transport 1.1, section 5.2.8.1). A client that has no other suite cannot connect.
 //! - The protocol is that of the crate `dimpl`, with the cryptography of the RustCrypto crates. No
@@ -88,6 +89,8 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod account;
+#[cfg(all(test, target_os = "linux"))]
+mod address_tests;
 mod bootstrap;
 mod bootstrap_server;
 mod client;

@@ -1,4 +1,4 @@
-use std::{fmt, io};
+use std::{fmt, io, time::Duration};
 
 use lwm2m_client::objects::{Credentials, SecurityAccount};
 
@@ -58,6 +58,16 @@ impl AccountConnector {
             _ => return Err(unsupported()),
         };
         Ok(Self(kind))
+    }
+
+    /// How often a connection checks whether the device has another address: see
+    /// [`UdpConnector::check_address`].
+    pub fn check_address(self, every: Option<Duration>) -> Self {
+        Self(match self.0 {
+            Kind::Udp(connector) => Kind::Udp(connector.check_address(every)),
+            #[cfg(feature = "dtls")]
+            Kind::Dtls(connector) => Kind::Dtls(connector.check_address(every)),
+        })
     }
 }
 

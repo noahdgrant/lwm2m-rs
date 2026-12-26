@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, fmt, io, sync::Arc};
+use std::{collections::VecDeque, fmt, io, sync::Arc, time::Duration};
 
 use tokio::time::{Instant, sleep_until};
 
@@ -18,7 +18,7 @@ use crate::{Connection, Connector, UdpConnection, UdpConnector, udp::copy};
 /// TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. The server has to support the Extended Master
 /// Secret (RFC 7627).
 pub struct DtlsConnector {
-    udp: UdpConnector,
+    pub(crate) udp: UdpConnector,
     config: Arc<dimpl::Config>,
 }
 
@@ -53,6 +53,14 @@ impl DtlsConnector {
             .expect("the configuration does not depend on the parameters");
         let config = Arc::new(config);
         Ok(Self { udp, config })
+    }
+
+    /// How often a connection checks whether the device has another address: see
+    /// [`UdpConnector::check_address`]. With another address the session ends, and the next one starts
+    /// with a new handshake.
+    pub fn check_address(self, every: Option<Duration>) -> Self {
+        let udp = self.udp.check_address(every);
+        Self { udp, ..self }
     }
 }
 

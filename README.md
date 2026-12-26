@@ -210,6 +210,7 @@ Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https:/
 |---|---|---|
 | Registration as LwM2M 1.0 and as 1.1 | Yes | Yes |
 | Register, Update, Deregister | Yes | Yes |
+| Registering again when the device gets another IP address | Yes | |
 | Read, Write, Execute, Create, Delete, Discover, Write-Attributes | Yes | Yes |
 | Read-Composite and Write-Composite | Yes | Yes |
 | Queue Mode | Yes | Yes |
@@ -241,7 +242,7 @@ LwM2M 1.0 also lets a bootstrap server configure a device that did not ask. `Boo
 - Observe-Composite. Our client answers one with the values, and does not observe them.
 - DTLS with raw public keys or certificates.
 - Access Control. Each server of a device may do everything.
-- DTLS Connection ID. A client whose address changes, as behind a NAT, needs a new handshake.
+- DTLS Connection ID. A client whose address changes needs a new handshake. It does that by itself when the address is its own. One that a NAT gives it, it cannot see, and it finds out when its next Update gets no answer.
 - The cipher suite TLS_PSK_WITH_AES_128_CBC_SHA256, which LwM2M 1.1 asks of a server. A client that has no other cannot connect.
 - CoAP over TCP, SMS and non-IP transports, and OSCORE.
 
@@ -252,6 +253,7 @@ DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), with the cryptography
 - Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap. Observe is tested in both directions over UDP, with attributes, blocks and stored notifications from our client, and Send in both directions too, with a history and blocks from our client. Composite reads and writes are tested in both directions. Our bootstrap server also asks its client what it has, with Bootstrap-Discover and Bootstrap-Read. A server that tells a registered device to bootstrap again is tested in both directions. A bootstrap that the bootstrap server starts is not, as Leshan does not have it: that is tested with our client and our server only. Leshan's server pushes a firmware package of 400 KiB to our client, as opaque bytes and in TLV, has it installed, cancels it, and gives a URI. It also reads and observes the network, the location and the statistics of our client, and starts and stops the counting. Queue Mode is tested in both directions as well: our client says when it may sleep, does not hear Leshan's server then, and gets the request that waited once it wakes.
 - With unit tests of the protocol crates. They read no clock, so each test sets the time itself, and does not wait. Block-wise transfers also go over a simulated link that loses, repeats, delays and reorders datagrams.
 - With a device that has several servers and a bootstrap server, against servers of the test that accept, refuse or are silent: the order, the delays and retries, and what a bootstrap changes. It is run over UDP against our own servers too, on Tokio and on Embassy. There the bootstrap server also starts by itself, and on Tokio over DTLS as well.
+- With a device on Tokio that gets another address, loses its network or has two servers, over UDP and DTLS on Linux. The test says which address the system picks. That a device notices it on macOS and Windows was not tested.
 - With a simulation of a client that is observed, on each change the same 400 random courses of lost messages, new connections, blocks and changes. A model says what the server has to get. In some of the courses with losses the client also sends Updates and values of its own, and no more messages may wait for an acknowledgement than RFC 7252 allows.
 - With our client and our server for eight days in the time of the test, on each change: the message IDs of both come round, and what they keep in memory does not grow.
 - `lwm2m-embassy` on a computer, against our server and our bootstrap server, with two network stacks of Embassy and a time that the test sets. Our server also pushes a firmware package there, which `embassy-boot` writes to a flash in memory that takes long to erase. The bootloader itself is not run, and no firmware was updated on a real device.

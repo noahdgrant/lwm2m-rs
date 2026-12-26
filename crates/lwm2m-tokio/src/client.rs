@@ -16,6 +16,7 @@ use tokio::{
 use crate::{
     Closed, Connection, Connector,
     runtime::{COMMAND_CAPACITY, Clock, EVENT_CAPACITY, MAX_DATAGRAM, OsRandom, ask, tell},
+    transport::NEW_ADDRESS,
 };
 
 /// The specifications' values, except that the client never gives up on registering.
@@ -37,7 +38,8 @@ pub enum ClientEvent {
     Client(Event),
     /// There is no connection to the server: one could not be made, such as when the server's
     /// name could not be resolved, or the one there was has failed. The client tries again when
-    /// it next has something to send.
+    /// it next has something to send, or at once if the device has another address now
+    /// ([`UdpConnector`](crate::UdpConnector)).
     Disconnected(Arc<io::Error>),
 }
 
@@ -411,7 +413,8 @@ impl<O: Objects> Client<O> {
     /// message may come, and then this would have to be asked again.
     ///
     /// When the device wakes, call [`update`](Self::update) before this again, or
-    /// [`reconnect`](Self::reconnect) if its address is another. That has the server send what waits,
+    /// [`reconnect`](Self::reconnect) if it knows that its address is another. Without that the
+    /// connection finds out by itself when it sends. That has the server send what waits,
     /// and without it the device may sleep again at once. If there is no network, the device may
     /// sleep once an attempt to register has failed, which takes some minutes, and until the next
     /// one. To give up sooner, stop waiting for this, such as with [`tokio::time::timeout`].
@@ -450,7 +453,9 @@ impl<O: Objects> Client<O> {
     /// Makes a new connection to the server, such as when the device has moved to another network.
     /// A client that was registered registers again.
     ///
-    /// The client does this by itself before it tries again after the server did not answer.
+    /// The client does this by itself before it tries again after the server did not answer, and
+    /// when the device has another address ([`UdpConnector`](crate::UdpConnector) says how it
+    /// notices).
     pub async fn reconnect(&self) -> Result<(), Closed> {
         tell(&self.commands, Command::Reconnect).await
     }
@@ -477,6 +482,11 @@ pub(crate) enum Incoming<C> {
 }
 
 impl<C: Connection> Link<C> {
+    /// Whether this error of the connection there is says that the device has another address.
+    pub fn has_moved(&self, error: &io::Error) -> bool {
+        matches!(self, Self::Up(_)) && error.kind() == NEW_ADDRESS
+    }
+
     /// Starts to make a new one, in place of what there is.
     pub fn connect<T: Connector<Connection = C>>(&mut self, connector: &Arc<T>) {
         let connector = Arc::clone(connector);
@@ -572,13 +582,16 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                         }
                         Incoming::Failed(error) => {
                             let ended = matches!(self.link, Link::Up(_));
+                            let has_moved = self.link.has_moved(&error);
                             self.link = Link::Down;
                             let event = ClientEvent::Disconnected(Arc::new(error));
                             let _ = self.events.send(event);
                             // Without a connection the server cannot reach a client that is
                             // registered. One that is registering and could not connect goes on:
                             // its retransmissions try again, until they end.
-                            if ended || self.client.is_registered() {
+                            if has_moved {
+                                self.link.connect(&self.connector);
+                            } else if ended || self.client.is_registered() {
                                 self.client.disconnected(now);
                             }
                         }

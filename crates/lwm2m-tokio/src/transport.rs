@@ -4,6 +4,9 @@ use std::{fmt::Debug, future::Future, io};
 
 use lwm2m_server::{Access, bootstrap};
 
+/// The kind of the error with which a connection ends because the device has another address.
+pub(crate) const NEW_ADDRESS: io::ErrorKind = io::ErrorKind::AddrNotAvailable;
+
 /// Makes a client's connections to its server.
 pub trait Connector: Send + Sync + 'static {
     /// What it makes.
@@ -28,6 +31,10 @@ pub trait Connection: Send + 'static {
     /// An error ends the connection. One that the next datagram may not have, such as that nobody
     /// listens at the server's port yet, is not to be returned: a Register that waits for its
     /// answer then fails, and the next one waits as [`Retry`](lwm2m_client::Retry) says.
+    ///
+    /// An error of the kind [`AddrNotAvailable`](io::ErrorKind::AddrNotAvailable) says that the
+    /// device has another address than the server knows. Then a new connection is made at once, and
+    /// what the client was doing starts again on it, as after [`Client::reconnect`](crate::Client::reconnect).
     ///
     /// The future is dropped and made again often, which must lose nothing. It is always polled
     /// while the connection is in use, so a transport with timers of its own runs them here.
