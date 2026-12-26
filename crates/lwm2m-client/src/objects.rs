@@ -309,7 +309,7 @@ impl Object for Security {
 
 /// The Server object (1): what the device knows of each server it registers with.
 ///
-/// A server can write its lifetime, execute Registration Update Trigger, and execute Disable. The
+/// A server can write its lifetime and its binding, execute Registration Update Trigger, and execute Disable. The
 /// [`Client`](crate::Client) of that server acts on all of these. It can turn Send on, by writing
 /// false to Mute Send (23). No server can create or delete an account, but a bootstrap server can.
 ///
@@ -356,9 +356,15 @@ pub struct ServerInstance {
     /// Whether [`Client::send_values`](crate::Client::send_values) is off, which it also is
     /// without this.
     pub mute_send: Option<bool>,
-    /// How the device is reached, as in the `b` of a Register. The server cannot write another
-    /// one than this.
-    pub binding: String,
+    /// How the device is reached (Binding, 7), as in the `b` of a Register: `U` for UDP. The server
+    /// can write another that the device can work with, which has a `U` in it.
+    ///
+    /// In LwM2M 1.0 it also says whether the device is in Queue Mode, as in `UQ`, and the
+    /// [`Client`](crate::Client) registers with it.
+    ///
+    /// Leave it `None`, and the client sets it to what its registration parameters say. An
+    /// application that stores the accounts stores this too, as a server may have written it.
+    pub binding: Option<String>,
     /// The number of the last DTLS alert with which this server ended a session or a handshake
     /// (TLS-DTLS Alert Code, 11), such as 115 for an identity that it does not know. The client sets
     /// it ([`Client::alert_received`](crate::Client::alert_received)), and servers can read it.
@@ -407,7 +413,7 @@ impl ServerInstance {
             disable_timeout: None,
             store_notifications: true,
             mute_send: None,
-            binding: UDP.to_owned(),
+            binding: None,
             tls_alert: None,
             registration_order: None,
             registration_delay: None,
@@ -464,9 +470,7 @@ impl ServerInstance {
             }
         }
         if let Some(Value::String(binding)) = take(7) {
-            // The letters of LwM2M 1.0 and 1.1. This device needs the first.
-            let known = binding.chars().all(|letter| "UTSNQ".contains(letter));
-            account.binding = Some(binding).filter(|binding| known && binding.contains(UDP))?;
+            account.binding = Some(Some(binding).filter(|binding| is_binding(binding))?);
         }
         account.write(values).ok()?;
         Some(account)
@@ -483,7 +487,7 @@ impl ServerInstance {
             (3, number(self.default_max_period)),
             (5, number(self.disable_timeout)),
             (6, Some(self.store_notifications.into())),
-            (7, Some(self.binding.clone().into())),
+            (7, self.binding.clone().map(Into::into)),
             (11, unsigned(self.tls_alert.map(u32::from))),
             (13, self.registration_order.map(self::unsigned)),
             (14, unsigned(self.registration_delay)),
@@ -518,7 +522,11 @@ impl ServerInstance {
                 }
                 (6, Contents::Single(Value::Boolean(store))) => self.store_notifications = store,
                 (23, Contents::Single(Value::Boolean(mute))) => self.mute_send = Some(mute),
-                (7, Contents::Single(Value::String(binding))) if binding == self.binding => {}
+                (7, Contents::Single(Value::String(binding)))
+                    if is_binding(&binding) || self.binding.as_ref() == Some(&binding) =>
+                {
+                    self.binding = Some(binding);
+                }
                 (_, Contents::Single(Value::Integer(seconds))) => {
                     let value = self.optional(resource).ok_or(Error::BadRequest)?;
                     *value = Some(seconds.try_into().map_err(|_| Error::BadRequest)?);
@@ -528,6 +536,14 @@ impl ServerInstance {
         }
         Ok(())
     }
+}
+
+/// Whether a server can have this as the Binding of a device that is reached over UDP: the letters
+/// of LwM2M 1.0 and 1.1, each once at most, with the one for UDP.
+fn is_binding(text: &str) -> bool {
+    let mut letters = text.chars().enumerate();
+    text.contains(UDP)
+        && letters.all(|(at, letter)| "UTSNQ".contains(letter) && text.find(letter) == Some(at))
 }
 
 fn unsigned(number: u64) -> Contents {
@@ -626,6 +642,8 @@ impl Object for Server {
         _request: &mut Request<Contents>,
     ) -> Result<Contents, Error> {
         let mut values = self.account(instance)?.values();
+        // It is mandatory. No client has said what it is yet.
+        values.entry(7).or_insert_with(|| UDP.to_owned().into());
         values.remove(&resource).ok_or(Error::NotFound)
     }
 
@@ -695,6 +713,12 @@ impl Object for Server {
             account.tls_alert = Some(alert);
         }
     }
+
+    fn default_binding(&mut self, instance: u16, binding: &str) {
+        if let Some(account) = self.accounts.get_mut(&instance) {
+            account.binding.get_or_insert_with(|| binding.to_owned());
+        }
+    }
 }
 
 /// The Device object (3): what the device is, and how it is doing.
@@ -734,8 +758,14 @@ pub struct Device {
     /// Error Code (11): what is wrong, each from 1 to 8. With none the server reads one 0, which
     /// is no error.
     pub errors: Vec<u8>,
-    /// Current Time (13): what gives the seconds since the Unix epoch. The server cannot set it.
+    /// Current Time (13): what gives the seconds since the Unix epoch.
     pub clock: Option<fn() -> i64>,
+    /// Sets the [`clock`](Self::clock) to the seconds since the Unix epoch that a server writes. An
+    /// error is the answer to the server, and then nothing of what it wrote is taken. Without this,
+    /// or without a clock, a server cannot write the time and gets 4.05.
+    ///
+    /// The time is what the server says, and may be any.
+    pub set_clock: Option<fn(i64) -> Result<(), Error>>,
     /// UTC Offset (14), such as `+01:00`. The server can write it, in at most 64 bytes.
     pub utc_offset: Option<String>,
     /// Timezone (15), such as `Europe/Paris`. The server can write it, in at most 64 bytes.
@@ -772,7 +802,7 @@ const DEVICE: Definition<'static> = Definition::new(
             .multiple()
             .mandatory(),
         Resource::execute(12),
-        Resource::read(13, ValueType::Time),
+        Resource::read_write(13, ValueType::Time),
         Resource::read_write(14, ValueType::String),
         Resource::read_write(15, ValueType::String),
         Resource::read(16, ValueType::String).mandatory(),
@@ -801,6 +831,7 @@ impl Default for Device {
             memory_free: None,
             errors: Vec::new(),
             clock: None,
+            set_clock: None,
             utc_offset: None,
             timezone: None,
             binding: UDP.to_owned(),
@@ -857,24 +888,51 @@ impl Device {
             _ => None,
         }
     }
+
+    /// Whether a server can write the time.
+    fn has_settable_clock(&self) -> bool {
+        self.clock.is_some() && self.set_clock.is_some()
+    }
+
+    fn set_time(&self, time: Option<i64>) -> Result<(), Error> {
+        match (time, self.set_clock) {
+            (None, _) => Ok(()),
+            (Some(time), Some(set_clock)) if self.has_settable_clock() => set_clock(time),
+            _ => Err(Error::NotAllowed),
+        }
+    }
 }
 
 /// The longest text that a server can write to the Device object, in bytes. The device keeps it, and
 /// a copy for each observation of it. The longest name of a time zone has 32.
 const MAX_TEXT: usize = 64;
 
-/// The UTC Offset and the Timezone in what a server writes to the Device object.
-fn written(mut values: Values) -> Result<(Option<String>, Option<String>), Error> {
-    let mut text = |resource| match values.remove(&resource) {
-        Some(Contents::Single(Value::String(text))) => Some(text),
-        _ => None,
-    };
-    let texts = (text(14), text(15));
-    let too_long = |text: &Option<String>| text.as_ref().is_some_and(|text| text.len() > MAX_TEXT);
-    if values.is_empty() && !too_long(&texts.0) && !too_long(&texts.1) {
-        Ok(texts)
-    } else {
-        Err(Error::BadRequest)
+/// What a server writes to the Device object.
+struct Written {
+    time: Option<i64>,
+    utc_offset: Option<String>,
+    timezone: Option<String>,
+}
+
+impl Written {
+    fn read(mut values: Values) -> Result<Self, Error> {
+        let time = match values.remove(&13) {
+            Some(Contents::Single(Value::Time(time))) => Some(time),
+            Some(_) => return Err(Error::BadRequest),
+            None => None,
+        };
+        let mut text = |resource| match values.remove(&resource) {
+            Some(Contents::Single(Value::String(text))) if text.len() <= MAX_TEXT => Ok(Some(text)),
+            Some(_) => Err(Error::BadRequest),
+            None => Ok(None),
+        };
+        let (utc_offset, timezone) = (text(14)?, text(15)?);
+        let written = Self {
+            time,
+            utc_offset,
+            timezone,
+        };
+        (values.is_empty().then_some(written)).ok_or(Error::BadRequest)
     }
 }
 
@@ -906,16 +964,25 @@ impl Object for Device {
         values: Values,
         _request: &mut Request,
     ) -> Result<(), Error> {
-        let (utc_offset, timezone) = written(values)?;
-        self.utc_offset = utc_offset.or(self.utc_offset.take());
-        self.timezone = timezone.or(self.timezone.take());
+        let written = Written::read(values)?;
+        self.set_time(written.time)?;
+        self.utc_offset = written.utc_offset.or(self.utc_offset.take());
+        self.timezone = written.timezone.or(self.timezone.take());
         Ok(())
     }
 
     fn can_write(&self, changes: &BTreeMap<u16, Values>, _server: u16) -> CanWrite {
-        let mut changes = changes.values();
-        let taken = changes.try_for_each(|values| written(values.clone()).map(|_| ()));
-        taken.into()
+        let mut can_write = CanWrite::Yes;
+        for values in changes.values() {
+            match Written::read(values.clone()) {
+                Err(error) => return CanWrite::No(error),
+                Ok(Written { time: None, .. }) => {}
+                // Only the application knows whether it takes the time.
+                Ok(_) if self.has_settable_clock() => can_write = CanWrite::CannotTell,
+                Ok(_) => return CanWrite::No(Error::NotAllowed),
+            }
+        }
+        can_write
     }
 
     fn replace(
@@ -924,7 +991,9 @@ impl Object for Device {
         values: Values,
         _request: &mut Request,
     ) -> Result<(), Error> {
-        (self.utc_offset, self.timezone) = written(values)?;
+        let written = Written::read(values)?;
+        self.set_time(written.time)?;
+        (self.utc_offset, self.timezone) = (written.utc_offset, written.timezone);
         Ok(())
     }
 

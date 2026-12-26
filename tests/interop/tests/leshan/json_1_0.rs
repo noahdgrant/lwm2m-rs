@@ -1,5 +1,7 @@
 //! The JSON of LwM2M 1.0, with Leshan on the other side.
 
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use lwm2m_client::{
     Event as ClientEvent,
     objects::{Device, Server as ServerObject, ServerInstance},
@@ -121,6 +123,8 @@ async fn leshan_takes_and_gives_the_json_of_1_0() {
     assert_eq!(read(&server, created).await, nodes(5));
 }
 
+static CLOCK: AtomicI64 = AtomicI64::new(0);
+
 #[tokio::test]
 async fn our_client_of_1_0_takes_and_gives_what_leshan_asks_for() {
     let network = Network::new();
@@ -129,6 +133,11 @@ async fn our_client_of_1_0_takes_and_gives_what_leshan_asks_for() {
     parameters.version = ProtocolVersion::V1_0;
     let mut device = Device::default();
     device.manufacturer = Some("h\u{e9}llo".into());
+    device.clock = Some(|| CLOCK.load(Ordering::Relaxed));
+    device.set_clock = Some(|time| {
+        CLOCK.store(time, Ordering::Relaxed);
+        Ok(())
+    });
     let objects = (ServerObject::new(1, 300), device);
     let connector = UdpConnector::new("127.0.0.1:5683").unwrap();
     let (client, driver) = Client::new(connector, parameters, objects).unwrap();
@@ -163,6 +172,7 @@ async fn our_client_of_1_0_takes_and_gives_what_leshan_asks_for() {
         let account = client.with_objects(|(server, _)| server.accounts[&0].clone());
         let mut expected = ServerInstance::new(1, lifetime);
         expected.store_notifications = true;
+        expected.binding = Some("U".into());
         assert_eq!(account.await.unwrap(), expected, "{format}");
 
         let read = ask("GET", "/1/0", format, None).await;
@@ -174,5 +184,23 @@ async fn our_client_of_1_0_takes_and_gives_what_leshan_asks_for() {
         let read = ask("GET", "/3/0/0", format, None).await;
         let manufacturer = single(0, "STRING", json!("h\u{e9}llo"));
         assert_eq!(read["content"], manufacturer, "{format}");
+    }
+
+    // The clock is the application's, which here takes what it is given.
+    let time = single(13, "TIME", json!(1_800_000_000_000_i64));
+    let written = ask("PUT", "/3/0/13", "", Some(&time)).await;
+    assert_eq!(written["status"], "CHANGED(204)", "{written}");
+    assert_eq!(CLOCK.load(Ordering::Relaxed), 1_800_000_000);
+
+    // Queue Mode is in the binding.
+    assert_eq!(registration["queuemode"], false, "{registration}");
+    let binding = single(7, "STRING", json!("UQ"));
+    let written = ask("PUT", "/1/0/7", "", Some(&binding)).await;
+    assert_eq!(written["status"], "CHANGED(204)", "{written}");
+    loop {
+        let updated = leshan.event("UPDATED", NAME).await;
+        if updated["registration"]["queuemode"] == true {
+            break;
+        }
     }
 }

@@ -322,6 +322,11 @@ pub trait Object {
     /// Anyone on the network can forge one, as often as they like. So do not store it in flash each
     /// time.
     fn alert_received(&mut self, _instance: u16, _alert: u8) {}
+
+    /// Takes the Binding (7) that the server of this instance has unless something else was set on
+    /// purpose, as the `b` of a Register has it. Only the Server object (1) is told, each time that
+    /// its client looks at the objects.
+    fn default_binding(&mut self, _instance: u16, _binding: &str) {}
 }
 
 /// What an object answers to [`Object::can_write`]. It can be made from a `Result`.
@@ -801,6 +806,9 @@ macro_rules! object_behind {
             }
             fn alert_received(&mut self, instance: u16, alert: u8) {
                 (**self).alert_received(instance, alert);
+            }
+            fn default_binding(&mut self, instance: u16, binding: &str) {
+                (**self).default_binding(instance, binding);
             }
         }
     };

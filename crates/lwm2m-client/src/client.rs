@@ -15,7 +15,7 @@ use lwm2m_core::{
     observe::{self, Action},
     path::Path,
     random::Random,
-    registration::{ParameterError, ProtocolVersion, REGISTER_PATH, Register, Update},
+    registration::{Bindings, ParameterError, ProtocolVersion, REGISTER_PATH, Register, Update},
     status::StatusCode,
 };
 
@@ -23,7 +23,7 @@ use crate::{
     access,
     attempts::Attempts,
     bootstrap::view,
-    dispatch::{self, Asking, Dispatcher, Later, Outcome, Reading, Reply, Then},
+    dispatch::{self, Asking, BINDING, Dispatcher, Later, Outcome, Reading, Reply, Then},
     later::{Answer, Answered, Request, Ticket, TicketId},
     object::{Contents, Error, Objects},
     observation::{Answers, Context, Defaults, Limits, Observations, Sent},
@@ -350,6 +350,9 @@ pub enum RegistrationError {
     /// The object with this ID is not there: the Server object (1) or the Device object (3), which
     /// have to be in each Register (LwM2M Core 1.1, section 6.2.1).
     NoObject(u16),
+    /// In LwM2M 1.0 the Binding of the Server object (`/1/x/7`) decides over the bindings and Queue
+    /// Mode (LwM2M 1.0.2, section 5.3.1), and it says something else. Change it there.
+    Binding,
 }
 
 impl From<ParameterError> for RegistrationError {
@@ -364,6 +367,9 @@ impl fmt::Display for RegistrationError {
             Self::Parameter(error) => error.fmt(f),
             Self::TooLarge => f.write_str("too large for a datagram"),
             Self::NoObject(id) => f.write_str(no_object(*id)),
+            Self::Binding => {
+                f.write_str("the Binding of the Server object (/1/x/7) says something else")
+            }
         }
     }
 }
@@ -435,6 +441,46 @@ impl core::error::Error for SendValuesError {}
 struct Registration {
     parameters: Register,
     objects: ObjectLinks,
+}
+
+/// How the device is reached.
+#[derive(Clone, Copy, PartialEq)]
+struct Modes {
+    bindings: Bindings,
+    queue_mode: bool,
+}
+
+impl Modes {
+    fn of(parameters: &Register) -> Self {
+        Self {
+            bindings: parameters.bindings,
+            queue_mode: parameters.queue_mode,
+        }
+    }
+
+    /// The Binding of LwM2M 1.0, if it is one.
+    fn read(text: &str) -> Option<Self> {
+        let (bindings, queue_mode) = Bindings::read(text, ProtocolVersion::V1_0).ok()?;
+        Some(Self {
+            bindings,
+            queue_mode,
+        })
+    }
+
+    /// What `stored` says, as far as the device supports it (LwM2M 1.0.2, section 5.3.1.1). When it
+    /// supports nothing of it, or nothing is stored, that is what the application gave.
+    fn with(self, stored: Option<Self>) -> Self {
+        let usable = stored.and_then(|stored| {
+            let bindings = dispatch::common(stored.bindings, self.bindings)?;
+            Some(Self { bindings, ..stored })
+        });
+        usable.unwrap_or(self)
+    }
+
+    fn set(self, parameters: &mut Register) {
+        parameters.bindings = self.bindings;
+        parameters.queue_mode = self.queue_mode;
+    }
 }
 
 enum State {
@@ -597,6 +643,10 @@ const MAX_TOUCHED: usize = 16;
 ///
 /// A device that is not always there says so when it registers, with [`Register::queue_mode`]. The
 /// server then keeps its requests until it hears from the device (LwM2M Transport 1.1, section 6.5).
+/// In LwM2M 1.0 the [binding](crate::objects::ServerInstance::binding) in the Server object decides:
+/// `UQ`, and not `U`, is Queue Mode. Unless it is set it gets what the parameters say. The server can
+/// write either.
+///
 /// The client says when the device may sleep, and until when ([`may_sleep`](Self::may_sleep)). To
 /// sleep is for the application to do: to turn off the radio, the processor, or both.
 ///
@@ -642,6 +692,10 @@ pub struct Client<R> {
     active_at: Duration,
     /// What the server should know.
     wanted: Registration,
+    /// What the application says of how the device is reached.
+    given: Modes,
+    /// What the Server object says of it, in LwM2M 1.0.
+    stored: Option<Modes>,
     state: State,
     pending: Option<Pending>,
     attempts: Attempts,
@@ -667,6 +721,11 @@ impl<R: Random> Client<R> {
     /// lists. Without one of them this is [`RegistrationError::NoObject`]. The lifetime in the
     /// Server object replaces the one in `parameters`, as they have to be the same (LwM2M Core 1.1,
     /// section 6.2.1).
+    ///
+    /// In LwM2M 1.0 its [binding](crate::objects::ServerInstance::binding) also replaces the
+    /// bindings and Queue Mode (LwM2M 1.0.2, section 5.3.1), but for those that `parameters` do not
+    /// have. If none is left, or it is malformed, `parameters` count. A binding that is `None`
+    /// becomes what they say.
     pub fn new(
         parameters: Register,
         objects: &mut dyn Objects,
@@ -691,9 +750,11 @@ impl<R: Random> Client<R> {
         let dispatcher = Dispatcher::new(
             root,
             parameters.version,
+            parameters.bindings,
             config.max_attribute_paths,
             config.max_values,
         );
+        let given = Modes::of(&parameters);
         let wanted = Registration {
             parameters,
             objects: ObjectLinks::default(),
@@ -734,6 +795,8 @@ impl<R: Random> Client<R> {
             awake_time: config.awake_time,
             active_at: Duration::ZERO,
             wanted,
+            given,
+            stored: None,
             state: State::Idle,
             pending: None,
             attempts: Attempts::first(),
@@ -747,6 +810,7 @@ impl<R: Random> Client<R> {
             events: VecDeque::new(),
             last: VecDeque::new(),
         };
+        client.wanted.check()?;
         client.look_at(objects);
         client.wanted.check()?;
         Ok(client)
@@ -854,12 +918,27 @@ impl<R: Random> Client<R> {
     /// new Register when [`Register::update_to`] has no Update for it.
     ///
     /// Change the lifetime in the Server object, if there is one, and not here: the client takes
-    /// it from there.
+    /// it from there. In LwM2M 1.0 that is also so for the bindings and Queue Mode, which are in the
+    /// [binding](crate::objects::ServerInstance::binding): another than that is
+    /// [`RegistrationError::Binding`] here. After a change there, call
+    /// [`objects_changed`](Self::objects_changed).
     pub fn change(&mut self, change: &Update, now: Duration) -> Result<(), RegistrationError> {
         let mut wanted = self.wanted.clone();
+        self.given.set(&mut wanted.parameters);
         wanted.parameters.apply(change);
         wanted.check()?;
+        let given = Modes::of(&wanted.parameters);
+        // A change of something else is fine while a server has it otherwise.
+        if change.bindings.is_some() || change.queue_mode.is_some() {
+            if given.with(self.stored) != given {
+                return Err(RegistrationError::Binding);
+            }
+        } else {
+            given.with(self.stored).set(&mut wanted.parameters);
+        }
         self.wanted = wanted;
+        self.given = given;
+        self.dispatcher.set_supported(given.bindings);
         self.update_if_needed(now);
         Ok(())
     }
@@ -1338,6 +1417,22 @@ impl<R: Random> Client<R> {
     fn look_at(&mut self, objects: &mut dyn Objects) {
         if let Some(lifetime) = self.own_number(objects, LIFETIME) {
             self.wanted.parameters.lifetime = lifetime;
+        }
+        let given =
+            (self.given.bindings).write(self.wanted.parameters.version, self.given.queue_mode);
+        if let (Ok(binding), Some(server)) = (given, view::find(objects, SERVER)) {
+            server.default_binding(self.server_instance, &binding);
+        }
+        // The Register has what the Binding says, in LwM2M 1.0 (LwM2M 1.0.2, section 5.3.1, table
+        // 7). Later it has what the device supports, which the Binding does not change (LwM2M Core
+        // 1.1, sections 6.2.1 and 6.2.1.2).
+        if self.wanted.parameters.version == ProtocolVersion::V1_0 {
+            self.stored = match self.own_value(objects, BINDING) {
+                Some(Value::String(text)) => Modes::read(&text),
+                _ => None,
+            };
+            let modes = self.given.with(self.stored);
+            modes.set(&mut self.wanted.parameters);
         }
         let links = self.dispatcher.links(objects);
         if links != self.wanted.objects {

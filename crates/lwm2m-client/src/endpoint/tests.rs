@@ -1029,6 +1029,18 @@ fn an_alert_gets_to_an_object_behind_a_pointer() {
 }
 
 #[test]
+fn a_binding_gets_to_an_object_behind_a_pointer_and_only_where_there_is_none() {
+    let mut server = ServerObject::new(1, 300);
+    for binding in ["UQ", "U"] {
+        let mut borrowed: &mut dyn Object = &mut server;
+        let mut boxed: Box<dyn Object + '_> = Box::new(&mut borrowed);
+        Object::default_binding(&mut boxed, 0, binding);
+        drop(boxed);
+        assert_eq!(server.accounts[&0].binding.as_deref(), Some("UQ"));
+    }
+}
+
+#[test]
 fn the_server_object_has_the_last_alert_and_other_servers_are_told() {
     let mut world = World::new()
         .server(1, HangUp, patient(any))
@@ -2300,7 +2312,9 @@ fn a_bootstrap_that_fails_changes_nothing_and_is_tried_again() {
     config.client.retry.count = 1;
     let mut world = World::with(config).server(1, BUSY, any);
     world.answers.insert(0, FORBIDDEN);
-    let objects = (world.objects.0.clone(), world.objects.1.clone());
+    let mut objects = (world.objects.0.clone(), world.objects.1.clone());
+    // The client fills it in.
+    objects.1.accounts.get_mut(&1).unwrap().binding = Some("U".into());
     let mut world = world.start();
     world.run(14);
     let expected = ["0 register 1", "0 bootstrap", "60 bootstrap"];

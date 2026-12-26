@@ -414,9 +414,12 @@ fn run(case: &mut Case) {
         account.mute_send = rng.pick(&[None, Some(true), Some(false), Some(false), Some(false)]);
         servers.accounts.insert(instance, account);
     }
+    let mut device = Device::default();
+    device.clock = Some(|| 1_800_000_000);
+    device.set_clock = Some(|_| Ok(()));
     let mut objects = (
         servers,
-        Device::default(),
+        device,
         Store {
             rng: Rng::new(rng.next()),
             instances: BTreeMap::from([(0, Values::new())]),
