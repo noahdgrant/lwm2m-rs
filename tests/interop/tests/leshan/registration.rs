@@ -6,6 +6,7 @@ use lwm2m_client::{
 };
 use lwm2m_core::{
     data::ValueType,
+    path::Path,
     registration::{ProtocolVersion, Register},
 };
 use lwm2m_interop::{LeshanClient, LeshanServer, Network, soon};
@@ -100,6 +101,23 @@ async fn our_client_registers_with_leshan(host: &str, version: ProtocolVersion) 
     let (_, registration) = leshan.request("GET", &path, None).await;
     assert_eq!(registration["registrationId"], id);
     assert_eq!(registration["lifetime"], 600);
+
+    // Leshan goes by the Updates, so a Write that is refused changes nothing there either.
+    let resource = format!("{path}/1/0/1?format=TEXT");
+    for (lifetime, answer, expected) in [(1, "BAD_REQUEST(400)", 600), (120, "CHANGED(204)", 120)] {
+        let value = json!({"id": 1, "kind": "singleResource", "type": "INTEGER", "value": lifetime.to_string()});
+        let (_, answered) = leshan.request("PUT", &resource, Some(&value)).await;
+        assert_eq!(answered["status"], answer);
+        if lifetime == expected {
+            let written = ClientEvent::Written(Path::Resource(1, 0, 1));
+            assert_eq!(next().await, written);
+            assert_eq!(next().await, ClientEvent::Updated);
+            leshan.event("UPDATED", NAME).await;
+        }
+        let (_, registration) = leshan.request("GET", &path, None).await;
+        assert_eq!(registration["registrationId"], id);
+        assert_eq!(registration["lifetime"], expected);
+    }
 
     client.deregister().await.unwrap();
     assert_eq!(next().await, ClientEvent::Deregistered);

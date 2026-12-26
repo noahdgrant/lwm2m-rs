@@ -3,7 +3,7 @@
 use std::{cell::Cell, collections::BTreeMap, time::Duration};
 
 use lwm2m_client::{
-    Answer, CanWrite, Client, Config, Contents, Definition, Error, Event, Object, Objects,
+    Answer, CanWrite, Client, Config, Contents, Definition, Error, Event, Failure, Object, Objects,
     RegistrationError, Request, Resource, Ticket, Values,
     objects::{
         ConnectivityMonitoring, ConnectivityStatistics, Device, Location, NetworkBearer, Position,
@@ -1873,6 +1873,46 @@ fn the_server_changes_the_lifetime() {
     assert_eq!(peer.put("/1/0/7", TEXT, "U"), "2.04");
     assert_eq!(peer.put("/1/0/0", TEXT, "5"), "4.05");
     assert!(peer.sent().is_none());
+}
+
+#[test]
+fn a_server_cannot_write_a_very_short_lifetime() {
+    let mut peer = Peer::new(objects());
+    for lifetime in ["1", "19"] {
+        assert_eq!(peer.put("/1/0/1", TEXT, lifetime), "4.00");
+        assert!(peer.sent().is_none());
+    }
+    // What is there already can be written again.
+    peer.objects.0.accounts.get_mut(&0).unwrap().lifetime = 5;
+    assert_eq!(peer.put("/1/0/1", TEXT, "5"), "2.04");
+    for lifetime in ["20", "0"] {
+        assert_eq!(peer.put("/1/0/1", TEXT, lifetime), "2.04");
+    }
+}
+
+#[test]
+fn with_a_very_short_lifetime_the_client_registers_each_10_seconds_and_no_request_hurries_it() {
+    let mut peer = Peer::new(objects());
+    peer.objects.0.accounts.get_mut(&0).unwrap().lifetime = 1;
+    peer.client.objects_changed(&mut peer.objects, NOW);
+    let update = peer.sent().unwrap();
+    assert_eq!(options(&update, CoapOption::UriQuery), ["lt=1"]);
+    peer.accept(&update, ResponseType::Changed);
+    let due = NOW + Duration::from_secs(10);
+    assert_eq!(peer.client.poll_timeout(), Some(due));
+    while peer.client.poll_event().is_some() {}
+
+    let just_before = due - Duration::from_millis(1);
+    peer.client.objects_changed(&mut peer.objects, just_before);
+    peer.client.handle_timeout(&mut peer.objects, just_before);
+    assert!(peer.client.poll_transmit(just_before).is_none());
+    assert_eq!(peer.client.poll_event(), None);
+
+    peer.client.handle_timeout(&mut peer.objects, due);
+    let lost = Event::RegistrationLost(Failure::Expired);
+    assert_eq!(peer.client.poll_event(), Some(lost));
+    let register = Packet::from_bytes(&peer.client.poll_transmit(due).unwrap()).unwrap();
+    assert!(options(&register, CoapOption::UriQuery).contains(&"lt=1".into()));
 }
 
 #[test]
