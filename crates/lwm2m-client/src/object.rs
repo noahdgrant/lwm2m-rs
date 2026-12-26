@@ -191,7 +191,8 @@ pub trait Object {
     ///
     /// When the server reads a whole instance or object, a resource that is
     /// [`Error::NotFound`] is left out. Any other error is the answer to the whole Read. A
-    /// Read-Composite leaves out each resource that has an error (LwM2M Core 1.1, section 6.3.8).
+    /// Read-Composite leaves out each resource that has an error (LwM2M Core 1.1, section 6.3.8), and
+    /// so does a notification of an instance or an object: see [`Client`](crate::Client#observations).
     ///
     /// One request may read a resource more than once: when another resource of the instance or
     /// the object is answered [later](Error::Later), those that were not are read again. So a read

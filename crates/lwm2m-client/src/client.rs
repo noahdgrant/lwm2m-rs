@@ -758,8 +758,12 @@ const MAX_TOUCHED: usize = 16;
 /// them, and when an attribute says that it is time. It reads them from the objects each time.
 ///
 /// A change of one of several paths has the client send the values of all. Those that the server may
-/// not read are left out, and those that are gone. So is one that an object cannot say now: the
-/// client asks again half a minute later.
+/// not read are left out, and those that are gone.
+///
+/// A notification of more than one resource also leaves out what an object cannot say now, and the
+/// server gets the others. The client asks for it again half a minute later, and notifies the server
+/// once it is there. When nothing at all can be read, it only asks again. A request to observe an
+/// object or an instance is a Read as well, and is refused when one of its values cannot be read.
 ///
 /// Notifications go one at a time ([`nstart`](lwm2m_core::exchange::Params::nstart)), so that a slow
 /// network is not flooded: one that has to wait has the values of when it is sent, and those in
