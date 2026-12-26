@@ -18,7 +18,7 @@ all-features = true
 lwm2m-core.workspace = true
 
 [dev-dependencies]
-lwm2m-client.workspace = true
+lwm2m-client = { workspace = true, features = ["certificates"] }
 # Counts the memory in use, as in tests/fuzz.
 peak_alloc = "0.3"
 

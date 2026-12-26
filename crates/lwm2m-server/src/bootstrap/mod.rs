@@ -23,7 +23,9 @@ use lwm2m_core::{
     registration::ParameterError,
 };
 
-pub use configuration::{Account, Answers, Configuration, Credentials};
+pub use configuration::{
+    Account, Answers, CertificateUsage, Configuration, Credentials, HandshakeOptions, Matching,
+};
 
 use crate::{
     AllowAll, Answer, Content, Refusal, RequestError,

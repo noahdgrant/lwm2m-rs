@@ -7,6 +7,8 @@
 
 mod configure;
 mod connectivity;
+#[cfg(feature = "certificates")]
+mod handshake;
 mod location;
 
 use alloc::{borrow::ToOwned, collections::BTreeMap, string::String, vec::Vec};
@@ -19,6 +21,8 @@ pub use self::{
 #[cfg(feature = "access-control")]
 pub use crate::access::{AccessControl, AccessControlInstance, AccessRights};
 pub use lwm2m_core::bootstrap::Credentials;
+#[cfg(feature = "certificates")]
+pub use lwm2m_core::bootstrap::{CertificateUsage, HandshakeOptions, Matching};
 use lwm2m_core::{
     arguments::Arguments,
     data::{Value, ValueType},
@@ -45,15 +49,24 @@ const SHORT_SERVER_IDS: RangeInclusive<u16> = 1..=65534;
 /// The longest a server's URI may be, in bytes (LwM2M Core 1.1, table E.1-2).
 const MAX_URI: usize = 255;
 
+/// The longest that a DNS name can be, in text (RFC 1035, section 2.3.4).
+#[cfg(feature = "certificates")]
+const MAX_SERVER_NAME: usize = 253;
+
+/// The most cipher suites that an account can have. There are some 20 for DTLS 1.2 and devices.
+#[cfg(feature = "certificates")]
+const MAX_CIPHER_SUITES: usize = 32;
+
 /// The Security object (0): where the servers are, and the credentials for them.
 ///
 /// The application puts the account of the bootstrap server in it, and
 /// [`Bootstrap`](crate::bootstrap::Bootstrap) those of the others. Give it to a
 /// [`Client`](crate::Client) among the other objects or not: no server sees it.
 ///
-/// It has the resources 0 to 5 and 10 to 12. Those about SMS, and 13 to 16, which say more of how
-/// a certificate is checked, are skipped when a bootstrap server writes them. A server that is to
-/// be reached over OSCORE is refused, as it would be reached without in its place.
+/// It has the resources 0 to 5 and 10 to 12, and with the feature `certificates` also 13 to 16, which
+/// say more of how a server is checked. Without that these are skipped when a bootstrap server
+/// writes them, as are those about SMS. A server that is to be reached over OSCORE is refused, as it
+/// would be reached without in its place.
 ///
 /// The `Debug` output does not have the secret keys.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -82,6 +95,9 @@ pub struct SecurityAccount {
     /// or with 0, that is for ever. An [`Endpoint`](crate::endpoint::Endpoint) then
     /// [deletes it](crate::endpoint).
     pub account_timeout: Option<u32>,
+    /// How the server is checked, and what is offered to it.
+    #[cfg(feature = "certificates")]
+    pub handshake: HandshakeOptions,
 }
 
 impl SecurityAccount {
@@ -94,6 +110,8 @@ impl SecurityAccount {
             short_server_id: Some(short_server_id),
             hold_off: None,
             account_timeout: None,
+            #[cfg(feature = "certificates")]
+            handshake: HandshakeOptions::default(),
         }
     }
 
@@ -109,6 +127,8 @@ impl SecurityAccount {
     /// The account with these values, some of which may be those of one there was. `None` when it
     /// is not one that the object can have.
     fn read(mut values: Values) -> Option<Self> {
+        #[cfg(feature = "certificates")]
+        let handshake = handshake::read(&mut values)?;
         let mut take = |resource| match values.remove(&resource) {
             Some(Contents::Single(value)) => Some(value),
             _ => None,
@@ -164,6 +184,8 @@ impl SecurityAccount {
             short_server_id,
             hold_off,
             account_timeout,
+            #[cfg(feature = "certificates")]
+            handshake,
         })
     }
 
@@ -171,7 +193,7 @@ impl SecurityAccount {
     fn values(&self) -> Values {
         let (mode, [public_key, server_public_key, secret_key]) = self.credentials.to_resources();
         let number = |number: Option<u32>| number.map(|number| i64::from(number).into());
-        [
+        let values = [
             (0, Some(self.uri.clone().into())),
             (1, Some(self.is_bootstrap.into())),
             (2, Some(mode.into())),
@@ -181,10 +203,13 @@ impl SecurityAccount {
             (10, number(self.short_server_id.map(u32::from))),
             (11, number(self.hold_off)),
             (12, number(self.account_timeout)),
-        ]
-        .into_iter()
-        .filter_map(|(resource, contents)| Some((resource, contents?)))
-        .collect()
+        ];
+        let values = values.into_iter();
+        #[cfg(feature = "certificates")]
+        let values = values.chain(handshake::values(&self.handshake));
+        values
+            .filter_map(|(resource, contents)| Some((resource, contents?)))
+            .collect()
     }
 }
 
@@ -200,6 +225,14 @@ const SECURITY: Definition<'static> = Definition::new(
         Resource::bootstrap(10, ValueType::Integer),
         Resource::bootstrap(11, ValueType::Integer),
         Resource::bootstrap(12, ValueType::Integer),
+        #[cfg(feature = "certificates")]
+        Resource::bootstrap(13, ValueType::Unsigned),
+        #[cfg(feature = "certificates")]
+        Resource::bootstrap(14, ValueType::String),
+        #[cfg(feature = "certificates")]
+        Resource::bootstrap(15, ValueType::Unsigned),
+        #[cfg(feature = "certificates")]
+        Resource::bootstrap(16, ValueType::Unsigned).multiple(),
         Resource::bootstrap(17, ValueType::ObjectLink),
     ],
 )
@@ -273,6 +306,9 @@ impl Object for Security {
             10 => account.short_server_id.is_some(),
             11 => account.hold_off.is_some(),
             12 => account.account_timeout.is_some(),
+            #[cfg(feature = "certificates")]
+            13..=16 => (handshake::values(&account.handshake).into_iter())
+                .any(|(id, contents)| id == resource && contents.is_some()),
             _ => false,
         })
     }

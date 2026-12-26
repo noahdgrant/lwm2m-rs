@@ -20,6 +20,9 @@ all-features = true
 # application with an object 2 of its own then has to have `Object::checks_access` say so, as no server
 # has any right otherwise.
 access-control = []
+# The resources of the Security object that say how a certificate is checked. A driver that does turns
+# it on, and a device without has none of that in its flash.
+certificates = []
 # The Firmware Update object, and objects that take a large value piece by piece. Without it a device
 # has none of that in its flash.
 firmware-update = ["lwm2m-core/pieces"]

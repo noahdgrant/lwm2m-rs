@@ -1,6 +1,8 @@
 //! What a client and a bootstrap server both need: the parameters of a Bootstrap-Request, as its
 //! Uri-Query options carry them (LwM2M Transport 1.1, section 6.4.2), and credentials.
 
+mod handshake;
+
 use alloc::{
     borrow::ToOwned,
     string::{String, ToString},
@@ -10,6 +12,7 @@ use core::fmt;
 
 use coap_lite::Packet;
 
+pub use self::handshake::{CertificateUsage, HandshakeOptions, Matching};
 use crate::{
     data::DataFormat,
     registration::{ENDPOINT, ParameterError, ProtocolVersion, add, find},

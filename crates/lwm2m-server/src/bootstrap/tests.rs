@@ -75,6 +75,21 @@ fn account() -> Account {
     Account::new(7, "coaps://example.com", credentials)
 }
 
+/// Of a server with a certificate, of which the client only knows a hash.
+fn certified_account() -> Account {
+    let credentials = Credentials::Certificate {
+        certificate: b"certificate".to_vec(),
+        private_key: b"SECRET".to_vec(),
+        server_certificate: [7; 32].to_vec(),
+    };
+    let mut account = Account::new(7, "coaps://192.0.2.1", credentials);
+    account.handshake.matching = Matching::Sha256;
+    account.handshake.server_name = Some("example.com".into());
+    account.handshake.usage = CertificateUsage::TrustAnchorAssertion;
+    account.handshake.cipher_suites = vec![0xC0AE, 0xC02B];
+    account
+}
+
 /// What each endpoint of these tests gets.
 fn provide(from: &Address, request: &BootstrapRequest) -> Result<Configuration, Refusal> {
     let new = Configuration::new;
@@ -85,6 +100,10 @@ fn provide(from: &Address, request: &BootstrapRequest) -> Result<Configuration, 
             .delete(SERVER)
             .server(&account())),
         Some("cbor") => Ok(new().server(&account()).with_format(DataFormat::SenmlCbor)),
+        Some("certified") => Ok(new()
+            .delete(SECURITY)
+            .delete(SERVER)
+            .server(&certified_account())),
         Some("nothing") => Ok(new()),
         Some("only at home") if *from == HOME => Ok(new().delete(SERVER)),
         Some("bad" | "only at home") => Ok(new().delete(SERVER).delete(Path::Resource(1, 0, 0))),
@@ -762,6 +781,22 @@ fn the_client_of_this_workspace_ends_up_with_the_configuration() {
         let ids: Vec<_> = server.accounts.keys().collect();
         assert_eq!(ids, [&7]);
         assert_eq!(server.accounts[&7].lifetime, 86_400);
+    }
+}
+
+#[test]
+fn the_client_of_this_workspace_learns_how_to_check_a_certificate() {
+    for preferred_format in [
+        None,
+        Some(DataFormat::SenmlCbor),
+        Some(DataFormat::SenmlJson),
+    ] {
+        let version = ProtocolVersion::V1_1;
+        let (security, _) = configure("certified", version, preferred_format);
+        let account = certified_account();
+        let mut expected = SecurityAccount::server(7, account.uri, account.credentials);
+        expected.handshake = account.handshake;
+        assert_eq!(security.accounts[&7], expected);
     }
 }
 
