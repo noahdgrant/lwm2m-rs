@@ -26,7 +26,7 @@ use alloc::{
     collections::{LinkedList, VecDeque},
     vec::Vec,
 };
-use core::time::Duration;
+use core::{mem, time::Duration};
 
 use coap_lite::{
     CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType,
@@ -713,6 +713,13 @@ impl Observer {
     pub fn token(&self) -> &[u8] {
         &self.token
     }
+
+    /// Whether the requests are the same but for their tokens, so that only one large response is
+    /// kept for both.
+    #[doc(hidden)]
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
 }
 
 /// The requests and responses exchanged with one peer, of any size. See
@@ -743,6 +750,9 @@ pub struct Transfers {
     /// Tells the token of the next notification fetched in blocks from that of the observation.
     next_fetch: u32,
     events: VecDeque<Event>,
+    /// What there is to note when a request is answered with an error.
+    watch: Option<fn(&Packet) -> u8>,
+    refused: u8,
 }
 
 impl Transfers {
@@ -766,6 +776,8 @@ impl Transfers {
             next_tag: seed,
             next_fetch: 0,
             events: VecDeque::new(),
+            watch: None,
+            refused: 0,
         }
     }
 
@@ -840,6 +852,28 @@ impl Transfers {
         Ok(id)
     }
 
+    /// From now on notes what `watch` says, as bits, of each request that is answered with an error,
+    /// by the caller or here: one in blocks may never get to the caller.
+    #[doc(hidden)]
+    pub fn watch_refused(&mut self, watch: fn(&Packet) -> u8) {
+        self.watch = Some(watch);
+    }
+
+    /// All that was noted since the last time.
+    #[doc(hidden)]
+    pub fn take_refused(&mut self) -> u8 {
+        mem::take(&mut self.refused)
+    }
+
+    /// Every answer passes here, also one that then cannot be sent.
+    fn note_refused(&mut self, request: &Packet, response: &Packet) {
+        if let Some(watch) = self.watch
+            && u8::from(response.header.code) >> 5 >= 4
+        {
+            self.refused |= watch(request);
+        }
+    }
+
     /// Answers a request, with its token. Returns the message ID when the response goes in a
     /// message of its own, whose events carry it, and `None` when it goes in the request's
     /// acknowledgement, which has none.
@@ -854,6 +888,7 @@ impl Transfers {
         request: &Packet,
         response: Packet,
     ) -> Result<Option<u16>, SendError> {
+        self.note_refused(request, &response);
         #[cfg(feature = "pieces")]
         self.answer_piece(request, succeeded(&response));
         let asked = self.asked(request);
@@ -1001,6 +1036,14 @@ impl Transfers {
         for cancel in self.cancels.drain(..) {
             self.exchanges.forget(cancel.request.get_token());
         }
+    }
+
+    /// Drops the large response or notification that [is kept](Self::is_kept) for this observer.
+    /// When the peer asks for the next block, a GET is a [`Event::Request`] again, and anything else
+    /// is refused with 4.08.
+    #[doc(hidden)]
+    pub fn forget_response(&mut self, observer: &Observer) {
+        self.kept.retain(|kept| kept.key != observer.key);
     }
 
     /// Gives up on the request with this token: no more of it is sent, and a response to it is
@@ -1760,6 +1803,7 @@ impl Transfers {
     }
 
     fn reply(&mut self, request: &Packet, response: Packet) {
+        self.note_refused(request, &response);
         // It fails only when too much is outstanding. The peer then asks again.
         self.skip_ids();
         if let Ok(Some(id)) = self.exchanges.respond(request, response) {

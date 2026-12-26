@@ -15,12 +15,21 @@ include.workspace = true
 all-features = true
 
 [features]
+# The Access Control object, which says what each of several servers may do. Without it a device has
+# none of that in its flash. Cargo turns it on for the whole build when any crate asks for it. An
+# application with an object 2 of its own then has to have `Object::checks_access` say so, as no server
+# has any right otherwise.
+access-control = []
 # The Firmware Update object, and objects that take a large value piece by piece. Without it a device
 # has none of that in its flash.
 firmware-update = ["lwm2m-core/pieces"]
 
 [dependencies]
 lwm2m-core.workspace = true
+
+[[test]]
+name = "access"
+required-features = ["access-control"]
 
 [lints]
 workspace = true

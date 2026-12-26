@@ -1,30 +1,37 @@
 //! Devices that register with all of their servers in the order that the specification sets, and
 //! bootstrap when they have to, over real sockets on this machine.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
 use lwm2m_client::{
-    Event as Said, Piece, SendValuesError,
+    Contents, Definition, Error, Event as Said, Object, Piece, Request, Resource, SendValuesError,
+    Values,
     bootstrap::{Event as Bootstrapping, Failure},
     endpoint::{Config, Event},
     firmware::{
         Failure as UpdateFailure, Firmware, FirmwareUpdate, Progress, State, UpdateResult, Work,
     },
-    objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
+    objects::{
+        AccessControl, AccessControlInstance, AccessRights, Credentials, Device, Security,
+        SecurityAccount, Server as ServerObject,
+    },
 };
 use lwm2m_core::{
     bootstrap::BootstrapRequest,
-    data::{DataFormat, Node, Value},
+    data::{DataFormat, Node, Value, ValueType},
     path::Path,
     registration::Register,
+    status::StatusCode,
 };
 use lwm2m_server::{
-    Access, Config as ServerConfig, Event as ServerEvent, Refusal, Registration, RegistrationId,
+    Access, Config as ServerConfig, Event as ServerEvent, ObservationEnd, Refusal, Registration,
+    RegistrationId, RequestError,
     bootstrap::{Account, Config as BootstrapConfig, Configuration, Event as BootstrapEvent},
 };
 use lwm2m_tokio::{
     AccountConnector, BootstrapHandle, BootstrapServer, Client, ClientError, Endpoint,
-    EndpointDriver, EndpointEvent, Server, UdpConnector, UdpPeer, UdpServer,
+    EndpointDriver, EndpointEvent, Notification, Server, ServerError, UdpConnector, UdpPeer,
+    UdpServer,
 };
 use tokio::sync::{broadcast::Receiver, mpsc, watch};
 
@@ -602,5 +609,154 @@ async fn the_bootstrap_server_moves_a_device_that_lets_it_to_another_server() {
     assert!(
         matches!(event, BootstrapEvent::Finished { address: from, .. } if from == address),
         "{event:?}"
+    );
+}
+
+/// Lights, each with its level, which servers can make.
+#[derive(Default)]
+struct Lights(BTreeMap<u16, Contents>);
+
+const LEVEL: u16 = 5851;
+const LIGHTS: Definition<'static> = Definition::new(
+    3311,
+    &[Resource::read_write(LEVEL, ValueType::Integer).mandatory()],
+)
+.multiple();
+
+impl Object for Lights {
+    fn definition(&self) -> Definition<'_> {
+        LIGHTS
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        self.0.keys().copied().collect()
+    }
+
+    fn read(
+        &mut self,
+        instance: u16,
+        _: u16,
+        _: &mut Request<Contents>,
+    ) -> Result<Contents, Error> {
+        Ok(self.0[&instance].clone())
+    }
+
+    fn write(&mut self, instance: u16, values: Values, _: &mut Request) -> Result<(), Error> {
+        let level = values.into_values().next().ok_or(Error::BadRequest)?;
+        self.0.insert(instance, level);
+        Ok(())
+    }
+
+    fn create(&mut self, new: BTreeMap<u16, Values>, request: &mut Request) -> Result<(), Error> {
+        for (instance, values) in new {
+            self.write(instance, values, request)?;
+        }
+        Ok(())
+    }
+}
+
+fn is_refused<T>(result: Result<T, ServerError>) -> bool {
+    matches!(
+        result,
+        Err(ServerError::Request(RequestError::Refused {
+            code: StatusCode::UNAUTHORIZED,
+            ..
+        }))
+    )
+}
+
+#[tokio::test]
+async fn each_of_two_servers_may_do_what_the_bootstrap_server_and_the_other_let_it() {
+    let (mut first, mut second) = (TestServer::new(true).await, TestServer::new(true).await);
+    let rights = |id, object: u16, instance: u16, owner: u16, others: &[(u16, AccessRights)]| {
+        let of = |resource, value: u16| {
+            Node::new(Path::Resource(2, id, resource), u32::from(value).into())
+        };
+        let others = others.iter().map(|(server, rights)| {
+            let path = Path::ResourceInstance(2, id, 2, *server);
+            Node::new(path, i64::from(rights.bits()).into())
+        });
+        let nodes = [of(0, object), of(1, instance), of(3, owner)];
+        (
+            Path::Instance(2, id),
+            nodes.into_iter().chain(others).collect::<Vec<_>>(),
+        )
+    };
+    let configuration = [
+        rights(0, 3, 0, 1, &[(2, AccessRights::READ)]),
+        rights(1, 3311, u16::MAX, u16::MAX, &[(1, AccessRights::CREATE)]),
+    ]
+    .into_iter()
+    .fold(
+        Configuration::new()
+            .server(&first.account(1))
+            .server(&second.account(2)),
+        |configuration, (path, nodes)| configuration.write(path, nodes),
+    );
+    let (_configuration, given) = watch::channel(configuration);
+    let (address, _events) = bootstrap_server(given).await;
+
+    let (security, servers, device) = objects(address);
+    let objects = (
+        security,
+        servers,
+        device,
+        AccessControl::default(),
+        Lights::default(),
+    );
+    let (endpoint, driver) = Endpoint::new(
+        |objects: &(Security, ServerObject, Device, AccessControl, Lights), instance| {
+            AccountConnector::new(&objects.0.accounts[&instance])
+        },
+        Register::new("device", 300),
+        objects,
+        Config::default(),
+    )
+    .unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    let ids = (first.registered().await, second.registered().await);
+    let (first, second) = (&first.server, &second.server);
+
+    // Both can read the Device object, and only its owner can write it.
+    let offset = Path::Resource(3, 0, 14);
+    let write = |text: &str| [Node::new(offset, text.into())];
+    first.write(ids.0, offset, write("+01:00")).await.unwrap();
+    assert_eq!(second.read(ids.1, offset).await.unwrap(), write("+01:00"));
+    assert!(is_refused(
+        second.write(ids.1, offset, write("+02:00")).await
+    ));
+
+    // Only the first can make a light, and nobody else gets to it.
+    let level = Path::Resource(3311, 0, LEVEL);
+    let new = [Node::new(level, 7.into())];
+    assert!(is_refused(second.create(ids.1, 3311, new.clone()).await));
+    first.create(ids.0, 3311, new.clone()).await.unwrap();
+    assert!(is_refused(second.read(ids.1, level).await));
+    let access = endpoint.with_objects(|objects| objects.3.instances[&2].clone());
+    assert_eq!(
+        access.await.unwrap(),
+        AccessControlInstance::new(3311, 0, 1)
+    );
+
+    // Until the first lets it.
+    let right = Path::ResourceInstance(2, 2, 2, 2);
+    let grant = |rights: AccessRights| [Node::new(right, i64::from(rights.bits()).into())];
+    let instance = Path::Instance(2, 2);
+    let granted = first.partial_update(ids.0, instance, grant(AccessRights::READ));
+    granted.await.unwrap();
+    let (nodes, mut notifications) = second.observe(ids.1, level).await.unwrap();
+    // The server does not know of what type it is, which is text here.
+    assert_eq!(nodes, [Node::new(level, b"7".to_vec().into())]);
+    let withdrawn = first.partial_update(ids.0, instance, grant(AccessRights::NONE));
+    withdrawn.await.unwrap();
+    let ended = notifications.next().await;
+    assert!(
+        matches!(
+            ended,
+            Some(Notification::Ended(ObservationEnd::Refused { code, .. }))
+                if code == StatusCode::UNAUTHORIZED
+        ),
+        "{ended:?}"
     );
 }

@@ -162,6 +162,8 @@ use lwm2m_core::{
     status::StatusCode,
 };
 
+#[cfg(feature = "access-control")]
+use crate::bootstrap::view::ACCESS_CONTROL;
 use crate::{
     Answer, Client, Error, Failure, Objects, RegistrationError, Retry, SendValuesError, Sleep,
     Ticket,
@@ -752,6 +754,10 @@ impl<R: Random + Clone> Endpoint<R> {
     /// Until this or [`not_stored`](Self::not_stored) is called the objects are as they were, and
     /// the bootstrap waits, whatever becomes of the connections. So that no server changes the
     /// objects meanwhile, all datagrams that come are dropped: the servers send them again.
+    ///
+    /// When the bootstrap server has opened the device to every server, the Access Control object has
+    /// no instances after this, also not one that came with something an object made meanwhile. Store
+    /// that it has none, if one was stored.
     ///
     /// The application should not change the instances of the objects meanwhile either. If they do
     /// not take the changes any more, that is the error, and they have none of them: store the
@@ -1770,6 +1776,12 @@ impl<R: Random + Clone> Endpoint<R> {
             server.needs_help = false;
             server.client.set_retry(server.settings.retry);
             server.client.objects_changed(objects, now);
+            // Its server may have lost the right to what it observes.
+            #[cfg(feature = "access-control")]
+            if changes.of(ACCESS_CONTROL).is_some() {
+                let path = Path::Object(ACCESS_CONTROL);
+                server.client.values_changed(path, objects, now);
+            }
             self.servers.push(server);
         }
         self.sort();

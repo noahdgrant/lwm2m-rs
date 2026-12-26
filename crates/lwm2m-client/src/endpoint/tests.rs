@@ -18,6 +18,9 @@ use lwm2m_core::{
     data::Value,
 };
 
+#[cfg(feature = "access-control")]
+mod rights;
+
 use super::*;
 use crate::{
     Contents, Definition, Object, Request, Resource, Values,
@@ -209,10 +212,23 @@ impl Object for Many {
     }
 }
 
+#[cfg(not(feature = "access-control"))]
+type Things = (Security, ServerObject, Device, Slow, Many);
+#[cfg(feature = "access-control")]
+type Things = (
+    Security,
+    ServerObject,
+    Device,
+    Slow,
+    Many,
+    crate::objects::AccessControl,
+    rights::Parts,
+);
+
 /// A device with its servers, whose clock only goes forward when there is nothing to do.
 struct World {
     endpoint: Endpoint<fn(&mut [u8])>,
-    objects: (Security, ServerObject, Device, Slow, Many),
+    objects: Things,
     now: Duration,
     /// By short server ID. The bootstrap server is 0.
     answers: BTreeMap<u16, Answers>,
@@ -233,6 +249,10 @@ struct World {
     changes: Option<Changes>,
     /// Whether a connection can be made for the bootstrap server to start.
     is_reachable: bool,
+    /// Whether the test does itself what the bootstrap server does once it is asked, and over which
+    /// connection it was.
+    is_by_hand: bool,
+    asked_by: Option<Peer>,
 }
 
 fn uri(id: u16) -> String {
@@ -256,6 +276,10 @@ impl World {
                 Device::default(),
                 Slow::default(),
                 Many::default(),
+                #[cfg(feature = "access-control")]
+                crate::objects::AccessControl::default(),
+                #[cfg(feature = "access-control")]
+                rights::Parts::default(),
             ),
             now: Duration::ZERO,
             answers: BTreeMap::new(),
@@ -270,6 +294,8 @@ impl World {
             stores_later: false,
             changes: None,
             is_reachable: true,
+            is_by_hand: false,
+            asked_by: None,
         }
     }
 
@@ -480,7 +506,9 @@ impl World {
             answer.add_option(CoapOption::LocationPath, "1".into());
         }
         self.receive(peer, &answer);
-        if path == ["bs"] && code == ResponseType::Changed {
+        if path == ["bs"] && self.is_by_hand {
+            self.asked_by = Some(peer);
+        } else if path == ["bs"] && code == ResponseType::Changed {
             for (method, path, nodes) in self.configuration.clone() {
                 self.ask(peer, method, &path, &nodes);
             }
@@ -2158,6 +2186,48 @@ fn a_bootstrap_leaves_registrations_alone_when_their_accounts_stay() {
     let open: Vec<_> = world.connected.values().flatten().copied().collect();
     assert_eq!(open.len(), 4);
     assert!(!open.contains(&2));
+}
+
+#[cfg(feature = "access-control")]
+#[test]
+fn a_server_that_loses_a_right_in_a_bootstrap_is_not_notified_any_more() {
+    let mut world = World::new().server(1, Accept, any).server(2, Accept, any);
+    let read = crate::objects::AccessRights::READ;
+    let rights = crate::objects::AccessControlInstance::new(3, 0, 1).grant(2, read);
+    world.objects.5.put(rights);
+    let mut world = world.start();
+    let mut observe = Packet::new();
+    observe.header.message_id = 7;
+    observe.header.code = MessageClass::Request(RequestType::Get);
+    for segment in ["3", "0", "16"] {
+        observe.add_option(CoapOption::UriPath, segment.into());
+    }
+    let register = lwm2m_core::observe::Action::Register;
+    lwm2m_core::observe::set_action(&mut observe, register);
+    let peers = [1, 2].map(|id| world.peer(id));
+    for peer in peers {
+        world.receive(peer, &observe);
+        assert_eq!(world.answer(peer), ResponseType::Content);
+    }
+    // From now on only server 1 may read it. Nothing else changes, nor which instances there are.
+    let of = |resource, value: u32| Node::new(Path::Resource(2, 0, resource), value.into());
+    let nodes = vec![of(0, 3), of(1, 0), of(3, 1)];
+    let write = (RequestType::Put, "/2/0".into(), nodes);
+    world.configuration.push(write);
+    world.log();
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    let ended = world.events.iter().filter_map(|event| match event {
+        Event::Server {
+            short_server_id,
+            event: crate::Event::ObservationEnded(path),
+        } => Some((*short_server_id, *path)),
+        _ => None,
+    });
+    assert_eq!(ended.collect::<Vec<_>>(), [(2, Path::Resource(3, 0, 16))]);
+    assert!(world.is_registered(1) && world.is_registered(2));
 }
 
 #[test]

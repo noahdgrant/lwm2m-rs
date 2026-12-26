@@ -22,6 +22,7 @@ use lwm2m_core::{
 use crate::object::Piece;
 use crate::{
     Event,
+    access::{self, Need, Origins, Permitted, Right},
     later::{Request, TicketId},
     object::{CanWrite, Contents, Error, Object, Objects, Operations, Resource, Values},
 };
@@ -63,6 +64,12 @@ pub(crate) struct Reply {
     pub(crate) events: Vec<Event>,
     /// What was read, if it was a Read.
     pub(crate) reading: Option<Reading>,
+    /// What the response has something of.
+    #[cfg_attr(
+        not(feature = "access-control"),
+        expect(dead_code, reason = "nothing is checked")
+    )]
+    pub(crate) origins: Origins,
 }
 
 impl Reply {
@@ -71,6 +78,7 @@ impl Reply {
             response: response(code),
             events: Vec::new(),
             reading: None,
+            origins: Origins::default(),
         }
     }
 }
@@ -110,15 +118,20 @@ pub(crate) struct Done {
     /// The resources that a Write brings about, and were not there.
     new: Vec<Path>,
     reading: Option<Reading>,
+    origins: Origins,
+    /// Who asked for it, as [`Asking::server`].
+    server: u16,
 }
 
 impl Done {
-    fn new(response: Packet, events: Vec<Event>) -> Self {
+    fn new(response: Packet, events: Vec<Event>, server: u16) -> Self {
         Self {
             response,
             events,
             new: Vec::new(),
             reading: None,
+            origins: Origins::default(),
+            server,
         }
     }
 
@@ -371,7 +384,8 @@ impl Dispatcher {
         let Ok(Path::Resource(object, instance, id)) = self.path(request) else {
             return None;
         };
-        let target = Target::find(objects, object, Some(instance)).ok()?;
+        // The right is checked with the first piece, to which there is an answer.
+        let target = Target::find(objects, object, Some(instance), Need::Nothing).ok()?;
         let resource = target.resource(id).ok()?;
         let fits = resource.in_pieces
             && resource.is_writable()
@@ -387,7 +401,22 @@ impl Dispatcher {
         Some(((object, instance, id), start))
     }
 
-    /// Gives an object a piece of a value.
+    /// Whether the object may be given the first piece of a value. It is not told of one that it
+    /// may not.
+    #[cfg(feature = "firmware-update")]
+    pub(crate) fn takes_pieces(
+        &self,
+        request: &Packet,
+        (object, instance, _): Place,
+        server: u16,
+        objects: &mut dyn Objects,
+    ) -> Result<(), Refusal> {
+        check_options(request)?;
+        let need = self.need_of(Right::Write, server);
+        Target::find(objects, object, Some(instance), need).map(|_| ())
+    }
+
+    /// Gives an object a piece of a value, for which the server needs the right each time.
     #[cfg(feature = "firmware-update")]
     pub(crate) fn write_piece(
         &mut self,
@@ -400,12 +429,17 @@ impl Dispatcher {
         let done = match piece.is_last {
             true => {
                 let written = Event::Written(Path::Resource(object, instance, id));
-                Done::new(response(ResponseType::Changed), [written].into())
+                Done::new(
+                    response(ResponseType::Changed),
+                    [written].into(),
+                    asking.server,
+                )
             }
-            false => Done::new(response(ResponseType::Continue), Vec::new()),
+            false => Done::new(response(ResponseType::Continue), Vec::new(), asking.server),
         };
-        let target =
-            check_options(request).and_then(|()| Target::find(objects, object, Some(instance)));
+        let need = self.need(Right::Write, asking);
+        let target = check_options(request)
+            .and_then(|()| Target::find(objects, object, Some(instance), need));
         let answer = target.and_then(|target| {
             asking.conclude(done, |request| {
                 target.object.write_piece(instance, id, piece, request)
@@ -415,10 +449,12 @@ impl Dispatcher {
     }
 
     /// Ends a request that an object said yes to.
-    pub(crate) fn settle(&mut self, done: Done, objects: &mut dyn Objects) -> Outcome {
+    pub(crate) fn settle(&mut self, mut done: Done, objects: &mut dyn Objects) -> Outcome {
         if !are_there(&done.new, objects) {
             return Outcome::Answered(Reply::code(ResponseType::InternalServerError));
         }
+        let followed = access::follow(&done.events, done.server, objects);
+        done.events.extend(followed);
         for event in &done.events {
             if let Event::Deleted(path) = event {
                 self.retain_attributes(|of| !path.contains(of));
@@ -428,6 +464,7 @@ impl Dispatcher {
             response: done.response,
             events: done.events,
             reading: done.reading,
+            origins: done.origins,
         })
     }
 
@@ -486,21 +523,37 @@ impl Dispatcher {
                     return self.create(object, request, asking, objects);
                 }
                 if let Path::Resource(object, instance, id) = path {
-                    let target = Target::find(objects, object, Some(instance))?;
+                    let target = Target::find(objects, object, Some(instance), Need::Nothing)?;
                     if target.resource(id)?.operations == Operations::Execute {
+                        let need = self.need(Right::Execute, asking);
+                        let target = Target::find(objects, object, Some(instance), need)?;
                         return execute(target, instance, id, request, asking);
                     }
                     // It is an Execute, as a Write has a format (LwM2M Transport 1.1, table
                     // 6.4.4.-1).
                     if number(request, CoapOption::ContentFormat)?.is_none() {
+                        let need = self.need(Right::Execute, asking);
+                        Target::find(objects, object, Some(instance), need)?;
                         return Err(Code(ResponseType::MethodNotAllowed));
                     }
                 }
                 self.write(path, Mode::Partial, request, asking, objects)
             }
-            RequestType::Delete => delete(path, asking, objects),
+            RequestType::Delete => {
+                let need = self.need(Right::Delete, asking);
+                delete(path, need, asking, objects)
+            }
             _ => Err(Code(ResponseType::MethodNotAllowed)),
         }
+    }
+
+    /// What it takes for the server that asks to do this.
+    fn need(&self, right: Right, asking: &Asking<'_>) -> Need {
+        self.need_of(right, asking.server)
+    }
+
+    fn need_of(&self, right: Right, server: u16) -> Need {
+        Need::Right(right, server, self.version)
     }
 
     /// What the request is about, which has to be under the alternate path.
@@ -535,7 +588,7 @@ impl Dispatcher {
         asking: &mut Asking<'_>,
         objects: &mut dyn Objects,
     ) -> Answer {
-        let (target, resource) = readable(path, objects)?;
+        let (target, resource) = readable(path, self.need(Right::Read, asking), objects)?;
         // The type of the one value there is.
         let single = resource.and_then(|resource| {
             let of_instance = matches!(path, Path::ResourceInstance(..));
@@ -545,7 +598,8 @@ impl Dispatcher {
         let format = self.format(accept, single)?;
         let nodes = read_nodes(path, target, resource, format, asking)?;
         let content = self.values(path, accept, format, &nodes)?;
-        let mut done = Done::new(content, Vec::new());
+        let mut done = Done::new(content, Vec::new(), asking.server);
+        done.origins = Origins::of(&nodes);
         done.reading = Some(Reading {
             path,
             format,
@@ -580,8 +634,18 @@ impl Dispatcher {
         asking: &mut Asking<'_>,
         objects: &mut dyn Objects,
     ) -> Result<Vec<Node>, Refusal> {
-        let (target, resource) = readable(path, objects)?;
+        let (target, resource) = readable(path, self.need(Right::Read, asking), objects)?;
         read_nodes(path, target, resource, format, asking)
+    }
+
+    /// Which instances of an object the server may read.
+    pub(crate) fn readable_instances(
+        &self,
+        object: u16,
+        server: u16,
+        objects: &mut dyn Objects,
+    ) -> Permitted {
+        access::permitted(objects, object, self.need_of(Right::Read, server))
     }
 
     /// Answers a Read-Composite (LwM2M Core 1.1, section 6.3.8). An Observe-Composite is answered as
@@ -608,7 +672,9 @@ impl Dispatcher {
         };
         let nodes = self.read_all(&paths, format, asking, objects)?;
         let content = self.values(Path::Root, accept, format, &nodes)?;
-        Ok(Done::new(content, Vec::new()))
+        let mut done = Done::new(content, Vec::new(), asking.server);
+        done.origins = Origins::of(&nodes);
+        Ok(done)
     }
 
     /// The values at these paths and below them, without what is not there or cannot be read (LwM2M
@@ -628,17 +694,13 @@ impl Dispatcher {
         let mut index = 0;
         while let Some(object) = objects.get(index) {
             index += 1;
-            let definition = object.definition();
-            let (id, resources) = (definition.id, definition.resources.to_vec());
+            let id = object.definition().id;
             if seen.contains(&id) {
                 continue;
             }
             seen.push(id);
-            let mut target = Target {
-                id,
-                object,
-                resources,
-            };
+            let need = self.need(Right::Read, asking);
+            let mut target = Target::find(objects, id, None, need)?;
             let all = paths.contains(&Path::Root) || paths.contains(&Path::Object(id));
             for instance in instances(target.object) {
                 let all = all || paths.contains(&Path::Instance(id, instance));
@@ -647,6 +709,10 @@ impl Dispatcher {
                 let mut some = (paths.range(at(0)..=at(u16::MAX)))
                     .chain(paths.range(below(0, 0)..=below(u16::MAX, u16::MAX)));
                 if !all && some.next().is_none() {
+                    continue;
+                }
+                if !target.may(instance) {
+                    unauthorized = true;
                     continue;
                 }
                 let (mut is_denied, mut is_read) = (false, false);
@@ -735,7 +801,8 @@ impl Dispatcher {
         let mut writes = Vec::new();
         let mut new = Vec::new();
         for (object, nodes) in by_object {
-            let mut target = Target::find(objects, object, None)?;
+            let need = self.need(Right::Write, asking);
+            let mut target = Target::find(objects, object, None, need)?;
             let there = instances(target.object);
             for node in &nodes {
                 let (Path::Resource(_, instance, id) | Path::ResourceInstance(_, instance, id, _)) =
@@ -745,6 +812,9 @@ impl Dispatcher {
                 };
                 if there.binary_search(&instance).is_err() {
                     return Err(Code(ResponseType::NotFound));
+                }
+                if !target.may(instance) {
+                    return Err(Code(ResponseType::Unauthorized));
                 }
                 if !target.resource(id)?.is_writable() {
                     return Err(Code(ResponseType::MethodNotAllowed));
@@ -763,7 +833,10 @@ impl Dispatcher {
         // The values are read, and may be large.
         request.payload = Vec::new();
 
-        let mut done = Done::new(response(ResponseType::Changed), Vec::new());
+        // The rights to all of it are checked above. What is written may change them, which does not
+        // stop it half-way.
+        let need = Need::Nothing;
+        let mut done = Done::new(response(ResponseType::Changed), Vec::new(), asking.server);
         let written = |object, instance| Event::Written(Path::Instance(object, instance));
         if let [(object, changes)] = writes.as_mut_slice()
             && changes.len() == 1
@@ -771,7 +844,7 @@ impl Dispatcher {
         {
             done.events.push(written(*object, instance));
             done.new = new;
-            let target = Target::find(objects, *object, Some(instance))?;
+            let target = Target::find(objects, *object, Some(instance), need)?;
             return asking.conclude(done, |request| {
                 target.object.write(instance, values, request)
             });
@@ -780,7 +853,7 @@ impl Dispatcher {
         // Whoever cannot tell beforehand is first: when it refuses, nothing is done yet.
         let mut untold = None;
         for (index, (object, changes)) in writes.iter().enumerate() {
-            let target = Target::find(objects, *object, None)?;
+            let target = Target::find(objects, *object, None, need)?;
             match target.object.can_write(changes, asking.server) {
                 CanWrite::Yes => {}
                 CanWrite::No(error) => return Err(error.into()),
@@ -798,7 +871,7 @@ impl Dispatcher {
             changes.map(move |(instance, values)| (object, instance, values))
         });
         for (object, instance, values) in writes {
-            let target = Target::find(objects, object, Some(instance));
+            let target = Target::find(objects, object, Some(instance), need);
             let result = target.and_then(|target| {
                 let new = target.brought(instance, &values);
                 let mut request = Request::new(asking.server, None);
@@ -864,14 +937,16 @@ impl Dispatcher {
             .ok_or(Code(ResponseType::NotAcceptable))
     }
 
+    /// Answers a Discover, which each server may do (LwM2M Core 1.1, table 8.2.-1).
     fn discover(&self, path: Path, asking: &mut Asking<'_>, objects: &mut dyn Objects) -> Answer {
+        let need = Need::Nothing;
         let mut links = Vec::new();
         match path {
             Path::Root | Path::ResourceInstance(..) => {
                 return Err(Code(ResponseType::MethodNotAllowed));
             }
             Path::Object(object) => {
-                let mut target = Target::find(objects, object, None)?;
+                let mut target = Target::find(objects, object, None, need)?;
                 let mut link = self.link(path);
                 let version = target.object.definition().version;
                 link.version = (version != Version(1, 0)).then_some(version);
@@ -881,11 +956,11 @@ impl Dispatcher {
                 }
             }
             Path::Instance(object, instance) => {
-                let mut target = Target::find(objects, object, Some(instance))?;
+                let mut target = Target::find(objects, object, Some(instance), need)?;
                 self.discover_instance(&mut target, instance, asking, &mut links)?;
             }
             Path::Resource(object, instance, id) => {
-                let mut target = Target::find(objects, object, Some(instance))?;
+                let mut target = Target::find(objects, object, Some(instance), need)?;
                 let resource = target.resource(id)?;
                 if !target.object.has(instance, id) {
                     return Err(Code(ResponseType::NotFound));
@@ -915,7 +990,11 @@ impl Dispatcher {
             }
         }
         let payload = discover::encode(&links).into_bytes();
-        Ok(Done::new(content(LINK_FORMAT, payload), Vec::new()))
+        Ok(Done::new(
+            content(LINK_FORMAT, payload),
+            Vec::new(),
+            asking.server,
+        ))
     }
 
     fn discover_instance(
@@ -960,12 +1039,14 @@ impl Dispatcher {
     ) -> Answer {
         let (object, instance) = match path {
             Path::Root => return Err(Code(ResponseType::MethodNotAllowed)),
+            // It takes no right (LwM2M Core 1.1, section 8.2.3).
             Path::Object(object) => (object, None),
             Path::Instance(object, instance)
             | Path::Resource(object, instance, _)
             | Path::ResourceInstance(object, instance, ..) => (object, Some(instance)),
         };
-        let mut target = Target::find(objects, object, instance)?;
+        let need = self.need(Right::Read, asking);
+        let mut target = Target::find(objects, object, instance, need)?;
         let mut numeric = true;
         if let Path::Resource(_, instance, id) | Path::ResourceInstance(_, instance, id, _) = path {
             let resource = target.resource(id)?;
@@ -1007,7 +1088,11 @@ impl Dispatcher {
         } else {
             return Err(Code(ResponseType::InternalServerError));
         }
-        Ok(Done::new(response(ResponseType::Changed), Vec::new()))
+        Ok(Done::new(
+            response(ResponseType::Changed),
+            Vec::new(),
+            asking.server,
+        ))
     }
 
     fn write(
@@ -1024,7 +1109,8 @@ impl Dispatcher {
             Path::Resource(object, instance, id)
             | Path::ResourceInstance(object, instance, id, _) => (object, instance, Some(id)),
         };
-        let mut target = Target::find(objects, object, Some(instance))?;
+        let need = self.need(Right::Write, asking);
+        let mut target = Target::find(objects, object, Some(instance), need)?;
         if let Some(id) = id {
             let resource = target.resource(id)?;
             let of_instance = matches!(path, Path::ResourceInstance(..));
@@ -1065,10 +1151,11 @@ impl Dispatcher {
         // The values are read, and may be large.
         request.payload = Vec::new();
 
-        let target = Target::find(objects, object, Some(instance))?;
+        let target = Target::find(objects, object, Some(instance), need)?;
         let mut done = Done::new(
             response(ResponseType::Changed),
             [Event::Written(path)].into(),
+            asking.server,
         );
         done.new = target.brought(instance, &values);
         if id.is_none() && mode == Mode::Replace {
@@ -1092,7 +1179,8 @@ impl Dispatcher {
         objects: &mut dyn Objects,
     ) -> Answer {
         const BAD_REQUEST: Refusal = Code(ResponseType::BadRequest);
-        let target = Target::find(objects, object, None)?;
+        let need = self.need(Right::Create, asking);
+        let target = Target::find(objects, object, None, need)?;
         let there = instances(target.object);
         let taken = |id: u16| {
             there.binary_search(&id).is_ok() || (asking.reserved)(Path::Instance(object, id))
@@ -1133,6 +1221,9 @@ impl Dispatcher {
         for values in new.values() {
             check_object_links(values, objects)?;
         }
+        if !access::has_room(objects, new.len()) {
+            return Err(Code(ResponseType::InternalServerError));
+        }
 
         let mut created = response(ResponseType::Created);
         if assigned {
@@ -1145,10 +1236,10 @@ impl Dispatcher {
         }
         let events = new.keys();
         let events = events.map(|instance| Event::Created(Path::Instance(object, *instance)));
-        let done = Done::new(created, events.collect());
+        let done = Done::new(created, events.collect(), asking.server);
         // The values are read, and may be large.
         request.payload = Vec::new();
-        let target = Target::find(objects, object, None)?;
+        let target = Target::find(objects, object, None, need)?;
         asking.conclude(done, |request| target.object.create(new, request))
     }
 
@@ -1226,12 +1317,23 @@ struct Target<'a> {
     id: u16,
     object: &'a mut dyn Object,
     resources: Vec<Resource>,
+    /// See [`access::permitted`].
+    permitted: Permitted,
 }
 
 impl<'a> Target<'a> {
-    /// The object with this ID, which has to have the instance.
-    fn find(objects: &'a mut dyn Objects, id: u16, instance: Option<u16>) -> Result<Self, Refusal> {
+    /// The object with this ID, which has to have the instance, and the server the right to it.
+    ///
+    /// Without an instance the right to create is checked. Any other is not, as an object may have
+    /// instances that the server has it to: only do what [`may`](Self::may) allows then.
+    fn find(
+        objects: &'a mut dyn Objects,
+        id: u16,
+        instance: Option<u16>,
+        need: Need,
+    ) -> Result<Self, Refusal> {
         const NOT_FOUND: Refusal = Code(ResponseType::NotFound);
+        let permitted = access::permitted(objects, id, need);
         let mut index = 0;
         while objects.get(index).ok_or(NOT_FOUND)?.definition().id != id {
             index += 1;
@@ -1241,11 +1343,25 @@ impl<'a> Target<'a> {
             return Err(NOT_FOUND);
         }
         let resources = object.definition().resources.to_vec();
-        Ok(Self {
+        let target = Self {
             id,
             object,
             resources,
-        })
+            permitted,
+        };
+        let is_allowed = match (instance, need) {
+            (Some(instance), _) => target.may(instance),
+            (None, Need::Right(Right::Create, ..)) => target.permitted.is_all(),
+            (None, _) => true,
+        };
+        is_allowed
+            .then_some(target)
+            .ok_or(Code(ResponseType::Unauthorized))
+    }
+
+    /// Whether the server has the right to the instance that the target was asked for with.
+    fn may(&self, instance: u16) -> bool {
+        self.permitted.has(instance)
     }
 
     fn resource(&self, id: u16) -> Result<Resource, Refusal> {
@@ -1381,6 +1497,7 @@ impl<'a> Target<'a> {
 /// The object to read this of, and the resource when it is about one, if it can be read.
 fn readable(
     path: Path,
+    need: Need,
     objects: &mut dyn Objects,
 ) -> Result<(Target<'_>, Option<Resource>), Refusal> {
     let (object, instance) = match path {
@@ -1390,7 +1507,7 @@ fn readable(
         | Path::Resource(object, instance, _)
         | Path::ResourceInstance(object, instance, ..) => (object, Some(instance)),
     };
-    let target = Target::find(objects, object, instance)?;
+    let target = Target::find(objects, object, instance, need)?;
     let (Path::Resource(_, instance, id) | Path::ResourceInstance(_, instance, id, _)) = path
     else {
         return Ok((target, None));
@@ -1407,10 +1524,12 @@ fn readable(
 }
 
 /// The value as the format has it, if the server may be sent it: it is of a resource that can be
-/// read, of an instance that the server knows of from these links (LwM2M Core 1.1, section 6.4.6).
+/// read, of an instance that the server knows of from the links it has, and may read (LwM2M Core 1.1,
+/// section 6.4.6).
 pub(crate) fn reportable(
     node: &Node,
-    known: &ObjectLinks,
+    server: u16,
+    (known, version): (&ObjectLinks, ProtocolVersion),
     objects: &mut dyn Objects,
 ) -> Option<Node> {
     let (Path::Resource(object, instance, id) | Path::ResourceInstance(object, instance, id, _)) =
@@ -1422,7 +1541,8 @@ pub(crate) fn reportable(
     if !known.objects.iter().any(|link| link.id == registered) {
         return None;
     }
-    let target = Target::find(objects, object, Some(instance)).ok()?;
+    let need = Need::Right(Right::Read, server, version);
+    let target = Target::find(objects, object, Some(instance), need).ok()?;
     let resource = target.resource(id).ok().filter(Resource::is_readable)?;
     let value = node.value.clone();
     let contents = match node.path {
@@ -1464,7 +1584,9 @@ fn read_nodes(
             target.read_instance(instance, asking, &mut nodes)?;
         }
         _ => {
-            for instance in instances(target.object) {
+            let mut instances = instances(target.object);
+            instances.retain(|instance| target.may(*instance));
+            for instance in instances {
                 target.read_instance(instance, asking, &mut nodes)?;
             }
             // The others have no way to say that an instance is there and empty.
@@ -1480,7 +1602,7 @@ fn read_nodes(
 fn are_there(resources: &[Path], objects: &mut dyn Objects) -> bool {
     resources.iter().all(|path| match *path {
         Path::Resource(object, instance, id) => {
-            let target = Target::find(objects, object, Some(instance));
+            let target = Target::find(objects, object, Some(instance), Need::Nothing);
             // The instance may be gone since.
             target.map_or(true, |target| target.object.has(instance, id))
         }
@@ -1488,17 +1610,17 @@ fn are_there(resources: &[Path], objects: &mut dyn Objects) -> bool {
     })
 }
 
-fn delete(path: Path, asking: &mut Asking<'_>, objects: &mut dyn Objects) -> Answer {
+fn delete(path: Path, need: Need, asking: &mut Asking<'_>, objects: &mut dyn Objects) -> Answer {
     // The Device object has to stay (LwM2M Core 1.1, section 6.3.7).
     let Path::Instance(object, instance) = path else {
         return Err(Code(ResponseType::MethodNotAllowed));
     };
-    let target = Target::find(objects, object, Some(instance))?;
+    let target = Target::find(objects, object, Some(instance), need)?;
     if object == DEVICE {
         return Err(Code(ResponseType::MethodNotAllowed));
     }
     let events = [Event::Deleted(path)].into();
-    let done = Done::new(response(ResponseType::Deleted), events);
+    let done = Done::new(response(ResponseType::Deleted), events, asking.server);
     asking.conclude(done, |request| target.object.delete(instance, request))
 }
 
@@ -1523,7 +1645,7 @@ fn execute(
     let arguments = arguments.ok_or(Code(ResponseType::BadRequest))?;
     let path = Path::Resource(target.id, instance, id);
     let events = [Event::Executed(path)].into();
-    let done = Done::new(response(ResponseType::Changed), events);
+    let done = Done::new(response(ResponseType::Changed), events, asking.server);
     asking.conclude(done, |request| {
         target.object.execute(instance, id, &arguments, request)
     })
@@ -1604,7 +1726,7 @@ fn check_object_links(values: &Values, objects: &mut dyn Objects) -> Result<(), 
             Value::ObjectLink(object, instance) => (*object, Some(*instance)),
             _ => continue,
         };
-        if Target::find(objects, object, instance).is_err() {
+        if Target::find(objects, object, instance, Need::Nothing).is_err() {
             return Err(Code(ResponseType::BadRequest));
         }
     }
@@ -1644,7 +1766,7 @@ pub(crate) fn number(request: &Packet, option: CoapOption) -> Result<Option<u16>
     }
 }
 
-fn object_id(path: &Path) -> Option<u16> {
+pub(crate) fn object_id(path: &Path) -> Option<u16> {
     match *path {
         Path::Root => None,
         Path::Object(object)

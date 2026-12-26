@@ -11,7 +11,7 @@ use lwm2m_core::{
 
 use super::{Client, State};
 use crate::{
-    dispatch::{Dispatcher, Place, check_options},
+    dispatch::{Dispatcher, Place},
     object::{Error, Objects, Piece},
 };
 
@@ -71,16 +71,16 @@ impl<R: Random> Client<R> {
                     return self.transfers.ignore(&request);
                 }
                 if offset == 0
-                    && let Err(refusal) = check_options(&request)
-                {
-                    // Before the object knows of it.
-                    let _ = self.respond(&request, Dispatcher::refuse(refusal));
-                    return;
-                }
-                if offset == 0
                     && let Some((place, (skip, length))) =
                         self.dispatcher.in_pieces(&request, objects)
                 {
+                    let server = self.server_instance;
+                    let taken = (self.dispatcher).takes_pieces(&request, place, server, objects);
+                    if let Err(refusal) = taken {
+                        // Before the object knows of it.
+                        let _ = self.respond(&request, Dispatcher::refuse(refusal));
+                        return;
+                    }
                     let transfers = &self.transfers;
                     let known = &mut self.uploads.known;
                     known.retain(|upload| transfers.is_receiving(upload.transfer));

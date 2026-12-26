@@ -1,6 +1,6 @@
 # lwm2m-client
 
-A Lightweight M2M (LwM2M) client, which is what runs on a device. It registers with a server, keeps the registration alive, and answers the server's requests from the objects you give it. It notifies the server of what it observes, and can send values that the server did not ask for. In Queue Mode it says when the device may sleep. It can get its servers from a bootstrap server, and register with several in the order that the specification sets.
+A Lightweight M2M (LwM2M) client, which is what runs on a device. It registers with a server, keeps the registration alive, and answers the server's requests from the objects you give it. It notifies the server of what it observes, and can send values that the server did not ask for. In Queue Mode it says when the device may sleep. It can get its servers from a bootstrap server, and register with several in the order that the specification sets. With the feature `access-control` it has the Access Control object, which says what each of them may do.
 
 It is `no_std` with `alloc`, and does no I/O: you give it the datagrams received and the time, and send the datagrams it gives back. With Tokio, [`lwm2m-tokio`](https://crates.io/crates/lwm2m-tokio) does that for you.
 

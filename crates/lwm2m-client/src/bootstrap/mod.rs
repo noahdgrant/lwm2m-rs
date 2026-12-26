@@ -50,6 +50,8 @@
 //! ```
 
 mod changes;
+#[cfg(feature = "access-control")]
+mod rights;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -71,6 +73,8 @@ use lwm2m_core::{
 
 pub use changes::{Change, Changes};
 
+#[cfg(feature = "access-control")]
+use crate::access::Refused;
 use crate::{
     Retry,
     attempts::Attempts,
@@ -262,6 +266,13 @@ pub enum Inconsistency {
     Unpaired(Path),
     /// There are access rights for several servers, and the device has no Access Control object (2)
     /// that can be configured (LwM2M Core 1.1, section 6.1.6).
+    ///
+    /// Or that object would have no instances, with which every server had all rights, and the
+    /// bootstrap server has not asked for that. The last ones may be of servers that have no
+    /// account any more, a server has deleted what they are about meanwhile, or those that the
+    /// bootstrap server wrote were refused. It has to write others, or to delete the whole object
+    /// (`/2`, or `/`) if it wants that, as the last thing that gets an error or is about rights. To
+    /// delete each instance by itself does not say so, as it need not know which one is the last.
     AccessControl,
     /// This object does not take what is written to it: see
     /// [`Object::accepts`](crate::Object::accepts).
@@ -421,9 +432,28 @@ struct Pending {
 /// that it is done, and the whole is consistent. Then they have all of it. So a bootstrap that
 /// ends half-way changes nothing, and the device still has what it needs to try again.
 ///
-/// The access rights of a server whose account is deleted are not cleaned up (LwM2M Transport 1.1,
-/// section 5.2.5, points 2 and 3). An application with an Access Control object has to do that when
-/// it gets [`Event::Finished`], unless the bootstrap server does.
+/// When a server has no account any more in the end, its access rights go as well, with what only it
+/// had access to (LwM2M Transport 1.1, section 5.2.5, points 2 and 3). One whose account is deleted
+/// and written again keeps them, as they belong to its Short Server ID. So give a new server an ID
+/// that no other had, or write the rights again: with the ID of one that goes in the same bootstrap
+/// it gets the rights of that one. The specification has them
+/// deleted at once, but a bootstrap server that writes the same accounts again would so take away
+/// all rights there are, and without any each server may do everything.
+///
+/// That only comes about when the bootstrap server asks for it: when it deletes the whole Access
+/// Control object, with a Delete of `/2` or `/`, and after that writes nothing to it, and gets no
+/// error. Then each server may do everything from then on. In any other way the last rights do not
+/// go, and the bootstrap is [refused](Inconsistency::AccessControl).
+///
+/// Whatever the error was, it may have kept the server from giving rights. Only one to a request
+/// about another object does not count, or to a Bootstrap-Finish: a server may well delete something
+/// that is not there. After an error it can delete `/2` once more. A device whose Access Control
+/// object was empty before stays open, unless a write of rights gets an error: then the server has
+/// to write some, or to delete `/2`.
+///
+/// That is so with the Access Control object of this crate, which takes the feature
+/// `access-control`. An application with its own has to clean up when it gets [`Event::Finished`],
+/// unless the bootstrap server does.
 ///
 /// It is a state machine, as [`Client`](crate::Client) is, and of a connection of its own to the
 /// bootstrap server, whose address is in the Security object. The caller gives it each datagram
@@ -464,7 +494,7 @@ impl<R: Random> Bootstrap<R> {
         parameters.write(&mut Packet::new(), config.version)?;
         Ok(Self {
             parameters,
-            transfers: new_transfers(config.transfers, &mut random),
+            transfers: watched(new_transfers(config.transfers, &mut random)),
             config,
             random,
             state: State::Idle,
@@ -484,8 +514,9 @@ impl<R: Random> Bootstrap<R> {
     ///
     /// After [`Event::Finished`] the application stores its changes, and then calls
     /// [`stored`](Self::stored) or [`not_stored`](Self::not_stored). Until then the bootstrap waits,
-    /// also when the connection ends. Do not change the instances of the objects meanwhile: they may
-    /// not take the changes then.
+    /// also when the connection ends. Do not change the objects meanwhile, neither their instances nor
+    /// their values: they may not take the changes then, and what they do take replaces what
+    /// changed. With a [`Client`](crate::Client) for each server, do not give those any datagrams.
     ///
     /// Without this the objects have the changes when there is that event, and the server's answer
     /// is ready to be sent.
@@ -642,7 +673,7 @@ impl<R: Random> Bootstrap<R> {
     /// A bootstrap that is under way fails, and is tried again as [`Config::retry`] says. One whose
     /// changes are being stored does not: the device has all of it.
     pub fn disconnected(&mut self, now: Duration) {
-        self.transfers = new_transfers(self.config.transfers, &mut self.random);
+        self.transfers = watched(new_transfers(self.config.transfers, &mut self.random));
         match &mut self.state {
             State::Idle | State::Waiting(_) => {}
             State::Storing(request) => *request = None,
@@ -658,7 +689,7 @@ impl<R: Random> Bootstrap<R> {
     /// fails, as it belongs to the connection before, but not when its changes are being stored.
     /// Messages that were not sent yet are dropped.
     pub fn reconnected(&mut self, now: Duration) {
-        self.transfers = new_transfers(self.config.transfers, &mut self.random);
+        self.transfers = watched(new_transfers(self.config.transfers, &mut self.random));
         match &mut self.state {
             State::Requesting(_) => self.send_request(now),
             State::Configuring(..) => self.failed(Failure::Disconnected, now),
@@ -867,6 +898,14 @@ impl<R: Random> Bootstrap<R> {
     }
 
     fn handle_request(&mut self, request: &Packet, objects: &mut dyn Objects, now: Duration) {
+        // Before the request is done: it may be the one that asks for all rights again.
+        #[cfg(feature = "access-control")]
+        {
+            let refused = Refused::take(&mut self.transfers);
+            if let State::Configuring(session, _) = &mut self.state {
+                session.note_refused(refused);
+            }
+        }
         let mut unfinished_at = self.unfinished_at(now);
         if let Origin::Server { began_at, .. } = self.origin {
             // A second start, after one that the server gave up on, has enough time too.
@@ -918,6 +957,14 @@ pub(crate) fn first_account(objects: &mut dyn Objects) -> Option<u16> {
         changes: &Changes::default(),
     };
     view.bootstrap_accounts().first().copied()
+}
+
+/// Has the errors noted that requests get, whether they come from here or from `transfers`.
+#[cfg_attr(not(feature = "access-control"), expect(unused_mut))]
+fn watched(mut transfers: Transfers) -> Transfers {
+    #[cfg(feature = "access-control")]
+    Refused::watch(&mut transfers);
+    transfers
 }
 
 fn respond(transfers: &mut Transfers, request: &Packet, response: Packet) {

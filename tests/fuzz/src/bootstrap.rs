@@ -4,7 +4,10 @@ use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
 
 use lwm2m_client::{
     bootstrap::{self, Bootstrap},
-    objects::{Device, Security, SecurityAccount, Server, ServerInstance},
+    objects::{
+        AccessControl, AccessControlInstance, AccessRights, Device, Security, SecurityAccount,
+        Server, ServerInstance,
+    },
 };
 use lwm2m_core::{
     blockwise::Transfers,
@@ -110,15 +113,17 @@ impl Provider<usize> for Chance {
 /// How many links and values the server takes from a device.
 const MAX_ANSWERS: usize = 100;
 
+type Objects = (Security, Server, Device, AccessControl);
+
 struct End {
     bootstrap: Bootstrap<Random>,
-    objects: (Security, Server, Device),
+    objects: Objects,
 }
 
 struct Sim {
     device: End,
     /// The accounts as they were when the last bootstrap finished.
-    accounts: (Security, Server),
+    accounts: (Security, Server, AccessControl),
     server: BootstrapServer<usize, Random, Chance>,
     answered: Rc<Cell<usize>>,
     /// What asks the device in the place of the server.
@@ -227,13 +232,24 @@ fn run(case: &mut Case) {
     let mut account = SecurityAccount::bootstrap("coap://bootstrap.example.com", Credentials::None);
     account.hold_off = rng.pick(&[None, Some(5)]);
     account.account_timeout = rng.pick(&[None, Some(60)]);
-    let mut objects = (Security::new(account), Server::default(), Device::default());
+    let mut objects = (
+        Security::new(account),
+        Server::default(),
+        Device::default(),
+        AccessControl::default(),
+    );
+    for id in 0..rng.below(4) as u16 {
+        let owner = rng.pick(&[7, 8, u16::MAX]);
+        let rights = AccessControlInstance::new(rng.pick(&[1, 3, 3303]), id, owner);
+        let bits = AccessRights::from_bits(rng.below(32) as u16);
+        objects.3.put(rights.grant(rng.pick(&[0, 7, 8]), bits));
+    }
     if rng.percent(30) {
         let account = SecurityAccount::server(7, "coap://old.example.com", Credentials::None);
         objects.0.accounts.insert(1, account);
         objects.1.accounts.insert(0, ServerInstance::new(7, 300));
     }
-    let accounts = (objects.0.clone(), objects.1.clone());
+    let accounts = (objects.0.clone(), objects.1.clone(), objects.3.clone());
     let answered = Rc::new(Cell::new(0));
     let provider = Chance {
         max_values: server_config.max_values,
@@ -440,7 +456,8 @@ impl Sim {
         }
         let objects = &self.device.objects;
         assert!(
-            objects.0 == self.accounts.0 && objects.1 == self.accounts.1,
+            (&objects.0, &objects.1, &objects.3)
+                == (&self.accounts.0, &self.accounts.1, &self.accounts.2),
             "a bootstrap that has not finished changed something"
         );
         let held = memory().saturating_sub(self.started);
@@ -457,7 +474,8 @@ impl Sim {
                 assert!(!servers.is_empty(), "there is no server");
                 let objects = &mut self.device.objects;
                 assert_eq!(bootstrap::servers(objects), servers);
-                self.accounts = (objects.0.clone(), objects.1.clone());
+                self.accounts = (objects.0.clone(), objects.1.clone(), objects.3.clone());
+                assert!(objects.3.instances.len() <= objects.3.max_instances);
                 "finished"
             }
             bootstrap::Event::Inconsistent(_) => "inconsistent",
@@ -597,7 +615,7 @@ fn bootstrap_request(name: usize) -> Packet {
 fn request(rng: &mut Rng) -> Packet {
     let mut path = rng.path();
     if rng.percent(70) {
-        let object = rng.pick(&[0, 1]);
+        let object = rng.pick(&[0, 1, 2]);
         let ids = 1 + rng.below(3);
         path = rng.below_path(Path::Object(object), ids);
     }

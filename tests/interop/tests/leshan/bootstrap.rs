@@ -1,7 +1,10 @@
 use lwm2m_client::{
     bootstrap::Failure,
     endpoint::Config as EndpointConfig,
-    objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
+    objects::{
+        AccessControl, AccessControlInstance, AccessRights, Credentials, Device, Security,
+        SecurityAccount, Server as ServerObject,
+    },
 };
 use lwm2m_core::{
     bootstrap::BootstrapRequest,
@@ -186,6 +189,69 @@ async fn our_client_is_configured_by_leshan_in_each_format() {
         assert_eq!(objects.0.accounts[&2].credentials, key);
         assert_eq!(objects.1.accounts[&0].lifetime, 600);
         assert_eq!(objects.1.accounts[&1].lifetime, 700);
+    }
+}
+
+#[tokio::test]
+async fn leshan_gives_our_client_the_rights_of_each_server() {
+    let network = Network::new();
+    let mut leshan = LeshanBootstrapServer::start(&network).await;
+    let mut server = LeshanServer::start(&network).await;
+    let mut configuration = configuration(false);
+    configuration["acls"] = json!({
+        "0": {
+            "objectId": 3,
+            "objectInstanceId": 0,
+            "acls": {"0": 1, "123": 3},
+            "AccessControlOwner": 124,
+        },
+        "1": {
+            "objectId": 1,
+            "objectInstanceId": 0,
+            "acls": {"0": 0},
+            "AccessControlOwner": 124,
+        },
+    });
+    leshan.configure(NAME, &configuration).await;
+
+    let (security, servers, device) = objects();
+    let mut objects = (security, servers, device, AccessControl::default());
+    let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
+    let parameters = BootstrapRequest::new(NAME);
+    let bootstrap = Bootstrap::new(connector, parameters).unwrap();
+    let done = soon("the bootstrap", bootstrap.run(&mut objects)).await;
+    let done = done.unwrap();
+    tokio::spawn(done.answer.send());
+    leshan.session_event("finished", NAME).await;
+    let written = AccessRights::READ | AccessRights::WRITE;
+    let expected = [
+        AccessControlInstance::new(3, 0, 124)
+            .grant(0, AccessRights::READ)
+            .grant(123, written),
+        AccessControlInstance::new(1, 0, 124).grant(0, AccessRights::NONE),
+    ];
+    assert!(objects.3.instances.values().eq(&expected));
+
+    // Leshan's server is 123.
+    let account = &done.servers[0];
+    let mut config = default_client_config();
+    config.server_instance = account.server_instance;
+    let connector = AccountConnector::new(&objects.0.accounts[&account.security_instance]);
+    let parameters = Register::new(NAME, 600);
+    let client = Client::with_config(connector.unwrap(), parameters, objects, config);
+    let (client, driver) = client.unwrap();
+    tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    server.event("REGISTRATION", NAME).await;
+    for (method, path, status) in [
+        ("GET", "/3/0/16", "CONTENT(205)"),
+        ("POST", "/3/0/4", "UNAUTHORIZED(401)"),
+        ("GET", "/1/0/1", "UNAUTHORIZED(401)"),
+        ("GET", "/1", "CONTENT(205)"),
+    ] {
+        let uri = format!("/api/clients/{NAME}{path}");
+        let (_, answer) = server.request(method, &uri, None).await;
+        assert_eq!(answer["status"], status, "{method} {path}: {answer}");
     }
 }
 

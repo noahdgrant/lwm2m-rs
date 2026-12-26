@@ -156,6 +156,7 @@ struct Setup {
     server: Server,
     access: Option<AccessControl>,
     clock: Option<Clock>,
+    more: Vec<Box<dyn Object>>,
     now: Duration,
     next_id: u16,
 }
@@ -177,6 +178,7 @@ impl Setup {
             server: Server::default(),
             access: None,
             clock: None,
+            more: Vec::new(),
             now: START,
             next_id: 100,
         }
@@ -210,6 +212,9 @@ impl Setup {
         }
         if let Some(access) = &mut self.access {
             objects.push(Box::new(access));
+        }
+        for object in &mut self.more {
+            objects.push(Box::new(object));
         }
         action(&mut self.bootstrap, &mut objects, self.now)
     }
@@ -1608,4 +1613,353 @@ fn garbage_from_the_network_does_no_harm() {
         while setup.bootstrap.poll_transmit(setup.now).is_some() {}
     }
     assert_eq!(setup.finish(), ResponseType::NotAcceptable);
+}
+
+#[cfg(feature = "access-control")]
+mod rights {
+    use super::*;
+    use crate::objects::{AccessControl, AccessControlInstance as Rights, AccessRights};
+
+    const ALL: AccessRights = AccessRights::from_bits(0b1111);
+
+    /// Lights that can be configured, and hold nothing.
+    struct Lights(Vec<u16>);
+
+    const LIGHTS: Definition<'static> = Definition::new(
+        3311,
+        &[Resource::read_write(5850, ValueType::Boolean).mandatory()],
+    )
+    .multiple()
+    .configurable();
+
+    impl Object for Lights {
+        fn definition(&self) -> Definition<'_> {
+            LIGHTS
+        }
+
+        fn instances(&self) -> Vec<u16> {
+            self.0.clone()
+        }
+
+        fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+            Ok(true.into())
+        }
+
+        fn accepts(&self, _: &BTreeMap<u16, Change>) -> bool {
+            true
+        }
+
+        fn configure(&mut self, _: BTreeMap<u16, Change>) {}
+    }
+
+    /// A device with these rights and four lights, which knows servers 101 and 102 (as instances 1
+    /// and 2) and is configured anew.
+    fn setup(rights: &[Rights]) -> Setup {
+        setup_with(Config::default(), rights)
+    }
+
+    fn setup_with(config: Config, rights: &[Rights]) -> Setup {
+        let mut access = AccessControl::default();
+        for rights in rights {
+            access.put(rights.clone());
+        }
+        let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+        let mut setup = Setup::with(config, account);
+        for (instance, id) in [(1, 101), (2, 102)] {
+            let account = SecurityAccount::server(id, URI, Credentials::None);
+            setup.security.accounts.insert(instance, account);
+            let account = ServerInstance::new(id, 600);
+            setup.server.accounts.insert(instance, account);
+        }
+        setup.more = vec![Box::new(access), Box::new(Lights(vec![0, 1, 2, 3]))];
+        setup.accepted()
+    }
+
+    /// What there is after the bootstrap server is done, and which lights it deleted.
+    fn finished(mut setup: Setup) -> (Vec<Rights>, Vec<u16>) {
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        let Event::Finished { changes, .. } = setup.event() else {
+            panic!("it is not done");
+        };
+        let deleted = changes.of(3311).into_iter().flatten();
+        let deleted = deleted.map(|(instance, change)| {
+            assert_eq!(change, &Change::Delete);
+            *instance
+        });
+        let deleted = deleted.collect();
+        let access = setup.more[0].access_control().unwrap();
+        (access.instances.values().cloned().collect(), deleted)
+    }
+
+    #[test]
+    fn a_bootstrap_server_writes_and_reads_access_rights() {
+        let mut setup = setup(&[]);
+        let of = |resource, value: i64| Node::new(Path::Resource(2, 4, resource), value.into());
+        let right =
+            |server, bits: i64| Node::new(Path::ResourceInstance(2, 4, 2, server), bits.into());
+        let nodes = [
+            of(0, 3311),
+            of(1, 1),
+            right(0, 1),
+            right(102, 3),
+            of(3, 101),
+        ];
+        assert_eq!(setup.write("/2/4", &nodes), ResponseType::Changed);
+        let format = DataFormat::SenmlCbor;
+        for path in ["/2", "/2/4"] {
+            let answer = setup.get(path, format.content_format());
+            assert_eq!(code(&answer), ResponseType::Content);
+            let kind = |_, _| Some(ValueType::Integer);
+            let path = path.parse().unwrap();
+            let read = format.decode(path, &answer.payload, DecodeOptions::default(), kind);
+            assert_eq!(read.unwrap(), nodes);
+        }
+        let written = Rights::new(3311, 1, 101).grant(0, AccessRights::READ);
+        let written = written.grant(102, AccessRights::READ | AccessRights::WRITE);
+        assert_eq!(finished(setup), (vec![written], vec![]));
+    }
+
+    #[test]
+    fn rights_that_contradict_each_other_are_not_consistent() {
+        let about = |id, instance: i64| {
+            let of = move |resource, value: i64| {
+                Node::new(Path::Resource(2, id, resource), value.into())
+            };
+            [of(0, 3311), of(1, instance), of(3, 101)]
+        };
+        let mut setup = setup(&[Rights::new(3311, 0, 102)]);
+        assert_eq!(setup.write("/2/7", &about(7, 0)), ResponseType::Changed);
+        setup.refused_as(Inconsistency::Object(2));
+    }
+
+    #[test]
+    fn a_server_whose_account_is_deleted_leaves_no_rights() {
+        let mut setup = setup(&[
+            // Only it had access, so nobody else can delete it.
+            Rights::new(3311, 0, 101),
+            // Of another, and not its own any more.
+            Rights::new(3311, 1, 102).grant(101, ALL),
+            // 103 may do more, but has no account.
+            Rights::new(3311, 2, 101)
+                .grant(102, AccessRights::WRITE)
+                .grant(103, ALL),
+            // The default is for the others too.
+            Rights::new(3311, 3, 101).grant(0, AccessRights::READ),
+            // The Device object is not deleted, but nobody has rights to it.
+            Rights::new(3, 0, 101),
+            Rights::to_create(3311)
+                .grant(101, AccessRights::CREATE)
+                .grant(102, AccessRights::CREATE),
+            Rights::to_create(3300).grant(101, AccessRights::CREATE),
+            // The default does not let anyone create, and is to stay the default.
+            Rights::new(3301, 65535, 101).grant(0, AccessRights::CREATE),
+        ]);
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        let (rights, deleted) = finished(setup);
+        assert_eq!(deleted, [0]);
+        let expected = [
+            Rights::new(3311, 1, 102),
+            Rights::new(3311, 2, 102)
+                .grant(102, AccessRights::WRITE)
+                .grant(103, ALL),
+            // As the owner it would have all without its own.
+            Rights::new(3311, 3, 102)
+                .grant(0, AccessRights::READ)
+                .grant(102, AccessRights::READ),
+            Rights::to_create(3311).grant(102, AccessRights::CREATE),
+            Rights::to_create(3301).grant(0, AccessRights::CREATE),
+        ];
+        assert_eq!(rights, expected);
+    }
+
+    /// What the rights and the lights are after a bootstrap that changes neither.
+    fn is_kept(setup: Setup, rights: &[Rights]) {
+        assert_eq!(finished(setup), (rights.to_vec(), vec![]));
+    }
+
+    #[test]
+    fn a_server_whose_account_is_written_again_keeps_its_rights() {
+        let rights = [
+            Rights::new(3, 0, 101).grant(102, AccessRights::READ),
+            Rights::new(3311, 1, 101),
+        ];
+        for deleted in [&["/0"][..], &["/0/1", "/0/2"], &["/0", "/1"]] {
+            let mut setup = setup(&rights);
+            for path in deleted {
+                assert_eq!(setup.delete(path), ResponseType::Deleted);
+            }
+            // As other instances than before.
+            setup.write_server(4, 101);
+            setup.write_server(3, 102);
+            is_kept(setup, &rights);
+        }
+        // Only one of them comes back.
+        let mut setup = setup(&rights);
+        assert_eq!(setup.delete("/0"), ResponseType::Deleted);
+        setup.write_server(1, 102);
+        let left = Rights::new(3, 0, 102).grant(102, AccessRights::READ);
+        assert_eq!(finished(setup), (vec![left], vec![1]));
+    }
+
+    #[test]
+    fn a_server_that_another_takes_the_place_of_leaves_no_rights() {
+        let others = Rights::new(3311, 1, 102);
+        let mut setup = setup(&[Rights::new(3311, 0, 101), others.clone()]);
+        setup.write_server(1, 103);
+        assert_eq!(finished(setup), (vec![others], vec![0]));
+    }
+
+    #[test]
+    fn a_bootstrap_is_refused_that_would_take_all_rights_away_by_the_way() {
+        let rights = [Rights::new(3311, 0, 101), Rights::new(3, 0, 101)];
+        let mut setup = setup(&rights);
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        setup.refused_as(Inconsistency::AccessControl);
+        // The same once more: nothing of the first time is left.
+        setup.refused_as(Inconsistency::AccessControl);
+        // Not even when it has deleted a part.
+        assert_eq!(setup.delete("/2/1"), ResponseType::Deleted);
+        setup.refused_as(Inconsistency::AccessControl);
+        // It says who may do something.
+        let of = |resource, value: i64| Node::new(Path::Resource(2, 5, resource), value.into());
+        let nodes = [of(0, 3), of(1, 0), of(3, 102)];
+        assert_eq!(setup.write("/2/5", &nodes), ResponseType::Changed);
+        assert_eq!(finished(setup), (vec![Rights::new(3, 0, 102)], vec![0]));
+    }
+
+    #[test]
+    fn a_refused_bootstrap_goes_on_with_the_rights_as_they_were() {
+        let rights = [Rights::new(3311, 0, 101)];
+        let mut setup = setup(&rights);
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        setup.refused_as(Inconsistency::AccessControl);
+        setup.write_server(1, 101);
+        is_kept(setup, &rights);
+    }
+
+    #[test]
+    fn a_bootstrap_server_can_give_every_server_all_rights() {
+        for path in ["/2", "/"] {
+            let mut setup = setup(&[Rights::new(3, 0, 101)]);
+            assert_eq!(setup.delete(path), ResponseType::Deleted);
+            setup.write_server(1, 101);
+            setup.write_server(2, 102);
+            let (rights, _) = finished(setup);
+            assert_eq!(rights, []);
+        }
+    }
+
+    /// What there is to write for an instance to say that this server owns the Device object.
+    fn owned_by(id: u16, owner: Value) -> [Node; 3] {
+        let of = |resource, value| Node::new(Path::Resource(2, id, resource), value);
+        [of(0, 3.into()), of(1, 0.into()), of(3, owner)]
+    }
+
+    /// A device whose bootstrap server cannot write much.
+    fn small(rights: &[Rights]) -> Setup {
+        let mut config = Config {
+            max_values: 64,
+            ..Config::default()
+        };
+        config.transfers.max_request_body = 1000;
+        setup_with(config, rights)
+    }
+
+    /// Each way that a write of rights is refused.
+    const REFUSED: [fn(&mut Setup); 3] = [
+        |setup| {
+            let nodes = owned_by(0, "nobody".into());
+            assert_eq!(setup.write("/2/0", &nodes), ResponseType::BadRequest);
+        },
+        |setup| {
+            let nodes: Vec<_> = (0..30).flat_map(|id| owned_by(id, 101.into())).collect();
+            let refused = setup.write("/2", &nodes);
+            assert_eq!(refused, ResponseType::RequestEntityTooLarge);
+        },
+        // The session never hears of this one.
+        |setup| {
+            let mut first = request(RequestType::Put, "/2");
+            let format = OptionValueU16(DataFormat::SenmlCbor.content_format());
+            first.add_option_as(CoapOption::ContentFormat, format);
+            // The first block of 1024 bytes, and more follow.
+            first.add_option_as(CoapOption::Block1, OptionValueU16(0b1110));
+            first.payload = vec![0; 1024];
+            let refused = code(&setup.ask(first));
+            assert_eq!(refused, ResponseType::RequestEntityTooLarge);
+        },
+    ];
+
+    #[test]
+    fn a_refused_write_of_rights_does_not_open_the_device() {
+        for refused in REFUSED {
+            for path in ["/2", "/"] {
+                let mut setup = small(&[Rights::new(3, 0, 101)]);
+                assert_eq!(setup.delete(path), ResponseType::Deleted);
+                setup.write_server(1, 101);
+                setup.write_server(2, 102);
+                refused(&mut setup);
+                setup.refused_as(Inconsistency::AccessControl);
+                setup.refused_as(Inconsistency::AccessControl);
+                // It can say once more that it wants that.
+                assert_eq!(setup.delete("/2"), ResponseType::Deleted);
+                assert_eq!(finished(setup).0, []);
+            }
+        }
+    }
+
+    #[test]
+    fn a_device_does_not_stay_open_when_a_write_of_rights_is_refused() {
+        for refused in REFUSED {
+            let mut setup = small(&[]);
+            refused(&mut setup);
+            setup.refused_as(Inconsistency::AccessControl);
+            assert_eq!(setup.delete("/2"), ResponseType::Deleted);
+            assert_eq!(finished(setup).0, []);
+        }
+    }
+
+    #[test]
+    fn only_an_error_that_may_be_about_rights_keeps_a_device_from_being_opened() {
+        let errors = [
+            ("/21", false),
+            ("/3311/9", false),
+            ("/2/9", true),
+            ("/2/0/2", true),
+            ("/02", true),
+            ("/x", true),
+        ];
+        for (path, keeps) in errors {
+            let mut setup = setup(&[Rights::new(3, 0, 101)]);
+            assert_eq!(setup.delete("/2"), ResponseType::Deleted);
+            assert_eq!(setup.delete(path), ResponseType::BadRequest);
+            if keeps {
+                setup.refused_as(Inconsistency::AccessControl);
+            } else {
+                assert_eq!(finished(setup).0, []);
+            }
+        }
+    }
+
+    #[test]
+    fn rights_that_are_written_and_deleted_again_leave_an_open_device_open() {
+        let mut setup = setup(&[]);
+        // There is none yet.
+        assert_eq!(setup.delete("/2/0"), ResponseType::BadRequest);
+        let written = setup.write("/2/0", &owned_by(0, 101.into()));
+        assert_eq!(written, ResponseType::Changed);
+        assert_eq!(setup.delete("/2/0"), ResponseType::Deleted);
+        assert_eq!(finished(setup).0, []);
+    }
+
+    #[test]
+    fn rights_that_go_with_an_account_do_not_leave_the_device_open() {
+        let mut setup = setup(&[]);
+        let written = setup.write("/2/0", &owned_by(0, 101.into()));
+        assert_eq!(written, ResponseType::Changed);
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        setup.refused_as(Inconsistency::AccessControl);
+        // It deletes them by itself, so that there are none as before.
+        assert_eq!(setup.delete("/2/0"), ResponseType::Deleted);
+        assert_eq!(finished(setup).0, []);
+    }
 }

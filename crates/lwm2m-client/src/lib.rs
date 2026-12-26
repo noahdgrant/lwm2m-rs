@@ -59,6 +59,9 @@
 //! # Ok::<(), lwm2m_client::RegistrationError>(())
 //! ```
 //!
+//! What each of several servers may do is up to the Access Control object, `objects::AccessControl`,
+//! with the feature `access-control`. Without it each may do everything.
+//!
 //! It does no I/O and needs only `alloc`, as [`lwm2m_core`] does.
 //! [`lwm2m-tokio`](https://docs.rs/lwm2m-tokio) runs it on Tokio, and
 //! [`lwm2m-server`](https://docs.rs/lwm2m-server) is a server.
@@ -67,6 +70,7 @@
 
 extern crate alloc;
 
+mod access;
 mod alert;
 mod attempts;
 pub mod bootstrap;

@@ -40,6 +40,7 @@ use lwm2m_core::{
 
 use crate::{
     Event,
+    access::Permitted,
     dispatch::{self, Asking, Dispatcher, Later, Place, Reading, Refusal, Then},
     later::TicketId,
     object::{Contents, Error, Objects},
@@ -94,6 +95,8 @@ pub(crate) struct Context<'a> {
     pub(crate) server: u16,
     pub(crate) dispatcher: &'a Dispatcher,
     pub(crate) transfers: &'a mut Transfers,
+    #[cfg(feature = "access-control")]
+    pub(crate) kept: &'a mut crate::access::Kept,
     pub(crate) next_ticket: &'a mut TicketId,
     pub(crate) objects: &'a mut dyn Objects,
     pub(crate) events: &'a mut VecDeque<Event>,
@@ -477,6 +480,16 @@ impl Observations {
         true
     }
 
+    /// Takes that the client has dropped the rest of what this observer was to fetch. That it does
+    /// not is no fault of the server then.
+    #[cfg(feature = "access-control")]
+    pub(crate) fn dropped(&mut self, observer: &Observer) {
+        let links = self.list.iter_mut().filter_map(|it| it.link.as_mut());
+        for link in links.filter(|link| link.observer.is_same(observer)) {
+            link.unfetched = link.unfetched.saturating_sub(1);
+        }
+    }
+
     /// The server asked for the last block of what was sent with this token.
     pub(crate) fn fetched(&mut self, token: &[u8], events: &mut VecDeque<Event>) {
         for observation in &mut self.list {
@@ -770,7 +783,18 @@ impl Observations {
     }
 
     /// Sends or stores these values, as it is time.
-    fn act(&mut self, index: usize, nodes: Vec<Node>, context: &mut Context<'_>) {
+    fn act(&mut self, index: usize, mut nodes: Vec<Node>, context: &mut Context<'_>) {
+        // They may have been read before the server lost the right to (LwM2M Core 1.1, section
+        // 8.2.4).
+        if let Some(observation) = self.list.get(index) {
+            let path = observation.path;
+            let readable = observation.readable(context);
+            if matches!(path, Path::Object(_)) {
+                retain(&mut nodes, &readable);
+            } else if !is_permitted(&path, &readable) {
+                return self.end(index, ResponseType::Unauthorized, context);
+            }
+        }
         let way = self.list.get(index).and_then(|o| self.way(o, context));
         match way {
             Some(Way::Send) => self.send(index, nodes, context),
@@ -845,9 +869,22 @@ impl Observations {
         let content =
             |nodes: &[Node]| dispatcher.content(observation.path, observation.format, nodes);
         let mut message = None;
+        #[cfg(feature = "access-control")]
+        let mut origins = crate::access::Origins::of(&nodes);
+        let readable = observation.readable(context);
         if self.stores(observation) && !alone {
-            let history = observation.history(&nodes, dispatcher, now);
-            message = history.and_then(|history| content(&history).ok());
+            let mut history = observation.history(&nodes, dispatcher, now);
+            if let Some(history) = &mut history {
+                retain(history, &readable);
+            }
+            message = history.and_then(|history| {
+                let message = content(&history).ok()?;
+                #[cfg(feature = "access-control")]
+                {
+                    origins = crate::access::Origins::of(&history);
+                }
+                Some(message)
+            });
         }
         let Some(mut message) = message.or_else(|| content(&nodes).ok()) else {
             // RFC 7641, section 4.2.
@@ -884,6 +921,8 @@ impl Observations {
         }
         self.id_used(id);
         let large = context.transfers.is_kept(&observer);
+        #[cfg(feature = "access-control")]
+        (context.kept).note(observer, origins, context.transfers);
         let number = self.note(index, nodes, !confirm, context);
         let link = self.list.get_mut(index).and_then(|o| o.link.as_mut());
         if let Some((link, number)) = link.zip(number) {
@@ -932,7 +971,33 @@ impl Observations {
     }
 }
 
+/// Whether what is at this path is of an instance that is permitted.
+fn is_permitted(path: &Path, permitted: &Permitted) -> bool {
+    permitted.is_all()
+        || match *path {
+            Path::Root | Path::Object(_) => false,
+            Path::Instance(_, instance)
+            | Path::Resource(_, instance, _)
+            | Path::ResourceInstance(_, instance, ..) => permitted.has(instance),
+        }
+}
+
+/// Leaves out the values of other instances than these.
+fn retain(nodes: &mut Vec<Node>, permitted: &Permitted) {
+    if !permitted.is_all() {
+        nodes.retain(|node| is_permitted(&node.path, permitted));
+    }
+}
+
 impl Observation {
+    /// The instances of its object that the server may read now.
+    fn readable(&self, context: &mut Context<'_>) -> Permitted {
+        let (server, objects) = (context.server, &mut *context.objects);
+        dispatch::object_id(&self.path).map_or(Permitted::ALL, |object| {
+            (context.dispatcher).readable_instances(object, server, objects)
+        })
+    }
+
     fn is_of(&self, reading: &Reading) -> bool {
         (self.path, self.format) == (reading.path, reading.format)
     }
