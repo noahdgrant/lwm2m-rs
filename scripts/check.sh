@@ -74,6 +74,8 @@ run cargo clippy --workspace --all-targets --locked -- -D warnings
 # cargo test leaves these out, and so does --all-targets.
 run cargo clippy --package lwm2m-interop --test leshan --locked -- -D warnings
 run cargo clippy -p lwm2m-tokio --no-default-features --all-targets --locked -- -D warnings
+# The other checks have the feature `cbc`, which the tests turn on.
+run cargo clippy -p lwm2m-tokio --all-targets --locked -- -D warnings
 run cargo test --workspace --locked
 # The tests of the workspace have the features of the client on, and a device may not.
 run cargo clippy -p lwm2m-client --all-targets --locked -- -D warnings

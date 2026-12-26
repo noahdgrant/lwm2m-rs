@@ -10,6 +10,9 @@
 //! The feature `firmware-update` adds the Firmware Update object, `client::firmware`. It is not on by
 //! default.
 //!
+//! The feature `cbc` lets a server on Tokio have the cipher suites with CBC, which LwM2M asks of it and
+//! which are weaker. It is not on by default, and the server still has to turn them on.
+//!
 //! The [README](https://github.com/noahdgrant/lwm2m-rs#readme) has a client and a server to start
 //! from, and says what is supported. The crates are [`lwm2m-core`](https://docs.rs/lwm2m-core),
 //! [`lwm2m-client`](https://docs.rs/lwm2m-client), [`lwm2m-server`](https://docs.rs/lwm2m-server),

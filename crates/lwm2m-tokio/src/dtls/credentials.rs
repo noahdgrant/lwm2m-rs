@@ -46,6 +46,9 @@ pub struct DtlsCredentials {
     pub(super) raw_public_keys: Option<(RawKeyPair, Box<FindEndpoint>)>,
     pub(super) certificate: Option<CertificateKeyPair>,
     pub(super) owners: Owners,
+    /// Whether clients that have nothing better get a cipher suite with CBC.
+    #[cfg(feature = "cbc")]
+    pub(super) cbc: bool,
 }
 
 /// Whose certificates are taken.
@@ -170,11 +173,43 @@ impl DtlsCredentials {
         self.owners.signed = AssertUnwindSafe(Some((checks, Box::new(endpoints))));
         self
     }
+
+    /// Also takes clients that have no cipher suite but TLS_PSK_WITH_AES_128_CBC_SHA256 or
+    /// TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256. The specification says that a server has these two
+    /// (LwM2M Transport 1.1, sections 5.2.8.1 to 5.2.8.3), and in the same place that a client should
+    /// not use the first. They go with the kinds of credentials that the server has.
+    ///
+    /// **They are weaker than the others, so turn them on only for devices that need them.** With
+    /// such a suite, how long a server takes to refuse a forged record can give away what is in the
+    /// records of others (RFC 7457, section 2.4). `dimpl` is written so that it does not, but cannot
+    /// promise it: for one, nothing in Rust makes sure that a compiler keeps such code as it was
+    /// written. The documentation of `ConfigBuilder::dtls12_cipher_suites` in
+    /// [our fork of it](https://github.com/noahdgrant/dimpl) says all that is not promised.
+    ///
+    /// A client that has any of the other suites gets that, in whatever order it says them. With one
+    /// that offers encrypt-then-MAC (RFC 7366) that is used, and a forged record is then refused
+    /// before any of it is decrypted.
+    /// [`DtlsConnector`](crate::DtlsConnector) never offers a suite with CBC.
+    ///
+    /// ```
+    /// # use lwm2m_tokio::{DtlsCredentials, PreSharedKey};
+    /// # fn example(keys: impl Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync + 'static) {
+    /// let credentials =
+    ///     DtlsCredentials::new().with_pre_shared_keys(keys).with_weak_cbc_cipher_suites();
+    /// # }
+    /// ```
+    #[cfg(feature = "cbc")]
+    pub fn with_weak_cbc_cipher_suites(self) -> Self {
+        Self { cbc: true, ..self }
+    }
 }
 
 impl fmt::Debug for DtlsCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DtlsCredentials")
+        let mut debug = f.debug_struct("DtlsCredentials");
+        #[cfg(feature = "cbc")]
+        debug.field("weak_cbc_cipher_suites", &self.cbc);
+        debug
             .field("pre_shared_keys", &self.pre_shared_keys.is_some())
             .field(
                 "raw_public_keys",

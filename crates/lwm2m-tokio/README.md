@@ -96,6 +96,8 @@ When the device gets another IP address the client registers again, over DTLS af
 
 A device with several servers, or a bootstrap server, uses `Endpoint` in place of `Client`. It has the accounts of the servers in its Security and Server objects, registers with each in the order that the specification sets, and bootstraps when it has to. With `listen` in its configuration its bootstrap server can also start by itself, which `BootstrapServer::handle` is for on the other side.
 
+The specification asks a server for two cipher suites with CBC, which are weaker than the others. They are off. A server that has to serve devices without anything better turns them on with the feature `cbc` and `DtlsCredentials::with_weak_cbc_cipher_suites`, whose documentation says what that risks.
+
 The feature `dtls` is on by default. DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), from [a fork](https://github.com/noahdgrant/dimpl) that has raw public keys and lets this crate decide on a certificate, and of which no independent audit is known. The crate's documentation says more on security and on limits.
 
 What is supported, what is not and how it is tested is in the [README of the repository](https://github.com/noahdgrant/lwm2m-rs#what-is-supported). The oldest supported Rust is 1.89. The license is [MIT](https://github.com/noahdgrant/lwm2m-rs/blob/main/LICENSE).

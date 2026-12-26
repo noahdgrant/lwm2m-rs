@@ -311,12 +311,10 @@ async fn leshans_client_checks_our_certificate_with_every_usage_and_we_follow_it
     }
 }
 
-#[tokio::test]
-async fn leshans_clients_register_with_us_with_every_kind_of_credentials_on_one_port() {
-    let network = Network::new();
-    let known = certified("certified", &OTHER);
-    let own = known.certificate().clone();
-    let credentials = DtlsCredentials::new()
+/// Of our server, for a device with each kind: "shared", "raw" and "certified".
+fn credentials_of_every_kind() -> DtlsCredentials {
+    let own = certified("certified", &OTHER).certificate().clone();
+    DtlsCredentials::new()
         .with_pre_shared_keys(|identity| {
             let key = PreSharedKey::new(KEY).ok();
             key.filter(|_| identity == b"shared")
@@ -326,31 +324,66 @@ async fn leshans_clients_register_with_us_with_every_kind_of_credentials_on_one_
         })
         .with_certificates(certified("localhost", &SERVER), move |shown| {
             (*shown == own).then(|| "certified".into())
-        });
+        })
+}
+
+async fn serve_every_kind(
+    credentials: DtlsCredentials,
+) -> (Server<DtlsPeer>, Receiver<Event<DtlsPeer>>) {
     let config = DtlsConfig::default();
     let transport = DtlsServer::bind_with_credentials("127.0.0.1:5684", credentials, config).await;
-    let (server, mut events) = serve(transport.unwrap());
+    serve(transport.unwrap())
+}
 
-    let (own, secret) = (file(&OTHER.public()), file(&OTHER.private()));
-    let expected = file(&SERVER.public());
-    let raw = ["-cpubk", &own, "-cprik", &secret, "-spubk", &expected];
-    let certificate = file(known.certificate().as_der());
-    let expected = file(certified("localhost", &SERVER).certificate().as_der());
-    let certified = [
-        "-ccert",
-        &certificate,
-        "-cprik",
-        &secret,
-        "-scert",
-        &expected,
+/// The three devices for [`credentials_of_every_kind`], and what Leshan's client needs to be them.
+fn devices_of_every_kind() -> [(&'static str, Vec<String>); 3] {
+    let secret = file(&OTHER.private());
+    let known = certified("certified", &OTHER);
+    let ours = certified("localhost", &SERVER);
+    let shared = ["-i", "shared", "-p", HEX_KEY].map(str::to_owned);
+    let raw = [
+        ("-cpubk", file(&OTHER.public())),
+        ("-cprik", secret.clone()),
+        ("-spubk", file(&SERVER.public())),
     ];
+    let certified = [
+        ("-ccert", file(known.certificate().as_der())),
+        ("-cprik", secret),
+        ("-scert", file(ours.certificate().as_der())),
+    ];
+    let args = |options: [(&str, String); 3]| {
+        let args = options.into_iter();
+        args.flat_map(|(name, value)| [name.to_owned(), value])
+            .collect()
+    };
+    [
+        ("shared", shared.into()),
+        ("raw", args(raw)),
+        ("certified", args(certified)),
+    ]
+}
+
+/// Starts Leshan's client as one of the devices.
+fn start_device(network: &Network, name: &str, args: &[String], more: &[&str]) -> LeshanClient {
+    let args: Vec<_> = (args.iter().map(String::as_str))
+        .chain(more.iter().copied())
+        .collect();
+    LeshanClient::start(network, "coaps://127.0.0.1:5684", name, &args)
+}
+
+async fn read_manufacturer(server: &Server<DtlsPeer>, name: &str) {
+    let manufacturer = Path::Resource(3, 0, 0);
+    let read = soon("the answer to a Read", server.read(name, manufacturer)).await;
+    assert!(matches!(&read.unwrap()[..], [Node { path, .. }] if *path == manufacturer));
+}
+
+#[tokio::test]
+async fn leshans_clients_register_with_us_with_every_kind_of_credentials_on_one_port() {
+    let network = Network::new();
+    let (server, mut events) = serve_every_kind(credentials_of_every_kind()).await;
     let mut clients = Vec::new();
-    for (name, args) in [
-        ("shared", &["-i", "shared", "-p", HEX_KEY][..]),
-        ("raw", &raw),
-        ("certified", &certified),
-    ] {
-        let leshan = LeshanClient::start(&network, "coaps://127.0.0.1:5684", name, args);
+    for (name, args) in devices_of_every_kind() {
+        let leshan = start_device(&network, name, &args, &[]);
         let Event::Registered { id, .. } = next(&mut events).await else {
             panic!("{name} is not registered");
         };
@@ -359,9 +392,7 @@ async fn leshans_clients_register_with_us_with_every_kind_of_credentials_on_one_
         clients.push((name, leshan));
         // Each of them still has its session.
         for (name, _) in &clients {
-            let manufacturer = Path::Resource(3, 0, 0);
-            let read = soon("the answer to a Read", server.read(*name, manufacturer)).await;
-            assert!(matches!(&read.unwrap()[..], [Node { path, .. }] if *path == manufacturer));
+            read_manufacturer(&server, name).await;
         }
     }
     let raw = server.by_endpoint("raw").await.unwrap().unwrap();
@@ -369,9 +400,85 @@ async fn leshans_clients_register_with_us_with_every_kind_of_credentials_on_one_
         raw.address.identity(),
         DtlsIdentity::RawPublicKey(&OTHER.public())
     );
-    let certified = server.by_endpoint("certified").await.unwrap().unwrap();
+    let device = server.by_endpoint("certified").await.unwrap().unwrap();
+    let known = certified("certified", &OTHER);
     assert_eq!(
-        certified.address.identity(),
+        device.address.identity(),
         DtlsIdentity::Certificate(known.certificate())
     );
+}
+
+/// The cipher suites that go with the credentials of this device: the one with CBC, and the one that
+/// each client has to have.
+fn suites_of(name: &str) -> [&'static str; 2] {
+    match name {
+        "shared" => [
+            "TLS_PSK_WITH_AES_128_CBC_SHA256",
+            "TLS_PSK_WITH_AES_128_CCM_8",
+        ],
+        _ => [
+            "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8",
+        ],
+    }
+}
+
+/// Waits until Leshan's client says which cipher suite its session has. It has to log everything.
+async fn suite_in_use(leshan: &mut LeshanClient) -> String {
+    let line = leshan.wait_for_log("Cipher suite: ").await;
+    line.trim().replace("Cipher suite: ", "")
+}
+
+#[tokio::test]
+async fn leshans_clients_that_have_only_cbc_register_with_us_when_we_allow_it() {
+    let network = Network::new();
+    let credentials = credentials_of_every_kind().with_weak_cbc_cipher_suites();
+    let (server, mut events) = serve_every_kind(credentials).await;
+    for (name, args) in devices_of_every_kind() {
+        let [cbc, _] = suites_of(name);
+        let mut leshan = start_device(&network, name, &args, &["-oc", "-c", cbc, "-vvvv"]);
+        let Event::Registered { id, .. } = next(&mut events).await else {
+            panic!("{name} is not registered");
+        };
+        assert_eq!(suite_in_use(&mut leshan).await, cbc);
+        let device = server.by_id(id).await.unwrap().unwrap();
+        assert_eq!(device.endpoint, name);
+        read_manufacturer(&server, name).await;
+        // It ignores the command before that.
+        leshan.wait_for_log("Registered with location").await;
+        leshan.command("update").await;
+        assert_eq!(next(&mut events).await, Event::Updated(id));
+        leshan.stop().await;
+        assert!(matches!(next(&mut events).await, Event::Deregistered(_)));
+    }
+}
+
+#[tokio::test]
+async fn leshans_clients_that_have_better_than_cbc_use_that_with_us() {
+    let network = Network::new();
+    let credentials = credentials_of_every_kind().with_weak_cbc_cipher_suites();
+    let (server, mut events) = serve_every_kind(credentials).await;
+    for (name, args) in devices_of_every_kind() {
+        let [cbc, better] = suites_of(name);
+        let suites = format!("{cbc},{better}");
+        let mut leshan = start_device(&network, name, &args, &["-oc", "-c", &suites, "-vvvv"]);
+        assert!(matches!(next(&mut events).await, Event::Registered { .. }));
+        assert_eq!(suite_in_use(&mut leshan).await, better);
+        read_manufacturer(&server, name).await;
+        leshan.kill().await;
+    }
+}
+
+#[tokio::test]
+async fn leshans_clients_that_have_only_cbc_get_no_answer_when_we_do_not_allow_it() {
+    let network = Network::new();
+    let (_server, mut events) = serve_every_kind(credentials_of_every_kind()).await;
+    for (name, args) in devices_of_every_kind() {
+        let [cbc, _] = suites_of(name);
+        let mut leshan = start_device(&network, name, &args, &["-oc", "-c", cbc, "-vv"]);
+        // The ClientHello with the cookie, after 2 seconds.
+        leshan.wait_for_log("Resending flight 3").await;
+        assert!(events.try_recv().is_err());
+        leshan.kill().await;
+    }
 }

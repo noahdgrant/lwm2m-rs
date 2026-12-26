@@ -26,6 +26,8 @@ dtls = [
   "dep:zeroize",
   "lwm2m-client/certificates",
 ]
+# The cipher suites with CBC, which are weaker. A server still has to turn them on.
+cbc = ["dtls", "dimpl/cbc"]
 
 [dependencies]
 # Its default features build C. With `std` its curves are faster.

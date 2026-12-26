@@ -31,6 +31,8 @@ tokio = ["client", "server", "dep:lwm2m-tokio"]
 dtls = ["lwm2m-embassy?/dtls", "lwm2m-tokio?/dtls"]
 # The Access Control object, for a device with several servers.
 access-control = ["lwm2m-client?/access-control"]
+# The cipher suites with CBC, which are weaker, with `tokio`. A server still has to turn them on.
+cbc = ["lwm2m-tokio?/cbc"]
 # The Firmware Update object, `client::firmware`, with `client`.
 firmware-update = ["lwm2m-client?/firmware-update"]
 

@@ -29,7 +29,7 @@ embassy-time = { version = "0.5.0", features = ["generic-queue-64", "mock-driver
 lwm2m-client = { workspace = true, features = ["access-control", "firmware-update"] }
 lwm2m-embassy = { workspace = true, features = ["dtls"] }
 lwm2m-server.workspace = true
-lwm2m-tokio = { workspace = true, features = ["dtls"] }
+lwm2m-tokio = { workspace = true, features = ["cbc", "dtls"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 p384 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 

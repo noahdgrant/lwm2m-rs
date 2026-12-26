@@ -86,6 +86,18 @@ const WITH_PUBLIC_KEY: [Dtls12CipherSuite; 4] = [
     Dtls12CipherSuite::ECDHE_ECDSA_CHACHA20_POLY1305_SHA256,
 ];
 
+/// Lets a server take the cipher suites with CBC as well, which the library uses only with a client
+/// that has none of the others. They need datagrams of 101 bytes, and [`configure`] has more.
+#[cfg(feature = "cbc")]
+pub fn with_cbc(config: ConfigBuilder) -> ConfigBuilder {
+    let with_cbc = [
+        Dtls12CipherSuite::PSK_AES128_CBC_SHA256,
+        Dtls12CipherSuite::ECDHE_ECDSA_AES128_CBC_SHA256,
+    ];
+    // What is given takes the place of all that there are by default.
+    config.dtls12_cipher_suites(&[&WITH_PRE_SHARED_KEY[..], &WITH_PUBLIC_KEY, &with_cbc].concat())
+}
+
 impl Proof {
     /// Those of the cipher suites with these numbers that go with this.
     pub fn suites(&self, numbers: &[u16]) -> Vec<Dtls12CipherSuite> {

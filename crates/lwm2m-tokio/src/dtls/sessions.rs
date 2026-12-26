@@ -11,6 +11,8 @@ use std::{
 
 use dimpl::PeerVerifier;
 
+#[cfg(feature = "cbc")]
+use super::session::with_cbc;
 use super::{
     DtlsConfig, DtlsCredentials, DtlsPeer,
     cookie::{Cookies, with_secret},
@@ -101,6 +103,8 @@ impl Sessions {
             raw_public_keys,
             certificate,
             owners,
+            #[cfg(feature = "cbc")]
+            cbc,
         } = credentials;
         let (raw_public_key, endpoints) = raw_public_keys.unzip();
         let own = Own {
@@ -114,6 +118,10 @@ impl Sessions {
         let mut config = configure();
         if has_pre_shared_keys {
             config = config.with_psk_server(None, clients.clone());
+        }
+        #[cfg(feature = "cbc")]
+        if cbc {
+            config = with_cbc(config);
         }
         let max_records = if has_own {
             MAX_HANDSHAKE_RECORDS_WITH_KEYS

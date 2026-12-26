@@ -90,12 +90,16 @@ impl Default for DtlsConfig {
 /// The cipher suites with a pre-shared key are TLS_PSK_WITH_AES_128_CCM_8 and
 /// TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. With the others they are
 /// TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8, and those with AES_128_GCM_SHA256, AES_256_GCM_SHA384 and
-/// CHACHA20_POLY1305_SHA256 in its place. There is no TLS_PSK_WITH_AES_128_CBC_SHA256 and no
-/// TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, which LwM2M 1.1 also asks of a server (LwM2M Transport
-/// 1.1, sections 5.2.8.1 to 5.2.8.3). A client has to support the Extended Master Secret (RFC
-/// 7627). Its ClientHello has to come in one piece, and its other messages in 5 at most, which is
-/// not reliable on a bad network. So its certificate should have 4,000 bytes at most, with those of
-/// authorities that it shows. Until it has sent data once, its datagrams can have 2048 bytes.
+/// CHACHA20_POLY1305_SHA256 in its place. LwM2M also asks a server for
+/// TLS_PSK_WITH_AES_128_CBC_SHA256 and TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256 (LwM2M Transport 1.1,
+/// sections 5.2.8.1 to 5.2.8.3). They are weaker, and so they are only there with the feature `cbc`
+/// and `DtlsCredentials::with_weak_cbc_cipher_suites`, which says why. A client that has no suite in
+/// common with the server gets no answer.
+///
+/// A client has to support the Extended Master Secret (RFC 7627). Its ClientHello has to come in one
+/// piece, and its other messages in 5 at most, which is not reliable on a bad network. So its
+/// certificate should have 4,000 bytes at most, with those of authorities that it shows. Until it has
+/// sent data once, its datagrams can have 2048 bytes.
 ///
 /// Dropping it ends all sessions, and tells the clients.
 pub struct DtlsServer {

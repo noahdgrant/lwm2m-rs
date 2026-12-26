@@ -34,7 +34,7 @@ fn servers() -> CertificateKeyPair {
 }
 
 /// Knows two devices, by their certificates.
-fn with_certificates(credentials: DtlsCredentials) -> DtlsCredentials {
+pub fn with_certificates(credentials: DtlsCredentials) -> DtlsCredentials {
     let known = [
         (own("my device", &DEVICE), "device"),
         (own("my p384", &P384), "p384"),
@@ -63,6 +63,12 @@ fn expects(own: CertificateKeyPair, server: impl Into<ServerCertificate>) -> Set
 /// A client that expects the certificate of the server.
 fn setup(own: CertificateKeyPair) -> Setup {
     expects(own, servers().certificate().clone())
+}
+
+/// One of the devices that the server knows.
+#[cfg(feature = "cbc")]
+pub fn known() -> Setup {
+    setup(own("my device", &DEVICE))
 }
 
 #[test]

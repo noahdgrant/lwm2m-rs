@@ -62,9 +62,11 @@
 //!   changes does a full handshake. It [notices](UdpConnector#when-the-device-gets-another-address)
 //!   a new address of its own soon, but one that a NAT gives it only when its next Update gets no
 //!   answer. Until then the server cannot reach it.
-//! - The server does not have TLS_PSK_WITH_AES_128_CBC_SHA256 and
-//!   TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, which the specification asks of it (LwM2M Transport
-//!   1.1, sections 5.2.8.1 to 5.2.8.3). A client that has no other suite cannot connect.
+//! - The specification asks a server for TLS_PSK_WITH_AES_128_CBC_SHA256 and
+//!   TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256 (LwM2M Transport 1.1, sections 5.2.8.1 to 5.2.8.3). They
+//!   are weaker than the others, so a server has them only when the application turns them on, with
+//!   the feature `cbc` and `DtlsCredentials::with_weak_cbc_cipher_suites`. Until then a client that
+//!   has no other suite cannot connect. Our client never offers them.
 //! - A certificate is one that the other side knows, or it leads to an authority that is trusted
 //!   there. It has to be valid now, by the clock of the system
 #![cfg_attr(
