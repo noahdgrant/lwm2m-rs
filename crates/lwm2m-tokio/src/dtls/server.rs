@@ -22,7 +22,7 @@ pub struct DtlsConfig {
     /// How many handshakes can be under way, at least 1. Only a client that has shown that it
     /// receives what is sent to its address counts, but it needs no key.
     ///
-    /// Each takes about 10 kB. When a client sends what is of no use 20 kB were measured, also with
+    /// Each takes about 10 kB. When a client sends what is of no use 22 kB were measured, also with
     /// a raw public key that the client knows and does not have the private key of. The library's
     /// own limits come to some 50 kB: 10 MB for the default of 200.
     ///
