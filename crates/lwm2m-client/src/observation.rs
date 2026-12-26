@@ -31,7 +31,7 @@ use core::{mem, time::Duration};
 use lwm2m_core::{
     attributes::Attributes,
     blockwise::{Observer, Transfers},
-    coap::{CoapOption, MessageClass, MessageType, Packet, ResponseType, option_value},
+    coap::{CoapOption, MessageType, Packet, ResponseType, option_value},
     data::{DataFormat, Node, Value},
     exchange::SendError,
     observe,
@@ -754,8 +754,9 @@ impl Observations {
             return;
         };
         let is_composite = observation.scope.is_composite();
+        let can_lack_some = observation.scope.can_lack_some();
         let (read, expires) = match observation.look.take() {
-            Some(mut look) if look.expires <= now && is_composite => {
+            Some(mut look) if look.expires <= now && can_lack_some => {
                 // One that says nothing does not keep the others from the server.
                 look.read.insert(look.place, Err(Error::Unavailable));
                 (look.read, now.saturating_add(self.limits.patience))
@@ -796,7 +797,7 @@ impl Observations {
                 return;
             }
             // It is gone, or cannot be read any more.
-            Err(Refusal::Code(code)) if u8::from(MessageClass::Response(code)) >> 5 == 4 => {
+            Err(Refusal::Code(code)) if !dispatch::is_for_now(code) => {
                 return self.end(index, code, context);
             }
             // The object does not know now, and may later.

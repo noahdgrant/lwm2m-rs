@@ -27,8 +27,8 @@ struct Meters {
     meters: BTreeMap<u16, Meter>,
     /// What to answer in place of a value.
     error: Option<Error>,
-    /// The same for the values of one instance.
-    fails: Option<(u16, Error)>,
+    /// The same for the values at this path and below it.
+    fails: Option<(Path, Error)>,
     /// Whether to answer later.
     busy: bool,
     tickets: Vec<Ticket<Contents>>,
@@ -82,7 +82,8 @@ impl Object for Meters {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
-        if let Some((_, error)) = self.fails.as_ref().filter(|(of, _)| *of == instance) {
+        let path = Path::Resource(3300, instance, resource);
+        if let Some((_, error)) = self.fails.as_ref().filter(|(of, _)| of.contains(&path)) {
             return Err(error.clone());
         }
         let meter = &self.meters[&instance];
@@ -968,6 +969,109 @@ fn a_value_that_is_not_to_be_had_is_tried_again() {
     peer.quiet(seconds(93));
     peer.pass(seconds(30));
     assert_eq!(peer.value(), "23");
+}
+
+/// What a notification of the values in SenML JSON has: the ends of their paths.
+fn names(packet: &Packet) -> Vec<String> {
+    let nodes = DataFormat::SenmlJson
+        .decode(
+            Path::Root,
+            &packet.payload,
+            DecodeOptions::default(),
+            |_, _| None,
+        )
+        .unwrap();
+    nodes.iter().map(|node| node.path.to_string()).collect()
+}
+
+/// The client with two instances, and the server observes this.
+fn with_two(uri: &str) -> Peer {
+    let mut peer = Peer::new();
+    let other = peer.meter().clone();
+    peer.objects.2.meters.insert(1, other);
+    (peer.client).objects_changed(&mut peer.objects, peer.now);
+    let update = peer.only();
+    peer.accept(&update, ResponseType::Changed);
+    peer.observe(uri, Some(JSON), b"t");
+    peer.events();
+    peer
+}
+
+#[test]
+fn a_notification_of_an_instance_or_object_leaves_out_what_cannot_be_read_now() {
+    let all = ["/3300/0/0", "/3300/0/1", "/3300/1/0", "/3300/1/1"];
+    for (uri, all) in [("/3300/0", &all[..2]), ("/3300", &all[..])] {
+        for error in [Error::Unavailable, Error::Internal] {
+            let mut peer = with_two(uri);
+            peer.objects.2.fails = Some((VALUE, error));
+            peer.meter().name = "b".into();
+            peer.changed(path("/3300/0/1"));
+            let notification = peer.notified();
+            assert_eq!(names(&notification), all[1..]);
+            assert!(text(&notification).contains(r#""vs":"b""#));
+            // It asks again each half a minute, and says nothing while that is so.
+            let reads = peer.objects.2.reads;
+            peer.quiet(seconds(3599));
+            assert_eq!(peer.objects.2.reads - reads, 119 * all.len());
+            peer.objects.2.fails = None;
+            peer.pass(seconds(1));
+            assert_eq!(names(&peer.notified()), all);
+            let reads = peer.objects.2.reads;
+            peer.quiet(seconds(100));
+            assert_eq!(peer.objects.2.reads, reads);
+        }
+    }
+}
+
+#[test]
+fn an_instance_of_which_nothing_can_be_read_is_not_notified_as_empty() {
+    let mut peer = with_two("/3300/0");
+    peer.objects.2.fails = Some((path("/3300/0"), Error::Unavailable));
+    peer.set(21.0);
+    peer.quiet(seconds(3599));
+    peer.objects.2.fails = None;
+    peer.pass(seconds(1));
+    assert!(peer.value().contains("21"));
+    // One that is refused for good ends it.
+    peer.events();
+    peer.objects.2.fails = Some((path("/3300/0"), Error::NotAllowed));
+    peer.set(22.0);
+    assert_eq!(code(&peer.notified()), "4.05");
+    assert_eq!(peer.events(), [Event::ObservationEnded(path("/3300/0"))]);
+}
+
+#[test]
+fn a_value_that_is_refused_for_good_is_left_out_and_not_asked_for_again() {
+    let mut peer = with_two("/3300/0");
+    peer.objects.2.fails = Some((VALUE, Error::Unauthorized));
+    peer.set(21.0);
+    assert_eq!(names(&peer.notified()), ["/3300/0/1"]);
+    let reads = peer.objects.2.reads;
+    peer.quiet(seconds(3600));
+    assert_eq!(peer.objects.2.reads, reads);
+}
+
+#[test]
+fn a_value_that_never_comes_does_not_keep_the_rest_of_the_instance_from_the_server() {
+    let mut peer = with_two("/3300/0");
+    peer.objects.2.busy = true;
+    peer.set(21.0);
+    assert_eq!(peer.sent(), []);
+    // The name is there, and nobody answers for the value.
+    peer.objects.2.busy = false;
+    peer.meter().name = "b".into();
+    peer.pass(seconds(300));
+    assert_eq!(names(&peer.sent()[0]), ["/3300/0/1"]);
+}
+
+#[test]
+fn an_instance_is_not_observed_when_one_of_its_values_cannot_be_read() {
+    let mut peer = Peer::new();
+    peer.objects.2.fails = Some((VALUE, Error::Unavailable));
+    let answer = peer.ask(observe_request("/3300/0", Some(JSON)), b"t");
+    assert_eq!(code(&answer), "5.03");
+    assert_eq!(observe::sequence(&answer), None);
+    assert_eq!(peer.events(), []);
 }
 
 #[test]
@@ -2029,7 +2133,7 @@ fn other(value: f64) -> String {
 fn a_value_that_cannot_be_read_now_does_not_keep_the_others_from_the_server() {
     for error in [Error::Unavailable, Error::Internal] {
         let mut peer = with_two_observed(Config::default());
-        peer.objects.2.fails = Some((0, error));
+        peer.objects.2.fails = Some((VALUE, error));
         peer.set(21.0);
         assert_eq!(peer.value(), other(20.0));
         // It looks again by itself, and says nothing while that is so.
@@ -2046,7 +2150,7 @@ fn a_value_that_cannot_be_read_now_does_not_keep_the_others_from_the_server() {
 #[test]
 fn a_composite_can_begin_without_a_value_that_comes_later() {
     let mut peer = Peer::new();
-    peer.objects.2.fails = Some((0, Error::Unavailable));
+    peer.objects.2.fails = Some((VALUE, Error::Unavailable));
     let request = composite(&["/3300/0/0", "/3/0/16"], Action::Register);
     let answer = peer.ask(request, b"t");
     assert_eq!(text(&answer), r#"[{"bn":"/","n":"3/0/16","vs":"U"}]"#);

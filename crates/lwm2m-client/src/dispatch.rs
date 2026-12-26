@@ -110,6 +110,15 @@ impl Scope {
         matches!(self, Self::Composite(_))
     }
 
+    /// Whether it can have more than one resource, so that one that cannot be read does not keep the
+    /// others from the server.
+    pub(crate) fn can_lack_some(&self) -> bool {
+        !matches!(
+            self,
+            Self::One(Path::Resource(..) | Path::ResourceInstance(..))
+        )
+    }
+
     /// Whether some of it is at this path, above it or below it.
     pub(crate) fn touches(&self, path: &Path) -> bool {
         let touches = |of: &Path| path.contains(of) || of.contains(path);
@@ -160,7 +169,7 @@ pub(crate) struct Reading {
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Found {
     pub(crate) nodes: Vec<Node>,
-    /// Whether a composite operation left one out that an object could not say now, and may later.
+    /// Whether one is left out that an object could not say now, and may later.
     pub(crate) lacks_some: bool,
 }
 
@@ -730,17 +739,15 @@ impl Dispatcher {
             resource.value_type.filter(|_| single)
         });
         let format = self.format(accept, single)?;
-        let nodes = read_nodes(path, target, resource, format, asking)?;
-        let content = self.values(path, accept, format, &nodes)?;
+        let values = read_nodes(path, target, resource, format, None, asking)?;
+        let nodes = &values.nodes;
+        let content = self.values(path, accept, format, nodes)?;
         let mut done = Done::new(content, Vec::new(), asking.server);
-        done.origins = Origins::of(&nodes);
+        done.origins = Origins::of(nodes);
         done.reading = Some(Reading {
             scope: Scope::One(path),
             format,
-            values: Found {
-                nodes,
-                lacks_some: false,
-            },
+            values,
         });
         Ok(done)
     }
@@ -763,7 +770,9 @@ impl Dispatcher {
         })
     }
 
-    /// Reads again what was read before in this format.
+    /// Reads again what was read before in this format, for a notification. That is to be sent when
+    /// something has changed (LwM2M Core 1.1, section 6.4.2), so what cannot be read is left out,
+    /// unless it is all there is.
     pub(crate) fn read_again(
         &self,
         scope: &Scope,
@@ -776,10 +785,8 @@ impl Dispatcher {
             Scope::Composite(paths) => return self.read_all(paths, format, asking, objects),
         };
         let (target, resource) = readable(path, self.need(Right::Read, asking), objects)?;
-        Ok(Found {
-            nodes: read_nodes(path, target, resource, format, asking)?,
-            lacks_some: false,
-        })
+        let left_out = Some(Vec::new());
+        read_nodes(path, target, resource, format, left_out, asking)
     }
 
     /// Which instances of an object the server may read.
@@ -889,7 +896,7 @@ impl Dispatcher {
                             if asking.next.is_none() && code == ResponseType::ServiceUnavailable {
                                 return Err(Code(code));
                             }
-                            lacks_some |= u8::from(MessageClass::Response(code)) >> 5 == 5;
+                            lacks_some |= is_for_now(code);
                         }
                         Ok(()) => {
                             is_read = true;
@@ -1582,19 +1589,25 @@ impl<'a> Target<'a> {
         resource.is_ok_and(|resource| resource.operations == Operations::Execute)
     }
 
-    /// Reads the resources of an instance that can be read and are there.
+    /// Reads the resources of an instance that can be read and are there. One that is refused goes
+    /// to `left_out`, and without that ends it.
     fn read_instance(
         &mut self,
         instance: u16,
         asking: &mut Asking<'_>,
         nodes: &mut Vec<Node>,
+        left_out: &mut Option<Vec<ResponseType>>,
     ) -> Result<(), Refusal> {
         let before = nodes.len();
         for resource in self.resources.clone() {
             if resource.is_readable() && self.object.has(instance, resource.id) {
-                match self.read_into(instance, &resource, asking, nodes) {
-                    Err(Code(ResponseType::NotFound)) => {}
-                    result => result?,
+                match (
+                    self.read_into(instance, &resource, asking, nodes),
+                    &mut *left_out,
+                ) {
+                    (Err(Code(ResponseType::NotFound)), _) => {}
+                    (Err(Code(code)), Some(left_out)) => left_out.push(code),
+                    (result, _) => result?,
                 }
             }
         }
@@ -1778,8 +1791,9 @@ fn read_nodes(
     mut target: Target<'_>,
     resource: Option<Resource>,
     format: DataFormat,
+    mut left_out: Option<Vec<ResponseType>>,
     asking: &mut Asking<'_>,
-) -> Result<Vec<Node>, Refusal> {
+) -> Result<Found, Refusal> {
     let mut nodes = Vec::new();
     match (path, resource) {
         (Path::Resource(_, instance, _), Some(resource)) => {
@@ -1793,13 +1807,13 @@ fn read_nodes(
             }
         }
         (Path::Instance(_, instance), _) => {
-            target.read_instance(instance, asking, &mut nodes)?;
+            target.read_instance(instance, asking, &mut nodes, &mut left_out)?;
         }
         _ => {
             let mut instances = instances(target.object);
             instances.retain(|instance| target.may(*instance));
             for instance in instances {
-                target.read_instance(instance, asking, &mut nodes)?;
+                target.read_instance(instance, asking, &mut nodes, &mut left_out)?;
             }
             // The others have no way to say that an instance is there and empty.
             if format != DataFormat::Tlv {
@@ -1807,7 +1821,25 @@ fn read_nodes(
             }
         }
     }
-    Ok(nodes)
+    let left_out = left_out.unwrap_or_default();
+    // One that may be there later is why, if there is one.
+    let reason = left_out.iter().max_by_key(|code| is_for_now(**code));
+    let has_none = |nodes: &[Node]| {
+        let mut paths = nodes.iter().map(|node| node.path);
+        paths.all(|path| matches!(path, Path::Instance(..)))
+    };
+    match reason {
+        Some(code) if has_none(&nodes) => Err(Code(*code)),
+        reason => Ok(Found {
+            nodes,
+            lacks_some: reason.is_some_and(|code| is_for_now(*code)),
+        }),
+    }
+}
+
+/// Whether what an object refuses with this may be there later.
+pub(crate) fn is_for_now(code: ResponseType) -> bool {
+    u8::from(MessageClass::Response(code)) >> 5 == 5
 }
 
 /// Whether the instances have these resources.
