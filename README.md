@@ -166,7 +166,7 @@ Wx-Y0HsxzIPN3wcZ registered
 /3303/0/5700 = Float(20.0)
 ```
 
-This is plain UDP, which anyone on the network can read and forge. Use DTLS outside of a test: `DtlsServer` and `DtlsConnector` take the place of `UdpServer` and `UdpConnector`. The [README of `lwm2m-tokio`](https://github.com/noahdgrant/lwm2m-rs/blob/main/crates/lwm2m-tokio/README.md) shows how.
+This is plain UDP, which anyone on the network can read and forge. The server takes every client for the endpoint it says it is, and a bootstrap server like that gives anyone who knows a name the keys of that device. Use DTLS outside of a test: `DtlsServer` and `DtlsConnector` take the place of `UdpServer` and `UdpConnector`. The [README of `lwm2m-tokio`](https://github.com/noahdgrant/lwm2m-rs/blob/main/crates/lwm2m-tokio/README.md) shows how. If your network authenticates the devices instead, as a private mobile network can, give the server a `NamesByAddress`, also shown there: a function of yours that says which names may come from which addresses.
 
 ### More examples
 
@@ -227,6 +227,7 @@ Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https:/
 | Firmware Update object, by push and pull | Yes, with the feature `firmware-update` | As any other object |
 | UDP over IPv4 and IPv6 | Yes | Yes |
 | DTLS 1.2 with pre-shared keys | Yes | Yes |
+| Without DTLS, only names that may come from the client's address | | Yes, when the application says which. By default any name is taken |
 | On a microcontroller with Embassy | Yes, with bootstrap and several servers, over UDP | No |
 
 The client comes with the Security, Server and Device objects, Connectivity Monitoring, Location and Connectivity Statistics, and Firmware Update. You write the others, as in the example above. Your code gives the values, and an object that a device does not use takes no flash. On the STM32 example Connectivity Monitoring takes 1.7 KB, Location 1.0 KB and Connectivity Statistics 0.8 KB. With [Firmware Update](https://docs.rs/lwm2m-client/latest/lwm2m_client/firmware/index.html) a package goes piece by piece to your code, which stores and installs it, such as with `embassy-boot` or in a file, and the package is never in memory as a whole. **Your code has to check its signature.** A device with several servers, or a bootstrap server, uses the `Endpoint` of `lwm2m-tokio` or of `lwm2m-embassy`: it registers with each in the order that the specification sets, and bootstraps when it has none, when registration fails, or when a server asks for it. Bootstraps that do not help are less and less often, down to one a day, also while another server is registered with. A server that all attempts have failed with is tried again after a day, where the specification has the device give up on it. That can be turned off. What a bootstrap changes is stored by the application first, and only then does the device have it and is the bootstrap server told. An application can also run a client for each by itself.

@@ -38,4 +38,6 @@ fn main() {
 }
 ```
 
+This server takes every client for the endpoint it says it is, and so does the bootstrap server, which gives it the keys of that endpoint. `with_access` of both takes what checks the name. With a secure transport that is an `Access` of yours, which compares it with the identity. Without one, on a network that authenticates the devices, it is `NamesByAddress`, with a function that says which names may come from which addresses.
+
 What is supported, what is not and how it is tested is in the [README of the repository](https://github.com/noahdgrant/lwm2m-rs#what-is-supported). The oldest supported Rust is 1.89. The license is [MIT](https://github.com/noahdgrant/lwm2m-rs/blob/main/LICENSE).

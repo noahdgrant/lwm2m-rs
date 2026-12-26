@@ -48,7 +48,11 @@
 //!
 //! # Security
 //!
-//! Over UDP alone anyone can read and forge everything. With the feature `dtls`, on by default,
+//! Over UDP alone anyone can read and forge everything. A server takes each client for the endpoint
+//! it says it is, and a bootstrap server gives it the configuration of that one, with its keys. Where
+//! the network authenticates the devices instead, [`NamesByAddress`](lwm2m_server::NamesByAddress)
+//! says which names may come from which addresses, as the specification asks (LwM2M Transport 1.1,
+//! section 5.3). It encrypts nothing. With the feature `dtls`, on by default,
 #![cfg_attr(feature = "dtls", doc = "[`DtlsConnector`] and [`DtlsServer`]")]
 #![cfg_attr(not(feature = "dtls"), doc = "`DtlsConnector` and `DtlsServer`")]
 //! take the place of [`UdpConnector`] and [`UdpServer`]: DTLS 1.2, with a pre-shared key for each

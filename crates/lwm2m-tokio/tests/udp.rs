@@ -2,7 +2,7 @@
 
 use std::{
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -23,7 +23,7 @@ use lwm2m_core::{
     registration::{Register, Update},
     status::StatusCode,
 };
-use lwm2m_server::{Config, Event, RequestError};
+use lwm2m_server::{Config, Event, NamesByAddress, RequestError};
 use lwm2m_tokio::{
     Client, ClientDriver, ClientError, ClientEvent, Closed, Connector, Notification, Server,
     ServerError, UdpConnector, UdpPeer, UdpServer, default_client_config,
@@ -168,6 +168,32 @@ async fn a_client_registers_and_deregisters_over_ipv4() {
 #[tokio::test]
 async fn a_client_registers_and_deregisters_over_ipv6() {
     registers_at("[::1]:0", "[::1]").await;
+}
+
+#[tokio::test]
+async fn a_client_registers_only_under_a_name_that_may_come_from_its_address() {
+    let access = NamesByAddress::new(|from: &UdpPeer, name: &str| {
+        name == "device" && from.address().ip() == IpAddr::from([127, 0, 0, 1])
+    });
+    // Of both protocols, so the socket has the client's address as an IPv6 one.
+    let transport = UdpServer::bind("[::]:0").await.unwrap();
+    let port = transport.local_addr().unwrap().port();
+    let (server, driver) = Server::with_access(transport, Config::default(), access);
+    tokio::spawn(driver.run());
+    let address = format!("127.0.0.1:{port}");
+
+    let (_client, mut events) = start(&address, "device").await;
+    registered(&mut events).await;
+    let (_other, mut events) = start(&address, "another").await;
+    wait_for(&mut events, |event| {
+        assert_ne!(*event, Said::Registered);
+        matches!(event, Said::RegisterFailed { failure: Failure::Refused { code, .. }, .. }
+            if *code == StatusCode::BAD_REQUEST)
+    })
+    .await;
+    let registered = server.registrations().await.unwrap();
+    assert_eq!(registered.len(), 1);
+    assert_eq!(registered[0].endpoint, "device");
 }
 
 #[tokio::test]

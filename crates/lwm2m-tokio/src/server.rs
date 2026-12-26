@@ -176,9 +176,13 @@ impl<A> Clone for Server<A> {
 }
 
 impl<A: Clone + Ord> Server<A> {
-    /// A server that any client the transport allows can register with: over UDP every client
-    /// ([`AllowAll`](lwm2m_server::AllowAll)), and over DTLS one whose endpoint name is its
-    /// identity.
+    /// A server that any client the transport allows can register with: over UDP every client, under
+    /// any name it sends ([`AllowAll`](lwm2m_server::AllowAll)), and over DTLS one whose endpoint
+    /// name is its identity.
+    ///
+    /// Over UDP the specification wants the name compared with what the network authenticated (LwM2M
+    /// Transport 1.1, section 5.3). For that, give [`with_access`](Self::with_access) a
+    /// [`NamesByAddress`](lwm2m_server::NamesByAddress).
     ///
     /// Nothing happens until the driver runs.
     pub fn new<T>(transport: T, config: Config) -> (Self, ServerDriver<T>)
@@ -189,6 +193,26 @@ impl<A: Clone + Ord> Server<A> {
     }
 
     /// A server that `access` lets clients register with.
+    ///
+    /// Over UDP, on a network where a device cannot send from the address of another, this lets each
+    /// register only from its own:
+    ///
+    /// ```no_run
+    /// use std::{collections::BTreeMap, net::IpAddr};
+    ///
+    /// use lwm2m_server::{Config, NamesByAddress};
+    /// use lwm2m_tokio::{Server, UdpPeer, UdpServer};
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let table = BTreeMap::from([("my-device", IpAddr::from([192, 0, 2, 1]))]);
+    /// let access = NamesByAddress::new(move |from: &UdpPeer, name: &str| {
+    ///     table.get(name) == Some(&from.address().ip())
+    /// });
+    /// let transport = UdpServer::bind("[::]:5683").await?;
+    /// let (server, driver) = Server::with_access(transport, Config::default(), access);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_access<T, P>(transport: T, config: Config, access: P) -> (Self, ServerDriver<T, P>)
     where
         T: ServerTransport<Peer = A>,

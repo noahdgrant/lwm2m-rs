@@ -242,7 +242,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 | Pre-shared keys | SEC-002-S-M | SEC-002-S-M | Partly | `leshans_client_registers_with_us_over_dtls_and_ipv4`, `a_client_and_a_server_talk_with_each_cipher_suite`. Without TLS_PSK_WITH_AES_128_CBC_SHA256, which a server has to have too. |
 | Raw public keys | SEC-003-S-M | SEC-003-S-M | No | Being worked on, and not released. |
 | X.509 certificates | SEC-004-S-M | SEC-004-S-M | No | The same. |
-| NoSec | SEC-005-S-M | SEC-005-S-M | Partly | `leshans_client_registers_with_us_over_ipv4`, `who_may_register_is_decided_by_the_access`. It does not compare the endpoint name with what the network has authenticated. The application can. |
+| NoSec | SEC-005-S-M | SEC-005-S-M | Partly | `leshans_client_registers_with_us_over_ipv4`, `a_name_from_an_address_it_may_not_come_from_is_refused`, `a_device_is_bootstrapped_only_from_an_address_of_its_name`. The endpoint name is compared with what the network has authenticated only when the application gives the server a `NamesByAddress`, which says what names may come from what addresses. |
 | UDP channel security | SEC-006-S-M | SEC-006-S-M | Partly | `leshans_client_registers_with_us_over_dtls_and_ipv4`. DTLS 1.2 with pre-shared keys. |
 
 ### Mechanisms (1.1.1: in Core only)
@@ -299,7 +299,7 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Transport 5.2.8.1; 1.0.2, 7.1.7 | A server has the cipher suites TLS_PSK_WITH_AES_128_CCM_8 and TLS_PSK_WITH_AES_128_CBC_SHA256 | Only the first of the two, and TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. A device that has only the one with CBC cannot connect. The specification itself tells clients not to use it |
 | Transport 5.2.4; 1.0.2, 7.1.4 | A bootstrap server takes pre-shared keys, raw public keys and certificates | Pre-shared keys only |
 | Transport 5.7 | A server can verify that an operation is fresh | It cannot, as the client |
-| Transport 5.3; 1.0.2, 7.1.10 | Without DTLS a server compares the endpoint name with what the network has authenticated | It takes any name, unless the application has an `Access` of its own that compares it |
+| Transport 5.3; 1.0.2, 7.1.10 | Without DTLS a server compares the endpoint name with what the network has authenticated | Only when the application says which names may come from which addresses, with `NamesByAddress`, as the library cannot know what the network has authenticated. If it does not, any name is taken. The same goes for the bootstrap server |
 | 1.0.2, 5.2.3.4 and 5.2.5 | A bootstrap server can start a bootstrap, over a secure session | Over DTLS only with a device that has a session with it (`a_server_cannot_start_with_a_device_that_has_no_session`) |
 
 ### Not tested

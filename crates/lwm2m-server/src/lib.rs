@@ -21,7 +21,7 @@ mod registry;
 mod request;
 mod server;
 
-pub use access::{Access, AllowAll, Refusal};
+pub use access::{Access, AllowAll, NamesByAddress, Refusal};
 pub use model::well_known_type;
 pub use observation::{ObservationEnd, ObservationId, Observe};
 pub use pending::RequestId;

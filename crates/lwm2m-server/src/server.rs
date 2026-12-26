@@ -467,7 +467,9 @@ pub struct Server<A, R, P = AllowAll> {
 }
 
 impl<A: Clone + Ord, R: Random> Server<A, R> {
-    /// A server that any client can register with. [`AllowAll`] says what that means.
+    /// A server that any client can register with, under any name. [`AllowAll`] says what that means.
+    /// [`with_access`](Self::with_access) takes what checks the names, such as
+    /// [`NamesByAddress`](crate::NamesByAddress).
     pub fn new(config: Config, random: R) -> Self {
         Self::with_access(config, random, AllowAll)
     }
@@ -1822,7 +1824,7 @@ pub(crate) fn take_due<A: Ord>(timers: &mut BTreeSet<(Duration, A)>, now: Durati
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ParseRegistrationIdError;
+    use crate::{NamesByAddress, ParseRegistrationIdError};
     use alloc::{borrow::ToOwned, vec};
     use lwm2m_client::{Client, Event as ClientEvent, objects};
 
@@ -2414,6 +2416,52 @@ mod tests {
             "2.04"
         );
         assert_eq!(code(&mut server, moved, &deregister(&id), START), "2.02");
+    }
+
+    /// Whether a name may come from an address. "dev" has two hosts, and "home" one.
+    fn may_come_from(from: &Address, name: &str) -> bool {
+        matches!((name, from.0), ("dev", "home" | "away") | ("home", "home"))
+    }
+
+    #[test]
+    fn a_name_from_an_address_it_may_not_come_from_is_refused() {
+        let access = NamesByAddress::new(may_come_from);
+        let mut server = Server::with_access(Config::default(), count as fn(&mut [u8]), access);
+        for (from, name) in [(AWAY, "home"), (("other", 1), "dev"), (HOME, "unknown")] {
+            let refused = register_request(name, 60);
+            assert_eq!(code(&mut server, from, &refused, START), "4.00", "{name}");
+        }
+        // The server knows no name of it. LwM2M 1.0 requires one anyway.
+        for query in ["lt=60&lwm2m=1.1", "lt=60&lwm2m=1.0"] {
+            let unnamed = request(CON, POST, &format!("/rd?{query}"), OBJECTS);
+            assert_eq!(code(&mut server, HOME, &unnamed, START), "4.00", "{query}");
+        }
+        assert_eq!(events(&mut server), []);
+
+        register(&mut server, HOME, "home", 60);
+        register(&mut server, AWAY, "dev", 60);
+        assert_eq!(server.by_endpoint("home").unwrap().address, HOME);
+        assert_eq!(server.by_endpoint("dev").unwrap().address, AWAY);
+    }
+
+    #[test]
+    fn a_client_moves_only_to_an_address_that_its_name_may_come_from() {
+        let access = NamesByAddress::new(may_come_from);
+        let mut server = Server::with_access(Config::default(), count as fn(&mut [u8]), access);
+        let id = register(&mut server, HOME, "dev", 60);
+        assert_eq!(code(&mut server, AWAY, &update(&id, "", ""), START), "2.04");
+        assert_eq!(server.by_id(&id).unwrap().address, AWAY);
+        events(&mut server);
+
+        let before = server.by_id(&id).cloned();
+        let elsewhere = ("other", 1);
+        for request in [update(&id, "?lt=1", ""), deregister(&id)] {
+            assert_eq!(code(&mut server, elsewhere, &request, START), "4.04");
+        }
+        let again = register_request("dev", 60);
+        assert_eq!(code(&mut server, elsewhere, &again, START), "4.00");
+        assert_eq!(server.by_id(&id).cloned(), before);
+        assert_eq!(events(&mut server), []);
     }
 
     #[test]

@@ -143,8 +143,11 @@ impl<T: ServerTransport, P: Provider<T::Peer>> BootstrapServer<T, P> {
     /// runs, so that may not block or take long.
     ///
     /// Over DTLS a device gets the configuration of the endpoint whose name is its identity, and no
-    /// other: `provider` is asked for that one. Over UDP it gets that of the name it sends
-    /// ([`AllowAll`](lwm2m_server::AllowAll)).
+    /// other: `provider` is asked for that one. Over UDP it gets that of any name it sends
+    /// ([`AllowAll`](lwm2m_server::AllowAll)), with the keys in it. There the specification wants the
+    /// name compared with what the network authenticated (LwM2M Transport 1.1, section 5.3). For
+    /// that, give [`with_access`](Self::with_access) a
+    /// [`NamesByAddress`](lwm2m_server::NamesByAddress).
     pub fn new(transport: T, config: Config, provider: P) -> Self {
         Self::with_access(transport, config, provider, T::Access::default())
     }
@@ -152,7 +155,8 @@ impl<T: ServerTransport, P: Provider<T::Peer>> BootstrapServer<T, P> {
 
 impl<T: ServerTransport, P: Provider<T::Peer>, C: Access<T::Peer>> BootstrapServer<T, P, C> {
     /// A server where `access` says which endpoint a device is, such as from a table of the
-    /// identities.
+    /// identities, or over UDP from one of the addresses
+    /// ([`NamesByAddress`](lwm2m_server::NamesByAddress)).
     pub fn with_access(transport: T, config: Config, provider: P, access: C) -> Self {
         let server = lwm2m_server::bootstrap::BootstrapServer::with_access(
             config, OsRandom, provider, access,
