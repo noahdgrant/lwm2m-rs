@@ -16,7 +16,9 @@ use lwm2m_core::{
 
 use super::{
     Change, Changes, INSTANCE_SIZE, Inconsistency, ServerAccount, VALUE_SIZE,
-    view::{ACCESS_CONTROL, ACCOUNT_TIMEOUT, OSCORE, SECURITY, SERVER, View, find},
+    view::{
+        ACCESS_CONTROL, ACCOUNT_TIMEOUT, OSCORE, SECURITY, SERVER, View, find, is_configurable,
+    },
 };
 #[cfg(feature = "access-control")]
 use crate::access::Refused;
@@ -335,7 +337,7 @@ impl Session {
             Path::Resource(object, instance, id) => (object, Some(instance), Some(id)),
             Path::Root | Path::ResourceInstance(..) => return Err(BAD_REQUEST),
         };
-        let target = find(objects, object).filter(|found| found.definition().configurable);
+        let target = find(objects, object).filter(|found| is_configurable(*found));
         let Some(target) = target else {
             self.lost_access_rights |= object == ACCESS_CONTROL;
             return Err(BAD_REQUEST);
@@ -457,14 +459,14 @@ impl Session {
         match path {
             Path::Root => {
                 for object in view.objects() {
-                    if view.definition(object, |definition| definition.configurable) == Some(true) {
+                    if view.is_configurable(object) {
                         let instances = view.instances(object).into_iter();
                         targets.extend(instances.map(|instance| (object, instance)));
                     }
                 }
             }
             Path::Object(object) | Path::Instance(object, _) => {
-                if view.definition(object, |definition| definition.configurable) != Some(true) {
+                if !view.is_configurable(object) {
                     return Err(BAD_REQUEST);
                 }
                 let mut instances = view.instances(object);

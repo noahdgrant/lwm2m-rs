@@ -1,9 +1,15 @@
-use alloc::collections::{BTreeMap, btree_map};
+use alloc::{
+    collections::{BTreeMap, btree_map},
+    vec::Vec,
+};
 use core::fmt;
 
 use lwm2m_core::path::Path;
 
-use super::{Inconsistency, view::find};
+use super::{
+    Inconsistency,
+    view::{OSCORE, find},
+};
 use crate::object::{Objects, Values};
 
 /// What a bootstrap server does to an instance of an object.
@@ -66,14 +72,43 @@ impl Changes {
         self.of.get(&object)
     }
 
-    /// Gives the objects the changes, as a bootstrap does. They get all of them, or none when one
-    /// does not [accept](crate::Object::accepts) its own or is not there, which is the error.
+    /// Gives a copy of the objects the changes, as a bootstrap does. They get all of them, or none
+    /// when one does not [accept](crate::Object::accepts) its own, which is the error.
     ///
     /// It is for an application that stores its objects whole: with
     /// [`Bootstrap::store_first`](super::Bootstrap::store_first) those do not have the changes yet
     /// when it stores them, but a copy can.
+    ///
+    /// The copy need not have all the objects. **The changes to one that it does not have are left
+    /// out, and that is no error**: [`missing`](Self::missing) says which objects those are. The
+    /// device has them until it restarts, unless the application stores them in another way, from
+    /// [`of`](Self::of). It is an error only when it is an object with accounts or with rights:
+    /// Security (0), Server (1), Access Control (2) or OSCORE (21).
     pub fn apply(&self, objects: &mut dyn Objects) -> Result<(), Inconsistency> {
+        let mut missing = self.missing(objects).into_iter();
+        if let Some(id) = missing.find(|id| matches!(*id, 0..=2 | OSCORE)) {
+            return Err(Inconsistency::Object(id));
+        }
+        self.check_those(objects)?;
+        self.give(objects);
+        Ok(())
+    }
+
+    /// The objects that a bootstrap server changed and that are not among these, by ID. These are
+    /// what [`apply`](Self::apply) leaves out.
+    pub fn missing(&self, objects: &mut dyn Objects) -> Vec<u16> {
+        let ids = self.of.keys().copied();
+        ids.filter(|id| find(objects, *id).is_none()).collect()
+    }
+
+    /// Gives the objects of the device the changes: all of them, or none.
+    pub(super) fn apply_all(&self, objects: &mut dyn Objects) -> Result<(), Inconsistency> {
         self.check(objects)?;
+        self.give(objects);
+        Ok(())
+    }
+
+    fn give(&self, objects: &mut dyn Objects) {
         for (id, changes) in &self.of {
             if let Some(object) = find(objects, *id) {
                 object.configure(changes.clone());
@@ -88,13 +123,20 @@ impl Changes {
         {
             control.instances.clear();
         }
-        Ok(())
     }
 
-    /// Whether each object takes its changes.
+    /// Whether each object is there and takes its changes.
     pub(super) fn check(&self, objects: &mut dyn Objects) -> Result<(), Inconsistency> {
+        if let Some(id) = self.missing(objects).first() {
+            return Err(Inconsistency::Object(*id));
+        }
+        self.check_those(objects)
+    }
+
+    /// Whether each object that is there takes its changes.
+    fn check_those(&self, objects: &mut dyn Objects) -> Result<(), Inconsistency> {
         for (id, changes) in &self.of {
-            if !find(objects, *id).is_some_and(|object| object.accepts(changes)) {
+            if find(objects, *id).is_some_and(|object| !object.accepts(changes)) {
                 return Err(Inconsistency::Object(*id));
             }
         }

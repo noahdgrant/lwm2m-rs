@@ -407,8 +407,9 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
 ///     let mut buffers: EndpointBuffers<SOCKETS> = EndpointBuffers::new();
 ///     let run = endpoint.run(stack, &mut buffers, address, |objects, changes, _timeout| {
 ///         // The objects are as they were, and get the changes once they are stored.
-///         let mut after = objects.clone();
-///         // They are all there, and have just said that they take them.
+///         let mut after = (objects.0.clone(), objects.1.clone());
+///         // They have just said that they take them. What a bootstrap server writes to another
+///         // object is lost with a restart, unless that is here too: see `changes.missing`.
 ///         let _ = changes.apply(&mut after);
 ///         async move {
 ///             // Write `after.0` and `after.1` to the flash here, all or nothing.

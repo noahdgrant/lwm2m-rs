@@ -92,8 +92,12 @@
 //!
 //! **Without the instance no server can update the firmware.** An application that is to have it
 //! whatever the bootstrap server deletes sets [`FirmwareUpdate::is_deleted`] to false after the
-//! bootstrap. When it does not store the deletion, the instance is there again after a restart, as
-//! the object is made anew.
+//! bootstrap, and calls [`objects_changed`](crate::Client::objects_changed). When it does not store
+//! the deletion, the instance is there again after a restart, as the object is made anew.
+//!
+//! A bootstrap that only takes away the account of a server does not delete the instance, also when
+//! no other server had rights to it. But then nobody can update the firmware until a bootstrap server
+//! writes rights to it: see [`Bootstrap`](crate::bootstrap::Bootstrap).
 //!
 //! # Example
 //!
@@ -440,6 +444,10 @@ pub struct FirmwareUpdate<F> {
     pub package_version: Option<String>,
     /// Whether a bootstrap server has deleted the instance. No server sees it then, or can update
     /// the firmware, until a bootstrap server writes it, or the application sets this to false.
+    ///
+    /// Then tell the client that the instances have changed
+    /// ([`objects_changed`](crate::Client::objects_changed)). With access rights no server gets to
+    /// it while there are none about it.
     pub is_deleted: bool,
     takes_push: bool,
     protocols: Vec<Protocol>,

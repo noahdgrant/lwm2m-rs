@@ -772,7 +772,9 @@ pub struct Device {
     /// error is the answer to the server, and then nothing of what it wrote is taken. Without this,
     /// or without a clock, a server cannot write the time and gets 4.05.
     ///
-    /// The time is what the server says, and may be any.
+    /// The time is what the server says, and may be any. A bootstrap server cannot set it, as this
+    /// may fail and cannot be undone, and a bootstrap is done as a whole or not at all: a write of
+    /// the time gets 4.00, and in a write of the whole object the time is left out.
     pub set_clock: Option<fn(i64) -> Result<(), Error>>,
     /// UTC Offset (14), such as `+01:00`. The server can write it, in at most 64 bytes.
     pub utc_offset: Option<String>,

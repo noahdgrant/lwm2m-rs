@@ -114,9 +114,14 @@ type Reply = oneshot::Sender<Result<(), ClientError>>;
 /// let driver = driver.with_store(|objects, changes, _account_timeout| {
 ///     // The objects are as they were, and get the changes once they are stored.
 ///     let mut after = (objects.0.clone(), objects.1.clone());
+///     // The Device object of this device is made anew when it starts. A bootstrap server can
+///     // write to it, and that is lost then. To keep it, have a copy of it here too.
+///     for object in changes.missing(&mut after) {
+///         println!("what the bootstrap server wrote to /{object} is not stored");
+///     }
 ///     let applied = changes.apply(&mut after);
 ///     async move {
-///         applied.map_err(|_| std::io::Error::other("another object is configured too"))?;
+///         applied.map_err(|_| std::io::Error::other("the accounts do not fit"))?;
 ///         // Store `after` here, all or nothing.
 ///         Ok(())
 ///     }

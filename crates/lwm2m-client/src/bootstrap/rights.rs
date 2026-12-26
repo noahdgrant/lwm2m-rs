@@ -18,6 +18,11 @@ type Before = (u16, u16, Option<Change>);
 /// what nobody else can get to (LwM2M Transport 1.1, section 5.2.5, points 2 and 3). It is done at
 /// the end, so that a server whose account is deleted and written again keeps its rights.
 ///
+/// So what the bootstrap server said about an instance counts in whichever order it did: one that
+/// it wrote stays, and one that other rights are about. So does the instance of an object that can
+/// have no other, as that is the device's own, such as Firmware Update. Without rights to it no
+/// server gets to it.
+///
 /// Nothing may be left of them after this. [`Changes::check`] refuses that then. `before` gets what
 /// has to be restored for the session to go on.
 ///
@@ -45,6 +50,7 @@ pub(super) fn clean_up(changes: &mut Changes, objects: &mut dyn Objects, before:
         return;
     }
 
+    let mut lost = Vec::new();
     let mut view = View { objects, changes };
     for id in view.instances(ACCESS_CONTROL) {
         let mut view = View { objects, changes };
@@ -64,7 +70,7 @@ pub(super) fn clean_up(changes: &mut Changes, objects: &mut dyn Objects, before:
         let is_idle = (entry.rights.values()).all(|rights| *rights == AccessRights::NONE);
         if is_idle && (is_owner || entry.owner == dispatch::RESERVED_ID) {
             if is_owner {
-                delete((entry.object, entry.instance), changes, objects, before);
+                lost.push((entry.object, entry.instance));
             }
             changes.delete(ACCESS_CONTROL, id, there);
             // Also when there were none before: that the bootstrap server wrote these and no others
@@ -87,6 +93,17 @@ pub(super) fn clean_up(changes: &mut Changes, objects: &mut dyn Objects, before:
             }
         }
         changes.replace(ACCESS_CONTROL, id, entry.values());
+    }
+    if lost.is_empty() {
+        return;
+    }
+    let mut view = View { objects, changes };
+    let ids = view.instances(ACCESS_CONTROL).into_iter();
+    let others: Vec<_> = ids.filter_map(|id| entry(id, &mut view)).collect();
+    for target in lost {
+        if !(others.iter()).any(|other| (other.object, other.instance) == target) {
+            delete(target, changes, objects, before);
+        }
     }
 }
 
@@ -146,7 +163,8 @@ fn heir(entry: &AccessControlInstance, accounts: &[u16]) -> Option<u16> {
         })
 }
 
-/// Deletes an instance as a Bootstrap-Delete does. An account and the Device object stay.
+/// Deletes an instance as a Bootstrap-Delete does. An account stays, and so do the Device object and
+/// each other that can only have one instance, and what the bootstrap server wrote.
 fn delete(
     (object, instance): (u16, u16),
     changes: &mut Changes,
@@ -154,8 +172,14 @@ fn delete(
     before: &mut Vec<Before>,
 ) {
     let mut view = View { objects, changes };
-    let configurable = view.definition(object, |definition| definition.configurable);
-    if configurable == Some(true)
+    let multiple = view.definition(object, |definition| definition.multiple);
+    let written = matches!(
+        view.changes.get(object, instance),
+        Some(Change::Replace(_) | Change::Update(_))
+    );
+    if multiple == Some(true)
+        && !written
+        && view.is_configurable(object)
         && !matches!(object, SECURITY | SERVER | ACCESS_CONTROL | DEVICE | OSCORE)
         && view.instances(object).contains(&instance)
     {

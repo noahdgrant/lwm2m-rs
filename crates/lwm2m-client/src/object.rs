@@ -163,8 +163,8 @@ use crate::{bootstrap::Change, later::Request};
 /// ```
 ///
 /// An object with one of ours inside, whose definition it passes on, has to pass on these two as
-/// well, or has to set `configurable` to false. Otherwise a bootstrap that writes to it or deletes
-/// it is refused as a whole.
+/// well. Otherwise it is not configurable either. One with our accounts or rights inside (0, 1, 2 or
+/// 21) then has a bootstrap that writes to it or deletes it refused as a whole.
 pub trait Object {
     /// What the object is. It has to be the same each time.
     fn definition(&self) -> Definition<'_>;
@@ -422,6 +422,11 @@ pub trait Object {
     /// may be of any resource that has values and is not [`fixed`](Resource::fixed), also of one
     /// that a server can only read, and mandatory ones may be missing. Limit how many instances
     /// there can be.
+    ///
+    /// It is also asked with no changes at all, and has to say yes to that. Otherwise the object
+    /// counts as one that is not configurable, and a write to it is refused at once. So an object
+    /// that has one of this crate inside, and passes on its definition, has to pass on this and
+    /// [`configure`](Self::configure) too, or neither is done.
     fn accepts(&self, _changes: &BTreeMap<u16, Change>) -> bool {
         false
     }

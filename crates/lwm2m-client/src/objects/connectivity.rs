@@ -21,7 +21,9 @@ use crate::{
 /// receives it.
 ///
 /// A server can read it and nothing else. A bootstrap server can also write it, and delete the
-/// instance. The fields are public, so that the application can change them at any time. Those that
+/// instance. When it writes the whole instance, the bearers, the signal strength and the IP
+/// addresses stay as they are if it leaves them out, also after a Delete, as the device has to have
+/// them. The fields are public, so that the application can change them at any time. Those that
 /// are `None` or empty the server does not see, but for the four that every device has to have.
 ///
 /// Call [`values_changed`](crate::Client::values_changed) with [`PATH`](Self::PATH) after a change,
@@ -69,6 +71,10 @@ pub struct ConnectivityMonitoring {
     pub location_area: Option<u32>,
     /// Whether a bootstrap server has deleted the instance. No server sees it then, until a bootstrap
     /// server writes it, or the application sets this to false. The other fields stay as they are.
+    ///
+    /// Then tell the client that the instances have changed
+    /// ([`objects_changed`](crate::Client::objects_changed)). With access rights no server gets to
+    /// it while there are none about it.
     pub is_deleted: bool,
 }
 
@@ -341,6 +347,10 @@ pub struct ConnectivityStatistics {
     pub collection_period: u32,
     /// Whether a bootstrap server has deleted the instance. No server sees it then, until a bootstrap
     /// server writes it, or the application sets this to false. The other fields stay as they are.
+    ///
+    /// Then tell the client that the instances have changed
+    /// ([`objects_changed`](crate::Client::objects_changed)). With access rights no server gets to
+    /// it while there are none about it.
     pub is_deleted: bool,
 }
 

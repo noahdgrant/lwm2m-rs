@@ -1136,6 +1136,30 @@ mod firmware {
     }
 
     #[test]
+    fn the_accounts_are_stored_when_a_bootstrap_changes_more_than_them() {
+        let mut setup = Setup::new();
+        setup.more = vec![Box::new(FirmwareUpdate::new(Untouched))];
+        let mut setup = setup.accepted();
+        assert_eq!(setup.delete("/"), ResponseType::Deleted);
+        setup.write_server(1, 101);
+        let offset = [of(3, 14, "+01:00")];
+        assert_eq!(setup.write("/3/0/14", &offset), ResponseType::Changed);
+        let mut copy = (setup.security.clone(), setup.server.clone());
+        let mut with_device = (setup.device.clone(), copy.0.clone(), copy.1.clone());
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        let Event::Finished { changes, .. } = setup.event() else {
+            panic!("it goes on");
+        };
+        assert_eq!(changes.missing(&mut copy), [3, 5]);
+        assert_eq!(changes.apply(&mut copy), Ok(()));
+        assert_eq!(copy, (setup.security.clone(), setup.server.clone()));
+        assert_eq!(changes.missing(&mut with_device), [5]);
+        assert_eq!(changes.apply(&mut with_device), Ok(()));
+        assert_eq!(with_device.0.utc_offset.as_deref(), Some("+01:00"));
+        assert_eq!((with_device.1, with_device.2), copy);
+    }
+
+    #[test]
     fn a_bootstrap_makes_and_deletes_the_firmware_object_and_begins_no_update() {
         let mut setup = Setup::new();
         let object = FirmwareUpdate::new(Untouched).with_package();
@@ -1725,6 +1749,67 @@ impl Object for Wrapped {
     }
 }
 
+/// An object of an application that has our Device inside, and passes on its definition, but
+/// nothing of a bootstrap.
+struct WrappedDevice(Device);
+
+impl Object for WrappedDevice {
+    fn definition(&self) -> Definition<'_> {
+        self.0.definition()
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        self.0.instances()
+    }
+
+    fn has(&self, instance: u16, resource: u16) -> bool {
+        self.0.has(instance, resource)
+    }
+
+    fn read(
+        &mut self,
+        instance: u16,
+        resource: u16,
+        request: &mut Request<Contents>,
+    ) -> Result<Contents, Error> {
+        self.0.read(instance, resource, request)
+    }
+}
+
+#[test]
+fn an_object_that_passes_on_only_the_definition_of_ours_is_refused_at_once() {
+    let mut bare = Security::default();
+    let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    bare.accounts.insert(0, account);
+    let mut objects = (bare, Server::default(), WrappedDevice(Device::default()));
+    let mut view = view::View {
+        objects: &mut objects,
+        changes: &Changes::default(),
+    };
+    assert!(view.is_configurable(0) && view.is_configurable(1));
+    assert!(!view.is_configurable(3));
+    let limits = session::Limits {
+        size: 1000,
+        values: 100,
+        stored: 1000,
+        servers: 2,
+    };
+    let mut session = session::Session::new(0, ProtocolVersion::V1_1, None, limits);
+    let mut write = request(RequestType::Put, "/3/0/14");
+    write.add_option_as(CoapOption::ContentFormat, OptionValueU16(0));
+    write.payload = b"+01:00".to_vec();
+    for (asked, expected) in [
+        (write, ResponseType::BadRequest),
+        (request(RequestType::Delete, "/3"), ResponseType::BadRequest),
+        (request(RequestType::Delete, "/"), ResponseType::Deleted),
+    ] {
+        let session::Answer::Done(answer) = session.handle(&asked, &mut objects) else {
+            panic!("it is not done");
+        };
+        assert_eq!(code(&answer), expected);
+    }
+}
+
 #[test]
 fn an_object_with_ours_inside_is_not_asked_for_keys() {
     let account = SecurityAccount::bootstrap(URI, Credentials::None);
@@ -2151,6 +2236,96 @@ mod rights {
         let written = Rights::new(3311, 1, 101).grant(0, AccessRights::READ);
         let written = written.grant(102, AccessRights::READ | AccessRights::WRITE);
         assert_eq!(finished(setup), (vec![written], vec![]));
+    }
+
+    /// What gives an owner all rights to an instance.
+    fn about(id: u16, object: i64, instance: i64, owner: i64) -> [Node; 3] {
+        let of =
+            move |resource, value: i64| Node::new(Path::Resource(2, id, resource), value.into());
+        [of(0, object), of(1, instance), of(3, owner)]
+    }
+
+    /// The setup with our objects of one instance too, whose bootstrap server replaces server 101
+    /// with 103.
+    fn moved(rights: &[Rights], more: impl FnOnce(&mut Setup)) -> Setup {
+        let mut setup = idle(Config::default(), rights);
+        setup.more.extend(ours());
+        let mut setup = setup.accepted();
+        more(&mut setup);
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        setup.write_server(3, 103);
+        setup
+    }
+
+    #[test]
+    fn what_the_device_brings_stays_without_rights_when_its_server_goes() {
+        let rights = [Rights::new(4, 0, 101), Rights::new(3, 0, 102)];
+        let mut setup = moved(&rights, |_| {});
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        assert_eq!(setup.instances(4), [0]);
+        let access = setup.more[0].access_control().unwrap();
+        // Nobody has any, as there is nothing about it and the object is not empty.
+        assert!(access.instances.values().eq([&rights[1]]));
+    }
+
+    #[test]
+    fn an_instance_stays_with_new_rights_whenever_these_are_written() {
+        let rights = [Rights::new(4, 0, 101), Rights::new(3311, 1, 101)];
+        let write = |setup: &mut Setup| {
+            for (path, nodes) in [
+                ("/2/8", about(8, 4, 0, 103)),
+                ("/2/9", about(9, 3311, 1, 103)),
+            ] {
+                assert_eq!(setup.write(path, &nodes), ResponseType::Changed);
+            }
+        };
+        for is_first in [true, false] {
+            let mut setup = moved(&rights, |setup| {
+                if is_first {
+                    write(setup)
+                }
+            });
+            if !is_first {
+                write(&mut setup);
+            }
+            let written = vec![Rights::new(4, 0, 103), Rights::new(3311, 1, 103)];
+            assert_eq!(finished(setup), (written, vec![]));
+        }
+    }
+
+    #[test]
+    fn what_a_bootstrap_server_wrote_stays_when_its_server_goes() {
+        let rights = [
+            Rights::new(3311, 1, 101),
+            Rights::new(3311, 2, 101),
+            Rights::new(3, 0, 102),
+        ];
+        let light = [Node::new(Path::Resource(3311, 1, 5850), true.into())];
+        let write = |setup: &mut Setup| {
+            assert_eq!(setup.write("/3311/1", &light), ResponseType::Changed);
+            let signal = [of(4, 2, -80)];
+            assert_eq!(setup.write("/4/0/2", &signal), ResponseType::Changed);
+        };
+        for is_first in [true, false] {
+            let mut setup = moved(&rights, |setup| {
+                if is_first {
+                    write(setup)
+                }
+            });
+            if !is_first {
+                write(&mut setup);
+            }
+            assert_eq!(setup.finish(), ResponseType::Changed);
+            let Event::Finished { changes, .. } = setup.event() else {
+                panic!("it is not done");
+            };
+            let lights = changes.of(3311).unwrap();
+            assert!(matches!(lights[&1], Change::Replace(_)));
+            assert_eq!(lights[&2], Change::Delete);
+            assert_eq!(setup.holds(4, 2), Some((-80).into()));
+            let access = setup.more[0].access_control().unwrap();
+            assert!(access.instances.values().eq([&rights[2]]));
+        }
     }
 
     #[test]

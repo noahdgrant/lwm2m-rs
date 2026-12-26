@@ -6,10 +6,15 @@ extern crate std;
 use super::*;
 use crate::{
     bootstrap::{Change, Inconsistency},
-    objects::{AccessControl, AccessControlInstance as Rights, AccessRights},
+    objects::{
+        AccessControl, AccessControlInstance as Rights, AccessRights, ConnectivityMonitoring,
+        NetworkBearer,
+    },
 };
 
 const PARTS: u16 = 3311;
+/// An object of ours, whose only instance the device brings.
+const NETWORK: About = (4, 0);
 /// The instance that stands for the right to create one.
 const NEW: u16 = u16::MAX;
 const ALL: AccessRights = AccessRights::from_bits(0b1111);
@@ -103,6 +108,10 @@ impl Object for Parts {
             });
         }
     }
+}
+
+pub(super) fn network() -> ConnectivityMonitoring {
+    ConnectivityMonitoring::new(NetworkBearer::NbIot, -97)
 }
 
 impl World {
@@ -335,6 +344,7 @@ struct Seen {
     rights: BTreeMap<u16, Rights>,
     accounts: Vec<u16>,
     parts: BTreeSet<u16>,
+    has_network: bool,
 }
 
 impl Seen {
@@ -344,12 +354,13 @@ impl Seen {
             rights: world.objects.5.instances.clone(),
             accounts: accounts.filter_map(|it| it.short_server_id).collect(),
             parts: world.objects.6.instances.clone(),
+            has_network: !world.objects.7.is_deleted,
         }
     }
 
     fn about(&self) -> Vec<About> {
         let parts = self.parts.iter().map(|part| (PARTS, *part));
-        parts.chain([(PARTS, NEW), (3, 0)]).collect()
+        parts.chain([(PARTS, NEW), (3, 0), NETWORK]).collect()
     }
 
     fn entry(&self, about: About) -> Option<&Rights> {
@@ -388,6 +399,8 @@ struct Given {
     rights: Vec<Rights>,
     /// This server created this.
     created: Option<(u16, About)>,
+    /// What the bootstrap server wrote and what it deleted, and which of it was last.
+    wrote: BTreeMap<About, bool>,
 }
 
 /// What the bootstrap server did since it was asked.
@@ -397,6 +410,8 @@ struct Configured {
     is_refused: bool,
     /// The instances of object 2 that it wrote to, as they are then.
     written: BTreeMap<u16, Rights>,
+    /// The parts and the network that it wrote, or else deleted.
+    wrote: BTreeMap<About, bool>,
 }
 
 impl Configured {
@@ -442,6 +457,11 @@ struct Happened {
     malformed: u32,
     too_many: u32,
     too_large: u32,
+    network_written: u32,
+    network_deleted: u32,
+    /// The network stayed when its owner went, and nobody has rights to it.
+    network_alone: u32,
+    part_written: u32,
 }
 
 /// A device that random things happen to, with what the application has stored of its rights.
@@ -456,8 +476,14 @@ struct Run {
 }
 
 /// What it has from the factory, or after a restart.
-fn started(rights: BTreeMap<u16, Rights>, accounts: &[u16], parts: &BTreeSet<u16>) -> World {
+fn started(
+    rights: BTreeMap<u16, Rights>,
+    accounts: &[u16],
+    parts: &BTreeSet<u16>,
+    has_network: bool,
+) -> World {
     let mut world = World::shared(accounts, &[], &[]);
+    world.objects.7.is_deleted = !has_network;
     // It has the objects only now, as `shared` numbers the rights anew.
     world.objects.5.instances = rights;
     world.objects.6.instances = parts.clone();
@@ -472,6 +498,9 @@ impl Run {
         // Some devices begin without any rights.
         if dice.roll(8) > 0 {
             access.put(Rights::new(3, 0, 1));
+            if dice.roll(3) == 0 {
+                access.put(Rights::new(NETWORK.0, NETWORK.1, dice.one_of(&SERVERS)));
+            }
             for part in 0..=dice.roll(few.min(2)) {
                 access.put(Rights::new(PARTS, part, dice.one_of(&SERVERS)));
             }
@@ -482,7 +511,7 @@ impl Run {
         }
         let rights = access.instances;
         Self {
-            world: started(rights.clone(), &SERVERS, &BTreeSet::from([0, 1])),
+            world: started(rights.clone(), &SERVERS, &BTreeSet::from([0, 1]), true),
             dice,
             stored: rights,
             configured: Configured::default(),
@@ -591,7 +620,10 @@ impl Run {
                     given.is_refused = configured.is_refused;
                     given.rights = configured.written.into_values().collect();
                     match self.world.stored() {
-                        Ok(()) => self.happened.taken += 1,
+                        Ok(()) => {
+                            self.happened.taken += 1;
+                            given.wrote = configured.wrote;
+                        }
                         Err(StoredError::NotTaken(Inconsistency::AccessControl)) => {
                             self.happened.not_taken += 1;
                         }
@@ -609,7 +641,12 @@ impl Run {
                 }
                 self.happened.restarted += 1;
                 let seen = Seen::of(&self.world);
-                self.world = started(self.stored.clone(), &seen.accounts, &seen.parts);
+                self.world = started(
+                    self.stored.clone(),
+                    &seen.accounts,
+                    &seen.parts,
+                    seen.has_network,
+                );
                 self.configured = Configured::default();
             }
         }
@@ -674,7 +711,7 @@ impl Run {
         };
         let id = self.dice.roll(self.few + 1);
         let world = &mut self.world;
-        match self.dice.roll(21) {
+        match self.dice.roll(25) {
             what @ 0..7 => {
                 let path = match what {
                     0 => "/2".to_string(),
@@ -688,6 +725,15 @@ impl Run {
                 if path == format!("/2/{id}") {
                     self.configured.written.remove(&id);
                 }
+                if answer == Some(ResponseType::Deleted) {
+                    let wrote = &mut self.configured.wrote;
+                    if path == "/" {
+                        wrote.values_mut().for_each(|is_there| *is_there = false);
+                        wrote.insert(NETWORK, false);
+                    } else if path == format!("/{PARTS}/{part}") {
+                        wrote.insert((PARTS, part), false);
+                    }
+                }
             }
             7..9 => {
                 world.configuration.clear();
@@ -697,9 +743,9 @@ impl Run {
                 }
             }
             what @ 9..14 => {
-                let about = self
-                    .dice
-                    .one_of(&[(PARTS, 0), (PARTS, 1), (PARTS, NEW), (3, 0)]);
+                let about =
+                    self.dice
+                        .one_of(&[(PARTS, 0), (PARTS, 1), (PARTS, NEW), (3, 0), NETWORK]);
                 let rights = self.some_rights(about);
                 let whole = what < 11;
                 let nodes = Self::nodes(id, &rights, whole);
@@ -723,6 +769,27 @@ impl Run {
                 }
             }
             14 | 15 => self.write_refused(peer, id),
+            what @ 16..20 => {
+                let (about, value) = match what {
+                    16..19 => (NETWORK, (2, -80)),
+                    _ => ((PARTS, part), (0, 1)),
+                };
+                let mut path = format!("/{}/{}", about.0, about.1);
+                let is_there = what != 16;
+                let answer = if is_there {
+                    let resource = Path::Resource(about.0, about.1, value.0);
+                    if self.dice.roll(2) == 0 {
+                        path += &format!("/{}", value.0);
+                    }
+                    let node = Node::new(resource, value.1.into());
+                    world.result(peer, RequestType::Put, &path, &[node])
+                } else {
+                    world.result(peer, RequestType::Delete, &path, &[])
+                };
+                if matches!(answer, Some(ResponseType::Changed | ResponseType::Deleted)) {
+                    self.configured.wrote.insert(about, is_there);
+                }
+            }
             _ => {
                 // Often an object is still at something when the application stores.
                 if let Some(peer) = self.peer(server) {
@@ -805,6 +872,20 @@ impl Run {
     /// That nobody has more rights than before but those that were given.
     fn check(&mut self, before: &Seen, given: &Given) {
         let after = Seen::of(&self.world);
+        // What the bootstrap server wrote is there, and what the device brings only goes when it
+        // is deleted, whatever becomes of the accounts and the rights.
+        let network = given.wrote.get(&NETWORK).copied();
+        assert_eq!(after.has_network, network.unwrap_or(before.has_network));
+        for ((_, part), _) in (given.wrote.iter()).filter(|(about, is)| about.0 == PARTS && **is) {
+            assert!(after.parts.contains(part), "{part} was written and is gone");
+            self.happened.part_written += 1;
+        }
+        self.happened.network_written += u32::from(network == Some(true));
+        self.happened.network_deleted += u32::from(network == Some(false));
+        let is_alone = after.has_network && after.entry(NETWORK).is_none();
+        if is_alone && before.entry(NETWORK).is_some() && !after.rights.is_empty() {
+            self.happened.network_alone += 1;
+        }
         if after.rights.is_empty() && !before.rights.is_empty() {
             assert!(given.is_opened, "it is open to everybody");
             self.happened.opened += 1;
@@ -818,7 +899,9 @@ impl Run {
         for about in after.about() {
             let is_new = !before.about().contains(&about);
             for server in &after.accounts {
-                let mut allowed = match is_new {
+                // Rights to what the bootstrap server deletes by itself stay for when it is back.
+                let is_back = given.wrote.get(&about) == Some(&true);
+                let mut allowed = match is_new && !is_back {
                     true => AccessRights::NONE,
                     false => before.rights(*server, about),
                 };
@@ -853,8 +936,18 @@ impl Run {
             let Some(peer) = self.peer(server) else {
                 continue;
             };
-            for (path, about) in [("/3/0/16", (3, 0)), ("/3311/0/0", (PARTS, 0))] {
-                if about.0 == PARTS && !seen.parts.contains(&0) {
+            let paths = [
+                ("/3/0/16", (3, 0)),
+                ("/3311/0/0", (PARTS, 0)),
+                ("/4/0/2", NETWORK),
+            ];
+            for (path, about) in paths {
+                let is_there = match about {
+                    (PARTS, part) => seen.parts.contains(&part),
+                    NETWORK => seen.has_network,
+                    _ => true,
+                };
+                if !is_there {
                     continue;
                 }
                 let expected = match seen.rights(server, about).contains(READ) {
@@ -912,7 +1005,7 @@ impl Drop for Context {
 }
 
 impl Happened {
-    fn counts(&self) -> [u32; 13] {
+    fn counts(&self) -> [u32; 17] {
         [
             self.opened,
             self.refused,
@@ -927,6 +1020,10 @@ impl Happened {
             self.malformed,
             self.too_many,
             self.too_large,
+            self.network_written,
+            self.network_deleted,
+            self.network_alone,
+            self.part_written,
         ]
     }
 
@@ -944,5 +1041,9 @@ impl Happened {
         self.malformed += other.malformed;
         self.too_many += other.too_many;
         self.too_large += other.too_large;
+        self.network_written += other.network_written;
+        self.network_deleted += other.network_deleted;
+        self.network_alone += other.network_alone;
+        self.part_written += other.part_written;
     }
 }
