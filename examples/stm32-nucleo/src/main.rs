@@ -172,6 +172,19 @@ mod client {
         (identity, key.expect("LWM2M_KEY is in hex"))
     }
 
+    /// The endpoint name.
+    #[cfg(not(feature = "dtls"))]
+    pub fn name() -> &'static str {
+        embassy_stm32::uid::uid_hex()
+    }
+
+    /// The endpoint name, which is the identity of the key too: a server compares them (LwM2M
+    /// Transport 1.1, section 5.2.6).
+    #[cfg(feature = "dtls")]
+    pub fn name() -> &'static str {
+        credentials().0
+    }
+
     const LIGHT: Definition<'static> = Definition::new(
         3311,
         &[Resource::read_write(5850, ValueType::Boolean).mandatory()],
@@ -231,13 +244,13 @@ mod one_server {
 
     use embassy_futures::join::join;
     use embassy_net::Stack;
-    use embassy_stm32::{gpio::Output, uid};
+    use embassy_stm32::gpio::Output;
     use lwm2m_client::objects::{Device, Server};
     use lwm2m_core::{random::Random, registration::Register};
     use lwm2m_embassy::{Buffers, Client, Remote, default_client_config};
     use static_cell::ConstStaticCell;
 
-    use super::client::Light;
+    use super::client::{Light, name};
 
     #[cfg(not(feature = "dtls"))]
     fn remote(server: Ipv4Addr) -> Remote {
@@ -264,7 +277,7 @@ mod one_server {
         static BUFFERS: ConstStaticCell<Buffers> = ConstStaticCell::new(Buffers::new());
         // Every device has to have the Server and the Device object.
         let objects = (Server::new(1, LIFETIME), Device::default(), light);
-        let parameters = Register::new(uid::uid_hex(), LIFETIME);
+        let parameters = Register::new(name(), LIFETIME);
         let client = Client::new(parameters, objects, default_client_config(), random)
             .expect("the registration can be sent");
         client.register();
@@ -291,7 +304,7 @@ mod endpoint {
     use alloc::format;
     use embassy_futures::join::join;
     use embassy_net::Stack;
-    use embassy_stm32::{gpio::Output, uid};
+    use embassy_stm32::gpio::Output;
     use lwm2m_client::objects::{Credentials, Device, Security, SecurityAccount, Server};
     use lwm2m_core::{random::Random, registration::Register};
     #[cfg(feature = "dtls")]
@@ -299,7 +312,7 @@ mod endpoint {
     use lwm2m_embassy::{Endpoint, EndpointBuffers, Remote, coap_server, default_endpoint_config};
     use static_cell::ConstStaticCell;
 
-    use super::client::Light;
+    use super::client::{Light, name};
 
     /// One for the bootstrap server, and one for each of two others.
     pub const SOCKETS: usize = 3;
@@ -350,7 +363,7 @@ mod endpoint {
         let objects = (Security::new(account), servers, Device::default(), light);
 
         // Each server has a lifetime of its own.
-        let parameters = Register::new(uid::uid_hex(), 300);
+        let parameters = Register::new(name(), 300);
         let config = default_endpoint_config();
         let endpoint = Endpoint::<_, _, SOCKETS>::new(parameters, objects, config, random)
             .expect("the registration can be sent");

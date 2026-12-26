@@ -4,7 +4,9 @@ use core::{mem::MaybeUninit, ptr::addr_of_mut};
 
 use embassy_futures::join::join3;
 use embassy_net::{Ipv4Address, Stack};
-use embassy_nrf::{gpio::Output, mode::Blocking, pac, rng::Rng, temp::Temp};
+#[cfg(not(feature = "dtls"))]
+use embassy_nrf::pac;
+use embassy_nrf::{gpio::Output, mode::Blocking, rng::Rng, temp::Temp};
 use embassy_time::Timer;
 #[cfg(not(feature = "soak"))]
 use embedded_alloc::LlffHeap as Heap;
@@ -45,7 +47,6 @@ fn remote() -> Remote {
 /// README of the repository, which everyone knows.
 #[cfg(feature = "dtls")]
 fn remote() -> Remote {
-    let identity = option_env!("LWM2M_IDENTITY").unwrap_or("my-device");
     let key = option_env!("LWM2M_KEY").unwrap_or("000102030405060708090a0b0c0d0e0f");
     let digit = |digit: &u8| char::from(*digit).to_digit(16);
     let byte = |digits: &[u8]| match digits {
@@ -54,8 +55,22 @@ fn remote() -> Remote {
     };
     let key: Option<alloc::vec::Vec<_>> = key.as_bytes().chunks(2).map(byte).collect();
     let key = key.expect("LWM2M_KEY is in hex");
-    let key = lwm2m_embassy::PreSharedKey::new(identity, key);
+    let key = lwm2m_embassy::PreSharedKey::new(name(), key);
     Remote::secure((SERVER, 5684), key.expect("the key has 1 to 256 bytes"))
+}
+
+/// The endpoint name.
+#[cfg(not(feature = "dtls"))]
+fn name() -> alloc::string::String {
+    let id = [pac::FICR.deviceid(0).read(), pac::FICR.deviceid(1).read()];
+    alloc::format!("{:08x}{:08x}", id[1], id[0])
+}
+
+/// The endpoint name, which is the identity of the key too: a server compares them (LwM2M Transport
+/// 1.1, section 5.2.6).
+#[cfg(feature = "dtls")]
+fn name() -> &'static str {
+    option_env!("LWM2M_IDENTITY").unwrap_or("my-device")
 }
 
 const LIGHT: Definition<'static> = Definition::new(
@@ -128,8 +143,7 @@ pub async fn application(
     // SAFETY: this runs once, before anything is allocated, and nothing else uses MEMORY.
     unsafe { HEAP.init(addr_of_mut!(MEMORY) as usize, HEAP_SIZE) }
 
-    let id = [pac::FICR.deviceid(0).read(), pac::FICR.deviceid(1).read()];
-    let mut parameters = Register::new(alloc::format!("{:08x}{:08x}", id[1], id[0]), LIFETIME);
+    let mut parameters = Register::new(name(), LIFETIME);
     parameters.queue_mode = cfg!(feature = "queue-mode");
     let mut server = Server::new(1, LIFETIME);
     // The server may be sent values that it did not ask for.

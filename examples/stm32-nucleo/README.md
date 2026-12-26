@@ -15,7 +15,7 @@ The board gets its own address with DHCP.
 
 With `--features bootstrap`, `LWM2M_SERVER` is the address of a bootstrap server on port 5783, which gives the board one or two servers to register with. Those have to be at IPv4 addresses, not names, and without a key. A bootstrap server that gives the board more of them is told that it cannot have that. The green LED is on while the board is registered with any. The board keeps its servers in memory only, and asks again after each reset.
 
-With `--features dtls` the server is reached over DTLS on port 5684, or the bootstrap server on 5784, with the pre-shared key that is there when this is built: `LWM2M_IDENTITY`, and `LWM2M_KEY` in hex. Without them they are `my-device` and `000102030405060708090a0b0c0d0e0f`, which everyone knows, so that is for a test only. A product has a key of its own in each device. The servers that a bootstrap server gives the board can then have keys too.
+With `--features dtls` the server is reached over DTLS on port 5684, or the bootstrap server on 5784, with the pre-shared key that is there when this is built: `LWM2M_IDENTITY`, and `LWM2M_KEY` in hex. Without them they are `my-device` and `000102030405060708090a0b0c0d0e0f`, which everyone knows, so that is for a test only. The identity is the endpoint name of the board too, as a server compares the two. A product has a key of its own in each device. The servers that a bootstrap server gives the board can then have keys too.
 
 ## Size
 
@@ -25,8 +25,8 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
 |---|---|---|
 | With the client | 354 KiB | 86 KiB |
 | With bootstrap and two servers (`--features bootstrap`) | 436 KiB | 161 KiB |
-| With the client and DTLS (`--features dtls`) | 441 KiB | 102 KiB |
-| With bootstrap, two servers and DTLS (`--features bootstrap,dtls`) | 522 KiB | 185 KiB |
+| With the client and DTLS (`--features dtls`) | 442 KiB | 102 KiB |
+| With bootstrap, two servers and DTLS (`--features bootstrap,dtls`) | 523 KiB | 185 KiB |
 | Only the network (`--no-default-features`) | 24 KiB | 13 KiB |
 
 Of the RAM, 64 KiB is the heap and 6 KiB the socket's buffers. With bootstrap and two servers they are 128 KiB, and 16 KiB for three sockets. With DTLS the heap of the client is 80 KiB, and that of bootstrap 152 KiB: [below](#with-dtls) is why.
