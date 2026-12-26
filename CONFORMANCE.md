@@ -1,6 +1,6 @@
 # Conformance
 
-What this project has of LwM2M 1.0.2 and 1.1.1, item by item, and which test shows it.
+What this project has of LwM2M 1.0.2 and 1.1.1, item by item, and which tests show it.
 
 **This is our own claim.** Nobody else has checked it, and it is no certificate: only [OMA SpecWorks](https://omaspecworks.org) gives those. It is about what is on `main`, which may be more than the last release has.
 
@@ -13,14 +13,14 @@ The specifications list what an implementation has to have in their appendix B, 
 
 | | Mandatory: yes | partly | no | Optional: yes | partly | no |
 |---|---|---|---|---|---|---|
-| Client, LwM2M 1.0.2 | 25 | 5 | 0 | 20 | 3 | 15 |
-| Client, Core 1.1.1 | 34 | 3 | 0 | 27 | 2 | 14 |
-| Client, Transport 1.1.1 | 2 | 3 | 0 | 3 | 2 | 11 |
-| Server, LwM2M 1.0.2 | 34 | 4 | 2 | 5 | 0 | 1 |
-| Server, Core 1.1.1 | 44 | 2 | 0 | 9 | 0 | 4 |
-| Server, Transport 1.1.1 | 1 | 2 | 2 | 0 | 0 | 0 |
+| Client, LwM2M 1.0.2 | 20 | 10 | 0 | 22 | 4 | 12 |
+| Client, Core 1.1.1 | 29 | 8 | 0 | 29 | 3 | 11 |
+| Client, Transport 1.1.1 | 1 | 4 | 0 | 6 | 2 | 8 |
+| Server, LwM2M 1.0.2 | 32 | 6 | 2 | 5 | 0 | 1 |
+| Server, Core 1.1.1 | 43 | 3 | 0 | 9 | 0 | 4 |
+| Server, Transport 1.1.1 | 0 | 3 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 141 | 19 | 4 | 64 | 7 | 45 |
+| All | 126 | 34 | 4 | 71 | 9 | 36 |
 
 An item that is in the lists of Core and of Transport counts in both.
 
@@ -28,7 +28,8 @@ An item that is in the lists of Core and of Transport counts in both.
 
 - An ID is without the `LwM2M-` in front. Its last letter says whether the item is mandatory (`M`) or optional (`O`), and the one before whether it is for a client (`C`), a server (`S`) or a bootstrap server (`BS`).
 - **Yes**: the code has it. **Partly**: it lacks something that the last column names. **No**: it is not there. What is being worked on, and is not on `main`, is a no.
-- The last column has the names of tests, and not all that there are. `grep -rn "fn <name>" crates tests` finds one, and `scripts/check.sh` checks that each is there. Those in `tests/interop` run against Eclipse Leshan, the others against our own client or server, or messages in the test.
+- An item is not a yes when we do not meet a rule about it, in the section that the specification names for it. The rule may be about something else in that section, such as another parameter: then the row of that has it. When we differ from the text on purpose and it is still a yes, its row says so.
+- The last column has the names of tests, and not all that there are. "No test" is what we have and no test shows. `grep -rn "fn <name>" crates tests` finds one, and `scripts/check.sh` fails when one of them is not there. Those in `tests/interop` run against Eclipse Leshan, the others against our own client or server, or messages in the test.
 - "Tokio" is `lwm2m-tokio`, and "Embassy" is `lwm2m-embassy`, which has the client only.
 
 ## Client
@@ -39,8 +40,8 @@ An item that is in the lists of Core and of Transport counts in both.
 |---|---|---|---|---|
 | Attributes, what they can be attached to, and their characteristics | – | ATTR-001-C-M, ATTR-002-C-M, ATTR-003-C-M | Yes | `attributes_are_kept_where_they_are_written_and_discovered`, `the_nearest_level_sets_an_attribute_and_the_server_object_the_rest`, `each_server_has_attributes_of_its_own` |
 | `<PROPERTIES>` attributes: `dim` and `ver` | – | ATTR-004-C-M | Yes | `a_discover_lists_what_there_is`, `a_register_has_the_lifetime_and_the_versions_of_the_objects` |
-| `<NOTIFICATION>` attributes | – | ATTR-005-C-M | Yes | `thresholds_and_steps_decide_what_is_a_change`, `pmax_notifies_without_a_change`, `the_evaluation_periods_say_when_to_look` |
-| The operations of each interface, and who starts them | – | INTR-001-C-M | Yes | `our_client_registers_with_leshan_over_ipv4`, `our_client_takes_and_gives_an_instance_in_each_format`, `leshan_observes_our_client_in_each_format`, `our_client_is_configured_by_leshan_and_registers_with_leshan` |
+| `<NOTIFICATION>` attributes | – | ATTR-005-C-M | Yes | `thresholds_and_steps_decide_what_is_a_change`, `pmax_notifies_without_a_change`, `the_evaluation_periods_say_when_to_look`. `gt` and `lt` can be negative too, which the grammar does not have. |
+| The operations of each interface, and who starts them | – | INTR-001-C-M | Partly | `our_client_registers_with_leshan_over_ipv4`, `our_client_takes_and_gives_an_instance_in_each_format`, `leshan_observes_our_client_in_each_format`, `our_client_is_configured_by_leshan_and_registers_with_leshan`. Without Observe-Composite and its cancel, which table 6.-1 of Core has. |
 
 ### Bootstrap
 
@@ -50,15 +51,17 @@ An item that is in the lists of Core and of Transport counts in both.
 | An account of a bootstrap server from the factory | – | BOOT-001a-C-O | Yes | `a_device_from_the_factory_gets_a_server_to_register_with` |
 | Factory bootstrap | BOOT-002-C-O | BOOT-002-C-O | Yes | `servers_register_in_their_order_and_those_without_one_at_once`. The application gives the objects their accounts. |
 | Bootstrap from a smartcard | BOOT-003-C-O, BOOT-011-C-O, BOOT-012-C-O, BOOT-013-C-O | BOOT-003-C-O, BOOT-011-C-O, BOOT-012-C-O, BOOT-013-C-O | No | No smartcard. |
-| Client initiated bootstrap | BOOT-004-C-O | BOOT-004-C-O | Yes | `our_client_is_configured_by_leshan_and_registers_with_leshan`, `a_device_with_only_its_bootstrap_server_is_configured_and_registers` |
-| Server initiated bootstrap | BOOT-005-C-O | BOOT-005-C-O | Yes | `the_bootstrap_server_can_start_once_the_device_lets_it`, `the_bootstrap_server_moves_a_device_that_lets_it_to_another_server`. Off until the application turns it on. Not tested against another implementation. |
+| Client initiated bootstrap | BOOT-004-C-O | BOOT-004-C-O | Partly | `our_client_is_configured_by_leshan_and_registers_with_leshan`, `a_device_with_only_its_bootstrap_server_is_configured_and_registers`. The application has to purge the account of the bootstrap server when its time is over. |
+| Server initiated bootstrap in 1.0.2, which the bootstrap server starts | BOOT-005-C-O | – | Yes | `the_bootstrap_server_can_start_once_the_device_lets_it`, `the_bootstrap_server_moves_a_device_that_lets_it_to_another_server`. Off until the application turns it on. Not tested against another implementation. |
+| Server initiated bootstrap in 1.1.1, which is an Execute of `/1/x/9` | – | BOOT-005-C-O | Yes | `a_server_can_have_the_device_bootstrap`, `a_server_moves_the_device_to_another_with_the_bootstrap_trigger`. Only when the application sets `can_bootstrap`. |
 | Bootstrap information of a server | BOOT-006-C-M | BOOT-006-C-M | Yes | `a_device_from_the_factory_gets_a_server_to_register_with`, `credentials_are_what_their_resources_say` |
 | Bootstrap information of a bootstrap server | BOOT-007-C-O | BOOT-007-C-O | Yes | `the_bootstrap_server_can_renew_its_own_account`, `a_new_bootstrap_account_takes_the_place_of_the_one_there_is` |
 | Taking the bootstrap information that is sent | BOOT-008-C-M | BOOT-008-C-M | Yes | `our_client_is_configured_by_leshan_in_each_format`, `a_resource_is_written_where_it_is_and_where_it_is_not` |
-| The bootstrap sequence | BOOT-009-C-M | BOOT-009-C-M | Yes | `a_device_without_servers_bootstraps_and_registers_in_the_order_it_is_given`, `the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts`, `a_bootstrap_waits_for_the_hold_off_time` |
-| Bootstrap security | BOOT-010-C-M | BOOT-010-C-M | Partly | `our_client_is_configured_by_leshan_over_dtls_and_registers_with_the_key_it_got`, `a_server_with_a_key_is_not_reached_without_it`. DTLS with a pre-shared key on Tokio. None on Embassy. |
+| The bootstrap sequence, in 1.0.2 | BOOT-009-C-M | – | Partly | `a_device_without_servers_bootstraps_and_registers_in_the_order_it_is_given`, `the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts`, `a_bootstrap_waits_for_the_hold_off_time`. It bootstraps when it cannot register with one of its servers, and not only when it can with none. |
+| The bootstrap sequence, in 1.1.1 | – | BOOT-009-C-M | Yes | `a_device_without_servers_bootstraps_and_registers_in_the_order_it_is_given`, `the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts`, `a_bootstrap_waits_for_the_hold_off_time`, `a_failure_makes_the_device_bootstrap_unless_the_server_says_not_to`. 6.1.4 has the same words as 1.0.2, with all servers. But 6.2.1.1 has a resource for each server (`/1/x/16`), which says whether to bootstrap when that one fails, and is true by default. We go by that. |
+| Bootstrap security | BOOT-010-C-M | BOOT-010-C-M | Partly | `our_client_is_configured_by_leshan_over_dtls_and_registers_with_the_key_it_got`, `a_server_with_a_key_is_not_reached_without_it`, `a_server_whose_key_a_bootstrap_changes_gets_a_new_connection`. DTLS with a pre-shared key on Tokio. None on Embassy. When a bootstrap writes the account of a server, the endpoint closes the connection to it, and registers over a new one, which on Tokio is a new DTLS session with the new key. An application that uses a `Client` without the endpoint has to do that itself. |
 | Bootstrap-Request | BOOT-014-C-O | BOOT-014-C-O | Yes | `the_parameters_are_written_as_each_version_has_them`, `a_request_that_fails_is_tried_again_as_often_as_the_configuration_says` |
-| Bootstrap-Finish, -Discover, -Write and -Delete, and in 1.1 -Read | BOOT-015-C-O | BOOT-015-C-O | Partly | `deleting_everything_leaves_the_bootstrap_account_and_what_is_fixed`, `only_the_server_and_the_access_control_objects_can_be_read`, `several_instances_are_written_at_once_and_each_is_replaced`, `the_client_of_this_workspace_says_what_it_has`. Bootstrap-Write is only for the objects that say they are `configurable`, which of ours are Security and Server. |
+| Bootstrap-Finish, -Discover, -Write and -Delete, and in 1.1 -Read | BOOT-015-C-O | BOOT-015-C-O | Partly | `deleting_everything_leaves_the_bootstrap_account_and_what_is_fixed`, `only_the_server_and_the_access_control_objects_can_be_read`, `several_instances_are_written_at_once_and_each_is_replaced`, `the_client_of_this_workspace_says_what_it_has`. Bootstrap-Write and Bootstrap-Delete are only for the objects that say they are `configurable`, which of ours are Security and Server. A Delete of everything leaves the others as they are. |
 | Finding and reporting a configuration that is not consistent | BOOT-016-C-O | BOOT-016-C-O | Yes | `a_configuration_that_is_not_consistent_can_be_corrected` |
 | Bootstrap again when one does not finish in time | – | BOOT-017-C-O | Yes | `a_session_that_ends_half_way_changes_nothing_and_is_tried_again` |
 | No answers to other servers during a bootstrap | – | BOOT-018-C-O | Partly | `other_servers_are_ignored_while_the_bootstrap_server_configures_the_device`. Only in a bootstrap that the bootstrap server started. In one that the device asked for, the others get answers. |
@@ -67,20 +70,20 @@ An item that is in the lists of Core and of Transport counts in both.
 
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
-| Register | CR-001-C-M | CR-001-C-M | Yes | `it_registers_and_updates_at_the_location_it_is_given`, `our_client_registers_with_leshan_over_ipv4`, `our_client_registers_with_leshan_as_1_0_over_ipv4` |
+| Register | CR-001-C-M | CR-001-C-M | Yes | `it_registers_and_updates_at_the_location_it_is_given`, `our_client_registers_with_leshan_over_ipv4`, `our_client_registers_with_leshan_as_1_0_over_ipv4`. What is missing of its binding mode and its list of objects is in the rows of those. |
 | Endpoint Client Name | CR-002-C-M | CR-002-C-M | Yes | `a_register_is_written_as_each_version_has_it`, `only_lwm2m_1_0_requires_the_endpoint_name` |
 | Lifetime | CR-003-C-M | CR-003-C-M | Yes | `a_register_has_the_lifetime_and_the_versions_of_the_objects`, `the_server_changes_the_lifetime` |
 | LwM2M Version | CR-004-C-M | CR-004-C-M | Yes | `a_register_is_written_as_each_version_has_it` |
 | Binding Mode, in 1.0.2 | CR-005-C-M | – | Partly | `each_version_has_its_bindings`. The application gives it. Nothing makes it the value of `/1/x/7`, as 1.0.2 wants. |
 | Binding Mode, in 1.1.1 | – | CR-005-C-M | Yes | `each_version_has_its_bindings`, `a_register_is_written_as_each_version_has_it` |
 | SMS Number | CR-006-C-O | CR-006-C-O | Yes | `a_register_is_written_as_each_version_has_it`. The parameter, not the binding. |
-| Objects and Object Instances | CR-007-C-M | CR-007-C-M | Yes | `a_register_has_the_lifetime_and_the_versions_of_the_objects`, `a_large_registration_is_sent_in_blocks` |
+| Objects and Object Instances | CR-007-C-M | CR-007-C-M | Partly | `a_register_has_the_lifetime_and_the_versions_of_the_objects`, `a_large_registration_is_sent_in_blocks`. Nothing checks that the application has the Server and the Device object, which have to be in the list. |
 | Update | CR-008-C-M | CR-008-C-M | Yes | `an_update_has_only_what_changed`, `an_instance_is_created_and_the_server_told_of_it` |
 | De-register | CR-009-C-O | CR-009-C-O | Yes | `it_deregisters` |
 | Bootstrap information of the smartcard at Register and Update | CR-010-C-O | CR-010-C-O | No | No smartcard. |
 | No Security object, and no OSCORE object, in the list | CR-0011-C-M | CR-0011-C-M | Yes | `security_objects_are_not_listed` |
 | Object versions in the list | CR-0012-C-M | CR-0012-C-M, CR-014-C-M | Yes | `a_register_has_the_lifetime_and_the_versions_of_the_objects` |
-| Registration control resources (`/1/x/13` to `/1/x/20`) | – | CR-013-C-O | Yes | `servers_register_in_their_order_and_those_without_one_at_once`, `the_retry_resources_say_when_a_server_has_failed`, `a_failure_makes_the_device_bootstrap_unless_the_server_says_not_to` |
+| Registration control resources (`/1/x/13` to `/1/x/20`) | – | CR-013-C-O | Yes | `servers_register_in_their_order_and_those_without_one_at_once`, `the_retry_resources_say_when_a_server_has_failed`, `a_failure_makes_the_device_bootstrap_unless_the_server_says_not_to`. After the last attempt it tries again a day later, unless the application turns that off. |
 
 ### Device management
 
@@ -94,8 +97,8 @@ An item that is in the lists of Core and of Transport counts in both.
 | `pmax` | DMSE-006-C-O | DMSE-006-C-O | Yes | `pmax_notifies_without_a_change` |
 | `gt`, `lt` and `st` | DMSE-007-C-O, DMSE-008-C-O, DMSE-009-C-O | DMSE-007-C-O, DMSE-008-C-O, DMSE-009-C-O | Yes | `thresholds_and_steps_decide_what_is_a_change`, `a_step_counts_from_the_last_value_notified` |
 | Cancel parameter: an attribute without a value is unset | DMSE-010-C-O | DMSE-010-C-O | Yes | `a_change_sets_unsets_or_keeps_each_attribute`, `attributes_are_kept_where_they_are_written_and_discovered`. Only this is meant as far as we can tell: 6.3.4 (5.4.4 in 1.0.2) has no parameter of that name. |
-| Execute | DMSE-011-C-M | DMSE-011-C-M | Yes | `a_resource_is_executed_with_its_arguments`, `our_client_executes_with_arguments` |
-| Create | DMSE-012-C-M | DMSE-012-C-M | Yes | `an_instance_is_created_and_the_server_told_of_it`, `a_create_that_is_wrong_creates_nothing`, `our_client_creates_and_deletes_instances` |
+| Execute | DMSE-011-C-M | DMSE-011-C-M | Partly | `a_resource_is_executed_with_its_arguments`, `our_client_executes_with_arguments`. An Execute of an object or an object instance gets 4.00 and not 4.05. Arguments in SenML, which 1.1.1 has, are refused. |
+| Create | DMSE-012-C-M | DMSE-012-C-M | Partly | `an_instance_is_created_and_the_server_told_of_it`, `a_create_that_is_wrong_creates_nothing`, `our_client_creates_and_deletes_instances`. With several servers, no Access Control instance makes the server the owner of what it creates. |
 | Delete | DMSE-013-C-M | DMSE-013-C-M | Yes | `an_instance_is_deleted_and_the_server_told_of_it`, `our_client_creates_and_deletes_instances` |
 | Read-Composite | – | DMSE-014-C-O | Yes | `a_composite_read_has_the_values_of_all_its_paths`, `leshan_reads_and_writes_at_several_paths_in_one_request` |
 | Write-Composite | – | DMSE-015-C-O | Yes | `a_composite_write_changes_what_it_has_and_nothing_else`, `leshan_reads_and_writes_at_several_paths_in_one_request` |
@@ -130,8 +133,8 @@ An item that is in the lists of Core and of Transport counts in both.
 |---|---|---|---|---|
 | At least one key mode | SEC-001-C-M | SEC-001-C-M | Partly | `our_client_talks_with_leshan_over_dtls_and_ipv4`. Pre-shared keys on Tokio. On Embassy there is only NoSec. |
 | Pre-shared keys | SEC-002-C-O | SEC-002-C-O | Partly | `a_client_and_a_server_talk_with_each_cipher_suite`, `our_client_talks_with_leshan_over_dtls_and_ipv4`. On Tokio. DTLS on Embassy is being worked on, and not released. |
-| Raw public keys | SEC-003-C-O | SEC-003-C-O | No | `an_account_is_supported_when_its_uri_and_credentials_go_together`. Being worked on, and not released. The Security object can hold them, but the drivers refuse the account. |
-| X.509 certificates | SEC-004-C-O | SEC-004-C-O | No | `an_account_is_supported_when_its_uri_and_credentials_go_together`. The same. |
+| Raw public keys | SEC-003-C-O | SEC-003-C-O | No | `an_account_with_a_key_is_supported_when_its_uri_is_secure`. Being worked on, and not released. The Security object can hold them, but the drivers refuse the account. |
+| X.509 certificates | SEC-004-C-O | SEC-004-C-O | No | `an_account_with_a_key_is_supported_when_its_uri_is_secure`. The same. |
 | NoSec | SEC-005-C-O | SEC-005-C-O | Yes | `a_client_registers_and_deregisters_over_ipv4`, `it_registers_and_its_objects_answer_the_server` |
 | UDP channel security | SEC-006-C-O | SEC-006-C-O | Partly | `our_client_talks_with_leshan_over_dtls_and_ipv4`. DTLS 1.2 with pre-shared keys, on Tokio. |
 | Smartcard secure channel | SEC-007-C-O, SEC-009-C-O | SEC-007-C-O, SEC-009-C-O | No | No smartcard. |
@@ -149,14 +152,14 @@ An item that is in the lists of Core and of Transport counts in both.
 
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
-| Security | OBJ-001-C-M | OBJ-001-C-M | Yes | `credentials_are_what_their_resources_say`, `a_device_from_the_factory_gets_a_server_to_register_with`. Without the resources for SMS. |
-| Server | OBJ-002-C-M | OBJ-002-C-M | Partly | `the_server_object_is_replaced_whole_or_not_at_all`, `the_server_changes_the_lifetime`, `a_server_that_disables_itself_is_left_alone_for_that_long`, `the_server_triggers_an_update`. Binding (`/1/x/7`) can only be written with the value that it has. |
+| Security | OBJ-001-C-M | OBJ-001-C-M | Partly | `credentials_are_what_their_resources_say`, `a_device_from_the_factory_gets_a_server_to_register_with`. Without the resources for SMS (6 to 9), and those of 1.1.1 for certificates and cipher suites (13 to 16). The link to an OSCORE object (17) can only say that there is none. The application has to purge the account of the bootstrap server when the time in 12 is over. |
+| Server | OBJ-002-C-M | OBJ-002-C-M | Partly | `the_server_object_is_replaced_whole_or_not_at_all`, `the_server_changes_the_lifetime`, `a_server_that_disables_itself_is_left_alone_for_that_long`, `the_server_triggers_an_update`. Binding (`/1/x/7`) can only be written with the value that it has. These are not there, and optional: APN Link (10), TLS-DTLS Alert Code (11), Last Bootstrapped (12), Trigger (21) and Preferred Transport (22). |
 | Access Control | OBJ-003-C-O | OBJ-003-C-O | No | Being worked on. |
 | Device | OBJ-004-C-M | OBJ-004-C-M | Partly | `the_device_object_has_what_it_is_given`. Current Time (`/3/0/13`), which is optional, can be read and not written. ExtDevInfo (`/3/0/22`) is not there. |
-| Connectivity Monitoring | OBJ-005-C-O | OBJ-005-C-O | No | Being worked on. An application can write it as an object of its own. |
+| Connectivity Monitoring | OBJ-005-C-O | OBJ-005-C-O | Yes | `a_server_sees_of_the_network_what_the_device_knows`, `leshan_reads_and_observes_the_network_of_our_client`. The application gives the values. |
 | Firmware Update | OBJ-006-C-O | OBJ-006-C-O | Yes | `a_package_is_stored_piece_by_piece_and_installed`, `leshan_pushes_a_package_of_several_hundred_kib_and_has_it_installed`, `leshan_gives_a_uri_and_our_client_says_how_it_went`. With the feature `firmware-update`. The application stores, checks and installs the package, and fetches it when it gets a URI. |
-| Location | OBJ-007-C-O | OBJ-007-C-O | No | As Connectivity Monitoring. |
-| Connectivity Statistics | OBJ-008-C-O | OBJ-008-C-O | No | As Connectivity Monitoring. |
+| Location | OBJ-007-C-O | OBJ-007-C-O | Yes | `a_server_learns_of_the_location_when_the_device_knows_it`, `leshan_learns_where_our_client_is`. The application gives the values. |
+| Connectivity Statistics | OBJ-008-C-O | OBJ-008-C-O | Yes | `a_server_starts_and_stops_the_statistics`, `leshan_starts_and_stops_the_statistics_of_our_client`. The application counts, and stops when the period is over. |
 | OSCORE | – | OBJ-009-C-O | No | No OSCORE. |
 
 ## Server
@@ -168,15 +171,16 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
 | Attributes, what they can be attached to, and their characteristics | – | ATTR-001-S-M, ATTR-002-S-M, ATTR-003-S-M | Yes | `a_query_reads_back_as_it_is_written`, `thresholds_are_only_for_resources_and_their_instances`, `leshan_keeps_attributes_and_discovers_them` |
-| `<PROPERTIES>` attributes: `dim` and `ver` | – | ATTR-004-S-M | Yes | `leshan_discovers_the_instances_of_a_resource`, `every_attribute_reads_back` |
-| `<NOTIFICATION>` attributes | – | ATTR-005-S-M | Yes | `leshan_keeps_attributes_and_discovers_them`, `we_observe_leshans_client` |
-| The operations of each interface, and who starts them | – | INTR-001-S-M | Yes | `leshans_client_registers_with_us_over_ipv4`, `leshan_takes_and_gives_an_instance_in_each_format`, `we_observe_leshans_client`, `leshans_client_is_configured_by_us_and_registers_with_us` |
+| `<PROPERTIES>` attributes: `dim` and `ver` | – | ATTR-004-S-M | Yes | `leshan_discovers_the_instances_of_a_resource`, `leshan_keeps_attributes_and_discovers_them` |
+| `<NOTIFICATION>` attributes | – | ATTR-005-S-M | Yes | `leshan_keeps_attributes_and_discovers_them`, `we_observe_leshans_client`. `gt` and `lt` can be negative too, which the grammar does not have. |
+| The operations of each interface, and who starts them | – | INTR-001-S-M | Partly | `leshans_client_registers_with_us_over_ipv4`, `leshan_takes_and_gives_an_instance_in_each_format`, `we_observe_leshans_client`, `leshans_client_is_configured_by_us_and_registers_with_us`. Without Observe-Composite and its cancel, which table 6.-1 of Core has. |
 
 ### Bootstrap
 
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
-| Server initiated bootstrap | BOOT-005-S-M | BOOT-005-S-M | Yes | `the_server_starts_with_a_client_that_did_not_ask`, `the_bootstrap_server_moves_a_device_that_lets_it_to_another_server`. Tested with our own client only. Over DTLS the device needs a session already. A server that a device is registered with has it bootstrap with an Execute of `/1/x/9`: `leshans_client_bootstraps_again_when_we_say_so`. |
+| Server initiated bootstrap in 1.0.2, which the bootstrap server starts | BOOT-005-S-M | – | Partly | `the_server_starts_with_a_client_that_did_not_ask`, `the_bootstrap_server_moves_a_device_that_lets_it_to_another_server`, `a_server_cannot_start_with_a_device_that_has_no_session`. Over DTLS only with a device that has a session with it already. Tested with our own client only. |
+| Server initiated bootstrap in 1.1.1, which is an Execute of `/1/x/9` | – | BOOT-005-S-M | Yes | `leshans_client_bootstraps_again_when_we_say_so`, `a_server_moves_the_device_to_another_with_the_bootstrap_trigger` |
 | Bootstrap security | BOOT-010-S-M | BOOT-010-S-M | Partly | `leshans_client_is_configured_by_us_over_dtls_and_registers_with_the_key_it_got`, `a_device_gets_only_the_configuration_of_its_identity`. Pre-shared keys only. The specification also wants raw public keys and certificates. |
 
 ### Registration
@@ -238,7 +242,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 | Pre-shared keys | SEC-002-S-M | SEC-002-S-M | Partly | `leshans_client_registers_with_us_over_dtls_and_ipv4`, `a_client_and_a_server_talk_with_each_cipher_suite`. Without TLS_PSK_WITH_AES_128_CBC_SHA256, which a server has to have too. |
 | Raw public keys | SEC-003-S-M | SEC-003-S-M | No | Being worked on, and not released. |
 | X.509 certificates | SEC-004-S-M | SEC-004-S-M | No | The same. |
-| NoSec | SEC-005-S-M | SEC-005-S-M | Yes | `leshans_client_registers_with_us_over_ipv4` |
+| NoSec | SEC-005-S-M | SEC-005-S-M | Partly | `leshans_client_registers_with_us_over_ipv4`, `who_may_register_is_decided_by_the_access`. It does not compare the endpoint name with what the network has authenticated. The application can. |
 | UDP channel security | SEC-006-S-M | SEC-006-S-M | Partly | `leshans_client_registers_with_us_over_dtls_and_ipv4`. DTLS 1.2 with pre-shared keys. |
 
 ### Mechanisms (1.1.1: in Core only)
@@ -277,7 +281,7 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Transport 5.1; 1.0.2, 7.1.1 | A client authenticates its server, and encrypts what it sends | Only on Tokio, with DTLS. On Embassy all is sent in the clear, also the keys that a bootstrap server gives |
 | Transport 5.7 | A client can verify that an operation is fresh, for which it should have the Echo option | It cannot. Someone on the path who holds back a Write can deliver it later, for as long as the DTLS session lasts and its window allows |
 | Transport 5.2.9 | After some DTLS alerts a client may try again, and after others it cannot recover by itself | All failures of a handshake are treated the same, as attempts that failed. The alert is not in the Server object (`/1/x/11`) either |
-| Transport 6.4.3 | A client without DTLS registers again when its IP address changes | On Embassy it does (`a_new_address_registers_again`). On Tokio it finds out when its next Update gets no answer, or when the application calls `reconnect` |
+| Transport 6.4.3; 1.0.2, 8.2.4 | A client without DTLS registers again when its IP address changes | On Embassy it does (`a_new_address_registers_again`). On Tokio it finds out when its next Update gets no answer, or when the application calls `reconnect` |
 | Transport 6.4.4 | 4.05 when a path breaks the rules for paths | 4.04 when a path is too long, or has something else than a number |
 | Core 8.2.2 and 8.2.3; 1.0.2, 7.3.2.3 and 7.3.2.4 | An Execute of an object or an object instance is answered that this is not allowed, which is 4.05 | It is refused, with 4.00. So is one of an instance of a resource that is not for Execute |
 | 1.0.2, 5.3.1 | The binding mode at Register is that of `/1/x/7` | It is what the application gives. Nothing compares the two, or the one of the Device object (`/3/0/16`) |
@@ -285,8 +289,9 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Core E.4; 1.0.2, E.4 | A server can write the Current Time (`/3/0/13`) | 4.05 |
 | Core 6.1.3.3; 1.0.2, 5.2.3.3 | A client purges the account of its bootstrap server after the time in `/0/x/12` | Our drivers tell the application the time, which has to call `purge_account` then. If it does not, the account stays |
 | Core 6.1.7.5; 1.0.2, 5.2.7.4 | A client writes what a Bootstrap-Write has | Only to an object that says it is `configurable`. Of ours those are Security and Server. For any other, such as Device, it is 4.00 |
+| Core 6.1.7.6; 1.0.2, 5.2.7.5 | A Bootstrap-Delete of everything removes all instances of all objects, but for the account of the bootstrap server and the Device object. It can also be for any one object or instance | Only what is of a `configurable` object is removed, so the instances of all others stay, such as those of a sensor. A Delete of such an object or instance by itself gets 4.00 |
 | Core 6.2.1; 1.0.2, 5.3.1 | The Server and the Device object are in each Register | They are when the application has them among its objects. Nothing checks that |
-| Core 8; Transport 5.2.5; 1.0.2, 7.3 | With several servers, each has the rights that the Access Control object gives it | That object is not there, so each server has all rights. A server that creates an instance does not become its owner, and there are no rights to clean up when an account is deleted |
+| Core 8 and 6.3.6; Transport 5.2.5; 1.0.2, 7.3 and 5.4.6 | With several servers, each has the rights that the Access Control object gives it | That object is not there, so each server has all rights. A server that creates an instance does not become its owner, and there are no rights to clean up when an account is deleted |
 
 ### Server and bootstrap server
 
@@ -302,6 +307,7 @@ The text of the specifications has more rules than appendix B. These are the MUS
 ### Not tested
 
 - What a device on Tokio does when its IP address changes. Only what it does when it gets no answer is tested: `a_client_that_gets_no_answer_makes_a_new_connection`.
+- That the new connection to a server whose key a bootstrap has changed is a new DTLS session. The test of the new connection has no network.
 - Bootstrap that a bootstrap server starts, with an implementation that is not ours. Leshan does not have it.
 - That our server can write the Access Control, Connectivity Monitoring, Location and Connectivity Statistics objects of a device.
 
@@ -315,7 +321,7 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Core 5.2.2 and 5.2.3 | What is about an object or a resource that is not supported is silently ignored, when possible | A resource that is not known is left out of a Write of an instance and of a Create. A request for one that is not there, or for such an object, gets 4.04, so that the server knows, as table 6.7 of Transport has it |
 | Core 5.1.2 | The grammar of `gt` and `lt` has no sign | We take and send negative numbers. A temperature can be below zero |
 | Core 6.2.1.1 | A client gives up on a server when all its attempts have failed | It tries again after a day, so that an outage does not lose the server for good. `last_resort` in the configuration turns that off |
-| 1.0.2, 5.2.4 | A device bootstraps when it can register with none of its servers | It does so when one of them has failed, as in 1.1, also as a device of 1.0. `/1/x/16` set to false gives the behaviour of 1.0 |
+| Core 6.1.4; 1.0.2, 5.2.4 | A device bootstraps when it can register with none of its servers | It does so when one of them has failed, also as a device of 1.0. In 1.1.1 that is what `/1/x/16` says, which is for each server and true by default (6.2.1.1). 1.0.2 has no such resource. Set to false for a server, that one is no reason to bootstrap |
 | 1.0.2, 5.2.3.4 | A bootstrap server may configure a device that did not ask | Our client takes that only when the application turns it on, as someone who can forge a message could do it too |
 | 1.0.2 and 1.1.1 | No limits to what a peer can send | There are limits to sizes and counts, so that nobody can fill the memory. What is over one is refused, with 4.13 for a body, or 5.00 for attributes at too many paths. The configuration sets them |
 

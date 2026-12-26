@@ -9,13 +9,14 @@ run() {
   "$@"
 }
 
-# The tests that CONFORMANCE.md names.
+# The tests that CONFORMANCE.md names. It also has names of fields and functions, which are to be
+# there too.
 tests_exist() {
   local name missing=0
   # shellcheck disable=SC2016 # The backticks are of the page.
-  for name in $(grep -oE '`[a-z0-9]+(_[a-z0-9]+){2,}`' CONFORMANCE.md | tr -d '`' | sort -u); do
-    if ! grep -rqE --include='*.rs' "fn $name\(" crates tests; then
-      echo "CONFORMANCE.md names a test that is not there: $name" >&2
+  for name in $(grep -oE '`[a-z0-9]+(_[a-z0-9]+)+`' CONFORMANCE.md | tr -d '`' | sort -u); do
+    if ! grep -rqE --include='*.rs' "fn $name\(|pub $name: " crates tests; then
+      echo "CONFORMANCE.md names what is not there: $name" >&2
       missing=1
     fi
   done

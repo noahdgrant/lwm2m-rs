@@ -1867,6 +1867,28 @@ fn a_bootstrap_leaves_registrations_alone_when_their_accounts_stay() {
 }
 
 #[test]
+fn a_server_whose_key_a_bootstrap_changes_gets_a_new_connection() {
+    let mut world = World::new().server(1, Accept, any).start();
+    world.log();
+    let before = world.peer(1);
+    let key = Node::new(
+        Path::Resource(0, 1, 5),
+        Value::Opaque(b"another key".into()),
+    );
+    let written = (RequestType::Put, "/0/1/5".to_string(), vec![key]);
+    world.configuration.push(written);
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    // LwM2M 1.0.2, section 5.2.5.
+    assert_eq!(world.log(), ["0 bootstrap", "0 register 1"]);
+    assert_ne!(world.peer(1), before);
+    assert!(!world.connected.contains_key(&before));
+    assert_eq!(world.endpoint.security_instance(before), None);
+}
+
+#[test]
 fn a_server_whose_account_is_gone_gets_to_nothing_any_more() {
     let mut world = World::new().server(1, Accept, any).start();
     let peer = world.peer(1);

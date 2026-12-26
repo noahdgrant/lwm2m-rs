@@ -204,7 +204,7 @@ For a microcontroller there are examples for a [DWM3001CDK](https://github.com/n
 
 ## What is supported
 
-Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https://github.com/noahdgrant/lwm2m-rs/blob/main/CONFORMANCE.md) goes through the lists of the specifications item by item, with the test that shows each, and says what is mandatory and missing. That is our own claim. A certificate only comes from OMA SpecWorks, and there is none.
+Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https://github.com/noahdgrant/lwm2m-rs/blob/main/CONFORMANCE.md) goes through the lists of the specifications item by item, with the tests that show it or a note that none does, and says what is mandatory and missing. That is our own claim. A certificate only comes from OMA SpecWorks, and there is none.
 
 | | Client | Server |
 |---|---|---|
