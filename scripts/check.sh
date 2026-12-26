@@ -9,6 +9,20 @@ run() {
   "$@"
 }
 
+# The tests that CONFORMANCE.md names.
+tests_exist() {
+  local name missing=0
+  # shellcheck disable=SC2016 # The backticks are of the page.
+  for name in $(grep -oE '`[a-z0-9]+(_[a-z0-9]+){2,}`' CONFORMANCE.md | tr -d '`' | sort -u); do
+    if ! grep -rqE --include='*.rs' "fn $name\(" crates tests; then
+      echo "CONFORMANCE.md names a test that is not there: $name" >&2
+      missing=1
+    fi
+  done
+  return "$missing"
+}
+
+run tests_exist
 run cargo fmt --all --check
 run cargo clippy --workspace --all-targets --locked -- -D warnings
 # cargo test leaves these out, and so does --all-targets.

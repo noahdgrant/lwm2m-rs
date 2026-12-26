@@ -825,6 +825,33 @@ fn a_block_fits_in_the_smallest_ipv6_packet() {
     assert!(datagram.len() <= 1280 - 40 - 8, "{}", datagram.len());
 }
 
+/// Replay protection (LwM2M Transport 1.1, section 5.1, and RFC 6347, section 4.1.2.6).
+#[test]
+fn a_datagram_that_is_recorded_and_sent_again_is_not_taken_twice() {
+    let now = Instant::now();
+    let mut server = server(DtlsConfig::default(), now);
+    let mut device = Device::new("192.0.2.1:7", "device", now);
+    let peer = connect(&mut server, &mut device, now);
+
+    device.send(b"up", now);
+    let up = device.take_sent();
+    server.send(&peer, b"down", now).unwrap();
+    let down = take_sent(&mut server);
+    device.received.clear();
+    for _ in 0..3 {
+        for datagram in &up {
+            server.receive(device.address, datagram, now);
+        }
+        for (_, datagram) in &down {
+            device.receive(datagram, now);
+        }
+    }
+    assert_eq!(server.poll_received(), Some((peer.clone(), b"up".to_vec())));
+    assert_eq!(server.poll_received(), None);
+    assert_eq!(device.received, [b"down"]);
+    assert!(works(&mut server, &mut device, &peer, now));
+}
+
 #[test]
 fn datagrams_that_are_damaged_do_no_harm() {
     let now = Instant::now();

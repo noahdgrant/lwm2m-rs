@@ -1752,6 +1752,28 @@ fn an_object_knows_which_server_asks() {
     }
 }
 
+/// LwM2M Core 1.1, section 6.3.2: a Discover has the attributes of the server that asks, and no
+/// other.
+#[test]
+fn each_server_has_attributes_of_its_own() {
+    let mut both = objects();
+    let account = lwm2m_client::objects::ServerInstance::new(2, 300);
+    both.0.accounts.insert(5, account);
+    let mut first = Peer::new(both);
+    assert_eq!(first.write_attributes("/3/0?pmin=10"), "2.04");
+    let mut config = Config::default();
+    config.server_instance = 5;
+    let mut second = Peer::with(first.objects, Register::new("dev", 300), config);
+    assert_eq!(second.write_attributes("/3/0?pmax=60"), "2.04");
+    assert_eq!(second.discover("/3/0/0"), "</3/0/0>;pmax=60");
+    let mut first = Peer {
+        client: first.client,
+        objects: second.objects,
+        message_id: first.message_id,
+    };
+    assert_eq!(first.discover("/3/0/0"), "</3/0/0>;pmin=10");
+}
+
 #[test]
 fn a_change_by_the_application_is_told_to_the_server() {
     let mut peer = Peer::new(objects());

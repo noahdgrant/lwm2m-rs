@@ -26,7 +26,7 @@ When it finds something it prints the command that does the same again, such as 
 
 Open an issue first: a pull request closes one, and its body ends with `Closes #<issue>`. Give the pull request a [Conventional Commits](https://www.conventionalcommits.org) title, `type(scope): subject`. It is squash-merged under that title.
 
-The title goes in the changelog when its type is `feat`, `fix`, `perf` or `revert`, or when it has a `!`, which marks a breaking change. So write it for those who use the crates. Add a feature to the table in the [README](README.md#what-is-supported) too.
+The title goes in the changelog when its type is `feat`, `fix`, `perf` or `revert`, or when it has a `!`, which marks a breaking change. So write it for those who use the crates. Add a feature to the table in the [README](README.md#what-is-supported) too. When a change adds or changes something that the specifications ask for, change [CONFORMANCE.md](CONFORMANCE.md) with it. `scripts/check.sh` checks that the tests it names are there.
 
 ## Make a release
 

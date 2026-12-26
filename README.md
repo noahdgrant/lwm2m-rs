@@ -204,9 +204,11 @@ For a microcontroller there are examples for a [DWM3001CDK](https://github.com/n
 
 ## What is supported
 
+Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https://github.com/noahdgrant/lwm2m-rs/blob/main/CONFORMANCE.md) goes through the lists of the specifications item by item, with the test that shows each, and says what is mandatory and missing. That is our own claim. A certificate only comes from OMA SpecWorks, and there is none.
+
 | | Client | Server |
 |---|---|---|
-| LwM2M 1.0 and 1.1 | Yes | Yes |
+| Registration as LwM2M 1.0 and as 1.1 | Yes | Yes |
 | Register, Update, Deregister | Yes | Yes |
 | Read, Write, Execute, Create, Delete, Discover, Write-Attributes | Yes | Yes |
 | Read-Composite and Write-Composite | Yes | Yes |
@@ -238,6 +240,7 @@ LwM2M 1.0 also lets a bootstrap server configure a device that did not ask. `Boo
 - Getting a firmware package from the URI that a server gives. The application does that, and the Firmware Update object says how it went.
 - Observe-Composite. Our client answers one with the values, and does not observe them.
 - DTLS with raw public keys or certificates.
+- Access Control. Each server of a device may do everything.
 - DTLS Connection ID. A client whose address changes, as behind a NAT, needs a new handshake.
 - The cipher suite TLS_PSK_WITH_AES_128_CBC_SHA256, which LwM2M 1.1 asks of a server. A client that has no other cannot connect.
 - CoAP over TCP, SMS and non-IP transports, and OSCORE.
@@ -286,6 +289,7 @@ The oldest supported Rust is 1.89.
 
 ## More
 
+- [Conformance](https://github.com/noahdgrant/lwm2m-rs/blob/main/CONFORMANCE.md): what is there of LwM2M 1.0.2 and 1.1.1
 - [Changes](https://github.com/noahdgrant/lwm2m-rs/blob/main/CHANGELOG.md)
 - [Contributing](https://github.com/noahdgrant/lwm2m-rs/blob/main/CONTRIBUTING.md)
 - [How to report a vulnerability](https://github.com/noahdgrant/lwm2m-rs/blob/main/SECURITY.md)
