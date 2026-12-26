@@ -344,8 +344,9 @@ struct Move<A> {
 /// requests to one device are sent in the order they were made, each once the device has
 /// acknowledged the one before it
 /// ([`nstart`](lwm2m_core::exchange::Params::nstart)). Those to other devices do not wait for
-/// them. A composite read also waits for the answer to the one before it, and holds up the requests
-/// to the device that were made after it.
+/// them. A composite read also waits for the answer to the one before it, and for the rest of a large
+/// notification of a [composite observation](Observe::composite), and holds up the requests to the
+/// device that were made after it.
 ///
 /// Only the address that a request was sent to can answer it. When several registrations have the
 /// same address, a request to it could reach any of them. So only the last that sent a Register or
@@ -383,7 +384,8 @@ struct Move<A> {
 ///   the name of that one does not say so. But one that had no values yet ends
 ///   with [`RequestError::Moved`] or [`RequestError::AddressTaken`], as a request does.
 /// - An observation ends with [`ObservationEnd::NotListed`] when the device listed what it is of
-///   and does not any more, with [`ObservationEnd::Refused`] when the device refuses, and with
+///   and does not any more (of [several paths](Observe::composite), when none is listed), with
+///   [`ObservationEnd::Refused`] when the device refuses, and with
 ///   [`ObservationEnd::NotRestarted`] when there is no answer. One that had no values yet is asked
 ///   for whatever the device lists, and fails with an [`Event::Observed`].
 /// - All end with [`ObservationEnd::NotRegistered`] when the registration ends in another way: the
@@ -621,9 +623,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             return Err(RequestError::TooManyRequests);
         }
         if let Some(what) = observe {
-            if let Some(same) = self.observations.same(device, what) {
-                return Err(RequestError::AlreadyObserved(same));
-            }
+            self.observations.check(device, what)?;
             if self.observations.count(device) >= self.config.max_observations
                 || self.observations.len() >= self.config.max_all_observations
             {
@@ -1102,6 +1102,11 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             && peer.transfers.has_room()
         {
             let stopped = self.stopped.get_mut(&device);
+            if let Some((_, next)) = stopped.as_ref().and_then(|stopped| stopped.front())
+                && peer.transfers.is_in_the_way(next)
+            {
+                break;
+            }
             if let Some((token, observation)) = stopped.and_then(VecDeque::pop_front) {
                 peer.transfers.resume(observation);
                 peer.transfers.cancel(&token);
@@ -1130,6 +1135,9 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             }
             // The formats that the device lists may be others since the request was made.
             pending.expected = expected;
+            if pending.observes {
+                self.observations.expect(ObservationId(id), expected);
+            }
             match peer.transfers.send(packet) {
                 Ok(message_id) => {
                     pending.stage = Stage::Sent {
@@ -1286,6 +1294,9 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         });
         self.attach(from, id);
         let left = replaced.as_ref().map(|replaced| replaced.address.clone());
+        if let Some(left) = &left {
+            self.expect_as_before(left, from);
+        }
         self.events.push_back(Event::Registered { id, replaced });
         // Of those handed over, and of the observations that start again.
         let expires = now.saturating_add(self.config.request_timeout);
@@ -1338,6 +1349,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 until: self.forget_at(now),
             };
             self.move_observations(&id, &moved.from, from, &RequestError::Moved);
+            self.expect_as_before(&moved.from, from);
             left = Some(moved.from.clone());
             self.moves.insert(id, moved);
         }
@@ -1565,9 +1577,11 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let observations: Vec<_> = ids
             .filter_map(|id| {
                 let observation = self.observations.get(id)?;
-                let path = observation.what.path();
-                let is_gone =
-                    observation.begun && lists(&last.objects, path) && !lists(objects, path);
+                let mut paths = observation.what.paths().iter();
+                let mut listed = paths.clone().filter(|path| lists(&last.objects, **path));
+                let is_gone = observation.begun
+                    && listed.next().is_some()
+                    && !paths.any(|path| lists(objects, *path));
                 // Those with no time of their own get it with the others that wait.
                 let expires = match observation.begun {
                     true => (observation.what.timeout()).map(|limit| now.saturating_add(limit)),
@@ -1651,6 +1665,17 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             }
         }
         self.schedule(from);
+    }
+
+    /// Notes that a device has another address. It may still notify of what it was observed at from
+    /// the one before, whatever it was told since.
+    fn expect_as_before(&mut self, before: &A, now: &A) {
+        let before = self.peers.get(before);
+        if before.is_some_and(|peer| peer.transfers.fetch_observes())
+            && let Some(peer) = self.peers.get_mut(now)
+        {
+            peer.transfers.expect_fetch_notifications();
+        }
     }
 
     /// Notes that the client with this registration has this address, and that it is the last that

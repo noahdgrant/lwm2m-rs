@@ -52,6 +52,9 @@ pub const TARGET: Target = Target {
         "waiting at the limit",
         "answered later",
         "observed",
+        "observed together",
+        "notified together",
+        "observations together ended",
         "notified",
         "notifications acknowledged",
         "observations ended",
@@ -395,6 +398,7 @@ fn run(case: &mut Case) {
     let (max_attribute_paths, max_values) = (config.max_attribute_paths, config.max_values);
     let max_waiting_requests = config.max_waiting_requests;
     config.max_observations = rng.below(5);
+    config.max_composite_observations_size = rng.pick(&[0, 2048, 16 * 1024]);
     config.max_stored_notifications = rng.below(4);
     config.awake_time = Duration::from_secs(rng.pick(&[0, 5, 93]));
     config.fresh_within = rng
@@ -1014,6 +1018,9 @@ impl Sim {
                 Event::Observed(_) => "observed",
                 Event::Notified { .. } => "notifications acknowledged",
                 Event::ObservationEnded(_) => "observations ended",
+                Event::CompositeObserved { .. } => "observed together",
+                Event::CompositeNotified { .. } => "notified together",
+                Event::CompositeObservationEnded { .. } => "observations together ended",
                 Event::Sent => "values taken",
                 Event::SendFailed(_) => "values not taken",
                 _ => "other events",

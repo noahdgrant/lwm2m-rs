@@ -152,7 +152,9 @@ impl Request {
     /// When one that was sent is given up, after its time-out or by
     /// [`Server::cancel`](crate::Server::cancel), the device may still answer it while it is asked
     /// for the blocks of the next. If it sends no ETag option, a string or an opaque value of the
-    /// next can then be put together from both answers, with no error.
+    /// next can then be put together from both answers, with no error. Not so once the device was
+    /// observed at [several paths](crate::Observe::composite): then what is large ends with an error
+    /// when it cannot be told from another.
     ///
     /// Not every device takes it: it is not in LwM2M 1.0, and a device of 1.1 need not have it.
     /// One that does not refuses it, which is [`RequestError::Refused`].
@@ -533,9 +535,12 @@ pub enum RequestError {
     /// The provider of a bootstrap still asked the device something after
     /// [`Config::max_rounds`](crate::bootstrap::Config::max_rounds). It was not sent.
     TooManyRounds,
-    /// The device is observed at the same path and in the same format. That may be done only once
-    /// at a time (RFC 7641, section 3.1).
+    /// The device is observed at the same path or paths, and in the same format. That may be done
+    /// only once at a time (RFC 7641, section 3.1).
     AlreadyObserved(ObservationId),
+    /// The device has this composite observation, and may have only one at a time: see
+    /// [`Observe::composite`](crate::Observe::composite). Nothing was sent.
+    CompositeObserved(ObservationId),
     /// The operation is not for what this path is of, or the path has an ID of 65535, which
     /// nothing has.
     Path(Path),
@@ -617,6 +622,9 @@ impl fmt::Display for RequestError {
             Self::TooManyObservations => f.write_str("too many observations are being made"),
             Self::TooManyRounds => f.write_str("the device is asked too many times in a bootstrap"),
             Self::AlreadyObserved(_) => f.write_str("the same is observed already"),
+            Self::CompositeObserved(_) => {
+                f.write_str("the device has another composite observation already")
+            }
             Self::Path(path) => write!(f, "the operation cannot be done on {path}"),
             Self::Empty => f.write_str("there is nothing to read or write"),
             Self::Encode(error) => error.fmt(f),

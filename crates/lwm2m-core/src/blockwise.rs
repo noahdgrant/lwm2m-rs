@@ -15,9 +15,11 @@
 //! rest of a large one for the peer to fetch.
 //!
 //! A peer keeps one large response for each URI (RFC 7959, section 2.4), and the answers to two
-//! FETCH requests to one URI are of different things. So there is one such request at a time. A
-//! FETCH that observes has no such care: its large notifications can be mixed with the response to
-//! another, unless the blocks have an ETag option.
+//! FETCH requests to one URI are of different things. So there is one such request at a time, and
+//! the rest of a large notification of a FETCH is asked for once there is none. But the peer
+//! notifies when it wants, and that may take the place of what is being fetched. So once a FETCH has
+//! observed, a large answer to any is only put together from blocks with the same ETag option, and
+//! without one it is [`Failure::Untagged`].
 
 #[cfg(feature = "pieces")]
 mod pieces;
@@ -229,6 +231,10 @@ pub enum Failure {
     /// The answer does not fit the block it is for. The peer broke the protocol, or the network
     /// repeated an old message so late that it is no longer remembered.
     Invalid,
+    /// The response to a FETCH comes in blocks with no ETag option, and the peer observes with a
+    /// FETCH, or did. It may have put a notification in the place of the response, or the other way
+    /// round, and nothing would tell. So the rest was not asked for.
+    Untagged,
 }
 
 /// The value of a Block1 or Block2 option (RFC 7959, section 2.2).
@@ -411,6 +417,10 @@ fn differs(one: &Packet, other: &Packet, option: CoapOption) -> bool {
     }
 }
 
+fn is_fetch(request: &Packet) -> bool {
+    request.header.code == MessageClass::Request(RequestType::Fetch)
+}
+
 /// Whether the code is 2.xx.
 fn succeeded(response: &Packet) -> bool {
     u8::from(response.header.code) >> 5 == 2
@@ -589,9 +599,10 @@ impl Outgoing {
         Some(message)
     }
 
-    fn receive(&mut self, response: Packet, params: &Params) -> Next {
+    /// `tagged` is whether blocks count only with an ETag option.
+    fn receive(&mut self, response: Packet, params: &Params, tagged: bool) -> Next {
         if self.response.is_some() {
-            return self.receive_block(response, params);
+            return self.receive_block(response, params, tagged);
         }
         let hint = Block::read(&response, CoapOption::Block1);
         let smaller = hint.ok().flatten().map(|block| block.size);
@@ -614,11 +625,11 @@ impl Outgoing {
                 return Next::Block;
             }
         }
-        self.receive_block(response, params)
+        self.receive_block(response, params, tagged)
     }
 
     /// Takes the response, or a block of it.
-    fn receive_block(&mut self, mut response: Packet, params: &Params) -> Next {
+    fn receive_block(&mut self, mut response: Packet, params: &Params, tagged: bool) -> Next {
         let block = match Block::read(&response, CoapOption::Block2) {
             Ok(block) => block,
             Err(_) => return Next::Fail(Failure::Invalid),
@@ -649,6 +660,7 @@ impl Outgoing {
             } else if code != first.header.code
                 || differs(first, &response, CoapOption::ETag)
                 || differs(first, &response, CoapOption::ContentFormat)
+                || tagged && !same_tag
                 // What had more blocks is now one.
                 || only_block && !same_tag
                 // The same error again, from its start: an answer to the request for a later block.
@@ -679,6 +691,10 @@ impl Outgoing {
             || block.more && announced > params.max_response_body
         {
             return Next::Fail(Failure::TooLarge);
+        }
+        let tag = response.get_first_option(CoapOption::ETag);
+        if tagged && block.more && tag.is_none_or(Vec::is_empty) {
+            return Next::Fail(Failure::Untagged);
         }
         let whole_response = match self.response.take() {
             Some(mut first) => {
@@ -726,7 +742,7 @@ struct Kept {
     /// Of the request that it answers.
     token: Vec<u8>,
     response: Packet,
-    /// When the peer last asked for a block of it.
+    /// When the peer last asked for a block of it, or was sent the first.
     asked_at: Option<Duration>,
     /// `None` until the time is known.
     expires: Option<Duration>,
@@ -793,6 +809,9 @@ pub struct Transfers {
     next_tag: u32,
     /// Tells the token of the next notification fetched in blocks from that of the observation.
     next_fetch: u32,
+    /// Whether the peer may notify of what a FETCH observes. It stays so, as the peer may not learn
+    /// that this is over.
+    fetch_observes: bool,
     events: VecDeque<Event>,
     /// What there is to note when a request is answered with an error.
     watch: Option<fn(&Packet) -> u8>,
@@ -819,6 +838,7 @@ impl Transfers {
             hidden: VecDeque::new(),
             next_tag: seed,
             next_fetch: 0,
+            fetch_observes: false,
             events: VecDeque::new(),
             watch: None,
             refused: 0,
@@ -873,12 +893,7 @@ impl Transfers {
             }
             self.tag(&mut outgoing.request);
         }
-        let is_fetch = |code| code == MessageClass::Request(RequestType::Fetch);
-        if is_fetch(outgoing.request.header.code)
-            && self.requests.iter().any(|other| {
-                is_fetch(other.request.header.code) && other.resource == outgoing.resource
-            })
-        {
+        if is_fetch(&outgoing.request) && self.is_fetching(&outgoing.resource) {
             return Err(SendError::InProgress);
         }
         let message = outgoing
@@ -1012,7 +1027,8 @@ impl Transfers {
         self.kept.iter().any(|kept| kept.key == observer.key)
     }
 
-    /// When the peer last asked for a block of what [is kept](Self::is_kept) for this observer.
+    /// When the peer last asked for a block of what [is kept](Self::is_kept) for this observer, or
+    /// was sent the first.
     #[doc(hidden)]
     pub fn fetched_at(&self, observer: &Observer) -> Option<Duration> {
         let kept = self.kept.iter().find(|kept| kept.key == observer.key)?;
@@ -1119,6 +1135,27 @@ impl Transfers {
             }
             other
         });
+    }
+
+    /// Whether the observation has to wait before it can be [`resume`](Self::resume)d and
+    /// [`cancel`](Self::cancel)led: a FETCH to the same URI is under way, and the answer to the
+    /// cancellation could take the place of its response.
+    #[doc(hidden)]
+    pub fn is_in_the_way(&self, observation: &Observation) -> bool {
+        is_fetch(&observation.request) && self.is_fetching(&resource(&observation.request))
+    }
+
+    /// Whether a FETCH has observed this peer. Then the peer may still notify of that, also from
+    /// another address: see [`expect_fetch_notifications`](Self::expect_fetch_notifications).
+    #[doc(hidden)]
+    pub fn fetch_observes(&self) -> bool {
+        self.fetch_observes
+    }
+
+    /// Takes that the peer may notify of what a FETCH observes, as it did at its address before.
+    #[doc(hidden)]
+    pub fn expect_fetch_notifications(&mut self) {
+        self.fetch_observes = true;
     }
 
     /// Whether a request given to [`send`](Self::send) now goes out at once. Otherwise it waits for
@@ -1268,6 +1305,8 @@ impl Transfers {
         self.send_due();
         let expires = now.saturating_add(self.params.idle_timeout);
         for kept in &mut self.kept {
+            // It is on its way until the peer asks for more.
+            kept.asked_at.get_or_insert(now);
             kept.expires.get_or_insert(expires);
         }
         for upload in &mut self.uploads {
@@ -1328,6 +1367,7 @@ impl Transfers {
     }
 
     fn observe(&mut self, observation: Observation) {
+        self.fetch_observes |= is_fetch(&observation.request);
         self.exchanges.expect(observation.token());
         self.observations.push(observation);
     }
@@ -1369,6 +1409,25 @@ impl Transfers {
         self.next_tag = self.next_tag.wrapping_add(1);
     }
 
+    /// Whether a FETCH to the resource is under way, also one that ends an observation, or the rest
+    /// of a notification of one.
+    fn is_fetching(&self, to: &Options) -> bool {
+        let is_fetch_to = |request: &Packet, of: &Options| is_fetch(request) && of == to;
+        let mut requests = self.requests.iter();
+        let mut cancels = self.cancels.iter().map(|cancel| &cancel.request);
+        requests.any(|other| is_fetch_to(&other.request, &other.resource))
+            || cancels.any(|request| is_fetch_to(request, &resource(request)))
+    }
+
+    /// Whether it is the rest of a notification that waits for another FETCH to the same URI.
+    fn has_to_wait(&self, request: &Outgoing) -> bool {
+        let is_before =
+            |other: &Outgoing| !other.notification && other.resource == request.resource;
+        request.notification
+            && is_fetch(&request.request)
+            && (self.requests.iter()).any(|other| is_fetch(&other.request) && is_before(other))
+    }
+
     /// Whether another large request to the resource is under way. The Request-Tag option keeps
     /// them apart only at a peer that heeds it.
     fn is_uploading(&self, resource: &Options) -> bool {
@@ -1389,7 +1448,8 @@ impl Transfers {
 
     /// Sends the next block of each transfer that waits to go on, while there is room.
     fn send_due(&mut self) {
-        while let Some(index) = self.requests.iter().position(|request| request.due) {
+        let is_next = |this: &Self, request: &Outgoing| request.due && !this.has_to_wait(request);
+        while let Some(index) = (self.requests.iter()).position(|request| is_next(self, request)) {
             self.skip_ids();
             let mut request = self.requests.remove(index);
             let sent = match request.message(self.params.negotiate_early) {
@@ -1600,7 +1660,8 @@ impl Transfers {
         let first_code = first.map(|first| first.header.code);
         let was_fetched = first_code.is_some();
         let sequence = observe::sequence(&response).filter(|_| succeeded(&response));
-        match request.receive(response, &self.params) {
+        let tagged = self.fetch_observes && is_fetch(&request.request);
+        match request.receive(response, &self.params, tagged) {
             Next::Block => {
                 if !was_uploading && request.uploads() {
                     // One sent whole that now has to go in blocks may be in the way of another.

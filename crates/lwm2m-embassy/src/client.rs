@@ -43,7 +43,9 @@ pub(crate) const DATAGRAMS: usize = 4;
 /// of the server. A Write of more than 4 KiB, or of more than 32 values, is refused with 4.13
 /// (Request Entity Too Large). A request of the client fails if its answer is larger than 1 KiB: a
 /// server has no more to say than why it refuses. The server can have 8 observations, and 4
-/// notifications are stored for when it can be reached again.
+/// notifications are stored for when it can be reached again. Those of several paths in one request
+/// may take 2 KiB together, with some 50 bytes for each value and its text besides: see
+/// [`Config::max_composite_observations_size`].
 ///
 /// Each observation keeps a copy of the values that it reports. An object should therefore limit
 /// the length of the text and the bytes that a server can write to it, as `max_request_body` alone
@@ -60,6 +62,7 @@ pub fn default_client_config() -> Config {
     config.max_attribute_paths = 16;
     config.max_values = 32;
     config.max_observations = 8;
+    config.max_composite_observations_size = 2 * 1024;
     config.max_stored_notifications = 4;
     config
 }

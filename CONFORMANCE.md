@@ -14,13 +14,13 @@ The specifications list what an implementation has to have in their appendix B, 
 | | Mandatory: yes | partly | no | Optional: yes | partly | no |
 |---|---|---|---|---|---|---|
 | Client, LwM2M 1.0.2 | 28 | 2 | 0 | 26 | 2 | 10 |
-| Client, Core 1.1.1 | 34 | 3 | 0 | 32 | 1 | 10 |
+| Client, Core 1.1.1 | 35 | 2 | 0 | 34 | 1 | 8 |
 | Client, Transport 1.1.1 | 3 | 2 | 0 | 8 | 2 | 6 |
 | Server, LwM2M 1.0.2 | 33 | 5 | 2 | 5 | 0 | 1 |
-| Server, Core 1.1.1 | 44 | 2 | 0 | 9 | 0 | 4 |
+| Server, Core 1.1.1 | 45 | 1 | 0 | 11 | 0 | 2 |
 | Server, Transport 1.1.1 | 0 | 3 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 143 | 17 | 4 | 80 | 5 | 31 |
+| All | 145 | 15 | 4 | 84 | 5 | 27 |
 
 An item that is in the lists of Core and of Transport counts in both. The headings below say where that is so, and an item without a word about it is in Core's. `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
@@ -42,7 +42,7 @@ An item that is in the lists of Core and of Transport counts in both. The headin
 | Attributes, what they can be attached to, and their characteristics | – | ATTR-001-C-M, ATTR-002-C-M, ATTR-003-C-M | Yes | `attributes_are_kept_where_they_are_written_and_discovered`, `the_nearest_level_sets_an_attribute_and_the_server_object_the_rest`, `each_server_has_attributes_of_its_own` |
 | `<PROPERTIES>` attributes: `dim` and `ver` | – | ATTR-004-C-M | Yes | `a_discover_lists_what_there_is`, `a_register_has_the_lifetime_and_the_versions_of_the_objects` |
 | `<NOTIFICATION>` attributes | – | ATTR-005-C-M | Yes | `thresholds_and_steps_decide_what_is_a_change`, `pmax_notifies_without_a_change`, `the_evaluation_periods_say_when_to_look`. `gt` and `lt` can be negative too, which the grammar does not have. |
-| The operations of each interface, and who starts them | – | INTR-001-C-M | Partly | `our_client_registers_with_leshan_over_ipv4`, `our_client_takes_and_gives_an_instance_in_each_format`, `leshan_observes_our_client_in_each_format`, `our_client_is_configured_by_leshan_and_registers_with_leshan`. Without Observe-Composite and its cancel, which table 6.-1 of Core has. |
+| The operations of each interface, and who starts them | – | INTR-001-C-M | Yes | `our_client_registers_with_leshan_over_ipv4`, `our_client_takes_and_gives_an_instance_in_each_format`, `leshan_observes_our_client_in_each_format`, `leshan_observes_several_paths_in_one_request`, `our_client_is_configured_by_leshan_and_registers_with_leshan` |
 
 ### Bootstrap
 
@@ -113,7 +113,7 @@ An item that is in the lists of Core and of Transport counts in both. The headin
 | Observe | IR-001-C-M | IR-001-C-M | Yes | `every_kind_of_path_is_observed`, `leshan_observes_our_client_in_each_format` |
 | Notify | IR-002-C-M | IR-002-C-M | Yes | `a_change_is_notified_with_the_token_and_the_next_number`, `what_is_due_while_the_server_does_not_acknowledge_is_stored`, `leshan_sets_the_attributes_of_what_it_observes` |
 | Cancel Observation | IR-003-C-M | IR-003-C-M | Yes | `a_get_with_the_token_cancels`, `a_reset_ends_an_observation`, `leshan_forgets_an_observation_and_rejects_the_next_notification` |
-| Observe-Composite, and its cancel | – | IR-004-C-O, IR-005-C-O | No | `a_request_to_observe_several_paths_is_only_a_read`. It is answered as a Read-Composite, without the Observe option, which tells the server that nothing is observed. |
+| Observe-Composite, and its cancel | – | IR-004-C-O, IR-005-C-O | Yes | `leshan_observes_several_paths_in_one_request`, `leshan_gets_what_was_stored_of_several_paths_and_in_blocks`, `each_path_of_a_composite_has_attributes_of_its_own`, `a_composite_observation_leaves_out_what_the_server_may_not_read_until_that_is_all`. One that takes more memory than `max_composite_observations_size` is answered as a Read-Composite, without the Observe option, which tells the server that nothing is observed. |
 
 ### Data formats, types and identifiers
 
@@ -176,7 +176,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 | Attributes, what they can be attached to, and their characteristics | – | ATTR-001-S-M, ATTR-002-S-M, ATTR-003-S-M | Yes | `a_query_reads_back_as_it_is_written`, `thresholds_are_only_for_resources_and_their_instances`, `leshan_keeps_attributes_and_discovers_them` |
 | `<PROPERTIES>` attributes: `dim` and `ver` | – | ATTR-004-S-M | Yes | `leshan_discovers_the_instances_of_a_resource`, `leshan_keeps_attributes_and_discovers_them` |
 | `<NOTIFICATION>` attributes | – | ATTR-005-S-M | Yes | `leshan_keeps_attributes_and_discovers_them`, `we_observe_leshans_client`. `gt` and `lt` can be negative too, which the grammar does not have. |
-| The operations of each interface, and who starts them | – | INTR-001-S-M | Partly | `leshans_client_registers_with_us_over_ipv4`, `leshan_takes_and_gives_an_instance_in_each_format`, `we_observe_leshans_client`, `leshans_client_is_configured_by_us_and_registers_with_us`. Without Observe-Composite and its cancel, which table 6.-1 of Core has. |
+| The operations of each interface, and who starts them | – | INTR-001-S-M | Yes | `leshans_client_registers_with_us_over_ipv4`, `leshan_takes_and_gives_an_instance_in_each_format`, `we_observe_leshans_client`, `we_observe_several_values_of_leshans_client_at_once`, `leshans_client_is_configured_by_us_and_registers_with_us` |
 
 ### Bootstrap
 
@@ -223,7 +223,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 | Observe | IR-001-S-M | IR-001-S-M | Yes | `a_device_is_observed_until_the_application_stops`, `we_observe_leshans_client`, and when a client registers again `an_observation_goes_on_with_the_next_registration_and_takes_nothing_of_the_last`, `an_observation_goes_on_when_leshans_client_starts_again`. When a registration has expired, its observations have ended, as Core 6.2 has it, and the application has to observe the device again when it is back. |
 | Notify | IR-002-S-M | IR-002-S-M | Yes | `values_have_the_times_the_device_gives`, `notifications_come_once_and_in_order`, `we_observe_leshans_client` |
 | Cancel Observation | IR-003-S-M | IR-003-S-M | Yes | `a_device_is_observed_until_the_application_stops`, `an_observation_is_cancelled_with_its_token`, `we_observe_leshans_client` |
-| Observe-Composite, and its cancel | – | IR-004-S-O, IR-005-S-O | No |  |
+| Observe-Composite, and its cancel | – | IR-004-S-O, IR-005-S-O | Yes | `we_observe_several_values_of_leshans_client_at_once`, `our_server_observes_several_objects_of_our_client_at_once`, `values_are_never_put_together_from_two`. One at a time for each device. Values that come in blocks need a device that sends an ETag option, or there is an error in their place. |
 
 ### Data formats, types and identifiers
 
@@ -332,4 +332,4 @@ The text of the specifications has more rules than appendix B. These are the MUS
 
 ## What is not planned
 
-SMS, smartcards, LoRaWAN and the non-IP transport of 3GPP. All are optional, and conformance does not need them. CoAP over TCP, OSCORE, Observe-Composite and certificate enrollment (EST) are optional and not there either.
+SMS, smartcards, LoRaWAN and the non-IP transport of 3GPP. All are optional, and conformance does not need them. CoAP over TCP, OSCORE and certificate enrollment (EST) are optional and not there either.

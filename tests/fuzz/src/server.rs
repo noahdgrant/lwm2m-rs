@@ -1,6 +1,9 @@
 //! A server, and devices at several addresses that send it anything.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use lwm2m_core::{
     blockwise::{self, ECHO, Params, Transfers},
@@ -57,6 +60,7 @@ pub const TARGET: Target = Target {
         "sent to one asleep",
         "observed",
         "not observed",
+        "observed together",
         "notified",
         "unreadable notifications",
         "observations ended",
@@ -101,6 +105,8 @@ struct Sim {
     open: BTreeMap<RequestId, String>,
     /// The observations that have not ended, and whether they have begun.
     observed: BTreeMap<ObservationId, bool>,
+    /// Those of several paths that were asked for.
+    together: BTreeSet<ObservationId>,
     /// The endpoint of each.
     observed_of: BTreeMap<ObservationId, String>,
     started: usize,
@@ -140,6 +146,7 @@ fn run(case: &mut Case) {
         tokens: 0,
         open: BTreeMap::new(),
         observed: BTreeMap::new(),
+        together: BTreeSet::new(),
         observed_of: BTreeMap::new(),
         started,
     };
@@ -365,7 +372,7 @@ impl Sim {
         let device = rng.pick(&registrations);
         let path = rng.path();
         let instance = Path::Instance(rng.id(), rng.id());
-        let mut request = match rng.below(14) {
+        let mut request = match rng.below(16) {
             0..4 => Request::read(path),
             4 | 5 => Request::discover(path),
             6 => Request::write(path, rng.nodes(path, 4)),
@@ -380,6 +387,7 @@ impl Sim {
                 let object = rng.id();
                 Request::create_unnumbered(object, rng.nodes(Path::Instance(object, 0), 4))
             }
+            13 | 14 => Request::read_composite(several(rng)),
             _ => Request::delete(instance),
         };
         if rng.percent(30) {
@@ -416,7 +424,11 @@ impl Sim {
             return;
         }
         let device = rng.pick(&registrations);
-        let mut what = Observe::new(rng.path());
+        let is_composite = rng.percent(30);
+        let mut what = match is_composite {
+            true => Observe::composite(several(rng)),
+            false => Observe::new(rng.path()),
+        };
         if rng.percent(30) {
             what = what.with_format(rng.pick(&FORMATS));
         }
@@ -428,10 +440,13 @@ impl Sim {
                 case.note(|| format!("{id:?} of {device}: {what:?}"));
                 let known = self.observed.insert(id, false);
                 assert!(known.is_none(), "{id:?} is there twice");
+                if is_composite {
+                    self.together.insert(id);
+                }
                 let registration = self.server.by_id(&device).expect("it is registered");
                 self.observed_of.insert(id, endpoint_of(registration));
             }
-            Err(RequestError::AlreadyObserved(id)) => {
+            Err(RequestError::AlreadyObserved(id) | RequestError::CompositeObserved(id)) => {
                 assert!(self.observed.contains_key(&id), "{id:?} has ended");
             }
             Err(_) => {}
@@ -661,6 +676,9 @@ impl Sim {
                 assert!(!*begun, "{id:?} begins twice");
                 if result.is_ok() {
                     *begun = true;
+                    if self.together.contains(&id) {
+                        case.count("observed together");
+                    }
                     "observed"
                 } else {
                     self.observed.remove(&id);
@@ -826,6 +844,11 @@ fn segments(request: &Packet) -> Vec<Vec<u8>> {
     segments.into_iter().flatten().cloned().collect()
 }
 
+/// The paths of a composite operation.
+fn several(rng: &mut Rng) -> Vec<Path> {
+    (0..rng.below(4)).map(|_| rng.path()).collect()
+}
+
 /// What a device may answer.
 fn respond(rng: &mut Rng, request: &Packet) -> Packet {
     let mut response = Packet::new();
@@ -841,7 +864,7 @@ fn respond(rng: &mut Rng, request: &Packet) -> Packet {
             .fold(0, |all, byte| all << 8 | u16::from(*byte))
     });
     response.header.code = MessageClass::Response(match request.header.code {
-        MessageClass::Request(RequestType::Get) => ResponseType::Content,
+        MessageClass::Request(RequestType::Get | RequestType::Fetch) => ResponseType::Content,
         MessageClass::Request(RequestType::Delete) => ResponseType::Deleted,
         MessageClass::Request(RequestType::Post) if matches!(path, Path::Object(_)) => {
             if rng.percent(80) {
@@ -853,7 +876,8 @@ fn respond(rng: &mut Rng, request: &Packet) -> Packet {
         }
         _ => ResponseType::Changed,
     });
-    if request.header.code == MessageClass::Request(RequestType::Get) {
+    let is_composite = request.header.code == MessageClass::Request(RequestType::Fetch);
+    if is_composite || request.header.code == MessageClass::Request(RequestType::Get) {
         if accept == Some(40) {
             set(&mut response, CoapOption::ContentFormat, 40);
             response.payload = discover::encode(&discovered(rng, path)).into_bytes();

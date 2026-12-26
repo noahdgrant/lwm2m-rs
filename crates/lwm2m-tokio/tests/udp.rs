@@ -23,7 +23,7 @@ use lwm2m_core::{
     registration::{Register, Update},
     status::StatusCode,
 };
-use lwm2m_server::{Config, Event, NamesByAddress, RequestError};
+use lwm2m_server::{Config, Event, NamesByAddress, Observe, RequestError};
 use lwm2m_tokio::{
     Client, ClientDriver, ClientError, ClientEvent, Closed, Connector, Notification, Server,
     ServerError, UdpConnector, UdpPeer, UdpServer, default_client_config,
@@ -635,6 +635,43 @@ async fn our_client_sends_our_server_values() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn our_server_observes_several_objects_of_our_client_at_once() {
+    let (server, _server_events, address) = serve("127.0.0.1:0").await;
+    let (client, mut events) = start(address, "device").await;
+    registered(&mut events).await;
+    let manufacturer = Path::Resource(3, 0, 0);
+    let lifetime = Path::Resource(1, 0, 1);
+    let both = |name: &str| {
+        [
+            Node::new(lifetime, 300.into()),
+            Node::new(manufacturer, name.into()),
+        ]
+    };
+    let what = Observe::composite([manufacturer, lifetime]);
+    let (first, mut notifications) = server.observe("device", what).await.unwrap();
+    assert_eq!(first, both("Example"));
+    // The second takes several blocks. A composite read waits for them, and they for it.
+    for name in ["short", &"long".repeat(1000), "short again"] {
+        let new = Some(name.to_owned());
+        (client.with_objects(move |(_, device, _)| device.manufacturer = new))
+            .await
+            .unwrap();
+        client.values_changed(manufacturer).await.unwrap();
+        match notifications.next().await {
+            Some(Notification::Values(nodes)) => assert_eq!(nodes, both(name)),
+            other => panic!("{other:?}"),
+        }
+        let read = server.read_composite("device", [manufacturer, lifetime]);
+        assert_eq!(read.await.unwrap(), both(name));
+    }
+    drop(notifications);
+    wait_for(&mut events, |event| {
+        matches!(event, Said::CompositeObservationEnded { .. })
+    })
+    .await;
 }
 
 #[tokio::test]

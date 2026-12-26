@@ -122,6 +122,15 @@ pub struct Config {
     /// server was told last. One observation more is answered as a Read, which tells the server that
     /// there is none. The default is 32.
     pub max_observations: usize,
+    /// How many bytes the observations of several paths in one request (Observe-Composite) may take
+    /// together: for the paths, for the values that the server was told last, and for the
+    /// notifications that they [store](Self::max_stored_notifications). One that does not fit is
+    /// answered as a Read. One whose values grow past it ends, which the server is told with 5.00.
+    /// Of what is stored the oldest goes first. With 0 there are no such observations.
+    ///
+    /// Reading the values and sending them takes several times that for a moment. The default is
+    /// 16 KiB. Observations of a single path do not count.
+    pub max_composite_observations_size: usize,
     /// How many notifications are stored for when the server can be reached again, of all
     /// observations together. Past it the oldest is dropped, but never the last of an observation,
     /// which is not counted. Each is a copy of all the values it has. With 0 none are. The default
@@ -199,6 +208,7 @@ impl Default for Config {
             max_waiting_requests: 4,
             max_values: 10_000,
             max_observations: 32,
+            max_composite_observations_size: 16 * 1024,
             max_stored_notifications: 16,
             confirm_every: Duration::ZERO,
             fresh_within: None,
@@ -319,6 +329,28 @@ pub enum Event {
         /// server did not fetch it.
         at: Duration,
     },
+    /// As [`Observed`](Self::Observed), of several paths in one observation (Observe-Composite).
+    #[non_exhaustive]
+    CompositeObserved {
+        /// What it observes, in order and each once.
+        paths: Vec<Path>,
+    },
+    /// As [`Notified`](Self::Notified), of an Observe-Composite.
+    #[non_exhaustive]
+    CompositeNotified {
+        /// What it observes.
+        paths: Vec<Path>,
+        /// When the values that it has now were read, as in [`Notified`](Self::Notified).
+        at: Duration,
+    },
+    /// As [`ObservationEnded`](Self::ObservationEnded), of an Observe-Composite. It goes on when
+    /// only some of what it observes is gone, and ends when the values get too large
+    /// ([`Config::max_composite_observations_size`]).
+    #[non_exhaustive]
+    CompositeObservationEnded {
+        /// What it observed.
+        paths: Vec<Path>,
+    },
     /// The server took the values of [`Client::send_values`].
     Sent,
     /// The server is not known to have taken the values of [`Client::send_values`]. It has not
@@ -344,6 +376,9 @@ impl Event {
             | Self::Observed(_)
             | Self::ObservationEnded(_)
             | Self::Notified { .. }
+            | Self::CompositeObserved { .. }
+            | Self::CompositeNotified { .. }
+            | Self::CompositeObservationEnded { .. }
             | Self::NotAnswered(_) => true,
             Self::Registered
             | Self::Updated
@@ -716,11 +751,15 @@ const MAX_TOUCHED: usize = 16;
 ///
 /// # Observations
 ///
-/// The server can observe an object, an instance, a resource or a resource instance, and is then
-/// notified when it changes, as far as the attributes that it wrote ask for that (LwM2M Core 1.1,
-/// section 5.1.2). The client looks at the values when the application says that they may have
+/// The server can observe an object, an instance, a resource or a resource instance, or several of
+/// them in one observation (LwM2M Core 1.1, section 6.4.4), and is then notified when it changes, as
+/// far as the attributes that it wrote ask for that (section 5.1.2). The client looks at the values when the application says that they may have
 /// changed, with [`values_changed`](Self::values_changed), when the server has done something to
 /// them, and when an attribute says that it is time. It reads them from the objects each time.
+///
+/// A change of one of several paths has the client send the values of all. Those that the server may
+/// not read are left out, and those that are gone. So is one that an object cannot say now: the
+/// client asks again half a minute later.
 ///
 /// Notifications go one at a time ([`nstart`](lwm2m_core::exchange::Params::nstart)), so that a slow
 /// network is not flooded: one that has to wait has the values of when it is sent, and those in
@@ -875,6 +914,7 @@ impl<R: Random> Client<R> {
         let patience = exchange.max_transmit_wait();
         let observations = Observations::new(Limits {
             observations: config.max_observations,
+            composite: config.max_composite_observations_size,
             stored: config.max_stored_notifications,
             confirm_every: config.confirm_every,
             outstanding: exchange.nstart.max(1),
@@ -1812,8 +1852,9 @@ impl<R: Random> Client<R> {
             }
             blockwise::Event::Rejected(id) => {
                 let ended = self.observations.rejected(id);
-                self.events.extend(ended.map(Event::ObservationEnded));
-                ended.is_some()
+                let is_one = ended.is_some();
+                self.events.extend(ended);
+                is_one
             }
             blockwise::Event::TimedOut(id) => {
                 let ended = self.observations.timed_out(id);
@@ -1844,7 +1885,7 @@ impl<R: Random> Client<R> {
                 if observe::action(&request) == Some(Action::Deregister) {
                     let token = request.get_token();
                     let ended = self.observations.cancel(token);
-                    self.events.extend(ended.map(Event::ObservationEnded));
+                    self.events.extend(ended);
                     // Those that still wait for their first answer get it as a Read does.
                     for Waiting { request, .. } in &mut self.waiting {
                         if request.get_token() == token {
@@ -2003,7 +2044,7 @@ impl<R: Random> Client<R> {
         let dispatcher = context.dispatcher;
         let observer = context.transfers.observer(request);
         let (accepted, ended) = observations.accept(&observer, &reading, dispatcher, &mut response);
-        self.events.extend(ended.map(Event::ObservationEnded));
+        self.events.extend(ended);
         if let Ok(id) = self.respond(request, response)
             && accepted
         {
@@ -2013,9 +2054,9 @@ impl<R: Random> Client<R> {
                 id.map(|id| (id, confirmable)),
                 self.transfers.is_kept(&observer),
             );
-            let path = reading.path;
+            let observed = reading.scope.observed();
             (self.observations).add(observer, reading, id, sent, told, &self.dispatcher);
-            self.events.push_back(Event::Observed(path));
+            self.events.push_back(observed);
         }
     }
 

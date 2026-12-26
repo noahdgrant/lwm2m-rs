@@ -3,37 +3,94 @@ use alloc::{
     string::String,
     vec::Vec,
 };
-use core::{fmt, time::Duration};
+use core::{fmt, slice, time::Duration};
 
 use lwm2m_core::{data::DataFormat, path::Path, status::StatusCode};
 
 use crate::{RegistrationId, Request, RequestError, RequestId, request::Expected};
 
 /// What to observe: an object, an instance, a resource or a resource instance (LwM2M Core 1.1,
-/// section 6.4.1).
+/// section 6.4.1), or [several](Self::composite) of them at once.
 ///
 /// When a device notifies is for its attributes to say: see
 /// [`Request::write_attributes`](crate::Request::write_attributes).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Observe {
-    path: Path,
+    target: Target,
     format: Option<DataFormat>,
     timeout: Option<Duration>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Target {
+    One(Path),
+    /// In order, and each once.
+    Composite(Vec<Path>),
+}
+
+impl Target {
+    fn paths(&self) -> &[Path] {
+        match self {
+            Self::One(path) => slice::from_ref(path),
+            Self::Composite(paths) => paths,
+        }
+    }
 }
 
 impl Observe {
     /// Observes what is at a path.
     pub fn new(path: Path) -> Self {
+        Self::of(Target::One(path))
+    }
+
+    /// Observes what is at each of these paths, which may be in different objects, as one
+    /// observation (LwM2M Core 1.1, section 6.4.4). When any of it changes as its attributes say,
+    /// the device sends all of it.
+    ///
+    /// As for [`Request::read_composite`](crate::Request::read_composite), the values leave out what
+    /// the device does not have or does not let the server read, and not every device takes it.
+    ///
+    /// **A device has one at a time.** Another is
+    /// [`RequestError::CompositeObserved`](crate::RequestError::CompositeObserved), and nothing is
+    /// sent: put all the paths in one, or [stop](crate::Server::stop_observing) the first before.
+    ///
+    /// A device keeps only one large answer to all composite operations (RFC 7959, section 2.4). So
+    /// the server asks for the rest of one at a time, and composite reads wait for that. The device
+    /// may put another in its place all the same. Values are never put together from two, but they
+    /// can be lost, which is a [`RequestError::Transfer`](crate::RequestError::Transfer):
+    ///
+    /// - With [`Failure::Changed`](lwm2m_core::blockwise::Failure::Changed), another answer came
+    ///   between. It happens when a large composite read and a large notification meet.
+    /// - With [`Failure::Untagged`](lwm2m_core::blockwise::Failure::Untagged), the device sends no
+    ///   ETag option, which would tell. Then what does not fit in one block cannot be observed so,
+    ///   and gives this error each time. Once such a device was observed at several paths, large
+    ///   [composite reads](crate::Request::read_composite) of it end so too, also after the
+    ///   observation, as long as its registration goes on or is renewed.
+    ///
+    /// In an [`Event::Notified`](crate::Event::Notified) the observation goes on after either. To
+    /// have the values, read the paths one by one, or observe them so.
+    ///
+    /// When it is stopped and its paths do not fit in one block, the device is told only when it
+    /// sends its next notification.
+    pub fn composite(paths: impl Into<Vec<Path>>) -> Self {
+        let mut paths = paths.into();
+        paths.sort_unstable();
+        paths.dedup();
+        Self::of(Target::Composite(paths))
+    }
+
+    fn of(target: Target) -> Self {
         Self {
-            path,
+            target,
             format: None,
             timeout: None,
         }
     }
 
     /// The format of the values. Without it the device picks one, as for
-    /// [`Request::read`](crate::Request::read). Only the SenML formats can say when a value was
-    /// so.
+    /// [`Request::read`](crate::Request::read), or it is as
+    /// [`Request::with_format`](crate::Request::with_format) says for a composite operation. Only
+    /// the SenML formats can say when a value was so.
     pub fn with_format(mut self, format: DataFormat) -> Self {
         self.format = Some(format);
         self
@@ -48,8 +105,12 @@ impl Observe {
         self
     }
 
-    pub(crate) fn path(&self) -> Path {
-        self.path
+    pub(crate) fn paths(&self) -> &[Path] {
+        self.target.paths()
+    }
+
+    fn is_composite(&self) -> bool {
+        matches!(self.target, Target::Composite(_))
     }
 
     pub(crate) fn timeout(&self) -> Option<Duration> {
@@ -58,7 +119,10 @@ impl Observe {
 
     /// The same without the Observe option.
     pub(crate) fn as_read(&self) -> Request {
-        let mut request = Request::read(self.path);
+        let mut request = match &self.target {
+            Target::One(path) => Request::read(*path),
+            Target::Composite(paths) => Request::read_composite(paths.as_slice()),
+        };
         if let Some(format) = self.format {
             request = request.with_format(format);
         }
@@ -69,7 +133,7 @@ impl Observe {
     }
 
     fn is_same_target(&self, other: &Self) -> bool {
-        (self.path, self.format) == (other.path, other.format)
+        (&self.target, self.format) == (&other.target, other.format)
     }
 }
 
@@ -206,14 +270,27 @@ impl Observations {
         Some((*id, self.all.get(id)?))
     }
 
-    /// The one of a device for the same as this.
-    pub fn same(&self, device: &RegistrationId, what: &Observe) -> Option<ObservationId> {
-        let mut ids = self.by_device.get(device)?.iter();
-        let same = |id: &&_| {
-            let observation = self.all.get(*id);
-            observation.is_some_and(|observation| observation.what.is_same_target(what))
-        };
-        ids.find(same).copied()
+    /// Why a device cannot be observed so beside what there is.
+    pub fn check(&self, device: &RegistrationId, what: &Observe) -> Result<(), RequestError> {
+        for id in self.by_device.get(device).into_iter().flatten() {
+            let Some(observation) = self.all.get(id) else {
+                continue;
+            };
+            if observation.what.is_same_target(what) {
+                return Err(RequestError::AlreadyObserved(*id));
+            }
+            if observation.what.is_composite() && what.is_composite() {
+                return Err(RequestError::CompositeObserved(*id));
+            }
+        }
+        Ok(())
+    }
+
+    /// Notes how to read the values, as the device is asked for them now.
+    pub fn expect(&mut self, id: ObservationId, expected: Expected) {
+        if let Some(observation) = self.all.get_mut(&id) {
+            observation.expected = expected;
+        }
     }
 
     pub fn get(&self, id: ObservationId) -> Option<&Observation> {
