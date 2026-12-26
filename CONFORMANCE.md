@@ -249,7 +249,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
-| Queue Mode | MEC-001-S-M | MEC-001-S-M | Yes | `requests_wait_for_a_device_that_sleeps_and_go_in_order`, `requests_wait_for_leshans_client_in_queue_mode` |
+| Queue Mode | MEC-001-S-M | MEC-001-S-M | Yes | `requests_wait_for_a_device_that_sleeps_and_go_in_order`, `what_waits_goes_only_to_the_client_it_is_for`, `requests_wait_for_leshans_client_in_queue_mode` |
 | UDP binding | MEC-002-S-M | MEC-002-S-M | Yes | `leshans_client_registers_with_us_over_ipv4`, `leshans_client_registers_with_us_over_ipv6` |
 | SMS binding | MEC-003-S-O | MEC-003-S-O | No | No SMS. |
 

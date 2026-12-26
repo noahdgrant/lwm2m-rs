@@ -24,6 +24,10 @@ pub trait Access<A> {
     /// each Update and De-register. When it is not, the answer is 4.04, as if there were no
     /// such registration.
     ///
+    /// It is also called for a Register under the name of a registration in
+    /// [Queue Mode](crate::Server#queue-mode) that has requests. When it is not from the same
+    /// client, that one is not sent those that wait: they end.
+    ///
     /// The address may have changed since, such as behind a NAT, so compare identities and not
     /// addresses.
     fn owns(&mut self, from: &A, registration: &Registration<A>) -> bool;
