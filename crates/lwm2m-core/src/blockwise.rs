@@ -49,6 +49,19 @@ pub enum Body {
     Pieces,
 }
 
+/// What to do with a request before anything else is done with it.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// Take it.
+    Take,
+    /// Refuse it with 4.01 and this Echo option, for the peer to send it again with that (RFC 9175,
+    /// section 2.3).
+    Echo([u8; 8]),
+    /// Ignore it, as [`Transfers::ignore`] does.
+    Ignore,
+}
+
 impl Body {
     /// The most that is put together. One that is whole in its first block is never too large.
     fn limit(self) -> usize {
@@ -277,6 +290,18 @@ impl Block {
 /// one request from those of another to the same resource.
 const REQUEST_TAG: CoapOption = CoapOption::Unknown(292);
 
+/// Echo (RFC 9175, section 2.2), which coap-lite has no name for either. It shows that a request was
+/// made after the response that had the same value.
+///
+/// LwM2M Transport 1.1.1 cites the draft of June 2018, draft-ietf-core-echo-request-tag-02. There
+/// neither option has a number yet, and the value of this one has 4 to 40 bytes. The numbers and the
+/// lengths here are those of the RFC.
+#[doc(hidden)]
+pub const ECHO: CoapOption = CoapOption::Unknown(252);
+
+/// How long its value is (RFC 9175, table 1).
+const ECHO_LENGTHS: core::ops::RangeInclusive<usize> = 1..=40;
+
 type Options = Vec<(u16, LinkedList<Vec<u8>>)>;
 
 fn options(packet: &Packet, wanted: impl Fn(CoapOption) -> bool) -> Options {
@@ -389,6 +414,25 @@ fn differs(one: &Packet, other: &Packet, option: CoapOption) -> bool {
 /// Whether the code is 2.xx.
 fn succeeded(response: &Packet) -> bool {
     u8::from(response.header.code) >> 5 == 2
+}
+
+/// Puts the Echo option of a response in the request it is to, which is to be sent again if this
+/// returns `true` (RFC 9175, section 2.3). A request that has one already is not, so that a peer
+/// that is never content gets each only twice.
+fn take_echo(request: &mut Packet, response: &Packet) -> bool {
+    if response.header.code != MessageClass::Response(ResponseType::Unauthorized)
+        || request.get_option(ECHO).is_some()
+    {
+        return false;
+    }
+    match response.get_first_option(ECHO) {
+        Some(value) if ECHO_LENGTHS.contains(&value.len()) => {
+            request.add_option(ECHO, value.clone());
+            true
+        }
+        // One of another length is as if it were not there (RFC 7252, section 5.4.3).
+        _ => false,
+    }
 }
 
 /// A request sent, until its whole response is here.
@@ -787,6 +831,10 @@ impl Transfers {
     ///
     /// Its Block1, Block2, Size1 and Request-Tag options are replaced.
     ///
+    /// When the peer answers it with 4.01 and an Echo option, it is sent once more, from its first
+    /// block, with that option (RFC 9175, section 2.3). Only the answer to that is an event. An Echo
+    /// option in any other response is not used.
+    ///
     /// A transfer that stops halfway ends with [`Event::TimedOut`]. A request the peer has whole
     /// may still never be answered: [`Event::Acknowledged`] says so of a confirmable one. Give up
     /// on it with [`forget`](Self::forget).
@@ -1149,22 +1197,29 @@ impl Transfers {
         now: Duration,
         limit: impl Fn(&Packet) -> usize,
     ) -> bool {
-        self.receive_as(datagram, now, |request| Body::Whole(limit(request)))
+        let body = |request: &Packet| Body::Whole(limit(request));
+        self.receive_as(datagram, now, |_| Admission::Take, body)
     }
 
-    /// Takes a datagram from the peer, as [`receive`](Self::receive) does. `body` says what to do
-    /// with a request that comes in blocks, from any one of its messages. It is not asked again
-    /// about one that is handed over in pieces.
+    /// Takes a datagram from the peer, as [`receive`](Self::receive) does.
+    ///
+    /// `admit` is asked about each request, by its first block if it comes in blocks: what is held of
+    /// an earlier one stays unless it is taken. It is not asked when the peer fetches the rest of a
+    /// large response.
+    ///
+    /// `body` says what to do with a request that comes in blocks, from any one of its messages. It
+    /// is not asked again about one that is handed over in pieces.
     #[doc(hidden)]
     pub fn receive_as(
         &mut self,
         datagram: &[u8],
         now: Duration,
+        mut admit: impl FnMut(&Packet) -> Admission,
         mut body: impl FnMut(&Packet) -> Body,
     ) -> bool {
         self.drop_idle(now);
         let answers = self.exchanges.receive(datagram, now);
-        self.take_events(now, &mut body);
+        self.take_events(now, &mut admit, &mut body);
         self.send_due();
         answers
     }
@@ -1173,7 +1228,8 @@ impl Transfers {
     /// transfers the peer does not go on with.
     pub fn handle_timeout(&mut self, now: Duration) {
         self.exchanges.handle_timeout(now);
-        self.take_events(now, &mut |_| Body::Whole(usize::MAX));
+        let body = &mut |_: &Packet| Body::Whole(usize::MAX);
+        self.take_events(now, &mut |_| Admission::Take, body);
         self.drop_idle(now);
         let (idle, requests) = core::mem::take(&mut self.requests)
             .into_iter()
@@ -1370,10 +1426,15 @@ impl Transfers {
         self.end_idle_streams(now);
     }
 
-    fn take_events(&mut self, now: Duration, body: &mut dyn FnMut(&Packet) -> Body) {
+    fn take_events(
+        &mut self,
+        now: Duration,
+        admit: &mut dyn FnMut(&Packet) -> Admission,
+        body: &mut dyn FnMut(&Packet) -> Body,
+    ) {
         while let Some(event) = self.exchanges.poll_event() {
             match event {
-                exchange::Event::Request(packet) => self.receive_request(packet, body, now),
+                exchange::Event::Request(packet) => self.receive_request(packet, admit, body, now),
                 exchange::Event::Response(packet) => self.receive_response(packet, now),
                 exchange::Event::Notification(packet) => self.receive_notification(packet, now),
                 exchange::Event::Acknowledged(id) => self.receive_acknowledgement(id, now),
@@ -1497,7 +1558,10 @@ impl Transfers {
             .iter()
             .position(|cancel| cancel.request.get_token() == response.get_token());
         if let Some(cancel) = cancel {
-            let cancel = cancels.remove(cancel);
+            let mut cancel = cancels.remove(cancel);
+            if take_echo(&mut cancel.request, &response) {
+                return self.send_cancel(cancel.request, cancel.repeats);
+            }
             // One in the acknowledgement answers the request, whatever it has. Another with a
             // sequence number is a notification, sent before the peer had the request.
             let answers = response.header.get_type() == MessageType::Acknowledgement;
@@ -1514,6 +1578,22 @@ impl Transfers {
 
     /// Takes a response to a request, which is not among the others any more.
     fn go_on(&mut self, mut request: Outgoing, response: Packet, now: Duration) {
+        // The first block of a notification answers nothing that was sent.
+        let answers = !request.notification || request.response.is_some();
+        if answers && take_echo(&mut request.request, &response) {
+            if request.response.is_none() {
+                request.offset = 0;
+            }
+            if request.uploads() {
+                // The blocks sent before are not of it.
+                request.request.clear_option(REQUEST_TAG);
+                self.tag(&mut request.request);
+            }
+            request.due = true;
+            request.expires = None;
+            self.requests.push(request);
+            return;
+        }
         let was_uploading = request.uploads();
         let rejected = whole_if_error(&response);
         let first = request.response.as_ref();
@@ -1606,6 +1686,7 @@ impl Transfers {
     fn receive_request(
         &mut self,
         packet: Packet,
+        admit: &mut dyn FnMut(&Packet) -> Admission,
         body: &mut dyn FnMut(&Packet) -> Body,
         now: Duration,
     ) {
@@ -1625,6 +1706,17 @@ impl Transfers {
             }
         };
         let later = block2.filter(|block| block.num > 0);
+        if later.is_none() && block1.is_none_or(|block| block.num == 0) {
+            match admit(&packet) {
+                Admission::Take => {}
+                Admission::Echo(value) => {
+                    let mut refusal = bare(ResponseType::Unauthorized);
+                    refusal.add_option(ECHO, value.to_vec());
+                    return self.reply(&packet, refusal);
+                }
+                Admission::Ignore => return self.exchanges.ignore(&packet),
+            }
+        }
         let key = Key::of(&packet);
         let mut packet = match (block1, later) {
             (None, None) => packet,
@@ -3956,5 +4048,227 @@ mod tests {
         assert_eq!(client.send(get.clone()), Err(SendError::TokenInUse));
         client.forget(b"status");
         client.send(get).unwrap();
+    }
+
+    fn asks_for(echo: &[u8]) -> Packet {
+        let mut refusal = bare(ResponseType::Unauthorized);
+        refusal.add_option(ECHO, echo.to_vec());
+        refusal
+    }
+
+    fn echo(packet: &Packet) -> Option<&[u8]> {
+        packet.get_first_option(ECHO).map(Vec::as_slice)
+    }
+
+    #[test]
+    fn a_request_is_sent_once_more_with_the_echo_option_of_its_refusal() {
+        let mut client = transfers(BlockSize::B64);
+        let id = client.send(request(RequestType::Put, "a", body(20)));
+        let first = only(&mut client);
+        assert_eq!(echo(&first), None);
+        answer(&mut client, &first, asks_for(b"one"));
+        assert!(events(&mut client).is_empty());
+        let second = only(&mut client);
+        assert_eq!(echo(&second), Some(&b"one"[..]));
+        assert_eq!(second.payload, first.payload);
+        assert_eq!(second.get_token(), first.get_token());
+        assert_ne!(second.header.message_id, first.header.message_id);
+
+        // It has only one more try, whatever the peer says.
+        answer(&mut client, &second, asks_for(b"two"));
+        assert_eq!(show(&answered(&mut client)), "4.01");
+        assert!(sent(&mut client, START).is_empty() && client.requests.is_empty());
+
+        // What ends it has the ID that the caller knows. Nothing is left for the next request.
+        let id = id.unwrap();
+        for option in [None, Some(&b"x"[..])] {
+            client
+                .send(request(RequestType::Put, "a", body(20)))
+                .unwrap();
+            let next = only(&mut client);
+            assert_eq!(echo(&next), None);
+            assert_ne!(next.header.message_id, id);
+            if let Some(option) = option {
+                answer(&mut client, &next, asks_for(option));
+                let again = only(&mut client).header.message_id;
+                receive(&mut client, &empty(MessageType::Reset, again));
+                let rejected = Event::Rejected(next.header.message_id);
+                assert_eq!(events(&mut client), [rejected]);
+            } else {
+                answer(&mut client, &next, bare(ResponseType::Changed));
+                assert_eq!(show(&answered(&mut client)), "2.04");
+            }
+        }
+    }
+
+    #[test]
+    fn an_echo_option_that_is_malformed_or_not_in_a_4_01_sends_nothing_again() {
+        let mut in_success = bare(ResponseType::Changed);
+        in_success.add_option(ECHO, b"later".to_vec());
+        let mut in_another_error = bare(ResponseType::Forbidden);
+        in_another_error.add_option(ECHO, b"later".to_vec());
+        let not_used = [
+            bare(ResponseType::Unauthorized),
+            asks_for(b""),
+            asks_for(&[7; 41]),
+            in_success,
+            in_another_error,
+        ];
+        let mut client = transfers(BlockSize::B64);
+        for response in not_used {
+            client
+                .send(request(RequestType::Post, "a", vec![]))
+                .unwrap();
+            let post = only(&mut client);
+            let code = show(&response);
+            answer(&mut client, &post, response);
+            assert_eq!(show(&answered(&mut client)), code);
+            assert!(sent(&mut client, START).is_empty());
+        }
+        for length in [1, 40] {
+            client
+                .send(request(RequestType::Post, "a", vec![]))
+                .unwrap();
+            let post = only(&mut client);
+            answer(&mut client, &post, asks_for(&[7; 40][..length]));
+            let again = only(&mut client);
+            assert_eq!(echo(&again).unwrap().len(), length);
+            answer(&mut client, &again, bare(ResponseType::Changed));
+            answered(&mut client);
+        }
+    }
+
+    #[test]
+    fn a_large_request_begins_again_with_the_echo_option_in_each_block() {
+        // Refused at its first, a middle and its last block.
+        for refused in 0..3 {
+            let mut client = transfers(BlockSize::B64);
+            client
+                .send(request(RequestType::Put, "a", body(150)))
+                .unwrap();
+            let next = |client: &mut Transfers, block: &Packet| {
+                let num = Block::read(block, CoapOption::Block1).unwrap().unwrap();
+                let mut go_on = bare(ResponseType::Continue);
+                num.write(&mut go_on, CoapOption::Block1);
+                answer(client, block, go_on);
+                only(client)
+            };
+            let mut block = only(&mut client);
+            for _ in 0..refused {
+                block = next(&mut client, &block);
+            }
+            let tag = block.get_option(REQUEST_TAG).cloned();
+            answer(&mut client, &block, asks_for(b"one"));
+            let mut block = only(&mut client);
+            let mut whole: Vec<u8> = Vec::new();
+            for expected in ["Put 1:0/1/64", "Put 1:1/1/64", "Put 1:2/0/64"] {
+                assert_eq!(show(&block), expected);
+                assert_eq!(echo(&block), Some(&b"one"[..]));
+                // So that its blocks are not taken for those of before.
+                assert_ne!(block.get_option(REQUEST_TAG), tag.as_ref());
+                assert_eq!(block.get_option(REQUEST_TAG).unwrap().len(), 1);
+                whole.extend(&block.payload);
+                if expected != "Put 1:2/0/64" {
+                    block = next(&mut client, &block);
+                }
+            }
+            assert_eq!(whole, body(150));
+            answer(&mut client, &block, bare(ResponseType::Changed));
+            assert_eq!(show(&answered(&mut client)), "2.04");
+        }
+    }
+
+    #[test]
+    fn the_rest_of_a_large_response_is_asked_for_again_with_the_echo_option() {
+        let mut client = transfers(BlockSize::B64);
+        client.send(request(RequestType::Get, "a", vec![])).unwrap();
+        let get = only(&mut client);
+        let large = response(ResponseType::Content, body(100));
+        let (_, first, _) = split(large.clone(), 0, BlockSize::B64).unwrap();
+        let (_, last, _) = split(large, 64, BlockSize::B64).unwrap();
+        answer(&mut client, &get, first);
+        let block = only(&mut client);
+        answer(&mut client, &block, asks_for(b"one"));
+        let block = only(&mut client);
+        assert_eq!(show(&block), "Get 2:1/0/64");
+        assert_eq!(echo(&block), Some(&b"one"[..]));
+        answer(&mut client, &block, last);
+        assert_eq!(answered(&mut client).payload, body(100));
+    }
+
+    #[test]
+    fn an_observation_begins_and_ends_with_the_echo_option_it_is_asked_for() {
+        let (mut client, get) = observing();
+        answer(&mut client, &get, asks_for(b"one"));
+        let again = only(&mut client);
+        assert_eq!(observe::action(&again), Some(Action::Register));
+        assert_eq!(echo(&again), Some(&b"one"[..]));
+        let mut value = response(ResponseType::Content, vec![1]);
+        observe::set_sequence(&mut value, 1);
+        answer(&mut client, &again, value);
+        answered(&mut client);
+        receive(&mut client, &notification(2, 1, vec![2]));
+        assert_eq!(notified(&mut client), [[2]]);
+        sent(&mut client, START);
+
+        client.cancel(b"status");
+        let cancel = only(&mut client);
+        answer(&mut client, &cancel, asks_for(b"two"));
+        let again = only(&mut client);
+        assert_eq!(observe::action(&again), Some(Action::Deregister));
+        assert_eq!(echo(&again), Some(&b"two"[..]));
+        answer(&mut client, &again, asks_for(b"three"));
+        assert!(sent(&mut client, START).is_empty() && client.cancels.is_empty());
+
+        // A notification answers no request, so there is none to send again.
+        let mut client = observes();
+        let mut last = asks_for(b"four");
+        last.header.set_type(MessageType::Confirmable);
+        last.header.message_id = 9;
+        last.set_token(b"status".to_vec());
+        receive(&mut client, &last);
+        assert!(client.requests.is_empty() && client.observations.is_empty());
+        assert_eq!(show(&only(&mut client)), "0.00");
+    }
+
+    #[test]
+    fn a_request_is_admitted_with_its_first_block_and_changes_nothing_before() {
+        let mut server = transfers(BlockSize::B64);
+        let block = |num, more, echo: &[u8]| {
+            let put = request(RequestType::Put, "a", vec![num as u8; 64]);
+            let mut put = with(put, CoapOption::Block1, num, more, 64);
+            put.add_option(ECHO, echo.to_vec());
+            put
+        };
+        let mut id = 0;
+        let mut ask = |server: &mut Transfers, mut packet: Packet, admission| {
+            id += 1;
+            packet.header.message_id = id;
+            let datagram = packet.to_bytes().unwrap();
+            let mut asked = 0;
+            let admit = |_: &Packet| {
+                asked += 1;
+                admission
+            };
+            server.receive_as(&datagram, START, admit, |_| Body::Whole(usize::MAX));
+            (asked, sent(server, START).pop())
+        };
+        let (asked, taken) = ask(&mut server, block(0, true, b"new"), Admission::Take);
+        assert_eq!(
+            (asked, show(&taken.unwrap()).as_str()),
+            (1, "2.31 1:0/1/64")
+        );
+        // One that was held back does not end what is on its way.
+        let old = || block(0, true, b"old");
+        let (_, refusal) = ask(&mut server, old(), Admission::Echo([7; 8]));
+        let refusal = refusal.unwrap();
+        assert_eq!(show(&refusal), "4.01");
+        assert_eq!(echo(&refusal), Some(&[7; 8][..]));
+        assert_eq!(ask(&mut server, old(), Admission::Ignore), (1, None));
+        assert!(events(&mut server).is_empty());
+        // The later ones are not looked at.
+        let (asked, _) = ask(&mut server, block(1, false, b"x"), Admission::Ignore);
+        assert_eq!(asked, 0);
+        assert_eq!(super::tests::asked(&mut server).payload.len(), 128);
     }
 }

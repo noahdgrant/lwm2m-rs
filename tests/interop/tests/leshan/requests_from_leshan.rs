@@ -1,12 +1,14 @@
 //! What Leshan's server asks of our client, through its REST API.
 
+use std::time::Duration;
+
 use lwm2m_client::{
-    Contents, Event, Values,
+    Config, Contents, Event, Values,
     objects::{Device as DeviceObject, Server as ServerObject},
 };
 use lwm2m_core::{data::Value, registration::Register};
 use lwm2m_interop::{LeshanServer, Network, soon};
-use lwm2m_tokio::{Client, ClientEvent, UdpConnector};
+use lwm2m_tokio::{Client, ClientEvent, UdpConnector, default_client_config};
 use serde_json::{Value as Json, json};
 
 use crate::{
@@ -30,13 +32,19 @@ struct Device {
 
 impl Device {
     async fn start() -> Self {
+        Self::with(default_client_config()).await
+    }
+
+    async fn with(config: Config) -> Self {
         let network = Network::new();
         let mut leshan = LeshanServer::start(&network).await;
         let mut object = TestObject::default();
         object.instances.insert(0, Values::new());
         let objects = (ServerObject::new(1, 300), DeviceObject::default(), object);
         let connector = UdpConnector::new("127.0.0.1:5683").unwrap();
-        let (client, driver) = Client::new(connector, Register::new(NAME, 300), objects).unwrap();
+        let parameters = Register::new(NAME, 300);
+        let client = Client::with_config(connector, parameters, objects, config);
+        let (client, driver) = client.unwrap();
         let mut events = client.events().unwrap();
         tokio::spawn(driver.run());
         client.register().await.unwrap();
@@ -276,6 +284,23 @@ async fn our_client_creates_and_deletes_instances() {
     assert_eq!(created["status"], "CREATED(201)");
     assert_eq!(created["location"], format!("{}/1", test::ID));
     assert_eq!(device.values(1).await, Some(contents()));
+}
+
+/// When a later version does, this fails, and the docs that say so have to change.
+#[tokio::test]
+async fn leshan_does_not_send_the_echo_option_it_is_asked_for() {
+    let mut config = default_client_config();
+    config.fresh_within = Some(Duration::from_secs(60));
+    let device = Device::with(config).await;
+    let path = format!("/{}/0/{}", test::ID, test::EXECUTE);
+    for _ in 0..2 {
+        let status = device.status("POST", &path, "", None).await;
+        assert_eq!(status, "UNAUTHORIZED(401)");
+    }
+    assert_eq!(device.values(0).await, Some(Values::new()));
+    let path = format!("/{}/0", test::ID);
+    let status = device.status("GET", &path, "", None).await;
+    assert_eq!(status, "CONTENT(205)");
 }
 
 #[tokio::test]

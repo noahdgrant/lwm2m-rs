@@ -168,7 +168,7 @@ mod tests {
 
     use coap_lite::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType};
 
-    use super::super::{BlockSize, Body, Event, Params, Transfers};
+    use super::super::{Admission, BlockSize, Body, Event, Params, Transfers};
 
     const NOW: Duration = Duration::from_secs(5);
 
@@ -196,7 +196,7 @@ mod tests {
     }
 
     fn receive(transfers: &mut Transfers, datagram: &[u8], now: Duration) {
-        transfers.receive_as(datagram, now, |_| Body::Pieces);
+        transfers.receive_as(datagram, now, |_| Admission::Take, |_| Body::Pieces);
     }
 
     fn piece(transfers: &mut Transfers) -> (u32, usize, Packet) {

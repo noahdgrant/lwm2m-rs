@@ -79,6 +79,7 @@ mod dispatch;
 pub mod endpoint;
 #[cfg(feature = "firmware-update")]
 pub mod firmware;
+mod fresh;
 mod later;
 mod object;
 pub mod objects;

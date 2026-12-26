@@ -225,6 +225,7 @@ Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https:/
 | Text, opaque, CBOR, TLV, SenML JSON and SenML CBOR | Yes | Yes |
 | The JSON of LwM2M 1.0 | Yes | Yes |
 | Block-wise transfers | Yes | Yes |
+| The Echo option (RFC 9175), so that a request which someone held back is not done later | Yes. It asks for it when the application says so, and answers a server that asks | It answers a client that asks |
 | Connectivity Monitoring, Location and Connectivity Statistics objects | Yes | As any other object |
 | Firmware Update object, by push and pull | Yes, with the feature `firmware-update` | As any other object |
 | UDP over IPv4 and IPv6 | Yes | Yes |
@@ -247,6 +248,7 @@ What each of several servers may do is up to the Access Control object, with the
 - A bootstrap that our server starts over DTLS with a device that has no session. Only a device can start one, so it has to keep the one from its last bootstrap, as our `Endpoint` does with `listen`.
 - Three rules of the Access Control object, which would open the device to every server without anybody asking for it. Its last instance stays when what it is about is deleted. A server whose account a bootstrap deletes and writes again keeps its rights. And a bootstrap server that deletes each instance by itself until none is left cannot finish: to open the device it deletes the whole object.
 - A bootstrap server that begins a firmware update. It can delete the Firmware Update object and make it again, but not write a package or a URI to it.
+- A server that asks for the Echo option. And Leshan 2.0.0-M18 does not know it, so a client that asks for it cannot be written to by Leshan's server.
 - LwM2M 1.2. A client that registers as 1.2 is refused.
 - Getting a firmware package from the URI that a server gives. The application does that, and the Firmware Update object says how it went.
 - Observe-Composite. Our client answers one with the values, and does not observe them.

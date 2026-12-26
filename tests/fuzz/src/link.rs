@@ -42,7 +42,7 @@ const WORDS: &[&str] = &[
 
 /// What options may be added to a message, by number. Each is one that something reads.
 const OPTIONS: &[u16] = &[
-    1, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 17, 20, 23, 27, 28, 35, 39, 60, 258, 292, 2049, 65000,
+    1, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 17, 20, 23, 27, 28, 35, 39, 60, 252, 258, 292, 2049, 65000,
 ];
 
 impl Link {
