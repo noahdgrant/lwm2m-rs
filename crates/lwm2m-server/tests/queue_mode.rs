@@ -556,17 +556,17 @@ fn what_waits_goes_on_when_the_device_registers_again() {
     let objects = "</lwm2m>;rt=\"oma.lwm2m\",</lwm2m/3/0>";
     device.send(RequestType::Post, &format!("/rd?{V1_1}"), objects);
     let asked = answer_all(&mut server, &mut device, MORNING);
-    assert_eq!(asked, ["lwm2m/3/0/1", "lwm2m/3/0/9"]);
+    assert_eq!(asked, ["lwm2m/3/0/1", "lwm2m/3/0/9", "lwm2m/3/0/9"]);
     let new = server.by_endpoint("dev").unwrap().id;
     assert_ne!(new, old);
     let events = events(&mut server);
-    // An observation is of a registration.
-    let Event::Observed { id, result, .. } = &events[0] else {
-        panic!("{events:?}");
-    };
-    assert_eq!(*id, observation);
-    assert_eq!(*result, Err(RequestError::NotRegistered));
-    assert!(matches!(&events[1], Event::Registered { id, replaced: Some(_), .. } if *id == new));
+    assert!(matches!(&events[0], Event::Registered { id, replaced: Some(_), .. } if *id == new));
+    // The observation is made too.
+    let observed = events.iter().find_map(|event| match event {
+        Event::Observed { id, result, .. } => Some((*id, result.is_ok())),
+        _ => None,
+    });
+    assert_eq!(observed, Some((observation, true)));
     let ended = ended(&events);
     assert_eq!(ended, [(first, None), (second, None)]);
 }

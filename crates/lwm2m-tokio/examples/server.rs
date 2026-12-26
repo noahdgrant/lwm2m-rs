@@ -9,7 +9,7 @@ mod hex;
 use std::{error::Error, fmt::Display};
 
 use lwm2m_core::{data::Node, path::Path};
-use lwm2m_server::{Config, Event, RegistrationId};
+use lwm2m_server::{Config, Event, RegistrationId, RequestError};
 use lwm2m_tokio::{
     DtlsServer, Notification, PreSharedKey, Server, ServerError, ServerTransport, UdpServer,
 };
@@ -35,6 +35,8 @@ where
     println!("{name} registered from {address} with {}", device.objects);
     let (first, mut notifications) = match server.observe(id, DEVICE).await {
         Ok(observed) => observed,
+        // It goes on from the registration before.
+        Err(ServerError::Request(RequestError::AlreadyObserved(_))) => return Ok(()),
         Err(error) => {
             println!("{name} {DEVICE}: {error}");
             return Ok(());

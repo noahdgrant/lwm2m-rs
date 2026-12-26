@@ -16,11 +16,11 @@ The specifications list what an implementation has to have in their appendix B, 
 | Client, LwM2M 1.0.2 | 19 | 11 | 0 | 21 | 5 | 12 |
 | Client, Core 1.1.1 | 28 | 9 | 0 | 29 | 3 | 11 |
 | Client, Transport 1.1.1 | 1 | 4 | 0 | 6 | 2 | 8 |
-| Server, LwM2M 1.0.2 | 32 | 6 | 2 | 5 | 0 | 1 |
-| Server, Core 1.1.1 | 43 | 3 | 0 | 9 | 0 | 4 |
+| Server, LwM2M 1.0.2 | 33 | 5 | 2 | 5 | 0 | 1 |
+| Server, Core 1.1.1 | 44 | 2 | 0 | 9 | 0 | 4 |
 | Server, Transport 1.1.1 | 0 | 3 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 124 | 36 | 4 | 70 | 10 | 36 |
+| All | 126 | 34 | 4 | 70 | 10 | 36 |
 
 An item that is in the lists of Core and of Transport counts in both.
 
@@ -217,7 +217,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
-| Observe | IR-001-S-M | IR-001-S-M | Partly | `a_device_is_observed_until_the_application_stops`, `we_observe_leshans_client`. When a client registers again, its observations end with an event, and the application has to observe again. The specification has the server do that. |
+| Observe | IR-001-S-M | IR-001-S-M | Yes | `a_device_is_observed_until_the_application_stops`, `we_observe_leshans_client`, and when a client registers again `an_observation_goes_on_with_the_next_registration_and_takes_nothing_of_the_last`, `an_observation_goes_on_when_leshans_client_starts_again` |
 | Notify | IR-002-S-M | IR-002-S-M | Yes | `values_have_the_times_the_device_gives`, `notifications_come_once_and_in_order`, `we_observe_leshans_client` |
 | Cancel Observation | IR-003-S-M | IR-003-S-M | Yes | `a_device_is_observed_until_the_application_stops`, `an_observation_is_cancelled_with_its_token`, `we_observe_leshans_client` |
 | Observe-Composite, and its cancel | – | IR-004-S-O, IR-005-S-O | No |  |
@@ -296,7 +296,6 @@ The text of the specifications has more rules than appendix B. These are the MUS
 
 | Section | The rule | What we do |
 |---|---|---|
-| Core 6.4.1; 1.0.2, 5.5.1 | A server starts its observations again whenever a client registers | They end with an event, and the application has to observe again (`an_observation_ends_with_the_registration`). If it does not, there are no more notifications |
 | Transport 5.2.8.1; 1.0.2, 7.1.7 | A server has the cipher suites TLS_PSK_WITH_AES_128_CCM_8 and TLS_PSK_WITH_AES_128_CBC_SHA256 | Only the first of the two, and TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. A device that has only the one with CBC cannot connect. The specification itself tells clients not to use it |
 | Transport 5.2.4; 1.0.2, 7.1.4 | A bootstrap server takes pre-shared keys, raw public keys and certificates | Pre-shared keys only |
 | Transport 5.7 | A server can verify that an operation is fresh | It cannot, as the client |

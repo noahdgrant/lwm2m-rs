@@ -76,6 +76,38 @@ async fn we_observe_leshans_client() {
 }
 
 #[tokio::test]
+async fn an_observation_goes_on_when_leshans_client_starts_again() {
+    let network = Network::new();
+    let (server, mut events) = our_server("127.0.0.1").await;
+    let leshan = LeshanClient::start(&network, URL, NAME, &[]);
+    registered(&server, &mut events).await;
+    let (_, mut temperature) = server.observe(NAME, typed(TEMPERATURE)).await.unwrap();
+    let (_, mut text) = server.observe(NAME, typed(TEXT)).await.unwrap();
+    values(&mut temperature).await;
+
+    // It has no time to say so, and has forgotten what it is to notify of.
+    leshan.kill().await;
+    let mut leshan = LeshanClient::start(&network, URL, NAME, &["-v"]);
+    match next(&mut events).await {
+        Event::Registered { replaced, .. } => assert!(replaced.is_some()),
+        other => panic!("{other:?}"),
+    }
+    // The text does not change by itself, so this is what there is now.
+    let nodes = values(&mut text).await;
+    assert!(matches!(nodes[..], [Node { path: TEXT, .. }]), "{nodes:?}");
+    let written = vec![Node::new(TEXT, Value::String("written".into()))];
+    server.write(NAME, TEXT, written.clone()).await.unwrap();
+    assert_eq!(values(&mut text).await, written);
+
+    drop(temperature);
+    leshan.wait_for_log("remove observe relation").await;
+    leshan.stop().await;
+    let end = soon("the end", text.next()).await;
+    let ended = Notification::Ended(ObservationEnd::NotRegistered);
+    assert_eq!(end, Some(ended));
+}
+
+#[tokio::test]
 async fn leshans_client_sends_us_values() {
     let network = Network::new();
     let (server, mut events) = our_server("127.0.0.1").await;

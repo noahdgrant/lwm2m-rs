@@ -35,7 +35,11 @@ fn registered(config: Config) -> (TestServer, Device, RegistrationId) {
 
 /// The same, with the battery level observed, which was 80. Also gives the request.
 fn observed() -> (TestServer, Device, RegistrationId, ObservationId, Packet) {
-    let (mut server, mut device, id) = registered(Config::default());
+    observed_with(Config::default())
+}
+
+fn observed_with(config: Config) -> (TestServer, Device, RegistrationId, ObservationId, Packet) {
+    let (mut server, mut device, id) = registered(config);
     let observation = server.observe(&id, &BATTERY.into(), START).unwrap();
     let request = device.asked(&mut server, START);
     device.respond(&mut server, &request, level(1, "80"), START);
@@ -280,8 +284,13 @@ fn an_observation_ends_with_the_registration() {
             device.register(server, V1_1, OBJECTS);
         },
     ];
-    for end in ends {
-        let (mut server, mut device, id, observation, request) = observed();
+    let mut without = Config::default();
+    without.restart_observations = false;
+    // When the device registers again, it only does so without that.
+    let all = ends.map(|end| (end, without.clone()));
+    let others = ends[..3].iter().map(|end| (*end, Config::default()));
+    for (end, config) in all.into_iter().chain(others) {
+        let (mut server, mut device, id, observation, request) = observed_with(config);
         // This one has no answer yet.
         let asked = server.observe(&id, &Path::Object(3).into(), START).unwrap();
         end(&mut server, &mut device, &id);

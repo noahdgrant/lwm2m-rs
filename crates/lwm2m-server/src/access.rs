@@ -25,10 +25,11 @@ pub trait Access<A> {
     /// such registration.
     ///
     /// It is also called for a Register under the name of `registration`, which this ends. When it is
-    /// not from the same client, that one is not sent the requests that wait for a device in
-    /// [Queue Mode](crate::Server#queue-mode): they end. The client before it may still be at its
-    /// address then, so others that registered from there are not sent requests until they are
-    /// heard again.
+    /// from the same client, its [observations](crate::Server#observations) go on with the new
+    /// registration, and so do the requests that wait for a device in [Queue
+    /// Mode](crate::Server#queue-mode). When it is not, all of these end, and the new client is sent
+    /// none of them. The client before it may still be at its address then, so others that
+    /// registered from there are not sent requests until they are heard again.
     ///
     /// [`register`](Self::register) has allowed that Register before this is called. So an `Access`
     /// that notes there who has a name now has to answer for the client that made `registration`,

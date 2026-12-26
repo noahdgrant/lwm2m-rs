@@ -15,7 +15,7 @@ use lwm2m_core::{
     registration::Register,
     status::StatusCode,
 };
-use lwm2m_server::{Config, Event, ObservationEnd, Registration};
+use lwm2m_server::{Config, Event, Registration};
 use lwm2m_tokio::{
     Client, ClientEvent, Connection, Connector, DtlsConfig, DtlsConnector, DtlsPeer, DtlsServer,
     Notification, PreSharedKey, Server, ServerTransport,
@@ -308,7 +308,7 @@ fn levels(level: i64) -> Vec<Node> {
 }
 
 #[tokio::test]
-async fn an_observation_takes_values_only_from_its_session_and_ends_with_it() {
+async fn an_observation_takes_values_only_from_its_session_and_goes_on_in_the_next() {
     let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
     let (server, _events, address) = serve(transport).await;
     let mut device = Peer::register(address, "device").await;
@@ -330,9 +330,8 @@ async fn an_observation_takes_values_only_from_its_session_and_ends_with_it() {
     assert_eq!(next, Some(Notification::Values(levels(99))));
 
     let mut device = Peer::register(address, "device").await;
+    let again = device.observed().await;
+    assert_ne!(again.get_token(), asked.get_token());
     let next = timeout(SOON, notifications.next()).await.unwrap();
-    let ended = Notification::Ended(ObservationEnd::NotRegistered);
-    assert_eq!(next, Some(ended));
-    let (again, _) = tokio::join!(server.observe("device", BATTERY), device.observed());
-    assert_eq!(again.unwrap().0, levels(100));
+    assert_eq!(next, Some(Notification::Values(levels(100))));
 }

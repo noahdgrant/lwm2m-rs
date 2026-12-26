@@ -7,7 +7,7 @@ use core::{fmt, time::Duration};
 
 use lwm2m_core::{data::DataFormat, path::Path, status::StatusCode};
 
-use crate::{RegistrationId, Request, RequestId, request::Expected};
+use crate::{RegistrationId, Request, RequestError, RequestId, request::Expected};
 
 /// What to observe: an object, an instance, a resource or a resource instance (LwM2M Core 1.1,
 /// section 6.4.1).
@@ -41,10 +41,19 @@ impl Observe {
 
     /// How long until it ends with [`RequestError::TimedOut`](crate::RequestError::TimedOut) if
     /// there is no first answer, as [`Request::with_timeout`](crate::Request::with_timeout) says,
-    /// also for a device that sleeps.
+    /// also for a device that sleeps. It has this long again each time the device registers and the
+    /// observation [starts again](crate::Server#observations).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
+    }
+
+    pub(crate) fn path(&self) -> Path {
+        self.path
+    }
+
+    pub(crate) fn timeout(&self) -> Option<Duration> {
+        self.timeout
     }
 
     /// The same without the Observe option.
@@ -78,9 +87,15 @@ pub struct ObservationId(pub(crate) RequestId);
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum ObservationEnd {
-    /// The registration it was made on has ended. A device that registers again is observed again
-    /// only if it is asked to (LwM2M Core 1.1, section 6.4.1).
+    /// The registration has ended. When the device only registers again, the observation goes on:
+    /// see [Observations](crate::Server#observations).
     NotRegistered,
+    /// The device registered again, and does not list the object or the instance any more.
+    NotListed,
+    /// The device registered again, but the observation could not be started again. This says why,
+    /// such as [`RequestError::TimedOut`]. When the device refuses, it is
+    /// [`Refused`](Self::Refused).
+    NotRestarted(RequestError),
     /// The device sent an error in place of a value, such as 4.04 when what was observed is gone.
     #[non_exhaustive]
     Refused {
@@ -99,6 +114,8 @@ impl fmt::Display for ObservationEnd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotRegistered => f.write_str("the device is not registered any more"),
+            Self::NotListed => f.write_str("the device does not have it any more"),
+            Self::NotRestarted(error) => write!(f, "it could not be started again: {error}"),
             Self::Refused { code, diagnostic } if diagnostic.is_empty() => {
                 write!(f, "the device ended it with {code}")
             }
@@ -110,12 +127,28 @@ impl fmt::Display for ObservationEnd {
     }
 }
 
+impl ObservationEnd {
+    /// Why one ends that was to be started again.
+    pub(crate) fn not_restarted(error: RequestError) -> Self {
+        match error {
+            RequestError::NotRegistered => Self::NotRegistered,
+            RequestError::Refused { code, diagnostic } => Self::Refused { code, diagnostic },
+            error => Self::NotRestarted(error),
+        }
+    }
+}
+
 /// An observation, from when it is asked for until it ends.
 pub(crate) struct Observation {
     pub device: RegistrationId,
     pub what: Observe,
+    /// It is new with each registration, so that no notification of an earlier one counts.
     pub token: Vec<u8>,
     pub expected: Expected,
+    /// Whether the application has had the first values.
+    pub begun: bool,
+    /// When those have to be there, if the application says.
+    pub first_until: Option<Duration>,
 }
 
 /// The observations of all devices.
@@ -144,6 +177,13 @@ impl Observations {
             }
         }
         Some(observation)
+    }
+
+    /// Notes that the application has the first values.
+    pub fn begin(&mut self, id: ObservationId) {
+        if let Some(observation) = self.all.get_mut(&id) {
+            observation.begun = true;
+        }
     }
 
     pub fn len(&self) -> usize {
