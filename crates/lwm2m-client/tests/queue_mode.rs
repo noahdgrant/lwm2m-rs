@@ -1,6 +1,6 @@
 //! When a device may sleep, message by message (LwM2M Transport 1.1, section 6.5).
 
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
 
 use lwm2m_client::{
     Client, Config, Contents, Definition, Error, Event, Failure, Object, Request, Resource, Sleep,
@@ -47,11 +47,10 @@ struct Peer {
     message_id: u16,
 }
 
-/// Not random, but different each time.
+/// Not random, but different each time, and the same in every run of a test.
 fn count(bytes: &mut [u8]) {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(1);
-    let next = NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+    std::thread_local!(static NEXT: Cell<u32> = const { Cell::new(1) });
+    let next = NEXT.replace(NEXT.get() + 1).to_be_bytes();
     bytes[..4].copy_from_slice(&next);
 }
 

@@ -2,7 +2,7 @@
 
 #![allow(dead_code)] // Not every test uses all of it.
 
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
 
 use lwm2m_core::{
     blockwise::{Event as Received, Params, Transfers},
@@ -21,11 +21,10 @@ pub fn seconds(seconds: u64) -> Duration {
     Duration::from_secs(seconds)
 }
 
-/// Not random, but different each time.
+/// Not random, but different each time, and the same in every run of a test.
 pub fn count(bytes: &mut [u8]) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let mut next = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::thread_local!(static NEXT: Cell<u64> = const { Cell::new(1) });
+    let mut next = NEXT.replace(NEXT.get() + 1);
     for byte in bytes {
         *byte = (next & 63) as u8;
         next >>= 6;

@@ -1,3 +1,5 @@
+extern crate std;
+
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
@@ -5,10 +7,7 @@ use alloc::{
     string::{String, ToString},
     vec,
 };
-use core::{
-    cell::Cell,
-    sync::atomic::{AtomicU32, Ordering},
-};
+use core::cell::Cell;
 
 use lwm2m_core::{
     coap::{
@@ -49,10 +48,14 @@ use Answers::{Accept, Alert, HangUp, Nothing, Refuse};
 const BUSY: Answers = Refuse(ResponseType::ServiceUnavailable);
 const FORBIDDEN: Answers = Refuse(ResponseType::Forbidden);
 
+std::thread_local! {
+    /// What [`count`] gives next. Each [`World`] begins anew, so that every run of a test is the same.
+    static NEXT: Cell<u32> = const { Cell::new(1) };
+}
+
 /// Counts, so that no two tokens are the same.
 fn count(bytes: &mut [u8]) {
-    static NEXT: AtomicU32 = AtomicU32::new(1);
-    let next = NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+    let next = NEXT.replace(NEXT.get() + 1).to_be_bytes();
     bytes[..4].copy_from_slice(&next);
 }
 
@@ -267,6 +270,7 @@ impl World {
     }
 
     fn with(config: Config) -> Self {
+        NEXT.set(1);
         let account = SecurityAccount::bootstrap(uri(0), Credentials::None);
         let endpoint = Endpoint::new(Register::new("dev", 300), config, count as fn(&mut [u8]));
         Self {
@@ -443,7 +447,8 @@ impl World {
                     } else if let Some(instance) = self.endpoint.security_instance(peer) {
                         let account = &self.objects.0.accounts[&instance];
                         assert_eq!(account.short_server_id, peer.short_server_id());
-                        self.connected.insert(peer, account.short_server_id);
+                        let server = account.short_server_id;
+                        self.connects(peer, server);
                         (self.endpoint).connected(peer, &mut self.objects, self.now);
                     }
                 }
@@ -451,7 +456,7 @@ impl World {
                     assert!(!self.connected.contains_key(&peer));
                     self.log.push((self.now.as_secs(), "connect".to_string()));
                     if self.is_reachable {
-                        self.connected.insert(peer, None);
+                        self.connects(peer, None);
                         (self.endpoint).connected(peer, &mut self.objects, self.now);
                     }
                 }
@@ -459,6 +464,12 @@ impl World {
                 None => return,
             }
         }
+    }
+
+    /// Has a new connection. Its message IDs begin anew, and one may be as one from before.
+    fn connects(&mut self, peer: Peer, server: Option<u16>) {
+        self.seen.retain(|(other, _)| *other != peer);
+        self.connected.insert(peer, server);
     }
 
     /// Does what a server does with a message.
@@ -2890,7 +2901,8 @@ fn the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts() 
         .start();
     assert_eq!(world.bootstrap_peer(), None);
     world.answers.insert(0, Nothing);
-    world.run(3);
+    // Two messages that nobody answers, each for 93 seconds at most.
+    world.run(4);
     assert!(world.bootstrap_peer().is_some());
 }
 

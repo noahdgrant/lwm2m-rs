@@ -1,5 +1,7 @@
+extern crate std;
+
 use alloc::{format, vec};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::cell::Cell;
 
 use lwm2m_client::{
     bootstrap::{self as client, Bootstrap},
@@ -55,10 +57,10 @@ impl Provider<Address> for Provide {
     }
 }
 
-/// Not random, but different each time.
+/// Not random, but different each time, and the same in every run of a test.
 fn count(bytes: &mut [u8]) {
-    static NEXT: AtomicU32 = AtomicU32::new(1);
-    let mut next = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::thread_local!(static NEXT: Cell<u32> = const { Cell::new(1) });
+    let mut next = NEXT.replace(NEXT.get() + 1);
     for byte in bytes {
         *byte = (next & 63) as u8;
         next >>= 6;
