@@ -13,14 +13,14 @@ The specifications list what an implementation has to have in their appendix B, 
 
 | | Mandatory: yes | partly | no | Optional: yes | partly | no |
 |---|---|---|---|---|---|---|
-| Client, LwM2M 1.0.2 | 19 | 11 | 0 | 21 | 5 | 12 |
-| Client, Core 1.1.1 | 28 | 9 | 0 | 29 | 3 | 11 |
-| Client, Transport 1.1.1 | 1 | 4 | 0 | 6 | 2 | 8 |
+| Client, LwM2M 1.0.2 | 20 | 10 | 0 | 23 | 5 | 10 |
+| Client, Core 1.1.1 | 29 | 8 | 0 | 30 | 3 | 10 |
+| Client, Transport 1.1.1 | 1 | 4 | 0 | 8 | 2 | 6 |
 | Server, LwM2M 1.0.2 | 33 | 5 | 2 | 5 | 0 | 1 |
 | Server, Core 1.1.1 | 44 | 2 | 0 | 9 | 0 | 4 |
 | Server, Transport 1.1.1 | 0 | 3 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 126 | 34 | 4 | 70 | 10 | 36 |
+| All | 128 | 32 | 4 | 75 | 10 | 31 |
 
 An item that is in the lists of Core and of Transport counts in both.
 
@@ -56,12 +56,12 @@ An item that is in the lists of Core and of Transport counts in both.
 | Server initiated bootstrap in 1.1.1, which is an Execute of `/1/x/9` | – | BOOT-005-C-O | Yes | `a_server_can_have_the_device_bootstrap`, `a_server_moves_the_device_to_another_with_the_bootstrap_trigger`. Only when the application sets `can_bootstrap`. |
 | Bootstrap information of a server | BOOT-006-C-M | BOOT-006-C-M | Yes | `a_device_from_the_factory_gets_a_server_to_register_with`, `credentials_are_what_their_resources_say` |
 | Bootstrap information of a bootstrap server | BOOT-007-C-O | BOOT-007-C-O | Yes | `the_bootstrap_server_can_renew_its_own_account`, `a_new_bootstrap_account_takes_the_place_of_the_one_there_is` |
-| Taking the bootstrap information that is sent | BOOT-008-C-M | BOOT-008-C-M | Partly | `our_client_is_configured_by_leshan_in_each_format`, `a_resource_is_written_where_it_is_and_where_it_is_not`. Only for the objects that say they are `configurable`, which of ours are Security and Server. The information can have instances of others too, such as Connectivity Monitoring, and those are refused. |
+| Taking the bootstrap information that is sent | BOOT-008-C-M | BOOT-008-C-M | Partly | `our_client_is_configured_by_leshan_in_each_format`, `a_resource_is_written_where_it_is_and_where_it_is_not`. Only for the objects that say they are `configurable`, which of ours are Security, Server and Access Control. The information can have instances of others too, such as Connectivity Monitoring, and those are refused. |
 | The bootstrap sequence, in 1.0.2 | BOOT-009-C-M | – | Partly | `a_device_without_servers_bootstraps_and_registers_in_the_order_it_is_given`, `the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts`, `a_bootstrap_waits_for_the_hold_off_time`. It bootstraps when it cannot register with one of its servers, and not only when it can with none. |
 | The bootstrap sequence, in 1.1.1 | – | BOOT-009-C-M | Yes | `a_device_without_servers_bootstraps_and_registers_in_the_order_it_is_given`, `the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts`, `a_bootstrap_waits_for_the_hold_off_time`, `a_failure_makes_the_device_bootstrap_unless_the_server_says_not_to`. 6.1.4 has the same words as 1.0.2, with all servers. But 6.2.1.1 has a resource for each server (`/1/x/16`), which says whether to bootstrap when that one fails, and is true by default. We go by that. |
 | Bootstrap security | BOOT-010-C-M | BOOT-010-C-M | Partly | `our_client_is_configured_by_leshan_over_dtls_and_registers_with_the_key_it_got`, `a_server_with_a_key_is_not_reached_without_it`, `a_server_whose_key_a_bootstrap_changes_gets_a_new_connection`. DTLS with a pre-shared key on Tokio. None on Embassy. When a bootstrap writes the instance of the Security object of a server, the endpoint closes the connection to it, and registers over a new one, which on Tokio is a new DTLS session with the new key. An application that uses a `Client` without the endpoint has to do that itself. |
 | Bootstrap-Request | BOOT-014-C-O | BOOT-014-C-O | Yes | `the_parameters_are_written_as_each_version_has_them`, `a_request_that_fails_is_tried_again_as_often_as_the_configuration_says` |
-| Bootstrap-Finish, -Discover, -Write and -Delete, and in 1.1 -Read | BOOT-015-C-O | BOOT-015-C-O | Partly | `deleting_everything_leaves_the_bootstrap_account_and_what_is_fixed`, `only_the_server_and_the_access_control_objects_can_be_read`, `several_instances_are_written_at_once_and_each_is_replaced`, `the_client_of_this_workspace_says_what_it_has`. Bootstrap-Write and Bootstrap-Delete are only for the objects that say they are `configurable`, which of ours are Security and Server. A Delete of everything leaves the others as they are. |
+| Bootstrap-Finish, -Discover, -Write and -Delete, and in 1.1 -Read | BOOT-015-C-O | BOOT-015-C-O | Partly | `deleting_everything_leaves_the_bootstrap_account_and_what_is_fixed`, `only_the_server_and_the_access_control_objects_can_be_read`, `several_instances_are_written_at_once_and_each_is_replaced`, `the_client_of_this_workspace_says_what_it_has`. Bootstrap-Write and Bootstrap-Delete are only for the objects that say they are `configurable`, which of ours are Security, Server and Access Control. A Delete of everything leaves the others as they are. |
 | Finding and reporting a configuration that is not consistent | BOOT-016-C-O | BOOT-016-C-O | Yes | `a_configuration_that_is_not_consistent_can_be_corrected` |
 | Bootstrap again when one does not finish in time | – | BOOT-017-C-O | Yes | `a_session_that_ends_half_way_changes_nothing_and_is_tried_again` |
 | No answers to other servers during a bootstrap | – | BOOT-018-C-O | Partly | `other_servers_are_ignored_while_the_bootstrap_server_configures_the_device`. Only in a bootstrap that the bootstrap server started. In one that the device asked for, the others get answers. |
@@ -98,7 +98,7 @@ An item that is in the lists of Core and of Transport counts in both.
 | `gt`, `lt` and `st` | DMSE-007-C-O, DMSE-008-C-O, DMSE-009-C-O | DMSE-007-C-O, DMSE-008-C-O, DMSE-009-C-O | Yes | `thresholds_and_steps_decide_what_is_a_change`, `a_step_counts_from_the_last_value_notified` |
 | Cancel parameter: an attribute without a value is unset | DMSE-010-C-O | DMSE-010-C-O | Yes | `a_change_sets_unsets_or_keeps_each_attribute`, `attributes_are_kept_where_they_are_written_and_discovered`. Only this is meant as far as we can tell: 6.3.4 (5.4.4 in 1.0.2) has no parameter of that name. |
 | Execute | DMSE-011-C-M | DMSE-011-C-M | Partly | `a_resource_is_executed_with_its_arguments`, `our_client_executes_with_arguments`. An Execute of an object or an object instance gets 4.00 and not 4.05. Arguments in SenML, which 1.1.1 has, are refused. |
-| Create | DMSE-012-C-M | DMSE-012-C-M | Partly | `an_instance_is_created_and_the_server_told_of_it`, `a_create_that_is_wrong_creates_nothing`, `our_client_creates_and_deletes_instances`. With several servers, no Access Control instance makes the server the owner of what it creates. |
+| Create | DMSE-012-C-M | DMSE-012-C-M | Yes | `an_instance_is_created_and_the_server_told_of_it`, `a_create_that_is_wrong_creates_nothing`, `our_client_creates_and_deletes_instances`, `a_server_owns_what_it_creates_until_it_is_deleted` |
 | Delete | DMSE-013-C-M | DMSE-013-C-M | Yes | `an_instance_is_deleted_and_the_server_told_of_it`, `our_client_creates_and_deletes_instances` |
 | Read-Composite | – | DMSE-014-C-O | Yes | `a_composite_read_has_the_values_of_all_its_paths`, `leshan_reads_and_writes_at_several_paths_in_one_request` |
 | Write-Composite | – | DMSE-015-C-O | Yes | `a_composite_write_changes_what_it_has_and_nothing_else`, `leshan_reads_and_writes_at_several_paths_in_one_request` |
@@ -138,7 +138,7 @@ An item that is in the lists of Core and of Transport counts in both.
 | NoSec | SEC-005-C-O | SEC-005-C-O | Yes | `a_client_registers_and_deregisters_over_ipv4`, `it_registers_and_its_objects_answer_the_server` |
 | UDP channel security | SEC-006-C-O | SEC-006-C-O | Partly | `our_client_talks_with_leshan_over_dtls_and_ipv4`. DTLS 1.2 with pre-shared keys, on Tokio. |
 | Smartcard secure channel | SEC-007-C-O, SEC-009-C-O | SEC-007-C-O, SEC-009-C-O | No | No smartcard. |
-| Access control | SEC-008-C-O | SEC-008-C-O | No | Being worked on. Until then each server has all rights, which 8.1 of Core 1.1.1 allows only where that is what is wanted. |
+| Access control | SEC-008-C-O | SEC-008-C-O | Yes | `each_operation_on_an_instance_takes_its_right_and_no_other`, `no_request_gets_to_an_object_without_a_right`, `no_server_gets_a_right_that_nobody_gave_it`, `a_server_is_not_notified_of_what_it_may_not_read_any_more`. With the feature `access-control`. It [differs](#where-we-differ-on-purpose) in when rights go. |
 
 ### Mechanisms (1.1.1: in Core and in Transport)
 
@@ -154,7 +154,7 @@ An item that is in the lists of Core and of Transport counts in both.
 |---|---|---|---|---|
 | Security | OBJ-001-C-M | OBJ-001-C-M | Partly | `credentials_are_what_their_resources_say`, `a_device_from_the_factory_gets_a_server_to_register_with`. Without the resources for SMS (6 to 9), and those of 1.1.1 for certificates and cipher suites (13 to 16). The link to an OSCORE object (17) can only say that there is none. The application has to purge the account of the bootstrap server when the time in 12 is over. |
 | Server | OBJ-002-C-M | OBJ-002-C-M | Partly | `the_server_object_is_replaced_whole_or_not_at_all`, `the_server_changes_the_lifetime`, `a_server_that_disables_itself_is_left_alone_for_that_long`, `the_server_triggers_an_update`, `the_server_object_has_the_last_alert_and_other_servers_are_told`. Binding (`/1/x/7`) can only be written with the value that it has. These are not there, and optional: APN Link (10), Last Bootstrapped (12), Trigger (21) and Preferred Transport (22). |
-| Access Control | OBJ-003-C-O | OBJ-003-C-O | No | Being worked on. |
+| Access Control | OBJ-003-C-O | OBJ-003-C-O | Yes | `an_owner_manages_the_rights_to_what_it_owns`, `a_bootstrap_server_writes_and_reads_access_rights`, `rights_that_cannot_be_are_refused`. With the feature `access-control`. It [differs](#where-we-differ-on-purpose) in when its last instance goes. |
 | Device | OBJ-004-C-M | OBJ-004-C-M | Partly | `the_device_object_has_what_it_is_given`. Current Time (`/3/0/13`), which is optional, can be read and not written. ExtDevInfo (`/3/0/22`) is not there. |
 | Connectivity Monitoring | OBJ-005-C-O | OBJ-005-C-O | Yes | `a_server_sees_of_the_network_what_the_device_knows`, `leshan_reads_and_observes_the_network_of_our_client`. The application gives the values. |
 | Firmware Update | OBJ-006-C-O | OBJ-006-C-O | Yes | `a_package_is_stored_piece_by_piece_and_installed`, `leshan_pushes_a_package_of_several_hundred_kib_and_has_it_installed`, `leshan_gives_a_uri_and_our_client_says_how_it_went`. With the feature `firmware-update`. The application stores, checks and installs the package, and fetches it when it gets a URI. |
@@ -287,10 +287,9 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Core E.2; 1.0.2, E.2 | A server can write the Binding (`/1/x/7`) | Only the value that it has. Any other gets 4.00 |
 | Core E.4; 1.0.2, E.4 | A server can write the Current Time (`/3/0/13`) | 4.05 |
 | Core 6.1.3.3; 1.0.2, 5.2.3.3 and 5.2.3.4 | A client purges the account of its bootstrap server after the time in `/0/x/12` | Our drivers tell the application the time, which has to call `purge_account` then. If it does not, the account stays |
-| Core 6.1.7.5 and 6.1.2; 1.0.2, 5.2.7.4 and 5.2.2 | A client writes what a Bootstrap-Write has | Only to an object that says it is `configurable`. Of ours those are Security and Server. For any other, such as Device, it is 4.00 |
+| Core 6.1.7.5 and 6.1.2; 1.0.2, 5.2.7.4 and 5.2.2 | A client writes what a Bootstrap-Write has | Only to an object that says it is `configurable`. Of ours those are Security, Server and Access Control. For any other, such as Device, it is 4.00 |
 | Core 6.1.7.6; 1.0.2, 5.2.7.5 | A Bootstrap-Delete of everything removes all instances of all objects, but for the account of the bootstrap server and the Device object. It can also be for any one object or instance | Only what is of a `configurable` object is removed, so the instances of all others stay, such as those of a sensor. A Delete of such an object or instance by itself gets 4.00 |
 | Core 6.2.1; 1.0.2, 5.3.1 | The Server and the Device object are in each Register | They are when the application has them among its objects. Nothing checks that |
-| Core 8 and 6.3.6; Transport 5.2.5; 1.0.2, 7.3 and 5.4.6 | With several servers, each has the rights that the Access Control object gives it | That object is not there, so each server has all rights. A server that creates an instance does not become its owner, and there are no rights to clean up when an account is deleted |
 
 ### Server and bootstrap server
 
@@ -323,6 +322,9 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Core 6.1.4; 1.0.2, 5.2.4 | A device bootstraps when it can register with none of its servers | It does so when one of them has failed, also as a device of 1.0. In 1.1.1 that is what `/1/x/16` says, which is for each server and true by default (6.2.1.1). 1.0.2 has no such resource. Set to false for a server, that one is no reason to bootstrap |
 | Transport 5.2.9 | After some DTLS alerts a client cannot recover by itself | It goes to its bootstrap server, where `/1/x/16` allows it, and goes on trying with the credentials that it has (`an_alert_about_the_credentials_never_ends_the_attempts`). Before a handshake is done anyone can forge an alert. So one that is not encrypted does not end the handshake, which goes on for its 60 seconds (`nobody_can_stop_a_handshake_with_a_forged_alert`), and alerts do not make bootstraps more frequent than their limits (`alerts_that_somebody_forges_change_neither_the_accounts_nor_the_attempts`). A forged one in an outage can still have the device bootstrap sooner, and a server whose account that writes again waits for its Initial Registration Delay (`a_bootstrap_after_a_forged_alert_costs_what_any_does`) |
 | 1.0.2, 5.2.3.4 | A bootstrap server may configure a device that did not ask | Our client takes that only when the application turns it on, as someone who can forge a message could do it too |
+| Core 8.1.2.2 | The rights to an instance go with it | The last instance of the Access Control object stays when a server deletes what it is about. Without any, each server would have all rights, and one server would have brought that about for all (`the_last_rights_stay_when_what_they_are_about_is_deleted`) |
+| Transport 5.2.5 | The rights of a server go when a bootstrap server deletes its account | They go when the bootstrap is done, and not when the account is there again then, as a bootstrap server that writes the same accounts once more would take away all rights there are. A bootstrap that would leave no rights is refused (4.06), unless the bootstrap server has asked for that (see Core 6.1.7.6) (`a_bootstrap_is_refused_that_would_take_all_rights_away_by_the_way`). An object that the application has as not configurable keeps all of its rights (`rights_that_are_not_configurable_stay_whatever_a_bootstrap_deletes`) |
+| Core 6.1.7.6 | A bootstrap server can delete any instance of the Access Control object, so also each by itself until there is none | Our client answers those Deletes with 2.02, and refuses the Bootstrap-Finish (4.06) when none is left that way. A server can take away one meanwhile, so the bootstrap server need not know which one is the last. It opens the device to every server with a Delete of `/2` or `/` instead, after which it writes no rights and gets no error that may be about them (`a_server_that_deletes_during_a_bootstrap_does_not_open_the_device`, `a_refused_write_of_rights_does_not_open_the_device`) |
 | 1.0.2 and 1.1.1 | No limits to what a peer can send | There are limits to sizes and counts, so that nobody can fill the memory. What is over one is refused, with 4.13 for a body, or 5.00 for attributes at too many paths. The configuration sets them |
 
 ## What is not planned

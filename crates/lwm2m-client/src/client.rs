@@ -20,6 +20,7 @@ use lwm2m_core::{
 };
 
 use crate::{
+    access,
     attempts::Attempts,
     bootstrap::view,
     dispatch::{self, Asking, Dispatcher, Later, Outcome, Reading, Reply, Then},
@@ -382,7 +383,8 @@ pub enum SendValuesError {
     /// There are no values.
     Empty,
     /// The one at this path is not a value of the objects: the server does not know of the
-    /// instance, the resource cannot be read, or it has another type or no instances.
+    /// instance or may not read it, the resource cannot be read, or it has another type or no
+    /// instances.
     Path(Path),
     /// The format cannot hold them.
     Encode(EncodeError),
@@ -631,6 +633,8 @@ pub struct Client<R> {
     /// Where the server may have changed something, for the clients of other servers. Without an
     /// [`Endpoint`](crate::endpoint::Endpoint) nobody takes it, so it has a limit.
     touched: Vec<Path>,
+    #[cfg(feature = "access-control")]
+    kept: access::Kept,
     events: VecDeque<Event>,
     /// The datagrams that were still to be sent when the server disabled itself.
     last: VecDeque<Vec<u8>>,
@@ -703,6 +707,8 @@ impl<R: Random> Client<R> {
             #[cfg(feature = "firmware-update")]
             uploads: uploads::Uploads::default(),
             touched: Vec::new(),
+            #[cfg(feature = "access-control")]
+            kept: access::Kept::default(),
             events: VecDeque::new(),
             last: VecDeque::new(),
         };
@@ -857,7 +863,8 @@ impl<R: Random> Client<R> {
         objects: &mut dyn Objects,
         now: Duration,
     ) {
-        if !self.observations.is_empty() || !self.waiting.is_empty() {
+        let is_said = paths.iter().any(|path| access::is_said_at(*path));
+        if !self.observations.is_empty() || !self.waiting.is_empty() || is_said {
             for path in paths {
                 self.changed(*path);
             }
@@ -887,7 +894,11 @@ impl<R: Random> Client<R> {
 
     /// Notes that what is at this path, above it or below it may have changed.
     fn changed(&mut self, path: Path) {
-        self.observations.changed(path);
+        #[cfg(feature = "access-control")]
+        {
+            self.kept.is_told |= access::is_said_at(path);
+        }
+        self.observations.changed(access::reach(path));
         for waiting in &mut self.waiting {
             waiting.told = true;
         }
@@ -957,10 +968,11 @@ impl<R: Random> Client<R> {
         if values.is_empty() {
             return Err(SendValuesError::Empty);
         }
-        let links = &registered.known.objects;
+        let known = &registered.known;
+        let known = (&known.objects, known.parameters.version);
         let nodes: Result<Vec<_>, _> = (values.iter())
             .map(|node| {
-                let fitting = dispatch::reportable(node, links, objects);
+                let fitting = dispatch::reportable(node, self.server_instance, known, objects);
                 fitting.ok_or(SendValuesError::Path(node.path))
             })
             .collect();
@@ -1304,11 +1316,27 @@ impl<R: Random> Client<R> {
     fn report(&mut self, objects: &mut dyn Objects, now: Duration) {
         #[cfg(feature = "firmware-update")]
         self.end_lost_uploads(objects);
+        #[cfg(feature = "access-control")]
+        self.drop_lost_answers(objects);
         if self.observations.is_empty() {
             return;
         }
         let (observations, mut context) = self.observing(objects, now);
         observations.report(&mut context);
+    }
+
+    /// Drops what the server did not fetch yet of answers with something that it may not read any
+    /// more (LwM2M Core 1.1, section 8.2).
+    #[cfg(feature = "access-control")]
+    fn drop_lost_answers(&mut self, objects: &mut dyn Objects) {
+        let (dispatcher, server) = (&self.dispatcher, self.server_instance);
+        let may = |object, instance| {
+            let readable = dispatcher.readable_instances(object, server, objects);
+            readable.has(instance)
+        };
+        for observer in self.kept.look(&mut self.transfers, may) {
+            self.observations.dropped(&observer);
+        }
     }
 
     /// The observations, with what the Server object says of them now, and what they need.
@@ -1330,6 +1358,8 @@ impl<R: Random> Client<R> {
             server: self.server_instance,
             dispatcher: &self.dispatcher,
             transfers: &mut self.transfers,
+            #[cfg(feature = "access-control")]
+            kept: &mut self.kept,
             next_ticket: &mut self.next_ticket,
             objects,
             events: &mut self.events,
@@ -1640,12 +1670,16 @@ impl<R: Random> Client<R> {
         let reading = reply
             .reading
             .filter(|_| self.is_registered() && observe::action(request) == Some(Action::Register));
+        #[cfg(feature = "access-control")]
+        let observer = self.transfers.observer(request);
         match reading {
             Some(reading) => {
                 self.observe(request, reply.response, reading, told, objects, now);
             }
             None => drop(self.respond(request, reply.response)),
         }
+        #[cfg(feature = "access-control")]
+        self.kept.note(observer, reply.origins, &self.transfers);
         for event in reply.events {
             if let Some(path) = event.touched() {
                 self.touched(path);

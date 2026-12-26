@@ -264,6 +264,30 @@ pub trait Object {
         Err(Error::NotAllowed)
     }
 
+    /// This object, if it is the [`AccessControl`](crate::objects::AccessControl) of this crate, or
+    /// has that inside: which server may do what. An object around it has to pass this on. It has to
+    /// be the same each time.
+    ///
+    /// It is only asked of the object with the ID 2. When that has instances and gives `None` here,
+    /// **no server has any right**, and all it asks is refused with 4.01: the client cannot tell
+    /// what the instances say. An application with an Access Control object of its own says so with
+    /// [`checks_access`](Self::checks_access).
+    #[cfg(feature = "access-control")]
+    fn access_control(&mut self) -> Option<&mut crate::objects::AccessControl> {
+        None
+    }
+
+    /// Whether this is an Access Control object of the application's own, for which the application
+    /// checks by itself what each server may do, with [`Request::server`]. The client checks nothing
+    /// then.
+    ///
+    /// It is only asked of an object with the ID 2 without an
+    /// [`access_control`](Self::access_control).
+    #[cfg(feature = "access-control")]
+    fn checks_access(&self) -> bool {
+        false
+    }
+
     /// How many bytes of text or of opaque value a resource holds that no server can read, such as
     /// a key. A bootstrap counts it to the memory that the objects take
     /// ([`bootstrap::Config::max_stored_size`](crate::bootstrap::Config::max_stored_size)). It
@@ -757,6 +781,14 @@ macro_rules! object_behind {
             }
             fn delete(&mut self, instance: u16, request: &mut Request) -> Result<(), Error> {
                 (**self).delete(instance, request)
+            }
+            #[cfg(feature = "access-control")]
+            fn access_control(&mut self) -> Option<&mut crate::objects::AccessControl> {
+                (**self).access_control()
+            }
+            #[cfg(feature = "access-control")]
+            fn checks_access(&self) -> bool {
+                (**self).checks_access()
             }
             fn hidden_size(&self, instance: u16, resource: u16) -> Option<usize> {
                 (**self).hidden_size(instance, resource)

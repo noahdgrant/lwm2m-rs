@@ -20,7 +20,7 @@ serde_json = "1"
 tokio = { version = "1.44", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-lwm2m-client = { workspace = true, features = ["firmware-update"] }
+lwm2m-client = { workspace = true, features = ["access-control", "firmware-update"] }
 lwm2m-server.workspace = true
 lwm2m-tokio = { workspace = true, features = ["dtls"] }
 

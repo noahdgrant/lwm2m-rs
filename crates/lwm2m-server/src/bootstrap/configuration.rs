@@ -87,6 +87,12 @@ impl Configuration {
     ///
     /// The client keeps the account of the bootstrap server and its Device object. The session
     /// goes on when a client answers 4.00 or 4.04, as it does when there is nothing to delete.
+    ///
+    /// **To delete the Access Control object (2), also with [`Path::Root`], gives each server of
+    /// the device all rights**, unless the configuration writes rights after it (LwM2M Core 1.1,
+    /// section 8). To take away some, delete their instances. A client of this project refuses to
+    /// finish when none would be left in that way, or when it has answered something after the Delete
+    /// with an error that may be about rights, such as to a Delete of `/2/7` that is not there.
     pub fn delete(mut self, path: Path) -> Self {
         self.parts.push(Part::Delete(path));
         self

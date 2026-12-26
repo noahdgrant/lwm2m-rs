@@ -18,6 +18,8 @@ use super::{
     Change, Changes, INSTANCE_SIZE, Inconsistency, ServerAccount, VALUE_SIZE,
     view::{ACCESS_CONTROL, ACCOUNT_TIMEOUT, OSCORE, SECURITY, SERVER, View, find},
 };
+#[cfg(feature = "access-control")]
+use crate::access::Refused;
 use crate::{
     dispatch::{self, LINK_FORMAT, Refusal},
     object::{Contents, Objects, Resource, Values},
@@ -105,6 +107,17 @@ impl Session {
             max_values: limits.values,
             max_servers: limits.servers,
             lost_access_rights: false,
+        }
+    }
+
+    /// Hears what the errors were about that requests got since the last time.
+    #[cfg(feature = "access-control")]
+    pub fn note_refused(&mut self, refused: Refused) {
+        if refused.wrote_rights() {
+            self.changes.set_opens(Some(false));
+        } else if refused.may_be_about_rights() && self.changes.opens() == Some(true) {
+            // It has not asked for all rights then. That does no harm to a device that is open.
+            self.changes.set_opens(None);
         }
     }
 
@@ -392,9 +405,22 @@ impl Session {
         self.size = size;
         self.values_left = values_left;
 
+        #[cfg(feature = "access-control")]
+        if object == ACCESS_CONTROL && self.changes.opens() == Some(true) {
+            self.changes.set_opens(None);
+        }
         for (instance, values) in written {
             if id.is_some() {
                 let there = there.contains(&instance);
+                #[cfg(feature = "access-control")]
+                let values = match object {
+                    ACCESS_CONTROL => {
+                        let changes = &self.changes;
+                        let mut view = View { objects, changes };
+                        super::rights::with_target(instance, values, &mut view)
+                    }
+                    _ => values,
+                };
                 self.changes.update(object, instance, values, there);
             } else {
                 self.changes.replace(object, instance, values);
@@ -463,6 +489,12 @@ impl Session {
                 find(objects, object).is_some_and(|object| object.instances().contains(&instance));
             self.changes.delete(object, instance, there);
         }
+        #[cfg(feature = "access-control")]
+        if matches!(path, Path::Root | Path::Object(ACCESS_CONTROL))
+            && find(objects, ACCESS_CONTROL).is_some_and(|object| object.definition().configurable)
+        {
+            self.changes.set_opens(Some(true));
+        }
         Ok(())
     }
 
@@ -471,8 +503,14 @@ impl Session {
     fn finish(&mut self, objects: &mut dyn Objects) -> Result<Outcome, Inconsistency> {
         // Not a copy, for which a small device may have no room.
         let mut changes = mem::take(&mut self.changes);
-        let replaced = self.replace_account(&mut changes, objects);
-        match self.check(&changes, objects) {
+        #[cfg(feature = "access-control")]
+        let opens = changes.opens();
+        #[cfg_attr(not(feature = "access-control"), expect(unused_mut))]
+        let mut replaced = self.replace_account(&mut changes, objects);
+        #[cfg(feature = "access-control")]
+        super::rights::clean_up(&mut changes, objects, &mut replaced);
+        let checked = self.check(&changes, objects);
+        match checked {
             Ok((servers, account_timeout)) => Ok(Outcome {
                 changes,
                 servers,
@@ -480,9 +518,11 @@ impl Session {
             }),
             Err(inconsistency) => {
                 // The server can go on with the changes as they were.
-                for (object, instance, change) in replaced {
+                for (object, instance, change) in replaced.into_iter().rev() {
                     changes.restore(object, instance, change);
                 }
+                #[cfg(feature = "access-control")]
+                changes.set_opens(opens);
                 self.changes = changes;
                 Err(inconsistency)
             }

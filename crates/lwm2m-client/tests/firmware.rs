@@ -1332,3 +1332,34 @@ fn each_server_is_told_whatever_one_of_them_does() {
         assert_eq!(several.told(), [expected; 2], "{what}");
     }
 }
+
+#[cfg(feature = "access-control")]
+#[test]
+fn a_server_without_the_right_to_write_cannot_push_firmware() {
+    use lwm2m_client::objects::{AccessControl, AccessControlInstance as Rights, AccessRights};
+
+    let all_but_write = AccessRights::from_bits(0b1101);
+    let image = image(200);
+    // Whole, in pieces, and in a format that the client puts together first.
+    let whole = put("/5/0/0", OPAQUE, &image);
+    let in_tlv = block(&package_in_tlv(&image), TLV, 0);
+    for (rights, may) in [(all_but_write, false), (AccessRights::WRITE, true)] {
+        for first in [block(&image, OPAQUE, 0), whole.clone(), in_tlv.clone()] {
+            let mut access = AccessControl::default();
+            // Another server owns it.
+            access.put(Rights::new(5, 0, 7).grant(1, rights));
+            let (server, device, update) = objects();
+            let mut objects = (server, device, update, access);
+            let mut peer = Peer::with(&mut objects, Config::default());
+            let is_whole = first.get_option(CoapOption::Block1).is_none();
+            let expected = match (may, is_whole) {
+                (false, _) => "4.01",
+                (true, false) => "2.31",
+                (true, true) => "2.04",
+            };
+            assert_eq!(peer.code(first, &mut objects), expected);
+            assert_eq!(objects.2.firmware.pieces, usize::from(may));
+            assert_eq!(peer.events().len(), usize::from(may && is_whole));
+        }
+    }
+}

@@ -15,6 +15,8 @@ pub use self::{
     connectivity::{ConnectivityMonitoring, ConnectivityStatistics, NetworkBearer},
     location::{Location, Position},
 };
+#[cfg(feature = "access-control")]
+pub use crate::access::{AccessControl, AccessControlInstance, AccessRights};
 pub use lwm2m_core::bootstrap::Credentials;
 use lwm2m_core::{
     arguments::Arguments,
@@ -203,10 +205,11 @@ const SECURITY: Definition<'static> = Definition::new(
 .configurable();
 
 /// Does the changes to the accounts of an object. `values` gives what an account has, and `read` is
-/// the other way round. `None` when one cannot be, or there are too many.
-fn configured<T: Clone>(
+/// the other way round. `None` when one cannot be, or there are more than `max`.
+pub(crate) fn configured<T: Clone>(
     accounts: &BTreeMap<u16, T>,
     changes: &BTreeMap<u16, Change>,
+    max: usize,
     values: impl Fn(&T) -> Values,
     read: impl Fn(Values) -> Option<T>,
 ) -> Option<BTreeMap<u16, T>> {
@@ -226,7 +229,7 @@ fn configured<T: Clone>(
         };
         accounts.insert(*instance, read(new)?);
     }
-    (accounts.len() <= MAX_ACCOUNTS).then_some(accounts)
+    (accounts.len() <= max).then_some(accounts)
 }
 
 impl Security {
@@ -245,6 +248,7 @@ impl Security {
         configured(
             accounts,
             changes,
+            MAX_ACCOUNTS,
             SecurityAccount::values,
             SecurityAccount::read,
         )
@@ -573,6 +577,7 @@ impl Server {
         configured(
             &self.accounts,
             changes,
+            MAX_ACCOUNTS,
             ServerInstance::values,
             ServerInstance::read,
         )
