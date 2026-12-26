@@ -984,6 +984,37 @@ fn a_resource_is_executed_with_its_arguments() {
 }
 
 #[test]
+fn the_arguments_of_an_execute_may_be_in_senml() {
+    let mut peer = Peer::new(objects());
+    let json = r#"[{"bn":"/3311/0/4/","n":"0","vs":"a b"},{"n":"5"},{"n":"2","v":10.3}]"#;
+    assert_eq!(peer.post("/3311/0/4", JSON, json), "2.04");
+    // The same as [{-2: "/3311/0/4/7", 3: "x"}].
+    let cbor = b"\x81\xa2\x21\x6b/3311/0/4/7\x03\x61x";
+    assert_eq!(peer.post("/3311/0/4", SENML_CBOR, cbor), "2.04");
+    assert_eq!(peer.post("/3311/0/4", JSON, ""), "2.04");
+    let calls = ["/0/4?0='a b',2='10.3',5", "/0/4?7='x'", "/0/4?"];
+    assert_eq!(peer.objects.2.calls, calls);
+
+    for json in [
+        "5",
+        // Of another resource, or of no argument.
+        r#"[{"n":"/3311/2/4/0","vs":"a"}]"#,
+        r#"[{"n":"/3311/0/4","vs":"a"}]"#,
+        r#"[{"n":"/3311/0/4/10","vs":"a"}]"#,
+        r#"[{"n":"/3311/0/4/0"},{"n":"/3311/0/4/0"}]"#,
+        r#"[{"n":"/3311/0/4/0","vs":"it's"}]"#,
+    ] {
+        assert_eq!(peer.post("/3311/0/4", JSON, json), "4.00", "{json}");
+    }
+    assert_eq!(peer.objects.2.calls.len(), 3);
+
+    // LwM2M 1.0 has them in plain text only.
+    let mut peer = peer_of_1_0(false);
+    assert_eq!(peer.post("/3311/0/4", JSON, json), "4.00");
+    assert_eq!(peer.post("/3311/0/4", TEXT, "5"), "2.04");
+}
+
+#[test]
 fn an_execute_of_anything_but_a_resource_is_not_allowed() {
     let mut peer = Peer::new(objects());
     for (uri, expected) in [

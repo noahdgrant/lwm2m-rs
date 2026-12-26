@@ -35,10 +35,10 @@ mod text;
 mod tlv;
 mod value;
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use core::{fmt, time::Duration};
 
-use crate::{limit, links::AlternatePath, path::Path};
+use crate::{arguments::Arguments, limit, links::AlternatePath, path::Path};
 use value::Scalar;
 pub use value::{Value, ValueType};
 
@@ -521,6 +521,47 @@ impl DataFormat {
                 .ok_or(DecodeError::TooManyValues)
         })?;
         Ok(paths)
+    }
+
+    /// Reads the arguments of an Execute of `resource`. Only the SenML formats can hold them, besides
+    /// [plain text](Arguments) (LwM2M Core 1.1, section 6.3.5).
+    ///
+    /// The specification does not say how they look in SenML. This takes a record for each, whose name
+    /// is that of the resource and the digit, as of a resource instance:
+    /// `[{"bn":"/3/0/4/","n":"0","vs":"a"},{"n":"5"}]` is `0='a',5`. A value that is no string is as in
+    /// [`Text`](Self::Text).
+    pub fn decode_arguments(
+        self,
+        resource: Path,
+        payload: &[u8],
+        root: Option<&AlternatePath>,
+    ) -> Result<Arguments, DecodeError> {
+        if self == Self::Json {
+            return Err(DecodeError::Malformed);
+        }
+        let mut arguments = Arguments::new();
+        self.read_records(root, payload, |entry| {
+            let digit = match (entry.path, resource) {
+                (Path::ResourceInstance(object, instance, id, digit), Path::Resource(..))
+                    if Path::Resource(object, instance, id) == resource =>
+                {
+                    u8::try_from(digit).ok()
+                }
+                _ => None,
+            };
+            let digit = digit.ok_or(DecodeError::Path)?;
+            let text = |value: Scalar| {
+                let text = text::encode(&value.into_value(None)?)?;
+                String::from_utf8(text).ok()
+            };
+            let value = match entry.value {
+                Some(value) => Some(text(value).ok_or(DecodeError::Value(entry.path))?),
+                None => None,
+            };
+            let added = arguments.add(digit, value);
+            added.map_err(|_| DecodeError::Value(entry.path))
+        })?;
+        Ok(arguments)
     }
 
     /// Gives `sink` each record of a payload of SenML or [`Json`](Self::Json), with the base fields

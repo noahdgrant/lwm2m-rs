@@ -399,7 +399,8 @@ pub struct ServerInstance {
     /// with it (Registration Failure Block, 15). Without it that is not so.
     pub block_on_failure: Option<bool>,
     /// Whether to bootstrap when the device cannot register with this server (Bootstrap on
-    /// Registration Failure, 16). Without it that is so.
+    /// Registration Failure, 16). Without it that is so, but not on a device that registers as LwM2M
+    /// 1.0.
     pub bootstrap_on_failure: Option<bool>,
     /// [`Retry::count`](crate::Retry::count) for this server (Communication Retry Count, 17). Each
     /// wait is twice the one before, so with a large count the attempts go on for years, and the

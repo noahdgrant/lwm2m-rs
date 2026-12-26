@@ -1,4 +1,4 @@
-//! The arguments of an Execute, as plain text (LwM2M Core 1.1, section 6.3.5).
+//! The arguments of an Execute (LwM2M Core 1.1, section 6.3.5).
 
 use alloc::{
     borrow::ToOwned,
@@ -9,7 +9,9 @@ use core::{fmt, str::FromStr};
 
 /// The arguments of an Execute: up to ten, each a digit with or without a value.
 ///
-/// As text they are such as `0,2='10.3'`.
+/// As text they are such as `0,2='10.3'`. [`DataFormat::decode_arguments`] reads them from SenML.
+///
+/// [`DataFormat::decode_arguments`]: crate::data::DataFormat::decode_arguments
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Arguments(BTreeMap<u8, Option<String>>);
 
@@ -40,6 +42,15 @@ impl Arguments {
             return Err(ArgumentsError);
         }
         self.0.insert(digit, value.map(str::to_owned));
+        Ok(())
+    }
+
+    /// Adds one that a peer has sent, with any character in its value but `'`.
+    pub(crate) fn add(&mut self, digit: u8, value: Option<String>) -> Result<(), ArgumentsError> {
+        let has_quote = value.as_ref().is_some_and(|value| value.contains('\''));
+        if digit > 9 || has_quote || self.0.insert(digit, value).is_some() {
+            return Err(ArgumentsError);
+        }
         Ok(())
     }
 
@@ -108,9 +119,7 @@ impl FromStr for Arguments {
                 None => None,
             };
             let digit = u8::try_from(digit).map_err(|_| ArgumentsError)?;
-            if found.0.insert(digit, value).is_some() {
-                return Err(ArgumentsError);
-            }
+            found.add(digit, value)?;
             if !rest.is_empty() {
                 rest = rest.strip_prefix(',').ok_or(ArgumentsError)?;
                 if rest.is_empty() {

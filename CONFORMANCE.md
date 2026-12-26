@@ -13,14 +13,14 @@ The specifications list what an implementation has to have in their appendix B, 
 
 | | Mandatory: yes | partly | no | Optional: yes | partly | no |
 |---|---|---|---|---|---|---|
-| Client, LwM2M 1.0.2 | 24 | 6 | 0 | 24 | 4 | 10 |
-| Client, Core 1.1.1 | 31 | 6 | 0 | 31 | 2 | 10 |
+| Client, LwM2M 1.0.2 | 25 | 5 | 0 | 24 | 4 | 10 |
+| Client, Core 1.1.1 | 32 | 5 | 0 | 31 | 2 | 10 |
 | Client, Transport 1.1.1 | 1 | 4 | 0 | 8 | 2 | 6 |
 | Server, LwM2M 1.0.2 | 33 | 5 | 2 | 5 | 0 | 1 |
 | Server, Core 1.1.1 | 44 | 2 | 0 | 9 | 0 | 4 |
 | Server, Transport 1.1.1 | 0 | 3 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 134 | 26 | 4 | 77 | 8 | 31 |
+| All | 136 | 24 | 4 | 77 | 8 | 31 |
 
 An item that is in the lists of Core and of Transport counts in both.
 
@@ -57,7 +57,7 @@ An item that is in the lists of Core and of Transport counts in both.
 | Bootstrap information of a server | BOOT-006-C-M | BOOT-006-C-M | Yes | `a_device_from_the_factory_gets_a_server_to_register_with`, `credentials_are_what_their_resources_say` |
 | Bootstrap information of a bootstrap server | BOOT-007-C-O | BOOT-007-C-O | Yes | `the_bootstrap_server_can_renew_its_own_account`, `a_new_bootstrap_account_takes_the_place_of_the_one_there_is` |
 | Taking the bootstrap information that is sent | BOOT-008-C-M | BOOT-008-C-M | Yes | `our_client_is_configured_by_leshan_in_each_format`, `a_resource_is_written_where_it_is_and_where_it_is_not`, `a_bootstrap_server_writes_what_the_others_can_only_read`. On purpose not the values of Firmware Update. An object that the application writes takes them when it says that it is `configurable`. |
-| The bootstrap sequence, in 1.0.2 | BOOT-009-C-M | – | Partly | `a_device_without_servers_bootstraps_and_registers_in_the_order_it_is_given`, `the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts`, `a_bootstrap_waits_for_the_hold_off_time`. It bootstraps when it cannot register with one of its servers, and not only when it can with none. |
+| The bootstrap sequence, in 1.0.2 | BOOT-009-C-M | – | Partly | `a_device_without_servers_bootstraps_and_registers_in_the_order_it_is_given`, `the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts`, `a_bootstrap_waits_for_the_hold_off_time`. `a_device_of_1_0_bootstraps_only_when_all_servers_fail`. A device that registers as 1.0 goes by all its servers, unless it has the resource of 1.1 (`/1/x/16`) all the same. |
 | The bootstrap sequence, in 1.1.1 | – | BOOT-009-C-M | Yes | `a_device_without_servers_bootstraps_and_registers_in_the_order_it_is_given`, `the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts`, `a_bootstrap_waits_for_the_hold_off_time`, `a_failure_makes_the_device_bootstrap_unless_the_server_says_not_to`. 6.1.4 has the same words as 1.0.2, with all servers. But 6.2.1.1 has a resource for each server (`/1/x/16`), which says whether to bootstrap when that one fails, and is true by default. We go by that. |
 | Bootstrap security | BOOT-010-C-M | BOOT-010-C-M | Partly | `our_client_is_configured_by_leshan_over_dtls_and_registers_with_the_key_it_got`, `a_server_with_a_key_is_not_reached_without_it`, `a_server_whose_key_a_bootstrap_changes_gets_a_new_connection`. DTLS with a pre-shared key on Tokio. None on Embassy. When a bootstrap writes the instance of the Security object of a server, the endpoint closes the connection to it, and registers over a new one, which on Tokio is a new DTLS session with the new key. An application that uses a `Client` without the endpoint has to do that itself. |
 | Bootstrap-Request | BOOT-014-C-O | BOOT-014-C-O | Yes | `the_parameters_are_written_as_each_version_has_them`, `a_request_that_fails_is_tried_again_as_often_as_the_configuration_says` |
@@ -98,7 +98,7 @@ An item that is in the lists of Core and of Transport counts in both.
 | `gt`, `lt` and `st` | DMSE-007-C-O, DMSE-008-C-O, DMSE-009-C-O | DMSE-007-C-O, DMSE-008-C-O, DMSE-009-C-O | Yes | `thresholds_and_steps_decide_what_is_a_change`, `a_step_counts_from_the_last_value_notified` |
 | Cancel parameter: an attribute without a value is unset | DMSE-010-C-O | DMSE-010-C-O | Yes | `a_change_sets_unsets_or_keeps_each_attribute`, `attributes_are_kept_where_they_are_written_and_discovered`. Only this is meant as far as we can tell: 6.3.4 (5.4.4 in 1.0.2) has no parameter of that name. |
 | Execute, in 1.0.2 | DMSE-011-C-M | – | Yes | `a_resource_is_executed_with_its_arguments`, `an_execute_of_anything_but_a_resource_is_not_allowed`, `our_client_executes_with_arguments` |
-| Execute, in 1.1.1 | – | DMSE-011-C-M | Partly | `a_resource_is_executed_with_its_arguments`, `an_execute_of_anything_but_a_resource_is_not_allowed`, `our_client_executes_with_arguments`. Arguments in SenML are refused. |
+| Execute, in 1.1.1 | – | DMSE-011-C-M | Yes | `a_resource_is_executed_with_its_arguments`, `the_arguments_of_an_execute_may_be_in_senml`, `an_execute_of_anything_but_a_resource_is_not_allowed`, `our_client_executes_with_arguments`. How arguments look in SenML we had to [decide ourselves](#where-we-differ-on-purpose). |
 | Create | DMSE-012-C-M | DMSE-012-C-M | Yes | `an_instance_is_created_and_the_server_told_of_it`, `a_create_that_is_wrong_creates_nothing`, `our_client_creates_and_deletes_instances`, `a_server_owns_what_it_creates_until_it_is_deleted` |
 | Delete | DMSE-013-C-M | DMSE-013-C-M | Yes | `an_instance_is_deleted_and_the_server_told_of_it`, `our_client_creates_and_deletes_instances` |
 | Read-Composite | – | DMSE-014-C-O | Yes | `a_composite_read_has_the_values_of_all_its_paths`, `leshan_reads_and_writes_at_several_paths_in_one_request` |
@@ -309,7 +309,7 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Section | What the specification has | What we do, and why |
 |---|---|---|
 | Core 7.4.5 and B.1 | The list has the JSON of 1.0 as optional for a client. The text says that a client of 1.1 must not use it | A client that registers as 1.1 refuses it (4.06 or 4.15), as the text says. One that registers as 1.0 has it |
-| Core 6.3.5 | The arguments of an Execute may be in SenML | Our client answers 4.00. The specification does not say how arguments look in SenML |
+| Core 6.3.5 | The arguments of an Execute may be in SenML, and nothing says how they look in it. 1.2 has only plain text again | Our client takes each as an instance of the resource, with the digit as its ID: `[{"bn":"/3/0/4/","n":"0","vs":"a"},{"n":"5"}]` is `0='a',5` (`the_arguments_of_an_execute_may_be_in_senml`). We know of no other implementation that sends any, and our server sends plain text |
 | Transport 6.7 | A Register with a parameter that the server does not know may get 4.00 | Our server skips it. Other implementations send parameters of their own, as Leshan's client can (`what_leshan_registers_with_is_read`) |
 | Transport 5.6 and 5.7 | The Echo and Request-Tag options are those of draft-ietf-core-echo-request-tag-02, of June 2018, which gives them no numbers yet, and an Echo value 4 to 40 bytes | We go by RFC 9175, which the draft became: Echo is option 252, with 1 to 40 bytes, and Request-Tag is option 292 |
 | Core E.2 | A client registers again once the Disable Timeout (`/1/x/5`) has passed | After four Disables in a short time it waits longer, so that there is one registration a minute. Without DTLS anyone who forges the server's address could have a device register all the time |
@@ -317,7 +317,7 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Core 5.2.2 and 5.2.3 | What is about an object or a resource that is not supported is silently ignored, when possible | A resource that is not known is left out of a Write of an instance and of a Create. A request for one that is not there, or for such an object, gets 4.04, so that the server knows, as table 6.7 of Transport has it |
 | Core 5.1.2 | The grammar of `gt` and `lt` has no sign | We take and send negative numbers. A temperature can be below zero |
 | Core 6.2.1.1 | A client gives up on a server when all its attempts have failed | It tries again after a day, so that an outage does not lose the server for good. `last_resort` in the configuration turns that off |
-| Core 6.1.4; 1.0.2, 5.2.4 | A device bootstraps when it can register with none of its servers | It does so when one of them has failed, also as a device of 1.0. In 1.1.1 that is what `/1/x/16` says, which is for each server and true by default (6.2.1.1). 1.0.2 has no such resource. Set to false for a server, that one is no reason to bootstrap |
+| Core 6.1.4 | A device bootstraps when it can register with none of its servers | It does so when one of them has failed. That is what `/1/x/16` says, which is for each server and true by default (6.2.1.1). Set to false for a server, that one is no reason to bootstrap. A device of 1.0, which has no such resource, goes by all of them |
 | Transport 5.2.9 | After some DTLS alerts a client cannot recover by itself | It goes to its bootstrap server, where `/1/x/16` allows it, and goes on trying with the credentials that it has (`an_alert_about_the_credentials_never_ends_the_attempts`). Before a handshake is done anyone can forge an alert. So one that is not encrypted does not end the handshake, which goes on for its 60 seconds (`nobody_can_stop_a_handshake_with_a_forged_alert`), and alerts do not make bootstraps more frequent than their limits (`alerts_that_somebody_forges_change_neither_the_accounts_nor_the_attempts`). A forged one in an outage can still have the device bootstrap sooner, and a server whose account that writes again waits for its Initial Registration Delay (`a_bootstrap_after_a_forged_alert_costs_what_any_does`) |
 | 1.0.2, 5.2.3.4 | A bootstrap server may configure a device that did not ask | Our client takes that only when the application turns it on, as someone who can forge a message could do it too |
 | Core 8.1.2.2 | The rights to an instance go with it | The last instance of the Access Control object stays when a server deletes what it is about. Without any, each server would have all rights, and one server would have brought that about for all (`the_last_rights_stay_when_what_they_are_about_is_deleted`) |
