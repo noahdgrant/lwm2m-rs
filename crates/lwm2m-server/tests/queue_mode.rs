@@ -4,17 +4,18 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Address, Device, START, TestServer, content, events, seconds, server_with};
+use common::{Address, Device, START, TestServer, content, count, events, seconds, server_with};
 use lwm2m_core::{
     blockwise::{Params, Transfers},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{Node, Value},
     observe::{self, Action},
     path::Path,
+    registration::Register,
 };
 use lwm2m_server::{
-    Config, Content, Event, ObservationEnd, ObservationId, Observe, Registration, RegistrationId,
-    Request, RequestError, RequestId,
+    Access, Config, Content, Event, ObservationEnd, ObservationId, Observe, Refusal, Registration,
+    RegistrationId, Request, RequestError, RequestId, Server,
 };
 
 const OBJECTS: &str = "</1/0>,</3/0>,</5/0>";
@@ -70,7 +71,11 @@ fn update(
     answer_all(server, device, now)
 }
 
-fn answer_all(server: &mut TestServer, device: &mut Device, now: Duration) -> Vec<String> {
+fn answer_all<P: Access<Address>>(
+    server: &mut TestServer<P>,
+    device: &mut Device,
+    now: Duration,
+) -> Vec<String> {
     let mut paths = Vec::new();
     loop {
         let received = device.exchange(server, now);
@@ -564,6 +569,60 @@ fn what_waits_goes_on_when_the_device_registers_again() {
     assert!(matches!(&events[1], Event::Registered { id, replaced: Some(_), .. } if *id == new));
     let ended = ended(&events);
     assert_eq!(ended, [(first, None), (second, None)]);
+}
+
+/// Lets any client have any name. The last digit of an address says who it is.
+struct LastDigit;
+
+impl Access<Address> for LastDigit {
+    fn register(&mut self, _: &Address, parameters: &Register) -> Result<String, Refusal> {
+        parameters.endpoint.clone().ok_or(Refusal::UnknownEndpoint)
+    }
+
+    fn owns(&mut self, from: &Address, registration: &Registration<Address>) -> bool {
+        from % 10 == registration.address % 10
+    }
+}
+
+#[test]
+fn what_waits_goes_only_to_the_client_it_is_for() {
+    // The same client from elsewhere, and another.
+    for (address, is_same) in [(11, true), (2, false)] {
+        let random = count as fn(&mut [u8]);
+        let mut server = Server::with_access(Config::default(), random, LastDigit);
+        let mut device = Device::new(1);
+        let register = format!("/rd?{V1_1}");
+        device.send(RequestType::Post, &register, OBJECTS);
+        device.exchange(&mut server, START);
+        let old = server.by_endpoint("dev").unwrap().id;
+        server.handle_timeout(NIGHT);
+        let write = Request::write(MODEL, [Node::new(MODEL, Value::String("secret".into()))]);
+        let requests = [write, Request::read(BATTERY).with_timeout(MORNING)];
+        let [first, second] = requests.map(|request| server.send(&old, &request, NIGHT).unwrap());
+        events(&mut server);
+
+        let mut next = Device::new(address);
+        next.send(RequestType::Post, &register, OBJECTS);
+        let asked = answer_all(&mut server, &mut next, MORNING);
+        let happened = events(&mut server);
+        let ended = ended(&happened);
+        assert_eq!(ended.len(), 2);
+        assert_eq!([ended[0].0, ended[1].0], [first, second]);
+        if is_same {
+            assert_eq!(asked, ["3/0/1", "3/0/9"]);
+        } else {
+            assert_eq!(asked, Vec::<String>::new());
+            let error = Some(RequestError::NotRegistered);
+            assert!(ended.iter().all(|(_, result)| *result == error));
+            assert!(matches!(happened.last(), Some(Event::Registered { .. })));
+            // The first does not get them back, and nothing more is said of them.
+            device.send(RequestType::Post, &register, OBJECTS);
+            let asked = answer_all(&mut server, &mut device, MORNING);
+            assert_eq!(asked, Vec::<String>::new());
+            let happened = events(&mut server);
+            assert!(matches!(happened[..], [Event::Registered { .. }]));
+        }
+    }
 }
 
 #[test]

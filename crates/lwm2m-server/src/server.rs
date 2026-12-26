@@ -380,8 +380,9 @@ struct Move<A> {
 ///   when the device wakes.
 ///
 /// Many devices register again when they wake. So the requests that wait are not lost when the
-/// device registers again: they go on with its new registration. But an observation, also one that
-/// was still to be made, ends with the registration, as for any device.
+/// device registers again: they go on with its new registration, if [`Access::owns`] says that it is
+/// the same client. If not, they end with [`RequestError::NotRegistered`]. But an observation, also
+/// one that was still to be made, ends with the registration, as for any device.
 ///
 /// A request that was sent while the device was awake and is not acknowledged ends with
 /// [`RequestError::TimedOut`], as the device may have had it. Those behind it wait for the device
@@ -1170,6 +1171,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         if let Some(existing) = existing
             && let Some(registration) = self.registry.get(&existing)
             && registration.parameters.queue_mode
+            && self.requests.count(&existing) > 0
+            && self.access.owns(from, registration)
         {
             self.requests.hand_over(&existing, id);
         }

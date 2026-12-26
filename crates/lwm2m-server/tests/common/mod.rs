@@ -10,10 +10,10 @@ use lwm2m_core::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
     },
 };
-use lwm2m_server::{Config, Event, RegistrationId, Server};
+use lwm2m_server::{Access, AllowAll, Config, Event, RegistrationId, Server};
 
 pub type Address = u16;
-pub type TestServer = Server<Address, fn(&mut [u8])>;
+pub type TestServer<P = AllowAll> = Server<Address, fn(&mut [u8]), P>;
 
 pub const START: Duration = Duration::from_secs(1000);
 
@@ -40,7 +40,7 @@ pub fn server() -> TestServer {
     server_with(Config::default())
 }
 
-pub fn events(server: &mut TestServer) -> Vec<Event<Address>> {
+pub fn events<P: Access<Address>>(server: &mut TestServer<P>) -> Vec<Event<Address>> {
     std::iter::from_fn(|| server.poll_event()).collect()
 }
 
@@ -83,7 +83,11 @@ impl Device {
 
     /// Passes datagrams both ways until there are none. What is for another address is lost.
     /// Gives what this device received.
-    pub fn exchange(&mut self, server: &mut TestServer, now: Duration) -> Vec<Received> {
+    pub fn exchange<P: Access<Address>>(
+        &mut self,
+        server: &mut TestServer<P>,
+        now: Duration,
+    ) -> Vec<Received> {
         loop {
             let up: Vec<_> = std::iter::from_fn(|| self.transfers.poll_transmit(now)).collect();
             for datagram in &up {
