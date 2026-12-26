@@ -293,15 +293,15 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Section | The rule | What we do |
 |---|---|---|
 | Core 6.4.1; 1.0.2, 5.5.1 | A server starts its observations again whenever a client registers | They end with an event, and the application has to observe again (`an_observation_ends_with_the_registration`). If it does not, there are no more notifications |
-| Transport 5.2.8.1; 1.0.2, 7.1.7 | A server has the cipher suites TLS_PSK_WITH_AES_128_CCM_8 and TLS_PSK_WITH_AES_128_CBC_SHA256 | Only the first of the two, and TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. A device that has only the second cannot connect. The specification itself tells clients not to use it |
+| Transport 5.2.8.1; 1.0.2, 7.1.7 | A server has the cipher suites TLS_PSK_WITH_AES_128_CCM_8 and TLS_PSK_WITH_AES_128_CBC_SHA256 | Only the first of the two, and TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. A device that has only the one with CBC cannot connect. The specification itself tells clients not to use it |
 | Transport 5.2.4; 1.0.2, 7.1.4 | A bootstrap server takes pre-shared keys, raw public keys and certificates | Pre-shared keys only |
 | Transport 5.7 | A server can verify that an operation is fresh | It cannot, as the client |
 | Transport 5.3; 1.0.2, 7.1.10 | Without DTLS a server compares the endpoint name with what the network has authenticated | It takes any name, unless the application has an `Access` of its own that compares it |
 | 1.0.2, 5.2.3.4 and 5.2.5 | A bootstrap server can start a bootstrap, over a secure session | Over DTLS only with a device that has a session with it (`a_server_cannot_start_with_a_device_that_has_no_session`) |
 
-### Met, and not tested
+### Not tested
 
-- That a device on Tokio registers again after its IP address has changed. What it does when an Update gets no answer is tested: `a_client_that_gets_no_answer_makes_a_new_connection`.
+- What a device on Tokio does when its IP address changes. Only what it does when it gets no answer is tested: `a_client_that_gets_no_answer_makes_a_new_connection`.
 - Bootstrap that a bootstrap server starts, with an implementation that is not ours. Leshan does not have it.
 - That our server can write the Access Control, Connectivity Monitoring, Location and Connectivity Statistics objects of a device.
 
