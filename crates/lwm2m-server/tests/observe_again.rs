@@ -650,6 +650,75 @@ fn a_restart_waits_while_another_client_has_the_address() {
 }
 
 #[test]
+fn a_restart_is_sent_when_another_client_leaves_the_address() {
+    let other = "ep=other&lt=600&lwm2m=1.1";
+    let leaves = [
+        (RequestType::Post, "", ""),
+        (RequestType::Delete, "", ""),
+        (RequestType::Post, other, OBJECTS),
+    ];
+    for (method, query, objects) in leaves {
+        let (mut server, mut device, _, observation, _) = observed();
+        send_register(&mut device, NAME, OBJECTS);
+        let before = device.asked(&mut server, START);
+        let mut other_device = Device::new(1);
+        other_device.transfers =
+            lwm2m_core::blockwise::Transfers::new(Default::default(), 0x7000_0000);
+        let id = other_device.register(&mut server, other, OBJECTS);
+        events(&mut server);
+
+        let mut moved = Device::new(2);
+        let uri_there = match query {
+            "" => format!("/rd/{id}"),
+            query => format!("/rd?{query}"),
+        };
+        moved.send(method, &uri_there, objects);
+        let datagram = moved.transfers.poll_transmit(START).unwrap();
+        server.receive(2, &datagram, START);
+        let sent = requests(&mut server, START);
+        let [(1, request)] = &sent[..] else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(uri(request), "3/0/9");
+        assert_ne!(request.get_token(), before.get_token());
+        events(&mut server);
+        let mut answer = level(1, 70);
+        answer.header.set_type(MessageType::Acknowledgement);
+        answer.header.message_id = request.header.message_id;
+        answer.set_token(request.get_token().to_vec());
+        server.receive(1, &answer.to_bytes().unwrap(), START);
+        assert_eq!(notified(&events(&mut server)), (observation, 70));
+    }
+}
+
+/// It was sent before the device slept, and has no limit from then on.
+#[test]
+fn a_restart_of_a_device_that_sleeps_waits_when_another_client_gets_the_address() {
+    let mut config = Config::default();
+    config.awake_time = seconds(5);
+    let (mut server, mut device, _, observation, _) = observed_with(config);
+    send_register(&mut device, "ep=dev&lt=60000&lwm2m=1.1&Q", OBJECTS);
+    device.asked(&mut server, START);
+    let id = server.by_endpoint("dev").unwrap().id;
+    server.handle_timeout(START + seconds(5));
+    assert!(server.by_id(&id).unwrap().is_asleep());
+    let mut other = Device::new(1);
+    other.transfers = lwm2m_core::blockwise::Transfers::new(Default::default(), 0x7000_0000);
+    send_register(&mut other, "ep=other&lt=60000&lwm2m=1.1", OBJECTS);
+    other.exchange(&mut server, START + seconds(6));
+    server.handle_timeout(START + seconds(5000));
+    assert!(!events(&mut server).iter().any(is_end));
+
+    let morning = START + seconds(30_000);
+    let mut moved = Device::new(2);
+    moved.send(RequestType::Post, &format!("/rd/{id}"), "");
+    let request = moved.asked(&mut server, morning);
+    events(&mut server);
+    moved.respond(&mut server, &request, level(1, 70), morning);
+    assert_eq!(notified(&events(&mut server)), (observation, 70));
+}
+
+#[test]
 fn one_with_no_values_yet_is_asked_for_whatever_is_listed() {
     let (mut server, mut device, id, ..) = observed();
     let object = server.observe(&id, &Path::Object(5).into(), START).unwrap();

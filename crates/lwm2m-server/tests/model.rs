@@ -5,7 +5,7 @@
 mod common;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::Duration,
 };
 
@@ -157,6 +157,8 @@ struct World {
     cancels: BTreeMap<Vec<u8>, BTreeSet<u16>>,
     /// The most there were with one token.
     most_cancels: usize,
+    /// What the server sent before the answer that was awaited.
+    undelivered: VecDeque<(Address, Vec<u8>)>,
     sequence: u32,
     message_id: u16,
 }
@@ -187,6 +189,7 @@ impl World {
             last_asked: BTreeMap::new(),
             cancels: BTreeMap::new(),
             most_cancels: 0,
+            undelivered: VecDeque::new(),
             sequence: 0,
             message_id: 0,
         }
@@ -271,9 +274,16 @@ impl World {
         }
         self.server
             .receive(from, &request.to_bytes().unwrap(), self.now);
-        let (to, datagram) = self.server.poll_transmit(self.now).unwrap();
-        let answer = Packet::from_bytes(&datagram).unwrap();
-        assert_eq!((to, answer.header.message_id), (from, self.message_id));
+        let answer = loop {
+            let (to, datagram) = self.server.poll_transmit(self.now).unwrap();
+            let packet = Packet::from_bytes(&datagram).unwrap();
+            if to == from {
+                break packet;
+            }
+            // For the device that is alone at an address again.
+            self.undelivered.push_back((to, datagram));
+        };
+        assert_eq!(answer.header.message_id, self.message_id);
         let location = answer.get_option(CoapOption::LocationPath);
         let location = location.and_then(|segments| segments.back().cloned());
         (answer.header.get_code(), location.unwrap_or_default())
@@ -683,7 +693,9 @@ impl World {
 
     /// Has the devices answer some of what they are sent, sometimes wrongly.
     fn deliver(&mut self, rng: &mut Rng) {
-        while let Some((to, datagram)) = self.server.poll_transmit(self.now) {
+        while let Some((to, datagram)) =
+            (self.undelivered.pop_front()).or_else(|| self.server.poll_transmit(self.now))
+        {
             let packet = Packet::from_bytes(&datagram).unwrap();
             if !matches!(packet.header.code, MessageClass::Request(_)) {
                 continue;

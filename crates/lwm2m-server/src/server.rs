@@ -378,8 +378,9 @@ struct Move<A> {
 ///   from the last answer of the device to any request, or the time that
 ///   [`Observe::with_timeout`] gives, from the Register.
 /// - When the address of the device changes before it has answered, it is asked at the new one in
-///   the time that is left. When another client gets the address, the same happens once the device
-///   is heard again.
+///   the time that is left. When another client gets the address, the same happens once that one
+///   says that it has left it, or the device is heard again. But one that had no values yet ends
+///   with [`RequestError::Moved`] or [`RequestError::AddressTaken`], as a request does.
 /// - An observation ends with [`ObservationEnd::NotListed`] when the device listed what it is of
 ///   and does not any more, with [`ObservationEnd::Refused`] when the device refuses, and with
 ///   [`ObservationEnd::NotRestarted`] when there is no answer. One that had no values yet is asked
@@ -1277,10 +1278,15 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             objects,
         });
         self.attach(from, id);
+        let left = replaced.as_ref().map(|replaced| replaced.address.clone());
         self.events.push_back(Event::Registered { id, replaced });
         // Of those handed over, and of the observations that start again.
         let expires = now.saturating_add(self.config.request_timeout);
         self.requests.set_expiry(&id, Some(expires));
+        if let Some(left) = left.filter(|left| left != from) {
+            // The client that was there before is sent what waits for it.
+            self.send_waiting(&left);
+        }
 
         let mut created = response(ResponseType::Created);
         for segment in [REGISTER_PATH, id.as_str()] {
@@ -1312,6 +1318,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let known = self.registry.get(&id).map(|known| &known.objects);
         let objects = self.objects(request, known)?;
 
+        let mut left = None;
         if registration.address != *from {
             let previous = registration.address.clone();
             // Those that wait are sent to the new address.
@@ -1324,6 +1331,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 until: self.forget_at(now),
             };
             self.move_observations(&id, &moved.from, from, &RequestError::Moved);
+            left = Some(moved.from.clone());
             self.moves.insert(id, moved);
         }
         let mut registration = self.registry.remove(&id).ok_or(ResponseType::NotFound)?;
@@ -1339,6 +1347,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         if slept {
             self.wake(&id, now);
         }
+        if let Some(left) = left {
+            // The client that was there before is sent what waits for it.
+            self.send_waiting(&left);
+        }
         Ok(response(ResponseType::Changed))
     }
 
@@ -1348,7 +1360,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let registration = self.end(&id, true, now);
         // The client is here, and carries out requests until it has the answer.
         self.hold(from);
-        self.events.extend(registration.map(Event::Deregistered));
+        if let Some(registration) = registration {
+            self.send_waiting(&registration.address);
+            self.events.push_back(Event::Deregistered(registration));
+        }
         Ok(response(ResponseType::Deleted))
     }
 
