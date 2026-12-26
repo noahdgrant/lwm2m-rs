@@ -789,6 +789,37 @@ fn a_failure_makes_the_device_bootstrap_unless_the_server_says_not_to() {
 }
 
 #[test]
+fn a_device_of_1_0_bootstraps_only_when_all_servers_fail() {
+    let of_1_0 = |set: fn(&mut ServerInstance), second| {
+        let mut world = World::new();
+        let mut parameters = Register::new("dev", 300);
+        parameters.version = ProtocolVersion::V1_0;
+        world.endpoint = Endpoint::new(parameters, Config::default(), count as _).unwrap();
+        let mut world = world.server(1, BUSY, set).server(2, second, any).start();
+        world.answers.insert(0, Nothing);
+        world.run(16);
+        world.log().contains(&"900 bootstrap".into())
+    };
+    assert!(!of_1_0(any, Accept));
+    assert!(of_1_0(any, BUSY));
+    // It does not have the resource, but the application may give it all the same.
+    let eager = |server: &mut ServerInstance| server.bootstrap_on_failure = Some(true);
+    assert!(of_1_0(eager, Accept));
+}
+
+#[test]
+fn a_refusal_does_not_make_a_device_of_1_0_bootstrap() {
+    let mut world = World::new();
+    let mut parameters = Register::new("dev", 300);
+    parameters.version = ProtocolVersion::V1_0;
+    world.endpoint = Endpoint::new(parameters, Config::default(), count as _).unwrap();
+    let mut world = world.server(1, FORBIDDEN, any).server(2, Accept, any);
+    world = world.start();
+    world.run(1);
+    assert!(!world.log().iter().any(|what| what.ends_with("bootstrap")));
+}
+
+#[test]
 fn the_device_bootstraps_when_all_servers_fail_whatever_they_say() {
     let mut world = World::new()
         .server(1, BUSY, patient(any))

@@ -37,6 +37,7 @@ pub const TARGET: Target = Target {
         "read with something nested",
         "paths read again",
         "too many paths",
+        "arguments read",
     ],
 };
 
@@ -284,6 +285,12 @@ fn paths(case: &mut Case, root: Option<&AlternatePath>) {
     let count = case.rng.below(6);
     let paths: Vec<_> = (0..count).map(|_| case.rng.path()).collect();
     let written = format.encode_paths(root, &paths).expect("valid paths");
+    let resource = match paths.first() {
+        Some(Path::ResourceInstance(object, instance, id, _)) => {
+            Path::Resource(*object, *instance, *id)
+        }
+        _ => Path::Resource(3, 0, 4),
+    };
     let all = DecodeOptions::default().with_root(root);
     assert_eq!(format.decode_paths(&written, all), Ok(paths));
     for _ in 0..12 {
@@ -303,6 +310,11 @@ fn paths(case: &mut Case, root: Option<&AlternatePath>) {
             case.rng.mutate(&mut payload, WORDS);
         }
         case.note(|| format!("{format:?} paths {}", hex(&payload)));
+        // The arguments of an Execute are such records too, some without a value.
+        if let Ok(arguments) = format.decode_arguments(resource, &payload, root) {
+            case.count("arguments read");
+            assert_eq!(arguments.to_string().parse(), Ok(arguments));
+        }
         let max = max_values(case);
         let limit = limit::<Path>(max, payload.len());
         let read = case.within("memory to read", limit, || {

@@ -582,10 +582,34 @@ impl Dispatcher {
         }
         match path {
             Path::Resource(_, _, id) if target.is_for_execute(id) => {
-                execute(target, instance, id, request, asking)
+                if !target.object.has(instance, id) {
+                    return Err(Code(ResponseType::NotFound));
+                }
+                let arguments = self.arguments(path, request)?;
+                execute(target, instance, id, &arguments, asking)
             }
             _ => Err(NOT_ALLOWED),
         }
+    }
+
+    /// The arguments of an Execute. In LwM2M 1.0 they are plain text only (LwM2M 1.0.2, section 8.2.5).
+    fn arguments(&self, resource: Path, request: &Packet) -> Result<Arguments, Refusal> {
+        const TEXT: DataFormat = DataFormat::Text;
+        let format = number(request, CoapOption::ContentFormat)?;
+        let payload = &request.payload;
+        let arguments = match format.map_or(Some(TEXT), DataFormat::from_content_format) {
+            _ if payload.is_empty() => Some(Arguments::new()),
+            Some(TEXT) => {
+                let text = core::str::from_utf8(payload).ok();
+                text.and_then(|text| text.parse().ok())
+            }
+            Some(format) if self.version != ProtocolVersion::V1_0 => {
+                let root = self.root.as_ref();
+                format.decode_arguments(resource, payload, root).ok()
+            }
+            _ => None,
+        };
+        arguments.ok_or(Code(ResponseType::BadRequest))
     }
 
     /// What it takes for the server that asks to do this.
@@ -1726,31 +1750,15 @@ fn execute(
     target: Target<'_>,
     instance: u16,
     id: u16,
-    request: &Packet,
+    arguments: &Arguments,
     asking: &mut Asking<'_>,
 ) -> Answer {
-    if !target.object.has(instance, id) {
-        return Err(Code(ResponseType::NotFound));
-    }
-    let format = number(request, CoapOption::ContentFormat)?;
-    let arguments = match format.and_then(DataFormat::from_content_format) {
-        _ if request.payload.is_empty() => Some(Arguments::new()),
-        // Which arguments a SenML payload has, the specification does not say.
-        Some(DataFormat::Text) => parse_arguments(&request.payload),
-        None if format.is_none() => parse_arguments(&request.payload),
-        _ => None,
-    };
-    let arguments = arguments.ok_or(Code(ResponseType::BadRequest))?;
     let path = Path::Resource(target.id, instance, id);
     let events = [Event::Executed(path)].into();
     let done = Done::new(response(ResponseType::Changed), events, asking.server);
     asking.conclude(done, |request| {
-        target.object.execute(instance, id, &arguments, request)
+        target.object.execute(instance, id, arguments, request)
     })
-}
-
-fn parse_arguments(payload: &[u8]) -> Option<Arguments> {
-    core::str::from_utf8(payload).ok()?.parse().ok()
 }
 
 /// The IDs of an object's instances, each once and in order.

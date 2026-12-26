@@ -637,6 +637,21 @@ fn a_composite_payload_has_paths_with_different_roots() {
 }
 
 #[test]
+fn the_arguments_of_an_execute_are_records_of_the_resource() {
+    let root = "/lwm2m".parse().unwrap();
+    let resource = path("/3/0/4");
+    let json = br#"[{"bn":"/lwm2m/3/0/4/","n":"0","vs":"a"},{"n":"5"},{"n":"1","vb":true}]"#;
+    let arguments = SenmlJson.decode_arguments(resource, json, Some(&root));
+    assert_eq!(arguments.unwrap().to_string(), "0='a',1='1',5");
+    let none = SenmlJson.decode_arguments(resource, json, None);
+    assert_eq!(none, Err(DecodeError::Path));
+    for format in [Json, Tlv, DataFormat::Text] {
+        let read = format.decode_arguments(resource, json, Some(&root));
+        assert_eq!(read, Err(DecodeError::Malformed));
+    }
+}
+
+#[test]
 fn the_paths_of_a_composite_request_have_no_values() {
     // Leshan's server.
     let paths = vec![path("/3/0/0"), path("/1"), path("/3442/0/1110")];

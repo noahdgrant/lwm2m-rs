@@ -13,13 +13,11 @@
 //! - A server that has its turn is left alone for its Initial Registration Delay Timer (14) first,
 //!   until it was registered with once. That is so after each bootstrap, and after each
 //!   [`start`](Endpoint::start).
-//! - It bootstraps when a server has failed whose Bootstrap on Registration Failure (16) is not
-//!   false, and when all have, whatever that says. A server has failed when all attempts have
-//!   ([`Retry::sequence_count`]). LwM2M 1.0 does not have that resource: by it a device bootstraps
-//!   when it can register with none of its servers (LwM2M Core 1.0.2, section 5.2.4). The endpoint
-//!   does not look at the version, and takes a resource that is not there as true. For a device that
-//!   speaks 1.0, set [`bootstrap_on_failure`](crate::objects::ServerInstance::bootstrap_on_failure)
-//!   of all servers to false, also after each bootstrap.
+//! - It bootstraps when all servers have failed, and when one has whose Bootstrap on Registration
+//!   Failure (16) is true. A server has failed when all attempts have ([`Retry::sequence_count`]).
+//!   Without that resource it is true from LwM2M 1.1 on. LwM2M 1.0 does not have it: a device that
+//!   registers as 1.0 bootstraps when it can register with none of its servers (LwM2M 1.0.2, section
+//!   5.2.4), unless the resource is there all the same.
 //! - Such a server also makes it bootstrap when it refuses a Register with a code of class 4 (table
 //!   E.2-2), and not only once all attempts have failed. 4.08 and 4.29 do not count, which say that
 //!   the server cannot do it now.
@@ -175,7 +173,7 @@ use lwm2m_core::{
     exchange::SendError,
     path::Path,
     random::Random,
-    registration::Register,
+    registration::{ProtocolVersion, Register},
     status::StatusCode,
 };
 
@@ -456,9 +454,12 @@ struct Settings {
 }
 
 impl Settings {
-    /// With the defaults of the specification (LwM2M Core 1.1, table 6.2.1.1.-1), or those of
-    /// `retry`, for what is not there.
-    fn read(instance: u16, mut retry: Retry, objects: &mut dyn Objects) -> Self {
+    /// With the defaults of the specification (LwM2M Core 1.1, table 6.2.1.1.-1), or those of the
+    /// client's `retry`, for what is not there.
+    fn read(instance: u16, config: &Config, objects: &mut dyn Objects) -> Self {
+        let mut retry = config.client.retry;
+        // LwM2M 1.0 has the device bootstrap when all servers have failed (LwM2M 1.0.2, section 5.2.4).
+        let bootstrap = config.bootstrap.version != ProtocolVersion::V1_0;
         let mut view = View {
             objects,
             changes: &Changes::default(),
@@ -488,7 +489,7 @@ impl Settings {
             order: view.of_server(instance, PRIORITY_ORDER),
             delay,
             block: view.is_true(instance, FAILURE_BLOCK).unwrap_or(false),
-            bootstrap: view.is_true(instance, BOOTSTRAP_ON_FAILURE).unwrap_or(true),
+            bootstrap: (view.is_true(instance, BOOTSTRAP_ON_FAILURE)).unwrap_or(bootstrap),
             retry: with_pauses(retry),
             sequence_delay,
         }
@@ -1365,7 +1366,7 @@ impl<R: Random + Clone> Endpoint<R> {
         objects: &mut dyn Objects,
     ) {
         let instance = account.server_instance;
-        let settings = Settings::read(instance, self.config.client.retry, objects);
+        let settings = Settings::read(instance, &self.config, objects);
         let mut config = self.config.client.clone();
         config.server_instance = instance;
         config.retry = settings.retry;
@@ -1929,7 +1930,7 @@ impl<R: Random + Clone> Endpoint<R> {
                 continue;
             };
             let instance = account.server_instance;
-            server.settings = Settings::read(instance, self.config.client.retry, objects);
+            server.settings = Settings::read(instance, &self.config, objects);
             server.needs_help = false;
             server.client.set_retry(server.settings.retry);
             server.client.objects_changed(objects, now);
