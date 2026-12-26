@@ -54,6 +54,17 @@ const MAX_SEGMENT: usize = 255;
 
 const TOKEN_LENGTH: usize = 8;
 
+/// How long after the Update that follows a Send that timed out there may be another, while the
+/// server goes on answering no Send. It doubles each time, up to [`LONGEST_PAUSE`].
+///
+/// This is some three times as long as a Send takes to time out, so that a server that never
+/// answers one gets fewer Updates than Sends.
+const FIRST_PAUSE: Duration = Duration::from_secs(5 * 60);
+
+/// A lost registration or session is noticed about this long after at most, when the device goes on
+/// to send. For that a server that never answers a Send gets some 24 more Updates a day.
+const LONGEST_PAUSE: Duration = Duration::from_secs(60 * 60);
+
 /// How long a Register or an Update waits at least when too many messages were sent for one more.
 const LATER: Duration = Duration::from_secs(1);
 
@@ -307,8 +318,9 @@ pub enum Failure {
     /// The registration that a Send was part of ended.
     Unregistered,
     /// The client gave up on a Send that the server did not acknowledge, because an Update was due
-    /// ([`Client::send_values`]). The server may have the values or not. The client is still
-    /// registered, so they can be sent again now.
+    /// ([`Client::send_values`]). The server may have the values or not. They can be
+    /// sent again now, unless the lifetime was over by then too, as after a long sleep: then an
+    /// [`Event::RegistrationLost`] follows.
     GivenUp,
     /// The message could not be sent.
     NotSent(SendError),
@@ -451,8 +463,16 @@ struct Registered {
     due: Option<(Duration, Duration)>,
     /// Whether an Update is wanted that need not change anything.
     refresh: bool,
-    /// Whether a Send timed out, and the server has answered none since.
-    unanswered: bool,
+    /// Once a Send has timed out, until the server answers one.
+    unanswered: Option<Unanswered>,
+}
+
+/// The server answers no Sends.
+struct Unanswered {
+    /// From when on another that times out leads to an Update again.
+    ask_again: Duration,
+    /// How long that was from the last one on.
+    pause: Duration,
 }
 
 /// The request that waits for the server's response. There is one at a time.
@@ -879,8 +899,13 @@ impl<R: Random> Client<R> {
     /// It takes a registration: after [`register`](Self::register), wait for
     /// [`Event::Registered`]. When the server refuses the values with 4.04 or 4.00, it may have
     /// lost the registration. The client then sends an Update, and registers again if that is refused
-    /// too. It does the same when a Send times out, but only once until the server answers a Send
-    /// again or the client registers again: a server that never answers one is not asked each time.
+    /// too.
+    ///
+    /// It also sends an Update when a Send times out, but not for each while they go on timing out,
+    /// as the server may just not answer them. The next one that times out 5 minutes later or more
+    /// leads to another Update, then 10 minutes later, and so on up to an hour. This begins anew
+    /// when the server answers a Send, or the client registers again. To find out sooner, call
+    /// [`update`](Self::update).
     ///
     /// Some 230 messages a second can be sent for long, notifications included, and fewer to a server
     /// that acknowledges nothing: see [`Exchanges::send`](lwm2m_core::exchange::Exchanges::send).
@@ -1143,7 +1168,7 @@ impl<R: Random> Client<R> {
         let respond_by = self.sending.as_ref().and_then(|sending| sending.respond_by);
         if respond_by.is_some_and(|at| at <= now) {
             self.drop_sending(Failure::TimedOut);
-            self.send_timed_out();
+            self.send_timed_out(now);
         }
         if self.leave_by().is_some_and(|at| at <= now) {
             self.drop_pending();
@@ -1392,9 +1417,9 @@ impl<R: Random> Client<R> {
         };
         self.sending = None;
         match (&result, &mut self.state) {
-            (Err(Failure::TimedOut), _) => self.send_timed_out(),
+            (Err(Failure::TimedOut), _) => self.send_timed_out(now),
             (Ok(()) | Err(Failure::Refused { .. }), State::Registered(registered)) => {
-                registered.unanswered = false;
+                registered.unanswered = None;
             }
             _ => {}
         }
@@ -1413,14 +1438,23 @@ impl<R: Random> Client<R> {
     }
 
     /// The server may have lost the registration, or the session. An Update finds out. There is one
-    /// when Sends begin to time out, and not for each: the server may just not answer them.
-    fn send_timed_out(&mut self) {
-        if let State::Registered(registered) = &mut self.state
-            && !mem::replace(&mut registered.unanswered, true)
-        {
-            // One that is pending finds out too.
-            registered.refresh |= self.pending.is_none();
-        }
+    /// when Sends begin to time out, and then not for each, as the server may just not answer them.
+    /// No timer is set for the next, so that a device that sends nothing can sleep.
+    fn send_timed_out(&mut self, now: Duration) {
+        let State::Registered(registered) = &mut self.state else {
+            return;
+        };
+        let pause = match &registered.unanswered {
+            Some(unanswered) if now < unanswered.ask_again => return,
+            Some(unanswered) => unanswered.pause.saturating_mul(2).min(LONGEST_PAUSE),
+            None => FIRST_PAUSE,
+        };
+        registered.unanswered = Some(Unanswered {
+            ask_again: now.saturating_add(pause),
+            pause,
+        });
+        // One that is pending finds out too.
+        registered.refresh |= self.pending.is_none();
     }
 
     pub(crate) fn drop_sending(&mut self, failure: Failure) {
@@ -1721,7 +1755,7 @@ impl<R: Random> Client<R> {
                             due: due(&pending, self.patience, now),
                             known: pending.registration,
                             refresh: false,
-                            unanswered: false,
+                            unanswered: None,
                         });
                         self.observations.registered();
                         self.events.push_back(Event::Registered);

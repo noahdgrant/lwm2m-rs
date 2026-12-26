@@ -527,10 +527,8 @@ fn an_update_follows_when_sends_begin_to_time_out() {
             assert_eq!(peer.wait(), [Event::SendFailed(Failure::TimedOut)]);
 
             // The server answers no Send, and is not asked each time.
-            for _ in 0..10 {
-                assert_eq!(peer.sent(), []);
-                time_out(&mut peer, is_acknowledged);
-            }
+            assert_eq!(peer.sent(), []);
+            time_out(&mut peer, is_acknowledged);
             assert_eq!(peer.sent(), []);
 
             // Until it has answered one again.
@@ -541,6 +539,86 @@ fn an_update_follows_when_sends_begin_to_time_out() {
             assert_eq!(peer.sent(), []);
         }
     }
+}
+
+/// Has values to send all the time until then, none of which are answered. The server answers each
+/// Update. Gives when they came.
+fn updates_while_no_send_is_answered(peer: &mut Peer, until: Duration) -> Vec<Duration> {
+    let mut updates = Vec::new();
+    while peer.now < until {
+        time_out(peer, false);
+        for update in peer.sent() {
+            updates.push(peer.now);
+            peer.answer(&update, ResponseType::Changed);
+            assert_eq!(peer.events(), [Event::Updated]);
+        }
+    }
+    updates
+}
+
+/// How long after an Update there may be another, in minutes, while no Send is answered.
+const PAUSES: [u64; 7] = [5, 10, 20, 40, 60, 60, 60];
+
+fn minutes(minutes: u64) -> Duration {
+    Duration::from_secs(60 * minutes)
+}
+
+#[test]
+fn updates_come_ever_later_while_no_send_is_answered() {
+    let mut peer = Peer::new();
+    for _ in 0..2 {
+        let end = peer.now + minutes(6 * 60);
+        let updates = updates_while_no_send_is_answered(&mut peer, end);
+        assert!(updates.len() > PAUSES.len(), "{updates:?}");
+        for (two, pause) in updates.windows(2).zip(PAUSES) {
+            let waited = two[1] - two[0];
+            // The Send that is on its way by then has to time out first.
+            let longest = minutes(pause) + Params::default().max_transmit_wait();
+            assert!(waited >= minutes(pause) && waited <= longest, "{updates:?}");
+        }
+        // The pauses begin anew once a Send is answered.
+        peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
+        let request = peer.only();
+        peer.answer(&request, ResponseType::Changed);
+        assert_eq!(peer.events(), [Event::Sent]);
+    }
+}
+
+#[test]
+fn a_registration_that_is_lost_later_is_noticed_within_the_pause() {
+    let wait = Params::default().max_transmit_wait();
+    for lost_after in [3, 30, 100, 300].map(minutes) {
+        let mut peer = Peer::new();
+        let lost_at = peer.now + lost_after;
+        updates_while_no_send_is_answered(&mut peer, lost_at);
+        // From here on the server answers nothing.
+        // The pause, the Send that is on its way by then, and the Update.
+        let latest = peer.now + minutes(60) + 2 * wait;
+        let noticed = loop {
+            let _ = peer.send(&[celsius(1.0)], SenmlCbor);
+            let events = peer.wait();
+            assert!(peer.now <= latest, "{lost_after:?}");
+            if events.contains(&Event::RegistrationLost(Failure::TimedOut)) {
+                break peer.now;
+            }
+            assert_eq!(events, [Event::SendFailed(Failure::TimedOut)]);
+        };
+        peer.register();
+        // The pauses begin anew.
+        let updates = updates_while_no_send_is_answered(&mut peer, noticed + minutes(20));
+        assert!(updates[1] - updates[0] <= minutes(5) + wait);
+    }
+}
+
+#[test]
+fn a_device_that_sends_nothing_more_sends_no_updates_either() {
+    let mut peer = Peer::new();
+    time_out(&mut peer, false);
+    let update = peer.only();
+    peer.answer(&update, ResponseType::Changed);
+    assert_eq!(peer.events(), [Event::Updated]);
+    // The lifetime has no end here.
+    assert_eq!(peer.client.poll_timeout(), None);
 }
 
 #[test]
