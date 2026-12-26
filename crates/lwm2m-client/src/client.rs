@@ -71,6 +71,11 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(60 * 60);
 /// How long a Register or an Update waits at least when too many messages were sent for one more.
 const LATER: Duration = Duration::from_secs(1);
 
+/// How many Updates servers can cause at once, and how long after that until each of the next. The
+/// peer decides how often it asks, and can be anyone who forges the server's address.
+const PROMPTED_AT_ONCE: u32 = 8;
+const PROMPTED_PAUSE: Duration = Duration::from_secs(10);
+
 /// How a client behaves. The default has the values the specifications give: start from it, and
 /// set the fields that differ.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -278,10 +283,10 @@ pub enum Event {
     /// The server is not known to have taken the values of [`Client::send_values`]. It has not
     /// with [`Failure::Refused`], and otherwise it may have.
     SendFailed(Failure),
-    /// The server gets no answer to one of its requests, which may have been acted on. The answer
-    /// had to go in a message of its own, as one that an object gives [later](Request::later), and
-    /// too many messages wait to be acknowledged ([`SendError::Full`]) or were sent in a short time
-    /// ([`SendError::TooFast`]).
+    /// The server gets no answer to one of its confirmable requests, which may have been acted on.
+    /// The answer had to go in a message of its own, as one that an object gives
+    /// [later](Request::later), and too many messages wait to be acknowledged
+    /// ([`SendError::Full`]) or were sent in a short time ([`SendError::TooFast`]).
     NotAnswered(SendError),
 }
 
@@ -533,8 +538,29 @@ struct Registered {
     due: Option<(Duration, Duration)>,
     /// Whether an Update is wanted that need not change anything.
     refresh: bool,
+    /// Whether an Update waits because servers have caused too many.
+    is_held: bool,
     /// Once a Send has timed out, until the server answers one.
     unanswered: Option<Unanswered>,
+}
+
+/// The Updates that servers have caused.
+#[derive(Default)]
+struct Prompted {
+    /// When there can be as many at once again as at first.
+    settled_at: Duration,
+}
+
+impl Prompted {
+    /// From when on there can be one more.
+    fn next_at(&self) -> Duration {
+        let others = PROMPTED_PAUSE.saturating_mul(PROMPTED_AT_ONCE - 1);
+        self.settled_at.saturating_sub(others)
+    }
+
+    fn sent(&mut self, now: Duration) {
+        self.settled_at = self.settled_at.max(now).saturating_add(PROMPTED_PAUSE);
+    }
 }
 
 /// The server answers no Sends.
@@ -699,6 +725,7 @@ pub struct Client<R> {
     state: State,
     pending: Option<Pending>,
     attempts: Attempts,
+    prompted: Prompted,
     /// Whether the connection of the last registration ended soon after it was made.
     was_brief: bool,
     sending: Option<Sending>,
@@ -800,6 +827,7 @@ impl<R: Random> Client<R> {
             state: State::Idle,
             pending: None,
             attempts: Attempts::first(),
+            prompted: Prompted::default(),
             was_brief: false,
             sending: None,
             #[cfg(feature = "firmware-update")]
@@ -955,6 +983,13 @@ impl<R: Random> Client<R> {
         self.report(objects, now);
     }
 
+    /// The same for what another server did.
+    pub(crate) fn changed_by_another(&mut self, objects: &mut dyn Objects, now: Duration) {
+        self.look_at(objects);
+        self.update_if_prompted(now);
+        self.report(objects, now);
+    }
+
     /// Tells the client that values at this path or below it may have changed, so that the server
     /// is notified if it observes them. It is not when they are the same, or when the attributes
     /// say that it need not know.
@@ -1063,7 +1098,7 @@ impl<R: Random> Client<R> {
         now: Duration,
     ) -> Result<(), SendValuesError> {
         // The lifetime may be over.
-        self.update_if_needed(now);
+        self.update_if_prompted(now);
         let State::Registered(registered) = &self.state else {
             return Err(SendValuesError::NotRegistered);
         };
@@ -1167,7 +1202,7 @@ impl<R: Random> Client<R> {
         #[cfg(feature = "firmware-update")]
         self.handle_transfers(objects, now);
         self.look_at(objects);
-        self.update_if_needed(now);
+        self.update_if_prompted(now);
         self.report(objects, now);
     }
 
@@ -1269,7 +1304,7 @@ impl<R: Random> Client<R> {
         self.transfers.receive(datagram, now);
         self.handle_transfers(objects, now);
         self.look_at(objects);
-        self.update_if_needed(now);
+        self.update_if_prompted(now);
         self.report(objects, now);
     }
 
@@ -1319,7 +1354,7 @@ impl<R: Random> Client<R> {
         if matches!(self.state, State::Retrying(at) if at <= now) {
             self.send_register(None, now);
         }
-        self.update_if_needed(now);
+        self.update_if_prompted(now);
         self.report(objects, now);
     }
 
@@ -1333,7 +1368,11 @@ impl<R: Random> Client<R> {
         let own = match (&self.pending, &self.state) {
             (Some(pending), _) => pending.respond_by,
             (None, State::Retrying(at) | State::Disabled(at)) => Some(*at),
-            (None, State::Registered(registered)) => registered.due.map(|(update_at, _)| update_at),
+            (None, State::Registered(registered)) => {
+                let due = registered.due.map(|(update_at, _)| update_at);
+                let held = registered.is_held.then(|| self.prompted.next_at());
+                due.into_iter().chain(held).min()
+            }
             (None, _) => None,
         };
         let observations = (self.observations).poll_timeout(self.is_registered(), &self.transfers);
@@ -1898,8 +1937,11 @@ impl<R: Random> Client<R> {
         match &sent {
             Ok(Some(id)) => self.observations.id_used(*id),
             // Too many messages wait to be acknowledged, or were sent in a short time. The server gets
-            // no answer, as if this one were lost.
-            Err(error @ (SendError::Full | SendError::TooFast)) => {
+            // no answer, as if this one were lost. That is nothing to tell of a request that is not
+            // confirmable: the answer can be lost anyway, and there is no limit to how many come.
+            Err(error @ (SendError::Full | SendError::TooFast))
+                if request.header.get_type() == MessageType::Confirmable =>
+            {
                 self.events.push_back(Event::NotAnswered(error.clone()));
             }
             // The others are a response that is not wanted any more.
@@ -1935,6 +1977,7 @@ impl<R: Random> Client<R> {
                             due: due(&pending, self.patience, now),
                             known: pending.registration,
                             refresh: false,
+                            is_held: false,
                             unanswered: None,
                         });
                         self.observations.registered();
@@ -2013,8 +2056,7 @@ impl<R: Random> Client<R> {
         }
         let retry_at = if failure == Failure::NotSent(SendError::TooFast) {
             // It was not tried, and says nothing of the server.
-            let at = self.transfers.poll_timeout();
-            Some(at.unwrap_or_default().max(now.saturating_add(LATER)))
+            Some(retry_when_too_fast(&self.transfers, now))
         } else {
             let delay = self.attempts.failed(&self.retry);
             delay.map(|delay| now.saturating_add(delay))
@@ -2026,9 +2068,21 @@ impl<R: Random> Client<R> {
 
     /// Sends an Update when one is due or something changed. While one is pending it waits.
     fn update_if_needed(&mut self, now: Duration) {
+        self.update_within(None, now);
+    }
+
+    /// The same when it may be a server that wants it. If servers have caused too many, it waits too.
+    /// One that is due does not.
+    fn update_if_prompted(&mut self, now: Duration) {
+        self.update_within(Some(self.prompted.next_at()), now);
+    }
+
+    /// `prompted_at` is from when on a server can have one, if it may be a server that wants it.
+    fn update_within(&mut self, prompted_at: Option<Duration>, now: Duration) {
         let State::Registered(registered) = &mut self.state else {
             return;
         };
+        registered.is_held = false;
         if self.pending.is_some() {
             return;
         }
@@ -2041,11 +2095,17 @@ impl<R: Random> Client<R> {
         if !due && !registered.refresh && registered.known == self.wanted {
             return;
         }
+        let is_prompted = prompted_at.is_some() && !due;
+        if is_prompted && prompted_at > Some(now) {
+            registered.is_held = true;
+            return;
+        }
         registered.refresh = false;
         let Some(request) = registered.update_request(&self.wanted) else {
             return self.register(now);
         };
         match self.send(request, now) {
+            Ok(()) if is_prompted => self.prompted.sent(now),
             Ok(()) => {}
             // The registration is as good as before.
             Err(SendError::TooFast) => {
@@ -2201,6 +2261,12 @@ fn due(accepted: &Pending, transmissions: Duration, now: Duration) -> Option<(Du
     let margin = transmissions.max(lifetime / 100).min(lifetime / 2);
     let update_at = accepted.sent.saturating_add(lifetime - margin);
     Some((update_at, now.saturating_add(lifetime)))
+}
+
+/// When to try again to send a request that was refused with [`SendError::TooFast`].
+pub(crate) fn retry_when_too_fast(transfers: &Transfers, now: Duration) -> Duration {
+    let at = transfers.poll_timeout().unwrap_or_default();
+    at.max(now.saturating_add(LATER))
 }
 
 pub(crate) fn new_transfers(params: blockwise::Params, random: &mut impl Random) -> Transfers {

@@ -309,9 +309,13 @@ impl Object for Security {
 
 /// The Server object (1): what the device knows of each server it registers with.
 ///
-/// A server can write its lifetime and its binding, execute Registration Update Trigger, and execute Disable. The
-/// [`Client`](crate::Client) of that server acts on all of these. It can turn Send on, by writing
-/// false to Mute Send (23). No server can create or delete an account, but a bootstrap server can.
+/// A server can write its lifetime and its binding, execute Registration Update Trigger, and execute
+/// Disable. The [`Client`](crate::Client) of that server acts on all of these. It can turn Send on, by
+/// writing false to Mute Send (23). No server can create or delete an account, but a bootstrap server
+/// can.
+///
+/// The Updates that servers cause have a limit: 8 at once, and then one each 10 seconds. What they
+/// ask for past that is in the next one.
 ///
 /// When [`can_bootstrap`](Self::can_bootstrap) is set, a server can also execute Bootstrap-Request
 /// Trigger (9). Then the application has to [bootstrap](crate::bootstrap) once it gets

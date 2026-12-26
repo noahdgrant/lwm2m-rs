@@ -82,7 +82,7 @@ use crate::{
         session::{Answer, Limits, Session},
         view::{HOLD_OFF, OSCORE, SECURITY, View},
     },
-    client::{new_transfers, status},
+    client::{new_transfers, retry_when_too_fast, status},
     dispatch,
     object::Objects,
 };
@@ -242,7 +242,8 @@ pub enum Failure {
     /// The application stored the changes, but had changed its objects meanwhile, so that they do
     /// not take them any more: see [`Bootstrap::stored`].
     NotTaken(Inconsistency),
-    /// The Bootstrap-Request could not be sent.
+    /// The Bootstrap-Request could not be sent. With [`SendError::TooFast`] it does not count as one
+    /// of the attempts ([`Retry::count`]).
     NotSent(SendError),
     /// The block-wise transfer of the Bootstrap-Request, or of the response, could not go on.
     Transfer(blockwise::Failure),
@@ -767,6 +768,7 @@ impl<R: Random> Bootstrap<R> {
         let mut token = [0; TOKEN_LENGTH];
         self.random.fill(&mut token);
         request.set_token(token.to_vec());
+        self.transfers.note_time(now);
         match self.transfers.send(request) {
             Ok(message_id) => {
                 self.state = State::Requesting(Pending {
@@ -789,6 +791,10 @@ impl<R: Random> Bootstrap<R> {
         self.forget_request();
         self.forget_refused();
         let retry_at = match mem::replace(&mut self.origin, Origin::Device) {
+            Origin::Device if failure == Failure::NotSent(SendError::TooFast) => {
+                // It was not tried, and says nothing of the server.
+                Some(retry_when_too_fast(&self.transfers, now))
+            }
             Origin::Device => {
                 let delay = self.attempts.failed(&self.config.retry);
                 delay.map(|delay| now.saturating_add(delay))

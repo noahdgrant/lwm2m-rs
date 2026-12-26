@@ -1029,6 +1029,25 @@ fn an_alert_gets_to_an_object_behind_a_pointer() {
 }
 
 #[test]
+fn updates_that_one_server_triggers_for_another_have_a_limit() {
+    let mut world = World::new().server(1, Accept, any).server(2, Accept, any);
+    world.objects.1.accounts.get_mut(&2).unwrap().lifetime = 86_400;
+    let mut world = world.start();
+    world.log.clear();
+    let updates = |world: &World| -> Vec<u64> {
+        let updates = world.log.iter().filter(|(_, what)| what == "update 2");
+        updates.map(|(at, _)| *at).collect()
+    };
+    for _ in 0..100 {
+        world.ask(world.peer(1), RequestType::Post, "/1/2/8", &[]);
+        world.settle();
+    }
+    assert_eq!(updates(&world), [0; 8]);
+    world.run(1);
+    assert_eq!(updates(&world), [0, 0, 0, 0, 0, 0, 0, 0, 10]);
+}
+
+#[test]
 fn a_binding_gets_to_an_object_behind_a_pointer_and_only_where_there_is_none() {
     let mut server = ServerObject::new(1, 300);
     for binding in ["UQ", "U"] {

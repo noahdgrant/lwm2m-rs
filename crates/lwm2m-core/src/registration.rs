@@ -157,8 +157,9 @@ impl Bindings {
         non_ip: false,
     };
 
-    /// The value of `b`. It is an error when the version has none for these. LwM2M 1.0 has Queue Mode in it (LwM2M 1.0, section 5.3.1.1), and
-    /// later versions do not (LwM2M Core 1.1, section 6.2.1.2).
+    /// The value of `b`. It is an error when the version has none for these. LwM2M 1.0 has Queue
+    /// Mode in it (LwM2M 1.0, section 5.3.1.1), and later versions do not (LwM2M Core 1.1, section
+    /// 6.2.1.2).
     pub fn write(
         self,
         version: ProtocolVersion,

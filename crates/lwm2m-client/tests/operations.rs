@@ -336,6 +336,10 @@ impl<O: Objects> Peer<O> {
 
     /// Answers a request of the client.
     fn accept(&mut self, request: &Packet, code: ResponseType) {
+        self.accept_at(request, code, NOW);
+    }
+
+    fn accept_at(&mut self, request: &Packet, code: ResponseType, now: Duration) {
         let mut response = Packet::new();
         response.header.set_type(MessageType::Acknowledgement);
         response.header.message_id = request.header.message_id;
@@ -345,7 +349,7 @@ impl<O: Objects> Peer<O> {
             response.add_option(CoapOption::LocationPath, b"rd".to_vec());
         }
         let datagram = response.to_bytes().unwrap();
-        self.client.receive(&datagram, &mut self.objects, NOW);
+        self.client.receive(&datagram, &mut self.objects, now);
     }
 
     /// What the notification says that is sent now, which the server acknowledges.
@@ -2108,6 +2112,116 @@ fn the_server_triggers_an_update() {
     assert_eq!(options(&update, CoapOption::UriPath), ["rd"]);
     assert!(update.get_option(CoapOption::UriQuery).is_none());
     assert!(update.payload.is_empty());
+}
+
+/// Has the server trigger an Update with a request that is not confirmable, and takes its answer.
+fn trigger(peer: &mut Peer<AllObjects>, id: u16, now: Duration) -> Option<Packet> {
+    let mut trigger = request(RequestType::Post, "/1/0/8");
+    trigger.header.set_type(MessageType::NonConfirmable);
+    trigger.header.message_id = id;
+    trigger.set_token(id.to_be_bytes().to_vec());
+    let datagram = trigger.to_bytes().unwrap();
+    (peer.client).receive(&datagram, &mut peer.objects, now);
+    sent_update(peer, now)
+}
+
+/// The Update that is sent now, which the server accepts.
+fn sent_update(peer: &mut Peer<AllObjects>, now: Duration) -> Option<Packet> {
+    let mut update = None;
+    while let Some(packet) = peer.sent_at(now) {
+        if matches!(packet.header.code, MessageClass::Request(_)) {
+            assert_eq!(options(&packet, CoapOption::UriPath), ["rd"]);
+            peer.accept_at(&packet, ResponseType::Changed, now);
+            assert!(update.replace(packet).is_none());
+        }
+    }
+    update
+}
+
+/// A registered client whose own Update is not due for long.
+fn peer_for_long() -> Peer<AllObjects> {
+    let mut objects = objects();
+    let account = objects.0.accounts.get_mut(&0).unwrap();
+    account.lifetime = 86_400;
+    account.mute_send = Some(false);
+    Peer::new(objects)
+}
+
+#[test]
+fn a_flood_of_triggers_leads_to_few_updates_and_the_last_to_one() {
+    let mut peer = peer_for_long();
+    let mut updates = 0;
+    let mut events = Vec::new();
+    for id in 0..=u16::MAX {
+        updates += u32::from(trigger(&mut peer, id, NOW).is_some());
+        events.append(&mut peer.events());
+    }
+    assert_eq!(updates, 8);
+    // Nothing is said of the requests that got no answer.
+    events.retain(|event| !matches!(event, Event::Executed(_) | Event::Updated));
+    assert_eq!(events, []);
+
+    // There is one for the last, and no more.
+    let at = NOW + Duration::from_secs(10);
+    assert_eq!(peer.client.poll_timeout(), Some(at));
+    (peer.client).handle_timeout(&mut peer.objects, at);
+    assert!(sent_update(&mut peer, at).is_some());
+    assert_eq!(peer.events(), [Event::Updated]);
+    assert!(peer.client.poll_timeout().unwrap() > at + Duration::from_secs(1000));
+
+    // The IDs are not used up.
+    let value = Node::new(path("/3311/0/2"), 30.into());
+    let sent = (peer.client).send_values(&[value], DataFormat::SenmlCbor, &mut peer.objects, at);
+    assert_eq!(sent, Ok(()));
+}
+
+#[test]
+fn a_trigger_now_and_then_leads_to_an_update_at_once() {
+    let mut peer = peer_for_long();
+    let mut now = NOW;
+    let mut id = 0;
+    let mut trigger = |now| {
+        id += 1;
+        trigger(&mut peer, id, now).is_some()
+    };
+    for _ in 0..100 {
+        now += Duration::from_secs(10);
+        assert!(trigger(now));
+    }
+    // Several at once are as good, when that is not all the time.
+    now += Duration::from_secs(80);
+    assert!((0..8).all(|_| trigger(now)));
+    assert!(!trigger(now));
+}
+
+#[test]
+fn what_a_server_writes_leads_to_few_updates_and_the_last_value_is_told() {
+    let mut peer = peer_for_long();
+    let mut updates = 0;
+    for count in 1..=100 {
+        let lifetime = (86_400 + count).to_string();
+        assert_eq!(peer.put("/1/0/1", TEXT, &lifetime), "2.04");
+        updates += u32::from(sent_update(&mut peer, NOW).is_some());
+    }
+    assert_eq!(updates, 8);
+    let at = peer.client.poll_timeout().unwrap();
+    (peer.client).handle_timeout(&mut peer.objects, at);
+    let update = sent_update(&mut peer, at).unwrap();
+    assert_eq!(options(&update, CoapOption::UriQuery), ["lt=86500"]);
+}
+
+#[test]
+fn the_application_does_not_wait_for_what_servers_trigger() {
+    let mut peer = peer_for_long();
+    assert!((0..8).all(|id| trigger(&mut peer, id, NOW).is_some()));
+    assert!(trigger(&mut peer, 8, NOW).is_none());
+    for _ in 0..20 {
+        peer.client.update(NOW);
+        assert!(sent_update(&mut peer, NOW).is_some());
+    }
+    // That was one for the last trigger too.
+    let next = peer.client.poll_timeout().unwrap();
+    assert!(next > NOW + Duration::from_secs(1000));
 }
 
 #[test]
