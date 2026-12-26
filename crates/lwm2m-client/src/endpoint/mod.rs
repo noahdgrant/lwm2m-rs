@@ -137,6 +137,7 @@ use lwm2m_core::{
     bootstrap::BootstrapRequest,
     coap::Packet,
     data::{DataFormat, Node},
+    exchange::SendError,
     path::Path,
     random::Random,
     registration::Register,
@@ -1715,6 +1716,10 @@ impl<R> Server<R> {
     /// Takes note of an attempt that has failed, the last one or not.
     fn failed(&mut self, failure: &Failure, is_last: bool, now: Duration) {
         self.accepted_at = None;
+        if *failure == Failure::NotSent(SendError::TooFast) {
+            // It was not sent, and is soon.
+            return;
+        }
         self.failures = self.failures.saturating_add(1);
         if is_last {
             self.has_failed = true;

@@ -54,7 +54,7 @@ const MAX_SEGMENT: usize = 255;
 
 const TOKEN_LENGTH: usize = 8;
 
-/// How long an Update waits when too many messages were sent for one more.
+/// How long a Register or an Update waits at least when too many messages were sent for one more.
 const LATER: Duration = Duration::from_secs(1);
 
 /// How a client behaves. The default has the values the specifications give: start from it, and
@@ -194,7 +194,8 @@ pub enum Event {
     Registered,
     /// The server accepted an Update.
     Updated,
-    /// A Register failed.
+    /// A Register failed. With [`SendError::TooFast`] it was not sent, and does not count as one of the
+    /// attempts ([`Retry::count`]).
     #[non_exhaustive]
     RegisterFailed {
         /// Why.
@@ -1728,8 +1729,14 @@ impl<R: Random> Client<R> {
             });
             return;
         }
-        let delay = self.attempts.failed(&self.retry);
-        let retry_at = delay.map(|delay| now.saturating_add(delay));
+        let retry_at = if failure == Failure::NotSent(SendError::TooFast) {
+            // It was not tried, and says nothing of the server.
+            let at = self.transfers.poll_timeout();
+            Some(at.unwrap_or_default().max(now.saturating_add(LATER)))
+        } else {
+            let delay = self.attempts.failed(&self.retry);
+            delay.map(|delay| now.saturating_add(delay))
+        };
         self.state = retry_at.map_or(State::Idle, State::Retrying);
         let failed = Event::RegisterFailed { failure, retry_at };
         self.events.push_back(failed);

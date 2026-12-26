@@ -42,7 +42,7 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
 
 | | Flash | RAM that is set aside |
 |---|---|---|
-| With the client | 358 KiB | 78 KiB |
+| With the client | 353 KiB | 78 KiB |
 | Only the network (`--no-default-features`) | 27 KiB | 14 KiB |
 
 Of the RAM, 56 KiB is the heap. The rest of the chip's 128 KiB is for the stack.
