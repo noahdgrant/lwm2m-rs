@@ -13,14 +13,14 @@ The specifications list what an implementation has to have in their appendix B, 
 
 | | Mandatory: yes | partly | no | Optional: yes | partly | no |
 |---|---|---|---|---|---|---|
-| Client, LwM2M 1.0.2 | 28 | 2 | 0 | 26 | 2 | 10 |
+| Client, LwM2M 1.0.2 | 29 | 1 | 0 | 27 | 1 | 10 |
 | Client, Core 1.1.1 | 35 | 2 | 0 | 34 | 1 | 8 |
-| Client, Transport 1.1.1 | 3 | 2 | 0 | 8 | 2 | 6 |
+| Client, Transport 1.1.1 | 4 | 1 | 0 | 9 | 1 | 6 |
 | Server, LwM2M 1.0.2 | 33 | 5 | 2 | 5 | 0 | 1 |
 | Server, Core 1.1.1 | 45 | 1 | 0 | 11 | 0 | 2 |
 | Server, Transport 1.1.1 | 0 | 3 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 145 | 15 | 4 | 84 | 5 | 27 |
+| All | 147 | 13 | 4 | 86 | 3 | 27 |
 
 An item that is in the lists of Core and of Transport counts in both. The headings below say where that is so, and an item without a word about it is in Core's. `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
@@ -60,7 +60,7 @@ An item that is in the lists of Core and of Transport counts in both. The headin
 | Taking the bootstrap information that is sent | BOOT-008-C-M | BOOT-008-C-M | Yes | `our_client_is_configured_by_leshan_in_each_format`, `a_resource_is_written_where_it_is_and_where_it_is_not`, `a_bootstrap_server_writes_what_the_others_can_only_read`. On purpose not the values of Firmware Update. An object that the application writes takes them when it says that it is `configurable`. |
 | The bootstrap sequence, in 1.0.2 | BOOT-009-C-M | – | Yes | `a_device_without_servers_bootstraps_and_registers_in_the_order_it_is_given`, `the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts`, `a_bootstrap_waits_for_the_hold_off_time`, `a_device_of_1_0_bootstraps_only_when_all_servers_fail`. A device that registers as 1.0 goes by all its servers, unless it has the resource of 1.1 (`/1/x/16`) all the same. |
 | The bootstrap sequence, in 1.1.1 | – | BOOT-009-C-M | Yes | `a_device_without_servers_bootstraps_and_registers_in_the_order_it_is_given`, `the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts`, `a_bootstrap_waits_for_the_hold_off_time`, `a_failure_makes_the_device_bootstrap_unless_the_server_says_not_to`. 6.1.4 has the same words as 1.0.2, with all servers. But 6.2.1.1 has a resource for each server (`/1/x/16`), which says whether to bootstrap when that one fails, and is true by default. We go by that. |
-| Bootstrap security | BOOT-010-C-M | BOOT-010-C-M | Partly | `our_client_is_configured_by_leshan_over_dtls_and_registers_with_the_key_it_got`, `a_server_with_a_key_is_not_reached_without_it`, `a_server_whose_key_a_bootstrap_changes_gets_a_new_connection`, `a_device_gets_its_keys_whichever_datagram_is_lost_repeated_or_late`. DTLS with a pre-shared key, and on Embassy with one cipher suite. When a bootstrap writes the instance of the Security object of a server, the endpoint closes the connection to it, and registers over a new one, which is a new DTLS session with the new key. An application that uses a `Client` without the endpoint has to do that itself. |
+| Bootstrap security | BOOT-010-C-M | BOOT-010-C-M | Partly | `our_client_is_configured_by_leshan_over_dtls_and_registers_with_the_key_it_got`, `a_server_with_a_key_is_not_reached_without_it`, `a_server_whose_key_a_bootstrap_changes_gets_a_new_connection`, `a_device_gets_its_keys_whichever_datagram_is_lost_repeated_or_late`. DTLS with a pre-shared key. When a bootstrap writes the instance of the Security object of a server, the endpoint closes the connection to it, and registers over a new one, which is a new DTLS session with the new key. An application that uses a `Client` without the endpoint has to do that itself. |
 | Bootstrap-Request | BOOT-014-C-O | BOOT-014-C-O | Yes | `the_parameters_are_written_as_each_version_has_them`, `a_request_that_fails_is_tried_again_as_often_as_the_configuration_says` |
 | Bootstrap-Finish, -Discover, -Write and -Delete, and in 1.1 -Read | BOOT-015-C-O | BOOT-015-C-O | Yes | `deleting_everything_leaves_the_bootstrap_account_and_what_is_fixed`, `a_delete_of_everything_takes_the_instances_of_all_our_objects_but_the_device`, `leshan_deletes_everything_our_client_has_but_the_device`, `only_the_server_and_the_access_control_objects_can_be_read`, `several_instances_are_written_at_once_and_each_is_replaced`, `the_client_of_this_workspace_says_what_it_has`. **The yes is for the objects of this project.** An object that the application writes is neither written nor deleted, on purpose, until it says that it is `configurable`. A device with one that does not say so does not meet 6.1.7.5 and 6.1.7.6 of Core in full. No other implementation has written our Device, Connectivity Monitoring, Location or Connectivity Statistics object in a bootstrap, as Leshan's bootstrap server cannot. |
 | Finding and reporting a configuration that is not consistent | BOOT-016-C-O | BOOT-016-C-O | Yes | `a_configuration_that_is_not_consistent_can_be_corrected` |
@@ -133,12 +133,12 @@ An item that is in the lists of Core and of Transport counts in both. The headin
 
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
-| At least one key mode | SEC-001-C-M | SEC-001-C-M | Partly | `our_client_talks_with_leshan_over_dtls_and_ipv4`, `it_registers_with_its_key_and_the_server_gets_to_the_objects`. Pre-shared keys. On Embassy with one cipher suite, `TLS_PSK_WITH_AES_128_CCM_8`. |
-| Pre-shared keys | SEC-002-C-O | SEC-002-C-O | Partly | `a_client_and_a_server_talk_with_each_cipher_suite`, `our_client_talks_with_leshan_over_dtls_and_ipv4`, `an_endpoint_bootstraps_and_each_server_gets_its_own_key`. On Embassy there is only the cipher suite `TLS_PSK_WITH_AES_128_CCM_8`. |
+| At least one key mode | SEC-001-C-M | SEC-001-C-M | Yes | `our_client_talks_with_leshan_over_dtls_and_ipv4`, `it_registers_with_its_key_and_the_server_gets_to_the_objects`. Pre-shared keys. |
+| Pre-shared keys | SEC-002-C-O | SEC-002-C-O | Yes | `a_client_and_a_server_talk_with_each_cipher_suite`, `our_client_talks_with_leshan_over_dtls_and_ipv4`, `an_endpoint_bootstraps_and_each_server_gets_its_own_key`. On Embassy there is only the cipher suite `TLS_PSK_WITH_AES_128_CCM_8`, which is the one that a client has to have. |
 | Raw public keys | SEC-003-C-O | SEC-003-C-O | No | `an_account_with_a_key_is_supported_when_its_uri_is_secure`. Being worked on, and not released. The Security object can hold them, but the drivers refuse the account. |
 | X.509 certificates | SEC-004-C-O | SEC-004-C-O | No | `an_account_with_a_key_is_supported_when_its_uri_is_secure`. The same. |
 | NoSec | SEC-005-C-O | SEC-005-C-O | Yes | `a_client_registers_and_deregisters_over_ipv4`, `it_registers_and_its_objects_answer_the_server` |
-| UDP channel security | SEC-006-C-O | SEC-006-C-O | Partly | `our_client_talks_with_leshan_over_dtls_and_ipv4`. DTLS 1.2 with pre-shared keys, on Tokio. |
+| UDP channel security | SEC-006-C-O | SEC-006-C-O | Partly | `our_client_talks_with_leshan_over_dtls_and_ipv4`, `it_registers_whichever_datagram_is_lost_repeated_or_late`. DTLS 1.2 with pre-shared keys. Without raw public keys and certificates, and all failures of a handshake are treated the same. |
 | Smartcard secure channel | SEC-007-C-O, SEC-009-C-O | SEC-007-C-O, SEC-009-C-O | No | No smartcard. |
 | Access control | SEC-008-C-O | SEC-008-C-O | Yes | `each_operation_on_an_instance_takes_its_right_and_no_other`, `no_request_gets_to_an_object_without_a_right`, `no_server_gets_a_right_that_nobody_gave_it`, `a_server_is_not_notified_of_what_it_may_not_read_any_more`. With the feature `access-control`. It [differs](#where-we-differ-on-purpose) in when rights go. |
 
@@ -281,7 +281,6 @@ The text of the specifications has more rules than appendix B. These are the MUS
 
 | Section | The rule | What we do |
 |---|---|---|
-| Transport 5.1; 1.0.2, 7.1.1 | A client authenticates its server, and encrypts what it sends | Only with DTLS, on Tokio and on Embassy. Without it all is sent in the clear, also the keys that a bootstrap server gives |
 | Transport 5.7 | A client can verify that an operation is fresh, for which it should have the Echo option | It can for a Write, an Execute, a Create and a Delete, once the application sets `fresh_within` (`what_changes_something_is_done_only_with_an_echo_option_when_that_is_turned_on`). It cannot for what a bootstrap server asks. By default it is off, and then someone on the path who holds back a Write can deliver it later, for as long as the DTLS session lasts and its window allows |
 | Core E.2 | The TLS-DTLS Alert Code (`/1/x/11`), when it is there, has the most recent alert that came from the server | It has the last that ended a session or a handshake. One that ends nothing, such as a warning, is not in it: `dimpl`, the DTLS library, does not say that it came. Nor is a forged one that comes before a handshake that succeeds |
 
