@@ -556,17 +556,17 @@ fn what_waits_goes_on_when_the_device_registers_again() {
     let objects = "</lwm2m>;rt=\"oma.lwm2m\",</lwm2m/3/0>";
     device.send(RequestType::Post, &format!("/rd?{V1_1}"), objects);
     let asked = answer_all(&mut server, &mut device, MORNING);
-    assert_eq!(asked, ["lwm2m/3/0/1", "lwm2m/3/0/9"]);
+    assert_eq!(asked, ["lwm2m/3/0/1", "lwm2m/3/0/9", "lwm2m/3/0/9"]);
     let new = server.by_endpoint("dev").unwrap().id;
     assert_ne!(new, old);
     let events = events(&mut server);
-    // An observation is of a registration.
-    let Event::Observed { id, result, .. } = &events[0] else {
-        panic!("{events:?}");
-    };
-    assert_eq!(*id, observation);
-    assert_eq!(*result, Err(RequestError::NotRegistered));
-    assert!(matches!(&events[1], Event::Registered { id, replaced: Some(_), .. } if *id == new));
+    assert!(matches!(&events[0], Event::Registered { id, replaced: Some(_), .. } if *id == new));
+    // The observation is made too.
+    let observed = events.iter().find_map(|event| match event {
+        Event::Observed { id, result, .. } => Some((*id, result.is_ok())),
+        _ => None,
+    });
+    assert_eq!(observed, Some((observation, true)));
     let ended = ended(&events);
     assert_eq!(ended, [(first, None), (second, None)]);
 }
@@ -621,6 +621,74 @@ fn what_waits_goes_only_to_the_client_it_is_for() {
             assert_eq!(asked, Vec::<String>::new());
             let happened = events(&mut server);
             assert!(matches!(happened[..], [Event::Registered { .. }]));
+        }
+    }
+}
+
+/// A battery level with a sequence number, as the answer to one who observes it.
+fn level() -> Packet {
+    let mut level = content(0, "80");
+    observe::set_sequence(&mut level, 1);
+    level
+}
+
+/// The same with an observation, and one that is still to be made.
+#[test]
+fn requests_and_observations_go_on_together_or_end_together() {
+    for (address, is_same) in [(11, true), (2, false)] {
+        let random = count as fn(&mut [u8]);
+        let mut server = Server::with_access(Config::default(), random, LastDigit);
+        let mut device = Device::new(1);
+        let register = format!("/rd?{V1_1}");
+        device.send(RequestType::Post, &register, OBJECTS);
+        device.exchange(&mut server, START);
+        let old = server.by_endpoint("dev").unwrap().id;
+        let observed = server.observe(&old, &BATTERY.into(), START).unwrap();
+        let asked = device.asked(&mut server, START);
+        device.respond(&mut server, &asked, level(), START);
+        server.handle_timeout(NIGHT);
+        let request = server.send(&old, &Request::read(MODEL), NIGHT).unwrap();
+        let to_make = server.observe(&old, &MANUFACTURER.into(), NIGHT).unwrap();
+        events(&mut server);
+
+        let mut next = Device::new(address);
+        next.send(RequestType::Post, &register, OBJECTS);
+        let mut asked = Vec::new();
+        for _ in 0..if is_same { 3 } else { 0 } {
+            let request = next.asked(&mut server, MORNING);
+            asked.push(uri(&request));
+            next.transfers.respond(&request, level()).unwrap();
+        }
+        next.exchange(&mut server, MORNING);
+        asked.sort();
+        let happened = events(&mut server);
+        let registered = |event: &_| matches!(event, Event::Registered { .. });
+        let at = happened.iter().position(registered).unwrap();
+        let mut ended = [0; 3];
+        for event in &happened {
+            match event {
+                Event::Registered { .. } => {}
+                Event::Answered { id, result, .. } if *id == request => {
+                    assert_eq!(result.is_ok(), is_same);
+                    ended[0] += 1;
+                }
+                Event::Observed { id, result, .. } if *id == to_make => {
+                    assert_eq!(result.is_ok(), is_same);
+                    ended[1] += 1;
+                }
+                Event::Notified { id, .. } if *id == observed && is_same => ended[2] += 1,
+                Event::ObservationEnded { id, reason, .. } if *id == observed && !is_same => {
+                    assert_eq!(*reason, ObservationEnd::NotRegistered);
+                    ended[2] += 1;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(ended, [1; 3]);
+        if is_same {
+            assert_eq!(asked, ["3/0/0", "3/0/1", "3/0/9"]);
+        } else {
+            assert_eq!(at, happened.len() - 1);
         }
     }
 }

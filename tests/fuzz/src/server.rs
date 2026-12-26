@@ -60,6 +60,7 @@ pub const TARGET: Target = Target {
         "notified",
         "unreadable notifications",
         "observations ended",
+        "observed again",
         "observations stopped",
         "values sent",
         "timeouts",
@@ -100,6 +101,8 @@ struct Sim {
     open: BTreeMap<RequestId, String>,
     /// The observations that have not ended, and whether they have begun.
     observed: BTreeMap<ObservationId, bool>,
+    /// The endpoint of each.
+    observed_of: BTreeMap<ObservationId, String>,
     started: usize,
 }
 
@@ -137,6 +140,7 @@ fn run(case: &mut Case) {
         tokens: 0,
         open: BTreeMap::new(),
         observed: BTreeMap::new(),
+        observed_of: BTreeMap::new(),
         started,
     };
     case.note(|| format!("{quality:?} {config:?}"));
@@ -424,6 +428,8 @@ impl Sim {
                 case.note(|| format!("{id:?} of {device}: {what:?}"));
                 let known = self.observed.insert(id, false);
                 assert!(known.is_none(), "{id:?} is there twice");
+                let registration = self.server.by_id(&device).expect("it is registered");
+                self.observed_of.insert(id, endpoint_of(registration));
             }
             Err(RequestError::AlreadyObserved(id)) => {
                 assert!(self.observed.contains_key(&id), "{id:?} has ended");
@@ -615,10 +621,22 @@ impl Sim {
         case.check_memory("memory", memory().saturating_sub(self.started), limit);
     }
 
+    /// Whether a device of this name was observed and had sent values.
+    fn is_observed(&self, endpoint: &str) -> bool {
+        let mut begun = self.observed.iter().filter(|(_, begun)| **begun);
+        begun.any(|(id, _)| self.observed_of.get(id).is_some_and(|of| of == endpoint))
+    }
+
     fn event(&mut self, case: &mut Case, event: Event<usize>) {
         case.note(|| format!("{event:?}"));
         let what = match event {
-            Event::Registered { .. } => "registered",
+            Event::Registered { id, .. } => {
+                let registration = self.server.by_id(&id);
+                if registration.is_some_and(|known| self.is_observed(&endpoint_of(known))) {
+                    case.count("observed again");
+                }
+                "registered"
+            }
             Event::Updated(_) => "updated",
             Event::Deregistered(_) => "deregistered",
             Event::Expired(_) => "expired",

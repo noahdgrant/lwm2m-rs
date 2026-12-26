@@ -5,7 +5,7 @@
 mod common;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::Duration,
 };
 
@@ -16,8 +16,8 @@ use lwm2m_core::{
     path::Path,
 };
 use lwm2m_server::{
-    Config, Content, Event, ObservationId, Observe, RegistrationId, Request, RequestError,
-    RequestId,
+    Config, Content, Event, ObservationEnd, ObservationId, Observe, RegistrationId, Request,
+    RequestError, RequestId,
 };
 
 const LIFETIMES: [u64; 3] = [0, 40, 300];
@@ -84,7 +84,9 @@ fn has_queue_mode(device: Number) -> bool {
 struct Observed {
     device: RegistrationId,
     path: Path,
-    /// When it has to end, before there are values.
+    /// Whether there were values.
+    begun: bool,
+    /// When it has to end, before there are values, also after the device registered again.
     deadline: Option<Duration>,
     /// The rest of a large notification is awaited.
     fetching: bool,
@@ -138,6 +140,8 @@ struct World {
     requests: BTreeMap<RequestId, (RegistrationId, Duration)>,
     /// The observations that have not ended.
     observations: BTreeMap<ObservationId, Observed>,
+    /// How many observations started again.
+    restarted: usize,
     notifying: Vec<Notifying>,
     /// How many notifications the application got.
     notified: usize,
@@ -153,6 +157,8 @@ struct World {
     cancels: BTreeMap<Vec<u8>, BTreeSet<u16>>,
     /// The most there were with one token.
     most_cancels: usize,
+    /// What the server sent before the answer that was awaited.
+    undelivered: VecDeque<(Address, Vec<u8>)>,
     sequence: u32,
     message_id: u16,
 }
@@ -174,6 +180,7 @@ impl World {
             astray: 0,
             requests: BTreeMap::new(),
             observations: BTreeMap::new(),
+            restarted: 0,
             notifying: Vec::new(),
             notified: 0,
             put_together: 0,
@@ -182,6 +189,7 @@ impl World {
             last_asked: BTreeMap::new(),
             cancels: BTreeMap::new(),
             most_cancels: 0,
+            undelivered: VecDeque::new(),
             sequence: 0,
             message_id: 0,
         }
@@ -266,9 +274,16 @@ impl World {
         }
         self.server
             .receive(from, &request.to_bytes().unwrap(), self.now);
-        let (to, datagram) = self.server.poll_transmit(self.now).unwrap();
-        let answer = Packet::from_bytes(&datagram).unwrap();
-        assert_eq!((to, answer.header.message_id), (from, self.message_id));
+        let answer = loop {
+            let (to, datagram) = self.server.poll_transmit(self.now).unwrap();
+            let packet = Packet::from_bytes(&datagram).unwrap();
+            if to == from {
+                break packet;
+            }
+            // For the device that is alone at an address again.
+            self.undelivered.push_back((to, datagram));
+        };
+        assert_eq!(answer.header.message_id, self.message_id);
         let location = answer.get_option(CoapOption::LocationPath);
         let location = location.and_then(|segments| segments.back().cloned());
         (answer.header.get_code(), location.unwrap_or_default())
@@ -318,6 +333,19 @@ impl World {
                 .filter(|(of, _)| Some(*of) == old)
             {
                 *of = id;
+            }
+        }
+        // So does what is observed. What had values is asked for once more.
+        let deadline = self.now + self.config.request_timeout;
+        for observed in self.observations.values_mut() {
+            if Some(observed.device) != old {
+                continue;
+            }
+            observed.device = id;
+            observed.fetching = false;
+            observed.ending = false;
+            if observed.begun {
+                observed.deadline = Some(deadline);
             }
         }
         self.known.push(Known {
@@ -442,7 +470,7 @@ impl World {
     fn refusal(&self, id: RegistrationId) -> Option<RequestError> {
         let known = self.registered().find(|known| known.id == id);
         let requests = self.requests.values().filter(|(of, _)| *of == id);
-        let waiting = |observed: &&Observed| observed.device == id && observed.deadline.is_some();
+        let waiting = |observed: &&Observed| observed.device == id && !observed.begun;
         let waiting = self.observations.values().filter(waiting);
         match known {
             None => Some(RequestError::NotRegistered),
@@ -480,6 +508,7 @@ impl World {
                 let observed = Observed {
                     device: id,
                     path,
+                    begun: false,
                     deadline: Some(self.now + self.config.request_timeout),
                     fetching: false,
                     ending: false,
@@ -664,7 +693,9 @@ impl World {
 
     /// Has the devices answer some of what they are sent, sometimes wrongly.
     fn deliver(&mut self, rng: &mut Rng) {
-        while let Some((to, datagram)) = self.server.poll_transmit(self.now) {
+        while let Some((to, datagram)) =
+            (self.undelivered.pop_front()).or_else(|| self.server.poll_transmit(self.now))
+        {
             let packet = Packet::from_bytes(&datagram).unwrap();
             if !matches!(packet.header.code, MessageClass::Request(_)) {
                 continue;
@@ -779,13 +810,20 @@ impl World {
                     if let Err(RequestError::TimedOut) = result {
                         timed_out.insert(observed.device);
                     }
+                    assert!(!observed.begun);
+                    observed.begun = true;
                     if result.is_err() {
                         self.observations.remove(&id);
                     }
                 }
                 Event::Notified { id, result, .. } => {
                     let observed = self.observations.get_mut(&id).expect("ended before");
-                    assert_eq!(observed.deadline, None);
+                    assert!(observed.begun);
+                    if observed.deadline.take().is_some() {
+                        assert!(result.is_ok());
+                        self.restarted += 1;
+                        continue;
+                    }
                     if observed.ending {
                         lasts.push(id);
                     }
@@ -808,9 +846,20 @@ impl World {
                     self.notified += 1;
                     self.put_together += usize::from(nodes.len() > 1);
                 }
-                Event::ObservationEnded { id, .. } => {
+                Event::ObservationEnded { id, reason, .. } => {
                     let observed = self.observations.remove(&id).expect("ended twice");
-                    assert_eq!(observed.deadline, None);
+                    assert!(observed.begun);
+                    if let ObservationEnd::NotRestarted(error) = reason {
+                        assert!(observed.deadline.is_some());
+                        // It goes on wherever the device is.
+                        assert!(
+                            !matches!(error, RequestError::Moved | RequestError::AddressTaken),
+                            "{error}"
+                        );
+                        if error == RequestError::TimedOut {
+                            timed_out.insert(observed.device);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -830,7 +879,7 @@ impl World {
             let known = known.expect("an observation outlived its registration");
             if let Some(deadline) = observed.deadline {
                 let is_at = self.at(known.address).map(|at| at.id) == Some(known.id);
-                assert!(is_at || known.sleeps());
+                assert!(is_at || known.sleeps() || observed.begun);
                 assert!(deadline > self.now);
             }
         }
@@ -900,6 +949,7 @@ fn the_server_agrees_with_a_simple_model() {
     let mut put_together = 0;
     let mut lost = 0;
     let mut most_cancels = 0;
+    let mut restarted = 0;
     for seed in 1..=60 {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
         let mut world = World::new();
@@ -969,6 +1019,7 @@ fn the_server_agrees_with_a_simple_model() {
         put_together += world.put_together;
         lost += world.lost;
         most_cancels = most_cancels.max(world.most_cancels);
+        restarted += world.restarted;
 
         // Once all have gone, nothing is left to do.
         let left: Vec<_> = world.registered().map(|known| known.id).collect();
@@ -987,4 +1038,5 @@ fn the_server_agrees_with_a_simple_model() {
     assert!(notified > 50, "{notified}");
     assert!(put_together > 5, "{put_together}");
     assert!(lost > 10, "{lost}");
+    assert!(restarted > 20, "{restarted}");
 }

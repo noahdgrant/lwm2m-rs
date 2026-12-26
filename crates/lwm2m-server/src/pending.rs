@@ -24,6 +24,8 @@ pub(crate) struct Pending {
     pub expected: Expected,
     /// Whether it is the request that makes an observation.
     pub observes: bool,
+    /// Whether that observation has had values, and is started again.
+    pub again: bool,
     pub stage: Stage,
 }
 
@@ -54,10 +56,15 @@ impl Requests {
     pub fn add(&mut self, pending: Pending) -> RequestId {
         let id = RequestId(self.next);
         self.next += 1;
+        self.add_as(id, pending);
+        id
+    }
+
+    /// Adds one more with the ID of one that has ended.
+    pub fn add_as(&mut self, id: RequestId, pending: Pending) {
         self.by_expiry.extend(pending.expires.map(|at| (at, id)));
         self.by_device.entry(pending.device).or_default().insert(id);
         self.all.insert(id, pending);
-        id
     }
 
     pub fn remove(&mut self, id: RequestId) -> Option<Pending> {
@@ -82,8 +89,12 @@ impl Requests {
         self.all.get(&id)
     }
 
+    /// How many of a device the application made. Those that start an observation again are not
+    /// among them: the application did not ask for them, and may ask for as much as ever.
     pub fn count(&self, device: &RegistrationId) -> usize {
-        self.by_device.get(device).map_or(0, BTreeSet::len)
+        self.of(device)
+            .filter(|(_, pending)| !pending.again)
+            .count()
     }
 
     /// Those of a device, in the order they were made.
@@ -94,11 +105,26 @@ impl Requests {
 
     /// Sets when those of a device end that wait and have no limit while it sleeps.
     pub fn set_expiry(&mut self, device: &RegistrationId, expires: Option<Duration>) {
+        self.set_expiry_of(device, expires, |_| true);
+    }
+
+    /// Gives those more time that wait to start an observation again.
+    pub fn extend_restarts(&mut self, device: &RegistrationId, expires: Duration) {
+        self.set_expiry_of(device, Some(expires), |pending| pending.again);
+    }
+
+    fn set_expiry_of(
+        &mut self,
+        device: &RegistrationId,
+        expires: Option<Duration>,
+        which: impl Fn(&Pending) -> bool,
+    ) {
         for id in self.by_device.get(device).into_iter().flatten() {
             let Some(pending) = self.all.get_mut(id) else {
                 continue;
             };
-            if pending.limited || !matches!(pending.stage, Stage::Waiting(_)) {
+            let waits = matches!(pending.stage, Stage::Waiting(_));
+            if pending.limited || !waits || !which(pending) {
                 continue;
             }
             if let Some(at) = pending.expires {
@@ -184,16 +210,19 @@ impl Requests {
             })
     }
 
-    /// The next to send to a device where at most `limit` may be unacknowledged.
+    /// The next to send to a device where at most `limit` may be unacknowledged. What the
+    /// application asks for goes before the observations that start again.
     pub fn next_to_send(&self, device: &RegistrationId, limit: usize) -> Option<RequestId> {
         let mut unacknowledged = 0;
+        let (mut first, mut again) = (None, None);
         for (id, pending) in self.of(device) {
             match pending.stage {
-                Stage::Waiting(_) => return (unacknowledged < limit).then_some(id),
+                Stage::Waiting(_) if pending.again => again = again.or(Some(id)),
+                Stage::Waiting(_) => first = first.or(Some(id)),
                 Stage::Sent { acknowledged, .. } => unacknowledged += usize::from(!acknowledged),
             }
         }
-        None
+        first.or(again).filter(|_| unacknowledged < limit)
     }
 
     pub fn next_expiry(&self) -> Option<Duration> {

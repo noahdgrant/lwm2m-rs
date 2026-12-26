@@ -135,7 +135,11 @@ impl Device {
     }
 
     /// The one request the server has sent.
-    pub fn asked(&mut self, server: &mut TestServer, now: Duration) -> Packet {
+    pub fn asked<P: Access<Address>>(
+        &mut self,
+        server: &mut TestServer<P>,
+        now: Duration,
+    ) -> Packet {
         let mut events = self.exchange(server, now);
         events.retain(|event| matches!(event, Received::Request(_)));
         match &events[..] {
@@ -144,9 +148,9 @@ impl Device {
         }
     }
 
-    pub fn respond(
+    pub fn respond<P: Access<Address>>(
         &mut self,
-        server: &mut TestServer,
+        server: &mut TestServer<P>,
         request: &Packet,
         response: Packet,
         now: Duration,

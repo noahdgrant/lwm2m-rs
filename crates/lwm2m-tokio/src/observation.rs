@@ -30,7 +30,8 @@ pub enum Notification {
 
 /// What a device sends of what [`Server::observe`](crate::Server::observe) observes.
 ///
-/// Dropping it ends the observation, and the device is told.
+/// It goes on when the device registers again. Dropping it ends the observation, and the device is
+/// told.
 #[derive(Debug)]
 #[must_use = "dropping it ends the observation"]
 pub struct Notifications {

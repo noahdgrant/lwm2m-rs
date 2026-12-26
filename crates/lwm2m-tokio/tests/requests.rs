@@ -350,17 +350,72 @@ async fn a_slow_reader_loses_the_oldest_and_is_told() {
         assert_eq!(next, Some(Notification::Values(levels(level))));
     }
 
-    // It ends with the registration, and says so once.
-    let mut events = server.events().unwrap();
-    devices.register(1).await;
-    assert!(matches!(
-        events.recv().await.unwrap(),
-        Event::Registered { .. }
-    ));
+    // It ends with the registration when the application ends that, and says so once.
+    let registration = server.by_endpoint("device-1").await.unwrap().unwrap();
+    server.remove(registration.id).await.unwrap();
     let next = notifications.next().await;
     let ended = Notification::Ended(ObservationEnd::NotRegistered);
     assert_eq!(next, Some(ended));
     assert_eq!(notifications.next().await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_notifications_go_on_when_the_device_registers_again() {
+    let (server, mut devices) = start(1).await;
+    let (mut notifications, before) = devices.observed(&server).await;
+    // This one is taken only after the device has registered again.
+    devices.notify(1, &before, 99).await;
+    devices.register(1).await;
+    let (_, asked) = devices.asked().await;
+    assert_eq!(uri(&asked), "3/0/9");
+    assert_ne!(asked.get_token(), before.get_token());
+
+    // The device sends one more for the registration before. It is rejected.
+    let mut late = battery(&before, 1);
+    late.header.set_type(MessageType::Confirmable);
+    late.header.message_id = 0x7777;
+    devices.received.send((1, late)).unwrap();
+    let (_, answer) = devices.sent.recv().await.unwrap();
+    assert_eq!(answer.header.get_type(), MessageType::Reset);
+
+    devices.answer_observed(&asked);
+    devices.notify(1, &asked, 98).await;
+    for level in [99, 100, 98] {
+        let next = notifications.next().await;
+        assert_eq!(next, Some(Notification::Values(levels(level))));
+    }
+
+    // When the device refuses, the reader is told, and that is the last.
+    devices.register(1).await;
+    let (_, asked) = devices.asked().await;
+    devices.answer(1, &asked, ResponseType::NotFound, "");
+    let next = notifications.next().await;
+    let Some(Notification::Ended(ObservationEnd::Refused { code, .. })) = next else {
+        panic!("{next:?}");
+    };
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    assert_eq!(notifications.next().await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn who_waits_for_the_first_values_gets_them_from_the_next_registration() {
+    let (server, mut devices) = start(1).await;
+    let waiting = tokio::spawn({
+        let server = server.clone();
+        async move { server.observe("device-1", BATTERY).await }
+    });
+    devices.asked().await;
+    devices.register(1).await;
+    let (_, asked) = devices.asked().await;
+    devices.answer_observed(&asked);
+    let (first, notifications) = waiting.await.unwrap().unwrap();
+    assert_eq!(first, levels(100));
+
+    // One that is dropped while the device registers again ends.
+    devices.register(1).await;
+    let (_, asked) = devices.asked().await;
+    drop(notifications);
+    devices.stopped(&asked).await;
 }
 
 #[tokio::test(start_paused = true)]
