@@ -74,8 +74,14 @@ const LATER: Duration = Duration::from_secs(1);
 
 /// How many Updates servers can cause at once, and how long after that until each of the next. The
 /// peer decides how often it asks, and can be anyone who forges the server's address.
-const PROMPTED_AT_ONCE: u32 = 8;
-const PROMPTED_PAUSE: Duration = Duration::from_secs(10);
+const PROMPTED: Allowance = Allowance::new(8, Duration::from_secs(10));
+
+/// The same for the registrations after a Disable. Each costs a De-register, all of the objects and
+/// maybe a handshake, so there are fewer.
+///
+/// Each client has its own, and an endpoint begins a new one when it makes a client anew: when it is
+/// started, or a bootstrap changes the account. The bootstraps that servers cause are limited.
+const REENABLED: Allowance = Allowance::new(4, Duration::from_secs(60));
 
 /// How a client behaves. The default has the values the specifications give: start from it, and
 /// set the fields that differ.
@@ -263,6 +269,9 @@ pub enum Event {
     /// The server executed Disable, and the client is not registered any more. It drops each
     /// datagram and sends nothing until `until`, when it registers again.
     ///
+    /// That is after the Disable Timeout (`/1/x/5`), and later for a server that does this over and
+    /// over: after a Disable there are at most 4 registrations at once, and then one each minute.
+    ///
     /// Whoever runs the client has to close the connection to the server once what
     /// [`Client::poll_transmit`] still has is sent, which ends the De-register, and open a new one
     /// then (LwM2M Core 1.1, table E.2-2).
@@ -319,6 +328,31 @@ pub enum Event {
 }
 
 impl Event {
+    /// Whether a server decides how many of these there are, as each comes with a message of it.
+    /// They say nothing of the registration.
+    #[doc(hidden)]
+    pub fn is_of_message(&self) -> bool {
+        match self {
+            Self::Written(_)
+            | Self::Executed(_)
+            | Self::Created(_)
+            | Self::Deleted(_)
+            | Self::Observed(_)
+            | Self::ObservationEnded(_)
+            | Self::Notified { .. }
+            | Self::NotAnswered(_) => true,
+            Self::Registered
+            | Self::Updated
+            | Self::RegisterFailed { .. }
+            | Self::RegistrationLost(_)
+            | Self::Deregistered
+            | Self::DeregisterFailed(_)
+            | Self::Disabled { .. }
+            | Self::Sent
+            | Self::SendFailed(_) => false,
+        }
+    }
+
     /// What the server had an object change, if it is about that.
     pub(crate) fn touched(&self) -> Option<Path> {
         match *self {
@@ -572,22 +606,32 @@ struct Registered {
     unanswered: Option<Unanswered>,
 }
 
-/// The Updates that servers have caused.
-#[derive(Default)]
-struct Prompted {
+/// How much of what servers cause there may be.
+struct Allowance {
+    at_once: u32,
+    pause: Duration,
     /// When there can be as many at once again as at first.
     settled_at: Duration,
 }
 
-impl Prompted {
+impl Allowance {
+    /// This many at once, and then one more after each pause.
+    const fn new(at_once: u32, pause: Duration) -> Self {
+        Self {
+            at_once,
+            pause,
+            settled_at: Duration::ZERO,
+        }
+    }
+
     /// From when on there can be one more.
     fn next_at(&self) -> Duration {
-        let others = PROMPTED_PAUSE.saturating_mul(PROMPTED_AT_ONCE - 1);
+        let others = self.pause.saturating_mul(self.at_once - 1);
         self.settled_at.saturating_sub(others)
     }
 
     fn sent(&mut self, now: Duration) {
-        self.settled_at = self.settled_at.max(now).saturating_add(PROMPTED_PAUSE);
+        self.settled_at = self.settled_at.max(now).saturating_add(self.pause);
     }
 }
 
@@ -754,7 +798,10 @@ pub struct Client<R> {
     state: State,
     pending: Option<Pending>,
     attempts: Attempts,
-    prompted: Prompted,
+    /// The Updates that servers have caused.
+    prompted: Allowance,
+    /// The registrations that came after a Disable.
+    reenabled: Allowance,
     /// Whether the connection of the last registration ended soon after it was made.
     was_brief: bool,
     sending: Option<Sending>,
@@ -857,7 +904,8 @@ impl<R: Random> Client<R> {
             state: State::Idle,
             pending: None,
             attempts: Attempts::first(),
-            prompted: Prompted::default(),
+            prompted: PROMPTED,
+            reenabled: REENABLED,
             was_brief: false,
             sending: None,
             #[cfg(feature = "firmware-update")]
@@ -1357,6 +1405,7 @@ impl<R: Random> Client<R> {
         if let State::Disabled(until) = self.state {
             self.look_at(objects);
             if until <= now {
+                self.reenabled.sent(now);
                 self.send_register(None, now);
             }
             return self.report(objects, now);
@@ -2065,7 +2114,7 @@ impl<R: Random> Client<R> {
     }
 
     fn disabled(&mut self, timeout: Duration, now: Duration) {
-        let until = now.saturating_add(timeout);
+        let until = now.saturating_add(timeout).max(self.reenabled.next_at());
         self.forget_requests();
         self.attempts = Attempts::first();
         // Such as the acknowledgement of the server's answer to the De-register.

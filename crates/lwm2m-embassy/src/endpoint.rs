@@ -33,7 +33,8 @@ use lwm2m_core::{
 use crate::{
     bootstrap::default_bootstrap_config,
     client::{
-        DATAGRAMS, Waiting, default_client_config, own_address, until, until_network, until_sleep,
+        DATAGRAMS, Waiting, Waits, default_client_config, own_address, until, until_network,
+        until_sleep,
     },
     time::now,
 };
@@ -151,6 +152,12 @@ struct State<O, R> {
     is_configuring: bool,
     /// The end of a bootstrap, or of the bootstrap server's account, that is not stored yet.
     finished: Option<Event>,
+}
+
+impl Waits for Event {
+    fn gives_way(&self) -> bool {
+        matches!(self, Self::Server { event, .. } if event.gives_way())
+    }
 }
 
 impl<O: Objects, R: Random + Clone> State<O, R> {
@@ -792,8 +799,9 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
     /// The [end of a bootstrap](BootstrapSaid::Finished) comes once its changes are stored, and the
     /// objects have them.
     ///
-    /// 16 events wait for this. After that each new one takes the place of the oldest. Any number
-    /// of tasks may wait, and one of them gets each event.
+    /// 16 events wait for this. When there are more, those about a message of a server give way
+    /// first: see [`Client::next_event`](crate::Client::next_event), which says what can be missing.
+    /// Any number of tasks may wait, and one of them gets each event.
     pub async fn next_event(&self) -> Event {
         poll_fn(|cx| self.state().waiting.poll_event(cx)).await
     }

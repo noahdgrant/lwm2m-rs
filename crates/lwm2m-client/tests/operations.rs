@@ -2273,6 +2273,50 @@ fn a_server_that_disables_itself_is_left_alone_for_that_long() {
 }
 
 #[test]
+fn a_server_that_disables_itself_over_and_over_is_left_alone_for_longer() {
+    let mut peer = peer_for_long();
+    assert_eq!(peer.put("/1/0/5", TEXT, "1"), "2.04");
+    peer.events();
+    let mut now = NOW;
+    let second = Duration::from_secs(1);
+    let mut id = 1000;
+    let mut disable = |now: &mut Duration| {
+        id += 1;
+        let mut disable = request(RequestType::Post, "/1/0/4");
+        disable.header.message_id = id;
+        disable.set_token(id.to_be_bytes().to_vec());
+        let datagram = disable.to_bytes().unwrap();
+        (peer.client).receive(&datagram, &mut peer.objects, *now);
+        assert_eq!(code(&peer.sent_at(*now).unwrap()), "2.04");
+        // At once.
+        let deregister = peer.sent_at(*now).unwrap();
+        peer.accept_at(&deregister, ResponseType::Deleted, *now);
+        let until = peer.client.poll_timeout().unwrap();
+        assert_disabled(&peer.events(), until);
+        let pause = until - *now;
+        *now = until;
+        peer.client.handle_timeout(&mut peer.objects, until);
+        let register = peer.sent_at(until).unwrap();
+        peer.accept_at(&register, ResponseType::Created, until);
+        assert_eq!(peer.events(), [Event::Registered]);
+        pause
+    };
+    for _ in 0..4 {
+        assert_eq!(disable(&mut now), second);
+    }
+    // As many registrations as minutes, beside the first ones.
+    disable(&mut now);
+    for _ in 0..10 {
+        assert_eq!(disable(&mut now), 60 * second);
+    }
+    // One now and then is for as long as the server says.
+    for _ in 0..20 {
+        now += 60 * second;
+        assert_eq!(disable(&mut now), second);
+    }
+}
+
+#[test]
 fn only_the_instance_of_this_server_is_about_its_registration() {
     let mut objects = objects();
     let account = lwm2m_client::objects::ServerInstance::new(2, 1000);

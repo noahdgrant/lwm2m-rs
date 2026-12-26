@@ -397,6 +397,31 @@ fn the_oldest_events_are_lost_when_none_takes_them() {
 }
 
 #[test]
+fn a_flood_of_requests_does_not_hide_that_the_client_registered() {
+    let mut world = World::new();
+    world.client.register();
+    world.until(1, |world| world.client.is_registered());
+    for _ in 0..20 {
+        let written = world.ask(&Request::write(
+            ON,
+            vec![Node::new(ON, Value::Boolean(true))],
+        ));
+        assert_eq!(written, Content::Done);
+    }
+    world.client.update();
+    world.pass(1);
+
+    let mut expected = vec![Event::Registered];
+    expected.extend(vec![Event::Written(ON); 14]);
+    expected.push(Event::Updated);
+    for event in expected {
+        let next = poll_once(world.client.next_event());
+        assert_eq!(next, std::task::Poll::Ready(event));
+    }
+    assert!(poll_once(world.client.next_event()).is_pending());
+}
+
+#[test]
 fn tasks_that_wait_together_sleep_and_one_gets_each_event() {
     let mut world = World::registered();
     world.listen();

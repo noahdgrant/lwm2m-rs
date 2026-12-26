@@ -97,6 +97,19 @@ impl<const N: usize> Default for Buffers<N> {
     }
 }
 
+/// An event that can wait in a [`Waiting`].
+pub(crate) trait Waits {
+    /// Whether it leaves its place to others when there is no room: it is about a message of a
+    /// server, which decides how many of these there are.
+    fn gives_way(&self) -> bool;
+}
+
+impl Waits for Event {
+    fn gives_way(&self) -> bool {
+        self.is_of_message()
+    }
+}
+
 /// What tasks wait for.
 pub(crate) struct Waiting<E> {
     /// The oldest first, at most [`EVENT_CAPACITY`].
@@ -108,7 +121,7 @@ pub(crate) struct Waiting<E> {
     sleepers: Vec<Waker>,
 }
 
-impl<E> Waiting<E> {
+impl<E: Waits> Waiting<E> {
     pub(crate) fn new() -> Self {
         Self {
             events: VecDeque::new(),
@@ -118,10 +131,16 @@ impl<E> Waiting<E> {
         }
     }
 
-    /// Adds an event, and wakes who waits for one.
+    /// Adds an event, and wakes who waits for one. When there is no room it takes the place of the
+    /// oldest that [gives way](Waits::gives_way). One that does so itself never takes that of one
+    /// that does not.
     pub(crate) fn push(&mut self, event: E) {
         if self.events.len() == EVENT_CAPACITY {
-            self.events.pop_front();
+            let oldest = self.events.iter().position(Waits::gives_way);
+            if oldest.is_none() && event.gives_way() {
+                return;
+            }
+            self.events.remove(oldest.unwrap_or(0));
         }
         self.events.push_back(event);
         // All of them, as one that is woken may be dropped before it takes the event.
@@ -492,8 +511,19 @@ impl<O: Objects, R: Random> Client<O, R> {
 
     /// Waits for what happens next. [`instant`] gives the times in it.
     ///
-    /// 16 events wait for this. After that each new one takes the place of the oldest. Any number
-    /// of tasks may wait, and one of them gets each event.
+    /// 16 events wait for this. After that a new one takes the place of the oldest that is about a
+    /// message of the server, as `Written`, `Executed`, `Created`, `Deleted`, `Observed`,
+    /// `ObservationEnded`, `Notified` and `NotAnswered` are. So these never hide another event, such
+    /// as that the registration is lost, but some of them can be missing, and nothing says so. What
+    /// must not be missed the object itself has to note: it is called for each write, execute, create
+    /// and delete.
+    ///
+    /// Only when none of the 16 is of these does a new one take the place of the oldest, or it is
+    /// dropped if it is one of these itself. A server can cause `Updated`, `Disabled` and
+    /// `Registered` too, with triggers and Disables. They are limited, but there can be more than 16
+    /// in a short time, so take the events all the time.
+    ///
+    /// Any number of tasks may wait, and one of them gets each event.
     ///
     /// # Panics
     ///
@@ -620,4 +650,45 @@ pub(crate) async fn until_network(stack: &Stack<'_>, is_so: impl Fn() -> bool) {
         }
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+
+    fn taken(waiting: &mut Waiting<Event>) -> Vec<Event> {
+        waiting.events.drain(..).collect()
+    }
+
+    #[test]
+    fn a_flood_of_requests_leaves_the_events_about_the_registration() {
+        let mut waiting = Waiting::new();
+        let executed = |number| Event::Executed(Path::Resource(3, 0, number));
+        waiting.push(Event::Registered);
+        for number in 0..1000 {
+            waiting.push(executed(number));
+            if number == 500 {
+                waiting.push(Event::Updated);
+            }
+        }
+        waiting.push(Event::Deregistered);
+        // The order stays, and of the flood the last are there.
+        let mut expected = vec![Event::Registered, Event::Updated];
+        expected.extend((987..1000).map(executed));
+        expected.push(Event::Deregistered);
+        assert_eq!(taken(&mut waiting), expected);
+    }
+
+    #[test]
+    fn without_a_flood_the_newest_events_are_there() {
+        let mut waiting = Waiting::new();
+        waiting.push(Event::Registered);
+        for _ in 0..EVENT_CAPACITY {
+            waiting.push(Event::Updated);
+        }
+        waiting.push(Event::Written(Path::Object(3)));
+        assert_eq!(taken(&mut waiting), vec![Event::Updated; EVENT_CAPACITY]);
+    }
 }
