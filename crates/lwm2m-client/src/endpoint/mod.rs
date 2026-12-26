@@ -1270,9 +1270,8 @@ impl<R: Random + Clone> Endpoint<R> {
     /// that stay of what that changes.
     fn let_go(&mut self, server: &mut Server<R>, objects: &mut dyn Objects, now: Duration) {
         server.client.let_go(objects);
-        for path in server.client.take_touched(objects) {
-            self.tell_changed(server.peer, path, objects, now);
-        }
+        let changed = server.client.take_touched(objects);
+        self.tell_changed(server.peer, &changed, objects, now);
     }
 
     /// Is done with a server at once.
@@ -1497,9 +1496,7 @@ impl<R: Random + Clone> Endpoint<R> {
             let changed = server.client.take_touched(objects);
             if !changed.is_empty() {
                 happened = true;
-                for path in changed {
-                    self.tell_changed(peer, path, objects, now);
-                }
+                self.tell_changed(peer, &changed, objects, now);
                 continue;
             }
             let Some(event) = server.client.poll_event() else {
@@ -1559,9 +1556,15 @@ impl<R: Random + Clone> Endpoint<R> {
     }
 
     /// Tells the other clients that values may have changed.
-    fn tell_changed(&mut self, peer: Peer, path: Path, objects: &mut dyn Objects, now: Duration) {
+    fn tell_changed(
+        &mut self,
+        peer: Peer,
+        paths: &[Path],
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) {
         for other in self.servers.iter_mut().filter(|other| other.peer != peer) {
-            other.client.values_changed(path, objects, now);
+            other.client.paths_changed(paths, objects, now);
         }
     }
 

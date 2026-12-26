@@ -156,10 +156,60 @@ impl Object for Slow {
     }
 }
 
+/// Has an instance for each value.
+#[derive(Default)]
+struct Many {
+    values: BTreeMap<u16, i64>,
+    /// The instance that refuses what is written, but has changed by then.
+    refuses: Option<u16>,
+    reads: usize,
+}
+
+const MANY: Definition<'static> = Definition::new(
+    10,
+    &[Resource::read_write(
+        0,
+        lwm2m_core::data::ValueType::Integer,
+    )],
+)
+.multiple();
+
+impl Object for Many {
+    fn definition(&self) -> Definition<'_> {
+        MANY
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        self.values.keys().copied().collect()
+    }
+
+    fn read(
+        &mut self,
+        instance: u16,
+        _: u16,
+        _: &mut Request<Contents>,
+    ) -> Result<Contents, Error> {
+        self.reads += 1;
+        Ok(self.values[&instance].into())
+    }
+
+    fn write(&mut self, instance: u16, _: Values, _: &mut Request) -> Result<(), Error> {
+        *self.values.get_mut(&instance).unwrap() += 1;
+        match self.refuses == Some(instance) {
+            true => Err(Error::Internal),
+            false => Ok(()),
+        }
+    }
+
+    fn can_write(&self, _: &BTreeMap<u16, Values>, _: u16) -> crate::CanWrite {
+        crate::CanWrite::Yes
+    }
+}
+
 /// A device with its servers, whose clock only goes forward when there is nothing to do.
 struct World {
     endpoint: Endpoint<fn(&mut [u8])>,
-    objects: (Security, ServerObject, Device, Slow),
+    objects: (Security, ServerObject, Device, Slow, Many),
     now: Duration,
     /// By short server ID. The bootstrap server is 0.
     answers: BTreeMap<u16, Answers>,
@@ -202,6 +252,7 @@ impl World {
                 ServerObject::default(),
                 Device::default(),
                 Slow::default(),
+                Many::default(),
             ),
             now: Duration::ZERO,
             answers: BTreeMap::new(),
@@ -434,21 +485,7 @@ impl World {
 
     /// Sends a request of a server.
     fn ask(&mut self, peer: Peer, method: RequestType, path: &str, nodes: &[Node]) {
-        let mut request = Packet::new();
-        self.next_id.set(self.next_id.get() + 1);
-        request.header.message_id = self.next_id.get();
-        request.header.set_type(MessageType::Confirmable);
-        request.header.code = MessageClass::Request(method);
-        request.set_token(self.next_id.get().to_be_bytes().to_vec());
-        for segment in path.split('/').skip(1) {
-            request.add_option(CoapOption::UriPath, segment.into());
-        }
-        if !nodes.is_empty() {
-            let format = DataFormat::SenmlCbor;
-            request.payload = format.encode(path.parse().unwrap(), None, nodes).unwrap();
-            let format = OptionValueU16(format.content_format());
-            request.add_option_as(CoapOption::ContentFormat, format);
-        }
+        let request = self.request_with(method, path, nodes);
         self.receive(peer, &request);
     }
 
@@ -497,15 +534,26 @@ impl World {
         bootstraps.map(|(at, _)| at).collect()
     }
 
-    fn request(&mut self, method: RequestType, path: &str) -> Packet {
+    fn request(&self, method: RequestType, path: &str) -> Packet {
         let mut request = Packet::new();
         self.next_id.set(self.next_id.get() + 1);
         request.header.message_id = self.next_id.get();
         request.header.set_type(MessageType::Confirmable);
         request.header.code = MessageClass::Request(method);
         request.set_token(self.next_id.get().to_be_bytes().to_vec());
-        for segment in path.split('/').skip(1) {
+        for segment in path.split('/').filter(|segment| !segment.is_empty()) {
             request.add_option(CoapOption::UriPath, segment.into());
+        }
+        request
+    }
+
+    fn request_with(&self, method: RequestType, path: &str, nodes: &[Node]) -> Packet {
+        let mut request = self.request(method, path);
+        if !nodes.is_empty() {
+            let format = DataFormat::SenmlCbor;
+            request.payload = format.encode(path.parse().unwrap(), None, nodes).unwrap();
+            let format = OptionValueU16(format.content_format());
+            request.add_option_as(CoapOption::ContentFormat, format);
         }
         request
     }
@@ -2110,6 +2158,77 @@ fn every_server_is_told_of_what_an_operation_changes_beside_it() {
         (world.endpoint).answer(ticket, answer, &mut world.objects, world.now);
         world.settle();
         assert_eq!(world.notifications([1, 2]), [1, 1]);
+    }
+}
+
+/// Two servers, the second of which observes something of an object with this many instances.
+fn with_many(instances: u16, observed: &str) -> World {
+    let mut world = World::new().server(1, Accept, any).server(2, Accept, any);
+    world.objects.4.values = (0..instances).map(|instance| (instance, 0)).collect();
+    let mut world = world.start();
+    world.observe(2, observed);
+    world.notifications([]);
+    world.objects.4.reads = 0;
+    world
+}
+
+/// What writes all of these instances in one request.
+fn write_many(world: &World, instances: u16) -> Packet {
+    let node = |instance| Node::new(Path::Resource(10, instance, 0), 1.into());
+    let nodes: Vec<_> = (0..instances).map(node).collect();
+    world.request_with(RequestType::IPatch, "/", &nodes)
+}
+
+#[test]
+fn every_server_is_told_of_each_instance_that_one_request_writes() {
+    // Around the limit of the paths that are kept apart, and past it.
+    for instances in [2, 15, 16, 17, 40] {
+        for observed in [0, instances - 1] {
+            let mut world = with_many(instances, &format!("/10/{observed}/0"));
+            let write = write_many(&world, instances);
+            world.receive(world.peer(1), &write);
+            world.settle();
+            assert!(world.objects.4.values.values().all(|value| *value == 1));
+            assert_eq!(world.notifications([2]), [1], "{observed} of {instances}");
+        }
+    }
+}
+
+#[test]
+fn a_server_that_observes_an_object_has_it_read_once_for_each_request() {
+    for instances in [2, 16, 17, 40] {
+        let mut world = with_many(instances, "/10");
+        let write = write_many(&world, instances);
+        world.receive(world.peer(1), &write);
+        world.settle();
+        assert_eq!(world.notifications([2]), [1], "{instances}");
+        assert_eq!(world.objects.4.reads, usize::from(instances));
+    }
+}
+
+#[test]
+fn every_server_is_told_of_an_instance_that_refuses_only_once_it_has_changed() {
+    let mut world = with_many(3, "/10/1/0");
+    world.objects.4.refuses = Some(1);
+    let write = write_many(&world, 3);
+    world.receive(world.peer(1), &write);
+    world.settle();
+    let values: Vec<_> = world.objects.4.values.values().copied().collect();
+    assert_eq!(values, [1, 1, 0]);
+    assert_eq!(world.notifications([2]), [1]);
+}
+
+#[test]
+fn the_paths_that_a_client_keeps_for_the_others_have_a_limit() {
+    for (instances, kept) in [(16, 16), (17, 1), (40, 1)] {
+        let mut world = with_many(instances, "/10");
+        let write = write_many(&world, instances).to_bytes().unwrap();
+        // Past the endpoint, which takes them at once.
+        let client = &mut world.endpoint.servers[0].client;
+        client.receive(&write, &mut world.objects, world.now);
+        let paths = client.take_touched(&mut world.objects);
+        assert_eq!(paths.len(), kept, "{instances}");
+        assert_eq!(paths.contains(&Path::Root), instances > 16);
     }
 }
 

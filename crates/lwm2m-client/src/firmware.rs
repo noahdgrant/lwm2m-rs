@@ -63,10 +63,10 @@
 //! Most should have `embassy-boot` check the signature too, with its feature `ed25519-dalek` or
 //! `ed25519-salty`. Then the task installs with `verify_and_mark_updated`, which takes the public
 //! key, the signature and the length of the firmware, and has the bootloader take it only when the
-//! signature is right. The signature is of the SHA-512 digest of the firmware, and not of its bytes. When it is not, the result is [`Failure::IntegrityCheckFailed`]. The
-//! signature can be the last 64 bytes of the package, which are then no part of that length. Without
-//! those features there is only `mark_updated`, which checks nothing, and with them it does not
-//! exist.
+//! signature is right. When it is not, the result is [`Failure::IntegrityCheckFailed`]. The
+//! signature is of the SHA-512 digest of the firmware, and not of its bytes. It can be the last 64
+//! bytes of the package, which are then no part of that length. Without those features there is only
+//! `mark_updated`, which checks nothing, and with them it does not exist.
 //!
 //! There is a
 //! [test](https://github.com/noahdgrant/lwm2m-rs/blob/main/crates/lwm2m-embassy/tests/firmware.rs)
