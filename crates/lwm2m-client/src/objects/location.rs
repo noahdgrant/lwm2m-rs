@@ -43,7 +43,9 @@ pub struct Location {
 
 /// Where a device is, or was, in the [`Location`] object.
 ///
-/// The numbers have to be finite, or the server cannot read the object.
+/// The numbers have to be finite. JSON has no others: a server that reads the object in it gets
+/// 4.06, and one that observes it does too, which ends the observation. In the other formats a
+/// server gets them as they are.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Position {

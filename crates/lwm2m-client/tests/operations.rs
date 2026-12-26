@@ -352,6 +352,11 @@ impl<O: Objects> Peer<O> {
     fn notified(&mut self) -> String {
         let notification = self.sent().expect("a notification");
         assert!(observe::sequence(&notification).is_some());
+        self.acknowledge(&notification);
+        text(&notification).into()
+    }
+
+    fn acknowledge(&mut self, notification: &Packet) {
         let mut acknowledgement = Packet::new();
         let header = &mut acknowledgement.header;
         header.set_type(MessageType::Acknowledgement);
@@ -359,7 +364,6 @@ impl<O: Objects> Peer<O> {
         header.message_id = notification.header.message_id;
         let datagram = acknowledgement.to_bytes().unwrap();
         self.client.receive(&datagram, &mut self.objects, NOW);
-        text(&notification).into()
     }
 
     fn give(&mut self, mut request: Packet) -> u16 {
@@ -2161,6 +2165,80 @@ fn a_server_starts_and_stops_the_statistics() {
     assert_eq!(code(&peer.get("/7/0/0")), "4.04");
     assert_eq!(text(&peer.get("/7/0/8")), "3600");
     assert_eq!(code(&peer.get("/7/0/6")), "4.05");
+}
+
+#[test]
+fn a_start_sets_all_that_is_counted_to_0() {
+    let mut peer = Peer::new(everywhere());
+    peer.objects.3.collection_period = 60;
+    assert_eq!(peer.execute("/7/0/6", ""), "2.04");
+    for resource in 0..=5 {
+        assert_eq!(text(&peer.get(&format!("/7/0/{resource}"))), "0");
+    }
+    assert_eq!(peer.objects.3.collection_period, 60);
+}
+
+#[test]
+fn a_write_that_replaces_the_statistics_clears_the_period_it_does_not_have() {
+    let mut peer = Peer::new(everywhere());
+    peer.objects.3.collection_period = 60;
+    // One that updates them does not.
+    assert_eq!(peer.post("/7/0", TLV, []), "2.04");
+    assert_eq!(peer.objects.3.collection_period, 60);
+    assert_eq!(peer.put("/7/0", TLV, []), "2.04");
+    assert_eq!(peer.objects.3.collection_period, 0);
+    assert_eq!(peer.objects.3.data_sent, Some(3));
+}
+
+#[test]
+fn the_statistics_say_beforehand_whether_they_take_a_period() {
+    let statistics = ConnectivityStatistics::default();
+    let can_write = |period: i64| {
+        let values = Values::from([(8, period.into())]);
+        statistics.can_write(&BTreeMap::from([(0, values)]), 1)
+    };
+    assert_eq!(can_write(60), CanWrite::Yes);
+    assert_eq!(can_write(-1), CanWrite::No(Error::BadRequest));
+
+    let mut peer = Peer::new((Device::default(), statistics));
+    let write = |period: i64| {
+        format!(r#"[{{"n":"/3/0/15","vs":"Europe/Paris"}},{{"n":"/7/0/8","v":{period}}}]"#)
+    };
+    assert_eq!(peer.write_all(&write(-1)), "4.00");
+    assert_eq!(peer.objects.0.timezone, None);
+    assert_eq!(peer.write_all(&write(60)), "2.04");
+    assert_eq!(peer.objects.0.timezone.as_deref(), Some("Europe/Paris"));
+    assert_eq!(peer.objects.1.collection_period, 60);
+}
+
+#[test]
+fn the_last_value_with_an_id_is_the_one_of_a_resource() {
+    let contents: Contents = [(1, 10), (0, 20), (1, 30)].into_iter().collect();
+    let expected = BTreeMap::from([(0, Value::Integer(20)), (1, Value::Integer(30))]);
+    assert_eq!(contents, Contents::Multiple(expected));
+}
+
+#[test]
+fn a_position_that_is_not_finite_cannot_be_read_in_json() {
+    let mut peer = Peer::new(everywhere());
+    let mut observed = request(RequestType::Get, "/6/0");
+    observe::set_action(&mut observed, Action::Register);
+    observed.add_option(CoapOption::Accept, number(JSON));
+    assert_eq!(code(&peer.ask(observed)), "2.05");
+    let position = peer.objects.2.position.as_mut().unwrap();
+    position.altitude = Some(f64::NAN);
+    assert_eq!(code(&peer.get_as("/6/0", JSON)), "4.06");
+    for format in [TLV, SENML_CBOR] {
+        assert_eq!(code(&peer.get_as("/6/0", format)), "2.05");
+    }
+
+    (peer.client).values_changed(Location::PATH, &mut peer.objects, NOW);
+    let last = peer.sent().expect("a notification");
+    assert_eq!(code(&last), "4.06");
+    peer.acknowledge(&last);
+    peer.objects.2.position = Some(Position::new(1.5, 2.5, 60));
+    (peer.client).values_changed(Location::PATH, &mut peer.objects, NOW);
+    assert_eq!(peer.sent(), None);
 }
 
 #[test]
