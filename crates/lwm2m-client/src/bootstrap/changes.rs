@@ -13,7 +13,8 @@ use crate::object::{Objects, Values};
 pub enum Change {
     /// It is not there any more.
     Delete,
-    /// It has these values and no others, whether it was there or not.
+    /// It has these values and no others, whether it was there or not. What a bootstrap server
+    /// cannot write ([`Resource::fixed`](crate::Resource::fixed)) is for the object to set.
     Replace(Values),
     /// It was there, and gets these values. Its other resources stay as they are.
     Update(Values),

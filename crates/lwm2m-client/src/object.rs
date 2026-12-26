@@ -52,6 +52,119 @@ use crate::{bootstrap::Change, later::Request};
 ///
 /// Security (0) and OSCORE (21) can be objects like any other, but no server gets to them. Only a
 /// bootstrap server does: see [`configure`](Self::configure).
+///
+/// # Bootstrap
+///
+/// By the specification a bootstrap server can write and delete the instances of every object, also
+/// what the other servers can only read, and a Delete of everything takes away all of them but the
+/// Device object and its own account (LwM2M Core 1.1, sections 6.1.7.5 and 6.1.7.6). The objects of
+/// this crate do that. **One of your own does it only when it says that it is
+/// [`configurable`](Definition::configurable)**, as nobody else knows what it can take. Otherwise a
+/// write is refused with 4.00, and a Delete of everything leaves it as it is, so that a device with
+/// such an object does not meet these two sections in full.
+///
+/// A configurable object has [`accepts`](Self::accepts) and [`configure`](Self::configure). What
+/// only the device can know, such as what a sensor measures, is [`fixed`](Resource::fixed):
+///
+/// ```
+/// use std::collections::BTreeMap;
+///
+/// use lwm2m_client::{
+///     Contents, Definition, Error, Object, Request, Resource, Values, bootstrap::Change,
+/// };
+/// use lwm2m_core::data::{Value, ValueType};
+///
+/// const TEMPERATURE: Definition<'static> = Definition::new(
+///     3303,
+///     &[
+///         Resource::read(5700, ValueType::Float).mandatory().fixed(),
+///         // Where the sensor is, which a server can only read.
+///         Resource::read(5750, ValueType::String),
+///     ],
+/// )
+/// .configurable();
+///
+/// #[derive(Clone, Default)]
+/// struct Temperature {
+///     celsius: f64,
+///     place: Option<String>,
+///     is_deleted: bool,
+/// }
+///
+/// impl Temperature {
+///     /// The object with these changes, or `None` when it cannot have them.
+///     fn configured(&self, changes: &BTreeMap<u16, Change>) -> Option<Self> {
+///         let mut object = self.clone();
+///         // It can only be instance 0.
+///         for change in changes.values() {
+///             object.is_deleted = *change == Change::Delete;
+///             let values = match change {
+///                 Change::Delete => continue,
+///                 Change::Replace(values) => {
+///                     object.place = None;
+///                     values
+///                 }
+///                 Change::Update(values) => values,
+///             };
+///             match values.get(&5750) {
+///                 Some(Contents::Single(Value::String(place))) if place.len() <= 32 => {
+///                     object.place = Some(place.clone());
+///                 }
+///                 Some(_) => return None,
+///                 None => {}
+///             }
+///         }
+///         Some(object)
+///     }
+/// }
+///
+/// impl Object for Temperature {
+///     fn definition(&self) -> Definition<'_> {
+///         TEMPERATURE
+///     }
+///
+///     fn instances(&self) -> Vec<u16> {
+///         if self.is_deleted { vec![] } else { vec![0] }
+///     }
+///
+///     fn has(&self, _instance: u16, resource: u16) -> bool {
+///         resource == 5700 || self.place.is_some()
+///     }
+///
+///     fn read(
+///         &mut self,
+///         _instance: u16,
+///         resource: u16,
+///         _request: &mut Request<Contents>,
+///     ) -> Result<Contents, Error> {
+///         match resource {
+///             5700 => Ok(self.celsius.into()),
+///             _ => self.place.clone().map(Contents::from).ok_or(Error::NotFound),
+///         }
+///     }
+///
+///     fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {
+///         self.configured(changes).is_some()
+///     }
+///
+///     fn configure(&mut self, changes: BTreeMap<u16, Change>) {
+///         if let Some(configured) = self.configured(&changes) {
+///             *self = configured;
+///         }
+///     }
+/// }
+/// # let mut object = Temperature::default();
+/// # let place = |place: &str| Change::Update(Values::from([(5750, place.into())]));
+/// # object.configure(BTreeMap::from([(0, place("cellar"))]));
+/// # assert_eq!(object.place.as_deref(), Some("cellar"));
+/// # assert!(!object.accepts(&BTreeMap::from([(0, place(&"x".repeat(33)))])));
+/// # object.configure(BTreeMap::from([(0, Change::Delete)]));
+/// # assert!(object.instances().is_empty());
+/// ```
+///
+/// An object with one of ours inside, whose definition it passes on, has to pass on these two as
+/// well, or has to set `configurable` to false. Otherwise a bootstrap that writes to it or deletes
+/// it is refused as a whole.
 pub trait Object {
     /// What the object is. It has to be the same each time.
     fn definition(&self) -> Definition<'_>;
@@ -306,8 +419,9 @@ pub trait Object {
     /// configuration is done, and the bootstrap server is told that it is not consistent.
     ///
     /// The values have the types that the definition says. Nothing else about them is checked: they
-    /// may be of any resource that has values, and mandatory ones may be missing. Limit how many
-    /// instances there can be.
+    /// may be of any resource that has values and is not [`fixed`](Resource::fixed), also of one
+    /// that a server can only read, and mandatory ones may be missing. Limit how many instances
+    /// there can be.
     fn accepts(&self, _changes: &BTreeMap<u16, Change>) -> bool {
         false
     }
@@ -418,7 +532,8 @@ pub struct Definition<'a> {
     pub resources: &'a [Resource],
     /// Whether a bootstrap server can write and delete its instances, with
     /// [`Object::configure`]. The instances of an object that is not are fixed: a Bootstrap-Write
-    /// to it is refused, and a Bootstrap-Delete of everything leaves it as it is.
+    /// to it is refused, and a Bootstrap-Delete of everything leaves it as it is. The specification
+    /// has every object configurable: see [`Object`](Object#bootstrap).
     pub configurable: bool,
 }
 
@@ -437,6 +552,9 @@ pub struct Resource {
     /// Whether each instance of the object has it. A Create that lacks a mandatory resource which
     /// can be written is refused.
     pub mandatory: bool,
+    /// Whether its values only come from the device, so that a bootstrap server cannot write them
+    /// either: see [`fixed`](Self::fixed).
+    pub fixed: bool,
     /// Whether a large value of it comes with [`Object::write_piece`].
     #[cfg(feature = "firmware-update")]
     pub in_pieces: bool,
@@ -527,6 +645,17 @@ impl Resource {
         self
     }
 
+    /// The same, but that a bootstrap server cannot write it, of an object that it can otherwise
+    /// [configure](Definition::configurable). It is for what only the device knows. It changes
+    /// nothing for the other servers.
+    ///
+    /// A Bootstrap-Write of the resource gets 4.00. In one of a whole instance it is left out when it
+    /// is optional, as one that the object does not have, and gets 4.00 when it is mandatory.
+    pub const fn fixed(mut self) -> Self {
+        self.fixed = true;
+        self
+    }
+
     /// The same, but a value that is larger than a message comes piece by piece, with
     /// [`Object::write_piece`], and is never in memory as a whole. It has to be a resource with one
     /// value of [`ValueType::Opaque`] that can be written.
@@ -543,6 +672,7 @@ impl Resource {
             value_type,
             multiple: false,
             mandatory: false,
+            fixed: false,
             #[cfg(feature = "firmware-update")]
             in_pieces: false,
         }

@@ -5,6 +5,7 @@
 //!
 //! An application that needs more of them than this can have its own in their place.
 
+mod configure;
 mod connectivity;
 mod location;
 
@@ -727,7 +728,10 @@ impl Object for Server {
 
 /// The Device object (3): what the device is, and how it is doing.
 ///
-/// A bootstrap server cannot change it.
+/// A bootstrap server can write all of it but the [`clock`](Self::clock), also what no other server
+/// can. What the application sets after that takes its place, such as a new battery level. A
+/// Bootstrap-Write of the whole instance leaves what it does not have as it is, but for the UTC
+/// offset and the time zone. No bootstrap deletes the instance (LwM2M Core 1.1, section 6.1.7.6).
 ///
 /// Set the fields that the device has something for, and the server sees those. They are public so
 /// that the application can change them at any time.
@@ -806,7 +810,7 @@ const DEVICE: Definition<'static> = Definition::new(
             .multiple()
             .mandatory(),
         Resource::execute(12),
-        Resource::read_write(13, ValueType::Time),
+        Resource::read_write(13, ValueType::Time).fixed(),
         Resource::read_write(14, ValueType::String),
         Resource::read_write(15, ValueType::String),
         Resource::read(16, ValueType::String).mandatory(),
@@ -817,7 +821,8 @@ const DEVICE: Definition<'static> = Definition::new(
         Resource::read(21, ValueType::Integer),
     ],
 )
-.with_version(Version(1, 1));
+.with_version(Version(1, 1))
+.configurable();
 
 impl Default for Device {
     /// A device that is reached over UDP, and says nothing else.
@@ -1012,5 +1017,13 @@ impl Object for Device {
             self.errors.clear();
         }
         Ok(())
+    }
+
+    fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {
+        configure::configure(&mut Self::default(), changes).is_some()
+    }
+
+    fn configure(&mut self, changes: BTreeMap<u16, Change>) {
+        configure::configure(self, &changes);
     }
 }

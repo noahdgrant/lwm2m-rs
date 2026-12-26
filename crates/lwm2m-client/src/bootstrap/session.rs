@@ -370,6 +370,15 @@ impl Session {
             return Err(ResponseType::RequestEntityTooLarge);
         }
         let mut written = dispatch::gather(nodes, &resources)?;
+        for resource in resources.iter().filter(|resource| resource.fixed) {
+            let mut is_written = id == Some(resource.id);
+            for values in written.values_mut() {
+                is_written |= values.remove(&resource.id).is_some() && resource.mandatory;
+            }
+            if is_written {
+                return Err(BAD_REQUEST);
+            }
+        }
         if let Some(instance) = instance {
             let values = written.entry(instance).or_default();
             if let Some(id) = id
@@ -662,9 +671,11 @@ fn size_of_nodes(nodes: &[Node]) -> usize {
 fn stored_size(view: &mut View<'_>) -> usize {
     let mut size: usize = 0;
     for object in view.objects() {
+        let is_changed = view.changes.of(object).is_some();
         let resources = view.definition(object, |definition| {
-            let resources = definition.configurable.then_some(definition.resources);
-            resources.unwrap_or_default().to_vec()
+            let counts = definition.configurable && (definition.multiple || is_changed);
+            let resources = definition.resources.iter().filter(|it| counts && !it.fixed);
+            resources.copied().collect::<Vec<_>>()
         });
         let resources = resources.unwrap_or_default();
         if resources.is_empty() {

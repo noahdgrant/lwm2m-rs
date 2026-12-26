@@ -81,6 +81,20 @@
 //! With neither the object begins as the specification has it: idle, with no result. That is also
 //! right after a restart in the middle of a download, as what was stored is then of no use.
 //!
+//! # Bootstrap
+//!
+//! A bootstrap server can delete the instance, as it does with a Delete of everything, and make it
+//! again with a Bootstrap-Write of `/5/0` that has no values. Either ends a download, and forgets a
+//! package that is not installed yet. An install that a server has started goes on.
+//!
+//! A bootstrap never begins an update: a Bootstrap-Write with a package, a URI or a state is refused
+//! with 4.00. That is for the servers to do, once the device is registered.
+//!
+//! **Without the instance no server can update the firmware.** An application that is to have it
+//! whatever the bootstrap server deletes sets [`FirmwareUpdate::is_deleted`] to false after the
+//! bootstrap. When it does not store the deletion, the instance is there again after a restart, as
+//! the object is made anew.
+//!
 //! # Example
 //!
 //! This stores the package in a file, and checks it once it is whole.
@@ -147,7 +161,7 @@
 //! let objects = (Server::new(1, 300), Device::default(), FirmwareUpdate::new(image));
 //! ```
 
-use alloc::{string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::mem;
 
 use lwm2m_core::{
@@ -156,6 +170,7 @@ use lwm2m_core::{
 };
 
 use crate::{
+    bootstrap::Change,
     later::{Request, Ticket},
     object::{Contents, Definition, Error, Object, Piece, Resource, Values},
 };
@@ -170,22 +185,35 @@ const VERSION: u16 = 7;
 const PROTOCOLS: u16 = 8;
 const DELIVERY_METHOD: u16 = 9;
 
+// All are fixed, so that a bootstrap server begins no update.
 const FIRMWARE_UPDATE: Definition<'static> = Definition::new(
     5,
     &[
         Resource::write(PACKAGE, ValueType::Opaque)
             .mandatory()
-            .in_pieces(),
-        Resource::read_write(PACKAGE_URI, ValueType::String).mandatory(),
+            .in_pieces()
+            .fixed(),
+        Resource::read_write(PACKAGE_URI, ValueType::String)
+            .mandatory()
+            .fixed(),
         Resource::execute(UPDATE).mandatory(),
-        Resource::read(STATE, ValueType::Integer).mandatory(),
-        Resource::read(UPDATE_RESULT, ValueType::Integer).mandatory(),
-        Resource::read(NAME, ValueType::String),
-        Resource::read(VERSION, ValueType::String),
-        Resource::read(PROTOCOLS, ValueType::Integer).multiple(),
-        Resource::read(DELIVERY_METHOD, ValueType::Integer).mandatory(),
+        Resource::read(STATE, ValueType::Integer)
+            .mandatory()
+            .fixed(),
+        Resource::read(UPDATE_RESULT, ValueType::Integer)
+            .mandatory()
+            .fixed(),
+        Resource::read(NAME, ValueType::String).fixed(),
+        Resource::read(VERSION, ValueType::String).fixed(),
+        Resource::read(PROTOCOLS, ValueType::Integer)
+            .multiple()
+            .fixed(),
+        Resource::read(DELIVERY_METHOD, ValueType::Integer)
+            .mandatory()
+            .fixed(),
     ],
-);
+)
+.configurable();
 
 /// The longest a Package URI may be, in bytes.
 const MAX_URI: usize = 255;
@@ -410,6 +438,9 @@ pub struct FirmwareUpdate<F> {
     pub package_name: Option<String>,
     /// The version of the package (PkgVersion, 7), in the same way.
     pub package_version: Option<String>,
+    /// Whether a bootstrap server has deleted the instance. No server sees it then, or can update
+    /// the firmware, until a bootstrap server writes it, or the application sets this to false.
+    pub is_deleted: bool,
     takes_push: bool,
     protocols: Vec<Protocol>,
     state: State,
@@ -427,6 +458,7 @@ impl<F: Firmware> FirmwareUpdate<F> {
             firmware,
             package_name: None,
             package_version: None,
+            is_deleted: false,
             takes_push: true,
             protocols: Vec::new(),
             state: State::Idle,
@@ -705,6 +737,10 @@ impl<F: Firmware> Object for FirmwareUpdate<F> {
         FIRMWARE_UPDATE
     }
 
+    fn instances(&self) -> Vec<u16> {
+        (!self.is_deleted).then_some(0).into_iter().collect()
+    }
+
     fn has(&self, _instance: u16, resource: u16) -> bool {
         match resource {
             NAME => self.package_name.is_some(),
@@ -811,5 +847,25 @@ impl<F: Firmware> Object for FirmwareUpdate<F> {
         // Whether it works the Update Result says.
         let _ = self.start(Task::Install, None, F::install);
         Ok(())
+    }
+
+    fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {
+        changes.iter().all(|(instance, change)| {
+            *instance == 0
+                && match change {
+                    Change::Delete => true,
+                    Change::Replace(values) | Change::Update(values) => values.is_empty(),
+                }
+        })
+    }
+
+    fn configure(&mut self, changes: BTreeMap<u16, Change>) {
+        for change in changes.into_values() {
+            // What is being installed nobody can take back.
+            if self.state != State::Updating {
+                self.abandon(UpdateResult::Initial);
+            }
+            self.is_deleted = change == Change::Delete;
+        }
     }
 }

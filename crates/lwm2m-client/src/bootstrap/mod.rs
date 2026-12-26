@@ -138,7 +138,8 @@ pub struct Config {
     /// default is 1 MiB.
     ///
     /// The other limits are for one session, and each can add to what is there. This one also counts
-    /// what the device had from before, of each object that a bootstrap server can write. It asks
+    /// what the device had from before, of each object that a bootstrap server can write. One that
+    /// has only a single instance counts when this session changes it. It asks
     /// an object of the application only for what a server can read. What that object holds beside
     /// it, such as a key, is for its [`accepts`](crate::Object::accepts) to limit.
     ///
@@ -429,7 +430,9 @@ struct Pending {
 ///
 /// The bootstrap server can write and delete the instances of each object that is
 /// [configurable](crate::Definition::configurable), also what no other server gets to, and read
-/// the Server and the Access Control objects. The objects have nothing of it until the server says
+/// the Server and the Access Control objects. All objects of this crate are, and one of the
+/// application's [when it says so](crate::Object#bootstrap). A Delete of everything leaves its own
+/// account and the Device object. The objects have nothing of it until the server says
 /// that it is done, and the whole is consistent. Then they have all of it. So a bootstrap that
 /// ends half-way changes nothing, and the device still has what it needs to try again.
 ///

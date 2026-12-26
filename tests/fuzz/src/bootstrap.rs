@@ -3,17 +3,20 @@
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
 
 use lwm2m_client::{
-    bootstrap::{self, Bootstrap},
+    Object, Objects as _, Piece,
+    bootstrap::{self, Bootstrap, Change, Changes},
+    firmware::{Firmware, FirmwareUpdate, Progress, State, Work},
     objects::{
-        AccessControl, AccessControlInstance, AccessRights, Device, Security, SecurityAccount,
-        Server, ServerInstance,
+        AccessControl, AccessControlInstance, AccessRights, ConnectivityMonitoring,
+        ConnectivityStatistics, Device, Location, NetworkBearer, Position, Security,
+        SecurityAccount, Server, ServerInstance,
     },
 };
 use lwm2m_core::{
     blockwise::Transfers,
     bootstrap::{BOOTSTRAP_PATH, BootstrapRequest, Credentials},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
-    data::{DataFormat, Node, Value},
+    data::{DataFormat, Node, Value, ValueType},
     path::Path,
 };
 use lwm2m_server::{
@@ -52,6 +55,8 @@ pub const TARGET: Target = Target {
         "answers",
         "timeouts",
         "written in a flood",
+        "an object with one instance written",
+        "an object with one instance deleted",
     ],
 };
 
@@ -113,7 +118,55 @@ impl Provider<usize> for Chance {
 /// How many links and values the server takes from a device.
 const MAX_ANSWERS: usize = 100;
 
-type Objects = (Security, Server, Device, AccessControl);
+type Objects = (
+    Security,
+    Server,
+    Device,
+    AccessControl,
+    ConnectivityMonitoring,
+    Location,
+    ConnectivityStatistics,
+    FirmwareUpdate<Untouched>,
+);
+
+/// Firmware that no bootstrap may do anything with.
+struct Untouched;
+
+impl Firmware for Untouched {
+    fn store(&mut self, _: Piece, _: Work) -> Progress {
+        panic!("a bootstrap stores a package");
+    }
+
+    fn fetch(&mut self, _: &str, _: Work) -> Progress {
+        panic!("a bootstrap fetches a package");
+    }
+
+    fn install(&mut self, _: Work) -> Progress {
+        panic!("a bootstrap installs a package");
+    }
+}
+
+/// What the objects with one instance have.
+#[derive(PartialEq)]
+struct Held {
+    device: String,
+    network: ConnectivityMonitoring,
+    location: Location,
+    statistics: ConnectivityStatistics,
+    firmware: (State, bool),
+}
+
+impl Held {
+    fn of(objects: &Objects) -> Self {
+        Self {
+            device: format!("{:?}", objects.2),
+            network: objects.4.clone(),
+            location: objects.5.clone(),
+            statistics: objects.6.clone(),
+            firmware: (objects.7.state(), objects.7.is_deleted),
+        }
+    }
+}
 
 struct End {
     bootstrap: Bootstrap<Random>,
@@ -124,6 +177,7 @@ struct Sim {
     device: End,
     /// The accounts as they were when the last bootstrap finished.
     accounts: (Security, Server, AccessControl),
+    held: Held,
     server: BootstrapServer<usize, Random, Chance>,
     answered: Rc<Cell<usize>>,
     /// What asks the device in the place of the server.
@@ -151,6 +205,48 @@ fn credentials(rng: &mut Rng) -> Credentials {
     let [public, server, secret] = parts;
     let mode = rng.below(4) as i64;
     Credentials::from_resources(mode, public, server, secret).unwrap_or(Credentials::None)
+}
+
+/// Something for one of the objects with one instance, mostly of its type and in its range.
+fn written(rng: &mut Rng) -> (Path, Vec<Node>) {
+    let mut objects = (
+        Device::default(),
+        ConnectivityMonitoring::new(NetworkBearer::Wlan, -50),
+        Location::default(),
+        ConnectivityStatistics::default(),
+        FirmwareUpdate::new(Untouched),
+    );
+    let index = rng.pick(&[0, 1, 2, 3, 4]);
+    let object = objects.get(index).expect("there are five");
+    let definition = object.definition();
+    let instance = Path::Instance(definition.id, 0);
+    let one = rng.percent(30).then(|| rng.pick(definition.resources));
+    let mut nodes = Vec::new();
+    for resource in definition.resources {
+        let is_left_out = match one {
+            Some(one) => one.id != resource.id,
+            // The firmware has none that can be written.
+            None => definition.id == 5 && rng.percent(90) || !resource.mandatory && rng.percent(60),
+        };
+        if is_left_out {
+            continue;
+        }
+        let value = match resource.value_type {
+            _ if rng.percent(3) => rng.value(resource.value_type),
+            Some(ValueType::Integer) => Value::Integer(rng.below(8) as i64),
+            Some(ValueType::Float) => Value::Float(rng.below(90) as f64),
+            Some(ValueType::String) => Value::String("U".to_owned()),
+            other => rng.value(other),
+        };
+        let path = Path::Resource(definition.id, 0, resource.id);
+        let path = match resource.multiple {
+            true => rng.below_path(path, 4),
+            false => path,
+        };
+        nodes.push(Node::new(path, value));
+    }
+    let path = one.map(|one| Path::Resource(definition.id, 0, one.id));
+    (path.unwrap_or(instance), nodes)
 }
 
 /// What the server gives a device: mostly a server or two, and by chance what makes no sense.
@@ -188,6 +284,10 @@ fn configuration(rng: &mut Rng) -> Configuration {
     if rng.percent(20) {
         let path = rng.path();
         configuration = configuration.write(path, rng.nodes(path, 3));
+    }
+    if rng.percent(40) {
+        let (path, nodes) = written(rng);
+        configuration = configuration.write(path, nodes);
     }
     if rng.percent(20) {
         // To change one that is there.
@@ -232,12 +332,21 @@ fn run(case: &mut Case) {
     let mut account = SecurityAccount::bootstrap("coap://bootstrap.example.com", Credentials::None);
     account.hold_off = rng.pick(&[None, Some(5)]);
     account.account_timeout = rng.pick(&[None, Some(60)]);
+    let position = Position::new(1.0, 2.0, 3);
     let mut objects = (
         Security::new(account),
         Server::default(),
         Device::default(),
         AccessControl::default(),
+        ConnectivityMonitoring::new(NetworkBearer::Wlan, -50),
+        Location::default(),
+        ConnectivityStatistics::default(),
+        FirmwareUpdate::new(Untouched),
     );
+    objects.5.position = rng.pick(&[None, Some(position)]);
+    if rng.percent(50) {
+        objects.7 = objects.7.with_package();
+    }
     for id in 0..rng.below(4) as u16 {
         let owner = rng.pick(&[7, 8, u16::MAX]);
         let rights = AccessControlInstance::new(rng.pick(&[1, 3, 3303]), id, owner);
@@ -266,6 +375,7 @@ fn run(case: &mut Case) {
     ]);
     let peers = server_config.max_sessions + server_config.max_unregistered_addresses.max(1) + 2;
     let mut sim = Sim {
+        held: Held::of(&objects),
         device: End {
             bootstrap: device,
             objects,
@@ -460,6 +570,10 @@ impl Sim {
                 == (&self.accounts.0, &self.accounts.1, &self.accounts.2),
             "a bootstrap that has not finished changed something"
         );
+        assert!(
+            Held::of(objects) == self.held,
+            "a bootstrap that has not finished changed an object with one instance"
+        );
         let held = memory().saturating_sub(self.started);
         case.check_memory("memory", held, self.limit);
     }
@@ -469,6 +583,10 @@ impl Sim {
             case.count("accepted from the server");
         }
         case.note(|| format!("the device: {event:?}"));
+        if let bootstrap::Event::Finished { changes, .. } = &event {
+            check(case, changes, &mut self.device.objects);
+            self.held = Held::of(&self.device.objects);
+        }
         case.count(match event {
             bootstrap::Event::Finished { servers, .. } => {
                 assert!(!servers.is_empty(), "there is no server");
@@ -556,6 +674,34 @@ impl Sim {
     }
 }
 
+/// Each instance is there or not as the changes say, and the firmware has none that is not idle.
+fn check(case: &mut Case, changes: &Changes, objects: &mut Objects) {
+    for (path, change) in changes.iter() {
+        let Path::Instance(object, instance) = path else {
+            panic!("{path} changed");
+        };
+        let is_deleted = *change == Change::Delete;
+        assert!(object != 3 || !is_deleted, "the Device object is deleted");
+        let mut index = 0;
+        let found = loop {
+            let found = objects.get(index).expect("the object is there");
+            if found.definition().id == object {
+                break found;
+            }
+            index += 1;
+        };
+        let is_there = found.instances().contains(&instance);
+        assert_eq!(is_there, !is_deleted, "{path} after {change:?}");
+        if object > 2 {
+            case.count(match is_deleted {
+                true => "an object with one instance deleted",
+                false => "an object with one instance written",
+            });
+        }
+        assert!(object != 5 || objects.7.state() == State::Idle);
+    }
+}
+
 /// A server that writes one key after another, and does not finish.
 fn flood(case: &mut Case) {
     let mut config = bootstrap::Config::default();
@@ -615,7 +761,7 @@ fn bootstrap_request(name: usize) -> Packet {
 fn request(rng: &mut Rng) -> Packet {
     let mut path = rng.path();
     if rng.percent(70) {
-        let object = rng.pick(&[0, 1, 2]);
+        let object = rng.pick(&[0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 7]);
         let ids = 1 + rng.below(3);
         path = rng.below_path(Path::Object(object), ids);
     }

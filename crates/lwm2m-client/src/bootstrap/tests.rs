@@ -1,4 +1,5 @@
 use alloc::{boxed::Box, collections::BTreeMap, format, string::ToString, vec};
+use core::slice;
 
 use lwm2m_core::{
     coap::option_value::OptionValueU16,
@@ -8,7 +9,10 @@ use lwm2m_core::{
 use super::*;
 use crate::{
     Contents, Definition, Error, Object, Request, Resource, Values,
-    objects::{Credentials, Device, Security, SecurityAccount, Server, ServerInstance},
+    objects::{
+        ConnectivityMonitoring, ConnectivityStatistics, Credentials, Device, Location,
+        NetworkBearer, Position, Security, SecurityAccount, Server, ServerInstance,
+    },
 };
 
 const START: Duration = Duration::from_secs(1000);
@@ -156,6 +160,7 @@ struct Setup {
     server: Server,
     access: Option<AccessControl>,
     clock: Option<Clock>,
+    device: Device,
     more: Vec<Box<dyn Object>>,
     now: Duration,
     next_id: u16,
@@ -178,6 +183,7 @@ impl Setup {
             server: Server::default(),
             access: None,
             clock: None,
+            device: Device::default(),
             more: Vec::new(),
             now: START,
             next_id: 100,
@@ -208,7 +214,7 @@ impl Setup {
         ];
         match &mut self.clock {
             Some(clock) => objects.push(Box::new(clock)),
-            None => objects.push(Box::new(Device::default())),
+            None => objects.push(Box::new(&mut self.device)),
         }
         if let Some(access) = &mut self.access {
             objects.push(Box::new(access));
@@ -279,6 +285,25 @@ impl Setup {
         String::from_utf8(answer.payload).unwrap()
     }
 
+    fn instances(&mut self, object: u16) -> Vec<u16> {
+        self.call(|_, objects, _| {
+            let object = view::find(objects, object).unwrap();
+            object.instances()
+        })
+    }
+
+    /// What instance 0 of an object has of this resource now.
+    fn holds(&mut self, object: u16, resource: u16) -> Option<Contents> {
+        self.call(|_, objects, _| {
+            let object = view::find(objects, object).unwrap();
+            let is_there = object.instances().contains(&0) && object.has(0, resource);
+            is_there.then(|| {
+                let mut request = Request::new(1, None);
+                object.read(0, resource, &mut request).unwrap()
+            })
+        })
+    }
+
     fn finish(&mut self) -> ResponseType {
         code(&self.ask(request(RequestType::Post, "/bs")))
     }
@@ -326,6 +351,30 @@ fn code(answer: &Packet) -> ResponseType {
         MessageClass::Response(code) => code,
         other => panic!("{other:?}"),
     }
+}
+
+/// Our objects of a device with one instance, besides Device.
+fn ours() -> Vec<Box<dyn Object>> {
+    let mut network = ConnectivityMonitoring::new(NetworkBearer::NbIot, -97);
+    network.ip_addresses = vec!["192.0.2.17".into()];
+    network.cell_id = Some(7);
+    let location = Location {
+        position: Some(Position::new(1.5, 2.5, 1000)),
+    };
+    let statistics = ConnectivityStatistics {
+        data_sent: Some(5),
+        ..ConnectivityStatistics::default()
+    };
+    vec![Box::new(network), Box::new(location), Box::new(statistics)]
+}
+
+fn of(object: u16, resource: u16, value: impl Into<Value>) -> Node {
+    Node::new(Path::Resource(object, 0, resource), value.into())
+}
+
+fn each_of(object: u16, resource: u16, id: u16, value: impl Into<Value>) -> Node {
+    let path = Path::ResourceInstance(object, 0, resource, id);
+    Node::new(path, value.into())
 }
 
 fn queries(request: &Packet) -> Vec<&str> {
@@ -763,7 +812,9 @@ fn deleting_everything_leaves_the_bootstrap_account_and_what_is_fixed() {
 #[test]
 fn a_delete_of_one_thing_is_refused_when_it_cannot_be_done() {
     let mut setup = Setup::started();
-    for path in ["/0/0", "/3", "/3/0", "/3303", "/1/0", "/77", "/1/0/1", "/x"] {
+    for path in [
+        "/0/0", "/3/0", "/3303", "/3303/0", "/1/0", "/77", "/1/0/1", "/x",
+    ] {
         assert_eq!(setup.delete(path), ResponseType::BadRequest, "{path}");
     }
     // Everything of an object that has nothing.
@@ -794,6 +845,335 @@ fn no_delete_reaches_a_device_object_that_can_be_configured() {
     assert_eq!(setup.finish(), ResponseType::Changed);
     let written = Values::from([(14, "+01:00".into())]);
     assert_eq!(setup.clock.unwrap().changes, [Change::Update(written)]);
+}
+
+#[test]
+fn a_delete_of_everything_takes_the_instances_of_all_our_objects_but_the_device() {
+    let mut setup = Setup::new();
+    setup.more = ours();
+    setup.device.manufacturer = Some("us".into());
+    let mut setup = setup.accepted();
+    assert_eq!(setup.delete("/"), ResponseType::Deleted);
+    let left = ",</1>;ver=1.1,</3>;ver=1.1,</3/0>,</4>;ver=1.2,</6>,</7>,</3303/0>";
+    assert!(setup.discover("/").ends_with(left));
+    // Nothing is done until the end.
+    assert!(setup.holds(4, 0).is_some());
+    setup.write_server(1, 101);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    assert!([4, 6, 7].iter().all(|id| setup.instances(*id).is_empty()));
+    assert_eq!(setup.holds(3, 0), Some("us".into()));
+    assert_eq!(setup.instances(3303), [0]);
+    let Event::Finished { changes, .. } = setup.event() else {
+        panic!("it goes on");
+    };
+    for id in [4, 6, 7] {
+        let deleted = BTreeMap::from([(0, Change::Delete)]);
+        assert_eq!(changes.of(id), Some(&deleted));
+    }
+
+    // One by itself, and what is not there any more.
+    let mut setup = setup.accepted();
+    assert_eq!(setup.delete("/4"), ResponseType::Deleted);
+    assert_eq!(setup.delete("/4/0"), ResponseType::BadRequest);
+    // A write makes it again, with no more than it has.
+    let written = [of(4, 2, -80)];
+    assert_eq!(setup.write("/4/0", &written), ResponseType::Changed);
+    assert_eq!(
+        setup.write("/7/0/8", &[of(7, 8, 60)]),
+        ResponseType::Changed
+    );
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    assert_eq!(setup.holds(4, 2), Some((-80).into()));
+    assert_eq!(setup.holds(4, 0), Some(7.into()));
+    assert_eq!(setup.holds(4, 8), None);
+    assert_eq!(setup.holds(7, 8), Some(60.into()));
+    assert_eq!(setup.holds(7, 2), None);
+}
+
+#[test]
+fn a_bootstrap_server_writes_what_the_others_can_only_read() {
+    for format in [
+        DataFormat::Tlv,
+        DataFormat::SenmlJson,
+        DataFormat::SenmlCbor,
+    ] {
+        let mut setup = Setup::new();
+        setup.more = ours();
+        setup.device.model_number = Some("one".into());
+        setup.device.timezone = Some("Europe/Paris".into());
+        let mut setup = setup.accepted();
+        setup.write_server(1, 101);
+        let written: [(&str, Vec<Node>); 4] = [
+            (
+                "/3/0",
+                vec![
+                    of(3, 0, "them"),
+                    each_of(3, 6, 1, 5),
+                    of(3, 9, 80),
+                    each_of(3, 11, 0, 0),
+                    each_of(3, 11, 1, 2),
+                    of(3, 14, "+01:00"),
+                    of(3, 16, "UQ"),
+                ],
+            ),
+            (
+                "/4/0",
+                vec![
+                    of(4, 0, 6),
+                    each_of(4, 1, 0, 6),
+                    each_of(4, 1, 1, 21),
+                    of(4, 2, -80),
+                    each_of(4, 7, 0, "internet"),
+                    of(4, 10, 999),
+                ],
+            ),
+            (
+                "/6/0",
+                vec![
+                    of(6, 0, -33.5),
+                    of(6, 1, 18.25),
+                    of(6, 4, Value::Opaque(vec![1, 2])),
+                    of(6, 5, Value::Time(2000)),
+                    of(6, 6, 3.5),
+                ],
+            ),
+            ("/7/0", vec![of(7, 3, 12), of(7, 8, 60)]),
+        ];
+        for (path, nodes) in &written {
+            let answer = setup.write_in(format, path, nodes);
+            assert_eq!(answer, ResponseType::Changed, "{path}");
+        }
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        for (_, nodes) in &written {
+            for node in nodes {
+                let Path::Resource(object, _, resource) = node.path else {
+                    continue;
+                };
+                let held = setup.holds(object, resource);
+                assert_eq!(held, Some(node.value.clone().into()), "{}", node.path);
+            }
+        }
+        assert_eq!(setup.device.power_sources, BTreeMap::from([(1, 5)]));
+        assert_eq!(setup.device.errors, [2]);
+        let bearers = [(0, 6), (1, 21)].into_iter().collect();
+        assert_eq!(setup.holds(4, 1), Some(bearers));
+        // Optional ones that it left out are gone, unless only the device can know them.
+        assert_eq!(setup.holds(3, 15), None);
+        assert_eq!(setup.holds(3, 1), Some("one".into()));
+        assert_eq!(setup.holds(4, 8), None);
+        assert_eq!(setup.holds(7, 2), None);
+        // What it has to have, it has.
+        let addresses = [(0, "192.0.2.17")].into_iter().collect();
+        assert_eq!(setup.holds(4, 4), Some(addresses));
+    }
+}
+
+#[test]
+fn what_our_objects_cannot_hold_is_not_consistent_and_changes_nothing() {
+    let long = "x".repeat(256);
+    let cases = [
+        (of(3, 0, long.as_str()), "them".into()),
+        (of(3, 9, 101), 100.into()),
+        (of(3, 10, -1), Value::from(0)),
+        (of(3, 14, "x".repeat(65)), "+01:00".into()),
+        (of(3, 16, "S"), "U".into()),
+        (of(4, 0, 8), 7.into()),
+        (of(4, 2, i64::MAX), (-1).into()),
+        (of(4, 9, 1000), 999.into()),
+        (of(6, 0, f64::INFINITY), 3.5.into()),
+        (of(7, 0, -1), 1.into()),
+        (of(7, 8, i64::MAX), 1.into()),
+    ];
+    for (node, right) in cases {
+        let Path::Resource(object, ..) = node.path else {
+            panic!("it is a resource");
+        };
+        let mut setup = Setup::new();
+        setup.more = ours();
+        let mut setup = setup.accepted();
+        setup.write_server(1, 101);
+        let path = node.path.to_string();
+        let answer = setup.write_in(DataFormat::Tlv, &path, slice::from_ref(&node));
+        assert_eq!(answer, ResponseType::Changed);
+        setup.refused_as(Inconsistency::Object(object));
+        assert_eq!(setup.security.accounts.len(), 1);
+
+        let node = Node::new(node.path, right);
+        assert_eq!(setup.write(&path, &[node]), ResponseType::Changed);
+        assert_eq!(setup.finish(), ResponseType::Changed);
+    }
+    // One without what it has to have, when there was none.
+    let mut setup = Setup::new();
+    setup.more = vec![Box::new(Location::default())];
+    let mut setup = setup.accepted();
+    setup.write_server(1, 101);
+    assert_eq!(
+        setup.write("/6/0/0", &[of(6, 0, 1.5)]),
+        ResponseType::Changed
+    );
+    setup.refused_as(Inconsistency::Object(6));
+    let rest = [of(6, 1, 2.5), of(6, 5, Value::Time(1))];
+    for node in rest {
+        let path = node.path.to_string();
+        assert_eq!(setup.write(&path, &[node]), ResponseType::Changed);
+    }
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    assert_eq!(setup.instances(6), [0]);
+}
+
+/// What a sensor measures, and where it is.
+#[derive(Default)]
+struct Place(Vec<Change>);
+
+const PLACE: Definition<'static> = Definition::new(
+    3304,
+    &[
+        Resource::read(5700, ValueType::Float).mandatory().fixed(),
+        Resource::read(5601, ValueType::Float).fixed(),
+        Resource::read(5750, ValueType::String),
+    ],
+)
+.configurable();
+
+impl Object for Place {
+    fn definition(&self) -> Definition<'_> {
+        PLACE
+    }
+
+    fn read(&mut self, _: u16, id: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+        assert_eq!(id, 5750, "it is not for the bootstrap server");
+        Ok("cellar".into())
+    }
+
+    fn accepts(&self, _: &BTreeMap<u16, Change>) -> bool {
+        true
+    }
+
+    fn configure(&mut self, changes: BTreeMap<u16, Change>) {
+        assert!(self.0.is_empty());
+        self.0.extend(changes.into_values());
+    }
+}
+
+#[test]
+fn what_only_the_device_knows_is_not_written() {
+    let mut setup = Setup::new();
+    setup.device.clock = Some(|| 5);
+    setup.more = vec![Box::new(Place::default())];
+    let mut setup = setup.accepted();
+    setup.write_server(1, 101);
+    for refused in [
+        of(3, 13, Value::Time(7)),
+        of(3304, 5700, 1.5),
+        of(3304, 5601, 1.5),
+    ] {
+        let path = refused.path.to_string();
+        assert_eq!(setup.write(&path, &[refused]), ResponseType::BadRequest);
+    }
+    // With others an optional one is ignored, and the mandatory one is not.
+    let place = of(3304, 5750, "attic");
+    let refused = [place.clone(), of(3304, 5700, 1.5)];
+    assert_eq!(setup.write("/3304/0", &refused), ResponseType::BadRequest);
+    assert_eq!(setup.holds(3304, 5750), Some("cellar".into()));
+    let taken = [place, of(3304, 5601, 1.5)];
+    assert_eq!(setup.write("/3304/0", &taken), ResponseType::Changed);
+    let time = [of(3, 13, Value::Time(7)), of(3, 14, "+01:00")];
+    assert_eq!(setup.write("/3/0", &time), ResponseType::Changed);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    assert_eq!(setup.holds(3, 13), Some(Value::Time(5).into()));
+    assert_eq!(setup.holds(3, 14), Some("+01:00".into()));
+    let Event::Finished { changes, .. } = setup.event() else {
+        panic!("it goes on");
+    };
+    let written = Change::Replace(Values::from([(5750, "attic".into())]));
+    assert_eq!(changes.of(3304), Some(&BTreeMap::from([(0, written)])));
+}
+
+#[test]
+fn an_object_with_one_instance_counts_once_it_is_written() {
+    let all = 128 + 6 * 32 + BOOTSTRAP_URI.len() + server_size();
+    let config = Config {
+        max_stored_size: all,
+        ..Config::default()
+    };
+    let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    let mut setup = Setup::with(config, account);
+    setup.more = ours();
+    setup.device.manufacturer = Some("x".repeat(1000));
+    let mut setup = setup.accepted();
+    setup.write_server(1, 101);
+    let offset = [of(3, 14, "+01:00")];
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    setup.event();
+    let mut setup = setup.accepted();
+    assert_eq!(setup.write("/3/0/14", &offset), ResponseType::Changed);
+    setup.refused_as(Inconsistency::TooLarge);
+}
+
+#[cfg(feature = "firmware-update")]
+mod firmware {
+    use super::*;
+    use crate::{
+        Piece,
+        firmware::{Firmware, FirmwareUpdate, Progress, Work},
+    };
+
+    /// One that a bootstrap may only have discard what there is.
+    struct Untouched;
+
+    impl Firmware for Untouched {
+        fn store(&mut self, _: Piece, _: Work) -> Progress {
+            panic!("a bootstrap stores a package");
+        }
+
+        fn fetch(&mut self, _: &str, _: Work) -> Progress {
+            panic!("a bootstrap fetches a package");
+        }
+
+        fn install(&mut self, _: Work) -> Progress {
+            panic!("a bootstrap installs a package");
+        }
+    }
+
+    #[test]
+    fn a_bootstrap_makes_and_deletes_the_firmware_object_and_begins_no_update() {
+        let mut setup = Setup::new();
+        let object = FirmwareUpdate::new(Untouched).with_package();
+        setup.more = vec![Box::new(object)];
+        let mut setup = setup.accepted();
+        setup.write_server(1, 101);
+        for node in [
+            of(5, 0, Value::Opaque(vec![1; 10])),
+            of(5, 1, "coap://example.com/firmware"),
+            of(5, 3, 2),
+            of(5, 5, 1),
+            of(5, 9, 1),
+        ] {
+            let path = node.path.to_string();
+            for path in ["/5/0", &path] {
+                let answer = setup.write(path, slice::from_ref(&node));
+                assert_eq!(answer, ResponseType::BadRequest, "{path}");
+            }
+        }
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        assert_eq!(setup.holds(5, 3), Some(2.into()));
+        setup.event();
+        let mut setup = setup.accepted();
+        assert_eq!(setup.delete("/"), ResponseType::Deleted);
+        setup.write_server(1, 101);
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        assert!(setup.instances(5).is_empty());
+        setup.event();
+
+        let mut setup = setup.accepted();
+        // What it does not have to have is ignored.
+        let name = [of(5, 6, "firmware")];
+        assert_eq!(setup.write("/5/0", &name), ResponseType::Changed);
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        assert_eq!(setup.instances(5), [0]);
+        assert_eq!(setup.holds(5, 3), Some(0.into()));
+        assert_eq!(setup.holds(5, 6), None);
+    }
 }
 
 #[test]
@@ -909,7 +1289,9 @@ fn a_write_that_cannot_be_done_is_refused_and_leaves_no_trace() {
     };
     for (path, format, payload) in [
         ("/", 110, &b"[]"[..]),
-        ("/3/0/14", 0, b"+01:00"),
+        ("/3/0/13", 0, b"5"),
+        ("/3/0/4", 0, b"5"),
+        ("/3/1/14", 0, b"+01:00"),
         ("/3303/0/5700", 0, b"1"),
         ("/77/0", 110, b"[]"),
         ("/1/0/1", 0, b"soon"),
