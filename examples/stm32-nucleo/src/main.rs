@@ -232,6 +232,7 @@ mod one_server {
         light: Light,
     ) {
         static BUFFERS: ConstStaticCell<Buffers> = ConstStaticCell::new(Buffers::new());
+        // Every device has to have the Server and the Device object.
         let objects = (Server::new(1, LIFETIME), Device::default(), light);
         let parameters = Register::new(uid::uid_hex(), LIFETIME);
         let client = Client::new(parameters, objects, default_client_config(), random)

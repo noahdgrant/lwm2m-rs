@@ -116,6 +116,7 @@ async fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut device = Device::default();
     device.manufacturer = Some("lwm2m-rs".into());
+    // Every device has to have the Server and the Device object.
     let objects = (
         Server::new(1, parameters.lifetime),
         device,

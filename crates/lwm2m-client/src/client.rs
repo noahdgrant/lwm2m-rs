@@ -347,6 +347,9 @@ pub enum RegistrationError {
     Parameter(ParameterError),
     /// The parameters do not fit in a datagram.
     TooLarge,
+    /// The object with this ID is not there: the Server object (1) or the Device object (3), which
+    /// have to be in each Register (LwM2M Core 1.1, section 6.2.1).
+    NoObject(u16),
 }
 
 impl From<ParameterError> for RegistrationError {
@@ -360,11 +363,28 @@ impl fmt::Display for RegistrationError {
         match self {
             Self::Parameter(error) => error.fmt(f),
             Self::TooLarge => f.write_str("too large for a datagram"),
+            Self::NoObject(id) => f.write_str(no_object(*id)),
         }
     }
 }
 
 impl core::error::Error for RegistrationError {}
+
+/// What to say when [`missing_object`] gives this.
+pub(crate) fn no_object(id: u16) -> &'static str {
+    match id {
+        SERVER => "there is no Server object (1), which is mandatory",
+        dispatch::DEVICE => "there is no Device object (3), which is mandatory",
+        _ => "there is no such object, which is mandatory",
+    }
+}
+
+/// The first object that has to be in each Register (LwM2M Core 1.1, section 6.2.1; LwM2M 1.0.2,
+/// section 5.3.1) and is not among these. It need not have instances, as before a bootstrap.
+pub(crate) fn missing_object(objects: &mut dyn Objects) -> Option<u16> {
+    let mandatory = [SERVER, dispatch::DEVICE];
+    (mandatory.into_iter()).find(|id| view::find(objects, *id).is_none())
+}
 
 /// Why values are not sent.
 #[derive(Clone, Debug, PartialEq)]
@@ -643,10 +663,25 @@ pub struct Client<R> {
 impl<R: Random> Client<R> {
     /// A client that is not registered yet.
     ///
-    /// `objects` should have the Server object (1) and the Device object (3), which the
-    /// specification requires. The lifetime in the Server object replaces the one in
-    /// `parameters`, as they have to be the same (LwM2M Core 1.1, section 6.2.1).
+    /// `objects` has to have the Server object (1) and the Device object (3), which each Register
+    /// lists. Without one of them this is [`RegistrationError::NoObject`]. The lifetime in the
+    /// Server object replaces the one in `parameters`, as they have to be the same (LwM2M Core 1.1,
+    /// section 6.2.1).
     pub fn new(
+        parameters: Register,
+        objects: &mut dyn Objects,
+        config: Config,
+        random: R,
+    ) -> Result<Self, RegistrationError> {
+        let client = Self::with_any(parameters, objects, config, random)?;
+        match missing_object(objects) {
+            Some(id) => Err(RegistrationError::NoObject(id)),
+            None => Ok(client),
+        }
+    }
+
+    /// The same, whatever objects there are.
+    pub(crate) fn with_any(
         parameters: Register,
         objects: &mut dyn Objects,
         config: Config,
@@ -2112,7 +2147,12 @@ fn set_objects(request: &mut Packet, objects: &ObjectLinks) {
 mod tests {
     use super::*;
     use crate::object::{Definition, Error, Object};
-    use alloc::{collections::BTreeMap, format, string::String, vec};
+    use alloc::{
+        collections::BTreeMap,
+        format,
+        string::{String, ToString},
+        vec,
+    };
     use core::ops::{Deref, DerefMut};
     use lwm2m_core::{links::ObjectId, registration::ProtocolVersion};
 
@@ -2824,6 +2864,22 @@ mod tests {
         let client = Client::new(unnamed, &mut plain(""), Config::default(), random);
         let expected = RegistrationError::Parameter(ParameterError::Missing("ep"));
         assert_eq!(client.err(), Some(expected));
+    }
+
+    #[test]
+    fn a_client_without_a_mandatory_object_is_an_error_that_names_it() {
+        let build = |objects: &str| {
+            let random = |_: &mut [u8]| {};
+            let parameters = Register::new("dev", 300);
+            Client::new(parameters, &mut plain(objects), Config::default(), random).err()
+        };
+        assert_eq!(build("</1/0>"), Some(RegistrationError::NoObject(3)));
+        assert_eq!(build("</3/0>"), Some(RegistrationError::NoObject(1)));
+        assert_eq!(build("</1/0>,</3/0>"), None);
+        let text = RegistrationError::NoObject(3).to_string();
+        assert!(text.contains("Device"), "{text}");
+        let text = RegistrationError::NoObject(1).to_string();
+        assert!(text.contains("Server"), "{text}");
     }
 
     #[test]

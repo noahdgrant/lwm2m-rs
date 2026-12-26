@@ -1920,7 +1920,11 @@ fn the_bootstrap_speaks_the_version_of_the_register() {
         };
         let mut endpoint = Endpoint::new(parameters, config, count).unwrap();
         let account = SecurityAccount::bootstrap(uri(0), Credentials::None);
-        let mut objects = (Security::new(account), ServerObject::default());
+        let mut objects = (
+            Security::new(account),
+            ServerObject::default(),
+            Device::default(),
+        );
         endpoint.start(&mut objects, Duration::ZERO).unwrap();
         let Some(Transmit::Datagram(_, request)) = endpoint.poll_transmit(Duration::ZERO) else {
             panic!("no request");
@@ -2326,10 +2330,32 @@ fn a_device_without_servers_never_gives_up_on_the_bootstrap_server() {
 }
 
 #[test]
+fn a_device_without_a_mandatory_object_does_not_start() {
+    let mut world = World::new().server(1, Accept, any);
+    let (security, server, now) = (world.objects.0.clone(), world.objects.1.clone(), world.now);
+    let endpoint = &mut world.endpoint;
+    let mut objects = (security.clone(), server);
+    assert_eq!(
+        endpoint.start(&mut objects, now),
+        Err(StartError::NoObject(3))
+    );
+    assert_eq!(
+        endpoint.bootstrap(&mut objects, now),
+        Err(StartError::NoObject(3))
+    );
+    let mut objects = (security, Device::default());
+    assert_eq!(
+        endpoint.start(&mut objects, now),
+        Err(StartError::NoObject(1))
+    );
+    assert!(!endpoint.is_active());
+}
+
+#[test]
 fn a_device_without_a_bootstrap_server_tries_its_servers_again() {
     let mut world = World::new().without_bootstrap_server();
     let started = world.endpoint.start(&mut world.objects, world.now);
-    assert_eq!(started, Err(NoAccount));
+    assert_eq!(started, Err(StartError::NoAccount));
     assert!(!world.endpoint.is_active());
 
     let mut world = world.server(1, FORBIDDEN, |server| server.retry_count = Some(1));
@@ -2338,7 +2364,7 @@ fn a_device_without_a_bootstrap_server_tries_its_servers_again() {
     world.run(DAY);
     assert_eq!(world.log(), ["0 register 1", "86400 register 1"]);
     let asked = (world.endpoint).bootstrap(&mut world.objects, world.now);
-    assert_eq!(asked, Err(NoAccount));
+    assert_eq!(asked, Err(StartError::NoAccount));
 }
 
 #[test]

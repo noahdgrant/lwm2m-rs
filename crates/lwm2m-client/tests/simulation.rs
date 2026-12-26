@@ -18,7 +18,8 @@ use std::{
 
 use lwm2m_client::{
     Client, Config, Contents, Definition, Error, Event, Failure, Object, Request, Resource,
-    SendValuesError, Ticket, objects::Server,
+    SendValuesError, Ticket,
+    objects::{Device, Server},
 };
 use lwm2m_core::{
     blockwise::BlockSize,
@@ -346,7 +347,7 @@ type RandomSource = Box<dyn FnMut(&mut [u8])>;
 struct World {
     dice: Dice,
     client: Client<RandomSource>,
-    objects: (Server, Meters),
+    objects: (Server, Meters, Device),
     now: Duration,
     /// By when it comes, and then in order.
     next: BTreeMap<(Duration, u64), Next>,
@@ -443,7 +444,7 @@ impl World {
             slow,
             asked: vec![],
         };
-        let mut objects = (Server::new(1, 0), meters);
+        let mut objects = (Server::new(1, 0), meters, Device::default());
         let stores = dice.percent(80);
         let account = objects.0.accounts.get_mut(&0).unwrap();
         account.store_notifications = stores;

@@ -3,8 +3,8 @@
 use lwm2m_client::{
     Event,
     objects::{
-        ConnectivityMonitoring, ConnectivityStatistics, Location, NetworkBearer, Position,
-        Server as ServerObject,
+        ConnectivityMonitoring, ConnectivityStatistics, Device as DeviceObject, Location,
+        NetworkBearer, Position, Server as ServerObject,
     },
 };
 use lwm2m_core::{path::Path, registration::Register};
@@ -20,6 +20,7 @@ type Objects = (
     ConnectivityMonitoring,
     Location,
     ConnectivityStatistics,
+    DeviceObject,
 );
 
 struct Device {
@@ -45,6 +46,7 @@ impl Device {
             monitoring,
             Location::default(),
             statistics,
+            DeviceObject::default(),
         );
         let connector = UdpConnector::new("127.0.0.1:5683").unwrap();
         let (client, driver) = Client::new(connector, Register::new(NAME, 300), objects).unwrap();

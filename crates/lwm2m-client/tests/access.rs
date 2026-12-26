@@ -568,6 +568,24 @@ fn a_server_without_the_right_learns_whether_there_is_an_instance_and_no_more() 
 }
 
 #[test]
+fn an_execute_of_an_instance_is_refused_for_the_right_before_it_is_for_the_target() {
+    let mut world = World::new([shared(0, all_but(EXECUTE)), shared(1, EXECUTE)]);
+    for (uri, expected) in [
+        ("/3311/0", "4.01"),
+        ("/3311/0/4/0", "4.01"),
+        // Whether the object has such a resource.
+        ("/3311/0/9", "4.01"),
+        ("/3311/1", "4.05"),
+        ("/3311/1/4/0", "4.05"),
+        ("/3311/1/9", "4.04"),
+        // It is never allowed, so no right is looked at.
+        ("/3311", "4.05"),
+    ] {
+        assert_eq!(world.plain(2, RequestType::Post, uri), expected, "{uri}");
+    }
+}
+
+#[test]
 fn a_read_of_an_object_leaves_out_what_the_server_may_not_read() {
     let mut world = World::new([shared(0, READ), shared(1, WRITE), shared(2, READ)]);
     let of = |instance: u16, level: i64| {

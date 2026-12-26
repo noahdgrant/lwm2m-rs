@@ -27,7 +27,7 @@ use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::{Duration, Instant, MockDriver, Timer};
 use lwm2m_client::{
     Config, Contents, Definition, Error, Event, Object, Request, Resource, Ticket, Values,
-    objects::{Credentials, Server},
+    objects::{Credentials, Device as DeviceObject, Server},
 };
 use lwm2m_core::{
     bootstrap::BootstrapRequest, data::ValueType, path::Path, registration::Register,
@@ -46,7 +46,7 @@ pub const PORT: u16 = 5683;
 
 pub type Random = fn(&mut [u8]);
 pub type TestServer = lwm2m_server::Server<IpEndpoint, Random>;
-pub type TestClient = Client<(Server, Light), Random>;
+pub type TestClient = Client<(Server, Light, DeviceObject), Random>;
 
 /// Not random, but different each time.
 pub fn count(bytes: &mut [u8]) {
@@ -296,7 +296,11 @@ impl World {
         let client = Rc::new(
             Client::new(
                 Register::new("device", LIFETIME),
-                (Server::new(1, LIFETIME), Light::default()),
+                (
+                    Server::new(1, LIFETIME),
+                    Light::default(),
+                    DeviceObject::default(),
+                ),
                 config,
                 count as Random,
             )

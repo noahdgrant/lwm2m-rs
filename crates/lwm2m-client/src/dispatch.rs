@@ -518,32 +518,61 @@ impl Dispatcher {
                     _ => Err(Code(ResponseType::BadRequest)),
                 }
             }
-            RequestType::Post => {
-                if let Path::Object(object) = path {
-                    return self.create(object, request, asking, objects);
-                }
-                if let Path::Resource(object, instance, id) = path {
-                    let target = Target::find(objects, object, Some(instance), Need::Nothing)?;
-                    if target.resource(id)?.operations == Operations::Execute {
-                        let need = self.need(Right::Execute, asking);
-                        let target = Target::find(objects, object, Some(instance), need)?;
-                        return execute(target, instance, id, request, asking);
-                    }
-                    // It is an Execute, as a Write has a format (LwM2M Transport 1.1, table
-                    // 6.4.4.-1).
-                    if number(request, CoapOption::ContentFormat)?.is_none() {
-                        let need = self.need(Right::Execute, asking);
-                        Target::find(objects, object, Some(instance), need)?;
-                        return Err(Code(ResponseType::MethodNotAllowed));
-                    }
-                }
-                self.write(path, Mode::Partial, request, asking, objects)
-            }
+            RequestType::Post => self.post(path, request, asking, objects),
             RequestType::Delete => {
                 let need = self.need(Right::Delete, asking);
                 delete(path, need, asking, objects)
             }
             _ => Err(Code(ResponseType::MethodNotAllowed)),
+        }
+    }
+
+    /// A Create, a Write or an Execute, which the target and the format tell apart (LwM2M Transport
+    /// 1.1, table 6.4.4.-1).
+    fn post(
+        &mut self,
+        path: Path,
+        request: &mut Packet,
+        asking: &mut Asking<'_>,
+        objects: &mut dyn Objects,
+    ) -> Answer {
+        const NOT_ALLOWED: Refusal = Code(ResponseType::MethodNotAllowed);
+        let format = number(request, CoapOption::ContentFormat)?;
+        let has_no_format = format.is_none();
+        // Nothing but a resource has its values in plain text.
+        let has_arguments = has_no_format || format == Some(DataFormat::Text.content_format());
+        let (object, instance, id) = match path {
+            // No right is looked at (LwM2M Core 1.1, section 8.2.3).
+            Path::Root => return Err(NOT_ALLOWED),
+            Path::Object(_) if has_arguments => return Err(NOT_ALLOWED),
+            Path::Object(object) => return self.create(object, request, asking, objects),
+            Path::Instance(object, instance) => (object, instance, None),
+            Path::Resource(object, instance, id)
+            | Path::ResourceInstance(object, instance, id, _) => (object, instance, Some(id)),
+        };
+        let is_execute = match path {
+            Path::Resource(_, _, id) => {
+                let target = Target::find(objects, object, Some(instance), Need::Nothing)?;
+                has_no_format || target.is_for_execute(id)
+            }
+            Path::ResourceInstance(..) => has_no_format,
+            _ => has_arguments,
+        };
+        if !is_execute {
+            return self.write(path, Mode::Partial, request, asking, objects);
+        }
+        // The right comes first, and then whether it can be done (LwM2M Core 1.1, sections 8.2 and
+        // 8.2.2).
+        let need = self.need(Right::Execute, asking);
+        let target = Target::find(objects, object, Some(instance), need)?;
+        if let Some(id) = id {
+            target.resource(id)?;
+        }
+        match path {
+            Path::Resource(_, _, id) if target.is_for_execute(id) => {
+                execute(target, instance, id, request, asking)
+            }
+            _ => Err(NOT_ALLOWED),
         }
     }
 
@@ -556,9 +585,9 @@ impl Dispatcher {
         Need::Right(right, server, self.version)
     }
 
-    /// What the request is about, which has to be under the alternate path.
+    /// What the request is about, which has to be under the alternate path. One that is no path of
+    /// LwM2M is not allowed, whatever is done to it (LwM2M Transport 1.1, section 6.4.4).
     fn path(&self, request: &Packet) -> Result<Path, Refusal> {
-        const NOT_FOUND: Refusal = Code(ResponseType::NotFound);
         let segments = request.get_option(CoapOption::UriPath);
         let mut segments = segments
             .into_iter()
@@ -567,10 +596,10 @@ impl Dispatcher {
         if let Some(root) = &self.root {
             let mut root = root.as_str().split('/').skip(1);
             if !root.all(|expected| segments.next() == Some(expected)) {
-                return Err(NOT_FOUND);
+                return Err(Code(ResponseType::NotFound));
             }
         }
-        Path::from_segments(segments).map_err(|_| NOT_FOUND)
+        Path::from_segments(segments).map_err(|_| Code(ResponseType::MethodNotAllowed))
     }
 
     /// Whether the request is to `/`, or to the alternate path. The composite operations have the
@@ -1368,6 +1397,11 @@ impl<'a> Target<'a> {
         let mut resources = self.resources.iter();
         let resource = resources.find(|resource| resource.id == id);
         resource.copied().ok_or(Code(ResponseType::NotFound))
+    }
+
+    fn is_for_execute(&self, id: u16) -> bool {
+        let resource = self.resource(id);
+        resource.is_ok_and(|resource| resource.operations == Operations::Execute)
     }
 
     /// Reads the resources of an instance that can be read and are there.

@@ -103,6 +103,18 @@ pub enum StartError {
     /// The device has accounts of more servers than there are sockets for. This is how many it may
     /// have.
     TooManyServers(usize),
+    /// The object with this ID is not there: the Server object (1) or the Device object (3), which
+    /// a device has to have.
+    NoObject(u16),
+}
+
+impl From<endpoint::StartError> for StartError {
+    fn from(error: endpoint::StartError) -> Self {
+        match error {
+            endpoint::StartError::NoObject(id) => Self::NoObject(id),
+            _ => Self::NoAccount,
+        }
+    }
 }
 
 impl fmt::Display for StartError {
@@ -112,6 +124,7 @@ impl fmt::Display for StartError {
             Self::TooManyServers(most) => {
                 write!(f, "the device has accounts of more than {most} servers")
             }
+            Self::NoObject(id) => endpoint::StartError::NoObject(*id).fmt(f),
         }
     }
 }
@@ -676,7 +689,7 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
                 return Err(StartError::TooManyServers(Self::SERVERS));
             }
             let started = endpoint.start(objects, now);
-            started.map_err(|_| StartError::NoAccount)
+            Ok(started?)
         })
     }
 
@@ -684,7 +697,7 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
     /// ([`lwm2m_client::endpoint::Endpoint::bootstrap`]).
     pub fn bootstrap(&self) -> Result<(), StartError> {
         let started = self.tell(|endpoint, objects, now| endpoint.bootstrap(objects, now));
-        started.map_err(|_| StartError::NoAccount)
+        Ok(started?)
     }
 
     /// Ends all registrations, and does nothing more until [`start`](Self::start) is called.
