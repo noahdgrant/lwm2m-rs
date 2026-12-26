@@ -55,9 +55,14 @@ fn server_of_all(now: Instant) -> Sessions {
     Sessions::new(DtlsConfig::default(), credentials, now)
 }
 
+fn expects(own: CertificateKeyPair, server: impl Into<ServerCertificate>) -> Setup {
+    let verifier = server.into().verifier("localhost").unwrap();
+    client(Proof::Certificate(own, verifier))
+}
+
 /// A client that expects the certificate of the server.
 fn setup(own: CertificateKeyPair) -> Setup {
-    Setup::certificate(own, servers().certificate().clone())
+    expects(own, servers().certificate().clone())
 }
 
 #[test]
@@ -106,7 +111,7 @@ fn a_client_refuses_a_server_with_another_certificate() {
     for expected in [own("localhost", &SERVER), own("other", &OTHER)] {
         let mut server = server_of_certificates(now);
         let expected = expected.certificate().clone();
-        let setup = Setup::certificate(own("my device", &DEVICE), expected);
+        let setup = expects(own("my device", &DEVICE), expected);
         let mut device = Device::start(HERE, &setup, now);
         while device.failed.is_none() {
             for datagram in device.take_sent() {
@@ -296,7 +301,7 @@ fn a_handshake_with_large_certificates_survives_a_bad_network() {
         CertificateKeyPair::new(certificate(der), keys.private()).unwrap()
     };
     let (client, server) = (large("my device", &DEVICE), large("server", &SERVER));
-    let setup = Setup::certificate(client, server.certificate().clone());
+    let setup = expects(client, server.certificate().clone());
     let credentials =
         DtlsCredentials::new().with_certificates(server, |_| Some("device".to_owned()));
     let server = Sessions::new(DtlsConfig::default(), credentials, now);

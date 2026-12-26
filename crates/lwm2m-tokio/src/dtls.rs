@@ -4,11 +4,14 @@ mod certificate;
 mod client;
 mod cookie;
 mod credentials;
+mod names;
+mod path;
 mod raw;
 mod record;
 mod server;
 mod session;
 mod sessions;
+mod trust;
 
 use std::fmt;
 
@@ -21,6 +24,8 @@ pub use client::{DtlsConnection, DtlsConnector};
 pub use credentials::{DtlsCredentials, DtlsIdentity};
 pub use raw::{RawKeyPair, RawPublicKey};
 pub use server::{DtlsConfig, DtlsPeer, DtlsServer};
+pub(crate) use trust::Stored;
+pub use trust::{CertificateChecks, ServerCertificate};
 
 use crate::InvalidServer;
 
@@ -81,6 +86,17 @@ pub enum DtlsError {
     PrivateKey,
     /// The private key is not that of the public key, or of the certificate.
     KeyPair,
+    /// The certificate is not that of an authority: it may not sign others.
+    Authority,
+    /// The certificate usage needs an authority that is trusted in any case, and there is none:
+    /// see [`CertificateChecks`].
+    NoAuthorities,
+    /// The hash of a certificate or a public key does not have the length of one.
+    Hash,
+    /// The name of the server is not a DNS name.
+    ServerName,
+    /// None of the cipher suites is there for these credentials.
+    CipherSuites,
 }
 
 impl fmt::Display for DtlsError {
@@ -95,6 +111,11 @@ impl fmt::Display for DtlsError {
             }
             Self::PrivateKey => f.write_str("not a private key of P-256 or P-384 in DER"),
             Self::KeyPair => f.write_str("the private key is not that of the public key"),
+            Self::Authority => f.write_str("not a certificate of an authority"),
+            Self::NoAuthorities => f.write_str("there is no authority that is trusted in any case"),
+            Self::Hash => f.write_str("not as long as the hash of a certificate or public key"),
+            Self::ServerName => f.write_str("the name of the server is not a DNS name"),
+            Self::CipherSuites => f.write_str("none of the cipher suites is supported here"),
         }
     }
 }
@@ -111,7 +132,8 @@ impl From<InvalidServer> for DtlsError {
 /// identity has, and no other. A client that sends no name gets that one.
 ///
 /// For a pre-shared key the name is the identity. For a raw public key and a certificate it is what
-/// the application says: see [`DtlsCredentials`]. It is what it says in the handshake of the session:
+/// the application says, which can be [the name in the certificate](Certificate::endpoint_name): see
+/// [`DtlsCredentials`]. It is what it says in the handshake of the session:
 /// once a key has another name, a client with a new session has to register under that, and can no
 /// longer update or end its registration under the old one.
 ///

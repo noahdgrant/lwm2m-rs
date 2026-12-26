@@ -11,7 +11,7 @@ use dimpl::crypto::Dtls12CipherSuite;
 use super::{
     record::{ClientHello, HANDSHAKE, records, take_plain_fatal_alert},
     session::{
-        HANDSHAKE_TIMEOUT, MAX_PLAINTEXT, Only, Output, Session, Setup, configure, io_error,
+        HANDSHAKE_TIMEOUT, MAX_PLAINTEXT, Only, Output, Proof, Session, Setup, configure, io_error,
     },
     sessions::Sessions,
     *,
@@ -19,7 +19,9 @@ use super::{
 use crate::keys::{DEVICE, Keys, OTHER, P384, SERVER};
 use crate::{Alert, UdpPeer};
 
+mod authorities;
 mod certificates;
+mod names;
 mod raw_public_keys;
 
 const KEY: [u8; 16] = [7; 16];
@@ -65,14 +67,21 @@ fn server_of_both(limits: DtlsConfig, now: Instant) -> Sessions {
 }
 
 /// A client with a raw public key that expects that of the server.
+fn client(proof: Proof) -> Setup {
+    Setup::client(proof, None)
+}
+
 fn raw(keys: &Keys) -> Setup {
-    Setup::raw_public_key(pair(keys), public_key(&SERVER))
+    client(Proof::RawPublicKey(
+        pair(keys),
+        Stored::PublicKey(public_key(&SERVER)),
+    ))
 }
 
 /// Making one takes a while, as the library checks its cryptography each time.
 fn configuration(identity: &str, secret: &[u8], suite: Option<Dtls12CipherSuite>) -> Setup {
     let Some(suite) = suite else {
-        return Setup::pre_shared_key(identity.into(), key(secret));
+        return client(Proof::PreSharedKey(identity.into(), key(secret)));
     };
     let config = configure().with_psk_client(identity.into(), Arc::new(Only(key(secret))));
     Setup::new(config.dtls12_cipher_suites(&[suite]), None)

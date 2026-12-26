@@ -120,7 +120,10 @@ fn a_client_whose_raw_public_key_is_not_known_is_told_so_at_once() {
 fn a_client_refuses_a_server_with_another_raw_public_key() {
     let now = Instant::now();
     let mut server = server_of_raw(now);
-    let setup = Setup::raw_public_key(pair(&DEVICE), public_key(&OTHER));
+    let setup = client(Proof::RawPublicKey(
+        pair(&DEVICE),
+        Stored::PublicKey(public_key(&OTHER)),
+    ));
     let mut device = Device::start(HERE, &setup, now);
     let mut alerts = Vec::new();
     while device.failed.is_none() {
@@ -286,7 +289,7 @@ fn a_raw_public_key_is_not_the_pre_shared_key_with_those_bytes_as_its_identity()
     let mut server = Sessions::new(DtlsConfig::default(), credentials, now);
     let mut raw = Device::start("192.0.2.1:8", &raw(&DEVICE), now);
     let with_raw = connect(&mut server, &mut raw, now);
-    let setup = Setup::pre_shared_key(DEVICE.public(), key(&KEY));
+    let setup = client(Proof::PreSharedKey(DEVICE.public(), key(&KEY)));
     let mut shared = Device::start("192.0.2.1:7", &setup, now);
     let with_shared = connect(&mut server, &mut shared, now);
 

@@ -18,16 +18,16 @@ use lwm2m_server::{
 };
 use lwm2m_tokio::{
     AccountConnection, AccountConnector, Alert, Bootstrap, BootstrapError, BootstrapServer,
-    BootstrapStartError, Bootstrapped, Certificate, CertificateKeyPair, Client, Connection,
-    Connector, DtlsConfig, DtlsCredentials, DtlsIdentity, DtlsPeer, DtlsServer, Endpoint,
-    EndpointEvent, EndpointIsIdentity, PreSharedKey, RawKeyPair, RawPublicKey, Server,
-    default_bootstrap_config, default_client_config,
+    BootstrapStartError, Bootstrapped, Certificate, CertificateChecks, CertificateKeyPair,
+    CertificateUsage, Client, Connection, Connector, DtlsConfig, DtlsCredentials, DtlsIdentity,
+    DtlsPeer, DtlsServer, Endpoint, EndpointEvent, EndpointIsIdentity, PreSharedKey, RawKeyPair,
+    RawPublicKey, Server, default_bootstrap_config, default_client_config,
 };
 use tokio::{net::UdpSocket, sync::broadcast::Receiver, time::timeout};
 
 mod keys;
 
-use keys::{DEVICE, Keys, SERVER, Template};
+use keys::{DEVICE, Keys, OTHER, SERVER, Template};
 
 /// For what should happen at once, on a machine that is busy.
 const SOON: Duration = Duration::from_secs(20);
@@ -292,6 +292,97 @@ async fn a_device_can_change(before: Credentials, given: Credentials) {
     }
 
     let account = account.unwrap();
+    let security = &objects.0.accounts[&account.security_instance];
+    assert_eq!(security.credentials, given);
+    let connector = AccountConnector::new(security).unwrap();
+    let mut config = default_client_config();
+    config.server_instance = account.server_instance;
+    let parameters = Register::new("device", 86_400);
+    let (client, driver) = Client::with_config(connector, parameters, objects, config).unwrap();
+    tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    let event = timeout(SOON, registered.recv()).await.unwrap().unwrap();
+    assert!(matches!(event, ServerEvent::Registered { .. }), "{event:?}");
+    let registration = server.by_endpoint("device").await.unwrap().unwrap();
+    assert!(has_proved(&registration.address, &given));
+}
+
+/// The authority that everyone trusts, which has the keys `OTHER`.
+fn authority() -> Vec<u8> {
+    let root = Template::new("root", &OTHER).authority();
+    root.self_signed(&OTHER)
+}
+
+fn signed(name: &str, keys: &Keys) -> Vec<u8> {
+    Template::new(name, keys).signed_by("root", &OTHER)
+}
+
+/// A server that takes whom the authority has signed, by the name in the certificate.
+async fn bind_with_authority() -> (DtlsServer, SocketAddr) {
+    let own = Certificate::new(signed("lwm2m.example.com", &SERVER)).unwrap();
+    let own = CertificateKeyPair::new(own, SERVER.private()).unwrap();
+    let authority = Certificate::new(authority()).unwrap();
+    let checks = CertificateChecks::new().with_authority(authority).unwrap();
+    let credentials = DtlsCredentials::new().with_certificate_authorities(
+        own,
+        checks,
+        Certificate::endpoint_name,
+    );
+    let config = DtlsConfig::default();
+    let transport = DtlsServer::bind_with_credentials("127.0.0.1:0", credentials, config).await;
+    let transport = transport.unwrap();
+    let address = transport.local_addr().unwrap();
+    (transport, address)
+}
+
+#[tokio::test]
+async fn a_device_is_given_the_authority_and_the_name_of_its_server() {
+    let (transport, address) = bind_with_authority().await;
+    let (server, driver) = Server::new(transport, ServerConfig::default());
+    let mut registered = server.events().unwrap();
+    tokio::spawn(driver.run());
+    let (transport, bootstrap_address) = bind_with_authority().await;
+    // What the device gets has another key than what it comes with.
+    let given = Credentials::Certificate {
+        certificate: signed("device", &SERVER),
+        private_key: SERVER.private(),
+        server_certificate: authority(),
+    };
+    let keys = given.clone();
+    let provider = move |_: &DtlsPeer, _: &BootstrapRequest| {
+        let mut account = Account::new(7, format!("coaps://{address}"), keys.clone());
+        account.handshake.usage = CertificateUsage::TrustAnchorAssertion;
+        account.handshake.server_name = Some("lwm2m.example.com".into());
+        Ok(Configuration::new().delete(Path::Root).server(&account))
+    };
+    let bootstrap_server = BootstrapServer::new(transport, Config::default(), provider);
+    let mut events = bootstrap_server.events();
+    tokio::spawn(bootstrap_server.run());
+
+    let before = Credentials::Certificate {
+        certificate: signed("device", &DEVICE),
+        private_key: DEVICE.private(),
+        server_certificate: authority(),
+    };
+    let mut objects = objects(bootstrap_address, before.clone());
+    let handshake = &mut objects.0.accounts.get_mut(&0).unwrap().handshake;
+    handshake.usage = CertificateUsage::TrustAnchorAssertion;
+    handshake.server_name = Some("lwm2m.example.com".into());
+    // Another name than that of the certificate.
+    let refused = bootstrap(&mut objects, BootstrapRequest::new("other")).await;
+    assert!(matches!(
+        refused.unwrap_err(),
+        BootstrapError::Failed(Failure::Refused { code, .. }) if code == StatusCode::BAD_REQUEST
+    ));
+    let done = bootstrap(&mut objects, BootstrapRequest::new("device"));
+    let done = done.await.unwrap();
+    tokio::spawn(done.answer.send());
+    let Event::Started { address: from, .. } = events.recv().await.unwrap() else {
+        panic!("it did not start");
+    };
+    assert!(has_proved(&from, &before), "{from:?}");
+
+    let account = &done.servers[0];
     let security = &objects.0.accounts[&account.security_instance];
     assert_eq!(security.credentials, given);
     let connector = AccountConnector::new(security).unwrap();

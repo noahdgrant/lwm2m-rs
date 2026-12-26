@@ -16,6 +16,25 @@ const GENERALIZED_TIME: u8 = 0x18;
 const SEQUENCE: u8 = 0x30;
 const SET: u8 = 0x31;
 
+/// The bits of a Key Usage for a signature of what is no certificate, and for one of a certificate
+/// (RFC 5280, section 4.2.1.3).
+pub const SIGNS: u8 = 0x80;
+pub const SIGNS_CERTIFICATES: u8 = 0x04;
+
+/// The last number of what an Extended Key Usage can say (RFC 5280, section 4.2.1.12).
+pub const SERVER_AUTH: u8 = 1;
+pub const CLIENT_AUTH: u8 = 2;
+
+/// The tags of the names in a Subject Alternative Name (RFC 5280, section 4.2.1.6).
+pub const DNS_NAME: u8 = 0x82;
+pub const URI: u8 = 0x86;
+pub const IP_ADDRESS: u8 = 0x87;
+
+/// ecdsa-with-SHA256, ecdsa-with-SHA384 and ecdsa-with-SHA512 (RFC 5758, section 3.2).
+pub const ECDSA_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 4, 3, 2];
+pub const ECDSA_SHA384: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 4, 3, 3];
+pub const ECDSA_SHA512: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 4, 3, 4];
+
 /// What a certificate says before it is signed.
 #[derive(Clone)]
 pub struct Template {
@@ -28,7 +47,7 @@ pub struct Template {
 }
 
 impl Template {
-    /// Of an endpoint with this Common Name, or without one when it is empty. It has no extensions.
+    /// Of an endpoint with this Common Name, or with one for each line. It has no extensions.
     pub fn new(subject: &str, keys: &Keys) -> Self {
         Self {
             subject: subject.to_owned(),
@@ -48,8 +67,7 @@ impl Template {
     pub fn signed_by(&self, issuer: &str, keys: &Keys) -> Vec<u8> {
         let private = keys.private();
         let (algorithm, signature): (&[u8], _) = if let Some(key) = scalar(&private, 32) {
-            // ecdsa-with-SHA256 (RFC 5758, section 3.2).
-            (&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 4, 3, 2], {
+            (ECDSA_SHA256, {
                 let key = p256::ecdsa::SigningKey::from_slice(key).unwrap();
                 Box::new(move |data: &[u8]| {
                     let signature: p256::ecdsa::Signature = key.sign(data);
@@ -57,8 +75,7 @@ impl Template {
                 }) as Box<dyn Fn(&[u8]) -> Vec<u8>>
             })
         } else {
-            // ecdsa-with-SHA384.
-            (&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 4, 3, 3], {
+            (ECDSA_SHA384, {
                 let key = scalar(&private, 48).unwrap();
                 let key = p384::ecdsa::SigningKey::from_slice(key).unwrap();
                 Box::new(move |data: &[u8]| {
@@ -126,6 +143,47 @@ impl Template {
         self.extension(19, true, &tlv(SEQUENCE, &[&authority]))
     }
 
+    /// The same, of one that can have so many authorities below it.
+    pub fn authority_over(self, authorities: u8) -> Self {
+        let authority = tlv(BOOLEAN, &[&[0xFF]]);
+        let below = tlv(INTEGER, &[&[authorities]]);
+        self.extension(19, true, &tlv(SEQUENCE, &[&authority, &below]))
+    }
+
+    /// With this Key Usage.
+    pub fn usage(self, bits: u8) -> Self {
+        let unused = u8::try_from(bits.trailing_zeros()).unwrap();
+        self.extension(15, true, &tlv(BIT_STRING, &[&[unused, bits]]))
+    }
+
+    /// With an Extended Key Usage that says only this.
+    pub fn purpose(self, purpose: u8) -> Self {
+        let purpose = [0x2B, 6, 1, 5, 5, 7, 3, purpose];
+        let purpose = tlv(OBJECT_IDENTIFIER, &[&purpose]);
+        self.extension(37, false, &tlv(SEQUENCE, &[&purpose]))
+    }
+
+    /// With a Subject Alternative Name that has these, each with its tag.
+    pub fn names(self, names: &[(u8, &[u8])]) -> Self {
+        let names: Vec<_> = names.iter().map(|(tag, name)| tlv(*tag, &[name])).collect();
+        let names: Vec<_> = names.iter().map(Vec::as_slice).collect();
+        self.extension(17, false, &tlv(SEQUENCE, &names))
+    }
+
+    /// Of an authority that can only sign for this DNS name and those below it.
+    pub fn only_for(self, name: &str) -> Self {
+        let permitted = tlv(
+            0xA0,
+            &[&tlv(SEQUENCE, &[&tlv(DNS_NAME, &[name.as_bytes()])])],
+        );
+        self.extension(30, true, &tlv(SEQUENCE, &[&permitted]))
+    }
+
+    /// Valid between these times, such as `20200101000000Z`.
+    pub fn valid(self, from: &'static str, to: &'static str) -> Self {
+        Self { from, to, ..self }
+    }
+
     /// Makes it this long at least, with an extension that nobody knows.
     pub fn padded(self, length: usize) -> Self {
         self.extension(99, false, &vec![0; length])
@@ -152,12 +210,15 @@ fn tlv(tag: u8, contents: &[&[u8]]) -> Vec<u8> {
     [header, contents].concat()
 }
 
-/// A name with only a Common Name.
-fn name(common_name: &str) -> Vec<u8> {
-    if common_name.is_empty() {
-        return tlv(SEQUENCE, &[]);
-    }
+/// A name with only a Common Name, or with one for each line.
+fn name(common_names: &str) -> Vec<u8> {
+    let parts: Vec<_> = common_names.lines().map(common_name).collect();
+    let parts: Vec<_> = parts.iter().map(Vec::as_slice).collect();
+    tlv(SEQUENCE, &parts)
+}
+
+fn common_name(common_name: &str) -> Vec<u8> {
     let common_name = tlv(UTF8_STRING, &[common_name.as_bytes()]);
     let attribute = [&tlv(OBJECT_IDENTIFIER, &[&[0x55, 4, 3]])[..], &common_name];
-    tlv(SEQUENCE, &[&tlv(SET, &[&tlv(SEQUENCE, &attribute)])])
+    tlv(SET, &[&tlv(SEQUENCE, &attribute)])
 }

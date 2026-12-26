@@ -65,8 +65,18 @@
 //! - The server does not have TLS_PSK_WITH_AES_128_CBC_SHA256 and
 //!   TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, which the specification asks of it (LwM2M Transport
 //!   1.1, sections 5.2.8.1 to 5.2.8.3). A client that has no other suite cannot connect.
-//! - A certificate has to be exactly the one that the other side knows. It is not followed to an
-//!   authority, and its dates are not looked at.
+//! - A certificate is one that the other side knows, or it leads to an authority that is trusted
+//!   there. It has to be valid now, by the clock of the system
+#![cfg_attr(
+    feature = "dtls",
+    doc = "  or [another one](CertificateChecks::with_clock): without the time none is accepted."
+)]
+#![cfg_attr(
+    not(feature = "dtls"),
+    doc = "  or another one: without the time none is accepted."
+)]
+//!   Nothing finds out whether an authority has revoked one, so an application that has to know
+//!   compares with a list of its own, or gives its devices certificates that end soon.
 //! - The protocol is that of the crate `dimpl`, with the cryptography of the RustCrypto crates. No
 //!   independent audit of `dimpl` is known.
 //! - Before a handshake is done anyone can forge an [`Alert`], so one that is not encrypted does not
@@ -129,11 +139,13 @@ pub use bootstrap_server::{BootstrapHandle, BootstrapServer, BootstrapStartError
 pub use client::{Client, ClientDriver, ClientError, ClientEvent, default_client_config};
 #[cfg(feature = "dtls")]
 pub use dtls::{
-    Certificate, CertificateKeyPair, DtlsConfig, DtlsConnection, DtlsConnector, DtlsCredentials,
-    DtlsError, DtlsIdentity, DtlsPeer, DtlsServer, EndpointIsIdentity, PreSharedKey, RawKeyPair,
-    RawPublicKey,
+    Certificate, CertificateChecks, CertificateKeyPair, DtlsConfig, DtlsConnection, DtlsConnector,
+    DtlsCredentials, DtlsError, DtlsIdentity, DtlsPeer, DtlsServer, EndpointIsIdentity,
+    PreSharedKey, RawKeyPair, RawPublicKey, ServerCertificate,
 };
 pub use endpoint::{Endpoint, EndpointDriver, EndpointEvent};
+#[cfg(feature = "dtls")]
+pub use lwm2m_core::bootstrap::{CertificateUsage, Matching};
 pub use observation::{NOTIFICATION_CAPACITY, Notification, Notifications};
 pub use runtime::{Closed, EVENT_CAPACITY};
 pub use server::{DeviceId, Server, ServerDriver, ServerError};

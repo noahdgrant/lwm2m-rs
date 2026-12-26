@@ -2,6 +2,7 @@
 //! them.
 #![cfg(target_os = "linux")]
 
+mod authority;
 mod bootstrap;
 mod connectivity;
 mod dtls;

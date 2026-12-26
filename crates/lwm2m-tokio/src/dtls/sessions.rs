@@ -99,10 +99,10 @@ impl Sessions {
         let DtlsCredentials {
             pre_shared_keys,
             raw_public_keys,
-            certificates,
+            certificate,
+            owners,
         } = credentials;
         let (raw_public_key, endpoints) = raw_public_keys.unzip();
-        let (certificate, owners) = certificates.unzip();
         let own = Own {
             raw_public_key,
             certificate,

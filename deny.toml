@@ -9,6 +9,9 @@ exceptions = [
   { crate = "curve25519-dalek", allow = ["BSD-3-Clause"] },
   { crate = "subtle", allow = ["BSD-3-Clause"] },
   { crate = "x25519-dalek", allow = ["BSD-3-Clause"] },
+  # What follows a certificate to an authority. This licence asks for no more than MIT does.
+  { crate = "rustls-webpki", allow = ["ISC"] },
+  { crate = "untrusted", allow = ["ISC"] },
   # The registers of Nordic's chips, for an example. Its code goes in what is built, whose user has to
   # be told of the licence.
   { crate = "nrf-pac", allow = ["BSD-3-Clause"] },

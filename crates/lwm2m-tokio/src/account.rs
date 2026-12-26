@@ -4,8 +4,9 @@ use lwm2m_client::objects::{Credentials, SecurityAccount};
 
 #[cfg(feature = "dtls")]
 use crate::{
-    Certificate, CertificateKeyPair, DtlsConnection, DtlsConnector, DtlsError, PreSharedKey,
-    RawKeyPair, RawPublicKey,
+    Certificate, CertificateChecks, CertificateKeyPair, CertificateUsage, DtlsConnection,
+    DtlsConnector, DtlsError, PreSharedKey, RawKeyPair, RawPublicKey, ServerCertificate,
+    dtls::Stored,
 };
 use crate::{Connection, Connector, UdpConnection, UdpConnector};
 
@@ -24,15 +25,25 @@ const SERVER_PUBLIC_KEY: u16 = 4;
 #[cfg(feature = "dtls")]
 const SECRET_KEY: u16 = 5;
 
+/// And those that say more of how a server is checked.
+#[cfg(feature = "dtls")]
+const SNI: u16 = 14;
+#[cfg(feature = "dtls")]
+const CERTIFICATE_USAGE: u16 = 15;
+#[cfg(feature = "dtls")]
+const CIPHER_SUITES: u16 = 16;
+
 /// Connects a client to a server that the device has an account of: an instance of the
 /// [`Security`](lwm2m_client::objects::Security) object, which says where the server is and with
 /// what credentials.
 ///
 /// It takes `coap` URIs with [`Credentials::None`], and with the feature `dtls` also `coaps` URIs
-/// with each of the others. The server has to show exactly the certificate that is in
-/// [`Credentials::Certificate`]. A URI without security
-/// never goes with a key, nor the other way round. An account has one kind of keys, and only that
-/// one is used.
+/// with each of the others. A URI without security never goes with a key, nor the other way round.
+/// An account has one kind of keys, and only that one is used.
+///
+/// The server of [`Credentials::Certificate`] is checked as the account says (LwM2M Transport 1.1,
+/// section 5.2.8.7). By default it has to show exactly the certificate that is there. SNI is only used
+/// with certificates.
 #[derive(Debug)]
 pub struct AccountConnector(Kind);
 
@@ -40,14 +51,41 @@ pub struct AccountConnector(Kind);
 enum Kind {
     Udp(UdpConnector),
     #[cfg(feature = "dtls")]
-    Dtls(DtlsConnector),
+    Dtls(Box<DtlsConnector>),
 }
 
 impl AccountConnector {
     /// The connector for an account. It is an error when the URI, or the credentials for it, are
     /// not among those it takes, and when a key is malformed or is not that of the other. The error
     /// names the resource then.
+    ///
+    /// Certificates are checked with the time of the system. An account whose certificate usage needs
+    /// an authority that is trusted in any case is an error here.
+    #[cfg_attr(
+        feature = "dtls",
+        doc = "[`with_checks`](Self::with_checks) is for the rest."
+    )]
     pub fn new(account: &SecurityAccount) -> Result<Self, UnsupportedAccount> {
+        #[cfg(feature = "dtls")]
+        return Self::with_checks(account, &CertificateChecks::new());
+        #[cfg(not(feature = "dtls"))]
+        Self::make(account)
+    }
+
+    /// The same with another clock, or with authorities that are trusted in any case, for an account
+    /// with certificates.
+    #[cfg(feature = "dtls")]
+    pub fn with_checks(
+        account: &SecurityAccount,
+        checks: &CertificateChecks,
+    ) -> Result<Self, UnsupportedAccount> {
+        Self::make(account, checks)
+    }
+
+    fn make(
+        account: &SecurityAccount,
+        #[cfg(feature = "dtls")] checks: &CertificateChecks,
+    ) -> Result<Self, UnsupportedAccount> {
         let unsupported = || UnsupportedAccount {
             uri: account.uri.clone(),
             resource: None,
@@ -76,7 +114,8 @@ impl AccountConnector {
                 let server = with_port(authority, COAPS_PORT);
                 let key = PreSharedKey::new(key.clone()).map_err(wrong(SECRET_KEY))?;
                 let connector = DtlsConnector::new(&server, identity.clone(), key);
-                Kind::Dtls(connector.map_err(wrong(PUBLIC_KEY_OR_IDENTITY))?)
+                let connector = connector.map_err(wrong(PUBLIC_KEY_OR_IDENTITY))?;
+                Kind::Dtls(limited(connector, account).map_err(wrong(CIPHER_SUITES))?)
             }
             #[cfg(feature = "dtls")]
             Credentials::RawPublicKey {
@@ -89,10 +128,19 @@ impl AccountConnector {
                     RawPublicKey::new(&public_key[..]).map_err(wrong(PUBLIC_KEY_OR_IDENTITY))?;
                 let own =
                     RawKeyPair::new(public_key, &private_key[..]).map_err(wrong(SECRET_KEY))?;
-                let server_public_key =
-                    RawPublicKey::new(&server_public_key[..]).map_err(wrong(SERVER_PUBLIC_KEY))?;
-                let connector = DtlsConnector::with_raw_public_key(&server, own, server_public_key);
-                Kind::Dtls(connector.map_err(|_| unsupported())?)
+                // The others are about who has signed a certificate.
+                if account.handshake.usage != CertificateUsage::DomainIssuedCertificate {
+                    return Err(wrong(CERTIFICATE_USAGE)(DtlsError::PublicKey));
+                }
+                let matching = account.handshake.matching;
+                let stored = Stored::new(matching, server_public_key.clone());
+                let stored = stored.map_err(wrong(SERVER_PUBLIC_KEY))?;
+                if matches!(stored, Stored::Certificate(_)) {
+                    return Err(wrong(SERVER_PUBLIC_KEY)(DtlsError::PublicKey));
+                }
+                let connector = DtlsConnector::with_stored_public_key(&server, own, stored);
+                let connector = connector.map_err(|_| unsupported())?;
+                Kind::Dtls(limited(connector, account).map_err(wrong(CIPHER_SUITES))?)
             }
             #[cfg(feature = "dtls")]
             Credentials::Certificate {
@@ -105,10 +153,27 @@ impl AccountConnector {
                     Certificate::new(&certificate[..]).map_err(wrong(PUBLIC_KEY_OR_IDENTITY))?;
                 let own = CertificateKeyPair::new(certificate, &private_key[..])
                     .map_err(wrong(SECRET_KEY))?;
-                let server_certificate =
-                    Certificate::new(&server_certificate[..]).map_err(wrong(SERVER_PUBLIC_KEY))?;
-                let connector = DtlsConnector::with_certificate(&server, own, server_certificate);
-                Kind::Dtls(connector.map_err(|_| unsupported())?)
+                let options = &account.handshake;
+                let expected = ServerCertificate::new(
+                    options.usage,
+                    options.matching,
+                    server_certificate.clone(),
+                );
+                let mut expected = expected
+                    .map_err(wrong(SERVER_PUBLIC_KEY))?
+                    .with_checks(checks.clone());
+                if let Some(name) = &options.server_name {
+                    expected = expected.with_server_name(name);
+                }
+                let connector = DtlsConnector::with_certificate(&server, own, expected);
+                let connector = connector.map_err(|error| {
+                    let resource = match error {
+                        DtlsError::ServerName => SNI,
+                        _ => CERTIFICATE_USAGE,
+                    };
+                    wrong(resource)(error)
+                })?;
+                Kind::Dtls(limited(connector, account).map_err(wrong(CIPHER_SUITES))?)
             }
             _ => return Err(unsupported()),
         };
@@ -121,9 +186,22 @@ impl AccountConnector {
         Self(match self.0 {
             Kind::Udp(connector) => Kind::Udp(connector.check_address(every)),
             #[cfg(feature = "dtls")]
-            Kind::Dtls(connector) => Kind::Dtls(connector.check_address(every)),
+            Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.check_address(every))),
         })
     }
+}
+
+/// The connector with only the cipher suites that the account has, if it has any.
+#[cfg(feature = "dtls")]
+fn limited(
+    connector: DtlsConnector,
+    account: &SecurityAccount,
+) -> Result<Box<DtlsConnector>, DtlsError> {
+    match &account.handshake.cipher_suites[..] {
+        [] => Ok(connector),
+        suites => connector.with_cipher_suites(suites),
+    }
+    .map(Box::new)
 }
 
 /// The host and the port of a URI's authority, with this port when it has none.
@@ -187,7 +265,12 @@ pub struct UnsupportedAccount {
     pub uri: String,
     /// The resource of the Security object (0) whose value is of no use, when it is one of the
     /// keys: 3 for the Public Key or Identity, 4 for the Server Public Key and 5 for the Secret
-    /// Key. It is 5 too when that is not the private key of the public key or certificate in 3.
+    /// Key. It is 5 too when that is not the private key of the public key or certificate in 3, and 4
+    /// when that should be of an authority and is not.
+    ///
+    /// It can also be 14 for the SNI, 15 for a Certificate Usage that needs an authority that is
+    /// trusted in any case, when there is none, or that is not for raw public keys, and 16 when none
+    /// of the cipher suites is there.
     pub resource: Option<u16>,
 }
 
@@ -202,7 +285,11 @@ impl fmt::Display for UnsupportedAccount {
             Some(5) => f.write_str(
                 ": the Secret Key (/0/x/5) is malformed, or not that of what is in /0/x/3",
             ),
-            Some(resource) => write!(f, ": what is in /0/x/{resource} is malformed"),
+            Some(15) => f.write_str(
+                ": the Certificate Usage (/0/x/15) needs an authority that is trusted in any case",
+            ),
+            Some(16) => f.write_str(": none of the cipher suites in /0/x/16 is there"),
+            Some(resource) => write!(f, ": what is in /0/x/{resource} is of no use"),
             None => Ok(()),
         }
     }
@@ -215,6 +302,10 @@ mod tests {
     use super::*;
     #[cfg(feature = "dtls")]
     use crate::keys::{DEVICE, OTHER, SERVER, Template};
+    #[cfg(feature = "dtls")]
+    use lwm2m_client::objects::{HandshakeOptions, Matching};
+    #[cfg(feature = "dtls")]
+    use sha2::{Digest, Sha256};
 
     fn is_supported(uri: &str, credentials: Credentials) -> bool {
         AccountConnector::new(&SecurityAccount::server(1, uri, credentials)).is_ok()
@@ -385,7 +476,7 @@ mod tests {
             (5, &certified, &OTHER.private(), &certified),
             (5, &certified, &private[..100], &certified),
             (4, &certified, &private, b""),
-            (4, &certified, &private, &server),
+            (4, &certified, &private, &ed25519),
         ] {
             let credentials = certificate(own, private, server);
             assert_eq!(resource("coaps://localhost", &credentials), Some(expected));
@@ -404,6 +495,103 @@ mod tests {
             ("coap://localhost", raw_public_key(b"", b"", b"")),
         ] {
             assert_eq!(resource(uri, &credentials), None);
+        }
+    }
+
+    /// The resource that an account with these options is refused for, on a device that trusts
+    /// `authority` in any case.
+    #[cfg(feature = "dtls")]
+    fn refused(
+        credentials: &Credentials,
+        authority: Option<&Certificate>,
+        change: impl Fn(&mut HandshakeOptions),
+    ) -> Option<u16> {
+        let mut checks = CertificateChecks::new();
+        if let Some(authority) = authority {
+            checks = checks.with_authority(authority.clone()).unwrap();
+        }
+        let mut account = SecurityAccount::server(1, "coaps://localhost", credentials.clone());
+        change(&mut account.handshake);
+        let error = AccountConnector::with_checks(&account, &checks).err()?;
+        Some(error.resource.expect("a resource"))
+    }
+
+    #[cfg(feature = "dtls")]
+    #[test]
+    fn an_account_says_how_the_certificate_of_its_server_is_checked() {
+        use CertificateUsage::*;
+
+        let own = Template::new("device", &DEVICE).self_signed(&DEVICE);
+        let server = Template::new("localhost", &SERVER).self_signed(&SERVER);
+        let authority = Template::new("root", &OTHER).authority();
+        let authority = authority.self_signed(&OTHER);
+        let trusted = Certificate::new(&authority[..]).unwrap();
+        let with = |stored: &[u8]| certificate(&own, &DEVICE.private(), stored);
+
+        // These two need an authority that the account does not have.
+        for (usage, stored) in [
+            (CaConstraint, &authority),
+            (ServiceCertificateConstraint, &server),
+        ] {
+            let change = |options: &mut HandshakeOptions| options.usage = usage;
+            assert_eq!(refused(&with(stored), None, change), Some(15));
+            assert_eq!(refused(&with(stored), Some(&trusted), change), None);
+        }
+        let anchor = |options: &mut HandshakeOptions| options.usage = TrustAnchorAssertion;
+        assert_eq!(refused(&with(&authority), None, anchor), None);
+        assert_eq!(refused(&with(&OTHER.public()), None, anchor), None);
+        // This one can sign for nobody.
+        assert_eq!(refused(&with(&server), None, anchor), Some(4));
+
+        let hashed = |options: &mut HandshakeOptions| options.matching = Matching::Sha256;
+        let hash = Sha256::digest(&server).to_vec();
+        assert_eq!(refused(&with(&hash), None, hashed), None);
+        assert_eq!(refused(&with(&hash[1..]), None, hashed), Some(4));
+        assert_eq!(refused(&with(&hash), None, |_| ()), Some(4));
+
+        for (name, expected) in [("lwm2m.example.com", None), ("two words", Some(14))] {
+            let named = |options: &mut HandshakeOptions| options.server_name = Some(name.into());
+            assert_eq!(refused(&with(&server), None, named), expected, "{name}");
+        }
+    }
+
+    #[cfg(feature = "dtls")]
+    #[test]
+    fn an_account_with_raw_public_keys_can_have_the_hash_of_its_servers() {
+        let with = |server: &[u8]| raw_public_key(&DEVICE.public(), &DEVICE.private(), server);
+        let hashed = |options: &mut HandshakeOptions| options.matching = Matching::Sha256;
+        let hash = Sha256::digest(SERVER.public()).to_vec();
+        assert_eq!(refused(&with(&hash), None, hashed), None);
+        assert_eq!(refused(&with(&SERVER.public()), None, hashed), Some(4));
+        // A certificate is no raw public key, and nobody has signed one.
+        let certified = Template::new("server", &SERVER).self_signed(&SERVER);
+        assert_eq!(refused(&with(&certified), None, |_| ()), Some(4));
+        let anchor = |options: &mut HandshakeOptions| {
+            options.usage = CertificateUsage::TrustAnchorAssertion;
+        };
+        assert_eq!(refused(&with(&SERVER.public()), None, anchor), Some(15));
+    }
+
+    #[cfg(feature = "dtls")]
+    #[test]
+    fn an_account_can_have_only_some_cipher_suites() {
+        // TLS_PSK_WITH_AES_128_CCM_8, and TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8.
+        let (shared, public) = (0xC0A8, 0xC0AE);
+        let keys = pre_shared_key(b"dev", 16);
+        let raw = raw_public_key(&DEVICE.public(), &DEVICE.private(), &SERVER.public());
+        for (credentials, suites, expected) in [
+            (&keys, &[][..], None),
+            (&keys, &[shared], None),
+            (&keys, &[public, shared], None),
+            // One for another kind of keys, and one that is not here.
+            (&keys, &[public], Some(16)),
+            (&keys, &[0xC0A0], Some(16)),
+            (&raw, &[public], None),
+            (&raw, &[shared], Some(16)),
+        ] {
+            let change = |options: &mut HandshakeOptions| options.cipher_suites = suites.into();
+            let refused = refused(credentials, None, change);
+            assert_eq!(refused, expected, "{suites:X?}");
         }
     }
 }

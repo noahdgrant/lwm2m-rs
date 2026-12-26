@@ -1,13 +1,14 @@
 use std::{collections::VecDeque, fmt, io, time::Duration};
 
-use dimpl::Error;
+use dimpl::{Error, crypto::Dtls12CipherSuite};
 use tokio::time::{Instant, sleep_until};
 
 use super::{
-    Certificate, CertificateKeyPair, DtlsError, MAX_IDENTITY, PreSharedKey, RawKeyPair,
-    RawPublicKey,
+    CertificateKeyPair, DtlsError, MAX_IDENTITY, PreSharedKey, RawKeyPair, RawPublicKey,
+    ServerCertificate,
     record::take_plain_fatal_alert,
-    session::{MAX_DATAGRAM, Output, Session, Setup, io_error},
+    session::{MAX_DATAGRAM, Output, Proof, Session, Setup, io_error},
+    trust::Stored,
 };
 use crate::{Alert, Connection, Connector, UdpConnection, UdpConnector, udp::copy};
 
@@ -34,7 +35,9 @@ const CLOSE_NOTIFY: Alert = Alert(0);
 /// to support the Extended Master Secret (RFC 7627).
 pub struct DtlsConnector {
     pub(crate) udp: UdpConnector,
-    setup: Setup,
+    proof: Proof,
+    /// What it offers in place of all that go with the proof.
+    suites: Option<Vec<Dtls12CipherSuite>>,
 }
 
 impl fmt::Debug for DtlsConnector {
@@ -61,8 +64,7 @@ impl DtlsConnector {
         if identity.is_empty() || identity.len() > MAX_IDENTITY {
             return Err(DtlsError::Identity);
         }
-        let setup = Setup::pre_shared_key(identity, key);
-        Ok(Self { udp, setup })
+        Ok(Self::with(udp, Proof::PreSharedKey(identity, key)))
     }
 
     /// Connects with raw public keys (LwM2M Transport 1.1, section 5.2.8.2). `server` is as in
@@ -75,28 +77,59 @@ impl DtlsConnector {
         own: RawKeyPair,
         server_public_key: RawPublicKey,
     ) -> Result<Self, DtlsError> {
+        Self::with_stored_public_key(server, own, Stored::PublicKey(server_public_key))
+    }
+
+    /// The same when only a hash of the server's public key may be known.
+    pub(crate) fn with_stored_public_key(
+        server: &str,
+        own: RawKeyPair,
+        server_public_key: Stored,
+    ) -> Result<Self, DtlsError> {
         let udp = UdpConnector::new(server)?;
-        let setup = Setup::raw_public_key(own, server_public_key);
-        Ok(Self { udp, setup })
+        Ok(Self::with(udp, Proof::RawPublicKey(own, server_public_key)))
+    }
+
+    fn with(udp: UdpConnector, proof: Proof) -> Self {
+        Self {
+            udp,
+            proof,
+            suites: None,
+        }
     }
 
     /// Connects with certificates (LwM2M Transport 1.1, section 5.2.8.3). `server` is as in
     /// [`new`](Self::new).
     ///
     /// The client shows the server its certificate and proves that it has the private key. The server
-    /// has to do the same with exactly `server_certificate`, and no other is accepted: that is the
-    /// certificate usage "domain-issued certificate" (section 5.2.8.7).
+    /// has to do the same with a certificate that `server_certificate` lets in. That is either a
+    /// [`Certificate`](crate::Certificate), and the server has to show exactly that, or a
+    /// [`ServerCertificate`] that says more, such as which authority has to have signed it.
     ///
-    /// **Nothing else is checked**: not who signed the certificate, nor its dates, nor whether it has
-    /// the name of the server.
+    /// The server is told the host in `server`, or the name in the [`ServerCertificate`], if that is
+    /// a DNS name (Server Name Indication, RFC 6066, section 3). Anyone on the way can read it.
     pub fn with_certificate(
         server: &str,
         own: CertificateKeyPair,
-        server_certificate: Certificate,
+        server_certificate: impl Into<ServerCertificate>,
     ) -> Result<Self, DtlsError> {
         let udp = UdpConnector::new(server)?;
-        let setup = Setup::certificate(own, server_certificate);
-        Ok(Self { udp, setup })
+        let host = server.rsplit_once(':').map_or(server, |(host, _)| host);
+        let verifier = server_certificate.into().verifier(host)?;
+        Ok(Self::with(udp, Proof::Certificate(own, verifier)))
+    }
+
+    /// Offers only these cipher suites, by their numbers in the registry of IANA, such as 0xC0AE for
+    /// TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8. Those that are not here, or do not go with the credentials,
+    /// are skipped, and when none is left that is [`DtlsError::CipherSuites`]. Their order is not
+    /// used.
+    pub fn with_cipher_suites(self, numbers: &[u16]) -> Result<Self, DtlsError> {
+        let suites = self.proof.suites(numbers);
+        if suites.is_empty() {
+            return Err(DtlsError::CipherSuites);
+        }
+        let suites = Some(suites);
+        Ok(Self { suites, ..self })
     }
 
     /// How often a connection checks whether the device has another address: see
@@ -114,7 +147,8 @@ impl Connector for DtlsConnector {
     async fn connect(&self) -> io::Result<DtlsConnection> {
         let udp = self.udp.connect().await?;
         let now = Instant::now().into_std();
-        let (session, output) = Session::client(&self.setup, now).map_err(io_error)?;
+        let setup = Setup::client(self.proof.clone(), self.suites.as_deref());
+        let (session, output) = Session::client(&setup, now).map_err(io_error)?;
         let mut connection = DtlsConnection {
             udp,
             session,

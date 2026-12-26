@@ -8,7 +8,10 @@ use std::{
 
 use dimpl::{PeerRejected, PeerVerifier, PskResolver};
 
-use super::{Certificate, CertificateKeyPair, MAX_IDENTITY, PreSharedKey, RawKeyPair, raw::Hex};
+use super::{
+    Certificate, CertificateChecks, CertificateKeyPair, MAX_IDENTITY, PreSharedKey, RawKeyPair,
+    path::Peer, raw::Hex, trust::Shown,
+};
 
 type FindKey = dyn Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync;
 type FindEndpoint = dyn Fn(&[u8]) -> Option<String> + Send + Sync;
@@ -41,7 +44,17 @@ type FindOwner = dyn Fn(&Certificate) -> Option<String> + Send + Sync;
 pub struct DtlsCredentials {
     pub(super) pre_shared_keys: Option<Box<FindKey>>,
     pub(super) raw_public_keys: Option<(RawKeyPair, Box<FindEndpoint>)>,
-    pub(super) certificates: Option<(CertificateKeyPair, Box<FindOwner>)>,
+    pub(super) certificate: Option<CertificateKeyPair>,
+    pub(super) owners: Owners,
+}
+
+/// Whose certificates are taken.
+#[derive(Default)]
+pub struct Owners {
+    /// Those that the application knows.
+    known: AssertUnwindSafe<Option<Box<FindOwner>>>,
+    /// Those that lead to an authority.
+    signed: AssertUnwindSafe<Option<(CertificateChecks, Box<FindOwner>)>>,
 }
 
 impl DtlsCredentials {
@@ -98,18 +111,56 @@ impl DtlsCredentials {
     /// that is not known, which is refused. It is called as in
     /// [`with_raw_public_keys`](Self::with_raw_public_keys), and the name is used as there.
     ///
-    /// **Nothing else is checked**: not who signed the certificate, nor its dates, nor what it is
-    /// for. So look for the whole certificate, or its whole public key, and never for a name in it:
-    /// anyone can make a certificate with any name.
+    /// **Of the rest only the dates are checked**, against the time of the system: not who signed the
+    /// certificate, nor what it is for. So look for the whole certificate, or its whole public key,
+    /// and never for a name in it: anyone can make a certificate with any name.
     pub fn with_certificates(
-        self,
+        mut self,
         own: CertificateKeyPair,
         endpoints: impl Fn(&Certificate) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
-        Self {
-            certificates: Some((own, Box::new(endpoints))),
-            ..self
-        }
+        self.certificate = Some(own);
+        self.owners.known = AssertUnwindSafe(Some(Box::new(endpoints)));
+        self
+    }
+
+    /// Takes clients with a certificate that leads to an authority in `checks` (LwM2M Transport 1.1,
+    /// section 5.2.8.3), each of them signed by the next and valid now. The client can show three
+    /// between its own and that of the authority at most. When its certificate says what it is for,
+    /// that has to be a client, and a certificate of an authority is not taken.
+    ///
+    /// `own` is as in [`with_certificates`](Self::with_certificates). A server can have both, with one
+    /// certificate of its own: the last that is given. A client is first looked for among those that
+    /// are known.
+    ///
+    /// `endpoints` gives the endpoint name of the client with this certificate. It is only asked once
+    /// the certificate has been followed to the authority, so it can go by what is in it:
+    /// [`Certificate::endpoint_name`] is the name that it says. `None` refuses the client. That is
+    /// also how to refuse one that has been revoked: nothing here asks the authority whether it still
+    /// stands by a certificate.
+    ///
+    /// ```
+    /// use lwm2m_tokio::{Certificate, CertificateChecks, CertificateKeyPair, DtlsCredentials, DtlsError};
+    ///
+    /// fn credentials(
+    ///     own: CertificateKeyPair,
+    ///     authority: Certificate,
+    /// ) -> Result<DtlsCredentials, DtlsError> {
+    ///     let checks = CertificateChecks::new().with_authority(authority)?;
+    ///     Ok(DtlsCredentials::new().with_certificate_authorities(own, checks, |certificate| {
+    ///         certificate.endpoint_name()
+    ///     }))
+    /// }
+    /// ```
+    pub fn with_certificate_authorities(
+        mut self,
+        own: CertificateKeyPair,
+        checks: CertificateChecks,
+        endpoints: impl Fn(&Certificate) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.certificate = Some(own);
+        self.owners.signed = AssertUnwindSafe(Some((checks, Box::new(endpoints))));
+        self
     }
 }
 
@@ -121,9 +172,10 @@ impl fmt::Debug for DtlsCredentials {
                 "raw_public_keys",
                 &self.raw_public_keys.as_ref().map(|(own, _)| own),
             )
+            .field("certificate", &self.certificate)
             .field(
-                "certificates",
-                &self.certificates.as_ref().map(|(own, _)| own),
+                "authorities",
+                &self.owners.signed.as_ref().map(|(checks, _)| checks),
             )
             .finish()
     }
@@ -184,7 +236,7 @@ pub struct Claim {
 pub struct Clients {
     pre_shared_keys: AssertUnwindSafe<Option<Box<FindKey>>>,
     endpoints: AssertUnwindSafe<Option<Box<FindEndpoint>>>,
-    owners: AssertUnwindSafe<Option<Box<FindOwner>>>,
+    owners: Owners,
     found: Mutex<Option<Claim>>,
 }
 
@@ -192,12 +244,12 @@ impl Clients {
     pub fn new(
         pre_shared_keys: Option<Box<FindKey>>,
         endpoints: Option<Box<FindEndpoint>>,
-        owners: Option<Box<FindOwner>>,
+        owners: Owners,
     ) -> Self {
         Self {
             pre_shared_keys: AssertUnwindSafe(pre_shared_keys),
             endpoints: AssertUnwindSafe(endpoints),
-            owners: AssertUnwindSafe(owners),
+            owners,
             found: Mutex::new(None),
         }
     }
@@ -212,6 +264,24 @@ impl Clients {
 
     fn note(&self, claim: Claim) {
         *self.found.lock().unwrap_or_else(PoisonError::into_inner) = Some(claim);
+    }
+}
+
+impl Owners {
+    /// The endpoint name of the client that has shown this.
+    fn endpoint(&self, shown: &Shown) -> Result<String, PeerRejected> {
+        let signed = self.signed.as_ref();
+        let known = self.known.as_ref();
+        if let Some(endpoint) = known.and_then(|known| known(&shown.own)) {
+            match signed {
+                Some((checks, _)) => checks.is_valid(&shown.own)?,
+                None => CertificateChecks::new().is_valid(&shown.own)?,
+            }
+            return Ok(endpoint);
+        }
+        let (checks, endpoints) = signed.ok_or(PeerRejected::CertificateUnknown)?;
+        checks.follow(shown, Peer::Client)?;
+        endpoints(&shown.own).ok_or(PeerRejected::AccessDenied)
     }
 }
 
@@ -244,17 +314,10 @@ impl PeerVerifier for Clients {
         Ok(())
     }
     fn verify_certificate(&self, chain: &[&[u8]]) -> Result<(), PeerRejected> {
-        let [certificate, ..] = chain else {
-            return Err(PeerRejected::BadCertificate);
-        };
-        let certificate =
-            Certificate::new(*certificate).map_err(|_| PeerRejected::BadCertificate)?;
-        let owners = self.owners.as_ref();
-        let endpoint = owners
-            .and_then(|owners| owners(&certificate))
-            .ok_or(PeerRejected::CertificateUnknown)?;
+        let shown = Shown::read(chain)?;
+        let endpoint = self.owners.endpoint(&shown)?;
         self.note(Claim {
-            identity: Identity::Certificate(certificate.into()),
+            identity: Identity::Certificate(shown.own.into()),
             endpoint: Some(endpoint.into()),
         });
         Ok(())

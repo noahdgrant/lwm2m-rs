@@ -8,10 +8,13 @@ use std::{
 
 use dimpl::{
     CertificateError, Config, ConfigBuilder, Credentials, Dtls, Error, PeerRejected, PeerVerifier,
-    PskResolver, SecurityError,
+    PskResolver, SecurityError, crypto::Dtls12CipherSuite,
 };
 
-use super::{Certificate, CertificateKeyPair, PreSharedKey, RawKeyPair, RawPublicKey, cookie};
+use super::{
+    CertificateKeyPair, PreSharedKey, RawKeyPair, cookie,
+    trust::{Stored, Verifier},
+};
 use crate::Alert;
 
 /// The most a record can carry (RFC 6347, section 4.1.1).
@@ -56,6 +59,45 @@ pub struct Setup {
     /// What to show, and who decides on what the peer shows. Without it there are only pre-shared
     /// keys.
     own: Option<(Own, Arc<dyn PeerVerifier>)>,
+    /// What a client asks its server for.
+    server_name: Option<String>,
+}
+
+/// How a client and its server prove who they are. It is one way and no other: with a pre-shared key
+/// beside a public key, a server could pick that and never show its own public key.
+#[derive(Clone)]
+pub enum Proof {
+    PreSharedKey(Vec<u8>, PreSharedKey),
+    RawPublicKey(RawKeyPair, Stored),
+    Certificate(CertificateKeyPair, Verifier),
+}
+
+/// The cipher suites with a pre-shared key, by their numbers.
+const WITH_PRE_SHARED_KEY: [Dtls12CipherSuite; 2] = [
+    Dtls12CipherSuite::PSK_AES128_CCM_8,
+    Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256,
+];
+
+/// The cipher suites with raw public keys and certificates.
+const WITH_PUBLIC_KEY: [Dtls12CipherSuite; 4] = [
+    Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8,
+    Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256,
+    Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384,
+    Dtls12CipherSuite::ECDHE_ECDSA_CHACHA20_POLY1305_SHA256,
+];
+
+impl Proof {
+    /// Those of the cipher suites with these numbers that go with this.
+    pub fn suites(&self, numbers: &[u16]) -> Vec<Dtls12CipherSuite> {
+        let possible = match self {
+            Self::PreSharedKey(..) => &WITH_PRE_SHARED_KEY[..],
+            Self::RawPublicKey(..) | Self::Certificate(..) => &WITH_PUBLIC_KEY[..],
+        };
+        let chosen = possible.iter().copied();
+        chosen
+            .filter(|suite| numbers.contains(&suite.as_u16()))
+            .collect()
+    }
 }
 
 /// What this side can show, of which it has at least one. It takes the same kinds of the peer.
@@ -76,36 +118,39 @@ impl Setup {
         Self {
             config: Arc::new(config),
             own,
+            server_name: None,
         }
     }
 
-    /// Of a client with a pre-shared key, and no other way.
-    pub fn pre_shared_key(identity: Vec<u8>, key: PreSharedKey) -> Self {
-        Self::new(
-            configure().with_psk_client(identity, Arc::new(Only(key))),
-            None,
-        )
-    }
-
-    /// Of a client with a raw public key, and no other way: with a pre-shared key beside it, a
-    /// server could pick that and never show its own public key.
-    pub fn raw_public_key(own: RawKeyPair, server: RawPublicKey) -> Self {
-        let own = Own {
-            raw_public_key: Some(own),
-            certificate: None,
-        };
-        let server = server.as_der().to_vec();
-        Self::new(configure(), Some((own, Arc::new(Pinned(server)))))
-    }
-
-    /// Of a client with a certificate, and no other way.
-    pub fn certificate(own: CertificateKeyPair, server: Certificate) -> Self {
-        let own = Own {
-            raw_public_key: None,
-            certificate: Some(own),
-        };
-        let server = server.as_der().to_vec();
-        Self::new(configure(), Some((own, Arc::new(Pinned(server)))))
+    /// Of a client. It offers these cipher suites, or all that go with its proof.
+    pub fn client(proof: Proof, suites: Option<&[Dtls12CipherSuite]>) -> Self {
+        let mut config = configure();
+        if let Some(suites) = suites {
+            config = config.dtls12_cipher_suites(suites);
+        }
+        match proof {
+            Proof::PreSharedKey(identity, key) => {
+                Self::new(config.with_psk_client(identity, Arc::new(Only(key))), None)
+            }
+            Proof::RawPublicKey(own, server) => {
+                let own = Own {
+                    raw_public_key: Some(own),
+                    certificate: None,
+                };
+                Self::new(config, Some((own, Arc::new(Pinned(server)))))
+            }
+            Proof::Certificate(own, server) => {
+                let own = Own {
+                    raw_public_key: None,
+                    certificate: Some(own),
+                };
+                let server_name = server.name_to_ask_for().map(str::to_owned);
+                Self {
+                    server_name,
+                    ..Self::new(config, Some((own, Arc::new(server))))
+                }
+            }
+        }
     }
 
     fn make(&self, now: Instant) -> Result<Dtls, Error> {
@@ -119,8 +164,11 @@ impl Setup {
             credentials = credentials.with_raw_public_key(public_key, keys.private_key().to_vec());
         }
         if let Some(keys) = &own.certificate {
-            let chain = vec![keys.certificate().as_der().to_vec()];
-            credentials = credentials.with_certificate_chain(chain, keys.private_key().to_vec());
+            let private_key = keys.private_key().to_vec();
+            credentials = credentials.with_certificate_chain(keys.chain(), private_key);
+        }
+        if let Some(name) = &self.server_name {
+            credentials = credentials.with_server_name(name.clone());
         }
         Dtls::new_12_with_credentials(config, credentials, now)
     }
@@ -135,29 +183,17 @@ impl PskResolver for Only {
     }
 }
 
-/// What a client's server has to show: its raw public key or its certificate, of which the client has
-/// all (LwM2M Transport 1.1, sections 5.2.8.2 and 5.2.8.7). A client only takes the kind that it
-/// shows itself.
-struct Pinned(Vec<u8>);
+/// The raw public key that a client's server has to show, of which the client has all or a hash
+/// (LwM2M Transport 1.1, section 5.2.8.2).
+struct Pinned(Stored);
 
-impl Pinned {
-    fn check(&self, shown: &[u8]) -> Result<(), PeerRejected> {
-        if shown == self.0 {
+impl PeerVerifier for Pinned {
+    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<(), PeerRejected> {
+        if self.0.is_key(public_key) {
             Ok(())
         } else {
             Err(PeerRejected::CertificateUnknown)
         }
-    }
-}
-
-impl PeerVerifier for Pinned {
-    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<(), PeerRejected> {
-        self.check(public_key)
-    }
-
-    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<(), PeerRejected> {
-        // What comes after the server's own is for those who follow it to an authority.
-        self.check(chain.first().copied().unwrap_or_default())
     }
 }
 
@@ -274,10 +310,26 @@ pub fn io_error(error: Error) -> io::Error {
         Error::SecurityError(SecurityError::FatalAlert { description }) => {
             io::Error::new(io::ErrorKind::ConnectionAborted, Alert(description))
         }
-        Error::CertificateError(CertificateError::PeerRejected(_)) => io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "the server has another public key or certificate than the one that is known",
-        ),
+        Error::CertificateError(CertificateError::PeerRejected(reason)) => {
+            io::Error::new(io::ErrorKind::PermissionDenied, refused(reason))
+        }
         error => io::Error::new(io::ErrorKind::ConnectionAborted, error.to_string()),
+    }
+}
+
+/// Why a client does not go on with its server.
+fn refused(reason: PeerRejected) -> &'static str {
+    match reason {
+        PeerRejected::BadCertificate => "a certificate of the server is malformed or forged",
+        PeerRejected::UnsupportedCertificate => {
+            "a certificate of the server is not for this, or signed in a way that is not supported"
+        }
+        PeerRejected::CertificateExpired => {
+            "a certificate of the server is expired or not valid yet, or the time is not known"
+        }
+        PeerRejected::UnknownCa => {
+            "no authority that is trusted has signed the server's certificate"
+        }
+        _ => "the server has another public key, certificate or name than is expected",
     }
 }

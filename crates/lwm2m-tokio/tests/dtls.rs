@@ -21,9 +21,10 @@ use lwm2m_core::{
 };
 use lwm2m_server::{Config, Event, Registration};
 use lwm2m_tokio::{
-    Alert, Certificate, CertificateKeyPair, Client, ClientEvent, Connection, Connector, DtlsConfig,
-    DtlsConnector, DtlsCredentials, DtlsIdentity, DtlsPeer, DtlsServer, Notification, PreSharedKey,
-    RawKeyPair, RawPublicKey, Server, ServerTransport,
+    Alert, Certificate, CertificateChecks, CertificateKeyPair, Client, ClientEvent, Connection,
+    Connector, DtlsConfig, DtlsConnector, DtlsCredentials, DtlsIdentity, DtlsPeer, DtlsServer,
+    Notification, PreSharedKey, RawKeyPair, RawPublicKey, Server, ServerCertificate,
+    ServerTransport,
 };
 use tokio::{net::UdpSocket, sync::broadcast::Receiver as Events, time::timeout};
 
@@ -197,6 +198,72 @@ async fn a_client_with_a_raw_public_key_registers_only_under_its_name() {
 #[tokio::test]
 async fn a_client_with_a_certificate_registers_only_under_the_name_the_application_gives() {
     registers_only_under_its_name("certified", certified_connector).await;
+}
+
+/// The authority that a client and a server trust, which has the keys `OTHER`.
+fn authority() -> Certificate {
+    let root = Template::new("root", &OTHER).authority();
+    Certificate::new(root.self_signed(&OTHER)).unwrap()
+}
+
+/// A certificate with this name that the authority has signed.
+fn signed(name: &str, keys: &Keys) -> CertificateKeyPair {
+    let certificate = Template::new(name, keys).signed_by("root", &OTHER);
+    CertificateKeyPair::new(Certificate::new(certificate).unwrap(), keys.private()).unwrap()
+}
+
+/// A server that takes whom the authority has signed, by the name in the certificate.
+async fn bind_with_authority() -> DtlsServer {
+    let checks = CertificateChecks::new()
+        .with_authority(authority())
+        .unwrap();
+    let credentials = DtlsCredentials::new().with_certificate_authorities(
+        signed("lwm2m.example.com", &SERVER),
+        checks,
+        Certificate::endpoint_name,
+    );
+    DtlsServer::bind_with_credentials("127.0.0.1:0", credentials, DtlsConfig::default())
+        .await
+        .unwrap()
+}
+
+fn signed_connector(server: SocketAddr, own: CertificateKeyPair, name: &str) -> DtlsConnector {
+    let expected = ServerCertificate::signed_by(authority()).unwrap();
+    let expected = expected.with_server_name(name);
+    DtlsConnector::with_certificate(&server.to_string(), own, expected).unwrap()
+}
+
+#[tokio::test]
+async fn a_client_registers_only_under_the_name_in_the_certificate_that_an_authority_signed() {
+    let (server, _events, address) = serve(bind_with_authority().await).await;
+    let connector = |name| signed_connector(address, signed("urn:dev:os:1", &DEVICE), name);
+    let right = || connector("lwm2m.example.com");
+    let (_thief, mut events) = start_with(right(), Register::new("urn:dev:os:2", 300)).await;
+    wait_for(&mut events, |event| {
+        matches!(
+            event,
+            Said::RegisterFailed { failure: Failure::Refused { code, .. }, .. }
+                if *code == StatusCode::BAD_REQUEST
+        )
+    })
+    .await;
+    assert!(server.registrations().await.unwrap().is_empty());
+    let (_client, mut events) = start_with(right(), Register::new("urn:dev:os:1", 300)).await;
+    registered(&mut events).await;
+    device(&server, "urn:dev:os:1").await;
+
+    // Another server that the authority has signed too.
+    let attempt = timeout(SOON, connector("other.example.com").connect()).await;
+    let error = attempt.unwrap().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    // A client with the right name, which nobody has signed.
+    let own = certified("urn:dev:os:1", &DEVICE);
+    let connector = signed_connector(address, own, "lwm2m.example.com");
+    // Anyone could have sent the alert of the server, so the client waits.
+    tokio::time::pause();
+    let error = connector.connect().await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(Alert::of(&error), Some(Alert(48)));
 }
 
 type MakeConnector = fn(SocketAddr, &Keys, &Keys) -> DtlsConnector;

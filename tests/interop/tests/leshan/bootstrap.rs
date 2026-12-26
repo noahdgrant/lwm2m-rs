@@ -4,8 +4,8 @@ use lwm2m_client::{
     endpoint::Config as EndpointConfig,
     objects::{
         AccessControl, AccessControlInstance, AccessRights, ConnectivityMonitoring,
-        ConnectivityStatistics, Credentials, Device, Location, NetworkBearer, Position, Security,
-        SecurityAccount, Server as ServerObject,
+        ConnectivityStatistics, Credentials, Device, HandshakeOptions, Location, NetworkBearer,
+        Position, Security, SecurityAccount, Server as ServerObject,
     },
 };
 use lwm2m_core::{
@@ -24,13 +24,14 @@ use lwm2m_server::{
 };
 use lwm2m_tokio::{
     AccountConnection, AccountConnector, Bootstrap, BootstrapError, BootstrapServer, Bootstrapped,
-    Certificate, CertificateKeyPair, Client, DtlsConfig, DtlsCredentials, DtlsIdentity, DtlsPeer,
-    DtlsServer, Endpoint, PreSharedKey, RawKeyPair, RawPublicKey, Server, ServerError, UdpPeer,
-    UdpServer, default_bootstrap_config, default_client_config,
+    Certificate, CertificateKeyPair, CertificateUsage, Client, DtlsConfig, DtlsCredentials,
+    DtlsIdentity, DtlsPeer, DtlsServer, Endpoint, PreSharedKey, RawKeyPair, RawPublicKey, Server,
+    ServerError, UdpPeer, UdpServer, default_bootstrap_config, default_client_config,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
+use crate::authority;
 use crate::keys::{DEVICE, Keys, OTHER, SERVER, Template};
 
 const NAME: &str = "my-device";
@@ -559,6 +560,17 @@ struct Shown {
 
 /// Our client has `before` for Leshan's bootstrap server, and gets what `given` makes for its server.
 async fn our_client_is_given(before: Credentials, given: impl FnOnce(Shown) -> Credentials) {
+    let options = HandshakeOptions::default();
+    our_client_is_given_with(before, &[], &options, given).await;
+}
+
+/// The same with these options for Leshan's server, and for how our client checks it.
+async fn our_client_is_given_with(
+    before: Credentials,
+    server_args: &[&str],
+    options: &HandshakeOptions,
+    given: impl FnOnce(Shown) -> Credentials,
+) {
     let network = Network::new();
     let private = file(&SERVER.private());
     let (public, certificate) = (file(&SERVER.public()), file(&server_certificate()));
@@ -567,7 +579,7 @@ async fn our_client_is_given(before: Credentials, given: impl FnOnce(Shown) -> C
         _ => ["-rpubk", &public, "-rprik", &private],
     };
     let mut leshan = LeshanBootstrapServer::start_with(&network, &args).await;
-    let mut server = LeshanServer::start(&network).await;
+    let mut server = LeshanServer::start_with(&network, server_args).await;
     let given = given(Shown {
         public_key: server.public_key().await,
         certificate: server.certificate().await,
@@ -583,6 +595,10 @@ async fn our_client_is_given(before: Credentials, given: impl FnOnce(Shown) -> C
     security["publicKeyOrId"] = json!(public_key);
     security["serverPublicKey"] = json!(server_public_key);
     security["secretKey"] = json!(secret_key);
+    if options.usage == CertificateUsage::TrustAnchorAssertion {
+        security.insert("certificateUsage".into(), json!("TRUST_ANCHOR_ASSERTION"));
+    }
+    security.insert("sni".into(), json!(options.server_name));
     configured["security"] = json!({"1": configured["security"]["1"]});
     leshan.configure(NAME, &configured).await;
 
@@ -598,6 +614,7 @@ async fn our_client_is_given(before: Credentials, given: impl FnOnce(Shown) -> C
     let account = &done.servers[0];
     let security = &objects.0.accounts[&account.security_instance];
     assert_eq!(security.credentials, given);
+    assert_eq!(security.handshake, *options);
     let connector = AccountConnector::new(security).unwrap();
     let mut config = default_client_config();
     config.server_instance = account.server_instance;
@@ -637,14 +654,42 @@ async fn our_client_with_a_certificate_is_configured_by_leshan() {
     our_client_is_given(before, |server| certificate(&OTHER, server.certificate)).await;
 }
 
+#[tokio::test]
+async fn our_client_gets_an_authority_and_the_name_of_its_server_from_leshan() {
+    let chain = file(authority::chain_of_server().as_bytes());
+    let (private, root) = (file(&SERVER.private()), file(&authority::root()));
+    let args = ["-xcert", &chain, "-xprik", &private, "-ts", &root];
+    let mut options = HandshakeOptions::default();
+    options.usage = CertificateUsage::TrustAnchorAssertion;
+    options.server_name = Some(authority::SERVER_NAME.into());
+    let given = |_| Credentials::Certificate {
+        certificate: authority::client_below_root(NAME, &OTHER),
+        private_key: OTHER.private(),
+        server_certificate: authority::root(),
+    };
+    our_client_is_given_with(pre_shared_key(BOOTSTRAP_KEY), &args, &options, given).await;
+}
+
 /// Leshan's client has `before` for our bootstrap server, with the options for it, and gets `given`
 /// for our server.
 async fn leshans_client_is_given(args: &[&str], before: Credentials, given: Credentials) {
+    let usage = CertificateUsage::default();
+    leshans_client_is_given_with(args, before, given, server_certificate(), usage).await;
+}
+
+/// The same with a certificate of our servers, and what that in `given` is for.
+async fn leshans_client_is_given_with(
+    args: &[&str],
+    before: Credentials,
+    given: Credentials,
+    own: Vec<u8>,
+    usage: CertificateUsage,
+) {
     let network = Network::new();
     let bind = async |port: u16, known: Credentials| {
+        let certificate = Certificate::new(&own[..]).unwrap();
         let own = RawPublicKey::new(SERVER.public()).unwrap();
         let own = RawKeyPair::new(own, SERVER.private()).unwrap();
-        let certificate = Certificate::new(server_certificate()).unwrap();
         let certified = CertificateKeyPair::new(certificate, SERVER.private()).unwrap();
         let (shared, raw) = (known.clone(), known.clone());
         let credentials = DtlsCredentials::new()
@@ -677,7 +722,8 @@ async fn leshans_client_is_given(args: &[&str], before: Credentials, given: Cred
     let given_by_us = given.clone();
     let provider = move |_: &DtlsPeer, request: &BootstrapRequest| {
         assert_eq!(request.endpoint.as_deref(), Some(NAME));
-        let account = Account::new(123, "coaps://127.0.0.1:5684", given_by_us.clone());
+        let mut account = Account::new(123, "coaps://127.0.0.1:5684", given_by_us.clone());
+        account.handshake.usage = usage;
         Ok(Configuration::new()
             .delete(Path::Object(0))
             .delete(Path::Object(1))
@@ -747,6 +793,19 @@ async fn leshans_client_with_a_pre_shared_key_gets_a_certificate_from_us() {
         certificate(&OTHER, server_certificate()),
     );
     leshans_client_is_given(&PRE_SHARED_KEY, before, given).await;
+}
+
+#[tokio::test]
+async fn leshans_client_gets_an_authority_from_us() {
+    let given = Credentials::Certificate {
+        certificate: authority::client_below_root(NAME, &OTHER),
+        private_key: OTHER.private(),
+        server_certificate: authority::root(),
+    };
+    let before = pre_shared_key(BOOTSTRAP_KEY);
+    let own = authority::server_below_root();
+    let usage = CertificateUsage::TrustAnchorAssertion;
+    leshans_client_is_given_with(&PRE_SHARED_KEY, before, given, own, usage).await;
 }
 
 #[tokio::test]

@@ -21,6 +21,7 @@ serde_json = "1"
 tokio = { version = "1.44", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+base64 = { workspace = true, features = ["std"] }
 critical-section = { version = "1.2.0", features = ["std"] }
 embassy-net = { version = "0.8.0", features = ["medium-ethernet", "proto-ipv4", "udp"] }
 embassy-net-driver-channel = "0.4.0"

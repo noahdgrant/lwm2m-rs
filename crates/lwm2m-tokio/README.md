@@ -84,7 +84,7 @@ openssl pkey -in key.pem -pubout -outform DER -out public.der
 openssl pkcs8 -topk8 -nocrypt -in key.pem -outform DER -out private.der
 ```
 
-Certificates go the same way, with `DtlsConnector::with_certificate` and `DtlsCredentials::with_certificates`. Each side has to know the certificate of the other, and takes only that one: it is not followed to an authority, and its dates are not looked at. This makes one that its own key signs:
+Certificates go the same way, with `DtlsConnector::with_certificate`. A server takes those that it knows, with `DtlsCredentials::with_certificates`, or all that an authority has signed, with `DtlsCredentials::with_certificate_authorities`. The endpoint name can then be the one in the certificate. A client can also know its server's certificate, or only the authority, with `ServerCertificate::signed_by`: then the name of the server has to be in the certificate. **The device needs to know the time**, as no certificate is accepted before or after its dates. Nothing asks whether one has been revoked. This makes a certificate that its own key signs, which is for both sides to know:
 
 ```sh
 openssl req -x509 -key key.pem -subj /CN=my-device -days 3650 -outform DER -out certificate.der

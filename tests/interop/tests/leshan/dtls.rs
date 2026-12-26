@@ -8,12 +8,13 @@ use lwm2m_core::{data::Node, path::Path, registration::Register, status::StatusC
 use lwm2m_interop::{ClientCredentials, LeshanClient, LeshanServer, Network, file, soon};
 use lwm2m_server::{Config, Event};
 use lwm2m_tokio::{
-    Certificate, CertificateKeyPair, Client, ClientEvent, Connector, DtlsConfig, DtlsConnector,
-    DtlsCredentials, DtlsIdentity, DtlsPeer, DtlsServer, PreSharedKey, RawKeyPair, RawPublicKey,
-    Server,
+    Alert, Certificate, CertificateChecks, CertificateKeyPair, Client, ClientEvent, Connector,
+    DtlsConfig, DtlsConnector, DtlsCredentials, DtlsIdentity, DtlsPeer, DtlsServer, PreSharedKey,
+    RawKeyPair, RawPublicKey, Server, ServerCertificate,
 };
 use tokio::sync::broadcast::Receiver;
 
+use crate::authority;
 use crate::keys::{DEVICE, Keys, OTHER, SERVER, Template};
 
 const NAME: &str = "my-device";
@@ -228,10 +229,86 @@ async fn our_client_talks_with_leshan_with_certificates() {
     leshan.event("DEREGISTRATION", NAME).await;
 }
 
+#[tokio::test]
+async fn our_client_and_leshan_trust_the_same_authority() {
+    let network = Network::new();
+    let chain = file(authority::chain_of_server().as_bytes());
+    let (private, root) = (file(&SERVER.private()), file(&authority::root()));
+    let args = ["-xcert", &chain, "-xprik", &private, "-ts", &root];
+    let mut leshan = LeshanServer::start_with(&network, &args).await;
+    leshan
+        .set_credentials(NAME, &ClientCredentials::Certificate)
+        .await;
+
+    let own = authority::own_of_client(NAME, &OTHER);
+    let root = Certificate::new(authority::root()).unwrap();
+    let expected = ServerCertificate::signed_by(root).unwrap();
+    let connector = |own: &CertificateKeyPair, expected| {
+        DtlsConnector::with_certificate("127.0.0.1:5684", own.clone(), expected).unwrap()
+    };
+    let wrong = expected.clone().with_server_name("other.example.com");
+    let error = soon("the refusal", connector(&own, wrong).connect()).await;
+    assert_eq!(error.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    // Leshan refuses one that the authority has not signed, and says so. Anyone could have, so the
+    // client waits until its own time is over.
+    let strange = connector(&certified(NAME, &OTHER), expected.clone());
+    let error = strange.connect().await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert_eq!(Alert::of(&error), Some(Alert(42)));
+
+    // Its address is in its certificate too.
+    let named = expected.clone().with_server_name(authority::SERVER_NAME);
+    for expected in [expected, named] {
+        let (client, mut events) = client_with(connector(&own, expected));
+        client.register().await.unwrap();
+        registered(&mut events).await;
+        leshan.event("REGISTRATION", NAME).await;
+        client.deregister().await.unwrap();
+        leshan.event("DEREGISTRATION", NAME).await;
+    }
+}
+
 /// A certificate with this Common Name, which nobody else has signed.
 fn certified(name: &str, keys: &Keys) -> CertificateKeyPair {
     let certificate = Template::new(name, keys).self_signed(keys);
     CertificateKeyPair::new(Certificate::new(certificate).unwrap(), keys.private()).unwrap()
+}
+
+#[tokio::test]
+async fn leshans_client_checks_our_certificate_with_every_usage_and_we_follow_its_own() {
+    let network = Network::new();
+    let trusted = Certificate::new(authority::root()).unwrap();
+    let checks = CertificateChecks::new().with_authority(trusted).unwrap();
+    let credentials = DtlsCredentials::new().with_certificate_authorities(
+        authority::own_of_server(),
+        checks,
+        Certificate::endpoint_name,
+    );
+    let config = DtlsConfig::default();
+    let transport = DtlsServer::bind_with_credentials("127.0.0.1:5684", credentials, config).await;
+    let (server, mut events) = serve(transport.unwrap());
+
+    let (root, middle) = (file(&authority::root()), file(&authority::middle()));
+    let (ours, secret) = (
+        file(&authority::server_below_middle()),
+        file(&OTHER.private()),
+    );
+    for (usage, stored) in [("0", &middle), ("1", &ours), ("2", &root), ("3", &ours)] {
+        let name = format!("device-{usage}");
+        let own = authority::client_below_root(&name, &OTHER);
+        let (own, known) = (file(&own), Certificate::new(own).unwrap());
+        let args = [
+            "-ccert", &own, "-cprik", &secret, "-scert", stored, "-cu", usage, "-ts", &root,
+        ];
+        let leshan = LeshanClient::start(&network, "coaps://127.0.0.1:5684", &name, &args);
+        let Event::Registered { id, .. } = next(&mut events).await else {
+            panic!("{name} is not registered");
+        };
+        let device = server.by_id(id).await.unwrap().unwrap();
+        assert_eq!(device.endpoint, name);
+        assert_eq!(device.address.identity(), DtlsIdentity::Certificate(&known));
+        leshan.kill().await;
+    }
 }
 
 #[tokio::test]

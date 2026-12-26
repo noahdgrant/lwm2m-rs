@@ -1,0 +1,381 @@
+//! What a certificate has to be to be trusted.
+
+use std::{
+    fmt,
+    panic::AssertUnwindSafe,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use dimpl::{PeerRejected, PeerVerifier};
+use lwm2m_core::bootstrap::{CertificateUsage, Matching};
+use sha2::{Digest, Sha256, Sha384, Sha512};
+
+use super::{
+    Certificate, DtlsError, RawPublicKey,
+    names::ServerName,
+    path::{self, Anchor, MAX_CHAIN, Peer},
+};
+
+type Clock = dyn Fn() -> Option<SystemTime> + Send + Sync;
+
+/// What certificates are checked with: the time, and the authorities that are trusted in any case.
+///
+/// The time is that of the system, unless [`with_clock`](Self::with_clock) gives another. **Without a
+/// time no certificate is accepted**, as nobody could say whether it is expired (LwM2M Transport 1.1,
+/// section 5.2.8.5).
+#[derive(Clone)]
+pub struct CertificateChecks {
+    authorities: Vec<Certificate>,
+    clock: Arc<AssertUnwindSafe<Box<Clock>>>,
+}
+
+impl CertificateChecks {
+    /// With the time of the system, and no authorities.
+    pub fn new() -> Self {
+        Self {
+            authorities: Vec::new(),
+            clock: Arc::new(AssertUnwindSafe(Box::new(|| Some(SystemTime::now())))),
+        }
+    }
+
+    /// Also trusts what this authority has signed, and those that it has signed as authorities. It
+    /// is [`DtlsError::Authority`] when the certificate is not that of an authority, which says so in
+    /// its Basic Constraints, and in its Key Usage if it has one.
+    pub fn with_authority(mut self, authority: Certificate) -> Result<Self, DtlsError> {
+        self.authorities.push(of_authority(authority)?);
+        Ok(self)
+    }
+
+    /// Takes the time from this, and not from the system. It is called in each handshake where the
+    /// other side shows a certificate.
+    ///
+    /// It is for a device whose system does not know the time by itself, or not always. Where a
+    /// server writes that to the Current Time of the Device object (`/3/0/13`), the application can
+    /// give it from there, with what has gone by since. It has to be `None` until there is a time, and
+    /// then the handshake fails. A time that is too early lets a certificate in that is long expired,
+    /// so who can set the time matters as much as the authorities do.
+    pub fn with_clock(
+        self,
+        clock: impl Fn() -> Option<SystemTime> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            clock: Arc::new(AssertUnwindSafe(Box::new(clock))),
+            ..self
+        }
+    }
+
+    /// Since the Unix epoch. No certificate is valid without it.
+    fn now(&self) -> Result<Duration, PeerRejected> {
+        let now = (self.clock.0)().and_then(|now| now.duration_since(UNIX_EPOCH).ok());
+        now.ok_or(PeerRejected::CertificateExpired)
+    }
+
+    /// Whether a certificate that is known in full is valid now.
+    pub(super) fn is_valid(&self, certificate: &Certificate) -> Result<(), PeerRejected> {
+        certificate.is_valid_at(self.now()?)
+    }
+
+    /// Whether the certificate leads to one of the authorities.
+    pub(super) fn follow(&self, shown: &Shown, peer: Peer) -> Result<(), PeerRejected> {
+        self.follow_through(shown, peer, |_| true)
+    }
+
+    fn follow_through(
+        &self,
+        shown: &Shown,
+        peer: Peer,
+        accept: impl Fn(&[&Certificate]) -> bool,
+    ) -> Result<(), PeerRejected> {
+        let anchors: Vec<_> = self.authorities.iter().map(Anchor::Authority).collect();
+        path::follow(
+            &shown.own,
+            &shown.others,
+            &anchors,
+            peer,
+            self.now()?,
+            accept,
+        )
+    }
+}
+
+impl Default for CertificateChecks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for CertificateChecks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CertificateChecks")
+            .field("authorities", &self.authorities)
+            .finish_non_exhaustive()
+    }
+}
+
+fn of_authority(certificate: Certificate) -> Result<Certificate, DtlsError> {
+    match certificate.may_sign() {
+        Ok(Some(_)) => Ok(certificate),
+        _ => Err(DtlsError::Authority),
+    }
+}
+
+/// The certificates that a peer has shown.
+pub struct Shown {
+    pub own: Certificate,
+    others: Vec<Certificate>,
+}
+
+impl Shown {
+    pub fn read(chain: &[&[u8]]) -> Result<Self, PeerRejected> {
+        let [own, others @ ..] = chain else {
+            return Err(PeerRejected::BadCertificate);
+        };
+        if chain.len() > MAX_CHAIN {
+            return Err(PeerRejected::CertificateUnknown);
+        }
+        let own = Certificate::new(*own).map_err(|_| PeerRejected::BadCertificate)?;
+        // One that cannot be used here may still be there for others.
+        let others = others.iter();
+        let others = others
+            .filter_map(|der| Certificate::new(*der).ok())
+            .collect();
+        Ok(Self { own, others })
+    }
+}
+
+/// What is known of a certificate or of a public key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stored {
+    Certificate(Certificate),
+    PublicKey(RawPublicKey),
+    /// Of the certificate or of its SubjectPublicKeyInfo, which nobody says.
+    Hash(Matching, Vec<u8>),
+}
+
+impl Stored {
+    pub fn new(matching: Matching, stored: Vec<u8>) -> Result<Self, DtlsError> {
+        let length = match matching {
+            Matching::Exact => {
+                return match Certificate::new(&stored[..]) {
+                    Ok(certificate) => Ok(Self::Certificate(certificate)),
+                    Err(error) => RawPublicKey::new(stored)
+                        .map(Self::PublicKey)
+                        .map_err(|_| error),
+                };
+            }
+            Matching::Sha256 => 32,
+            Matching::Sha384 => 48,
+            Matching::Sha512 => 64,
+            _ => return Err(DtlsError::Hash),
+        };
+        if stored.len() == length {
+            Ok(Self::Hash(matching, stored))
+        } else {
+            Err(DtlsError::Hash)
+        }
+    }
+
+    fn is_of(&self, certificate: &Certificate) -> bool {
+        match self {
+            Self::Certificate(known) => known == certificate,
+            Self::PublicKey(_) => self.is_key(certificate.public_key().as_der()),
+            Self::Hash(matching, known) => {
+                hash(*matching, certificate.as_der()) == *known
+                    || self.is_key(certificate.public_key().as_der())
+            }
+        }
+    }
+
+    /// Whether it is of this SubjectPublicKeyInfo.
+    pub fn is_key(&self, key: &[u8]) -> bool {
+        match self {
+            Self::Certificate(_) => false,
+            Self::PublicKey(known) => known.as_der() == key,
+            Self::Hash(matching, known) => hash(*matching, key) == *known,
+        }
+    }
+}
+
+fn hash(matching: Matching, bytes: &[u8]) -> Vec<u8> {
+    match matching {
+        Matching::Sha256 => Sha256::digest(bytes).to_vec(),
+        Matching::Sha384 => Sha384::digest(bytes).to_vec(),
+        Matching::Sha512 => Sha512::digest(bytes).to_vec(),
+        _ => bytes.to_vec(),
+    }
+}
+
+/// What a client knows of the certificate of its server, for
+/// [`DtlsConnector::with_certificate`](crate::DtlsConnector::with_certificate).
+///
+/// A [`Certificate`] can be given in its place, which is then the server's own.
+#[derive(Clone, Debug)]
+pub struct ServerCertificate {
+    usage: CertificateUsage,
+    stored: Stored,
+    name: Option<ServerName>,
+    checks: CertificateChecks,
+}
+
+impl ServerCertificate {
+    /// The server has to show exactly this certificate. Who signed it does not matter, nor what
+    /// names it has: "domain-issued certificate".
+    pub fn exactly(certificate: Certificate) -> Self {
+        let usage = CertificateUsage::DomainIssuedCertificate;
+        Self::of(usage, Stored::Certificate(certificate))
+    }
+
+    fn of(usage: CertificateUsage, stored: Stored) -> Self {
+        Self {
+            usage,
+            stored,
+            name: None,
+            checks: CertificateChecks::new(),
+        }
+    }
+
+    /// The server has to show a certificate with its name that this authority has signed, or one that
+    /// leads to it: "trust anchor assertion". It is [`DtlsError::Authority`] when it is not that of an
+    /// authority.
+    pub fn signed_by(authority: Certificate) -> Result<Self, DtlsError> {
+        let usage = CertificateUsage::TrustAnchorAssertion;
+        let stored = Stored::Certificate(of_authority(authority)?);
+        Ok(Self::of(usage, stored))
+    }
+
+    /// What the resources 4, 13 and 15 of an instance of the Security object say (LwM2M Transport
+    /// 1.1, section 5.2.8.7). `stored` is the Server Public Key: a certificate or a public key in DER,
+    /// or with a `matching` that says so the hash of one.
+    ///
+    /// [`CaConstraint`](CertificateUsage::CaConstraint) and
+    /// [`ServiceCertificateConstraint`](CertificateUsage::ServiceCertificateConstraint) also need
+    /// [`with_checks`](Self::with_checks), with an authority that is trusted in any case.
+    pub fn new(
+        usage: CertificateUsage,
+        matching: Matching,
+        stored: impl Into<Vec<u8>>,
+    ) -> Result<Self, DtlsError> {
+        let stored = Stored::new(matching, stored.into())?;
+        if usage == CertificateUsage::TrustAnchorAssertion
+            && let Stored::Certificate(authority) = &stored
+        {
+            of_authority(authority.clone())?;
+        }
+        Ok(Self::of(usage, stored))
+    }
+
+    /// The name that the certificate has to have, and that the server is asked for. Without this it
+    /// is the host that the client connects to. It is for a server that is found by its IP address,
+    /// or behind another name.
+    pub fn with_server_name(self, name: &str) -> Self {
+        Self {
+            name: Some(ServerName::new(name)),
+            ..self
+        }
+    }
+
+    /// The time, and for the two usages that need them the authorities that are trusted in any case.
+    pub fn with_checks(self, checks: CertificateChecks) -> Self {
+        Self { checks, ..self }
+    }
+
+    /// Of a client that connects to this host.
+    pub(super) fn verifier(self, host: &str) -> Result<Verifier, DtlsError> {
+        let name = self.name.clone().unwrap_or_else(|| ServerName::new(host));
+        if self.name.is_some() && !name.is_dns_name() && name.to_ask_for().is_some() {
+            return Err(DtlsError::ServerName);
+        }
+        let constrains = matches!(
+            self.usage,
+            CertificateUsage::CaConstraint | CertificateUsage::ServiceCertificateConstraint
+        );
+        if constrains && self.checks.authorities.is_empty() {
+            return Err(DtlsError::NoAuthorities);
+        }
+        Ok(Verifier {
+            expected: self,
+            name,
+        })
+    }
+}
+
+impl From<Certificate> for ServerCertificate {
+    fn from(certificate: Certificate) -> Self {
+        Self::exactly(certificate)
+    }
+}
+
+/// Decides for a client whether it is talking with its server.
+#[derive(Clone, Debug)]
+pub struct Verifier {
+    expected: ServerCertificate,
+    name: ServerName,
+}
+
+impl Verifier {
+    /// The name to ask the server for (RFC 6066, section 3).
+    pub fn name_to_ask_for(&self) -> Option<&str> {
+        self.name.to_ask_for().filter(|_| self.name.is_dns_name())
+    }
+
+    fn check(&self, shown: &Shown) -> Result<(), PeerRejected> {
+        let ServerCertificate {
+            usage,
+            stored,
+            checks,
+            ..
+        } = &self.expected;
+        // Only what is not known in full has to have the name (LwM2M Transport 1.1, section
+        // 5.2.8.3).
+        let is_known = || {
+            let known = stored.is_of(&shown.own);
+            known.then_some(()).ok_or(PeerRejected::CertificateUnknown)
+        };
+        let has_name = || {
+            let own = shown.own.read().map_err(|_| PeerRejected::BadCertificate)?;
+            let named = self.name.is_in(&own);
+            named.then_some(()).ok_or(PeerRejected::CertificateUnknown)
+        };
+        match usage {
+            CertificateUsage::CaConstraint => {
+                let is_stored = |through: &[&Certificate]| {
+                    through.iter().any(|authority| stored.is_of(authority))
+                };
+                checks.follow_through(shown, Peer::Server, is_stored)?;
+                has_name()
+            }
+            CertificateUsage::ServiceCertificateConstraint => {
+                is_known()?;
+                checks.follow(shown, Peer::Server)
+            }
+            CertificateUsage::TrustAnchorAssertion => {
+                let anchors: Vec<_> = match stored {
+                    Stored::Certificate(authority) => vec![Anchor::Authority(authority)],
+                    Stored::PublicKey(key) => vec![Anchor::PublicKey(key.as_der())],
+                    // A server that is known by a hash has to show the authority (RFC 7671, section
+                    // 5.2.2).
+                    Stored::Hash(..) => {
+                        let known = shown.others.iter().filter(|other| stored.is_of(other));
+                        known.map(Anchor::Authority).collect()
+                    }
+                };
+                let now = checks.now()?;
+                let any = |_: &[&Certificate]| true;
+                path::follow(&shown.own, &shown.others, &anchors, Peer::Server, now, any)?;
+                has_name()
+            }
+            CertificateUsage::DomainIssuedCertificate => {
+                is_known()?;
+                checks.is_valid(&shown.own)
+            }
+            _ => Err(PeerRejected::CertificateUnknown),
+        }
+    }
+}
+
+impl PeerVerifier for Verifier {
+    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<(), PeerRejected> {
+        self.check(&Shown::read(chain)?)
+    }
+}

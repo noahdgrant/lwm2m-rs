@@ -4,7 +4,7 @@
 mod certificates;
 
 #[allow(unused_imports)]
-pub use certificates::Template;
+pub use certificates::*;
 
 /// A key pair, in hex.
 pub struct Keys {

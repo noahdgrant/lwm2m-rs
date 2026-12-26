@@ -4,10 +4,10 @@ use std::fmt;
 
 use x509_cert::{
     certificate::Version,
-    der::{Decode, Encode},
+    der::{Decode, Encode, Error},
 };
 
-use super::{DtlsError, RawKeyPair, RawPublicKey};
+use super::{DtlsError, RawKeyPair, RawPublicKey, names};
 
 /// A certificate of X.509, version 3, in DER, as `openssl x509 -outform DER` writes it and the
 /// Security object has it (LwM2M Transport 1.1, section 5.2.8.3).
@@ -45,14 +45,35 @@ impl Certificate {
     pub fn public_key(&self) -> &RawPublicKey {
         &self.public_key
     }
+
+    /// The endpoint name of the client that it is about, if it says one and no more.
+    ///
+    /// That is the one DNS name or URI in its Subject Alternative Name, such as
+    /// `urn:dev:ops:32473-1`. When it has no such extension it is the Common Name of its subject, as
+    /// Leshan has it (RFC 7925, section 4.4.2). With several names, or a wildcard, it is `None`: an
+    /// application that has such certificates has to say itself which name counts.
+    ///
+    /// It is worth no more than who signed the certificate: anyone can make one with any name.
+    pub fn endpoint_name(&self) -> Option<String> {
+        names::endpoint_name(&self.read().ok()?)
+    }
+
+    /// The Common Name of its subject, if it has exactly one.
+    pub fn common_name(&self) -> Option<String> {
+        names::common_name(&self.read().ok()?)
+    }
+
+    /// What it says. That is not kept, as it takes several times the memory.
+    pub(super) fn read(&self) -> Result<x509_cert::Certificate, Error> {
+        x509_cert::Certificate::from_der(&self.der)
+    }
 }
 
 /// Whose it is, and who signed it.
 impl fmt::Debug for Certificate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut out = f.debug_struct("Certificate");
-        // It is not kept as it was read, which takes several times the memory.
-        if let Ok(contents) = x509_cert::Certificate::from_der(&self.der) {
+        if let Ok(contents) = self.read() {
             let fields = contents.tbs_certificate();
             out.field("subject", &fields.subject().to_string())
                 .field("issuer", &fields.issuer().to_string());
@@ -61,7 +82,8 @@ impl fmt::Debug for Certificate {
     }
 }
 
-/// A certificate, and the private key that belongs to it.
+/// A certificate, and the private key that belongs to it. It can have the certificates of the
+/// authorities that the other side needs to follow it.
 ///
 /// Its `Debug` output does not have the private key, which is wiped from memory when this is
 /// dropped.
@@ -69,6 +91,7 @@ impl fmt::Debug for Certificate {
 pub struct CertificateKeyPair {
     certificate: Certificate,
     keys: RawKeyPair,
+    authorities: Vec<Certificate>,
 }
 
 impl CertificateKeyPair {
@@ -78,12 +101,36 @@ impl CertificateKeyPair {
         private_key: impl Into<Vec<u8>>,
     ) -> Result<Self, DtlsError> {
         let keys = RawKeyPair::new(certificate.public_key.clone(), private_key)?;
-        Ok(Self { certificate, keys })
+        Ok(Self {
+            certificate,
+            keys,
+            authorities: Vec::new(),
+        })
+    }
+
+    /// Also shows these certificates: first that of who signed this one, then that of who signed
+    /// that, and so on. The last, which the other side has to know, can be left out (RFC 5246,
+    /// section 7.4.2).
+    ///
+    /// All of them are sent in each handshake. They should have 4,000 bytes at most, and be no more
+    /// than three, as many peers take no more. Ours take [`Certificate`]s of authorities of P-256 and
+    /// P-384 only.
+    pub fn with_authorities(self, authorities: impl IntoIterator<Item = Certificate>) -> Self {
+        Self {
+            authorities: authorities.into_iter().collect(),
+            ..self
+        }
     }
 
     /// What the other side is shown.
     pub fn certificate(&self) -> &Certificate {
         &self.certificate
+    }
+
+    /// All that is shown, in DER.
+    pub(super) fn chain(&self) -> Vec<Vec<u8>> {
+        let shown = std::iter::once(&self.certificate).chain(&self.authorities);
+        shown.map(|shown| shown.as_der().to_vec()).collect()
     }
 
     pub(super) fn private_key(&self) -> &[u8] {

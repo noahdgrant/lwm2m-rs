@@ -33,8 +33,13 @@ pub struct LeshanServer {
 
 impl LeshanServer {
     /// Starts it, and waits until it is ready.
-    pub async fn start(_: &Network) -> Self {
-        let mut demo = Demo::start("server", &[]);
+    pub async fn start(network: &Network) -> Self {
+        Self::start_with(network, &[]).await
+    }
+
+    /// The same with the demo's options, such as those of its certificate.
+    pub async fn start_with(_: &Network, args: &[&str]) -> Self {
+        let mut demo = Demo::start("server", args);
         demo.wait_for_log("Web server started").await;
         let events = events(WEB_PORT).await.expect("the server has events");
         let mut server = Self { demo, events };
