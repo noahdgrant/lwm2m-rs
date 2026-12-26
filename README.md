@@ -12,7 +12,7 @@ It is new. The API can change until 1.0.
 
 ```toml
 [dependencies]
-lwm2m = "0.1.0"
+lwm2m = "0.2.0"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 ```
 
@@ -296,7 +296,7 @@ Only `lwm2m-tokio` and `lwm2m-embassy` do I/O. The others are state machines: th
 <!-- x-release-please-start-version -->
 
 ```toml
-lwm2m = { version = "0.1.0", default-features = false, features = ["embassy"] }
+lwm2m = { version = "0.2.0", default-features = false, features = ["embassy"] }
 ```
 
 <!-- x-release-please-end -->

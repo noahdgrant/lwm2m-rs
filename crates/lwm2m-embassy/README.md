@@ -11,9 +11,9 @@ It registers with a server, answers its requests from the objects you give it, a
 embassy-futures = "0.1"
 embassy-net = "0.8"
 embassy-time = "0.5"
-lwm2m-client = "0.1.0"
-lwm2m-core = "0.1.0"
-lwm2m-embassy = "0.1.0"
+lwm2m-client = "0.2.0"
+lwm2m-core = "0.2.0"
+lwm2m-embassy = "0.2.0"
 ```
 
 <!-- x-release-please-end -->
