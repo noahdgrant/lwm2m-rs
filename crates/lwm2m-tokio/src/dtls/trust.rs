@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256, Sha384, Sha512};
 
 use super::{
     Certificate, DtlsError, RawPublicKey,
-    names::ServerName,
+    names::{self, Forms, ServerName},
     path::{self, Anchor, MAX_CHAIN, Peer},
 };
 
@@ -42,6 +42,25 @@ impl CertificateChecks {
     /// Also trusts what this authority has signed, and those that it has signed as authorities. It
     /// is [`DtlsError::Authority`] when the certificate is not that of an authority, which says so in
     /// its Basic Constraints, and in its Key Usage if it has one.
+    ///
+    /// **An authority has to sign with the hash that goes with its curve:** SHA-256 with P-256, and
+    /// SHA-384 with P-384. Nothing else that it signed is taken, and that is not found out here. For
+    /// P-384 many tools have to be told, as `openssl x509 -req -sha384` is. It is the same for
+    /// authorities that peers show.
+    ///
+    /// # When an authority may only sign for some names
+    ///
+    /// The certificate of an authority can have name constraints (RFC 5280, section 4.2.1.10): this
+    /// one, or one between it and the peer. By that section they say nothing of names of another form,
+    /// such as a URI when they are about DNS names. Here such a name does not count, as it would be a
+    /// way around them. What counts is a DNS name when they are about DNS names, and an IP address when
+    /// they are about those of its version. That has to be so for each authority on the way that has
+    /// constraints, whether they permit names or exclude some.
+    ///
+    /// **A URI and a Common Name never count then**, nor an address that is written as a DNS name. So
+    /// clients with names such as `urn:dev:ops:32473-1` cannot have an authority with name
+    /// constraints. Constraints on URIs refuse each certificate that has one, and those on directory
+    /// names refuse every certificate.
     pub fn with_authority(mut self, authority: Certificate) -> Result<Self, DtlsError> {
         self.authorities.push(of_authority(authority)?);
         Ok(self)
@@ -76,16 +95,20 @@ impl CertificateChecks {
         certificate.is_valid_at(self.now()?)
     }
 
-    /// Whether the certificate leads to one of the authorities.
-    pub(super) fn follow(&self, shown: &Shown, peer: Peer) -> Result<(), PeerRejected> {
-        self.follow_through(shown, peer, |_| true)
+    /// Whether the certificate of a client leads to one of the authorities, and may say who it is.
+    pub(super) fn follow_client(&self, shown: &Shown) -> Result<(), PeerRejected> {
+        let malformed = |_| PeerRejected::BadCertificate;
+        let own = shown.own.read().map_err(malformed)?;
+        self.follow(shown, Peer::Client, |_, forms| {
+            known(names::endpoint_names_count(&own, forms))
+        })
     }
 
-    fn follow_through(
+    fn follow(
         &self,
         shown: &Shown,
         peer: Peer,
-        accept: impl Fn(&[&Certificate]) -> bool,
+        accept: impl Fn(&[&Certificate], Forms) -> Result<(), PeerRejected>,
     ) -> Result<(), PeerRejected> {
         let anchors: Vec<_> = self.authorities.iter().map(Anchor::Authority).collect();
         path::follow(
@@ -97,6 +120,10 @@ impl CertificateChecks {
             accept,
         )
     }
+}
+
+fn known(known: bool) -> Result<(), PeerRejected> {
+    known.then_some(()).ok_or(PeerRejected::CertificateUnknown)
 }
 
 impl Default for CertificateChecks {
@@ -251,6 +278,11 @@ impl ServerCertificate {
     /// [`CaConstraint`](CertificateUsage::CaConstraint) and
     /// [`ServiceCertificateConstraint`](CertificateUsage::ServiceCertificateConstraint) also need
     /// [`with_checks`](Self::with_checks), with an authority that is trusted in any case.
+    ///
+    /// A public key, or the hash of one, says nothing but that. With
+    /// [`TrustAnchorAssertion`](CertificateUsage::TrustAnchorAssertion) it is then not known until when
+    /// the authority is valid, nor for [which names](CertificateChecks::with_authority) it may sign,
+    /// as it could show another certificate with the same key. Store the certificate where that matters.
     pub fn new(
         usage: CertificateUsage,
         matching: Matching,
@@ -328,26 +360,22 @@ impl Verifier {
         } = &self.expected;
         // Only what is not known in full has to have the name (LwM2M Transport 1.1, section
         // 5.2.8.3).
-        let is_known = || {
-            let known = stored.is_of(&shown.own);
-            known.then_some(()).ok_or(PeerRejected::CertificateUnknown)
-        };
-        let has_name = || {
+        let is_known = || known(stored.is_of(&shown.own));
+        let has_name = |forms| {
             let own = shown.own.read().map_err(|_| PeerRejected::BadCertificate)?;
-            let named = self.name.is_in(&own);
-            named.then_some(()).ok_or(PeerRejected::CertificateUnknown)
+            known(self.name.is_in(&own, forms))
         };
         match usage {
             CertificateUsage::CaConstraint => {
-                let is_stored = |through: &[&Certificate]| {
-                    through.iter().any(|authority| stored.is_of(authority))
-                };
-                checks.follow_through(shown, Peer::Server, is_stored)?;
-                has_name()
+                checks.follow(shown, Peer::Server, |through, forms| {
+                    known(through.iter().any(|authority| stored.is_of(authority)))?;
+                    has_name(forms)
+                })
             }
             CertificateUsage::ServiceCertificateConstraint => {
                 is_known()?;
-                checks.follow(shown, Peer::Server)
+                // No name of it is used.
+                checks.follow(shown, Peer::Server, |_, _| Ok(()))
             }
             CertificateUsage::TrustAnchorAssertion => {
                 let anchors: Vec<_> = match stored {
@@ -361,9 +389,15 @@ impl Verifier {
                     }
                 };
                 let now = checks.now()?;
-                let any = |_: &[&Certificate]| true;
-                path::follow(&shown.own, &shown.others, &anchors, Peer::Server, now, any)?;
-                has_name()
+                let accept = |_: &[&Certificate], forms| has_name(forms);
+                path::follow(
+                    &shown.own,
+                    &shown.others,
+                    &anchors,
+                    Peer::Server,
+                    now,
+                    accept,
+                )
             }
             CertificateUsage::DomainIssuedCertificate => {
                 is_known()?;

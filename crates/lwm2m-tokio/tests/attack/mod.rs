@@ -91,8 +91,8 @@ const CLIENTS: usize = 300;
 const SERVER_HELLO: u8 = 2;
 const CERTIFICATE: u8 = 11;
 
-/// How much of a Certificate message comes in one datagram.
-const PART: usize = 1000;
+/// How much of a Certificate message comes in one datagram. The server takes 5 of them.
+const PART: usize = 1400;
 
 /// A length of a handshake message, which has 3 bytes.
 fn length(length: usize) -> [u8; 3] {

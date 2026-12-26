@@ -330,6 +330,9 @@ fn refused(reason: PeerRejected) -> &'static str {
         PeerRejected::UnknownCa => {
             "no authority that is trusted has signed the server's certificate"
         }
-        _ => "the server has another public key, certificate or name than is expected",
+        _ => {
+            "the server has another public key, certificate or name than is expected, or one that its \
+             authority may not sign"
+        }
     }
 }

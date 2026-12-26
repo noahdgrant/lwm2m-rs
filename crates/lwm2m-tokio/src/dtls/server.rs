@@ -34,8 +34,8 @@ pub struct DtlsConfig {
     /// receives what is sent to its address counts, but it needs no key.
     ///
     /// Each takes about 10 kB. When a client sends what is of no use 22 kB were measured, also with
-    /// a raw public key that the client knows and does not have the private key of, and 33 kB with
-    /// such a certificate and three of authorities, 4 kB in all. The library's own limits come to
+    /// a raw public key that the client knows and does not have the private key of, and 43 kB with
+    /// such a certificate and three of authorities, 7 kB in all. The library's own limits come to
     /// some 50 kB: 10 MB for the default of 200.
     ///
     /// Past it one is dropped, and its client has to start again: the oldest of the network that
@@ -196,7 +196,7 @@ impl DtlsPeer {
     }
 
     /// What the client has proved to have. It is the same in each session of a client, and of no
-    /// other.
+    /// other, until the client gets another key or certificate, also one with the same name.
     pub fn identity(&self) -> DtlsIdentity<'_> {
         self.identity.get()
     }

@@ -20,10 +20,10 @@ use x509_cert::{
     ext::pkix::{BasicConstraints, KeyUsage, NameConstraints},
 };
 
-use super::{Certificate, names::has_alternative_names};
+use super::{Certificate, names::Forms};
 
 /// The most certificates that a peer may show. At least three have to be taken without that of the
-/// authority (RFC 7925, section 4.4.1), which some send too.
+/// authority (RFC 7925, section 4.4.4), which some send too.
 pub const MAX_CHAIN: usize = 4;
 
 #[cfg(test)]
@@ -57,15 +57,15 @@ pub enum Anchor<'a> {
 }
 
 /// Follows the certificate of a peer to one of `anchors`, through some of the others that it has
-/// shown. `accept` is given the authorities on the way, that of the anchor last if it is known. When
-/// it refuses them, another way is looked for.
+/// shown. `accept` is given the authorities on the way, that of the anchor last if it is known, and
+/// the forms of names that count below them. When it refuses them, another way is looked for.
 pub fn follow(
     leaf: &Certificate,
     others: &[Certificate],
     anchors: &[Anchor<'_>],
     peer: Peer,
     now: Duration,
-    accept: impl Fn(&[&Certificate]) -> bool,
+    accept: impl Fn(&[&Certificate], Forms) -> Result<(), PeerRejected>,
 ) -> Result<(), PeerRejected> {
     let signatures = AtomicU32::new(0);
     let der = CertificateDer::from(leaf.as_der());
@@ -82,11 +82,9 @@ pub fn follow(
                 others.iter().find(|other| other.as_der() == &der[..])
             });
             let mut through: Vec<_> = through.collect();
-            let result = is_allowed(leaf, &through, authority, now).and_then(|()| {
+            let result = is_allowed(leaf, &through, authority, now).and_then(|forms| {
                 through.extend(authority);
-                accept(&through)
-                    .then_some(())
-                    .ok_or(PeerRejected::CertificateUnknown)
+                accept(&through, forms)
             });
             refused.set(result.err());
             // Its other errors are not for this one.
@@ -164,16 +162,16 @@ pub fn follow(
 }
 
 /// Whether each certificate on the way may do what it does there. webpki does not look at Key Usage,
-/// and takes an anchor for what it is given as.
+/// and takes an anchor for what it is given as. The forms of names that count are the result.
 fn is_allowed(
     leaf: &Certificate,
     through: &[&Certificate],
     authority: Option<&Certificate>,
     now: Duration,
-) -> Result<(), PeerRejected> {
+) -> Result<Forms, PeerRejected> {
     let malformed = |_| PeerRejected::BadCertificate;
     let leaf = leaf.read().map_err(malformed)?;
-    // A client or a server signs the handshake (RFC 7925, section 4.4.1).
+    // A client or a server signs the handshake (RFC 7925, section 4.4.4).
     let usage = leaf.tbs_certificate().get_extension::<KeyUsage>();
     if usage
         .map_err(malformed)?
@@ -187,19 +185,18 @@ fn is_allowed(
             return Err(PeerRejected::CertificateUnknown);
         }
     }
+    let mut forms = Forms::ALL;
     for on_the_way in through.iter().copied().chain(authority) {
         if on_the_way.may_sign().map_err(malformed)?.is_none() {
             return Err(PeerRejected::UnsupportedCertificate);
         }
-        // webpki has compared the constraints with the Subject Alternative Name. A Common Name
-        // that takes its place would get around them.
         let read = on_the_way.read().map_err(malformed)?;
         let constraints = read.tbs_certificate().get_extension::<NameConstraints>();
-        if constraints.map_err(malformed)?.is_some() && !has_alternative_names(&leaf) {
-            return Err(PeerRejected::CertificateUnknown);
+        if let Some((_, constraints)) = constraints.map_err(malformed)? {
+            forms = forms.below(&constraints);
         }
     }
-    Ok(())
+    Ok(forms)
 }
 
 impl Certificate {

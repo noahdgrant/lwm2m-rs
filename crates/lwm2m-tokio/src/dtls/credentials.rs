@@ -10,7 +10,7 @@ use dimpl::{PeerRejected, PeerVerifier, PskResolver};
 
 use super::{
     Certificate, CertificateChecks, CertificateKeyPair, MAX_IDENTITY, PreSharedKey, RawKeyPair,
-    path::Peer, raw::Hex, trust::Shown,
+    raw::Hex, trust::Shown,
 };
 
 type FindKey = dyn Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync;
@@ -111,9 +111,11 @@ impl DtlsCredentials {
     /// that is not known, which is refused. It is called as in
     /// [`with_raw_public_keys`](Self::with_raw_public_keys), and the name is used as there.
     ///
-    /// **Of the rest only the dates are checked**, against the time of the system: not who signed the
-    /// certificate, nor what it is for. So look for the whole certificate, or its whole public key,
-    /// and never for a name in it: anyone can make a certificate with any name.
+    /// **Of the rest only the dates are checked**: not who signed the certificate, nor what it is
+    /// for. So look for the whole certificate, or its whole public key, and never for a name in it:
+    /// anyone can make a certificate with any name. The time is that of the system, or of the clock of
+    /// the checks in [`with_certificate_authorities`](Self::with_certificate_authorities) when the
+    /// server has those too.
     pub fn with_certificates(
         mut self,
         own: CertificateKeyPair,
@@ -128,6 +130,12 @@ impl DtlsCredentials {
     /// section 5.2.8.3), each of them signed by the next and valid now. The client can show three
     /// between its own and that of the authority at most. When its certificate says what it is for,
     /// that has to be a client, and a certificate of an authority is not taken.
+    ///
+    /// When one of the authorities may only sign for some names, the names in the client's certificate
+    /// have to be of a form that this was compared with, and otherwise the client is refused:
+    /// see [`CertificateChecks::with_authority`]. That is for the DNS names, the URIs, and the Common
+    /// Name when there is no Subject Alternative Name. An application that goes by anything else in the
+    /// certificate has to know itself that the authority may say that.
     ///
     /// `own` is as in [`with_certificates`](Self::with_certificates). A server can have both, with one
     /// certificate of its own: the last that is given. A client is first looked for among those that
@@ -280,7 +288,7 @@ impl Owners {
             return Ok(endpoint);
         }
         let (checks, endpoints) = signed.ok_or(PeerRejected::CertificateUnknown)?;
-        checks.follow(shown, Peer::Client)?;
+        checks.follow_client(shown)?;
         endpoints(&shown.own).ok_or(PeerRejected::AccessDenied)
     }
 }

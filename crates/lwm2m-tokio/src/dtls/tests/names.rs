@@ -1,6 +1,9 @@
 //! Whose certificate it is.
 
-use super::{super::names::ServerName, *};
+use super::{
+    super::names::{Forms, ServerName},
+    *,
+};
 use crate::keys::{DNS_NAME, IP_ADDRESS, Template, URI};
 
 type Names<'a> = &'a [(u8, &'a [u8])];
@@ -18,7 +21,7 @@ fn certificate(common_name: &str, names: Names<'_>) -> Certificate {
 fn a_server_has_a_certificate_with_its_name() {
     let is_of = |host: &str, common_name: &str, names: Names<'_>| {
         let certificate = certificate(common_name, names).read().unwrap();
-        ServerName::new(host).is_in(&certificate)
+        ServerName::new(host).is_in(&certificate, Forms::ALL)
     };
     let name = (DNS_NAME, &b"example.com"[..]);
     for host in ["example.com", "EXAMPLE.com", "example.com."] {
@@ -67,7 +70,7 @@ fn a_server_has_a_certificate_with_its_name() {
 fn a_server_without_a_name_has_a_certificate_with_its_address() {
     let is_of = |host: &str, common_name: &str, names: Names<'_>| {
         let certificate = certificate(common_name, names).read().unwrap();
-        ServerName::new(host).is_in(&certificate)
+        ServerName::new(host).is_in(&certificate, Forms::ALL)
     };
     let v6 = [0x20, 1, 0xD, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     for (host, bytes) in [("192.0.2.1", &[192, 0, 2, 1][..]), ("[2001:db8::1]", &v6)] {

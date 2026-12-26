@@ -286,7 +286,8 @@ impl fmt::Display for UnsupportedAccount {
                 ": the Secret Key (/0/x/5) is malformed, or not that of what is in /0/x/3",
             ),
             Some(15) => f.write_str(
-                ": the Certificate Usage (/0/x/15) needs an authority that is trusted in any case",
+                ": the Certificate Usage (/0/x/15) is not for raw public keys, or needs an authority \
+                 that is trusted in any case",
             ),
             Some(16) => f.write_str(": none of the cipher suites in /0/x/16 is there"),
             Some(resource) => write!(f, ": what is in /0/x/{resource} is of no use"),

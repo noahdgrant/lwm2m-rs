@@ -25,12 +25,12 @@ fn own(subject: &str, keys: &Keys) -> CertificateKeyPair {
 #[tokio::test]
 async fn handshakes_with_the_certificate_of_another_take_little_memory() {
     static FOLLOWED: AtomicUsize = AtomicUsize::new(0);
-    // As many as a client can show, and about as large as they can be.
+    // As many as a client can show, and about as large as they can be: 6.8 kB in all.
     let root = Template::new("root", &P384).authority();
-    let authority = |name| Template::new(name, &OTHER).authority().padded(700);
+    let authority = |name| Template::new(name, &OTHER).authority().padded(1390);
     let shown = [
         Template::new("device", &DEVICE)
-            .padded(700)
+            .padded(1390)
             .signed_by("last", &OTHER),
         authority("last").signed_by("middle", &OTHER),
         authority("middle").signed_by("first", &OTHER),

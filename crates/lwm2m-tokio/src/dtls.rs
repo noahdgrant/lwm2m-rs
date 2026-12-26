@@ -137,6 +137,11 @@ impl From<InvalidServer> for DtlsError {
 /// once a key has another name, a client with a new session has to register under that, and can no
 /// longer update or end its registration under the old one.
 ///
+/// It is the same once a client has a renewed certificate, or another key: that is another identity.
+/// Its next Update is refused (4.04), and it has to register again, as our clients do by themselves.
+/// That replaces the registration before, and what waited there for a client in Queue Mode is not
+/// sent any more.
+///
 /// It is what [`Server::new`](crate::Server::new) and
 /// [`BootstrapServer::new`](crate::BootstrapServer::new) use for a [`DtlsServer`]. The
 /// specification also allows a table that says which name an identity has (LwM2M Transport 1.1,

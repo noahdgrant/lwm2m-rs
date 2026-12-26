@@ -172,11 +172,25 @@ impl Template {
 
     /// Of an authority that can only sign for this DNS name and those below it.
     pub fn only_for(self, name: &str) -> Self {
-        let permitted = tlv(
-            0xA0,
-            &[&tlv(SEQUENCE, &[&tlv(DNS_NAME, &[name.as_bytes()])])],
-        );
-        self.extension(30, true, &tlv(SEQUENCE, &[&permitted]))
+        self.constrained(&[(DNS_NAME, name.as_bytes())], &[])
+    }
+
+    /// Of an authority with name constraints: the names that it may sign for, and those that it may
+    /// not (RFC 5280, section 4.2.1.10). Each has its tag, and an address has its mask.
+    pub fn constrained(self, permitted: &[(u8, &[u8])], excluded: &[(u8, &[u8])]) -> Self {
+        let subtrees = |tag, names: &[(u8, &[u8])]| {
+            let names: Vec<_> = (names.iter())
+                .map(|(form, name)| tlv(SEQUENCE, &[&tlv(*form, &[name])]))
+                .collect();
+            let names: Vec<_> = names.iter().map(Vec::as_slice).collect();
+            if names.is_empty() {
+                Vec::new()
+            } else {
+                tlv(tag, &names)
+            }
+        };
+        let both = [&subtrees(0xA0, permitted)[..], &subtrees(0xA1, excluded)];
+        self.extension(30, true, &tlv(SEQUENCE, &both))
     }
 
     /// Valid between these times, such as `20200101000000Z`.

@@ -16,8 +16,8 @@ use super::{
     *,
 };
 use crate::keys::{
-    CLIENT_AUTH, DNS_NAME, ECDSA_SHA256, ECDSA_SHA512, SERVER_AUTH, SIGNS, SIGNS_CERTIFICATES,
-    Template,
+    CLIENT_AUTH, DNS_NAME, ECDSA_SHA256, ECDSA_SHA512, IP_ADDRESS, SERVER_AUTH, SIGNS,
+    SIGNS_CERTIFICATES, Template, URI,
 };
 
 const PAST: (&str, &str) = ("20200101000000Z", "20210101000000Z");
@@ -290,6 +290,221 @@ fn what_an_authority_may_not_sign_is_refused() {
     // A Common Name is not among what the constraint is about, so it does not count here.
     let other = Template::new("example.com", &SERVER);
     assert_eq!(says(other), Err(PeerRejected::CertificateUnknown));
+}
+
+type Names<'a> = &'a [(u8, &'a [u8])];
+/// The names that are permitted, and those that are excluded.
+type Constraints<'a> = (Names<'a>, Names<'a>);
+
+const FACTORY: (u8, &[u8]) = (DNS_NAME, b"factory.example");
+/// 10.0.0.0/8 and 2001:db8::/32, with their masks.
+const TEN: (u8, &[u8]) = (IP_ADDRESS, &[10, 0, 0, 0, 255, 0, 0, 0]);
+const V6: (u8, &[u8]) = (
+    IP_ADDRESS,
+    &[
+        0x20, 1, 0xD, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0,
+    ],
+);
+
+/// A leaf with these names, or with this Common Name when there are none.
+fn named(common_name: &str, names: Names<'_>, keys: &Keys) -> Template {
+    let leaf = Template::new(common_name, keys);
+    if names.is_empty() {
+        leaf
+    } else {
+        leaf.names(names)
+    }
+}
+
+/// What becomes of a leaf when the authority between has these constraints, and when the trusted one
+/// has them: always the same.
+fn confined<T: PartialEq + std::fmt::Debug>(
+    leaf: &Template,
+    (permitted, excluded): Constraints<'_>,
+    says: impl Fn(Certificate, &[Vec<u8>]) -> T,
+) -> T {
+    let constrain = |authority: Template| authority.constrained(permitted, excluded);
+    let between = says(trusted(), &chain(leaf, &constrain(middle())));
+    let root = certificate(constrain(root()).self_signed(&P384));
+    assert_eq!(says(root, &chain(leaf, &middle())), between);
+    between
+}
+
+#[test]
+fn a_confined_authority_names_a_server_only_in_a_form_that_was_compared() {
+    let is_of = |host: &str, common_name: &str, names: Names<'_>, constraints: Constraints<'_>| {
+        let leaf = named(common_name, names, &SERVER);
+        let says = |root: Certificate, chain: &[Vec<u8>]| {
+            let expected = ServerCertificate::signed_by(root).unwrap();
+            let verifier = expected.verifier(host).unwrap();
+            verifier.verify_certificate(&parts(chain))
+        };
+        confined(&leaf, constraints, says).is_ok()
+    };
+    let (dns, uri) = (
+        (DNS_NAME, &b"example.com"[..]),
+        (URI, &b"coaps://example.com"[..]),
+    );
+    let ours = (DNS_NAME, &b"a.factory.example"[..]);
+    let only_factory: Constraints<'_> = (&[FACTORY], &[]);
+    let not_example: Constraints<'_> = (&[], &[dns]);
+    let only_ten: Constraints<'_> = (&[TEN], &[]);
+    let not_ten: Constraints<'_> = (&[], &[TEN]);
+
+    // What goes on working.
+    for (host, name, constraints) in [
+        ("a.factory.example", ours, only_factory),
+        ("A.Factory.Example.", ours, only_factory),
+        ("example.org", (DNS_NAME, b"example.org"), not_example),
+        ("10.0.0.1", (IP_ADDRESS, &[10, 0, 0, 1]), only_ten),
+        ("192.0.2.1", (IP_ADDRESS, &[192, 0, 2, 1]), not_ten),
+        (
+            "[2001:db8::1]",
+            (
+                IP_ADDRESS,
+                &[0x20, 1, 0xD, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            ),
+            (&[V6], &[]),
+        ),
+        ("a.factory.example", ours, (&[FACTORY, TEN], &[])),
+        (
+            "10.0.0.1",
+            (IP_ADDRESS, &[10, 0, 0, 1]),
+            (&[FACTORY, TEN], &[]),
+        ),
+    ] {
+        assert!(
+            is_of(host, "", &[name], constraints),
+            "{host} {constraints:?}"
+        );
+    }
+    // A name that does not count does no harm to one that does.
+    let both = [ours, (URI, b"coaps://a.factory.example")];
+    assert!(is_of("a.factory.example", "", &both, only_factory));
+
+    // Each host is in the certificate, and the constraints do not permit it.
+    for (host, name, constraints) in [
+        ("example.com", dns, only_factory),
+        ("example.com", dns, not_example),
+        ("EXAMPLE.com", (DNS_NAME, b"EXAMPLE.com"), not_example),
+        ("example.com", (DNS_NAME, b"example.com."), not_example),
+        ("192.0.2.1", (IP_ADDRESS, &[192, 0, 2, 1]), only_ten),
+        ("10.0.0.1", (IP_ADDRESS, &[10, 0, 0, 1]), not_ten),
+        // In another form than they are about.
+        ("example.com", uri, only_factory),
+        ("example.com", uri, not_example),
+        (
+            "a.factory.example",
+            (URI, b"coaps://a.factory.example"),
+            only_factory,
+        ),
+        ("192.0.2.1", (DNS_NAME, b"192.0.2.1"), only_ten),
+        ("192.0.2.1", (URI, b"coaps://192.0.2.1"), only_ten),
+        ("10.0.0.1", (DNS_NAME, b"10.0.0.1"), not_ten),
+        ("10.0.0.1", (DNS_NAME, b"10.0.0.1"), only_ten),
+        ("example.com", dns, only_ten),
+        ("192.0.2.1", (IP_ADDRESS, &[192, 0, 2, 1]), only_factory),
+        ("192.0.2.1", (IP_ADDRESS, &[192, 0, 2, 1]), (&[], &[V6])),
+        // An address that was compared as text.
+        ("10.0.0.1", (DNS_NAME, b"10.0.0.1"), (&[], &[dns, TEN])),
+        // Constraints on URIs are not supported.
+        ("example.com", uri, (&[(URI, b"example.com")], &[])),
+        ("example.com", uri, (&[], &[(URI, b"example.org")])),
+        // Constraints that are about nothing.
+        ("example.com", dns, (&[], &[])),
+    ] {
+        assert!(
+            !is_of(host, "", &[name], constraints),
+            "{host} {name:?} {constraints:?}"
+        );
+        // Also beside one that is permitted.
+        if constraints == only_factory {
+            assert!(!is_of(host, "", &[ours, name], constraints) || host == "a.factory.example");
+        }
+    }
+    for constraints in [only_factory, not_example, only_ten, not_ten] {
+        assert!(!is_of(
+            "a.factory.example",
+            "a.factory.example",
+            &[],
+            constraints
+        ));
+        assert!(!is_of("10.0.0.1", "10.0.0.1", &[], constraints));
+    }
+}
+
+#[test]
+fn a_confined_authority_names_a_client_only_in_a_form_that_was_compared() {
+    use PeerRejected::CertificateUnknown;
+
+    let name = |common_name: &str, names: Names<'_>, constraints: Constraints<'_>| {
+        let leaf = named(common_name, names, &DEVICE);
+        confined(&leaf, constraints, |root, chain| {
+            let checks = CertificateChecks::new().with_authority(root).unwrap();
+            server_says(checks, chain)
+        })
+    };
+    let only_factory: Constraints<'_> = (&[FACTORY], &[]);
+    let not_factory: Constraints<'_> = (&[], &[FACTORY]);
+    let ours = (DNS_NAME, &b"a.factory.example"[..]);
+    let other = (DNS_NAME, &b"device.example"[..]);
+    let urn = (URI, &b"urn:dev:os:victim"[..]);
+
+    assert_eq!(
+        name("", &[ours], only_factory),
+        Ok("a.factory.example".into())
+    );
+    assert_eq!(name("", &[other], not_factory), Ok("device.example".into()));
+    // Nobody has an endpoint name from an address.
+    let address = (IP_ADDRESS, &[192, 0, 2, 1][..]);
+    assert_eq!(
+        name("", &[ours, address], only_factory),
+        Ok("a.factory.example".into())
+    );
+
+    for constraints in [only_factory, not_factory, (&[TEN], &[]), (&[], &[TEN])] {
+        assert_eq!(name("", &[urn], constraints), Err(CertificateUnknown));
+        assert_eq!(name("victim", &[], constraints), Err(CertificateUnknown));
+        // The text of a URN, as if it were a DNS name.
+        assert!(name("", &[(DNS_NAME, urn.1)], constraints).is_err());
+    }
+    assert_eq!(name("", &[other], only_factory), Err(CertificateUnknown));
+    assert_eq!(name("", &[ours], not_factory), Err(CertificateUnknown));
+    assert_eq!(name("", &[ours], (&[TEN], &[])), Err(CertificateUnknown));
+    // The application could take either of them.
+    assert_eq!(
+        name("", &[ours, urn], only_factory),
+        Err(CertificateUnknown)
+    );
+}
+
+#[test]
+fn an_authority_cannot_widen_what_the_one_above_it_may_sign() {
+    // The second adds the form that the first does not have.
+    let first = middle().constrained(&[FACTORY], &[]);
+    let second = Template::new("second", &OTHER)
+        .authority()
+        .constrained(&[FACTORY, TEN], &[]);
+    let says = |host: &str, names: Names<'_>| {
+        let leaf = Template::new("", &SERVER).names(names);
+        let shown = [
+            leaf.signed_by("second", &OTHER),
+            second.signed_by("middle", &OTHER),
+            first.signed_by("root", &P384),
+        ];
+        let verifier = signed_by_root().verifier(host).unwrap();
+        verifier.verify_certificate(&parts(&shown))
+    };
+    let address = (IP_ADDRESS, &[10, 0, 0, 1][..]);
+    assert_eq!(
+        says("a.factory.example", &[(DNS_NAME, b"a.factory.example")]),
+        Ok(())
+    );
+    assert_eq!(
+        says("10.0.0.1", &[address]),
+        Err(PeerRejected::CertificateUnknown)
+    );
 }
 
 #[test]
