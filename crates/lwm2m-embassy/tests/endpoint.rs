@@ -25,7 +25,12 @@ use lwm2m_client::{
     endpoint::{Config, Event},
     objects::{Credentials, Device, Security, SecurityAccount, Server},
 };
-use lwm2m_core::{path::Path, registration::Register, status::StatusCode};
+use lwm2m_core::{
+    data::{DataFormat, Node},
+    path::Path,
+    registration::Register,
+    status::StatusCode,
+};
 use lwm2m_embassy::{Endpoint, EndpointBuffers, StartError, coap_server, default_endpoint_config};
 use lwm2m_server::{
     Content, Request, RequestError,
@@ -594,6 +599,39 @@ fn a_device_that_is_back_tells_its_servers() {
         assert!(Instant::now() - back < Duration::from_secs(3));
         assert!(endpoint.is_registered(1) && endpoint.is_registered(2));
     }
+}
+
+#[test]
+fn a_send_that_was_lost_with_the_link_is_given_up_for_an_update() {
+    let (mut world, endpoint, events, _second) = registered();
+    endpoint.with_objects(|objects| {
+        objects.1.accounts.get_mut(&1).unwrap().mute_send = Some(false);
+    });
+    // The Update is due 93 seconds before the lifetime ends.
+    world.pass(205);
+    world.deaf.set(true);
+    events.borrow_mut().clear();
+    let nodes = [Node::new(Path::Resource(1, 1, 1), 300.into())];
+    endpoint
+        .send_values(1, &nodes, DataFormat::SenmlCbor)
+        .unwrap();
+    world.pass(9);
+    world.deaf.set(false);
+    let said = || {
+        let events = events.borrow();
+        let said = events.iter().filter_map(|event| match event {
+            Event::Server {
+                short_server_id: 1,
+                event,
+                ..
+            } => Some(event.clone()),
+            _ => None,
+        });
+        said.collect::<Vec<_>>()
+    };
+    world.until(24, |_| said().len() == 2);
+    let given_up = ClientSaid::SendFailed(ClientFailure::GivenUp);
+    assert_eq!(said(), [given_up, ClientSaid::Updated]);
 }
 
 #[test]

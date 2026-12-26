@@ -306,6 +306,10 @@ pub enum Failure {
     Disconnected,
     /// The registration that a Send was part of ended.
     Unregistered,
+    /// The client gave up on a Send that the server did not acknowledge, because an Update was due
+    /// ([`Client::send_values`]). The server may have the values or not. The client is still
+    /// registered, so they can be sent again now.
+    GivenUp,
     /// The message could not be sent.
     NotSent(SendError),
     /// The block-wise transfer of the message, or of the response, could not go on.
@@ -506,6 +510,12 @@ const MAX_TOUCHED: usize = 16;
 ///
 /// Once [`register`](Self::register) is called, the client sends each Update in time, and
 /// registers again when it has to.
+///
+/// One message at a time waits for its acknowledgement
+/// ([`nstart`](lwm2m_core::exchange::Params::nstart)), and the others wait for that. An Update that
+/// is due for the lifetime does not wait long for a [Send](Self::send_values): the client gives up
+/// on it. The Update does wait for each notification or later answer that was there before it, for
+/// 93 seconds at most by default.
 ///
 /// The Server object is where the lifetime is, and it can execute Registration Update Trigger and
 /// Disable, all of which the client acts on. [`objects::Server`](crate::objects::Server) is one.
@@ -857,6 +867,13 @@ impl<R: Random> Client<R> {
     /// was so](Node::with_age). A Send that fails is not tried again, so keep the values until
     /// they are sent.
     ///
+    /// When the lifetime makes an Update due and the server has not acknowledged the Send for
+    /// [`ack_timeout`](lwm2m_core::exchange::Params::ack_timeout) since it was last sent, the
+    /// client gives up on it, as RFC 7252, section 4.2 allows, so that the Update can go.
+    /// [`Event::SendFailed`] then has [`Failure::GivenUp`]. The server may have the values all the
+    /// same, and when they are sent again it takes them for new ones: give them their
+    /// [times](Node::with_time) if it has to tell.
+    ///
     /// It takes a registration: after [`register`](Self::register), wait for
     /// [`Event::Registered`]. When the server refuses the values with 4.04 or 4.00, it may have
     /// lost the registration. The client then sends an Update, and registers again if that is refused
@@ -1097,6 +1114,10 @@ impl<R: Random> Client<R> {
             }
             return self.report(objects, now);
         }
+        // Before it would be sent again.
+        if self.give_up_at().is_some_and(|at| at <= now) {
+            self.drop_sending(Failure::GivenUp);
+        }
         self.transfers.handle_timeout(now);
         self.handle_transfers(objects, now);
         let (expired, waiting) = mem::take(&mut self.waiting)
@@ -1151,11 +1172,16 @@ impl<R: Random> Client<R> {
         let waiting = self.waiting.iter().map(|waiting| waiting.expires);
         let transfers = self.transfers.poll_timeout();
         let sending = self.sending.as_ref().and_then(|sending| sending.respond_by);
-        [own, self.leave_by(), transfers, observations, sending]
-            .into_iter()
-            .flatten()
-            .chain(waiting)
-            .min()
+        let give_up = self.give_up_at();
+        let all = [
+            own,
+            self.leave_by(),
+            transfers,
+            observations,
+            sending,
+            give_up,
+        ];
+        all.into_iter().flatten().chain(waiting).min()
     }
 
     /// When the device may sleep, and until when, if nothing happens before. Ask again after each
@@ -1380,6 +1406,25 @@ impl<R: Random> Client<R> {
             self.transfers.forget(&sending.token);
             self.events.push_back(Event::SendFailed(failure));
         }
+    }
+
+    /// When to give up on a Send that is not acknowledged, because it keeps an Update waiting that
+    /// the lifetime makes due (RFC 7252, section 4.2). No sooner than it could be sent again.
+    fn give_up_at(&self) -> Option<Duration> {
+        let State::Registered(registered) = &self.state else {
+            return None;
+        };
+        let (update_at, _) = registered.due?;
+        let sent = self.transfers.last_sent(&self.sending.as_ref()?.token)?;
+        // An Update may wait already, which the application asked for before.
+        let has_gone = |update: &Pending| {
+            update.respond_by.is_some() || self.transfers.last_sent(&update.token).is_some()
+        };
+        if self.transfers.has_room() || self.pending.as_ref().is_some_and(has_gone) {
+            return None;
+        }
+        let ack_timeout = self.params.exchange.ack_timeout;
+        Some(update_at.max(sent.saturating_add(ack_timeout)))
     }
 
     /// Takes what became of a notification. Returns whether it was one.

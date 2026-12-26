@@ -673,3 +673,209 @@ fn a_flood_of_requests_leaves_ids_for_the_client() {
     peer.client.register(peer.now);
     peer.register();
 }
+
+/// An Update that is due while the server does not acknowledge a Send.
+mod an_update_and_a_send {
+    use super::*;
+
+    /// The Update after a Register with a lifetime of 300 seconds, less the 93 that all
+    /// transmissions of a message may take.
+    const DUE: Duration = Duration::from_secs(1207);
+
+    fn seconds(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    /// A client that was registered at [`START`], and sends this now.
+    fn sending(values: &[Node], now: Duration) -> (Peer, Packet) {
+        sending_with(Config::default(), values, now)
+    }
+
+    fn sending_with(config: Config, values: &[Node], now: Duration) -> (Peer, Packet) {
+        let mut objects = Server::new(1, 300);
+        objects.accounts.get_mut(&0).unwrap().mute_send = Some(false);
+        let mut peer = Peer::new();
+        peer.objects.0 = objects;
+        let random = count as fn(&mut [u8]);
+        let parameters = Register::new("dev", 300);
+        let client = Client::new(parameters, &mut peer.objects, config, random);
+        peer.client = client.unwrap();
+        peer.client.register(START);
+        peer.register();
+        peer.now = now;
+        peer.send(values, SenmlCbor).unwrap();
+        let send = peer.only();
+        assert_eq!(path(&send), "dp");
+        (peer, send)
+    }
+
+    fn path(packet: &Packet) -> String {
+        let segments = packet.get_option(CoapOption::UriPath).unwrap();
+        let segments = segments
+            .iter()
+            .map(|segment| str::from_utf8(segment).unwrap());
+        segments.collect::<Vec<_>>().join("/")
+    }
+
+    /// Lets time go by until then, and gives what was sent and when.
+    fn pass(peer: &mut Peer, until: Duration) -> Vec<(Duration, Packet)> {
+        let mut all = Vec::new();
+        let mut turns = 0;
+        loop {
+            turns += 1;
+            assert!(turns < 1000, "the timers spin");
+            let now = peer.now;
+            all.extend(peer.sent().into_iter().map(|packet| (now, packet)));
+            match peer.client.poll_timeout().filter(|at| *at <= until) {
+                Some(at) => peer.now = at.max(now),
+                None => break,
+            }
+            (peer.client).handle_timeout(&mut peer.objects, peer.now);
+        }
+        peer.now = until;
+        all
+    }
+
+    /// When each of these was sent, all to this path.
+    fn times(all: &[(Duration, Packet)], to: &str) -> Vec<Duration> {
+        let to = all.iter().filter(|(_, packet)| path(packet) == to);
+        to.map(|(at, _)| *at).collect()
+    }
+
+    const GIVEN_UP: Event = Event::SendFailed(Failure::GivenUp);
+
+    #[test]
+    fn a_send_that_is_not_acknowledged_is_given_up_for_an_update_that_is_due() {
+        // However long before, so that all the times between two transmissions are covered.
+        for before in (100..60_000).step_by(100).map(Duration::from_millis) {
+            let (mut peer, send) = sending(&[celsius(1.0)], DUE - before);
+            let mut all = vec![(peer.now, send.clone())];
+            all.extend(pass(&mut peer, DUE + seconds(3)));
+            let (sends, updates) = (times(&all, "dp"), times(&all, "rd"));
+            assert_eq!(peer.events(), [GIVEN_UP], "{before:?}");
+            // ACK_TIMEOUT is 2 seconds, and its random factor more than 1.
+            let waited = updates[0] - *sends.last().unwrap();
+            assert!(waited >= seconds(2), "{before:?}: {waited:?}");
+            let late = updates[0] - DUE;
+            assert!(late <= seconds(2), "{before:?}: {late:?}");
+
+            // What comes late is ignored, and the values can be sent again.
+            peer.answer(&send, ResponseType::Changed);
+            assert_eq!(peer.events(), []);
+            let update = all.pop().unwrap().1;
+            peer.answer(&update, ResponseType::Changed);
+            assert_eq!(peer.events(), [Event::Updated]);
+            assert!(pass(&mut peer, DUE + seconds(100)).is_empty());
+            peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
+            let again = peer.only();
+            assert_ne!(again.header.message_id, send.header.message_id);
+            peer.answer(&again, ResponseType::Changed);
+            assert_eq!(peer.events(), [Event::Sent]);
+        }
+    }
+
+    #[test]
+    fn a_send_that_is_acknowledged_in_time_is_not_given_up() {
+        let (mut peer, send) = sending(&[celsius(1.0)], DUE - seconds(1));
+        // Only the Send is outstanding.
+        assert!(pass(&mut peer, DUE + Duration::from_millis(900)).is_empty());
+        peer.empty(MessageType::Acknowledgement, &send);
+        // Its answer may come later.
+        let update = peer.only();
+        assert_eq!(path(&update), "rd");
+        peer.answer(&update, ResponseType::Changed);
+        assert!(pass(&mut peer, DUE + seconds(10)).is_empty());
+        assert_eq!(peer.events(), [Event::Updated]);
+        let mut late = response(&send, ResponseType::Changed);
+        late.header.set_type(MessageType::Confirmable);
+        late.header.message_id = 1;
+        peer.receive(&late);
+        assert_eq!(peer.events(), [Event::Sent]);
+    }
+
+    #[test]
+    fn a_send_is_not_given_up_when_the_update_does_not_wait_for_it() {
+        // The last transmission is less than ACK_TIMEOUT ago for some, and more for others.
+        for before in (100..10_000).step_by(100).map(Duration::from_millis) {
+            let mut config = Config::default();
+            config.transfers.exchange.nstart = 2;
+            let (mut peer, send) = sending_with(config, &[celsius(1.0)], DUE - before);
+            let all = pass(&mut peer, DUE + seconds(5));
+            assert_eq!(times(&all, "rd")[0], DUE);
+            peer.answer(&send, ResponseType::Changed);
+            assert_eq!(peer.events(), [Event::Sent], "{before:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_to_a_send_that_was_given_up_is_rejected() {
+        let (mut peer, send) = sending(&[celsius(1.0)], DUE - seconds(1));
+        pass(&mut peer, DUE + seconds(2));
+        assert_eq!(peer.events(), [GIVEN_UP]);
+        let mut late = response(&send, ResponseType::Changed);
+        late.header.set_type(MessageType::Confirmable);
+        late.header.message_id = 1;
+        peer.receive(&late);
+        assert_eq!(peer.only().header.get_type(), MessageType::Reset);
+        assert_eq!(peer.events(), []);
+    }
+
+    #[test]
+    fn an_update_that_the_lifetime_does_not_ask_for_waits_its_turn() {
+        for objects_change in [false, true] {
+            let start = START + seconds(10);
+            let (mut peer, send) = sending(&[celsius(1.0)], start);
+            if objects_change {
+                peer.objects.2.0.push(1);
+                (peer.client).objects_changed(&mut peer.objects, peer.now);
+            } else {
+                peer.client.update(peer.now);
+            }
+            let all = pass(&mut peer, start + seconds(94));
+            // The Send has all its transmissions.
+            assert_eq!(times(&all, "dp").len(), 4);
+            assert!(times(&all, "rd")[0] >= start + seconds(62));
+            assert_eq!(peer.events(), [Event::SendFailed(Failure::TimedOut)]);
+            peer.answer(&send, ResponseType::Changed);
+            assert_eq!(peer.events(), []);
+        }
+    }
+
+    #[test]
+    fn an_update_that_waits_already_goes_once_the_lifetime_asks_for_it() {
+        let (mut peer, _) = sending(&[celsius(1.0)], DUE - seconds(20));
+        peer.client.update(peer.now);
+        let all = pass(&mut peer, DUE + seconds(3));
+        let updates = times(&all, "rd");
+        assert!(updates[0] >= DUE && updates[0] <= DUE + seconds(2));
+        assert_eq!(peer.events(), [GIVEN_UP]);
+    }
+
+    #[test]
+    fn a_send_in_blocks_is_given_up_as_a_whole() {
+        let text = "x".repeat(2500);
+        let node = Node::new(Path::Resource(3300, 0, 1), text.as_str().into());
+        let (mut peer, first) = sending(std::slice::from_ref(&node), DUE - seconds(1));
+        let go_on = |peer: &mut Peer, request: &Packet| {
+            let mut go_on = response(request, ResponseType::Continue);
+            let block = request.get_first_option(CoapOption::Block1).unwrap();
+            go_on.add_option(CoapOption::Block1, block.clone());
+            peer.receive(&go_on);
+        };
+        go_on(&mut peer, &first);
+        let second = peer.only();
+        assert_eq!(path(&second), "dp");
+        let all = pass(&mut peer, DUE + seconds(3));
+        assert_eq!(times(&all, "dp"), []);
+        assert!(times(&all, "rd")[0] <= DUE + seconds(2));
+        assert_eq!(peer.events(), [GIVEN_UP]);
+
+        go_on(&mut peer, &second);
+        peer.answer(&all[0].1, ResponseType::Changed);
+        assert!(pass(&mut peer, DUE + seconds(100)).is_empty());
+        assert_eq!(peer.events(), [Event::Updated]);
+        // From the first block on.
+        peer.send(&[node], SenmlCbor).unwrap();
+        assert_eq!(peer.only().payload, first.payload);
+    }
+}

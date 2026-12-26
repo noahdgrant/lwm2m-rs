@@ -1029,6 +1029,13 @@ impl Transfers {
         self.exchanges.has_room()
     }
 
+    /// When the request with this token, or the block of it that is on its way, was last sent,
+    /// while that waits for its acknowledgement.
+    #[doc(hidden)]
+    pub fn last_sent(&self, token: &[u8]) -> Option<Duration> {
+        self.exchanges.last_sent(token)
+    }
+
     /// Ends the observation made with this token as [`forget`](Self::forget) does, and tells the
     /// peer now, with a request that no event is about (RFC 7641, section 3.6). When there is no
     /// room for it, or the peer never gets it, the peer learns it from its next notification.

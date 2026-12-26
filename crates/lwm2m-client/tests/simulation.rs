@@ -1,6 +1,7 @@
 //! A client that a server observes, over a network that delays and loses messages, for many random
 //! courses of events. A simple model of the attributes says what the server has to get, and when.
 //! In the runs with room for a long history it also says which values of before must not be missing.
+//! In some with loss the client also has to send Updates, and has values of its own to send.
 //!
 //! It does not cover the default periods and resource 6 changing, instances that come and go, objects
 //! that fail, a limit of observations, which of the stored values the limit drops, or a server that
@@ -16,8 +17,8 @@ use std::{
 };
 
 use lwm2m_client::{
-    Client, Config, Contents, Definition, Error, Event, Object, Request, Resource, Ticket,
-    objects::Server,
+    Client, Config, Contents, Definition, Error, Event, Failure, Object, Request, Resource,
+    SendValuesError, Ticket, objects::Server,
 };
 use lwm2m_core::{
     blockwise::BlockSize,
@@ -25,7 +26,7 @@ use lwm2m_core::{
         CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType,
         option_value::OptionValueU32,
     },
-    data::{DataFormat, DecodeOptions, Value, ValueType},
+    data::{DataFormat, DecodeOptions, Node, Value, ValueType},
     observe::{self, Action, Order},
     path::Path,
     registration::Register,
@@ -80,6 +81,10 @@ const QUIET: Duration = Duration::from_secs(600);
 
 /// The same when the network had none before either.
 const CALM_QUIET: Duration = Duration::from_secs(100);
+
+/// How long the client goes on at least with a message that is never acknowledged: 31 times
+/// ACK_TIMEOUT (RFC 7252, section 4.2).
+const GOES_ON: Duration = Duration::from_secs(62);
 
 /// A limit of stored notifications that no run reaches.
 const ROOM: usize = 100_000;
@@ -252,6 +257,10 @@ enum Next {
     Disable,
     Deregister,
     Register,
+    /// The device has values to send, that many times each.
+    Send(u64),
+    /// The device asks for an Update.
+    Update,
     /// The server asks again if there is no answer to the request with this ID.
     Ask(u16),
 }
@@ -275,6 +284,16 @@ type Written = (String, Vec<(&'static str, Option<f64>)>);
 
 /// A message of the client: whether it is an acknowledgement, and its ID.
 type Message = (bool, u16);
+
+/// A confirmable message of the client that is not acknowledged.
+struct Outstanding {
+    id: u16,
+    token: Vec<u8>,
+    first_sent: Duration,
+    is_request: bool,
+    is_send: bool,
+    is_deregister: bool,
+}
 
 /// A large notification that the server fetches.
 struct Fetching {
@@ -337,6 +356,9 @@ struct World {
     /// Whether to check when notifications come: nothing is lost, and nobody reconnects.
     calm: bool,
     max_stored: usize,
+    /// Whether a notification may have values of before it is sent: an object says later what it
+    /// holds, or a Send or an Update is ahead of it.
+    late: bool,
     /// Whether to check that nothing that is to be stored is missing.
     complete: bool,
     /// How long one turn may take.
@@ -361,6 +383,16 @@ struct World {
     taken: BTreeSet<Message>,
     /// What each value was, and since when.
     past: Past,
+    /// How many messages may be outstanding at a time, those that are, and those that were.
+    nstart: usize,
+    outstanding: Vec<Outstanding>,
+    ended: BTreeSet<u16>,
+    /// Until when the client takes nothing, as the server disabled itself.
+    disabled_until: Duration,
+    /// Whether there is a Send that nothing was said of yet.
+    sending: bool,
+    /// How many the client gave up for an Update.
+    given_up: usize,
     /// What happened, if it is to be told.
     course: Option<Vec<String>>,
 }
@@ -384,6 +416,7 @@ impl World {
         config.retry.timer = seconds(5.0);
         config.retry.sequence_delay = seconds(60.0);
         let max_stored = config.max_stored_notifications;
+        let nstart = config.transfers.exchange.nstart;
 
         let slow = if dice.percent(35) {
             [0, 1, 2].into_iter().filter(|_| dice.percent(60)).collect()
@@ -415,7 +448,16 @@ impl World {
         let account = objects.0.accounts.get_mut(&0).unwrap();
         account.store_notifications = stores;
         account.disable_timeout = Some(20);
-        let complete = stores && max_stored == ROOM && objects.1.slow.is_empty();
+        // With numbers of its own, so that the rest of the run is as without it.
+        let mut own = Dice(run + 991);
+        own.next();
+        let sends = !calm && own.percent(60);
+        if sends {
+            account.lifetime = own.pick(&[20, 60, 200]);
+            account.mute_send = Some(false);
+        }
+        let late = sends || !objects.1.slow.is_empty();
+        let complete = stores && max_stored == ROOM && !late;
 
         let mut watches = vec![];
         for (path, format) in OBSERVED {
@@ -445,7 +487,8 @@ impl World {
                 });
             }
         }
-        // A lifetime of 0 has no end, so that no Update comes between.
+        // A lifetime of 0 has no end, so that no Update comes between. The Server object has
+        // another where that may be.
         let mut random = Dice(run + 77);
         let random: RandomSource = Box::new(move |bytes| bytes.fill_with(|| random.next() as u8));
         let client = Client::new(Register::new("dev", 0), &mut objects, config, random);
@@ -459,6 +502,7 @@ impl World {
             count: 0,
             calm,
             max_stored,
+            late,
             complete,
             // An acknowledgement, or the 3 seconds after a message that is not to be acknowledged
             // (RFC 7641, section 4.5.1), and with small blocks a history of several of them.
@@ -476,10 +520,27 @@ impl World {
             snapshots: BTreeMap::new(),
             taken: BTreeSet::new(),
             past,
+            nstart,
+            outstanding: vec![],
+            ended: BTreeSet::new(),
+            disabled_until: Duration::ZERO,
+            sending: false,
+            given_up: 0,
             course: tell.then(Vec::new),
         };
         world.client.register(world.now);
         world.plan();
+        if sends {
+            for _ in 0..40 {
+                let at = own.up_to(seconds(120.0));
+                let next = match own.below(10) {
+                    0 => Next::Update,
+                    1..4 => Next::Send(20),
+                    _ => Next::Send(1),
+                };
+                world.after(at, next);
+            }
+        }
         world
     }
 
@@ -595,7 +656,20 @@ impl World {
     fn happen(&mut self, next: Next) -> Result<(), Fault> {
         let now = self.now;
         match next {
-            Next::ToClient(datagram) => self.client.receive(&datagram, &mut self.objects, now),
+            Next::ToClient(datagram) => {
+                let packet = Packet::from_bytes(&datagram).unwrap();
+                let answers = matches!(packet.header.code, MessageClass::Response(_));
+                let ends = matches!(
+                    packet.header.get_type(),
+                    MessageType::Acknowledgement | MessageType::Reset
+                );
+                let taken = self.disabled_until <= now;
+                self.end(|one| {
+                    taken && ends && one.id == packet.header.message_id
+                        || taken && answers && one.is_request && one.token == packet.get_token()
+                });
+                self.client.receive(&datagram, &mut self.objects, now);
+            }
             Next::ToServer(datagram) => self.serve(&Packet::from_bytes(&datagram).unwrap())?,
             Next::Answer(ticket, contents) => {
                 (self.client).answer(ticket, Ok(contents), &mut self.objects, now);
@@ -630,6 +704,8 @@ impl World {
                 self.seen.clear();
                 self.snapshots.clear();
                 self.taken.clear();
+                self.outstanding.clear();
+                self.ended.clear();
                 self.forget_observations();
             }
             Next::Cancel(index, says_so) => {
@@ -675,13 +751,44 @@ impl World {
             }
             Next::Deregister => {
                 self.note(|| "the device deregisters".into());
+                if self.client.is_registered() {
+                    self.end(|one| one.is_request);
+                }
+                self.disabled_until = now;
                 self.client.deregister(now);
                 self.leaving = true;
                 self.watches.iter_mut().for_each(Watch::drop_history);
             }
             Next::Register => {
                 self.note(|| "the device registers".into());
+                self.end(|one| one.is_request);
+                self.disabled_until = now;
                 self.client.register(now);
+            }
+            Next::Send(times) => {
+                let node = |ago| {
+                    let values = self.objects.1.values.iter();
+                    let ago = Duration::from_secs(ago);
+                    values.map(move |(path, value)| Node::new(*path, (*value).into()).with_age(ago))
+                };
+                let nodes: Vec<_> = (0..times).flat_map(node).collect();
+                let format = DataFormat::SenmlCbor;
+                let sent = (self.client).send_values(&nodes, format, &mut self.objects, now);
+                self.note(|| format!("the device sends {} values: {sent:?}", nodes.len()));
+                // The call may first find that the registration is over, and end the one before.
+                self.take_events()?;
+                if sent.is_ok() && self.sending {
+                    return Err("a Send begins before the one before has ended".into());
+                }
+                let in_progress = sent == Err(SendValuesError::InProgress);
+                if in_progress && !self.sending {
+                    return Err("a Send that has ended is in progress".into());
+                }
+                self.sending |= sent.is_ok();
+            }
+            Next::Update => {
+                self.note(|| "the device asks for an Update".into());
+                self.client.update(now);
             }
             Next::Ask(id) => {
                 if let Some(asked) = self.asked.get(&id) {
@@ -703,13 +810,88 @@ impl World {
 
     /// Takes what the client has to give.
     fn settle(&mut self) -> Result<(), Fault> {
+        let mut confirmable = vec![];
         while let Some(datagram) = self.client.poll_transmit(self.now) {
             let packet = Packet::from_bytes(&datagram).unwrap();
             self.check_sent(&packet)?;
             self.transmit(Next::ToServer(datagram));
+            if packet.header.get_type() == MessageType::Confirmable {
+                confirmable.push(packet);
+            }
         }
+        self.take_events()?;
+        for packet in confirmable {
+            self.check_outstanding(&packet)?;
+        }
+        self.expect_stored();
+        for (ticket, contents) in std::mem::take(&mut self.objects.1.asked) {
+            let wait = self.dice.up_to(LATER);
+            self.after(wait, Next::Answer(ticket, contents));
+        }
+        Ok(())
+    }
+
+    /// Notes that some messages do not wait for an acknowledgement any more.
+    fn end(&mut self, which: impl Fn(&Outstanding) -> bool) {
+        let ended = self.outstanding.extract_if(.., |one| which(one));
+        self.ended.extend(ended.map(|one| one.id));
+    }
+
+    /// Checks that no more messages are outstanding than may be (RFC 7252, section 4.7), and that
+    /// one that has ended is not sent again.
+    fn check_outstanding(&mut self, packet: &Packet) -> Result<(), Fault> {
+        let id = packet.header.message_id;
+        if self.ended.contains(&id) {
+            return Err(format!("{id} is sent after it has ended"));
+        }
+        if self.outstanding.iter().any(|one| one.id == id) {
+            return Ok(());
+        }
+        // Nothing tells when the client gives up on a late answer to a request.
+        let now = self.now;
+        self.end(|one| !one.is_request && one.first_sent + GOES_ON <= now);
+        let path = packet.get_first_option(CoapOption::UriPath);
+        self.outstanding.push(Outstanding {
+            id,
+            token: packet.get_token().to_vec(),
+            first_sent: now,
+            is_request: path.is_some(),
+            is_send: path.is_some_and(|path| path == b"dp"),
+            is_deregister: packet.header.code == MessageClass::Request(RequestType::Delete),
+        });
+        let ids: Vec<_> = self.outstanding.iter().map(|one| one.id).collect();
+        self.note(|| format!("outstanding are {ids:?}"));
+        if ids.len() > self.nstart {
+            return Err(format!("{ids:?} are outstanding at a time"));
+        }
+        Ok(())
+    }
+
+    fn take_events(&mut self) -> Result<(), Fault> {
         while let Some(event) = self.client.poll_event() {
             self.note(|| format!("{event:?}"));
+            if let Event::Disabled { until, .. } = event {
+                self.disabled_until = until;
+            }
+            match &event {
+                Event::Sent | Event::SendFailed(_) => {
+                    if !std::mem::take(&mut self.sending) {
+                        return Err(format!("{event:?} of a Send that has ended"));
+                    }
+                    self.given_up += usize::from(event == Event::SendFailed(Failure::GivenUp));
+                    self.end(|one| one.is_send);
+                }
+                Event::RegistrationLost(_)
+                | Event::RegisterFailed { .. }
+                | Event::Deregistered
+                | Event::DeregisterFailed(_)
+                | Event::Disabled { .. } => self.end(|one| one.is_request),
+                // It deregisters, if it does not do so already.
+                Event::Executed(Path::Resource(1, 0, 4)) => {
+                    self.end(|one| one.is_request && !one.is_deregister);
+                }
+                _ => {}
+            }
             self.leaving |= event == Event::Executed(Path::Resource(1, 0, 4));
             if let Event::ObservationEnded(path) = event {
                 // The server rejected a message of it, such as the answer to a request to observe
@@ -726,11 +908,6 @@ impl World {
                     }
                 }
             }
-        }
-        self.expect_stored();
-        for (ticket, contents) in std::mem::take(&mut self.objects.1.asked) {
-            let wait = self.dice.up_to(LATER);
-            self.after(wait, Next::Answer(ticket, contents));
         }
         Ok(())
     }
@@ -767,6 +944,19 @@ impl World {
             MessageClass::Request(RequestType::Post) if goes_on(packet) => {
                 let next = MessageClass::Response(ResponseType::Continue);
                 self.reply(MessageType::Acknowledgement, packet, next);
+            }
+            MessageClass::Request(RequestType::Post) if !is_register(packet) => {
+                let path = packet.get_option(CoapOption::UriPath).unwrap();
+                let number = self.registration.to_string().into_bytes();
+                let known = path.front().is_some_and(|first| first == b"dp")
+                    || path.back() == Some(&number);
+                let code = if known && self.registered_by.is_some() {
+                    ResponseType::Changed
+                } else {
+                    ResponseType::NotFound
+                };
+                let code = MessageClass::Response(code);
+                self.reply(MessageType::Acknowledgement, packet, code);
             }
             MessageClass::Request(RequestType::Post) => {
                 if self.registered_by.replace(id) != Some(id) {
@@ -1132,7 +1322,6 @@ impl World {
         if !current || observe::sequence(packet).is_none() {
             return Ok(());
         }
-        let slow = !self.objects.1.slow.is_empty();
         let mut values = values_of(&watch.leaves, &self.objects.1.values);
         self.snapshots.insert(message, (self.now, values.clone()));
         let large = has_more(packet);
@@ -1146,7 +1335,7 @@ impl World {
         let watch = &mut self.watches[index];
         if let Some((at, _)) = watch.sent
             && !acknowledges
-            && !slow
+            && !self.late
             && self.now < at + watch.min_period
         {
             return Err(format!("{index} gets {values:?} before pmin is over"));
@@ -1179,7 +1368,7 @@ impl World {
         let (sent_at, newest) = &self.snapshots[&message];
         let (values, history) = self.watches[index].values(packet)?;
         let shown = || format!("{index} gets {values:?} after {history:?}");
-        if self.objects.1.slow.is_empty() {
+        if !self.late {
             if values != *newest {
                 return Err(shown() + ", which is not the newest");
             }
@@ -1211,6 +1400,9 @@ impl World {
     fn check_end(&self) -> Result<(), Fault> {
         if !self.client.is_registered() {
             return Err("the client is not registered in the end".into());
+        }
+        if self.sending {
+            return Err("nothing says what came of a Send".into());
         }
         for (index, watch) in self.watches.iter().enumerate() {
             let Some(got) = &watch.got else {
@@ -1276,6 +1468,12 @@ fn has_more(packet: &Packet) -> bool {
 fn goes_on(packet: &Packet) -> bool {
     let block = packet.get_first_option_as::<OptionValueU32>(CoapOption::Block1);
     block.is_some_and(|block| block.unwrap().0 & 8 != 0)
+}
+
+/// Whether a POST is a Register, and neither an Update nor a Send.
+fn is_register(packet: &Packet) -> bool {
+    let path = packet.get_option(CoapOption::UriPath).unwrap();
+    path.iter().eq([b"rd"])
 }
 
 fn accept(packet: &mut Packet, format: DataFormat) {
@@ -1364,13 +1562,17 @@ fn runs() -> Range<u64> {
 #[test]
 fn the_server_gets_what_it_has_to_whatever_happens() {
     let mut faults = vec![];
+    let mut given_up = 0;
     for run in runs() {
         let mut world = World::new(run, false);
         if let Err(fault) = world.run() {
             faults.push((run, format!("run {run}, at {:?}: {fault}", world.now)));
         }
+        given_up += world.given_up;
     }
     let Some((first, _)) = faults.first() else {
+        // Otherwise the runs do not show what happens then.
+        assert!(given_up > 0 || runs() != (0..RUNS));
         return;
     };
     let mut world = World::new(*first, true);
