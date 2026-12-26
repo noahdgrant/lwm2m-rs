@@ -1,6 +1,6 @@
 # lwm2m-tokio
 
-Runs a Lightweight M2M (LwM2M) client and server on Tokio: the sockets, the timers, and DTLS 1.2 with pre-shared keys.
+Runs a Lightweight M2M (LwM2M) client and server on Tokio: the sockets, the timers, and DTLS 1.2 with pre-shared keys and raw public keys.
 
 [`lwm2m`](https://crates.io/crates/lwm2m) re-exports this crate with those it needs, and its README has a client and a server over UDP. This is both over DTLS, in one program:
 
@@ -76,12 +76,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+With raw public keys the client is a `DtlsConnector::with_raw_public_key`, which has a key pair of its own and the public key of its server. The server is a `DtlsServer::bind_with_credentials`: the application says which endpoint a public key belongs to. It can take both kinds of keys on one port. The keys are in DER, as the Security object has them, and of the curve P-256 or P-384:
+
+```sh
+openssl ecparam -name prime256v1 -genkey -noout -out key.pem
+openssl pkey -in key.pem -pubout -outform DER -out public.der
+openssl pkcs8 -topk8 -nocrypt -in key.pem -outform DER -out private.der
+```
+
 A device in Queue Mode, with `queue_mode` in its registration, sleeps between its messages, and the server keeps the requests to it meanwhile. `client.may_sleep()` waits until the device may sleep, and says until when.
 
 When the device gets another IP address the client registers again, over DTLS after a new handshake. It asks the system for its address every 30 seconds, which sends nothing, and before it sends. `check_address` of the connectors changes that, such as for a device in Queue Mode, which only needs the second.
 
 A device with several servers, or a bootstrap server, uses `Endpoint` in place of `Client`. It has the accounts of the servers in its Security and Server objects, registers with each in the order that the specification sets, and bootstraps when it has to. With `listen` in its configuration its bootstrap server can also start by itself, which `BootstrapServer::handle` is for on the other side.
 
-The feature `dtls` is on by default. DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), of which no independent audit is known. The crate's documentation says more on security and on limits.
+The feature `dtls` is on by default. DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), from [a fork](https://github.com/noahdgrant/dimpl) that has raw public keys, and of which no independent audit is known. The crate's documentation says more on security and on limits.
 
 What is supported, what is not and how it is tested is in the [README of the repository](https://github.com/noahdgrant/lwm2m-rs#what-is-supported). The oldest supported Rust is 1.89. The license is [MIT](https://github.com/noahdgrant/lwm2m-rs/blob/main/LICENSE).

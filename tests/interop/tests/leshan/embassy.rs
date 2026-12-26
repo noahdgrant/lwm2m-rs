@@ -34,20 +34,18 @@ use lwm2m_embassy::{
     Buffers, Client, Endpoint, EndpointBuffers, PreSharedKey, Remote, coaps_server,
     default_client_config, default_endpoint_config,
 };
-use lwm2m_interop::{LeshanBootstrapServer, LeshanServer, Network, soon};
+use lwm2m_interop::{ClientCredentials, LeshanBootstrapServer, LeshanServer, Network, soon};
 use lwm2m_server::{
     Config, Event,
     bootstrap::{Account, Configuration},
 };
-use lwm2m_tokio::{BootstrapServer, DtlsServer, PreSharedKey as ServersKey, Server};
+use lwm2m_tokio::{BootstrapServer, DtlsIdentity, DtlsServer, PreSharedKey as ServersKey, Server};
 use serde_json::json;
 use tokio::task::{LocalSet, spawn_local};
 
 const NAME: &str = "my-device";
 const KEY: [u8; 16] = [0xAB; 16];
-const HEX_KEY: &str = "abababababababababababababababab";
 const BOOTSTRAP_KEY: [u8; 16] = [0xCD; 16];
-const HEX_BOOTSTRAP_KEY: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
 const PORT: u16 = 5684;
 const BOOTSTRAP_PORT: u16 = LeshanBootstrapServer::SECURE_PORT;
 const MANUFACTURER: Path = Path::Resource(3, 0, 0);
@@ -236,12 +234,8 @@ async fn until(client: &Registered, expected: Said) {
 }
 
 async fn allow(leshan: &LeshanServer) {
-    let details = json!({"identity": NAME, "key": HEX_KEY});
-    let security = json!({"endpoint": NAME, "tls": {"mode": "psk", "details": details}});
-    let (status, _) = leshan
-        .request("PUT", "/api/security/clients/", Some(&security))
-        .await;
-    assert_eq!(status, 200);
+    let credentials = ClientCredentials::PreSharedKey(&KEY);
+    leshan.set_credentials(NAME, &credentials).await;
 }
 
 #[tokio::test]
@@ -325,7 +319,8 @@ async fn our_endpoint_for_microcontrollers_gets_its_key_from_leshan() {
     let mut provisioning = LeshanBootstrapServer::start(&network).await;
     let mut leshan = LeshanServer::start(&network).await;
     allow(&leshan).await;
-    provisioning.set_key(NAME, HEX_BOOTSTRAP_KEY).await;
+    let credentials = ClientCredentials::PreSharedKey(&BOOTSTRAP_KEY);
+    provisioning.set_credentials(NAME, &credentials).await;
     let given = json!({
         "toDelete": ["/0", "/1"],
         "autoIdForSecurityObject": true,
@@ -379,7 +374,8 @@ async fn our_client_for_microcontrollers_talks_with_our_server_over_dtls() {
             panic!("not registered");
         };
         let address = server.by_id(id).await.unwrap().unwrap().address;
-        assert_eq!(address.identity(), NAME.as_bytes());
+        let identity = DtlsIdentity::PreSharedKey(NAME.as_bytes());
+        assert_eq!(address.identity(), identity);
         for _ in 0..20 {
             let read = soon("the answer", server.read(NAME, MANUFACTURER)).await;
             let acme = Node::new(MANUFACTURER, Value::String("ACME".into()));

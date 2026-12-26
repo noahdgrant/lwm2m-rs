@@ -1,13 +1,19 @@
+use std::io::ErrorKind;
+
 use lwm2m_client::{
-    Event as Said,
+    Event as Said, Failure,
     objects::{Device, Server as ServerObject},
 };
-use lwm2m_core::{data::Node, path::Path, registration::Register};
-use lwm2m_interop::{LeshanClient, LeshanServer, Network, soon};
+use lwm2m_core::{data::Node, path::Path, registration::Register, status::StatusCode};
+use lwm2m_interop::{ClientCredentials, LeshanClient, LeshanServer, Network, file, soon};
 use lwm2m_server::{Config, Event};
-use lwm2m_tokio::{Client, ClientEvent, DtlsConnector, DtlsPeer, DtlsServer, PreSharedKey, Server};
-use serde_json::json;
+use lwm2m_tokio::{
+    Client, ClientEvent, Connector, DtlsConfig, DtlsConnector, DtlsCredentials, DtlsIdentity,
+    DtlsPeer, DtlsServer, PreSharedKey, RawKeyPair, RawPublicKey, Server,
+};
 use tokio::sync::broadcast::Receiver;
+
+use crate::keys::{DEVICE, Keys, OTHER, SERVER};
 
 const NAME: &str = "my-device";
 const KEY: [u8; 16] = [0xAB; 16];
@@ -17,7 +23,10 @@ type Objects = (ServerObject, Device);
 
 fn our_client(host: &str) -> (Client<Objects>, Receiver<ClientEvent>) {
     let key = PreSharedKey::new(KEY).unwrap();
-    let connector = DtlsConnector::new(&format!("{host}:5684"), NAME, key).unwrap();
+    client_with(DtlsConnector::new(&format!("{host}:5684"), NAME, key).unwrap())
+}
+
+fn client_with(connector: DtlsConnector) -> (Client<Objects>, Receiver<ClientEvent>) {
     let mut device = Device::default();
     device.manufacturer = Some("ACME".into());
     let objects = (ServerObject::new(1, 300), device);
@@ -54,12 +63,8 @@ async fn our_client_talks_with_leshan(host: &str) {
     let mut leshan = LeshanServer::start(&network).await;
     let (client, mut events) = our_client(host);
 
-    let details = json!({"identity": NAME, "key": HEX_KEY});
-    let security = json!({"endpoint": NAME, "tls": {"mode": "psk", "details": details}});
-    let (status, _) = leshan
-        .request("PUT", "/api/security/clients/", Some(&security))
-        .await;
-    assert_eq!(status, 200);
+    let credentials = ClientCredentials::PreSharedKey(&KEY);
+    leshan.set_credentials(NAME, &credentials).await;
     client.register().await.unwrap();
     registered(&mut events).await;
     let id = leshan.event("REGISTRATION", NAME).await["registrationId"].clone();
@@ -97,9 +102,11 @@ async fn our_server(host: &str) -> (Server<DtlsPeer>, Receiver<Event<DtlsPeer>>)
             .then(|| PreSharedKey::new(KEY).ok())
             .flatten()
     };
-    let transport = DtlsServer::bind(format!("{host}:5684"), keys)
-        .await
-        .unwrap();
+    let transport = DtlsServer::bind(format!("{host}:5684"), keys).await;
+    serve(transport.unwrap())
+}
+
+fn serve(transport: DtlsServer) -> (Server<DtlsPeer>, Receiver<Event<DtlsPeer>>) {
     let (server, driver) = Server::new(transport, Config::default());
     let events = server.events().unwrap();
     tokio::spawn(driver.run());
@@ -121,7 +128,10 @@ async fn leshans_client_registers_with_us(host: &str) {
         panic!("not registered");
     };
     let before = server.by_id(id).await.unwrap().unwrap().address;
-    assert_eq!(before.identity(), NAME.as_bytes());
+    assert_eq!(
+        before.identity(),
+        DtlsIdentity::PreSharedKey(NAME.as_bytes())
+    );
 
     // It ignores the command before that.
     leshan.wait_for_log("Registered with location").await;
@@ -136,4 +146,97 @@ async fn leshans_client_registers_with_us(host: &str) {
 
     leshan.stop().await;
     assert!(matches!(next(&mut events).await, Event::Deregistered(_)));
+}
+
+fn public_key(keys: &Keys) -> RawPublicKey {
+    RawPublicKey::new(keys.public()).unwrap()
+}
+
+fn pair(keys: &Keys) -> RawKeyPair {
+    RawKeyPair::new(public_key(keys), keys.private()).unwrap()
+}
+
+#[tokio::test]
+async fn our_client_talks_with_leshan_with_raw_public_keys() {
+    let network = Network::new();
+    let mut leshan = LeshanServer::start(&network).await;
+    let leshans = RawPublicKey::new(leshan.public_key().await).unwrap();
+    let public = DEVICE.public();
+    let credentials = ClientCredentials::RawPublicKey(&public);
+    leshan.set_credentials(NAME, &credentials).await;
+
+    let connector = |own, expected| {
+        DtlsConnector::with_raw_public_key("127.0.0.1:5684", pair(own), expected).unwrap()
+    };
+    // One that expects another server does not go on with this one.
+    let wrong = connector(&DEVICE, public_key(&OTHER));
+    let error = soon("the refusal", wrong.connect()).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error}");
+    // Leshan takes any key in the handshake, and then only registers the client whose key it is.
+    let (thief, mut events) = client_with(connector(&OTHER, leshans.clone()));
+    thief.register().await.unwrap();
+    let event = said(&mut events).await;
+    assert!(
+        matches!(
+            &event,
+            ClientEvent::Client(Said::RegisterFailed { failure: Failure::Refused { code, .. }, .. })
+                if *code == StatusCode::FORBIDDEN
+        ),
+        "{event:?}"
+    );
+
+    let (client, mut events) = client_with(connector(&DEVICE, leshans));
+    client.register().await.unwrap();
+    registered(&mut events).await;
+    leshan.event("REGISTRATION", NAME).await;
+    let path = format!("/api/clients/{NAME}/3/0/0");
+    let (status, read) = leshan.request("GET", &path, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(read["content"]["value"], "ACME");
+    client.deregister().await.unwrap();
+    leshan.event("DEREGISTRATION", NAME).await;
+}
+
+#[tokio::test]
+async fn leshans_clients_register_with_us_with_both_kinds_of_keys_on_one_port() {
+    let network = Network::new();
+    let credentials = DtlsCredentials::new()
+        .with_pre_shared_keys(|identity| {
+            let key = PreSharedKey::new(KEY).ok();
+            key.filter(|_| identity == b"shared")
+        })
+        .with_raw_public_keys(pair(&SERVER), |key| {
+            (key == OTHER.public()).then(|| "raw".into())
+        });
+    let config = DtlsConfig::default();
+    let transport = DtlsServer::bind_with_credentials("127.0.0.1:5684", credentials, config).await;
+    let (server, mut events) = serve(transport.unwrap());
+
+    let (own, secret) = (file(&OTHER.public()), file(&OTHER.private()));
+    let expected = file(&SERVER.public());
+    let raw = ["-cpubk", &own, "-cprik", &secret, "-spubk", &expected];
+    let mut clients = Vec::new();
+    for (name, args) in [
+        ("shared", &["-i", "shared", "-p", HEX_KEY][..]),
+        ("raw", &raw),
+    ] {
+        let leshan = LeshanClient::start(&network, "coaps://127.0.0.1:5684", name, args);
+        let Event::Registered { id, .. } = next(&mut events).await else {
+            panic!("{name} is not registered");
+        };
+        let device = server.by_id(id).await.unwrap().unwrap();
+        assert_eq!(device.endpoint, name);
+        clients.push((name, leshan));
+        // Each of them still has its session.
+        for (name, _) in &clients {
+            let manufacturer = Path::Resource(3, 0, 0);
+            let read = soon("the answer to a Read", server.read(*name, manufacturer)).await;
+            assert!(matches!(&read.unwrap()[..], [Node { path, .. }] if *path == manufacturer));
+        }
+    }
+    let raw = server.by_endpoint("raw").await.unwrap().unwrap();
+    assert_eq!(
+        raw.address.identity(),
+        DtlsIdentity::RawPublicKey(&OTHER.public())
+    );
 }

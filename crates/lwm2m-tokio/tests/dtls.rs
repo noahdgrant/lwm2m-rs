@@ -17,10 +17,15 @@ use lwm2m_core::{
 };
 use lwm2m_server::{Config, Event, Registration};
 use lwm2m_tokio::{
-    Alert, Client, ClientEvent, Connection, Connector, DtlsConfig, DtlsConnector, DtlsPeer,
-    DtlsServer, Notification, PreSharedKey, Server, ServerTransport,
+    Alert, Client, ClientEvent, Connection, Connector, DtlsConfig, DtlsConnector, DtlsCredentials,
+    DtlsIdentity, DtlsPeer, DtlsServer, Notification, PreSharedKey, RawKeyPair, RawPublicKey,
+    Server, ServerTransport,
 };
 use tokio::{net::UdpSocket, sync::broadcast::Receiver as Events, time::timeout};
+
+mod keys;
+
+use keys::{DEVICE, Keys, OTHER, SERVER};
 
 /// For what should happen at once, on a machine that is busy.
 const SOON: Duration = Duration::from_secs(20);
@@ -39,6 +44,31 @@ fn connector(server: SocketAddr, identity: &str) -> DtlsConnector {
     DtlsConnector::new(&server.to_string(), identity, key).unwrap()
 }
 
+fn public_key(keys: &Keys) -> RawPublicKey {
+    RawPublicKey::new(keys.public()).unwrap()
+}
+
+fn pair(keys: &Keys) -> RawKeyPair {
+    RawKeyPair::new(public_key(keys), keys.private()).unwrap()
+}
+
+/// A client that has the raw public keys `own`, and expects those of `expected`.
+fn raw_connector(server: SocketAddr, own: &Keys, expected: &Keys) -> DtlsConnector {
+    let expected = public_key(expected);
+    DtlsConnector::with_raw_public_key(&server.to_string(), pair(own), expected).unwrap()
+}
+
+/// A server that takes both kinds of keys, and knows one raw public key.
+async fn bind_for_both() -> DtlsServer {
+    let endpoints = |key: &[u8]| (key == DEVICE.public()).then(|| "raw".to_owned());
+    let credentials = DtlsCredentials::new()
+        .with_pre_shared_keys(key)
+        .with_raw_public_keys(pair(&SERVER), endpoints);
+    DtlsServer::bind_with_credentials("127.0.0.1:0", credentials, DtlsConfig::default())
+        .await
+        .unwrap()
+}
+
 async fn serve(transport: DtlsServer) -> (Server<DtlsPeer>, Events<Event<DtlsPeer>>, SocketAddr) {
     let address = transport.local_addr().unwrap();
     let (server, driver) = Server::new(transport, Config::default());
@@ -54,10 +84,17 @@ async fn start(
     identity: &str,
     parameters: Register,
 ) -> (Client<Objects>, Events<ClientEvent>) {
+    start_with(connector(server, identity), parameters).await
+}
+
+async fn start_with(
+    connector: DtlsConnector,
+    parameters: Register,
+) -> (Client<Objects>, Events<ClientEvent>) {
     let mut device = Device::default();
     device.manufacturer = Some("ACME".into());
     let objects = (ServerObject::new(1, 300), device);
-    let (client, driver) = Client::new(connector(server, identity), parameters, objects).unwrap();
+    let (client, driver) = Client::new(connector, parameters, objects).unwrap();
     let events = client.events().unwrap();
     tokio::spawn(driver.run());
     client.register().await.unwrap();
@@ -93,7 +130,10 @@ async fn a_client_registers_updates_and_deregisters() {
         let (client, mut events) = start(address, "device", Register::new("device", 300)).await;
         registered(&mut events).await;
         let registration = device(&server, "device").await;
-        assert_eq!(registration.address.identity(), b"device");
+        assert_eq!(
+            registration.address.identity(),
+            DtlsIdentity::PreSharedKey(b"device")
+        );
         client.update().await.unwrap();
         wait_for(&mut events, |event| *event == Said::Updated).await;
         client.deregister().await.unwrap();
@@ -126,6 +166,58 @@ async fn a_client_registers_only_under_the_name_of_its_identity() {
     let (_client, mut events) = start(address, "other", nameless).await;
     registered(&mut events).await;
     device(&server, "other").await;
+}
+
+#[tokio::test]
+async fn a_client_with_a_raw_public_key_registers_only_under_its_name() {
+    let (server, _events, address) = serve(bind_for_both().await).await;
+    let connector = || raw_connector(address, &DEVICE, &SERVER);
+    // The name of a client with a pre-shared key, on the same port.
+    let (_other, mut events) = start(address, "other", Register::new("other", 300)).await;
+    registered(&mut events).await;
+    let before = device(&server, "other").await;
+    let (_thief, mut events) = start_with(connector(), Register::new("other", 300)).await;
+    wait_for(&mut events, |event| {
+        matches!(
+            event,
+            Said::RegisterFailed { failure: Failure::Refused { code, .. }, .. }
+                if *code == StatusCode::BAD_REQUEST
+        )
+    })
+    .await;
+    assert_eq!(device(&server, "other").await, before);
+
+    let (client, mut events) = start_with(connector(), Register::new("raw", 300)).await;
+    registered(&mut events).await;
+    let registration = device(&server, "raw").await;
+    assert_eq!(
+        registration.address.identity(),
+        DtlsIdentity::RawPublicKey(&DEVICE.public())
+    );
+    client.update().await.unwrap();
+    wait_for(&mut events, |event| *event == Said::Updated).await;
+    client.deregister().await.unwrap();
+    let names: Vec<_> = (server.registrations().await.unwrap().into_iter())
+        .map(|registration| registration.endpoint)
+        .collect();
+    assert_eq!(names, ["other"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_raw_public_key_that_is_not_the_one_expected_is_refused_on_each_side() {
+    let (server, _events, address) = serve(bind_for_both().await).await;
+    let attempt = async |own, expected| {
+        let connector = raw_connector(address, own, expected);
+        connector.connect().await.unwrap_err()
+    };
+    // The server does not know the client, and says so. Anyone could have, so the client waits.
+    let error = attempt(&OTHER, &SERVER).await;
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(Alert::of(&error), Some(Alert(46)));
+    // The client does not know the server.
+    let error = attempt(&DEVICE, &OTHER).await;
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(server.registrations().await.unwrap().is_empty());
 }
 
 #[tokio::test]

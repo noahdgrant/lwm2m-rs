@@ -8,6 +8,7 @@
 
 mod bootstrap;
 mod client;
+mod files;
 mod network;
 mod process;
 mod server;
@@ -16,8 +17,9 @@ use std::{future::Future, time::Duration};
 
 pub use bootstrap::LeshanBootstrapServer;
 pub use client::LeshanClient;
+pub use files::file;
 pub use network::Network;
-pub use server::LeshanServer;
+pub use server::{ClientCredentials, LeshanServer};
 
 /// How long something may take before the test fails. It is long, as a busy machine can be slow.
 pub const PATIENCE: Duration = Duration::from_secs(60);

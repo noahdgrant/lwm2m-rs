@@ -9,28 +9,31 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dimpl::Error;
+use dimpl::PeerVerifier;
 
 use super::{
-    DtlsConfig, DtlsPeer, MAX_IDENTITY, PreSharedKey,
+    DtlsConfig, DtlsCredentials, DtlsPeer,
     cookie::{Cookies, with_secret},
+    credentials::{Claim, Clients, Identity},
     record::{ClientHello, records},
-    session::{Keys, MAX_DATAGRAM, Output, Session, configure},
+    session::{MAX_DATAGRAM, Output, Session, Setup, configure},
 };
 use crate::UdpPeer;
 
-/// The largest datagram that is taken for a handshake. All that a client sends in one with a
-/// pre-shared key fits in it.
+/// The largest datagram that is taken for a handshake. All that a client sends in one fits in it.
 const MAX_HANDSHAKE_DATAGRAM: usize = 2048;
 
-/// How many records a datagram may have during a handshake. The library takes 5 kB for each, however
-/// small it is. A client never has more to send at once than a ClientKeyExchange, a ChangeCipherSpec
-/// and a Finished.
+/// How many records a datagram may have during a handshake. Each takes the library memory and time,
+/// however small it is. A client with a pre-shared key never has more to send at once than a
+/// ClientKeyExchange, a ChangeCipherSpec and a Finished.
 const MAX_HANDSHAKE_RECORDS: usize = 3;
 
-/// How many bytes a client may send in all for one handshake. The library keeps the buffers it
-/// copies records to, and each stays as large as it ever was. With the longest identity a client
-/// needs 1.5 kB, and it repeats that 5 times at most.
+/// The same for a server that takes raw public keys. Such a client also has a Certificate and a
+/// CertificateVerify.
+const MAX_HANDSHAKE_RECORDS_WITH_KEYS: usize = 5;
+
+/// How many bytes a client may send in all for one handshake. With the longest identity a client
+/// needs 1.5 kB, and less with a raw public key, and it repeats that 5 times at most.
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 
 /// How many HelloVerifyRequests a client may have been sent before the ClientHello that has a
@@ -41,8 +44,9 @@ const MAX_VERIFY_REQUESTS: u16 = 4;
 /// will be found by those as well, and move: only this type would change.
 pub struct Sessions {
     limits: DtlsConfig,
-    config: Arc<dimpl::Config>,
-    keys: Arc<Keys>,
+    setup: Setup,
+    clients: Arc<Clients>,
+    max_records: usize,
     cookies: Cookies,
     /// There is at most one for an address, beside the session it may have. That one goes on until
     /// the handshake is done, as anyone can start one (RFC 6347, section 4.2.8).
@@ -51,7 +55,7 @@ pub struct Sessions {
     by_network: BTreeMap<Ipv6Addr, BTreeSet<(u64, UdpPeer)>>,
     sessions: BTreeMap<u64, Established>,
     by_address: BTreeMap<UdpPeer, u64>,
-    by_identity: BTreeMap<Arc<[u8]>, u64>,
+    by_identity: BTreeMap<Identity, u64>,
     timers: BTreeSet<(Instant, Timer)>,
     /// How many handshakes there were. Each has its number, and so has the session it becomes.
     count: u64,
@@ -63,8 +67,8 @@ struct Handshake {
     number: u64,
     /// The client's, which tells one handshake from the next.
     random: [u8; 32],
-    /// Whose key the client says it has.
-    identity: Option<Arc<[u8]>>,
+    /// Who the client says it is.
+    claim: Option<Claim>,
     session: Session,
     /// How much the client has sent.
     bytes: usize,
@@ -90,25 +94,29 @@ enum Timer {
 }
 
 impl Sessions {
-    pub fn new(
-        limits: DtlsConfig,
-        keys: impl Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync + 'static,
-        now: Instant,
-    ) -> Self {
-        let keys = Arc::new(Keys::new(move |identity: &[u8]| {
-            (1..=MAX_IDENTITY)
-                .contains(&identity.len())
-                .then(|| keys(identity))
-                .flatten()
-        }));
-        let config = configure()
-            .with_psk_server(None, keys.clone())
-            .build()
-            .expect("the configuration does not depend on the parameters");
+    pub fn new(limits: DtlsConfig, credentials: DtlsCredentials, now: Instant) -> Self {
+        let DtlsCredentials {
+            pre_shared_keys,
+            raw_public_keys,
+        } = credentials;
+        let (own, endpoints) = raw_public_keys.unzip();
+        // The library needs one of the two. Without any, no key is found.
+        let has_pre_shared_keys = pre_shared_keys.is_some() || own.is_none();
+        let clients = Arc::new(Clients::new(pre_shared_keys, endpoints));
+        let mut config = configure();
+        if has_pre_shared_keys {
+            config = config.with_psk_server(None, clients.clone());
+        }
+        let max_records = match own {
+            Some(_) => MAX_HANDSHAKE_RECORDS_WITH_KEYS,
+            None => MAX_HANDSHAKE_RECORDS,
+        };
+        let raw = own.map(|own| (own, clients.clone() as Arc<dyn PeerVerifier>));
         Self {
             limits,
-            config: Arc::new(config),
-            keys,
+            setup: Setup::new(config, raw),
+            clients,
+            max_records,
             cookies: Cookies::new(now),
             handshakes: BTreeMap::new(),
             by_network: BTreeMap::new(),
@@ -175,8 +183,8 @@ impl Sessions {
                 Timer::Session(number) => self.end(number, true),
                 Timer::Handshake(address) => {
                     if let Some(handshake) = self.handshakes.get_mut(&address) {
-                        let result = handshake.session.handle_timeout(now);
-                        self.after_handshake(address, result, now);
+                        let output = handshake.session.handle_timeout(now);
+                        self.after_handshake(address, output, now);
                     }
                 }
             }
@@ -238,18 +246,17 @@ impl Sessions {
         if !(1..=MAX_VERIFY_REQUESTS).contains(&hello.message) {
             return;
         }
-        let Ok(mut session) = Session::server(self.config.clone(), now) else {
+        let Ok(mut session) = Session::server(&self.setup, now) else {
             return;
         };
         let answered = with_secret(secret, || {
-            (0..hello.message).try_for_each(|message| {
+            (0..hello.message).all(|message| {
                 // Its HelloVerifyRequest is the one the client has had already.
-                session
-                    .receive(&hello.without_cookie(message), now)
-                    .map(drop)
+                let output = session.receive(&hello.without_cookie(message), now);
+                output.failed.is_none()
             })
         });
-        if answered.is_err() {
+        if !answered {
             return;
         }
 
@@ -270,7 +277,7 @@ impl Sessions {
         let handshake = Handshake {
             number: self.count,
             random: hello.random,
-            identity: None,
+            claim: None,
             session,
             bytes: 0,
             timer,
@@ -280,9 +287,7 @@ impl Sessions {
     }
 
     fn handshake(&mut self, from: UdpPeer, datagram: &[u8], now: Instant) {
-        if datagram.len() > MAX_HANDSHAKE_DATAGRAM
-            || records(datagram).count() > MAX_HANDSHAKE_RECORDS
-        {
+        if datagram.len() > MAX_HANDSHAKE_DATAGRAM || records(datagram).count() > self.max_records {
             return;
         }
         if let Some(handshake) = self.handshakes.get_mut(&from) {
@@ -290,19 +295,25 @@ impl Sessions {
             if handshake.bytes > MAX_HANDSHAKE_BYTES {
                 return;
             }
-            let result = handshake.session.receive(datagram, now);
-            if let Some(identity) = self.keys.take_found() {
-                handshake.identity = Some(identity);
-            }
-            self.after_handshake(from, result, now);
+            let output = handshake.session.receive(datagram, now);
+            self.after_handshake(from, output, now);
         }
     }
 
-    fn after_handshake(&mut self, from: UdpPeer, result: Result<Output, Error>, now: Instant) {
-        let Ok(output) = result else {
+    fn after_handshake(&mut self, from: UdpPeer, output: Output, now: Instant) {
+        // Whoever was found is of this handshake, and must not be left there for the next.
+        if let Some(claim) = self.clients.take_found()
+            && let Some(handshake) = self.handshakes.get_mut(&from)
+        {
+            handshake.claim = Some(claim);
+        }
+        if output.failed.is_some() {
             self.drop_handshake(&from);
+            // Which tells a client that is refused.
+            self.send
+                .extend(output.send.into_iter().map(|sent| (from, sent)));
             return;
-        };
+        }
         if output.connected {
             return self.establish(from, output, now);
         }
@@ -350,7 +361,7 @@ impl Sessions {
         let Some(mut handshake) = self.drop_handshake(&from) else {
             return;
         };
-        let Some(identity) = handshake.identity.take() else {
+        let Some(Claim { identity, endpoint }) = handshake.claim.take() else {
             return;
         };
         // This one takes the place of the client's last session, and of the address's. They are
@@ -378,6 +389,7 @@ impl Sessions {
             session: number,
             address: from,
             identity: identity.clone(),
+            endpoint,
         };
         // Not at all when that is too far away for the clock.
         let ends_at = now.checked_add(self.limits.idle_timeout);
@@ -420,9 +432,10 @@ impl Sessions {
             return;
         }
         // Nothing that is not encrypted with the session's key is an error.
-        let Ok(output) = established.session.receive(datagram, now) else {
+        let output = established.session.receive(datagram, now);
+        if output.failed.is_some() {
             return self.end(number, false);
-        };
+        }
         self.send
             .extend(output.send.into_iter().map(|sent| (from, sent)));
         self.take(number, output.received, now);

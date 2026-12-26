@@ -8,6 +8,8 @@ mod dtls;
 mod embassy;
 mod firmware;
 mod json_1_0;
+#[path = "../../../../crates/lwm2m-tokio/tests/keys/mod.rs"]
+mod keys;
 mod notifications;
 mod observation;
 mod ours;

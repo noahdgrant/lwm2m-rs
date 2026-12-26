@@ -13,8 +13,9 @@ use tokio::{net::UdpSocket, time::timeout};
 
 const SESSIONS: usize = 50;
 
-/// What `DtlsConfig` says of one session.
-const MOST: usize = 100_000;
+/// It was 2 kB more for each session when this was written. `DtlsConfig` says 30 with the session
+/// itself.
+const MOST: usize = 20_000;
 
 const CHANGE_CIPHER_SPEC: u8 = 20;
 const APPLICATION_DATA: u8 = 23;
@@ -79,7 +80,7 @@ async fn forged_datagrams_make_sessions_take_little_memory() {
             server.send(&from, &buffer[..length]).await.unwrap();
         }
     });
-    let probe = Probe::new(address).await;
+    let probe = Probe::new(address, |silent| connector(silent, "device")).await;
 
     let mut sessions = Vec::new();
     for n in 0..SESSIONS {
@@ -99,5 +100,6 @@ async fn forged_datagrams_make_sessions_take_little_memory() {
         echo(connection).await;
     }
     let grown = memory().saturating_sub(before);
+    println!("{} bytes for each of {SESSIONS} sessions", grown / SESSIONS);
     assert!(grown < SESSIONS * MOST, "{grown} bytes");
 }

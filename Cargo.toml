@@ -25,9 +25,9 @@ lwm2m-tokio = { version = "=0.1.0", path = "crates/lwm2m-tokio", default-feature
 # x-release-please-end
 # Without their default features these build with no_std.
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
-# Our fork, which builds with no_std and has a client with only pre-shared keys. crates.io takes no
-# crate that depends on it, so this cannot be on main.
-dimpl = { git = "https://github.com/noahdgrant/dimpl", rev = "ecaeb0ecc497834dcabda39073a1708a24c156d5", default-features = false }
+# Our fork, which has raw public keys, builds with no_std, and has a client with only pre-shared
+# keys. crates.io takes no crate that depends on it, so this cannot be on main.
+dimpl = { git = "https://github.com/noahdgrant/dimpl", rev = "2ff5ba947acab666d0a0101a8cf3e8815d9e482e", default-features = false }
 coap-lite = { version = "0.13.3", default-features = false }
 serde_core = { version = "1.0.228", default-features = false, features = ["alloc"] }
 serde_json = { version = "1.0.145", default-features = false, features = ["alloc", "float_roundtrip"] }

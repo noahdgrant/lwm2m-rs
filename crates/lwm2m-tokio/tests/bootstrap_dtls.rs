@@ -10,7 +10,7 @@ use lwm2m_client::{
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{
-    bootstrap::BootstrapRequest, path::Path, registration::Register, status::StatusCode,
+    bootstrap::BootstrapRequest, data::Node, path::Path, registration::Register, status::StatusCode,
 };
 use lwm2m_server::{
     Config as ServerConfig, Event as ServerEvent, Refusal,
@@ -18,11 +18,15 @@ use lwm2m_server::{
 };
 use lwm2m_tokio::{
     AccountConnection, AccountConnector, Alert, Bootstrap, BootstrapError, BootstrapServer,
-    BootstrapStartError, Bootstrapped, Client, Connection, Connector, DtlsPeer, DtlsServer,
-    Endpoint, EndpointEvent, EndpointIsIdentity, PreSharedKey, Server, default_bootstrap_config,
-    default_client_config,
+    BootstrapStartError, Bootstrapped, Client, Connection, Connector, DtlsConfig, DtlsCredentials,
+    DtlsIdentity, DtlsPeer, DtlsServer, Endpoint, EndpointEvent, EndpointIsIdentity, PreSharedKey,
+    RawKeyPair, RawPublicKey, Server, default_bootstrap_config, default_client_config,
 };
 use tokio::{net::UdpSocket, sync::broadcast::Receiver, time::timeout};
+
+mod keys;
+
+use keys::{DEVICE, Keys, SERVER};
 
 /// For what should happen at once, on a machine that is busy.
 const SOON: Duration = Duration::from_secs(20);
@@ -124,7 +128,7 @@ async fn a_device_registers_with_the_key_it_is_given() {
     let Event::Started { address, .. } = events.recv().await.unwrap() else {
         panic!("it did not start");
     };
-    assert_eq!(address.identity(), b"device");
+    assert_eq!(address.identity(), DtlsIdentity::PreSharedKey(b"device"));
     let Event::Finished {
         address: from,
         endpoint,
@@ -148,6 +152,108 @@ async fn a_device_registers_with_the_key_it_is_given() {
     let event = timeout(SOON, registered.recv()).await.unwrap().unwrap();
     assert!(matches!(event, ServerEvent::Registered { .. }), "{event:?}");
     assert!(server.by_endpoint("device").await.unwrap().is_some());
+}
+
+/// What a device has of its own keys, and of its server's.
+fn raw_credentials(own: &Keys, server: &Keys) -> Credentials {
+    Credentials::RawPublicKey {
+        public_key: own.public(),
+        private_key: own.private(),
+        server_public_key: server.public(),
+    }
+}
+
+/// A server with keys of its own that knows the raw public key of one device. It also takes
+/// pre-shared keys.
+async fn bind_raw(own: &Keys, device: &'static Keys) -> (DtlsServer, SocketAddr) {
+    let own = RawKeyPair::new(RawPublicKey::new(own.public()).unwrap(), own.private()).unwrap();
+    let endpoints = |key: &[u8]| (key == device.public()).then(|| "device".to_owned());
+    let credentials = DtlsCredentials::new()
+        .with_pre_shared_keys(|identity| {
+            PreSharedKey::new(key(BOOTSTRAP, str::from_utf8(identity).ok()?)).ok()
+        })
+        .with_raw_public_keys(own, endpoints);
+    let transport =
+        DtlsServer::bind_with_credentials("127.0.0.1:0", credentials, DtlsConfig::default())
+            .await
+            .unwrap();
+    let address = transport.local_addr().unwrap();
+    (transport, address)
+}
+
+/// The account of the bootstrap server itself, in place of the one that the device has.
+fn bootstrap_account(server: SocketAddr, credentials: &Credentials) -> [Node; 6] {
+    let node = |resource, value| Node::new(Path::Resource(0, 0, resource), value);
+    let (mode, [public_key, server_public_key, secret_key]) = credentials.to_resources();
+    [
+        node(0, format!("coaps://{server}").into()),
+        node(1, true.into()),
+        node(2, mode.into()),
+        node(3, public_key.into()),
+        node(4, server_public_key.into()),
+        node(5, secret_key.into()),
+    ]
+}
+
+#[tokio::test]
+async fn a_device_can_change_from_a_pre_shared_key_to_a_raw_public_key() {
+    // Both servers have the same keys, and know the device by the raw public key it is given.
+    let (transport, address) = bind_raw(&SERVER, &DEVICE).await;
+    let (server, driver) = Server::new(transport, ServerConfig::default());
+    let mut registered = server.events().unwrap();
+    tokio::spawn(driver.run());
+    let (transport, bootstrap_address) = bind_raw(&SERVER, &DEVICE).await;
+    let given = raw_credentials(&DEVICE, &SERVER);
+    let keys = given.clone();
+    let provider = move |_: &DtlsPeer, _: &BootstrapRequest| {
+        let account = Account::new(7, format!("coaps://{address}"), keys.clone());
+        let bootstrap = bootstrap_account(bootstrap_address, &keys);
+        Ok(Configuration::new()
+            .delete(Path::Root)
+            .write(Path::Instance(0, 0), bootstrap)
+            .server(&account))
+    };
+    let bootstrap_server = BootstrapServer::new(transport, Config::default(), provider);
+    let mut events = bootstrap_server.events();
+    tokio::spawn(bootstrap_server.run());
+
+    let mut objects = objects(bootstrap_address, credentials(BOOTSTRAP, "device"));
+    let public_key = DEVICE.public();
+    let mut account = None;
+    // The second time it has only what it was given the first time.
+    for identity in [
+        DtlsIdentity::PreSharedKey(b"device"),
+        DtlsIdentity::RawPublicKey(&public_key),
+    ] {
+        let done = bootstrap(&mut objects, BootstrapRequest::new("device"));
+        let done = done.await.unwrap();
+        tokio::spawn(done.answer.send());
+        let Event::Started { address, .. } = events.recv().await.unwrap() else {
+            panic!("it did not start");
+        };
+        assert_eq!(address.identity(), identity);
+        assert!(matches!(events.recv().await, Ok(Event::Finished { .. })));
+        assert_eq!(objects.0.accounts[&0].credentials, given);
+        account = Some(done.servers[0].clone());
+    }
+
+    let account = account.unwrap();
+    let security = &objects.0.accounts[&account.security_instance];
+    assert_eq!(security.credentials, given);
+    let connector = AccountConnector::new(security).unwrap();
+    let mut config = default_client_config();
+    config.server_instance = account.server_instance;
+    let parameters = Register::new("device", 86_400);
+    let (client, driver) = Client::with_config(connector, parameters, objects, config).unwrap();
+    tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    let event = timeout(SOON, registered.recv()).await.unwrap().unwrap();
+    assert!(matches!(event, ServerEvent::Registered { .. }), "{event:?}");
+    let registration = server.by_endpoint("device").await.unwrap().unwrap();
+    assert_eq!(
+        registration.address.identity(),
+        DtlsIdentity::RawPublicKey(&public_key)
+    );
 }
 
 #[tokio::test]
@@ -174,7 +280,7 @@ async fn a_device_gets_only_the_configuration_of_its_identity() {
 #[tokio::test]
 async fn the_application_can_say_which_endpoint_an_identity_is() {
     let names = |from: &DtlsPeer, _: &BootstrapRequest| match from.identity() {
-        b"serial-1" => Ok("other".to_owned()),
+        DtlsIdentity::PreSharedKey(b"serial-1") => Ok("other".to_owned()),
         _ => Err(Refusal::Forbidden),
     };
     let (address, _events) = serve(anywhere(), names).await;

@@ -4,7 +4,7 @@ use lwm2m_client::objects::{Credentials, SecurityAccount};
 
 use crate::{Connection, Connector, UdpConnection, UdpConnector};
 #[cfg(feature = "dtls")]
-use crate::{DtlsConnection, DtlsConnector, PreSharedKey};
+use crate::{DtlsConnection, DtlsConnector, DtlsError, PreSharedKey, RawKeyPair, RawPublicKey};
 
 /// The port of a `coap` URI that has none (RFC 7252, section 6.1).
 const COAP_PORT: u16 = 5683;
@@ -13,13 +13,22 @@ const COAP_PORT: u16 = 5683;
 #[cfg(feature = "dtls")]
 const COAPS_PORT: u16 = 5684;
 
+/// The resources of the Security object that have the keys (LwM2M Core 1.1, appendix E.1).
+#[cfg(feature = "dtls")]
+const PUBLIC_KEY_OR_IDENTITY: u16 = 3;
+#[cfg(feature = "dtls")]
+const SERVER_PUBLIC_KEY: u16 = 4;
+#[cfg(feature = "dtls")]
+const SECRET_KEY: u16 = 5;
+
 /// Connects a client to a server that the device has an account of: an instance of the
 /// [`Security`](lwm2m_client::objects::Security) object, which says where the server is and with
 /// what credentials.
 ///
 /// It takes `coap` URIs with [`Credentials::None`], and with the feature `dtls` also `coaps` URIs
-/// with [`Credentials::PreSharedKey`]. A URI without security never goes with a key, nor the other
-/// way round.
+/// with [`Credentials::PreSharedKey`] and [`Credentials::RawPublicKey`]. A URI without security
+/// never goes with a key, nor the other way round. An account has one kind of keys, and only that
+/// one is used.
 #[derive(Debug)]
 pub struct AccountConnector(Kind);
 
@@ -32,10 +41,20 @@ enum Kind {
 
 impl AccountConnector {
     /// The connector for an account. It is an error when the URI, or the credentials for it, are
-    /// not among those it takes.
+    /// not among those it takes, and when a key is malformed or is not that of the other. The error
+    /// names the resource then.
     pub fn new(account: &SecurityAccount) -> Result<Self, UnsupportedAccount> {
         let unsupported = || UnsupportedAccount {
             uri: account.uri.clone(),
+            resource: None,
+        };
+        #[cfg(feature = "dtls")]
+        let wrong = |resource| {
+            move |error| UnsupportedAccount {
+                uri: account.uri.clone(),
+                // A connector is given the server too, which may be what is wrong.
+                resource: (!matches!(error, DtlsError::Server(_))).then_some(resource),
+            }
         };
         let (scheme, rest) = account.uri.split_once("://").ok_or_else(unsupported)?;
         // An empty path is the same as none.
@@ -51,8 +70,24 @@ impl AccountConnector {
             #[cfg(feature = "dtls")]
             Credentials::PreSharedKey { identity, key } if scheme.eq_ignore_ascii_case("coaps") => {
                 let server = with_port(authority, COAPS_PORT);
-                let key = PreSharedKey::new(key.clone()).map_err(|_| unsupported())?;
+                let key = PreSharedKey::new(key.clone()).map_err(wrong(SECRET_KEY))?;
                 let connector = DtlsConnector::new(&server, identity.clone(), key);
+                Kind::Dtls(connector.map_err(wrong(PUBLIC_KEY_OR_IDENTITY))?)
+            }
+            #[cfg(feature = "dtls")]
+            Credentials::RawPublicKey {
+                public_key,
+                private_key,
+                server_public_key,
+            } if scheme.eq_ignore_ascii_case("coaps") => {
+                let server = with_port(authority, COAPS_PORT);
+                let public_key =
+                    RawPublicKey::new(&public_key[..]).map_err(wrong(PUBLIC_KEY_OR_IDENTITY))?;
+                let own =
+                    RawKeyPair::new(public_key, &private_key[..]).map_err(wrong(SECRET_KEY))?;
+                let server_public_key =
+                    RawPublicKey::new(&server_public_key[..]).map_err(wrong(SERVER_PUBLIC_KEY))?;
+                let connector = DtlsConnector::with_raw_public_key(&server, own, server_public_key);
                 Kind::Dtls(connector.map_err(|_| unsupported())?)
             }
             _ => return Err(unsupported()),
@@ -123,13 +158,17 @@ impl Connection for AccountConnection {
     }
 }
 
-/// The server of an account cannot be reached here: its URI is malformed or of another scheme, or
-/// the credentials are not for it.
+/// The server of an account cannot be reached here: its URI is malformed or of another scheme, the
+/// credentials are not for it, or a key among them is of no use.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct UnsupportedAccount {
     /// The URI of the account.
     pub uri: String,
+    /// The resource of the Security object (0) whose value is of no use, when it is one of the
+    /// keys: 3 for the Public Key or Identity, 4 for the Server Public Key and 5 for the Secret
+    /// Key. It is 5 too when that is not the private key of the public key in 3.
+    pub resource: Option<u16>,
 }
 
 impl fmt::Display for UnsupportedAccount {
@@ -138,7 +177,14 @@ impl fmt::Display for UnsupportedAccount {
             f,
             "the server {:?} cannot be reached with these credentials",
             self.uri
-        )
+        )?;
+        match self.resource {
+            Some(5) => f.write_str(
+                ": the Secret Key (/0/x/5) is malformed, or not that of the Public Key (/0/x/3)",
+            ),
+            Some(resource) => write!(f, ": the key in /0/x/{resource} is malformed"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -147,6 +193,8 @@ impl std::error::Error for UnsupportedAccount {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "dtls")]
+    use crate::keys::{DEVICE, OTHER, SERVER};
 
     fn is_supported(uri: &str, credentials: Credentials) -> bool {
         AccountConnector::new(&SecurityAccount::server(1, uri, credentials)).is_ok()
@@ -159,11 +207,12 @@ mod tests {
         }
     }
 
-    fn raw_public_key() -> Credentials {
+    #[cfg(feature = "dtls")]
+    fn raw_public_key(public_key: &[u8], private_key: &[u8], server: &[u8]) -> Credentials {
         Credentials::RawPublicKey {
-            public_key: vec![1; 91],
-            private_key: vec![2; 121],
-            server_public_key: vec![3; 91],
+            public_key: public_key.to_vec(),
+            private_key: private_key.to_vec(),
+            server_public_key: server.to_vec(),
         }
     }
 
@@ -246,16 +295,73 @@ mod tests {
             ("coaps://localhost", pre_shared_key(b"", 16)),
             ("coaps://localhost", pre_shared_key(b"dev", 0)),
             ("coaps://localhost", pre_shared_key(b"dev", 1000)),
-            // These are in the Security object, and DTLS does not have them.
-            ("coaps://localhost", raw_public_key()),
+            // This is in the Security object, and DTLS does not have it.
             ("coaps://localhost", certificate()),
-            ("coap://localhost", raw_public_key()),
             ("coap://localhost", certificate()),
         ] {
             assert!(
                 !is_supported(uri, credentials.clone()),
                 "{uri} {credentials:?}"
             );
+        }
+    }
+
+    #[cfg(feature = "dtls")]
+    #[test]
+    fn an_account_with_raw_public_keys_is_supported_when_its_uri_is_secure() {
+        let (public, private) = (DEVICE.public(), DEVICE.private());
+        let right = raw_public_key(&public, &private, &SERVER.public());
+        assert!(is_supported("coaps://localhost", right.clone()));
+        assert!(is_supported("coaps://[::1]:1234/", right.clone()));
+        assert!(!is_supported("coap://localhost", right.clone()));
+        assert!(!is_supported("coaps://localhost/rd", right));
+    }
+
+    #[cfg(feature = "dtls")]
+    #[test]
+    fn an_account_with_a_key_of_no_use_names_its_resource() {
+        let resource = |uri, credentials: &Credentials| {
+            let account = SecurityAccount::server(1, uri, credentials.clone());
+            let error = AccountConnector::new(&account).unwrap_err();
+            let named = error.resource.map(|resource| format!("/0/x/{resource}"));
+            assert!(named.is_none_or(|named| error.to_string().contains(&named)));
+            // No byte of a key is in the error: these would be there as numbers or in hex.
+            assert!(!format!("{error:?} {error}").contains("48, 119"));
+            assert!(!format!("{error:?} {error}").contains("3077"));
+            error.resource
+        };
+        let (public, private) = (DEVICE.public(), DEVICE.private());
+        let (server, ed25519) = (SERVER.public(), crate::keys::ed25519());
+        for (expected, public, private, server) in [
+            (3, &b""[..], &private[..], &server[..]),
+            (3, &ed25519, &private, &server),
+            (3, &public[..90], &private, &server),
+            (5, &public, b"", &server),
+            (5, &public, &private[..100], &server),
+            // The two keys the wrong way round.
+            (3, &private, &public, &server),
+            // The private key of another.
+            (5, &public, &OTHER.private(), &server),
+            (4, &public, &private, b""),
+            (4, &public, &private, &ed25519),
+        ] {
+            let credentials = raw_public_key(public, private, server);
+            assert_eq!(resource("coaps://localhost", &credentials), Some(expected));
+        }
+        for (expected, identity, length) in [(3, &b""[..], 16), (5, b"dev", 0), (5, b"dev", 1000)] {
+            let credentials = pre_shared_key(identity, length);
+            assert_eq!(resource("coaps://localhost", &credentials), Some(expected));
+        }
+        // Nothing is wrong with the keys of these.
+        for (uri, credentials) in [
+            ("coaps://localhost:0", pre_shared_key(b"dev", 16)),
+            (
+                "coaps://localhost:0",
+                raw_public_key(&public, &private, &server),
+            ),
+            ("coap://localhost", raw_public_key(b"", b"", b"")),
+        ] {
+            assert_eq!(resource(uri, &credentials), None);
         }
     }
 }

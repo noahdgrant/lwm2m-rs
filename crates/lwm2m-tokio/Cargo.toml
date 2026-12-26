@@ -1,6 +1,6 @@
 [package]
 name = "lwm2m-tokio"
-description = "LwM2M client and server on Tokio: sockets, timers and DTLS with pre-shared keys"
+description = "LwM2M client and server on Tokio: sockets, timers and DTLS with pre-shared and raw public keys"
 keywords = ["lwm2m", "coap", "dtls", "iot", "tokio"]
 categories = ["asynchronous", "network-programming"]
 version.workspace = true
@@ -16,17 +16,18 @@ all-features = true
 
 [features]
 default = ["dtls"]
-# coaps: DTLS 1.2 with pre-shared keys.
-dtls = ["dep:dimpl"]
+# coaps: DTLS 1.2 with pre-shared keys and raw public keys.
+dtls = ["dep:dimpl", "dep:zeroize"]
 
 [dependencies]
-# Its default features build C.
-dimpl = { version = "0.10.0", default-features = false, features = ["rust-crypto"], optional = true }
+# Its default features build C. With `std` its curves are faster.
+dimpl = { workspace = true, features = ["rust-crypto", "std"], optional = true }
 getrandom = "0.4"
 lwm2m-client.workspace = true
 lwm2m-core.workspace = true
 lwm2m-server.workspace = true
 tokio = { version = "1.44", features = ["macros", "net", "rt", "sync", "time"] }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"], optional = true }
 
 # For the address a datagram was sent to, which neither std nor Tokio gives.
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]

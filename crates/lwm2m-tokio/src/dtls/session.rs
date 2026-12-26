@@ -2,14 +2,16 @@
 
 use std::{
     io,
-    panic::AssertUnwindSafe,
-    sync::{Arc, Mutex, PoisonError},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use dimpl::{Config, ConfigBuilder, Dtls, Error, PskResolver, SecurityError};
+use dimpl::{
+    CertificateError, Config, ConfigBuilder, Credentials, Dtls, Error, PeerRejected, PeerVerifier,
+    PskResolver, SecurityError,
+};
 
-use super::{PreSharedKey, cookie};
+use super::{PreSharedKey, RawKeyPair, RawPublicKey, cookie};
 use crate::Alert;
 
 /// The most a record can carry (RFC 6347, section 4.1.1).
@@ -24,8 +26,12 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const RETRANSMISSIONS: usize = 5;
 
 /// How many datagrams of a handshake are kept until those before them arrive. A message in more
-/// fragments than this never gets through, and each one kept can cost 15 kB.
+/// fragments than this never gets through.
 const MAX_QUEUED: usize = 5;
+
+/// The most memory for them, and for the buffers that wait to be used again. All that a client or a
+/// server sends at once fits in it many times, as nobody sends a certificate.
+const MAX_QUEUED_BYTES: usize = 8 * 1024;
 
 /// The part of the configuration that a client and a server share.
 ///
@@ -37,42 +43,79 @@ pub fn configure() -> ConfigBuilder {
         .handshake_timeout(HANDSHAKE_TIMEOUT)
         .flight_retries(RETRANSMISSIONS)
         .max_queue_rx(MAX_QUEUED)
+        .max_queue_rx_bytes(MAX_QUEUED_BYTES)
         // It is on by default, and of no use here.
         .srtp_profiles(&[])
 }
 
-type Lookup = dyn Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync;
-
-/// Finds keys for `dimpl`, and notes whose was found last.
-pub struct Keys {
-    lookup: AssertUnwindSafe<Box<Lookup>>,
-    found: Mutex<Option<Arc<[u8]>>>,
+/// What sessions are made with.
+#[derive(Clone)]
+pub struct Setup {
+    config: Arc<Config>,
+    /// The key pair to show, and who decides on that of the peer. Without it there are only
+    /// pre-shared keys.
+    raw: Option<(RawKeyPair, Arc<dyn PeerVerifier>)>,
 }
 
-impl Keys {
-    pub fn new(lookup: impl Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync + 'static) -> Self {
+impl Setup {
+    /// `config` has the pre-shared keys, if there are any.
+    pub fn new(config: ConfigBuilder, raw: Option<(RawKeyPair, Arc<dyn PeerVerifier>)>) -> Self {
+        let config = config
+            // It is so by default. A server must not take a client that shows no key.
+            .require_client_certificate(true)
+            .build()
+            .expect("the configuration does not depend on the parameters");
         Self {
-            lookup: AssertUnwindSafe(Box::new(lookup)),
-            found: Mutex::new(None),
+            config: Arc::new(config),
+            raw,
         }
     }
 
-    /// The identity whose key was found since the last call.
-    pub fn take_found(&self) -> Option<Arc<[u8]>> {
-        self.found
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+    /// Of a client with a pre-shared key, and no other way.
+    pub fn pre_shared_key(identity: Vec<u8>, key: PreSharedKey) -> Self {
+        Self::new(
+            configure().with_psk_client(identity, Arc::new(Only(key))),
+            None,
+        )
+    }
+
+    /// Of a client with a raw public key, and no other way: with a pre-shared key beside it, a
+    /// server could pick that and never show its own public key.
+    pub fn raw_public_key(own: RawKeyPair, server: RawPublicKey) -> Self {
+        Self::new(configure(), Some((own, Arc::new(Pinned(server)))))
+    }
+
+    fn make(&self, now: Instant) -> Result<Dtls, Error> {
+        let config = self.config.clone();
+        let Some((own, verifier)) = &self.raw else {
+            return Ok(Dtls::new_12_psk(config, now));
+        };
+        let public_key = own.public_key().as_der().to_vec();
+        let credentials = Credentials::new(verifier.clone())
+            .with_raw_public_key(public_key, own.private_key().to_vec());
+        Dtls::new_12_with_credentials(config, credentials, now)
     }
 }
 
-impl PskResolver for Keys {
-    /// For an identity with no key `dimpl` goes on with a random one. The handshake then fails as
-    /// it does with a wrong key, so that nobody can find out which identities there are.
-    fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>> {
-        let key = (self.lookup.0)(identity)?;
-        *self.found.lock().unwrap_or_else(PoisonError::into_inner) = Some(identity.into());
-        Some(key.0)
+/// The key of a client that has one.
+pub struct Only(pub PreSharedKey);
+
+impl PskResolver for Only {
+    fn resolve(&self, _: &[u8]) -> Option<Vec<u8>> {
+        Some(self.0.to_vec())
+    }
+}
+
+/// The key that a client's server has to show (LwM2M Transport 1.1, section 5.2.8.2).
+struct Pinned(RawPublicKey);
+
+impl PeerVerifier for Pinned {
+    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<(), PeerRejected> {
+        if public_key == self.0.as_der() {
+            Ok(())
+        } else {
+            Err(PeerRejected::CertificateUnknown)
+        }
     }
 }
 
@@ -87,6 +130,8 @@ pub struct Output {
     pub connected: bool,
     /// Whether the peer has closed the session.
     pub closed: bool,
+    /// What ended the session. What there is to send still tells the peer why.
+    pub failed: Option<Error>,
 }
 
 pub struct Session {
@@ -96,24 +141,34 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn client(config: Arc<Config>, now: Instant) -> Result<(Self, Output), Error> {
-        let mut session = Self::server(config, now)?;
+    pub fn client(setup: &Setup, now: Instant) -> Result<(Self, Output), Error> {
+        let mut session = Self::server(setup, now)?;
         session.dtls.set_active(true);
-        let output = session.handle_timeout(now)?;
+        let output = session.handle_timeout(now);
         Ok((session, output))
     }
 
-    pub fn server(config: Arc<Config>, now: Instant) -> Result<Self, Error> {
-        let mut dtls = Dtls::new_12_psk(config, now);
+    pub fn server(setup: &Setup, now: Instant) -> Result<Self, Error> {
+        let mut dtls = setup.make(now)?;
         dtls.handle_timeout(now)?;
         Ok(Self { dtls, timeout: now })
     }
 
-    /// Takes a datagram from the peer. An error ends the session.
-    pub fn receive(&mut self, datagram: &[u8], now: Instant) -> Result<Output, Error> {
-        self.dtls.handle_timeout(now)?;
-        self.dtls.handle_packet(datagram)?;
-        Ok(self.output())
+    /// Of a client that does what [`Setup`] does not let one do.
+    #[cfg(test)]
+    pub fn of(mut dtls: Dtls, now: Instant) -> (Self, Output) {
+        dtls.handle_timeout(now).unwrap();
+        dtls.set_active(true);
+        let mut session = Self { dtls, timeout: now };
+        let output = session.handle_timeout(now);
+        (session, output)
+    }
+
+    /// Takes a datagram from the peer.
+    pub fn receive(&mut self, datagram: &[u8], now: Instant) -> Output {
+        let result =
+            (self.dtls.handle_timeout(now)).and_then(|()| self.dtls.handle_packet(datagram));
+        self.after(result)
     }
 
     /// Encrypts what is to be sent to the peer, once connected.
@@ -127,9 +182,17 @@ impl Session {
         Ok(self.output())
     }
 
-    pub fn handle_timeout(&mut self, now: Instant) -> Result<Output, Error> {
-        self.dtls.handle_timeout(now)?;
-        Ok(self.output())
+    pub fn handle_timeout(&mut self, now: Instant) -> Output {
+        let result = self.dtls.handle_timeout(now);
+        self.after(result)
+    }
+
+    /// Also after an error there is something to send: the alert to a peer that is refused.
+    fn after(&mut self, result: Result<(), Error>) -> Output {
+        Output {
+            failed: result.err(),
+            ..self.output()
+        }
     }
 
     /// Ends the session, and gives what tells the peer. Before it is connected that is nothing.
@@ -150,7 +213,7 @@ impl Session {
                 dimpl::Output::CloseNotify => output.closed = true,
                 dimpl::Output::BufferTooSmall { needed } => buffer.resize(needed, 0),
                 dimpl::Output::Timeout(at) => {
-                    self.timeout = at;
+                    self.timeout = at.into();
                     return output;
                 }
                 _ => {}
@@ -169,6 +232,10 @@ pub fn io_error(error: Error) -> io::Error {
         Error::SecurityError(SecurityError::FatalAlert { description }) => {
             io::Error::new(io::ErrorKind::ConnectionAborted, Alert(description))
         }
+        Error::CertificateError(CertificateError::PeerRejected(_)) => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the server has another public key than the one that is known",
+        ),
         error => io::Error::new(io::ErrorKind::ConnectionAborted, error.to_string()),
     }
 }

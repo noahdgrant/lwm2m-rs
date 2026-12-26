@@ -1,0 +1,204 @@
+//! Whom a server trusts, and who a client has proved to be.
+
+use std::{
+    fmt,
+    panic::AssertUnwindSafe,
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use dimpl::{PeerRejected, PeerVerifier, PskResolver};
+
+use super::{MAX_IDENTITY, PreSharedKey, RawKeyPair, raw::Hex};
+
+type FindKey = dyn Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync;
+type FindEndpoint = dyn Fn(&[u8]) -> Option<String> + Send + Sync;
+
+/// How a [`DtlsServer`](crate::DtlsServer) and its clients prove to each other who they are. A
+/// server can take several kinds on one port, and each client picks one that it has.
+///
+/// Without any, no client can connect.
+///
+/// ```no_run
+/// use std::{collections::HashMap, fs};
+///
+/// use lwm2m_tokio::{DtlsConfig, DtlsCredentials, DtlsServer, RawKeyPair, RawPublicKey};
+///
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let public_key = RawPublicKey::new(fs::read("server-public.der")?)?;
+/// let own = RawKeyPair::new(public_key, fs::read("server-private.der")?)?;
+/// let mut devices = HashMap::new();
+/// devices.insert(fs::read("my-device-public.der")?, "my-device".to_owned());
+///
+/// let credentials =
+///     DtlsCredentials::new().with_raw_public_keys(own, move |key| devices.get(key).cloned());
+/// let transport =
+///     DtlsServer::bind_with_credentials("[::]:5684", credentials, DtlsConfig::default()).await?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Default)]
+pub struct DtlsCredentials {
+    pub(super) pre_shared_keys: Option<Box<FindKey>>,
+    pub(super) raw_public_keys: Option<(RawKeyPair, Box<FindEndpoint>)>,
+}
+
+impl DtlsCredentials {
+    /// None yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Takes clients with a pre-shared key (LwM2M Transport 1.1, section 5.2.8.1). `keys` gives the
+    /// key of an identity, as [`DtlsServer::bind`](crate::DtlsServer::bind) says.
+    pub fn with_pre_shared_keys(
+        self,
+        keys: impl Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            pre_shared_keys: Some(Box::new(keys)),
+            ..self
+        }
+    }
+
+    /// Takes clients with a raw public key (LwM2M Transport 1.1, section 5.2.8.2). `own` is what
+    /// the server shows them: each needs its public key.
+    ///
+    /// `endpoints` gives the endpoint name of the client with this public key, a
+    /// SubjectPublicKeyInfo in DER, and `None` for a key that is not known, which is refused. Look
+    /// for the whole key, and not for a part of it. The name is the only one that the client can
+    /// register under, unless the application has an [`Access`](lwm2m_server::Access) of its own
+    /// (section 5.2.6).
+    ///
+    /// It is called as `keys` is for pre-shared keys: in the middle of a handshake, before the
+    /// client has proved that it has the private key. Public keys are not secret, and whoever shows
+    /// one learns from the answer whether the server knows it.
+    pub fn with_raw_public_keys(
+        self,
+        own: RawKeyPair,
+        endpoints: impl Fn(&[u8]) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            raw_public_keys: Some((own, Box::new(endpoints))),
+            ..self
+        }
+    }
+}
+
+impl fmt::Debug for DtlsCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DtlsCredentials")
+            .field("pre_shared_keys", &self.pre_shared_keys.is_some())
+            .field(
+                "raw_public_keys",
+                &self.raw_public_keys.as_ref().map(|(own, _)| own),
+            )
+            .finish()
+    }
+}
+
+/// What a client has proved to have. One of another kind is never equal, whatever its bytes are.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum DtlsIdentity<'a> {
+    /// The pre-shared key of this identity.
+    PreSharedKey(&'a [u8]),
+    /// The private key of this raw public key, a SubjectPublicKeyInfo in DER.
+    RawPublicKey(&'a [u8]),
+}
+
+impl fmt::Debug for DtlsIdentity<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PreSharedKey(identity) => {
+                write!(f, "PreSharedKey(\"{}\")", identity.escape_ascii())
+            }
+            Self::RawPublicKey(key) => write!(f, "RawPublicKey({})", Hex(key)),
+        }
+    }
+}
+
+/// A [`DtlsIdentity`] to keep.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Identity {
+    PreSharedKey(Arc<[u8]>),
+    RawPublicKey(Arc<[u8]>),
+}
+
+impl Identity {
+    pub fn get(&self) -> DtlsIdentity<'_> {
+        match self {
+            Self::PreSharedKey(identity) => DtlsIdentity::PreSharedKey(identity),
+            Self::RawPublicKey(key) => DtlsIdentity::RawPublicKey(key),
+        }
+    }
+}
+
+/// Who a client says it is, which its handshake then has to prove.
+#[derive(Clone)]
+pub struct Claim {
+    pub identity: Identity,
+    /// The endpoint name that this identity has, if it has one.
+    pub endpoint: Option<Arc<str>>,
+}
+
+/// Answers `dimpl` for a server, and notes who was found last.
+pub struct Clients {
+    pre_shared_keys: AssertUnwindSafe<Option<Box<FindKey>>>,
+    endpoints: AssertUnwindSafe<Option<Box<FindEndpoint>>>,
+    found: Mutex<Option<Claim>>,
+}
+
+impl Clients {
+    pub fn new(
+        pre_shared_keys: Option<Box<FindKey>>,
+        endpoints: Option<Box<FindEndpoint>>,
+    ) -> Self {
+        Self {
+            pre_shared_keys: AssertUnwindSafe(pre_shared_keys),
+            endpoints: AssertUnwindSafe(endpoints),
+            found: Mutex::new(None),
+        }
+    }
+
+    /// Who was found since the last call.
+    pub fn take_found(&self) -> Option<Claim> {
+        self.found
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    fn note(&self, claim: Claim) {
+        *self.found.lock().unwrap_or_else(PoisonError::into_inner) = Some(claim);
+    }
+}
+
+impl PskResolver for Clients {
+    /// For an identity with no key `dimpl` goes on with a random one. The handshake then fails as
+    /// it does with a wrong key, so that nobody can find out which identities there are.
+    fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>> {
+        if !(1..=MAX_IDENTITY).contains(&identity.len()) {
+            return None;
+        }
+        let key = self.pre_shared_keys.as_ref()?(identity)?;
+        self.note(Claim {
+            identity: Identity::PreSharedKey(identity.into()),
+            endpoint: str::from_utf8(identity).ok().map(Arc::from),
+        });
+        Some(key.to_vec())
+    }
+}
+
+impl PeerVerifier for Clients {
+    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<(), PeerRejected> {
+        let endpoints = self.endpoints.as_ref();
+        let endpoint = endpoints
+            .and_then(|endpoints| endpoints(public_key))
+            .ok_or(PeerRejected::CertificateUnknown)?;
+        self.note(Claim {
+            identity: Identity::RawPublicKey(public_key.into()),
+            endpoint: Some(endpoint.into()),
+        });
+        Ok(())
+    }
+}

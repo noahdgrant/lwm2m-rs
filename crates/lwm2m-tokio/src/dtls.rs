@@ -1,7 +1,9 @@
-//! DTLS 1.2 with pre-shared keys: what coaps is on UDP.
+//! DTLS 1.2 with pre-shared keys and raw public keys: what coaps is on UDP.
 
 mod client;
 mod cookie;
+mod credentials;
+mod raw;
 mod record;
 mod server;
 mod session;
@@ -11,8 +13,11 @@ use std::fmt;
 
 use lwm2m_core::{bootstrap::BootstrapRequest, registration::Register};
 use lwm2m_server::{Access, Refusal, Registration, bootstrap};
+use zeroize::Zeroizing;
 
 pub use client::{DtlsConnection, DtlsConnector};
+pub use credentials::{DtlsCredentials, DtlsIdentity};
+pub use raw::{RawKeyPair, RawPublicKey};
 pub use server::{DtlsConfig, DtlsPeer, DtlsServer};
 
 use crate::InvalidServer;
@@ -27,20 +32,24 @@ const MAX_IDENTITY: usize = 1024;
 
 /// A key that a client and its server both have.
 ///
-/// Its `Debug` output does not have the key.
+/// Its `Debug` output does not have the key, which is wiped from memory when this is dropped.
 #[derive(Clone)]
-pub struct PreSharedKey(Vec<u8>);
+pub struct PreSharedKey(Zeroizing<Vec<u8>>);
 
 impl PreSharedKey {
     /// A key of 1 to 256 bytes. It should have 16 or more, be random, and be of one client only
     /// (LwM2M Transport 1.1, sections 5.2.1 and 5.2.8.1): whoever records a handshake can try out
     /// keys on it, so a password is not safe.
     pub fn new(key: impl Into<Vec<u8>>) -> Result<Self, DtlsError> {
-        let key = key.into();
+        let key = Zeroizing::new(key.into());
         if key.is_empty() || key.len() > MAX_KEY {
             return Err(DtlsError::Key);
         }
         Ok(Self(key))
+    }
+
+    fn to_vec(&self) -> Vec<u8> {
+        self.0.to_vec()
     }
 }
 
@@ -58,8 +67,15 @@ pub enum DtlsError {
     Server(InvalidServer),
     /// The identity is empty, or longer than 1024 bytes.
     Identity,
-    /// The key is empty, or longer than 256 bytes.
+    /// The pre-shared key is empty, or longer than 256 bytes.
     Key,
+    /// The public key is not a SubjectPublicKeyInfo in DER, or not of the curve P-256 or P-384.
+    PublicKey,
+    /// The private key is not a OneAsymmetricKey or an ECPrivateKey in DER, or not of one of these
+    /// curves.
+    PrivateKey,
+    /// The private key is not that of the public key.
+    KeyPair,
 }
 
 impl fmt::Display for DtlsError {
@@ -68,6 +84,9 @@ impl fmt::Display for DtlsError {
             Self::Server(error) => error.fmt(f),
             Self::Identity => write!(f, "an identity has 1 to {MAX_IDENTITY} bytes"),
             Self::Key => write!(f, "a key has 1 to {MAX_KEY} bytes"),
+            Self::PublicKey => f.write_str("not a public key of P-256 or P-384 in DER"),
+            Self::PrivateKey => f.write_str("not a private key of P-256 or P-384 in DER"),
+            Self::KeyPair => f.write_str("the private key is not that of the public key"),
         }
     }
 }
@@ -80,8 +99,11 @@ impl From<InvalidServer> for DtlsError {
     }
 }
 
-/// Lets a client register and be bootstrapped under the name that is its identity, and no other. A
-/// client that sends no name gets that one.
+/// Lets a client register and be bootstrapped under the [name](DtlsPeer::endpoint) that its
+/// identity has, and no other. A client that sends no name gets that one.
+///
+/// For a pre-shared key the name is the identity, and for a raw public key it is what the
+/// application [says](DtlsCredentials::with_raw_public_keys).
 ///
 /// It is what [`Server::new`](crate::Server::new) and
 /// [`BootstrapServer::new`](crate::BootstrapServer::new) use for a [`DtlsServer`]. The
@@ -91,12 +113,12 @@ impl From<InvalidServer> for DtlsError {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EndpointIsIdentity;
 
-/// The name of a client that sent this one, if it is its identity.
+/// The name of a client that sent this one, if it is that of its identity.
 fn name_of(from: &DtlsPeer, sent: Option<&str>) -> Result<String, Refusal> {
-    let identity = str::from_utf8(from.identity()).map_err(|_| Refusal::UnknownEndpoint)?;
+    let name = from.endpoint().ok_or(Refusal::UnknownEndpoint)?;
     match sent {
-        Some(name) if name != identity => Err(Refusal::UnknownEndpoint),
-        _ => Ok(identity.to_owned()),
+        Some(sent) if sent != name => Err(Refusal::UnknownEndpoint),
+        _ => Ok(name.to_owned()),
     }
 }
 

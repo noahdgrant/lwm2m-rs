@@ -1,30 +1,37 @@
-use std::{collections::VecDeque, fmt, io, sync::Arc, time::Duration};
+use std::{collections::VecDeque, fmt, io, time::Duration};
 
+use dimpl::Error;
 use tokio::time::{Instant, sleep_until};
 
 use super::{
-    DtlsError, MAX_IDENTITY, PreSharedKey,
+    DtlsError, MAX_IDENTITY, PreSharedKey, RawKeyPair, RawPublicKey,
     record::take_plain_fatal_alert,
-    session::{Keys, MAX_DATAGRAM, Output, Session, configure, io_error},
+    session::{MAX_DATAGRAM, Output, Session, Setup, io_error},
 };
 use crate::{Alert, Connection, Connector, UdpConnection, UdpConnector, udp::copy};
 
 /// The alert that says that the session is over (RFC 5246, section 7.2.1).
 const CLOSE_NOTIFY: Alert = Alert(0);
 
-/// Connects a client to its server over DTLS 1.2, with a pre-shared key.
+/// Connects a client to its server over DTLS 1.2, with a pre-shared key or with raw public keys. It
+/// has one of the two, and connects to no server that has only the other.
 ///
 /// Each connection starts with a full handshake, which has 60 seconds. A server that does not
-/// know the identity, or has another key for it, may answer nothing at all, as
+/// know the identity of a pre-shared key, or has another key for it, may answer nothing at all, as
 /// [`DtlsServer`](crate::DtlsServer) does: then it ends after that time. One that refuses with an
-/// alert does not end it sooner, as anyone can forge that. The error then has the [`Alert`].
+/// alert, as it does a raw public key that it does not know, does not end it sooner, as anyone can
+/// forge that. The error then has the [`Alert`]. It ends at once when it is the client that refuses
+/// the key of its server, with an error of the kind
+/// [`PermissionDenied`](io::ErrorKind::PermissionDenied).
 ///
-/// The cipher suites are TLS_PSK_WITH_AES_128_CCM_8, which every server has to support, and
-/// TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. The server has to support the Extended Master
-/// Secret (RFC 7627).
+/// The cipher suites with a pre-shared key are TLS_PSK_WITH_AES_128_CCM_8, which every server has
+/// to support, and TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. With raw public keys they are
+/// TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8, which every server has to support, and those with
+/// AES_128_GCM_SHA256, AES_256_GCM_SHA384 and CHACHA20_POLY1305_SHA256 in its place. The server has
+/// to support the Extended Master Secret (RFC 7627).
 pub struct DtlsConnector {
     pub(crate) udp: UdpConnector,
-    config: Arc<dimpl::Config>,
+    setup: Setup,
 }
 
 impl fmt::Debug for DtlsConnector {
@@ -51,13 +58,23 @@ impl DtlsConnector {
         if identity.is_empty() || identity.len() > MAX_IDENTITY {
             return Err(DtlsError::Identity);
         }
-        let keys = Keys::new(move |_| Some(key.clone()));
-        let config = configure()
-            .with_psk_client(identity, Arc::new(keys))
-            .build()
-            .expect("the configuration does not depend on the parameters");
-        let config = Arc::new(config);
-        Ok(Self { udp, config })
+        let setup = Setup::pre_shared_key(identity, key);
+        Ok(Self { udp, setup })
+    }
+
+    /// Connects with raw public keys (LwM2M Transport 1.1, section 5.2.8.2). `server` is as in
+    /// [`new`](Self::new).
+    ///
+    /// The client shows the server its public key and proves that it has the private key. The server
+    /// has to do the same with `server_public_key`, and no other is accepted.
+    pub fn with_raw_public_key(
+        server: &str,
+        own: RawKeyPair,
+        server_public_key: RawPublicKey,
+    ) -> Result<Self, DtlsError> {
+        let udp = UdpConnector::new(server)?;
+        let setup = Setup::raw_public_key(own, server_public_key);
+        Ok(Self { udp, setup })
     }
 
     /// How often a connection checks whether the device has another address: see
@@ -75,17 +92,19 @@ impl Connector for DtlsConnector {
     async fn connect(&self) -> io::Result<DtlsConnection> {
         let udp = self.udp.connect().await?;
         let now = Instant::now().into_std();
-        let (session, output) = Session::client(self.config.clone(), now).map_err(io_error)?;
+        let (session, output) = Session::client(&self.setup, now).map_err(io_error)?;
         let mut connection = DtlsConnection {
             udp,
             session,
-            send: output.send.into(),
+            send: VecDeque::new(),
             received: VecDeque::new(),
             connected: false,
             closed: false,
             alert: None,
+            failed: None,
             buffer: vec![0; MAX_DATAGRAM],
         };
+        connection.take(output);
         while !connection.connected {
             let step = connection.step().await;
             step.map_err(|error| match connection.alert {
@@ -110,6 +129,7 @@ pub struct DtlsConnection {
     closed: bool,
     /// The last that came during the handshake and was not encrypted, so that it may be forged.
     alert: Option<Alert>,
+    failed: Option<Error>,
     buffer: Vec<u8>,
 }
 
@@ -124,7 +144,11 @@ impl fmt::Debug for DtlsConnection {
 impl DtlsConnection {
     /// Waits for something to happen to the session. It can be dropped and called again.
     async fn step(&mut self) -> io::Result<()> {
+        // The server is told why, before this ends.
         self.flush().await;
+        if let Some(error) = &self.failed {
+            return Err(io_error(error.clone()));
+        }
         if self.closed {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
@@ -152,7 +176,7 @@ impl DtlsConnection {
                 self.session.handle_timeout(Instant::now().into_std())
             }
         };
-        self.take(output.map_err(io_error)?);
+        self.take(output);
         Ok(())
     }
 
@@ -161,6 +185,7 @@ impl DtlsConnection {
         self.received.extend(output.received);
         self.connected |= output.connected;
         self.closed |= output.closed;
+        self.failed = self.failed.take().or(output.failed);
     }
 
     /// A datagram that is not sent is one that is lost.

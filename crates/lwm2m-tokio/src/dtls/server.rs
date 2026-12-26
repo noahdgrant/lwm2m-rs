@@ -5,22 +5,26 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-use super::{EndpointIsIdentity, PreSharedKey, session::MAX_DATAGRAM, sessions::Sessions};
+use super::{
+    DtlsCredentials, DtlsIdentity, EndpointIsIdentity, PreSharedKey, credentials::Identity,
+    session::MAX_DATAGRAM, sessions::Sessions,
+};
 use crate::{ServerTransport, UdpPeer, UdpServer, udp::copy};
 
 /// How much clients can make a [`DtlsServer`] keep. Start from the default, and set the fields
 /// that differ.
 ///
-/// The sizes are what version 0.10.0 of the crate `dimpl` was measured to take under the worst
-/// attacks that were found, with some room to spare. They are no guarantee.
+/// The sizes are what the fork of the crate `dimpl` that is used here was measured to take under
+/// the worst attacks that were found, with room to spare. They are no guarantee.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DtlsConfig {
     /// How many handshakes can be under way, at least 1. Only a client that has shown that it
     /// receives what is sent to its address counts, but it needs no key.
     ///
-    /// Each takes about 7 kB, and up to 150 kB when a client sends what is of no use: 30 MB for
-    /// the default of 200.
+    /// Each takes about 10 kB. When a client sends what is of no use 20 kB were measured, also with
+    /// a raw public key that the client knows and does not have the private key of. The library's
+    /// own limits come to some 50 kB: 10 MB for the default of 200.
     ///
     /// Past it one is dropped, and its client has to start again: the oldest of the network that
     /// has the most, which is an IPv4 address or an IPv6 prefix of 64 bits. So one host does not
@@ -32,9 +36,9 @@ pub struct DtlsConfig {
     /// done, and those that there are stay. Only a client with a key counts, and once: its next
     /// session replaces the one before.
     ///
-    /// Each takes about 9 kB, and up to 100 kB when someone forges the address of its client: 1 GB
-    /// for the default of 10,000. A client that has a key can make its own session take more, and so
-    /// can someone on the path who holds back what the client sends: about 240 kB.
+    /// Each takes about 10 kB, and up to 30 kB when someone forges the address of its client: 300 MB
+    /// for the default of 10,000. A client that has a key can make its own session take more, and
+    /// so can someone on the path who holds back what the client sends: up to 240 kB.
     pub max_sessions: usize,
     /// How long a client may send nothing before its session ends. It should be longer than the
     /// lifetime of registrations: a client whose session has ended is not told if it sleeps, and
@@ -54,7 +58,8 @@ impl Default for DtlsConfig {
     }
 }
 
-/// The socket of a server that clients connect to over DTLS 1.2, with pre-shared keys.
+/// The socket of a server that clients connect to over DTLS 1.2, with pre-shared keys, raw public
+/// keys, or both on one port: see [`DtlsCredentials`].
 ///
 /// A client has one session. When it does another handshake, from the same address or another, the
 /// new session replaces the old one once the client has proved that it has the key. Until then the
@@ -63,14 +68,19 @@ impl Default for DtlsConfig {
 /// two that share one end each other's sessions.
 ///
 /// The server keeps nothing for a client until that has sent back a cookie it got at its address
-/// (RFC 6347, section 4.2.1). It does not answer an identity it does not know, nor a wrong key.
+/// (RFC 6347, section 4.2.1). For a pre-shared key it does not answer an identity it does not know,
+/// nor a wrong key. A client whose raw public key it does not know is told so, with the alert
+/// `certificate_unknown`, and one that cannot prove that it has the private key with
+/// `decrypt_error`.
 ///
-/// The cipher suites are TLS_PSK_WITH_AES_128_CCM_8 and
-/// TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. There is no TLS_PSK_WITH_AES_128_CBC_SHA256, which
-/// LwM2M 1.1 also asks of a server and tells clients not to use (LwM2M Transport 1.1, section
-/// 5.2.8.1). A client has to support the Extended Master Secret (RFC 7627). Its ClientHello has to
-/// come in one piece, and its other messages in 5 at most, which is not reliable on a bad network.
-/// Until it has sent data once, its datagrams can have 2048 bytes.
+/// The cipher suites with a pre-shared key are TLS_PSK_WITH_AES_128_CCM_8 and
+/// TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. With raw public keys they are
+/// TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8, and those with AES_128_GCM_SHA256, AES_256_GCM_SHA384 and
+/// CHACHA20_POLY1305_SHA256 in its place. There is no TLS_PSK_WITH_AES_128_CBC_SHA256 and no
+/// TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, which LwM2M 1.1 also asks of a server (LwM2M Transport
+/// 1.1, sections 5.2.8.1 and 5.2.8.2). A client has to support the Extended Master Secret (RFC
+/// 7627). Its ClientHello has to come in one piece, and its other messages in 5 at most, which is
+/// not reliable on a bad network. Until it has sent data once, its datagrams can have 2048 bytes.
 ///
 /// Dropping it ends all sessions, and tells the clients.
 pub struct DtlsServer {
@@ -116,8 +126,22 @@ impl DtlsServer {
         keys: impl Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync + 'static,
         config: DtlsConfig,
     ) -> io::Result<Self> {
+        let credentials = DtlsCredentials::new().with_pre_shared_keys(keys);
+        Self::bind_with_credentials(address, credentials, config).await
+    }
+
+    /// The same for clients with raw public keys, or with these and pre-shared keys on one port.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no randomness.
+    pub async fn bind_with_credentials(
+        address: impl ToSocketAddrs,
+        credentials: DtlsCredentials,
+        config: DtlsConfig,
+    ) -> io::Result<Self> {
         let udp = UdpServer::bind(address).await?;
-        let sessions = Sessions::new(config, keys, Instant::now().into_std());
+        let sessions = Sessions::new(config, credentials, Instant::now().into_std());
         let buffer = vec![0; MAX_DATAGRAM];
         Ok(Self {
             udp,
@@ -146,7 +170,8 @@ impl DtlsServer {
 pub struct DtlsPeer {
     pub(super) session: u64,
     pub(super) address: UdpPeer,
-    pub(super) identity: Arc<[u8]>,
+    pub(super) identity: Identity,
+    pub(super) endpoint: Option<Arc<str>>,
 }
 
 impl DtlsPeer {
@@ -155,9 +180,17 @@ impl DtlsPeer {
         self.address.address()
     }
 
-    /// The identity whose key the client has.
-    pub fn identity(&self) -> &[u8] {
-        &self.identity
+    /// What the client has proved to have. It is the same in each session of a client, and of no
+    /// other.
+    pub fn identity(&self) -> DtlsIdentity<'_> {
+        self.identity.get()
+    }
+
+    /// The endpoint name that this identity has. For a pre-shared key that is the identity itself,
+    /// if it is text, and for a raw public key what the application
+    /// [said](DtlsCredentials::with_raw_public_keys) in the handshake.
+    pub fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
     }
 }
 
@@ -166,10 +199,8 @@ impl fmt::Debug for DtlsPeer {
         f.debug_struct("DtlsPeer")
             .field("session", &self.session)
             .field("address", &self.address())
-            .field(
-                "identity",
-                &format_args!("\"{}\"", self.identity.escape_ascii()),
-            )
+            .field("identity", &self.identity())
+            .field("endpoint", &self.endpoint())
             .finish()
     }
 }

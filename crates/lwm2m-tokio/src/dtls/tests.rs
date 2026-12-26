@@ -6,15 +6,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dimpl::{Config, crypto::Dtls12CipherSuite};
+use dimpl::crypto::Dtls12CipherSuite;
 
 use super::{
     record::{ClientHello, HANDSHAKE, records, take_plain_fatal_alert},
-    session::{HANDSHAKE_TIMEOUT, Keys, MAX_PLAINTEXT, Output, Session, configure, io_error},
+    session::{
+        HANDSHAKE_TIMEOUT, MAX_PLAINTEXT, Only, Output, Session, Setup, configure, io_error,
+    },
     sessions::Sessions,
     *,
 };
+use crate::keys::{DEVICE, Keys, OTHER, P384, SERVER};
 use crate::{Alert, UdpPeer};
+
+mod raw_public_keys;
 
 const KEY: [u8; 16] = [7; 16];
 
@@ -28,19 +33,48 @@ fn key(key: &[u8]) -> PreSharedKey {
 
 /// Every identity but "stranger" has the key.
 fn server(limits: DtlsConfig, now: Instant) -> Sessions {
+    Sessions::new(limits, pre_shared_keys(), now)
+}
+
+fn pre_shared_keys() -> DtlsCredentials {
     let keys = |identity: &[u8]| (identity != b"stranger").then(|| key(&KEY));
-    Sessions::new(limits, keys, now)
+    DtlsCredentials::new().with_pre_shared_keys(keys)
+}
+
+fn public_key(keys: &Keys) -> RawPublicKey {
+    RawPublicKey::new(keys.public()).unwrap()
+}
+
+fn pair(keys: &Keys) -> RawKeyPair {
+    RawKeyPair::new(public_key(keys), keys.private()).unwrap()
+}
+
+/// Knows two devices, by their raw public keys.
+fn with_raw_public_keys(credentials: DtlsCredentials) -> DtlsCredentials {
+    credentials.with_raw_public_keys(pair(&SERVER), |key: &[u8]| {
+        let names = [(&DEVICE, "device"), (&P384, "p384")];
+        let found = names.into_iter().find(|(known, _)| known.public() == key);
+        found.map(|(_, name)| name.to_owned())
+    })
+}
+
+/// Takes clients of both kinds.
+fn server_of_both(limits: DtlsConfig, now: Instant) -> Sessions {
+    Sessions::new(limits, with_raw_public_keys(pre_shared_keys()), now)
+}
+
+/// A client with a raw public key that expects that of the server.
+fn raw(keys: &Keys) -> Setup {
+    Setup::raw_public_key(pair(keys), public_key(&SERVER))
 }
 
 /// Making one takes a while, as the library checks its cryptography each time.
-fn configuration(identity: &str, secret: &[u8], suite: Option<Dtls12CipherSuite>) -> Arc<Config> {
-    let secret = key(secret);
-    let keys = Arc::new(Keys::new(move |_| Some(secret.clone())));
-    let mut config = configure().with_psk_client(identity.into(), keys);
-    if let Some(suite) = suite {
-        config = config.dtls12_cipher_suites(&[suite]);
-    }
-    Arc::new(config.build().unwrap())
+fn configuration(identity: &str, secret: &[u8], suite: Option<Dtls12CipherSuite>) -> Setup {
+    let Some(suite) = suite else {
+        return Setup::pre_shared_key(identity.into(), key(secret));
+    };
+    let config = configure().with_psk_client(identity.into(), Arc::new(Only(key(secret))));
+    Setup::new(config.dtls12_cipher_suites(&[suite]), None)
 }
 
 /// A client, with what it has sent and got.
@@ -51,7 +85,7 @@ struct Device {
     received: Vec<Vec<u8>>,
     connected: bool,
     closed: bool,
-    failed: bool,
+    failed: Option<dimpl::Error>,
 }
 
 impl Device {
@@ -69,8 +103,11 @@ impl Device {
         Self::start(from, &configuration(identity, secret, suite), now)
     }
 
-    fn start(from: &str, config: &Arc<Config>, now: Instant) -> Self {
-        let (session, output) = Session::client(config.clone(), now).unwrap();
+    fn start(from: &str, setup: &Setup, now: Instant) -> Self {
+        Self::of(from, Session::client(setup, now).unwrap())
+    }
+
+    fn of(from: &str, (session, output): (Session, Output)) -> Self {
         let mut device = Self {
             address: address(from),
             session,
@@ -78,25 +115,22 @@ impl Device {
             received: Vec::new(),
             connected: false,
             closed: false,
-            failed: false,
+            failed: None,
         };
-        device.take(Ok(output));
+        device.take(output);
         device
     }
 
-    fn take(&mut self, output: Result<Output, dimpl::Error>) {
-        let Ok(output) = output else {
-            self.failed = true;
-            return;
-        };
+    fn take(&mut self, output: Output) {
         self.sent.extend(output.send);
         self.received.extend(output.received);
         self.connected |= output.connected;
         self.closed |= output.closed;
+        self.failed = self.failed.take().or(output.failed);
     }
 
     fn receive(&mut self, datagram: &[u8], now: Instant) {
-        if !self.failed {
+        if self.failed.is_none() {
             let output = self.session.receive(datagram, now);
             self.take(output);
         }
@@ -104,7 +138,7 @@ impl Device {
 
     fn send(&mut self, data: &[u8], now: Instant) {
         let output = self.session.send(data, now).unwrap();
-        self.take(Ok(output));
+        self.take(output);
     }
 
     /// What it has to send now, which the test has to deliver.
@@ -181,7 +215,8 @@ fn a_client_and_a_server_talk_with_each_cipher_suite() {
         let mut server = server(DtlsConfig::default(), now);
         let mut device = Device::with("192.0.2.1:7", "device", &KEY, suite, now);
         let peer = connect(&mut server, &mut device, now);
-        assert_eq!(peer.identity(), b"device");
+        assert_eq!(peer.identity(), DtlsIdentity::PreSharedKey(b"device"));
+        assert_eq!(peer.endpoint(), Some("device"));
         assert_eq!(peer.address(), "192.0.2.1:7".parse().unwrap());
         assert!(works(&mut server, &mut device, &peer, now));
     }
@@ -259,12 +294,12 @@ fn with_cookie(hello: &ClientHello<'_>, number: u16, cookie: &[u8; 32]) -> Vec<u
 #[test]
 fn an_unknown_identity_and_a_wrong_key_look_the_same() {
     let now = Instant::now();
-    let attempt = |identity: &str, secret: &[u8]| {
-        let mut server = server(DtlsConfig::default(), now);
+    let attempt = |make: fn(DtlsConfig, Instant) -> Sessions, identity: &str, secret: &[u8]| {
+        let mut server = make(DtlsConfig::default(), now);
         let mut device = Device::with("192.0.2.1:7", identity, secret, None, now);
         let mut sent = Vec::new();
         let mut time = now;
-        while !device.failed {
+        while device.failed.is_none() {
             for datagram in device.take_sent() {
                 server.receive(device.address, &datagram, time);
             }
@@ -288,7 +323,12 @@ fn an_unknown_identity_and_a_wrong_key_look_the_same() {
         sent.dedup();
         sent
     };
-    assert_eq!(attempt("stranger", &KEY), attempt("somebody", &[8; 16]));
+    for make in [server, server_of_both] {
+        assert_eq!(
+            attempt(make, "stranger", &KEY),
+            attempt(make, "somebody", &[8; 16])
+        );
+    }
 }
 
 /// Loses, repeats and swaps datagrams, in the same way for the same seed.
@@ -316,18 +356,27 @@ impl Trouble {
 
 #[test]
 fn a_handshake_survives_a_bad_network() {
-    const RUNS: u32 = 200;
+    // A quarter of all datagrams is lost.
+    let connected = connected_over_a_bad_network(&configuration("device", &KEY, None));
+    assert!(connected > RUNS * 9 / 10, "{connected}");
+    let connected = connected_over_a_bad_network(&raw(&DEVICE));
+    assert!(connected > RUNS * 9 / 10, "{connected}");
+}
+
+const RUNS: u32 = 200;
+
+/// How many of the handshakes with this get to their end.
+fn connected_over_a_bad_network(setup: &Setup) -> u32 {
     let mut now = Instant::now();
-    let mut server = server(DtlsConfig::default(), now);
-    let config = configuration("device", &KEY, None);
+    let mut server = server_of_both(DtlsConfig::default(), now);
     let mut connected = 0;
     for seed in 0..RUNS {
         let mut trouble = Trouble(seed);
         let start = now;
-        let mut device = Device::start(&format!("192.0.2.1:{}", 1000 + seed), &config, now);
+        let mut device = Device::start(&format!("192.0.2.1:{}", 1000 + seed), setup, now);
         let mut got = Vec::new();
         let mut numbers = 0u8..20;
-        while !device.failed && now < start + HANDSHAKE_TIMEOUT {
+        while device.failed.is_none() && now < start + HANDSHAKE_TIMEOUT {
             if device.connected
                 && let Some(number) = numbers.next()
             {
@@ -342,7 +391,7 @@ fn a_handshake_survives_a_bad_network() {
             got.extend(std::iter::from_fn(|| server.poll_received()).map(|(_, data)| data[0]));
             now += Duration::from_millis(100);
             server.handle_timeout(now);
-            if !device.failed && device.session.timeout <= now {
+            if device.failed.is_none() && device.session.timeout <= now {
                 let output = device.session.handle_timeout(now);
                 device.take(output);
             }
@@ -357,8 +406,7 @@ fn a_handshake_survives_a_bad_network() {
             assert!(received > 5, "seed {seed}: {received}");
         }
     }
-    // A quarter of all datagrams is lost.
-    assert!(connected > RUNS * 9 / 10, "{connected}");
+    connected
 }
 
 #[test]
@@ -731,7 +779,8 @@ fn an_empty_identity_is_not_looked_up() {
         assert!(!identity.is_empty());
         Some(key(&KEY))
     };
-    let mut server = Sessions::new(DtlsConfig::default(), keys, now);
+    let credentials = DtlsCredentials::new().with_pre_shared_keys(keys);
+    let mut server = Sessions::new(DtlsConfig::default(), credentials, now);
     let mut device = Device::new("192.0.2.1:7", "", now);
     exchange(&mut server, &mut device, now);
     assert!(!device.connected);
@@ -933,11 +982,16 @@ fn keys_and_identities_have_a_size() {
     for (identity, secret) in [(128, 64), (1024, 256)] {
         let secret = vec![5; secret];
         let shared = key(&secret);
-        let mut server = Sessions::new(DtlsConfig::default(), move |_| Some(shared.clone()), now);
+        let credentials =
+            DtlsCredentials::new().with_pre_shared_keys(move |_| Some(shared.clone()));
+        let mut server = Sessions::new(DtlsConfig::default(), credentials, now);
         let identity = "i".repeat(identity);
         let mut device = Device::with("192.0.2.1:7", &identity, &secret, None, now);
         let peer = connect(&mut server, &mut device, now);
-        assert_eq!(peer.identity(), identity.as_bytes());
+        assert_eq!(
+            peer.identity(),
+            DtlsIdentity::PreSharedKey(identity.as_bytes())
+        );
     }
 }
 

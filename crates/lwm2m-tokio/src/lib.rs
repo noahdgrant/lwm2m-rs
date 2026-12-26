@@ -55,15 +55,16 @@
 //! section 5.3). It encrypts nothing. With the feature `dtls`, on by default,
 #![cfg_attr(feature = "dtls", doc = "[`DtlsConnector`] and [`DtlsServer`]")]
 #![cfg_attr(not(feature = "dtls"), doc = "`DtlsConnector` and `DtlsServer`")]
-//! take the place of [`UdpConnector`] and [`UdpServer`]: DTLS 1.2, with a pre-shared key for each
-//! client. What to know of it:
+//! take the place of [`UdpConnector`] and [`UdpServer`]: DTLS 1.2, with a pre-shared key or a raw
+//! public key for each client, and no certificates. What to know of it:
 //!
 //! - There are no Connection IDs (RFC 9146) and sessions are not resumed. A client whose address
 //!   changes does a full handshake. It [notices](UdpConnector#when-the-device-gets-another-address)
 //!   a new address of its own soon, but one that a NAT gives it only when its next Update gets no
 //!   answer. Until then the server cannot reach it.
-//! - The server does not have TLS_PSK_WITH_AES_128_CBC_SHA256, which the specification asks of it
-//!   (LwM2M Transport 1.1, section 5.2.8.1). A client that has no other suite cannot connect.
+//! - The server does not have TLS_PSK_WITH_AES_128_CBC_SHA256 and
+//!   TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, which the specification asks of it (LwM2M Transport
+//!   1.1, sections 5.2.8.1 and 5.2.8.2). A client that has no other suite cannot connect.
 //! - The protocol is that of the crate `dimpl`, with the cryptography of the RustCrypto crates. No
 //!   independent audit of `dimpl` is known.
 //! - Before a handshake is done anyone can forge an [`Alert`], so one that is not encrypted does not
@@ -72,7 +73,9 @@
 //!   wrong bootstraps, no more often than its limits say, and goes on trying with those it has.
 //!   What a forged one can cost is in [`lwm2m_client::endpoint`].
 //! - `dimpl` does not say which alerts it gets that end nothing, such as a warning.
-//! - Keys are not wiped from memory after use, and are there for as long as a session is.
+//! - The pre-shared keys and the private keys that this crate holds are wiped from memory when it is
+//!   done with them, and so is a private key that `dimpl` has for a session. Its copy of a
+//!   pre-shared key may not be, and those in the Security object are not.
 //!
 //! # Limits
 //!
@@ -107,6 +110,9 @@ mod client;
 #[cfg(feature = "dtls")]
 mod dtls;
 mod endpoint;
+#[cfg(all(test, feature = "dtls"))]
+#[path = "../tests/keys/mod.rs"]
+mod keys;
 mod observation;
 mod runtime;
 mod server;
@@ -121,8 +127,8 @@ pub use bootstrap_server::{BootstrapHandle, BootstrapServer, BootstrapStartError
 pub use client::{Client, ClientDriver, ClientError, ClientEvent, default_client_config};
 #[cfg(feature = "dtls")]
 pub use dtls::{
-    DtlsConfig, DtlsConnection, DtlsConnector, DtlsError, DtlsPeer, DtlsServer, EndpointIsIdentity,
-    PreSharedKey,
+    DtlsConfig, DtlsConnection, DtlsConnector, DtlsCredentials, DtlsError, DtlsIdentity, DtlsPeer,
+    DtlsServer, EndpointIsIdentity, PreSharedKey, RawKeyPair, RawPublicKey,
 };
 pub use endpoint::{Endpoint, EndpointDriver, EndpointEvent};
 pub use observation::{NOTIFICATION_CAPACITY, Notification, Notifications};
