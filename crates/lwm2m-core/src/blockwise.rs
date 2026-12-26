@@ -853,19 +853,26 @@ impl Transfers {
     }
 
     /// From now on notes what `watch` says, as bits, of each request that is answered with an error,
-    /// by the caller or here: one in blocks may never get to the caller.
+    /// by the caller or here: one in blocks may never get to the caller. Also of one that would be,
+    /// and is ignored as it is not confirmable.
     #[doc(hidden)]
     pub fn watch_refused(&mut self, watch: fn(&Packet) -> u8) {
         self.watch = Some(watch);
     }
 
-    /// All that was noted since the last time.
+    /// All that was noted since it was taken last.
+    #[doc(hidden)]
+    pub fn refused(&self) -> u8 {
+        self.refused
+    }
+
+    /// The same, and forgets it.
     #[doc(hidden)]
     pub fn take_refused(&mut self) -> u8 {
         mem::take(&mut self.refused)
     }
 
-    /// Every answer passes here, also one that then cannot be sent.
+    /// Every answer to a request passes here, also one that then cannot be sent.
     fn note_refused(&mut self, request: &Packet, response: &Packet) {
         if let Some(watch) = self.watch
             && u8::from(response.header.code) >> 5 >= 4
@@ -1609,8 +1616,10 @@ impl Transfers {
             Err(BadBlock::Size) => return self.reply(&packet, bare(ResponseType::BadRequest)),
             Err(BadBlock::Option) => {
                 // A non-confirmable one is ignored (RFC 7252, section 5.4.1).
-                if packet.header.get_type() == MessageType::Confirmable {
-                    self.reply(&packet, bare(ResponseType::BadOption));
+                let refusal = bare(ResponseType::BadOption);
+                match packet.header.get_type() {
+                    MessageType::Confirmable => self.reply(&packet, refusal),
+                    _ => self.note_refused(&packet, &refusal),
                 }
                 return;
             }

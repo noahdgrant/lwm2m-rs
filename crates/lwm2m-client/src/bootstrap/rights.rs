@@ -21,9 +21,13 @@ type Before = (u16, u16, Option<Change>);
 /// Nothing may be left of them after this. [`Changes::check`] refuses that then. `before` gets what
 /// has to be restored for the session to go on.
 ///
-/// It is for our own Access Control object. That of an application has its own way.
+/// It is for our own Access Control object, when it is configurable. That of an application has its
+/// own way.
 pub(super) fn clean_up(changes: &mut Changes, objects: &mut dyn Objects, before: &mut Vec<Before>) {
-    if find(objects, ACCESS_CONTROL).is_none_or(|object| object.access_control().is_none()) {
+    let is_ours = find(objects, ACCESS_CONTROL).is_some_and(|object| {
+        object.definition().configurable && object.access_control().is_some()
+    });
+    if !is_ours {
         return;
     }
     if changes.opens() == Some(true) {

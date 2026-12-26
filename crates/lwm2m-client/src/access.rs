@@ -169,13 +169,15 @@ fn opens(before: usize, after: usize, asked: Option<bool>) -> bool {
     after == 0 && !asked.unwrap_or(before == 0)
 }
 
-/// The same for these changes of a bootstrap. An object that checks by itself has its own way.
+/// The same for these changes of a bootstrap. An object that checks by itself has its own way, and
+/// one that is not configurable stays as it is.
 #[cfg(feature = "access-control")]
 pub(crate) fn would_open(changes: &crate::bootstrap::Changes, objects: &mut dyn Objects) -> bool {
     use crate::bootstrap::view::{ACCESS_CONTROL, View, find};
 
-    let Some(object) = find(objects, ACCESS_CONTROL).filter(|object| !object.checks_access())
-    else {
+    let object = find(objects, ACCESS_CONTROL)
+        .filter(|object| !object.checks_access() && object.definition().configurable);
+    let Some(object) = object else {
         return false;
     };
     let before = object.instances().len();
@@ -185,6 +187,9 @@ pub(crate) fn would_open(changes: &crate::bootstrap::Changes, objects: &mut dyn 
 
 /// What requests of the bootstrap server were about that got an error, whatever part of the client
 /// answered them.
+///
+/// One that cannot be parsed, or has too many options, is not among them. It gets a reset and no
+/// answer, and nobody knows what it was about.
 #[cfg(feature = "access-control")]
 #[derive(Clone, Copy)]
 pub(crate) struct Refused(u8);
@@ -199,7 +204,12 @@ impl Refused {
         transfers.watch_refused(Self::of);
     }
 
-    /// What was noted since the last time.
+    /// What was noted since it was taken last.
+    pub(crate) fn seen(transfers: &Transfers) -> Self {
+        Self(transfers.refused())
+    }
+
+    /// The same, and forgets it.
     pub(crate) fn take(transfers: &mut Transfers) -> Self {
         Self(transfers.take_refused())
     }

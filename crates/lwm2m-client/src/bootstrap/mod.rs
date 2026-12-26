@@ -451,6 +451,9 @@ struct Pending {
 /// object was empty before stays open, unless a write of rights gets an error: then the server has
 /// to write some, or to delete `/2`.
 ///
+/// An Access Control object that is not [configurable](crate::Definition::configurable) stays as it
+/// is through all of this.
+///
 /// That is so with the Access Control object of this crate, which takes the feature
 /// `access-control`. An application with its own has to clean up when it gets [`Event::Finished`],
 /// unless the bootstrap server does.
@@ -580,6 +583,7 @@ impl<R: Random> Bootstrap<R> {
         };
         let hold_off = view.seconds(self.account, HOLD_OFF).unwrap_or(0);
         self.forget_request();
+        self.forget_refused();
         self.origin = Origin::Device;
         self.attempts = Attempts::first();
         self.state = State::Waiting(now.saturating_add(Duration::from_secs(hold_off.into())));
@@ -746,7 +750,14 @@ impl<R: Random> Bootstrap<R> {
         }
     }
 
+    /// Errors from before a session, or from the last one, say nothing about the next.
+    fn forget_refused(&mut self) {
+        #[cfg(feature = "access-control")]
+        let _ = Refused::take(&mut self.transfers);
+    }
+
     fn send_request(&mut self, now: Duration) {
+        self.forget_refused();
         let mut request = Packet::new();
         request.header.set_type(MessageType::Confirmable);
         request.header.code = MessageClass::Request(RequestType::Post);
@@ -776,6 +787,7 @@ impl<R: Random> Bootstrap<R> {
 
     fn failed(&mut self, failure: Failure, now: Duration) {
         self.forget_request();
+        self.forget_refused();
         let retry_at = match mem::replace(&mut self.origin, Origin::Device) {
             Origin::Device => {
                 let delay = self.attempts.failed(&self.config.retry);
@@ -797,6 +809,7 @@ impl<R: Random> Bootstrap<R> {
         if let Origin::Server { began_at, .. } = mem::replace(&mut self.origin, Origin::Device) {
             self.starts.ended(false, began_at, now);
         }
+        self.forget_refused();
         self.state = State::Idle;
     }
 
@@ -878,10 +891,14 @@ impl<R: Random> Bootstrap<R> {
             return dispatch::response(ResponseType::ServiceUnavailable);
         }
         let mut session = self.session();
+        // The server may have been refused rights before it began with something else.
+        #[cfg(feature = "access-control")]
+        session.note_refused(Refused::seen(&self.transfers));
         let Answer::Done(response) = session.handle(request, objects) else {
             return unauthorized;
         };
         if status(response.header.code) < StatusCode::BAD_REQUEST {
+            self.forget_refused();
             let origin = Origin::Server {
                 began_at: now,
                 waited_until: self.waits_until(),
@@ -900,11 +917,8 @@ impl<R: Random> Bootstrap<R> {
     fn handle_request(&mut self, request: &Packet, objects: &mut dyn Objects, now: Duration) {
         // Before the request is done: it may be the one that asks for all rights again.
         #[cfg(feature = "access-control")]
-        {
-            let refused = Refused::take(&mut self.transfers);
-            if let State::Configuring(session, _) = &mut self.state {
-                session.note_refused(refused);
-            }
+        if let State::Configuring(session, _) = &mut self.state {
+            session.note_refused(Refused::take(&mut self.transfers));
         }
         let mut unfinished_at = self.unfinished_at(now);
         if let Origin::Server { began_at, .. } = self.origin {

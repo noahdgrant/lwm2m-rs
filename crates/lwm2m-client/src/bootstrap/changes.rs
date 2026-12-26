@@ -40,8 +40,8 @@ pub struct Changes {
     /// By object and instance.
     of: BTreeMap<u16, BTreeMap<u16, Change>>,
     /// Whether the bootstrap server wants each server to have all rights. It does once it deletes
-    /// the whole Access Control object, and does not once a request of it gets an error that may be
-    /// about rights. `None` when it said nothing, or wrote rights since.
+    /// the whole Access Control object, and does not once a write of rights is refused. `None` when
+    /// it said nothing, or has since written rights or got another error that may be about them.
     #[cfg(feature = "access-control")]
     opens: Option<bool>,
 }

@@ -113,9 +113,11 @@ impl Session {
     /// Hears what the errors were about that requests got since the last time.
     #[cfg(feature = "access-control")]
     pub fn note_refused(&mut self, refused: Refused) {
-        let wanted_all = self.changes.opens() == Some(true);
-        if refused.wrote_rights() || wanted_all && refused.may_be_about_rights() {
+        if refused.wrote_rights() {
             self.changes.set_opens(Some(false));
+        } else if refused.may_be_about_rights() && self.changes.opens() == Some(true) {
+            // It has not asked for all rights then. That does no harm to a device that is open.
+            self.changes.set_opens(None);
         }
     }
 
@@ -488,7 +490,9 @@ impl Session {
             self.changes.delete(object, instance, there);
         }
         #[cfg(feature = "access-control")]
-        if matches!(path, Path::Root | Path::Object(ACCESS_CONTROL)) {
+        if matches!(path, Path::Root | Path::Object(ACCESS_CONTROL))
+            && find(objects, ACCESS_CONTROL).is_some_and(|object| object.definition().configurable)
+        {
             self.changes.set_opens(Some(true));
         }
         Ok(())
