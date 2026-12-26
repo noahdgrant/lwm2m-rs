@@ -12,6 +12,7 @@ use std::{
     convert::Infallible,
     future::{pending, ready},
     rc::Rc,
+    time::Duration,
 };
 
 use common::{LIFETIME, Random, SERVER, World, address, count, test_server};
@@ -260,20 +261,59 @@ fn an_update_after_a_send_finds_out_that_the_session_is_lost() {
 }
 
 #[test]
-fn a_handshake_after_one_that_failed_has_a_new_port() {
+fn nobody_can_stop_a_handshake_of_the_device_with_a_forged_alert() {
     let (mut world, front) = with_key(KEY);
+    // The answer comes after the alert.
     front.to_device.set(|_| Fate::Lost);
     world.client.register();
     world.pass(1);
     front.order.signal(Order::Forge(ALERT.into()));
     world.settle();
+    assert_eq!(world.client.dtls_failure(), None);
     front.to_device.set(|_| Fate::Arrives);
-    assert_eq!(world.until_event(30), Event::Registered);
+    assert_eq!(world.until_event(5), Event::Registered);
+    assert_eq!(front.to_server.peers.borrow().len(), 1);
+    assert_eq!(front.connected.borrow().len(), 1);
+    assert_eq!(world.client.dtls_failure(), None);
+    assert_eq!(noted_alert(&world), None);
+}
+
+/// Neither does what comes beside the alert in its datagram get lost.
+#[test]
+fn a_server_is_heard_beside_a_forged_alert() {
+    let (mut world, front) = with_key(KEY);
+    front.to_device.with(|datagram| [&ALERT, datagram].concat());
+    world.client.register();
+    // The one before the encrypted answer comes when the device has a session.
+    assert_eq!(world.until_event(5), Event::Registered);
+    assert_eq!(front.to_server.peers.borrow().len(), 1);
+    assert_works(&mut world, &front);
+    assert_eq!(noted_alert(&world), None);
+}
+
+#[test]
+fn a_handshake_that_came_to_nothing_has_the_last_alert_and_the_next_a_new_port() {
+    let (mut world, front) = with_key(KEY);
+    front.to_device.set(|_| Fate::Lost);
+    world.client.register();
+    world.pass(1);
+    for alert in [ALERT, UNKNOWN_IDENTITY] {
+        front.order.signal(Order::Forge(alert.into()));
+        world.settle();
+    }
+    world.pass(50);
+    assert_eq!(world.client.dtls_failure(), None);
+    world.pass(10);
+    let failure = Some(DtlsFailure::Alert(115));
+    assert_eq!(world.client.dtls_failure(), failure);
+    assert_eq!(noted_alert(&world), Some(115));
+    front.to_device.set(|_| Fate::Arrives);
+    // The first attempt has to end before the next.
+    world.until(200, |world| world.client.is_registered());
+    assert_eq!(world.client.dtls_failure(), None);
     let peers = front.to_server.peers.borrow().clone();
     assert_eq!(peers.len(), 2);
     assert_eq!(*front.connected.borrow(), peers[1..]);
-    // Anyone could have sent that alert.
-    assert_eq!(noted_alert(&world), None);
 }
 
 #[test]
@@ -506,7 +546,7 @@ fn a_device_that_waits_for_its_next_attempt_does_not_sleep_in_a_handshake() {
     world.client.register();
     // The first handshake fails, and the last transmission of the Register begins another.
     world.pass(20);
-    front.order.signal(Order::Forge(ALERT.into()));
+    front.order.signal(Order::Forge(wrong_hello()));
     let failed = world.until_event(100);
     assert!(matches!(failed, Event::RegisterFailed { .. }), "{failed:?}");
     let slept = sleeps(&mut world);
@@ -658,6 +698,17 @@ fn has_finished(events: &RefCell<Vec<Said>>) -> bool {
 
 /// A fatal alert that nobody has signed, such as of a server without the key, or of anyone else.
 const ALERT: [u8; 15] = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2, 2, 40];
+/// The same that says unknown_psk_identity (RFC 4279, section 2).
+const UNKNOWN_IDENTITY: [u8; 15] = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2, 2, 115];
+
+/// A ServerHello with TLS_RSA_WITH_NULL_MD5, which nobody has asked for. It ends a handshake at once.
+fn wrong_hello() -> Vec<u8> {
+    let mut hello = vec![22, 254, 253, 0, 0, 0, 0, 0, 0, 0, 9, 0, 50];
+    hello.extend([2, 0, 0, 38, 0, 0, 0, 0, 0, 0, 0, 38, 254, 253]);
+    hello.extend([7; 32]);
+    hello.extend([0, 0, 1, 0]);
+    hello
+}
 
 #[test]
 fn a_bootstrap_server_gets_its_last_answer_after_a_handshake_that_failed() {
@@ -666,7 +717,7 @@ fn a_bootstrap_server_gets_its_last_answer_after_a_handshake_that_failed() {
     front.to_device.set(|_| Fate::Lost);
     let outcome = bootstrap(&mut world, None);
     world.pass(1);
-    front.order.signal(Order::Forge(ALERT.into()));
+    front.order.signal(Order::Forge(wrong_hello()));
     world.settle();
     front.to_device.set(|_| Fate::Arrives);
     world.until(100, |_| outcome.borrow().is_some());
@@ -882,7 +933,7 @@ fn an_endpoint_does_not_sleep_in_a_handshake() {
     let mut it = Several::with(parameters, default_endpoint_config());
     it.second.to_device.set(|_| Fate::Lost);
     it.world.pass(20);
-    it.second.order.signal(Order::Forge(ALERT.into()));
+    it.second.order.signal(Order::Forge(wrong_hello()));
     let failed = |event: &EndpointEvent| {
         matches!(
             event,
@@ -904,7 +955,7 @@ fn an_endpoint_does_not_sleep_in_a_handshake() {
     });
     let second = Some(2);
     let failure = || it.endpoint.dtls_failure(second);
-    assert_eq!(failure(), Some(DtlsFailure::Alert(40)));
+    assert_eq!(failure(), Some(DtlsFailure::Refused));
     // The first server lets it sleep before the second handshake is given up.
     it.world.until(100, |_| slept.get());
     assert_eq!(failure(), Some(DtlsFailure::TimedOut));
@@ -964,6 +1015,28 @@ fn an_endpoint_says_which_server_it_has_no_session_with() {
     it.second.to_device.set(|_| Fate::Arrives);
     it.until_registered(300);
     assert_eq!(it.endpoint.dtls_failure(Some(2)), None);
+}
+
+#[test]
+fn an_endpoint_whose_server_does_not_know_its_key_asks_the_bootstrap_server() {
+    // Any other alert may be over by the next attempt, as may silence.
+    for (alert, bootstraps) in [(None, 1), (Some(ALERT), 1), (Some(UNKNOWN_IDENTITY), 2)] {
+        let mut config = default_endpoint_config();
+        config.bootstrap_pause = Duration::from_secs(10);
+        let mut it = Several::with(Register::new("device", LIFETIME), config);
+        it.second.to_device.set(|_| Fate::Lost);
+        it.world.pass(20);
+        if let Some(alert) = alert {
+            it.second.order.signal(Order::Forge(alert.into()));
+        }
+        // The handshake is over by then, and long before all attempts are.
+        it.world.pass(45);
+        assert_eq!(it.provisioning.connected.borrow().len(), bootstraps);
+        assert!(it.endpoint.is_registered(1));
+        it.second.to_device.set(|_| Fate::Arrives);
+        it.until_registered(300);
+        assert_eq!(it.provisioning.connected.borrow().len(), bootstraps);
+    }
 }
 
 #[test]

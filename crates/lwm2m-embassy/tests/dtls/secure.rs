@@ -77,6 +77,7 @@ pub enum Fate {
 }
 
 type Fates = Box<dyn Fn(usize) -> Fate>;
+type Change = Box<dyn Fn(&[u8]) -> Vec<u8>>;
 
 /// The way to the server, or back.
 #[derive(Default)]
@@ -84,6 +85,7 @@ pub struct Way {
     /// How many datagrams there were.
     pub count: Cell<usize>,
     fate: RefCell<Option<Fates>>,
+    change: RefCell<Option<Change>>,
     held: RefCell<Option<(IpEndpoint, Vec<u8>)>>,
     /// The devices, or the ports of one, in the order in which they came.
     pub peers: RefCell<Vec<IpEndpoint>>,
@@ -93,6 +95,11 @@ impl Way {
     /// `fate` gets how many datagrams were before.
     pub fn set(&self, fate: impl Fn(usize) -> Fate + 'static) {
         *self.fate.borrow_mut() = Some(Box::new(fate));
+    }
+
+    /// `change` gets each datagram, and what arrives is what it gives.
+    pub fn with(&self, change: impl Fn(&[u8]) -> Vec<u8> + 'static) {
+        *self.change.borrow_mut() = Some(Box::new(change));
     }
 
     /// Nothing goes in the clear in any test: all that passes has to be a record of DTLS 1.2, or of
@@ -107,7 +114,9 @@ impl Way {
         let index = self.count.replace(self.count.get() + 1);
         let fate = self.fate.borrow();
         let fate = fate.as_ref().map_or(Fate::Arrives, |fate| fate(index));
-        let datagram = (peer, datagram.to_vec());
+        let change = self.change.borrow();
+        let changed = change.as_ref().map(|change| change(datagram));
+        let datagram = (peer, changed.unwrap_or_else(|| datagram.to_vec()));
         let mut arrive = match fate {
             Fate::Arrives => vec![datagram],
             Fate::Twice => vec![datagram.clone(), datagram],

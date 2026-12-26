@@ -98,9 +98,12 @@
 //! that does not answer. `Client::dtls_failure` says more, as far as the server does: many do not
 //! answer then.
 //!
-//! The Server object gets the alert that has ended a session (`/1/x/11`). One in a handshake ends
-//! that too, and is only in `Client::dtls_failure`: it is not encrypted, so anyone can forge it, and
-//! an [`Endpoint`] does not bootstrap for it.
+//! The Server object gets the alert that has ended a session (`/1/x/11`). In a handshake an alert is
+//! not encrypted, so anyone can forge it, and it does not end the handshake. When that is not done
+//! after its 60 seconds, the Server object and `Client::dtls_failure` have the last alert that came.
+//! An [`Endpoint`] then goes to its bootstrap server if the alert says that the credentials are
+//! wrong ([`lwm2m_client::needs_credentials`]), no more often than its limits allow, and goes on
+//! trying with those that it has.
 //!
 //! ## The randomness has to be good
 //!

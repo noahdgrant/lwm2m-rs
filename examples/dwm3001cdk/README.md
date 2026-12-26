@@ -52,7 +52,7 @@ cargo run -p lwm2m-tokio --example server coaps://192.168.77.1:5684 my-device 00
 
 The key exchange and the nonces draw from the random number generator of the chip, with its bias correction on.
 
-`soak` and `dtls` together only fit into the flash with `CARGO_PROFILE_RELEASE_OPT_LEVEL=z`, where they take 473 KiB.
+`soak` and `dtls` together only fit into the flash with `CARGO_PROFILE_RELEASE_OPT_LEVEL=z`, where they take 474 KiB.
 
 ## Size
 

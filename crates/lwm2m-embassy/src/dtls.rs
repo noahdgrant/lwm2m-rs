@@ -87,11 +87,15 @@ impl core::error::Error for InvalidPreSharedKey {}
 pub enum DtlsFailure {
     /// The handshake was not completed in 60 seconds. The server cannot be reached, or it does not
     /// know the identity or has another key for it: many servers do not answer then, as nobody
-    /// should find out which identities there are.
+    /// should find out which identities there are. When the server has sent an alert meanwhile this
+    /// is [`Alert`](Self::Alert).
     TimedOut,
     /// The server ended it with this alert (RFC 5246, section 7.2). A server may say 115 when it
     /// does not know the identity, and 51 when it does not want to say so (RFC 4279, section 2).
-    /// During the handshake an alert is not protected, so it can be forged.
+    ///
+    /// During the handshake an alert is not protected, so anyone can forge it. It then does not end
+    /// the handshake, which goes on for its 60 seconds, and this says that it was not completed in
+    /// that time and which alert came last.
     Alert(u8),
     /// The server closed the session, such as when it stops.
     Closed,
@@ -115,7 +119,10 @@ impl fmt::Display for DtlsFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TimedOut => f.write_str("the DTLS handshake was not completed in time"),
-            Self::Alert(alert) => write!(f, "the server ended the DTLS session with alert {alert}"),
+            Self::Alert(alert) => write!(
+                f,
+                "there is no DTLS session, and the server sent alert {alert}"
+            ),
             Self::Closed => f.write_str("the server closed the DTLS session"),
             Self::Refused => f.write_str("the server does not do DTLS as the client needs it"),
         }

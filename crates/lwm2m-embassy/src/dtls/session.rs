@@ -2,6 +2,7 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use core::time::Duration;
 
 use dimpl::{Arc, Config, Instant, Output, PskClient, PskResolver, crypto::Dtls12CipherSuite};
+use lwm2m_core::dtls::take_plain_fatal_alert;
 
 use super::{DtlsFailure, PreSharedKey, crypto, random};
 
@@ -64,6 +65,8 @@ pub(crate) enum Said<'a> {
 pub(crate) struct Session {
     dtls: PskClient,
     pub is_connected: bool,
+    /// The last that came during the handshake and was not encrypted, so that it may be forged.
+    alert: Option<u8>,
     /// When to call [`Self::handle_timeout`].
     pub timeout: Duration,
 }
@@ -80,6 +83,7 @@ impl Session {
         Box::new(Self {
             dtls: PskClient::new(config, instant(now)),
             is_connected: false,
+            alert: None,
             timeout: now,
         })
     }
@@ -93,9 +97,18 @@ impl Session {
         now: Duration,
         said: impl FnMut(Said<'_>),
     ) -> Result<(), DtlsFailure> {
-        self.dtls.handle_timeout(instant(now))?;
+        self.advance(now)?;
         let datagram = buffer.get(..length).unwrap_or_default();
-        self.dtls.handle_packet(datagram)?;
+        // The library would end the handshake.
+        match take_plain_fatal_alert(datagram).filter(|_| !self.is_connected) {
+            Some((alert, rest)) => {
+                self.alert = Some(alert);
+                if !rest.is_empty() {
+                    self.dtls.handle_packet(&rest)?;
+                }
+            }
+            None => self.dtls.handle_packet(datagram)?,
+        }
         self.poll(buffer, said)
     }
 
@@ -111,7 +124,7 @@ impl Session {
         if data.len() > MAX_PLAINTEXT {
             return Ok(());
         }
-        self.dtls.handle_timeout(instant(now))?;
+        self.advance(now)?;
         self.dtls.send_application_data(data)?;
         self.poll(buffer, said)
     }
@@ -122,8 +135,17 @@ impl Session {
         now: Duration,
         said: impl FnMut(Said<'_>),
     ) -> Result<(), DtlsFailure> {
-        self.dtls.handle_timeout(instant(now))?;
+        self.advance(now)?;
         self.poll(buffer, said)
+    }
+
+    /// Does what is due. When the time for the handshake is over, an alert that came says why.
+    fn advance(&mut self, now: Duration) -> Result<(), DtlsFailure> {
+        let result = self.dtls.handle_timeout(instant(now));
+        result.map_err(|error| match (error.into(), self.alert) {
+            (DtlsFailure::TimedOut, Some(alert)) => DtlsFailure::Alert(alert),
+            (failure, _) => failure,
+        })
     }
 
     /// Gives what tells the server that this is the end. Before it is connected that is nothing.
