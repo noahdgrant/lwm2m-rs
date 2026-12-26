@@ -70,6 +70,11 @@
 //! # }
 //! ```
 //!
+//! The identity of the key, here `my-device`, has to be the endpoint name that the client registers
+//! with, unless the server has a table that says otherwise (LwM2M Transport 1.1, section 5.2.6). A
+//! server refuses any other name with 4.00, which is a `RegisterFailed` although there is
+//! a session.
+//!
 //! The only cipher suite is `TLS_PSK_WITH_AES_128_CCM_8`, which every LwM2M server that takes such
 //! keys has to have (LwM2M Transport 1.1, section 5.2.8.1). There are no certificates, no raw public
 //! keys, no Connection ID (RFC 9146), and a session is not resumed: each begins with a whole

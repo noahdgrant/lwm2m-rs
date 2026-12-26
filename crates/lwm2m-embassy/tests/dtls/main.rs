@@ -269,6 +269,41 @@ fn a_handshake_after_one_that_failed_has_a_new_port() {
     assert_eq!(*front.connected.borrow(), peers[1..]);
 }
 
+#[test]
+fn a_handshake_after_an_outage_in_one_has_a_new_port() {
+    let (mut world, front) = with_key(KEY);
+    front.to_device.set(|_| Fate::Lost);
+    world.client.register();
+    world.pass(1);
+    world.plug(false);
+    world.pass(1);
+    front.to_device.set(|_| Fate::Arrives);
+    world.plug(true);
+    assert_eq!(world.until_event(5), Event::Registered);
+    let peers = front.to_server.peers.borrow().clone();
+    assert_eq!(peers.len(), 2);
+    assert_eq!(*front.connected.borrow(), peers[1..]);
+}
+
+/// The client gives up on leaving while it has a handshake with the server that does not answer.
+#[test]
+fn a_handshake_after_one_that_the_client_gave_up_has_a_new_port() {
+    let (mut world, front) = registered();
+    front.to_device.set(|_| Fate::Lost);
+    world.client.deregister();
+    world.pass(50);
+    let other = Ipv4Address::new(10, 0, 0, 77);
+    world.device.set_config_v4(ConfigV4::Static(address(other)));
+    let failed = Event::DeregisterFailed(Failure::TimedOut);
+    assert_eq!(world.until_event(94), failed);
+    front.to_device.set(|_| Fate::Arrives);
+    world.client.register();
+    assert_eq!(world.until_event(5), Event::Registered);
+    let peers = front.to_server.peers.borrow().clone();
+    assert_eq!(peers.len(), 3);
+    assert_eq!(front.connected.borrow().last(), peers.last());
+}
+
 /// What the client had to say to nobody does not end the session of a later run.
 #[test]
 fn a_run_begins_without_notes_of_what_was_before() {

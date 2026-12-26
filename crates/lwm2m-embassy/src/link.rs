@@ -339,8 +339,11 @@ impl Link<'_> {
     /// Ends the session, if there is one, and tells the server.
     pub fn close(&mut self, buffer: &mut [u8]) {
         let to = self.to();
-        let session = self.secure.as_mut().and_then(|it| it.session.take());
-        if let Some(session) = session {
+        let is_connecting = self.is_connecting();
+        if let Some(secure) = &mut self.secure
+            && let Some(session) = secure.session.take()
+        {
+            secure.needs_port |= is_connecting;
             session.close(buffer, |said| {
                 if let Said::Send(datagram) = said {
                     transmit(&self.socket, to, datagram);
