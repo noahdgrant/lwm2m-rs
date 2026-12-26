@@ -179,7 +179,8 @@ impl<C: Connector> Bootstrap<C> {
     ///
     /// `store` gets the objects as they were, what changes, and for how long the account of the
     /// bootstrap server may be kept ([`Bootstrapped::account_timeout`]). To store the objects whole,
-    /// [apply](Changes::apply) the changes to a copy. The future it returns cannot borrow them, so
+    /// [apply](Changes::apply) the changes to a copy. That may have only some of the objects, and
+    /// [`Changes::missing`] then says what is left out. The future it returns cannot borrow them, so
     /// that all of this can be spawned: take what it needs before. It may be dropped half-way, so
     /// have it store all or nothing. The bootstrap server asks again meanwhile, after pauses that double: when it
     /// takes more than 2 seconds and the answer is then lost, the server may take the bootstrap as

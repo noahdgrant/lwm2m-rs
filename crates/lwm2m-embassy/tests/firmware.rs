@@ -399,7 +399,8 @@ fn a_push_ends_when_a_bootstrap_takes_its_server_away_or_the_endpoint_ends() {
     let (mut world, first) = world();
     let second = OtherServer::start(&mut world, PORT + 1);
     let _provisioning = Provisioning::start(&mut world, || {
-        let configuration = Configuration::new().delete(Path::Root);
+        // A Delete of everything would take the Firmware Update object as well.
+        let configuration = Configuration::new().delete(Path::Object(0));
         Ok(configuration.server(&account(2, PORT + 1)))
     });
     let uri = |port| format!("coap://{SERVER}:{port}");

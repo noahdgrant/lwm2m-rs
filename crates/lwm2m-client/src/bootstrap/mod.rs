@@ -138,7 +138,8 @@ pub struct Config {
     /// default is 1 MiB.
     ///
     /// The other limits are for one session, and each can add to what is there. This one also counts
-    /// what the device had from before, of each object that a bootstrap server can write. It asks
+    /// what the device had from before, of each object that a bootstrap server can write. One that
+    /// has only a single instance counts when this session changes it. It asks
     /// an object of the application only for what a server can read. What that object holds beside
     /// it, such as a key, is for its [`accepts`](crate::Object::accepts) to limit.
     ///
@@ -185,7 +186,8 @@ pub enum Event {
     /// more rights.
     ///
     /// A [`Client`](crate::Client) that is there from before has to look at the objects again
-    /// ([`Client::objects_changed`](crate::Client::objects_changed)). If its server has no account
+    /// ([`Client::objects_changed`](crate::Client::objects_changed)), and has to be told of each
+    /// object in the changes ([`Client::values_changed`](crate::Client::values_changed)). If its server has no account
     /// any more, or another, it is of no use.
     ///
     /// After [`Bootstrap::store_first`] the objects are not that yet, and the server has no answer:
@@ -364,7 +366,7 @@ pub fn purge_account(objects: &mut dyn Objects) -> Option<Changes> {
     if let Some(instance) = oscore {
         changes.delete(OSCORE, instance, true);
     }
-    changes.apply(objects).ok()?;
+    changes.apply_all(objects).ok()?;
     Some(changes)
 }
 
@@ -429,15 +431,22 @@ struct Pending {
 ///
 /// The bootstrap server can write and delete the instances of each object that is
 /// [configurable](crate::Definition::configurable), also what no other server gets to, and read
-/// the Server and the Access Control objects. The objects have nothing of it until the server says
+/// the Server and the Access Control objects. All objects of this crate are, and one of the
+/// application's [when it says so](crate::Object#bootstrap). A Delete of everything leaves its own
+/// account and the Device object. The objects have nothing of it until the server says
 /// that it is done, and the whole is consistent. Then they have all of it. So a bootstrap that
 /// ends half-way changes nothing, and the device still has what it needs to try again.
 ///
 /// When a server has no account any more in the end, its access rights go as well, with what only it
-/// had access to (LwM2M Transport 1.1, section 5.2.5, points 2 and 3). One whose account is deleted
-/// and written again keeps them, as they belong to its Short Server ID. So give a new server an ID
-/// that no other had, or write the rights again: with the ID of one that goes in the same bootstrap
-/// it gets the rights of that one. The specification has them
+/// had access to (LwM2M Transport 1.1, section 5.2.5, points 2 and 3). An instance stays all the
+/// same when the bootstrap server wrote it, or gave others rights to it, before or after it deleted
+/// the account. So does that of an object that can have no other, such as Firmware Update, as no
+/// server made it: nobody but a bootstrap server gets to it then, until there are rights to it
+/// again.
+///
+/// A server whose account is deleted and written again keeps its rights, as they belong to its Short
+/// Server ID. So give a new server an ID that no other had, or write the rights again: with the ID
+/// of one that goes in the same bootstrap it gets the rights of that one. The specification has them
 /// deleted at once, but a bootstrap server that writes the same accounts again would so take away
 /// all rights there are, and without any each server may do everything.
 ///
@@ -544,7 +553,7 @@ impl<R: Random> Bootstrap<R> {
         let State::Storing(request) = &self.state else {
             return Err(StoredError::NotWaiting);
         };
-        if let Err(what) = changes.apply(objects) {
+        if let Err(what) = changes.apply_all(objects) {
             self.failed(Failure::NotTaken(what.clone()), now);
             return Err(StoredError::NotTaken(what));
         }
@@ -940,7 +949,7 @@ impl<R: Random> Bootstrap<R> {
                     Answer::Finished(Ok(outcome)) => {
                         if !self.store_first {
                             // The session has just asked them.
-                            let _ = outcome.changes.apply(objects);
+                            let _ = outcome.changes.apply_all(objects);
                         }
                         let timeout = outcome.account_timeout;
                         self.events.push_back(Event::Finished {

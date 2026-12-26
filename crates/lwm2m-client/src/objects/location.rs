@@ -1,6 +1,6 @@
 //! Where a device is.
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
 
 use lwm2m_core::{
     data::{Value, ValueType},
@@ -8,8 +8,9 @@ use lwm2m_core::{
 };
 
 use crate::{
+    bootstrap::Change,
     later::Request,
-    object::{Contents, Definition, Error, Object, Resource},
+    object::{Contents, Definition, Error, Object, Resource, Values},
 };
 
 /// The Location object (6): where the device is.
@@ -22,6 +23,9 @@ use crate::{
 /// [`values_changed`](crate::Client::values_changed) with [`PATH`](Self::PATH) for each after that,
 /// and a server that observes it is told. When the device does not know any more where it is, leave
 /// the last position there: its time says how old it is.
+///
+/// A bootstrap server can write a position, and take away the one there is. The next that the
+/// application sets takes the place of either.
 ///
 /// It is the same in LwM2M 1.0 and 1.1.
 ///
@@ -76,12 +80,39 @@ const LOCATION: Definition<'static> = Definition::new(
         Resource::read(5, ValueType::Time).mandatory(),
         Resource::read(6, ValueType::Float),
     ],
-);
+)
+.configurable();
 
 impl Location {
     /// Where the object is.
     pub const PATH: Path = Path::Instance(6, 0);
+
+    /// With what a bootstrap server changes, unless it cannot have that.
+    fn configured(&self, changes: &BTreeMap<u16, Change>) -> Option<Self> {
+        let mut position = self.position.clone();
+        for (instance, change) in changes {
+            if *instance != 0 {
+                return None;
+            }
+            let (held, values) = match change {
+                Change::Delete => {
+                    position = None;
+                    continue;
+                }
+                Change::Replace(values) if !MANDATORY.iter().all(|id| values.contains_key(id)) => {
+                    return None;
+                }
+                Change::Replace(values) => (Position::new(0.0, 0.0, 0), values),
+                Change::Update(values) => (position?, values),
+            };
+            position = Some(held.with(values)?);
+        }
+        Some(Self { position })
+    }
 }
+
+/// The latitude, the longitude and the time.
+const MANDATORY: [u16; 3] = [0, 1, 5];
 
 impl Position {
     /// The latitude and the longitude in degrees, and when the device was there in seconds since
@@ -96,6 +127,28 @@ impl Position {
             timestamp,
             speed: None,
         }
+    }
+
+    fn with(mut self, values: &Values) -> Option<Self> {
+        for (resource, contents) in values {
+            match (resource, contents) {
+                (4, Contents::Single(Value::Opaque(velocity))) => {
+                    self.velocity = Some(velocity.clone());
+                }
+                (5, Contents::Single(Value::Time(time))) => self.timestamp = *time,
+                (_, Contents::Single(Value::Float(number))) if number.is_finite() => match resource
+                {
+                    0 => self.latitude = *number,
+                    1 => self.longitude = *number,
+                    2 => self.altitude = Some(*number),
+                    3 => self.radius = Some(*number),
+                    6 => self.speed = Some(*number),
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        Some(self)
     }
 
     /// What the resource holds, if the device has it.
@@ -136,5 +189,15 @@ impl Object for Location {
         let position = self.position.as_ref();
         let contents = position.and_then(|position| position.contents(resource));
         contents.ok_or(Error::NotFound)
+    }
+
+    fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {
+        self.configured(changes).is_some()
+    }
+
+    fn configure(&mut self, changes: BTreeMap<u16, Change>) {
+        if let Some(configured) = self.configured(&changes) {
+            *self = configured;
+        }
     }
 }

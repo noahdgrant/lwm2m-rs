@@ -190,7 +190,11 @@ fn has_finished(events: &Events) -> bool {
 fn a_device_stores_what_it_is_given_and_then_registers_with_all_its_servers() {
     let mut world = world();
     let second = OtherServer::start(&mut world, SECOND);
-    let provisioning = Provisioning::start(&mut world, || servers(&[(7, PORT), (8, SECOND)]));
+    let provisioning = Provisioning::start(&mut world, || {
+        let offset = Path::Resource(3, 0, 14);
+        let nodes = [Node::new(offset, "+01:00".into())];
+        Ok(servers(&[(7, PORT), (8, SECOND)])?.write(offset, nodes))
+    });
     let endpoint = endpoint(objects());
     let events = listen(&mut world, &endpoint);
     let written = Rc::new(Signal::<NoopRawMutex, ()>::new());
@@ -204,8 +208,10 @@ fn a_device_stores_what_it_is_given_and_then_registers_with_all_its_servers() {
             &mut buffers,
             server_address,
             |objects, changes, _| {
-                let mut after = objects.clone();
+                // A copy of the accounts is enough, and what is not in it is known.
+                let mut after = (objects.0.clone(), objects.1.clone());
                 assert!(bootstrap::servers(&mut after).is_empty());
+                assert_eq!(changes.missing(&mut after), [3]);
                 changes.apply(&mut after).unwrap();
                 *to.borrow_mut() = Some(after);
                 let wait_for = Rc::clone(&wait_for);
@@ -236,6 +242,8 @@ fn a_device_stores_what_it_is_given_and_then_registers_with_all_its_servers() {
     let mut stored = flash.take().unwrap();
     let now = endpoint.with_objects(|objects| (objects.0.clone(), objects.1.clone()));
     assert_eq!((&stored.0, &stored.1), (&now.0, &now.1));
+    let offset = endpoint.with_objects(|objects| objects.2.utc_offset.clone());
+    assert_eq!(offset.as_deref(), Some("+01:00"));
     assert_eq!(bootstrap::servers(&mut stored).len(), 2);
 }
 

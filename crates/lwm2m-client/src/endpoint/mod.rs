@@ -162,8 +162,6 @@ use lwm2m_core::{
     status::StatusCode,
 };
 
-#[cfg(feature = "access-control")]
-use crate::bootstrap::view::ACCESS_CONTROL;
 use crate::{
     Answer, Client, Error, Failure, Objects, RegistrationError, Retry, SendValuesError, Sleep,
     Ticket,
@@ -1823,11 +1821,16 @@ impl<R: Random + Clone> Endpoint<R> {
             server.needs_help = false;
             server.client.set_retry(server.settings.retry);
             server.client.objects_changed(objects, now);
-            // Its server may have lost the right to what it observes.
-            #[cfg(feature = "access-control")]
-            if changes.of(ACCESS_CONTROL).is_some() {
-                let path = Path::Object(ACCESS_CONTROL);
-                server.client.values_changed(path, objects, now);
+            // It may observe what the bootstrap server wrote, or have lost the right to what it
+            // observes.
+            let mut last = None;
+            for (path, _) in changes.iter() {
+                let Path::Instance(object, _) = path else {
+                    continue;
+                };
+                if last.replace(object) != Some(object) {
+                    (server.client).values_changed(Path::Object(object), objects, now);
+                }
             }
             self.servers.push(server);
         }

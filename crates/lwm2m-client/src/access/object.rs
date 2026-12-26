@@ -69,7 +69,9 @@ const MAX_RIGHTS: usize = 17;
 ///   any each server would have all rights, and a server that deletes something would have brought
 ///   that about for the others.
 /// - When a server has no account any more after a bootstrap, its rights go as well, and what only
-///   it had access to, if that is [configurable](crate::Definition::configurable). That is never
+///   it had access to, if that is [configurable](crate::Definition::configurable) and of an object
+///   that can have [several](crate::Definition::multiple). What the device brings stays, such as
+///   its Firmware Update object, and no server gets to it until there are rights to it. That is never
 ///   the way to an object without instances: see [`Bootstrap`](crate::bootstrap::Bootstrap).
 /// - With one server, a client that registers with LwM2M 1.0 gives it all rights whatever there is
 ///   here. From 1.1 on the instances count for a single server as well.

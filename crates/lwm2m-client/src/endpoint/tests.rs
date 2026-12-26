@@ -223,6 +223,7 @@ type Things = (
     Many,
     crate::objects::AccessControl,
     rights::Parts,
+    crate::objects::ConnectivityMonitoring,
 );
 
 /// A device with its servers, whose clock only goes forward when there is nothing to do.
@@ -280,6 +281,8 @@ impl World {
                 crate::objects::AccessControl::default(),
                 #[cfg(feature = "access-control")]
                 rights::Parts::default(),
+                #[cfg(feature = "access-control")]
+                rights::network(),
             ),
             now: Duration::ZERO,
             answers: BTreeMap::new(),
@@ -3407,4 +3410,22 @@ fn other_servers_get_answers_when_the_devices_own_bootstrap_goes_on() {
     world.run(8);
     assert_eq!(world.bootstraps(), [600]);
     assert!(answers(&mut world, 1));
+}
+
+#[test]
+fn a_server_that_stays_is_told_what_a_bootstrap_wrote() {
+    let mut world = World::new().server(1, Accept, any).start();
+    world.objects.2.timezone = Some("Europe/Paris".into());
+    world.observe(1, "/3/0/15");
+    world.notifications([1]);
+    let node = Node::new(Path::Resource(3, 0, 15), "Europe/Rome".into());
+    let write = (RequestType::Put, "/3/0/15".to_string(), vec![node]);
+    world.configuration.push(write);
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    assert_eq!(world.objects.2.timezone.as_deref(), Some("Europe/Rome"));
+    assert!(world.is_registered(1));
+    assert_eq!(world.notifications([1]), [1]);
 }

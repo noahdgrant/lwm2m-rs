@@ -16,7 +16,9 @@ use lwm2m_core::{
 
 use super::{
     Change, Changes, INSTANCE_SIZE, Inconsistency, ServerAccount, VALUE_SIZE,
-    view::{ACCESS_CONTROL, ACCOUNT_TIMEOUT, OSCORE, SECURITY, SERVER, View, find},
+    view::{
+        ACCESS_CONTROL, ACCOUNT_TIMEOUT, OSCORE, SECURITY, SERVER, View, find, is_configurable,
+    },
 };
 #[cfg(feature = "access-control")]
 use crate::access::Refused;
@@ -335,7 +337,7 @@ impl Session {
             Path::Resource(object, instance, id) => (object, Some(instance), Some(id)),
             Path::Root | Path::ResourceInstance(..) => return Err(BAD_REQUEST),
         };
-        let target = find(objects, object).filter(|found| found.definition().configurable);
+        let target = find(objects, object).filter(|found| is_configurable(*found));
         let Some(target) = target else {
             self.lost_access_rights |= object == ACCESS_CONTROL;
             return Err(BAD_REQUEST);
@@ -370,6 +372,15 @@ impl Session {
             return Err(ResponseType::RequestEntityTooLarge);
         }
         let mut written = dispatch::gather(nodes, &resources)?;
+        for resource in resources.iter().filter(|resource| resource.fixed) {
+            let mut is_written = id == Some(resource.id);
+            for values in written.values_mut() {
+                is_written |= values.remove(&resource.id).is_some() && resource.mandatory;
+            }
+            if is_written {
+                return Err(BAD_REQUEST);
+            }
+        }
         if let Some(instance) = instance {
             let values = written.entry(instance).or_default();
             if let Some(id) = id
@@ -448,14 +459,14 @@ impl Session {
         match path {
             Path::Root => {
                 for object in view.objects() {
-                    if view.definition(object, |definition| definition.configurable) == Some(true) {
+                    if view.is_configurable(object) {
                         let instances = view.instances(object).into_iter();
                         targets.extend(instances.map(|instance| (object, instance)));
                     }
                 }
             }
             Path::Object(object) | Path::Instance(object, _) => {
-                if view.definition(object, |definition| definition.configurable) != Some(true) {
+                if !view.is_configurable(object) {
                     return Err(BAD_REQUEST);
                 }
                 let mut instances = view.instances(object);
@@ -662,9 +673,11 @@ fn size_of_nodes(nodes: &[Node]) -> usize {
 fn stored_size(view: &mut View<'_>) -> usize {
     let mut size: usize = 0;
     for object in view.objects() {
+        let is_changed = view.changes.of(object).is_some();
         let resources = view.definition(object, |definition| {
-            let resources = definition.configurable.then_some(definition.resources);
-            resources.unwrap_or_default().to_vec()
+            let counts = definition.configurable && (definition.multiple || is_changed);
+            let resources = definition.resources.iter().filter(|it| counts && !it.fixed);
+            resources.copied().collect::<Vec<_>>()
         });
         let resources = resources.unwrap_or_default();
         if resources.is_empty() {

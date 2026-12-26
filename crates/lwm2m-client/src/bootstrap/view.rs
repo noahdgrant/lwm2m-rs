@@ -1,4 +1,4 @@
-use alloc::{string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 use lwm2m_core::data::Value;
 
@@ -42,7 +42,24 @@ pub(crate) struct View<'a> {
     pub changes: &'a Changes,
 }
 
+/// Whether a bootstrap server can write and delete the instances of an object.
+///
+/// One that says so, and does not even take no changes, has another inside whose definition it
+/// passes on without the rest. It would refuse the whole bootstrap in the end. The accounts and the
+/// rights are not asked: they may hold something that only a bootstrap can put right.
+pub(crate) fn is_configurable(object: &dyn Object) -> bool {
+    let definition = object.definition();
+    definition.configurable
+        && (matches!(definition.id, SECURITY | SERVER | ACCESS_CONTROL | OSCORE)
+            || object.accepts(&BTreeMap::new()))
+}
+
 impl View<'_> {
+    /// Whether a bootstrap server can write and delete the instances of this object.
+    pub fn is_configurable(&mut self, id: u16) -> bool {
+        find(self.objects, id).is_some_and(|object| is_configurable(object))
+    }
+
     /// What an object is, if the device has it.
     pub fn definition<T>(&mut self, id: u16, look: impl FnOnce(Definition<'_>) -> T) -> Option<T> {
         find(self.objects, id).map(|object| look(object.definition()))

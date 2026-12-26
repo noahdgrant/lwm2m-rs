@@ -173,6 +173,8 @@ async fn a_device_from_the_factory_is_bootstrapped_and_registers_with_its_server
             .server(&second.account(2)),
         |configuration, (path, value)| configuration.write(path, [Node::new(path, value)]),
     );
+    let offset = Path::Resource(3, 0, 14);
+    let configuration = configuration.write(offset, [Node::new(offset, "+01:00".into())]);
     let (_configuration, given) = watch::channel(configuration);
     let (address, mut bootstrapped) = bootstrap_server(given).await;
 
@@ -181,6 +183,11 @@ async fn a_device_from_the_factory_is_bootstrapped_and_registers_with_its_server
     let driver = driver.with_store(move |objects, changes, account_timeout| {
         // They do not have it yet.
         assert_eq!(objects.1.accounts.len(), 0);
+        // A copy of the accounts is enough, and what is not in it is known.
+        let mut after = (objects.0.clone(), objects.1.clone());
+        assert_eq!(changes.missing(&mut after), [3]);
+        changes.apply(&mut after).unwrap();
+        assert_eq!(after.1.accounts.len(), 2);
         let what = (changes.clone(), account_timeout);
         let stored = stored.clone();
         async move {
@@ -201,7 +208,7 @@ async fn a_device_from_the_factory_is_bootstrapped_and_registers_with_its_server
     // It was stored before the bootstrap server was told.
     let (changes, account_timeout) = store.try_recv().unwrap();
     assert_eq!(account_timeout, None);
-    assert_eq!(changes.iter().count(), 4);
+    assert_eq!(changes.iter().count(), 5);
 
     let mut order = Vec::new();
     while order.len() < 2 {
@@ -222,6 +229,8 @@ async fn a_device_from_the_factory_is_bootstrapped_and_registers_with_its_server
     assert!(!endpoint.is_registered(3).await.unwrap());
     let nodes = first.server.read(id, Path::Resource(3, 0, 16)).await;
     assert_eq!(nodes.unwrap()[0].value, "U".into());
+    let nodes = first.server.read(id, offset).await;
+    assert_eq!(nodes.unwrap()[0].value, "+01:00".into());
 
     endpoint.deregister().await.unwrap();
     for server in [&mut first, &mut second] {

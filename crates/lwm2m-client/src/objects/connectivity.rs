@@ -1,6 +1,7 @@
 //! What a device says of its network: Connectivity Monitoring and Connectivity Statistics.
 
 use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
+use core::{mem, ops::RangeInclusive};
 
 use lwm2m_core::{
     arguments::Arguments,
@@ -9,7 +10,9 @@ use lwm2m_core::{
     path::Path,
 };
 
+use super::configure::{self, Configure, count, each, integer, number, text_of};
 use crate::{
+    bootstrap::Change,
     later::Request,
     object::{CanWrite, Contents, Definition, Error, Object, Resource, Values},
 };
@@ -17,9 +20,11 @@ use crate::{
 /// The Connectivity Monitoring object (4): the network that the device uses, and how well it
 /// receives it.
 ///
-/// A server can read it and nothing else. The fields are public, so that the application can
-/// change them at any time. Those that are `None` or empty the server does not see, but for the
-/// four that every device has to have.
+/// A server can read it and nothing else. A bootstrap server can also write it, and delete the
+/// instance. When it writes the whole instance, the bearers, the signal strength and the IP
+/// addresses stay as they are if it leaves them out, also after a Delete, as the device has to have
+/// them. The fields are public, so that the application can change them at any time. Those that
+/// are `None` or empty the server does not see, but for the four that every device has to have.
 ///
 /// Call [`values_changed`](crate::Client::values_changed) with [`PATH`](Self::PATH) after a change,
 /// and a server that observes it is told.
@@ -64,6 +69,13 @@ pub struct ConnectivityMonitoring {
     pub signal_snr: Option<i32>,
     /// LAC (12): the location area code, of a cellular network.
     pub location_area: Option<u32>,
+    /// Whether a bootstrap server has deleted the instance. No server sees it then, until a bootstrap
+    /// server writes it, or the application sets this to false. The other fields stay as they are.
+    ///
+    /// Then tell the client that the instances have changed
+    /// ([`objects_changed`](crate::Client::objects_changed)). With access rights no server gets to
+    /// it while there are none about it.
+    pub is_deleted: bool,
 }
 
 /// A kind of network, by its number in LwM2M Core 1.1, appendix E.5.
@@ -119,7 +131,8 @@ const MONITORING: Definition<'static> = Definition::new(
         Resource::read(12, ValueType::Integer),
     ],
 )
-.with_version(Version(1, 2));
+.with_version(Version(1, 2))
+.configurable();
 
 impl ConnectivityMonitoring {
     /// Where the object is.
@@ -141,6 +154,7 @@ impl ConnectivityMonitoring {
             country_code: None,
             signal_snr: None,
             location_area: None,
+            is_deleted: false,
         }
     }
 
@@ -184,6 +198,78 @@ impl NetworkBearer {
     fn number(self) -> i64 {
         i64::from(self as u8)
     }
+
+    fn with_number(number: i64) -> Option<Self> {
+        Some(match number {
+            0 => Self::Gsm,
+            1 => Self::TdScdma,
+            2 => Self::Wcdma,
+            3 => Self::Cdma2000,
+            4 => Self::WiMax,
+            5 => Self::LteTdd,
+            6 => Self::LteFdd,
+            7 => Self::NbIot,
+            21 => Self::Wlan,
+            22 => Self::Bluetooth,
+            23 => Self::Ieee802154,
+            41 => Self::Ethernet,
+            42 => Self::Dsl,
+            43 => Self::Plc,
+            _ => return None,
+        })
+    }
+}
+
+impl Configure for ConnectivityMonitoring {
+    fn is_deleted(&mut self) -> Option<&mut bool> {
+        Some(&mut self.is_deleted)
+    }
+
+    fn clear(&mut self) {
+        // The others are mandatory, and stay when there are no new ones.
+        *self = Self {
+            available_bearers: mem::take(&mut self.available_bearers),
+            ip_addresses: mem::take(&mut self.ip_addresses),
+            ..Self::new(self.bearer, self.signal_strength)
+        };
+    }
+
+    fn set(&mut self, resource: u16, contents: &Contents) -> Option<()> {
+        const NUMBER: RangeInclusive<i64> = i32::MIN as i64..=i32::MAX as i64;
+        let signed = || number(contents, NUMBER)?.try_into().ok();
+        let code = || number(contents, 0..=999)?.try_into().ok();
+        match resource {
+            0 => self.bearer = NetworkBearer::with_number(number(contents, NUMBER)?)?,
+            1 => {
+                let mut bearers = Vec::new();
+                for value in each(contents)?.values() {
+                    bearers.push(NetworkBearer::with_number(integer(value)?)?);
+                }
+                self.available_bearers = bearers;
+            }
+            2 => self.signal_strength = signed()?,
+            3 => self.link_quality = Some(signed()?),
+            4 | 5 | 7 => {
+                let mut texts = Vec::new();
+                for value in each(contents)?.values() {
+                    texts.push(text_of(value)?);
+                }
+                match resource {
+                    4 => self.ip_addresses = texts,
+                    5 => self.router_ip_addresses = texts,
+                    _ => self.access_points = texts,
+                }
+            }
+            6 => self.link_utilization = Some(number(contents, 0..=100)?.try_into().ok()?),
+            8 => self.cell_id = Some(count(contents)?),
+            9 => self.network_code = Some(code()?),
+            10 => self.country_code = Some(code()?),
+            11 => self.signal_snr = Some(signed()?),
+            12 => self.location_area = Some(count(contents)?),
+            _ => return None,
+        }
+        Some(())
+    }
 }
 
 /// The instances of a resource, from 0 on.
@@ -194,6 +280,10 @@ fn numbered(values: Vec<Value>) -> Contents {
 impl Object for ConnectivityMonitoring {
     fn definition(&self) -> Definition<'_> {
         MONITORING
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        (!self.is_deleted).then_some(0).into_iter().collect()
     }
 
     fn has(&self, _instance: u16, resource: u16) -> bool {
@@ -208,6 +298,16 @@ impl Object for ConnectivityMonitoring {
     ) -> Result<Contents, Error> {
         self.contents(resource).ok_or(Error::NotFound)
     }
+
+    fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {
+        let mut object = Self::new(self.bearer, 0);
+        object.is_deleted = self.is_deleted;
+        configure::configure(&mut object, changes).is_some()
+    }
+
+    fn configure(&mut self, changes: BTreeMap<u16, Change>) {
+        configure::configure(self, &changes);
+    }
 }
 
 /// The Connectivity Statistics object (7): how much the device sent and received since the server
@@ -218,6 +318,9 @@ impl Object for ConnectivityMonitoring {
 /// them to 0, and the application counts from there. It stops with [`STOP`](Self::STOP), or, when
 /// [`collection_period`](Self::collection_period) is not 0, that many seconds after the start. The
 /// counts then stay for the server to read. A start while it counts is a new one.
+///
+/// A bootstrap server can write all of it, and delete the instance. A Bootstrap-Write of the whole
+/// instance leaves no counts but those that it has.
 ///
 /// Call [`values_changed`](crate::Client::values_changed) with [`PATH`](Self::PATH) after a change,
 /// and a server that observes it is told.
@@ -242,6 +345,13 @@ pub struct ConnectivityStatistics {
     /// Collection Period (8): after how many seconds to stop counting, or 0 to go on until the
     /// server says so. The server can write it.
     pub collection_period: u32,
+    /// Whether a bootstrap server has deleted the instance. No server sees it then, until a bootstrap
+    /// server writes it, or the application sets this to false. The other fields stay as they are.
+    ///
+    /// Then tell the client that the instances have changed
+    /// ([`objects_changed`](crate::Client::objects_changed)). With access rights no server gets to
+    /// it while there are none about it.
+    pub is_deleted: bool,
 }
 
 const STATISTICS: Definition<'static> = Definition::new(
@@ -257,7 +367,8 @@ const STATISTICS: Definition<'static> = Definition::new(
         Resource::execute(7).mandatory(),
         Resource::read_write(8, ValueType::Integer),
     ],
-);
+)
+.configurable();
 
 impl ConnectivityStatistics {
     /// Where the object is.
@@ -293,6 +404,27 @@ impl ConnectivityStatistics {
     }
 }
 
+impl Configure for ConnectivityStatistics {
+    fn is_deleted(&mut self) -> Option<&mut bool> {
+        Some(&mut self.is_deleted)
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn set(&mut self, resource: u16, contents: &Contents) -> Option<()> {
+        let number = count(contents)?;
+        if resource == 8 {
+            self.collection_period = number;
+        } else {
+            let counts = self.counts();
+            *counts.into_iter().nth(resource.into())? = Some(number);
+        }
+        Some(())
+    }
+}
+
 /// The Collection Period in what a server writes, if it is there.
 fn written(values: &Values) -> Result<Option<u32>, Error> {
     let period = |contents: &Contents| match contents {
@@ -308,6 +440,10 @@ fn written(values: &Values) -> Result<Option<u32>, Error> {
 impl Object for ConnectivityStatistics {
     fn definition(&self) -> Definition<'_> {
         STATISTICS
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        (!self.is_deleted).then_some(0).into_iter().collect()
     }
 
     fn has(&self, _instance: u16, resource: u16) -> bool {
@@ -364,5 +500,17 @@ impl Object for ConnectivityStatistics {
                 .for_each(|count| *count = 0);
         }
         Ok(())
+    }
+
+    fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {
+        let mut object = Self {
+            is_deleted: self.is_deleted,
+            ..Self::default()
+        };
+        configure::configure(&mut object, changes).is_some()
+    }
+
+    fn configure(&mut self, changes: BTreeMap<u16, Change>) {
+        configure::configure(self, &changes);
     }
 }

@@ -2,11 +2,12 @@
 //! is given.
 #![cfg(feature = "firmware-update")]
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use lwm2m_client::{
     Client, Config, Contents, Definition, Error, Event, Object, Objects, Piece, Request, Resource,
     Values,
+    bootstrap::Change,
     endpoint::{self, Endpoint, Transmit},
     firmware::{Failure, Firmware, FirmwareUpdate, Progress, Protocol, State, UpdateResult, Work},
     objects::{Credentials, Device, Security, SecurityAccount, Server},
@@ -1361,5 +1362,66 @@ fn a_server_without_the_right_to_write_cannot_push_firmware() {
             assert_eq!(objects.2.firmware.pieces, usize::from(may));
             assert_eq!(peer.events().len(), usize::from(may && is_whole));
         }
+    }
+}
+
+/// What a bootstrap server does to the instance.
+fn configure(object: &mut FirmwareUpdate<Flash>, change: Change) {
+    let changes = BTreeMap::from([(0, change)]);
+    assert!(object.accepts(&changes));
+    object.configure(changes);
+}
+
+#[test]
+fn a_bootstrap_that_deletes_the_object_ends_what_is_under_way_but_an_install() {
+    for change in [Change::Delete, Change::Replace(Values::new())] {
+        let is_deleted = change == Change::Delete;
+        // A piece is being stored.
+        let mut objects = objects();
+        let mut peer = Peer::new(&mut objects);
+        let image = image(2 * BLOCK);
+        objects.2.firmware.next = Some(Progress::Later);
+        peer.begin(block(&image, OPAQUE, 0), &mut objects);
+        assert_eq!(objects.2.state(), State::Downloading);
+        configure(&mut objects.2, change.clone());
+        assert_eq!(objects.2.state(), State::Idle);
+        assert_eq!(objects.2.instances().is_empty(), is_deleted);
+        assert_eq!(objects.2.firmware.discards, 0);
+        peer.finish(Ok(()), &mut objects);
+        assert_eq!(peer.later(&mut objects, NOW), "4.08");
+        assert_eq!(objects.2.firmware.discards, 1);
+        assert_eq!(objects.2.state(), State::Idle);
+        // The server has to begin again, if there is still something to write to.
+        let next = peer.code(block(&image, OPAQUE, 1), &mut objects);
+        assert_eq!(next, "4.08");
+        let first = peer.code(block(&image, OPAQUE, 0), &mut objects);
+        assert_eq!(first, "2.31");
+        let last = peer.code(block(&image, OPAQUE, 1), &mut objects);
+        assert_eq!(last, if is_deleted { "4.04" } else { "2.04" });
+        let state = if is_deleted {
+            State::Idle
+        } else {
+            State::Downloaded
+        };
+        assert_eq!(objects.2.state(), state);
+
+        // There is a package, or it is being installed.
+        let mut object = FirmwareUpdate::new(Flash::new()).with_package();
+        configure(&mut object, change.clone());
+        assert_eq!((object.state(), object.firmware.discards), (State::Idle, 1));
+
+        let mut objects = with(FirmwareUpdate::new(Flash::new()).with_package());
+        objects.2.firmware.next = Some(Progress::Later);
+        let mut peer = Peer::new(&mut objects);
+        assert_eq!(peer.update(&mut objects), "2.04");
+        configure(&mut objects.2, change);
+        assert_eq!(objects.2.state(), State::Updating);
+        assert_eq!(objects.2.firmware.discards, 0);
+        peer.finish(Ok(()), &mut objects);
+        assert_eq!(objects.2.result(), UpdateResult::Success);
+        assert_eq!(objects.2.instances().is_empty(), is_deleted);
+        // The application can have it back.
+        objects.2.is_deleted = false;
+        assert_eq!(objects.2.instances(), [0]);
     }
 }

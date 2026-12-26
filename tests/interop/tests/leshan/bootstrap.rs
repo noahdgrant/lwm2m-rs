@@ -1,8 +1,10 @@
 use lwm2m_client::{
+    Object,
     bootstrap::Failure,
     endpoint::Config as EndpointConfig,
     objects::{
-        AccessControl, AccessControlInstance, AccessRights, Credentials, Device, Security,
+        AccessControl, AccessControlInstance, AccessRights, ConnectivityMonitoring,
+        ConnectivityStatistics, Credentials, Device, Location, NetworkBearer, Position, Security,
         SecurityAccount, Server as ServerObject,
     },
 };
@@ -190,6 +192,42 @@ async fn our_client_is_configured_by_leshan_in_each_format() {
         assert_eq!(objects.1.accounts[&0].lifetime, 600);
         assert_eq!(objects.1.accounts[&1].lifetime, 700);
     }
+}
+
+/// Leshan's bootstrap server writes nothing but accounts and rights, so this is all that it can do
+/// to the other objects.
+#[tokio::test]
+async fn leshan_deletes_everything_our_client_has_but_the_device() {
+    let network = Network::new();
+    let mut leshan = LeshanBootstrapServer::start(&network).await;
+    let mut configuration = configuration(false);
+    configuration["toDelete"] = json!(["/"]);
+    leshan.configure(NAME, &configuration).await;
+
+    let (security, servers, device) = objects();
+    let mut location = Location::default();
+    location.position = Some(Position::new(1.0, 2.0, 3));
+    let mut objects = (
+        security,
+        servers,
+        device,
+        ConnectivityMonitoring::new(NetworkBearer::Ethernet, 0),
+        location,
+        ConnectivityStatistics::default(),
+    );
+    let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
+    let bootstrap = Bootstrap::new(connector, BootstrapRequest::new(NAME)).unwrap();
+    let done = soon("the bootstrap", bootstrap.run(&mut objects)).await;
+    let done = done.unwrap();
+    tokio::spawn(done.answer.send());
+    leshan.session_event("finished", NAME).await;
+
+    assert_eq!(objects.0.accounts.len(), 3);
+    assert!(objects.1.accounts.keys().eq(&[0, 1]));
+    assert_eq!(objects.2.instances(), [0]);
+    assert!(objects.3.instances().is_empty());
+    assert!(objects.4.instances().is_empty());
+    assert!(objects.5.instances().is_empty());
 }
 
 #[tokio::test]
