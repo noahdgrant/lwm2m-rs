@@ -100,6 +100,17 @@ pub enum DtlsFailure {
     Refused,
 }
 
+impl DtlsFailure {
+    /// The alert that the server has sent with it. Closing is one too (RFC 5246, section 7.2.1).
+    pub(crate) fn alert(self) -> Option<u8> {
+        match self {
+            Self::Alert(alert) => Some(alert),
+            Self::Closed => Some(0),
+            Self::TimedOut | Self::Refused => None,
+        }
+    }
+}
+
 impl fmt::Display for DtlsFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

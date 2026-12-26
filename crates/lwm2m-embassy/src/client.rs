@@ -221,6 +221,10 @@ impl<O: Objects, R: Random> Machine for State<O, R> {
                 failure,
             } => {
                 self.dtls_failure = Some(failure);
+                // Before there is a session anyone can forge one.
+                if let Some(alert) = failure.alert().filter(|_| was_connected) {
+                    self.client.alert_received(alert, &mut self.objects, now());
+                }
                 // A client that could not connect is not registered: that needs a session, and
                 // each new one has it register again. Its retransmissions try again, until they
                 // end.

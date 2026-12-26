@@ -98,6 +98,10 @@
 //! that does not answer. `Client::dtls_failure` says more, as far as the server does: many do not
 //! answer then.
 //!
+//! The Server object gets the alert that has ended a session (`/1/x/11`). One in a handshake ends
+//! that too, and is only in `Client::dtls_failure`: it is not encrypted, so anyone can forge it, and
+//! an [`Endpoint`] does not bootstrap for it.
+//!
 //! ## The randomness has to be good
 //!
 //! The sessions of all clients draw from one ChaCha12 generator, to which each new one adds 32 bytes

@@ -77,12 +77,17 @@ fn registered() -> (World, Front) {
 }
 
 fn send(world: &World) {
-    world.client.with_objects(|(server, _)| {
+    world.client.with_objects(|(server, ..)| {
         server.accounts.get_mut(&0).unwrap().mute_send = Some(false);
     });
     let values = [Node::new(ON, Value::Boolean(true))];
     let sent = world.client.send_values(&values, DataFormat::SenmlCbor);
     sent.unwrap();
+}
+
+/// The alert that the Server object of a client has.
+fn noted_alert(world: &World) -> Option<u8> {
+    (world.client).with_objects(|(server, ..)| server.accounts[&0].tls_alert)
 }
 
 /// Reads and writes, both ways through the session.
@@ -267,6 +272,8 @@ fn a_handshake_after_one_that_failed_has_a_new_port() {
     let peers = front.to_server.peers.borrow().clone();
     assert_eq!(peers.len(), 2);
     assert_eq!(*front.connected.borrow(), peers[1..]);
+    // Anyone could have sent that alert.
+    assert_eq!(noted_alert(&world), None);
 }
 
 #[test]
@@ -326,7 +333,10 @@ fn it_registers_again_when_the_server_ends_the_session() {
     let (mut world, front) = registered();
     front.order.signal(Order::Close);
     let lost = Event::RegistrationLost(Failure::Disconnected);
+    assert_eq!(noted_alert(&world), None);
     assert_eq!(world.until_event(1), lost);
+    // close_notify.
+    assert_eq!(noted_alert(&world), Some(0));
     assert_eq!(world.until_event(5), Event::Registered);
     assert_works(&mut world, &front);
 }
@@ -381,7 +391,7 @@ fn deregistering_ends_the_session() {
 #[test]
 fn a_server_that_disables_itself_has_no_session_meanwhile() {
     let (mut world, front) = registered();
-    world.client.with_objects(|(server, _)| {
+    world.client.with_objects(|(server, ..)| {
         server.accounts.get_mut(&0).unwrap().disable_timeout = Some(60);
     });
     world.send(&Request::execute(Path::Resource(1, 0, 4), ""));
@@ -805,6 +815,14 @@ fn an_endpoint_goes_on_with_the_others_when_one_session_ends() {
     }
     assert_eq!(it.first.connected.borrow().len(), 1);
     assert_eq!(it.second.connected.borrow().len(), 2);
+    let alerts = it.endpoint.with_objects(|objects| {
+        let accounts = objects.1.accounts.values();
+        accounts
+            .map(|it| (it.short_server_id, it.tls_alert))
+            .collect::<Vec<_>>()
+    });
+    // close_notify.
+    assert_eq!(alerts, [(1, None), (2, Some(0))]);
 
     // One that has forgotten the session is found out with the next Update.
     it.first.order.signal(Order::Forget);

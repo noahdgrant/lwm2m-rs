@@ -201,7 +201,14 @@ impl<O: Objects, R: Random + Clone> Machine for Side<'_, O, R> {
                 self.state.note_failure(peer, None);
             }
             #[cfg(feature = "dtls")]
-            Arrived::Failed { failure, .. } => {
+            Arrived::Failed {
+                was_connected,
+                failure,
+            } => {
+                // Before there is a session anyone can forge one.
+                if let Some(alert) = failure.alert().filter(|_| was_connected) {
+                    endpoint.alert_received(peer, alert, objects, now());
+                }
                 endpoint.disconnected(peer, objects, now());
                 self.state.note_failure(peer, Some(failure));
             }
