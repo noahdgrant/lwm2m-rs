@@ -140,8 +140,15 @@ impl DtlsHandle {
     ///
     /// The server and the device prove to each other who they are. Whoever answers at the address
     /// without the device's key learns the identity that is asked for, or the server's public key or
-    /// certificate, and no more. The address still has to come from a source you trust, as datagrams
-    /// are sent to it. The server's handshakes with devices are at most
+    /// certificate. The address still has to come from a source you trust, as datagrams are sent to it.
+    ///
+    /// A pre-shared key only proves that somebody with the key is there, and other servers may have it
+    /// too. Whoever answers can pass the handshake on to one of those, which then takes this server for
+    /// the device, as this server takes that one. They can neither read nor change what is sent, but
+    /// each server drops the session that it had with the true device. Passed on to this server itself
+    /// it is refused. A key for each server prevents it, and so do raw public keys and certificates.
+    ///
+    /// The server's handshakes with devices are at most
     /// [`max_handshakes`](DtlsConfig::max_handshakes), beside those that clients start.
     ///
     /// A server that has raw public keys or certificates asks the device for its endpoint name (Server

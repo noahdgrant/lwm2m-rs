@@ -11,7 +11,7 @@ use tokio::{
 };
 
 use super::{
-    DtlsCredentials, DtlsPeer,
+    DtlsConnector, DtlsPeer,
     session::MAX_DATAGRAM,
     sessions::{Sessions, network},
 };
@@ -44,7 +44,7 @@ const MOST_OF_NETWORK: usize = 5;
 ///   the oldest of the network that has the most is dropped, which is an IPv4 address or an IPv6 prefix
 ///   of 64 bits.
 /// - **Sessions**: there is one, and only another handshake with the key replaces it. It ends after 5
-///   minutes in which the bootstrap server sends nothing.
+///   minutes in which the bootstrap server sends nothing, and when the account changes.
 /// - **Computing**: at most 20 handshakes begin in 10 seconds, and 5 of them from one network. So the
 ///   key is used no more often than that. Before that a datagram costs a few hashes, and gets an answer
 ///   that is shorter than it is. That has no limit, as whoever forges addresses could use it up.
@@ -56,6 +56,8 @@ const MOST_OF_NETWORK: usize = 5;
 pub struct DtlsListener {
     udp: UdpServer,
     sessions: Sessions,
+    /// The account that all handshakes and sessions there are were made for.
+    account: Option<DtlsConnector>,
     /// The one that has sent something last.
     session: Option<DtlsPeer>,
     /// A datagram that a handshake can begin with, until the credentials for it are there.
@@ -86,6 +88,7 @@ impl DtlsListener {
         Ok(Self {
             udp,
             sessions: Sessions::of_device(MAX_HANDSHAKES, IDLE_TIMEOUT, now),
+            account: None,
             session: None,
             waiting: None,
             pace: Pace::default(),
@@ -154,13 +157,31 @@ impl DtlsListener {
     }
 
     /// Goes on with the handshake that [`Self::next`] has told of.
-    pub(crate) fn begin(&mut self, credentials: Option<DtlsCredentials>) {
+    pub(crate) fn begin(&mut self, account: Option<DtlsConnector>) {
         if let Some((from, datagram)) = self.waiting.take()
-            && let Some(credentials) = credentials
+            && let Some(account) = account
         {
+            if !self.is_of(&account) {
+                self.sessions.forget();
+            }
             let now = Instant::now().into_std();
+            let credentials = account.to_credentials();
             self.sessions.begin(from, &datagram, credentials, now);
+            self.account = Some(account);
         }
+    }
+
+    /// Whether there is a handshake or a session, also one in which nothing has come yet.
+    pub(crate) fn is_in_use(&mut self) -> bool {
+        if self.sessions.is_empty() {
+            self.account = None;
+        }
+        self.account.is_some()
+    }
+
+    /// Whether those were made for this account, as it is now.
+    pub(crate) fn is_of(&self, account: &DtlsConnector) -> bool {
+        (self.account.as_ref()).is_some_and(|known| known.is_same(account))
     }
 
     /// Sends in the session that a datagram came from last. If it fails the datagram is lost.
@@ -172,10 +193,17 @@ impl DtlsListener {
         }
     }
 
-    /// Ends the session, and tells the server.
+    /// Ends the session and the handshakes, and tells the server.
     pub(crate) fn close(&mut self) {
         self.session = None;
-        self.sessions.close();
+        self.waiting = None;
+        self.account = None;
+        self.sessions.forget();
+    }
+
+    pub(crate) fn close_handshakes(&mut self) {
+        self.waiting = None;
+        self.sessions.close_handshakes();
     }
 
     /// Can be dropped and called again.
@@ -219,7 +247,57 @@ impl Pace {
 
 #[cfg(test)]
 mod tests {
+    use tokio::net::UdpSocket;
+
     use super::*;
+    use crate::{
+        PreSharedKey,
+        dtls::session::{Proof, Session, Setup},
+    };
+
+    /// Whether a handshake begins with a new client that has sent back its cookie.
+    async fn begins(listener: &mut DtlsListener, is_open: bool) -> bool {
+        let address = listener.local_addr().unwrap();
+        let connect = async || {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            socket.connect(address).await.unwrap();
+            let key = PreSharedKey::new([1; 16]).unwrap();
+            let setup = Setup::client(Proof::PreSharedKey(b"device".into(), key), None);
+            let now = Instant::now().into_std();
+            let (mut session, output) = Session::client(&setup, now).unwrap();
+            socket.send(&output.send[0]).await.unwrap();
+            let mut cookie = [0; 2048];
+            let length = socket.recv(&mut cookie).await.unwrap();
+            let output = session.receive(&cookie[..length], now);
+            (socket, output.send)
+        };
+        let client = async {
+            let (socket, hello) = connect().await;
+            socket.send(&hello[0]).await.unwrap();
+            // Once this one has an answer the listener is done with that hello.
+            connect().await;
+        };
+        let mut buffer = [0; 2048];
+        tokio::select! {
+            arrived = listener.next(is_open, &mut buffer) => {
+                assert!(matches!(arrived, Arrived::Handshake));
+                true
+            }
+            () = client => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listener_keeps_to_that_limit() {
+        let mut listener = DtlsListener::bind("127.0.0.1:0").await.unwrap();
+        // One that nobody takes does not count.
+        assert!(!begins(&mut listener, false).await);
+        for _ in 0..MOST_OF_NETWORK {
+            assert!(begins(&mut listener, true).await);
+            listener.begin(None);
+        }
+        assert!(!begins(&mut listener, true).await);
+    }
 
     #[test]
     fn handshakes_begin_no_more_often_than_a_device_can_bear() {

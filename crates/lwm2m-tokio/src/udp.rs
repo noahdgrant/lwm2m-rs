@@ -127,6 +127,12 @@ impl UdpConnector {
         }
     }
 
+    /// Whether the other one is for the same server.
+    #[cfg(feature = "dtls")]
+    pub(crate) fn has_server_of(&self, other: &Self) -> bool {
+        (&self.host, self.port) == (&other.host, other.port)
+    }
+
     /// A connector in the network of a test.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn in_network(

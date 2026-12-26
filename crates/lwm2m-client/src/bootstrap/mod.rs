@@ -645,6 +645,11 @@ impl<R: Random> Bootstrap<R> {
         Ok(())
     }
 
+    /// Does not let the server start one any more, as it is not the one of the account now.
+    pub(crate) fn stop_listening(&mut self) {
+        self.listens = false;
+    }
+
     /// Whether the bootstrap server has started what is under way.
     pub(crate) fn is_by_server(&self) -> bool {
         matches!(self.origin, Origin::Server { .. })
@@ -987,8 +992,8 @@ impl<R: Random> Bootstrap<R> {
     }
 }
 
-/// The instance of the Security object that is about the bootstrap server.
-pub(crate) fn first_account(objects: &mut dyn Objects) -> Option<u16> {
+/// The instance of the Security object (0) that is about the bootstrap server, if there is one.
+pub fn first_account(objects: &mut dyn Objects) -> Option<u16> {
     let mut view = View {
         objects,
         changes: &Changes::default(),

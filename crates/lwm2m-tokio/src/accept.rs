@@ -15,19 +15,19 @@ pub enum Arrived {
 #[cfg(feature = "dtls")]
 mod listening {
     use super::Arrived;
-    use crate::{DtlsCredentials, DtlsListener};
+    use crate::{DtlsConnector, DtlsListener};
 
     /// `C` is the connector that the endpoint has for an account.
     pub struct Accept<C> {
         pub listener: DtlsListener,
-        /// How to let the server of an account connect, if it is one with DTLS.
-        pub credentials: fn(C) -> Option<DtlsCredentials>,
+        /// What the device has of the server of an account, if that is one with DTLS.
+        pub account: fn(C) -> Option<DtlsConnector>,
     }
 
     impl<C> Accept<C> {
         /// Whether the server of this account can connect.
         pub fn takes(&self, connector: C) -> bool {
-            (self.credentials)(connector).is_some()
+            (self.account)(connector).is_some()
         }
 
         pub async fn next(&mut self, is_open: bool, buffer: &mut [u8]) -> Arrived {
@@ -36,15 +36,32 @@ mod listening {
 
         /// Goes on with the handshake that begins, if there is an account for it.
         pub fn begin(&mut self, connector: Option<C>) {
-            self.listener.begin(connector.and_then(self.credentials));
+            self.listener.begin(connector.and_then(self.account));
         }
 
         pub async fn send(&mut self, datagram: &[u8]) {
             self.listener.send(datagram).await;
         }
 
+        /// Whether there is anything that belongs to an account.
+        pub fn is_in_use(&mut self) -> bool {
+            self.listener.is_in_use()
+        }
+
+        /// Whether that is this account.
+        pub fn is_of(&self, connector: Option<C>) -> bool {
+            let account = connector.and_then(self.account);
+            account.is_some_and(|account| self.listener.is_of(&account))
+        }
+
+        /// Ends the session and the handshakes.
         pub fn close(&mut self) {
             self.listener.close();
+        }
+
+        /// Ends the handshakes only.
+        pub fn close_handshakes(&mut self) {
+            self.listener.close_handshakes();
         }
     }
 }
@@ -75,7 +92,19 @@ mod listening {
             match self.0 {}
         }
 
+        pub fn is_in_use(&mut self) -> bool {
+            match self.0 {}
+        }
+
+        pub fn is_of(&self, _: Option<C>) -> bool {
+            match self.0 {}
+        }
+
         pub fn close(&mut self) {
+            match self.0 {}
+        }
+
+        pub fn close_handshakes(&mut self) {
             match self.0 {}
         }
     }

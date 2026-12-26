@@ -134,17 +134,24 @@ impl DtlsConnector {
 
     /// The same with the roles of DTLS the other way round: what this side takes when that server
     /// connects to it.
-    pub(crate) fn into_credentials(self) -> DtlsCredentials {
+    pub(crate) fn to_credentials(&self) -> DtlsCredentials {
         let credentials = DtlsCredentials::new();
-        let mut credentials = match self.proof {
+        let mut credentials = match self.proof.clone() {
             Proof::PreSharedKey(identity, key) => credentials
                 .with_pre_shared_keys(move |asked| (asked == identity).then(|| key.clone())),
             Proof::RawPublicKey(own, server) => credentials
                 .with_raw_public_keys(own, move |key| server.is_key(key).then(String::new)),
             Proof::Certificate(own, server) => credentials.with_server_certificate(own, server),
         };
-        credentials.suites = self.suites;
+        credentials.suites = self.suites.clone();
         credentials
+    }
+
+    /// Whether the other one is for the same server, with the same credentials.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        self.udp.has_server_of(&other.udp)
+            && self.proof.is_same(&other.proof)
+            && self.suites == other.suites
     }
 
     /// How often a connection checks whether the device has another address: see

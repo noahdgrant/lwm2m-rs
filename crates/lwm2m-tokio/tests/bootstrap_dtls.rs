@@ -821,3 +821,146 @@ async fn a_server_that_is_gone_connects_to_no_device() {
     let error = handle.connect(called).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotConnected);
 }
+
+/// Waits until the server has no session with the device, and makes sure that it has not configured
+/// it until then.
+async fn is_shut_out(servers: &mut Servers, peer: &DtlsPeer) {
+    let shut_out = async {
+        loop {
+            let request = BootstrapRequest::new("device");
+            let started = servers.bootstrap.start(peer.clone(), request).await;
+            if let Err(BootstrapStartError::NotReachable(_)) = started {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    timeout(SOON, shut_out).await.unwrap();
+    while let Ok(event) = servers.bootstrapped.try_recv() {
+        assert!(!matches!(event, Event::Finished { .. }), "{event:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_ends_with_the_account_that_it_was_made_for() {
+    type Change = fn(&mut Objects);
+    let changes: [Change; 3] = [
+        |objects| {
+            let account = objects.0.accounts.get_mut(&0).unwrap();
+            account.credentials = credentials(MANAGEMENT, "device");
+        },
+        |objects| objects.0.accounts.get_mut(&0).unwrap().uri = "coaps://192.0.2.1".to_owned(),
+        |objects| drop(objects.0.accounts.remove(&0)),
+    ];
+    for change in changes {
+        for has_said_something in [false, true] {
+            let mut servers = Servers::new().await;
+            let key = credentials(BOOTSTRAP, "device");
+            let (endpoint, device) = waiting(servers.address, key, true).await;
+            let called = DtlsDevice::with_pre_shared_key(device, "device");
+            let peer = servers.dtls.connect(called).await.unwrap();
+            if has_said_something {
+                servers.start(&peer).await;
+            }
+            // What does not change the account does not end it.
+            endpoint
+                .with_objects(|objects| objects.2.battery_level = Some(1))
+                .await
+                .unwrap();
+            if has_said_something {
+                servers.start(&peer).await;
+            }
+            endpoint.with_objects(change).await.unwrap();
+            is_shut_out(&mut servers, &peer).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_session_ends_when_the_endpoint_starts_or_stops_or_connects_again() {
+    #[derive(PartialEq)]
+    enum Does {
+        Start,
+        Stop,
+        ConnectAgain,
+    }
+    for does in [Does::Start, Does::Stop, Does::ConnectAgain] {
+        let mut servers = Servers::new().await;
+        let key = credentials(BOOTSTRAP, "device");
+        let (endpoint, device) = waiting(servers.address, key, true).await;
+        let called = DtlsDevice::with_pre_shared_key(device, "device");
+        let peer = servers.dtls.connect(called).await.unwrap();
+        if does != Does::Start {
+            servers.start(&peer).await;
+        }
+        match does {
+            Does::Start => endpoint.start().await.unwrap(),
+            Does::Stop => endpoint.deregister().await.unwrap(),
+            Does::ConnectAgain => endpoint.reconnect().await.unwrap(),
+        }
+        is_shut_out(&mut servers, &peer).await;
+    }
+}
+
+/// Has these configure the device, and then make another session in which nothing is sent yet.
+async fn silent_session(servers: &mut Servers, device: SocketAddr) -> DtlsPeer {
+    let called = DtlsDevice::with_pre_shared_key(device, "device");
+    let peer = servers.dtls.connect(called.clone()).await.unwrap();
+    servers.start(&peer).await;
+    servers.lifetime().await;
+    servers.dtls.connect(called).await.unwrap()
+}
+
+/// Has the device ask for a bootstrap, which it would not do for hours.
+async fn ask_now(endpoint: &Endpoint<Objects>) {
+    let waits_no_more = endpoint.with_objects(|objects| {
+        objects.0.accounts.get_mut(&0).unwrap().hold_off = None;
+    });
+    waits_no_more.await.unwrap();
+    endpoint.bootstrap().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_bootstrap_server_that_is_replaced_cannot_come_back() {
+    // Another host has the key of the account too.
+    let mut old = Servers::new().await;
+    let (transport, address) = bind(BOOTSTRAP).await;
+    let provider = move |_: &DtlsPeer, _: &BootstrapRequest| {
+        let given = credentials(MANAGEMENT, "device");
+        let next = bootstrap_account(anywhere(), &given);
+        let account = Account::new(7, format!("coaps://{}", anywhere()), given);
+        Ok(Configuration::new()
+            .write(Path::Instance(0, 0), next)
+            .server(&account))
+    };
+    let server = BootstrapServer::new(transport, Config::default(), provider);
+    let mut events = server.events();
+    tokio::spawn(server.run());
+
+    let (endpoint, device) = waiting(address, credentials(BOOTSTRAP, "device"), true).await;
+    let peer = silent_session(&mut old, device).await;
+    // The device asks the one that its account is about.
+    ask_now(&endpoint).await;
+    let event = timeout(SOON, events.recv()).await.unwrap().unwrap();
+    assert!(matches!(event, Event::Started { .. }), "{event:?}");
+    let event = timeout(SOON, events.recv()).await.unwrap().unwrap();
+    assert!(matches!(event, Event::Finished { .. }), "{event:?}");
+    is_shut_out(&mut old, &peer).await;
+}
+
+#[tokio::test]
+async fn a_device_that_asks_by_itself_is_not_configured_over_another_session() {
+    let mut servers = Servers::new().await;
+    // It asks where nobody answers, though others have the key.
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let key = credentials(BOOTSTRAP, "device");
+    let (endpoint, device) = waiting(silent.local_addr().unwrap(), key, true).await;
+    let peer = silent_session(&mut servers, device).await;
+    // Until now it has left it to them to connect.
+    let nothing = silent.try_recv(&mut [0; 1]).unwrap_err();
+    assert_eq!(nothing.kind(), io::ErrorKind::WouldBlock);
+    ask_now(&endpoint).await;
+    let asked = timeout(SOON, silent.recv(&mut [0; 2048])).await;
+    asked.unwrap().unwrap();
+    is_shut_out(&mut servers, &peer).await;
+}

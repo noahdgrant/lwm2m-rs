@@ -99,6 +99,22 @@ pub fn with_cbc(config: ConfigBuilder) -> ConfigBuilder {
 }
 
 impl Proof {
+    /// Whether the other one shows and expects the same.
+    pub fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::PreSharedKey(identity, key), Self::PreSharedKey(other, others)) => {
+                identity == other && key.to_vec() == others.to_vec()
+            }
+            (Self::RawPublicKey(own, server), Self::RawPublicKey(other, others)) => {
+                own.public_key() == other.public_key() && server == others
+            }
+            (Self::Certificate(own, server), Self::Certificate(other, others)) => {
+                own.chain() == other.chain() && server.is_same(others)
+            }
+            _ => false,
+        }
+    }
+
     /// Those of the cipher suites with these numbers that go with this.
     pub fn suites(&self, numbers: &[u16]) -> Vec<Dtls12CipherSuite> {
         let possible = match self {

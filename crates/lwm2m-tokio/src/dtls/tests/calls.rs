@@ -6,6 +6,7 @@ use super::{
     certificates::{own, servers, with_certificates},
     *,
 };
+use crate::keys::Template;
 
 const IDLE: Duration = Duration::from_secs(300);
 const DEVICE_AT: &str = "192.0.2.1:7";
@@ -36,7 +37,7 @@ impl Listening {
 
     fn receive(&mut self, from: UdpPeer, datagram: &[u8], now: Instant) {
         if self.sessions.begins(&from, datagram, now) {
-            let credentials = (self.account)().into_credentials();
+            let credentials = (self.account)().to_credentials();
             self.sessions.begin(from, datagram, credentials, now);
         } else {
             self.sessions.receive(from, datagram, now);
@@ -52,9 +53,12 @@ fn with_public_key(own: &'static Keys, server: &'static Keys) -> impl Fn() -> Dt
     move || DtlsConnector::with_raw_public_key(HOST, pair(own), public_key(server)).unwrap()
 }
 
-fn with_certificate() -> DtlsConnector {
-    let server = servers().certificate().clone();
+fn expects_certificate(server: ServerCertificate) -> DtlsConnector {
     DtlsConnector::with_certificate(HOST, own("my device", &DEVICE), server).unwrap()
+}
+
+fn with_certificate() -> DtlsConnector {
+    expects_certificate(servers().certificate().clone().into())
 }
 
 fn of_key(identity: &str) -> DtlsDevice {
@@ -73,8 +77,7 @@ fn of_certificate(endpoint: &str) -> DtlsDevice {
 fn exchange(server: &mut Sessions, device: &mut Listening, now: Instant) {
     loop {
         let down = take_sent(server);
-        for (to, datagram) in &down {
-            assert_eq!(*to, address(DEVICE_AT));
+        for (_, datagram) in down.iter().filter(|(to, _)| *to == address(DEVICE_AT)) {
             device.receive(address(SERVER_AT), datagram, now);
         }
         let up = take_sent(&mut device.sessions);
@@ -162,6 +165,7 @@ fn a_device_has_the_same_identity_whoever_connects() {
 
     let mut device = Listening::new(with_key("device", KEY), now);
     call(&mut server, &of_key("device"), now);
+    // What is for the session before is not delivered here.
     let after = outcome(&mut server, &mut device, now).1.unwrap();
     assert_eq!(after.identity(), before.identity());
     assert_eq!(after.endpoint(), before.endpoint());
@@ -174,7 +178,7 @@ fn a_device_has_the_same_identity_whoever_connects() {
 fn nobody_without_the_key_of_the_account_connects_to_a_device() {
     let now = Instant::now();
     // Another key, another identity, and another kind of key.
-    let accounts: [(DtlsDevice, Account); 4] = [
+    let accounts: [(DtlsDevice, Account); 6] = [
         (of_key("device"), Box::new(with_key("device", [8; 16]))),
         (of_key("other"), Box::new(with_key("device", KEY))),
         (
@@ -184,6 +188,24 @@ fn nobody_without_the_key_of_the_account_connects_to_a_device() {
         (
             of_public_key("device"),
             Box::new(with_public_key(&DEVICE, &OTHER)),
+        ),
+        // Another certificate with the same name, and one that no authority of the device has signed.
+        (
+            of_certificate("device"),
+            Box::new(|| {
+                let other = own("localhost", &OTHER).certificate().clone();
+                expects_certificate(ServerCertificate::exactly(other))
+            }),
+        ),
+        (
+            of_certificate("device"),
+            Box::new(|| {
+                let root = Template::new("root", &OTHER)
+                    .authority()
+                    .self_signed(&OTHER);
+                let root = Certificate::new(root).unwrap();
+                expects_certificate(ServerCertificate::signed_by(root).unwrap())
+            }),
         ),
     ];
     for (called, account) in accounts {
@@ -362,4 +384,105 @@ fn a_device_sends_no_more_than_it_gets_until_an_address_is_proved() {
     }
     // And it keeps nothing.
     assert_eq!(device.sessions.poll_timeout(), None);
+}
+
+/// A server with a certificate of `keys` that an authority has signed.
+fn server_with_authority(name: &str, keys: &'static Keys, now: Instant) -> Sessions {
+    let signed = Template::new(name, keys).signed_by("root", &OTHER);
+    let signed = Certificate::new(signed).unwrap();
+    let own = CertificateKeyPair::new(signed, keys.private()).unwrap();
+    let credentials = DtlsCredentials::new().with_certificates(own, |_| Some("device".to_owned()));
+    Sessions::new(DtlsConfig::default(), credentials, now)
+}
+
+fn with_authority() -> DtlsConnector {
+    let root = Template::new("root", &OTHER).authority();
+    let root = Certificate::new(root.self_signed(&OTHER)).unwrap();
+    expects_certificate(ServerCertificate::signed_by(root).unwrap())
+}
+
+#[test]
+fn a_device_goes_by_the_name_that_an_authority_has_signed() {
+    let now = Instant::now();
+    let mut device = Listening::new(with_authority, now);
+    let mut other = server_with_authority("other.example.com", &SERVER, now);
+    call(&mut other, &of_certificate("device"), now);
+    let error = error(outcome(&mut other, &mut device, now).1);
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+
+    // The same server once more, with another key. The device only has the last session.
+    let mut servers = Vec::new();
+    for keys in [&SERVER, &P384] {
+        let mut server = server_with_authority("localhost", keys, now);
+        call(&mut server, &of_certificate("device"), now);
+        let peer = outcome(&mut server, &mut device, now).1.unwrap();
+        assert!(talk(&mut server, &mut device, &peer, now));
+        servers.push((server, peer));
+    }
+    let (before, peer) = &mut servers[0];
+    before.send(peer, b"down", now).unwrap();
+    exchange(before, &mut device, now);
+    assert_eq!(device.sessions.poll_received(), None);
+}
+
+#[test]
+fn nobody_passes_for_a_device_by_sending_the_server_its_own_handshake() {
+    let now = Instant::now();
+    let mut server = server(now);
+    let mut client = Device::new("192.0.2.1:8", "device", now);
+    let true_one = connect(&mut server, &mut client, now);
+    call(&mut server, &of_key("device"), now);
+    // Whoever is at the address that is called passes everything on to the server itself.
+    let relay = address("192.0.2.66:9");
+    let mut time = now;
+    let result = loop {
+        while let Some((to, datagram)) = server.next_to_send().cloned() {
+            server.sent();
+            let from = if to == relay {
+                address(DEVICE_AT)
+            } else {
+                relay
+            };
+            server.receive(from, &datagram, time);
+        }
+        if let Some((_, result)) = server.poll_called() {
+            break result;
+        }
+        time = server.poll_timeout().unwrap();
+        server.handle_timeout(time);
+    };
+    assert_eq!(error(result).kind(), io::ErrorKind::TimedOut);
+    assert!(works(&mut server, &mut client, &true_one, time));
+}
+
+#[test]
+fn a_handshake_of_the_server_survives_the_loss_of_any_datagram() {
+    let now = Instant::now();
+    for lost in 0..12 {
+        let mut server = server(now);
+        let mut device = Listening::new(with_key("device", KEY), now);
+        call(&mut server, &of_key("device"), now);
+        let (mut time, mut count) = (now, 0..);
+        let mut arrives = || count.next() != Some(lost);
+        let peer = loop {
+            let down = take_sent(&mut server);
+            for (_, datagram) in down.iter().filter(|_| arrives()) {
+                device.receive(address(SERVER_AT), datagram, time);
+            }
+            let up = take_sent(&mut device.sessions);
+            for (_, datagram) in up.iter().filter(|_| arrives()) {
+                server.receive(address(DEVICE_AT), datagram, time);
+            }
+            if let Some((_, result)) = server.poll_called() {
+                break result.unwrap();
+            }
+            if down.is_empty() && up.is_empty() {
+                let timers = [server.poll_timeout(), device.sessions.poll_timeout()];
+                time = timers.into_iter().flatten().min().unwrap();
+                server.handle_timeout(time);
+                device.sessions.handle_timeout(time);
+            }
+        };
+        assert!(talk(&mut server, &mut device, &peer, time), "{lost}");
+    }
 }

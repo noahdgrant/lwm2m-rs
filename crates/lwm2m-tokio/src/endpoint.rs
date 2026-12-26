@@ -11,7 +11,7 @@ use std::{
 
 use lwm2m_client::{
     Answer, Error, Event as ClientSaid, Objects, RegistrationError, Ticket,
-    bootstrap::{Changes, Event as BootstrapSaid},
+    bootstrap::{Changes, Event as BootstrapSaid, first_account},
     endpoint::{Config, Event, Peer, Transmit},
 };
 use lwm2m_core::{
@@ -424,18 +424,20 @@ impl<O: Objects> EndpointDriver<AccountConnector, O> {
     /// account. The documentation of [`DtlsListener`] says what somebody without the key can cost the
     /// device.
     ///
+    /// A handshake or a session belongs to the account that it was made for. It ends when the address or
+    /// the credentials of that account change, when the account is deleted, and with
+    /// [`Endpoint::start`], [`Endpoint::deregister`] and [`Endpoint::reconnect`]. So who only has an old
+    /// key is shut out, also with a session from before.
+    ///
     /// With such an account the device does not keep a connection to that server while it waits. It
     /// still makes one to ask for a bootstrap itself, and one that is there stays until it ends. For an
     /// account without DTLS nobody can connect here, and all is as without this.
     ///
     /// A device that sleeps does not hear that server, as for [`Config::listen`].
     pub fn with_dtls_listener(self, listener: DtlsListener) -> Self {
-        let credentials = AccountConnector::into_credentials;
+        let account = AccountConnector::into_dtls;
         Self {
-            accept: Some(Accept {
-                listener,
-                credentials,
-            }),
+            accept: Some(Accept { listener, account }),
             accept_buffer: vec![0; MAX_DATAGRAM],
             ..self
         }
@@ -578,6 +580,13 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                 {
                     return;
                 }
+                if self.accepted.is_none() {
+                    self.check_accepted();
+                } else if let Some(accept) = &mut self.accept {
+                    // That server still gets its answer. When the account is another now the endpoint
+                    // takes nothing more from it, and closes the connection.
+                    accept.close_handshakes();
+                }
             }
             Err(error) => {
                 let _ = self.events.send(EndpointEvent::NotStored(Arc::new(error)));
@@ -587,6 +596,27 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
             }
         }
         let _ = self.events.send(EndpointEvent::Endpoint(event));
+    }
+
+    /// Ends what there is at the port of the device if it was made for another account than that of the
+    /// bootstrap server now.
+    fn check_accepted(&mut self) {
+        if !(self.accept.as_mut()).is_some_and(|accept| accept.is_in_use()) {
+            return;
+        }
+        let account = first_account(&mut self.objects);
+        let connector = account.and_then(|account| (self.connect)(&self.objects, account).ok());
+        if !(self.accept.as_ref()).is_some_and(|accept| accept.is_of(connector)) {
+            self.hang_up();
+        }
+    }
+
+    /// Ends all there is at the port of the device.
+    fn hang_up(&mut self) {
+        if let Some(accept) = &mut self.accept {
+            accept.close();
+        }
+        self.has_hung_up();
     }
 
     /// The connector for this peer, unless there is to be no connection any more.
@@ -632,12 +662,12 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
             }
             Arrived::Datagram { length, is_new } => {
                 if is_new {
-                    let Some(peer) = self.endpoint.listening() else {
+                    self.check_accepted();
+                    let is_there = (self.accept.as_mut()).is_some_and(|accept| accept.is_in_use());
+                    let peer = self.endpoint.listening().filter(|_| is_there);
+                    let Some(peer) = peer else {
                         // The device does something else since, or has another account.
-                        if let Some(accept) = &mut self.accept {
-                            accept.close();
-                        }
-                        return self.has_hung_up();
+                        return self.hang_up();
                     };
                     self.links.remove(&peer);
                     self.accepted = Some(peer);
@@ -730,6 +760,7 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
     }
 
     fn publish(&mut self) {
+        let mut purged = false;
         while let Some(event) = self.endpoint.poll_event() {
             match &event {
                 Event::Bootstrap(BootstrapSaid::Finished {
@@ -742,6 +773,7 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                     continue;
                 }
                 Event::AccountPurged { changes, .. } => {
+                    purged = true;
                     let storing = (self.store)(&self.objects, changes, None);
                     self.storing = Some((event, storing));
                     continue;
@@ -764,6 +796,9 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
             }
             // It fails when nobody listens.
             let _ = self.events.send(EndpointEvent::Endpoint(event));
+        }
+        if purged {
+            self.check_accepted();
         }
     }
 
@@ -808,10 +843,17 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                 for waiting in self.deregistering.drain(..) {
                     let _ = waiting.send(Err(ClientError::CalledOff));
                 }
-                let started = self.endpoint.start(objects, now);
+                // Unless that server still has to hear that the device has stored what it wrote.
+                if self.storing.is_none() || self.accepted.is_none() {
+                    self.hang_up();
+                }
+                let started = self.endpoint.start(&mut self.objects, now);
                 let _ = reply.send(started.map_err(ClientError::from));
             }
-            Command::Do(action) => action(&mut self.endpoint, objects, now),
+            Command::Do(action) => {
+                action(&mut self.endpoint, objects, now);
+                self.check_accepted();
+            }
             Command::Deregister(reply) => {
                 self.deregistering.retain(|waiting| !waiting.is_closed());
                 if self.deregistering.is_empty() {
@@ -832,10 +874,7 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                 for peer in peers {
                     self.connect(peer);
                 }
-                if let Some(peer) = self.accepted {
-                    self.close(peer);
-                    self.endpoint.disconnected(peer, &mut self.objects, now);
-                }
+                self.hang_up();
             }
         }
     }

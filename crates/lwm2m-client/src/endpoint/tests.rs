@@ -2967,6 +2967,41 @@ fn the_bootstrap_server_is_only_awaited_while_it_may_start() {
 }
 
 #[test]
+fn a_bootstrap_server_that_has_replaced_itself_cannot_start_again() {
+    for is_replaced in [false, true] {
+        let mut world = World::listening().server(1, Accept, any).start();
+        world.configure(&[(1, &[])]);
+        if is_replaced {
+            let of = |resource, value| Node::new(Path::Resource(0, 0, resource), value);
+            let account = vec![
+                of(0, "coap://192.0.2.9".into()),
+                of(1, true.into()),
+                of(2, 3.into()),
+                of(3, Value::Opaque(Vec::new())),
+                of(4, Value::Opaque(Vec::new())),
+                of(5, Value::Opaque(Vec::new())),
+            ];
+            let write = (RequestType::Put, "/0/0".into(), account);
+            world.configuration.push(write);
+        }
+        let peer = world.bootstrap_peer().unwrap();
+        world.configure_now();
+        let said = world.bootstrap_events();
+        assert!(
+            matches!(said[..], [_, bootstrap::Event::Finished { .. }]),
+            "{said:?}"
+        );
+        // The device still listens there, to send its last answer again.
+        world.ask(peer, RequestType::Delete, "/1", &[]);
+        let code = match is_replaced {
+            true => ResponseType::Unauthorized,
+            false => ResponseType::Deleted,
+        };
+        assert_eq!(world.answer(peer), code);
+    }
+}
+
+#[test]
 fn a_bootstrap_that_the_server_started_and_that_fails_leaves_all_as_it_was() {
     let mut world = World::listening().server(1, Accept, any).start();
     world.log();

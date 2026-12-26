@@ -346,6 +346,20 @@ pub struct Verifier {
 }
 
 impl Verifier {
+    /// Whether the other one expects the same of a server. The clocks are not compared.
+    pub fn is_same(&self, other: &Self) -> bool {
+        let of = |it: &Self| {
+            let ServerCertificate {
+                usage,
+                stored,
+                checks,
+                ..
+            } = it.expected.clone();
+            (usage, stored, checks.authorities, it.name.clone())
+        };
+        of(self) == of(other)
+    }
+
     /// The name to ask the server for (RFC 6066, section 3).
     pub fn name_to_ask_for(&self) -> Option<&str> {
         self.name.to_ask_for().filter(|_| self.name.is_dns_name())

@@ -11,7 +11,7 @@ use super::{
     DtlsPeer,
     credentials::{Claim, Expected},
     names::ServerName,
-    record::take_plain_fatal_alert,
+    record::{ClientHello, records, take_plain_fatal_alert},
     session::{Output, Own, Proof, Session, Setup, io_error},
     sessions::{MAX_HANDSHAKE_DATAGRAM, Made, Sessions, Timer},
 };
@@ -63,6 +63,8 @@ impl DtlsDevice {
 pub struct Call {
     number: u64,
     device: DtlsDevice,
+    /// That of its ClientHello, which is the same in the second.
+    random: Option<[u8; 32]>,
     session: Session,
     /// Who it is, once that is known.
     claim: Option<Claim>,
@@ -70,6 +72,12 @@ pub struct Call {
     alert: Option<Alert>,
     /// When it has something to do. It is in the timers of the [`Sessions`].
     timer: Instant,
+}
+
+impl Call {
+    pub fn random(&self) -> Option<[u8; 32]> {
+        self.random
+    }
 }
 
 /// Another has asked for a handshake with the same address.
@@ -92,6 +100,9 @@ impl Sessions {
             return Err(io::Error::new(io::ErrorKind::QuotaExceeded, error));
         }
         let (session, output) = Session::client(&setup, now).map_err(io_error)?;
+        let first = output.send.first().and_then(|sent| records(sent).next());
+        let hello = first.as_ref().and_then(ClientHello::read);
+        let random = hello.map(|hello| hello.random);
         self.count += 1;
         let number = self.count;
         let timer = session.timeout;
@@ -99,6 +110,7 @@ impl Sessions {
         let call = Call {
             number,
             device: device.clone(),
+            random,
             session,
             claim,
             alert: None,

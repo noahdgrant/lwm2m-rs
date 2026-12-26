@@ -881,9 +881,10 @@ impl<R: Random + Clone> Endpoint<R> {
         let stored = configuring.bootstrap.stored(changes, objects, now);
         if stored.is_ok() {
             let account = configuring.bootstrap.account();
-            configuring.is_outdated |= changes
-                .of(SECURITY)
-                .is_some_and(|instances| instances.contains_key(&account));
+            if (changes.of(SECURITY)).is_some_and(|instances| instances.contains_key(&account)) {
+                configuring.is_outdated = true;
+                configuring.bootstrap.stop_listening();
+            }
             self.listening.has_nobody = false;
             // The time begins again.
             self.purge = None;
@@ -1618,7 +1619,10 @@ impl<R: Random + Clone> Endpoint<R> {
         };
         match &mut self.bootstrap {
             // The last answer may still have to be sent again.
-            Some(configuring) if configuring.until.is_some() => configuring.is_outdated = true,
+            Some(configuring) if configuring.until.is_some() => {
+                configuring.is_outdated = true;
+                configuring.bootstrap.stop_listening();
+            }
             _ => self.end_bootstrap(now),
         }
         for server in &mut self.servers {

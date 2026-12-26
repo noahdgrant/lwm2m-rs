@@ -340,11 +340,35 @@ impl Sessions {
         }
     }
 
+    /// Ends every handshake that a client has started.
+    pub fn close_handshakes(&mut self) {
+        while let Some((&address, _)) = self.handshakes.first_key_value() {
+            self.drop_handshake(&address);
+        }
+    }
+
+    /// Ends all there is, and forgets what has come.
+    pub fn forget(&mut self) {
+        self.close_handshakes();
+        self.close();
+        self.received.clear();
+    }
+
+    /// Whether there is nothing of any client.
+    pub fn is_empty(&self) -> bool {
+        self.handshakes.is_empty() && self.sessions.is_empty() && self.received.is_empty()
+    }
+
     /// What there is to do with a ClientHello.
     fn look(&self, from: &UdpPeer, hello: &ClientHello<'_>, now: Instant) -> Hello {
         let Some(secret) = self.cookies.check(from, hello, now) else {
             return Hello::NoCookie;
         };
+        // It is this side's own, which somebody has sent back. With a pre-shared key both sides have
+        // the same, so this side would take itself for the device.
+        if (self.calls.values()).any(|call| call.random() == Some(hello.random)) {
+            return Hello::Useless;
+        }
         if (self.handshakes.get(from)).is_some_and(|known| known.random == hello.random) {
             return Hello::Repeated;
         }
@@ -519,14 +543,15 @@ impl Sessions {
             mut session,
             claim: Claim { identity, endpoint },
         } = made;
-        // This one takes the place of the client's last session, and of the address's. They are
-        // not told: the client is not there any more, or it would not have started this one.
+        // This one takes the place of the client's last session, and of the address's. When the
+        // client has started it they are not told, as it is not there any more.
+        let tell = random.is_none();
         let replaced = [
             self.by_address.get(&from).copied(),
             self.by_identity.get(&identity).copied(),
         ];
         for number in replaced.into_iter().flatten() {
-            self.end(number, false);
+            self.end(number, tell);
         }
         if self.has_one_client {
             while let Some((&number, _)) = self.sessions.first_key_value() {
