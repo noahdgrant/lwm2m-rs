@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
 
 use common::{
     Address, Device, START, TestServer, content, count, events, response, seconds, server_with,
@@ -738,9 +738,8 @@ fn send(server: &mut TestServer, device: &mut Device, format: u16, payload: &[u8
 }
 
 fn ask(server: &mut TestServer, device: &mut Device, mut packet: Packet) -> String {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(0x4000);
-    let token = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::thread_local!(static NEXT: Cell<u16> = const { Cell::new(0x4000) });
+    let token = NEXT.replace(NEXT.get() + 1);
     packet.set_token(token.to_be_bytes().to_vec());
     device.transfers.send(packet).unwrap();
     match &device.exchange(server, START)[..] {

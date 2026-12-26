@@ -1827,9 +1827,12 @@ pub(crate) fn take_due<A: Ord>(timers: &mut BTreeSet<(Duration, A)>, now: Durati
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     use crate::{NamesByAddress, ParseRegistrationIdError};
     use alloc::{borrow::ToOwned, vec};
+    use core::cell::Cell;
     use lwm2m_client::{Client, Event as ClientEvent, objects};
 
     /// An address: a host and a port.
@@ -1849,11 +1852,10 @@ mod tests {
         Duration::from_secs(seconds)
     }
 
-    /// Not random, but different each time.
+    /// Not random, but different each time, and the same in every run of a test.
     fn count(bytes: &mut [u8]) {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(1);
-        let mut next = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::thread_local!(static NEXT: Cell<u32> = const { Cell::new(1) });
+        let mut next = NEXT.replace(NEXT.get() + 1);
         for byte in bytes {
             *byte = (next & 63) as u8;
             next >>= 6;
@@ -1870,9 +1872,8 @@ mod tests {
 
     /// A request, such as `/rd?ep=dev&lt=60`, with a message ID no other of the test has.
     fn request(kind: u8, method: u8, uri: &str, payload: &str) -> Packet {
-        use core::sync::atomic::{AtomicU16, Ordering};
-        static NEXT: AtomicU16 = AtomicU16::new(1);
-        let [high, low] = NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+        std::thread_local!(static NEXT: Cell<u16> = const { Cell::new(1) });
+        let [high, low] = NEXT.replace(NEXT.get() + 1).to_be_bytes();
         let mut request = Packet::from_bytes(&[kind, method, high, low]).unwrap();
         request.set_token(vec![high, low]);
         let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
