@@ -22,7 +22,7 @@ The specifications list what an implementation has to have in their appendix B, 
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
 | All | 143 | 17 | 4 | 80 | 5 | 31 |
 
-An item that is in the lists of Core and of Transport counts in both.
+An item that is in the lists of Core and of Transport counts in both. The headings below say where that is so, and an item without a word about it is in Core's. `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
 ## How to read the tables
 
@@ -129,7 +129,7 @@ An item that is in the lists of Core and of Transport counts in both.
 | A unique client identifier | – | IDT-007-C-M | Yes | `a_register_is_written_as_each_version_has_it`, `a_client_registers_only_under_the_name_of_its_identity`. The application chooses it, and has to choose one of its own for each device. |
 | SenML JSON and SenML CBOR | – | IDT-008-C-O | Yes | `the_specifications_device_is_the_same_in_every_format`, `our_client_takes_and_gives_an_instance_in_each_format` |
 
-### Security
+### Security (1.1.1: in Transport only)
 
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
@@ -238,7 +238,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 | A unique client identifier | – | IDT-007-S-M | Yes | `a_second_register_replaces_the_first_also_from_another_address`, `a_client_registers_only_under_the_name_of_its_identity` |
 | SenML JSON and SenML CBOR | – | IDT-008-S-M | Yes | `leshan_takes_and_gives_an_instance_in_each_format` |
 
-### Security
+### Security (1.1.1: in Transport only)
 
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|

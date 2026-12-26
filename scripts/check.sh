@@ -23,7 +23,52 @@ tests_exist() {
   return "$missing"
 }
 
+# The table of totals that the rows of CONFORMANCE.md add up to. The headings say which items of
+# 1.1.1 are in the list of Transport, or in both.
+totals() {
+  awk -F ' *[|] *' '
+    function add(list, items, have) {
+      count[list, "M", have] += gsub(/-(C|S|BS)-M/, "&", items)
+      count[list, "O", have] += gsub(/-(C|S|BS)-O/, "&", items)
+    }
+    function line(list,   i, n, sum, text) {
+      for (i = 1; i <= 6; i++) {
+        n = count[list, i <= 3 ? "M" : "O", state[(i - 1) % 3 + 1]] + 0
+        if (list != "All") all[i] += n; else n = all[i]
+        sum += n
+        text = text " " n " |"
+      }
+      if (sum) print "| " list " |" text
+    }
+    /^##/ { transport = /in Transport/; core = !/in Transport only/ }
+    /^## / { part = substr($0, 4) }
+    $5 ~ /^(Yes|Partly|No)$/ {
+      add(part ", LwM2M 1.0.2", $3, $5)
+      if (core) add(part ", Core 1.1.1", $4, $5)
+      if (transport) add(part ", Transport 1.1.1", $4, $5)
+    }
+    END {
+      split("Yes Partly No", state, " ")
+      parts = split("Client,Server,Bootstrap server", name, ",")
+      lists = split("LwM2M 1.0.2,Core 1.1.1,Transport 1.1.1", of, ",")
+      print "| | Mandatory: yes | partly | no | Optional: yes | partly | no |"
+      print "|---|---|---|---|---|---|---|"
+      for (p = 1; p <= parts; p++) for (l = 1; l <= lists; l++) line(name[p] ", " of[l])
+      line("All")
+    }' CONFORMANCE.md
+}
+
+totals_are_right() {
+  local right
+  right=$(totals)
+  if [ "$(sed -n '/^| | Mandatory/,/^| All /p' CONFORMANCE.md)" != "$right" ]; then
+    printf 'The totals of CONFORMANCE.md are not those of its rows, which are:\n%s\n' "$right" >&2
+    return 1
+  fi
+}
+
 run tests_exist
+run totals_are_right
 run cargo fmt --all --check
 run cargo clippy --workspace --all-targets --locked -- -D warnings
 # cargo test leaves these out, and so does --all-targets.
