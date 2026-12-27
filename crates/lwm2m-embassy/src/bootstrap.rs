@@ -429,7 +429,7 @@ impl<O: Objects, R: Random> Running<'_, O, R> {
                 address = own;
                 link.is_up = own.is_some();
                 if own.is_some() {
-                    link.network_is_back(own == last_address);
+                    link.network_is_back(own == last_address, &mut self);
                     if last_address.is_some() && (!configuring || own != last_address) {
                         self.bootstrap.machine.reconnected(now());
                     }

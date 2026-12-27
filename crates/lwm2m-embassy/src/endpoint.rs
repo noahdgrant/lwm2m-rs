@@ -291,7 +291,8 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
             }
             let is_same = address == line.last_address;
             line.last_address = address;
-            line.link.network_is_back(is_same);
+            let side = &mut Side { state: self, peer };
+            line.link.network_is_back(is_same, side);
             if !line.link.is_connected() {
                 line.link.connect(buffer, &mut Side { state: self, peer });
                 line.check();

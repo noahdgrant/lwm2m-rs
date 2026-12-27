@@ -80,7 +80,7 @@ pub(crate) enum Arrived<'a> {
         failure: DtlsFailure,
     },
     /// The last alert that the server has sent, which is not why anything ended. A handshake says so
-    /// once, when it is over, however many came.
+    /// once, when it is over, however many came, or when the network has changed.
     #[cfg(feature = "dtls")]
     Alert(u8),
 }
@@ -333,15 +333,19 @@ impl Link<'_> {
 
     /// Takes note that the network is back. A session goes on when the device has the same address
     /// as before, and otherwise there has to be a new one: without the Connection ID of RFC 9146
-    /// the server knows it by the address. So does a handshake, which had no time meanwhile.
-    pub fn network_is_back(&mut self, is_same_address: bool) {
+    /// the server knows it by the address. So does a handshake, which had no time meanwhile. The
+    /// machine still gets its last alert.
+    pub fn network_is_back(&mut self, is_same_address: bool, machine: &mut impl Machine) {
         let goes_on = is_same_address && self.is_connected();
         let is_connecting = self.is_connecting();
         if let Some(secure) = &mut self.secure
             && !goes_on
         {
             secure.needs_port |= is_connecting;
-            secure.session = None;
+            let session = secure.session.take();
+            if let Some(alert) = session.and_then(|session| session.alert) {
+                machine.arrived(Arrived::Alert(alert));
+            }
         }
     }
 
@@ -394,7 +398,7 @@ impl Link<'_> {
         false
     }
 
-    pub fn network_is_back(&mut self, _is_same_address: bool) {}
+    pub fn network_is_back(&mut self, _is_same_address: bool, _machine: &mut impl Machine) {}
 
     pub fn close(&mut self, _buffer: &mut [u8]) {}
 

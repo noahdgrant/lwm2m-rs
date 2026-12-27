@@ -10,7 +10,8 @@ use std::{
 use dimpl::{Dtls, Output, PskResolver};
 use lwm2m_client::{
     Event as Said, Failure,
-    objects::{Device, Server as ServerObject},
+    endpoint::{Config as EndpointConfig, Event as EndpointSaid},
+    objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
@@ -22,10 +23,10 @@ use lwm2m_core::{
 };
 use lwm2m_server::{Config, Event, Registration};
 use lwm2m_tokio::{
-    Alert, Certificate, CertificateChecks, CertificateKeyPair, Client, ClientEvent, Connection,
-    Connector, DtlsConfig, DtlsConnector, DtlsCredentials, DtlsIdentity, DtlsPeer, DtlsServer,
-    Notification, PreSharedKey, RawKeyPair, RawPublicKey, Server, ServerCertificate,
-    ServerTransport,
+    AccountConnector, Alert, Certificate, CertificateChecks, CertificateKeyPair, Client,
+    ClientEvent, Connection, Connector, DtlsConfig, DtlsConnector, DtlsCredentials, DtlsIdentity,
+    DtlsPeer, DtlsServer, Endpoint, EndpointEvent, Notification, PreSharedKey, RawKeyPair,
+    RawPublicKey, Server, ServerCertificate, ServerTransport,
 };
 use tokio::{net::UdpSocket, sync::broadcast::Receiver as Events, time::timeout};
 
@@ -632,6 +633,50 @@ async fn the_server_object_has_a_warning_of_a_session_that_goes_on() {
     wait_for(&mut events, |event| *event == Said::Updated).await;
     let alert = client.with_objects(|objects| objects.0.accounts[&0].tls_alert);
     assert_eq!(alert.await.unwrap(), Some(100));
+}
+
+/// The same with an [`Endpoint`], whose connections are those of an account.
+#[tokio::test]
+async fn an_endpoint_notes_a_warning_of_a_session_that_goes_on() {
+    let mut server = Warner::bind().await;
+    let uri = format!("coaps://{}", server.socket.local_addr().unwrap());
+    let credentials = Credentials::PreSharedKey {
+        identity: "device".into(),
+        key: vec![1; 16],
+    };
+    let security = Security::new(SecurityAccount::server(1, uri, credentials));
+    let objects = (security, ServerObject::new(1, 300), Device::default());
+    let (endpoint, driver) = Endpoint::new(
+        |objects: &(Security, ServerObject, Device), instance| {
+            AccountConnector::new(&objects.0.accounts[&instance])
+        },
+        Register::new("device", 300),
+        objects,
+        EndpointConfig::default(),
+    )
+    .unwrap();
+    let mut events = endpoint.events().unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    let register = server.receive().await;
+    let warning = server.warn(90);
+    server.send(&warning).await;
+    // The answer comes after it, in the same session.
+    server.answer(&register, ResponseType::Created).await;
+    let first = timeout(SOON, events.recv()).await.unwrap().unwrap();
+    assert!(
+        matches!(
+            first,
+            EndpointEvent::Endpoint(EndpointSaid::Server {
+                short_server_id: 1,
+                event: Said::Registered,
+                ..
+            })
+        ),
+        "{first:?}"
+    );
+    let alert = endpoint.with_objects(|objects| objects.1.accounts[&0].tls_alert);
+    assert_eq!(alert.await.unwrap(), Some(90));
 }
 
 /// One end of a session with one client that can send warnings.

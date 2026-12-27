@@ -205,6 +205,42 @@ async fn a_device_with_a_new_address_registers_again_in_a_new_session() {
     assert_ne!(after.address, before.address);
 }
 
+/// The handshake is over then, and what came in it is not lost.
+#[cfg(feature = "dtls")]
+#[tokio::test]
+async fn an_alert_of_a_handshake_that_a_new_address_ends_is_noted() {
+    use crate::{DtlsConnector, PreSharedKey};
+
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = server.local_addr().unwrap();
+    let network = Network::new();
+    let key = PreSharedKey::new([7; 16]).unwrap();
+    let mut connector = DtlsConnector::new(&address.to_string(), "device", key).unwrap();
+    connector.udp = often(connector.udp).in_network(network.open());
+    let (client, mut events) = start(connector).await;
+
+    let mut buffer = [0; 2048];
+    let (_, device) = server.recv_from(&mut buffer).await.unwrap();
+    let alert = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 40];
+    server.send_to(&alert, device).await.unwrap();
+    // A HelloVerifyRequest (RFC 6347, section 4.2.1). The device has the alert once it answers.
+    let mut verify = vec![22, 254, 253, 0, 0, 0, 0, 0, 0, 0, 1, 0, 16];
+    verify.extend([3, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 254, 253, 1, 7]);
+    server.send_to(&verify, device).await.unwrap();
+    // The number of the message in the handshake.
+    while buffer[17..19] != [0, 1] {
+        server.recv_from(&mut buffer).await.unwrap();
+    }
+    network.set(&[AWAY]);
+    let event = events.recv().await.unwrap();
+    assert!(
+        matches!(&event, ClientEvent::Disconnected(error) if error.kind() == NEW_ADDRESS),
+        "{event:?}"
+    );
+    let noted = client.with_objects(|objects| objects.0.accounts[&0].tls_alert);
+    assert_eq!(noted.await.unwrap(), Some(40));
+}
+
 #[tokio::test]
 async fn a_device_that_loses_its_network_and_gets_the_same_address_goes_on() {
     let mut network = Network::new();

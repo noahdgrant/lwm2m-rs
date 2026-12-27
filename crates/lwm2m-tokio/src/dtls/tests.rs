@@ -1021,6 +1021,10 @@ fn an_alert_is_found_in_the_error_of_a_session_and_in_a_datagram() {
     assert_eq!(Alert::of(&error), Some(Alert(49)));
     assert_eq!(Alert::last_before(&error), Some(Alert(90)));
     assert_eq!(error.to_string(), text);
+    let refused = std::io::Error::from_raw_os_error(111);
+    let error = Alert(90).beside(refused);
+    let source = std::error::Error::source(&error).and_then(|it| it.downcast_ref());
+    assert_eq!(source.and_then(std::io::Error::raw_os_error), Some(111));
     let error = Alert(115).beside(std::io::ErrorKind::TimedOut.into());
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     assert_eq!(Alert::of(&error), None);

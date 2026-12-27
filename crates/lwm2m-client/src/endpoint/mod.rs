@@ -46,10 +46,11 @@
 //!   account away, the wait is short again after two days. If there is no more reason to bootstrap
 //!   by the time, it does not. If the bootstrap failed, the reason stays.
 //! - Before a DTLS handshake is done anyone can forge an alert, so none is trusted
-//!   ([`Endpoint::alert_received`]). One that did not end anything, such as a warning, is only noted
-//!   ([`Endpoint::alert_noted`]). By itself it changes no account and no attempt to register. What
+//!   ([`Endpoint::alert_received`]). By itself it changes no account and no attempt to register. What
 //!   it can do is have the device bootstrap in an outage before all attempts have failed. The
-//!   accounts then change only as the bootstrap server says, over a connection of its own.
+//!   accounts then change only as the bootstrap server says, over a connection of its own. One that
+//!   is not why anything ended, such as a warning, never does that: it is only noted
+//!   ([`Endpoint::alert_noted`]).
 //! - Such a bootstrap costs what any does. A server whose account it writes again starts from the
 //!   beginning, so the next Register waits for the Initial Registration Delay Timer (14) that is
 //!   written, however short the outage is. The device also registers anew with servers that

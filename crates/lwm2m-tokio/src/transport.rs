@@ -65,7 +65,7 @@ impl fmt::Display for Beside {
 
 impl Error for Beside {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.error.source()
+        Some(&self.error)
     }
 }
 
