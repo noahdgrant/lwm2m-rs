@@ -14,7 +14,7 @@ use lwm2m_core::{
     coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
     data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     discover::{self, Link},
-    links::{AlternatePath, ObjectId, ObjectLink, ObjectLinks, Version},
+    links::{self, AlternatePath, ObjectId, ObjectLink, ObjectLinks, ParseLinksError, Version},
     observe::{self, Action},
     path::Path,
     registration::{Bindings, ProtocolVersion},
@@ -960,11 +960,10 @@ impl Dispatcher {
         if HIDDEN_OBJECTS.iter().any(|id| by_object.contains_key(id)) {
             return Err(Code(ResponseType::Unauthorized));
         }
+        let need = self.need(Right::Write, asking);
         let mut writes = Vec::new();
-        let mut new = Vec::new();
         for (object, nodes) in by_object {
-            let need = self.need(Right::Write, asking);
-            let mut target = Target::find(objects, object, None, need)?;
+            let target = Target::find(objects, object, None, need)?;
             let there = instances(target.object);
             for node in &nodes {
                 let (Path::Resource(_, instance, id) | Path::ResourceInstance(_, instance, id, _)) =
@@ -982,16 +981,15 @@ impl Dispatcher {
                     return Err(Code(ResponseType::MethodNotAllowed));
                 }
             }
-            let mut changes = gather(nodes, &target.resources)?;
-            for (instance, values) in &mut changes {
+            writes.push((object, gather(nodes, &target.resources)?));
+        }
+        let mut new = Vec::new();
+        for (object, changes) in &mut writes {
+            for (instance, values) in changes {
+                self.check_links(values, objects)?;
+                let mut target = Target::find(objects, *object, Some(*instance), need)?;
                 target.merge(*instance, values, asking)?;
                 new.extend(target.brought(*instance, values));
-            }
-            writes.push((object, changes));
-        }
-        for (object, changes) in &writes {
-            for (instance, values) in changes {
-                check_object_links(values, objects)?;
                 self.check_binding((*object, *instance), values, asking.server, objects)?;
             }
         }
@@ -1309,10 +1307,11 @@ impl Dispatcher {
                 return Err(Code(ResponseType::NotFound));
             }
         }
+        self.check_links(&values, objects)?;
         if mode == Mode::Partial || matches!(path, Path::ResourceInstance(..)) {
+            let mut target = Target::find(objects, object, Some(instance), need)?;
             target.merge(instance, &mut values, asking)?;
         }
-        check_object_links(&values, objects)?;
         self.check_binding((object, instance), &values, asking.server, objects)?;
         // The values are read, and may be large.
         request.payload = Vec::new();
@@ -1385,7 +1384,7 @@ impl Dispatcher {
             }
         }
         for values in new.values() {
-            check_object_links(values, objects)?;
+            self.check_links(values, objects)?;
         }
         if !access::has_room(objects, new.len()) {
             return Err(Code(ResponseType::InternalServerError));
@@ -1442,6 +1441,33 @@ impl Dispatcher {
         }
     }
 
+    /// Checks that object links are to what is there, or to nothing (LwM2M Core 1.1, section
+    /// 6.3.3), and so are those of a Corelnk that are to an instance (appendix C, table C.-2). The
+    /// others that it has may be to anything.
+    ///
+    /// It is for what a server writes, before what the object holds beside it is added.
+    fn check_links(&self, values: &Values, objects: &mut dyn Objects) -> Result<(), Refusal> {
+        let values = values.values().flat_map(|contents| {
+            let (single, multiple) = match contents {
+                Contents::Single(value) => (Some(value), None),
+                Contents::Multiple(values) => (None, Some(values.values())),
+            };
+            single.into_iter().chain(multiple.into_iter().flatten())
+        });
+        for value in values {
+            match value {
+                Value::ObjectLink(object, instance) => check_link((*object, *instance), objects)?,
+                Value::CoreLink(text) => {
+                    for link in links::linked_instances(text, self.decode_options()) {
+                        check_link(link.map_err(|error| Code(not_links(error)))?, objects)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Reads the values in the request. They are not `numbered` when it leaves the choice of the
     /// instance, which `base` then is, to the client.
     fn decode(
@@ -1480,6 +1506,26 @@ fn undecoded(error: DecodeError) -> Refusal {
         DecodeError::TooManyValues => ResponseType::RequestEntityTooLarge,
         _ => ResponseType::BadRequest,
     })
+}
+
+/// The answer to a Corelnk that cannot be read.
+pub(crate) fn not_links(error: ParseLinksError) -> ResponseType {
+    match error {
+        ParseLinksError::TooManyLinks => ResponseType::RequestEntityTooLarge,
+        _ => ResponseType::BadRequest,
+    }
+}
+
+/// Checks that a link to an instance is to one that is there, to an object that is, or to nothing.
+fn check_link(link: (u16, u16), objects: &mut dyn Objects) -> Result<(), Refusal> {
+    let (object, instance) = match link {
+        (RESERVED_ID, RESERVED_ID) => return Ok(()),
+        (object, RESERVED_ID) => (object, None),
+        (object, instance) => (object, Some(instance)),
+    };
+    Target::find(objects, object, instance, Need::Nothing)
+        .map(|_| ())
+        .map_err(|_| Code(ResponseType::BadRequest))
 }
 
 /// The format of the payload of a composite operation (LwM2M Transport 1.1, tables 6.4.4.-1 and
@@ -1931,29 +1977,6 @@ pub(crate) fn gather(
         }
     }
     Ok(instances)
-}
-
-/// Checks that object links are to what is there, or to nothing (LwM2M Core 1.1, section 6.3.3).
-fn check_object_links(values: &Values, objects: &mut dyn Objects) -> Result<(), Refusal> {
-    let values = values.values().flat_map(|contents| {
-        let (single, multiple) = match contents {
-            Contents::Single(value) => (Some(value), None),
-            Contents::Multiple(values) => (None, Some(values.values())),
-        };
-        single.into_iter().chain(multiple.into_iter().flatten())
-    });
-    for value in values {
-        let (object, instance) = match value {
-            Value::ObjectLink(RESERVED_ID, RESERVED_ID) => continue,
-            Value::ObjectLink(object, RESERVED_ID) => (*object, None),
-            Value::ObjectLink(object, instance) => (*object, Some(*instance)),
-            _ => continue,
-        };
-        if Target::find(objects, object, instance, Need::Nothing).is_err() {
-            return Err(Code(ResponseType::BadRequest));
-        }
-    }
-    Ok(())
 }
 
 /// Refuses options that have to be understood, and are not (RFC 7252, sections 5.4.1 and

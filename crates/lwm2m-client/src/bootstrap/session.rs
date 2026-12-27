@@ -9,7 +9,7 @@ use lwm2m_core::{
     coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
     data::{DataFormat, DecodeError, DecodeOptions, Node, Value, ValueType},
     discover::{self, Link},
-    links::Version,
+    links::{self, Version},
     path::Path,
     registration::{Bindings, ProtocolVersion},
 };
@@ -370,6 +370,15 @@ impl Session {
         let values_left = self.values_left.saturating_sub(nodes.len());
         if size_of_nodes(&nodes) > self.max_stored {
             return Err(ResponseType::RequestEntityTooLarge);
+        }
+        for node in &nodes {
+            if let Value::CoreLink(text) = &node.value {
+                // What they are to may come later, as with an object link.
+                let mut links = links::linked_instances(text, options);
+                links
+                    .try_for_each(|link| link.map(drop))
+                    .map_err(dispatch::not_links)?;
+            }
         }
         let mut written = dispatch::gather(nodes, &resources)?;
         for resource in resources.iter().filter(|resource| resource.fixed) {
