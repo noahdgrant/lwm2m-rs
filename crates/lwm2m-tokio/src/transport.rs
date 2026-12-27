@@ -132,6 +132,17 @@ pub trait ServerTransport: Send + 'static {
     ) -> impl Future<Output = io::Result<()>> + Send;
 }
 
+/// An access that a transport brings with it: each with a `Default`. It only is there for what the
+/// compiler says when there is none.
+#[diagnostic::on_unimplemented(
+    message = "this transport cannot check endpoint names, so the application has to choose",
+    note = "use `with_access` in place of `new`, with a `NamesByAddress` or `AnyNameFromAnywhere` of `lwm2m-server`"
+)]
+pub trait FromTransport: Default {}
+
+#[diagnostic::do_not_recommend]
+impl<P: Default> FromTransport for P {}
+
 /// Says that a transport cannot check endpoint names, as [`UdpServer`](crate::UdpServer) cannot. The
 /// application then has to say which names it takes, with `with_access` of
 /// [`Server`](crate::Server::with_access) and

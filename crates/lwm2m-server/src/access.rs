@@ -86,7 +86,13 @@ pub enum Refusal {
 /// Anyone can also fill the server, up to [`Config::max_registrations`](crate::Config), and keep
 /// it full: a registration with a lifetime of 0 does not end by itself. Where that matters, refuse
 /// such lifetimes and names that are not known in an [`Access`] of your own.
-#[derive(Clone, Copy, Debug, Default)]
+///
+/// It has no `Default`, so that only who writes its name gets it:
+///
+/// ```compile_fail,E0277
+/// let access: lwm2m_server::AnyNameFromAnywhere = Default::default();
+/// ```
+#[derive(Clone, Copy, Debug)]
 pub struct AnyNameFromAnywhere;
 
 impl<A> Access<A> for AnyNameFromAnywhere {

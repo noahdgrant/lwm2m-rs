@@ -7,6 +7,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use crate::{
     Closed, ServerTransport,
     runtime::{COMMAND_CAPACITY, Clock, EVENT_CAPACITY, ErrorPause, MAX_DATAGRAM, OsRandom, ask},
+    transport::FromTransport,
 };
 
 struct Start<A> {
@@ -142,7 +143,7 @@ pub struct BootstrapServer<T: ServerTransport, P, C = <T as ServerTransport>::Ac
     clock: Clock,
 }
 
-impl<T: ServerTransport<Access: Default>, P: Provider<T::Peer>> BootstrapServer<T, P> {
+impl<T: ServerTransport<Access: FromTransport>, P: Provider<T::Peer>> BootstrapServer<T, P> {
     /// A server that configures devices as `provider` says. It does nothing else while the provider
     /// runs, so that may not block or take long.
     ///

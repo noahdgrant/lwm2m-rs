@@ -29,6 +29,7 @@ use crate::{
     runtime::{
         COMMAND_CAPACITY, Clock, EVENT_CAPACITY, ErrorPause, MAX_DATAGRAM, OsRandom, ask, tell,
     },
+    transport::FromTransport,
 };
 
 type Answered = oneshot::Sender<Result<Answer, RequestError>>;
@@ -185,7 +186,7 @@ impl<A: Clone + Ord> Server<A> {
     /// Nothing happens until the driver runs.
     pub fn new<T>(transport: T, config: Config) -> (Self, ServerDriver<T>)
     where
-        T: ServerTransport<Peer = A, Access: Default>,
+        T: ServerTransport<Peer = A, Access: FromTransport>,
     {
         Self::with_access(transport, config, T::Access::default())
     }
