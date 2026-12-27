@@ -349,7 +349,7 @@ dependencies = [
 [[package]]
 name = "dimpl"
 version = "0.10.0"
-source = "git+https://github.com/noahdgrant/dimpl?rev=c1ae711f3691c229da863b2817434f1aad4d1827#c1ae711f3691c229da863b2817434f1aad4d1827"
+source = "git+https://github.com/noahdgrant/dimpl?rev=61b103db9edb197cc932141f634da8fd7fcb0de6#61b103db9edb197cc932141f634da8fd7fcb0de6"
 dependencies = [
  "arrayvec",
  "log",
