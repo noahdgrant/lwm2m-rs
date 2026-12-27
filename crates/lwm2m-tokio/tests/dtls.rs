@@ -309,16 +309,33 @@ async fn registers_only_under_its_name(name: &str, connector: MakeConnector) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_client_with_a_wrong_key_or_an_unknown_identity_is_told_the_same() {
+    let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
+    let (server, _events, address) = serve(transport).await;
+    for identity in ["device", "stranger"] {
+        let start = tokio::time::Instant::now();
+        let key = PreSharedKey::new([8; 16]).unwrap();
+        let connector = DtlsConnector::new(&address.to_string(), identity, key).unwrap();
+        let error = connector.connect().await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(Alert::of(&error), Some(Alert(51)));
+        // Anyone could have sent that, so the client has waited.
+        assert!(start.elapsed() > Duration::from_secs(30));
+    }
+    assert!(server.registrations().await.unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_raw_public_key_that_is_not_the_one_expected_is_refused_on_each_side() {
-    is_refused_on_each_side(raw_connector).await;
+    is_refused_on_each_side(raw_connector, Alert(40)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_certificate_that_is_not_the_one_expected_is_refused_on_each_side() {
-    is_refused_on_each_side(certified_connector).await;
+    is_refused_on_each_side(certified_connector, Alert(46)).await;
 }
 
-async fn is_refused_on_each_side(connector: MakeConnector) {
+async fn is_refused_on_each_side(connector: MakeConnector, alert: Alert) {
     let (server, _events, address) = serve(bind_for_all().await).await;
     let attempt = async |own, expected| {
         let connector = connector(address, own, expected);
@@ -327,7 +344,7 @@ async fn is_refused_on_each_side(connector: MakeConnector) {
     // The server does not know the client, and says so. Anyone could have, so the client waits.
     let error = attempt(&OTHER, &SERVER).await;
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-    assert_eq!(Alert::of(&error), Some(Alert(46)));
+    assert_eq!(Alert::of(&error), Some(alert));
     // The client does not know the server.
     let error = attempt(&DEVICE, &OTHER).await;
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);

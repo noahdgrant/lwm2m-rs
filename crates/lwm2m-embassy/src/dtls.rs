@@ -120,12 +120,13 @@ impl core::error::Error for InvalidPreSharedKey {}
 #[non_exhaustive]
 pub enum DtlsFailure {
     /// The handshake was not completed in 60 seconds. The server cannot be reached, or it does not
-    /// know the identity or has another key for it: many servers do not answer then, as nobody
+    /// know the identity or has another key for it: some servers do not answer then, as nobody
     /// should find out which identities there are. When the server has sent a fatal alert meanwhile
     /// this is [`Alert`](Self::Alert).
     TimedOut,
     /// The server ended it with this alert (RFC 5246, section 7.2). A server may say 115 when it
-    /// does not know the identity, and 51 when it does not want to say so (RFC 4279, section 2).
+    /// does not know the identity. 51 is for an identity that it does not know and for a wrong key
+    /// alike (RFC 4279, section 2, and RFC 7925, section 6), and is what our own server says.
     ///
     /// During the handshake an alert is not protected, so anyone can forge it. It then does not end
     /// the handshake, which goes on for its 60 seconds, and this says that it was not completed in

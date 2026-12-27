@@ -81,9 +81,14 @@ impl Default for DtlsConfig {
 /// two that share one end each other's sessions.
 ///
 /// The server keeps nothing for a client until that has sent back a cookie it got at its address
-/// (RFC 6347, section 4.2.1). For a pre-shared key it does not answer an identity it does not know,
-/// nor a wrong key. A client whose raw public key or certificate it does not know is told so, with
-/// the alert `certificate_unknown`, and one that cannot prove that it has the private key with
+/// (RFC 6347, section 4.2.1). Without that it only answers a client that does not have DTLS 1.2, with
+/// the alert `protocol_version` (RFC 7925, section 18).
+///
+/// A client with a pre-shared key gets the alert `decrypt_error` when the server does not know its
+/// identity, and the same alert at the same time when it has a wrong key, so that nobody can find out
+/// which identities there are (RFC 7925, section 6). One whose certificate the server does not know
+/// gets `certificate_unknown`. With a raw public key that is `handshake_failure`, as the alerts about
+/// certificates are not for these. One that cannot prove that it has the private key gets
 /// `decrypt_error`. Where the server trusts authorities the alert says what is wrong with a
 /// certificate, such as `unknown_ca` or `certificate_expired`, or `access_denied` when the
 /// application does not want that client.

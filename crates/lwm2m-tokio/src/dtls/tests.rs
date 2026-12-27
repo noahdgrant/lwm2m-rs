@@ -307,12 +307,17 @@ fn with_cookie(hello: &ClientHello<'_>, number: u16, cookie: &[u8; 32]) -> Vec<u
     datagram
 }
 
+/// A decrypt_error that is fatal and not encrypted, after the header of its record (RFC 5246, section
+/// 7.2).
+const DECRYPT_ERROR: [u8; 2] = [2, 51];
+
 #[test]
 fn an_unknown_identity_and_a_wrong_key_look_the_same() {
     let now = Instant::now();
     let attempt = |make: fn(DtlsConfig, Instant) -> Sessions, identity: &str, secret: &[u8]| {
         let mut server = make(DtlsConfig::default(), now);
         let mut device = Device::with("192.0.2.1:7", identity, secret, None, now);
+        // What the server sends, and when.
         let mut sent = Vec::new();
         let mut time = now;
         while device.failed.is_none() {
@@ -320,23 +325,24 @@ fn an_unknown_identity_and_a_wrong_key_look_the_same() {
                 server.receive(device.address, &datagram, time);
             }
             for (_, datagram) in take_sent(&mut server) {
-                sent.push((datagram.len(), message(&datagram)));
+                sent.push((time - now, datagram.len(), datagram[0], datagram[13]));
                 device.receive(&datagram, time);
             }
-            if device.sent.is_empty() {
-                time = device.session.timeout;
+            if device.sent.is_empty() && device.failed.is_none() {
+                time = server.poll_timeout().unwrap().min(device.session.timeout);
+                server.handle_timeout(time);
                 let output = device.session.handle_timeout(time);
                 device.take(output);
             }
         }
         assert!(!device.connected);
-        assert!(time <= now + HANDSHAKE_TIMEOUT);
-        // The server forgets it too.
+        assert_eq!(raw_public_keys::alert(&device), Some(DECRYPT_ERROR[1]));
+        // Later than the server needs to look for the key, so that this does not show in the time.
+        assert_eq!(time, now + Duration::from_millis(100));
+        // The server forgets it too, and says no more.
         server.handle_timeout(now + HANDSHAKE_TIMEOUT);
         assert_eq!(server.poll_timeout(), None);
         assert!(take_sent(&mut server).is_empty());
-        // How often each is sent again is left to chance.
-        sent.dedup();
         sent
     };
     for make in [server, server_of_both] {
@@ -345,6 +351,165 @@ fn an_unknown_identity_and_a_wrong_key_look_the_same() {
             attempt(make, "somebody", &[8; 16])
         );
     }
+}
+
+#[test]
+fn a_forged_finished_neither_ends_a_handshake_nor_gets_a_larger_answer() {
+    let start = Instant::now();
+    let mut server = server(DtlsConfig::default(), start);
+    let mut device = Device::new("192.0.2.1:7", "device", start);
+    let flight = raw_public_keys::flight(&mut server, &mut device, start);
+    // The Finished is the last record, and the only one that is encrypted.
+    let plain = records(&flight).take_while(|record| record.epoch == 0);
+    let at = plain.map(|record| 13 + record.fragment.len()).sum();
+    let (plain, finished) = flight.split_at(at);
+    server.receive(device.address, plain, start);
+    let mut forged = finished.to_vec();
+    *forged.last_mut().unwrap() ^= 1;
+    let mut now = start;
+    for _ in 0..3 {
+        // However many there are, there is one answer to them.
+        for _ in 0..3 {
+            server.receive(device.address, &forged, now);
+        }
+        assert!(take_sent(&mut server).is_empty());
+        now += Duration::from_millis(100);
+        server.handle_timeout(now);
+        let sent = take_sent(&mut server);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1[13..], DECRYPT_ERROR);
+        assert!(sent[0].1.len() < forged.len());
+    }
+    // It does not come when the right one is there in the meantime.
+    server.receive(device.address, &forged, now);
+    server.receive(device.address, finished, now);
+    server.handle_timeout(now + Duration::from_millis(100));
+    let sent = take_sent(&mut server);
+    assert!(sent.iter().all(|(_, datagram)| datagram[0] != 21));
+    for (_, datagram) in sent {
+        device.receive(&datagram, now);
+    }
+    connect(&mut server, &mut device, now);
+}
+
+/// What a session before it sends late is no wrong Finished.
+#[test]
+fn a_client_that_starts_again_is_not_refused_for_what_it_sent_before() {
+    let now = Instant::now();
+    let mut server = server(DtlsConfig::default(), now);
+    let mut before = Device::new("192.0.2.1:7", "device", now);
+    connect(&mut server, &mut before, now);
+    let mut device = Device::new("192.0.2.1:7", "device", now);
+    let flight = raw_public_keys::flight(&mut server, &mut device, now);
+    let plain = records(&flight).take_while(|record| record.epoch == 0);
+    let at = plain.map(|record| 13 + record.fragment.len()).sum();
+    server.receive(device.address, &flight[..at], now);
+    before.send(b"late", now);
+    for datagram in before.take_sent() {
+        server.receive(device.address, &datagram, now);
+    }
+    take_sent(&mut server);
+    server.handle_timeout(now + Duration::from_millis(100));
+    assert!(take_sent(&mut server).is_empty());
+}
+
+/// The same ClientHello from a client whose version is this one, in the hello and in its record.
+fn of_version(hello: &[u8], version: [u8; 2]) -> Vec<u8> {
+    let mut hello = hello.to_vec();
+    for at in [1, 13 + 12] {
+        hello[at..at + 2].copy_from_slice(&version);
+    }
+    hello
+}
+
+/// The same ClientHello with these in the extension of a client that may have DTLS 1.3.
+fn with_versions(hello: &[u8], versions: &[[u8; 2]]) -> Vec<u8> {
+    let versions = versions.concat();
+    let length = u8::try_from(versions.len()).unwrap();
+    let extension = [&[0, 43, 0, length + 1, length][..], &versions].concat();
+    // The extensions are at the end, and their length is before them.
+    let old: usize = extensions(hello).values().map(|data| 4 + data.len()).sum();
+    let mut longer = hello.to_vec();
+    longer.extend(&extension);
+    for place in [11, 15, 23, hello.len() - old - 2] {
+        let before = u16::from_be_bytes([hello[place], hello[place + 1]]);
+        let after = before + u16::try_from(extension.len()).unwrap();
+        longer[place..place + 2].copy_from_slice(&after.to_be_bytes());
+    }
+    longer
+}
+
+const DTLS_1_0: [u8; 2] = [254, 255];
+const DTLS_1_2: [u8; 2] = [254, 253];
+const DTLS_1_3: [u8; 2] = [254, 252];
+
+#[test]
+fn a_client_without_dtls_1_2_is_told_the_version_and_nothing_is_kept() {
+    let now = Instant::now();
+    let mut device = Device::new("192.0.2.1:7", "device", now);
+    let hello = device.take_sent().remove(0);
+    let mut server = server(DtlsConfig::default(), now);
+    server.receive(device.address, &hello, now);
+    device.receive(&take_sent(&mut server)[0].1, now);
+    let with_cookie = device.take_sent().remove(0);
+    let answer = |version: [u8; 2], hello: &[u8]| {
+        let [major, minor] = version;
+        let mut alert = vec![21, major, minor, 0, 0];
+        // The number of the record that it answers.
+        alert.extend(&hello[5..11]);
+        alert.extend([0, 2, 2, 70]);
+        alert
+    };
+    // A device that lets its bootstrap server connect is a server too.
+    let device_server = Sessions::of_device(4, Duration::from_secs(300), now);
+    for mut server in [server, device_server] {
+        for hello in [&hello, &with_cookie] {
+            for (old, version) in [
+                (of_version(hello, DTLS_1_0), DTLS_1_0),
+                (of_version(hello, [0, 0]), DTLS_1_2),
+                (with_versions(hello, &[DTLS_1_3]), DTLS_1_2),
+                (with_versions(hello, &[]), DTLS_1_2),
+            ] {
+                assert!(!server.begins(&device.address, &old, now));
+                server.receive(device.address, &old, now);
+                let sent = take_sent(&mut server);
+                assert_eq!(sent, [(device.address, answer(version, &old))]);
+                // It is no use to flood another address with.
+                assert!(sent[0].1.len() < old.len() / 2);
+                assert_eq!(server.poll_timeout(), None);
+                assert!(server.is_empty());
+            }
+        }
+        // One that has 1.2 among others goes on.
+        let several = with_versions(&hello, &[DTLS_1_3, DTLS_1_2]);
+        server.receive(device.address, &several, now);
+        assert_eq!(message(&take_sent(&mut server)[0].1), (3, 0));
+    }
+}
+
+#[test]
+fn nobody_can_have_the_server_end_a_handshake_with_the_alert_about_the_version() {
+    let now = Instant::now();
+    let mut server = server(DtlsConfig::default(), now);
+    let mut device = Device::new("192.0.2.1:7", "device", now);
+    let forged = of_version(&device.sent[0], DTLS_1_0);
+    let flight = raw_public_keys::flight(&mut server, &mut device, now);
+    server.receive(device.address, &forged, now);
+    assert!(take_sent(&mut server).is_empty());
+    server.receive(device.address, &flight, now);
+    let peer = connect(&mut server, &mut device, now);
+    // In a session what is not encrypted ends nothing.
+    server.receive(device.address, &forged, now);
+    exchange(&mut server, &mut device, now);
+    assert!(device.failed.is_none());
+    assert!(works(&mut server, &mut device, &peer, now));
+
+    let other = address("192.0.2.2:7");
+    let called = DtlsDevice::with_pre_shared_key(other.address(), "other");
+    server.call(other, &called, now).unwrap();
+    take_sent(&mut server);
+    server.receive(other, &forged, now);
+    assert!(take_sent(&mut server).is_empty());
 }
 
 /// Loses, repeats and swaps datagrams, in the same way for the same seed.

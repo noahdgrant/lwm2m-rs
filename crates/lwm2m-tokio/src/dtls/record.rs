@@ -4,6 +4,13 @@ pub use lwm2m_core::dtls::{HANDSHAKE, Record, records, take_plain_alerts};
 
 use lwm2m_core::dtls::CLIENT_HELLO;
 
+const ALERT: u8 = 21;
+const FATAL: u8 = 2;
+/// The alert of a server that has no version in common with the client (RFC 5246, section 7.2.2).
+const PROTOCOL_VERSION: u8 = 70;
+/// The extension with the versions of a client that may have DTLS 1.3 (RFC 8446, section 4.2.1).
+const SUPPORTED_VERSIONS: [u8; 2] = [0, 43];
+
 const SERVER_HELLO: u8 = 2;
 const HELLO_VERIFY_REQUEST: u8 = 3;
 /// How long a record is without its fragment (RFC 6347, section 4.1).
@@ -13,6 +20,7 @@ const DTLS_1_2: [u8; 2] = [0xFE, 0xFD];
 
 /// What of a ClientHello decides whether there is a handshake (RFC 6347, section 4.2.1).
 pub struct ClientHello<'a> {
+    version: [u8; 2],
     pub random: [u8; 32],
     pub cookie: &'a [u8],
     /// Its number among the client's handshake messages.
@@ -44,12 +52,13 @@ impl<'a> ClientHello<'a> {
             return None;
         }
         let body = rest;
-        let _version = take(&mut rest, 2)?;
+        let version = take_array(&mut rest)?;
         let random = take_array(&mut rest)?;
         let session_id = take_vector(&mut rest)?;
         let before_cookie = body.get(..2 + 32 + 1 + session_id.len())?;
         let cookie = take_vector(&mut rest)?;
         Some(Self {
+            version,
             random,
             cookie,
             message,
@@ -57,6 +66,48 @@ impl<'a> ClientHello<'a> {
             before_cookie,
             after_cookie: rest,
         })
+    }
+
+    /// Whether the client has DTLS 1.2. One that has a later version too says so in an extension, where
+    /// 1.2 may be missing (RFC 9147, section 5.3).
+    pub fn has_dtls_1_2(&self) -> bool {
+        self.version == DTLS_1_2
+            && (self.supported_versions())
+                .is_none_or(|versions| versions.chunks(2).any(|version| version == DTLS_1_2))
+    }
+
+    /// What the extension has, if it is there and can be read. Whether the rest is right is for the
+    /// library to see.
+    fn supported_versions(&self) -> Option<&'a [u8]> {
+        let mut rest = self.after_cookie;
+        let _suites = take_long_vector(&mut rest)?;
+        let _compression = take_vector(&mut rest)?;
+        let mut extensions = take_long_vector(&mut rest)?;
+        loop {
+            let extension: [u8; 2] = take_array(&mut extensions)?;
+            let mut data = take_long_vector(&mut extensions)?;
+            if extension == SUPPORTED_VERSIONS {
+                return take_vector(&mut data);
+            }
+        }
+    }
+
+    /// The alert for a client without DTLS 1.2 (RFC 7925, section 18). It is shorter than any
+    /// ClientHello, and needs nothing to be kept.
+    pub fn refuse_version(&self) -> Vec<u8> {
+        // An older client may drop a record with a version that it does not have.
+        let version = match self.version {
+            DTLS_1_0 => DTLS_1_0,
+            _ => DTLS_1_2,
+        };
+        [
+            &[ALERT][..],
+            &version,
+            &[0, 0],
+            &self.record_sequence,
+            &[0, 2, FATAL, PROTOCOL_VERSION],
+        ]
+        .concat()
     }
 
     /// The same with this number and no cookie, as the client sent it before it had one.
@@ -119,6 +170,12 @@ fn take<'a>(bytes: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
 
 fn take_array<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
     take(bytes, N)?.try_into().ok()
+}
+
+/// Bytes with their number in front, which takes two.
+fn take_long_vector<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let length = u16::from_be_bytes(take_array(bytes)?);
+    take(bytes, length.into())
 }
 
 /// Bytes with their number in front.

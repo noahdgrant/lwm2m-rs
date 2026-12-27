@@ -227,7 +227,7 @@ fn nobody_without_the_key_of_the_account_connects_to_a_device() {
 #[test]
 fn a_server_takes_no_other_device_than_the_one_it_connects_to() {
     let now = Instant::now();
-    // The server knows both, and by a pre-shared key the device would not answer.
+    // The server knows both. With another pre-shared key there is no session at all.
     for called in [of_public_key("p384"), of_public_key("nobody")] {
         let mut server = server(now);
         let mut device = Listening::new(with_public_key(&DEVICE, &SERVER), now);
@@ -268,10 +268,18 @@ fn nobody_can_stop_a_handshake_of_the_server_with_a_forged_alert() {
     let mut device = Listening::new(with_key("device", KEY), now);
     assert!(outcome(&mut server, &mut device, now).1.is_ok());
 
-    // It is the reason when nothing better comes.
+    // It is the reason when nothing better comes, here as there is no device.
     call(&mut server, &of_key("other"), now);
     server.receive(address(DEVICE_AT), &alert, now);
-    let error = error(outcome(&mut server, &mut device, now).1);
+    let result = loop {
+        take_sent(&mut server);
+        if let Some((_, result)) = server.poll_called() {
+            break result;
+        }
+        let time = server.poll_timeout().unwrap();
+        server.handle_timeout(time);
+    };
+    let error = error(result);
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert_eq!(Alert::of(&error), Some(Alert(40)));
 }

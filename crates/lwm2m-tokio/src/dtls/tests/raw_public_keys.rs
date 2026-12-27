@@ -6,9 +6,9 @@ use dimpl::{Credentials, Dtls, PeerRejected, PeerVerifier, SecurityError};
 
 use super::{super::session::io_error, *};
 
-/// What an alert says of a certificate, or a raw public key, that is not accepted for a reason of
-/// its own (RFC 5246, section 7.2.2).
-const CERTIFICATE_UNKNOWN: u8 = 46;
+/// What an alert says of a raw public key that is not accepted. Those about certificates, such as
+/// certificate_unknown, are not for these (RFC 7925, section 6).
+const HANDSHAKE_FAILURE: u8 = 40;
 
 /// That a signature is wrong (RFC 5246, section 7.2.2).
 const DECRYPT_ERROR: u8 = 51;
@@ -109,7 +109,7 @@ fn a_client_whose_raw_public_key_is_not_known_is_told_so_at_once() {
     ] {
         let mut device = Device::start(HERE, &raw(&OTHER), now);
         exchange(&mut server, &mut device, now);
-        assert_eq!(alert(&device), Some(CERTIFICATE_UNKNOWN));
+        assert_eq!(alert(&device), Some(HANDSHAKE_FAILURE));
         assert!(!device.connected);
         // Nothing is left of it.
         assert_eq!(server.poll_timeout(), None);
@@ -139,7 +139,7 @@ fn a_client_refuses_a_server_with_another_raw_public_key() {
     }
     assert!(!device.connected);
     // It is fatal, and is all that the server gets: not even who the client is.
-    assert_eq!(alerts, [[2, CERTIFICATE_UNKNOWN]]);
+    assert_eq!(alerts, [[2, HANDSHAKE_FAILURE]]);
     let error = io_error(device.failed.take().unwrap());
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
 }

@@ -264,7 +264,7 @@ LwM2M asks a server for the cipher suites TLS_PSK_WITH_AES_128_CBC_SHA256 and TL
 - DTLS Connection ID. A client whose address changes needs a new handshake. It does that by itself when the address is its own. One that a NAT gives it, it cannot see, and it finds out when its next Update gets no answer.
 - To resume a DTLS session. Our clients do a whole handshake each time.
 - DTLS with a peer that does not have the Extended Master Secret (RFC 7627). It cannot connect.
-- DTLS alerts for a client whose pre-shared key is wrong. Our server answers nothing, so that nobody can find out which identities there are, and nor does Leshan's. A client takes that as a server that is away, and bootstraps only once all attempts have failed.
+- A bootstrap at once for a client whose pre-shared key is wrong. Our server says so with a DTLS alert, the same one for an identity that it does not know, so that nobody can find out which there are. The specification has a client try again after that alert, so it bootstraps only once all attempts have failed. Leshan's server says nothing.
 - CoAP over TCP, SMS and non-IP transports, and OSCORE.
 
 DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), with the cryptography of the RustCrypto crates. No independent audit of `dimpl` is known. `lwm2m-tokio` and `lwm2m-embassy` take it from [a fork](https://github.com/noahdgrant/dimpl), which also has raw public keys, lets us decide on a certificate, says which alerts have come, and builds without `std`.

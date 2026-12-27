@@ -99,7 +99,7 @@
 //!   has ended. When the future of a `run` is dropped it is not.
 //!
 //! With a key that is not the server's there is no session, and registering fails like with a server
-//! that does not answer. `Client::dtls_failure` says more, as far as the server does: many do not
+//! that does not answer. `Client::dtls_failure` says more, as far as the server does: some do not
 //! answer then.
 //!
 //! The Server object has the last alert that came from its server (`/1/x/11`), also one that ends

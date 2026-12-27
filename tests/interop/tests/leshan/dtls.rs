@@ -156,6 +156,20 @@ async fn leshans_client_registers_with_us(host: &str) {
     assert!(matches!(next(&mut events).await, Event::Deregistered(_)));
 }
 
+#[tokio::test]
+async fn leshans_client_is_told_that_its_key_is_wrong_or_its_identity_unknown() {
+    let network = Network::new();
+    let (server, _events) = our_server("127.0.0.1").await;
+    let wrong = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    for (identity, key) in [(NAME, wrong), ("stranger", HEX_KEY)] {
+        let args = ["-i", identity, "-p", key];
+        let mut leshan = LeshanClient::start(&network, "coaps://127.0.0.1:5684", NAME, &args);
+        leshan.wait_for_log("fatal alert/DECRYPT_ERROR").await;
+        assert!(server.registrations().await.unwrap().is_empty());
+        leshan.stop().await;
+    }
+}
+
 fn public_key(keys: &Keys) -> RawPublicKey {
     RawPublicKey::new(keys.public()).unwrap()
 }

@@ -191,6 +191,8 @@ pub struct Made {
 }
 
 enum Hello {
+    /// The client has no version of DTLS that this side has.
+    OtherVersion,
     /// It does not have a cookie that is good.
     NoCookie,
     /// It is of a handshake that is under way.
@@ -459,6 +461,9 @@ impl Sessions {
 
     /// What there is to do with a ClientHello.
     fn look(&self, from: &UdpPeer, hello: &ClientHello<'_>, now: Instant) -> Hello {
+        if !hello.has_dtls_1_2() {
+            return Hello::OtherVersion;
+        }
         let Some(secret) = self.cookies.check(from, hello, now) else {
             return Hello::NoCookie;
         };
@@ -490,6 +495,14 @@ impl Sessions {
             Hello::New(secret) => secret,
             Hello::Repeated => return self.handshake(from, datagram, now),
             Hello::Useless => return,
+            Hello::OtherVersion => {
+                // Somebody else could end a handshake that is under way with it, by sending such a hello
+                // from the address of the other side.
+                if !self.handshakes.contains_key(&from) && !self.calls.contains_key(&from) {
+                    self.send.push_back((from, hello.refuse_version()));
+                }
+                return;
+            }
             Hello::NoCookie => {
                 if hello.message < MAX_VERIFY_REQUESTS
                     && let Some(cookie) = self.cookies.make(&from, hello, now)

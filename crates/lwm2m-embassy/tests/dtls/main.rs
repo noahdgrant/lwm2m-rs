@@ -220,7 +220,16 @@ fn it_registers_over_a_bad_link() {
 
 #[test]
 fn a_wrong_key_fails_and_says_why() {
-    let (mut world, front) = with_key(b"not the one");
+    is_refused(with_key(b"not the one"));
+}
+
+#[test]
+fn an_identity_that_the_server_does_not_know_fails_as_a_wrong_key_does() {
+    is_refused(with(PreSharedKey::new("stranger", KEY).unwrap()));
+}
+
+#[track_caller]
+fn is_refused((mut world, front): (World, Front)) {
     world.client.register();
     let failed = world.until_event(100);
     let Event::RegisterFailed {
@@ -231,7 +240,9 @@ fn a_wrong_key_fails_and_says_why() {
     };
     assert_eq!(failure, Failure::TimedOut);
     assert!(retry_at.is_some());
-    assert!(world.client.dtls_failure().is_some());
+    // Anyone could have sent the alert, so the device has waited for the whole time.
+    assert_eq!(world.client.dtls_failure(), Some(DtlsFailure::Alert(51)));
+    assert_eq!(noted_alert(&world), Some(51));
     assert!(front.connected.borrow().is_empty());
     assert_eq!(world.registration(), None);
 }
@@ -850,7 +861,7 @@ fn a_bootstrap_with_a_wrong_key_fails_and_says_why() {
         panic!("{ended:?}");
     };
     assert_eq!(why, BootstrapFailure::TimedOut);
-    assert!(failure.is_some());
+    assert_eq!(failure, Some(DtlsFailure::Alert(51)));
     assert!(front.connected.borrow().is_empty());
 }
 
