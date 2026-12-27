@@ -370,11 +370,14 @@ pub struct ServerInstance {
     /// Whether [`Client::send_values`](crate::Client::send_values) is off, which it also is
     /// without this.
     pub mute_send: Option<bool>,
-    /// How the device is reached (Binding, 7), as in the `b` of a Register: `U` for UDP. The server
-    /// can write another that the device can work with, which has a `U` in it.
+    /// How the device is reached (Binding, 7), as in the `b` of a Register: `U` for UDP.
     ///
-    /// In LwM2M 1.0 it also says whether the device is in Queue Mode, as in `UQ`, and the
-    /// [`Client`](crate::Client) registers with it.
+    /// From LwM2M 1.1 on it is a list of what the server supports, such as `UT` or `T`. The server
+    /// can write any, and the [`Client`](crate::Client) goes on as it is: UDP counts as supported
+    /// also when there is no `U` (LwM2M Core 1.1, section 6.2.1.2).
+    ///
+    /// In LwM2M 1.0 the client registers with it, and it also says whether the device is in Queue
+    /// Mode, as in `UQ`. The server can only write one that the device supports.
     ///
     /// Leave it `None`, and the client sets it to what its registration parameters say. An
     /// application that stores the accounts stores this too, as a server may have written it.
@@ -560,11 +563,11 @@ impl ServerInstance {
 /// The shortest lifetime that a server can write. It is renewed at half of it.
 const SHORTEST_LIFETIME: u32 = 2 * RENEWAL.as_secs() as u32;
 
-/// Whether a server can have this as the Binding of a device that is reached over UDP: the letters
-/// of LwM2M 1.0 and 1.1, each once at most, with the one for UDP.
+/// Whether this can be a Binding: the letters of LwM2M 1.0 and 1.1, each once at most, with one of
+/// a transport. The object does not know the version, so whoever writes to it checks the rest.
 fn is_binding(text: &str) -> bool {
     let mut letters = text.chars().enumerate();
-    text.contains(UDP)
+    text.contains(|letter| "UTSN".contains(letter))
         && letters.all(|(at, letter)| "UTSNQ".contains(letter) && text.find(letter) == Some(at))
 }
 

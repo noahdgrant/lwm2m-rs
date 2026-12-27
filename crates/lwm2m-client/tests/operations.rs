@@ -2006,7 +2006,7 @@ fn the_server_changes_the_lifetime() {
     );
 
     assert_eq!(peer.put("/1/0/1", TEXT, "-1"), "4.00");
-    assert_eq!(peer.put("/1/0/7", TEXT, "T"), "4.00");
+    assert_eq!(peer.put("/1/0/7", TEXT, "x"), "4.00");
     assert_eq!(peer.put("/1/0/7", TEXT, "U"), "2.04");
     assert_eq!(peer.put("/1/0/0", TEXT, "5"), "4.05");
     assert!(peer.sent().is_none());
@@ -2177,6 +2177,7 @@ fn a_client_registers_with_the_binding_of_the_server_object() {
         // This one says what the device has, and Queue Mode is not in it.
         (V1_1, true, None, "b=U", "U"),
         (V1_1, false, Some("TU"), "b=U", "TU"),
+        (V1_1, true, Some("T"), "b=U", "T"),
     ] {
         let case = format!("{version} {queue_mode} {stored:?}");
         let mut peer = bound(version, queue_mode, stored);
@@ -2219,7 +2220,7 @@ fn a_binding_that_the_device_cannot_work_with_is_refused() {
     assert!(peer.sent().is_none());
 
     let mut peer = Peer::new(objects());
-    for binding in ["T", "S", "UQ", "UU", "x"] {
+    for binding in ["UQ", "Q", "TQ", "UU", "TT", "u", "x", ""] {
         assert_eq!(peer.put("/1/0/7", TEXT, binding), "4.00", "{binding}");
         let values = format!(r#"[{{"n":"/1/0/7","vs":"{binding}"}},{{"n":"/1/0/1","v":900}}]"#);
         assert_eq!(peer.put("/1/0", JSON, &values), "4.00", "{binding}");
@@ -2247,6 +2248,12 @@ fn a_binding_of_1_1_is_a_list_that_does_not_change_the_registration() {
     let mut peer = Peer::new(objects());
     assert_eq!(peer.put("/1/0/7", TEXT, "UT"), "2.04");
     assert_eq!(text(&peer.get("/1/0/7")), "UT");
+    // UDP counts as supported when it is not in it.
+    for binding in ["T", "S", "N", "NST", "UTSN"] {
+        assert_eq!(peer.put("/1/0/7", TEXT, binding), "2.04", "{binding}");
+        assert_eq!(text(&peer.get("/1/0/7")), binding);
+        assert!(peer.sent().is_none(), "{binding}");
+    }
     let values = r#"[{"n":"/1/0/7","vs":"NU"},{"n":"/3/0/14","vs":"+01:00"}]"#;
     assert_eq!(peer.write_all(values), "2.04");
     assert_eq!(text(&peer.get("/1/0/7")), "NU");

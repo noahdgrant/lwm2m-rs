@@ -2142,6 +2142,48 @@ fn a_device_of_1_0_says_less() {
 }
 
 #[test]
+fn a_bootstrap_takes_a_binding_without_udp_from_1_1_on() {
+    use ProtocolVersion::{V1_0, V1_1};
+    for (version, binding, is_taken) in [
+        (V1_1, "U", true),
+        (V1_1, "UT", true),
+        (V1_1, "T", true),
+        (V1_1, "S", true),
+        (V1_1, "N", true),
+        (V1_1, "TN", true),
+        (V1_1, "TQ", false),
+        (V1_1, "Q", false),
+        (V1_1, "TT", false),
+        (V1_1, "x", false),
+        (V1_1, "", false),
+        (V1_0, "U", true),
+        (V1_0, "UQ", true),
+        (V1_0, "S", false),
+        (V1_0, "SQ", false),
+        (V1_0, "T", false),
+    ] {
+        let config = Config {
+            version,
+            ..Config::default()
+        };
+        let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+        let mut setup = Setup::with(config, account).accepted();
+        setup.write_server(1, 101);
+        let text = Node::new(Path::Resource(1, 1, 7), Value::String(binding.into()));
+        assert_eq!(setup.write("/1/1/7", &[text]), ResponseType::Changed);
+        if is_taken {
+            let case = format!("{version} {binding}");
+            assert_eq!(setup.finish(), ResponseType::Changed, "{case}");
+            let held = setup.server.accounts[&1].binding.as_deref();
+            assert_eq!(held, Some(binding), "{case}");
+        } else {
+            setup.refused_as(Inconsistency::Object(1));
+            assert!(setup.server.accounts.is_empty());
+        }
+    }
+}
+
+#[test]
 fn garbage_from_the_network_does_no_harm() {
     let mut setup = Setup::started();
     let mut state = 1u32;
