@@ -24,7 +24,7 @@ use std::{
 
 use lwm2m_client::{
     Contents, Definition, Error, Event as ClientEvent, Object, Piece, Request, Resource,
-    bootstrap::{self, Inconsistency},
+    bootstrap::{self, Change, Inconsistency, StoredError},
     endpoint::{Config, Endpoint, Event, Peer, Transmit},
     objects::{Credentials, Device, Security, SecurityAccount, Server, ServerInstance},
 };
@@ -216,6 +216,15 @@ fn most_in_ten_days(times: &[Duration]) -> usize {
         index + 1 - from
     });
     within.max().unwrap_or(0)
+}
+
+/// Whether these write a value that [`Large`] only takes in pieces, which a bootstrap has as a whole.
+fn is_refused(changes: &bootstrap::Changes) -> bool {
+    let mut changes = changes.of(LARGE).into_iter().flat_map(BTreeMap::values);
+    changes.any(|change| match change {
+        Change::Replace(values) | Change::Update(values) => !values.is_empty(),
+        Change::Delete => false,
+    })
 }
 
 struct Storing {
@@ -739,6 +748,11 @@ impl Sim {
             return endpoint.not_stored(objects, self.now);
         }
         let stored = endpoint.stored(&storing.changes, objects, self.now);
+        if is_refused(&storing.changes) {
+            let refused = StoredError::NotTaken(Inconsistency::Object(LARGE));
+            assert_eq!(stored, Err(refused), "nobody can write that");
+            return case.count("not taken");
+        }
         assert_eq!(stored, Ok(()), "nobody has changed the objects");
         let servers = bootstrap::servers(objects);
         assert_eq!(servers, storing.servers, "they have what was stored");

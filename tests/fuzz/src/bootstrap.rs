@@ -1,7 +1,12 @@
 //! A bootstrap server and a device that it configures, with others that send both anything. Half of the
 //! devices have the protections. The others also give it their firmware and an object of the application.
 
-use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+    time::Duration,
+};
 
 use lwm2m_client::{
     CanWrite, Contents, Definition, Error, Object, Objects as _, Piece, Request, Resource, Values,
@@ -14,7 +19,7 @@ use lwm2m_client::{
     },
 };
 use lwm2m_core::{
-    blockwise::Transfers,
+    blockwise::{ECHO, Transfers},
     bootstrap::{BOOTSTRAP_PATH, BootstrapRequest, Credentials},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{DataFormat, Node, Value, ValueType},
@@ -63,6 +68,7 @@ pub const TARGET: Target = Target {
         "an object of the application changed",
         "a package stored",
         "a download begun",
+        "left without rights",
         "purged its account",
     ],
 };
@@ -281,6 +287,9 @@ struct Sim {
     to_receive: usize,
     started: usize,
     /// Whether the device has sent a Bootstrap-Request since the last bootstrap began.
+    /// What may leave the device without rights.
+    asked_for: AskedFor,
+    is_protected: bool,
     asks: bool,
 }
 
@@ -516,6 +525,8 @@ fn run(case: &mut Case) {
         server_config: server_config.clone(),
         started,
         asks: false,
+        asked_for: AskedFor::default(),
+        is_protected,
     };
     if case.rng.percent(50) {
         let End { bootstrap, objects } = &mut sim.device;
@@ -526,6 +537,89 @@ fn run(case: &mut Case) {
         sim.step(case);
     }
     sim.finish(case);
+}
+
+/// What a device was asked in a bootstrap that may leave it without any rights, taken from the
+/// messages alone.
+#[derive(Default)]
+struct AskedFor {
+    /// The requests that have no answer yet, and all there were, by token.
+    waiting: BTreeMap<Vec<u8>, (RequestType, Vec<String>)>,
+    seen: BTreeSet<Vec<u8>>,
+    /// To delete all rights, or these.
+    all: bool,
+    rights: BTreeSet<u16>,
+    /// To delete an account.
+    accounts: bool,
+    /// Whether rights were refused since the last time that all were deleted.
+    is_refused: bool,
+}
+
+impl AskedFor {
+    fn hears(&mut self, datagram: &[u8]) {
+        let Ok(packet) = Packet::from_bytes(datagram) else {
+            return;
+        };
+        let MessageClass::Request(method) = packet.header.code else {
+            return;
+        };
+        let segments = packet.get_option(CoapOption::UriPath).into_iter().flatten();
+        let path: Vec<_> = (segments.map(|it| String::from_utf8_lossy(it).into_owned())).collect();
+        if method == RequestType::Delete {
+            // Also when it is refused, which only makes this less strict.
+            let path = Path::from_segments(path.iter().map(String::as_str));
+            match path {
+                Ok(Path::Root | Path::Object(2)) => self.all = true,
+                Ok(Path::Instance(2, id)) => drop(self.rights.insert(id)),
+                _ => {}
+            }
+            let is_account = matches!(path, Ok(Path::Object(0) | Path::Instance(0, _)));
+            self.accounts |= is_account;
+        }
+        let token = packet.get_token().to_vec();
+        if self.seen.insert(token.clone()) {
+            self.waiting.insert(token, (method, path));
+        }
+    }
+
+    fn is_answered(&mut self, answer: &Packet) {
+        let MessageClass::Response(code) = answer.header.code else {
+            return;
+        };
+        // It is asked for once more, or for the next block.
+        if answer.get_option(ECHO).is_some() || code == ResponseType::Continue {
+            return;
+        }
+        let Some((method, path)) = self.waiting.remove(answer.get_token()) else {
+            return;
+        };
+        let is_error = u8::from(answer.header.code) >= 0x80;
+        match method {
+            RequestType::Delete if !is_error && (path.is_empty() || path == ["2"]) => {
+                self.is_refused = false;
+            }
+            RequestType::Put if is_error && path.first().is_some_and(|first| first == "2") => {
+                self.is_refused = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Checks that a device may be without rights now, which had these accounts and rights before.
+    fn check(&self, is_protected: bool, security: &Security, before: &AccessControl) {
+        assert!(!self.is_refused, "rights were refused, and there are none");
+        let accounts = security.accounts.values();
+        let may_go = |(id, rights): (&u16, &AccessControlInstance)| {
+            let is_owned = accounts
+                .clone()
+                .any(|it| it.short_server_id == Some(rights.owner));
+            !is_protected && (self.rights.contains(id) || self.accounts && is_owned)
+        };
+        assert!(
+            self.all || before.instances.iter().all(may_go),
+            "the rights are gone, and nobody asked for that"
+        );
+    }
 }
 
 impl Sim {
@@ -595,6 +689,7 @@ impl Sim {
         if to == TO_DEVICE {
             let End { bootstrap, objects } = &mut self.device;
             let now = self.now;
+            self.asked_for.hears(&datagram);
             case.within("memory to receive", self.to_receive, || {
                 bootstrap.receive(&datagram, objects, now);
             });
@@ -622,6 +717,7 @@ impl Sim {
         let now = self.now;
         let link = &mut self.link;
         let asks = &mut self.asks;
+        let asked_for = &mut self.asked_for;
         link::settle(
             case,
             &mut self.device,
@@ -632,6 +728,7 @@ impl Sim {
                 while let Some(datagram) = end.bootstrap.poll_transmit(now) {
                     let packet = Packet::from_bytes(&datagram).expect("a message");
                     *asks |= matches!(packet.header.code, MessageClass::Request(_));
+                    asked_for.is_answered(&packet);
                     link::count_challenge(case, &datagram);
                     link.send(&mut case.rng, TO_SERVER, datagram);
                 }
@@ -701,6 +798,22 @@ impl Sim {
             case.count("accepted from the server");
         }
         case.note(|| format!("the device: {event:?}"));
+        match &event {
+            // What came before was not for this one, or is not known to be.
+            bootstrap::Event::Started => self.asked_for.is_refused = false,
+            bootstrap::Event::Failed { .. } => self.asked_for = AskedFor::default(),
+            bootstrap::Event::Finished { .. } => {
+                let asked_for = std::mem::take(&mut self.asked_for);
+                if self.device.objects.3.instances.is_empty() {
+                    let (security, _, rights) = &self.accounts;
+                    asked_for.check(self.is_protected, security, rights);
+                    if !rights.instances.is_empty() {
+                        case.count("left without rights");
+                    }
+                }
+            }
+            _ => {}
+        }
         if let bootstrap::Event::Finished { changes, .. } = &event {
             check(case, changes, &mut self.device.objects);
             self.held = Held::of(&self.device.objects);
@@ -816,13 +929,10 @@ fn check(case: &mut Case, changes: &Changes, objects: &mut Objects) {
         };
         let is_there = found.instances().contains(&instance);
         if object == NOTES {
-            // It refuses what is too much, and nobody hears of it.
-            assert!(!is_there || !is_deleted, "{path} after {change:?}");
             case.count("an object of the application changed");
-            continue;
         }
         assert_eq!(is_there, !is_deleted, "{path} after {change:?}");
-        if object > 2 {
+        if object > 2 && object != NOTES {
             case.count(match is_deleted {
                 true => "an object with one instance deleted",
                 false => "an object with one instance written",

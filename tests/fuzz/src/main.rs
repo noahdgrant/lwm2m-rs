@@ -14,8 +14,10 @@
 //! - `client` has a client with a few objects, and a server that asks it anything.
 //! - `server` has a server and several devices, some in Queue Mode, and an application that sends
 //!   these requests and observes them.
-//! - `bootstrap` has a bootstrap server and a device, whose objects change only when all is done, and
-//!   whose firmware nothing is done with.
+//! - `bootstrap` has a bootstrap server and a device, whose objects change only when all is done. It
+//!   may be without any rights then only if a message asked for that and no rights were refused. With
+//!   the protections nothing is done with its firmware, and without them a package can be stored or
+//!   fetched, and never installed.
 //! - `endpoint` has a device with several servers and a bootstrap server, that take it, refuse it or
 //!   say nothing. It may not register or bootstrap again before its time, nor bootstrap too often in
 //!   ten days, and always has a next time to do something, unless it is to have none.
