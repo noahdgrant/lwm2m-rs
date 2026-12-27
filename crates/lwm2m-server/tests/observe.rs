@@ -134,6 +134,47 @@ fn a_device_is_observed_until_the_application_stops() {
     assert_eq!(server.poll_timeout(), expires_at);
 }
 
+#[test]
+fn an_object_and_an_instance_are_observed_with_all_their_values() {
+    let (mut server, mut device, id) = registered(Config::default());
+    for (path, segments) in [(Path::Object(3), 1), (Path::Instance(3, 0), 2)] {
+        let what = Observe::new(path).with_format(DataFormat::SenmlJson);
+        let observation = server.observe(&id, &what, START).unwrap();
+        let request = device.asked(&mut server, START);
+        assert_eq!(observe::action(&request), Some(Action::Register));
+        let uri = request.get_option(CoapOption::UriPath).unwrap();
+        assert_eq!(uri.len(), segments);
+
+        let values = |sequence, level| {
+            let json = r#"[{"bn":"/3/0/","n":"0","vs":"Example"},{"n":"9","v":LEVEL}]"#;
+            let mut packet = content(110, json.replace("LEVEL", level));
+            observe::set_sequence(&mut packet, sequence);
+            packet
+        };
+        let expected = |level: i64| {
+            [
+                Node::new(Path::Resource(3, 0, 0), "Example".into()),
+                Node::new(BATTERY, level.into()),
+            ]
+        };
+        device.respond(&mut server, &request, values(1, "80"), START);
+        notify(&mut server, &mut device, &request, values(2, "79"), START);
+        let events = events(&mut server);
+        let nodes = events.iter().map(|event| {
+            let (Event::Observed { id, result, .. } | Event::Notified { id, result, .. }) = event
+            else {
+                panic!("{event:?}");
+            };
+            assert_eq!(*id, observation);
+            match &result.as_ref().unwrap().content {
+                Content::Nodes(nodes) => &nodes[..],
+                other => panic!("{other:?}"),
+            }
+        });
+        assert_eq!(nodes.collect::<Vec<_>>(), [expected(80), expected(79)]);
+    }
+}
+
 /// RFC 7641, section 4.4.
 #[test]
 fn the_numbers_of_notifications_may_come_round() {
