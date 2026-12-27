@@ -57,6 +57,9 @@ const GRACE: Duration = Duration::from_secs(2);
 /// `max_transfers` of `client.transfers` saves the most, and the other limits little on their own.
 /// Smaller blocks do not save any. The README of the example for the STM32 Nucleo board has the
 /// figures.
+///
+/// [`Config::protected`] of it turns on what protects the device and breaks a rule of the
+/// specification: see [`lwm2m_client::endpoint`](lwm2m_client::endpoint#protections).
 pub fn default_endpoint_config() -> Config {
     let mut config = Config::default();
     let (client, bootstrap) = (config.client.retry, config.bootstrap.retry);

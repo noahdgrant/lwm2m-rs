@@ -24,6 +24,9 @@ use crate::{
 ///
 /// The specification's client gives up after 5 attempts to be bootstrapped again, which this one
 /// cannot be, unless an [`Endpoint`](crate::Endpoint) runs it. It waits 15 minutes after them, in place of 24 hours, and goes on for ever.
+///
+/// [`Config::protected`] of it turns on what protects the device and breaks a rule of the
+/// specification.
 pub fn default_client_config() -> Config {
     let mut config = Config::default();
     config.retry.sequence_delay = Duration::from_secs(15 * 60);
