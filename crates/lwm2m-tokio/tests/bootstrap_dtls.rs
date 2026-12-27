@@ -7,7 +7,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -22,7 +22,7 @@ use lwm2m_core::{
     bootstrap::BootstrapRequest, data::Node, path::Path, registration::Register, status::StatusCode,
 };
 use lwm2m_server::{
-    Config as ServerConfig, Event as ServerEvent, Refusal,
+    Config as ServerConfig, Event as ServerEvent, Refusal, RequestError,
     bootstrap::{Access, Account, Config, Configuration, Event, StartError},
 };
 use lwm2m_tokio::{
@@ -618,6 +618,190 @@ async fn a_server_does_not_start_in_the_session_that_a_device_is_configured_in()
             started,
             Err(BootstrapStartError::Start(StartError::UnderWay))
         ),
+        "{started:?}"
+    );
+}
+
+/// A bootstrap server that starts with a device that waits for it, and has no other server.
+struct Starter {
+    /// An earlier session of the device.
+    peer: DtlsPeer,
+    handle: BootstrapHandle<DtlsPeer>,
+    events: Receiver<Event<DtlsPeer>>,
+    /// Whether it asks for something that the device has first.
+    is_right: Arc<AtomicBool>,
+    address: SocketAddr,
+}
+
+impl Starter {
+    async fn new() -> Self {
+        let (transport, address) = bind(BOOTSTRAP).await;
+        let is_right = Arc::new(AtomicBool::new(true));
+        let does_right = Arc::clone(&is_right);
+        let provider = move |_: &DtlsPeer, _: &BootstrapRequest| {
+            let account = Account::new(7, "coaps://192.0.2.1", credentials(MANAGEMENT, "device"));
+            let nothing = Node::new(Path::Resource(4242, 0, 0), 1.into());
+            Ok(match does_right.load(Ordering::Relaxed) {
+                true => Configuration::new().delete(Path::Root).server(&account),
+                false => Configuration::new().write(Path::Instance(4242, 0), [nothing]),
+            })
+        };
+        let server = BootstrapServer::new(transport, Config::default(), provider);
+        let (mut events, handle) = (server.events(), server.handle());
+        tokio::spawn(server.run());
+        let mut objects = objects(address, credentials(BOOTSTRAP, "device"));
+        let done = bootstrap(&mut objects, BootstrapRequest::new("device")).await;
+        done.unwrap().answer.send().await;
+        let Event::Started { address: peer, .. } = events.recv().await.unwrap() else {
+            panic!("it did not start");
+        };
+        assert!(matches!(events.recv().await, Ok(Event::Finished { .. })));
+        Self {
+            peer,
+            handle,
+            events,
+            is_right,
+            address,
+        }
+    }
+
+    /// Starts as soon as the device has a session for it, which is within so many seconds.
+    async fn start_within(&mut self, seconds: u32) {
+        let mut last = None;
+        for _ in 0..seconds {
+            let request = BootstrapRequest::new("device");
+            match self.handle.start(self.peer.clone(), request).await {
+                Ok(()) => {
+                    let event = self.events.recv().await.unwrap();
+                    assert!(matches!(event, Event::Started { .. }), "{event:?}");
+                    return;
+                }
+                Err(error) => last = Some(error),
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        panic!("the device has no session for it: {last:?}");
+    }
+}
+
+/// Runs a device that waits for this bootstrap server, and would not ask it for hours.
+async fn wait_for(bootstrap_server: SocketAddr) -> Endpoint<Objects> {
+    let mut config = EndpointConfig::default();
+    config.listen = true;
+    let mut objects = objects(bootstrap_server, credentials(BOOTSTRAP, "device"));
+    objects.0.accounts.get_mut(&0).unwrap().hold_off = Some(1_000_000);
+    let connect =
+        |objects: &Objects, instance| AccountConnector::new(&objects.0.accounts[&instance]);
+    let (endpoint, driver) =
+        Endpoint::new(connect, Register::new("device", 300), objects, config).unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    endpoint
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_that_refuses_a_start_makes_another_session_for_the_next() {
+    let mut starter = Starter::new().await;
+    let _endpoint = wait_for(starter.address).await;
+    for _ in 0..3 {
+        starter.is_right.store(false, Ordering::Relaxed);
+        starter.start_within(60).await;
+        let event = starter.events.recv().await.unwrap();
+        assert!(matches!(event, Event::Failed { .. }), "{event:?}");
+    }
+    starter.is_right.store(true, Ordering::Relaxed);
+    starter.start_within(60).await;
+    let event = starter.events.recv().await.unwrap();
+    assert!(matches!(event, Event::Finished { .. }), "{event:?}");
+}
+
+/// Passes on what a device and its server send. While `is_out` nothing that the server sends in a
+/// session arrives, but for what makes it.
+async fn relay(server: SocketAddr, is_out: Arc<AtomicBool>) -> SocketAddr {
+    let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = front.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut backs: Vec<(SocketAddr, Arc<UdpSocket>)> = Vec::new();
+        let front = Arc::new(front);
+        let mut buffer = [0; 4096];
+        loop {
+            let (length, from) = front.recv_from(&mut buffer).await.unwrap();
+            let known = backs.iter().find(|(device, _)| *device == from);
+            let back = if let Some((_, back)) = known {
+                Arc::clone(back)
+            } else {
+                let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                back.connect(server).await.unwrap();
+                backs.push((from, Arc::clone(&back)));
+                let (front, down, is_out) =
+                    (Arc::clone(&front), Arc::clone(&back), Arc::clone(&is_out));
+                tokio::spawn(async move {
+                    let mut buffer = [0; 4096];
+                    while let Ok(length) = down.recv(&mut buffer).await {
+                        // An alert, or data.
+                        let is_lost =
+                            matches!(buffer[0], 21 | 23) && is_out.load(Ordering::Relaxed);
+                        if !is_lost {
+                            front.send_to(&buffer[..length], from).await.unwrap();
+                        }
+                    }
+                });
+                back
+            };
+            back.send(&buffer[..length]).await.unwrap();
+        }
+    });
+    address
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_that_never_heard_of_a_start_makes_another_session_for_the_next() {
+    let mut starter = Starter::new().await;
+    let is_out = Arc::new(AtomicBool::new(true));
+    let _endpoint = wait_for(relay(starter.address, Arc::clone(&is_out)).await).await;
+    starter.start_within(60).await;
+    let event = starter.events.recv().await.unwrap();
+    assert!(
+        matches!(&event, Event::Failed { error, .. } if *error == RequestError::TimedOut),
+        "{event:?}"
+    );
+    // The end of the session does not arrive either.
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    let request = BootstrapRequest::new("device");
+    let started = starter.handle.start(starter.peer.clone(), request).await;
+    assert!(
+        matches!(started, Err(BootstrapStartError::NotReachable(_))),
+        "{started:?}"
+    );
+    is_out.store(false, Ordering::Relaxed);
+    starter.start_within(1000).await;
+    let event = starter.events.recv().await.unwrap();
+    assert!(matches!(event, Event::Finished { .. }), "{event:?}");
+}
+
+#[tokio::test]
+async fn a_server_does_not_start_in_a_session_in_which_the_device_has_sent_anything() {
+    let mut starter = Starter::new().await;
+    let connect = async |identity| {
+        let objects = objects(starter.address, credentials(BOOTSTRAP, identity));
+        let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
+        connector.connect().await.unwrap()
+    };
+    let mut device = connect("device").await;
+    device.send(b"no CoAP").await.unwrap();
+    // Once the server has this it also has what came before.
+    let mut other = connect("other").await;
+    let request = b"\x41\x02\x00\x01\x01\xb2bs\x48ep=other";
+    other.send(request).await.unwrap();
+    let event = timeout(SOON, starter.events.recv()).await.unwrap().unwrap();
+    assert!(
+        matches!(&event, Event::Started { endpoint, .. } if endpoint == "other"),
+        "{event:?}"
+    );
+    let request = BootstrapRequest::new("device");
+    let started = starter.handle.start(starter.peer.clone(), request).await;
+    assert!(
+        matches!(started, Err(BootstrapStartError::SessionUsed)),
         "{started:?}"
     );
 }

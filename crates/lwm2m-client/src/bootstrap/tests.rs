@@ -2863,3 +2863,78 @@ fn a_client_by_itself_is_told_when_a_bootstrap_has_changed_its_account() {
         assert_eq!((state, sent), (Gone, None));
     }
 }
+
+#[test]
+fn a_client_that_has_given_up_registers_again_once_a_bootstrap_has_renewed_its_account() {
+    use crate::AccountState::Renewed;
+
+    #[derive(Debug, PartialEq)]
+    enum Before {
+        GivenUp,
+        Retrying,
+        Deregistered,
+    }
+    for before in [Before::GivenUp, Before::Retrying, Before::Deregistered] {
+        let (mut setup, mut client) = with_client();
+        // It registers again at once, which fails.
+        client.disconnected(setup.now);
+        if before == Before::Deregistered {
+            client.disconnected(setup.now);
+            client.deregister(setup.now);
+        }
+        // It loses the connection each time.
+        loop {
+            if before == Before::Deregistered {
+                break;
+            }
+            client.disconnected(setup.now);
+            let Some(at) = client.poll_timeout() else {
+                assert_eq!(before, Before::GivenUp);
+                break;
+            };
+            if before == Before::Retrying && at > setup.now + Duration::from_secs(120) {
+                break;
+            }
+            setup.now = at;
+            setup.call(|_, objects, now| client.handle_timeout(objects, now));
+        }
+        while client.poll_transmit(setup.now).is_some() {}
+
+        let mut setup = setup.accepted();
+        let (state, sent) = told(&mut setup, &mut client, |setup| {
+            assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+            let written = setup.write("/0/1", &security(1, 1));
+            assert_eq!(written, ResponseType::Changed);
+            assert_eq!(setup.write("/1/1", &server(1, 1)), ResponseType::Changed);
+        });
+        assert_eq!((state, sent), (Renewed, None), "{before:?}");
+        client.reconnected(setup.now);
+        let sent = client.poll_transmit(setup.now);
+        // What the application has ended stays so.
+        if before == Before::Deregistered {
+            assert_eq!(sent, None);
+            continue;
+        }
+        let register = Packet::from_bytes(&sent.unwrap()).unwrap();
+        assert!(queries(&register).contains(&"ep=dev"), "{before:?}");
+        // The attempts begin anew.
+        client.disconnected(setup.now);
+        let next = setup.now + Duration::from_secs(60);
+        assert_eq!(client.poll_timeout(), Some(next), "{before:?}");
+        // The connection after that is as any other.
+        client.reconnected(setup.now);
+        assert_eq!(client.poll_transmit(setup.now), None);
+    }
+}
+
+#[test]
+fn a_client_whose_instance_of_the_server_object_is_another_is_of_no_use_any_more() {
+    // The device has an account of the same server, and the client stays with its instance.
+    let (setup, mut client) = with_client();
+    let mut setup = setup.accepted();
+    let (state, sent) = told(&mut setup, &mut client, |setup| {
+        assert_eq!(setup.delete("/1/1"), ResponseType::Deleted);
+        assert_eq!(setup.write("/1/3", &server(3, 1)), ResponseType::Changed);
+    });
+    assert_eq!((state, sent), (crate::AccountState::Gone, None));
+}

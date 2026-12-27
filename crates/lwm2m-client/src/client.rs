@@ -206,12 +206,19 @@ pub enum AccountState {
     /// now. So its address or the credentials may have changed.
     ///
     /// Close the connection, make a new one to the server as the objects have it now, and call
-    /// [`Client::reconnected`]: the client registers again (LwM2M 1.0.2, section 5.2.5).
+    /// [`Client::reconnected`]: the client registers again (LwM2M 1.0.2, section 5.2.5). It does so
+    /// too when it had given up, or was waiting, and starts over the count of attempts. Only one that
+    /// was never told to [`register`](Client::register), or was told to
+    /// [`deregister`](Client::deregister) since, does not.
     Renewed,
-    /// The device has no such account any more, or the client's instance of the Server object is about
-    /// another server. Deregister if the old server should know, close the connection, and end the
-    /// client ([`Client::close`]). [`bootstrap::servers`](crate::bootstrap::servers) says which servers
-    /// there are now.
+    /// The client's instance of the Server object ([`Config::server_instance`]) is not there any more,
+    /// or is about another server, or no instance of the Security object is about its server. The
+    /// device may still have an account of the same server, with another instance of the Server object:
+    /// that takes a new client, as this one stays with its instance.
+    ///
+    /// Deregister if the old server should know, close the connection, and end the client
+    /// ([`Client::close`]). [`bootstrap::servers`](crate::bootstrap::servers) says which servers there
+    /// are now.
     Gone,
 }
 
@@ -844,6 +851,11 @@ pub struct Client<R> {
     /// The Short Server ID and the instance of the Security object of the server, for
     /// [`Client::bootstrapped`].
     account: Option<(u16, u16)>,
+    /// Whether the application wants it to be registered.
+    is_wanted: bool,
+    /// Whether to register over the next connection, whatever became of the attempts before: the
+    /// account is another since.
+    starts_over: bool,
     dispatcher: Dispatcher,
     /// Of the next question to an object.
     next_ticket: TicketId,
@@ -961,6 +973,8 @@ impl<R: Random> Client<R> {
             retry: config.retry,
             server_instance: config.server_instance,
             account: None,
+            is_wanted: false,
+            starts_over: false,
             dispatcher,
             next_ticket,
             waiting: Vec::new(),
@@ -1004,6 +1018,8 @@ impl<R: Random> Client<R> {
     ///
     /// When the connection to the server is a new one, call [`reconnected`](Self::reconnected).
     pub fn register(&mut self, now: Duration) {
+        self.is_wanted = true;
+        self.starts_over = false;
         self.drop_pending();
         self.attempts = Attempts::first();
         self.was_brief = false;
@@ -1061,12 +1077,16 @@ impl<R: Random> Client<R> {
     /// A client that was registered registers again, as it has to (LwM2M Transport 1.1, section
     /// 6.4.3). A Register or a De-register with no answer yet is sent again. One that failed is
     /// tried again when it would have been, so reconnecting for each attempt does not make them
-    /// more frequent. A client that is doing nothing goes on doing nothing.
+    /// more frequent. A client that is doing nothing goes on doing nothing. Both are otherwise after
+    /// [`AccountState::Renewed`]: then it registers.
     ///
     /// Messages belong to the connection they were sent on (RFC 7252, section 9.1). Those not
     /// sent yet are dropped, as are the requests that wait for an object.
     pub fn reconnected(&mut self, now: Duration) {
         self.drop_connection();
+        if self.starts_over {
+            return self.register(now);
+        }
         match &mut self.state {
             State::Idle | State::Retrying(_) | State::Disabled(_) => {}
             State::Registering { leaving } => {
@@ -1175,6 +1195,7 @@ impl<R: Random> Client<R> {
         }
         // For the next Register.
         self.look_at(objects);
+        self.starts_over = self.is_wanted;
         AccountState::Renewed
     }
 
@@ -1434,6 +1455,8 @@ impl<R: Random> Client<R> {
     /// the connection. A [`register`](Self::register) before then calls
     /// it off, and there is neither.
     pub fn deregister(&mut self, now: Duration) {
+        self.is_wanted = false;
+        self.starts_over = false;
         self.observations.clear();
         let until = now.saturating_add(self.patience);
         match &mut self.state {

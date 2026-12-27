@@ -360,8 +360,10 @@ impl<O: Objects> Client<O> {
     /// With [`AccountState::Renewed`] the connection has to be made again with other credentials, and
     /// the [`AccountConnector`](crate::AccountConnector) of this client has the old ones. So drop all
     /// handles. The driver then closes the connection and [gives the objects back](ClientDriver::run),
-    /// for a new client with a connector for the account that is there now. With a connector of your own
-    /// that looks the account up each time, [`reconnect`](Self::reconnect) is enough.
+    /// for a new client with a connector for the account that is there now, which you tell to
+    /// [`register`](Self::register). With a connector of your own
+    /// that looks the account up each time, [`reconnect`](Self::reconnect) is enough: the client then
+    /// registers also when it had given up.
     pub async fn bootstrapped(&self, changes: Changes) -> Result<AccountState, Closed> {
         ask(&self.commands, |reply| {
             Command::Do(Box::new(move |client, objects, now| {

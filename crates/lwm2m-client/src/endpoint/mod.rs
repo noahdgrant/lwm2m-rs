@@ -87,8 +87,10 @@
 //!   first, and that doubles up to an hour until that server sends something.
 //! - With `coaps` each bootstrap has a DTLS session of its own (LwM2M 1.0.2, section 5.2.5). So when
 //!   one is done, or has failed, the endpoint closes the connection it went over, and makes another
-//!   for the next that the bootstrap server starts. Without DTLS the connection stays, as the server
-//!   knows the device by its address.
+//!   for the next that the bootstrap server starts. It does so too when that server has sent anything
+//!   that began none, such as a request that the device has refused. While the device would answer
+//!   every start with 5.03 it does not connect. Without DTLS the connection stays, as the server knows
+//!   the device by its address.
 //! - A server that has failed is tried again after [`Config::last_resort`], a day, whether another
 //!   is registered with or not. So an outage does not lose a server for good. This goes beyond the
 //!   specification, by which the device gives up on it. With `None` it does.
@@ -298,7 +300,9 @@ pub struct Config {
     /// noticing: a NAT on the way forgets the address, often within minutes, or the bootstrap server
     /// restarts and has no DTLS session any more. It then hears that server again only after the next
     /// bootstrap that it asks for, or a new connection. Over DTLS the device makes a new session after
-    /// each bootstrap, some seconds after it, as one is for a single bootstrap. The connection then also
+    /// each bootstrap, some seconds after it, as one is for a single bootstrap, and also when that server
+    /// has sent anything else. After a bootstrap that this server has started there is none for as long as
+    /// the device would refuse the next one. The connection then also
     /// holds one of the sessions that the bootstrap server has room for, all the time.
     ///
     /// Over plain `coap` anyone who can send from that server's address can configure the device, at
@@ -416,9 +420,18 @@ impl<R: Random> Configuring<R> {
         self.listens && !self.is_outdated
     }
 
-    /// Whether there has to be a connection although there is nothing to send.
-    fn needs_connection(&self) -> bool {
-        self.goes_on() && !self.connected && self.is_waiting()
+    /// When there has to be a connection although there is nothing to send.
+    fn connect_at(&self, listening: &Listening) -> Option<Duration> {
+        if !self.goes_on() || self.connected || !self.is_waiting() {
+            return None;
+        }
+        // Before that the device refuses each start, and over DTLS a refused one uses up the session.
+        let starts_from = if self.is_secure {
+            self.bootstrap.starts_from()
+        } else {
+            Duration::ZERO
+        };
+        Some(listening.at.max(starts_from))
     }
 
     /// Whether nothing is under way, or only waits for its time.
@@ -637,6 +650,9 @@ struct Configuring<R> {
     /// Whether the connection has a security context, of which each bootstrap needs its own (LwM2M
     /// 1.0.2, section 5.2.5).
     is_secure: bool,
+    /// When to make another connection in place of this one, in which the server has sent something
+    /// that began no bootstrap.
+    renew_at: Option<Duration>,
 }
 
 /// An account of a bootstrap server that may not stay.
@@ -1001,7 +1017,14 @@ impl<R: Random + Clone> Endpoint<R> {
             server.client.reconnected(now);
         } else if let Some(configuring) = self.configuring(peer) {
             configuring.connected = true;
+            configuring.renew_at = None;
             configuring.bootstrap.reconnected(now);
+            // The last answer went over the one before, and this one is for the next bootstrap.
+            if self.waits_on(objects)
+                && let Some(configuring) = &mut self.bootstrap
+            {
+                configuring.until = None;
+            }
         }
         self.process(objects, now);
     }
@@ -1020,6 +1043,7 @@ impl<R: Random + Clone> Endpoint<R> {
         } else if let Some(configuring) = self.configuring(peer)
             && mem::take(&mut configuring.connected)
         {
+            configuring.renew_at = None;
             configuring.bootstrap.disconnected(now);
             self.listening.wait(now);
         }
@@ -1081,6 +1105,12 @@ impl<R: Random + Clone> Endpoint<R> {
             server.client.receive(datagram, &mut no_objects(), now);
         } else if let Some(configuring) = self.configuring(peer) {
             configuring.bootstrap.receive(datagram, objects, now);
+            if configuring.is_secure && configuring.goes_on() && configuring.is_waiting() {
+                // The answer may have to be sent again. After a bootstrap there is `until` for that.
+                let renew_at = now.saturating_add(LINGER);
+                let is_done = configuring.until.is_some();
+                configuring.renew_at = configuring.renew_at.or(Some(renew_at)).filter(|_| !is_done);
+            }
             self.listening.pause = Duration::ZERO;
         }
         self.process(objects, now);
@@ -1103,17 +1133,22 @@ impl<R: Random + Clone> Endpoint<R> {
             if is_due(configuring.bootstrap.poll_timeout()) {
                 configuring.bootstrap.handle_timeout(objects, now);
             }
-            if is_due(configuring.until) {
-                if self.is_started
-                    && self.listening.has_tried
-                    && configuring.goes_on()
-                    && configuring.has_account(objects)
-                {
+            let is_over = is_due(configuring.until);
+            let is_used = is_due(configuring.renew_at);
+            if is_used {
+                configuring.renew_at = None;
+            }
+            // Unless the server has started one after all.
+            if is_used && configuring.is_waiting() {
+                self.renew_connection(now);
+            }
+            if is_over && self.waits_on(objects) {
+                if let Some(configuring) = &mut self.bootstrap {
                     configuring.until = None;
-                    self.renew_connection(now);
-                } else {
-                    self.end_bootstrap(now);
                 }
+                self.renew_connection(now);
+            } else if is_over {
+                self.end_bootstrap(now);
             }
         }
         self.process(objects, now);
@@ -1154,8 +1189,8 @@ impl<R: Random + Clone> Endpoint<R> {
         if let Some(datagram) = configuring.bootstrap.poll_transmit(now) {
             return Some(Transmit::Datagram(configuring.peer, datagram));
         }
-        let is_due = configuring.needs_connection() && self.listening.at <= now;
-        is_due.then(|| {
+        let is_due = configuring.connect_at(&self.listening);
+        is_due.is_some_and(|at| at <= now).then(|| {
             self.listening.ask(now);
             Transmit::Connect(configuring.peer)
         })
@@ -1176,7 +1211,7 @@ impl<R: Random + Clone> Endpoint<R> {
         if let Some(configuring) = &self.bootstrap {
             let waits = configuring.bootstrap.waits_until().is_some();
             let is_idle = configuring.until.is_none() && !configuring.bootstrap.is_active();
-            if !waits && !is_idle {
+            if !waits && !is_idle || configuring.renew_at.is_some() {
                 return None;
             }
         }
@@ -1301,10 +1336,9 @@ impl<R: Random + Clone> Endpoint<R> {
         });
         let bootstrap = self.bootstrap.as_ref();
         let until = bootstrap.and_then(|it| it.until);
-        let connect_at = bootstrap
-            .filter(|configuring| configuring.needs_connection())
-            .map(|_| self.listening.at);
-        (stages.chain(until).chain(connect_at))
+        let renew_at = bootstrap.and_then(|it| it.renew_at);
+        let connect_at = bootstrap.and_then(|it| it.connect_at(&self.listening));
+        (stages.chain(until).chain(renew_at).chain(connect_at))
             .chain(self.bootstrap_at())
             .chain(self.purge_at())
             .min()
@@ -1534,6 +1568,7 @@ impl<R: Random + Clone> Endpoint<R> {
             until: None,
             is_outdated: false,
             is_secure: bootstrap::is_secure(objects),
+            renew_at: None,
         })
     }
 
@@ -1655,6 +1690,14 @@ impl<R: Random + Clone> Endpoint<R> {
         }
     }
 
+    /// Whether the bootstrap server can start another when what there is of the last one is over.
+    fn waits_on(&self, objects: &mut dyn Objects) -> bool {
+        let configuring = self.bootstrap.as_ref();
+        self.is_started
+            && self.listening.has_tried
+            && configuring.is_some_and(|it| it.goes_on() && it.has_account(objects))
+    }
+
     /// Closes the connection that a bootstrap has gone over, if the next one needs a security context
     /// of its own. The device then makes another for that.
     fn renew_connection(&mut self, now: Duration) {
@@ -1662,6 +1705,7 @@ impl<R: Random + Clone> Endpoint<R> {
             && configuring.is_secure
             && mem::take(&mut configuring.connected)
         {
+            configuring.renew_at = None;
             configuring.bootstrap.disconnected(now);
             self.closing.push_back(configuring.peer);
             self.listening.wait(now);
@@ -1920,6 +1964,7 @@ impl<R: Random + Clone> Endpoint<R> {
                     // By this connection the server knows a device that it has started with.
                     let is_known = was_by_server && is_there && !configuring.is_secure;
                     if !is_known && mem::take(&mut configuring.connected) {
+                        configuring.renew_at = None;
                         // The server may have another address by now.
                         self.closing.push_back(configuring.peer);
                         self.listening.wait(now);

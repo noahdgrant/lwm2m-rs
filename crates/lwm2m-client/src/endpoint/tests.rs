@@ -2990,6 +2990,93 @@ fn over_dtls_a_bootstrap_that_fails_leaves_its_connection_to_no_other() {
 }
 
 #[test]
+fn over_dtls_a_start_that_is_refused_leaves_its_connection_to_no_other() {
+    let mut world = listening_over_dtls().start();
+    world.log();
+    world.run(10);
+    let peer = world.bootstrap_peer().unwrap();
+    // There is no such object.
+    let nothing = Node::new(Path::Resource(4242, 0, 0), 1.into());
+    world.ask(peer, RequestType::Put, "/4242/0", &[nothing]);
+    assert_eq!(world.answer(peer), ResponseType::BadRequest);
+    assert!(world.bootstrap_events().is_empty());
+    // The answer may have to be sent again.
+    assert_eq!(world.endpoint.may_sleep(), None);
+    world.run(1);
+    assert_eq!(world.log(), ["606 connect"]);
+    // Only once.
+    world.run(24 * 60);
+    assert!(world.log().is_empty());
+
+    // A server that corrects itself in time goes on, and the connection is not closed under it.
+    world.receive(peer, &Packet::new());
+    world.ask(peer, RequestType::Delete, "/1", &[]);
+    world.settle();
+    world.now += Duration::from_secs(5);
+    (world.endpoint).handle_timeout(&mut world.objects, world.now);
+    world.settle();
+    assert_eq!(world.bootstrap_peer(), Some(peer));
+    world.configure(&[(1, &[])]);
+    let now = world.now.as_secs();
+    world.configure_now();
+    assert_eq!(world.log(), [format!("{now} register 1")]);
+}
+
+#[test]
+fn over_dtls_there_is_a_connection_only_while_the_bootstrap_server_may_start() {
+    let mut world = listening_over_dtls().start();
+    world.log();
+    let mut waits = Vec::new();
+    for _ in 0..4 {
+        world.bootstrap_events();
+        begin(&mut world);
+        // It does not finish, and is over after 247 seconds.
+        world.run(4);
+        let mut until = |is_there| {
+            let minutes = (0..60).find(|_| {
+                let is_so = world.bootstrap_peer().is_some() == is_there;
+                if !is_so {
+                    world.run(1);
+                }
+                is_so
+            });
+            minutes.expect("the connection should have been closed, or made again")
+        };
+        until(false);
+        waits.push(until(true));
+    }
+    // As long as the bootstrap has lasted, less the minute that this is seen late. The start that
+    // comes at once is not refused.
+    assert_eq!(waits, [4, 4, 4, 8]);
+    world.bootstrap_events();
+    begin(&mut world);
+}
+
+#[test]
+fn over_dtls_a_new_connection_soon_after_a_bootstrap_stays() {
+    let mut world = listening_over_dtls().start();
+    world.configure(&[(1, &[])]);
+    world.configure_now();
+    world.log();
+    let peer = world.bootstrap_peer().unwrap();
+    // The bootstrap server makes it, or it is made again because the one before has ended.
+    world.connects(peer, None);
+    (world.endpoint).connected(peer, &mut world.objects, world.now);
+    world.settle();
+    world.run(24 * 60);
+    assert!(world.log().is_empty());
+
+    world.configure_now();
+    world.log();
+    let ended_at = world.now.as_secs();
+    world.connected.remove(&peer);
+    (world.endpoint).disconnected(peer, &mut world.objects, world.now);
+    world.settle();
+    world.run(24 * 60);
+    assert_eq!(world.log(), [format!("{} connect", ended_at + 1)]);
+}
+
+#[test]
 fn the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts() {
     // It has no connection to it until a server has accepted it,
     let mut world = World::listening().server(1, Accept, |server| {

@@ -528,7 +528,7 @@ impl<O: Objects, R: Random> Client<O, R> {
     ///
     /// With [`AccountState::Renewed`] the connection has to be made again, to the server and with the
     /// credentials that are there now: end [`run`](Self::run), which closes it, and make a new client of
-    /// what [`into_objects`](Self::into_objects) gives.
+    /// what [`into_objects`](Self::into_objects) gives, which you tell to [`register`](Self::register).
     ///
     /// # Panics
     ///

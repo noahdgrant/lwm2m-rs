@@ -356,6 +356,11 @@ impl ServerTransport for DtlsServer {
         self.sessions.is_unused(peer)
     }
 
+    fn give_up(&mut self, peer: &DtlsPeer) {
+        // What there is to send goes out with the next call of `receive`.
+        self.sessions.give_up(peer, Instant::now().into_std());
+    }
+
     async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<(usize, DtlsPeer)> {
         loop {
             self.tell_connected();

@@ -65,6 +65,8 @@ pub struct Sessions {
     sessions: BTreeMap<u64, Established>,
     by_address: BTreeMap<UdpPeer, u64>,
     by_identity: BTreeMap<Identity, u64>,
+    /// Of the sessions that were given up, by the address of the client, which has none since.
+    farewells: BTreeMap<UdpPeer, Farewell>,
     pub(super) timers: BTreeSet<(Instant, Timer)>,
     /// How many handshakes there were. Each has its number, and so has the session it becomes.
     pub(super) count: u64,
@@ -140,6 +142,24 @@ struct Handshake {
     timer: Instant,
 }
 
+/// How long until a client is told again that its session was given up. It doubles each time.
+const LEAST_REMINDER: Duration = Duration::from_secs(10);
+const LONGEST_REMINDER: Duration = Duration::from_secs(60 * 60);
+
+/// What a client may not have heard: that its session was given up.
+struct Farewell {
+    /// Of the session, which tells how old this is.
+    number: u64,
+    identity: Identity,
+    /// The alert, always the same record: the client takes it once.
+    alert: Vec<Vec<u8>>,
+    /// When to send it again. It is in [`Sessions::timers`].
+    at: Instant,
+    pause: Duration,
+    /// When there is no more use in that. `None` when it is too far away for the clock.
+    until: Option<Instant>,
+}
+
 struct Established {
     peer: DtlsPeer,
     /// The client's in the handshake, when it has started that.
@@ -177,6 +197,7 @@ pub enum Timer {
     Handshake(UdpPeer),
     Call(UdpPeer),
     Session(u64),
+    Farewell(UdpPeer),
 }
 
 impl Sessions {
@@ -193,6 +214,7 @@ impl Sessions {
             sessions: BTreeMap::new(),
             by_address: BTreeMap::new(),
             by_identity: BTreeMap::new(),
+            farewells: BTreeMap::new(),
             timers: BTreeSet::new(),
             count: 0,
             send: VecDeque::new(),
@@ -302,6 +324,7 @@ impl Sessions {
             self.timers.pop_first();
             match timer {
                 Timer::Session(number) => self.end(number, true),
+                Timer::Farewell(address) => self.remind(address, now),
                 Timer::Call(address) => self.call_again(address, now),
                 Timer::Handshake(address) => {
                     if let Some(handshake) = self.handshakes.get_mut(&address) {
@@ -340,6 +363,64 @@ impl Sessions {
     /// Ends this session, and tells the client.
     pub fn end_session(&mut self, peer: &DtlsPeer) {
         self.end(peer.session, true);
+    }
+
+    /// Ends this session, and tells the client until it has another, as it may not hear anything now.
+    /// The client may only wait in it, and would not notice.
+    pub fn give_up(&mut self, peer: &DtlsPeer, now: Instant) {
+        let Some(mut established) = self.remove(peer.session) else {
+            return;
+        };
+        let alert = established.session.close();
+        self.say(peer.address, &alert);
+        while self.farewells.len() >= self.limits.max_sessions.max(1) {
+            let oldest = self.farewells.iter().min_by_key(|(_, it)| it.number);
+            let Some(address) = oldest.map(|(address, _)| *address) else {
+                break;
+            };
+            self.forget_farewell(&address);
+        }
+        self.forget_farewell(&peer.address);
+        let Some(at) = now.checked_add(LEAST_REMINDER) else {
+            return;
+        };
+        let farewell = Farewell {
+            number: peer.session,
+            identity: peer.identity.clone(),
+            alert,
+            at,
+            pause: LEAST_REMINDER,
+            until: now.checked_add(self.limits.idle_timeout),
+        };
+        self.timers.insert((at, Timer::Farewell(peer.address)));
+        self.farewells.insert(peer.address, farewell);
+    }
+
+    fn say(&mut self, to: UdpPeer, alert: &[Vec<u8>]) {
+        (self.send).extend(alert.iter().map(|sent| (to, sent.clone())));
+    }
+
+    /// Tells a client once more that its session was given up.
+    fn remind(&mut self, address: UdpPeer, now: Instant) {
+        let Some(mut farewell) = self.farewells.remove(&address) else {
+            return;
+        };
+        farewell.pause = farewell.pause.saturating_mul(2).min(LONGEST_REMINDER);
+        let next = now.checked_add(farewell.pause);
+        let is_over = farewell.until.is_some_and(|until| until <= now);
+        if let Some(at) = next.filter(|_| !is_over) {
+            self.say(address, &farewell.alert);
+            farewell.at = at;
+            self.timers.insert((at, Timer::Farewell(address)));
+            self.farewells.insert(address, farewell);
+        }
+    }
+
+    fn forget_farewell(&mut self, address: &UdpPeer) {
+        if let Some(farewell) = self.farewells.remove(address) {
+            self.timers
+                .remove(&(farewell.at, Timer::Farewell(*address)));
+        }
     }
 
     /// Ends every session, and tells the clients.
@@ -573,6 +654,12 @@ impl Sessions {
         for number in replaced.into_iter().flatten() {
             self.end(number, tell);
         }
+        // It has understood, or is somewhere else.
+        let known = self.farewells.iter();
+        let known = known.filter(|(address, it)| **address == from || it.identity == identity);
+        for address in known.map(|(address, _)| *address).collect::<Vec<_>>() {
+            self.forget_farewell(&address);
+        }
         if self.has_one_client {
             while let Some((&number, _)) = self.sessions.first_key_value() {
                 self.end(number, false);
@@ -619,6 +706,15 @@ impl Sessions {
 
     fn session(&mut self, from: UdpPeer, datagram: &[u8], now: Instant) {
         let Some(&number) = self.by_address.get(&from) else {
+            // It may be of a client that does not know that its session was given up. What anyone sends
+            // from its address gets no more back than it has itself.
+            if let Some(farewell) = self.farewells.get(&from)
+                && records(datagram).next().is_some_and(|it| it.epoch != 0)
+                && datagram.len() >= farewell.alert.iter().map(Vec::len).sum()
+            {
+                let alert = farewell.alert.clone();
+                self.say(from, &alert);
+            }
             return;
         };
         let Some(established) = self.sessions.get_mut(&number) else {
@@ -673,9 +769,17 @@ impl Sessions {
 
     /// Ends a session. What the client sends in it from now on is dropped.
     fn end(&mut self, number: u64, tell: bool) {
-        let Some(mut established) = self.sessions.remove(&number) else {
+        let Some(mut established) = self.remove(number) else {
             return;
         };
+        if tell {
+            let sent = established.session.close();
+            self.say(established.peer.address, &sent);
+        }
+    }
+
+    fn remove(&mut self, number: u64) -> Option<Established> {
+        let established = self.sessions.remove(&number)?;
         let DtlsPeer {
             address, identity, ..
         } = &established.peer;
@@ -684,11 +788,7 @@ impl Sessions {
         if let Some(at) = established.ends_at {
             self.timers.remove(&(at, Timer::Session(number)));
         }
-        if tell {
-            let sent = established.session.close();
-            self.send
-                .extend(sent.into_iter().map(|sent| (*address, sent)));
-        }
+        Some(established)
     }
 }
 

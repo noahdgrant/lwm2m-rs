@@ -673,6 +673,11 @@ impl<R: Random> Bootstrap<R> {
         self.starts
     }
 
+    /// From when on the bootstrap server may start.
+    pub(crate) fn starts_from(&self) -> Duration {
+        self.starts.from
+    }
+
     pub(crate) fn set_starts(&mut self, starts: Starts) {
         self.starts = starts;
     }

@@ -1055,3 +1055,120 @@ fn an_alert_is_found_in_the_error_of_a_session_and_in_a_datagram() {
         assert_eq!(take_plain_fatal_alert(&datagram), None, "{datagram:?}");
     }
 }
+
+/// A client that has done a handshake, and in whose session nothing is sent yet.
+fn silent(server: &mut Sessions, now: Instant) -> (Device, DtlsPeer) {
+    let mut before = Device::new("192.0.2.1:8", "device", now);
+    let peer = connect(server, &mut before, now);
+    let mut device = Device::new("192.0.2.1:7", "device", now);
+    exchange(server, &mut device, now);
+    assert!(device.connected);
+    let peer = server.current(&peer).unwrap();
+    assert!(server.is_unused(&peer));
+    (device, peer)
+}
+
+#[test]
+fn a_session_is_used_once_either_side_has_sent_anything_in_it() {
+    let now = Instant::now();
+    let mut server = server(DtlsConfig::default(), now);
+    let (_, peer) = silent(&mut server, now);
+    // Also when it does not arrive.
+    server.send(&peer, b"down", now).unwrap();
+    assert!(!server.is_unused(&peer));
+
+    let (mut device, peer) = silent(&mut server, now);
+    device.send(b"no CoAP", now);
+    exchange(&mut server, &mut device, now);
+    assert!(!server.is_unused(&peer));
+}
+
+/// Has the server give up a session, of which the client hears nothing.
+fn given_up(server: &mut Sessions, now: Instant) -> (Device, Vec<u8>) {
+    let (device, peer) = silent(server, now);
+    server.give_up(&peer, now);
+    assert!(!server.is_there(&peer));
+    let lost = take_sent(server);
+    let [(to, alert)] = &lost[..] else {
+        panic!("{lost:?}");
+    };
+    assert_eq!(*to, device.address);
+    (device, alert.clone())
+}
+
+#[test]
+fn a_client_that_hears_nothing_is_told_again_that_its_session_was_given_up() {
+    let start = Instant::now();
+    let mut server = server(DtlsConfig::default(), start);
+    let (mut device, alert) = given_up(&mut server, start);
+    let mut told = Vec::new();
+    while let Some(now) = server.poll_timeout() {
+        server.handle_timeout(now);
+        for (to, sent) in take_sent(&mut server) {
+            assert_eq!((to, &sent), (device.address, &alert));
+            told.push((now - start).as_secs());
+        }
+    }
+    assert_eq!(told[..4], [10, 30, 70, 150]);
+    assert!(told.windows(2).all(|pair| pair[1] - pair[0] <= 3600));
+    let last = *told.last().unwrap();
+    assert!((24 * 3600..25 * 3600).contains(&last), "{last}");
+    assert!(told.len() < 40, "{told:?}");
+    // It understands it whenever it comes.
+    assert!(!device.closed);
+    device.receive(&alert, start);
+    assert!(device.closed);
+}
+
+#[test]
+fn a_client_that_goes_on_in_a_session_that_was_given_up_is_told_at_once() {
+    let now = Instant::now();
+    let mut server = server(DtlsConfig::default(), now);
+    let (mut device, alert) = given_up(&mut server, now);
+    // Nobody gets more back than was sent, nor anything for what is not encrypted.
+    server.receive(device.address, &alert[..alert.len() - 1], now);
+    server.receive(device.address, &[22; 100], now);
+    server.receive(address("192.0.2.3:7"), &alert, now);
+    assert!(take_sent(&mut server).is_empty());
+    device.send(b"a message of some length", now);
+    exchange(&mut server, &mut device, now);
+    assert!(device.closed);
+    assert_eq!(server.poll_received(), None);
+}
+
+#[test]
+fn a_client_with_a_new_session_is_not_told_of_the_one_that_was_given_up() {
+    let now = Instant::now();
+    for from in ["192.0.2.1:7", "192.0.2.1:9"] {
+        let mut server = server(DtlsConfig::default(), now);
+        given_up(&mut server, now);
+        let mut device = Device::new(from, "device", now);
+        let peer = connect(&mut server, &mut device, now);
+        server.handle_timeout(now + Duration::from_secs(60));
+        assert!(take_sent(&mut server).is_empty());
+        assert!(works(&mut server, &mut device, &peer, now));
+    }
+}
+
+#[test]
+fn the_server_remembers_as_many_sessions_that_were_given_up_as_it_may_have() {
+    let now = Instant::now();
+    let limits = DtlsConfig {
+        max_sessions: 2,
+        ..DtlsConfig::default()
+    };
+    let mut server = server(limits, now);
+    for (from, identity) in [
+        ("192.0.2.1:7", "a"),
+        ("192.0.2.2:7", "b"),
+        ("192.0.2.3:7", "c"),
+    ] {
+        let mut device = Device::new(from, identity, now);
+        let peer = connect(&mut server, &mut device, now);
+        server.give_up(&peer, now);
+    }
+    take_sent(&mut server);
+    server.handle_timeout(now + Duration::from_secs(10));
+    let told: Vec<_> = (take_sent(&mut server).iter()).map(|(to, _)| *to).collect();
+    assert_eq!(told, [address("192.0.2.2:7"), address("192.0.2.3:7")]);
+}

@@ -132,6 +132,15 @@ pub trait ServerTransport: Send + 'static {
         true
     }
 
+    /// Says that a bootstrap which the server has started with this client has failed, so that the
+    /// client may not know. Over a secure transport its session cannot be used for another
+    /// ([`is_unused`](Self::is_unused)): end it, and see that the client learns of that also when it
+    /// hears nothing now, or it goes on waiting in it. By default nothing happens, as is right without
+    /// security.
+    fn give_up(&mut self, peer: &Self::Peer) {
+        let _ = peer;
+    }
+
     /// Sends a datagram. If it fails the datagram is lost, as any can be.
     ///
     /// The driver does nothing else until this ends, not even for a time limit of its own. A
