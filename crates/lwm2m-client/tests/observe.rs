@@ -556,6 +556,11 @@ fn pmax_notifies_without_a_change() {
     peer.quiet(seconds(59));
     peer.pass(seconds(1));
     assert_eq!(peer.value(), "21");
+    // One that is the same as `pmin` counts.
+    peer.write_attributes("/3300/0?pmin=60");
+    peer.quiet(seconds(59));
+    peer.pass(seconds(1));
+    assert_eq!(peer.value(), "21");
     // One less than `pmin` is ignored, and so is 0.
     peer.write_attributes("/3300/0?pmin=61");
     peer.quiet(seconds(1000));

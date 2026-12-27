@@ -35,7 +35,7 @@ fn values() -> [(u16, Value); 9] {
         (150, Value::Opaque(vec![0, 255, 7])),
         (160, Value::Time(1_476_186_613)),
         (170, Value::ObjectLink(1, 0)),
-        (180, Value::CoreLink("</3/0/1>,</4/0>".into())),
+        (180, Value::CoreLink("</3/0/1>,</3/0>".into())),
     ]
 }
 

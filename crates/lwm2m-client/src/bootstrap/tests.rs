@@ -1032,6 +1032,8 @@ const PLACE: Definition<'static> = Definition::new(
         Resource::read(5700, ValueType::Float).mandatory().fixed(),
         Resource::read(5601, ValueType::Float).fixed(),
         Resource::read(5750, ValueType::String),
+        Resource::read(5751, ValueType::ObjectLink),
+        Resource::read(5752, ValueType::CoreLink),
     ],
 )
 .configurable();
@@ -1042,8 +1044,11 @@ impl Object for Place {
     }
 
     fn read(&mut self, _: u16, id: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
-        assert_eq!(id, 5750, "it is not for the bootstrap server");
-        Ok("cellar".into())
+        match id {
+            5750 => Ok("cellar".into()),
+            5751 | 5752 => Err(Error::NotFound),
+            _ => panic!("it is not for the bootstrap server"),
+        }
     }
 
     fn accepts(&self, _: &BTreeMap<u16, Change>) -> bool {
@@ -1088,6 +1093,23 @@ fn what_only_the_device_knows_is_not_written() {
     };
     let written = Change::Replace(Values::from([(5750, "attic".into())]));
     assert_eq!(changes.of(3304), Some(&BTreeMap::from([(0, written)])));
+}
+
+#[test]
+fn links_may_be_to_what_is_written_later_and_have_to_be_links() {
+    let mut setup = Setup::new();
+    setup.more = vec![Box::new(Place::default())];
+    let mut setup = setup.accepted();
+    let links = |text: &str| of(3304, 5752, Value::CoreLink(text.into()));
+    for text in ["not a link", "</1/1>,"] {
+        let answer = setup.write("/3304/0", &[links(text)]);
+        assert_eq!(answer, ResponseType::BadRequest, "{text}");
+    }
+    let to_the_server = [of(3304, 5751, Value::ObjectLink(1, 1)), links("</1/1>")];
+    let answer = setup.write("/3304/0", &to_the_server);
+    assert_eq!(answer, ResponseType::Changed);
+    setup.write_server(1, 101);
+    assert_eq!(setup.finish(), ResponseType::Changed);
 }
 
 #[test]

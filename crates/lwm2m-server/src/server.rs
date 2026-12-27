@@ -2129,6 +2129,26 @@ mod tests {
         assert_eq!(sent(&mut server, START).len(), 1);
     }
 
+    /// LwM2M Core 1.1, sections 6.2.1 and 6.2.2.
+    #[test]
+    fn an_object_with_a_version_that_cannot_be_read_does_not_stop_a_register_or_an_update() {
+        let mut server = server();
+        let objects = "</1/0>,</3/0>,</26241>;ver=1.300,</26241/0>";
+        let register = request(CON, POST, "/rd?ep=dev&lt=60&lwm2m=1.1", objects);
+        assert_eq!(code(&mut server, HOME, &register, START), "2.01");
+        let registration = server.by_endpoint("dev").unwrap();
+        assert_eq!(registration.objects.to_string(), "</1/0>,</3/0>");
+
+        let id = registration.id;
+        let objects = "</1/0>,</3/0>,</26241>;ver=x,</26241/0>,</5/0>";
+        assert_eq!(
+            code(&mut server, HOME, &update(&id, "", objects), START),
+            "2.04"
+        );
+        let registration = server.by_endpoint("dev").unwrap();
+        assert_eq!(registration.objects.to_string(), "</1/0>,</3/0>,</5/0>");
+    }
+
     #[test]
     fn a_registration_is_found_by_name_by_id_and_by_address() {
         let mut server = server();
