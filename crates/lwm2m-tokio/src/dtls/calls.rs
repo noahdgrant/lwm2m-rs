@@ -140,6 +140,7 @@ impl Sessions {
             io::Error::new(io::ErrorKind::NotFound, error)
         };
         let trust = self.trust.as_ref().ok_or_else(none)?;
+        let suites = trust.suites.as_deref();
         // The endpoint name is what to ask for (LwM2M 1.0.2, section 7.1.6), if it is a DNS name.
         let known_as = |endpoint: &str| {
             Some(ServerName::new(endpoint)).filter(|name| name.to_ask_for().is_some())
@@ -150,7 +151,8 @@ impl Sessions {
             Who::PreSharedKey(identity) => {
                 let (key, claim) = trust.clients.find_key(identity).ok_or_else(none)?;
                 let name = claim.endpoint.as_deref().and_then(name);
-                let setup = Setup::client(Proof::PreSharedKey(identity.clone(), key), None, name);
+                let proof = Proof::PreSharedKey(identity.clone(), key);
+                let setup = Setup::client(proof, suites, name);
                 return Ok((setup, Some(claim)));
             }
             Who::RawPublicKey(endpoint) => {
@@ -173,7 +175,7 @@ impl Sessions {
             endpoint: endpoint.clone(),
             name: known_as(endpoint),
         };
-        let setup = Setup::to_device(own, Arc::new(expected), name(endpoint));
+        let setup = Setup::to_device(own, Arc::new(expected), suites, name(endpoint));
         Ok((setup, None))
     }
 

@@ -160,6 +160,10 @@ impl DtlsHandle {
     /// The server's handshakes with devices are at most
     /// [`max_handshakes`](DtlsConfig::max_handshakes), beside those that clients start.
     ///
+    /// The server offers the cipher suites that it takes from clients, those with CBC after all others,
+    /// and the device chooses. [`DtlsCredentials::without_cbc_cipher_suites`] says what that means, and
+    /// leaves the two out here too.
+    ///
     /// A server that has raw public keys or certificates asks the device for its endpoint name (Server
     /// Name Indication, RFC 6066), when that is a DNS name.
     ///
