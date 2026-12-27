@@ -88,11 +88,12 @@ const WITH_PUBLIC_KEY: [Dtls12CipherSuite; 4] = [
     Dtls12CipherSuite::ECDHE_ECDSA_CHACHA20_POLY1305_SHA256,
 ];
 
-/// Lets a server take the cipher suites with CBC as well, which the library uses only with a client
-/// that has none of the others. They need datagrams of 101 bytes, and [`configure`] has more.
+/// All cipher suites, with those with CBC. The library has those only when they are named. It takes
+/// them only from a client that has none of the others, and offers them to a device after the others.
+/// They need datagrams of 101 bytes, and [`configure`] has more.
 ///
 /// Without the feature `cbc` the library does not have them.
-pub fn with_cbc(config: ConfigBuilder) -> ConfigBuilder {
+pub fn suites_with_cbc() -> Vec<Dtls12CipherSuite> {
     #[cfg(feature = "cbc")]
     let with_cbc = [
         Dtls12CipherSuite::PSK_AES128_CBC_SHA256,
@@ -100,8 +101,7 @@ pub fn with_cbc(config: ConfigBuilder) -> ConfigBuilder {
     ];
     #[cfg(not(feature = "cbc"))]
     let with_cbc = [];
-    // What is given takes the place of all that there are by default.
-    config.dtls12_cipher_suites(&[&WITH_PRE_SHARED_KEY[..], &WITH_PUBLIC_KEY, &with_cbc].concat())
+    [&WITH_PRE_SHARED_KEY[..], &WITH_PUBLIC_KEY, &with_cbc].concat()
 }
 
 impl Proof {
@@ -198,11 +198,21 @@ impl Setup {
         }
     }
 
-    /// Of a server that connects to a device, which `device` decides on. It asks for this name.
-    pub fn to_device(own: Own, device: Arc<dyn PeerVerifier>, name: Option<String>) -> Self {
+    /// Of a server that connects to a device, which `device` decides on. It offers these cipher suites,
+    /// or all but those with CBC, and asks for this name.
+    pub fn to_device(
+        own: Own,
+        device: Arc<dyn PeerVerifier>,
+        suites: Option<&[Dtls12CipherSuite]>,
+        name: Option<String>,
+    ) -> Self {
+        let mut config = configure();
+        if let Some(suites) = suites {
+            config = config.dtls12_cipher_suites(suites);
+        }
         Self {
             server_name: name,
-            ..Self::new(configure(), Some((own, device)))
+            ..Self::new(config, Some((own, device)))
         }
     }
 

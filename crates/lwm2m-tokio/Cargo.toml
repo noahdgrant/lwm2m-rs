@@ -27,7 +27,8 @@ dtls = [
   "lwm2m-client/certificates",
 ]
 # The cipher suites with CBC, which are weaker, and which LwM2M asks of a server. It uses them only
-# with a client that has no other, and `DtlsCredentials::without_cbc_cipher_suites` turns them off.
+# with a client that has no other, and offers them last to a device that it connects to.
+# `DtlsCredentials::without_cbc_cipher_suites` turns them off.
 cbc = ["dtls", "dimpl/cbc"]
 
 [dependencies]

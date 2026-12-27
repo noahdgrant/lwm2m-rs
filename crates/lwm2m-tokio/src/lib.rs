@@ -78,10 +78,10 @@
 //!   answer. Until then the server cannot reach it.
 //! - The specification asks a server for TLS_PSK_WITH_AES_128_CBC_SHA256 and
 //!   TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256 (LwM2M Transport 1.1, sections 5.2.8.1 to 5.2.8.3).
-//!   They are weaker than the others, so a server uses them only with a client that has no other.
-//!   If none of your devices needs them, turn them off with
-//!   `DtlsCredentials::without_cbc_cipher_suites`, or leave out the feature `cbc`, which is on by
-//!   default. Our client never offers them.
+//!   They are weaker than the others, so a server uses them only with a client that has no other,
+//!   and offers them last to a device that it connects to. If none of your devices needs them, turn
+//!   them off with `DtlsCredentials::without_cbc_cipher_suites`, or leave out the feature `cbc`,
+//!   which is on by default. Our client never offers them.
 //! - A certificate is one that the other side knows, or it leads to an authority that is trusted
 //!   there. It has to be valid now, by the clock of the system
 #![cfg_attr(
@@ -111,9 +111,10 @@
 )]
 //!   an alert does not do that: the handshake then goes on for its 60 seconds, as the server may
 //!   still answer, and only when it fails is the last fatal alert the reason. That is always so for
-//!   a client of LwM2M 1.0, whose text does not say what comes of an alert. An [`Endpoint`] whose
-//!   server says that the credentials are wrong bootstraps, no more often than its limits say, and
-//!   goes on trying with those it has. What a forged one can cost is in [`lwm2m_client::endpoint`].
+//!   a client of LwM2M 1.0, whose text does not say what comes of an alert. Other forged messages
+//!   can still make a handshake fail, which DTLS 1.2 cannot prevent. An [`Endpoint`] whose server
+//!   says that the credentials are wrong bootstraps, no more often than its limits say, and goes on
+//!   trying with those it has. What a forged alert can cost is in [`lwm2m_client::endpoint`].
 //! - A client of LwM2M 1.0 that connects to its server always compares the name with the
 //!   certificate (LwM2M 1.0.2, section 7.1.9). One of 1.1 does not when it knows the certificate in
 //!   full (LwM2M Transport 1.1, section 5.2.8.3).

@@ -1,7 +1,16 @@
 //! The cipher suites with CBC. Our client cannot use them, so here a server only says which one it
-//! takes. In `tests/interop` Leshan's client goes on with it.
+//! takes. In `tests/interop` Leshan's client goes on with it. A server that connects to a device does
+//! use them, with one that is made to have them.
 
-use super::{certificates::with_certificates, raw_public_keys::HERE, *};
+use std::io;
+
+use super::{
+    calls::{Account, DEVICE_AT, Listening, SERVER_AT, accounts, call, credentials, error},
+    calls::{outcome, talk},
+    certificates::with_certificates,
+    raw_public_keys::HERE,
+    *,
+};
 
 const PSK_CBC: u16 = 0x00AE;
 const ECDSA_CBC: u16 = 0xC023;
@@ -264,4 +273,132 @@ fn our_client_never_offers_cbc() {
     let connector = DtlsConnector::with_raw_public_key("[::1]:5684", pair(&DEVICE), expected);
     let error = connector.unwrap().with_cipher_suites(&[ECDSA_CBC]);
     assert_eq!(error.unwrap_err(), DtlsError::CipherSuites);
+}
+
+/// Each device that a server connects to, with the cipher suite with CBC and the better one that go with
+/// its credentials.
+fn devices() -> impl Iterator<Item = (DtlsDevice, Account, [u16; 2])> {
+    let with_psk = [PSK_CBC, PSK_CCM_8];
+    let with_key = [ECDSA_CBC, ECDSA_CCM_8];
+    let suites = [with_psk, with_key, with_key];
+    let devices = accounts().into_iter().zip(suites);
+    devices.map(|((device, account), suites)| (device, account, suites))
+}
+
+/// A device that has only these cipher suites.
+fn device_with(account: Account, suites: &[u16], now: Instant) -> Listening {
+    let suites = suites.iter().copied().map(Dtls12CipherSuite::from_u16);
+    let mut device = Listening::new(account, now);
+    device.suites = Some(suites.collect());
+    device
+}
+
+/// The ClientHello that the server sends with the cookie of the device.
+fn hello_to(server: &mut Sessions, device: &mut Listening, now: Instant) -> Vec<u8> {
+    device.receive(address(SERVER_AT), &take_sent(server).remove(0).1, now);
+    let verify = take_sent(&mut device.sessions).remove(0).1;
+    server.receive(address(DEVICE_AT), &verify, now);
+    take_sent(server).remove(0).1
+}
+
+/// Which cipher suite the device takes, and whether it does encrypt-then-MAC. The server gets the
+/// answer.
+fn answer(
+    server: &mut Sessions,
+    device: &mut Listening,
+    hello: &[u8],
+    now: Instant,
+) -> Option<(u16, bool)> {
+    device.receive(address(SERVER_AT), hello, now);
+    let sent = take_sent(&mut device.sessions);
+    for (_, datagram) in &sent {
+        server.receive(address(DEVICE_AT), datagram, now);
+    }
+    let first = &sent.first()?.1;
+    let with_mac = extensions_of_server(first).contains(&ENCRYPT_THEN_MAC);
+    Some((suite_of(first), with_mac))
+}
+
+/// LwM2M 1.0.2, sections 7.1.6 to 7.1.9.
+#[test]
+fn a_server_connects_to_a_device_that_has_only_cbc() {
+    let now = Instant::now();
+    for (called, account, [cbc, _]) in devices() {
+        let mut server = Sessions::new(DtlsConfig::default(), credentials(), now);
+        let mut device = device_with(account, &[cbc], now);
+        call(&mut server, &called, now);
+        let hello = hello_to(&mut server, &mut device, now);
+        let taken = answer(&mut server, &mut device, &hello, now);
+        assert_eq!(taken, Some((cbc, true)), "{called:?}");
+        let peer = outcome(&mut server, &mut device, now).1.unwrap();
+        assert_eq!(peer.endpoint(), Some("device"), "{called:?}");
+        assert!(talk(&mut server, &mut device, &peer, now), "{called:?}");
+    }
+}
+
+#[test]
+fn a_server_that_was_told_not_to_does_not_offer_a_device_cbc() {
+    let now = Instant::now();
+    for (called, account, [cbc, better]) in devices() {
+        let credentials = credentials().without_cbc_cipher_suites();
+        let mut server = Sessions::new(DtlsConfig::default(), credentials, now);
+        let mut device = device_with(account, &[cbc], now);
+        call(&mut server, &called, now);
+        let hello = hello_to(&mut server, &mut device, now);
+        let offered = offered(&hello);
+        assert!(offered.contains(&better) && !offered.contains(&cbc));
+        assert!(!extensions(&hello).contains_key(&ENCRYPT_THEN_MAC));
+        assert_eq!(answer(&mut server, &mut device, &hello, now), None);
+        let error = error(outcome(&mut server, &mut device, now).1);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{called:?}");
+    }
+}
+
+#[test]
+fn a_server_offers_a_device_cbc_after_all_others() {
+    let now = Instant::now();
+    for (called, account, [cbc, better]) in devices() {
+        let mut server = Sessions::new(DtlsConfig::default(), credentials(), now);
+        let mut device = device_with(account, &[cbc, better], now);
+        call(&mut server, &called, now);
+        let hello = hello_to(&mut server, &mut device, now);
+        let offered = offered(&hello);
+        assert_eq!(offered.last(), Some(&cbc), "{offered:x?}");
+        let count = if cbc == PSK_CBC { 3 } else { 5 };
+        assert_eq!(offered.len(), count, "{offered:x?}");
+        let (suite, with_mac) = answer(&mut server, &mut device, &hello, now).unwrap();
+        assert!(suite != cbc && !with_mac, "{suite:x}");
+        let peer = outcome(&mut server, &mut device, now).1.unwrap();
+        assert!(talk(&mut server, &mut device, &peer, now), "{called:?}");
+    }
+}
+
+/// The Finished covers what each side has said (RFC 5246, section 7.4.9).
+#[test]
+fn nobody_on_the_way_can_make_a_server_use_cbc_with_a_device() {
+    let now = Instant::now();
+    for (called, account, [cbc, better]) in devices() {
+        let mut server = Sessions::new(DtlsConfig::default(), credentials(), now);
+        let mut device = device_with(account, &[cbc, better], now);
+        call(&mut server, &called, now);
+        let altered = offering(&hello_to(&mut server, &mut device, now), &[cbc]);
+        // The device believes it.
+        let taken = answer(&mut server, &mut device, &altered, now);
+        assert_eq!(taken, Some((cbc, true)), "{called:?}");
+        let error = error(outcome(&mut server, &mut device, now).1);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{called:?} {error}");
+        assert_eq!(device.sessions.poll_received(), None);
+    }
+}
+
+#[test]
+fn a_device_of_ours_takes_no_cbc_from_a_server_that_connects() {
+    let now = Instant::now();
+    for (called, account, [cbc, _]) in devices() {
+        let mut server = Sessions::new(DtlsConfig::default(), credentials(), now);
+        let mut device = Listening::new(account, now);
+        call(&mut server, &called, now);
+        let altered = offering(&hello_to(&mut server, &mut device, now), &[cbc]);
+        assert_eq!(answer(&mut server, &mut device, &altered, now), None);
+    }
 }

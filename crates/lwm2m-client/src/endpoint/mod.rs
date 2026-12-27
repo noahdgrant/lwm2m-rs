@@ -55,10 +55,10 @@
 //!   to the device from the address of its server needs one for each handshake, and no server has
 //!   to be away for it. The device goes on trying: each transmission of a Register begins another
 //!   handshake. When the alert says that the credentials are wrong it also bootstraps, as often as
-//!   the waits above allow, and the same can be done to that. `outlast_alerts`, which both crates
-//!   have, is against it: a handshake then ends only when it fails by itself, and one with a server
-//!   that answers does not. What an alert can still do then is have the device bootstrap in an
-//!   outage before all attempts have failed.
+//!   the waits above allow, and the same can be done to that. With `outlast_alerts`, which both
+//!   crates have, an alert does not end a handshake. What a forged one can still do then is have
+//!   the device bootstrap before all attempts have failed, when the handshake runs out of time.
+//!   Other forged messages can still make each handshake fail, which DTLS 1.2 cannot prevent.
 //! - Such a bootstrap costs what any does. A server whose account it writes again starts from the
 //!   beginning, so the next Register waits for the Initial Registration Delay Timer (14) that is
 //!   written, however short the outage is. The device also registers anew with servers that

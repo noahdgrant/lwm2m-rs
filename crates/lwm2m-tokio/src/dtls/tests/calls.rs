@@ -2,6 +2,7 @@
 
 use std::io;
 
+use dimpl::crypto::Dtls12CipherSuite;
 use lwm2m_core::bootstrap::{CertificateUsage, Matching};
 
 use super::{
@@ -11,41 +12,48 @@ use super::{
 use crate::keys::Template;
 
 const IDLE: Duration = Duration::from_secs(300);
-const DEVICE_AT: &str = "192.0.2.1:7";
-const SERVER_AT: &str = "192.0.2.9:5684";
+pub const DEVICE_AT: &str = "192.0.2.1:7";
+pub const SERVER_AT: &str = "192.0.2.9:5684";
 const HOST: &str = "localhost:5684";
 
 /// A server with all kinds of credentials.
 fn server(now: Instant) -> Sessions {
+    Sessions::new(DtlsConfig::default(), credentials(), now)
+}
+
+pub fn credentials() -> DtlsCredentials {
     let known = [(&DEVICE, "device"), (&P384, "p384")];
     let known = known.map(|(keys, name)| (own(name, keys), name));
     let credentials = with_raw_public_keys(pre_shared_keys());
-    let credentials = credentials.with_certificates(servers(), move |shown| {
+    credentials.with_certificates(servers(), move |shown| {
         let found = (known.iter()).find(|(known, _)| known.certificate() == shown);
         found.map(|(_, name)| (*name).to_owned())
-    });
-    Sessions::new(DtlsConfig::default(), credentials, now)
+    })
 }
 
-type Account = Box<dyn Fn() -> DtlsConnector>;
+pub type Account = Box<dyn Fn() -> DtlsConnector>;
 
 /// A device that lets the server of an account connect.
-struct Listening {
-    sessions: Sessions,
+pub struct Listening {
+    pub sessions: Sessions,
     account: Account,
+    /// What it takes in place of what a device of ours does.
+    pub suites: Option<Vec<Dtls12CipherSuite>>,
 }
 
 impl Listening {
-    fn new(account: impl Fn() -> DtlsConnector + 'static, now: Instant) -> Self {
+    pub fn new(account: impl Fn() -> DtlsConnector + 'static, now: Instant) -> Self {
         Self {
             sessions: Sessions::of_device(4, IDLE, now),
             account: Box::new(account),
+            suites: None,
         }
     }
 
-    fn receive(&mut self, from: UdpPeer, datagram: &[u8], now: Instant) {
+    pub fn receive(&mut self, from: UdpPeer, datagram: &[u8], now: Instant) {
         if self.sessions.begins(&from, datagram, now) {
-            let credentials = (self.account)().to_credentials();
+            let mut credentials = (self.account)().to_credentials();
+            credentials.suites = self.suites.clone().or(credentials.suites);
             self.sessions.begin(from, datagram, credentials, now);
         } else {
             self.sessions.receive(from, datagram, now);
@@ -99,7 +107,7 @@ fn exchange(server: &mut Sessions, device: &mut Listening, now: Instant) {
 }
 
 /// Lets time pass until something has come of the handshake.
-fn outcome(
+pub fn outcome(
     server: &mut Sessions,
     device: &mut Listening,
     start: Instant,
@@ -116,16 +124,16 @@ fn outcome(
     }
 }
 
-fn call(server: &mut Sessions, device: &DtlsDevice, now: Instant) {
+pub fn call(server: &mut Sessions, device: &DtlsDevice, now: Instant) {
     server.call(address(DEVICE_AT), device, now).unwrap();
 }
 
-fn error(result: io::Result<DtlsPeer>) -> io::Error {
+pub fn error(result: io::Result<DtlsPeer>) -> io::Error {
     result.expect_err("they should not connect")
 }
 
 /// Whether messages go both ways.
-fn talk(server: &mut Sessions, device: &mut Listening, peer: &DtlsPeer, now: Instant) -> bool {
+pub fn talk(server: &mut Sessions, device: &mut Listening, peer: &DtlsPeer, now: Instant) -> bool {
     server.send(peer, b"down", now).unwrap();
     exchange(server, device, now);
     let (from, down) = device.sessions.poll_received().unwrap();
@@ -134,18 +142,22 @@ fn talk(server: &mut Sessions, device: &mut Listening, peer: &DtlsPeer, now: Ins
     down == b"down" && server.poll_received() == Some((peer.clone(), b"up".to_vec()))
 }
 
-#[test]
-fn a_server_connects_to_a_device_with_each_kind_of_credentials() {
-    let now = Instant::now();
-    let accounts: [(DtlsDevice, Account); 3] = [
+/// One device with each kind of credentials, and its account of the server.
+pub fn accounts() -> [(DtlsDevice, Account); 3] {
+    [
         (of_key("device"), Box::new(with_key("device", KEY))),
         (
             of_public_key("device"),
             Box::new(with_public_key(&DEVICE, &SERVER)),
         ),
         (of_certificate("device"), Box::new(with_certificate)),
-    ];
-    for (called, account) in accounts {
+    ]
+}
+
+#[test]
+fn a_server_connects_to_a_device_with_each_kind_of_credentials() {
+    let now = Instant::now();
+    for (called, account) in accounts() {
         let mut server = server(now);
         let mut device = Listening::new(account, now);
         call(&mut server, &called, now);

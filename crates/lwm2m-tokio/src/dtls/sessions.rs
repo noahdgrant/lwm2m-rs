@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dimpl::{NamedGroup, PeerVerifier};
+use dimpl::{NamedGroup, PeerVerifier, crypto::Dtls12CipherSuite};
 
 use super::{
     DtlsConfig, DtlsCredentials, DtlsPeer,
@@ -17,7 +17,7 @@ use super::{
     cookie::{Cookies, Secret, with_secret},
     credentials::{Claim, Clients, Identity},
     record::{ClientHello, begins_with_server_hello, first_record, records},
-    session::{MAX_DATAGRAM, Output, Own, Session, Setup, configure, with_cbc},
+    session::{MAX_DATAGRAM, Output, Own, Session, Setup, configure, suites_with_cbc},
 };
 use crate::UdpPeer;
 
@@ -86,12 +86,14 @@ pub struct Trust {
     setup: Setup,
     pub clients: Arc<Clients>,
     pub own: Own,
+    /// What it takes, and offers a device that it connects to. `None` is all but those with CBC.
+    pub suites: Option<Vec<Dtls12CipherSuite>>,
     max_records: usize,
 }
 
 impl Trust {
     fn new(credentials: DtlsCredentials) -> Self {
-        let has_cbc = credentials.has_cbc();
+        let every_suite = credentials.has_cbc().then(suites_with_cbc);
         let DtlsCredentials {
             pre_shared_keys,
             raw_public_keys,
@@ -113,10 +115,9 @@ impl Trust {
         if has_pre_shared_keys {
             config = config.with_psk_server(None, clients.clone());
         }
-        if let Some(suites) = suites {
-            config = config.dtls12_cipher_suites(&suites);
-        } else if has_cbc {
-            config = with_cbc(config);
+        let suites = suites.or(every_suite);
+        if let Some(suites) = &suites {
+            config = config.dtls12_cipher_suites(suites);
         }
         let max_records = if has_own {
             MAX_HANDSHAKE_RECORDS_WITH_KEYS
@@ -128,6 +129,7 @@ impl Trust {
             setup: Setup::new(config, shown),
             clients,
             own,
+            suites,
             max_records,
         }
     }

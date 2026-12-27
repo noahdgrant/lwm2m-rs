@@ -114,8 +114,9 @@
 //! an alert for each handshake, while the server works. With `PreSharedKey::outlast_alerts` an
 //! alert does not do that: the handshake then goes on for its 60 seconds, and only when it is not
 //! done by then does `Client::dtls_failure` have the last fatal alert that came. That is always so
-//! for a client of LwM2M 1.0, whose text does not say what comes of an alert. An [`Endpoint`] then
-//! goes to its bootstrap server if that says that the credentials are wrong
+//! for a client of LwM2M 1.0, whose text does not say what comes of an alert. Other forged messages
+//! can still make a handshake fail, which DTLS 1.2 cannot prevent. An [`Endpoint`] goes to its
+//! bootstrap server if an alert says that the credentials are wrong
 //! ([`lwm2m_client::needs_credentials`]), no more often than its limits allow, and goes on trying
 //! with those that it has.
 //!
