@@ -2991,9 +2991,12 @@ fn over_dtls_a_bootstrap_that_fails_leaves_its_connection_to_no_other() {
 
 #[test]
 fn over_dtls_a_start_that_is_refused_leaves_its_connection_to_no_other() {
-    let mut world = listening_over_dtls().start();
+    let mut world = listening_over_dtls();
+    world.endpoint.parameters.queue_mode = true;
+    let mut world = world.start();
     world.log();
     world.run(10);
+    assert!(world.endpoint.may_sleep().is_some());
     let peer = world.bootstrap_peer().unwrap();
     // There is no such object.
     let nothing = Node::new(Path::Resource(4242, 0, 0), 1.into());
@@ -3003,6 +3006,7 @@ fn over_dtls_a_start_that_is_refused_leaves_its_connection_to_no_other() {
     // The answer may have to be sent again.
     assert_eq!(world.endpoint.may_sleep(), None);
     world.run(1);
+    assert!(world.endpoint.may_sleep().is_some());
     assert_eq!(world.log(), ["606 connect"]);
     // Only once.
     world.run(24 * 60);
@@ -3020,6 +3024,90 @@ fn over_dtls_a_start_that_is_refused_leaves_its_connection_to_no_other() {
     let now = world.now.as_secs();
     world.configure_now();
     assert_eq!(world.log(), [format!("{now} register 1")]);
+}
+
+/// How often the device connects to a bootstrap server in the first hour and in the first day, when that
+/// `acts` each second.
+fn connections(world: &mut World, mut acts: impl FnMut(&mut World)) -> [usize; 2] {
+    world.log();
+    let start = world.now.as_secs();
+    for second in 1..=24 * 3600 {
+        acts(world);
+        let now = Duration::from_secs(start + second);
+        while let Some(at) = world.endpoint.poll_timeout().filter(|at| *at <= now) {
+            world.now = at;
+            (world.endpoint).handle_timeout(&mut world.objects, at);
+            world.settle();
+        }
+        world.now = now;
+    }
+    let connects = mem::take(&mut world.log).into_iter();
+    let connects = connects.filter(|(_, what)| what == "connect");
+    let at: Vec<_> = connects.map(|(at, _)| at - start).collect();
+    [at.iter().filter(|at| **at <= 3600).count(), at.len()]
+}
+
+/// A bootstrap has the next connection come soon again.
+fn is_soon_again(world: &mut World) {
+    while world.bootstrap_peer().is_none() {
+        world.run(1);
+        assert!(world.now < Duration::from_secs(48 * 3600));
+    }
+    world.configure(&[(1, &[])]);
+    world.configure_now();
+    world.log();
+    let done_at = world.now.as_secs();
+    world.run(1);
+    assert_eq!(world.log(), [format!("{} connect", done_at + 6)]);
+}
+
+#[test]
+fn over_dtls_a_server_whose_starts_are_all_refused_does_not_cause_many_handshakes() {
+    for ends_session in [true, false] {
+        let mut world = listening_over_dtls().start();
+        let mut refused_in = 0;
+        let [hour, day] = connections(&mut world, |world| {
+            let connects = world.log.iter().filter(|(_, what)| what == "connect");
+            let number = connects.count() + 1;
+            let Some(peer) = world.bootstrap_peer().filter(|_| refused_in < number) else {
+                return;
+            };
+            refused_in = number;
+            // There is no such object.
+            let nothing = Node::new(Path::Resource(4242, 0, 0), 1.into());
+            world.ask(peer, RequestType::Put, "/4242/0", &[nothing]);
+            world.settle();
+            if ends_session {
+                world.connected.remove(&peer);
+                (world.endpoint).disconnected(peer, &mut world.objects, world.now);
+                world.settle();
+            }
+        });
+        assert!((5..=13).contains(&hour), "{hour}");
+        assert!((20..=40).contains(&day), "{day}");
+        is_soon_again(&mut world);
+    }
+}
+
+#[test]
+fn over_dtls_a_server_that_only_pings_does_not_cause_many_handshakes() {
+    let mut world = listening_over_dtls().start();
+    let [hour, day] = connections(&mut world, |world| {
+        if !world.now.as_secs().is_multiple_of(60) {
+            return;
+        }
+        if let Some(peer) = world.bootstrap_peer() {
+            let mut ping = Packet::new();
+            ping.header.set_type(MessageType::Confirmable);
+            ping.header.code = MessageClass::Empty;
+            ping.header.message_id = world.request(RequestType::Get, "").header.message_id;
+            world.receive(peer, &ping);
+            world.settle();
+        }
+    });
+    assert!((5..=13).contains(&hour), "{hour}");
+    assert!((20..=40).contains(&day), "{day}");
+    is_soon_again(&mut world);
 }
 
 #[test]

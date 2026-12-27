@@ -16,10 +16,12 @@ use std::{
 };
 
 use common::{LIFETIME, Random, SERVER, World, address, count, test_server};
+use embassy_futures::select::select;
 use embassy_net::{ConfigV4, IpEndpoint, Ipv4Address};
+use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use lwm2m_client::{
-    Event, Failure,
-    bootstrap::Failure as BootstrapFailure,
+    AccountState, Event, Failure,
+    bootstrap::{Changes, Failure as BootstrapFailure},
     endpoint::Event as EndpointEvent,
     objects::{Credentials, Device, Security, SecurityAccount, Server},
 };
@@ -30,8 +32,9 @@ use lwm2m_core::{
     registration::{Register, Update},
 };
 use lwm2m_embassy::{
-    Bootstrap, BootstrapError, Bootstrapped, Buffers, DtlsFailure, Endpoint, EndpointBuffers,
-    PreSharedKey, Remote, coaps_server, default_bootstrap_config, default_endpoint_config,
+    Bootstrap, BootstrapError, Bootstrapped, Buffers, Client, DtlsFailure, Endpoint,
+    EndpointBuffers, PreSharedKey, Remote, coaps_server, default_bootstrap_config,
+    default_client_config, default_endpoint_config,
 };
 use lwm2m_server::{
     Content, Request,
@@ -583,6 +586,70 @@ fn account(id: u16, port: u16, key: &[u8]) -> Account {
     let mut account = Account::new(id, uri, credentials);
     account.lifetime = LIFETIME;
     account
+}
+
+/// A client goes on after a bootstrap has changed its key, also when it had given up and the first
+/// handshake with the new key fails.
+#[test]
+fn a_client_that_has_given_up_registers_with_the_key_that_a_bootstrap_gives_it() {
+    let mut world = quiet_world();
+    let server = Rc::new(RefCell::new(test_server()));
+    let front = Front::start(&mut world, SECURE_PORT, IDENTITY, KEY, server);
+    let account = |key: &[u8]| {
+        let credentials = Credentials::PreSharedKey {
+            identity: IDENTITY.into(),
+            key: key.to_vec(),
+        };
+        SecurityAccount::server(1, format!("coaps://{SERVER}:{SECURE_PORT}"), credentials)
+    };
+    let mut security = Security::default();
+    security.accounts.insert(1, account(SECOND_KEY));
+    let mut config = default_client_config();
+    (config.retry.count, config.retry.sequence_count) = (2, 1);
+    let client = Client::new(
+        Register::new("device", LIFETIME),
+        (security, Server::new(1, LIFETIME), Device::default()),
+        config,
+        count as Random,
+    );
+    let client = Rc::new(client.unwrap());
+    let again = Rc::new(Signal::<NoopRawMutex, ()>::new());
+    let (runs, stops, stack) = (Rc::clone(&client), Rc::clone(&again), world.device);
+    world.spawn(async move {
+        let mut buffers = Buffers::<1280>::new();
+        loop {
+            let server = runs.with_objects(|(security, ..)| {
+                let mut accounts = security.accounts.values();
+                remote(accounts.next().unwrap()).unwrap()
+            });
+            select(runs.run(stack, server, &mut buffers), stops.wait()).await;
+        }
+    });
+    let (listens, has_given_up) = (Rc::clone(&client), Rc::new(Cell::new(false)));
+    let gives_up = Rc::clone(&has_given_up);
+    world.spawn(async move {
+        loop {
+            if let Event::RegisterFailed { retry_at: None, .. } = listens.next_event().await {
+                gives_up.set(true);
+            }
+        }
+    });
+    client.register();
+    world.until(1000, |_| has_given_up.get());
+
+    // The bootstrap has it in another instance.
+    client.with_objects(|(security, ..)| {
+        security.accounts.clear();
+        security.accounts.insert(2, account(KEY));
+    });
+    let state = client.bootstrapped(&Changes::default());
+    assert_eq!(state, AccountState::Renewed);
+    front.to_device.set(|_| Fate::Lost);
+    again.signal(());
+    world.pass(61);
+    assert!(client.dtls_failure().is_some());
+    front.to_device.set(|_| Fate::Arrives);
+    world.until(1000, |_| client.is_registered());
 }
 
 /// A bootstrap server that gives the device two others.

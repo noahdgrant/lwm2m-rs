@@ -301,7 +301,9 @@ pub struct Config {
     /// restarts and has no DTLS session any more. It then hears that server again only after the next
     /// bootstrap that it asks for, or a new connection. Over DTLS the device makes a new session after
     /// each bootstrap, some seconds after it, as one is for a single bootstrap, and also when that server
-    /// has sent anything else. After a bootstrap that this server has started there is none for as long as
+    /// has sent anything else. Until a bootstrap begins, the wait for the next session doubles each time,
+    /// from a second up to an hour, so that such a server costs the device about 12 handshakes in the
+    /// first hour and then one an hour. After a bootstrap that this server has started there is none for as long as
     /// the device would refuse the next one. The connection then also
     /// holds one of the sessions that the bootstrap server has room for, all the time.
     ///
@@ -1111,7 +1113,11 @@ impl<R: Random + Clone> Endpoint<R> {
                 let is_done = configuring.until.is_some();
                 configuring.renew_at = configuring.renew_at.or(Some(renew_at)).filter(|_| !is_done);
             }
-            self.listening.pause = Duration::ZERO;
+            // Over DTLS each new connection takes a handshake. So there it is only short again after a
+            // bootstrap, or a server that sends something else each time would cause them without end.
+            if !configuring.is_secure || !configuring.is_waiting() {
+                self.listening.pause = Duration::ZERO;
+            }
         }
         self.process(objects, now);
     }

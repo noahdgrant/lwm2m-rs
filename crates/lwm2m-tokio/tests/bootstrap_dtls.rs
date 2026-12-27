@@ -6,14 +6,14 @@ use std::{
     io,
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
 
 use lwm2m_client::{
-    AccountState,
+    AccountState, Event as ClientSaid,
     bootstrap::{Changes, Failure},
     endpoint::{Config as EndpointConfig, Event as EndpointSaid},
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
@@ -28,7 +28,7 @@ use lwm2m_server::{
 use lwm2m_tokio::{
     AccountConnection, AccountConnector, Alert, Bootstrap, BootstrapError, BootstrapHandle,
     BootstrapServer, BootstrapStartError, Bootstrapped, Certificate, CertificateChecks,
-    CertificateKeyPair, CertificateUsage, Client, Connection, Connector, DtlsConfig,
+    CertificateKeyPair, CertificateUsage, Client, ClientEvent, Connection, Connector, DtlsConfig,
     DtlsCredentials, DtlsDevice, DtlsHandle, DtlsIdentity, DtlsListener, DtlsPeer, DtlsServer,
     Endpoint, EndpointEvent, EndpointIsIdentity, PreSharedKey, RawKeyPair, RawPublicKey, Server,
     default_bootstrap_config, default_client_config,
@@ -880,6 +880,81 @@ async fn a_client_by_itself_gets_a_new_session_when_a_bootstrap_changes_its_key(
     has_registered(&mut registered).await;
     let nothing = client.bootstrapped(Changes::default()).await.unwrap();
     assert_eq!(nothing, AccountState::Same);
+}
+
+/// Connects with the account as it is each time.
+struct Current(Arc<Mutex<SecurityAccount>>);
+
+impl Connector for Current {
+    type Connection = AccountConnection;
+
+    async fn connect(&self) -> io::Result<AccountConnection> {
+        let connector = AccountConnector::new(&self.0.lock().unwrap());
+        connector.unwrap().connect().await
+    }
+}
+
+/// Waits for this, for some hours at most.
+async fn until(events: &mut Receiver<ClientEvent>, is_so: impl Fn(&ClientEvent) -> bool) {
+    let happens = async { while !is_so(&events.recv().await.unwrap()) {} };
+    timeout(Duration::from_secs(6 * 3600), happens)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_has_given_up_goes_on_when_its_first_connection_with_a_new_key_fails() {
+    let (purpose, bootstrap_server, server, _registered) = serve_with_changing_key().await;
+    let mut objects = objects(bootstrap_server, credentials(BOOTSTRAP, "device"));
+    let done = bootstrap(&mut objects, BootstrapRequest::new("device")).await;
+    let account = done.unwrap().servers.swap_remove(0);
+    let security = objects.0.accounts[&account.security_instance].clone();
+    let current = Arc::new(Mutex::new(security));
+    let mut config = default_client_config();
+    config.server_instance = account.server_instance;
+    config.retry.count = 2;
+    config.retry.sequence_count = 1;
+    let parameters = Register::new("device", 86_400);
+    let connector = Current(Arc::clone(&current));
+    let (client, driver) = Client::with_config(connector, parameters, objects, config).unwrap();
+    let mut events = client.events().unwrap();
+    tokio::spawn(driver.run());
+
+    // The server has another key by now.
+    purpose.store(3, Ordering::Relaxed);
+    client.register().await.unwrap();
+    until(&mut events, |event| {
+        matches!(
+            event,
+            ClientEvent::Client(ClientSaid::RegisterFailed { retry_at: None, .. })
+        )
+    })
+    .await;
+    let copy = client.with_objects(|objects| objects.clone()).await;
+    let done = bootstrap(&mut copy.unwrap(), BootstrapRequest::new("device")).await;
+    let changes = done.unwrap().changes;
+    let applied = changes.clone();
+    let applied = client.with_objects(move |objects| {
+        applied.apply(objects).unwrap();
+        objects.0.accounts[&account.security_instance].clone()
+    });
+    *current.lock().unwrap() = applied.await.unwrap();
+    let state = client.bootstrapped(changes).await.unwrap();
+    assert_eq!(state, AccountState::Renewed);
+
+    // It has that key a moment after the device.
+    purpose.store(4, Ordering::Relaxed);
+    client.reconnect().await.unwrap();
+    until(&mut events, |event| {
+        matches!(event, ClientEvent::Disconnected(_))
+    })
+    .await;
+    purpose.store(3, Ordering::Relaxed);
+    until(&mut events, |event| {
+        matches!(event, ClientEvent::Client(ClientSaid::Registered))
+    })
+    .await;
+    assert!(server.by_endpoint("device").await.unwrap().is_some());
 }
 
 #[tokio::test]

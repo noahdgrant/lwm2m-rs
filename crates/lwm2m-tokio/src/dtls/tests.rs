@@ -1158,17 +1158,20 @@ fn the_server_remembers_as_many_sessions_that_were_given_up_as_it_may_have() {
         ..DtlsConfig::default()
     };
     let mut server = server(limits, now);
-    for (from, identity) in [
-        ("192.0.2.1:7", "a"),
-        ("192.0.2.2:7", "b"),
-        ("192.0.2.3:7", "c"),
-    ] {
+    let peer = |server: &mut Sessions, from, identity| {
         let mut device = Device::new(from, identity, now);
-        let peer = connect(&mut server, &mut device, now);
-        server.give_up(&peer, now);
-    }
+        connect(server, &mut device, now)
+    };
+    let oldest = peer(&mut server, "192.0.2.1:7", "a");
+    let next = peer(&mut server, "192.0.2.2:7", "b");
+    // The one that was given up first goes, and not the oldest session.
+    server.give_up(&next, now);
+    let later = now + Duration::from_secs(1);
+    server.give_up(&oldest, later);
+    let last = peer(&mut server, "192.0.2.3:7", "c");
+    server.give_up(&last, later);
     take_sent(&mut server);
-    server.handle_timeout(now + Duration::from_secs(10));
+    server.handle_timeout(later + Duration::from_secs(10));
     let told: Vec<_> = (take_sent(&mut server).iter()).map(|(to, _)| *to).collect();
-    assert_eq!(told, [address("192.0.2.2:7"), address("192.0.2.3:7")]);
+    assert_eq!(told, [address("192.0.2.1:7"), address("192.0.2.3:7")]);
 }

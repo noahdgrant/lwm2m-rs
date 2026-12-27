@@ -363,7 +363,7 @@ impl<O: Objects> Client<O> {
     /// for a new client with a connector for the account that is there now, which you tell to
     /// [`register`](Self::register). With a connector of your own
     /// that looks the account up each time, [`reconnect`](Self::reconnect) is enough: the client then
-    /// registers also when it had given up.
+    /// registers also when it had given up, and tries again when that connection cannot be made.
     pub async fn bootstrapped(&self, changes: Changes) -> Result<AccountState, Closed> {
         ask(&self.commands, |reply| {
             Command::Do(Box::new(move |client, objects, now| {
@@ -741,7 +741,13 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                 let _ = reply.send(self.client.is_registered());
             }
             Command::MaySleep(reply) => self.sleepers.push(reply),
-            Command::Reconnect => self.link.connect(&self.connector),
+            Command::Reconnect => {
+                self.link.connect(&self.connector);
+                if self.client.starts_over() {
+                    // Its attempts go on when this connection cannot be made.
+                    self.client.register(now);
+                }
+            }
         }
     }
 }

@@ -209,7 +209,8 @@ pub enum AccountState {
     /// [`Client::reconnected`]: the client registers again (LwM2M 1.0.2, section 5.2.5). It does so
     /// too when it had given up, or was waiting, and starts over the count of attempts. Only one that
     /// was never told to [`register`](Client::register), or was told to
-    /// [`deregister`](Client::deregister) since, does not.
+    /// [`deregister`](Client::deregister) since, does not. When there may be no connection, call
+    /// [`Client::register`] if [`Client::starts_over`] says so: that tries again as any other does.
     Renewed,
     /// The client's instance of the Server object ([`Config::server_instance`]) is not there any more,
     /// or is about another server, or no instance of the Security object is about its server. The
@@ -1503,6 +1504,14 @@ impl<R: Random> Client<R> {
         #[cfg(not(feature = "firmware-update"))]
         let _ = objects;
         mem::take(&mut self.touched)
+    }
+
+    /// Whether the client registers over the next connection, whatever it does now, because
+    /// [`bootstrapped`](Self::bootstrapped) gave [`AccountState::Renewed`] and there was none since. One
+    /// that has given up sends nothing until then. A caller whose next connection may fail calls
+    /// [`register`](Self::register) when it begins to make that.
+    pub fn starts_over(&self) -> bool {
+        self.starts_over
     }
 
     /// Whether the server has accepted a Register, and nothing says it has ended.

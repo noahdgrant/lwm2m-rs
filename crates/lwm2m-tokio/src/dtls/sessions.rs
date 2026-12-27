@@ -148,8 +148,7 @@ const LONGEST_REMINDER: Duration = Duration::from_secs(60 * 60);
 
 /// What a client may not have heard: that its session was given up.
 struct Farewell {
-    /// Of the session, which tells how old this is.
-    number: u64,
+    given_up_at: Instant,
     identity: Identity,
     /// The alert, always the same record: the client takes it once.
     alert: Vec<Vec<u8>>,
@@ -374,7 +373,7 @@ impl Sessions {
         let alert = established.session.close();
         self.say(peer.address, &alert);
         while self.farewells.len() >= self.limits.max_sessions.max(1) {
-            let oldest = self.farewells.iter().min_by_key(|(_, it)| it.number);
+            let oldest = self.farewells.iter().min_by_key(|(_, it)| it.given_up_at);
             let Some(address) = oldest.map(|(address, _)| *address) else {
                 break;
             };
@@ -385,7 +384,7 @@ impl Sessions {
             return;
         };
         let farewell = Farewell {
-            number: peer.session,
+            given_up_at: now,
             identity: peer.identity.clone(),
             alert,
             at,
