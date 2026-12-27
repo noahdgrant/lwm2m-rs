@@ -21,7 +21,7 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
 
 | | Flash | RAM that is set aside |
 |---|---|---|
-| With the client | 374 KiB | 86 KiB |
+| With the client | 375 KiB | 86 KiB |
 | With bootstrap and two servers (`--features bootstrap`) | 462 KiB | 161 KiB |
 | Only the network (`--no-default-features`) | 24 KiB | 13 KiB |
 
