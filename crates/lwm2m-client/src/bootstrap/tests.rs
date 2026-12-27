@@ -17,6 +17,8 @@ use crate::{
 };
 
 mod letter;
+#[cfg(feature = "access-control")]
+mod unbootstrapping;
 
 const START: Duration = Duration::from_secs(1000);
 const URI: &str = "coaps://server.example.com";

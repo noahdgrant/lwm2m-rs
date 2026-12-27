@@ -55,6 +55,9 @@ pub struct Changes {
     /// ([`Config::keep_rights`](super::Config)).
     #[cfg(feature = "access-control")]
     keeps_rights: bool,
+    /// What the bootstrap server did to rights, and what went without it having said so.
+    #[cfg(feature = "access-control")]
+    pub(super) rights: super::rights::Record,
 }
 
 impl Changes {
@@ -162,7 +165,7 @@ impl Changes {
             }
         }
         #[cfg(feature = "access-control")]
-        if crate::access::would_open(self, self.keeps_rights, objects) {
+        if crate::access::would_open(self, objects) {
             return Err(Inconsistency::AccessControl);
         }
         Ok(())
@@ -172,6 +175,13 @@ impl Changes {
     #[cfg(feature = "access-control")]
     pub(crate) fn opens(&self) -> Option<bool> {
         self.opens
+    }
+
+    /// Whether these rights, which the device has, may go though they are the last, without the
+    /// bootstrap server having deleted all at once.
+    #[cfg(feature = "access-control")]
+    pub(crate) fn may_go(&self, id: u16, objects: &mut dyn Objects) -> bool {
+        !self.keeps_rights && self.rights.may_go(id, objects)
     }
 
     /// The same, but that may leave the device without rights only when the bootstrap server has asked

@@ -165,23 +165,12 @@ fn control(objects: &mut dyn Objects) -> Option<&mut AccessControl> {
     (!control.instances.is_empty()).then_some(control)
 }
 
-/// Whether every server would get all rights without the bootstrap server having asked for it, when
-/// there were `before` instances and are `after`. `asked` is what it said, if it did. If it did not,
-/// each of them was deleted by itself, or with the account of its owner, or by its owner. That is
-/// enough by the specification, but not when the application `keeps` the rights.
+/// Whether every server would get all rights by these changes of a bootstrap, though the bootstrap
+/// server has not asked for that: it has not deleted the whole object, and there is one that no
+/// sentence of the specification has go. An object that checks by itself has its own way, and one that
+/// is not configurable stays as it is.
 #[cfg(feature = "access-control")]
-fn opens(before: usize, after: usize, asked: Option<bool>, keeps: bool) -> bool {
-    after == 0 && !asked.unwrap_or(before == 0 || !keeps)
-}
-
-/// The same for these changes of a bootstrap. An object that checks by itself has its own way, and
-/// one that is not configurable stays as it is.
-#[cfg(feature = "access-control")]
-pub(crate) fn would_open(
-    changes: &crate::bootstrap::Changes,
-    keeps: bool,
-    objects: &mut dyn Objects,
-) -> bool {
+pub(crate) fn would_open(changes: &crate::bootstrap::Changes, objects: &mut dyn Objects) -> bool {
     use crate::bootstrap::view::{ACCESS_CONTROL, View, find};
 
     let object = find(objects, ACCESS_CONTROL)
@@ -189,9 +178,13 @@ pub(crate) fn would_open(
     let Some(object) = object else {
         return false;
     };
-    let before = object.instances().len();
-    let after = View { objects, changes }.instances(ACCESS_CONTROL).len();
-    opens(before, after, changes.opens(), keeps)
+    let before = object.instances();
+    let after = (View { objects, changes }).instances(ACCESS_CONTROL);
+    after.is_empty()
+        && match changes.opens() {
+            Some(is_asked) => !is_asked,
+            None => !before.into_iter().all(|id| changes.may_go(id, objects)),
+        }
 }
 
 /// What requests of the bootstrap server were about that got an error, whatever part of the client

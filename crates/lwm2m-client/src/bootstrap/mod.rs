@@ -324,8 +324,8 @@ pub enum Failure {
     Disconnected,
     /// The application did not store the changes: see [`Bootstrap::not_stored`].
     NotStored,
-    /// The application stored the changes, but had changed its objects meanwhile, so that they do
-    /// not take them any more: see [`Bootstrap::stored`].
+    /// The application stored the changes, and its objects do not take them: it has changed them
+    /// meanwhile, or one of its own refused something. See [`Bootstrap::stored`].
     NotTaken(Inconsistency),
     /// The Bootstrap-Request could not be sent. With [`SendError::TooFast`] it does not count as one
     /// of the attempts ([`Retry::count`]).
@@ -368,16 +368,16 @@ pub enum Inconsistency {
     TooLarge,
 }
 
-/// Why the objects do not have the changes that the application has stored. They are as they were.
-/// Store the objects as they are then, as the device would start with something else otherwise.
+/// Why the objects do not have the changes that the application has stored. They are as they were, but
+/// for what [`Bootstrap::stored`] says of those of the application. Store the objects as they are then, as the device would start with something else otherwise.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StoredError {
     /// No bootstrap waits for this. The application has started it again meanwhile, or has said
     /// before what came of the changes.
     NotWaiting,
-    /// The application has changed the objects meanwhile, so that this one does not take the
-    /// changes any more. The bootstrap has failed, with [`Failure::NotTaken`].
+    /// The application has changed the objects meanwhile, so that this one does not take the changes any
+    /// more, or this one is of the application and refused something. The bootstrap has failed, with [`Failure::NotTaken`].
     NotTaken(Inconsistency),
 }
 
@@ -533,20 +533,26 @@ struct Pending {
 ///
 /// When the bootstrap server deletes the account of a server, the rights that others gave that server
 /// go at once. So does what it owned and nobody else had access to, with the instance of the object,
-/// also that of an object that can have no other, such as Firmware Update (LwM2M Transport 1.1, section
-/// 5.2.5, points 2 and 3). An account that is written again starts without these. So a bootstrap server
-/// that deletes the accounts and writes the same ones again has to write the rights again too.
+/// also that of an object that can have no other, such as Firmware Update. What others can get to as
+/// well gets another owner (LwM2M Transport 1.1, section 5.2.5, points 2 and 3). An account that is
+/// written again starts without these. So a bootstrap server that deletes the accounts and writes the
+/// same ones again has to write the rights again too. **It can also get more than it had**: where it had
+/// fewer rights than the default gives, it has the default then. But where it had none at all, it still
+/// has none.
 ///
 /// The specification asks for no more, so what is safer is done for the rest:
 ///
-/// - What the bootstrap server has written in the same bootstrap stays, whatever accounts it deletes.
-/// - Rights that nobody owns (65535) stay, also when nobody has any by them. They keep the device
-///   closed.
+/// - What the bootstrap server has written in the same bootstrap stays when it deletes an account that
+///   the device had. If it has written only the rights to an instance and not who owns it, the owner
+///   goes. When it deletes an account that it has itself written, all that it wrote for that goes too.
+/// - Rights that nobody owns (65535) stay at a Bootstrap-Delete, also when nobody has any by them. They
+///   keep the device closed.
 /// - When it writes another server in the place of one, without a Bootstrap-Delete, the rights of the
-///   one before go at the end, and with them each instance that nobody else had access to. That of an
-///   object that can have no other stays, as no server made it: nobody but a bootstrap server gets to
-///   it then, until there are rights to it again. So it is with rights that were written for a server
-///   that has no account at the end.
+///   one before go at the end, also those that nobody owns. With them goes each instance that nobody
+///   else had access to, of an object that is [configurable](crate::Definition::configurable) and can
+///   have several. Any other stays: nobody but a bootstrap server gets to it then, until there are
+///   rights to it again. So it is with what was written for a server that had an account before the
+///   bootstrap and has none at the end. **Rights that are written for a server that never had one stay.**
 ///
 /// **When there are no rights left, each server may do everything.** That can come about when the
 /// bootstrap server deletes the whole Access Control object, with a Delete of `/2` or `/`, or each
@@ -556,7 +562,9 @@ struct Pending {
 /// has to write some, or to delete `/2`.
 ///
 /// With `Config::keep_rights` nothing goes at the Bootstrap-Delete of an account, and all is done at the
-/// end. A server whose account is deleted and written again then keeps its rights, as they belong to its
+/// end, as for a server that another takes the place of. That is only for servers that had an account
+/// before the bootstrap: rights that were written for one whose account was written and deleted in it
+/// stay. A server whose account is deleted and written again then keeps its rights, as they belong to its
 /// Short Server ID. So give a new server an ID that no other had, or write the rights again: with the ID
 /// of one that goes in the same bootstrap it gets the rights of that one. All rights then only go when
 /// the bootstrap server deletes the whole Access Control object, and after that writes nothing to it,

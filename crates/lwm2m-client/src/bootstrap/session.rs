@@ -463,6 +463,10 @@ impl Session {
             self.changes.set_opens(None);
         }
         for (instance, values) in written {
+            #[cfg(feature = "access-control")]
+            if object == ACCESS_CONTROL {
+                self.changes.rights.write(instance, id);
+            }
             if id.is_some() {
                 let there = there.contains(&instance);
                 #[cfg(feature = "access-control")]
@@ -488,7 +492,7 @@ impl Session {
     fn delete(&mut self, path: Path, objects: &mut dyn Objects) -> Result<(), ResponseType> {
         const BAD_REQUEST: ResponseType = ResponseType::BadRequest;
         #[cfg(feature = "access-control")]
-        let accounts = rights::accounts(&self.changes, objects);
+        let accounts = rights::accounts_before(&self.changes, objects);
         let mut view = View {
             objects: &mut *objects,
             changes: &self.changes,
@@ -542,6 +546,10 @@ impl Session {
         for (object, instance) in targets.into_iter().chain(orphans) {
             let there =
                 find(objects, object).is_some_and(|object| object.instances().contains(&instance));
+            #[cfg(feature = "access-control")]
+            if object == ACCESS_CONTROL {
+                self.changes.rights.delete(instance, objects);
+            }
             self.changes.delete(object, instance, there);
         }
         #[cfg(feature = "access-control")]
@@ -557,10 +565,7 @@ impl Session {
                 Path::Root | Path::Object(SECURITY) | Path::Instance(SECURITY, _)
             )
         {
-            let left = rights::accounts(&self.changes, objects);
-            let gone = accounts.into_iter().filter(|server| !left.contains(server));
-            let gone = gone.collect();
-            rights::unbootstrap(gone, self.only_configurable, &mut self.changes, objects);
+            rights::unbootstrap(accounts, self.only_configurable, &mut self.changes, objects);
         }
         Ok(())
     }
@@ -571,11 +576,13 @@ impl Session {
         // Not a copy, for which a small device may have no room.
         let mut changes = mem::take(&mut self.changes);
         #[cfg(feature = "access-control")]
+        rights::catch_up(self.only_configurable, &mut changes, objects);
+        #[cfg(feature = "access-control")]
         let opens = changes.opens();
         #[cfg_attr(not(feature = "access-control"), expect(unused_mut))]
         let mut replaced = self.replace_account(&mut changes, objects);
         #[cfg(feature = "access-control")]
-        rights::clean_up(self.only_configurable, &mut changes, objects, &mut replaced);
+        rights::clean_up(&mut changes, objects, &mut replaced);
         let checked = self.check(&changes, objects).and_then(|checked| {
             if self.applies {
                 changes.apply_all(objects)?;

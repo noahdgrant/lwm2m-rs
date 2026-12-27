@@ -341,20 +341,23 @@ fn a_bootstrap_server_sets_the_clock_but_not_what_only_the_device_knows() {
 }
 
 #[test]
-fn a_time_that_the_device_cannot_set_is_refused_and_left_out_among_others() {
-    let mut setup = Setup::new();
-    setup.device.clock = Some(|| 5);
-    let mut setup = setup.accepted();
-    setup.write_server(1, 101);
-    let time = of(3, 13, Value::Time(7));
-    let both = [time.clone(), of(3, 14, "+01:00")];
-    assert_eq!(setup.write("/3/0", &both), ResponseType::Changed);
-    assert_eq!(setup.finish(), ResponseType::Changed);
-    assert_eq!(setup.holds(3, 14), Some("+01:00".into()));
-    setup.event();
-    let mut setup = setup.accepted();
-    assert_eq!(setup.write("/3/0/13", &[time]), ResponseType::Changed);
-    setup.refused_as(Inconsistency::Object(3));
+fn a_time_that_the_device_cannot_set_is_refused_and_the_bootstrap_goes_on() {
+    for config in [Config::default(), Config::default().protected()] {
+        let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+        let mut setup = Setup::with(config, account);
+        setup.device.clock = Some(|| 5);
+        let mut setup = setup.accepted();
+        setup.write_server(1, 101);
+        let time = of(3, 13, Value::Time(7));
+        let refused = setup.write("/3/0/13", slice::from_ref(&time));
+        assert_eq!(refused, ResponseType::BadRequest);
+        // Among others it is left out.
+        let both = [time, of(3, 14, "+01:00")];
+        assert_eq!(setup.write("/3/0", &both), ResponseType::Changed);
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        assert_eq!(setup.holds(3, 14), Some("+01:00".into()));
+        assert_eq!(setup.holds(3, 13), Some(Value::Time(5).into()));
+    }
 }
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -384,10 +387,13 @@ fn done(config: Config, change: fn(Bootstrap<Closure>) -> Bootstrap<Closure>) ->
 /// Does what is due until this time is over since the bootstrap.
 fn wait(setup: &mut Setup, time: Duration) {
     let end = START + time;
-    while let Some(at) = setup.bootstrap.poll_timeout().filter(|at| *at <= end) {
-        setup.at(at);
+    for _ in 0..100 {
+        match setup.bootstrap.poll_timeout().filter(|at| *at <= end) {
+            Some(at) => setup.at(at),
+            None => return setup.at(end),
+        }
     }
-    setup.at(end);
+    panic!("it is due again and again");
 }
 
 #[test]

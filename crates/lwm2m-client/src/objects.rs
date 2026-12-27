@@ -785,7 +785,7 @@ pub struct Device {
     /// The time is what the server says, and may be any. A bootstrap server can set it too, once the
     /// bootstrap is done, so some seconds late. **Nobody is told when that fails**: a bootstrap is done
     /// as a whole or not at all, and this may not be undone. Without this, or without a clock, a
-    /// bootstrap that writes the time by itself is refused (4.06), and among others it is left out.
+    /// write of the time by itself gets 4.00, and in one of the whole object the time is left out.
     /// To [apply](crate::bootstrap::Changes::apply) the changes to a copy calls this too. With
     /// [`bootstrap::Config::only_configurable`](crate::bootstrap::Config::only_configurable) a bootstrap
     /// server cannot set it: a write of the time gets 4.00, and in a write of the whole object the time
@@ -809,9 +809,9 @@ pub struct Device {
     pub memory_total: Option<u32>,
 }
 
-const DEVICE: Definition<'static> = Definition::new(
-    3,
-    &[
+/// The resources of the Device object, with this one for the time.
+const fn device(time: Resource) -> [Resource; 22] {
+    [
         Resource::read(0, ValueType::String),
         Resource::read(1, ValueType::String),
         Resource::read(2, ValueType::String),
@@ -827,7 +827,7 @@ const DEVICE: Definition<'static> = Definition::new(
             .multiple()
             .mandatory(),
         Resource::execute(12),
-        Resource::read_write(13, ValueType::Time).fixed(),
+        time.fixed(),
         Resource::read_write(14, ValueType::String),
         Resource::read_write(15, ValueType::String),
         Resource::read(16, ValueType::String).mandatory(),
@@ -836,10 +836,23 @@ const DEVICE: Definition<'static> = Definition::new(
         Resource::read(19, ValueType::String),
         Resource::read(20, ValueType::Integer),
         Resource::read(21, ValueType::Integer),
-    ],
-)
-.with_version(Version(1, 1))
-.configurable();
+    ]
+}
+
+const DEVICE: Definition<'static> = {
+    const RESOURCES: &[Resource] = &device(Resource::read_write(13, ValueType::Time));
+    Definition::new(3, RESOURCES)
+        .with_version(Version(1, 1))
+        .configurable()
+};
+
+/// That of a device that cannot set its clock: what time it is, only it can say.
+const DEVICE_WITH_FIXED_TIME: Definition<'static> = {
+    const RESOURCES: &[Resource] = &device(Resource::read(13, ValueType::Time));
+    Definition::new(3, RESOURCES)
+        .with_version(Version(1, 1))
+        .configurable()
+};
 
 impl Default for Device {
     /// A device that is reached over UDP, and says nothing else.
@@ -964,7 +977,10 @@ impl Written {
 
 impl Object for Device {
     fn definition(&self) -> Definition<'_> {
-        DEVICE
+        match self.has_settable_clock() {
+            true => DEVICE,
+            false => DEVICE_WITH_FIXED_TIME,
+        }
     }
 
     fn has(&self, _instance: u16, resource: u16) -> bool {
@@ -1037,11 +1053,7 @@ impl Object for Device {
     }
 
     fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {
-        // Among others the time is one more optional resource that the device does not have.
-        let is_of_time =
-            |change: &Change| matches!(change, Change::Update(values) if values.contains_key(&13));
-        (self.has_settable_clock() || !changes.values().any(is_of_time))
-            && configure::configure(&mut Self::default(), changes).is_some()
+        configure::configure(&mut Self::default(), changes).is_some()
     }
 
     fn configure(&mut self, changes: BTreeMap<u16, Change>) {

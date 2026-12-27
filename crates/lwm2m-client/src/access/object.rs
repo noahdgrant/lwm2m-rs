@@ -240,7 +240,7 @@ impl AccessControlInstance {
     }
 
     /// The rights of a server to the instance (LwM2M Core 1.1, section 8.2.1).
-    fn rights_of(&self, server: u16) -> AccessRights {
+    pub(crate) fn rights_of(&self, server: u16) -> AccessRights {
         let own = self.rights.get(&server);
         let default = || match self.owner == server {
             true => ALL,

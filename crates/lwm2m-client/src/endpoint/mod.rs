@@ -894,10 +894,14 @@ impl<R: Random + Clone> Endpoint<R> {
     /// no instances after this, also not one that came with something an object made meanwhile. Store
     /// that it has none, if one was stored.
     ///
-    /// The application should not change the instances of the objects meanwhile either. If they do
-    /// not take the changes any more, that is the error, and they have none of them: store the
-    /// objects as they are, as the storage has something else. The bootstrap has failed then
-    /// ([`Failure::NotTaken`](bootstrap::Failure::NotTaken)). It is
+    /// It is an error when the objects do not take the changes. That is so when the application has
+    /// changed their instances meanwhile, which it should not, and **when one of its own objects refuses
+    /// what the bootstrap server has written**, which it can say only now ([`Object`](crate::Object#bootstrap)).
+    /// Then the bootstrap has failed ([`Failure::NotTaken`](bootstrap::Failure::NotTaken)), and the
+    /// bootstrap server is told that it is refused. It cannot correct that with another
+    /// Bootstrap-Finish, as this bootstrap is over. The objects have none of the changes, but for what
+    /// those of the application have done before one refused. **The storage has all of them, and the
+    /// device would use these accounts after a restart. So store the objects as they are.** It is
     /// [`StoredError::NotWaiting`] when no bootstrap waits for this, also when this was called before.
     pub fn stored(
         &mut self,

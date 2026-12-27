@@ -505,10 +505,15 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
     /// ([`Failure::NotStored`](bootstrap::Failure::NotStored)).
     ///
     /// It should take no more than 2 seconds, as the servers get no answers meanwhile. The other
-    /// methods can be called. But when the application then changes the instances of the objects, so
-    /// that they do not take the changes any more, they get none of them, and the bootstrap has
-    /// failed ([`Failure::NotTaken`](bootstrap::Failure::NotTaken)). The storage has something else
-    /// then: store the objects as they are.
+    /// methods can be called.
+    ///
+    /// The objects may still not take the changes after that: when the application has changed their
+    /// instances meanwhile, or when an object of its own refuses what the bootstrap server has written
+    /// ([`Object`](lwm2m_client::Object#bootstrap)). Then the bootstrap has failed
+    /// ([`Failure::NotTaken`](bootstrap::Failure::NotTaken)), and the bootstrap server is told that it is
+    /// refused. The objects have none of the changes, but for what those of the application have done
+    /// before one refused. **The storage has all of them, and the device would use these accounts after a
+    /// restart. So store the objects as they are.**
     ///
     /// After the time that `store` got, the endpoint deletes the account of the bootstrap server by
     /// itself. `store` is then called with that change and `None`. The objects have it already, and
