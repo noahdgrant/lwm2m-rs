@@ -23,6 +23,8 @@ pub use crate::access::{AccessControl, AccessControlInstance, AccessRights};
 pub use lwm2m_core::bootstrap::Credentials;
 #[cfg(feature = "certificates")]
 pub use lwm2m_core::bootstrap::{CertificateUsage, HandshakeOptions, Matching};
+#[cfg(feature = "certificates")]
+use lwm2m_core::dtls::name_to_ask_for;
 use lwm2m_core::{
     arguments::Arguments,
     data::{Value, ValueType},
@@ -49,9 +51,9 @@ const SHORT_SERVER_IDS: RangeInclusive<u16> = 1..=65534;
 /// The longest a server's URI may be, in bytes (LwM2M Core 1.1, table E.1-2).
 const MAX_URI: usize = 255;
 
-/// The longest that a DNS name can be, in text (RFC 1035, section 2.3.4).
+/// The longest that a DNS name can be, in text and with a dot at its end (RFC 1035, section 2.3.4).
 #[cfg(feature = "certificates")]
-const MAX_SERVER_NAME: usize = 253;
+const MAX_SERVER_NAME: usize = 254;
 
 /// The most cipher suites that an account can have. There are some 20 for DTLS 1.2 and devices.
 #[cfg(feature = "certificates")]
@@ -67,6 +69,10 @@ const MAX_CIPHER_SUITES: usize = 32;
 /// say more of how a server is checked. Without that these are skipped when a bootstrap server
 /// writes them, as are those about SMS. A server that is to be reached over OSCORE is refused, as it
 /// would be reached without in its place.
+///
+/// A bootstrap server that writes an account with credentials and an SNI (14) that is neither a DNS
+/// name nor an IP address has its Bootstrap-Finish refused with 4.06, and the device keeps the accounts
+/// that it has. Nobody could be asked for that name, so the account would be of no use.
 ///
 /// The `Debug` output does not have the secret keys.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -172,15 +178,19 @@ impl SecurityAccount {
             None | Some(Value::ObjectLink(u16::MAX, u16::MAX)) => {}
             Some(_) => return None,
         }
+        let credentials =
+            Credentials::from_resources(mode, public_key, server_public_key, secret_key)?;
+        // The drivers refuse such an account, and the bootstrap server can still correct it now.
+        #[cfg(feature = "certificates")]
+        if credentials != Credentials::None
+            && let Some(name) = &handshake.server_name
+        {
+            name_to_ask_for(name).ok()?;
+        }
         Some(Self {
             uri,
             is_bootstrap,
-            credentials: Credentials::from_resources(
-                mode,
-                public_key,
-                server_public_key,
-                secret_key,
-            )?,
+            credentials,
             short_server_id,
             hold_off,
             account_timeout,

@@ -1,6 +1,7 @@
 //! The name that a client asks its server for (RFC 6066, section 3).
 
 use lwm2m_client::objects::{Credentials, SecurityAccount};
+use lwm2m_core::dtls::name_to_ask_for;
 
 use super::{
     certificates::{own, servers, with_certificates},
@@ -115,6 +116,91 @@ fn an_address_is_not_asked_for_and_what_is_no_name_is_refused() {
             assert_eq!(error.resource, Some(14), "{name}");
         }
     }
+}
+
+/// What somebody may write as a name. [`name_to_ask_for`] has its own tests of what each is.
+fn odd_names() -> Vec<String> {
+    let label = "a".repeat(63);
+    let longest = format!("{label}.{label}.{label}.{}", &label[2..]);
+    let odd = [
+        "example.com",
+        "192.0.2.1",
+        "[192.0.2.1]",
+        "192.0.2.256",
+        "192.0.2.01",
+        "192.0.2",
+        "192.0.2.1.5",
+        "1",
+        "example.1",
+        "0x7f.1",
+        "0x7f000001",
+        "0300.0250.1",
+        "2001:db8::1",
+        "[2001:db8::1]",
+        "[2001:db8::1",
+        "::ffff:192.0.2.1",
+        "fe80::1%eth0",
+        "[fe80::1%25eth0]",
+        "",
+        ".",
+        "a..b",
+        ".a",
+        "b\u{fc}cher.example",
+        "\u{ff11}.example",
+        "a\0",
+        "\0",
+        "two words",
+        "urn:dev:os:1",
+        &label,
+        &format!("{label}a"),
+        &longest,
+        &format!("{longest}a"),
+    ];
+    // Each also with a dot at its end, and with two.
+    let odd = odd
+        .into_iter()
+        .flat_map(|name| ["", ".", ".."].map(|dots| format!("{name}{dots}")));
+    odd.collect()
+}
+
+#[test]
+fn whatever_an_account_has_as_a_name_a_handshake_begins_or_the_account_is_refused() {
+    let now = Instant::now();
+    for mut account in accounts("coaps://192.0.2.9") {
+        for name in odd_names() {
+            account.handshake.server_name = Some(name.clone());
+            let asked = AccountConnector::new(&account).map(|connector| {
+                let setup = connector.into_dtls().unwrap().setup();
+                let (_, output) = Session::client(&setup, now).unwrap();
+                name_in(&output.send)
+            });
+            let expected = name_to_ask_for(&name);
+            let expected = expected.map(|name| name.map(str::to_owned)).map_err(|_| 14);
+            let asked = asked.map_err(|error| error.resource.unwrap());
+            assert_eq!(asked, expected, "{name:?}");
+        }
+    }
+}
+
+/// The two have to be the same, or an account is taken with which no session can be made.
+#[test]
+fn the_library_takes_the_names_that_are_asked_for_and_no_others() {
+    let takes = |name: &str| {
+        let resolver = Arc::new(Only(key(&KEY)));
+        let config = configure().with_psk_client(b"device".to_vec(), resolver);
+        config.with_psk_server_name(name).build().is_ok()
+    };
+    for name in odd_names() {
+        let expected = name_to_ask_for(&name) == Ok(Some(&name));
+        assert_eq!(takes(&name), expected, "{name:?}");
+    }
+}
+
+#[test]
+fn a_name_that_only_the_library_refuses_is_an_error_and_no_panic() {
+    let proof = Proof::PreSharedKey(b"device".to_vec(), key(&KEY));
+    let setup = Setup::client(proof, None, Some("192.0.2.1".into()));
+    assert!(Session::client(&setup, Instant::now()).is_err());
 }
 
 /// LwM2M 1.0.2, section 7.1.6.

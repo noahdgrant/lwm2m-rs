@@ -97,7 +97,8 @@ pub(crate) trait Machine {
 /// A session with the server, or what makes one.
 #[cfg(feature = "dtls")]
 struct Secure {
-    config: dimpl::Arc<dimpl::Config>,
+    /// Or why there can be no session.
+    config: Result<dimpl::Arc<dimpl::Config>, DtlsFailure>,
     session: Option<Box<Session>>,
     /// Whether the last session has ended, or could not be made, and nobody has asked yet.
     has_failed: bool,
@@ -292,7 +293,17 @@ impl Link<'_> {
             && secure.session.is_none()
             && to.is_some()
         {
-            let config = secure.config.clone();
+            let config = match &secure.config {
+                Ok(config) => config.clone(),
+                Err(failure) => {
+                    secure.has_failed = true;
+                    machine.arrived(Arrived::Failed {
+                        was_connected: false,
+                        failure: *failure,
+                    });
+                    return;
+                }
+            };
             let session = Session::new(config, |seed| machine.random(seed), now());
             secure.session = Some(session);
             if core::mem::take(&mut secure.needs_port) {

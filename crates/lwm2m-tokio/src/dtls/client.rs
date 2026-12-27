@@ -127,12 +127,16 @@ impl DtlsConnector {
     /// section 3), so that a host with several servers knows which one is meant. With certificates it is
     /// also the name that the server's has to have, as with [`ServerCertificate::with_server_name`].
     ///
-    /// It is a DNS name, and anything else is [`DtlsError::ServerName`]. Only an IP address is taken too:
-    /// the server is then not asked for any name, as the extension does not allow an address.
+    /// It is a DNS name, and anything else is [`DtlsError::ServerName`], also an address with a dot at its
+    /// end. Only an IP address is taken too: the server is then not asked for any name, as the extension
+    /// does not allow an address.
     ///
     /// **Anyone on the way can read the name**, and so learns which server the client connects to. With a
-    /// pre-shared key or raw public keys no name is sent without this, not even the host in `server`: the
-    /// specification asks for the name with certificates only (LwM2M Transport 1.1, section 5.2.8.3).
+    /// pre-shared key or raw public keys no name is sent without this, not even the host in `server`. RFC
+    /// 7252, section 9.1.3, says that devices should support this, so that a host with several servers
+    /// knows which keys to use, and this is how. But LwM2M asks for the name with certificates only (LwM2M
+    /// Transport 1.1, section 5.2.8.3), so with the others it is not given away unless somebody says that
+    /// it is needed.
     pub fn with_server_name(mut self, name: &str) -> Result<Self, DtlsError> {
         if let Proof::Certificate(own, server) = self.proof {
             let server = server.with_server_name(name)?;

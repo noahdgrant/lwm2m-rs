@@ -65,8 +65,12 @@ impl PreSharedKey {
     /// taken too: the server is then not asked for any name, as the extension does not allow an address.
     ///
     /// **Anyone on the way can read the name**, and so learns which server the device connects to.
-    /// Without this none is sent. It makes the first two datagrams of a handshake longer, by 9 bytes and
-    /// its length, which is at most 253: they still fit in the default [`Buffers`](crate::Buffers).
+    /// Without this none is sent, though RFC 7252, section 9.1.3, says that devices should support it, so
+    /// that a host with several servers knows which keys to use: LwM2M does not ask for the name with a
+    /// pre-shared key (LwM2M Transport 1.1, section 5.2.8.1), so whoever needs it says so here.
+    ///
+    /// It makes the first two datagrams of a handshake longer, by 9 bytes and its length, which is at
+    /// most 253: they still fit in the default [`Buffers`](crate::Buffers).
     pub fn with_server_name(self, name: &str) -> Result<Self, InvalidPreSharedKey> {
         let name = name_to_ask_for(name).map_err(|_| InvalidPreSharedKey::ServerName)?;
         Ok(Self {
@@ -132,6 +136,9 @@ pub enum DtlsFailure {
     /// The server did something that is not allowed, or that the client does not support, such as to
     /// choose another cipher suite.
     Refused,
+    /// The key, or the name of the server that goes with it, cannot be used, so nothing was sent.
+    /// [`PreSharedKey`] refuses what is known to be of no use, so this is not expected.
+    Unusable,
 }
 
 impl DtlsFailure {
@@ -140,7 +147,7 @@ impl DtlsFailure {
         match self {
             Self::Alert(alert) => Some(alert),
             Self::Closed => Some(0),
-            Self::TimedOut | Self::Refused => None,
+            Self::TimedOut | Self::Refused | Self::Unusable => None,
         }
     }
 }
@@ -155,6 +162,7 @@ impl fmt::Display for DtlsFailure {
             ),
             Self::Closed => f.write_str("the server closed the DTLS session"),
             Self::Refused => f.write_str("the server does not do DTLS as the client needs it"),
+            Self::Unusable => f.write_str("the key or the name of the server cannot be used"),
         }
     }
 }
@@ -177,8 +185,12 @@ impl From<Error> for DtlsFailure {
 #[cfg(test)]
 mod tests {
     use alloc::{format, vec};
+    use core::time::Duration;
+
+    use lwm2m_client::objects::{Credentials, SecurityAccount};
 
     use super::*;
+    use crate::coaps_server;
 
     #[test]
     fn a_key_and_its_identity_have_limits() {
@@ -205,5 +217,100 @@ mod tests {
             format!("{key:?}"),
             r#"PreSharedKey { identity: "dev", server_name: "example.com", .. }"#
         );
+    }
+
+    /// The name in the first datagram that is sent with this key.
+    fn asked(key: PreSharedKey) -> Result<Option<String>, DtlsFailure> {
+        let config = configure(key)?;
+        let mut session = Session::new(config, |seed| seed.fill(7), Duration::ZERO);
+        let mut sent = Vec::new();
+        let said = |said: Said<'_>| {
+            if let Said::Send(datagram) = said {
+                sent.push(datagram.to_vec());
+            }
+        };
+        session.handle_timeout(&mut [0; 1280], Duration::ZERO, said)?;
+        assert_eq!(sent.len(), 1);
+        // The record, the message, the version and the random come before what has a length.
+        let mut rest = &sent[0][13 + 12 + 2 + 32..];
+        let mut take = |length_size: usize| {
+            let (length, after) = rest.split_at(length_size);
+            let length = length
+                .iter()
+                .fold(0, |all, byte| all << 8 | usize::from(*byte));
+            let (data, after) = after.split_at(length);
+            rest = after;
+            data
+        };
+        // The session, the cookie, the cipher suites and the compression.
+        for length_size in [1, 1, 2, 1] {
+            take(length_size);
+        }
+        let mut extensions = take(2);
+        while let [a, b, c, d, after @ ..] = extensions {
+            let (data, after) = after.split_at(u16::from_be_bytes([*c, *d]).into());
+            if [*a, *b] == [0, 0] {
+                // The length of the list, the type of the name, and its length.
+                return Ok(Some(String::from_utf8(data[5..].to_vec()).unwrap()));
+            }
+            extensions = after;
+        }
+        Ok(None)
+    }
+
+    #[test]
+    fn whatever_an_account_has_as_a_name_a_handshake_begins_or_the_account_is_refused() {
+        let label = "a".repeat(63);
+        let longest = format!("{label}.{label}.{label}.{}", &label[2..]);
+        let names = [
+            "example.com",
+            "example.com.",
+            "192.0.2.1",
+            "192.0.2.1.",
+            "[192.0.2.1]",
+            "192.0.2.256",
+            "192.0.2",
+            "1",
+            "0x7f.1",
+            "0x7f000001",
+            "2001:db8::1",
+            "2001:db8::1.",
+            "[2001:db8::1]",
+            "[2001:db8::1].",
+            "::ffff:192.0.2.1",
+            "fe80::1%eth0",
+            "",
+            ".",
+            "..",
+            "a..b",
+            "a..",
+            ".a",
+            "b\u{fc}cher.example",
+            "a\0",
+            &label,
+            &format!("{label}a"),
+            &longest,
+            &format!("{longest}."),
+            &format!("{longest}a"),
+        ];
+        for name in names {
+            let credentials = Credentials::PreSharedKey {
+                identity: b"dev".to_vec(),
+                key: vec![2; 16],
+            };
+            let mut account = SecurityAccount::server(1, "coaps://192.0.2.9", credentials);
+            account.handshake.server_name = Some(name.into());
+            let asked = coaps_server(&account).map(|(_, _, key)| asked(key));
+            let expected = name_to_ask_for(name).ok();
+            let expected = expected.map(|name| Ok(name.map(String::from)));
+            assert_eq!(asked, expected, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_only_the_library_refuses_is_a_failure_and_no_panic() {
+        let mut key = PreSharedKey::new("dev", "SECRET").unwrap();
+        key.server_name = Some("192.0.2.1".into());
+        assert_eq!(asked(key), Err(DtlsFailure::Unusable));
     }
 }

@@ -49,7 +49,13 @@ const CIPHER_SUITES: u16 = 16;
 /// asked for then, and anything else that is not a DNS name is an error. Without SNI the host in the URI
 /// is asked for with certificates only, if it is a DNS name (LwM2M Transport 1.1, section 5.2.8.3).
 /// **Anyone on the way can read the name**, and so learns which server the device connects to: leave
-/// SNI out where a server with a pre-shared key or raw public keys does not need it.
+/// SNI out where a server with a pre-shared key or raw public keys does not need it. RFC 7252, section
+/// 9.1.3, says that devices should support it, so that a host with several servers knows which keys to
+/// use. But LwM2M asks for it with certificates only, so the host in the URI is not given away with the
+/// others: a server that needs it has its name in the account.
+///
+/// **An account with a pre-shared key whose SNI is neither a DNS name nor an IP address worked in version
+/// 0.1.0**, which did not look at it. It is an error now, also when it is stored on a device from before.
 #[derive(Debug)]
 pub struct AccountConnector(Kind);
 

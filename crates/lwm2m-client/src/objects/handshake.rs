@@ -16,6 +16,7 @@ pub fn read(values: &mut Values) -> Option<HandshakeOptions> {
         if name.len() > MAX_SERVER_NAME {
             return None;
         }
+        // Whether it can be asked for only matters with credentials.
         options.server_name = Some(name).filter(|name| !name.is_empty());
     }
     if let Some(Contents::Single(Value::Unsigned(number))) = values.remove(&15) {
@@ -104,14 +105,14 @@ mod tests {
             (13, unsigned(4)),
             (15, unsigned(4)),
             (15, unsigned(256 + 3)),
-            (14, String::from_iter(['a'; 254]).into()),
+            (14, String::from_iter(['a'; 255]).into()),
             // This is no number of a cipher suite.
             (16, suites([0xC0A8, 0x1_C0A8])),
             (16, suites((0..33).collect::<Vec<_>>())),
         ] {
             assert_eq!(read_one(resource, contents), None);
         }
-        assert!(read_one(14, String::from_iter(['a'; 253]).into()).is_some());
+        assert!(read_one(14, String::from_iter(['a'; 254]).into()).is_some());
         assert!(read_one(16, suites(0..32)).is_some());
         // As if there were none.
         let empty = read_one(14, String::new().into()).unwrap();

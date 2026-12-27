@@ -22,8 +22,9 @@ const MAX_QUEUED: usize = 5;
 /// is limited by a few times this, whatever is forged.
 const MAX_QUEUED_BYTES: usize = 4 * 1024;
 
-/// What a session with the server that has this key is made with.
-pub(crate) fn configure(key: PreSharedKey) -> Arc<Config> {
+/// What a session with the server that has this key is made with. The key and the name were checked
+/// before. If that let something through that the library does not take, only the session fails.
+pub(crate) fn configure(key: PreSharedKey) -> Result<Arc<Config>, DtlsFailure> {
     let PreSharedKey {
         identity,
         key,
@@ -45,8 +46,8 @@ pub(crate) fn configure(key: PreSharedKey) -> Arc<Config> {
     if let Some(name) = server_name {
         config = config.with_psk_server_name(name);
     }
-    // The name was checked by the same rules.
-    Arc::new((config.build()).expect("the rest does not depend on the parameters"))
+    let config = config.build();
+    config.map(Arc::new).map_err(|_| DtlsFailure::Unusable)
 }
 
 struct Key(Vec<u8>);

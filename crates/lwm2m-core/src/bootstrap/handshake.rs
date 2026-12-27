@@ -14,7 +14,9 @@ pub struct HandshakeOptions {
     /// can read it.
     ///
     /// Without it that is the host of the server's URI. The drivers of this project then ask for that
-    /// with certificates only (LwM2M Transport 1.1, section 5.2.8.3).
+    /// with certificates only (LwM2M Transport 1.1, section 5.2.8.3). RFC 7252, section 9.1.3, says that
+    /// devices should support this with the others too, so that a host with several servers knows which
+    /// keys to use: a server that needs it has its name here.
     pub server_name: Option<String>,
     /// What the Server Public Key is for (Certificate Usage, 15).
     pub usage: CertificateUsage,

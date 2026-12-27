@@ -552,8 +552,10 @@ pub fn coap_server(account: &SecurityAccount) -> Option<(&str, u16)> {
 ///
 /// The key has the name in SNI (`/0/x/14`), if there is one, and the server is then asked for that
 /// (LwM2M Core 1.1, appendix E.1): see [`PreSharedKey::with_server_name`], also for who can read it. The
-/// host in the URI is not asked for in its place, as the specification asks for that only with
-/// certificates (LwM2M Transport 1.1, section 5.2.8.3).
+/// host in the URI is not asked for in its place. RFC 7252, section 9.1.3, says that devices should
+/// support SNI, so that a host with several servers knows which keys to use. But LwM2M asks for it only
+/// with certificates (LwM2M Transport 1.1, section 5.2.8.3), and it tells whoever listens which server is
+/// meant. A server that needs it has its name in the account.
 ///
 /// `None` when the server cannot be reached over DTLS with this crate: the URI is malformed or not
 /// of `coaps`, the credentials are not a pre-shared key, it is not one that [`PreSharedKey`] takes, SNI

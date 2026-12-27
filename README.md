@@ -234,7 +234,7 @@ Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https:/
 | DTLS 1.2 with pre-shared keys | Yes | Yes |
 | DTLS 1.2 with raw public keys | Yes, on Tokio | Yes, also on one port with the others |
 | DTLS 1.2 with certificates, known to the other side or signed by an authority | Yes, on Tokio | Yes, also on one port with the others |
-| The name of the server that is meant, for a host with several (SNI). Anyone on the way can read it | Yes, that in the account. Without one the host in the URI, with certificates only | It has the same keys and certificate for each name |
+| The name of the server that is meant, for a host with several (SNI). Anyone on the way can read it | Yes, that in the account, which is refused when it is neither a DNS name nor an IP address. Without one the host in the URI, with certificates only | It has the same keys and certificate for each name |
 | Without DTLS, only names that may come from the client's address | | Yes. The application says which, or that it takes any name from anywhere: there is no default |
 | A bootstrap when a DTLS alert says that the credentials are wrong | Yes | |
 | On a microcontroller with Embassy | Yes, with bootstrap and several servers, over UDP and DTLS | No |

@@ -1955,6 +1955,57 @@ fn more_servers_than_the_device_can_have_are_refused() {
     assert_eq!(setup.finish(), ResponseType::Changed);
 }
 
+/// The name to ask a server for has to be known before the device has only that server.
+#[cfg(feature = "certificates")]
+#[test]
+fn an_account_with_a_name_that_no_server_can_be_asked_for_is_refused() {
+    let mut setup = Setup::new().accepted();
+    setup.write_server(1, 101);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    let before = (setup.security.clone(), setup.server.clone());
+    let sni = |name: &str| Node::new(Path::Resource(0, 1, 14), name.into());
+
+    let longest_label = "a".repeat(63);
+    let too_long = format!("{longest_label}a");
+    for name in ["urn:dev:os:1", "192.0.2.1.", "two words", "a..b", &too_long] {
+        setup.bootstrap.poll_event();
+        let mut again = setup.accepted();
+        assert_eq!(again.delete("/"), ResponseType::Deleted);
+        again.write_server(1, 102);
+        let answer = again.write("/0/1/14", &[sni(name)]);
+        assert_eq!(answer, ResponseType::Changed);
+        again.refused_as(Inconsistency::Object(0));
+        let now = (again.security.clone(), again.server.clone());
+        assert_eq!(now, before, "{name}");
+        // The bootstrap server gives up, and the device still has the server from before.
+        again.at(again.now + Duration::from_secs(300));
+        assert!(matches!(again.event(), Event::Failed { .. }));
+        let now = (again.security.clone(), again.server.clone());
+        assert_eq!(now, before, "{name}");
+        setup = again;
+    }
+
+    // It can also correct that. Without credentials nobody is asked for a name.
+    for (name, mode) in [
+        ("lwm2m.example.com", 0),
+        ("192.0.2.1", 0),
+        ("", 0),
+        ("urn:dev:os:1", 3),
+    ] {
+        let mut setup = Setup::new().accepted();
+        setup.write_server(1, 101);
+        let answer = setup.write("/0/1/14", &[sni("two words")]);
+        assert_eq!(answer, ResponseType::Changed);
+        setup.refused_as(Inconsistency::Object(0));
+        let mode = Node::new(Path::Resource(0, 1, 2), mode.into());
+        assert_eq!(setup.write("/0/1/2", &[mode]), ResponseType::Changed);
+        assert_eq!(setup.write("/0/1/14", &[sni(name)]), ResponseType::Changed);
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        let given = setup.security.accounts[&1].handshake.server_name.clone();
+        assert_eq!(given.unwrap_or_default(), name);
+    }
+}
+
 #[test]
 fn a_configuration_that_is_not_consistent_can_be_corrected() {
     let mut setup = Setup::started();

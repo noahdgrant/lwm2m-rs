@@ -45,7 +45,8 @@ impl Record<'_> {
 /// 3), of what its account or its URI says.
 ///
 /// That is a DNS name, without a dot at its end. `None` is for an IP address, also one in brackets:
-/// the server is not asked for by that, as the extension does not allow it. Anything else is an error.
+/// the server is not asked for by that, as the extension does not allow it. Anything else is an error,
+/// also an IP address with a dot at its end: that is no address, and without the dot no name.
 pub fn name_to_ask_for(server: &str) -> Result<Option<&str>, NoServerName> {
     let address = server
         .strip_prefix('[')
@@ -59,7 +60,9 @@ pub fn name_to_ask_for(server: &str) -> Result<Option<&str>, NoServerName> {
     // Letters, digits and hyphens, and also underscores, which some networks have.
     let is_known = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
     let is_label = |label: &str| (1..=63).contains(&label.len()) && label.bytes().all(is_known);
-    match name.len() <= 253 && name.split('.').all(is_label) {
+    // Without its dot it can be an address after all.
+    let is_address = name.parse::<IpAddr>().is_ok();
+    match name.len() <= 253 && name.split('.').all(is_label) && !is_address {
         true => Ok(Some(name)),
         false => Err(NoServerName),
     }
@@ -153,7 +156,17 @@ mod tests {
             ("localhost", "localhost"),
             ("my_server", "my_server"),
             ("xn--bcher-kva.example", "xn--bcher-kva.example"),
+            (&label, &label),
             (&longest, &longest),
+            (&format!("{longest}."), &longest),
+            // None of these is an address in the usual form, which is the only one that counts.
+            ("1", "1"),
+            ("192.0.2", "192.0.2"),
+            ("192.0.2.1.5", "192.0.2.1.5"),
+            ("192.0.2.256", "192.0.2.256"),
+            ("192.0.2.01", "192.0.2.01"),
+            ("0x7f.1", "0x7f.1"),
+            ("0x7f000001.", "0x7f000001"),
         ] {
             assert_eq!(name_to_ask_for(server), Ok(Some(name)));
         }
@@ -169,8 +182,17 @@ mod tests {
         for malformed in [
             "",
             ".",
+            "..",
+            ".a",
             "a..b",
             "example.com..",
+            // An address has no dot at its end.
+            "192.0.2.1.",
+            "192.0.2.1..",
+            "[192.0.2.1].",
+            "2001:db8::1.",
+            "[2001:db8::1].",
+            "[2001:db8::1",
             "*.example.com",
             "exa mple.com",
             "b\u{fc}cher.example",
@@ -179,6 +201,7 @@ mod tests {
             "a\0",
             &format!("{label}a"),
             &format!("{longest}a"),
+            &format!("{longest}a."),
         ] {
             assert_eq!(name_to_ask_for(malformed), Err(NoServerName), "{malformed}");
         }

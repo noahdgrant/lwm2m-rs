@@ -55,7 +55,9 @@ pub fn configure() -> ConfigBuilder {
 /// What sessions are made with.
 #[derive(Clone)]
 pub struct Setup {
-    config: Arc<Config>,
+    /// An error is that of each session. What an account has is checked before, and if that lets
+    /// something through that the library does not take, only the connection fails.
+    config: Result<Arc<Config>, Error>,
     /// What to show, and who decides on what the peer shows. Without it there are only pre-shared
     /// keys.
     own: Option<(Own, Arc<dyn PeerVerifier>)>,
@@ -141,10 +143,9 @@ impl Setup {
         let config = config
             // It is so by default. A server must not take a client that shows no key.
             .require_client_certificate(true)
-            .build()
-            .expect("the configuration does not depend on the parameters");
+            .build();
         Self {
-            config: Arc::new(config),
+            config: config.map(Arc::new),
             own,
             server_name: None,
         }
@@ -202,7 +203,7 @@ impl Setup {
     }
 
     fn make(&self, now: Instant) -> Result<Dtls, Error> {
-        let config = self.config.clone();
+        let config = self.config.clone()?;
         let Some((own, verifier)) = &self.own else {
             return Ok(Dtls::new_12_psk(config, now));
         };
