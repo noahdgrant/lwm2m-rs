@@ -8,6 +8,7 @@ use std::{
 };
 
 use dimpl::{NamedGroup, crypto::Dtls12CipherSuite};
+use lwm2m_core::dtls::FATAL;
 
 use super::{
     record::{ClientHello, HANDSHAKE, records},
@@ -142,6 +143,13 @@ impl Device {
         self.connected |= output.connected;
         self.closed |= output.closed;
         self.failed = self.failed.take().or(output.failed);
+        // It takes the server at its word, as most clients do.
+        let fatal = (output.plain_alerts.iter()).find(|alert| alert.level() == FATAL);
+        if let Some(alert) = fatal.filter(|_| !self.connected) {
+            let description = alert.description();
+            let error = dimpl::SecurityError::FatalAlert { description };
+            self.failed.get_or_insert(error.into());
+        }
     }
 
     fn receive(&mut self, datagram: &[u8], now: Instant) {
