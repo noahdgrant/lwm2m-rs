@@ -408,7 +408,7 @@ impl Dice {
     fn entry(&mut self) -> Entry {
         let about = self.about();
         let owner = match about.1 {
-            TO_CREATE => NOBODY,
+            TO_CREATE if self.percent(70) => NOBODY,
             _ if self.percent(10) => NOBODY,
             _ => self.server(),
         };
@@ -994,6 +994,7 @@ fn what_servers_do_during_a_bootstrap_is_not_undone_by_a_deleted_account() {
     access(setup).insert(0, Rights::new(LIGHT, 0, 102).grant(101, read));
     // The other one is deleted, and server 102 makes its own.
     access(setup).insert(1, Rights::new(LOCK, 0, 102));
+    setup.write_server(1, 101);
     assert_eq!(setup.finish(), ResponseType::Changed);
     let expected = [Rights::new(LIGHT, 0, 102), Rights::new(LOCK, 0, 102)];
     assert!(access(setup).values().eq(&expected));
@@ -1013,5 +1014,20 @@ fn rights_that_a_server_has_got_meanwhile_are_not_the_last_to_go() {
                 _ => assert_eq!(done(setup), [new]),
             }
         }
+    }
+}
+
+#[test]
+fn the_next_owner_is_who_may_write_and_delete() {
+    let (write, delete) = (AccessRights::WRITE, AccessRights::DELETE);
+    let rights = Rights::new(LIGHT, 0, 101)
+        .grant(102, delete)
+        .grant(103, write | delete);
+    for (mut setup, _, _) in both(&[(0, rights.clone())]) {
+        setup.write_server(3, 103);
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        let mut expected = rights.clone();
+        expected.owner = 103;
+        assert_eq!(done(setup), [expected]);
     }
 }
