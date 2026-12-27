@@ -1,18 +1,15 @@
 //! The little of a DTLS 1.2 datagram that has to be read before a session gets it, and the name that a
 //! client asks its server for. The sessions themselves are not here.
 
-use alloc::vec::Vec;
 use core::{fmt, net::IpAddr};
 
 /// The content type of handshake messages (RFC 5246, section 6.2.1).
 pub const HANDSHAKE: u8 = 22;
-const ALERT: u8 = 21;
 const WARNING: u8 = 1;
-const FATAL: u8 = 2;
+/// The level of an alert that says that there is no connection any more (RFC 5246, section 7.2).
+pub const FATAL: u8 = 2;
 /// The type of a ClientHello (RFC 5246, section 7.4).
 pub const CLIENT_HELLO: u8 = 1;
-/// How long a record is without its fragment.
-const HEADER: usize = 13;
 
 /// A record (RFC 6347, section 4.1).
 #[derive(Clone, Copy, Debug)]
@@ -28,11 +25,6 @@ pub struct Record<'a> {
 }
 
 impl Record<'_> {
-    /// Whether it is an alert that anyone could have sent.
-    pub fn is_plain_alert(&self) -> bool {
-        self.epoch == 0 && self.content_type == ALERT
-    }
-
     /// Whether it has a ClientHello, or a part of one, that is not encrypted.
     pub fn is_client_hello(&self) -> bool {
         self.epoch == 0
@@ -80,20 +72,6 @@ impl fmt::Display for NoServerName {
 
 impl core::error::Error for NoServerName {}
 
-/// The alerts of a datagram that anyone could have sent (RFC 5246, section 7.2).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PlainAlerts {
-    /// The description of the last one, whether it is a warning or fatal.
-    pub last: u8,
-    /// The description of the last fatal one.
-    pub fatal: Option<u8>,
-    /// The description of the first after which a client of LwM2M 1.1 has to consider the handshake
-    /// failed: one that the table in LwM2M Transport 1.1, section 5.2.9, has as "Fail" or "Retry".
-    pub end: Option<u8>,
-    /// The datagram without them.
-    pub rest: Vec<u8>,
-}
-
 /// Whether a client of LwM2M 1.1 has to consider the handshake failed after an alert of this level
 /// and description: those that the table in LwM2M Transport 1.1, section 5.2.9, has as "Fail" or
 /// "Retry".
@@ -102,43 +80,12 @@ pub struct PlainAlerts {
 /// specification: close_notify, user_canceled and no_renegotiation also as a warning (RFC 5246,
 /// sections 7.2.1 and 7.2.2), and the others when they are fatal. It has internal_error, which is
 /// 80, as 86.
-const fn fails_handshake(level: u8, description: u8) -> bool {
+pub const fn fails_handshake(level: u8, description: u8) -> bool {
     match description {
-        0 | 90 | 100 => true,
+        0 | 90 | 100 => matches!(level, WARNING | FATAL),
         10 | 20..=22 | 40 | 42..=51 | 70 | 71 | 80 | 86 | 111..=115 => level == FATAL,
         _ => false,
     }
-}
-
-/// Takes the alerts out of a datagram that anyone could have sent, if it has any. Whoever ends a
-/// handshake because of one lets anyone end it.
-pub fn take_plain_alerts(datagram: &[u8]) -> Option<PlainAlerts> {
-    let (mut last, mut fatal, mut end) = (None, None, None);
-    let mut rest = Vec::new();
-    let mut after = datagram;
-    for record in records(datagram) {
-        let whole = take(&mut after, HEADER + record.fragment.len())?;
-        match record.fragment {
-            [level @ (WARNING | FATAL), description, ..] if record.is_plain_alert() => {
-                last = Some(*description);
-                if *level == FATAL {
-                    fatal = last;
-                }
-                if fails_handshake(*level, *description) {
-                    end = end.or(last);
-                }
-            }
-            _ => rest.extend(whole),
-        }
-    }
-    rest.extend(after);
-    let last = last?;
-    Some(PlainAlerts {
-        last,
-        fatal,
-        end,
-        rest,
-    })
 }
 
 /// The records of a datagram, up to the first that is cut short.
@@ -182,19 +129,13 @@ mod tests {
             0, 10, 20, 21, 22, 40, 47, 50, 51, 70, 71, 80, 86, 90, 100, 111,
         ];
         for description in 0..=u8::MAX {
-            let ends = |level| {
-                let start = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2];
-                let alert = [&start[..], &[level, description]].concat();
-                let alerts = take_plain_alerts(&alert).unwrap();
-                assert_eq!(alerts.last, description);
-                assert_eq!(alerts.fatal.is_some(), level == FATAL);
-                assert!(alerts.end.is_none_or(|end| end == description));
-                alerts.end.is_some()
-            };
+            let ends = |level| fails_handshake(level, description);
             let is_listed = fail.contains(&description) || retry.contains(&description);
             assert_eq!(ends(FATAL), is_listed, "{description}");
             let is_warning = [0, 90, 100].contains(&description);
             assert_eq!(ends(WARNING), is_warning, "{description}");
+            // There is no such level.
+            assert!(!ends(0) && !ends(3), "{description}");
         }
     }
 

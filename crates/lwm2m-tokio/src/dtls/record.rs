@@ -1,11 +1,10 @@
 //! What a server reads of a datagram before there is a session, and what it answers.
 
-pub use lwm2m_core::dtls::{HANDSHAKE, Record, records, take_plain_alerts};
+pub use lwm2m_core::dtls::{HANDSHAKE, Record, records};
 
-use lwm2m_core::dtls::CLIENT_HELLO;
+use lwm2m_core::dtls::{CLIENT_HELLO, FATAL};
 
 const ALERT: u8 = 21;
-const FATAL: u8 = 2;
 /// The alert of a server that has no version in common with the client (RFC 5246, section 7.2.2).
 const PROTOCOL_VERSION: u8 = 70;
 /// The extension with the versions of a client that may have DTLS 1.3 (RFC 8446, section 4.2.1).

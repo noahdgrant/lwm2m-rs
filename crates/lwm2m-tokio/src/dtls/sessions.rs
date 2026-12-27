@@ -285,11 +285,6 @@ impl Sessions {
                 return;
             }
         }
-        // An alert that is not encrypted may be from anyone. A client that gives up on a handshake
-        // starts another, or it ends by itself.
-        if records(datagram).any(|record| record.is_plain_alert()) {
-            return;
-        }
         // Until a new handshake is done the session before it goes on. What is encrypted may be of
         // either, and each drops what is not its own.
         let handshaking = self.handshakes.contains_key(&from);
@@ -594,6 +589,8 @@ impl Sessions {
         {
             handshake.claim = Some(claim);
         }
+        // An alert that is not encrypted is not looked at, as it may be from anyone. A client that gives
+        // up on a handshake starts another, or it ends by itself.
         if output.failed.is_some() {
             self.drop_handshake(&from);
             // Which tells a client that is refused.

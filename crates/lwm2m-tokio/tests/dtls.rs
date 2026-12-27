@@ -571,6 +571,28 @@ async fn an_alert_ends_a_handshake_at_once() {
     }
 }
 
+#[tokio::test]
+async fn the_first_alert_in_a_datagram_that_ends_a_handshake_is_the_reason() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (_, from) = socket.recv_from(&mut [0; 2048]).await.unwrap();
+        let alerts = [
+            plain_warning(112),
+            plain_alert(110),
+            plain_alert(48),
+            plain_alert(40),
+        ];
+        socket.send_to(&alerts.concat(), from).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let connector = connector(address, "device");
+    let error = timeout(SOON, connector.connect(ProtocolVersion::V1_1)).await;
+    let error = error.unwrap().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+    assert_eq!(Alert::of(&error), Some(Alert(48)));
+}
+
 /// The table in LwM2M Transport 1.1, section 5.2.9, asks for no more, and LwM2M 1.0 has no such
 /// table.
 #[tokio::test(start_paused = true)]

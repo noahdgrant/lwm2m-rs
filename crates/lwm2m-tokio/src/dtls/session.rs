@@ -8,7 +8,7 @@ use std::{
 
 use dimpl::{
     CertificateError, Config, ConfigBuilder, Credentials, Dtls, Error, PeerRejected, PeerVerifier,
-    PskResolver, SecurityError, crypto::Dtls12CipherSuite,
+    PskResolver, ReceivedAlert, SecurityError, crypto::Dtls12CipherSuite,
 };
 
 use super::{
@@ -48,6 +48,8 @@ pub fn configure() -> ConfigBuilder {
         .flight_retries(RETRANSMISSIONS)
         .max_queue_rx(MAX_QUEUED)
         .max_queue_rx_bytes(MAX_QUEUED_BYTES)
+        // Whoever has the session decides which of them end a handshake.
+        .ignore_unprotected_alerts(true)
         // It is on by default, and of no use here.
         .srtp_profiles(&[])
 }
@@ -273,6 +275,9 @@ pub struct Output {
     pub closed: bool,
     /// The last alert of the peer that was encrypted, whether it ended the session or not.
     pub alert: Option<Alert>,
+    /// The alerts that were not encrypted, of which there are at most 8. They may be from anyone, and
+    /// have ended nothing.
+    pub plain_alerts: Vec<ReceivedAlert>,
     /// What ended the session. What there is to send still tells the peer why.
     pub failed: Option<Error>,
 }
@@ -358,10 +363,9 @@ impl Session {
                 dimpl::Output::Timeout(at) => {
                     self.timeout = at.into();
                     while let Some(alert) = self.dtls.poll_alert() {
-                        // In a session another is no record of it, and anyone can send it (RFC 6347,
-                        // section 4.1.2.7). Those of a handshake are taken before.
-                        if alert.is_protected() {
-                            output.alert = Some(Alert(alert.description()));
+                        match alert.is_protected() {
+                            true => output.alert = Some(Alert(alert.description())),
+                            false => output.plain_alerts.push(alert),
                         }
                     }
                     return output;

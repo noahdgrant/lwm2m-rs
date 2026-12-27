@@ -1,13 +1,15 @@
 use std::{collections::VecDeque, fmt, io, time::Duration};
 
-use dimpl::{Error, crypto::Dtls12CipherSuite};
-use lwm2m_core::{dtls::name_to_ask_for, registration::ProtocolVersion};
+use dimpl::{Error, ReceivedAlert, crypto::Dtls12CipherSuite};
+use lwm2m_core::{
+    dtls::{FATAL, fails_handshake, name_to_ask_for},
+    registration::ProtocolVersion,
+};
 use tokio::time::{Instant, sleep_until};
 
 use super::{
     CertificateKeyPair, DtlsCredentials, DtlsError, MAX_IDENTITY, PreSharedKey, RawKeyPair,
     RawPublicKey, ServerCertificate,
-    record::take_plain_alerts,
     session::{MAX_DATAGRAM, Output, Proof, Session, Setup, io_error},
     trust::Stored,
 };
@@ -321,34 +323,34 @@ impl DtlsConnection {
         let output = tokio::select! {
             length = self.udp.receive(&mut self.buffer) => {
                 let datagram = self.buffer.get(..length?).unwrap_or_default();
-                // The library would end the handshake, whatever the alert is.
-                let plain = match self.connected {
-                    true => None,
-                    false => take_plain_alerts(datagram),
-                };
-                let datagram = match &plain {
-                    Some(alerts) => {
-                        if let Some(alert) = alerts.end.filter(|_| !self.outlasts_alerts) {
-                            // LwM2M Transport 1.1, section 5.2.9.
-                            self.alert = Some(Alert(alert));
-                            return Err(ended_by(Alert(alert)));
-                        }
-                        self.alert = Some(Alert(alerts.last));
-                        self.reason = alerts.fatal.map(Alert).or(self.reason);
-                        if alerts.rest.is_empty() {
-                            return Ok(());
-                        }
-                        &alerts.rest
-                    }
-                    None => datagram,
-                };
                 self.session.receive(datagram, Instant::now().into_std())
             }
             () = sleep_until(self.session.timeout.into()) => {
                 self.session.handle_timeout(Instant::now().into_std())
             }
         };
+        // In a session they are no records of it, and anyone can send them (RFC 6347, section
+        // 4.1.2.7).
+        if !self.connected {
+            self.take_plain_alerts(&output.plain_alerts)?;
+        }
         self.take(output);
+        Ok(())
+    }
+
+    /// Takes the alerts of a handshake that were not encrypted. An error is its end.
+    fn take_plain_alerts(&mut self, alerts: &[ReceivedAlert]) -> io::Result<()> {
+        for alert in alerts {
+            let (level, description) = (alert.level(), Alert(alert.description()));
+            self.alert = Some(description);
+            if level == FATAL {
+                self.reason = self.alert;
+            }
+            if !self.outlasts_alerts && fails_handshake(level, description.0) {
+                // LwM2M Transport 1.1, section 5.2.9.
+                return Err(ended_by(description));
+            }
+        }
         Ok(())
     }
 

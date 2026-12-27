@@ -8,10 +8,9 @@ use std::{
 };
 
 use dimpl::{NamedGroup, crypto::Dtls12CipherSuite};
-use lwm2m_core::dtls::PlainAlerts;
 
 use super::{
-    record::{ClientHello, HANDSHAKE, records, take_plain_alerts},
+    record::{ClientHello, HANDSHAKE, records},
     session::{
         HANDSHAKE_TIMEOUT, MAX_PLAINTEXT, Only, Output, Proof, Session, Setup, configure, io_error,
     },
@@ -693,6 +692,32 @@ fn a_client_that_misses_the_end_of_the_handshake_gets_it_again() {
 }
 
 #[test]
+fn nobody_can_stop_a_handshake_of_a_client_with_a_forged_alert() {
+    let now = Instant::now();
+    let mut server = server(DtlsConfig::default(), now);
+    let mut device = Device::new("192.0.2.1:7", "device", now);
+    let start = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2];
+    let alerts = [[2, 40], [1, 0]].map(|alert| [&start[..], &alert].concat());
+    while !device.connected {
+        for datagram in device.take_sent() {
+            for alert in &alerts {
+                server.receive(device.address, alert, now);
+            }
+            server.receive(device.address, &datagram, now);
+        }
+        let answers = take_sent(&mut server);
+        assert!(!answers.is_empty());
+        for (_, datagram) in answers {
+            device.receive(&datagram, now);
+        }
+    }
+    device.send(b"up", now);
+    exchange(&mut server, &mut device, now);
+    let received = server.poll_received().map(|(_, data)| data);
+    assert_eq!(received.as_deref(), Some(&b"up"[..]));
+}
+
+#[test]
 fn nobody_else_can_end_a_session() {
     let now = Instant::now();
     let mut server = server(DtlsConfig::default(), now);
@@ -1336,7 +1361,7 @@ fn keys_and_identities_have_a_size() {
 }
 
 #[test]
-fn an_alert_is_found_in_the_error_of_a_session_and_in_a_datagram() {
+fn an_alert_is_found_in_the_error_of_a_session() {
     let error = dimpl::SecurityError::FatalAlert { description: 49 };
     let error = io_error(dimpl::Error::SecurityError(error));
     assert_eq!(Alert::of(&error), Some(Alert(49)));
@@ -1356,62 +1381,6 @@ fn an_alert_is_found_in_the_error_of_a_session_and_in_a_datagram() {
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     assert_eq!(Alert::of(&error), None);
     assert_eq!(Alert::last_before(&error), Some(Alert(115)));
-
-    let record = |content_type, epoch, fragment: &[u8]| {
-        let length = u8::try_from(fragment.len()).unwrap();
-        let mut record = vec![
-            content_type,
-            254,
-            253,
-            0,
-            epoch,
-            0,
-            0,
-            0,
-            0,
-            0,
-            1,
-            0,
-            length,
-        ];
-        record.extend(fragment);
-        record
-    };
-    let taken = |last, fatal, end, rest| {
-        Some(PlainAlerts {
-            last,
-            fatal,
-            end,
-            rest,
-        })
-    };
-    let alone = take_plain_alerts(&record(21, 0, &[2, 115]));
-    assert_eq!(alone, taken(115, Some(115), Some(115), vec![]));
-    let warning = take_plain_alerts(&record(21, 0, &[1, 112]));
-    assert_eq!(warning, taken(112, None, None, vec![]));
-    // This one ends a handshake too.
-    let closed = take_plain_alerts(&record(21, 0, &[1, 0]));
-    assert_eq!(closed, taken(0, None, Some(0), vec![]));
-    // What is beside it stays.
-    let (first, last) = (record(22, 0, &[2, 0]), record(22, 0, &[14, 0, 0]));
-    let alerts = [[2, 115], [1, 90]].map(|alert| record(21, 0, &alert));
-    let mixed = [&*first, &alerts[0], &last, &alerts[1], &[22, 254]].concat();
-    let rest = [&*first, &last, &[22, 254]].concat();
-    assert_eq!(
-        take_plain_alerts(&mixed),
-        taken(90, Some(115), Some(115), rest)
-    );
-    // Of no level that there is, one that is encrypted, none, and what is cut short.
-    for datagram in [
-        record(21, 0, &[3, 112]),
-        record(21, 1, &[2, 115]),
-        record(22, 0, &[2, 115]),
-        record(21, 0, &[2]),
-        record(21, 0, &[2, 115])[..14].to_vec(),
-        vec![],
-    ] {
-        assert_eq!(take_plain_alerts(&datagram), None, "{datagram:?}");
-    }
 }
 
 /// A client that has done a handshake, and in whose session nothing is sent yet.

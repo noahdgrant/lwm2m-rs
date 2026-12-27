@@ -2,7 +2,10 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use core::time::Duration;
 
 use dimpl::{Arc, Config, Instant, Output, PskClient, PskResolver, crypto::Dtls12CipherSuite};
-use lwm2m_core::{dtls::take_plain_alerts, registration::ProtocolVersion};
+use lwm2m_core::{
+    dtls::{FATAL, fails_handshake},
+    registration::ProtocolVersion,
+};
 
 use super::{DtlsFailure, PreSharedKey, crypto, random};
 
@@ -48,6 +51,8 @@ pub(crate) fn configure(key: PreSharedKey, version: ProtocolVersion) -> Result<S
         .max_queue_rx(MAX_QUEUED)
         .max_queue_rx_bytes(MAX_QUEUED_BYTES)
         .max_queue_tx(MAX_QUEUED)
+        // The session decides which of them end a handshake.
+        .ignore_unprotected_alerts(true)
         // It is on by default, and of no use here.
         .srtp_profiles(&[])
         .with_psk_client(identity, key);
@@ -129,37 +134,28 @@ impl Session {
     ) -> Result<(), DtlsFailure> {
         self.advance(now)?;
         let datagram = buffer.get(..length).unwrap_or_default();
-        // The library would end the handshake, whatever the alert is.
-        let plain = match self.is_connected {
-            true => None,
-            false => take_plain_alerts(datagram),
-        };
-        let datagram = match &plain {
-            Some(alerts) => {
-                if let Some(alert) = alerts.end.filter(|_| !self.outlasts_alerts) {
+        let result = self.dtls.handle_packet(datagram);
+        while let Some(alert) = self.dtls.poll_alert() {
+            let description = alert.description();
+            if !alert.is_protected() {
+                if self.is_connected {
+                    // It is no record of the session, and anyone can send it (RFC 6347, section
+                    // 4.1.2.7).
+                    continue;
+                }
+                if alert.level() == FATAL {
+                    self.reason = Some(description);
+                }
+                if !self.outlasts_alerts && fails_handshake(alert.level(), description) {
                     // LwM2M Transport 1.1, section 5.2.9.
-                    self.alert = Some(alert);
-                    return Err(match alert {
+                    self.alert = Some(description);
+                    return Err(match description {
                         0 => DtlsFailure::Closed,
                         alert => DtlsFailure::Alert(alert),
                     });
                 }
-                self.alert = Some(alerts.last);
-                self.reason = alerts.fatal.or(self.reason);
-                &alerts.rest
             }
-            None => datagram,
-        };
-        let result = match datagram {
-            [] => Ok(()),
-            _ => self.dtls.handle_packet(datagram),
-        };
-        while let Some(alert) = self.dtls.poll_alert() {
-            // In a session one that is not protected is no record of it, and anyone can send it (RFC
-            // 6347, section 4.1.2.7).
-            if alert.is_protected() {
-                self.alert = Some(alert.description());
-            }
+            self.alert = Some(description);
         }
         result?;
         self.poll(buffer, said)

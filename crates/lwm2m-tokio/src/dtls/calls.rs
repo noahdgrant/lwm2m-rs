@@ -7,11 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use lwm2m_core::dtls::FATAL;
+
 use super::{
     DtlsPeer,
     credentials::{Claim, Expected},
     names::ServerName,
-    record::{ClientHello, records, take_plain_alerts},
+    record::{ClientHello, records},
     session::{Output, Own, Proof, Session, Setup, io_error},
     sessions::{MAX_HANDSHAKE_DATAGRAM, Made, Sessions, Timer},
 };
@@ -187,18 +189,10 @@ impl Sessions {
         if datagram.len() > MAX_HANDSHAKE_DATAGRAM {
             return;
         }
-        // The library would end the handshake.
-        let output = match take_plain_alerts(datagram) {
-            Some(alerts) => {
-                // A warning is not why a handshake fails.
-                call.alert = alerts.fatal.map(Alert).or(call.alert);
-                if alerts.rest.is_empty() {
-                    return;
-                }
-                call.session.receive(&alerts.rest, now)
-            }
-            None => call.session.receive(datagram, now),
-        };
+        let output = call.session.receive(datagram, now);
+        // A warning is not why a handshake fails.
+        let fatal = (output.plain_alerts.iter()).rfind(|alert| alert.level() == FATAL);
+        call.alert = fatal.map(|alert| Alert(alert.description())).or(call.alert);
         self.after_call(from, output, now);
     }
 
