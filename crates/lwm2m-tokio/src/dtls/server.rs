@@ -90,11 +90,11 @@ impl Default for DtlsConfig {
 /// which identities there are, if the server has found the key and computed with it within 100
 /// milliseconds. [`DtlsServer::bind`] says what the function that finds the key has to do for that.
 ///
-/// One whose certificate the server does not know gets `certificate_unknown`. With a raw
-/// public key that is `handshake_failure`, as the alerts about certificates are not for these. One
-/// that cannot prove that it has the private key gets `decrypt_error`. Where the server trusts authorities the alert says what is wrong with a
-/// certificate, such as `unknown_ca` or `certificate_expired`, or `access_denied` when the
-/// application does not want that client.
+/// One whose certificate the server does not know gets `certificate_unknown`. With a raw public key
+/// that is `handshake_failure`, as the alerts about certificates are not for these. One that cannot
+/// prove that it has the private key gets `decrypt_error`. Where the server trusts authorities the
+/// alert says what is wrong with a certificate, such as `unknown_ca` or `certificate_expired`, or
+/// `access_denied` when the application does not want that client.
 ///
 /// The cipher suites with a pre-shared key are TLS_PSK_WITH_AES_128_CCM_8 and
 /// TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. With the others they are
