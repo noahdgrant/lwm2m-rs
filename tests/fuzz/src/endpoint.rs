@@ -12,6 +12,8 @@
 //! It checks that the device never goes round without a pause, and how many bootstraps there are in
 //! any ten days. That does not follow the rules by which the endpoint has a bootstrap wait longer
 //! and shorter. It is only what must not be exceeded, whatever those rules are.
+//!
+//! Half of the devices have the protections. Those that a server triggers have no limit without.
 
 use std::{
     cell::RefCell,
@@ -238,8 +240,8 @@ struct Sim {
     /// Each that there was. Its place says where a datagram goes: twice that to the device, and
     /// one more to the server.
     peers: Vec<Peer>,
-    /// The connections to the bootstrap server that the device has asked over.
-    asked_over: BTreeSet<Peer>,
+    /// Whether the device has asked the bootstrap server over each.
+    asked_over: Vec<bool>,
     connected: BTreeSet<Peer>,
     /// By short server ID, and 0 for the bootstrap server.
     answers: BTreeMap<u16, Answers>,
@@ -455,6 +457,9 @@ fn run(case: &mut Case) {
         config.bootstrap_pause = 15 * MINUTE;
         config.last_resort = Some(DAY);
     }
+    if rng.percent(50) {
+        config = config.protected();
+    }
     let mut parameters = Register::new("device", 300);
     parameters.queue_mode = rng.percent(40);
 
@@ -503,7 +508,7 @@ fn run(case: &mut Case) {
         link: Link::new(quality),
         now: link::start(&mut case.rng),
         peers: Vec::new(),
-        asked_over: BTreeSet::new(),
+        asked_over: Vec::new(),
         connected: BTreeSet::new(),
         answers: (0..5).map(|id| (id, answers(&mut case.rng))).collect(),
         next_id: 0,
@@ -679,7 +684,7 @@ impl Sim {
         for (id, times) in &self.triggered {
             let triggered = most_in_ten_days(times);
             assert!(
-                triggered <= MOST_TRIGGERED,
+                triggered <= MOST_TRIGGERED || !self.config.limit_triggers,
                 "server {id} has triggered {triggered} bootstraps in ten days"
             );
         }
@@ -764,7 +769,8 @@ impl Sim {
         assert!(self.storing.is_none() && !self.by_server, "it is in use");
         let accounts = &self.device.objects.0.accounts;
         assert!(accounts.values().all(|account| !account.is_bootstrap));
-        assert!(!accounts.is_empty(), "it has no server left");
+        let keeps = self.config.bootstrap.keep_last_account;
+        assert!(!accounts.is_empty() || !keeps, "it has no server left");
         self.asking.clear();
         if self.bootstrap.is_some() {
             self.bootstrap_ended();
@@ -1021,7 +1027,11 @@ impl Sim {
             && self.purge_at.is_some_and(|at| at <= self.now)
         {
             let servers = bootstrap::servers(&mut self.device.objects);
-            assert!(servers.is_empty(), "the bootstrap server is still there");
+            let keeps = self.config.bootstrap.keep_last_account;
+            assert!(
+                servers.is_empty() && keeps,
+                "the bootstrap server is still there"
+            );
             self.purge_at = None;
         }
         let endpoint = &self.device.endpoint;
@@ -1050,14 +1060,25 @@ impl Sim {
         };
         if due.is_none() && endpoint.is_active() && self.storing.is_none() {
             case.count("nothing more to do");
-            assert!(!ids.is_empty(), "it does not bootstrap");
+            let mut accounts = self.device.objects.0.accounts.values();
+            let can_bootstrap = accounts.any(|account| account.is_bootstrap);
+            assert!(!ids.is_empty() || !can_bootstrap, "it does not bootstrap");
             assert!(
                 ids.iter().all(is_registered) || self.config.last_resort.is_none(),
                 "a server is lost, and nothing says so"
             );
         }
-        let held = memory().saturating_sub(self.started);
+        let held = memory().saturating_sub(self.started + self.noted());
         case.check_memory("memory", held, self.limit);
+    }
+
+    /// The memory for what this takes note of itself. Without protections there can be a hundred
+    /// thousand connections in ten days.
+    fn noted(&self) -> usize {
+        let times = self.triggered.values().map(Vec::capacity).sum::<usize>() + self.own.capacity();
+        self.peers.capacity() * size_of::<Peer>()
+            + self.asked_over.capacity()
+            + times * size_of::<Duration>()
     }
 
     fn event(&mut self, case: &mut Case, event: Event) {
@@ -1184,7 +1205,11 @@ impl Sim {
         });
         let is_request = Packet::from_bytes(&datagram)
             .is_ok_and(|packet| matches!(packet.header.code, MessageClass::Request(_)));
-        if peer.short_server_id().is_none() && is_request && self.asked_over.insert(peer) {
+        self.asked_over.resize(self.peers.len(), false);
+        if peer.short_server_id().is_none()
+            && is_request
+            && !std::mem::replace(&mut self.asked_over[index], true)
+        {
             self.bootstrap_began(case);
         }
         self.check_register(case, peer, &datagram);
@@ -1256,6 +1281,7 @@ impl Sim {
             // It may also be the device's own turn.
             Cause::Server => {
                 own_is_over
+                    || !self.config.limit_triggers
                     || asking.any(|id| is_over(self.triggered_ended.get(id).copied(), MINUTE))
             }
             Cause::Device => own_is_over,

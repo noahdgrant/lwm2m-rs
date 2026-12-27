@@ -1,11 +1,12 @@
-//! A bootstrap server and a device that it configures, with others that send both anything.
+//! A bootstrap server and a device that it configures, with others that send both anything. Half of the
+//! devices have the protections. The others also give it their firmware and an object of the application.
 
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
 
 use lwm2m_client::{
-    Object, Objects as _, Piece,
+    CanWrite, Contents, Definition, Error, Object, Objects as _, Piece, Request, Resource, Values,
     bootstrap::{self, Bootstrap, Change, Changes},
-    firmware::{Firmware, FirmwareUpdate, Progress, State, Work},
+    firmware::{Firmware, FirmwareUpdate, Progress, Protocol, State, Work},
     objects::{
         AccessControl, AccessControlInstance, AccessRights, ConnectivityMonitoring,
         ConnectivityStatistics, Device, Location, NetworkBearer, Position, Security,
@@ -59,6 +60,10 @@ pub const TARGET: Target = Target {
         "written in a flood",
         "an object with one instance written",
         "an object with one instance deleted",
+        "an object of the application changed",
+        "a package stored",
+        "a download begun",
+        "purged its account",
     ],
 };
 
@@ -128,19 +133,30 @@ type Objects = (
     ConnectivityMonitoring,
     Location,
     ConnectivityStatistics,
-    FirmwareUpdate<Untouched>,
+    FirmwareUpdate<Asked>,
+    Notes,
 );
 
-/// Firmware that no bootstrap may do anything with.
-struct Untouched;
+/// Firmware that says what it was asked to do. No bootstrap may do anything with that of a device with
+/// protections.
+#[derive(Default)]
+struct Asked {
+    is_protected: bool,
+    stored: usize,
+    fetched: usize,
+}
 
-impl Firmware for Untouched {
+impl Firmware for Asked {
     fn store(&mut self, _: Piece, _: Work) -> Progress {
-        panic!("a bootstrap stores a package");
+        assert!(!self.is_protected, "a bootstrap stores a package");
+        self.stored += 1;
+        Progress::Done
     }
 
     fn fetch(&mut self, _: &str, _: Work) -> Progress {
-        panic!("a bootstrap fetches a package");
+        assert!(!self.is_protected, "a bootstrap fetches a package");
+        self.fetched += 1;
+        Progress::Later
     }
 
     fn install(&mut self, _: Work) -> Progress {
@@ -148,7 +164,75 @@ impl Firmware for Untouched {
     }
 }
 
-/// What the objects with one instance have.
+/// Texts of an application that has written nothing for a bootstrap server.
+#[derive(Clone, Default, PartialEq)]
+struct Notes(BTreeMap<u16, Values>);
+
+const NOTES: u16 = 3400;
+const MAX_NOTES: usize = 10;
+
+impl Object for Notes {
+    fn definition(&self) -> Definition<'_> {
+        const RESOURCES: &[Resource] = &[
+            Resource::read_write(0, ValueType::String).mandatory(),
+            Resource::read_write(1, ValueType::Integer),
+            Resource::read(2, ValueType::Integer).mandatory(),
+        ];
+        Definition::new(NOTES, RESOURCES).multiple()
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        self.0.keys().copied().collect()
+    }
+
+    fn has(&self, instance: u16, resource: u16) -> bool {
+        resource == 2 || self.0[&instance].contains_key(&resource)
+    }
+
+    fn read(
+        &mut self,
+        instance: u16,
+        resource: u16,
+        _: &mut Request<Contents>,
+    ) -> Result<Contents, Error> {
+        match resource {
+            2 => Ok(1.into()),
+            _ => Ok(self.0[&instance][&resource].clone()),
+        }
+    }
+
+    fn write(&mut self, instance: u16, values: Values, _: &mut Request) -> Result<(), Error> {
+        assert!(!values.contains_key(&2), "it is for the device to say");
+        self.0
+            .get_mut(&instance)
+            .expect("it is there")
+            .extend(values);
+        Ok(())
+    }
+
+    fn can_write(&self, values: &BTreeMap<u16, Values>, _: u16) -> CanWrite {
+        match values.values().any(|values| values.len() > 1) {
+            true => CanWrite::No(Error::BadRequest),
+            false => CanWrite::Yes,
+        }
+    }
+
+    fn create(&mut self, new: BTreeMap<u16, Values>, _: &mut Request) -> Result<(), Error> {
+        assert!(new.values().all(|values| values.contains_key(&0)));
+        if self.0.len() + new.len() > MAX_NOTES {
+            return Err(Error::Internal);
+        }
+        self.0.extend(new);
+        Ok(())
+    }
+
+    fn delete(&mut self, instance: u16, _: &mut Request) -> Result<(), Error> {
+        self.0.remove(&instance).expect("it is there");
+        Ok(())
+    }
+}
+
+/// What the other objects have.
 #[derive(PartialEq)]
 struct Held {
     device: String,
@@ -156,6 +240,7 @@ struct Held {
     location: Location,
     statistics: ConnectivityStatistics,
     firmware: (State, bool),
+    notes: Notes,
 }
 
 impl Held {
@@ -166,6 +251,7 @@ impl Held {
             location: objects.5.clone(),
             statistics: objects.6.clone(),
             firmware: (objects.7.state(), objects.7.is_deleted),
+            notes: objects.8.clone(),
         }
     }
 }
@@ -216,19 +302,27 @@ fn written(rng: &mut Rng) -> (Path, Vec<Node>) {
         ConnectivityMonitoring::new(NetworkBearer::Wlan, -50),
         Location::default(),
         ConnectivityStatistics::default(),
-        FirmwareUpdate::new(Untouched),
+        FirmwareUpdate::new(Asked::default()),
+        Notes::default(),
     );
-    let index = rng.pick(&[0, 1, 2, 3, 4]);
-    let object = objects.get(index).expect("there are five");
+    let index = rng.pick(&[0, 1, 2, 3, 4, 5]);
+    let object = objects.get(index).expect("there are six");
     let definition = object.definition();
-    let instance = Path::Instance(definition.id, 0);
-    let one = rng.percent(30).then(|| rng.pick(definition.resources));
+    let id = match definition.multiple {
+        true => rng.below(12) as u16,
+        false => 0,
+    };
+    let instance = Path::Instance(definition.id, id);
+    let one = match definition.id {
+        // The package or its address: of the others few can be written.
+        5 if rng.percent(80) => Some(definition.resources[rng.below(2)]),
+        _ => rng.percent(30).then(|| rng.pick(definition.resources)),
+    };
     let mut nodes = Vec::new();
     for resource in definition.resources {
         let is_left_out = match one {
             Some(one) => one.id != resource.id,
-            // The firmware has none that can be written.
-            None => definition.id == 5 && rng.percent(90) || !resource.mandatory && rng.percent(60),
+            None => !resource.mandatory && rng.percent(60),
         };
         if is_left_out {
             continue;
@@ -237,17 +331,19 @@ fn written(rng: &mut Rng) -> (Path, Vec<Node>) {
             _ if rng.percent(3) => rng.value(resource.value_type),
             Some(ValueType::Integer) => Value::Integer(rng.below(8) as i64),
             Some(ValueType::Float) => Value::Float(rng.below(90) as f64),
+            // Where to get a package, as another text is refused.
+            Some(ValueType::String) if definition.id == 5 => "coap://example.com/a".into(),
             Some(ValueType::String) => Value::String("U".to_owned()),
             other => rng.value(other),
         };
-        let path = Path::Resource(definition.id, 0, resource.id);
+        let path = Path::Resource(definition.id, id, resource.id);
         let path = match resource.multiple {
             true => rng.below_path(path, 4),
             false => path,
         };
         nodes.push(Node::new(path, value));
     }
-    let path = one.map(|one| Path::Resource(definition.id, 0, one.id));
+    let path = one.map(|one| Path::Resource(definition.id, id, one.id));
     (path.unwrap_or(instance), nodes)
 }
 
@@ -319,6 +415,10 @@ fn run(case: &mut Case) {
     config.max_configuration_size = rng.pick(&[1000, 10_000]);
     config.max_values = rng.pick(&[100, 300]);
     config.fresh_within = fresh_within(rng);
+    let is_protected = rng.percent(50);
+    if is_protected {
+        config = config.protected();
+    }
     let mut server_config = server::Config::default();
     server_config.transfers = params(rng);
     server_config.max_sessions = 1 + rng.below(3);
@@ -345,8 +445,15 @@ fn run(case: &mut Case) {
         ConnectivityMonitoring::new(NetworkBearer::Wlan, -50),
         Location::default(),
         ConnectivityStatistics::default(),
-        FirmwareUpdate::new(Untouched),
+        FirmwareUpdate::new(Asked {
+            is_protected,
+            ..Asked::default()
+        })
+        .with_pull([Protocol::Coap]),
+        Notes::default(),
     );
+    let note = Values::from([(0, "one".into())]);
+    objects.8.0.insert(0, note);
     objects.5.position = rng.pick(&[None, Some(position)]);
     if rng.percent(50) {
         objects.7 = objects.7.with_package();
@@ -607,6 +714,11 @@ impl Sim {
                 assert!(objects.3.instances.len() <= objects.3.max_instances);
                 "finished"
             }
+            bootstrap::Event::AccountPurged { .. } => {
+                let objects = &self.device.objects;
+                self.accounts = (objects.0.clone(), objects.1.clone(), objects.3.clone());
+                "purged its account"
+            }
             bootstrap::Event::Inconsistent(_) => "inconsistent",
             bootstrap::Event::Failed { .. } => "failed",
             _ => "accepted",
@@ -703,6 +815,12 @@ fn check(case: &mut Case, changes: &Changes, objects: &mut Objects) {
             index += 1;
         };
         let is_there = found.instances().contains(&instance);
+        if object == NOTES {
+            // It refuses what is too much, and nobody hears of it.
+            assert!(!is_there || !is_deleted, "{path} after {change:?}");
+            case.count("an object of the application changed");
+            continue;
+        }
         assert_eq!(is_there, !is_deleted, "{path} after {change:?}");
         if object > 2 {
             case.count(match is_deleted {
@@ -710,7 +828,19 @@ fn check(case: &mut Case, changes: &Changes, objects: &mut Objects) {
                 false => "an object with one instance written",
             });
         }
-        assert!(object != 5 || objects.7.state() == State::Idle);
+    }
+    let firmware = std::mem::take(&mut objects.7.firmware);
+    for (what, times) in [
+        ("a package stored", firmware.stored),
+        ("a download begun", firmware.fetched),
+    ] {
+        if times > 0 {
+            case.count(what);
+        }
+    }
+    objects.7.firmware.is_protected = firmware.is_protected;
+    if firmware.is_protected && changes.of(5).is_some() {
+        assert_eq!(objects.7.state(), State::Idle);
     }
 }
 
@@ -773,7 +903,7 @@ fn bootstrap_request(name: usize) -> Packet {
 fn request(rng: &mut Rng) -> Packet {
     let mut path = rng.path();
     if rng.percent(70) {
-        let object = rng.pick(&[0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 7]);
+        let object = rng.pick(&[0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 7, NOTES]);
         let ids = 1 + rng.below(3);
         path = rng.below_path(Path::Object(object), ids);
     }
