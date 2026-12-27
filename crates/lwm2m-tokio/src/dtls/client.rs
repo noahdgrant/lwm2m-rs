@@ -218,8 +218,13 @@ impl DtlsConnector {
     /// consider the handshake failed after the alerts that a table has as "Fail" or "Retry" (LwM2M
     /// Transport 1.1, section 5.2.9). **So anyone who can send datagrams to the device from the
     /// address of its server can keep it from ever registering**, with an alert for each handshake,
-    /// while the server works. With this they cannot. It costs that a device which the server does
-    /// refuse finds out only after the 60 seconds, and it breaks that rule.
+    /// while the server works. With this an alert does not do that. It costs that a device which
+    /// the server does refuse finds out only after the 60 seconds, and it breaks that rule.
+    ///
+    /// **It is against forged alerts only.** Whoever can send from that address can still make each
+    /// handshake fail with another forged message, such as a ServerHello with a cipher suite that
+    /// nobody has offered. DTLS 1.2 cannot prevent that, as it protects no message before the
+    /// handshake is almost done.
     ///
     /// It changes nothing for a client of LwM2M 1.0, whose handshakes go on in any case: its text
     /// does not say what comes of an alert. Nor does it for the other alerts, which end nothing.
