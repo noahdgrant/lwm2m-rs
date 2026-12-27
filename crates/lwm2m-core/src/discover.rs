@@ -38,7 +38,9 @@ pub struct Link {
     pub path: Path,
     /// The version of LwM2M, on [`Path::Root`] (`lwm2m`).
     pub enabler_version: Option<Version>,
-    /// The version of an object, when the client says (`ver`).
+    /// The version of an object, when the client says (`ver`). `None` is also for one that cannot
+    /// be read: look at [`has_unreadable_version`](Self::has_unreadable_version) before taking it
+    /// as 1.0.
     pub version: Option<Version>,
     /// Whether the client says a version that cannot be read. [`version`](Self::version) is `None`
     /// then, which otherwise means version 1.0 of an object that LwM2M does not define itself
@@ -128,9 +130,9 @@ pub fn encode(links: &[Link]) -> String {
 ///
 /// The links are in the payload's order. Those that are not of something of LwM2M are left out,
 /// and so are attributes with a name that is not known. An object with a version that cannot be
-/// read is there without it, with [`Link::has_unreadable_version`]. The memory used is limited by the payload's
-/// length and [`DecodeOptions::max_values`] together: a link can be of 5 bytes, and a [`Link`] is
-/// of 128 where a pointer has 64 bits.
+/// read is there without it, with [`Link::has_unreadable_version`]. The memory used is limited by
+/// the payload's length and [`DecodeOptions::max_values`] together: a link can be of 5 bytes, and
+/// a [`Link`] is of 136 where a pointer has 64 bits.
 pub fn decode(text: &str, options: DecodeOptions<'_>) -> Result<Vec<Link>, ParseLinksError> {
     let root = options.root;
     let prefix = root.map_or("", AlternatePath::as_str);

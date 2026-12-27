@@ -862,6 +862,13 @@ fn a_send_loses_only_the_values_of_objects_with_versions_that_cannot_be_read() {
 }
 
 #[test]
+fn a_send_without_values_is_told_to_the_application() {
+    let (mut server, mut device, id) = registered(Config::default());
+    assert_eq!(send(&mut server, &mut device, 110, b"[]"), "2.04");
+    assert_eq!(sent(&events(&mut server)), (id, Vec::new()));
+}
+
+#[test]
 fn a_send_with_too_many_values_is_refused() {
     let mut config = Config::default();
     config.max_values = 2;

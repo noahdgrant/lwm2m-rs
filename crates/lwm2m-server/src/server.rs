@@ -2195,6 +2195,22 @@ mod tests {
     }
 
     #[test]
+    fn what_an_update_without_the_root_leaves_out_is_found_under_the_alternate_path() {
+        let mut server = server();
+        let uri = "/rd?ep=dev&lt=60&lwm2m=1.1";
+        let register = request(CON, POST, uri, "</m>;rt=\"oma.lwm2m\",</m/3/0>");
+        assert_eq!(code(&mut server, HOME, &register, START), "2.01");
+        let id = server.by_endpoint("dev").unwrap().id;
+        let update = update(&id, "", "</m/3/0>,</m/9>;ver=x,</m/9/0>");
+        assert_eq!(code(&mut server, HOME, &update, START), "2.04");
+        let registration = server.by_endpoint("dev").unwrap();
+        let expected = "</m>;rt=\"oma.lwm2m\",</m/3/0>";
+        assert_eq!(registration.objects.to_string(), expected);
+        let left_out = [ObjectId::Object(9), ObjectId::Instance(9, 0)];
+        assert_eq!(registration.left_out, left_out);
+    }
+
+    #[test]
     fn a_registration_is_found_by_name_by_id_and_by_address() {
         let mut server = server();
         let id = register(&mut server, HOME, "dev", 60);
