@@ -9,7 +9,6 @@ pub const HANDSHAKE: u8 = 22;
 const ALERT: u8 = 21;
 const WARNING: u8 = 1;
 const FATAL: u8 = 2;
-const CLOSE_NOTIFY: u8 = 0;
 /// The type of a ClientHello (RFC 5246, section 7.4).
 pub const CLIENT_HELLO: u8 = 1;
 /// How long a record is without its fragment.
@@ -88,11 +87,27 @@ pub struct PlainAlerts {
     pub last: u8,
     /// The description of the last fatal one.
     pub fatal: Option<u8>,
-    /// The description of the first that ends a handshake: a fatal one, or close_notify, which is a
-    /// warning (RFC 5246, section 7.2.1).
+    /// The description of the first after which a client of LwM2M 1.1 has to consider the handshake
+    /// failed: one that the table in LwM2M Transport 1.1, section 5.2.9, has as "Fail" or "Retry".
     pub end: Option<u8>,
     /// The datagram without them.
     pub rest: Vec<u8>,
+}
+
+/// Whether a client of LwM2M 1.1 has to consider the handshake failed after an alert of this level
+/// and description: those that the table in LwM2M Transport 1.1, section 5.2.9, has as "Fail" or
+/// "Retry".
+///
+/// The table says nothing of levels. So an alert counts at the level that it has by its own
+/// specification: close_notify, user_canceled and no_renegotiation also as a warning (RFC 5246,
+/// sections 7.2.1 and 7.2.2), and the others when they are fatal. It has internal_error, which is
+/// 80, as 86.
+const fn fails_handshake(level: u8, description: u8) -> bool {
+    match description {
+        0 | 90 | 100 => true,
+        10 | 20..=22 | 40 | 42..=51 | 70 | 71 | 80 | 86 | 111..=115 => level == FATAL,
+        _ => false,
+    }
 }
 
 /// Takes the alerts out of a datagram that anyone could have sent, if it has any. Whoever ends a
@@ -109,7 +124,7 @@ pub fn take_plain_alerts(datagram: &[u8]) -> Option<PlainAlerts> {
                 if *level == FATAL {
                     fatal = last;
                 }
-                if *level == FATAL || *description == CLOSE_NOTIFY {
+                if fails_handshake(*level, *description) {
                     end = end.or(last);
                 }
             }
@@ -157,6 +172,31 @@ mod tests {
     use alloc::{format, string::String};
 
     use super::*;
+
+    /// LwM2M Transport 1.1, section 5.2.9.
+    #[test]
+    fn an_alert_fails_a_handshake_as_the_table_says() {
+        let fail = [42, 43, 44, 45, 46, 48, 49, 112, 113, 114, 115];
+        // With 80, which is the number of internal_error that the table has as 86.
+        let retry = [
+            0, 10, 20, 21, 22, 40, 47, 50, 51, 70, 71, 80, 86, 90, 100, 111,
+        ];
+        for description in 0..=u8::MAX {
+            let ends = |level| {
+                let start = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2];
+                let alert = [&start[..], &[level, description]].concat();
+                let alerts = take_plain_alerts(&alert).unwrap();
+                assert_eq!(alerts.last, description);
+                assert_eq!(alerts.fatal.is_some(), level == FATAL);
+                assert!(alerts.end.is_none_or(|end| end == description));
+                alerts.end.is_some()
+            };
+            let is_listed = fail.contains(&description) || retry.contains(&description);
+            assert_eq!(ends(FATAL), is_listed, "{description}");
+            let is_warning = [0, 90, 100].contains(&description);
+            assert_eq!(ends(WARNING), is_warning, "{description}");
+        }
+    }
 
     #[test]
     fn a_server_is_asked_for_by_a_dns_name_only() {

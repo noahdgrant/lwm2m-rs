@@ -19,7 +19,11 @@ use lwm2m_client::{
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{
-    bootstrap::BootstrapRequest, data::Node, path::Path, registration::Register, status::StatusCode,
+    bootstrap::BootstrapRequest,
+    data::Node,
+    path::Path,
+    registration::{ProtocolVersion, Register},
+    status::StatusCode,
 };
 use lwm2m_server::{
     Config as ServerConfig, Event as ServerEvent, Refusal, RequestError,
@@ -455,7 +459,7 @@ async fn a_device_that_starts_over_in_a_new_session_ends_the_one_before() {
     let mut objects = objects(address, credentials(BOOTSTRAP, "device"));
     // It asks, and is gone without a word: what it had is kept open.
     let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
-    let mut gone = connector.connect().await.unwrap();
+    let mut gone = connector.connect(ProtocolVersion::V1_1).await.unwrap();
     // A POST to /bs?ep=device.
     let request = b"\x41\x02\x00\x01\x01\xb2bs\x49ep=device";
     gone.send(request).await.unwrap();
@@ -603,7 +607,7 @@ async fn a_server_does_not_start_in_the_session_that_a_device_is_configured_in()
     // It asks, and answers nothing.
     let objects = objects(address, credentials(BOOTSTRAP, "device"));
     let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
-    let mut silent = connector.connect().await.unwrap();
+    let mut silent = connector.connect(ProtocolVersion::V1_1).await.unwrap();
     // A POST to /bs?ep=device.
     let request = b"\x41\x02\x00\x01\x01\xb2bs\x49ep=device";
     silent.send(request).await.unwrap();
@@ -785,7 +789,7 @@ async fn a_server_does_not_start_in_a_session_in_which_the_device_has_sent_anyth
     let connect = async |identity| {
         let objects = objects(starter.address, credentials(BOOTSTRAP, identity));
         let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
-        connector.connect().await.unwrap()
+        connector.connect(ProtocolVersion::V1_1).await.unwrap()
     };
     let mut device = connect("device").await;
     device.send(b"no CoAP").await.unwrap();
@@ -888,9 +892,9 @@ struct Current(Arc<Mutex<SecurityAccount>>);
 impl Connector for Current {
     type Connection = AccountConnection;
 
-    async fn connect(&self) -> io::Result<AccountConnection> {
+    async fn connect(&self, version: ProtocolVersion) -> io::Result<AccountConnection> {
         let connector = AccountConnector::new(&self.0.lock().unwrap());
-        connector.unwrap().connect().await
+        connector.unwrap().connect(version).await
     }
 }
 
@@ -1125,14 +1129,24 @@ async fn waiting(
     credentials: Credentials,
     listens: bool,
 ) -> (Endpoint<Objects>, SocketAddr) {
+    let parameters = Register::new("device", 300);
+    waiting_as(parameters, bootstrap_server, credentials, listens).await
+}
+
+/// The same for a device that registers with these.
+async fn waiting_as(
+    parameters: Register,
+    bootstrap_server: SocketAddr,
+    credentials: Credentials,
+    listens: bool,
+) -> (Endpoint<Objects>, SocketAddr) {
     let mut config = EndpointConfig::default();
     config.listen = listens;
     let mut objects = objects(bootstrap_server, credentials);
     objects.0.accounts.get_mut(&0).unwrap().hold_off = Some(100_000);
     let connect =
         |objects: &Objects, instance| AccountConnector::new(&objects.0.accounts[&instance]);
-    let (endpoint, driver) =
-        Endpoint::new(connect, Register::new("device", 300), objects, config).unwrap();
+    let (endpoint, driver) = Endpoint::new(connect, parameters, objects, config).unwrap();
     let listener = DtlsListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(driver.with_dtls_listener(listener).run());
@@ -1177,6 +1191,22 @@ async fn a_bootstrap_server_connects_to_a_device_that_has_no_session() {
         servers.start(&next).await;
         assert_eq!(servers.lifetime().await, 1002);
     }
+}
+
+/// Only a DTLS client has to compare the name (LwM2M 1.0.2, section 7.1.9), and here that is the
+/// bootstrap server. The name in its certificate is not the host of its account.
+#[tokio::test]
+async fn a_bootstrap_server_connects_to_a_device_of_lwm2m_1_0_that_knows_it_by_another_name() {
+    let mut servers = Servers::new().await;
+    let mut parameters = Register::new("device", 300);
+    parameters.version = ProtocolVersion::V1_0;
+    let credentials = certified_credentials(&DEVICE, &SERVER);
+    let (_endpoint, device) = waiting_as(parameters, servers.address, credentials, true).await;
+    let called = DtlsDevice::with_certificate(device, "device");
+    let connecting = timeout(SOON, servers.dtls.connect(called)).await;
+    let peer = connecting.unwrap().unwrap();
+    servers.start(&peer).await;
+    assert_eq!(servers.lifetime().await, 1001);
 }
 
 #[tokio::test]

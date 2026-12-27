@@ -8,7 +8,10 @@ use std::{
 };
 
 use lwm2m_client::objects::{Device, Server as ServerObject};
-use lwm2m_core::{path::Path, registration::Register};
+use lwm2m_core::{
+    path::Path,
+    registration::{ProtocolVersion, Register},
+};
 use lwm2m_interop::{LeshanClient, LeshanServer, Network, soon};
 use lwm2m_server::Event;
 use lwm2m_tokio::{
@@ -81,9 +84,9 @@ struct Wave {
 impl Connector for Radio {
     type Connection = Wave;
 
-    async fn connect(&self) -> io::Result<Wave> {
+    async fn connect(&self, version: ProtocolVersion) -> io::Result<Wave> {
         Ok(Wave {
-            socket: self.socket.connect().await?,
+            socket: self.socket.connect(version).await?,
             on: Arc::clone(&self.on),
         })
     }

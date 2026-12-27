@@ -6,6 +6,7 @@ mod attack;
 use std::{sync::Arc, time::Duration};
 
 use attack::{Probe, connected, connector, memory, record};
+use lwm2m_core::registration::ProtocolVersion;
 use lwm2m_tokio::{
     Connection, Connector, DtlsConnection, DtlsServer, PreSharedKey, ServerTransport,
 };
@@ -88,7 +89,10 @@ async fn forged_datagrams_make_sessions_take_little_memory() {
         let connector = connector(near.local_addr().unwrap(), &format!("device-{n}"));
         let forged = Arc::new(connected(address).await);
         tokio::spawn(relay(near, Arc::clone(&forged)));
-        sessions.push((connector.connect().await.unwrap(), forged));
+        sessions.push((
+            connector.connect(ProtocolVersion::V1_1).await.unwrap(),
+            forged,
+        ));
     }
 
     let before = memory();

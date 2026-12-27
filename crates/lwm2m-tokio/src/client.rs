@@ -7,7 +7,7 @@ use lwm2m_client::{
 use lwm2m_core::{
     data::{DataFormat, Node},
     path::Path,
-    registration::{Register, Update},
+    registration::{ProtocolVersion, Register, Update},
 };
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
@@ -246,7 +246,7 @@ impl<O: Objects> Client<O> {
         mut objects: O,
         config: Config,
     ) -> Result<(Self, ClientDriver<C, O>), RegistrationError> {
-        let connector = connector.of_version(parameters.version);
+        let version = parameters.version;
         let machine = Machine::new(parameters, &mut objects, config, OsRandom)?;
         let clock = Clock::new();
         let (commands, received) = mpsc::channel(COMMAND_CAPACITY);
@@ -260,6 +260,7 @@ impl<O: Objects> Client<O> {
             client: machine,
             objects,
             connector: Arc::new(connector),
+            version,
             link: Link::Down,
             disabled: false,
             commands: received,
@@ -533,9 +534,13 @@ impl<C: Connection> Link<C> {
     }
 
     /// Starts to make a new one, in place of what there is.
-    pub fn connect<T: Connector<Connection = C>>(&mut self, connector: &Arc<T>) {
+    pub fn connect<T: Connector<Connection = C>>(
+        &mut self,
+        connector: &Arc<T>,
+        version: ProtocolVersion,
+    ) {
         let connector = Arc::clone(connector);
-        *self = Self::Connecting(Box::pin(async move { connector.connect().await }));
+        *self = Self::Connecting(Box::pin(async move { connector.connect(version).await }));
     }
 
     pub async fn next(&mut self, buffer: &mut [u8]) -> Incoming<C> {
@@ -559,6 +564,7 @@ pub struct ClientDriver<C: Connector, O> {
     client: Machine,
     objects: O,
     connector: Arc<C>,
+    version: ProtocolVersion,
     link: Link<C::Connection>,
     /// Whether the server disabled itself, and the connection is to be closed.
     disabled: bool,
@@ -593,7 +599,7 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                     Link::Up(connection) => drop(connection.send(&datagram).await),
                     // Once there is a connection, the client sends what matters again. Until then
                     // it sends less and less often, which spaces out the attempts to connect.
-                    Link::Down => self.link.connect(&self.connector),
+                    Link::Down => self.link.connect(&self.connector, self.version),
                     Link::Connecting(_) => {}
                 }
             }
@@ -643,7 +649,7 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                             // registered. One that is registering and could not connect goes on:
                             // its retransmissions try again, until they end.
                             if has_moved {
-                                self.link.connect(&self.connector);
+                                self.link.connect(&self.connector, self.version);
                             } else if ended || self.client.is_registered() {
                                 self.client.disconnected(now);
                             }
@@ -750,7 +756,7 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
             }
             Command::MaySleep(reply) => self.sleepers.push(reply),
             Command::Reconnect => {
-                self.link.connect(&self.connector);
+                self.link.connect(&self.connector, self.version);
                 if self.client.starts_over() {
                     // Its attempts go on when this connection cannot be made.
                     self.client.register(now);

@@ -3,6 +3,7 @@
 
 use std::{net::SocketAddr, time::Duration};
 
+use lwm2m_core::registration::ProtocolVersion;
 use lwm2m_tokio::{Connector, DtlsConnector, PreSharedKey};
 use tokio::{net::UdpSocket, time::timeout};
 
@@ -71,7 +72,7 @@ impl Probe {
         let connector = connector(silent.local_addr().unwrap());
         let mut buffer = [0; 2048];
         let hello = tokio::select! {
-            _ = connector.connect() => panic!("nobody answers"),
+            _ = connector.connect(ProtocolVersion::V1_1) => panic!("nobody answers"),
             length = silent.recv(&mut buffer) => buffer[..length.unwrap()].to_vec(),
         };
         let socket = connected(server).await;

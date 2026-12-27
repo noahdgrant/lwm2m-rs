@@ -17,7 +17,10 @@ use lwm2m_client::{
     endpoint::{Config as EndpointConfig, Event as EndpointSaid},
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
-use lwm2m_core::{bootstrap::BootstrapRequest, registration::Register};
+use lwm2m_core::{
+    bootstrap::BootstrapRequest,
+    registration::{ProtocolVersion, Register},
+};
 use lwm2m_server::{Access, AnyNameFromAnywhere, Config, Event, Registration};
 use tokio::{
     net::UdpSocket,
@@ -394,7 +397,7 @@ async fn a_connection_has_the_address_that_the_system_picks() {
     // Without an address of the test: what the system says of a connection has to stay the same.
     let (_server, address) = udp_server().await;
     let connector = UdpConnector::new(&address.to_string()).unwrap();
-    let mut connection = connector.connect().await.unwrap();
+    let mut connection = connector.connect(ProtocolVersion::V1_1).await.unwrap();
     tokio::time::pause();
     for _ in 0..3 {
         tokio::time::advance(Duration::from_secs(60)).await;
@@ -416,7 +419,7 @@ async fn a_connection_checks_as_often_as_it_is_told_and_at_most_once_a_second() 
     ] {
         let mut network = Network::new();
         let connector = connector.in_network(network.open());
-        let mut connection = connector.connect().await.unwrap();
+        let mut connection = connector.connect(ProtocolVersion::V1_1).await.unwrap();
         network.asked.recv().await.unwrap();
         let minute = Duration::from_millis(60_500);
         let received = tokio::time::timeout(minute, connection.receive(&mut [0; 16])).await;
@@ -429,7 +432,11 @@ async fn a_connection_checks_as_often_as_it_is_told_and_at_most_once_a_second() 
 async fn many_datagrams_in_a_row_have_one_check() {
     let (_server, address) = udp_server().await;
     let network = Network::new();
-    let mut connection = network.connector(address).connect().await.unwrap();
+    let mut connection = network
+        .connector(address)
+        .connect(ProtocolVersion::V1_1)
+        .await
+        .unwrap();
     for asked in 1..4 {
         for _ in 0..5 {
             connection.send(b"").await.unwrap();
@@ -464,7 +471,7 @@ struct ScriptedConnection {
 impl Connector for Scripted {
     type Connection = ScriptedConnection;
 
-    async fn connect(&self) -> io::Result<ScriptedConnection> {
+    async fn connect(&self, _: ProtocolVersion) -> io::Result<ScriptedConnection> {
         let number = self.connected.fetch_add(1, Ordering::Relaxed);
         assert!(number < 100, "it tries again without a pause");
         let number = usize::try_from(number).unwrap();

@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use common::{LIFETIME, Random, SERVER, World, address, count, test_server};
+use common::{LIFETIME, Light, Random, SERVER, World, address, count, test_server};
 use embassy_futures::select::select;
 use embassy_net::{ConfigV4, IpEndpoint, Ipv4Address};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
@@ -30,7 +30,7 @@ use lwm2m_core::{
     bootstrap::BootstrapRequest,
     data::{DataFormat, Node, Value},
     path::Path,
-    registration::{Register, Update},
+    registration::{ProtocolVersion, Register, Update},
 };
 use lwm2m_embassy::{
     Bootstrap, BootstrapError, Bootstrapped, Buffers, Client, DtlsFailure, Endpoint,
@@ -68,7 +68,30 @@ fn that_outlasts_alerts() -> (World, Front) {
 }
 
 fn with(key: PreSharedKey) -> (World, Front) {
+    goes_with(World::new(), key)
+}
+
+/// The same with a client of this version.
+fn of_version(version: ProtocolVersion) -> (World, Front) {
     let mut world = World::new();
+    let mut parameters = Register::new("device", LIFETIME);
+    parameters.version = version;
+    let objects = (
+        Server::new(1, LIFETIME),
+        Light::default(),
+        Device::default(),
+    );
+    let client = Client::new(
+        parameters,
+        objects,
+        default_client_config(),
+        count as Random,
+    );
+    world.client = Rc::new(client.unwrap());
+    goes_with(world, PreSharedKey::new(IDENTITY, KEY).unwrap())
+}
+
+fn goes_with(mut world: World, key: PreSharedKey) -> (World, Front) {
     world.stop_client();
     // The one that the world has already is without security.
     world.server = Rc::new(RefCell::new(test_server()));
@@ -346,6 +369,126 @@ fn an_alert_ends_a_handshake_of_the_device_at_once() {
         assert_eq!(world.client.dtls_failure(), None);
         let handshakes = 1 + usize::from(failure.is_some());
         assert_eq!(front.to_server.peers.borrow().len(), handshakes);
+    }
+}
+
+/// This alert, as a fatal one or as a warning.
+fn plain_alert(level: u8, description: u8) -> [u8; 15] {
+    let mut alert = ALERT;
+    (alert[13], alert[14]) = (level, description);
+    alert
+}
+
+/// The table in LwM2M Transport 1.1, section 5.2.9, asks for no more, and LwM2M 1.0 has no such
+/// table.
+#[test]
+fn an_alert_ends_only_the_handshakes_that_the_text_ends() {
+    for (level, description, ends) in [
+        // "Retry", with internal_error under the number that it has.
+        (2, 40, true),
+        (2, 80, true),
+        // "Fail".
+        (2, 48, true),
+        (2, 115, true),
+        // These are warnings by themselves.
+        (1, 0, true),
+        (1, 90, true),
+        (1, 100, true),
+        // "Ignore".
+        (2, 30, false),
+        (2, 41, false),
+        (2, 60, false),
+        (2, 110, false),
+        // Not in the table.
+        (2, 109, false),
+        (2, 120, false),
+        // Only a warning.
+        (1, 115, false),
+    ] {
+        for version in [ProtocolVersion::V1_0, ProtocolVersion::V1_1] {
+            let (mut world, front) = of_version(version);
+            front.to_device.set(|_| Fate::Lost);
+            world.client.register();
+            world.pass(1);
+            let alert = plain_alert(level, description);
+            front.order.signal(Order::Forge(alert.into()));
+            world.settle();
+            let alert = match description {
+                0 => DtlsFailure::Closed,
+                description => DtlsFailure::Alert(description),
+            };
+            let ends = ends && version == ProtocolVersion::V1_1;
+            let failure = world.client.dtls_failure();
+            assert_eq!(failure, ends.then_some(alert), "{alert:?}, {version:?}");
+            if !ends {
+                // Its 60 seconds are over, and a fatal one is the reason.
+                world.pass(60);
+                let reason = match level {
+                    2 => alert,
+                    _ => DtlsFailure::TimedOut,
+                };
+                assert_eq!(world.client.dtls_failure(), Some(reason), "{version:?}");
+            }
+            assert_eq!(noted_alert(&world), Some(description));
+        }
+    }
+}
+
+/// The version has to get from each of them to the session, as it does from a [`Client`].
+#[test]
+fn an_alert_ends_no_handshake_of_an_endpoint_or_a_bootstrap_of_lwm2m_1_0() {
+    for (version, handshakes) in [(ProtocolVersion::V1_0, 1), (ProtocolVersion::V1_1, 2)] {
+        let mut parameters = Register::new("device", LIFETIME);
+        parameters.version = version;
+        let mut it = Several::with(parameters, default_endpoint_config());
+        it.second.to_device.set(|_| Fate::Lost);
+        it.world.pass(1);
+        it.second.order.signal(Order::Forge(ALERT.into()));
+        it.world.settle();
+        it.second.to_device.set(|_| Fate::Arrives);
+        it.until_registered(300);
+        let peers = it.second.to_server.peers.borrow().len();
+        assert_eq!(peers, handshakes, "{version:?}");
+        // There is one world at a time.
+        drop(it);
+
+        let mut world = quiet_world();
+        let front = provision(&mut world);
+        front.to_device.set(|_| Fate::Lost);
+        let outcome = bootstrap_as(version, &mut world, None);
+        world.pass(1);
+        front.order.signal(Order::Forge(ALERT.into()));
+        world.settle();
+        front.to_device.set(|_| Fate::Arrives);
+        world.until(300, |_| outcome.borrow().is_some());
+        assert!(outcome.take().unwrap().0.is_ok());
+        let peers = front.to_server.peers.borrow().len();
+        assert_eq!(peers, handshakes, "{version:?}");
+    }
+}
+
+/// What the text of LwM2M costs where somebody can send to the device as its servers: no server has
+/// to be away for it.
+#[test]
+fn forged_alerts_keep_an_endpoint_from_its_servers_unless_it_outlasts_them() {
+    for (remote, registers) in [
+        (remote as fn(&_) -> _, false),
+        (remote_that_outlasts_alerts, true),
+    ] {
+        let parameters = Register::new("device", LIFETIME);
+        let mut it = Several::connected_by(remote, parameters, default_endpoint_config());
+        for front in [&it.first, &it.second] {
+            front
+                .to_device
+                .with(|datagram| [&UNKNOWN_IDENTITY, datagram].concat());
+        }
+        if registers {
+            it.until_registered(60);
+        }
+        it.world.pass(6 * 60 * 60);
+        for server in [1, 2] {
+            assert_eq!(it.endpoint.is_registered(server), registers);
+        }
     }
 }
 
@@ -840,6 +983,14 @@ type Outcome = Rc<RefCell<Option<(Ended, Option<DtlsFailure>, Objects)>>>;
 
 /// Runs a bootstrap once, with this in place of the key from the factory if there is one.
 fn bootstrap(world: &mut World, key: Option<&'static [u8]>) -> Outcome {
+    bootstrap_as(ProtocolVersion::V1_1, world, key)
+}
+
+fn bootstrap_as(
+    version: ProtocolVersion,
+    world: &mut World,
+    key: Option<&'static [u8]>,
+) -> Outcome {
     let outcome = Outcome::default();
     let (to, stack) = (Rc::clone(&outcome), world.device);
     world.spawn(async move {
@@ -853,7 +1004,8 @@ fn bootstrap(world: &mut World, key: Option<&'static [u8]>) -> Outcome {
         let server = remote(&objects.0.accounts[&0]).unwrap();
         let mut buffers = Buffers::<1280>::new();
         let parameters = BootstrapRequest::new("device");
-        let config = default_bootstrap_config();
+        let mut config = default_bootstrap_config();
+        config.version = version;
         let mut device = Bootstrap::new(parameters, config, count as Random).unwrap();
         let store = async |_: &Bootstrapped, _: &Objects| Ok(());
         let run = device.run(stack, server, &mut buffers, &mut objects, store);

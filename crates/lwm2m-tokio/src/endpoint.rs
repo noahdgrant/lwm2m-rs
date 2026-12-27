@@ -17,7 +17,7 @@ use lwm2m_client::{
 use lwm2m_core::{
     data::{DataFormat, Node},
     path::Path,
-    registration::Register,
+    registration::{ProtocolVersion, Register},
 };
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
@@ -202,10 +202,10 @@ impl<O: Objects> Endpoint<O> {
         };
         let driver = EndpointDriver {
             endpoint: machine,
+            version,
             objects,
             connect: Box::new(move |objects, instance| {
-                let connector = connect(objects, instance).map_err(io::Error::other)?;
-                Ok(connector.of_version(version))
+                connect(objects, instance).map_err(io::Error::other)
             }),
             store: Box::new(|_, _, _| Box::pin(ready(Ok(())))),
             storing: None,
@@ -386,6 +386,7 @@ struct Line<C> {
 #[must_use = "the endpoint does nothing until its driver runs"]
 pub struct EndpointDriver<C: Connector, O> {
     endpoint: Machine,
+    version: ProtocolVersion,
     objects: O,
     connect: Connect<C, O>,
     store: Store<O>,
@@ -701,7 +702,7 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
         let link = match connector {
             Ok(connector) => {
                 let mut link = Link::Down;
-                link.connect(&Arc::new(connector));
+                link.connect(&Arc::new(connector), self.version);
                 link
             }
             Err(error) => Link::Connecting(Box::pin(async { Err(error) })),

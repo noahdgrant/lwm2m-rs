@@ -107,14 +107,17 @@
 //! over, whatever came of it, so that a server that observes it is not notified of each. In a session
 //! one that is not encrypted is ignored.
 //!
-//! An alert of the server ends a handshake, as LwM2M has it (LwM2M Transport 1.1, section 5.2.9), and
-//! `Client::dtls_failure` has it. In a handshake it is not encrypted, so **anyone who can send datagrams
-//! to the device from the address of its server can keep it from connecting**. With
-//! `PreSharedKey::outlast_alerts` an alert does not do that: the handshake then goes on for its 60 seconds, and only
-//! when it is not done by then does `Client::dtls_failure` have the last fatal alert that came.
-//! An [`Endpoint`] then goes to its bootstrap server if that says that the credentials are
-//! wrong ([`lwm2m_client::needs_credentials`]), no more often than its limits allow, and goes on
-//! trying with those that it has.
+//! An alert of the server ends a handshake of a client of LwM2M 1.1, if it is one of those after
+//! which that has to consider the handshake failed (LwM2M Transport 1.1, section 5.2.9), and
+//! `Client::dtls_failure` has it. In a handshake it is not encrypted, so **anyone who can send
+//! datagrams to the device from the address of its server can keep it from ever registering**, with
+//! an alert for each handshake, while the server works. With `PreSharedKey::outlast_alerts` an
+//! alert does not do that: the handshake then goes on for its 60 seconds, and only when it is not
+//! done by then does `Client::dtls_failure` have the last fatal alert that came. That is always so
+//! for a client of LwM2M 1.0, whose text does not say what comes of an alert. An [`Endpoint`] then
+//! goes to its bootstrap server if that says that the credentials are wrong
+//! ([`lwm2m_client::needs_credentials`]), no more often than its limits allow, and goes on trying
+//! with those that it has.
 //!
 //! ## The randomness has to be good
 //!

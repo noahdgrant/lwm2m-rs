@@ -46,11 +46,19 @@
 //!   account away, the wait is short again after two days. If there is no more reason to bootstrap
 //!   by the time, it does not. If the bootstrap failed, the reason stays.
 //! - Before a DTLS handshake is done anyone can forge an alert, so none is trusted
-//!   ([`Endpoint::alert_received`]). By itself it changes no account and no attempt to register. What
-//!   it can do is have the device bootstrap in an outage before all attempts have failed. The
-//!   accounts then change only as the bootstrap server says, over a connection of its own. One that
-//!   is not why anything ended, such as a warning, never does that: it is only noted
-//!   ([`Endpoint::alert_noted`]).
+//!   ([`Endpoint::alert_received`]). By itself it changes no account. The accounts change only as the
+//!   bootstrap server says, over a connection of its own. One that is not why anything ended, such as
+//!   a warning, never has the device bootstrap: it is only noted ([`Endpoint::alert_noted`]).
+//! - **Where the transport ends a handshake because of an alert, a forged one can keep the device
+//!   from ever registering.** LwM2M 1.1 has it so (LwM2M Transport 1.1, section 5.2.9), and it is
+//!   the default of `lwm2m-tokio` and `lwm2m-embassy` for a device of 1.1. Who can send datagrams
+//!   to the device from the address of its server needs one for each handshake, and no server has
+//!   to be away for it. The device goes on trying: each transmission of a Register begins another
+//!   handshake. When the alert says that the credentials are wrong it also bootstraps, as often as
+//!   the waits above allow, and the same can be done to that. `outlast_alerts`, which both crates
+//!   have, is against it: a handshake then ends only when it fails by itself, and one with a server
+//!   that answers does not. What an alert can still do then is have the device bootstrap in an
+//!   outage before all attempts have failed.
 //! - Such a bootstrap costs what any does. A server whose account it writes again starts from the
 //!   beginning, so the next Register waits for the Initial Registration Delay Timer (14) that is
 //!   written, however short the outage is. The device also registers anew with servers that
@@ -1059,12 +1067,12 @@ impl<R: Random + Clone> Endpoint<R> {
     /// it, as without an alert.
     ///
     /// The Server object has the alert from then on (`/1/x/11`), also for the other servers. While
-    /// the changes of a bootstrap are being stored it gets it only after that. When the alert is one
-    /// that [`needs_credentials`], the device bootstraps, unless Bootstrap on Registration Failure
-    /// (16) of that server is false. The [module](self) says how long that waits, and what a
-    /// forged alert can cost. LwM2M has an alert end a handshake (LwM2M Transport 1.1, section 5.2.9).
-    /// One that is not encrypted may be forged, and the true answer may come after it, so a transport
-    /// can also go on until the handshake has had its time.
+    /// the changes of a bootstrap are being stored it gets it only after that. When the alert is
+    /// one that [`needs_credentials`], the device bootstraps, unless Bootstrap on Registration
+    /// Failure (16) of that server is false. The [module](self) says how long that waits, and what
+    /// a forged alert can cost. LwM2M 1.1 has the alerts of a table end a handshake (LwM2M
+    /// Transport 1.1, section 5.2.9). One that is not encrypted may be forged, and the true answer
+    /// may come after it, so a transport can also go on until the handshake has had its time.
     ///
     /// It has to be the reason for that end. For any other alert, such as a warning, there is
     /// [`alert_noted`](Self::alert_noted).
