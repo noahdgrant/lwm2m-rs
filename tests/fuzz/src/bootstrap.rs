@@ -546,6 +546,8 @@ struct AskedFor {
     /// The requests that have no answer yet, and all there were, by token.
     waiting: BTreeMap<Vec<u8>, (RequestType, Vec<String>)>,
     seen: BTreeSet<Vec<u8>>,
+    /// The tokens of the requests to delete all rights.
+    all_tokens: BTreeSet<Vec<u8>>,
     /// To delete all rights, or these.
     all: bool,
     rights: BTreeSet<u16>,
@@ -565,18 +567,21 @@ impl AskedFor {
         };
         let segments = packet.get_option(CoapOption::UriPath).into_iter().flatten();
         let path: Vec<_> = (segments.map(|it| String::from_utf8_lossy(it).into_owned())).collect();
+        let token = packet.get_token().to_vec();
         if method == RequestType::Delete {
             // Also when it is refused, which only makes this less strict.
             let path = Path::from_segments(path.iter().map(String::as_str));
             match path {
-                Ok(Path::Root | Path::Object(2)) => self.all = true,
+                Ok(Path::Root | Path::Object(2)) => {
+                    self.all = true;
+                    self.all_tokens.insert(token.clone());
+                }
                 Ok(Path::Instance(2, id)) => drop(self.rights.insert(id)),
                 _ => {}
             }
             let is_account = matches!(path, Ok(Path::Object(0) | Path::Instance(0, _)));
             self.accounts |= is_account;
         }
-        let token = packet.get_token().to_vec();
         if self.seen.insert(token.clone()) {
             self.waiting.insert(token, (method, path));
         }
@@ -590,27 +595,27 @@ impl AskedFor {
         if answer.get_option(ECHO).is_some() || code == ResponseType::Continue {
             return;
         }
+        // Also when the request was seen before: a changed or late copy of it is carried out as a
+        // new one, and from here that looks the same as an answer sent once more.
+        if code == ResponseType::Deleted && self.all_tokens.contains(answer.get_token()) {
+            self.is_refused = false;
+        }
         let Some((method, path)) = self.waiting.remove(answer.get_token()) else {
             return;
         };
         let is_error = u8::from(answer.header.code) >= 0x80;
-        match method {
-            RequestType::Delete if !is_error && (path.is_empty() || path == ["2"]) => {
-                self.is_refused = false;
-            }
-            RequestType::Put if is_error && path.first().is_some_and(|first| first == "2") => {
-                self.is_refused = true;
-            }
-            _ => {}
+        let is_rights = path.first().is_some_and(|first| first == "2");
+        if method == RequestType::Put && is_error && is_rights {
+            self.is_refused = true;
         }
     }
 
     /// What there was in the bootstrap that is over. A request of it that comes once more gets the
     /// answer it had, and says nothing about the next.
     fn take(&mut self) -> Self {
-        let seen = self.seen.clone();
         let next = Self {
-            seen,
+            seen: self.seen.clone(),
+            all_tokens: self.all_tokens.clone(),
             ..Self::default()
         };
         std::mem::replace(self, next)
