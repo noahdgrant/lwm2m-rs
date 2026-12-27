@@ -2,10 +2,19 @@
 //! machine.
 #![cfg(feature = "dtls")]
 
-use std::{io, net::SocketAddr, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
 
 use lwm2m_client::{
-    bootstrap::Failure,
+    AccountState,
+    bootstrap::{Changes, Failure},
     endpoint::{Config as EndpointConfig, Event as EndpointSaid},
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
@@ -14,7 +23,7 @@ use lwm2m_core::{
 };
 use lwm2m_server::{
     Config as ServerConfig, Event as ServerEvent, Refusal,
-    bootstrap::{Access, Account, Config, Configuration, Event},
+    bootstrap::{Access, Account, Config, Configuration, Event, StartError},
 };
 use lwm2m_tokio::{
     AccountConnection, AccountConnector, Alert, Bootstrap, BootstrapError, BootstrapHandle,
@@ -501,7 +510,7 @@ async fn a_server_cannot_start_with_a_device_that_has_no_session() {
 }
 
 #[tokio::test]
-async fn a_server_starts_with_a_device_that_keeps_its_session() {
+async fn a_device_that_waits_for_its_bootstrap_server_makes_a_session_for_each_bootstrap() {
     let (transport, address) = bind(MANAGEMENT).await;
     let (server, driver) = Server::new(transport, ServerConfig::default());
     let mut registered = server.events().unwrap();
@@ -543,15 +552,168 @@ async fn a_server_starts_with_a_device_that_keeps_its_session() {
         device.parameters.lifetime
     };
     assert_eq!(lifetime().await, 1001);
-    let request = BootstrapRequest::new("device");
-    handle.start(peer.clone(), request).await.unwrap();
-    assert!(matches!(events.recv().await, Ok(Event::Started { .. })));
-    let event = timeout(SOON, events.recv()).await.unwrap().unwrap();
+    // The one that it has asked in is of no use for the next.
+    let started = handle
+        .start(peer.clone(), BootstrapRequest::new("device"))
+        .await;
     assert!(
-        matches!(&event, Event::Finished { address, .. } if *address == peer),
-        "{event:?}"
+        matches!(started, Err(BootstrapStartError::SessionUsed)),
+        "{started:?}"
     );
-    assert_eq!(lifetime().await, 1002);
+
+    let mut used = peer.clone();
+    for expected in [1002, 1003] {
+        // The device keeps it for some seconds, to send its last answer again. Then it makes another.
+        tokio::time::pause();
+        tokio::time::advance(SOON).await;
+        tokio::time::resume();
+        let another = async {
+            while let Err(error) = handle
+                .start(peer.clone(), BootstrapRequest::new("device"))
+                .await
+            {
+                let is_waited_for = matches!(
+                    error,
+                    BootstrapStartError::SessionUsed | BootstrapStartError::NotReachable(_)
+                );
+                assert!(is_waited_for, "{error}");
+                tokio::task::yield_now().await;
+            }
+        };
+        timeout(SOON, another).await.unwrap();
+        assert!(matches!(events.recv().await, Ok(Event::Started { .. })));
+        let event = timeout(SOON, events.recv()).await.unwrap().unwrap();
+        let Event::Finished { address, .. } = event else {
+            panic!("{event:?}");
+        };
+        assert_eq!(address.identity(), peer.identity());
+        assert_ne!(address, used);
+        used = address;
+        assert_eq!(lifetime().await, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_server_does_not_start_in_the_session_that_a_device_is_configured_in() {
+    let (transport, address) = bind(BOOTSTRAP).await;
+    let provider = |_: &DtlsPeer, _: &BootstrapRequest| Ok(Configuration::new());
+    let server = BootstrapServer::new(transport, Config::default(), provider);
+    let (mut events, handle) = (server.events(), server.handle());
+    tokio::spawn(server.run());
+    // It asks, and answers nothing.
+    let objects = objects(address, credentials(BOOTSTRAP, "device"));
+    let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
+    let mut silent = connector.connect().await.unwrap();
+    // A POST to /bs?ep=device.
+    let request = b"\x41\x02\x00\x01\x01\xb2bs\x49ep=device";
+    silent.send(request).await.unwrap();
+    let event = timeout(SOON, events.recv()).await.unwrap().unwrap();
+    let Event::Started { address: peer, .. } = event else {
+        panic!("{event:?}");
+    };
+    // Another session would end that.
+    let started = handle.start(peer, BootstrapRequest::new("device")).await;
+    assert!(
+        matches!(
+            started,
+            Err(BootstrapStartError::Start(StartError::UnderWay))
+        ),
+        "{started:?}"
+    );
+}
+
+/// A server that knows the device only by the key for this purpose, whatever that is at the time, and
+/// a bootstrap server that gives the device that key.
+async fn serve_with_changing_key() -> (
+    Arc<AtomicU8>,
+    SocketAddr,
+    Server<DtlsPeer>,
+    Receiver<ServerEvent<DtlsPeer>>,
+) {
+    let purpose = Arc::new(AtomicU8::new(MANAGEMENT));
+    let known = Arc::clone(&purpose);
+    let keys = move |identity: &[u8]| {
+        let identity = str::from_utf8(identity).ok()?;
+        PreSharedKey::new(key(known.load(Ordering::Relaxed), identity)).ok()
+    };
+    let transport = DtlsServer::bind("127.0.0.1:0", keys).await.unwrap();
+    let address = transport.local_addr().unwrap();
+    let (server, driver) = Server::new(transport, ServerConfig::default());
+    let registered = server.events().unwrap();
+    tokio::spawn(driver.run());
+
+    let (transport, bootstrap_server) = bind(BOOTSTRAP).await;
+    let given = Arc::clone(&purpose);
+    let provider = move |_: &DtlsPeer, _: &BootstrapRequest| {
+        let credentials = credentials(given.load(Ordering::Relaxed), "device");
+        let account = Account::new(7, format!("coaps://{address}"), credentials);
+        Ok(Configuration::new().delete(Path::Root).server(&account))
+    };
+    let configures = BootstrapServer::new(transport, Config::default(), provider);
+    tokio::spawn(configures.run());
+    (purpose, bootstrap_server, server, registered)
+}
+
+async fn has_registered(events: &mut Receiver<ServerEvent<DtlsPeer>>) {
+    let is_registered =
+        async { while !matches!(events.recv().await.unwrap(), ServerEvent::Registered { .. }) {} };
+    timeout(SOON, is_registered).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_client_by_itself_gets_a_new_session_when_a_bootstrap_changes_its_key() {
+    let (purpose, bootstrap_server, _server, mut registered) = serve_with_changing_key().await;
+    let mut objects = objects(bootstrap_server, credentials(BOOTSTRAP, "device"));
+    let done = bootstrap(&mut objects, BootstrapRequest::new("device")).await;
+    let account = done.unwrap().servers.swap_remove(0);
+    let start = |objects: Objects| {
+        let connector = AccountConnector::new(&objects.0.accounts[&account.security_instance]);
+        let mut config = default_client_config();
+        config.server_instance = account.server_instance;
+        let parameters = Register::new("device", 86_400);
+        Client::with_config(connector.unwrap(), parameters, objects, config).unwrap()
+    };
+    let (client, driver) = start(objects);
+    let running = tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    has_registered(&mut registered).await;
+
+    purpose.store(3, Ordering::Relaxed);
+    let copy = client.with_objects(|objects| objects.clone()).await;
+    let done = bootstrap(&mut copy.unwrap(), BootstrapRequest::new("device")).await;
+    let changes = done.unwrap().changes;
+    let applied = changes.clone();
+    let applied = client.with_objects(move |objects| applied.apply(objects));
+    applied.await.unwrap().unwrap();
+    let state = client.bootstrapped(changes).await.unwrap();
+    assert_eq!(state, AccountState::Renewed);
+
+    // The server does not know the key of before any more.
+    drop(client);
+    let (client, driver) = start(running.await.unwrap());
+    tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    has_registered(&mut registered).await;
+    let nothing = client.bootstrapped(Changes::default()).await.unwrap();
+    assert_eq!(nothing, AccountState::Same);
+}
+
+#[tokio::test]
+async fn an_endpoint_gets_a_new_session_when_a_bootstrap_changes_the_key_of_a_server() {
+    let (purpose, bootstrap_server, _server, mut registered) = serve_with_changing_key().await;
+    let objects = objects(bootstrap_server, credentials(BOOTSTRAP, "device"));
+    let connect =
+        |objects: &Objects, instance| AccountConnector::new(&objects.0.accounts[&instance]);
+    let parameters = Register::new("device", 300);
+    let config = EndpointConfig::default();
+    let (endpoint, driver) = Endpoint::new(connect, parameters, objects, config).unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    has_registered(&mut registered).await;
+    purpose.store(3, Ordering::Relaxed);
+    endpoint.bootstrap().await.unwrap();
+    // The server does not know the key of before any more.
+    has_registered(&mut registered).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -719,7 +881,14 @@ async fn a_bootstrap_server_connects_to_a_device_that_has_no_session() {
         servers.start(&peer).await;
         assert_eq!(servers.lifetime().await, 1001);
 
-        // The same once more, in a session that takes the place of the one before.
+        // The same once more, which takes a session that takes the place of the one before.
+        let request = BootstrapRequest::new("device");
+        let again = servers.bootstrap.start(peer.clone(), request).await;
+        assert!(
+            matches!(again, Err(BootstrapStartError::SessionUsed)),
+            "{again:?}"
+        );
+        assert!(servers.bootstrapped.try_recv().is_err());
         let next = servers.dtls.connect(called(device)).await.unwrap();
         assert_ne!(next, peer);
         assert_eq!(next.identity(), peer.identity());
@@ -823,19 +992,22 @@ async fn a_server_that_is_gone_connects_to_no_device() {
 }
 
 /// Waits until the server has no session with the device, and makes sure that it has not configured
-/// it until then.
+/// it until then. The clock stands still meanwhile, or the device could just have ended the session
+/// some seconds after a bootstrap.
 async fn is_shut_out(servers: &mut Servers, peer: &DtlsPeer) {
-    let shut_out = async {
-        loop {
-            let request = BootstrapRequest::new("device");
-            let started = servers.bootstrap.start(peer.clone(), request).await;
-            if let Err(BootstrapStartError::NotReachable(_)) = started {
-                return;
-            }
-            tokio::task::yield_now().await;
+    let begun_at = std::time::Instant::now();
+    tokio::time::pause();
+    loop {
+        let request = BootstrapRequest::new("device");
+        let started = servers.bootstrap.start(peer.clone(), request).await;
+        if let Err(BootstrapStartError::NotReachable(_)) = started {
+            break;
         }
-    };
-    timeout(SOON, shut_out).await.unwrap();
+        assert!(begun_at.elapsed() < SOON, "{started:?}");
+        // It never waits, so that the clock does not go on by itself.
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
     while let Ok(event) = servers.bootstrapped.try_recv() {
         assert!(!matches!(event, Event::Finished { .. }), "{event:?}");
     }
@@ -867,9 +1039,6 @@ async fn a_session_ends_with_the_account_that_it_was_made_for() {
                 .with_objects(|objects| objects.2.battery_level = Some(1))
                 .await
                 .unwrap();
-            if has_said_something {
-                servers.start(&peer).await;
-            }
             endpoint.with_objects(change).await.unwrap();
             is_shut_out(&mut servers, &peer).await;
         }

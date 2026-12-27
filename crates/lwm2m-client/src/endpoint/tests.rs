@@ -2908,6 +2908,87 @@ fn the_bootstrap_server_can_start_only_when_the_application_lets_it() {
     assert!(!world.log().iter().any(|what| what.contains("connect")));
 }
 
+/// One that lets the bootstrap server start, over DTLS.
+fn listening_over_dtls() -> World {
+    let mut world = World::listening().server(1, Accept, any);
+    let account = world.objects.0.accounts.get_mut(&0).unwrap();
+    account.uri = "COAPS://server-0.example.com".to_string();
+    world
+}
+
+#[test]
+fn over_dtls_each_bootstrap_has_a_connection_of_its_own() {
+    let mut world = listening_over_dtls().start();
+    assert_eq!(world.log(), ["0 register 1", "0 connect"]);
+    world.configure(&[(1, &[])]);
+    for _ in 0..3 {
+        let peer = world.bootstrap_peer().unwrap();
+        let done_at = world.now.as_secs();
+        world.configure_now();
+        // Its last answer may have to be sent again.
+        assert_eq!(world.bootstrap_peer(), Some(peer));
+        world.run(0);
+        assert_eq!(world.log(), [format!("{done_at} register 1")]);
+        world.run(1);
+        assert_eq!(world.log(), [format!("{} connect", done_at + 6)]);
+        assert!(world.endpoint.is_listening(world.bootstrap_peer().unwrap()));
+        world.run(24 * 60);
+        assert!(world.log().is_empty());
+    }
+
+    // One that the device asks for does not go over the one that waits.
+    let waits = world.bootstrap_peer().unwrap();
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    assert!(!world.connected.contains_key(&waits));
+    assert!(
+        world
+            .log()
+            .contains(&format!("{} bootstrap", world.now.as_secs()))
+    );
+}
+
+#[test]
+fn over_dtls_a_bootstrap_that_fails_leaves_its_connection_to_no_other() {
+    // One that the server has started, and does not finish.
+    let mut world = listening_over_dtls().start();
+    world.log();
+    let peer = world.bootstrap_peer().unwrap();
+    world.ask(peer, RequestType::Delete, "/1", &[]);
+    world.settle();
+    world.run(30);
+    let log = world.log();
+    assert!(
+        matches!(&log[..], [what] if what.ends_with("connect")),
+        "{log:?}"
+    );
+    world.configure(&[(2, &[])]);
+    world.configure_now();
+    assert!(world.is_registered(2));
+
+    // The same while the device waits to ask by itself, which then has a new one.
+    let mut world = World::listening();
+    let account = world.objects.0.accounts.get_mut(&0).unwrap();
+    account.uri = "coaps://server-0.example.com".to_string();
+    account.hold_off = Some(3600);
+    let mut world = world.start();
+    world.log();
+    let peer = world.bootstrap_peer().unwrap();
+    world.ask(peer, RequestType::Delete, "/1", &[]);
+    world.settle();
+    world.configure(&[(1, &[])]);
+    world.run(61);
+    let log = world.log();
+    assert!(
+        matches!(&log[..], [connect, asks, _, ..]
+            if connect.ends_with("connect") && asks == "3600 bootstrap"),
+        "{log:?}"
+    );
+    assert!(world.is_registered(1));
+}
+
 #[test]
 fn the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts() {
     // It has no connection to it until a server has accepted it,

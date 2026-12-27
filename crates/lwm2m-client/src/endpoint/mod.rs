@@ -85,6 +85,10 @@
 //!   nothing: what the endpoint was going to do it does then.
 //! - The connection for that is made again when it has ended, or could not be made: after a second at
 //!   first, and that doubles up to an hour until that server sends something.
+//! - With `coaps` each bootstrap has a DTLS session of its own (LwM2M 1.0.2, section 5.2.5). So when
+//!   one is done, or has failed, the endpoint closes the connection it went over, and makes another
+//!   for the next that the bootstrap server starts. Without DTLS the connection stays, as the server
+//!   knows the device by its address.
 //! - A server that has failed is tried again after [`Config::last_resort`], a day, whether another
 //!   is registered with or not. So an outage does not lose a server for good. This goes beyond the
 //!   specification, by which the device gives up on it. With `None` it does.
@@ -293,8 +297,9 @@ pub struct Config {
     /// Nothing is sent over that connection while it is idle, so the device can become deaf without
     /// noticing: a NAT on the way forgets the address, often within minutes, or the bootstrap server
     /// restarts and has no DTLS session any more. It then hears that server again only after the next
-    /// bootstrap that it asks for, or a new connection. Over DTLS the connection also holds one of
-    /// the sessions that the bootstrap server has room for, all the time.
+    /// bootstrap that it asks for, or a new connection. Over DTLS the device makes a new session after
+    /// each bootstrap, some seconds after it, as one is for a single bootstrap. The connection then also
+    /// holds one of the sessions that the bootstrap server has room for, all the time.
     ///
     /// Over plain `coap` anyone who can send from that server's address can configure the device, at
     /// any time. They can also start bootstraps that never finish. During each the other servers get
@@ -629,6 +634,9 @@ struct Configuring<R> {
     /// Whether the account of the bootstrap server is another since, so that the connection is of no
     /// use after that.
     is_outdated: bool,
+    /// Whether the connection has a security context, of which each bootstrap needs its own (LwM2M
+    /// 1.0.2, section 5.2.5).
+    is_secure: bool,
 }
 
 /// An account of a bootstrap server that may not stay.
@@ -1102,6 +1110,7 @@ impl<R: Random + Clone> Endpoint<R> {
                     && configuring.has_account(objects)
                 {
                     configuring.until = None;
+                    self.renew_connection(now);
                 } else {
                     self.end_bootstrap(now);
                 }
@@ -1493,7 +1502,7 @@ impl<R: Random + Clone> Endpoint<R> {
         if self.is_bootstrapping() {
             return Ok(());
         }
-        let mut configuring = self.new_bootstrap()?;
+        let mut configuring = self.new_bootstrap(objects)?;
         configuring.bootstrap.start(objects, now)?;
         self.end_bootstrap(now);
         self.is_wanted = false;
@@ -1505,7 +1514,7 @@ impl<R: Random + Clone> Endpoint<R> {
         Ok(())
     }
 
-    fn new_bootstrap(&mut self) -> Result<Configuring<R>, NoAccount> {
+    fn new_bootstrap(&mut self, objects: &mut dyn Objects) -> Result<Configuring<R>, NoAccount> {
         let bootstrap = Bootstrap::new(
             self.bootstrap_request(),
             self.config.bootstrap.clone(),
@@ -1524,6 +1533,7 @@ impl<R: Random + Clone> Endpoint<R> {
             is_by_server: false,
             until: None,
             is_outdated: false,
+            is_secure: bootstrap::is_secure(objects),
         })
     }
 
@@ -1540,7 +1550,7 @@ impl<R: Random + Clone> Endpoint<R> {
             return;
         }
         if self.bootstrap.is_none() {
-            self.bootstrap = self.new_bootstrap().ok();
+            self.bootstrap = self.new_bootstrap(objects).ok();
         }
         let Some(configuring) = &mut self.bootstrap else {
             return;
@@ -1642,6 +1652,19 @@ impl<R: Random + Clone> Endpoint<R> {
         if let Some(configuring) = self.bootstrap.take() {
             self.listening.starts = configuring.bootstrap.starts();
             self.closing.push_back(configuring.peer);
+        }
+    }
+
+    /// Closes the connection that a bootstrap has gone over, if the next one needs a security context
+    /// of its own. The device then makes another for that.
+    fn renew_connection(&mut self, now: Duration) {
+        if let Some(configuring) = &mut self.bootstrap
+            && configuring.is_secure
+            && mem::take(&mut configuring.connected)
+        {
+            configuring.bootstrap.disconnected(now);
+            self.closing.push_back(configuring.peer);
+            self.listening.wait(now);
         }
     }
 
@@ -1895,7 +1918,7 @@ impl<R: Random + Clone> Endpoint<R> {
                     // The one that goes on is what the application wants.
                     self.is_wanted = false;
                     // By this connection the server knows a device that it has started with.
-                    let is_known = was_by_server && is_there;
+                    let is_known = was_by_server && is_there && !configuring.is_secure;
                     if !is_known && mem::take(&mut configuring.connected) {
                         // The server may have another address by now.
                         self.closing.push_back(configuring.peer);
@@ -1907,6 +1930,7 @@ impl<R: Random + Clone> Endpoint<R> {
                         self.has_bootstrapped(now);
                     }
                     self.forget_asked();
+                    self.renew_connection(now);
                 } else {
                     if !was_by_server && !self.is_bootstrapping() {
                         self.has_bootstrapped(now);
@@ -1972,18 +1996,7 @@ impl<R: Random + Clone> Endpoint<R> {
             server.settings = Settings::read(instance, &self.config, objects);
             server.needs_help = false;
             server.client.set_retry(server.settings.retry);
-            server.client.objects_changed(objects, now);
-            // It may observe what the bootstrap server wrote, or have lost the right to what it
-            // observes.
-            let mut last = None;
-            for (path, _) in changes.iter() {
-                let Path::Instance(object, _) = path else {
-                    continue;
-                };
-                if last.replace(object) != Some(object) {
-                    (server.client).values_changed(Path::Object(object), objects, now);
-                }
-            }
+            server.client.configured(changes, objects, now);
             self.servers.push(server);
         }
         self.sort();

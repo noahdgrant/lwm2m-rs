@@ -22,7 +22,7 @@ use lwm2m_core::{
 use crate::{
     access,
     attempts::Attempts,
-    bootstrap::view,
+    bootstrap::{self, Changes, view},
     dispatch::{self, Asking, BINDING, Dispatcher, Later, Outcome, Reading, Reply, Then},
     fresh::Fresh,
     later::{Answer, Answered, Request, Ticket, TicketId},
@@ -194,6 +194,25 @@ pub struct Sleep {
     /// When it has to be awake again, and call [`Client::handle_timeout`]. It is after `from`. `None`
     /// when the client has nothing to do until the application calls it.
     pub until: Option<Duration>,
+}
+
+/// What a bootstrap has made of the account that a client is for: see [`Client::bootstrapped`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "the connection may have to be made again"]
+pub enum AccountState {
+    /// It is the same. The client goes on, over the connection there is.
+    Same,
+    /// The server is the same, but its instance of the Security object was written, or is another
+    /// now. So its address or the credentials may have changed.
+    ///
+    /// Close the connection, make a new one to the server as the objects have it now, and call
+    /// [`Client::reconnected`]: the client registers again (LwM2M 1.0.2, section 5.2.5).
+    Renewed,
+    /// The device has no such account any more, or the client's instance of the Server object is about
+    /// another server. Deregister if the old server should know, close the connection, and end the
+    /// client ([`Client::close`]). [`bootstrap::servers`](crate::bootstrap::servers) says which servers
+    /// there are now.
+    Gone,
 }
 
 impl Default for Config {
@@ -822,6 +841,9 @@ pub struct Client<R> {
     random: R,
     retry: Retry,
     server_instance: u16,
+    /// The Short Server ID and the instance of the Security object of the server, for
+    /// [`Client::bootstrapped`].
+    account: Option<(u16, u16)>,
     dispatcher: Dispatcher,
     /// Of the next question to an object.
     next_ticket: TicketId,
@@ -882,7 +904,8 @@ impl<R: Random> Client<R> {
         config: Config,
         random: R,
     ) -> Result<Self, RegistrationError> {
-        let client = Self::with_any(parameters, objects, config, random)?;
+        let mut client = Self::with_any(parameters, objects, config, random)?;
+        client.account = client.find_account(objects);
         match missing_object(objects) {
             Some(id) => Err(RegistrationError::NoObject(id)),
             None => Ok(client),
@@ -937,6 +960,7 @@ impl<R: Random> Client<R> {
             random,
             retry: config.retry,
             server_instance: config.server_instance,
+            account: None,
             dispatcher,
             next_ticket,
             waiting: Vec::new(),
@@ -1113,6 +1137,72 @@ impl<R: Random> Client<R> {
         self.look_at(objects);
         self.update_if_needed(now);
         self.report(objects, now);
+    }
+
+    /// Tells the client that a bootstrap has changed the objects, which have these changes already, and
+    /// says whether its connection can stay. An [`Endpoint`](crate::endpoint::Endpoint) does all of
+    /// this by itself.
+    ///
+    /// When the instance of the Security object that is about the client's server was written, the
+    /// connection to that server has to be closed and made again with what is there now (LwM2M 1.0.2,
+    /// section 5.2.5). That is so also when the same was written once more, as the client does not
+    /// look at keys. With [`AccountState::Same`] this does what
+    /// [`objects_changed`](Self::objects_changed) and [`values_changed`](Self::values_changed) do, for
+    /// all the changes. Otherwise it sends nothing.
+    ///
+    /// Call it once for each bootstrap that succeeds, for each client: with the changes of
+    /// [`Finished`](crate::bootstrap::Event::Finished), or after
+    /// [`Bootstrap::stored`](crate::bootstrap::Bootstrap::stored) when the application stores them
+    /// first. The Security object has to be among the client's objects, both now and when the client
+    /// was made. When it is not there now this is [`AccountState::Gone`].
+    pub fn bootstrapped(
+        &mut self,
+        changes: &Changes,
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) -> AccountState {
+        let before = self.account;
+        let Some((server, security)) = self.find_account(objects) else {
+            return AccountState::Gone;
+        };
+        if before.is_some_and(|(id, _)| id != server) {
+            return AccountState::Gone;
+        }
+        self.account = Some((server, security));
+        if before == self.account && changes.get(view::SECURITY, security).is_none() {
+            self.configured(changes, objects, now);
+            return AccountState::Same;
+        }
+        // For the next Register.
+        self.look_at(objects);
+        AccountState::Renewed
+    }
+
+    fn find_account(&self, objects: &mut dyn Objects) -> Option<(u16, u16)> {
+        let servers = bootstrap::servers(objects);
+        let mut servers = servers.iter();
+        let own = servers.find(|account| account.server_instance == self.server_instance)?;
+        Some((own.short_server_id, own.security_instance))
+    }
+
+    /// Looks at what a bootstrap server wrote. The server may observe that, or have lost the right to
+    /// what it observes.
+    pub(crate) fn configured(
+        &mut self,
+        changes: &Changes,
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) {
+        self.objects_changed(objects, now);
+        let mut last = None;
+        for (path, _) in changes.iter() {
+            let Path::Instance(object, _) = path else {
+                continue;
+            };
+            if last.replace(object) != Some(object) {
+                self.values_changed(Path::Object(object), objects, now);
+            }
+        }
     }
 
     /// The same for what another server did.

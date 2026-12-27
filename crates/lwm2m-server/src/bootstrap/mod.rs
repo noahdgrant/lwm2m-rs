@@ -544,6 +544,11 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         Ok(())
     }
 
+    /// Whether the client at this address is being configured.
+    pub fn is_configuring(&self, address: &A) -> bool {
+        self.sent(address).is_some()
+    }
+
     /// How many clients are being configured.
     pub fn sessions(&self) -> usize {
         self.sessions.len()

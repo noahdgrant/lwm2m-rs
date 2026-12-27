@@ -158,7 +158,7 @@ impl Changes {
         self.opens = opens;
     }
 
-    pub(super) fn get(&self, object: u16, instance: u16) -> Option<&Change> {
+    pub(crate) fn get(&self, object: u16, instance: u16) -> Option<&Change> {
         self.of.get(&object)?.get(&instance)
     }
 

@@ -123,6 +123,15 @@ pub trait ServerTransport: Send + 'static {
         Ok(peer)
     }
 
+    /// Whether the server may start a bootstrap with this client, which [`find`](Self::find) gave. Over
+    /// a secure transport each needs a session of its own (LwM2M 1.0.2, section 5.2.5), so it may not
+    /// once a datagram was sent or received in this one. By default it always may, as is right without
+    /// security.
+    fn is_unused(&self, peer: &Self::Peer) -> bool {
+        let _ = peer;
+        true
+    }
+
     /// Sends a datagram. If it fails the datagram is lost, as any can be.
     ///
     /// The driver does nothing else until this ends, not even for a time limit of its own. A

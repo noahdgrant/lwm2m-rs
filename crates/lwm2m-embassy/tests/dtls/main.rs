@@ -969,12 +969,13 @@ fn an_endpoint_that_listens_keeps_a_session_with_the_bootstrap_server() {
     let mut it = Several::with(Register::new("device", LIFETIME), config);
     it.until_registered(5);
     it.world.pass(60);
-    assert_eq!(it.provisioning.connected.borrow().len(), 1);
-    assert!(it.provisioning.closed.borrow().is_empty());
+    // The one that it has asked in is of no use for another bootstrap, so there is a second.
+    assert_eq!(it.provisioning.connected.borrow().len(), 2);
+    assert_eq!(it.provisioning.closed.borrow().len(), 1);
 
     it.provisioning.order.signal(Order::Close);
     let provisioning = &it.provisioning;
-    (it.world).until(100, |_| provisioning.connected.borrow().len() == 2);
+    (it.world).until(100, |_| provisioning.connected.borrow().len() == 3);
 }
 
 #[test]

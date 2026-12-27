@@ -2756,3 +2756,110 @@ mod rights {
         setup.refused_as(Inconsistency::AccessControl);
     }
 }
+
+/// A device that has an account of the server with the ID 1, at instance 1, and its registered client.
+fn with_client() -> (Setup, crate::Client<Closure>) {
+    let mut setup = Setup::new();
+    let account = SecurityAccount::server(1, URI, Credentials::None);
+    setup.security.accounts.insert(1, account);
+    let of_server = |lifetime| ServerInstance::new(1, lifetime);
+    setup.server.accounts.insert(1, of_server(300));
+    let config = crate::Config {
+        server_instance: 1,
+        ..Default::default()
+    };
+    let parameters = lwm2m_core::registration::Register::new("dev", 300);
+    let random: Closure = |bytes| bytes.fill(4);
+    let mut client = setup.call(|_, objects, now| {
+        let mut client = crate::Client::new(parameters, objects, config, random).unwrap();
+        client.register(now);
+        client
+    });
+    let datagram = client.poll_transmit(setup.now).unwrap();
+    let mut answer = reply(
+        &Packet::from_bytes(&datagram).unwrap(),
+        ResponseType::Created,
+    );
+    answer.add_option(CoapOption::LocationPath, "rd".into());
+    let answer = answer.to_bytes().unwrap();
+    setup.call(|_, objects, now| client.receive(&answer, objects, now));
+    assert!(client.is_registered());
+    (setup, client)
+}
+
+/// What the client says of a bootstrap in which this happens, and what it sends then.
+fn told(
+    setup: &mut Setup,
+    client: &mut crate::Client<Closure>,
+    configure: impl FnOnce(&mut Setup),
+) -> (crate::AccountState, Option<Packet>) {
+    configure(setup);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    let Event::Finished { changes, .. } = setup.event() else {
+        panic!("it is not done");
+    };
+    let state = setup.call(|_, objects, now| client.bootstrapped(&changes, objects, now));
+    let sent = client.poll_transmit(setup.now);
+    (state, sent.map(|sent| Packet::from_bytes(&sent).unwrap()))
+}
+
+#[test]
+fn a_client_by_itself_is_told_when_a_bootstrap_has_changed_its_account() {
+    use crate::AccountState::{Gone, Renewed, Same};
+
+    // Another server concerns it only as far as the objects have other instances.
+    let (setup, mut client) = with_client();
+    let mut setup = setup.accepted();
+    let (state, sent) = told(&mut setup, &mut client, |setup| setup.write_server(2, 2));
+    assert_eq!(state, Same);
+    assert_eq!(queries(&sent.unwrap()), [""; 0]);
+
+    // So does its own instance of the Server object. The lifetime is another now.
+    let (setup, mut client) = with_client();
+    let mut setup = setup.accepted();
+    let (state, sent) = told(&mut setup, &mut client, |setup| {
+        assert_eq!(setup.write("/1/1", &server(1, 1)), ResponseType::Changed);
+    });
+    assert_eq!(state, Same);
+    assert_eq!(queries(&sent.unwrap()), ["lt=600"]);
+
+    // Its key is written, or is in another instance. Nothing more goes over the old connection.
+    for instance in [1, 5] {
+        let (setup, mut client) = with_client();
+        let mut setup = setup.accepted();
+        let (state, sent) = told(&mut setup, &mut client, |setup| {
+            assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+            let path = format!("/0/{instance}");
+            let written = setup.write(&path, &security(instance, 1));
+            assert_eq!(written, ResponseType::Changed);
+            assert_eq!(setup.write("/1/1", &server(1, 1)), ResponseType::Changed);
+        });
+        assert_eq!((state, sent), (Renewed, None));
+        // Over the new one it registers with what is there now.
+        client.reconnected(setup.now);
+        let register = client.poll_transmit(setup.now).unwrap();
+        let register = Packet::from_bytes(&register).unwrap();
+        assert_eq!(
+            register.header.code,
+            MessageClass::Request(RequestType::Post)
+        );
+        assert!(queries(&register).contains(&"lt=600"), "{register:?}");
+        assert!(queries(&register).contains(&"ep=dev"), "{register:?}");
+
+        // The next bootstrap is about something else.
+        let mut setup = setup.accepted();
+        let (state, _) = told(&mut setup, &mut client, |setup| setup.write_server(2, 2));
+        assert_eq!(state, Same);
+    }
+
+    // The account goes, or the instance is about another server.
+    for (instance, id) in [(2, 2), (1, 2)] {
+        let (setup, mut client) = with_client();
+        let mut setup = setup.accepted();
+        let (state, sent) = told(&mut setup, &mut client, |setup| {
+            assert_eq!(setup.delete("/"), ResponseType::Deleted);
+            setup.write_server(instance, id);
+        });
+        assert_eq!((state, sent), (Gone, None));
+    }
+}

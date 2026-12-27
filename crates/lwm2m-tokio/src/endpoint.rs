@@ -430,8 +430,9 @@ impl<O: Objects> EndpointDriver<AccountConnector, O> {
     /// key is shut out, also with a session from before.
     ///
     /// With such an account the device does not keep a connection to that server while it waits. It
-    /// still makes one to ask for a bootstrap itself, and one that is there stays until it ends. For an
-    /// account without DTLS nobody can connect here, and all is as without this.
+    /// still makes one to ask for a bootstrap itself. Each session is for one bootstrap: the device closes
+    /// it some seconds after that is done, whoever has made it. For an account without DTLS nobody can
+    /// connect here, and all is as without this.
     ///
     /// A device that sleeps does not hear that server, as for [`Config::listen`].
     pub fn with_dtls_listener(self, listener: DtlsListener) -> Self {

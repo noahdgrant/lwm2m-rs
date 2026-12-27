@@ -148,6 +148,8 @@ struct Established {
     /// Whether the client has sent any data. It then has the end of the handshake, and nothing left
     /// to send that is not encrypted.
     heard: bool,
+    /// Whether this side has sent any.
+    has_sent: bool,
     /// When it ends unless the client sends something. It is in [`Sessions::timers`].
     ends_at: Option<Instant>,
 }
@@ -275,11 +277,18 @@ impl Sessions {
         self.sessions.get(number).map(|there| there.peer.clone())
     }
 
+    /// Whether this session is there, and neither side has sent anything in it.
+    pub fn is_unused(&self, peer: &DtlsPeer) -> bool {
+        let established = self.sessions.get(&peer.session);
+        established.is_some_and(|established| !established.heard && !established.has_sent)
+    }
+
     /// Encrypts what is to be sent to a client.
     pub fn send(&mut self, to: &DtlsPeer, data: &[u8], now: Instant) -> io::Result<()> {
         let established = (self.sessions.get_mut(&to.session))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the session has ended"))?;
         let output = established.session.send(data, now)?;
+        established.has_sent = true;
         self.send
             .extend(output.send.into_iter().map(|sent| (to.address, sent)));
         Ok(())
@@ -597,6 +606,7 @@ impl Sessions {
             random,
             session,
             heard: false,
+            has_sent: false,
             ends_at,
         };
         self.sessions.insert(number, established);

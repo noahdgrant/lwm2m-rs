@@ -13,7 +13,8 @@ use embassy_net::{IpAddress, IpEndpoint, Stack, udp::PacketMetadata};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::{Instant, Timer};
 use lwm2m_client::{
-    Answer, Config, Error, Event, Objects, RegistrationError, SendValuesError, Sleep, Ticket,
+    AccountState, Answer, Config, Error, Event, Objects, RegistrationError, SendValuesError, Sleep,
+    Ticket, bootstrap::Changes,
 };
 use lwm2m_core::{
     data::{DataFormat, Node},
@@ -519,6 +520,21 @@ impl<O: Objects, R: Random> Client<O, R> {
     /// In a method of an object of this client.
     pub fn values_changed(&self, path: Path) {
         self.tell(|client, objects, now| client.values_changed(path, objects, now));
+    }
+
+    /// Says that a bootstrap has changed the objects, which have these changes already, and gives whether
+    /// this client can go on ([`lwm2m_client::Client::bootstrapped`]). It is for a device that
+    /// bootstraps a copy of the objects while this client runs. They have to have the Security object.
+    ///
+    /// With [`AccountState::Renewed`] the connection has to be made again, to the server and with the
+    /// credentials that are there now: end [`run`](Self::run), which closes it, and make a new client of
+    /// what [`into_objects`](Self::into_objects) gives.
+    ///
+    /// # Panics
+    ///
+    /// In a method of an object of this client.
+    pub fn bootstrapped(&self, changes: &Changes) -> AccountState {
+        self.tell(|client, objects, now| client.bootstrapped(changes, objects, now))
     }
 
     /// Sends values that the server did not ask for ([`lwm2m_client::Client::send_values`]).

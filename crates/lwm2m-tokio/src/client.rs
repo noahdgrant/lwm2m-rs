@@ -1,8 +1,8 @@
 use std::{fmt, future::Future, io, mem, pin::Pin, sync::Arc, time::Duration};
 
 use lwm2m_client::{
-    Answer, Config, Error, Event, Failure, Objects, RegistrationError, SendValuesError, Ticket,
-    endpoint::StartError,
+    AccountState, Answer, Config, Error, Event, Failure, Objects, RegistrationError,
+    SendValuesError, Ticket, bootstrap::Changes, endpoint::StartError,
 };
 use lwm2m_core::{
     data::{DataFormat, Node},
@@ -347,6 +347,28 @@ impl<O: Objects> Client<O> {
             client.values_changed(path, objects, now);
         };
         tell(&self.commands, Command::Do(Box::new(changed))).await
+    }
+
+    /// Says that a [`Bootstrap`](crate::Bootstrap) has changed the objects, and gives whether this
+    /// client can go on ([`lwm2m_client::Client::bootstrapped`]). An [`Endpoint`](crate::Endpoint)
+    /// does all of this by itself.
+    ///
+    /// The driver has the objects, so bootstrap a copy of them, and give those of the client the same
+    /// changes with [`with_objects`](Self::with_objects) and [`Changes::apply`] before this. They have
+    /// to have the Security object.
+    ///
+    /// With [`AccountState::Renewed`] the connection has to be made again with other credentials, and
+    /// the [`AccountConnector`](crate::AccountConnector) of this client has the old ones. So drop all
+    /// handles. The driver then closes the connection and [gives the objects back](ClientDriver::run),
+    /// for a new client with a connector for the account that is there now. With a connector of your own
+    /// that looks the account up each time, [`reconnect`](Self::reconnect) is enough.
+    pub async fn bootstrapped(&self, changes: Changes) -> Result<AccountState, Closed> {
+        ask(&self.commands, |reply| {
+            Command::Do(Box::new(move |client, objects, now| {
+                let _ = reply.send(client.bootstrapped(&changes, objects, now));
+            }))
+        })
+        .await
     }
 
     /// Sends values that the server did not ask for, and waits until it has taken them

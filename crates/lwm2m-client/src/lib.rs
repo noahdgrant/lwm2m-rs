@@ -87,7 +87,7 @@ mod observation;
 
 pub use alert::needs_credentials;
 pub use client::{
-    Client, Config, Event, Failure, RegistrationError, Retry, SendValuesError, Sleep,
+    AccountState, Client, Config, Event, Failure, RegistrationError, Retry, SendValuesError, Sleep,
 };
 pub use later::{Answer, Request, Ticket};
 #[cfg(feature = "firmware-update")]

@@ -185,10 +185,9 @@ pub enum Event {
     /// The bootstrap is done, and the objects are as the bootstrap server wants them. It has no
     /// more rights.
     ///
-    /// A [`Client`](crate::Client) that is there from before has to look at the objects again
-    /// ([`Client::objects_changed`](crate::Client::objects_changed)), and has to be told of each
-    /// object in the changes ([`Client::values_changed`](crate::Client::values_changed)). If its server has no account
-    /// any more, or another, it is of no use.
+    /// Tell a [`Client`](crate::Client) that is there from before, with
+    /// [`Client::bootstrapped`](crate::Client::bootstrapped). That says whether it can go on, or
+    /// needs a new connection, or is of no use any more.
     ///
     /// After [`Bootstrap::store_first`] the objects are not that yet, and the server has no answer:
     /// the application calls [`Bootstrap::stored`] or [`Bootstrap::not_stored`] for that.
@@ -619,7 +618,9 @@ impl<R: Random> Bootstrap<R> {
     ///
     /// The server is the one that the connection is to, so have one, also while nothing is under
     /// way. The server only reaches the device over it. It has to be to the server in the objects,
-    /// with its credentials: call this again after making another when that account has changed.
+    /// with its credentials: call this again after making another when that account has changed. Over
+    /// DTLS each bootstrap needs a session of its own (LwM2M 1.0.2, section 5.2.5): make a new
+    /// connection after each, once its last answer need not be sent again.
     ///
     /// Such a bootstrap goes as any other, with the same events and limits. It begins with the first
     /// request that the device does. When it fails the device does not ask for another by itself, but
@@ -999,6 +1000,20 @@ pub fn first_account(objects: &mut dyn Objects) -> Option<u16> {
         changes: &Changes::default(),
     };
     view.bootstrap_accounts().first().copied()
+}
+
+/// Whether the bootstrap server is reached over DTLS.
+pub(crate) fn is_secure(objects: &mut dyn Objects) -> bool {
+    let Some(account) = first_account(objects) else {
+        return false;
+    };
+    let mut view = View {
+        objects,
+        changes: &Changes::default(),
+    };
+    let uri = view.uri(account);
+    let scheme = uri.as_deref().and_then(|uri| uri.split_once("://"));
+    scheme.is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("coaps"))
 }
 
 /// Has the errors noted that requests get, whether they come from here or from `transfers`.

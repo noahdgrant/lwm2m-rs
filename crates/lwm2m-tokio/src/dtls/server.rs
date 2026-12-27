@@ -134,8 +134,9 @@ impl DtlsHandle {
     /// 7.1.6). On this project's side of a device that is a [`DtlsListener`](crate::DtlsListener).
     ///
     /// Give the session to [`BootstrapHandle::start`](crate::BootstrapHandle::start) soon: a device may
-    /// end one in which nothing is sent. It is as one that the device has made: it counts for
-    /// [`max_sessions`](DtlsConfig::max_sessions), and replaces the one there is with that device.
+    /// end one in which nothing is sent. It is good for one bootstrap, and the next needs another. It is
+    /// as one that the device has made: it counts for [`max_sessions`](DtlsConfig::max_sessions), and
+    /// replaces the one there is with that device.
     /// Neither the server nor the device needs another key for it.
     ///
     /// The server and the device prove to each other who they are. Whoever answers at the address
@@ -349,6 +350,10 @@ impl ServerTransport for DtlsServer {
         self.sessions
             .current(&peer)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the client has no session"))
+    }
+
+    fn is_unused(&self, peer: &DtlsPeer) -> bool {
+        self.sessions.is_unused(peer)
     }
 
     async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<(usize, DtlsPeer)> {
