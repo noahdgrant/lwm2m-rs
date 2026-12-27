@@ -7,7 +7,7 @@ use std::time::Duration;
 use common::{Address, Device, START, TestServer, events, response, seconds, server, server_with};
 use lwm2m_client::{Client, objects};
 use lwm2m_core::{
-    blockwise::{ECHO, Params, Transfers},
+    blockwise::{self, ECHO, Params, Transfers},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{DataFormat, Node, Value},
     path::Path,
@@ -76,7 +76,12 @@ fn a_request_is_sent_once_more_with_the_echo_option_and_ends_once() {
             device.transfers.respond(&second, answer).unwrap();
             // No third.
             assert!(device.exchange(&mut server, START).is_empty());
-            let refused = (!is_content).then_some(StatusCode::UNAUTHORIZED);
+            // Of a large one the last block is sent again, which this device has no others for.
+            let refused = match first.payload.len() > 1024 {
+                true => StatusCode::REQUEST_ENTITY_INCOMPLETE,
+                false => StatusCode::UNAUTHORIZED,
+            };
+            let refused = (!is_content).then_some(refused);
             assert_eq!(ended(&mut server), (sent, refused));
         }
     }
@@ -352,6 +357,81 @@ fn a_register_in_blocks_shows_it_with_the_first_and_nothing_is_kept_of_one_that_
     device.register(&mut server, "ep=dev&lt=600&lwm2m=1.1", &list);
     let known = server.by_endpoint("dev").unwrap();
     assert_eq!(known.objects.objects.len(), 300);
+}
+
+#[test]
+fn a_register_whose_last_block_is_held_back_does_not_register_again() {
+    let mut server = asking(WITHIN);
+    let list: Vec<_> = (0..120).map(|id| format!("</3303/{id}>")).collect();
+    let list = list.join(",");
+    assert!((1025..2048).contains(&list.len()));
+    let block = |number: u8, value: &[u8]| {
+        let mut block = with_echo(register("ep=dev"), value);
+        let more = u8::from(number == 0);
+        block.add_option(CoapOption::Block1, vec![number << 4 | more << 3 | 6]);
+        block.payload = match number {
+            0 => list[..1024].into(),
+            _ => list[1024..].into(),
+        };
+        block
+    };
+    let shown = value(&answer(&mut server, 1, block(0, b"forged!!"), 1, START));
+    let first = answer(&mut server, 1, block(0, &shown), 2, START);
+    assert_eq!(code(&first), "2.31");
+    let whole = with_echo(register("ep=dev"), &shown);
+    assert_eq!(code(&answer(&mut server, 1, whole, 3, START)), "2.01");
+    let end = with_echo(deregister(&id_of(&server)), &shown);
+    let ended = START + seconds(5);
+    assert_eq!(code(&answer(&mut server, 1, end, 4, ended)), "2.02");
+    events(&mut server);
+
+    // Nothing comes of it, unless the client says now that it still wants that.
+    let late = START + seconds(240);
+    server.handle_timeout(late);
+    let next = value(&answer(&mut server, 1, block(1, &shown), 5, late));
+    assert_ne!(next, shown);
+    assert_eq!(events(&mut server), []);
+    assert_eq!(server.registrations().len(), 0);
+}
+
+#[test]
+fn a_register_over_a_slow_link_ends_well_and_one_that_never_can_ends_too() {
+    let list: Vec<_> = (0..300).map(|id| format!("</3303/{id}>")).collect();
+    for (within, expected) in [(WITHIN, "2.01"), (Duration::ZERO, "4.01")] {
+        let mut server = asking(within);
+        let mut client = Transfers::new(Params::default(), 77 << 16);
+        let mut ask = register("ep=dev");
+        ask.payload = list.join(",").into();
+        client.send(ask).unwrap();
+        let (mut now, mut messages) = (START, 0);
+        while let Some(datagram) = client.poll_transmit(now) {
+            messages += 1;
+            now += WITHIN / 2;
+            server.receive(1, &datagram, now);
+            while let Some((_, datagram)) = server.poll_transmit(now) {
+                client.receive(&datagram, now);
+            }
+        }
+        let answer = std::iter::from_fn(|| client.poll_event()).find_map(|event| match event {
+            blockwise::Event::Response(response) => Some(response),
+            _ => None,
+        });
+        assert_eq!(code(&answer.unwrap()), expected, "{messages}");
+        assert!(messages <= 8, "{messages}");
+    }
+}
+
+#[test]
+fn an_address_is_kept_long_enough_to_answer() {
+    let mut server = asking(WITHIN);
+    value(&answer(&mut server, 1, register("ep=dev"), 1, START));
+    let late = START + seconds(246);
+    server.handle_timeout(late);
+    let shown = value(&answer(&mut server, 1, register("ep=dev"), 2, late));
+    let later = late + seconds(2);
+    server.handle_timeout(later);
+    let shown = with_echo(register("ep=dev"), &shown);
+    assert_eq!(code(&answer(&mut server, 1, shown, 3, later)), "2.01");
 }
 
 #[test]

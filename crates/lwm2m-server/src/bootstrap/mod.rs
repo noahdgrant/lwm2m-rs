@@ -15,7 +15,7 @@ use core::{fmt, time::Duration};
 use lwm2m_core::bootstrap::BOOTSTRAP_PATH;
 pub use lwm2m_core::bootstrap::BootstrapRequest;
 use lwm2m_core::{
-    blockwise::{self, Body, Transfers},
+    blockwise::{self, Admission, Body, Transfers},
     coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
     data::DecodeOptions,
     fresh::Fresh,
@@ -567,9 +567,19 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         }
         if let Some(peer) = self.peers.get_mut(&from) {
             let (fresh, random) = (&mut peer.fresh, &mut self.random);
-            let admit = |request: &Packet| fresh.admit(request, random, now);
+            let mut challenged = false;
+            let admit = |request: &Packet| {
+                let admission = fresh.admit(request, random, now);
+                challenged |= matches!(admission, Admission::Echo(_));
+                admission
+            };
             let body = |_: &Packet| Body::Whole(usize::MAX);
             peer.transfers.receive_as(datagram, now, admit, body);
+            // It is kept from now on, so that the client has as long to send it again as any other
+            // has to be heard.
+            if challenged && let Some(at) = peer.forget_at.take() {
+                self.idle.remove(&(at, from.clone()));
+            }
         }
         self.handle_transfers(&from, now);
     }

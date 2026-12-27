@@ -1421,6 +1421,21 @@ fn a_bootstrap_request_counts_only_with_an_echo_option_when_that_is_turned_on() 
 }
 
 #[test]
+fn an_address_is_kept_long_enough_to_answer() {
+    let mut server = asking(WITHIN);
+    refused(&mut server, HOME, 800, START);
+    let late = START + Duration::from_secs(246);
+    server.handle_timeout(late);
+    let shown = refused(&mut server, HOME, 801, late);
+    let later = late + Duration::from_secs(2);
+    server.handle_timeout(later);
+    // It still has the same for it.
+    assert_eq!(refused(&mut server, HOME, 802, later), shown);
+    server.handle_timeout(later + Duration::from_secs(248));
+    assert_eq!(server.poll_timeout(), None);
+}
+
+#[test]
 fn a_server_that_asks_for_the_echo_option_can_start_by_itself() {
     let mut server = asking(WITHIN);
     server

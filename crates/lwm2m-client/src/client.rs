@@ -167,8 +167,13 @@ pub struct Config {
     /// keeps no more than two values, however many requests come.
     ///
     /// A request that comes in blocks shows it with its first, before the client takes any of it,
-    /// and so does a firmware package. The later ones are not asked for it, but each has to follow
-    /// the one before within [`Params::idle_timeout`](blockwise::Params::idle_timeout).
+    /// and again with its last, which has it done. So it is not done later than this either, however
+    /// long its blocks take. When they take longer than the value counts, the last gets 4.01 with a
+    /// new one, and may come again with that while the others are kept, for
+    /// [`Params::idle_timeout`](blockwise::Params::idle_timeout). The server of this project sends
+    /// the last block again once for that. Another may begin again with the first, or give up: for
+    /// those, set this to more than twice what the largest body takes. A firmware package can take
+    /// very long. An object that takes it in pieces gets all but the last as they come.
     ///
     /// The 4.01 comes before anything else is looked at, so it does not tell whether the server has
     /// a right, or whether there is what it asks for. Reads, observations and Write-Attributes are

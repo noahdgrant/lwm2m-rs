@@ -359,14 +359,14 @@ fn a_refusal_does_not_say_what_there_is() {
 }
 
 #[test]
-fn a_large_write_shows_it_with_its_first_block() {
+fn a_large_write_shows_it_with_its_first_block_and_its_last() {
     let mut pair = Pair::new(Some(WITHIN));
     let large = "x".repeat(5000);
     assert_eq!(code(&pair.ask(echoing(write(&large), b"forged"))), "4.01");
     assert_eq!(code(&pair.ask(write(&large))), "2.04");
     assert_eq!(pair.done().len(), 1);
 
-    // One that takes longer than the value counts is taken whole.
+    // One that takes longer than the value counts has its last block sent twice.
     let value = echo(&pair.ask(echoing(execute(), b"forged")));
     pair.send(echoing(write(&large), &value));
     let mut blocks = 0;
@@ -376,10 +376,55 @@ fn a_large_write_shows_it_with_its_first_block() {
         while let Some(datagram) = pair.client.poll_transmit(pair.now) {
             pair.server.receive(&datagram, pair.now);
         }
-        pair.now += WITHIN;
+        pair.now += WITHIN / 2;
     }
-    assert_eq!(blocks, 5);
+    assert_eq!(blocks, 6);
     assert_eq!(pair.done().len(), 1);
+}
+
+#[test]
+fn a_large_write_whose_last_block_is_held_back_is_not_done() {
+    let mut pair = Pair::new(Some(WITHIN));
+    let value = echo(&pair.ask(echoing(execute(), b"forged")));
+    pair.send(echoing(write(&"x".repeat(1500)), &value));
+    let first = pair.server.poll_transmit(pair.now).unwrap();
+    pair.client.receive(&first, &mut pair.objects, pair.now);
+    let go_on = pair.client.poll_transmit(pair.now).unwrap();
+    pair.server.receive(&go_on, pair.now);
+    let last = pair.server.poll_transmit(pair.now).unwrap();
+    pair.now += Duration::from_secs(240);
+    pair.client.receive(&last, &mut pair.objects, pair.now);
+    let refusal = pair.client.poll_transmit(pair.now).unwrap();
+    let refusal = Packet::from_bytes(&refusal).unwrap();
+    assert_eq!(code(&refusal), "4.01");
+    assert_ne!(echo(&refusal), value);
+    assert!(pair.done().is_empty());
+}
+
+#[cfg(feature = "firmware-update")]
+#[test]
+fn the_last_piece_of_a_package_that_takes_long_is_taken_once_it_is_shown_to_be_new() {
+    let mut pair = Pair::new(Some(WITHIN));
+    let value = echo(&pair.ask(echoing(execute(), b"forged")));
+    let package = with(request(RequestType::Put, "/26241/0/3"), 42, &[7; 2500]);
+    pair.send(echoing(package, &value));
+    let mut done = Vec::new();
+    while let Some(datagram) = pair.server.poll_transmit(pair.now) {
+        pair.client.receive(&datagram, &mut pair.objects, pair.now);
+        while let Some(datagram) = pair.client.poll_transmit(pair.now) {
+            pair.server.receive(&datagram, pair.now);
+        }
+        done.push(pair.done().len());
+        pair.now += WITHIN / 2;
+    }
+    assert_eq!(done.len(), 4, "{done:?}");
+    let answer = loop {
+        match pair.server.poll_event().unwrap() {
+            Received::Response(answer) => break answer,
+            _ => continue,
+        }
+    };
+    assert_eq!(code(&answer), "2.04");
 }
 
 #[cfg(feature = "firmware-update")]

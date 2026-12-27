@@ -2579,6 +2579,58 @@ mod rights {
         assert_eq!(finished(setup).0, []);
     }
 
+    fn setup_that_asks(rights: &[Rights]) -> Setup {
+        let mut setup = setup(rights);
+        setup.bootstrap.fresh = Fresh::new(Some(WITHIN));
+        setup
+    }
+
+    /// Sends it again with the value that it gets.
+    fn shown(setup: &mut Setup, step: Packet) -> ResponseType {
+        let shown = value(&setup.ask(step.clone()));
+        code(&setup.ask(with_echo(step, &shown)))
+    }
+
+    #[test]
+    fn rights_that_are_asked_for_once_more_and_then_written_are_not_refused() {
+        // Also when the first value got too old on the way.
+        for tries in 1..=2 {
+            let mut setup = setup_that_asks(&[]);
+            let mut write = write_of("/2/0", &owned_by(0, 101.into()));
+            for _ in 0..tries {
+                let next = value(&setup.ask(write.clone()));
+                write.clear_option(ECHO);
+                write = with_echo(write, &next);
+                setup.now += WITHIN;
+            }
+            write.clear_option(ECHO);
+            assert_eq!(shown(&mut setup, write), ResponseType::Changed);
+            let delete = request(RequestType::Delete, "/2/0");
+            assert_eq!(shown(&mut setup, delete), ResponseType::Deleted);
+            let finish = request(RequestType::Post, "/bs");
+            assert_eq!(shown(&mut setup, finish), ResponseType::Changed);
+        }
+    }
+
+    #[test]
+    fn rights_that_are_never_shown_to_be_new_do_not_open_the_device() {
+        for with_a_value in [false, true] {
+            let mut setup = setup_that_asks(&[Rights::new(3, 0, 101)]);
+            let delete = request(RequestType::Delete, "/2");
+            assert_eq!(shown(&mut setup, delete), ResponseType::Deleted);
+            let write = write_of("/2/0", &owned_by(0, 101.into()));
+            let first = value(&setup.ask(write.clone()));
+            if with_a_value {
+                setup.now += WITHIN;
+                value(&setup.ask(with_echo(write, &first)));
+            }
+            let finish = request(RequestType::Post, "/bs");
+            assert_eq!(shown(&mut setup, finish), ResponseType::NotAcceptable);
+            let inconsistent = Event::Inconsistent(Inconsistency::AccessControl);
+            assert_eq!(setup.event(), inconsistent);
+        }
+    }
+
     #[test]
     fn rights_that_go_with_an_account_do_not_leave_the_device_open() {
         let mut setup = setup(&[]);
@@ -2878,7 +2930,7 @@ fn a_bootstrap_that_the_server_starts_begins_once_it_has_shown_it() {
 }
 
 #[test]
-fn a_write_in_blocks_shows_it_with_the_first_whenever_that_comes() {
+fn a_write_in_blocks_shows_it_with_the_first_and_the_last_whenever_they_come() {
     let mut setup = careful();
     let block = |number: u8, more: bool, whole: &Packet| {
         let mut block = whole.clone();
@@ -2901,15 +2953,17 @@ fn a_write_in_blocks_shows_it_with_the_first_whenever_that_comes() {
     assert_eq!(setup.bootstrap.poll_transmit(setup.now), None);
     setup.receive(&reply(&asked, ResponseType::Changed));
     assert_eq!(setup.event(), Event::Started);
-    let rest = setup.ask(block(1, false, &write));
+    let shown = value(&setup.ask(block(1, false, &write)));
+    let rest = setup.ask(with_echo(block(1, false, &write), &shown));
     assert_eq!(code(&rest), ResponseType::RequestEntityIncomplete);
 
-    let shown = value(&setup.ask(block(0, true, &write)));
     let first = setup.ask(with_echo(block(0, true, &write), &shown));
     assert_eq!(code(&first), ResponseType::Continue);
     // Later than the value counts.
     setup.now += WITHIN;
-    let rest = setup.ask(block(1, false, &write));
+    let next = value(&setup.ask(with_echo(block(1, false, &write), &shown)));
+    assert_ne!(next, shown);
+    let rest = setup.ask(with_echo(block(1, false, &write), &next));
     assert_eq!(code(&rest), ResponseType::Changed);
 }
 

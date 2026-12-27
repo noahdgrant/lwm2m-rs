@@ -8,7 +8,7 @@ use alloc::{
 use core::time::Duration;
 
 use lwm2m_core::{
-    blockwise::{self, Body, Transfers},
+    blockwise::{self, Admission, Body, Transfers},
     coap::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
         option_value::{OptionValueU16, OptionValueU32},
@@ -140,10 +140,16 @@ pub struct Config {
     /// asked once more, and takes that for a refusal.
     ///
     /// The 4.01 comes before anything else is looked at, so [`Access`] is not asked, there is no
-    /// event, and a device that sleeps is not taken to be awake. A request that comes in blocks shows
-    /// it with its first. The later ones are not asked for it, but each has to follow the one before
-    /// within [`Params::idle_timeout`](blockwise::Params::idle_timeout). Notifications and the
-    /// answers of devices are not covered: they belong to a request of the server.
+    /// event, and a device that sleeps is not taken to be awake. Notifications and the answers of
+    /// devices are not covered: they belong to a request of the server.
+    ///
+    /// A request that comes in blocks shows it with its first, and again with its last, which has it
+    /// done. So it is not done later than this either, however long its blocks take. When they take
+    /// longer than the value counts, the last gets 4.01 with a new one, and may come again with that
+    /// while the others are kept, for [`Params::idle_timeout`](blockwise::Params::idle_timeout). The
+    /// client of this project sends the last block again once for that. Another may begin again with
+    /// the first, or give up: for those, set this to more than twice what the largest body takes,
+    /// such as the list of objects in a Register.
     pub fresh_within: Option<Duration>,
 }
 
@@ -723,7 +729,12 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         if let Some(peer) = self.peers.get_mut(&from) {
             let objects = self.config.max_objects_size;
             let (fresh, random) = (&mut peer.fresh, &mut self.random);
-            let admit = |request: &Packet| fresh.admit(request, random, now);
+            let mut challenged = false;
+            let admit = |request: &Packet| {
+                let admission = fresh.admit(request, random, now);
+                challenged |= matches!(admission, Admission::Echo(_));
+                admission
+            };
             let body = |request: &Packet| {
                 let path = request.get_first_option(CoapOption::UriPath);
                 Body::Whole(match path {
@@ -732,6 +743,12 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 })
             };
             let answers = peer.transfers.receive_as(datagram, now, admit, body);
+            // So that the client has as long to send it again as any other has to be heard.
+            if challenged && let Some(at) = &mut peer.forget_at {
+                self.forgetting.remove(&(*at, from.clone()));
+                *at = now.saturating_add(self.config.transfers.exchange.exchange_lifetime());
+                self.forgetting.insert((*at, from.clone()));
+            }
             // Before the message is handled, which can end the observation.
             let current = peer.current();
             // Nobody answers an acknowledgement, so the device counts from when it sent that. It
