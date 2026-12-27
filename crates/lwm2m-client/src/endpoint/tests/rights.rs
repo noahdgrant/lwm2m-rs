@@ -115,10 +115,13 @@ pub(super) fn network() -> ConnectivityMonitoring {
 }
 
 impl World {
-    /// A device with the accounts of these servers and these rights, whose bootstrap server does
-    /// what the test says.
+    /// A device with the accounts of these servers and these rights, and all protections, whose
+    /// bootstrap server does what the test says.
     fn shared(servers: &[u16], parts: &[u16], rights: &[Rights]) -> Self {
-        let mut config = Config::default();
+        Self::shared_with(Config::default().protected(), servers, parts, rights)
+    }
+
+    fn shared_with(mut config: Config, servers: &[u16], parts: &[u16], rights: &[Rights]) -> Self {
         // For the writes that are to be too large.
         config.bootstrap.max_values = MAX_VALUES;
         config.bootstrap.transfers.max_request_body = 1000;
@@ -473,16 +476,23 @@ struct Run {
     happened: Happened,
     /// Of how many instances one is taken. With few it is often the last.
     few: u16,
+    /// Whether it has the protections.
+    protected: bool,
 }
 
 /// What it has from the factory, or after a restart.
 fn started(
+    protected: bool,
     rights: BTreeMap<u16, Rights>,
     accounts: &[u16],
     parts: &BTreeSet<u16>,
     has_network: bool,
 ) -> World {
-    let mut world = World::shared(accounts, &[], &[]);
+    let config = match protected {
+        true => Config::default().protected(),
+        false => Config::default(),
+    };
+    let mut world = World::shared_with(config, accounts, &[], &[]);
     world.objects.7.is_deleted = !has_network;
     // It has the objects only now, as `shared` numbers the rights anew.
     world.objects.5.instances = rights;
@@ -491,7 +501,7 @@ fn started(
 }
 
 impl Run {
-    fn new(seed: u64) -> Self {
+    fn new(seed: u64, protected: bool) -> Self {
         let mut dice = Dice(seed);
         let few = dice.one_of(&[1, 4]);
         let mut access = AccessControl::default();
@@ -511,12 +521,19 @@ impl Run {
         }
         let rights = access.instances;
         Self {
-            world: started(rights.clone(), &SERVERS, &BTreeSet::from([0, 1]), true),
+            world: started(
+                protected,
+                rights.clone(),
+                &SERVERS,
+                &BTreeSet::from([0, 1]),
+                true,
+            ),
             dice,
             stored: rights,
             configured: Configured::default(),
             happened: Happened::default(),
             few,
+            protected,
         }
     }
 
@@ -642,6 +659,7 @@ impl Run {
                 self.happened.restarted += 1;
                 let seen = Seen::of(&self.world);
                 self.world = started(
+                    self.protected,
                     self.stored.clone(),
                     &seen.accounts,
                     &seen.parts,
@@ -875,9 +893,15 @@ impl Run {
         // What the bootstrap server wrote is there, and what the device brings only goes when it
         // is deleted, whatever becomes of the accounts and the rights.
         let network = given.wrote.get(&NETWORK).copied();
-        assert_eq!(after.has_network, network.unwrap_or(before.has_network));
+        if self.protected {
+            assert_eq!(after.has_network, network.unwrap_or(before.has_network));
+        }
         for ((_, part), _) in (given.wrote.iter()).filter(|(about, is)| about.0 == PARTS && **is) {
-            assert!(after.parts.contains(part), "{part} was written and is gone");
+            let is_there = after.parts.contains(part);
+            assert!(
+                is_there || !self.protected,
+                "{part} was written and is gone"
+            );
             self.happened.part_written += 1;
         }
         self.happened.network_written += u32::from(network == Some(true));
@@ -887,13 +911,17 @@ impl Run {
             self.happened.network_alone += 1;
         }
         if after.rights.is_empty() && !before.rights.is_empty() {
-            assert!(given.is_opened, "it is open to everybody");
+            assert!(
+                given.is_opened || !self.protected,
+                "it is open to everybody"
+            );
             self.happened.opened += 1;
             return;
         }
         if before.rights.is_empty() {
             let is_open = after.rights.is_empty();
-            assert!(!is_open || !given.is_refused, "it is still open");
+            let may_be = !given.is_refused || !self.protected;
+            assert!(!is_open || may_be, "it is still open");
             return;
         }
         for about in after.about() {
@@ -963,9 +991,21 @@ impl Run {
 
 #[test]
 fn no_server_gets_a_right_that_nobody_gave_it() {
+    let happened = happened(true);
+    let counts = happened.counts();
+    assert!(counts.iter().all(|count| *count > 0), "{happened:?}");
+}
+
+#[test]
+fn without_protections_a_server_only_gets_a_right_that_nobody_gave_it_when_all_are_gone() {
+    let happened = happened(false);
+    assert!(happened.opened > 0 && happened.taken > 0, "{happened:?}");
+}
+
+fn happened(protected: bool) -> Happened {
     let mut happened = Happened::default();
     for seed in 0..RUNS {
-        let mut run = Run::new(seed);
+        let mut run = Run::new(seed, protected);
         for step in 0..STEPS {
             let before = Seen::of(&run.world);
             let given = run.step();
@@ -985,9 +1025,8 @@ fn no_server_gets_a_right_that_nobody_gave_it() {
         }
         happened.add(&run.happened);
     }
-    let counts = happened.counts();
     std::eprintln!("{happened:?}");
-    assert!(counts.iter().all(|count| *count > 0), "{happened:?}");
+    happened
 }
 
 const RUNS: u64 = 1000;

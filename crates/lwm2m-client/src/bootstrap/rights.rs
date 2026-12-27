@@ -14,25 +14,45 @@ use crate::{
 /// What there was of an instance in the changes, by object and instance.
 type Before = (u16, u16, Option<Change>);
 
+/// How a session does it.
+#[derive(Clone, Copy)]
+pub(super) struct Manner {
+    /// [`Config::keep_rights`](super::Config).
+    pub keep_rights: bool,
+    /// [`Config::only_configurable`](super::Config).
+    pub only_configurable: bool,
+}
+
+/// Whether the rights are in our own Access Control object, and it is configurable. That of an
+/// application has its own way.
+fn are_ours(objects: &mut dyn Objects) -> bool {
+    find(objects, ACCESS_CONTROL)
+        .is_some_and(|object| object.definition().configurable && object.access_control().is_some())
+}
+
 /// Takes away the rights of the servers that have an account now, and none after these changes, and
-/// what nobody else can get to (LwM2M Transport 1.1, section 5.2.5, points 2 and 3). It is done at
-/// the end, so that a server whose account is deleted and written again keeps its rights.
+/// what nobody else can get to (LwM2M Transport 1.1, section 5.2.5, points 2 and 3), at the end of a
+/// session.
 ///
-/// So what the bootstrap server said about an instance counts in whichever order it did: one that
-/// it wrote stays, and one that other rights are about. So does the instance of an object that can
-/// have no other, as that is the device's own, such as Firmware Update. Without rights to it no
-/// server gets to it.
+/// Those that were `unbootstrapped` have had that when their account was deleted. What the bootstrap
+/// server has written about them since is as it wants it.
 ///
-/// Nothing may be left of them after this. [`Changes::check`] refuses that then. `before` gets what
-/// has to be restored for the session to go on.
+/// With [`Config::keep_rights`](super::Config) there are none of those, and all is done here, so that a
+/// server whose account is deleted and written again keeps its rights. What the bootstrap server said
+/// about an instance then counts in whichever order it did: one that it wrote stays, and one that
+/// other rights are about. So does the instance of an object that can have no other, as that is the
+/// device's own, such as Firmware Update. Without rights to it no server gets to it. Nothing may be
+/// left of the rights after this. [`Changes::check`] refuses that then.
 ///
-/// It is for our own Access Control object, when it is configurable. That of an application has its
-/// own way.
-pub(super) fn clean_up(changes: &mut Changes, objects: &mut dyn Objects, before: &mut Vec<Before>) {
-    let is_ours = find(objects, ACCESS_CONTROL).is_some_and(|object| {
-        object.definition().configurable && object.access_control().is_some()
-    });
-    if !is_ours {
+/// `before` gets what has to be restored for the session to go on.
+pub(super) fn clean_up(
+    unbootstrapped: &[u16],
+    manner: Manner,
+    changes: &mut Changes,
+    objects: &mut dyn Objects,
+    before: &mut Vec<Before>,
+) {
+    if !are_ours(objects) {
         return;
     }
     if changes.opens() == Some(true) {
@@ -44,6 +64,30 @@ pub(super) fn clean_up(changes: &mut Changes, objects: &mut dyn Objects, before:
         return;
     }
     let mut gone = accounts(&Changes::default(), objects);
+    gone.retain(|server| !unbootstrapped.contains(server));
+    take_from(gone, manner, changes, objects, before);
+}
+
+/// Does the same for these servers now, if they have no account any more. The bootstrap server has
+/// just deleted those they had.
+pub(super) fn unbootstrap(
+    gone: Vec<u16>,
+    manner: Manner,
+    changes: &mut Changes,
+    objects: &mut dyn Objects,
+) {
+    if are_ours(objects) {
+        take_from(gone, manner, changes, objects, &mut Vec::new());
+    }
+}
+
+fn take_from(
+    mut gone: Vec<u16>,
+    manner: Manner,
+    changes: &mut Changes,
+    objects: &mut dyn Objects,
+    before: &mut Vec<Before>,
+) {
     let accounts = accounts(changes, objects);
     gone.retain(|server| !accounts.contains(server));
     if gone.is_empty() {
@@ -102,7 +146,7 @@ pub(super) fn clean_up(changes: &mut Changes, objects: &mut dyn Objects, before:
     let others: Vec<_> = ids.filter_map(|id| entry(id, &mut view)).collect();
     for target in lost {
         if !(others.iter()).any(|other| (other.object, other.instance) == target) {
-            delete(target, changes, objects, before);
+            delete(target, manner, changes, objects, before);
         }
     }
 }
@@ -126,7 +170,7 @@ pub(super) fn with_target(id: u16, mut values: Values, view: &mut View<'_>) -> V
 }
 
 /// The Short Server IDs that there are accounts of after these changes.
-fn accounts(changes: &Changes, objects: &mut dyn Objects) -> Vec<u16> {
+pub(super) fn accounts(changes: &Changes, objects: &mut dyn Objects) -> Vec<u16> {
     let mut view = View { objects, changes };
     let mut instances = view.instances(SECURITY);
     instances.retain(|instance| !view.is_bootstrap(*instance));
@@ -163,10 +207,12 @@ fn heir(entry: &AccessControlInstance, accounts: &[u16]) -> Option<u16> {
         })
 }
 
-/// Deletes an instance as a Bootstrap-Delete does. An account stays, and so do the Device object and
-/// each other that can only have one instance, and what the bootstrap server wrote.
+/// Deletes an instance as a Bootstrap-Delete does. An account stays, and so does the Device object. With
+/// [`Config::keep_rights`](super::Config) so does each other that can only have one instance, and what
+/// the bootstrap server wrote.
 fn delete(
     (object, instance): (u16, u16),
+    manner: Manner,
     changes: &mut Changes,
     objects: &mut dyn Objects,
     before: &mut Vec<Before>,
@@ -177,9 +223,8 @@ fn delete(
         view.changes.get(object, instance),
         Some(Change::Replace(_) | Change::Update(_))
     );
-    if multiple == Some(true)
-        && !written
-        && view.is_configurable(object)
+    if !(manner.keep_rights && (multiple != Some(true) || written))
+        && view.is_open_to_bootstrap(object, manner.only_configurable)
         && !matches!(object, SECURITY | SERVER | ACCESS_CONTROL | DEVICE | OSCORE)
         && view.instances(object).contains(&instance)
     {

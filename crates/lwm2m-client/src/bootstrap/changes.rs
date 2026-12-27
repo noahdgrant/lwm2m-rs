@@ -7,7 +7,7 @@ use core::fmt;
 use lwm2m_core::path::Path;
 
 use super::{
-    Inconsistency,
+    Inconsistency, operate,
     view::{OSCORE, find},
 };
 use crate::object::{Objects, Values};
@@ -51,6 +51,10 @@ pub struct Changes {
     /// it said nothing, or has since written rights or got another error that may be about them.
     #[cfg(feature = "access-control")]
     opens: Option<bool>,
+    /// Whether these may not leave the device without rights unless `opens` says so
+    /// ([`Config::keep_rights`](super::Config)).
+    #[cfg(feature = "access-control")]
+    keeps_rights: bool,
 }
 
 impl Changes {
@@ -73,7 +77,8 @@ impl Changes {
     }
 
     /// Gives a copy of the objects the changes, as a bootstrap does. They get all of them, or none
-    /// when one does not [accept](crate::Object::accepts) its own, which is the error.
+    /// when one does not [accept](crate::Object::accepts) its own, which is the error. An object that is
+    /// not [configurable](crate::Definition::configurable) gets them as writes, creates and deletes.
     ///
     /// It is for an application that stores its objects whole: with
     /// [`Bootstrap::store_first`](super::Bootstrap::store_first) those do not have the changes yet
@@ -110,8 +115,12 @@ impl Changes {
 
     fn give(&self, objects: &mut dyn Objects) {
         for (id, changes) in &self.of {
-            if let Some(object) = find(objects, *id) {
-                object.configure(changes.clone());
+            match find(objects, *id) {
+                Some(object) if object.definition().configurable => {
+                    object.configure(changes.clone());
+                }
+                Some(object) => operate::configure(object, changes.clone()),
+                None => {}
             }
         }
         // A server may have got rights since the bootstrap server finished, when an object said only
@@ -136,12 +145,17 @@ impl Changes {
     /// Whether each object that is there takes its changes.
     fn check_those(&self, objects: &mut dyn Objects) -> Result<(), Inconsistency> {
         for (id, changes) in &self.of {
-            if find(objects, *id).is_some_and(|object| !object.accepts(changes)) {
+            let accepts =
+                find(objects, *id).is_none_or(|object| match object.definition().configurable {
+                    true => object.accepts(changes),
+                    false => operate::accepts(object, changes),
+                });
+            if !accepts {
                 return Err(Inconsistency::Object(*id));
             }
         }
         #[cfg(feature = "access-control")]
-        if crate::access::would_open(self, objects) {
+        if self.keeps_rights && crate::access::would_open(self, objects) {
             return Err(Inconsistency::AccessControl);
         }
         Ok(())
@@ -151,6 +165,13 @@ impl Changes {
     #[cfg(feature = "access-control")]
     pub(crate) fn opens(&self) -> Option<bool> {
         self.opens
+    }
+
+    /// The same, but that may not leave the device without rights by the way.
+    #[cfg(feature = "access-control")]
+    pub(super) fn keeping_rights(mut self, keeps_rights: bool) -> Self {
+        self.keeps_rights = keeps_rights;
+        self
     }
 
     #[cfg(feature = "access-control")]

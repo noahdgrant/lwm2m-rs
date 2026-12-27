@@ -50,6 +50,7 @@
 //! ```
 
 mod changes;
+mod operate;
 #[cfg(feature = "access-control")]
 mod rights;
 mod session;
@@ -172,6 +173,50 @@ pub struct Config {
     ///   not give the server more time, and does not start one ([`Bootstrap::listen`]).
     /// - Bootstrap-Discover and Bootstrap-Read are answered at once.
     pub fresh_within: Option<Duration>,
+    /// Keeps the account of the bootstrap server past its time (Bootstrap-Server Account Timeout,
+    /// `/0/x/12`) while the device has no account of another server. The default is false: it goes
+    /// when its time is over, whatever else there is, as the specification has it (LwM2M Core 1.1,
+    /// section 6.1.3.3).
+    ///
+    /// It is against a device that can reach nobody any more, and has to be fetched. An
+    /// [`Endpoint`](crate::endpoint::Endpoint) goes by this too.
+    pub keep_last_account: bool,
+    /// Has the bootstrap server write and delete only the objects that are
+    /// [`configurable`](crate::Definition::configurable), and of those no resource that is
+    /// [`fixed`](crate::Resource::fixed). It gets 4.00 for a write or a delete of another object, and
+    /// for a write that has such a resource, unless that is an optional one among others. A Delete of
+    /// everything leaves the other objects as they are. The default is false: it can do that to every
+    /// object, as the specification has it (LwM2M Core 1.1, sections 6.1.7.5 and 6.1.7.6). See
+    /// [`Object`](crate::Object#bootstrap).
+    ///
+    /// It is against a bootstrap that takes what the application did not mean to give, and against one
+    /// that sets the clock or begins to update the firmware.
+    pub only_configurable: bool,
+    /// Keeps rights that a bootstrap would take away by the way, so that it does not open the device to
+    /// each server, which has all rights when there are none. The default is false: they go as the
+    /// specification has it (LwM2M Core 1.1, section 6.1.7.6, and Transport 1.1, section 5.2.5). See
+    /// [`Bootstrap`](Bootstrap#rights).
+    #[cfg(feature = "access-control")]
+    pub keep_rights: bool,
+}
+
+impl Config {
+    /// The same, with all that protects the device beyond what the specification has, and breaks one
+    /// of its rules for that: [`keep_last_account`](Self::keep_last_account),
+    /// [`only_configurable`](Self::only_configurable), and with the feature `access-control`
+    /// `keep_rights`.
+    ///
+    /// An [`Endpoint`](crate::endpoint::Endpoint) has
+    /// [one that does this too](crate::endpoint::Config::protected).
+    pub fn protected(mut self) -> Self {
+        self.keep_last_account = true;
+        self.only_configurable = true;
+        #[cfg(feature = "access-control")]
+        {
+            self.keep_rights = true;
+        }
+        self
+    }
 }
 
 impl Default for Config {
@@ -185,6 +230,10 @@ impl Default for Config {
             max_stored_size: 1024 * 1024,
             max_servers: usize::MAX,
             fresh_within: None,
+            keep_last_account: false,
+            only_configurable: false,
+            #[cfg(feature = "access-control")]
+            keep_rights: false,
         }
     }
 }
@@ -217,11 +266,11 @@ pub enum Event {
         /// The servers to register with, which are all that the device has now. There is at
         /// least one.
         servers: Vec<ServerAccount>,
-        /// How long the account of the bootstrap server may be kept from now on. The application
-        /// has to call [`purge_account`] then, also when the device has restarted since: store when
-        /// that is with the changes. An [`Endpoint`](crate::endpoint::Endpoint) does it by itself.
-        /// `None` when it stays (Bootstrap-Server Account Timeout, resource 12 of the Security
-        /// object).
+        /// How long the account of the bootstrap server may be kept from now on. The [`Bootstrap`]
+        /// deletes it then ([`Event::AccountPurged`]), if it still gets the time by then. When the
+        /// device has restarted since, the application has to call [`purge_account`]: store when that
+        /// is with the changes. `None` when it stays (Bootstrap-Server Account Timeout, resource 12 of
+        /// the Security object).
         account_timeout: Option<Duration>,
     },
     /// The bootstrap failed. The objects are as they were before it.
@@ -232,6 +281,16 @@ pub enum Event {
         /// When the device sends a Bootstrap-Request again. `None` when it gave up, and when the
         /// bootstrap server had started: it sends none until [`Bootstrap::start`] is called.
         retry_at: Option<Duration>,
+    },
+    /// The time of the bootstrap server's account was over (LwM2M Core 1.1, section 6.1.3.3), and the
+    /// objects do not have it any more. No bootstrap is possible from now on, and none is tried again.
+    ///
+    /// An [`Endpoint`](crate::endpoint::Endpoint) has
+    /// [its own](crate::endpoint::Event::AccountPurged) in place of this.
+    #[non_exhaustive]
+    AccountPurged {
+        /// What was deleted, for the application to store.
+        changes: Changes,
     },
 }
 
@@ -288,8 +347,8 @@ pub enum Inconsistency {
     /// There are access rights for several servers, and the device has no Access Control object (2)
     /// that can be configured (LwM2M Core 1.1, section 6.1.6).
     ///
-    /// Or that object would have no instances, with which every server had all rights, and the
-    /// bootstrap server has not asked for that. The last ones may be of servers that have no
+    /// With `Config::keep_rights` also that that object would have no instances, with which every
+    /// server had all rights, and the bootstrap server has not asked for that. The last ones may be of servers that have no
     /// account any more, a server has deleted what they are about meanwhile, or those that the
     /// bootstrap server wrote were refused. It has to write others, or to delete the whole object
     /// (`/2`, or `/`) if it wants that, as the last thing that gets an error or is about rights. To
@@ -370,8 +429,9 @@ pub fn servers(objects: &mut dyn Objects) -> Vec<ServerAccount> {
 /// store. The device cannot bootstrap any more after it.
 ///
 /// It is for when [`Event::Finished`] says that the account may not be kept (LwM2M Core 1.1,
-/// section 6.1.3.3). An [`Endpoint`](crate::endpoint::Endpoint) does it by itself. `None` when there
-/// is no account, or an object does not do this.
+/// section 6.1.3.3), and nothing else does it: a [`Bootstrap`] does while it runs, and an
+/// [`Endpoint`](crate::endpoint::Endpoint) also after a restart. `None` when there is no account, or an
+/// object does not do this.
 pub fn purge_account(objects: &mut dyn Objects) -> Option<Changes> {
     let mut changes = Changes::default();
     let mut view = View {
@@ -448,31 +508,42 @@ struct Pending {
 /// server to configure it, and lets it. With [`listen`](Self::listen) the server can also start one
 /// by itself.
 ///
-/// The bootstrap server can write and delete the instances of each object that is
-/// [configurable](crate::Definition::configurable), also what no other server gets to, and read
-/// the Server and the Access Control objects. All objects of this crate are, and one of the
-/// application's [when it says so](crate::Object#bootstrap). A Delete of everything leaves its own
-/// account and the Device object. The objects have nothing of it until the server says
+/// The bootstrap server can write and delete the instances of each object, also what no other server
+/// gets to, and read the Server and the Access Control objects. **That goes for the objects of the
+/// application too**, which [`Object`](crate::Object#bootstrap) says more about, unless
+/// [`Config::only_configurable`] is set. A Delete of everything leaves its own account and the Device
+/// object. The objects have nothing of it until the server says
 /// that it is done, and the whole is consistent. Then they have all of it. So a bootstrap that
 /// ends half-way changes nothing, and the device still has what it needs to try again.
 ///
-/// When a server has no account any more in the end, its access rights go as well, with what only it
-/// had access to (LwM2M Transport 1.1, section 5.2.5, points 2 and 3). An instance stays all the
-/// same when the bootstrap server wrote it, or gave others rights to it, before or after it deleted
-/// the account. So does that of an object that can have no other, such as Firmware Update, as no
-/// server made it: nobody but a bootstrap server gets to it then, until there are rights to it
-/// again.
+/// It deletes the account of the bootstrap server once the time is over for which that may be kept
+/// after a bootstrap ([`Event::AccountPurged`]). For that, go on calling
+/// [`handle_timeout`](Self::handle_timeout).
 ///
-/// A server whose account is deleted and written again keeps its rights, as they belong to its Short
-/// Server ID. So give a new server an ID that no other had, or write the rights again: with the ID
-/// of one that goes in the same bootstrap it gets the rights of that one. The specification has them
-/// deleted at once, but a bootstrap server that writes the same accounts again would so take away
-/// all rights there are, and without any each server may do everything.
+/// # Rights
 ///
-/// That only comes about when the bootstrap server asks for it: when it deletes the whole Access
+/// When the bootstrap server deletes the account of a server, that server's access rights go at once,
+/// with each instance that only it had access to, also that of an object that can have no other, such
+/// as Firmware Update (LwM2M Transport 1.1, section 5.2.5, points 2 and 3). An account that is written
+/// again starts without rights. So a bootstrap server that deletes the accounts and writes the same ones
+/// again has to write the rights again too. **When there are none left, each server may do everything.**
+/// That is also so after it has deleted them one by one.
+///
+/// When it writes another server in the place of one, without a Bootstrap-Delete, the rights of the one
+/// before go when the bootstrap is done.
+///
+/// With `Config::keep_rights` all of that is done at the end. An instance then stays when the bootstrap
+/// server wrote it, or gave others rights to it, before or after it deleted the account. So does that of
+/// an object that can have no other, as no server made it: nobody but a bootstrap server gets to it
+/// then, until there are rights to it again. A server whose account is deleted and written again keeps
+/// its rights, as they belong to its Short Server ID. So give a new server an ID that no other had, or
+/// write the rights again: with the ID of one that goes in the same bootstrap it gets the rights of that
+/// one.
+///
+/// All rights then only go when the bootstrap server asks for it: when it deletes the whole Access
 /// Control object, with a Delete of `/2` or `/`, and after that writes nothing to it, and gets no
-/// error. Then each server may do everything from then on. In any other way the last rights do not
-/// go, and the bootstrap is [refused](Inconsistency::AccessControl).
+/// error. In any other way the last rights do not go, and the bootstrap is
+/// [refused](Inconsistency::AccessControl).
 ///
 /// Whatever the error was, it may have kept the server from giving rights. Only one to a request
 /// about another object does not count, or to a Bootstrap-Finish: a server may well delete something
@@ -486,6 +557,8 @@ struct Pending {
 /// That is so with the Access Control object of this crate, which takes the feature
 /// `access-control`. An application with its own has to clean up when it gets [`Event::Finished`],
 /// unless the bootstrap server does.
+///
+/// # Use
 ///
 /// It is a state machine, as [`Client`](crate::Client) is, and of a connection of its own to the
 /// bootstrap server, whose address is in the Security object. The caller gives it each datagram
@@ -515,6 +588,12 @@ pub struct Bootstrap<R> {
     listens: bool,
     origin: Origin,
     starts: Starts,
+    /// Whether the caller purges the account.
+    leaves_account: bool,
+    /// How long the account may be kept from when the changes are stored.
+    account_timeout: Option<Duration>,
+    /// The instance of the Security object that is to be purged, and when.
+    purge: Option<(u16, Duration)>,
 }
 
 impl<R: Random> Bootstrap<R> {
@@ -540,7 +619,18 @@ impl<R: Random> Bootstrap<R> {
             listens: false,
             origin: Origin::Device,
             starts: Starts::default(),
+            leaves_account: false,
+            account_timeout: None,
+            purge: None,
         })
+    }
+
+    /// Leaves it to the caller to delete the account of the bootstrap server when its time is over
+    /// ([`purge_account`]). It is for one that stops calling [`handle_timeout`](Self::handle_timeout)
+    /// once the bootstrap is done.
+    pub fn leave_account(mut self) -> Self {
+        self.leaves_account = true;
+        self
     }
 
     /// Has the objects change only once the changes are stored, so that a device that cannot store
@@ -583,7 +673,7 @@ impl<R: Random> Bootstrap<R> {
             let response = dispatch::response(ResponseType::Changed);
             respond(&mut self.transfers, request, response);
         }
-        self.succeeded(now);
+        self.succeeded(objects, now);
         Ok(())
     }
 
@@ -762,6 +852,7 @@ impl<R: Random> Bootstrap<R> {
             }
             _ => {}
         }
+        self.purge_if_due(objects, now);
         self.request_if_due(now);
     }
 
@@ -772,7 +863,10 @@ impl<R: Random> Bootstrap<R> {
             State::Waiting(at) | State::Configuring(_, at) => Some(*at),
             State::Requesting(pending) => pending.respond_by,
         };
-        own.into_iter().chain(self.transfers.poll_timeout()).min()
+        own.into_iter()
+            .chain(self.transfers.poll_timeout())
+            .chain(self.purge_at())
+            .min()
     }
 
     /// The next datagram to send now.
@@ -789,6 +883,32 @@ impl<R: Random> Bootstrap<R> {
     fn drop_connection(&mut self) {
         self.transfers = watched(new_transfers(self.config.transfers, &mut self.random));
         self.fresh.forget();
+    }
+
+    /// When to delete the account of the bootstrap server. `None` also while that server configures the
+    /// device, or is asked to.
+    fn purge_at(&self) -> Option<Duration> {
+        let is_in_use = !matches!(self.state, State::Idle | State::Waiting(_));
+        self.purge.filter(|_| !is_in_use).map(|(_, at)| at)
+    }
+
+    /// Deletes the account of the bootstrap server if its time is over (LwM2M Core 1.1, section
+    /// 6.1.3.3).
+    fn purge_if_due(&mut self, objects: &mut dyn Objects, now: Duration) {
+        if self.purge_at().is_none_or(|at| at > now) {
+            return;
+        }
+        let account = self.purge.take().map(|(account, _)| account);
+        // The application may have changed it.
+        if first_account(objects) != account
+            || self.config.keep_last_account && servers(objects).is_empty()
+        {
+            return;
+        }
+        if let Some(changes) = purge_account(objects) {
+            self.state = State::Idle;
+            self.events.push_back(Event::AccountPurged { changes });
+        }
     }
 
     fn request_if_due(&mut self, now: Duration) {
@@ -857,7 +977,12 @@ impl<R: Random> Bootstrap<R> {
         self.events.push_back(Event::Failed { failure, retry_at });
     }
 
-    fn succeeded(&mut self, now: Duration) {
+    fn succeeded(&mut self, objects: &mut dyn Objects, now: Duration) {
+        let timeout = self.account_timeout.filter(|_| !self.leaves_account);
+        self.purge = timeout.and_then(|timeout| {
+            let account = first_account(objects)?;
+            Some((account, now.saturating_add(timeout)))
+        });
         if let Origin::Server { began_at, .. } = mem::replace(&mut self.origin, Origin::Device) {
             self.starts.ended(false, began_at, now);
         }
@@ -917,6 +1042,9 @@ impl<R: Random> Bootstrap<R> {
                 values: self.config.max_values,
                 stored: self.config.max_stored_size,
                 servers: self.config.max_servers,
+                only_configurable: self.config.only_configurable,
+                #[cfg(feature = "access-control")]
+                keep_rights: self.config.keep_rights,
             },
         )
     }
@@ -989,17 +1117,18 @@ impl<R: Random> Bootstrap<R> {
                             let _ = outcome.changes.apply_all(objects);
                         }
                         let timeout = outcome.account_timeout;
+                        let timeout = timeout.map(|seconds| Duration::from_secs(seconds.into()));
+                        self.account_timeout = timeout;
                         self.events.push_back(Event::Finished {
                             changes: outcome.changes,
                             servers: outcome.servers,
-                            account_timeout: timeout
-                                .map(|seconds| Duration::from_secs(seconds.into())),
+                            account_timeout: timeout,
                         });
                         if self.store_first {
                             self.state = State::Storing(Some(request.clone()));
                             return;
                         }
-                        self.succeeded(now);
+                        self.succeeded(objects, now);
                         dispatch::response(ResponseType::Changed)
                     }
                     Answer::Finished(Err(inconsistency)) => {
