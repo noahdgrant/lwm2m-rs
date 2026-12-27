@@ -111,9 +111,10 @@
 )]
 //!   an alert does not do that: the handshake then goes on for its 60 seconds, as the server may
 //!   still answer, and only when it fails is the last fatal alert the reason. That is always so for
-//!   a client of LwM2M 1.0, whose text does not say what comes of an alert. An [`Endpoint`] whose
-//!   server says that the credentials are wrong bootstraps, no more often than its limits say, and
-//!   goes on trying with those it has. What a forged one can cost is in [`lwm2m_client::endpoint`].
+//!   a client of LwM2M 1.0, whose text does not say what comes of an alert. Other forged messages
+//!   can still make a handshake fail, which DTLS 1.2 cannot prevent. An [`Endpoint`] whose server
+//!   says that the credentials are wrong bootstraps, no more often than its limits say, and goes on
+//!   trying with those it has. What a forged alert can cost is in [`lwm2m_client::endpoint`].
 //! - A client of LwM2M 1.0 that connects to its server always compares the name with the
 //!   certificate (LwM2M 1.0.2, section 7.1.9). One of 1.1 does not when it knows the certificate in
 //!   full (LwM2M Transport 1.1, section 5.2.8.3).

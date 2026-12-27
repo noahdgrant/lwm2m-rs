@@ -76,10 +76,15 @@ impl core::error::Error for NoServerName {}
 /// and description: those that the table in LwM2M Transport 1.1, section 5.2.9, has as "Fail" or
 /// "Retry".
 ///
-/// The table says nothing of levels. So an alert counts at the level that it has by its own
-/// specification: close_notify, user_canceled and no_renegotiation also as a warning (RFC 5246,
-/// sections 7.2.1 and 7.2.2), and the others when they are fatal. It has internal_error, which is
-/// 80, as 86.
+/// The table says nothing of levels. By RFC 5246, section 7.2.2, most of these alerts are always
+/// fatal. For some, such as 42 to 46, no level is set, and the sender chooses: one that is about to
+/// close the connection has to send it as fatal, so a warning says that the handshake can go on,
+/// and does not fail it. close_notify closes the connection at any level (section 7.2.1), and
+/// user_canceled and no_renegotiation are generally or always warnings, so these three fail it as
+/// warnings too.
+///
+/// The table has 86 as internal_error. That is 80, and 86 is inappropriate_fallback (RFC 7507), so
+/// both count.
 pub const fn fails_handshake(level: u8, description: u8) -> bool {
     match description {
         0 | 90 | 100 => matches!(level, WARNING | FATAL),

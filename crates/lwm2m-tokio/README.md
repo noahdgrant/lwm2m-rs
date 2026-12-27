@@ -102,7 +102,7 @@ A device with several servers, or a bootstrap server, uses `Endpoint` in place o
 
 The specification asks a server for two cipher suites with CBC, which are weaker than the others. It uses them only with a client that has nothing better, and offers them last to a device that it connects to. If none of your devices needs them, turn them off with `DtlsCredentials::without_cbc_cipher_suites`, whose documentation says what they risk, or leave out the feature `cbc`, which is on by default.
 
-A DTLS alert of the server ends a handshake of a client of LwM2M 1.1, as LwM2M has it. Anyone who can send datagrams from the address of the server can forge one for each handshake, and so keep the client from ever registering, while the server works. With `outlast_alerts` of the connectors the handshake goes on for its 60 seconds, and a forged alert does not end it.
+A DTLS alert of the server ends a handshake of a client of LwM2M 1.1, as LwM2M has it. Anyone who can send datagrams from the address of the server can forge one for each handshake, and so keep the client from ever registering, while the server works. With `outlast_alerts` of the connectors the handshake goes on for its 60 seconds, and a forged alert does not end it. Other forged messages can still make it fail, which DTLS 1.2 cannot prevent.
 
 The feature `dtls` is on by default. DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), from [a fork](https://github.com/noahdgrant/dimpl) that has raw public keys and lets this crate decide on a certificate, and of which no independent audit is known. The crate's documentation says more on security and on limits.
 
