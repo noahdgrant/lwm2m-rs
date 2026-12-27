@@ -10,11 +10,11 @@ use lwm2m_core::{
     registration::{ProtocolVersion, Register},
 };
 use lwm2m_interop::{LeshanClient, LeshanServer, Network, soon};
-use lwm2m_server::Event;
+use lwm2m_server::{Config, Event};
 use lwm2m_tokio::{Client, UdpConnector};
 use serde_json::json;
 
-use crate::ours::{NAME, next, our_server, registered};
+use crate::ours::{NAME, next, our_server, our_server_with, registered};
 
 /// Two IPSO Temperatures.
 struct Temperatures;
@@ -186,5 +186,19 @@ async fn leshans_client_expires_when_it_is_killed() {
         }
         other => panic!("{other:?}"),
     }
+    assert_eq!(server.registrations().await.unwrap(), []);
+}
+
+/// When a later version can, this fails, and the docs that say so have to change.
+#[tokio::test]
+async fn leshans_client_cannot_register_with_us_when_we_ask_for_the_echo_option() {
+    let network = Network::new();
+    let mut config = Config::default();
+    config.fresh_within = Some(Duration::from_secs(60));
+    let (server, _events) = our_server_with("127.0.0.1", config).await;
+    let mut leshan = LeshanClient::start(&network, "coap://127.0.0.1:5683", NAME, &[]);
+    leshan
+        .wait_for_log("Registration failed: UNAUTHORIZED(401)")
+        .await;
     assert_eq!(server.registrations().await.unwrap(), []);
 }

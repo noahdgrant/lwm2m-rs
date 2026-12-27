@@ -8,13 +8,14 @@ use alloc::{
 use core::time::Duration;
 
 use lwm2m_core::{
-    blockwise::{self, Transfers},
+    blockwise::{self, Admission, Body, Transfers},
     coap::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
         option_value::{OptionValueU16, OptionValueU32},
     },
     data::{DataFormat, DecodeError, DecodeOptions, Node, ValueType},
     exchange::{self, SendError},
+    fresh::Fresh,
     links::{ObjectId, ObjectLinks},
     observe::{self, Action},
     path::Path,
@@ -110,6 +111,46 @@ pub struct Config {
     /// It limits the memory that one takes, which its length does not: a value can come in two
     /// bytes, and is a [`Node`] of 64. A server on a small computer may want fewer.
     pub max_values: usize,
+    /// Has a client show that a Register, an Update, a De-register or a Send is no older than this.
+    /// The default is `None`: a request counts whenever it arrives.
+    ///
+    /// DTLS does not say when a message was sent. Someone on the path can hold one back and deliver
+    /// it later, such as a De-register, or a Send with values that are not true any more. With this
+    /// the server answers such a request with 4.01 and an Echo option, and does it when the client
+    /// sends it again with that option (LwM2M Transport 1.1, section 5.7, and RFC 9175, section
+    /// 2.3). So:
+    ///
+    /// - Such a request takes two round trips. An Update that a device in Queue Mode wakes for does
+    ///   so nearly each time.
+    /// - **A client that does not know the option cannot register.** It gets 4.01 each time, which it
+    ///   takes for a refusal. Leshan's client 2.0.0-M18 is one. The client of this project knows
+    ///   it, with nothing to turn on. A server cannot tell the two apart, so turn this on only where
+    ///   all clients know it.
+    /// - It is worth little without DTLS: it only shows that a client gets what is sent to its
+    ///   address.
+    ///
+    /// The value in the option counts for this long, from the address that it was sent to and in
+    /// one session, and may be in several requests. The client may get one that is half as old, so
+    /// set it to more than twice what a round trip can take, with the messages that are lost and
+    /// sent again. With 0 no request is ever new enough.
+    ///
+    /// The server keeps no more than two values for an address, with what it remembers of that
+    /// anyway ([`max_unregistered_addresses`](Self::max_unregistered_addresses)), and nothing of the
+    /// request. When so many others come meanwhile that the address is forgotten, the client is
+    /// asked once more, and takes that for a refusal.
+    ///
+    /// The 4.01 comes before anything else is looked at, so [`Access`] is not asked, there is no
+    /// event, and a device that sleeps is not taken to be awake. Notifications and the answers of
+    /// devices are not covered: they belong to a request of the server.
+    ///
+    /// A request that comes in blocks shows it with its first, and again with its last, which has it
+    /// done. So it is not done later than this either, however long its blocks take. When they take
+    /// longer than the value counts, the last gets 4.01 with a new one, and may come again with that
+    /// while the others are kept, for [`Params::idle_timeout`](blockwise::Params::idle_timeout). The
+    /// client of this project sends the last block again once for that. Another may begin again with
+    /// the first, or give up: for those, set this to more than twice what the largest body takes,
+    /// such as the list of objects in a Register.
+    pub fresh_within: Option<Duration>,
 }
 
 impl Default for Config {
@@ -136,6 +177,7 @@ impl Default for Config {
             max_all_observations: 100_000,
             restart_observations: true,
             max_values: 10_000,
+            fresh_within: None,
         }
     }
 }
@@ -230,6 +272,8 @@ pub enum Event<A> {
 /// What is known of an address.
 struct Peer {
     transfers: Transfers,
+    /// The Echo values that were sent there.
+    fresh: Fresh,
     /// The registrations that have this address. The last is the one that was made or updated
     /// last, and the only one that requests may be sent to: see [`Self::current`].
     registrations: Vec<RegistrationId>,
@@ -336,7 +380,8 @@ struct Move<A> {
 /// until the client's next Update, requests to it go to the old address, and those to a client
 /// that was at the other one before it go there again. If another device has that address by
 /// then, it gets them, and may act on them. A late Register does the same, until the client's next
-/// Update is answered 4.04 and it registers again.
+/// Update is answered 4.04 and it registers again. [`Config::fresh_within`] has clients show that
+/// theirs are not late.
 ///
 /// # Requests to devices
 ///
@@ -683,13 +728,27 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let mut heard = None;
         if let Some(peer) = self.peers.get_mut(&from) {
             let objects = self.config.max_objects_size;
-            let answers = peer.transfers.receive_limited(datagram, now, |request| {
+            let (fresh, random) = (&mut peer.fresh, &mut self.random);
+            let mut challenged = false;
+            let admit = |request: &Packet| {
+                let admission = fresh.admit(request, random, now);
+                challenged |= matches!(admission, Admission::Echo(_));
+                admission
+            };
+            let body = |request: &Packet| {
                 let path = request.get_first_option(CoapOption::UriPath);
-                match path.is_some_and(|segment| segment == REGISTER_PATH.as_bytes()) {
-                    true => objects,
-                    false => usize::MAX,
-                }
-            });
+                Body::Whole(match path {
+                    Some(segment) if segment == REGISTER_PATH.as_bytes() => objects,
+                    _ => usize::MAX,
+                })
+            };
+            let answers = peer.transfers.receive_as(datagram, now, admit, body);
+            // So that the client has as long to send it again as any other has to be heard.
+            if challenged && let Some(at) = &mut peer.forget_at {
+                self.forgetting.remove(&(*at, from.clone()));
+                *at = now.saturating_add(self.config.transfers.exchange.exchange_lifetime());
+                self.forgetting.insert((*at, from.clone()));
+            }
             // Before the message is handled, which can end the observation.
             let current = peer.current();
             // Nobody answers an acknowledgement, so the device counts from when it sent that. It
@@ -834,6 +893,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         self.forgetting.insert((forget_at, address.clone()));
         let peer = Peer {
             transfers: Transfers::new(self.config.transfers, u32::from_ne_bytes(seed)),
+            fresh: Fresh::new(self.config.fresh_within),
             registrations: Vec::new(),
             superseded: 0,
             forget_at: Some(forget_at),

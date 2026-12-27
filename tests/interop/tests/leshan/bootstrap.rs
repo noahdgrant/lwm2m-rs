@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use lwm2m_client::{
     Object,
     bootstrap::Failure,
@@ -609,4 +611,22 @@ async fn leshans_client_is_configured_by_us_over_dtls_and_registers_with_the_key
     let device = server.by_id(id).await.unwrap().unwrap();
     assert_eq!(device.endpoint, NAME);
     assert_eq!(device.address.identity(), NAME.as_bytes());
+}
+
+/// When a later version can, this fails, and the docs that say so have to change.
+#[tokio::test]
+async fn leshans_client_cannot_bootstrap_with_us_when_we_ask_for_the_echo_option() {
+    let network = Network::new();
+    let transport = UdpServer::bind("127.0.0.1:5783").await.unwrap();
+    let mut config = Config::default();
+    config.fresh_within = Some(Duration::from_secs(60));
+    let provider = |_: &UdpPeer, _: &BootstrapRequest| -> Result<Configuration, Refusal> {
+        panic!("the request is not shown to be new")
+    };
+    let server = BootstrapServer::with_access(transport, config, provider, AnyNameFromAnywhere);
+    tokio::spawn(server.run());
+    let mut leshan = LeshanClient::start(&network, "coap://127.0.0.1:5783", "device", &["-b"]);
+    leshan
+        .wait_for_log("Bootstrap failed: UNAUTHORIZED(401)")
+        .await;
 }

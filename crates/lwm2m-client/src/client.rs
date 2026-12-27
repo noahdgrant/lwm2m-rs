@@ -11,6 +11,7 @@ use lwm2m_core::{
     },
     data::{DataFormat, EncodeError, Node, Value},
     exchange::SendError,
+    fresh::Fresh,
     links::{AlternatePath, ObjectLinks},
     observe::{self, Action},
     path::Path,
@@ -24,7 +25,6 @@ use crate::{
     attempts::Attempts,
     bootstrap::view,
     dispatch::{self, Asking, BINDING, Dispatcher, Later, Outcome, Reading, Reply, Then},
-    fresh::Fresh,
     later::{Answer, Answered, Request, Ticket, TicketId},
     object::{Contents, Error, Objects},
     observation::{Answers, Context, Defaults, Limits, Observations, Sent},
@@ -167,12 +167,18 @@ pub struct Config {
     /// keeps no more than two values, however many requests come.
     ///
     /// A request that comes in blocks shows it with its first, before the client takes any of it,
-    /// and so does a firmware package. The later ones are not asked for it, but each has to follow
-    /// the one before within [`Params::idle_timeout`](blockwise::Params::idle_timeout).
+    /// and again with its last, which has it done. So it is not done later than this either, however
+    /// long its blocks take. When they take longer than the value counts, the last gets 4.01 with a
+    /// new one, and may come again with that while the others are kept, for
+    /// [`Params::idle_timeout`](blockwise::Params::idle_timeout). The server of this project sends
+    /// the last block again once for that. Another may begin again with the first, or give up: for
+    /// those, set this to more than twice what the largest body takes. A firmware package can take
+    /// very long. An object that takes it in pieces gets all but the last as they come.
     ///
     /// The 4.01 comes before anything else is looked at, so it does not tell whether the server has
     /// a right, or whether there is what it asks for. Reads, observations and Write-Attributes are
-    /// answered at once. What a bootstrap server asks is not covered.
+    /// answered at once. For what a bootstrap server asks there is
+    /// [`bootstrap::Config::fresh_within`](crate::bootstrap::Config::fresh_within).
     pub fresh_within: Option<Duration>,
     /// How long a device in Queue Mode stays awake after its last message to or from the server
     /// ([`Client::may_sleep`]). The default is what is recommended, `MAX_TRANSMIT_WAIT` (LwM2M
@@ -1429,11 +1435,11 @@ impl<R: Random> Client<R> {
         self.end_lost_uploads(objects);
         let is_registered = self.is_answering();
         let (fresh, random) = (&mut self.fresh, &mut self.random);
-        let admit = |request: &Packet| match fresh.has_to_ask(request, now) {
-            false => Admission::Take,
-            true if is_registered => Admission::Echo(fresh.value(random, now)),
+        let admit = |request: &Packet| match is_registered {
+            true => fresh.admit(request, random, now),
             // As all it asks until it has answered the Register.
-            true => Admission::Ignore,
+            false if fresh.has_to_ask(request, now) => Admission::Ignore,
+            false => Admission::Take,
         };
         #[cfg(feature = "firmware-update")]
         let body = uploads::body(&self.dispatcher, objects);

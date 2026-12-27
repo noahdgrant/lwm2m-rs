@@ -3,8 +3,10 @@
 use std::{collections::VecDeque, time::Duration};
 
 use lwm2m_core::{
-    blockwise::{BlockSize, Params},
-    coap::{CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType},
+    blockwise::{BlockSize, ECHO, Params},
+    coap::{
+        CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
+    },
 };
 
 use crate::{case::Case, rng::Rng};
@@ -244,6 +246,22 @@ pub fn params(rng: &mut Rng) -> Params {
     params.exchange.max_remembered = rng.pick(&[8, 32]);
     params.exchange.max_options = rng.pick(&[20, 32]);
     params
+}
+
+/// How new what changes something has to be, with enough time for one that is sent again at once.
+pub fn fresh_within(rng: &mut Rng) -> Option<Duration> {
+    rng.pick(&[None, Some(10), Some(1000)])
+        .map(Duration::from_secs)
+}
+
+/// Notes a datagram that refuses a request until it is shown to be new.
+pub fn count_challenge(case: &mut Case, datagram: &[u8]) {
+    let packet = Packet::from_bytes(datagram).expect("a message");
+    if packet.get_option(ECHO).is_some()
+        && packet.header.code == MessageClass::Response(ResponseType::Unauthorized)
+    {
+        case.count("asked to show that it is new");
+    }
 }
 
 /// The most memory that one peer can have transfers with these limits hold, twice over: what is

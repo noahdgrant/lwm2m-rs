@@ -30,7 +30,7 @@ use crate::{
     Target,
     case::{Case, memory},
     data::hex,
-    link::{self, Link, Quality, any_request, params, set, transfers_limit},
+    link::{self, Link, Quality, any_request, fresh_within, params, set, transfers_limit},
     rng::{Random, Rng},
 };
 
@@ -54,6 +54,7 @@ pub const TARGET: Target = Target {
         "abandoned",
         "answers",
         "timeouts",
+        "asked to show that it is new",
         "written in a flood",
         "an object with one instance written",
         "an object with one instance deleted",
@@ -316,12 +317,14 @@ fn run(case: &mut Case) {
     config.retry.count = rng.below(4) as u32;
     config.max_configuration_size = rng.pick(&[1000, 10_000]);
     config.max_values = rng.pick(&[100, 300]);
+    config.fresh_within = fresh_within(rng);
     let mut server_config = server::Config::default();
     server_config.transfers = params(rng);
     server_config.max_sessions = 1 + rng.below(3);
     server_config.max_rounds = 1 + rng.below(4);
     server_config.max_values = rng.pick(&[5, MAX_ANSWERS]);
     server_config.max_unregistered_addresses = rng.below(4);
+    server_config.fresh_within = fresh_within(rng);
     let mut parameters = BootstrapRequest::new("device");
     parameters.preferred_format = rng.pick(&[
         None,
@@ -521,6 +524,7 @@ impl Sim {
                 while let Some(datagram) = end.bootstrap.poll_transmit(now) {
                     let packet = Packet::from_bytes(&datagram).expect("a message");
                     *asks |= matches!(packet.header.code, MessageClass::Request(_));
+                    link::count_challenge(case, &datagram);
                     link.send(&mut case.rng, TO_SERVER, datagram);
                 }
             },
@@ -533,6 +537,7 @@ impl Sim {
             |server| server.handle_timeout(now),
             |case, server| {
                 while let Some((to, datagram)) = server.poll_transmit(now) {
+                    link::count_challenge(case, &datagram);
                     if to == DEVICE {
                         link.send(&mut case.rng, TO_DEVICE, datagram);
                     }

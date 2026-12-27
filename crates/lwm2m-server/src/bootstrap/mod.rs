@@ -15,9 +15,10 @@ use core::{fmt, time::Duration};
 use lwm2m_core::bootstrap::BOOTSTRAP_PATH;
 pub use lwm2m_core::bootstrap::BootstrapRequest;
 use lwm2m_core::{
-    blockwise::{self, Transfers},
+    blockwise::{self, Admission, Body, Transfers},
     coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
     data::DecodeOptions,
+    fresh::Fresh,
     path::Path,
     random::Random,
     registration::ParameterError,
@@ -227,6 +228,21 @@ pub struct Config {
     pub max_rounds: usize,
     /// How long a client may take for each request before the session fails.
     pub request_timeout: Duration,
+    /// Has a client show that a Bootstrap-Request is no older than this. The default is `None`: one
+    /// counts whenever it arrives.
+    ///
+    /// It is what [`Config::fresh_within`](crate::Config::fresh_within) is for the other requests of
+    /// clients, which says what to set, what it costs and that it is worth little without DTLS. Each
+    /// Bootstrap-Request has the client configured from the beginning, and ends what is under way.
+    /// Someone who holds one back could otherwise do that later.
+    ///
+    /// **A client that does not know the Echo option cannot bootstrap then**, as Leshan's client
+    /// 2.0.0-M18: it gets 4.01 each time. A bootstrap that the application has the server
+    /// [`start`](BootstrapServer::start) takes no request, so this does not matter to it.
+    ///
+    /// Neither [`Access`] nor the [`Provider`] is asked before the client has shown it, and there is
+    /// no event.
+    pub fresh_within: Option<Duration>,
 }
 
 impl Default for Config {
@@ -245,6 +261,7 @@ impl Default for Config {
             max_rounds: 10,
             max_unregistered_addresses: 1_000,
             request_timeout: Duration::from_secs(120),
+            fresh_within: None,
         }
     }
 }
@@ -419,6 +436,8 @@ struct Sent {
 
 struct Peer {
     transfers: Transfers,
+    /// The Echo values that were sent there.
+    fresh: Fresh,
     session: Option<Session>,
     /// When to forget the address, if it has no session. It is in [`BootstrapServer::idle`] then.
     forget_at: Option<Duration>,
@@ -547,7 +566,20 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             self.add_peer(from.clone());
         }
         if let Some(peer) = self.peers.get_mut(&from) {
-            peer.transfers.receive(datagram, now);
+            let (fresh, random) = (&mut peer.fresh, &mut self.random);
+            let mut challenged = false;
+            let admit = |request: &Packet| {
+                let admission = fresh.admit(request, random, now);
+                challenged |= matches!(admission, Admission::Echo(_));
+                admission
+            };
+            let body = |_: &Packet| Body::Whole(usize::MAX);
+            peer.transfers.receive_as(datagram, now, admit, body);
+            // It is kept from now on, so that the client has as long to send it again as any other
+            // has to be heard.
+            if challenged && let Some(at) = peer.forget_at.take() {
+                self.idle.remove(&(at, from.clone()));
+            }
         }
         self.handle_transfers(&from, now);
     }
@@ -607,6 +639,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         self.random.fill(&mut seed);
         let peer = Peer {
             transfers: Transfers::new(self.config.transfers, u32::from_ne_bytes(seed)),
+            fresh: Fresh::new(self.config.fresh_within),
             session: None,
             forget_at: None,
             timer: None,
