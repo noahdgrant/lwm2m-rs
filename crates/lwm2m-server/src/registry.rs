@@ -1,10 +1,15 @@
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     string::String,
+    vec::Vec,
 };
 use core::{fmt, str::FromStr, time::Duration};
 
-use lwm2m_core::{links::ObjectLinks, random::Random, registration::Register};
+use lwm2m_core::{
+    links::{ObjectId, ObjectLinks},
+    random::Random,
+    registration::Register,
+};
 
 const ID_LENGTH: usize = 16;
 
@@ -92,6 +97,9 @@ pub struct Registration<A> {
     pub parameters: Register,
     /// The objects the client has.
     pub objects: ObjectLinks,
+    /// The objects that the client has listed with a version that cannot be read, and their
+    /// instances. They are not in [`objects`](Self::objects).
+    pub left_out: Vec<ObjectId>,
     /// When the registration ends if no Update comes, with
     /// [`Config::grace`](crate::Config::grace) in it. `None` when it does not end by itself.
     pub expires_at: Option<Duration>,

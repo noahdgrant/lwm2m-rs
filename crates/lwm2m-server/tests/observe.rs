@@ -826,6 +826,48 @@ fn a_client_sends_values_of_what_it_registered() {
     assert_eq!(nodes.len(), 200);
 }
 
+/// LwM2M Core 1.1, section 5.2.2, and LwM2M Transport 1.1, table 6.7.-4.
+#[test]
+fn a_send_loses_only_the_values_of_objects_with_versions_that_cannot_be_read() {
+    let mut server = server_with(Config::default());
+    let mut device = Device::new(1);
+    let objects = "</9>;ver=x,</5>;ver=1,</3/0>,</9/0>,</5/0>,</26241/0>;ver=1.300";
+    let id = device.register(&mut server, V1_1, objects);
+    events(&mut server);
+    let mut send = |payload: &str| {
+        let answer = send(&mut server, &mut device, 110, payload.as_bytes());
+        (answer, events(&mut server))
+    };
+
+    // The state of the firmware (5) is a number in the version that is known.
+    let (answer, events) = send(
+        r#"[{"n":"/9/0/1","v":1},{"n":"/3/0/9","v":80},{"n":"/5/0/3","vs":"x"},
+            {"n":"/26241/0/1/0","vb":true}]"#,
+    );
+    assert_eq!(answer, "2.04");
+    let battery = Node::new(BATTERY, Value::Integer(80));
+    assert_eq!(sent(&events), (id, vec![battery]));
+
+    // There is nothing to tell when that is all.
+    let nothing = ("2.04".to_owned(), Vec::new());
+    assert_eq!(send(r#"[{"n":"/9/0/1","v":1}]"#), nothing);
+
+    // An instance that is not registered is still an error, of such an object too.
+    let refused = ("4.04".to_owned(), Vec::new());
+    for path in ["/9/1/1", "/3303/0/5700", "/3/1/9"] {
+        let payload =
+            format!(r#"[{{"n":"/3/0/9","v":80}},{{"n":"/9/0/1","v":1}},{{"n":"{path}","v":1}}]"#);
+        assert_eq!(send(&payload), refused, "{path}");
+    }
+}
+
+#[test]
+fn a_send_without_values_is_told_to_the_application() {
+    let (mut server, mut device, id) = registered(Config::default());
+    assert_eq!(send(&mut server, &mut device, 110, b"[]"), "2.04");
+    assert_eq!(sent(&events(&mut server)), (id, Vec::new()));
+}
+
 #[test]
 fn a_send_with_too_many_values_is_refused() {
     let mut config = Config::default();

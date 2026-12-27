@@ -259,6 +259,11 @@ pub enum Event<A> {
     ///
     /// Only its address says who it is. Without a transport that is secure, a client that gets the
     /// address of another is taken for the one that is registered there.
+    ///
+    /// Values of an object that was left out of the registration, as its version cannot be read
+    /// ([`Registration::left_out`]), are ignored (LwM2M Core 1.1, section 5.2.2), and there is no
+    /// event when there are no others. The client is not told. A Send with a value of an instance
+    /// that the client has not registered is refused as a whole, with 4.04.
     #[non_exhaustive]
     Sent {
         /// The registration of the client.
@@ -1308,7 +1313,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     /// Takes a Register (LwM2M Core 1.1, section 6.2.1).
     fn register(&mut self, from: &A, request: &Packet, now: Duration) -> Result<Packet, Error> {
         let parameters = Register::read(request)?;
-        let objects = self
+        let (objects, left_out) = self
             .objects(request, None)?
             .ok_or_else(|| Error::bad_request("the list of objects is missing"))?;
         let endpoint =
@@ -1348,6 +1353,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             awake_until: self.awake_until(&parameters, now),
             parameters,
             objects,
+            left_out,
         });
         self.attach(from, id);
         let left = replaced.as_ref().map(|replaced| replaced.address.clone());
@@ -1414,7 +1420,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let slept = registration.is_asleep();
         registration.parameters.apply(&update);
         registration.awake_until = self.awake_until(&registration.parameters, now);
-        registration.objects = objects.unwrap_or(registration.objects);
+        if let Some((objects, left_out)) = objects {
+            registration.objects = objects;
+            registration.left_out = left_out;
+        }
         registration.expires_at = self.expires_at(&registration.parameters, now);
         registration.address = from.clone();
         self.registry.insert(registration);
@@ -1444,6 +1453,10 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     }
 
     /// Takes a Send (LwM2M Core 1.1, section 6.4.6).
+    ///
+    /// Values of an instance that is not registered have to be an error (LwM2M Transport 1.1, table
+    /// 6.7.-4). Those of one that is, but of an object whose version is not supported, are to be
+    /// ignored (LwM2M Core 1.1, section 5.2.2).
     fn receive_data(&mut self, from: &A, request: &Packet, now: Duration) -> Result<Packet, Error> {
         // Nothing in the message says of which registration it is.
         let registration = self.by_address(from).map(|registration| registration.id);
@@ -1462,8 +1475,17 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             .filter(|format| matches!(format, DataFormat::SenmlJson | DataFormat::SenmlCbor))
             .ok_or(ResponseType::UnsupportedContentFormat)?;
         let options = self.config.decode_options(registration);
-        let nodes = format
-            .decode(Path::Root, &request.payload, options, &self.model)
+        let left_out = &registration.left_out;
+        // The model is not for a version that is not known.
+        let value_type = |object, resource| {
+            let of_object = |id: &ObjectId| Path::Object(object).contains(&(*id).into());
+            match left_out.iter().any(of_object) {
+                true => None,
+                false => (self.model)(object, resource),
+            }
+        };
+        let mut nodes = format
+            .decode(Path::Root, &request.payload, options, value_type)
             .map_err(|error| match error {
                 // RFC 7252, section 5.9.2.9.
                 DecodeError::TooManyValues => Error {
@@ -1472,27 +1494,36 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 },
                 _ => Error::bad_request(error),
             })?;
-        let is_registered = |node: &&Node| {
-            let (Path::Instance(object, instance)
+        let instance = |node: &Node| match node.path {
+            Path::Instance(object, instance)
             | Path::Resource(object, instance, _)
-            | Path::ResourceInstance(object, instance, ..)) = node.path
-            else {
-                return false;
-            };
-            let id = ObjectId::Instance(object, instance);
-            (registration.objects.objects.iter()).any(|link| link.id == id)
+            | Path::ResourceInstance(object, instance, ..) => {
+                Some(ObjectId::Instance(object, instance))
+            }
+            Path::Root | Path::Object(_) => None,
         };
-        if let Some(node) = nodes.iter().find(|node| !is_registered(node)) {
+        let is_ignored = |node: &Node| instance(node).is_some_and(|id| left_out.contains(&id));
+        let is_registered = |node: &Node| {
+            let is_listed = |id| (registration.objects.objects.iter()).any(|link| link.id == id);
+            instance(node).is_some_and(is_listed)
+        };
+        let unknown = (nodes.iter()).find(|node| !is_registered(node) && !is_ignored(node));
+        if let Some(node) = unknown {
             return Err(Error {
                 diagnostic: format!("{} is not of a registered instance", node.path),
                 ..ResponseType::NotFound.into()
             });
         }
-        if !self.access.takes(registration, &nodes) {
+        let count = nodes.len();
+        nodes.retain(|node| !is_ignored(node));
+        let is_all_ignored = nodes.is_empty() && count > 0;
+        if !is_all_ignored && !self.access.takes(registration, &nodes) {
             return Err(Error::bad_request("the server does not take this"));
         }
         let id = registration.id;
-        self.events.push_back(Event::Sent { id, nodes });
+        if !is_all_ignored {
+            self.events.push_back(Event::Sent { id, nodes });
+        }
         self.heard(&id, now, now);
         Ok(response(ResponseType::Changed))
     }
@@ -1512,7 +1543,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         owned.ok_or(ResponseType::NotFound.into())
     }
 
-    /// The objects in the payload of a Register or an Update, if it has one.
+    /// The objects in the payload of a Register or an Update, if it has one, and what was left out.
     ///
     /// What an Update does not say of the root stays as it is `known`: Leshan's client lists its
     /// root, with the content formats, only when it registers.
@@ -1520,7 +1551,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         &self,
         request: &Packet,
         known: Option<&ObjectLinks>,
-    ) -> Result<Option<ObjectLinks>, Error> {
+    ) -> Result<Option<(ObjectLinks, Vec<ObjectId>)>, Error> {
         if request.payload.is_empty() {
             return Ok(None);
         }
@@ -1538,7 +1569,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         }
         let text = core::str::from_utf8(&request.payload)
             .map_err(|_| Error::bad_request("the list of objects is not text"))?;
-        let mut objects: ObjectLinks = text.parse().map_err(Error::bad_request)?;
+        let (mut objects, mut left_out) = ObjectLinks::read(text).map_err(Error::bad_request)?;
         if let Some(known) = known {
             // Then no object is found where they are otherwise.
             if objects.objects.is_empty()
@@ -1546,13 +1577,13 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 && let Some(path) = known.alternate_path()
             {
                 let with_root = format!("{text},<{}>;rt=\"oma.lwm2m\"", path.as_str());
-                objects = with_root.parse().map_err(Error::bad_request)?;
+                (objects, left_out) = ObjectLinks::read(&with_root).map_err(Error::bad_request)?;
             }
             if objects.content_formats.is_empty() {
                 objects.content_formats.clone_from(&known.content_formats);
             }
         }
-        Ok(Some(objects))
+        Ok(Some((objects, left_out)))
     }
 
     /// When a registration ends if nothing more comes after `now`.
@@ -2138,6 +2169,8 @@ mod tests {
         assert_eq!(code(&mut server, HOME, &register, START), "2.01");
         let registration = server.by_endpoint("dev").unwrap();
         assert_eq!(registration.objects.to_string(), "</1/0>,</3/0>");
+        let left_out = [ObjectId::Object(26241), ObjectId::Instance(26241, 0)];
+        assert_eq!(registration.left_out, left_out);
 
         let id = registration.id;
         let objects = "</1/0>,</3/0>,</26241>;ver=x,</26241/0>,</5/0>";
@@ -2147,6 +2180,34 @@ mod tests {
         );
         let registration = server.by_endpoint("dev").unwrap();
         assert_eq!(registration.objects.to_string(), "</1/0>,</3/0>,</5/0>");
+        assert_eq!(registration.left_out, left_out);
+
+        // One without objects changes nothing of them, and the version may be right the next time.
+        let id = registration.id;
+        for (objects, expected) in [("", &left_out[..]), ("</26241>;ver=1.3,</26241/0>", &[])] {
+            assert_eq!(
+                code(&mut server, HOME, &update(&id, "", objects), START),
+                "2.04"
+            );
+            let registration = server.by_endpoint("dev").unwrap();
+            assert_eq!(registration.left_out, expected);
+        }
+    }
+
+    #[test]
+    fn what_an_update_without_the_root_leaves_out_is_found_under_the_alternate_path() {
+        let mut server = server();
+        let uri = "/rd?ep=dev&lt=60&lwm2m=1.1";
+        let register = request(CON, POST, uri, "</m>;rt=\"oma.lwm2m\",</m/3/0>");
+        assert_eq!(code(&mut server, HOME, &register, START), "2.01");
+        let id = server.by_endpoint("dev").unwrap().id;
+        let update = update(&id, "", "</m/3/0>,</m/9>;ver=x,</m/9/0>");
+        assert_eq!(code(&mut server, HOME, &update, START), "2.04");
+        let registration = server.by_endpoint("dev").unwrap();
+        let expected = "</m>;rt=\"oma.lwm2m\",</m/3/0>";
+        assert_eq!(registration.objects.to_string(), expected);
+        let left_out = [ObjectId::Object(9), ObjectId::Instance(9, 0)];
+        assert_eq!(registration.left_out, left_out);
     }
 
     #[test]

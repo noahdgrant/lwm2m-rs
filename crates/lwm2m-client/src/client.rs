@@ -111,7 +111,7 @@ pub struct Config {
     pub max_waiting_requests: usize,
     /// How many values a Write or a Create may have, also those of resources that the object does
     /// not have, and how many values or paths a composite operation. One past it is refused with
-    /// 4.13. The default is 10,000.
+    /// 4.13. So is a value of type Corelnk with more links than this. The default is 10,000.
     ///
     /// It limits the memory that a request takes, which its length does not: a value can come in
     /// two bytes. On a processor of 32 bits it takes some 100 bytes until it is with its object,
