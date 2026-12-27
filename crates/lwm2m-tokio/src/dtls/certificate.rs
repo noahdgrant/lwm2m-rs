@@ -64,9 +64,9 @@ impl Certificate {
     /// The Common Name of its subject, if it has exactly one.
     ///
     /// **It is there to be shown, and not to know a client by.** It is also given beside a Subject
-    /// Alternative Name, which then says who it is and may say something else. And no name constraint of
-    /// an authority is compared with it, so one that may only sign for some names can put any here.
-    /// Use [`endpoint_name`](Self::endpoint_name) for that.
+    /// Alternative Name, which then says who it is and may say something else. Of the name constraints
+    /// of an authority only those on directory names are compared with it, as a part of the subject. So
+    /// one that may only sign for some DNS names or addresses can put any name here. Use [`endpoint_name`](Self::endpoint_name) for that.
     pub fn common_name(&self) -> Option<String> {
         names::common_name(&self.read().ok()?)
     }

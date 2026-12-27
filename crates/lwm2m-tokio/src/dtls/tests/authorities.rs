@@ -66,7 +66,7 @@ pub(super) fn checks() -> CertificateChecks {
     CertificateChecks::new().with_authority(trusted()).unwrap()
 }
 
-fn parts(chain: &[Vec<u8>]) -> Vec<&[u8]> {
+pub(super) fn parts(chain: &[Vec<u8>]) -> Vec<&[u8]> {
     chain.iter().map(Vec::as_slice).collect()
 }
 

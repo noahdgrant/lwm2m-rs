@@ -67,7 +67,8 @@ impl CertificateChecks {
     /// Those on directory names, such as `O=Factory`, are compared with the subject of each certificate
     /// below, and with the directory names in its Subject Alternative Name (section 7.1). Nobody is
     /// known here by such a name, so an authority also needs constraints on DNS names or IP addresses
-    /// for one that counts. Letters of ASCII are the same in both cases, and spaces beside each other
+    /// for one that counts. Without those it can sign for no client, and only for a server whose
+    /// certificate a client of LwM2M 1.1 knows. Letters of ASCII are the same in both cases, and spaces beside each other
     /// are one. A value with other characters, or of an attribute that is not in RFC 5280 or one of a
     /// few in RFC 4519, is only the same when it is so in each byte. If it is not, nobody can say
     /// whether it is the same, and the certificate is refused.

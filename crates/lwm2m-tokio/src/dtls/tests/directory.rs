@@ -1,11 +1,16 @@
 //! Authorities that may only sign for some directory names.
 
 use PeerRejected::{BadCertificate, CertificateUnknown};
-use dimpl::PeerRejected;
-use lwm2m_core::bootstrap::{CertificateUsage, Matching};
+use dimpl::{PeerRejected, PeerVerifier};
+use lwm2m_core::{
+    bootstrap::{CertificateUsage, Matching},
+    registration::ProtocolVersion,
+};
 
 use super::{
-    authorities::{certificate, chain, checks, client_says, middle, root, server_says, trusted},
+    authorities::{
+        certificate, chain, checks, client_says, middle, parts, root, server_says, trusted,
+    },
     raw_public_keys::{HERE, alert},
     *,
 };
@@ -188,7 +193,10 @@ fn text_is_compared_without_its_type_its_case_and_its_spaces() {
     // The spaces of a domain count (RFC 5280, section 7.3).
     let domain = |one, other| text(DOMAIN_COMPONENT, (IA5_STRING, one), (IA5_STRING, other));
     assert_eq!(domain(b"Example", b"eXAMPLE"), SAME);
-    assert_eq!(domain(b"Example ", b"Example"), DIFFERENT);
+    assert_eq!(domain(b"Example", b"Other"), DIFFERENT);
+    // Some do not count them, so nobody can be sure of these.
+    assert_eq!(domain(b"Example ", b"Example"), UNKNOWN);
+    assert_eq!(domain(b"Example", b"Example "), UNKNOWN);
     // It is not known how others are compared.
     let telephone = |one, other| {
         text(
@@ -277,13 +285,23 @@ fn each_name_of_a_certificate_has_to_be_allowed() {
 #[test]
 fn a_client_that_knows_the_certificate_takes_it_only_when_the_authority_may_sign_it() {
     let says = |subject: &[u8]| {
-        let server = Template::new("", &SERVER).called(subject);
+        let names = [(DNS_NAME, &b"example.com"[..])];
+        let server = Template::new("", &SERVER).called(subject).names(&names);
         let base = directory_name(&[&[O]]);
         let middle = middle().constrained(&[(DIRECTORY_NAME, &base)], &[]);
         let chain = chain(&server, &middle);
         let usage = CertificateUsage::ServiceCertificateConstraint;
         let expected = ServerCertificate::new(usage, Matching::Exact, &chain[0][..]).unwrap();
-        client_says(expected.with_checks(checks()), &chain)
+        let expected = expected.with_checks(checks());
+        // One of LwM2M 1.0 always needs the name too, which does not count without a constraint on
+        // DNS names.
+        let verifier = expected.clone().verifier("example.com").unwrap();
+        let older = verifier.of_version(ProtocolVersion::V1_0);
+        assert_eq!(
+            older.verify_certificate(&parts(&chain)),
+            Err(CertificateUnknown)
+        );
+        client_says(expected, &chain)
     };
     assert_eq!(says(&directory_name(&[&[O], &[CN]])), Ok(()));
     assert_eq!(
@@ -390,6 +408,20 @@ fn an_authority_may_renew_its_own_certificate_whatever_its_name_is() {
     assert_eq!(says("middle", &ours), Ok(()));
     assert_eq!(says("Middle", &ours), Ok(()));
     assert_eq!(says("other", &ours), Err(CertificateUnknown));
+    // Its names of other forms are still compared, which is stricter than that section.
+    let with_dns_name = |name: &[u8]| {
+        let renewed = Template::new("Middle", &OTHER).authority();
+        let chain = [
+            ours.signed_by("Middle", &OTHER),
+            renewed
+                .names(&[(DNS_NAME, name)])
+                .signed_by("middle", &SERVER),
+            first.signed_by("root", &P384),
+        ];
+        server_says(checks(), &chain).map(drop)
+    };
+    assert_eq!(with_dns_name(b"factory.example"), Ok(()));
+    assert_eq!(with_dns_name(b"other.example"), Err(CertificateUnknown));
     // What it signs with that is confined as before, also when it has its name. The reason is that of
     // the other way there is, as the two authorities have one name.
     let other = device(&directory_name(&[&[OTHER_O]]));
@@ -470,6 +502,42 @@ fn constraints_that_cannot_be_read_let_nothing_through() {
     let names = [DEVICE_1, (DIRECTORY_NAME, &b"\x30\x05"[..])];
     let unreadable = Template::new("", &DEVICE).names(&names);
     assert!(says(&unreadable, &only(middle(), &base)).is_err());
+}
+
+#[test]
+fn names_and_constraints_that_are_malformed_anywhere_let_nothing_through() {
+    let ours = directory_name(&[&[O], &[CN]]);
+    let others = directory_name(&[&[OTHER_O]]);
+    let with_type =
+        |name: &'static [u8]| directory_name(&[&[OTHER_O], &[(name, UTF8_STRING, b"x")]]);
+    let refused = |name: &[u8], base: &[u8]| {
+        for authority in [only(middle(), base), not(middle(), base)] {
+            assert!(
+                says(&device(name), &authority).is_err(),
+                "{name:x?} {base:x?}"
+            );
+        }
+    };
+    // They differ in the first part, so what follows would not have to be looked at.
+    assert_eq!(says(&device(&others), &not(middle(), &ours)), Ok(()));
+    for malformed in [
+        // Types of attributes that no identifier is written like (X.690, section 8.19.2).
+        with_type(&[]),
+        with_type(&[0x80, 0x55, 4, 10]),
+        with_type(&[0x55, 4, 0x80, 10]),
+        with_type(&[0x55, 4, 0x8A]),
+        // A part without an attribute.
+        directory_name(&[&[OTHER_O], &[]]),
+    ] {
+        refused(&malformed, &ours);
+        refused(&ours, &malformed);
+    }
+    // It is so for a certificate without any directory name too.
+    let unnamed = device(&directory_name(&[]));
+    let malformed = directory_name(&[&[O], &[]]);
+    assert_eq!(says(&unnamed, &not(middle(), &ours)), Ok(()));
+    let direct = [unnamed.signed_by("root", &P384)];
+    assert!(says_below(not(root(), &malformed), &direct).is_err());
 }
 
 #[test]
