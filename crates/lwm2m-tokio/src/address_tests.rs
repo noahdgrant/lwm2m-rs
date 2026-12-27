@@ -18,7 +18,7 @@ use lwm2m_client::{
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{bootstrap::BootstrapRequest, registration::Register};
-use lwm2m_server::{Config, Event, Registration};
+use lwm2m_server::{Access, AnyNameFromAnywhere, Config, Event, Registration};
 use tokio::{
     net::UdpSocket,
     sync::{
@@ -99,8 +99,8 @@ struct TestServer<T: ServerTransport> {
 }
 
 impl<T: ServerTransport> TestServer<T> {
-    fn new(transport: T) -> Self {
-        let (server, driver) = Server::new(transport, Config::default());
+    fn new(transport: T, access: impl Access<T::Peer> + Send + 'static) -> Self {
+        let (server, driver) = Server::with_access(transport, Config::default(), access);
         let events = server.events().unwrap();
         tokio::spawn(driver.run());
         Self { server, events }
@@ -121,7 +121,7 @@ impl<T: ServerTransport> TestServer<T> {
 async fn udp_server() -> (TestServer<UdpServer>, SocketAddr) {
     let transport = UdpServer::bind("127.0.0.1:0").await.unwrap();
     let address = transport.local_addr().unwrap();
-    (TestServer::new(transport), address)
+    (TestServer::new(transport, AnyNameFromAnywhere), address)
 }
 
 fn ip(registration: &Registration<UdpPeer>) -> std::net::IpAddr {
@@ -184,14 +184,14 @@ async fn a_device_with_a_new_address_registers_again() {
 #[cfg(feature = "dtls")]
 #[tokio::test]
 async fn a_device_with_a_new_address_registers_again_in_a_new_session() {
-    use crate::{DtlsConnector, DtlsServer, PreSharedKey};
+    use crate::{DtlsConnector, DtlsServer, EndpointIsIdentity, PreSharedKey};
 
     let key = PreSharedKey::new([7; 16]).unwrap();
     let known = key.clone();
     let transport = DtlsServer::bind("127.0.0.1:0", move |_: &[u8]| Some(known.clone())).await;
     let transport = transport.unwrap();
     let address = transport.local_addr().unwrap();
-    let mut server = TestServer::new(transport);
+    let mut server = TestServer::new(transport, EndpointIsIdentity);
     let network = Network::new();
     let mut connector = DtlsConnector::new(&address.to_string(), "device", key).unwrap();
     connector.udp = often(connector.udp).in_network(network.open());

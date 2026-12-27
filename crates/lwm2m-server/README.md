@@ -7,11 +7,11 @@ It is `no_std` with `alloc`, and does no I/O: you give it the datagrams received
 ```rust
 use std::{net::SocketAddr, time::Duration};
 
-use lwm2m_server::{Config, Event, Server};
+use lwm2m_server::{Access, Config, Event, NamesByAddress, Server};
 
 /// Takes a datagram. `now` is the time since the server started.
-fn received<R: lwm2m_core::random::Random>(
-    server: &mut Server<SocketAddr, R>,
+fn received<R: lwm2m_core::random::Random, P: Access<SocketAddr>>(
+    server: &mut Server<SocketAddr, R, P>,
     from: SocketAddr,
     datagram: &[u8],
     now: Duration,
@@ -31,13 +31,17 @@ fn received<R: lwm2m_core::random::Random>(
 fn main() {
     // Use a cryptographically secure source here.
     let random = |bytes: &mut [u8]| bytes.fill(4);
-    let mut server = Server::new(Config::default(), random);
     let from = SocketAddr::from(([192, 0, 2, 1], 5683));
+    // Which names may come from which addresses.
+    let access = NamesByAddress::new(move |address: &SocketAddr, name: &str| {
+        address.ip() == from.ip() && name == "my-device"
+    });
+    let mut server = Server::with_access(Config::default(), random, access);
     // A CoAP ping, which gets a reset.
     received(&mut server, from, &[0x40, 0, 0, 1], Duration::ZERO);
 }
 ```
 
-This server takes every client for the endpoint it says it is, and so does the bootstrap server, which gives it the keys of that endpoint. `with_access` of both takes what checks the name. With a secure transport that is an `Access` of yours, which compares it with the identity. Without one, on a network that authenticates the devices, it is `NamesByAddress`, with a function that says which names may come from which addresses.
+A client can send any endpoint name, so neither this server nor the bootstrap server, which gives out the keys of an endpoint, can be made without what checks the name. With a secure transport that is an `Access` of yours, which compares it with the identity. Without one, on a network that authenticates the devices, it is `NamesByAddress`, with a function that says which names may come from which addresses. `AnyNameFromAnywhere` checks nothing, and takes every client for the endpoint it says it is: that is for tests, and for networks that authenticate nobody.
 
 What is supported, what is not and how it is tested is in the [README of the repository](https://github.com/noahdgrant/lwm2m-rs#what-is-supported). The oldest supported Rust is 1.89. The license is [MIT](https://github.com/noahdgrant/lwm2m-rs/blob/main/LICENSE).

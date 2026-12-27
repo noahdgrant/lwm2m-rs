@@ -16,11 +16,11 @@ The specifications list what an implementation has to have in their appendix B, 
 | Client, LwM2M 1.0.2 | 28 | 2 | 0 | 26 | 2 | 10 |
 | Client, Core 1.1.1 | 35 | 2 | 0 | 34 | 1 | 8 |
 | Client, Transport 1.1.1 | 3 | 2 | 0 | 8 | 2 | 6 |
-| Server, LwM2M 1.0.2 | 33 | 5 | 2 | 5 | 0 | 1 |
+| Server, LwM2M 1.0.2 | 34 | 4 | 2 | 5 | 0 | 1 |
 | Server, Core 1.1.1 | 45 | 1 | 0 | 11 | 0 | 2 |
-| Server, Transport 1.1.1 | 0 | 3 | 2 | 0 | 0 | 0 |
+| Server, Transport 1.1.1 | 1 | 2 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 145 | 15 | 4 | 84 | 5 | 27 |
+| All | 147 | 13 | 4 | 84 | 5 | 27 |
 
 An item that is in the lists of Core and of Transport counts in both. The headings below say where that is so, and an item without a word about it is in Core's. `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
@@ -245,7 +245,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 | Pre-shared keys | SEC-002-S-M | SEC-002-S-M | Partly | `leshans_client_registers_with_us_over_dtls_and_ipv4`, `a_client_and_a_server_talk_with_each_cipher_suite`. Without TLS_PSK_WITH_AES_128_CBC_SHA256, which a server has to have too. |
 | Raw public keys | SEC-003-S-M | SEC-003-S-M | No | Being worked on, and not released. |
 | X.509 certificates | SEC-004-S-M | SEC-004-S-M | No | The same. |
-| NoSec | SEC-005-S-M | SEC-005-S-M | Partly | `leshans_client_registers_with_us_over_ipv4`, `a_name_from_an_address_it_may_not_come_from_is_refused`, `a_device_is_bootstrapped_only_from_an_address_of_its_name`. The endpoint name is compared with what the network has authenticated only when the application gives the server a `NamesByAddress`, which says what names may come from what addresses. |
+| NoSec | SEC-005-S-M | SEC-005-S-M | Yes | `leshans_client_registers_with_us_over_ipv4`, `a_name_from_an_address_it_may_not_come_from_is_refused`, `a_device_is_bootstrapped_only_from_an_address_of_its_name`. The library cannot know what the network has authenticated, so a server and a bootstrap server over UDP are not made until the application chooses: a `NamesByAddress`, which says what names may come from what addresses and has the endpoint name compared with that, or `AnyNameFromAnywhere`, which compares nothing. The second is for tests and for a network that authenticates nobody, as 1.0.2 (7.1.10) allows for. 1.1.1 does not. |
 | UDP channel security | SEC-006-S-M | SEC-006-S-M | Partly | `leshans_client_registers_with_us_over_dtls_and_ipv4`. DTLS 1.2 with pre-shared keys. |
 
 ### Mechanisms (1.1.1: in Core only)
@@ -292,7 +292,6 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Transport 5.2.8.1; 1.0.2, 7.1.7 | A server has the cipher suites TLS_PSK_WITH_AES_128_CCM_8 and TLS_PSK_WITH_AES_128_CBC_SHA256 | Only the first of the two, and TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. A device that has only the one with CBC cannot connect. The specification itself tells clients not to use it |
 | Transport 5.2.4; 1.0.2, 7.1.4 | A bootstrap server takes pre-shared keys, raw public keys and certificates | Pre-shared keys only |
 | Transport 5.7 | A server can verify that an operation is fresh | It cannot. It only answers a client that asks for the Echo option (`a_request_is_sent_once_more_with_the_echo_option_and_ends_once`) |
-| Transport 5.3; 1.0.2, 7.1.10 | Without DTLS a server compares the endpoint name with what the network has authenticated | Only when the application says which names may come from which addresses, with `NamesByAddress`, as the library cannot know what the network has authenticated. If it does not, any name is taken. The same goes for the bootstrap server |
 | 1.0.2, 5.2.3.4 and 5.2.5 | A bootstrap server can start a bootstrap, over a secure session | Over DTLS only with a device that has a session with it (`a_server_cannot_start_with_a_device_that_has_no_session`) |
 
 ### Not tested

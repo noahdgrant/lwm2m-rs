@@ -34,7 +34,7 @@ use lwm2m_core::{
 };
 use lwm2m_embassy::{Buffers, Client, default_client_config, instant};
 use lwm2m_server::{
-    Answer, Refusal, Registration, RequestError,
+    Answer, AnyNameFromAnywhere, Refusal, Registration, RequestError,
     bootstrap::{self, Account, BootstrapServer, Configuration, Event as Bootstrapping, Provider},
 };
 
@@ -45,7 +45,7 @@ pub const LIFETIME: u32 = 300;
 pub const PORT: u16 = 5683;
 
 pub type Random = fn(&mut [u8]);
-pub type TestServer = lwm2m_server::Server<IpEndpoint, Random>;
+pub type TestServer = lwm2m_server::Server<IpEndpoint, Random, AnyNameFromAnywhere>;
 pub type TestClient = Client<(Server, Light, DeviceObject), Random>;
 
 /// Not random, but different each time.
@@ -234,7 +234,8 @@ async fn serve(
 }
 
 fn test_server() -> TestServer {
-    let mut server = TestServer::new(lwm2m_server::Config::default(), count);
+    let mut server =
+        TestServer::with_access(lwm2m_server::Config::default(), count, AnyNameFromAnywhere);
     server.set_model(|object, resource| {
         let resources = LIGHT.resources.iter();
         let mut found = resources.filter(|found| (object, found.id) == (LIGHT.id, resource));
@@ -535,8 +536,12 @@ impl Provisioning {
         port: u16,
         provider: impl Provider<IpEndpoint>,
     ) {
-        let mut server =
-            BootstrapServer::new(bootstrap::Config::default(), count as Random, provider);
+        let mut server = BootstrapServer::with_access(
+            bootstrap::Config::default(),
+            count as Random,
+            provider,
+            AnyNameFromAnywhere,
+        );
         let (mut rx, mut tx) = ([0; 4096], [0; 4096]);
         let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 8], [PacketMetadata::EMPTY; 8]);
         let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);

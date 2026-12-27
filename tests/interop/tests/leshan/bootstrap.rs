@@ -17,7 +17,7 @@ use lwm2m_core::{
 };
 use lwm2m_interop::{LeshanBootstrapServer, LeshanClient, LeshanServer, Network, soon};
 use lwm2m_server::{
-    Config as ServerConfig, Event as ServerEvent, Refusal, RequestError,
+    AnyNameFromAnywhere, Config as ServerConfig, Event as ServerEvent, Refusal, RequestError,
     bootstrap::{Account, Answers, Config, Configuration, Event, Provider},
 };
 use lwm2m_tokio::{
@@ -313,7 +313,8 @@ async fn our_client_keeps_what_it_has_when_leshan_does_not_know_it() {
 async fn leshans_client_is_configured_by_us_and_registers_with_us() {
     let network = Network::new();
     let transport = UdpServer::bind("127.0.0.1:5683").await.unwrap();
-    let (server, driver) = Server::new(transport, ServerConfig::default());
+    let (server, driver) =
+        Server::with_access(transport, ServerConfig::default(), AnyNameFromAnywhere);
     let mut registrations = server.events().unwrap();
     tokio::spawn(driver.run());
 
@@ -335,7 +336,8 @@ async fn leshans_client_is_configured_by_us_and_registers_with_us() {
             _ => configuration,
         })
     };
-    let bootstrap_server = BootstrapServer::new(transport, Config::default(), provider);
+    let bootstrap_server =
+        BootstrapServer::with_access(transport, Config::default(), provider, AnyNameFromAnywhere);
     let mut events = bootstrap_server.events();
     tokio::spawn(bootstrap_server.run());
 
@@ -366,7 +368,8 @@ async fn leshans_client_is_configured_by_us_and_registers_with_us() {
 async fn leshans_client_bootstraps_again_when_we_say_so() {
     let network = Network::new();
     let transport = UdpServer::bind("127.0.0.1:5683").await.unwrap();
-    let (server, driver) = Server::new(transport, ServerConfig::default());
+    let (server, driver) =
+        Server::with_access(transport, ServerConfig::default(), AnyNameFromAnywhere);
     let mut registrations = server.events().unwrap();
     tokio::spawn(driver.run());
 
@@ -381,7 +384,8 @@ async fn leshans_client_bootstraps_again_when_we_say_so() {
             .delete(Path::Object(1))
             .server(&account))
     };
-    let bootstrap_server = BootstrapServer::new(transport, Config::default(), provider);
+    let bootstrap_server =
+        BootstrapServer::with_access(transport, Config::default(), provider, AnyNameFromAnywhere);
     let mut events = bootstrap_server.events();
     tokio::spawn(bootstrap_server.run());
 
@@ -471,7 +475,12 @@ async fn leshans_client_says_what_it_has_before_and_after_it_is_configured() {
     let network = Network::new();
     let transport = UdpServer::bind("127.0.0.1:5783").await.unwrap();
     let (sender, mut answers) = unbounded_channel();
-    let server = BootstrapServer::new(transport, Config::default(), Asks(sender));
+    let server = BootstrapServer::with_access(
+        transport,
+        Config::default(),
+        Asks(sender),
+        AnyNameFromAnywhere,
+    );
     let mut events = server.events();
     tokio::spawn(server.run());
 

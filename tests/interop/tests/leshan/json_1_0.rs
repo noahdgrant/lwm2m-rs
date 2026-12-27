@@ -12,7 +12,7 @@ use lwm2m_core::{
     registration::{ProtocolVersion, Register},
 };
 use lwm2m_interop::{LeshanClient, LeshanServer, Network, soon};
-use lwm2m_server::{Config, Content, Event, Request};
+use lwm2m_server::{AnyNameFromAnywhere, Config, Content, Event, Request};
 use lwm2m_tokio::{Client, Server, UdpConnector, UdpServer};
 use serde_json::{Value as Json, json};
 
@@ -91,7 +91,7 @@ async fn read(server: &Server, path: Path) -> Vec<Node> {
 async fn leshan_takes_and_gives_the_json_of_1_0() {
     let network = Network::new();
     let transport = UdpServer::bind("127.0.0.1:5683").await.unwrap();
-    let (server, driver) = Server::new(transport, Config::default());
+    let (server, driver) = Server::with_access(transport, Config::default(), AnyNameFromAnywhere);
     let mut events = server.events().unwrap();
     tokio::spawn(driver.with_model(value_type).run());
     let _leshan = LeshanClient::start(&network, "coap://127.0.0.1:5683", NAME, &[]);

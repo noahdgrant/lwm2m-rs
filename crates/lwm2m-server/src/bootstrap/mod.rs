@@ -26,7 +26,7 @@ use lwm2m_core::{
 pub use configuration::{Account, Answers, Configuration, Credentials};
 
 use crate::{
-    AllowAll, Answer, Content, Refusal, RequestError,
+    Answer, AnyNameFromAnywhere, Content, Refusal, RequestError,
     request::{Expected, message},
     server::{TOKEN_LENGTH, check_options, response, take_due},
     well_known_type,
@@ -68,7 +68,7 @@ where
 /// Anyone who knows a name then gets the configuration of that endpoint, with the keys in it, and can
 /// end a bootstrap of it that is under way. Over plain `coap` only the network can say more of a
 /// client, and [`NamesByAddress`](crate::NamesByAddress) compares the name with that.
-impl<A> Access<A> for AllowAll {
+impl<A> Access<A> for AnyNameFromAnywhere {
     fn endpoint(&mut self, _: &A, request: &BootstrapRequest) -> Result<String, Refusal> {
         request.endpoint.clone().ok_or(Refusal::UnknownEndpoint)
     }
@@ -455,7 +455,7 @@ fn question(steps: &[(Step, Packet)]) -> Option<Step> {
 ///
 /// It does not start a bootstrap by itself: a client asks for one, or the application has it
 /// [`start`](Self::start) one, which is only for clients that take one they did not ask for.
-pub struct BootstrapServer<A, R, P, C = AllowAll> {
+pub struct BootstrapServer<A, R, P, C> {
     config: Config,
     random: R,
     provider: P,
@@ -471,18 +471,12 @@ pub struct BootstrapServer<A, R, P, C = AllowAll> {
     events: VecDeque<Event<A>>,
 }
 
-impl<A: Clone + Ord, R: Random, P: Provider<A>> BootstrapServer<A, R, P> {
-    /// A server that configures clients as `provider` says, and takes each for the endpoint it says
-    /// it is: see [`AllowAll`]. That is for plain `coap` only, and there the specification wants the
-    /// name compared with what the network authenticated (LwM2M Transport 1.1, section 5.3):
-    /// [`with_access`](Self::with_access) and [`NamesByAddress`](crate::NamesByAddress) do that.
-    pub fn new(config: Config, random: R, provider: P) -> Self {
-        Self::with_access(config, random, provider, AllowAll)
-    }
-}
-
 impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A, R, P, C> {
-    /// A server where `access` says which endpoint a client is.
+    /// A server that configures clients as `provider` says, where `access` says which endpoint a
+    /// client is. Over a secure transport that is an [`Access`] of yours, which goes by the client's
+    /// identity. Without one it is [`NamesByAddress`](crate::NamesByAddress), or
+    /// [`AnyNameFromAnywhere`], which gives anyone who knows a name the configuration of that
+    /// endpoint.
     pub fn with_access(config: Config, random: R, provider: P, access: C) -> Self {
         Self {
             config,

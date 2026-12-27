@@ -20,7 +20,7 @@ use lwm2m_core::{
     path::Path,
 };
 use lwm2m_server::{
-    Refusal,
+    AnyNameFromAnywhere, Refusal,
     bootstrap::{
         self as server, Answers, BootstrapServer, Configuration, Event as ServerEvent, Provider,
     },
@@ -178,7 +178,7 @@ struct Sim {
     /// The accounts as they were when the last bootstrap finished.
     accounts: (Security, Server, AccessControl),
     held: Held,
-    server: BootstrapServer<usize, Random, Chance>,
+    server: BootstrapServer<usize, Random, Chance, AnyNameFromAnywhere>,
     answered: Rc<Cell<usize>>,
     /// What asks the device in the place of the server.
     other: Transfers,
@@ -381,7 +381,12 @@ fn run(case: &mut Case) {
             objects,
         },
         accounts,
-        server: BootstrapServer::new(server_config.clone(), rng.source(), provider),
+        server: BootstrapServer::with_access(
+            server_config.clone(),
+            rng.source(),
+            provider,
+            AnyNameFromAnywhere,
+        ),
         answered,
         other: Transfers::new(config.transfers, rng.next() as u32),
         link: Link::new(quality),
@@ -655,7 +660,8 @@ impl Sim {
             choices: None,
             answered: self.answered.clone(),
         };
-        self.server = BootstrapServer::new(config, case.rng.source(), provider);
+        self.server =
+            BootstrapServer::with_access(config, case.rng.source(), provider, AnyNameFromAnywhere);
         // The last connection, and what the device remembers of it, is over.
         self.device.bootstrap.reconnected(self.now);
         let End { bootstrap, objects } = &mut self.device;

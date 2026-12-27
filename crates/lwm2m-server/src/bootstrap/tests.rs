@@ -113,7 +113,7 @@ fn answered(request: &BootstrapRequest, times: usize) -> Result<Configuration, R
 }
 
 fn server_with(config: Config) -> TestServer {
-    let access: Name = |from, request| AllowAll.endpoint(from, request);
+    let access: Name = |from, request| AnyNameFromAnywhere.endpoint(from, request);
     BootstrapServer::with_access(config, count, Provide::default(), access)
 }
 

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use lwm2m_interop::soon;
-use lwm2m_server::{Config, Event, Registration};
+use lwm2m_server::{AnyNameFromAnywhere, Config, Event, Registration};
 use lwm2m_tokio::{Server, UdpPeer, UdpServer};
 use tokio::sync::broadcast::Receiver;
 
@@ -26,7 +26,7 @@ pub async fn our_server_that_waits(
     let mut config = Config::default();
     config.grace = Duration::ZERO;
     config.awake_time = awake_time;
-    let (server, driver) = Server::new(transport, config);
+    let (server, driver) = Server::with_access(transport, config, AnyNameFromAnywhere);
     let driver = driver.with_model(test_object::or_well_known);
     let events = server.events().unwrap();
     tokio::spawn(driver.run());

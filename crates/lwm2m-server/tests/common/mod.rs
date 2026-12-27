@@ -10,10 +10,10 @@ use lwm2m_core::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
     },
 };
-use lwm2m_server::{Access, AllowAll, Config, Event, RegistrationId, Server};
+use lwm2m_server::{Access, AnyNameFromAnywhere, Config, Event, RegistrationId, Server};
 
 pub type Address = u16;
-pub type TestServer<P = AllowAll> = Server<Address, fn(&mut [u8]), P>;
+pub type TestServer<P = AnyNameFromAnywhere> = Server<Address, fn(&mut [u8]), P>;
 
 pub const START: Duration = Duration::from_secs(1000);
 
@@ -32,7 +32,7 @@ pub fn count(bytes: &mut [u8]) {
 }
 
 pub fn server_with(config: Config) -> TestServer {
-    Server::new(config, count as fn(&mut [u8]))
+    Server::with_access(config, count as fn(&mut [u8]), AnyNameFromAnywhere)
 }
 
 pub fn server() -> TestServer {

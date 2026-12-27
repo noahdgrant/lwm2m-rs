@@ -29,6 +29,7 @@ use crate::{
     runtime::{
         COMMAND_CAPACITY, Clock, EVENT_CAPACITY, ErrorPause, MAX_DATAGRAM, OsRandom, ask, tell,
     },
+    transport::FromTransport,
 };
 
 type Answered = oneshot::Sender<Result<Answer, RequestError>>;
@@ -176,18 +177,16 @@ impl<A> Clone for Server<A> {
 }
 
 impl<A: Clone + Ord> Server<A> {
-    /// A server that any client the transport allows can register with: over UDP every client, under
-    /// any name it sends ([`AllowAll`](lwm2m_server::AllowAll)), and over DTLS one whose endpoint
+    /// A server that any client the transport allows can register with: over DTLS one whose endpoint
     /// name is its identity.
     ///
-    /// Over UDP the specification wants the name compared with what the network authenticated (LwM2M
-    /// Transport 1.1, section 5.3). For that, give [`with_access`](Self::with_access) a
-    /// [`NamesByAddress`](lwm2m_server::NamesByAddress).
+    /// UDP knows no identity, so there this does not compile
+    /// ([`AccessNotChosen`](crate::AccessNotChosen)): use [`with_access`](Self::with_access).
     ///
     /// Nothing happens until the driver runs.
     pub fn new<T>(transport: T, config: Config) -> (Self, ServerDriver<T>)
     where
-        T: ServerTransport<Peer = A>,
+        T: ServerTransport<Peer = A, Access: FromTransport>,
     {
         Self::with_access(transport, config, T::Access::default())
     }
@@ -213,6 +212,9 @@ impl<A: Clone + Ord> Server<A> {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// [`AnyNameFromAnywhere`](lwm2m_server::AnyNameFromAnywhere) in its place lets anyone register
+    /// under any name.
     pub fn with_access<T, P>(transport: T, config: Config, access: P) -> (Self, ServerDriver<T, P>)
     where
         T: ServerTransport<Peer = A>,

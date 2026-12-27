@@ -14,9 +14,10 @@ use lwm2m_core::{
     path::Path,
     registration::Register,
 };
-use lwm2m_server::{AllowAll, Config, Event};
+use lwm2m_server::{AnyNameFromAnywhere, Config, Event};
 use lwm2m_tokio::{
-    Client, ClientError, ClientEvent, Connection, Connector, Endpoint, Server, ServerTransport,
+    AccessNotChosen, Client, ClientError, ClientEvent, Connection, Connector, Endpoint, Server,
+    ServerTransport,
 };
 use tokio::{
     sync::{broadcast, mpsc},
@@ -499,7 +500,7 @@ struct Failing {
 
 impl ServerTransport for Failing {
     type Peer = u8;
-    type Access = AllowAll;
+    type Access = AccessNotChosen;
 
     async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<(usize, u8)> {
         if self.errors > 0 {
@@ -534,7 +535,7 @@ async fn errors_of_the_transport_do_not_stop_the_server() {
     };
 
     let start_time = Instant::now();
-    let (server, driver) = Server::new(transport, Config::default());
+    let (server, driver) = Server::with_access(transport, Config::default(), AnyNameFromAnywhere);
     let mut events = server.events().unwrap();
     tokio::spawn(driver.run());
     let event = events.recv().await.unwrap();

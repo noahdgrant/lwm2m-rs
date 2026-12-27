@@ -55,7 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Over DTLS a device can only register, and be bootstrapped, under the name that is its identity. With `UdpServer` in place of `DtlsServer` there is no identity: `Server::new` and `BootstrapServer::new` then take any name from anyone, and the bootstrap server gives the keys of that device. If your network authenticates the devices, and none can send from the address of another, say which names may come from which addresses. A name from elsewhere is answered with 4.00. `BootstrapServer::with_access` takes the same.
+Over DTLS a device can only register, and be bootstrapped, under the name that is its identity. With `UdpServer` in place of `DtlsServer` there is no identity, and `Server::new` and `BootstrapServer::new` do not compile: `with_access` takes your choice of the names that may come. If your network authenticates the devices, and none can send from the address of another, say which names may come from which addresses. A name from elsewhere is answered with 4.00. `BootstrapServer::with_access` takes the same.
 
 ```rust,no_run
 use std::{collections::BTreeMap, net::IpAddr};
@@ -75,6 +75,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+`AnyNameFromAnywhere` in its place takes any name from anyone, and a bootstrap server then gives anyone the keys of that device. It is for tests, and for networks that authenticate nobody.
 
 A device in Queue Mode, with `queue_mode` in its registration, sleeps between its messages, and the server keeps the requests to it meanwhile. `client.may_sleep()` waits until the device may sleep, and says until when.
 
