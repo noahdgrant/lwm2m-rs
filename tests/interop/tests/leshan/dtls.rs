@@ -8,7 +8,7 @@ use lwm2m_core::{
     bootstrap::{CertificateUsage, Matching},
     data::Node,
     path::Path,
-    registration::Register,
+    registration::{ProtocolVersion, Register},
     status::StatusCode,
 };
 use lwm2m_interop::{ClientCredentials, LeshanClient, LeshanServer, Network, file, soon};
@@ -18,7 +18,13 @@ use lwm2m_tokio::{
     DtlsConfig, DtlsConnector, DtlsCredentials, DtlsIdentity, DtlsPeer, DtlsServer, PreSharedKey,
     RawKeyPair, RawPublicKey, Server, ServerCertificate,
 };
-use tokio::sync::broadcast::Receiver;
+use tokio::{
+    net::UdpSocket,
+    sync::{
+        broadcast::Receiver,
+        mpsc::{UnboundedReceiver, unbounded_channel},
+    },
+};
 
 use crate::authority;
 use crate::keys::{DEVICE, Keys, OTHER, SERVER, Template};
@@ -269,12 +275,28 @@ async fn our_client_and_leshan_trust_the_same_authority() {
     let wrong = expected.clone().with_server_name("other.example.com");
     let error = soon("the refusal", connector(&own, wrong).connect()).await;
     assert_eq!(error.unwrap_err().kind(), ErrorKind::PermissionDenied);
-    // Leshan refuses one that the authority has not signed, and says so. Anyone could have, so the
-    // client waits until its own time is over.
-    let strange = connector(&certified(NAME, &OTHER), expected.clone());
-    let error = strange.connect().await.unwrap_err();
+    // Leshan refuses one that the authority has not signed, and says so. That ends the handshake, unless
+    // the client goes on because anyone could have sent it.
+    let strange = || connector(&certified(NAME, &OTHER), expected.clone());
+    let error = soon("the refusal", strange().connect()).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+    assert_eq!(Alert::of(&error), Some(Alert(42)));
+    let error = strange().outlast_alerts().connect().await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::TimedOut);
     assert_eq!(Alert::of(&error), Some(Alert(42)));
+
+    // A client that knows the certificate itself only looks at the name in LwM2M 1.0.
+    let known = authority::own_of_server().certificate().clone();
+    for (version, name, connects) in [
+        (ProtocolVersion::V1_0, authority::SERVER_NAME, true),
+        (ProtocolVersion::V1_0, "other.example.com", false),
+        (ProtocolVersion::V1_1, "other.example.com", true),
+    ] {
+        let known = ServerCertificate::exactly(known.clone()).with_server_name(name);
+        let connector = connector(&own, known).of_version(version);
+        let connection = soon("the handshake", connector.connect()).await;
+        assert_eq!(connection.is_ok(), connects, "{version:?} {name}");
+    }
 
     // Its address is in its certificate too.
     let named = expected.clone().with_server_name(authority::SERVER_NAME);
@@ -457,10 +479,9 @@ async fn suite_in_use(leshan: &mut LeshanClient) -> String {
 }
 
 #[tokio::test]
-async fn leshans_clients_that_have_only_cbc_register_with_us_when_we_allow_it() {
+async fn leshans_clients_that_have_only_cbc_register_with_us() {
     let network = Network::new();
-    let credentials = credentials_of_every_kind().with_weak_cbc_cipher_suites();
-    let (server, mut events) = serve_every_kind(credentials).await;
+    let (server, mut events) = serve_every_kind(credentials_of_every_kind()).await;
     for (name, args) in devices_of_every_kind() {
         let [cbc, _] = suites_of(name);
         let mut leshan = start_device(&network, name, &args, &["-oc", "-c", cbc, "-vvvv"]);
@@ -483,8 +504,7 @@ async fn leshans_clients_that_have_only_cbc_register_with_us_when_we_allow_it() 
 #[tokio::test]
 async fn leshans_clients_that_have_better_than_cbc_use_that_with_us() {
     let network = Network::new();
-    let credentials = credentials_of_every_kind().with_weak_cbc_cipher_suites();
-    let (server, mut events) = serve_every_kind(credentials).await;
+    let (server, mut events) = serve_every_kind(credentials_of_every_kind()).await;
     for (name, args) in devices_of_every_kind() {
         let [cbc, better] = suites_of(name);
         let suites = format!("{cbc},{better}");
@@ -497,9 +517,10 @@ async fn leshans_clients_that_have_better_than_cbc_use_that_with_us() {
 }
 
 #[tokio::test]
-async fn leshans_clients_that_have_only_cbc_get_no_answer_when_we_do_not_allow_it() {
+async fn leshans_clients_that_have_only_cbc_get_no_answer_when_we_have_turned_it_off() {
     let network = Network::new();
-    let (_server, mut events) = serve_every_kind(credentials_of_every_kind()).await;
+    let credentials = credentials_of_every_kind().without_cbc_cipher_suites();
+    let (_server, mut events) = serve_every_kind(credentials).await;
     for (name, args) in devices_of_every_kind() {
         let [cbc, _] = suites_of(name);
         let mut leshan = start_device(&network, name, &args, &["-oc", "-c", cbc, "-vv"]);
@@ -507,5 +528,95 @@ async fn leshans_clients_that_have_only_cbc_get_no_answer_when_we_do_not_allow_i
         leshan.wait_for_log("Resending flight 3").await;
         assert!(events.try_recv().is_err());
         leshan.kill().await;
+    }
+}
+
+/// Somebody between a client and our server, who takes this cipher suite out of what the client offers.
+/// Gives the cipher suite of each ServerHello, and `None` for each fatal alert of the server that is not
+/// encrypted.
+async fn strip(port: u16, suite: u16) -> UnboundedReceiver<Option<u16>> {
+    let near = UdpSocket::bind(("127.0.0.1", port)).await.unwrap();
+    let far = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    far.connect("127.0.0.1:5684").await.unwrap();
+    let (seen, sees) = unbounded_channel();
+    tokio::spawn(async move {
+        let (mut up, mut down) = ([0; 4096], [0; 4096]);
+        let mut client = None;
+        loop {
+            tokio::select! {
+                received = near.recv_from(&mut up) => {
+                    let (length, from) = received.unwrap();
+                    client = Some(from);
+                    let datagram = &mut up[..length];
+                    // A ClientHello that is not encrypted.
+                    if datagram.starts_with(&[22]) && datagram[3..5] == [0, 0] && datagram[13] == 1 {
+                        take_out(datagram, suite);
+                    }
+                    let _ = far.send(datagram).await;
+                }
+                received = far.recv(&mut down) => {
+                    let Ok(length) = received else { continue };
+                    let datagram = &down[..length];
+                    let _ = near.send_to(datagram, client.unwrap()).await;
+                    if datagram[3..5] != [0, 0] {
+                        continue;
+                    }
+                    // After the headers, the version, the random and the session ID.
+                    let at = 13 + 12 + 2 + 32;
+                    let _ = match (datagram[0], datagram[13]) {
+                        (22, 2) => {
+                            let at = at + 1 + usize::from(datagram[at]);
+                            let suite = u16::from_be_bytes([datagram[at], datagram[at + 1]]);
+                            seen.send(Some(suite))
+                        }
+                        (21, 2) => seen.send(None),
+                        _ => Ok(()),
+                    };
+                }
+            }
+        }
+    });
+    sees
+}
+
+/// Puts a number that no cipher suite has (RFC 8701) in the place of this one in a ClientHello.
+fn take_out(hello: &mut [u8], suite: u16) {
+    // After the headers, the version, the random, the session ID and the cookie.
+    let mut at = 13 + 12 + 2 + 32;
+    at += 1 + usize::from(hello[at]);
+    at += 1 + usize::from(hello[at]);
+    let length = usize::from(u16::from_be_bytes([hello[at], hello[at + 1]]));
+    let suites = hello[at + 2..][..length].chunks_mut(2);
+    let mut found = suites.filter(|offered| **offered == suite.to_be_bytes());
+    found.next().unwrap().copy_from_slice(&[0x0A, 0x0A]);
+}
+
+/// The Finished covers what each side has said (RFC 5246, section 7.4.9).
+#[tokio::test]
+async fn nobody_on_the_way_can_make_leshans_clients_use_cbc_with_us() {
+    let network = Network::new();
+    let (server, mut events) = serve_every_kind(credentials_of_every_kind()).await;
+    for (port, (name, args)) in (5690..).zip(devices_of_every_kind()) {
+        let [cbc, better] = suites_of(name);
+        let (cbc_number, better_number) = match name {
+            "shared" => (0x00AE, 0xC0A8),
+            _ => (0xC023, 0xC0AE),
+        };
+        let mut seen = strip(port, better_number).await;
+        let suites = format!("{better},{cbc}");
+        let mut args: Vec<_> = args.iter().map(String::as_str).collect();
+        args.extend(["-oc", "-c", &suites]);
+        let leshan =
+            LeshanClient::start(&network, &format!("coaps://127.0.0.1:{port}"), name, &args);
+        // The server believes it, and then finds that the client has said something else.
+        let first = soon("the ServerHello", seen.recv()).await;
+        assert_eq!(first, Some(Some(cbc_number)), "{name}");
+        soon("the refusal", async {
+            while seen.recv().await.unwrap().is_some() {}
+        })
+        .await;
+        leshan.kill().await;
+        assert!(events.try_recv().is_err());
+        assert!(server.registrations().await.unwrap().is_empty());
     }
 }

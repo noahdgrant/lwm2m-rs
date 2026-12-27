@@ -62,6 +62,11 @@ fn with_key(key: &[u8]) -> (World, Front) {
     with(PreSharedKey::new(IDENTITY, key).unwrap())
 }
 
+/// The same, and a handshake of the client goes on whatever alerts come that anyone can send.
+fn that_outlasts_alerts() -> (World, Front) {
+    with(PreSharedKey::new(IDENTITY, KEY).unwrap().outlast_alerts())
+}
+
 fn with(key: PreSharedKey) -> (World, Front) {
     let mut world = World::new();
     world.stop_client();
@@ -230,8 +235,10 @@ fn an_identity_that_the_server_does_not_know_fails_as_a_wrong_key_does() {
 
 #[track_caller]
 fn is_refused((mut world, front): (World, Front)) {
-    let start = common::now();
     world.client.register();
+    // Each message to the server makes a new session, which it refuses at once.
+    world.pass(1);
+    assert_eq!(world.client.dtls_failure(), Some(DtlsFailure::Alert(51)));
     let failed = world.until_event(100);
     let Event::RegisterFailed {
         failure, retry_at, ..
@@ -241,8 +248,6 @@ fn is_refused((mut world, front): (World, Front)) {
     };
     assert_eq!(failure, Failure::TimedOut);
     assert!(retry_at.is_some());
-    // Anyone could have sent the alert, so the device has waited for the whole time.
-    assert!(common::now() - start >= std::time::Duration::from_secs(60));
     assert_eq!(world.client.dtls_failure(), Some(DtlsFailure::Alert(51)));
     assert_eq!(noted_alert(&world), Some(51));
     assert!(front.connected.borrow().is_empty());
@@ -312,9 +317,41 @@ fn an_update_after_a_send_finds_out_that_the_session_is_lost() {
     assert_eq!(world.until_event(5), Event::Sent);
 }
 
+/// LwM2M Transport 1.1, section 5.2.9.
 #[test]
-fn nobody_can_stop_a_handshake_of_the_device_with_a_forged_alert() {
-    let (mut world, front) = with_key(KEY);
+fn an_alert_ends_a_handshake_of_the_device_at_once() {
+    let mut warning = ALERT;
+    warning[13] = 1;
+    let mut close_notify = warning;
+    close_notify[14] = 0;
+    for (alert, failure) in [
+        (ALERT, Some(DtlsFailure::Alert(40))),
+        (UNKNOWN_IDENTITY, Some(DtlsFailure::Alert(115))),
+        // This one is a warning too.
+        (close_notify, Some(DtlsFailure::Closed)),
+        (warning, None),
+    ] {
+        let (mut world, front) = with_key(KEY);
+        front.to_device.set(|_| Fate::Lost);
+        world.client.register();
+        world.pass(1);
+        front.order.signal(Order::Forge(alert.into()));
+        world.settle();
+        assert_eq!(world.client.dtls_failure(), failure);
+        let noted = failure.map(|_| alert[14]);
+        assert_eq!(noted_alert(&world), noted);
+        // It tries again, with a new handshake if that one is over.
+        front.to_device.set(|_| Fate::Arrives);
+        world.until(200, |world| world.client.is_registered());
+        assert_eq!(world.client.dtls_failure(), None);
+        let handshakes = 1 + usize::from(failure.is_some());
+        assert_eq!(front.to_server.peers.borrow().len(), handshakes);
+    }
+}
+
+#[test]
+fn nobody_can_stop_a_handshake_that_outlasts_alerts_with_a_forged_one() {
+    let (mut world, front) = that_outlasts_alerts();
     // The answer comes after the alert.
     front.to_device.set(|_| Fate::Lost);
     world.client.register();
@@ -333,7 +370,7 @@ fn nobody_can_stop_a_handshake_of_the_device_with_a_forged_alert() {
 /// Neither does what comes beside the alert in its datagram get lost.
 #[test]
 fn a_server_is_heard_beside_a_forged_alert() {
-    let (mut world, front) = with_key(KEY);
+    let (mut world, front) = that_outlasts_alerts();
     front.to_device.with(|datagram| [&ALERT, datagram].concat());
     world.client.register();
     // The one before the encrypted answer comes when the device has a session.
@@ -352,7 +389,7 @@ fn a_warning_is_not_why_a_handshake_of_the_device_failed_and_hides_nothing() {
         (vec![warning], DtlsFailure::TimedOut),
         (vec![ALERT, warning], DtlsFailure::Alert(40)),
     ] {
-        let (mut world, front) = with_key(KEY);
+        let (mut world, front) = that_outlasts_alerts();
         front.to_device.set(|_| Fate::Lost);
         world.client.register();
         world.pass(1);
@@ -373,7 +410,7 @@ fn a_warning_is_not_why_a_handshake_of_the_device_failed_and_hides_nothing() {
 #[test]
 fn an_alert_of_a_handshake_that_a_change_of_the_network_ends_is_noted() {
     for is_same_address in [true, false] {
-        let (mut world, front) = with_key(KEY);
+        let (mut world, front) = that_outlasts_alerts();
         front.to_device.set(|_| Fate::Lost);
         world.client.register();
         world.pass(1);
@@ -418,7 +455,7 @@ fn the_server_object_has_a_warning_of_a_session_that_goes_on() {
 
 #[test]
 fn a_handshake_that_came_to_nothing_has_the_last_alert_and_the_next_a_new_port() {
-    let (mut world, front) = with_key(KEY);
+    let (mut world, front) = that_outlasts_alerts();
     front.to_device.set(|_| Fate::Lost);
     world.client.register();
     world.pass(1);
@@ -699,6 +736,12 @@ fn remote(account: &SecurityAccount) -> Option<Remote> {
     Some(Remote::secure((host, port), key))
 }
 
+/// The same, with handshakes that outlast alerts.
+fn remote_that_outlasts_alerts(account: &SecurityAccount) -> Option<Remote> {
+    let (_, port, key) = coaps_server(account)?;
+    Some(Remote::secure((SERVER, port), key.outlast_alerts()))
+}
+
 fn account(id: u16, port: u16, key: &[u8]) -> Account {
     let credentials = Credentials::PreSharedKey {
         identity: IDENTITY.into(),
@@ -963,6 +1006,14 @@ impl Several {
     }
 
     fn with(parameters: Register, config: lwm2m_client::endpoint::Config) -> Self {
+        Self::connected_by(remote, parameters, config)
+    }
+
+    fn connected_by(
+        remote: fn(&SecurityAccount) -> Option<Remote>,
+        parameters: Register,
+        config: lwm2m_client::endpoint::Config,
+    ) -> Self {
         let mut world = quiet_world();
         let provisioning = provision(&mut world);
         world.server = Rc::new(RefCell::new(test_server()));
@@ -985,7 +1036,8 @@ impl Several {
         let (runs, stack) = (Rc::clone(&endpoint), world.device);
         world.spawn(async move {
             let mut buffers = EndpointBuffers::<SOCKETS>::new();
-            let address = |objects: &Objects, instance| remote(objects.0.accounts.get(&instance)?);
+            let address =
+                move |objects: &Objects, instance| remote(objects.0.accounts.get(&instance)?);
             let store = |_: &_, _: &_, _| ready(Ok::<_, ()>(()));
             runs.run(stack, &mut buffers, address, store).await
         });
@@ -1196,7 +1248,9 @@ fn an_endpoint_notes_a_warning_of_a_session_that_goes_on() {
 
 #[test]
 fn an_endpoint_notes_the_alert_of_a_handshake_that_a_new_address_ends() {
-    let mut it = Several::new();
+    let parameters = Register::new("device", LIFETIME);
+    let config = default_endpoint_config();
+    let mut it = Several::connected_by(remote_that_outlasts_alerts, parameters, config);
     it.second.to_device.set(|_| Fate::Lost);
     it.world.pass(20);
     it.second.order.signal(Order::Forge(ALERT.into()));
@@ -1254,15 +1308,20 @@ fn an_endpoint_whose_server_does_not_know_its_key_asks_the_bootstrap_server() {
     // Any other alert may be over by the next attempt, as may silence.
     let mut warning = UNKNOWN_IDENTITY;
     warning[13] = 1;
-    for (alert, bootstraps) in [
+    let cases = [
         (None, 1),
         (Some(ALERT), 1),
         (Some(warning), 1),
         (Some(UNKNOWN_IDENTITY), 2),
-    ] {
+    ];
+    let remotes = [remote, remote_that_outlasts_alerts];
+    for (remote, (alert, bootstraps)) in remotes
+        .map(|remote| cases.map(|case| (remote, case)))
+        .concat()
+    {
         let mut config = default_endpoint_config();
         config.bootstrap_pause = Duration::from_secs(10);
-        let mut it = Several::with(Register::new("device", LIFETIME), config);
+        let mut it = Several::connected_by(remote, Register::new("device", LIFETIME), config);
         it.second.to_device.set(|_| Fate::Lost);
         it.world.pass(20);
         if let Some(alert) = alert {

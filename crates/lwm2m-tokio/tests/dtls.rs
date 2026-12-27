@@ -18,7 +18,7 @@ use lwm2m_core::{
     data::{Node, Value},
     observe,
     path::Path,
-    registration::Register,
+    registration::{ProtocolVersion, Register},
     status::StatusCode,
 };
 use lwm2m_server::{Config, Event, Registration};
@@ -203,6 +203,31 @@ async fn a_client_with_a_certificate_registers_only_under_the_name_the_applicati
     registers_only_under_its_name("certified", certified_connector).await;
 }
 
+/// LwM2M 1.0.2, section 7.1.9. The name of the server is "server", and the client has its address.
+#[tokio::test]
+async fn a_client_of_lwm2m_1_0_compares_the_name_of_a_server_whose_certificate_it_knows() {
+    let (_server, _events, address) = serve(bind_for_all().await).await;
+    let connector = || certified_connector(address, &DEVICE, &SERVER);
+    let named = || connector().with_server_name("server").unwrap();
+    let mut parameters = Register::new("certified", 300);
+    let (_client, mut events) = start_with(connector(), parameters.clone()).await;
+    registered(&mut events).await;
+
+    parameters.version = ProtocolVersion::V1_0;
+    let (_client, mut events) = start_with(connector(), parameters.clone()).await;
+    let first = timeout(SOON, events.recv()).await.unwrap().unwrap();
+    assert!(
+        matches!(
+            &first,
+            ClientEvent::Disconnected(error)
+                if error.kind() == std::io::ErrorKind::PermissionDenied
+        ),
+        "{first:?}"
+    );
+    let (_client, mut events) = start_with(named(), parameters).await;
+    registered(&mut events).await;
+}
+
 /// The authority that a client and a server trust, which has the keys `OTHER`.
 fn authority() -> Certificate {
     let root = Template::new("root", &OTHER).authority();
@@ -262,10 +287,10 @@ async fn a_client_registers_only_under_the_name_in_the_certificate_that_an_autho
     // A client with the right name, which nobody has signed.
     let own = certified("urn:dev:os:1", &DEVICE);
     let connector = signed_connector(address, own, "lwm2m.example.com");
-    // Anyone could have sent the alert of the server, so the client waits.
-    tokio::time::pause();
-    let error = connector.connect().await.unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    // The server says so, which ends it at once.
+    let error = timeout(SOON, connector.connect()).await;
+    let error = error.unwrap().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
     assert_eq!(Alert::of(&error), Some(Alert(48)));
 }
 
@@ -308,29 +333,27 @@ async fn registers_only_under_its_name(name: &str, connector: MakeConnector) {
     assert_eq!(names, ["other"]);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_client_with_a_wrong_key_or_an_unknown_identity_is_told_the_same() {
     let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
     let (server, _events, address) = serve(transport).await;
     for identity in ["device", "stranger"] {
-        let start = tokio::time::Instant::now();
         let key = PreSharedKey::new([8; 16]).unwrap();
         let connector = DtlsConnector::new(&address.to_string(), identity, key).unwrap();
-        let error = connector.connect().await.unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        let error = timeout(SOON, connector.connect()).await;
+        let error = error.unwrap().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
         assert_eq!(Alert::of(&error), Some(Alert(51)));
-        // Anyone could have sent that, so the client has waited.
-        assert!(start.elapsed() > Duration::from_secs(30));
     }
     assert!(server.registrations().await.unwrap().is_empty());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_raw_public_key_that_is_not_the_one_expected_is_refused_on_each_side() {
     is_refused_on_each_side(raw_connector, Alert(40)).await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_certificate_that_is_not_the_one_expected_is_refused_on_each_side() {
     is_refused_on_each_side(certified_connector, Alert(46)).await;
 }
@@ -339,11 +362,12 @@ async fn is_refused_on_each_side(connector: MakeConnector, alert: Alert) {
     let (server, _events, address) = serve(bind_for_all().await).await;
     let attempt = async |own, expected| {
         let connector = connector(address, own, expected);
-        connector.connect().await.unwrap_err()
+        let attempt = timeout(SOON, connector.connect()).await;
+        attempt.unwrap().unwrap_err()
     };
-    // The server does not know the client, and says so. Anyone could have, so the client waits.
+    // The server does not know the client, and says so.
     let error = attempt(&OTHER, &SERVER).await;
-    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
     assert_eq!(Alert::of(&error), Some(alert));
     // The client does not know the server.
     let error = attempt(&DEVICE, &OTHER).await;
@@ -525,10 +549,34 @@ async fn answer_with(alerts: Vec<[u8; 15]>) -> SocketAddr {
     address
 }
 
+/// LwM2M Transport 1.1, section 5.2.9.
+#[tokio::test]
+async fn an_alert_ends_a_handshake_at_once() {
+    // The last is the close_notify, which is a warning.
+    for alert in [plain_alert(48), plain_alert(115), plain_warning(0)] {
+        // A warning before it ends nothing, and what comes after it is not looked at.
+        let server = answer_with(vec![plain_warning(90), alert, plain_alert(40)]).await;
+        let error = timeout(SOON, connector(server, "device").connect()).await;
+        let error = error.unwrap().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+        assert_eq!(Alert::of(&error), Some(Alert(alert[14])));
+        assert_eq!(Alert::last_before(&error), Some(Alert(alert[14])));
+    }
+}
+
 #[tokio::test(start_paused = true)]
-async fn an_alert_is_why_a_handshake_failed_but_does_not_end_it() {
+async fn a_warning_does_not_end_a_handshake() {
+    let connector = connector(answer_with(vec![plain_warning(115)]).await, "device");
+    let error = connector.connect().await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(Alert::of(&error), None);
+    assert_eq!(Alert::last_before(&error), Some(Alert(115)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_alert_is_why_a_handshake_failed_but_does_not_end_one_that_outlasts_it() {
     let start = tokio::time::Instant::now();
-    let connector = connector(refuse_with(115).await, "device");
+    let connector = connector(refuse_with(115).await, "device").outlast_alerts();
     let error = connector.connect().await.unwrap_err();
     assert_eq!(Alert::of(&error), Some(Alert(115)));
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
@@ -551,7 +599,8 @@ async fn a_forged_alert_does_not_hide_why_a_handshake_failed() {
         socket.send_to(&hello, from).await.unwrap();
         std::future::pending::<()>().await;
     });
-    let error = connector(address, "device").connect().await.unwrap_err();
+    let connector = connector(address, "device").outlast_alerts();
+    let error = connector.connect().await.unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
     assert_eq!(Alert::of(&error), None, "{error}");
     assert_eq!(Alert::last_before(&error), Some(Alert(115)));
@@ -565,7 +614,7 @@ async fn a_warning_is_not_why_a_handshake_failed_and_hides_nothing() {
         (vec![plain_alert(115), plain_warning(90)], Some(Alert(115))),
     ] {
         let last = Alert(alerts.last().unwrap()[14]);
-        let connector = connector(answer_with(alerts).await, "device");
+        let connector = connector(answer_with(alerts).await, "device").outlast_alerts();
         let error = connector.connect().await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert_eq!(Alert::of(&error), reason);
@@ -574,7 +623,7 @@ async fn a_warning_is_not_why_a_handshake_failed_and_hides_nothing() {
 }
 
 #[tokio::test]
-async fn nobody_can_stop_a_handshake_with_a_forged_alert() {
+async fn nobody_can_stop_a_handshake_that_outlasts_alerts_with_a_forged_one() {
     let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
     let (_server, _events, address) = serve(transport).await;
     // Somebody whose alert is there before each answer of the server.
@@ -603,7 +652,8 @@ async fn nobody_can_stop_a_handshake_with_a_forged_alert() {
             }
         }
     });
-    let (client, mut events) = start(relay, "device", Register::new("device", 300)).await;
+    let connector = connector(relay, "device").outlast_alerts();
+    let (client, mut events) = start_with(connector, Register::new("device", 300)).await;
     // Nothing happens before it.
     let first = timeout(SOON, events.recv()).await.unwrap().unwrap();
     assert!(

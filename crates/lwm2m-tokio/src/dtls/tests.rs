@@ -1377,17 +1377,30 @@ fn an_alert_is_found_in_the_error_of_a_session_and_in_a_datagram() {
         record.extend(fragment);
         record
     };
-    let taken = |last, fatal, rest| Some(PlainAlerts { last, fatal, rest });
+    let taken = |last, fatal, end, rest| {
+        Some(PlainAlerts {
+            last,
+            fatal,
+            end,
+            rest,
+        })
+    };
     let alone = take_plain_alerts(&record(21, 0, &[2, 115]));
-    assert_eq!(alone, taken(115, Some(115), vec![]));
+    assert_eq!(alone, taken(115, Some(115), Some(115), vec![]));
     let warning = take_plain_alerts(&record(21, 0, &[1, 112]));
-    assert_eq!(warning, taken(112, None, vec![]));
+    assert_eq!(warning, taken(112, None, None, vec![]));
+    // This one ends a handshake too.
+    let closed = take_plain_alerts(&record(21, 0, &[1, 0]));
+    assert_eq!(closed, taken(0, None, Some(0), vec![]));
     // What is beside it stays.
     let (first, last) = (record(22, 0, &[2, 0]), record(22, 0, &[14, 0, 0]));
     let alerts = [[2, 115], [1, 90]].map(|alert| record(21, 0, &alert));
     let mixed = [&*first, &alerts[0], &last, &alerts[1], &[22, 254]].concat();
     let rest = [&*first, &last, &[22, 254]].concat();
-    assert_eq!(take_plain_alerts(&mixed), taken(90, Some(115), rest));
+    assert_eq!(
+        take_plain_alerts(&mixed),
+        taken(90, Some(115), Some(115), rest)
+    );
     // Of no level that there is, one that is encrypted, none, and what is cut short.
     for datagram in [
         record(21, 0, &[3, 112]),

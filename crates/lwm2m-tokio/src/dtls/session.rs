@@ -90,12 +90,16 @@ const WITH_PUBLIC_KEY: [Dtls12CipherSuite; 4] = [
 
 /// Lets a server take the cipher suites with CBC as well, which the library uses only with a client
 /// that has none of the others. They need datagrams of 101 bytes, and [`configure`] has more.
-#[cfg(feature = "cbc")]
+///
+/// Without the feature `cbc` the library does not have them.
 pub fn with_cbc(config: ConfigBuilder) -> ConfigBuilder {
+    #[cfg(feature = "cbc")]
     let with_cbc = [
         Dtls12CipherSuite::PSK_AES128_CBC_SHA256,
         Dtls12CipherSuite::ECDHE_ECDSA_AES128_CBC_SHA256,
     ];
+    #[cfg(not(feature = "cbc"))]
+    let with_cbc = [];
     // What is given takes the place of all that there are by default.
     config.dtls12_cipher_suites(&[&WITH_PRE_SHARED_KEY[..], &WITH_PUBLIC_KEY, &with_cbc].concat())
 }

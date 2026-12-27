@@ -1062,8 +1062,9 @@ impl<R: Random + Clone> Endpoint<R> {
     /// the changes of a bootstrap are being stored it gets it only after that. When the alert is one
     /// that [`needs_credentials`], the device bootstraps, unless Bootstrap on Registration Failure
     /// (16) of that server is false. The [module](self) says how long that waits, and what a
-    /// forged alert can cost. Do not end a handshake because of one that is not encrypted: the true
-    /// answer may come after it.
+    /// forged alert can cost. LwM2M has an alert end a handshake (LwM2M Transport 1.1, section 5.2.9).
+    /// One that is not encrypted may be forged, and the true answer may come after it, so a transport
+    /// can also go on until the handshake has had its time.
     ///
     /// It has to be the reason for that end. For any other alert, such as a warning, there is
     /// [`alert_noted`](Self::alert_noted).

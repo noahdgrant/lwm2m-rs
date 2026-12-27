@@ -10,6 +10,7 @@ use dimpl::{PeerRejected, PeerVerifier, PskResolver, crypto::Dtls12CipherSuite};
 
 use super::{
     Certificate, CertificateChecks, CertificateKeyPair, MAX_IDENTITY, PreSharedKey, RawKeyPair,
+    names::{Forms, ServerName},
     raw::Hex,
     trust::{Shown, Verifier},
 };
@@ -49,9 +50,8 @@ pub struct DtlsCredentials {
     pub(super) owners: Owners,
     /// What is taken in place of all that go with these.
     pub(super) suites: Option<Vec<Dtls12CipherSuite>>,
-    /// Whether clients that have nothing better get a cipher suite with CBC.
-    #[cfg(feature = "cbc")]
-    pub(super) cbc: bool,
+    /// Whether clients that have nothing better than a cipher suite with CBC are refused.
+    pub(super) without_cbc: bool,
 }
 
 /// Whose certificates are taken.
@@ -190,42 +190,53 @@ impl DtlsCredentials {
         self
     }
 
-    /// Also takes clients that have no cipher suite but TLS_PSK_WITH_AES_128_CBC_SHA256 or
-    /// TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256. The specification says that a server has these two
-    /// (LwM2M Transport 1.1, sections 5.2.8.1 to 5.2.8.3), and in the same place that a client should
-    /// not use the first. They go with the kinds of credentials that the server has.
+    /// Refuses clients that have no cipher suite but TLS_PSK_WITH_AES_128_CBC_SHA256 or
+    /// TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256. Without this a server takes them, as the specification
+    /// says that it has to have these two (LwM2M Transport 1.1, sections 5.2.8.1 to 5.2.8.3; LwM2M 1.0.2,
+    /// sections 7.1.7 to 7.1.9). In the same place it says that a client should not use the first. They
+    /// go with the kinds of credentials that the server has.
     ///
-    /// **They are weaker than the others, so turn them on only for devices that need them.** With
+    /// **They are weaker than the others, so turn them off unless you have devices that need them.** With
     /// such a suite, how long a server takes to refuse a forged record can give away what is in the
     /// records of others (RFC 7457, section 2.4). `dimpl` is written so that it does not, but cannot
     /// promise it: for one, nothing in Rust makes sure that a compiler keeps such code as it was
     /// written. The documentation of `ConfigBuilder::dtls12_cipher_suites` in
     /// [our fork of it](https://github.com/noahdgrant/dimpl) says all that is not promised.
     ///
-    /// A client that has any of the other suites gets that, in whatever order it says them. With one
-    /// that offers encrypt-then-MAC (RFC 7366) that is used, and a forged record is then refused
-    /// before any of it is decrypted.
-    /// [`DtlsConnector`](crate::DtlsConnector) never offers a suite with CBC.
+    /// Only the clients that have nothing better are at risk. One that has any of the other suites gets
+    /// that, in whatever order it says them, and nobody on the way can change that: a handshake whose
+    /// ClientHello was altered fails (RFC 5246, section 7.4.9). With a client that offers
+    /// encrypt-then-MAC (RFC 7366) that is used, and a forged record is then refused before any of it is
+    /// decrypted. [`DtlsConnector`](crate::DtlsConnector) never offers a suite with CBC.
+    ///
+    /// Without the feature `cbc`, which is on by default, no server has them, and the code for them is
+    /// not there. This then changes nothing.
     ///
     /// ```
     /// # use lwm2m_tokio::{DtlsCredentials, PreSharedKey};
     /// # fn example(keys: impl Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync + 'static) {
     /// let credentials =
-    ///     DtlsCredentials::new().with_pre_shared_keys(keys).with_weak_cbc_cipher_suites();
+    ///     DtlsCredentials::new().with_pre_shared_keys(keys).without_cbc_cipher_suites();
     /// # }
     /// ```
-    #[cfg(feature = "cbc")]
-    pub fn with_weak_cbc_cipher_suites(self) -> Self {
-        Self { cbc: true, ..self }
+    pub fn without_cbc_cipher_suites(self) -> Self {
+        Self {
+            without_cbc: true,
+            ..self
+        }
+    }
+
+    /// Whether clients that have nothing better get a cipher suite with CBC.
+    pub(super) fn has_cbc(&self) -> bool {
+        cfg!(feature = "cbc") && !self.without_cbc
     }
 }
 
 impl fmt::Debug for DtlsCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("DtlsCredentials");
-        #[cfg(feature = "cbc")]
-        debug.field("weak_cbc_cipher_suites", &self.cbc);
         debug
+            .field("cbc_cipher_suites", &self.has_cbc())
             .field("pre_shared_keys", &self.pre_shared_keys.is_some())
             .field(
                 "raw_public_keys",
@@ -398,6 +409,8 @@ impl PeerVerifier for Clients {
 pub struct Expected {
     pub clients: Arc<Clients>,
     pub endpoint: Arc<str>,
+    /// What the certificate has to have, if the endpoint name is a DNS name.
+    pub name: Option<ServerName>,
 }
 
 impl Expected {
@@ -419,6 +432,15 @@ impl PeerVerifier for Expected {
     }
 
     fn verify_certificate(&self, chain: &[&[u8]]) -> Result<(), PeerRejected> {
+        if let Some(name) = &self.name {
+            // The server is the DTLS client here, which has to compare the name also when it knows the
+            // certificate (LwM2M 1.0.2, sections 7.1.6 and 7.1.9).
+            let shown = Shown::read(chain)?;
+            let own = shown.own.read().map_err(|_| PeerRejected::BadCertificate)?;
+            if !name.is_in(&own, Forms::ALL) {
+                return Err(PeerRejected::CertificateUnknown);
+            }
+        }
         self.compare(self.clients.verify_certificate(chain))
     }
 }

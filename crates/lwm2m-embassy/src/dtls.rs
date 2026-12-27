@@ -10,7 +10,7 @@ use core::fmt;
 use dimpl::{Error, SecurityError};
 use lwm2m_core::dtls::name_to_ask_for;
 
-pub(crate) use session::{Said, Session, configure};
+pub(crate) use session::{Said, Session, Setup, configure};
 
 /// The longest key that is taken, in bytes. The specification asks for 64 (LwM2M Transport 1.1,
 /// section 5.2.8.1).
@@ -29,6 +29,7 @@ pub struct PreSharedKey {
     identity: Vec<u8>,
     key: Vec<u8>,
     server_name: Option<String>,
+    outlasts_alerts: bool,
 }
 
 impl PreSharedKey {
@@ -55,6 +56,7 @@ impl PreSharedKey {
             identity,
             key,
             server_name: None,
+            outlasts_alerts: false,
         })
     }
 
@@ -77,6 +79,22 @@ impl PreSharedKey {
             server_name: name.map(String::from),
             ..self
         })
+    }
+
+    /// Has a handshake go on after an alert that ends it and is not encrypted, as all are until the
+    /// handshake is almost done. It still has its 60 seconds, and when it was not completed by then the
+    /// alert says why.
+    ///
+    /// Without this it ends at once, because LwM2M says that a client has to consider the handshake
+    /// failed then (LwM2M Transport 1.1, section 5.2.9). **So anyone who can send datagrams to the
+    /// device from the address of its server can keep it from connecting**, with an alert for each
+    /// handshake. With this an alert does not do that. What it costs is that a device which the server
+    /// does refuse finds out only after the 60 seconds, and that it breaks that rule.
+    pub fn outlast_alerts(self) -> Self {
+        Self {
+            outlasts_alerts: true,
+            ..self
+        }
     }
 }
 
@@ -121,18 +139,18 @@ impl core::error::Error for InvalidPreSharedKey {}
 pub enum DtlsFailure {
     /// The handshake was not completed in 60 seconds. The server cannot be reached, or it does not
     /// know the identity or has another key for it: some servers do not answer then, as nobody
-    /// should find out which identities there are. When the server has sent a fatal alert meanwhile
-    /// this is [`Alert`](Self::Alert).
+    /// should find out which identities there are.
     TimedOut,
     /// The server ended it with this alert (RFC 5246, section 7.2). A server may say 115 when it
     /// does not know the identity. 51 is for an identity that it does not know and for a wrong key
     /// alike (RFC 4279, section 2, and RFC 7925, section 6), and is what our own server says.
     ///
-    /// During the handshake an alert is not protected, so anyone can forge it. It then does not end
-    /// the handshake, which goes on for its 60 seconds, and this says that it was not completed in
-    /// that time and which fatal alert came last.
+    /// During the handshake an alert is not protected, so anyone can forge it. It ends the handshake
+    /// all the same, as LwM2M has it. With [`PreSharedKey::outlast_alerts`] the handshake goes on for
+    /// its 60 seconds, and this says that it was not completed in that time and which fatal alert came
+    /// last.
     Alert(u8),
-    /// The server closed the session, such as when it stops.
+    /// The server closed the session, or the handshake, such as when it stops.
     Closed,
     /// The server did something that is not allowed, or that the client does not support, such as to
     /// choose another cipher suite.

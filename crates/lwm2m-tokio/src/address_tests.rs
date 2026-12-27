@@ -217,7 +217,7 @@ async fn an_alert_of_a_handshake_that_a_new_address_ends_is_noted() {
     let key = PreSharedKey::new([7; 16]).unwrap();
     let mut connector = DtlsConnector::new(&address.to_string(), "device", key).unwrap();
     connector.udp = often(connector.udp).in_network(network.open());
-    let (client, mut events) = start(connector).await;
+    let (client, mut events) = start(connector.outlast_alerts()).await;
 
     let mut buffer = [0; 2048];
     let (_, device) = server.recv_from(&mut buffer).await.unwrap();

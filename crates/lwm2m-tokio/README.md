@@ -86,7 +86,7 @@ openssl pkey -in key.pem -pubout -outform DER -out public.der
 openssl pkcs8 -topk8 -nocrypt -in key.pem -outform DER -out private.der
 ```
 
-Certificates go the same way, with `DtlsConnector::with_certificate`. A server takes those that it knows, with `DtlsCredentials::with_certificates`, or all that an authority has signed, with `DtlsCredentials::with_certificate_authorities`. The endpoint name can then be the one in the certificate. A client can also know its server's certificate, or only the authority, with `ServerCertificate::signed_by`: then the name of the server has to be in the certificate. That is also so when it knows only the public key in the certificate. **The device needs to know the time**, as no certificate is accepted before or after its dates. Nothing asks whether one has been revoked. This makes a certificate that its own key signs, which is for both sides to know:
+Certificates go the same way, with `DtlsConnector::with_certificate`. A server takes those that it knows, with `DtlsCredentials::with_certificates`, or all that an authority has signed, with `DtlsCredentials::with_certificate_authorities`. The endpoint name can then be the one in the certificate. A client can also know its server's certificate, or only the authority, with `ServerCertificate::signed_by`: then the name of the server has to be in the certificate. That is also so when it knows only the public key in the certificate, and always for a client of LwM2M 1.0. **The device needs to know the time**, as no certificate is accepted before or after its dates. Nothing asks whether one has been revoked. This makes a certificate that its own key signs, which is for both sides to know:
 
 ```sh
 openssl req -x509 -key key.pem -subj /CN=my-device -days 3650 -outform DER -out certificate.der
@@ -100,7 +100,9 @@ When the device gets another IP address the client registers again, over DTLS af
 
 A device with several servers, or a bootstrap server, uses `Endpoint` in place of `Client`. It has the accounts of the servers in its Security and Server objects, registers with each in the order that the specification sets, and bootstraps when it has to. With `listen` in its configuration its bootstrap server can also start by itself, which `BootstrapServer::handle` is for on the other side. With a `DtlsListener` too, that server need not wait for the device to connect: `DtlsServer::handle` is for that.
 
-The specification asks a server for two cipher suites with CBC, which are weaker than the others. They are off. A server that has to serve devices without anything better turns them on with the feature `cbc` and `DtlsCredentials::with_weak_cbc_cipher_suites`, whose documentation says what that risks.
+The specification asks a server for two cipher suites with CBC, which are weaker than the others. It uses them only with a client that has nothing better. If none of your devices needs them, turn them off with `DtlsCredentials::without_cbc_cipher_suites`, whose documentation says what they risk, or leave out the feature `cbc`, which is on by default.
+
+A DTLS alert of the server ends a handshake of the client, as LwM2M has it. Anyone who can send datagrams from the address of the server can forge one, and so keep the client from connecting. With `outlast_alerts` of the connectors the handshake goes on for its 60 seconds, and a forged alert changes nothing.
 
 The feature `dtls` is on by default. DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), from [a fork](https://github.com/noahdgrant/dimpl) that has raw public keys and lets this crate decide on a certificate, and of which no independent audit is known. The crate's documentation says more on security and on limits.
 

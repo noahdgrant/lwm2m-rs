@@ -5,7 +5,7 @@ use std::io;
 use lwm2m_core::bootstrap::{CertificateUsage, Matching};
 
 use super::{
-    certificates::{own, servers, with_certificates},
+    certificates::{own, servers},
     *,
 };
 use crate::keys::Template;
@@ -17,7 +17,13 @@ const HOST: &str = "localhost:5684";
 
 /// A server with all kinds of credentials.
 fn server(now: Instant) -> Sessions {
-    let credentials = with_certificates(with_raw_public_keys(pre_shared_keys()));
+    let known = [(&DEVICE, "device"), (&P384, "p384")];
+    let known = known.map(|(keys, name)| (own(name, keys), name));
+    let credentials = with_raw_public_keys(pre_shared_keys());
+    let credentials = credentials.with_certificates(servers(), move |shown| {
+        let found = (known.iter()).find(|(known, _)| known.certificate() == shown);
+        found.map(|(_, name)| (*name).to_owned())
+    });
     Sessions::new(DtlsConfig::default(), credentials, now)
 }
 
@@ -56,7 +62,7 @@ fn with_public_key(own: &'static Keys, server: &'static Keys) -> impl Fn() -> Dt
 }
 
 fn expects_certificate(server: ServerCertificate) -> DtlsConnector {
-    DtlsConnector::with_certificate(HOST, own("my device", &DEVICE), server).unwrap()
+    DtlsConnector::with_certificate(HOST, own("device", &DEVICE), server).unwrap()
 }
 
 fn with_certificate() -> DtlsConnector {
@@ -241,6 +247,38 @@ fn a_server_takes_no_other_device_than_the_one_it_connects_to() {
     call(&mut server, &of_certificate("p384"), now);
     let error = error(outcome(&mut server, &mut device, now).1);
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+}
+
+/// The server is the DTLS client then (LwM2M 1.0.2, sections 7.1.6 and 7.1.9).
+#[test]
+fn a_device_that_a_server_connects_to_has_its_name_in_its_certificate() {
+    let now = Instant::now();
+    let connects = |endpoint: &'static str, in_certificate: &'static str| {
+        let of_device = move || own(in_certificate, &DEVICE);
+        let credentials = DtlsCredentials::new().with_certificates(servers(), move |shown| {
+            (shown == of_device().certificate()).then(|| endpoint.to_owned())
+        });
+        let mut server = Sessions::new(DtlsConfig::default(), credentials, now);
+        let account = move || {
+            let expected = servers().certificate().clone();
+            DtlsConnector::with_certificate(HOST, of_device(), expected).unwrap()
+        };
+        let mut device = Listening::new(account, now);
+        call(&mut server, &of_certificate(endpoint), now);
+        match outcome(&mut server, &mut device, now).1 {
+            Ok(peer) => talk(&mut server, &mut device, &peer, now),
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+                false
+            }
+        }
+    };
+    assert!(connects("device", "device"));
+    assert!(connects("device.example.com", "Device.example.com"));
+    assert!(!connects("device", "my device"));
+    assert!(!connects("device.example.com", "other.example.com"));
+    // What is no DNS name is only what the application says.
+    assert!(connects("urn:dev:os:1", "my device"));
 }
 
 #[test]

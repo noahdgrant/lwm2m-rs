@@ -17,7 +17,7 @@ use crate::time::now;
 #[cfg(feature = "dtls")]
 use crate::{
     PreSharedKey,
-    dtls::{DtlsFailure, Said, Session, configure},
+    dtls::{DtlsFailure, Said, Session, Setup, configure},
 };
 
 /// The server of a socket that has none.
@@ -98,7 +98,7 @@ pub(crate) trait Machine {
 #[cfg(feature = "dtls")]
 struct Secure {
     /// Or why there can be no session.
-    config: Result<dimpl::Arc<dimpl::Config>, DtlsFailure>,
+    config: Result<Setup, DtlsFailure>,
     session: Option<Box<Session>>,
     /// Whether the last session has ended, or could not be made, and nobody has asked yet.
     has_failed: bool,

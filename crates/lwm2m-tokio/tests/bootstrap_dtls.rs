@@ -175,7 +175,7 @@ fn raw_credentials(own: &Keys, server: &Keys) -> Credentials {
 }
 
 fn certificate(keys: &Keys) -> Vec<u8> {
-    Template::new("my name", keys).self_signed(keys)
+    Template::new("device", keys).self_signed(keys)
 }
 
 /// The same with certificates.
@@ -975,8 +975,22 @@ async fn an_endpoint_gets_a_new_session_when_a_bootstrap_changes_the_key_of_a_se
     has_registered(&mut registered).await;
 }
 
+/// The alert ends the handshake (LwM2M Transport 1.1, section 5.2.9).
 #[tokio::test(start_paused = true)]
 async fn a_device_whose_server_does_not_know_its_key_gets_another_from_the_bootstrap_server() {
+    a_device_with_a_wrong_key_bootstraps(|connector| connector, 115).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_that_outlasts_alerts_gets_another_key_from_the_bootstrap_server_too() {
+    a_device_with_a_wrong_key_bootstraps(AccountConnector::outlast_alerts, 90).await;
+}
+
+/// `noted_last` is the last alert that it takes note of.
+async fn a_device_with_a_wrong_key_bootstraps(
+    with_setting: fn(AccountConnector) -> AccountConnector,
+    noted_last: u8,
+) {
     let (transport, address) = bind(MANAGEMENT).await;
     let (server, driver) = Server::new(transport, ServerConfig::default());
     let mut registered = server.events().unwrap();
@@ -992,7 +1006,7 @@ async fn a_device_whose_server_does_not_know_its_key_gets_another_from_the_boots
             let (_, from) = old.recv_from(&mut buffer).await.unwrap();
             let alert = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2, 2, 115];
             old.send_to(&alert, from).await.unwrap();
-            // Somebody's warning after it does not hide it.
+            // Somebody's warning after it does not hide it from one that goes on.
             let warning = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 10, 0, 2, 1, 90];
             old.send_to(&warning, from).await.unwrap();
         }
@@ -1003,7 +1017,9 @@ async fn a_device_whose_server_does_not_know_its_key_gets_another_from_the_boots
     objects.0.accounts.insert(1, account);
     objects.1 = ServerObject::new(7, 300);
     let (endpoint, driver) = Endpoint::new(
-        |objects: &Objects, instance| AccountConnector::new(&objects.0.accounts[&instance]),
+        move |objects: &Objects, instance| {
+            AccountConnector::new(&objects.0.accounts[&instance]).map(with_setting)
+        },
         Register::new("device", 300),
         objects,
         EndpointConfig::default(),
@@ -1024,10 +1040,10 @@ async fn a_device_whose_server_does_not_know_its_key_gets_another_from_the_boots
         panic!("{first:?}");
     };
     assert_eq!(Alert::of(&error), Some(Alert(115)));
-    assert_eq!(Alert::last_before(&error), Some(Alert(90)));
+    assert_eq!(Alert::last_before(&error), Some(Alert(noted_last)));
     // The bootstrap, which writes the account anew, has only begun.
     let noted = endpoint.with_objects(|objects| objects.1.accounts[&0].tls_alert);
-    assert_eq!(noted.await.unwrap(), Some(90));
+    assert_eq!(noted.await.unwrap(), Some(noted_last));
     let next = events.recv().await.unwrap();
     assert!(
         matches!(next, EndpointEvent::Endpoint(EndpointSaid::Bootstrap(_))),

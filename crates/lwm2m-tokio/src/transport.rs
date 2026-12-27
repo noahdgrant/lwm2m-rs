@@ -7,7 +7,10 @@ use std::{
     io,
 };
 
-use lwm2m_core::{bootstrap::BootstrapRequest, registration::Register};
+use lwm2m_core::{
+    bootstrap::BootstrapRequest,
+    registration::{ProtocolVersion, Register},
+};
 use lwm2m_server::{Access, Refusal, Registration, bootstrap};
 
 /// The kind of the error with which a connection ends because the device has another address.
@@ -96,6 +99,22 @@ pub trait Connector: Send + Sync + 'static {
     /// came. The client then tries again when it next has something to send, which its
     /// retransmissions and [`Retry`](lwm2m_client::Retry) space out.
     fn connect(&self) -> impl Future<Output = io::Result<Self::Connection>> + Send;
+
+    /// The same for a client of this version of LwM2M. [`Client`](crate::Client),
+    /// [`Bootstrap`](crate::Bootstrap) and [`Endpoint`](crate::Endpoint) call it with the version that
+    /// they register or bootstrap as.
+    ///
+    /// By default it changes nothing. A connector that is made of another one has to pass it on, or that
+    /// one connects as for LwM2M 1.1. What depends on it is whether a server whose certificate the
+    /// client knows in full also has to have the right name in it: in LwM2M 1.0 it has to (LwM2M 1.0.2,
+    /// section 7.1.9), and in 1.1 not (LwM2M Transport 1.1, section 5.2.8.3).
+    fn of_version(self, version: ProtocolVersion) -> Self
+    where
+        Self: Sized,
+    {
+        let _ = version;
+        self
+    }
 }
 
 /// What comes over a [`Connection`].

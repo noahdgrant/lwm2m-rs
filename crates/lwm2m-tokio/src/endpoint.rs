@@ -190,6 +190,7 @@ impl<O: Objects> Endpoint<O> {
         C: Connector,
         E: Into<Box<dyn error::Error + Send + Sync>>,
     {
+        let version = parameters.version;
         let machine = Machine::new(parameters, config, OsRandom)?;
         let clock = Clock::new();
         let (commands, received) = mpsc::channel(COMMAND_CAPACITY);
@@ -203,7 +204,8 @@ impl<O: Objects> Endpoint<O> {
             endpoint: machine,
             objects,
             connect: Box::new(move |objects, instance| {
-                connect(objects, instance).map_err(io::Error::other)
+                let connector = connect(objects, instance).map_err(io::Error::other)?;
+                Ok(connector.of_version(version))
             }),
             store: Box::new(|_, _, _| Box::pin(ready(Ok(())))),
             storing: None,

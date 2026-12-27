@@ -22,7 +22,7 @@ lwm2m-server = { workspace = true, optional = true }
 lwm2m-tokio = { workspace = true, optional = true }
 
 [features]
-default = ["client", "server", "tokio", "dtls"]
+default = ["client", "server", "tokio", "dtls", "cbc"]
 client = ["dep:lwm2m-client"]
 embassy = ["client", "dep:lwm2m-embassy"]
 server = ["dep:lwm2m-server"]
@@ -31,7 +31,7 @@ tokio = ["client", "server", "dep:lwm2m-tokio"]
 dtls = ["lwm2m-embassy?/dtls", "lwm2m-tokio?/dtls"]
 # The Access Control object, for a device with several servers.
 access-control = ["lwm2m-client?/access-control"]
-# The cipher suites with CBC, which are weaker, with `tokio`. A server still has to turn them on.
+# The cipher suites with CBC, which are weaker, and which LwM2M asks of a server, with `tokio`.
 cbc = ["lwm2m-tokio?/cbc"]
 # The Firmware Update object, `client::firmware`, with `client`.
 firmware-update = ["lwm2m-client?/firmware-update"]

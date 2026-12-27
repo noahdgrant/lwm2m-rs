@@ -1,23 +1,30 @@
 //! The drivers over transports that fail, with time that passes only when nothing else happens.
 
-use std::{collections::VecDeque, io, sync::Mutex, time::Duration};
+use std::{
+    collections::VecDeque,
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use lwm2m_client::{
     Event as Said, Failure,
+    endpoint::Config as EndpointConfig,
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{
+    bootstrap::BootstrapRequest,
     coap::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
     },
     data::{DataFormat, Node},
     path::Path,
-    registration::Register,
+    registration::{ProtocolVersion, Register},
 };
 use lwm2m_server::{AnyNameFromAnywhere, Config, Event};
 use lwm2m_tokio::{
-    AccessNotChosen, Client, ClientError, ClientEvent, Connection, Connector, Endpoint, Server,
-    ServerTransport,
+    AccessNotChosen, Bootstrap, Client, ClientError, ClientEvent, Connection, Connector, Endpoint,
+    EndpointEvent, Server, ServerTransport, default_bootstrap_config,
 };
 use tokio::{
     sync::{broadcast, mpsc},
@@ -337,6 +344,63 @@ async fn a_server_that_ends_each_connection_once_registered_is_tried_less_and_le
     .await;
     // Twice at 0, then at 1, 3, 7, 15, 30, 31, 33, 37 and 45 minutes, and again from 60.
     assert!((11..=12).contains(&registered), "{registered} times");
+}
+
+/// Notes for which version of LwM2M it is to connect, and never does.
+struct Versions(Arc<Mutex<Vec<ProtocolVersion>>>);
+
+impl Connector for Versions {
+    type Connection = Pipe;
+
+    async fn connect(&self) -> io::Result<Pipe> {
+        Err(io::ErrorKind::HostUnreachable.into())
+    }
+
+    fn of_version(self, version: ProtocolVersion) -> Self {
+        self.0.lock().unwrap().push(version);
+        self
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connector_is_told_which_version_of_lwm2m_the_client_has() {
+    for version in [ProtocolVersion::V1_0, ProtocolVersion::V1_1] {
+        let noted = Arc::new(Mutex::new(Vec::new()));
+        let connector = Versions(Arc::clone(&noted));
+        let mut parameters = Register::new("device", 300);
+        parameters.version = version;
+        let _client = Client::new(connector, parameters.clone(), objects()).unwrap();
+        assert_eq!(noted.lock().unwrap().split_off(0), [version]);
+
+        let mut config = default_bootstrap_config();
+        config.version = version;
+        let connector = Versions(Arc::clone(&noted));
+        Bootstrap::with_config(connector, BootstrapRequest::new("device"), config).unwrap();
+        assert_eq!(noted.lock().unwrap().split_off(0), [version]);
+
+        let account = SecurityAccount::server(1, "coap://192.0.2.1", Credentials::None);
+        let connector = Arc::clone(&noted);
+        let (endpoint, driver) = Endpoint::new(
+            move |_: &_, _| Ok::<_, io::Error>(Versions(Arc::clone(&connector))),
+            parameters,
+            (
+                Security::new(account),
+                ServerObject::new(1, 300),
+                Device::default(),
+            ),
+            EndpointConfig::default(),
+        )
+        .unwrap();
+        let mut events = endpoint.events().unwrap();
+        tokio::spawn(driver.run());
+        endpoint.start().await.unwrap();
+        let event = events.recv().await.unwrap();
+        assert!(
+            matches!(event, EndpointEvent::Disconnected { .. }),
+            "{event:?}"
+        );
+        assert_eq!(noted.lock().unwrap().first(), Some(&version));
+    }
 }
 
 /// Makes connections that end once something was sent.

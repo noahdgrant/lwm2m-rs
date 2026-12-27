@@ -9,6 +9,7 @@ pub const HANDSHAKE: u8 = 22;
 const ALERT: u8 = 21;
 const WARNING: u8 = 1;
 const FATAL: u8 = 2;
+const CLOSE_NOTIFY: u8 = 0;
 /// The type of a ClientHello (RFC 5246, section 7.4).
 pub const CLIENT_HELLO: u8 = 1;
 /// How long a record is without its fragment.
@@ -87,14 +88,17 @@ pub struct PlainAlerts {
     pub last: u8,
     /// The description of the last fatal one.
     pub fatal: Option<u8>,
+    /// The description of the first that ends a handshake: a fatal one, or close_notify, which is a
+    /// warning (RFC 5246, section 7.2.1).
+    pub end: Option<u8>,
     /// The datagram without them.
     pub rest: Vec<u8>,
 }
 
-/// Takes the alerts out of a datagram that anyone could have sent, if it has any. A handshake should
-/// not end because of one, or anyone could end it.
+/// Takes the alerts out of a datagram that anyone could have sent, if it has any. Whoever ends a
+/// handshake because of one lets anyone end it.
 pub fn take_plain_alerts(datagram: &[u8]) -> Option<PlainAlerts> {
-    let (mut last, mut fatal) = (None, None);
+    let (mut last, mut fatal, mut end) = (None, None, None);
     let mut rest = Vec::new();
     let mut after = datagram;
     for record in records(datagram) {
@@ -105,13 +109,21 @@ pub fn take_plain_alerts(datagram: &[u8]) -> Option<PlainAlerts> {
                 if *level == FATAL {
                     fatal = last;
                 }
+                if *level == FATAL || *description == CLOSE_NOTIFY {
+                    end = end.or(last);
+                }
             }
             _ => rest.extend(whole),
         }
     }
     rest.extend(after);
     let last = last?;
-    Some(PlainAlerts { last, fatal, rest })
+    Some(PlainAlerts {
+        last,
+        fatal,
+        end,
+        rest,
+    })
 }
 
 /// The records of a datagram, up to the first that is cut short.

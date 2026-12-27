@@ -2,12 +2,18 @@
 
 use std::io;
 
+use lwm2m_core::{
+    bootstrap::{CertificateUsage, Matching},
+    registration::ProtocolVersion,
+};
+use sha2::Digest;
+
 use super::{
     super::session::io_error,
     raw_public_keys::{HERE, alert, careless, flight, never_connects},
     *,
 };
-use crate::keys::Template;
+use crate::{Connector, keys::Template};
 
 /// What an alert says of a certificate that is not accepted (RFC 5246, section 7.2.2).
 const BAD_CERTIFICATE: u8 = 42;
@@ -63,6 +69,49 @@ fn expects(own: CertificateKeyPair, server: impl Into<ServerCertificate>) -> Set
 /// A client that expects the certificate of the server.
 fn setup(own: CertificateKeyPair) -> Setup {
     expects(own, servers().certificate().clone())
+}
+
+/// LwM2M 1.0.2, section 7.1.9, and LwM2M Transport 1.1, section 5.2.8.3.
+#[test]
+fn a_client_of_lwm2m_1_0_also_compares_the_name_of_a_server_that_it_knows_in_full() {
+    let now = Instant::now();
+    let known = servers().certificate().clone();
+    let hash = sha2::Sha256::digest(known.as_der()).to_vec();
+    let usage = CertificateUsage::DomainIssuedCertificate;
+    let hash = ServerCertificate::new(usage, Matching::Sha256, hash).unwrap();
+    // The name in the certificate is "localhost".
+    for expected in [known.into(), hash] {
+        let of = |host: &str| {
+            let own = own("my device", &DEVICE);
+            DtlsConnector::with_certificate(host, own, expected.clone()).unwrap()
+        };
+        let named = |host: &str, name: &str| of(host).with_server_name(name).unwrap();
+        let (v1_0, v1_1) = (ProtocolVersion::V1_0, ProtocolVersion::V1_1);
+        for (connector, connects) in [
+            (of("localhost:5684").of_version(v1_0), true),
+            (of("192.0.2.9:5684").of_version(v1_0), false),
+            (of("other.example.com:5684").of_version(v1_0), false),
+            (named("192.0.2.9:5684", "localhost").of_version(v1_0), true),
+            (named("localhost:5684", "other").of_version(v1_0), false),
+            (of("192.0.2.9:5684").of_version(v1_1), true),
+            (of("192.0.2.9:5684"), true),
+        ] {
+            let mut server = server_of_certificates(now);
+            let mut device = Device::start(HERE, &connector.setup(), now);
+            exchange(&mut server, &mut device, now);
+            assert_eq!(device.connected, connects, "{connector:?}");
+            assert_eq!(device.failed.is_some(), !connects);
+        }
+        // The version stays with another name.
+        let renamed = of("localhost:5684").of_version(v1_0);
+        let renamed = renamed.with_server_name("other").unwrap();
+        let mut server = server_of_certificates(now);
+        let mut device = Device::start(HERE, &renamed.setup(), now);
+        exchange(&mut server, &mut device, now);
+        assert!(!device.connected);
+        // One is not in the place of the other.
+        assert!(!renamed.is_same(&named("localhost:5684", "other")));
+    }
 }
 
 /// One of the devices that the server knows.

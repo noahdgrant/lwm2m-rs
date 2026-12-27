@@ -22,13 +22,21 @@ const MAX_QUEUED: usize = 5;
 /// is limited by a few times this, whatever is forged.
 const MAX_QUEUED_BYTES: usize = 4 * 1024;
 
+/// What sessions with a server are made with.
+#[derive(Clone)]
+pub(crate) struct Setup {
+    config: Arc<Config>,
+    outlasts_alerts: bool,
+}
+
 /// What a session with the server that has this key is made with. The key and the name were checked
 /// before. If that let something through that the library does not take, only the session fails.
-pub(crate) fn configure(key: PreSharedKey) -> Result<Arc<Config>, DtlsFailure> {
+pub(crate) fn configure(key: PreSharedKey) -> Result<Setup, DtlsFailure> {
     let PreSharedKey {
         identity,
         key,
         server_name,
+        outlasts_alerts,
     } = key;
     // Where there are no atomics, this Arc cannot take a `dyn` in another way.
     let key = Arc::from(Box::new(Key(key)) as Box<dyn PskResolver>);
@@ -47,7 +55,11 @@ pub(crate) fn configure(key: PreSharedKey) -> Result<Arc<Config>, DtlsFailure> {
         config = config.with_psk_server_name(name);
     }
     let config = config.build();
-    config.map(Arc::new).map_err(|_| DtlsFailure::Unusable)
+    let config = config.map(Arc::new).map_err(|_| DtlsFailure::Unusable)?;
+    Ok(Setup {
+        config,
+        outlasts_alerts,
+    })
 }
 
 struct Key(Vec<u8>);
@@ -80,6 +92,8 @@ pub(crate) struct Session {
     pub alert: Option<u8>,
     /// The last fatal one that came during the handshake and was not encrypted.
     reason: Option<u8>,
+    /// Whether a handshake goes on after an alert that ends it and was not encrypted.
+    outlasts_alerts: bool,
     /// When to call [`Self::handle_timeout`].
     pub timeout: Duration,
 }
@@ -91,13 +105,14 @@ fn instant(now: Duration) -> Instant {
 impl Session {
     /// It starts with the first [`Self::handle_timeout`], which is due. `fill` fills a slice from
     /// the application's source of randomness.
-    pub fn new(config: Arc<Config>, fill: impl FnOnce(&mut [u8]), now: Duration) -> Box<Self> {
+    pub fn new(setup: Setup, fill: impl FnOnce(&mut [u8]), now: Duration) -> Box<Self> {
         random::add(fill);
         Box::new(Self {
-            dtls: PskClient::new(config, instant(now)),
+            dtls: PskClient::new(setup.config, instant(now)),
             is_connected: false,
             alert: None,
             reason: None,
+            outlasts_alerts: setup.outlasts_alerts,
             timeout: now,
         })
     }
@@ -113,13 +128,21 @@ impl Session {
     ) -> Result<(), DtlsFailure> {
         self.advance(now)?;
         let datagram = buffer.get(..length).unwrap_or_default();
-        // The library would end the handshake.
+        // The library would end the handshake, whatever the alert is.
         let plain = match self.is_connected {
             true => None,
             false => take_plain_alerts(datagram),
         };
         let datagram = match &plain {
             Some(alerts) => {
+                if let Some(alert) = alerts.end.filter(|_| !self.outlasts_alerts) {
+                    // LwM2M Transport 1.1, section 5.2.9.
+                    self.alert = Some(alert);
+                    return Err(match alert {
+                        0 => DtlsFailure::Closed,
+                        alert => DtlsFailure::Alert(alert),
+                    });
+                }
                 self.alert = Some(alerts.last);
                 self.reason = alerts.fatal.or(self.reason);
                 &alerts.rest

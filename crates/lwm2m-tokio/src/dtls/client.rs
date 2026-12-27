@@ -1,7 +1,7 @@
 use std::{collections::VecDeque, fmt, io, time::Duration};
 
 use dimpl::{Error, crypto::Dtls12CipherSuite};
-use lwm2m_core::dtls::name_to_ask_for;
+use lwm2m_core::{dtls::name_to_ask_for, registration::ProtocolVersion};
 use tokio::time::{Instant, sleep_until};
 
 use super::{
@@ -19,15 +19,16 @@ const CLOSE_NOTIFY: Alert = Alert(0);
 /// Connects a client to its server over DTLS 1.2, with a pre-shared key, raw public keys or
 /// certificates. It has one of the three, and connects to no server that has only the others.
 ///
-/// Each connection starts with a full handshake, which has 60 seconds. A server that does not
-/// know the identity of a pre-shared key, or has another key for it, may answer nothing at all, as
-/// [`DtlsServer`](crate::DtlsServer) does: then it ends after that time. One that refuses with an
-/// alert, as it does a raw public key or a certificate that it does not know, does not end it sooner,
-/// as anyone can forge that. The error then has the [`Alert`]. It ends at once when the server shows
-/// something else than the client expects, with an error of the kind
-/// [`PermissionDenied`](io::ErrorKind::PermissionDenied), and with
-/// [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) when it shows the right thing and does not
-/// prove that it has the private key.
+/// Each connection starts with a full handshake, which has 60 seconds. When the server ends it with an
+/// alert it is over at once, as LwM2M has it (LwM2M Transport 1.1, section 5.2.9), with an error of the
+/// kind [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) that has the [`Alert`]. Anyone can forge
+/// one: see [`outlast_alerts`](Self::outlast_alerts). A server that does not know the identity of a
+/// pre-shared key, or has another key for it, may also answer nothing at all, and then it ends after
+/// those 60 seconds.
+///
+/// It also ends at once when the server shows something else than the client expects, with an error of
+/// the kind [`PermissionDenied`](io::ErrorKind::PermissionDenied), and with `ConnectionAborted` when it
+/// shows the right thing and does not prove that it has the private key.
 ///
 /// The cipher suites with a pre-shared key are TLS_PSK_WITH_AES_128_CCM_8, which every server has
 /// to support, and TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. With the others they are
@@ -41,6 +42,7 @@ pub struct DtlsConnector {
     suites: Option<Vec<Dtls12CipherSuite>>,
     /// What it asks for, but with a certificate, whose [`Verifier`](super::trust::Verifier) has it.
     server_name: Option<String>,
+    outlasts_alerts: bool,
 }
 
 impl fmt::Debug for DtlsConnector {
@@ -99,6 +101,7 @@ impl DtlsConnector {
             proof,
             suites: None,
             server_name: None,
+            outlasts_alerts: false,
         }
     }
 
@@ -112,6 +115,9 @@ impl DtlsConnector {
     ///
     /// The server is told the host in `server`, or the name in the [`ServerCertificate`], if that is
     /// a DNS name (Server Name Indication, RFC 6066, section 3). Anyone on the way can read it.
+    ///
+    /// For a client of LwM2M 1.0 the certificate always has to have that name, also when it is known in
+    /// full: see [`of_version`](Connector::of_version).
     pub fn with_certificate(
         server: &str,
         own: CertificateKeyPair,
@@ -168,7 +174,7 @@ impl DtlsConnector {
     }
 
     /// The same with the roles of DTLS the other way round: what this side takes when that server
-    /// connects to it.
+    /// connects to it. LwM2M asks only a server for the cipher suites with CBC, so it has none of them.
     pub(crate) fn to_credentials(&self) -> DtlsCredentials {
         let credentials = DtlsCredentials::new();
         let mut credentials = match self.proof.clone() {
@@ -179,7 +185,7 @@ impl DtlsConnector {
             Proof::Certificate(own, server) => credentials.with_server_certificate(own, server),
         };
         credentials.suites = self.suites.clone();
-        credentials
+        credentials.without_cbc_cipher_suites()
     }
 
     /// Whether the other one is for the same server, with the same credentials.
@@ -197,10 +203,34 @@ impl DtlsConnector {
         let udp = self.udp.check_address(every);
         Self { udp, ..self }
     }
+
+    /// Has a handshake go on after an alert that ends it and is not encrypted, as all are until the
+    /// handshake is almost done. It still has its 60 seconds, and when it was not completed by then the
+    /// error has the last fatal alert, with the kind [`TimedOut`](io::ErrorKind::TimedOut).
+    ///
+    /// Without this it ends at once, because LwM2M says that a client has to consider the handshake
+    /// failed then (LwM2M Transport 1.1, section 5.2.9). **So anyone who can send datagrams to the
+    /// device from the address of its server can keep it from connecting**, with an alert for each
+    /// handshake. With this an alert does not do that. What it costs is that a device which the server
+    /// does refuse finds out only after the 60 seconds, and that it breaks that rule.
+    pub fn outlast_alerts(self) -> Self {
+        Self {
+            outlasts_alerts: true,
+            ..self
+        }
+    }
 }
 
 impl Connector for DtlsConnector {
     type Connection = DtlsConnection;
+
+    fn of_version(self, version: ProtocolVersion) -> Self {
+        let proof = match self.proof {
+            Proof::Certificate(own, server) => Proof::Certificate(own, server.of_version(version)),
+            proof => proof,
+        };
+        Self { proof, ..self }
+    }
 
     async fn connect(&self) -> io::Result<DtlsConnection> {
         let udp = self.udp.connect().await?;
@@ -216,6 +246,7 @@ impl Connector for DtlsConnector {
             alert: None,
             reason: None,
             failed: None,
+            outlasts_alerts: self.outlasts_alerts,
             buffer: vec![0; MAX_DATAGRAM],
         };
         connection.take(output);
@@ -226,6 +257,10 @@ impl Connector for DtlsConnector {
         connection.flush().await;
         Ok(connection)
     }
+}
+
+fn ended_by(alert: Alert) -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, alert)
 }
 
 /// A DTLS session with one server. Dropping it tells the server that it is over.
@@ -242,6 +277,7 @@ pub struct DtlsConnection {
     /// The last fatal one that came during the handshake and was not encrypted.
     reason: Option<Alert>,
     failed: Option<Error>,
+    outlasts_alerts: bool,
     buffer: Vec<u8>,
 }
 
@@ -277,21 +313,23 @@ impl DtlsConnection {
             return Err(io_error(error.clone()));
         }
         if self.closed {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                CLOSE_NOTIFY,
-            ));
+            return Err(ended_by(CLOSE_NOTIFY));
         }
         let output = tokio::select! {
             length = self.udp.receive(&mut self.buffer) => {
                 let datagram = self.buffer.get(..length?).unwrap_or_default();
-                // The library would end the handshake.
+                // The library would end the handshake, whatever the alert is.
                 let plain = match self.connected {
                     true => None,
                     false => take_plain_alerts(datagram),
                 };
                 let datagram = match &plain {
                     Some(alerts) => {
+                        if let Some(alert) = alerts.end.filter(|_| !self.outlasts_alerts) {
+                            // LwM2M Transport 1.1, section 5.2.9.
+                            self.alert = Some(Alert(alert));
+                            return Err(ended_by(Alert(alert)));
+                        }
                         self.alert = Some(Alert(alerts.last));
                         self.reason = alerts.fatal.map(Alert).or(self.reason);
                         if alerts.rest.is_empty() {

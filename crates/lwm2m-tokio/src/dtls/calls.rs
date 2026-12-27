@@ -55,6 +55,10 @@ impl DtlsDevice {
     /// The one with a certificate that is that of this endpoint by the server's
     /// [`DtlsCredentials`](crate::DtlsCredentials). It is checked as that of a device that connects by
     /// itself.
+    ///
+    /// When the endpoint name is a DNS name, the certificate also has to have that name, as whoever
+    /// connects compares it (LwM2M 1.0.2, sections 7.1.6 and 7.1.9). A name such as
+    /// `urn:dev:ops:32473-1` is none, and then what the credentials say is enough.
     pub fn with_certificate(address: SocketAddr, endpoint: &str) -> Self {
         let who = Who::Certificate(endpoint.into());
         Self { address, who }
@@ -137,7 +141,10 @@ impl Sessions {
         };
         let trust = self.trust.as_ref().ok_or_else(none)?;
         // The endpoint name is what to ask for (LwM2M 1.0.2, section 7.1.6), if it is a DNS name.
-        let name = |endpoint: &str| ServerName::new(endpoint).to_ask_for().map(str::to_owned);
+        let known_as = |endpoint: &str| {
+            Some(ServerName::new(endpoint)).filter(|name| name.to_ask_for().is_some())
+        };
+        let name = |endpoint: &str| known_as(endpoint)?.to_ask_for().map(str::to_owned);
         // One way and no other: see `Proof`.
         let (own, endpoint) = match &device.who {
             Who::PreSharedKey(identity) => {
@@ -164,6 +171,7 @@ impl Sessions {
         let expected = Expected {
             clients: trust.clients.clone(),
             endpoint: endpoint.clone(),
+            name: known_as(endpoint),
         };
         let setup = Setup::to_device(own, Arc::new(expected), name(endpoint));
         Ok((setup, None))

@@ -11,15 +11,13 @@ use std::{
 
 use dimpl::{NamedGroup, PeerVerifier};
 
-#[cfg(feature = "cbc")]
-use super::session::with_cbc;
 use super::{
     DtlsConfig, DtlsCredentials, DtlsPeer,
     calls::Call,
     cookie::{Cookies, Secret, with_secret},
     credentials::{Claim, Clients, Identity},
     record::{ClientHello, begins_with_server_hello, first_record, records},
-    session::{MAX_DATAGRAM, Output, Own, Session, Setup, configure},
+    session::{MAX_DATAGRAM, Output, Own, Session, Setup, configure, with_cbc},
 };
 use crate::UdpPeer;
 
@@ -93,14 +91,14 @@ pub struct Trust {
 
 impl Trust {
     fn new(credentials: DtlsCredentials) -> Self {
+        let has_cbc = credentials.has_cbc();
         let DtlsCredentials {
             pre_shared_keys,
             raw_public_keys,
             certificate,
             owners,
             suites,
-            #[cfg(feature = "cbc")]
-            cbc,
+            without_cbc: _,
         } = credentials;
         let (raw_public_key, endpoints) = raw_public_keys.unzip();
         let own = Own {
@@ -117,9 +115,7 @@ impl Trust {
         }
         if let Some(suites) = suites {
             config = config.dtls12_cipher_suites(&suites);
-        }
-        #[cfg(feature = "cbc")]
-        if cbc {
+        } else if has_cbc {
             config = with_cbc(config);
         }
         let max_records = if has_own {

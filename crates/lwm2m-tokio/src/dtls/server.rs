@@ -99,11 +99,11 @@ impl Default for DtlsConfig {
 /// The cipher suites with a pre-shared key are TLS_PSK_WITH_AES_128_CCM_8 and
 /// TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. With the others they are
 /// TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8, and those with AES_128_GCM_SHA256, AES_256_GCM_SHA384 and
-/// CHACHA20_POLY1305_SHA256 in its place. LwM2M also asks a server for
-/// TLS_PSK_WITH_AES_128_CBC_SHA256 and TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256 (LwM2M Transport 1.1,
-/// sections 5.2.8.1 to 5.2.8.3). They are weaker, and so they are only there with the feature `cbc`
-/// and `DtlsCredentials::with_weak_cbc_cipher_suites`, which says why. A client that has no suite in
-/// common with the server gets no answer.
+/// CHACHA20_POLY1305_SHA256 in its place. For a client that has none of these there are also
+/// TLS_PSK_WITH_AES_128_CBC_SHA256 and TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, as LwM2M asks a server
+/// for them (LwM2M Transport 1.1, sections 5.2.8.1 to 5.2.8.3). They are weaker:
+/// [`DtlsCredentials::without_cbc_cipher_suites`] says why, and turns them off. A client that has no
+/// suite in common with the server gets no answer.
 ///
 /// A server can also be the one that connects, to a device that lets it: see [`DtlsHandle`].
 ///

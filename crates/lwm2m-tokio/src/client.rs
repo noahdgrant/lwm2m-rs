@@ -246,6 +246,7 @@ impl<O: Objects> Client<O> {
         mut objects: O,
         config: Config,
     ) -> Result<(Self, ClientDriver<C, O>), RegistrationError> {
+        let connector = connector.of_version(parameters.version);
         let machine = Machine::new(parameters, &mut objects, config, OsRandom)?;
         let clock = Clock::new();
         let (commands, received) = mpsc::channel(COMMAND_CAPACITY);

@@ -131,7 +131,7 @@ impl<C: Connector> Bootstrap<C> {
     ) -> Result<Self, ParameterError> {
         machine(&parameters, config.clone())?;
         Ok(Self {
-            connector: Arc::new(connector),
+            connector: Arc::new(connector.of_version(config.version)),
             parameters,
             config,
             events: broadcast::channel(EVENT_CAPACITY).0,

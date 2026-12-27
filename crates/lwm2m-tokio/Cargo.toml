@@ -15,7 +15,7 @@ include.workspace = true
 all-features = true
 
 [features]
-default = ["dtls"]
+default = ["dtls", "cbc"]
 # coaps: DTLS 1.2 with pre-shared keys, raw public keys and certificates.
 dtls = [
   "dep:dimpl",
@@ -26,7 +26,8 @@ dtls = [
   "dep:zeroize",
   "lwm2m-client/certificates",
 ]
-# The cipher suites with CBC, which are weaker. A server still has to turn them on.
+# The cipher suites with CBC, which are weaker, and which LwM2M asks of a server. It uses them only
+# with a client that has no other, and `DtlsCredentials::without_cbc_cipher_suites` turns them off.
 cbc = ["dtls", "dimpl/cbc"]
 
 [dependencies]

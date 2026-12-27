@@ -8,7 +8,10 @@ use std::{
 };
 
 use dimpl::{PeerRejected, PeerVerifier};
-use lwm2m_core::bootstrap::{CertificateUsage, Matching};
+use lwm2m_core::{
+    bootstrap::{CertificateUsage, Matching},
+    registration::ProtocolVersion,
+};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
 use super::{
@@ -250,6 +253,9 @@ pub struct ServerCertificate {
 impl ServerCertificate {
     /// The server has to show exactly this certificate. Who signed it does not matter, nor what
     /// names it has: "domain-issued certificate".
+    ///
+    /// Only a client of LwM2M 1.0 also compares [the name](Self::with_server_name) (LwM2M 1.0.2, section
+    /// 7.1.9).
     pub fn exactly(certificate: Certificate) -> Self {
         let usage = CertificateUsage::DomainIssuedCertificate;
         Self::of(usage, Stored::Certificate(certificate))
@@ -287,7 +293,8 @@ impl ServerCertificate {
     /// as it could show another certificate with the same key. Store the certificate where that matters.
     /// When it is the server's own key, its certificate also has to have [the name](Self::with_server_name)
     /// of the server, which one that is known in full, or by its hash, need not have (section 5.2.8.3).
-    /// So for a server whose certificate has no name, store the certificate, or the hash of all of it.
+    /// So for a server whose certificate has no name, store the certificate, or the hash of all of it. A
+    /// client of LwM2M 1.0 always needs the name (LwM2M 1.0.2, section 7.1.9).
     pub fn new(
         usage: CertificateUsage,
         matching: Matching,
@@ -336,6 +343,7 @@ impl ServerCertificate {
         Ok(Verifier {
             expected: self,
             name,
+            always_has_name: false,
         })
     }
 }
@@ -351,6 +359,8 @@ impl From<Certificate> for ServerCertificate {
 pub struct Verifier {
     expected: ServerCertificate,
     name: ServerName,
+    /// Whether a certificate that is known in full has to have the name too.
+    always_has_name: bool,
 }
 
 impl Verifier {
@@ -363,14 +373,28 @@ impl Verifier {
                 checks,
                 ..
             } = it.expected.clone();
-            (usage, stored, checks.authorities, it.name.clone())
+            let name = (it.name.clone(), it.always_has_name);
+            (usage, stored, checks.authorities, name)
         };
         of(self) == of(other)
     }
 
     /// The same for a server with another name.
     pub fn with_server_name(self, name: &str) -> Result<Self, DtlsError> {
-        self.expected.with_server_name(name).verifier(name)
+        Ok(Self {
+            always_has_name: self.always_has_name,
+            ..self.expected.with_server_name(name).verifier(name)?
+        })
+    }
+
+    /// The same for a client of this version. One of LwM2M 1.0 compares the name whatever it knows of the
+    /// certificate (LwM2M 1.0.2, section 7.1.9), and later ones do not when they know all of it (LwM2M
+    /// Transport 1.1, section 5.2.8.3).
+    pub fn of_version(self, version: ProtocolVersion) -> Self {
+        Self {
+            always_has_name: version == ProtocolVersion::V1_0,
+            ..self
+        }
     }
 
     /// The name to ask the server for (RFC 6066, section 3).
@@ -390,10 +414,10 @@ impl Verifier {
             let own = shown.own.read().map_err(|_| PeerRejected::BadCertificate)?;
             known(self.name.is_in(&own, forms))
         };
-        // Only the certificate itself does without the name. Its key alone does not, as it can be in
+        // Only the certificate itself does without the name, and not in LwM2M 1.0. Its key alone does not, as it can be in
         // another certificate (LwM2M Transport 1.1, section 5.2.8.3).
         let is_certificate_or_has_name = |forms| {
-            if stored.is_certificate(&shown.own) {
+            if stored.is_certificate(&shown.own) && !self.always_has_name {
                 Ok(())
             } else {
                 has_name(forms)
