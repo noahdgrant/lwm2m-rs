@@ -605,6 +605,17 @@ impl AskedFor {
         }
     }
 
+    /// What there was in the bootstrap that is over. A request of it that comes once more gets the
+    /// answer it had, and says nothing about the next.
+    fn take(&mut self) -> Self {
+        let seen = self.seen.clone();
+        let next = Self {
+            seen,
+            ..Self::default()
+        };
+        std::mem::replace(self, next)
+    }
+
     /// Checks that a device may be without rights now, which had these accounts and rights before.
     fn check(&self, is_protected: bool, security: &Security, before: &AccessControl) {
         assert!(!self.is_refused, "rights were refused, and there are none");
@@ -801,9 +812,9 @@ impl Sim {
         match &event {
             // What came before was not for this one, or is not known to be.
             bootstrap::Event::Started => self.asked_for.is_refused = false,
-            bootstrap::Event::Failed { .. } => self.asked_for = AskedFor::default(),
+            bootstrap::Event::Failed { .. } => drop(self.asked_for.take()),
             bootstrap::Event::Finished { .. } => {
-                let asked_for = std::mem::take(&mut self.asked_for);
+                let asked_for = self.asked_for.take();
                 if self.device.objects.3.instances.is_empty() {
                     let (security, _, rights) = &self.accounts;
                     asked_for.check(self.is_protected, security, rights);
