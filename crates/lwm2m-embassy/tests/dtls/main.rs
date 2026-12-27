@@ -5,6 +5,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 mod secure;
+mod warnings;
 
 use std::{
     cell::{Cell, RefCell},
@@ -275,7 +276,7 @@ fn nobody_can_stop_a_handshake_of_the_device_with_a_forged_alert() {
     assert_eq!(front.to_server.peers.borrow().len(), 1);
     assert_eq!(front.connected.borrow().len(), 1);
     assert_eq!(world.client.dtls_failure(), None);
-    assert_eq!(noted_alert(&world), None);
+    assert_eq!(noted_alert(&world), Some(40));
 }
 
 /// Neither does what comes beside the alert in its datagram get lost.
@@ -288,7 +289,53 @@ fn a_server_is_heard_beside_a_forged_alert() {
     assert_eq!(world.until_event(5), Event::Registered);
     assert_eq!(front.to_server.peers.borrow().len(), 1);
     assert_works(&mut world, &front);
-    assert_eq!(noted_alert(&world), None);
+    assert_eq!(noted_alert(&world), Some(40));
+}
+
+/// A warning is noted, and is not why the handshake failed. Nor does it hide the alert that is.
+#[test]
+fn a_warning_is_not_why_a_handshake_of_the_device_failed_and_hides_nothing() {
+    let mut warning = UNKNOWN_IDENTITY;
+    warning[13] = 1;
+    for (alerts, failure) in [
+        (vec![warning], DtlsFailure::TimedOut),
+        (vec![ALERT, warning], DtlsFailure::Alert(40)),
+    ] {
+        let (mut world, front) = with_key(KEY);
+        front.to_device.set(|_| Fate::Lost);
+        world.client.register();
+        world.pass(1);
+        for alert in alerts {
+            front.order.signal(Order::Forge(alert.into()));
+            world.settle();
+        }
+        world.pass(50);
+        // Not each that anyone can send, but the last once the handshake is over.
+        assert_eq!(noted_alert(&world), None);
+        world.pass(10);
+        assert_eq!(world.client.dtls_failure(), Some(failure));
+        assert_eq!(noted_alert(&world), Some(115));
+    }
+}
+
+/// In a session a warning is noted when it is protected, and ends nothing.
+#[test]
+fn the_server_object_has_a_warning_of_a_session_that_goes_on() {
+    let (mut world, front) = registered();
+    front.order.signal(Order::Warn(90));
+    world.settle();
+    assert_eq!(noted_alert(&world), Some(90));
+    for alert in [ALERT, UNKNOWN_IDENTITY] {
+        front.order.signal(Order::Forge(alert.into()));
+        world.settle();
+    }
+    assert_eq!(noted_alert(&world), Some(90));
+    front.order.signal(Order::Warn(100));
+    world.settle();
+    assert_eq!(noted_alert(&world), Some(100));
+    assert_works(&mut world, &front);
+    assert_eq!(front.connected.borrow().len(), 1);
+    assert_eq!(world.client.dtls_failure(), None);
 }
 
 #[test]
@@ -1020,7 +1067,14 @@ fn an_endpoint_says_which_server_it_has_no_session_with() {
 #[test]
 fn an_endpoint_whose_server_does_not_know_its_key_asks_the_bootstrap_server() {
     // Any other alert may be over by the next attempt, as may silence.
-    for (alert, bootstraps) in [(None, 1), (Some(ALERT), 1), (Some(UNKNOWN_IDENTITY), 2)] {
+    let mut warning = UNKNOWN_IDENTITY;
+    warning[13] = 1;
+    for (alert, bootstraps) in [
+        (None, 1),
+        (Some(ALERT), 1),
+        (Some(warning), 1),
+        (Some(UNKNOWN_IDENTITY), 2),
+    ] {
         let mut config = default_endpoint_config();
         config.bootstrap_pause = Duration::from_secs(10);
         let mut it = Several::with(Register::new("device", LIFETIME), config);

@@ -7,9 +7,10 @@ use std::{
 };
 
 use dimpl::crypto::Dtls12CipherSuite;
+use lwm2m_core::dtls::PlainAlerts;
 
 use super::{
-    record::{ClientHello, HANDSHAKE, records, take_plain_fatal_alert},
+    record::{ClientHello, HANDSHAKE, records, take_plain_alerts},
     session::{
         HANDSHAKE_TIMEOUT, MAX_PLAINTEXT, Only, Output, Proof, Session, Setup, configure, io_error,
     },
@@ -1012,7 +1013,18 @@ fn an_alert_is_found_in_the_error_of_a_session_and_in_a_datagram() {
     let error = dimpl::SecurityError::FatalAlert { description: 49 };
     let error = io_error(dimpl::Error::SecurityError(error));
     assert_eq!(Alert::of(&error), Some(Alert(49)));
+    assert_eq!(Alert::last_before(&error), Some(Alert(49)));
     assert_eq!(Alert::of(&std::io::ErrorKind::TimedOut.into()), None);
+    // One that is not the reason hides nothing of the error.
+    let text = error.to_string();
+    let error = Alert(90).beside(error);
+    assert_eq!(Alert::of(&error), Some(Alert(49)));
+    assert_eq!(Alert::last_before(&error), Some(Alert(90)));
+    assert_eq!(error.to_string(), text);
+    let error = Alert(115).beside(std::io::ErrorKind::TimedOut.into());
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(Alert::of(&error), None);
+    assert_eq!(Alert::last_before(&error), Some(Alert(115)));
 
     let record = |content_type, epoch, fragment: &[u8]| {
         let length = u8::try_from(fragment.len()).unwrap();
@@ -1034,23 +1046,26 @@ fn an_alert_is_found_in_the_error_of_a_session_and_in_a_datagram() {
         record.extend(fragment);
         record
     };
-    let alone = take_plain_fatal_alert(&record(21, 0, &[2, 115]));
-    assert_eq!(alone, Some((115, vec![])));
+    let taken = |last, fatal, rest| Some(PlainAlerts { last, fatal, rest });
+    let alone = take_plain_alerts(&record(21, 0, &[2, 115]));
+    assert_eq!(alone, taken(115, Some(115), vec![]));
+    let warning = take_plain_alerts(&record(21, 0, &[1, 112]));
+    assert_eq!(warning, taken(112, None, vec![]));
     // What is beside it stays.
     let (first, last) = (record(22, 0, &[2, 0]), record(22, 0, &[14, 0, 0]));
-    let alerts = [115, 40].map(|alert| record(21, 0, &[2, alert]));
+    let alerts = [[2, 115], [1, 90]].map(|alert| record(21, 0, &alert));
     let mixed = [&*first, &alerts[0], &last, &alerts[1], &[22, 254]].concat();
     let rest = [&*first, &last, &[22, 254]].concat();
-    assert_eq!(take_plain_fatal_alert(&mixed), Some((40, rest)));
-    // A warning, one that is encrypted, none, and what is cut short.
+    assert_eq!(take_plain_alerts(&mixed), taken(90, Some(115), rest));
+    // Of no level that there is, one that is encrypted, none, and what is cut short.
     for datagram in [
-        record(21, 0, &[1, 112]),
+        record(21, 0, &[3, 112]),
         record(21, 1, &[2, 115]),
         record(22, 0, &[2, 115]),
         record(21, 0, &[2]),
         record(21, 0, &[2, 115])[..14].to_vec(),
         vec![],
     ] {
-        assert_eq!(take_plain_fatal_alert(&datagram), None, "{datagram:?}");
+        assert_eq!(take_plain_alerts(&datagram), None, "{datagram:?}");
     }
 }

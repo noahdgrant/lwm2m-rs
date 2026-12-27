@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 /// The content type of handshake messages (RFC 5246, section 6.2.1).
 pub const HANDSHAKE: u8 = 22;
 const ALERT: u8 = 21;
+const WARNING: u8 = 1;
 const FATAL: u8 = 2;
 /// The type of a ClientHello (RFC 5246, section 7.4).
 pub const CLIENT_HELLO: u8 = 1;
@@ -39,21 +40,38 @@ impl Record<'_> {
     }
 }
 
-/// The last fatal alert in a datagram that anyone could have sent, if it has one, and the datagram
-/// without all of these. A handshake should not end because of one, or anyone could end it.
-pub fn take_plain_fatal_alert(datagram: &[u8]) -> Option<(u8, Vec<u8>)> {
-    let mut alert = None;
+/// The alerts of a datagram that anyone could have sent (RFC 5246, section 7.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlainAlerts {
+    /// The description of the last one, whether it is a warning or fatal.
+    pub last: u8,
+    /// The description of the last fatal one.
+    pub fatal: Option<u8>,
+    /// The datagram without them.
+    pub rest: Vec<u8>,
+}
+
+/// Takes the alerts out of a datagram that anyone could have sent, if it has any. A handshake should
+/// not end because of one, or anyone could end it.
+pub fn take_plain_alerts(datagram: &[u8]) -> Option<PlainAlerts> {
+    let (mut last, mut fatal) = (None, None);
     let mut rest = Vec::new();
     let mut after = datagram;
     for record in records(datagram) {
         let whole = take(&mut after, HEADER + record.fragment.len())?;
         match record.fragment {
-            [FATAL, description, ..] if record.is_plain_alert() => alert = Some(*description),
+            [level @ (WARNING | FATAL), description, ..] if record.is_plain_alert() => {
+                last = Some(*description);
+                if *level == FATAL {
+                    fatal = last;
+                }
+            }
             _ => rest.extend(whole),
         }
     }
     rest.extend(after);
-    Some((alert?, rest))
+    let last = last?;
+    Some(PlainAlerts { last, fatal, rest })
 }
 
 /// The records of a datagram, up to the first that is cut short.

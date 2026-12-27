@@ -596,7 +596,12 @@ impl Sim {
                     if rng.percent(50) {
                         endpoint.alert_received(peer, alert(rng), objects, self.now);
                     }
+                    if rng.percent(50) {
+                        endpoint.alert_noted(peer, alert(rng), objects, self.now);
+                    }
                     endpoint.disconnected(peer, objects, self.now);
+                } else if rng.percent(50) {
+                    endpoint.alert_noted(peer, alert(rng), objects, self.now);
                 } else {
                     endpoint.connected(peer, objects, self.now);
                 }

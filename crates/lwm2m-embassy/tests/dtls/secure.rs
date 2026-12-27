@@ -20,7 +20,10 @@ use embassy_time::{Instant, Timer};
 use lwm2m_embassy::instant;
 use lwm2m_server::bootstrap::{self, BootstrapServer, Provider};
 
-use crate::common::{Random, TestServer, World, now};
+use crate::{
+    common::{Random, TestServer, World, now},
+    warnings,
+};
 
 /// A server without I/O.
 pub trait Machine {
@@ -153,6 +156,8 @@ pub enum Order {
     Close,
     /// It sends this as it is to all that it has sessions with.
     Forge(Vec<u8>),
+    /// It sends a warning with this description, protected by each session.
+    Warn(u8),
     /// It sends what it has to.
     Go,
 }
@@ -234,6 +239,7 @@ impl Front {
         let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
         socket.bind(port).unwrap();
         let config = Config::builder()
+            .with_crypto_provider(warnings::provider())
             .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
             .with_psk_server(None, Arc::clone(&self.keys) as Arc<dyn PskResolver>)
             .build();
@@ -312,6 +318,17 @@ impl Front {
                 Either3::Third(Order::Forge(datagram)) => {
                     for peer in sessions.keys() {
                         socket.send_to(&datagram, *peer).await.unwrap();
+                    }
+                }
+                Either3::Third(Order::Warn(description)) => {
+                    let mut datagrams = Vec::new();
+                    for (peer, session) in &mut sessions {
+                        session.send_application_data(&[1, description]).unwrap();
+                        self.poll(*peer, session, &mut datagrams, &mut Vec::new());
+                    }
+                    for (to, datagram) in datagrams {
+                        let warning = warnings::as_alert(datagram);
+                        socket.send_to(&warning, to).await.unwrap();
                     }
                 }
                 Either3::Third(Order::Go) => {}

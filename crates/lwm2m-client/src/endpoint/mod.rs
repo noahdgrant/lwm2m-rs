@@ -46,7 +46,8 @@
 //!   account away, the wait is short again after two days. If there is no more reason to bootstrap
 //!   by the time, it does not. If the bootstrap failed, the reason stays.
 //! - Before a DTLS handshake is done anyone can forge an alert, so none is trusted
-//!   ([`Endpoint::alert_received`]). By itself it changes no account and no attempt to register. What
+//!   ([`Endpoint::alert_received`]). One that did not end anything, such as a warning, is only noted
+//!   ([`Endpoint::alert_noted`]). By itself it changes no account and no attempt to register. What
 //!   it can do is have the device bootstrap in an outage before all attempts have failed. The
 //!   accounts then change only as the bootstrap server says, over a connection of its own.
 //! - Such a bootstrap costs what any does. A server whose account it writes again starts from the
@@ -1017,6 +1018,9 @@ impl<R: Random + Clone> Endpoint<R> {
     /// forged alert can cost. Do not end a handshake because of one that is not encrypted: the true
     /// answer may come after it.
     ///
+    /// It has to be the reason for that end. For any other alert, such as a warning, there is
+    /// [`alert_noted`](Self::alert_noted).
+    ///
     /// Nothing comes of one from the bootstrap server, which has no instance of the Server object.
     pub fn alert_received(
         &mut self,
@@ -1035,6 +1039,20 @@ impl<R: Random + Clone> Endpoint<R> {
         }
         server.alert = Some(alert);
         self.process(objects, now);
+    }
+
+    /// Tells it that a DTLS alert of this number has come from this peer that ended nothing, or is not
+    /// the reason for the end, such as a warning. The Server object has it from then on, as with
+    /// [`alert_received`](Self::alert_received), and that is all this does: the device never
+    /// bootstraps because of it.
+    ///
+    /// Anyone can forge the alerts of a handshake, as many as they like. Give the last one once the
+    /// handshake is over, and not each, so that the servers are not notified of them all.
+    pub fn alert_noted(&mut self, peer: Peer, alert: u8, objects: &mut dyn Objects, now: Duration) {
+        if let Some(server) = self.servers.iter_mut().find(|server| server.peer == peer) {
+            server.alert = Some(alert);
+            self.process(objects, now);
+        }
     }
 
     /// Takes a datagram from this peer, and has `objects` do what it asks. It is dropped while the

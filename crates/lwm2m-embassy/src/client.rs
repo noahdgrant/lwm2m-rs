@@ -231,6 +231,10 @@ impl<O: Objects, R: Random> Machine for State<O, R> {
                     self.client.disconnected(now());
                 }
             }
+            #[cfg(feature = "dtls")]
+            Arrived::Alert(alert) => {
+                self.client.alert_received(alert, &mut self.objects, now());
+            }
         }
     }
 }

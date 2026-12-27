@@ -12,13 +12,15 @@ use lwm2m_server::{Access, bootstrap};
 /// The kind of the error with which a connection ends because the device has another address.
 pub(crate) const NEW_ADDRESS: io::ErrorKind = io::ErrorKind::AddrNotAvailable;
 
-/// The server has ended a DTLS session, or refused a handshake, with the alert of this number
-/// (RFC 5246, section 7.2), such as 115 for an identity that it does not know.
+/// The server has sent the DTLS alert of this number (RFC 5246, section 7.2), such as 115 for an
+/// identity that it does not know.
 ///
-/// It is inside the [`io::Error`] of the connection, where [`of`](Self::of) finds it. A transport of
-/// your own can put it there too, with `io::Error::new`. An [`Endpoint`](crate::Endpoint) then acts
-/// on it ([`lwm2m_client::endpoint::Endpoint::alert_received`]), and a [`Client`](crate::Client)
-/// only notes it in its Server object.
+/// When it is why a session has ended, or a handshake has failed, it is inside the [`io::Error`] of
+/// the connection, where [`of`](Self::of) finds it. A transport of your own can put it there too,
+/// with `io::Error::new`. An [`Endpoint`](crate::Endpoint) then acts on it
+/// ([`lwm2m_client::endpoint::Endpoint::alert_received`]), and a [`Client`](crate::Client) only
+/// notes it in its Server object. One that ends nothing, such as a warning, comes from
+/// [`Connection::receive_or_alert`].
 ///
 /// Before a handshake is done anyone can forge one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +29,43 @@ pub struct Alert(pub u8);
 impl Alert {
     /// The alert that is the reason for this error, if one is.
     pub fn of(error: &io::Error) -> Option<Self> {
-        error.get_ref()?.downcast_ref().copied()
+        let inner = error.get_ref()?;
+        match inner.downcast_ref::<Beside>() {
+            Some(beside) => Self::of(&beside.error),
+            None => inner.downcast_ref().copied(),
+        }
+    }
+
+    /// The last alert that came before this error, if one did: the reason for it, or one that is only
+    /// [`beside`](Self::beside) it.
+    pub fn last_before(error: &io::Error) -> Option<Self> {
+        let beside = error.get_ref()?.downcast_ref::<Beside>();
+        beside.map(|beside| beside.alert).or(Self::of(error))
+    }
+
+    /// The same error, with this alert as the last that came before it, and not as the reason: an
+    /// [`Endpoint`](crate::Endpoint) then has it in its Server object, and does not act on it.
+    pub fn beside(self, error: io::Error) -> io::Error {
+        io::Error::new(error.kind(), Beside { error, alert: self })
+    }
+}
+
+/// An error, and an alert that is not the reason for it.
+#[derive(Debug)]
+struct Beside {
+    error: io::Error,
+    alert: Alert,
+}
+
+impl fmt::Display for Beside {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl Error for Beside {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.error.source()
     }
 }
 
@@ -53,6 +91,16 @@ pub trait Connector: Send + Sync + 'static {
     fn connect(&self) -> impl Future<Output = io::Result<Self::Connection>> + Send;
 }
 
+/// What comes over a [`Connection`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Received {
+    /// A datagram of this length.
+    Datagram(usize),
+    /// A DTLS alert that has not ended the connection.
+    Alert(Alert),
+}
+
 /// A client's connection to its server. Dropping it closes it.
 ///
 /// Over a secure transport it is one security context. When that ends the connection does too, and
@@ -71,6 +119,19 @@ pub trait Connection: Send + 'static {
     /// The future is dropped and made again often, which must lose nothing. It is always polled
     /// while the connection is in use, so a transport with timers of its own runs them here.
     fn receive(&mut self, buffer: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
+
+    /// The same, and also gives the alerts of the server that end nothing, which the Server object
+    /// then has (`/1/x/11`). The clients of this crate call this one.
+    ///
+    /// By default there are none. A connection that is made of another one has to pass this on, or
+    /// they are lost. One with alerts of its own gives those of a handshake only once that is done, and
+    /// of these only the last: anyone can forge them, as many as they like.
+    fn receive_or_alert(
+        &mut self,
+        buffer: &mut [u8],
+    ) -> impl Future<Output = io::Result<Received>> + Send {
+        async { self.receive(buffer).await.map(Received::Datagram) }
+    }
 
     /// Sends a datagram. If it fails the datagram is lost, as any can be.
     ///

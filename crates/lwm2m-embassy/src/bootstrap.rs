@@ -284,6 +284,9 @@ impl<O: Objects, R: Random> Machine for Running<'_, O, R> {
                     machine.disconnected(now());
                 }
             }
+            // The bootstrap server has no instance of the Server object to note it in.
+            #[cfg(feature = "dtls")]
+            Arrived::Alert(_) => {}
         }
     }
 }

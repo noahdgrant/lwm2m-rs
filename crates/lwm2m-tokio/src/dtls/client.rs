@@ -6,11 +6,11 @@ use tokio::time::{Instant, sleep_until};
 use super::{
     CertificateKeyPair, DtlsError, MAX_IDENTITY, PreSharedKey, RawKeyPair, RawPublicKey,
     ServerCertificate,
-    record::take_plain_fatal_alert,
+    record::take_plain_alerts,
     session::{MAX_DATAGRAM, Output, Proof, Session, Setup, io_error},
     trust::Stored,
 };
-use crate::{Alert, Connection, Connector, UdpConnection, UdpConnector, udp::copy};
+use crate::{Alert, Connection, Connector, Received, UdpConnection, UdpConnector, udp::copy};
 
 /// The alert that says that the session is over (RFC 5246, section 7.2.1).
 const CLOSE_NOTIFY: Alert = Alert(0);
@@ -157,18 +157,14 @@ impl Connector for DtlsConnector {
             connected: false,
             closed: false,
             alert: None,
+            reason: None,
             failed: None,
             buffer: vec![0; MAX_DATAGRAM],
         };
         connection.take(output);
         while !connection.connected {
             let step = connection.step().await;
-            step.map_err(|error| match connection.alert {
-                Some(alert) if error.kind() == io::ErrorKind::TimedOut => {
-                    io::Error::new(error.kind(), alert)
-                }
-                _ => error,
-            })?;
+            step.map_err(|error| connection.with_alerts(error))?;
         }
         connection.flush().await;
         Ok(connection)
@@ -183,8 +179,11 @@ pub struct DtlsConnection {
     received: VecDeque<Vec<u8>>,
     connected: bool,
     closed: bool,
-    /// The last that came during the handshake and was not encrypted, so that it may be forged.
+    /// The last that nobody was told of. During the handshake it is mostly not encrypted, so that it
+    /// may be forged.
     alert: Option<Alert>,
+    /// The last fatal one that came during the handshake and was not encrypted.
+    reason: Option<Alert>,
     failed: Option<Error>,
     buffer: Vec<u8>,
 }
@@ -198,6 +197,21 @@ impl fmt::Debug for DtlsConnection {
 }
 
 impl DtlsConnection {
+    /// The error of a handshake, with the alerts that came during it. A fatal one is why nothing else
+    /// came, and hides no other reason.
+    fn with_alerts(&self, error: io::Error) -> io::Error {
+        let error = match self.reason {
+            Some(alert) if error.kind() == io::ErrorKind::TimedOut => {
+                io::Error::new(error.kind(), alert)
+            }
+            _ => error,
+        };
+        match self.alert {
+            Some(alert) if Alert::of(&error) != self.alert => alert.beside(error),
+            _ => error,
+        }
+    }
+
     /// Waits for something to happen to the session. It can be dropped and called again.
     async fn step(&mut self) -> io::Result<()> {
         // The server is told why, before this ends.
@@ -215,14 +229,18 @@ impl DtlsConnection {
             length = self.udp.receive(&mut self.buffer) => {
                 let datagram = self.buffer.get(..length?).unwrap_or_default();
                 // The library would end the handshake.
-                let alert = take_plain_fatal_alert(datagram).filter(|_| !self.connected);
-                let datagram = match &alert {
-                    Some((alert, rest)) => {
-                        self.alert = Some(Alert(*alert));
-                        if rest.is_empty() {
+                let plain = match self.connected {
+                    true => None,
+                    false => take_plain_alerts(datagram),
+                };
+                let datagram = match &plain {
+                    Some(alerts) => {
+                        self.alert = Some(Alert(alerts.last));
+                        self.reason = alerts.fatal.map(Alert).or(self.reason);
+                        if alerts.rest.is_empty() {
                             return Ok(());
                         }
-                        rest
+                        &alerts.rest
                     }
                     None => datagram,
                 };
@@ -241,6 +259,7 @@ impl DtlsConnection {
         self.received.extend(output.received);
         self.connected |= output.connected;
         self.closed |= output.closed;
+        self.alert = output.alert.or(self.alert);
         self.failed = self.failed.take().or(output.failed);
     }
 
@@ -258,6 +277,18 @@ impl Connection for DtlsConnection {
         loop {
             if let Some(data) = self.received.pop_front() {
                 return Ok(copy(&data, buffer));
+            }
+            self.step().await?;
+        }
+    }
+
+    async fn receive_or_alert(&mut self, buffer: &mut [u8]) -> io::Result<Received> {
+        loop {
+            if let Some(alert) = self.alert.take() {
+                return Ok(Received::Alert(alert));
+            }
+            if let Some(data) = self.received.pop_front() {
+                return Ok(Received::Datagram(copy(&data, buffer)));
             }
             self.step().await?;
         }

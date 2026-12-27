@@ -79,6 +79,10 @@ pub(crate) enum Arrived<'a> {
         was_connected: bool,
         failure: DtlsFailure,
     },
+    /// The last alert that the server has sent, which is not why anything ended. A handshake says so
+    /// once, when it is over, however many came.
+    #[cfg(feature = "dtls")]
+    Alert(u8),
 }
 
 /// What uses a link.
@@ -130,9 +134,11 @@ fn step(
             machine.arrived(Arrived::Connected);
         }
         Said::Received(data) => machine.arrived(Arrived::Datagram(data)),
+        Said::Alert(alert) => machine.arrived(Arrived::Alert(alert)),
     });
     if let Err(failure) = result {
         let was_connected = session.is_connected;
+        let alert = session.alert.filter(|_| failure.alert() != session.alert);
         secure.session = None;
         secure.has_failed = true;
         secure.needs_port |= !was_connected;
@@ -140,6 +146,9 @@ fn step(
             was_connected,
             failure,
         });
+        if let Some(alert) = alert {
+            machine.arrived(Arrived::Alert(alert));
+        }
     }
 }
 

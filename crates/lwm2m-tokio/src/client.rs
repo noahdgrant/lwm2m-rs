@@ -15,7 +15,7 @@ use tokio::{
 };
 
 use crate::{
-    Alert, Closed, Connection, Connector,
+    Alert, Closed, Connection, Connector, Received,
     runtime::{COMMAND_CAPACITY, Clock, EVENT_CAPACITY, MAX_DATAGRAM, OsRandom, ask, tell},
     transport::NEW_ADDRESS,
 };
@@ -496,6 +496,8 @@ pub(crate) enum Incoming<C> {
     Connected(C),
     /// The length of a datagram.
     Datagram(usize),
+    /// One that has not ended the connection.
+    Alert(Alert),
     Failed(io::Error),
 }
 
@@ -517,9 +519,11 @@ impl<C: Connection> Link<C> {
             Self::Connecting(connecting) => {
                 (connecting.await).map_or_else(Incoming::Failed, Incoming::Connected)
             }
-            Self::Up(connection) => {
-                (connection.receive(buffer).await).map_or_else(Incoming::Failed, Incoming::Datagram)
-            }
+            Self::Up(connection) => match connection.receive_or_alert(buffer).await {
+                Ok(Received::Datagram(length)) => Incoming::Datagram(length),
+                Ok(Received::Alert(alert)) => Incoming::Alert(alert),
+                Err(error) => Incoming::Failed(error),
+            },
         }
     }
 }
@@ -598,11 +602,14 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                             let datagram = buffer.get(..length).unwrap_or_default();
                             self.client.receive(datagram, &mut self.objects, now);
                         }
+                        Incoming::Alert(Alert(alert)) => {
+                            self.client.alert_received(alert, &mut self.objects, now);
+                        }
                         Incoming::Failed(error) => {
                             let ended = matches!(self.link, Link::Up(_));
                             let has_moved = self.link.has_moved(&error);
                             self.link = Link::Down;
-                            if let Some(Alert(alert)) = Alert::of(&error) {
+                            if let Some(Alert(alert)) = Alert::last_before(&error) {
                                 self.client.alert_received(alert, &mut self.objects, now);
                             }
                             let event = ClientEvent::Disconnected(Arc::new(error));

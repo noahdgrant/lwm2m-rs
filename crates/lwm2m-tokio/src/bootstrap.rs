@@ -293,6 +293,8 @@ impl<C: Connector> Bootstrap<C> {
                             let datagram = buffer.get(..length).unwrap_or_default();
                             machine.receive(datagram, objects, now);
                         }
+                        // The bootstrap server has no instance of the Server object to note it in.
+                        Incoming::Alert(_) => {}
                         Incoming::Failed(error) => {
                             let has_moved = link.has_moved(&error);
                             link = Link::Down;
@@ -378,6 +380,7 @@ impl<C: Connection> FinishAnswer<C> {
                         let datagram = buffer.get(..length).unwrap_or_default();
                         self.machine.receive(datagram, &mut objects, self.clock.now());
                     }
+                    Incoming::Alert(_) => {}
                     _ => return,
                 },
                 () = self.clock.wait_until(Some(end)) => return,

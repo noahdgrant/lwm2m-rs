@@ -208,6 +208,8 @@ impl<O: Objects, R: Random + Clone> Machine for Side<'_, O, R> {
                 endpoint.disconnected(peer, objects, now());
                 self.state.note_failure(peer, Some(failure));
             }
+            #[cfg(feature = "dtls")]
+            Arrived::Alert(alert) => endpoint.alert_noted(peer, alert, objects, now()),
         }
     }
 }

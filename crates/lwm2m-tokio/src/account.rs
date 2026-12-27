@@ -8,7 +8,7 @@ use crate::{
     DtlsConnector, DtlsError, PreSharedKey, RawKeyPair, RawPublicKey, ServerCertificate,
     dtls::Stored,
 };
-use crate::{Connection, Connector, UdpConnection, UdpConnector};
+use crate::{Connection, Connector, Received, UdpConnection, UdpConnector};
 
 /// The port of a `coap` URI that has none (RFC 7252, section 6.1).
 const COAP_PORT: u16 = 5683;
@@ -244,6 +244,14 @@ impl Connection for AccountConnection {
             Carrier::Udp(connection) => connection.receive(buffer).await,
             #[cfg(feature = "dtls")]
             Carrier::Dtls(connection) => connection.receive(buffer).await,
+        }
+    }
+
+    async fn receive_or_alert(&mut self, buffer: &mut [u8]) -> io::Result<Received> {
+        match &mut self.0 {
+            Carrier::Udp(connection) => connection.receive_or_alert(buffer).await,
+            #[cfg(feature = "dtls")]
+            Carrier::Dtls(connection) => connection.receive_or_alert(buffer).await,
         }
     }
 

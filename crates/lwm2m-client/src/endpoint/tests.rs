@@ -1067,6 +1067,54 @@ fn a_server_is_told_of_its_own_alert() {
     assert_eq!(world.notifications([1]), [1]);
 }
 
+/// Such as a warning, which says 115 as well as any.
+#[test]
+fn an_alert_that_ended_nothing_is_noted_and_never_leads_to_a_bootstrap() {
+    let courses = [None, Some(UNKNOWN)].map(|noted| {
+        let mut world = World::new().server(1, HangUp, any).start();
+        for _ in 0..3 * DAY {
+            if let Some(alert) = noted {
+                let peer = world.endpoint.servers[0].peer;
+                (world.endpoint).alert_noted(peer, alert, &mut world.objects, world.now);
+                world.settle();
+                assert_eq!(world.objects.1.accounts[&1].tls_alert, Some(alert));
+            }
+            world.run(1);
+        }
+        world.log()
+    });
+    assert_eq!(courses[0], courses[1]);
+}
+
+#[test]
+fn a_server_that_observes_the_alerts_is_told_as_often_as_it_asked_and_of_the_last() {
+    let mut world = World::new().server(1, Accept, any).start();
+    world.objects.1.accounts.get_mut(&1).unwrap().tls_alert = Some(0);
+    let peer = world.peer(1);
+    let mut write = world.request(RequestType::Put, "/1/1/11");
+    write.add_option(CoapOption::UriQuery, b"pmin=10".to_vec());
+    world.receive(peer, &write);
+    world.settle();
+    world.observe(1, "/1/1/11");
+    world.notifications([1]);
+    // One hundred each second, for half a minute, and never the same twice in a row.
+    for number in 0..3000 {
+        let alert = if number % 2 == 0 { 90 } else { 100 };
+        (world.endpoint).alert_noted(peer, alert, &mut world.objects, world.now);
+        world.settle();
+        world.now += Duration::from_millis(10);
+        world.endpoint.handle_timeout(&mut world.objects, world.now);
+        world.settle();
+    }
+    (world.endpoint).alert_noted(peer, 48, &mut world.objects, world.now);
+    world.settle();
+    world.run(1);
+    let last = world.answered.last().unwrap().1.clone();
+    let [told] = world.notifications([1]);
+    assert!((3..=4).contains(&told), "{told}");
+    assert_eq!(last.payload, b"48");
+}
+
 #[test]
 fn an_alert_gets_to_an_object_behind_a_pointer() {
     let mut boxed: Box<dyn Object> = Box::new(ServerObject::new(1, 300));

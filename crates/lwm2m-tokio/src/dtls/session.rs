@@ -220,6 +220,8 @@ pub struct Output {
     pub connected: bool,
     /// Whether the peer has closed the session.
     pub closed: bool,
+    /// The last alert of the peer that was encrypted, whether it ended the session or not.
+    pub alert: Option<Alert>,
     /// What ended the session. What there is to send still tells the peer why.
     pub failed: Option<Error>,
 }
@@ -304,6 +306,13 @@ impl Session {
                 dimpl::Output::BufferTooSmall { needed } => buffer.resize(needed, 0),
                 dimpl::Output::Timeout(at) => {
                     self.timeout = at.into();
+                    while let Some(alert) = self.dtls.poll_alert() {
+                        // In a session another is no record of it, and anyone can send it (RFC 6347,
+                        // section 4.1.2.7). Those of a handshake are taken before.
+                        if alert.is_protected() {
+                            output.alert = Some(Alert(alert.description()));
+                        }
+                    }
                     return output;
                 }
                 _ => {}
