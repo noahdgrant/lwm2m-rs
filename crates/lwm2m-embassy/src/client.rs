@@ -231,13 +231,20 @@ impl<O: Objects, R: Random> Machine for State<O, R> {
                     self.client.disconnected(now());
                 }
             }
+            #[cfg(feature = "dtls")]
+            Arrived::Alert(alert) => {
+                self.client.alert_received(alert, &mut self.objects, now());
+            }
         }
     }
 }
 
 impl<O, R: Random> State<O, R> {
     /// Takes note of the device's address, or that it has none now.
-    fn network(&mut self, link: &mut Link<'_>, address: Option<IpAddress>, now: Duration) {
+    fn network(&mut self, link: &mut Link<'_>, address: Option<IpAddress>, now: Duration)
+    where
+        O: Objects,
+    {
         link.is_up = address.is_some();
         if address == self.address {
             return;
@@ -246,7 +253,7 @@ impl<O, R: Random> State<O, R> {
         if address.is_none() {
             return;
         }
-        link.network_is_back(address == self.last_address);
+        link.network_is_back(address == self.last_address, self);
         if address == self.last_address && self.client.is_registered() {
             // The server may have given up on a request to the device in the meantime.
             self.client.update(now);

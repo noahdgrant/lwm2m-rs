@@ -4,12 +4,14 @@
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use dimpl::{Dtls, Output, PskResolver};
 use lwm2m_client::{
     Event as Said, Failure,
-    objects::{Device, Server as ServerObject},
+    endpoint::{Config as EndpointConfig, Event as EndpointSaid},
+    objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
@@ -21,14 +23,15 @@ use lwm2m_core::{
 };
 use lwm2m_server::{Config, Event, Registration};
 use lwm2m_tokio::{
-    Alert, Certificate, CertificateChecks, CertificateKeyPair, Client, ClientEvent, Connection,
-    Connector, DtlsConfig, DtlsConnector, DtlsCredentials, DtlsIdentity, DtlsPeer, DtlsServer,
-    Notification, PreSharedKey, RawKeyPair, RawPublicKey, Server, ServerCertificate,
-    ServerTransport,
+    AccountConnector, Alert, Certificate, CertificateChecks, CertificateKeyPair, Client,
+    ClientEvent, Connection, Connector, DtlsConfig, DtlsConnector, DtlsCredentials, DtlsIdentity,
+    DtlsPeer, DtlsServer, Endpoint, EndpointEvent, Notification, PreSharedKey, RawKeyPair,
+    RawPublicKey, Server, ServerCertificate, ServerTransport,
 };
 use tokio::{net::UdpSocket, sync::broadcast::Receiver as Events, time::timeout};
 
 mod keys;
+mod warnings;
 
 use keys::{DEVICE, Keys, OTHER, SERVER, Template};
 
@@ -477,15 +480,29 @@ fn plain_alert(description: u8) -> [u8; 15] {
     [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2, 2, description]
 }
 
+/// The same as a warning.
+fn plain_warning(description: u8) -> [u8; 15] {
+    let mut alert = plain_alert(description);
+    alert[13] = 1;
+    alert
+}
+
 /// Answers whatever comes with this alert.
 async fn refuse_with(alert: u8) -> SocketAddr {
+    answer_with(vec![plain_alert(alert)]).await
+}
+
+/// Answers whatever comes with each of these.
+async fn answer_with(alerts: Vec<[u8; 15]>) -> SocketAddr {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = socket.local_addr().unwrap();
     tokio::spawn(async move {
         let mut buffer = [0; 2048];
         loop {
             let (_, from) = socket.recv_from(&mut buffer).await.unwrap();
-            socket.send_to(&plain_alert(alert), from).await.unwrap();
+            for alert in &alerts {
+                socket.send_to(alert, from).await.unwrap();
+            }
         }
     });
     address
@@ -520,6 +537,23 @@ async fn a_forged_alert_does_not_hide_why_a_handshake_failed() {
     let error = connector(address, "device").connect().await.unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
     assert_eq!(Alert::of(&error), None, "{error}");
+    assert_eq!(Alert::last_before(&error), Some(Alert(115)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_warning_is_not_why_a_handshake_failed_and_hides_nothing() {
+    for (alerts, reason) in [
+        // Only the bootstrap server could help a client whose server says 115.
+        (vec![plain_warning(115)], None),
+        (vec![plain_alert(115), plain_warning(90)], Some(Alert(115))),
+    ] {
+        let last = Alert(alerts.last().unwrap()[14]);
+        let connector = connector(answer_with(alerts).await, "device");
+        let error = connector.connect().await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(Alert::of(&error), reason);
+        assert_eq!(Alert::last_before(&error), Some(last));
+    }
 }
 
 #[tokio::test]
@@ -562,7 +596,178 @@ async fn nobody_can_stop_a_handshake_with_a_forged_alert() {
     client.update().await.unwrap();
     wait_for(&mut events, |event| *event == Said::Updated).await;
     let alert = client.with_objects(|objects| objects.0.accounts[&0].tls_alert);
-    assert_eq!(alert.await.unwrap(), None);
+    // It is the last that came, and has ended nothing.
+    assert_eq!(alert.await.unwrap(), Some(48));
+}
+
+/// In a session a warning is noted when it is protected, and ends nothing.
+#[tokio::test]
+async fn the_server_object_has_a_warning_of_a_session_that_goes_on() {
+    let mut server = Warner::bind().await;
+    let address = server.socket.local_addr().unwrap();
+    let (client, mut events) = start(address, "device", Register::new("device", 300)).await;
+    let register = server.receive().await;
+    // This one is of a handshake, and that is over.
+    server.send(&plain_alert(115)).await;
+    let warning = server.warn(90);
+    server.send(&warning).await;
+    // The answer comes in the same session, after both.
+    server.answer(&register, ResponseType::Created).await;
+    let first = timeout(SOON, events.recv()).await.unwrap().unwrap();
+    assert!(
+        matches!(first, ClientEvent::Client(Said::Registered)),
+        "{first:?}"
+    );
+    let alert = client.with_objects(|objects| objects.0.accounts[&0].tls_alert);
+    assert_eq!(alert.await.unwrap(), Some(90));
+
+    // Not one that anyone can send, and not the same again.
+    server.send(&plain_alert(115)).await;
+    let other = server.warn(100);
+    server.send(&other).await;
+    server.send(&plain_warning(115)).await;
+    server.send(&warning).await;
+    client.update().await.unwrap();
+    let update = server.receive().await;
+    server.answer(&update, ResponseType::Changed).await;
+    wait_for(&mut events, |event| *event == Said::Updated).await;
+    let alert = client.with_objects(|objects| objects.0.accounts[&0].tls_alert);
+    assert_eq!(alert.await.unwrap(), Some(100));
+}
+
+/// The same with an [`Endpoint`], whose connections are those of an account.
+#[tokio::test]
+async fn an_endpoint_notes_a_warning_of_a_session_that_goes_on() {
+    let mut server = Warner::bind().await;
+    let uri = format!("coaps://{}", server.socket.local_addr().unwrap());
+    let credentials = Credentials::PreSharedKey {
+        identity: "device".into(),
+        key: vec![1; 16],
+    };
+    let security = Security::new(SecurityAccount::server(1, uri, credentials));
+    let objects = (security, ServerObject::new(1, 300), Device::default());
+    let (endpoint, driver) = Endpoint::new(
+        |objects: &(Security, ServerObject, Device), instance| {
+            AccountConnector::new(&objects.0.accounts[&instance])
+        },
+        Register::new("device", 300),
+        objects,
+        EndpointConfig::default(),
+    )
+    .unwrap();
+    let mut events = endpoint.events().unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    let register = server.receive().await;
+    let warning = server.warn(90);
+    server.send(&warning).await;
+    // The answer comes after it, in the same session.
+    server.answer(&register, ResponseType::Created).await;
+    let first = timeout(SOON, events.recv()).await.unwrap().unwrap();
+    assert!(
+        matches!(
+            first,
+            EndpointEvent::Endpoint(EndpointSaid::Server {
+                short_server_id: 1,
+                event: Said::Registered,
+                ..
+            })
+        ),
+        "{first:?}"
+    );
+    let alert = endpoint.with_objects(|objects| objects.1.accounts[&0].tls_alert);
+    assert_eq!(alert.await.unwrap(), Some(90));
+}
+
+/// One end of a session with one client that can send warnings.
+struct Warner {
+    socket: UdpSocket,
+    session: Dtls,
+    client: Option<SocketAddr>,
+}
+
+struct Known;
+
+impl PskResolver for Known {
+    fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>> {
+        (identity == b"device").then(|| vec![1; 16])
+    }
+}
+
+impl Warner {
+    async fn bind() -> Self {
+        let config = dimpl::Config::builder()
+            .with_crypto_provider(warnings::provider())
+            .with_psk_server(None, Arc::new(Known));
+        let config = Arc::new(config.build().unwrap());
+        Self {
+            socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            session: Dtls::new_12_psk(config, Instant::now()),
+            client: None,
+        }
+    }
+
+    async fn send(&self, datagram: &[u8]) {
+        let client = self.client.unwrap();
+        self.socket.send_to(datagram, client).await.unwrap();
+    }
+
+    /// What there is to send, and what has come.
+    fn poll(&mut self) -> (Vec<Vec<u8>>, Option<Vec<u8>>) {
+        let (mut datagrams, mut received) = (Vec::new(), None);
+        let mut buffer = [0; 2048];
+        loop {
+            match self.session.poll_output(&mut buffer) {
+                Output::Packet(datagram) => datagrams.push(datagram.to_vec()),
+                Output::ApplicationData(data) => received = Some(data.to_vec()),
+                Output::Timeout(_) => return (datagrams, received),
+                _ => {}
+            }
+        }
+    }
+
+    /// The next message of the client.
+    async fn receive(&mut self) -> Vec<u8> {
+        let mut buffer = [0; 2048];
+        loop {
+            let received = timeout(SOON, self.socket.recv_from(&mut buffer)).await;
+            let (length, from) = received.unwrap().unwrap();
+            self.client = Some(from);
+            self.session.handle_timeout(Instant::now()).unwrap();
+            self.session.handle_packet(&buffer[..length]).unwrap();
+            let (datagrams, received) = self.poll();
+            for datagram in datagrams {
+                self.send(&datagram).await;
+            }
+            if let Some(received) = received {
+                return received;
+            }
+        }
+    }
+
+    async fn answer(&mut self, request: &[u8], code: ResponseType) {
+        let request = Packet::from_bytes(request).unwrap();
+        let mut answer = Packet::new();
+        answer.header.set_type(MessageType::Acknowledgement);
+        answer.header.message_id = request.header.message_id;
+        answer.header.code = MessageClass::Response(code);
+        answer.set_token(request.get_token().to_vec());
+        if code == ResponseType::Created {
+            answer.add_option(CoapOption::LocationPath, b"rd".to_vec());
+            answer.add_option(CoapOption::LocationPath, b"1".to_vec());
+        }
+        let answer = self.protect(&answer.to_bytes().unwrap());
+        self.send(&answer).await;
+    }
+
+    fn protect(&mut self, data: &[u8]) -> Vec<u8> {
+        self.session.send_application_data(data).unwrap();
+        self.poll().0.pop().unwrap()
+    }
+
+    fn warn(&mut self, description: u8) -> Vec<u8> {
+        warnings::as_alert(self.protect(&[1, description]))
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -11,7 +11,7 @@ use super::{
     DtlsPeer,
     credentials::{Claim, Expected},
     names::ServerName,
-    record::{ClientHello, records, take_plain_fatal_alert},
+    record::{ClientHello, records, take_plain_alerts},
     session::{Output, Own, Proof, Session, Setup, io_error},
     sessions::{MAX_HANDSHAKE_DATAGRAM, Made, Sessions, Timer},
 };
@@ -177,13 +177,14 @@ impl Sessions {
             return;
         }
         // The library would end the handshake.
-        let output = match take_plain_fatal_alert(datagram) {
-            Some((alert, rest)) => {
-                call.alert = Some(Alert(alert));
-                if rest.is_empty() {
+        let output = match take_plain_alerts(datagram) {
+            Some(alerts) => {
+                // A warning is not why a handshake fails.
+                call.alert = alerts.fatal.map(Alert).or(call.alert);
+                if alerts.rest.is_empty() {
                     return;
                 }
-                call.session.receive(&rest, now)
+                call.session.receive(&alerts.rest, now)
             }
             None => call.session.receive(datagram, now),
         };

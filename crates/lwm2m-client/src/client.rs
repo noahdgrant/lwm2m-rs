@@ -1023,11 +1023,14 @@ impl<R: Random> Client<R> {
         }
     }
 
-    /// Tells the client that its server has ended the DTLS session, or has refused the handshake,
-    /// with the alert of this number (RFC 5246, section 7.2). The Server object has it from then on
-    /// (`/1/x/11`), and that is all this does: call [`disconnected`](Self::disconnected) as after
-    /// any other end. [`needs_credentials`](crate::needs_credentials) says whether the next attempt
-    /// can succeed.
+    /// Tells the client that its server has sent the DTLS alert of this number (RFC 5246, section
+    /// 7.2), whether that ends anything or not. The Server object has it from then on (`/1/x/11`),
+    /// and that is all this does: when the session or the handshake has ended, call
+    /// [`disconnected`](Self::disconnected) as after any other end.
+    /// [`needs_credentials`](crate::needs_credentials) says whether the next attempt can succeed.
+    ///
+    /// Anyone can forge the alerts of a handshake, as many as they like. Give the last one once the
+    /// handshake is over, and not each, so that the server is not notified of them all.
     pub fn alert_received(&mut self, alert: u8, objects: &mut dyn Objects, now: Duration) {
         let instance = self.server_instance;
         if let Some(server) = view::find(objects, SERVER) {

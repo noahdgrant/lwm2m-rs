@@ -721,12 +721,19 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                 let datagram = line.buffer.get(..length).unwrap_or_default();
                 (self.endpoint).receive(peer, datagram, &mut self.objects, now);
             }
+            Incoming::Alert(Alert(alert)) => {
+                (self.endpoint).alert_noted(peer, alert, &mut self.objects, now);
+            }
             Incoming::Failed(error) => {
                 let has_moved = line.link.has_moved(&error);
                 let was_connecting = matches!(line.link, Link::Connecting(_));
                 self.links.remove(&peer);
-                if let Some(Alert(alert)) = Alert::of(&error) {
+                let (reason, last) = (Alert::of(&error), Alert::last_before(&error));
+                if let Some(Alert(alert)) = reason {
                     (self.endpoint).alert_received(peer, alert, &mut self.objects, now);
+                }
+                if let Some(Alert(alert)) = last.filter(|_| last != reason) {
+                    (self.endpoint).alert_noted(peer, alert, &mut self.objects, now);
                 }
                 let _ = self.events.send(EndpointEvent::Disconnected {
                     short_server_id: peer.short_server_id(),

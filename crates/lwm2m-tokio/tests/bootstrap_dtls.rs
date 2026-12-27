@@ -571,6 +571,9 @@ async fn a_device_whose_server_does_not_know_its_key_gets_another_from_the_boots
             let (_, from) = old.recv_from(&mut buffer).await.unwrap();
             let alert = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2, 2, 115];
             old.send_to(&alert, from).await.unwrap();
+            // Somebody's warning after it does not hide it.
+            let warning = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 10, 0, 2, 1, 90];
+            old.send_to(&warning, from).await.unwrap();
         }
     });
     let mut objects = objects(address, credentials(BOOTSTRAP, "device"));
@@ -600,6 +603,10 @@ async fn a_device_whose_server_does_not_know_its_key_gets_another_from_the_boots
         panic!("{first:?}");
     };
     assert_eq!(Alert::of(&error), Some(Alert(115)));
+    assert_eq!(Alert::last_before(&error), Some(Alert(90)));
+    // The bootstrap, which writes the account anew, has only begun.
+    let noted = endpoint.with_objects(|objects| objects.1.accounts[&0].tls_alert);
+    assert_eq!(noted.await.unwrap(), Some(90));
     let next = events.recv().await.unwrap();
     assert!(
         matches!(next, EndpointEvent::Endpoint(EndpointSaid::Bootstrap(_))),

@@ -2,7 +2,7 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use core::time::Duration;
 
 use dimpl::{Arc, Config, Instant, Output, PskClient, PskResolver, crypto::Dtls12CipherSuite};
-use lwm2m_core::dtls::take_plain_fatal_alert;
+use lwm2m_core::dtls::take_plain_alerts;
 
 use super::{DtlsFailure, PreSharedKey, crypto, random};
 
@@ -59,14 +59,19 @@ pub(crate) enum Said<'a> {
     Connected,
     /// What the server sent.
     Received(&'a [u8]),
+    /// The last alert that the server sent, of a session that goes on.
+    Alert(u8),
 }
 
 /// A session with a server. An error of a method is its end.
 pub(crate) struct Session {
     dtls: PskClient,
     pub is_connected: bool,
-    /// The last that came during the handshake and was not encrypted, so that it may be forged.
-    alert: Option<u8>,
+    /// The last alert that nobody was told of. During the handshake it is mostly not encrypted, so
+    /// that it may be forged.
+    pub alert: Option<u8>,
+    /// The last fatal one that came during the handshake and was not encrypted.
+    reason: Option<u8>,
     /// When to call [`Self::handle_timeout`].
     pub timeout: Duration,
 }
@@ -84,6 +89,7 @@ impl Session {
             dtls: PskClient::new(config, instant(now)),
             is_connected: false,
             alert: None,
+            reason: None,
             timeout: now,
         })
     }
@@ -100,15 +106,30 @@ impl Session {
         self.advance(now)?;
         let datagram = buffer.get(..length).unwrap_or_default();
         // The library would end the handshake.
-        match take_plain_fatal_alert(datagram).filter(|_| !self.is_connected) {
-            Some((alert, rest)) => {
-                self.alert = Some(alert);
-                if !rest.is_empty() {
-                    self.dtls.handle_packet(&rest)?;
-                }
+        let plain = match self.is_connected {
+            true => None,
+            false => take_plain_alerts(datagram),
+        };
+        let datagram = match &plain {
+            Some(alerts) => {
+                self.alert = Some(alerts.last);
+                self.reason = alerts.fatal.or(self.reason);
+                &alerts.rest
             }
-            None => self.dtls.handle_packet(datagram)?,
+            None => datagram,
+        };
+        let result = match datagram {
+            [] => Ok(()),
+            _ => self.dtls.handle_packet(datagram),
+        };
+        while let Some(alert) = self.dtls.poll_alert() {
+            // In a session one that is not protected is no record of it, and anyone can send it (RFC
+            // 6347, section 4.1.2.7).
+            if alert.is_protected() {
+                self.alert = Some(alert.description());
+            }
         }
+        result?;
         self.poll(buffer, said)
     }
 
@@ -139,10 +160,10 @@ impl Session {
         self.poll(buffer, said)
     }
 
-    /// Does what is due. When the time for the handshake is over, an alert that came says why.
+    /// Does what is due. When the time for the handshake is over, a fatal alert that came says why.
     fn advance(&mut self, now: Duration) -> Result<(), DtlsFailure> {
         let result = self.dtls.handle_timeout(instant(now));
-        result.map_err(|error| match (error.into(), self.alert) {
+        result.map_err(|error| match (error.into(), self.reason) {
             (DtlsFailure::TimedOut, Some(alert)) => DtlsFailure::Alert(alert),
             (failure, _) => failure,
         })
@@ -179,10 +200,15 @@ impl Session {
                 Output::BufferTooSmall { needed } => longer = vec![0; needed],
                 Output::Timeout(at) => {
                     self.timeout = Duration::from_nanos(at.as_nanos());
-                    return match is_closed {
-                        true => Err(DtlsFailure::Closed),
-                        false => Ok(()),
-                    };
+                    if is_closed {
+                        return Err(DtlsFailure::Closed);
+                    }
+                    if self.is_connected
+                        && let Some(alert) = self.alert.take()
+                    {
+                        said(Said::Alert(alert));
+                    }
+                    return Ok(());
                 }
                 _ => {}
             }

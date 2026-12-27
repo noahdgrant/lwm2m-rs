@@ -97,10 +97,13 @@
 //!   independent audit of `dimpl` is known.
 //! - Before a handshake is done anyone can forge an [`Alert`], so one that is not encrypted does not
 //!   end the handshake. It goes on for its 60 seconds, as the server may still answer, and only when
-//!   it fails is the alert the reason. An [`Endpoint`] whose server says that the credentials are
+//!   it fails is the last fatal one the reason. An [`Endpoint`] whose server says that the credentials are
 //!   wrong bootstraps, no more often than its limits say, and goes on trying with those it has.
 //!   What a forged one can cost is in [`lwm2m_client::endpoint`].
-//! - `dimpl` does not say which alerts it gets that end nothing, such as a warning.
+//! - The Server object has the last alert that came from its server (`/1/x/11`), also one that ends
+//!   nothing, such as a warning. Of those of a handshake it gets only the last, once the handshake is
+//!   over, whatever came of it. So a server that observes it is not notified of each that somebody
+//!   forges. In a session one that is not encrypted is ignored.
 //! - The pre-shared keys and the private keys that this crate holds are wiped from memory when it is
 //!   done with them, and so is a private key that `dimpl` has for a session. Its copies of a
 //!   pre-shared key may not be, and the keys in the Security object are not.
@@ -166,7 +169,7 @@ pub use lwm2m_core::bootstrap::{CertificateUsage, Matching};
 pub use observation::{NOTIFICATION_CAPACITY, Notification, Notifications};
 pub use runtime::{Closed, EVENT_CAPACITY};
 pub use server::{DeviceId, Server, ServerDriver, ServerError};
-pub use transport::{AccessNotChosen, Alert, Connection, Connector, ServerTransport};
+pub use transport::{AccessNotChosen, Alert, Connection, Connector, Received, ServerTransport};
 pub use udp::{InvalidServer, UdpConnection, UdpConnector, UdpPeer, UdpServer};
 
 /// Compiles and runs the example in the README.
