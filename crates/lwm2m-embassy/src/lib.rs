@@ -75,6 +75,10 @@
 //! server refuses any other name with 4.00, which is a `RegisterFailed` although there is
 //! a session.
 //!
+//! A host with several servers may have to be told which one is meant: `PreSharedKey::with_server_name`,
+//! which `coaps_server` does with what is in SNI (`/0/x/14`) of an account. Anyone on the way can read
+//! that name.
+//!
 //! The only cipher suite is `TLS_PSK_WITH_AES_128_CCM_8`, which every LwM2M server that takes such
 //! keys has to have (LwM2M Transport 1.1, section 5.2.8.1). There are no certificates, no raw public
 //! keys, no Connection ID (RFC 9146), and a session is not resumed: each begins with a whole

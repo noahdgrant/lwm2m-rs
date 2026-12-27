@@ -70,6 +70,7 @@ With the feature `dtls` a server can be reached over `coaps`, with a pre-shared 
 | DTLS 1.2 with TLS_PSK_WITH_AES_128_CCM_8 | Yes |
 | For registration and for bootstrap, and a key of its own for each server | Yes |
 | A new session when the server has lost or ended it, or the device has a new address | Yes |
+| To ask for a server by its name (SNI), with `PreSharedKey::with_server_name` or by its account. Anyone on the way can read it | Yes |
 | Certificates and raw public keys, other cipher suites, DTLS 1.3 | No |
 | Connection ID, and to resume a session | No |
 

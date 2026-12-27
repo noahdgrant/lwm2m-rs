@@ -878,7 +878,7 @@ fn a_client_offers_only_the_cipher_suites_that_it_is_told_to() {
     let verifier = signed_by_root().verifier("example.com").unwrap();
     let proof = Proof::Certificate(own(&device(), &DEVICE), verifier);
     let suites = proof.suites(&[0xC02B, 0xC0A8]);
-    let mut device = Device::start(HERE, &Setup::client(proof, Some(&suites)), now);
+    let mut device = Device::start(HERE, &Setup::client(proof, Some(&suites), None), now);
     let hello = device.sent.concat();
     let suite = |number: [u8; 2]| hello.windows(2).any(|part| part == number);
     assert!(suite([0xC0, 0x2B]) && !suite([0xC0, 0xAE]) && !suite([0xC0, 0xA8]));

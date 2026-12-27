@@ -1,15 +1,20 @@
 use alloc::{string::String, vec::Vec};
 
-/// How a client checks its server in the handshake of DTLS, and what it offers: the resources 13 to
-/// 16 of an instance of the Security object (0), beside its [`Credentials`](super::Credentials) (LwM2M Core 1.1, table
-/// E.1-2). LwM2M 1.0 has none of them, and is as the default.
+/// How a client checks its server in the handshake of DTLS, what it asks for and what it
+/// offers: the resources 13 to 16 of an instance of the Security object (0), beside its
+/// [`Credentials`](super::Credentials) (LwM2M Core 1.1, table E.1-2). LwM2M 1.0 has none of them, and
+/// is as the default.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HandshakeOptions {
     /// What the Server Public Key is (Matching Type, 13).
     pub matching: Matching,
-    /// The name that the client asks the server for, and that has to be in its certificate (SNI,
-    /// 14). Without it that is the host of the server's URI.
+    /// The name that the client asks the server for, with every kind of credentials, and that has to
+    /// be in its certificate (SNI, 14). It is a DNS name (RFC 6066, section 3), and anyone on the way
+    /// can read it.
+    ///
+    /// Without it that is the host of the server's URI. The drivers of this project then ask for that
+    /// with certificates only (LwM2M Transport 1.1, section 5.2.8.3).
     pub server_name: Option<String>,
     /// What the Server Public Key is for (Certificate Usage, 15).
     pub usage: CertificateUsage,

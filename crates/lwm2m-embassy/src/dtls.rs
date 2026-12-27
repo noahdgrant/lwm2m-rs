@@ -4,10 +4,11 @@ mod crypto;
 mod random;
 mod session;
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use core::fmt;
 
 use dimpl::{Error, SecurityError};
+use lwm2m_core::dtls::name_to_ask_for;
 
 pub(crate) use session::{Said, Session, configure};
 
@@ -19,14 +20,15 @@ const MAX_KEY: usize = 256;
 /// 5.2.8.1).
 const MAX_IDENTITY: usize = 1024;
 
-/// A key that the device and one server both have, and the identity that tells the server which key
-/// it is.
+/// A key that the device and one server both have, the identity that tells the server which key it is,
+/// and the name of that server if it has to be told.
 ///
 /// Its `Debug` output does not have the key. The key is not wiped from memory after use.
 #[derive(Clone)]
 pub struct PreSharedKey {
     identity: Vec<u8>,
     key: Vec<u8>,
+    server_name: Option<String>,
 }
 
 impl PreSharedKey {
@@ -49,14 +51,39 @@ impl PreSharedKey {
         if key.is_empty() || key.len() > MAX_KEY {
             return Err(InvalidPreSharedKey::Key);
         }
-        Ok(Self { identity, key })
+        Ok(Self {
+            identity,
+            key,
+            server_name: None,
+        })
+    }
+
+    /// Asks the server for this name at the start of the handshake (Server Name Indication, RFC 6066,
+    /// section 3), so that a host with several servers knows which one is meant, and whose keys count.
+    ///
+    /// It is a DNS name, and anything else is [`InvalidPreSharedKey::ServerName`]. Only an IP address is
+    /// taken too: the server is then not asked for any name, as the extension does not allow an address.
+    ///
+    /// **Anyone on the way can read the name**, and so learns which server the device connects to.
+    /// Without this none is sent. It makes the first two datagrams of a handshake longer, by 9 bytes and
+    /// its length, which is at most 253: they still fit in the default [`Buffers`](crate::Buffers).
+    pub fn with_server_name(self, name: &str) -> Result<Self, InvalidPreSharedKey> {
+        let name = name_to_ask_for(name).map_err(|_| InvalidPreSharedKey::ServerName)?;
+        Ok(Self {
+            server_name: name.map(String::from),
+            ..self
+        })
     }
 }
 
 impl fmt::Debug for PreSharedKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let identity = self.identity.escape_ascii();
-        write!(f, "PreSharedKey {{ identity: \"{identity}\", .. }}")
+        write!(f, "PreSharedKey {{ identity: \"{identity}\", ")?;
+        if let Some(name) = &self.server_name {
+            write!(f, "server_name: {name:?}, ")?;
+        }
+        f.write_str(".. }")
     }
 }
 
@@ -68,6 +95,8 @@ pub enum InvalidPreSharedKey {
     Identity,
     /// The key is empty, or longer than 256 bytes.
     Key,
+    /// The name of the server is neither a DNS name nor an IP address.
+    ServerName,
 }
 
 impl fmt::Display for InvalidPreSharedKey {
@@ -75,6 +104,7 @@ impl fmt::Display for InvalidPreSharedKey {
         match self {
             Self::Identity => write!(f, "an identity has 1 to {MAX_IDENTITY} bytes"),
             Self::Key => write!(f, "a key has 1 to {MAX_KEY} bytes"),
+            Self::ServerName => f.write_str("the name of the server is not a DNS name"),
         }
     }
 }
@@ -169,6 +199,11 @@ mod tests {
         assert_eq!(
             format!("{key:?}"),
             r#"PreSharedKey { identity: "dev", .. }"#
+        );
+        let key = key.with_server_name("example.com.").unwrap();
+        assert_eq!(
+            format!("{key:?}"),
+            r#"PreSharedKey { identity: "dev", server_name: "example.com", .. }"#
         );
     }
 }

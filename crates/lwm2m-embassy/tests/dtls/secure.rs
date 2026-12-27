@@ -203,6 +203,8 @@ pub struct Front {
     pub order: Rc<Signal<NoopRawMutex, Order>>,
     /// The handshakes that were completed, and from where.
     pub connected: Rc<RefCell<Vec<IpEndpoint>>>,
+    /// The name that the device asked for in each of them.
+    pub names: Rc<RefCell<Vec<Option<String>>>>,
     /// The sessions that the device has ended.
     pub closed: Rc<RefCell<Vec<IpEndpoint>>>,
     keys: Arc<Keys>,
@@ -225,6 +227,7 @@ impl Front {
             to_device: Rc::default(),
             order: Rc::new(Signal::new()),
             connected: Rc::default(),
+            names: Rc::default(),
             closed: Rc::default(),
             keys: Arc::new(keys),
         };
@@ -354,7 +357,11 @@ impl Front {
             match session.poll_output(&mut buffer) {
                 Output::Packet(datagram) => datagrams.push((peer, datagram.to_vec())),
                 Output::ApplicationData(data) => received.push((peer, data.to_vec())),
-                Output::Connected => self.connected.borrow_mut().push(peer),
+                Output::Connected => {
+                    self.connected.borrow_mut().push(peer);
+                    let name = session.server_name().map(str::to_owned);
+                    self.names.borrow_mut().push(name);
+                }
                 Output::CloseNotify => self.closed.borrow_mut().push(peer),
                 Output::Timeout(at) => return Duration::from_nanos(at.as_nanos()),
                 _ => {}

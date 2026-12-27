@@ -564,7 +564,7 @@ fn an_account_is_the_same_only_with_the_same_credentials() {
     let certificate = |keys: &'static Keys| {
         move || expects_certificate(own("localhost", keys).certificate().clone().into())
     };
-    let accounts: [Account; 10] = [
+    let accounts: [Account; 12] = [
         Box::new(with_key("device", KEY)),
         Box::new(with_key("other", KEY)),
         Box::new(with_key("device", [9; 16])),
@@ -578,6 +578,14 @@ fn an_account_is_the_same_only_with_the_same_credentials() {
             let root = Template::new("root", &P384).authority().self_signed(&P384);
             let root = Certificate::new(root).unwrap();
             expects_certificate(ServerCertificate::signed_by(root).unwrap())
+        }),
+        Box::new(|| {
+            let connector = with_key("device", KEY)();
+            connector.with_server_name("a.example").unwrap()
+        }),
+        Box::new(|| {
+            let connector = with_public_key(&DEVICE, &SERVER)();
+            connector.with_server_name("a.example").unwrap()
         }),
     ];
     for (a, one) in accounts.iter().enumerate() {

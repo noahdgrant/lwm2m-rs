@@ -35,6 +35,11 @@ const COAP_PORT: u16 = 5683;
 #[cfg(feature = "dtls")]
 const COAPS_PORT: u16 = 5684;
 
+/// The number of TLS_PSK_WITH_AES_128_CCM_8 in the registry of IANA (LwM2M Core 1.1, table E.1-2,
+/// resource 16).
+#[cfg(feature = "dtls")]
+const PSK_AES128_CCM_8: u16 = 0xC0A8;
+
 /// The specifications' values, except that the device never gives up, and keeps less than
 /// [`Config::default`] does.
 ///
@@ -545,16 +550,29 @@ pub fn coap_server(account: &SecurityAccount) -> Option<(&str, u16)> {
 /// The host, the port and the key of a server that the device has an account of, for
 /// [`Remote::secure`]. The host is as for [`coap_server`].
 ///
+/// The key has the name in SNI (`/0/x/14`), if there is one, and the server is then asked for that
+/// (LwM2M Core 1.1, appendix E.1): see [`PreSharedKey::with_server_name`], also for who can read it. The
+/// host in the URI is not asked for in its place, as the specification asks for that only with
+/// certificates (LwM2M Transport 1.1, section 5.2.8.3).
+///
 /// `None` when the server cannot be reached over DTLS with this crate: the URI is malformed or not
-/// of `coaps`, the credentials are not a pre-shared key, or it is not one that [`PreSharedKey::new`]
-/// takes.
+/// of `coaps`, the credentials are not a pre-shared key, it is not one that [`PreSharedKey`] takes, SNI
+/// is neither a DNS name nor an IP address, or the account has cipher suites (`/0/x/16`) without
+/// TLS_PSK_WITH_AES_128_CCM_8, the only one here.
 #[cfg(feature = "dtls")]
 pub fn coaps_server(account: &SecurityAccount) -> Option<(&str, u16, PreSharedKey)> {
     let Credentials::PreSharedKey { identity, key } = &account.credentials else {
         return None;
     };
     let (host, port) = host_and_port(&account.uri, "coaps", COAPS_PORT)?;
-    let key = PreSharedKey::new(identity.as_slice(), key.as_slice()).ok()?;
+    let options = &account.handshake;
+    if !options.cipher_suites.is_empty() && !options.cipher_suites.contains(&PSK_AES128_CCM_8) {
+        return None;
+    }
+    let mut key = PreSharedKey::new(identity.as_slice(), key.as_slice()).ok()?;
+    if let Some(name) = &options.server_name {
+        key = key.with_server_name(name).ok()?;
+    }
     Some((host, port, key))
 }
 
@@ -659,5 +677,42 @@ mod tests {
         assert_eq!(find("coap://192.0.2.1", key(&[2; 16])), None);
         assert_eq!(find("coaps://192.0.2.1", key(&[])), None);
         assert_eq!(find("coaps://192.0.2.1", Credentials::None), None);
+    }
+
+    #[cfg(feature = "dtls")]
+    #[test]
+    fn the_name_of_a_server_is_that_in_its_account_and_not_its_host() {
+        let named = |name: Option<&str>| {
+            let key = Credentials::PreSharedKey {
+                identity: b"dev".to_vec(),
+                key: vec![2; 16],
+            };
+            let mut account = SecurityAccount::server(1, "coaps://example.com", key);
+            account.handshake.server_name = name.map(Into::into);
+            coaps_server(&account).map(|(_, _, key)| alloc::format!("{key:?}"))
+        };
+        let without = Some(r#"PreSharedKey { identity: "dev", .. }"#.into());
+        assert_eq!(named(None), without);
+        assert_eq!(named(Some("192.0.2.1")), without);
+        let with = r#"PreSharedKey { identity: "dev", server_name: "lwm2m.example.com", .. }"#;
+        assert_eq!(named(Some("lwm2m.example.com")), Some(with.into()));
+        assert_eq!(named(Some("two words")), None);
+    }
+
+    #[cfg(feature = "dtls")]
+    #[test]
+    fn a_server_is_not_reached_with_another_cipher_suite_than_its_account_has() {
+        let is_reached = |suites: &[u16]| {
+            let key = Credentials::PreSharedKey {
+                identity: vec![1],
+                key: vec![2; 16],
+            };
+            let mut account = SecurityAccount::server(1, "coaps://192.0.2.1", key);
+            account.handshake.cipher_suites = suites.into();
+            coaps_server(&account).is_some()
+        };
+        assert!(is_reached(&[]) && is_reached(&[0xC0AE, 0xC0A8]));
+        // TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256.
+        assert!(!is_reached(&[0xCCAC]));
     }
 }

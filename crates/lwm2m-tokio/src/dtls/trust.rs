@@ -315,7 +315,7 @@ impl ServerCertificate {
     /// Of a client that connects to this host.
     pub(super) fn verifier(self, host: &str) -> Result<Verifier, DtlsError> {
         let name = self.name.clone().unwrap_or_else(|| ServerName::new(host));
-        if self.name.is_some() && !name.is_dns_name() && name.to_ask_for().is_some() {
+        if self.name.is_some() && name.is_malformed() {
             return Err(DtlsError::ServerName);
         }
         let constrains = matches!(
@@ -360,9 +360,14 @@ impl Verifier {
         of(self) == of(other)
     }
 
+    /// The same for a server with another name.
+    pub fn with_server_name(self, name: &str) -> Result<Self, DtlsError> {
+        self.expected.with_server_name(name).verifier(name)
+    }
+
     /// The name to ask the server for (RFC 6066, section 3).
     pub fn name_to_ask_for(&self) -> Option<&str> {
-        self.name.to_ask_for().filter(|_| self.name.is_dns_name())
+        self.name.to_ask_for()
     }
 
     pub fn check(&self, shown: &Shown) -> Result<(), PeerRejected> {

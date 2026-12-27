@@ -136,11 +136,14 @@ impl Sessions {
             io::Error::new(io::ErrorKind::NotFound, error)
         };
         let trust = self.trust.as_ref().ok_or_else(none)?;
+        // The endpoint name is what to ask for (LwM2M 1.0.2, section 7.1.6), if it is a DNS name.
+        let name = |endpoint: &str| ServerName::new(endpoint).to_ask_for().map(str::to_owned);
         // One way and no other: see `Proof`.
         let (own, endpoint) = match &device.who {
             Who::PreSharedKey(identity) => {
                 let (key, claim) = trust.clients.find_key(identity).ok_or_else(none)?;
-                let setup = Setup::client(Proof::PreSharedKey(identity.clone(), key), None);
+                let name = claim.endpoint.as_deref().and_then(name);
+                let setup = Setup::client(Proof::PreSharedKey(identity.clone(), key), None, name);
                 return Ok((setup, Some(claim)));
             }
             Who::RawPublicKey(endpoint) => {
@@ -162,10 +165,8 @@ impl Sessions {
             clients: trust.clients.clone(),
             endpoint: endpoint.clone(),
         };
-        // The endpoint name is what to ask for (LwM2M 1.0.2, section 7.1.6), if it is a DNS name.
-        let name = Some(ServerName::new(endpoint)).filter(ServerName::is_dns_name);
-        let name = name.and_then(|name| name.to_ask_for().map(str::to_owned));
-        Ok((Setup::to_device(own, Arc::new(expected), name), None))
+        let setup = Setup::to_device(own, Arc::new(expected), name(endpoint));
+        Ok((setup, None))
     }
 
     /// Takes a datagram from the address of a device that is being connected to.

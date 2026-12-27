@@ -42,8 +42,14 @@ const CIPHER_SUITES: u16 = 16;
 /// An account has one kind of keys, and only that one is used.
 ///
 /// The server of [`Credentials::Certificate`] is checked as the account says (LwM2M Transport 1.1,
-/// section 5.2.8.7). By default it has to show exactly the certificate that is there. SNI is only used
-/// with certificates.
+/// section 5.2.8.7). By default it has to show exactly the certificate that is there.
+///
+/// The name in SNI (`/0/x/14`) is what the server is asked for, with every kind of credentials (LwM2M
+/// Core 1.1, appendix E.1). An IP address is no name to ask for (RFC 6066, section 3), so nothing is
+/// asked for then, and anything else that is not a DNS name is an error. Without SNI the host in the URI
+/// is asked for with certificates only, if it is a DNS name (LwM2M Transport 1.1, section 5.2.8.3).
+/// **Anyone on the way can read the name**, and so learns which server the device connects to: leave
+/// SNI out where a server with a pre-shared key or raw public keys does not need it.
 #[derive(Debug)]
 pub struct AccountConnector(Kind);
 
@@ -115,7 +121,7 @@ impl AccountConnector {
                 let key = PreSharedKey::new(key.clone()).map_err(wrong(SECRET_KEY))?;
                 let connector = DtlsConnector::new(&server, identity.clone(), key);
                 let connector = connector.map_err(wrong(PUBLIC_KEY_OR_IDENTITY))?;
-                Kind::Dtls(limited(connector, account).map_err(wrong(CIPHER_SUITES))?)
+                Kind::Dtls(with_options(connector, account)?)
             }
             #[cfg(feature = "dtls")]
             Credentials::RawPublicKey {
@@ -140,7 +146,7 @@ impl AccountConnector {
                 }
                 let connector = DtlsConnector::with_stored_public_key(&server, own, stored);
                 let connector = connector.map_err(|_| unsupported())?;
-                Kind::Dtls(limited(connector, account).map_err(wrong(CIPHER_SUITES))?)
+                Kind::Dtls(with_options(connector, account)?)
             }
             #[cfg(feature = "dtls")]
             Credentials::Certificate {
@@ -159,21 +165,12 @@ impl AccountConnector {
                     options.matching,
                     server_certificate.clone(),
                 );
-                let mut expected = expected
+                let expected = expected
                     .map_err(wrong(SERVER_PUBLIC_KEY))?
                     .with_checks(checks.clone());
-                if let Some(name) = &options.server_name {
-                    expected = expected.with_server_name(name);
-                }
                 let connector = DtlsConnector::with_certificate(&server, own, expected);
-                let connector = connector.map_err(|error| {
-                    let resource = match error {
-                        DtlsError::ServerName => SNI,
-                        _ => CERTIFICATE_USAGE,
-                    };
-                    wrong(resource)(error)
-                })?;
-                Kind::Dtls(limited(connector, account).map_err(wrong(CIPHER_SUITES))?)
+                let connector = connector.map_err(wrong(CERTIFICATE_USAGE))?;
+                Kind::Dtls(with_options(connector, account)?)
             }
             _ => return Err(unsupported()),
         };
@@ -202,17 +199,27 @@ impl AccountConnector {
     }
 }
 
-/// The connector with only the cipher suites that the account has, if it has any.
+/// The connector with the name and the only cipher suites that the account has, if it has any.
 #[cfg(feature = "dtls")]
-fn limited(
-    connector: DtlsConnector,
+fn with_options(
+    mut connector: DtlsConnector,
     account: &SecurityAccount,
-) -> Result<Box<DtlsConnector>, DtlsError> {
-    match &account.handshake.cipher_suites[..] {
-        [] => Ok(connector),
-        suites => connector.with_cipher_suites(suites),
+) -> Result<Box<DtlsConnector>, UnsupportedAccount> {
+    let wrong = |resource| {
+        move |_| UnsupportedAccount {
+            uri: account.uri.clone(),
+            resource: Some(resource),
+        }
+    };
+    let options = &account.handshake;
+    if let Some(name) = &options.server_name {
+        connector = connector.with_server_name(name).map_err(wrong(SNI))?;
     }
-    .map(Box::new)
+    if !options.cipher_suites.is_empty() {
+        let limited = connector.with_cipher_suites(&options.cipher_suites);
+        connector = limited.map_err(wrong(CIPHER_SUITES))?;
+    }
+    Ok(Box::new(connector))
 }
 
 /// The host and the port of a URI's authority, with this port when it has none.
@@ -287,7 +294,7 @@ pub struct UnsupportedAccount {
     /// Key. It is 5 too when that is not the private key of the public key or certificate in 3, and 4
     /// when that should be of an authority and is not.
     ///
-    /// It can also be 14 for the SNI, 15 for a Certificate Usage that needs an authority that is
+    /// It can also be 14 for an SNI that is neither a DNS name nor an IP address, 15 for a Certificate Usage that needs an authority that is
     /// trusted in any case, when there is none, or that is not for raw public keys, and 16 when none
     /// of the cipher suites is there.
     pub resource: Option<u16>,

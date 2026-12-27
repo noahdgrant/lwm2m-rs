@@ -59,13 +59,16 @@ type Objects = (Security, Server, Device);
 
 /// A world whose server is there over DTLS, and whose client goes there with this key.
 fn with_key(key: &[u8]) -> (World, Front) {
+    with(PreSharedKey::new(IDENTITY, key).unwrap())
+}
+
+fn with(key: PreSharedKey) -> (World, Front) {
     let mut world = World::new();
     world.stop_client();
     // The one that the world has already is without security.
     world.server = Rc::new(RefCell::new(test_server()));
     let server = Rc::clone(&world.server);
     let front = Front::start(&mut world, SECURE_PORT, IDENTITY, KEY, server);
-    let key = PreSharedKey::new(IDENTITY, key).unwrap();
     world.remote = Remote::secure((SERVER, SECURE_PORT), key);
     world.run_client();
     world.listen();
@@ -130,6 +133,38 @@ fn it_registers_with_its_key_and_the_server_gets_to_the_objects() {
     world.events();
     assert_eq!(world.until_event(LIFETIME.into()), Event::Updated);
     assert_eq!(front.connected.borrow().len(), 1);
+}
+
+#[test]
+fn the_server_is_asked_for_the_name_that_goes_with_the_key() {
+    let label = "a".repeat(63);
+    let longest = format!("{label}.{label}.{label}.{}", &label[2..]);
+    let mut without = 0;
+    for name in [None, Some("lwm2m.example.com"), Some(&longest)] {
+        let mut key = PreSharedKey::new(IDENTITY, KEY).unwrap();
+        if let Some(name) = name {
+            key = key.with_server_name(name).unwrap();
+        }
+        let (mut world, front) = with(key);
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let lengths = Rc::clone(&sent);
+        front.to_server.with(move |datagram| {
+            lengths.borrow_mut().push(datagram.len());
+            datagram.to_vec()
+        });
+        world.client.register();
+        assert_eq!(world.until_event(1), Event::Registered);
+        assert_eq!(*front.names.borrow(), [name.map(str::to_owned)]);
+        assert_works(&mut world, &front);
+
+        // The first is a whole message, and so is the second, which has a cookie.
+        let (first, second) = (sent.borrow()[0], sent.borrow()[1]);
+        match name {
+            Some(name) => assert_eq!(first, without + 9 + name.len()),
+            None => without = first,
+        }
+        assert!(first < second && second < 500, "{first} {second}");
+    }
 }
 
 /// What happens to one datagram of a handshake or shortly after, and which way it goes.

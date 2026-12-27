@@ -92,6 +92,8 @@ Certificates go the same way, with `DtlsConnector::with_certificate`. A server t
 openssl req -x509 -key key.pem -subj /CN=my-device -days 3650 -outform DER -out certificate.der
 ```
 
+A host with several servers may have to be told which one is meant (Server Name Indication). A client with certificates tells it the host that it connects to, if that is a DNS name. With a pre-shared key or raw public keys it does so only with `DtlsConnector::with_server_name`, or when the account of the server has a name (`/0/x/14`): **anyone on the way can read it**.
+
 A device in Queue Mode, with `queue_mode` in its registration, sleeps between its messages, and the server keeps the requests to it meanwhile. `client.may_sleep()` waits until the device may sleep, and says until when.
 
 When the device gets another IP address the client registers again, over DTLS after a new handshake. It asks the system for its address every 30 seconds, which sends nothing, and before it sends. `check_address` of the connectors changes that, such as for a device in Queue Mode, which only needs the second.

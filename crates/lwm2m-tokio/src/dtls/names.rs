@@ -2,6 +2,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use lwm2m_core::dtls::name_to_ask_for;
 use x509_cert::{
     Certificate,
     der::{Error, oid::ObjectIdentifier},
@@ -34,17 +35,18 @@ impl ServerName {
         }
     }
 
-    /// The name to ask the server for, which cannot be an address (RFC 6066, section 3).
+    /// The name to ask the server for. It is not there for an address (RFC 6066, section 3), nor for
+    /// what is no DNS name.
     pub fn to_ask_for(&self) -> Option<&str> {
         match self {
-            Self::Dns(name) => Some(name),
+            Self::Dns(name) => (name_to_ask_for(name).ok().flatten()).filter(|known| known == name),
             Self::Ip(_) => None,
         }
     }
 
-    /// Whether it is a DNS name that one can ask for.
-    pub fn is_dns_name(&self) -> bool {
-        self.to_ask_for().is_some_and(is_dns_name)
+    /// Whether it is neither a DNS name nor an address.
+    pub fn is_malformed(&self) -> bool {
+        matches!(self, Self::Dns(_)) && self.to_ask_for().is_none()
     }
 
     /// Whether the certificate is of this server, by a name that counts (RFC 7252, section
@@ -68,16 +70,6 @@ impl ServerName {
             _ => false,
         }
     }
-}
-
-/// Whether its labels have letters, digits and hyphens, and also underscores, which some networks
-/// have.
-fn is_dns_name(name: &str) -> bool {
-    let is_label = |label: &str| {
-        let known = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
-        (1..=63).contains(&label.len()) && label.bytes().all(known)
-    };
-    name.len() <= 253 && name.split('.').all(is_label)
 }
 
 /// The host of a CoAP URI, which is what the URI of a server is.
@@ -182,10 +174,7 @@ impl Forms {
         match name {
             // Anything can be written as a DNS name, such as an address, which was then compared as
             // text.
-            Name::Dns(name) => {
-                let is_name = || matches!(ServerName::new(name), ServerName::Dns(_));
-                self.dns && (self.others || (is_dns_name(name) && is_name()))
-            }
+            Name::Dns(name) => self.dns && (self.others || name_to_ask_for(name) == Ok(Some(name))),
             Name::Ip(IpAddr::V4(_)) => self.v4,
             Name::Ip(IpAddr::V6(_)) => self.v6,
             Name::Uri(_) | Name::Common(_) => self.others,

@@ -1,7 +1,8 @@
-//! The little of a DTLS 1.2 datagram that has to be read before a session gets it. The sessions
-//! themselves are not here.
+//! The little of a DTLS 1.2 datagram that has to be read before a session gets it, and the name that a
+//! client asks its server for. The sessions themselves are not here.
 
 use alloc::vec::Vec;
+use core::{fmt, net::IpAddr};
 
 /// The content type of handshake messages (RFC 5246, section 6.2.1).
 pub const HANDSHAKE: u8 = 22;
@@ -39,6 +40,42 @@ impl Record<'_> {
             && self.fragment.first() == Some(&CLIENT_HELLO)
     }
 }
+
+/// The name to ask a server for at the start of a handshake (Server Name Indication, RFC 6066, section
+/// 3), of what its account or its URI says.
+///
+/// That is a DNS name, without a dot at its end. `None` is for an IP address, also one in brackets:
+/// the server is not asked for by that, as the extension does not allow it. Anything else is an error.
+pub fn name_to_ask_for(server: &str) -> Result<Option<&str>, NoServerName> {
+    let address = server
+        .strip_prefix('[')
+        .and_then(|server| server.strip_suffix(']'));
+    // The scope of a link-local address is of this device only.
+    let address = address.unwrap_or(server).split('%').next();
+    if address.is_some_and(|address| address.parse::<IpAddr>().is_ok()) {
+        return Ok(None);
+    }
+    let name = server.strip_suffix('.').unwrap_or(server);
+    // Letters, digits and hyphens, and also underscores, which some networks have.
+    let is_known = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+    let is_label = |label: &str| (1..=63).contains(&label.len()) && label.bytes().all(is_known);
+    match name.len() <= 253 && name.split('.').all(is_label) {
+        true => Ok(Some(name)),
+        false => Err(NoServerName),
+    }
+}
+
+/// What should say which server it is has neither a DNS name nor an IP address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoServerName;
+
+impl fmt::Display for NoServerName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("neither a DNS name nor an IP address")
+    }
+}
+
+impl core::error::Error for NoServerName {}
 
 /// The alerts of a datagram that anyone could have sent (RFC 5246, section 7.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,4 +135,52 @@ fn take<'a>(bytes: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
 
 fn take_array<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
     take(bytes, N)?.try_into().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, string::String};
+
+    use super::*;
+
+    #[test]
+    fn a_server_is_asked_for_by_a_dns_name_only() {
+        let label = String::from_iter(['a'; 63]);
+        let longest = format!("{label}.{label}.{label}.{}", &label[2..]);
+        for (server, name) in [
+            ("example.com", "example.com"),
+            ("example.com.", "example.com"),
+            ("localhost", "localhost"),
+            ("my_server", "my_server"),
+            ("xn--bcher-kva.example", "xn--bcher-kva.example"),
+            (&longest, &longest),
+        ] {
+            assert_eq!(name_to_ask_for(server), Ok(Some(name)));
+        }
+        for address in [
+            "192.0.2.1",
+            "2001:db8::1",
+            "[2001:db8::1]",
+            "fe80::1%eth0",
+            "[fe80::1%25eth0]",
+        ] {
+            assert_eq!(name_to_ask_for(address), Ok(None), "{address}");
+        }
+        for malformed in [
+            "",
+            ".",
+            "a..b",
+            "example.com..",
+            "*.example.com",
+            "exa mple.com",
+            "b\u{fc}cher.example",
+            "example.com:5684",
+            "[example.com]",
+            "a\0",
+            &format!("{label}a"),
+            &format!("{longest}a"),
+        ] {
+            assert_eq!(name_to_ask_for(malformed), Err(NoServerName), "{malformed}");
+        }
+    }
 }

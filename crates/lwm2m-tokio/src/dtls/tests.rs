@@ -1,6 +1,7 @@
 //! The sessions of a server and its clients, over a network and with a clock that are the test's.
 
 use std::{
+    collections::BTreeMap,
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -27,6 +28,7 @@ mod cbc;
 mod certificates;
 mod names;
 mod raw_public_keys;
+mod server_name;
 
 const KEY: [u8; 16] = [7; 16];
 
@@ -72,7 +74,7 @@ fn server_of_both(limits: DtlsConfig, now: Instant) -> Sessions {
 
 /// A client with a raw public key that expects that of the server.
 fn client(proof: Proof) -> Setup {
-    Setup::client(proof, None)
+    Setup::client(proof, None, None)
 }
 
 fn raw(keys: &Keys) -> Setup {
@@ -763,27 +765,35 @@ fn a_client_that_restarts_connects_again_from_the_same_address() {
     }
 }
 
-#[test]
-fn a_client_asks_for_no_srtp() {
-    let hello = Device::new("192.0.2.1:7", "device", Instant::now()).take_sent();
-    // The headers, the version, the random, an empty session ID and an empty cookie.
-    let mut rest = &hello[0][13 + 12 + 2 + 32 + 2..];
+/// The extensions of a ClientHello without a session ID, by their numbers.
+fn extensions(hello: &[u8]) -> BTreeMap<usize, Vec<u8>> {
+    // The headers, the version, the random and an empty session ID.
+    let mut rest = &hello[13 + 12 + 2 + 32 + 1..];
     let mut take = |length: usize| rest.split_off(..length).unwrap();
     let number = |bytes: &[u8]| usize::from(u16::from_be_bytes(bytes.try_into().unwrap()));
+    let cookie = take(1)[0];
+    take(cookie.into());
     let suites = number(take(2));
     take(suites);
     let compression = take(1)[0];
     take(compression.into());
     let mut left = number(take(2));
-    let mut extensions = Vec::new();
+    let mut extensions = BTreeMap::new();
     while left > 0 {
-        extensions.push(number(take(2)));
+        let extension = number(take(2));
         let length = number(take(2));
-        take(length);
+        extensions.insert(extension, take(length).to_vec());
         left -= 4 + length;
     }
+    extensions
+}
+
+#[test]
+fn a_client_asks_for_no_srtp() {
+    let hello = Device::new("192.0.2.1:7", "device", Instant::now()).take_sent();
+    let extensions = extensions(&hello[0]);
     // The Extended Master Secret is there (RFC 7627), and use_srtp is not (RFC 5764).
-    assert!(extensions.contains(&23) && !extensions.contains(&14));
+    assert!(extensions.contains_key(&23) && !extensions.contains_key(&14));
 }
 
 #[test]

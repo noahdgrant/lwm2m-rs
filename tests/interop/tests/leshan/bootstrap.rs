@@ -681,6 +681,20 @@ async fn our_client_gets_an_authority_and_the_name_of_its_server_from_leshan() {
     our_client_is_given_with(pre_shared_key(BOOTSTRAP_KEY), &args, &options, given).await;
 }
 
+#[tokio::test]
+async fn leshan_takes_our_client_when_it_asks_for_the_name_that_leshan_gave_it() {
+    let mut options = HandshakeOptions::default();
+    options.server_name = Some(authority::SERVER_NAME.into());
+    let given: [fn(Shown) -> Credentials; 3] = [
+        |_| pre_shared_key(KEY),
+        |server| raw_public_key(&OTHER, server.public_key),
+        |server| certificate(&OTHER, server.certificate),
+    ];
+    for given in given {
+        our_client_is_given_with(pre_shared_key(BOOTSTRAP_KEY), &[], &options, given).await;
+    }
+}
+
 /// Leshan's client has `before` for our bootstrap server, with the options for it, and gets `given`
 /// for our server.
 async fn leshans_client_is_given(args: &[&str], before: Credentials, given: Credentials) {

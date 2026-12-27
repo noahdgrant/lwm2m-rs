@@ -24,10 +24,14 @@ const MAX_QUEUED_BYTES: usize = 4 * 1024;
 
 /// What a session with the server that has this key is made with.
 pub(crate) fn configure(key: PreSharedKey) -> Arc<Config> {
-    let PreSharedKey { identity, key } = key;
+    let PreSharedKey {
+        identity,
+        key,
+        server_name,
+    } = key;
     // Where there are no atomics, this Arc cannot take a `dyn` in another way.
     let key = Arc::from(Box::new(Key(key)) as Box<dyn PskResolver>);
-    let config = Config::builder()
+    let mut config = Config::builder()
         .with_crypto_provider(crypto::provider())
         .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
         .handshake_timeout(HANDSHAKE_TIMEOUT)
@@ -37,9 +41,12 @@ pub(crate) fn configure(key: PreSharedKey) -> Arc<Config> {
         .max_queue_tx(MAX_QUEUED)
         // It is on by default, and of no use here.
         .srtp_profiles(&[])
-        .with_psk_client(identity, key)
-        .build();
-    Arc::new(config.expect("the configuration does not depend on the parameters"))
+        .with_psk_client(identity, key);
+    if let Some(name) = server_name {
+        config = config.with_psk_server_name(name);
+    }
+    // The name was checked by the same rules.
+    Arc::new((config.build()).expect("the rest does not depend on the parameters"))
 }
 
 struct Key(Vec<u8>);

@@ -1,6 +1,7 @@
 use std::{collections::VecDeque, fmt, io, time::Duration};
 
 use dimpl::{Error, crypto::Dtls12CipherSuite};
+use lwm2m_core::dtls::name_to_ask_for;
 use tokio::time::{Instant, sleep_until};
 
 use super::{
@@ -38,6 +39,8 @@ pub struct DtlsConnector {
     proof: Proof,
     /// What it offers in place of all that go with the proof.
     suites: Option<Vec<Dtls12CipherSuite>>,
+    /// What it asks for, but with a certificate, whose [`Verifier`](super::trust::Verifier) has it.
+    server_name: Option<String>,
 }
 
 impl fmt::Debug for DtlsConnector {
@@ -95,6 +98,7 @@ impl DtlsConnector {
             udp,
             proof,
             suites: None,
+            server_name: None,
         }
     }
 
@@ -119,6 +123,27 @@ impl DtlsConnector {
         Ok(Self::with(udp, Proof::Certificate(own, verifier)))
     }
 
+    /// Asks the server for this name at the start of the handshake (Server Name Indication, RFC 6066,
+    /// section 3), so that a host with several servers knows which one is meant. With certificates it is
+    /// also the name that the server's has to have, as with [`ServerCertificate::with_server_name`].
+    ///
+    /// It is a DNS name, and anything else is [`DtlsError::ServerName`]. Only an IP address is taken too:
+    /// the server is then not asked for any name, as the extension does not allow an address.
+    ///
+    /// **Anyone on the way can read the name**, and so learns which server the client connects to. With a
+    /// pre-shared key or raw public keys no name is sent without this, not even the host in `server`: the
+    /// specification asks for the name with certificates only (LwM2M Transport 1.1, section 5.2.8.3).
+    pub fn with_server_name(mut self, name: &str) -> Result<Self, DtlsError> {
+        if let Proof::Certificate(own, server) = self.proof {
+            let server = server.with_server_name(name)?;
+            self.proof = Proof::Certificate(own, server);
+        } else {
+            let name = name_to_ask_for(name).map_err(|_| DtlsError::ServerName)?;
+            self.server_name = name.map(str::to_owned);
+        }
+        Ok(self)
+    }
+
     /// Offers only these cipher suites, by their numbers in the registry of IANA, such as 0xC0AE for
     /// TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8. Those that are not here, or do not go with the credentials,
     /// are skipped, and when none is left that is [`DtlsError::CipherSuites`]. Their order is not
@@ -130,6 +155,12 @@ impl DtlsConnector {
         }
         let suites = Some(suites);
         Ok(Self { suites, ..self })
+    }
+
+    /// What its sessions are made with.
+    pub(super) fn setup(&self) -> Setup {
+        let (suites, name) = (self.suites.as_deref(), self.server_name.clone());
+        Setup::client(self.proof.clone(), suites, name)
     }
 
     /// The same with the roles of DTLS the other way round: what this side takes when that server
@@ -152,6 +183,7 @@ impl DtlsConnector {
         self.udp.has_server_of(&other.udp)
             && self.proof.is_same(&other.proof)
             && self.suites == other.suites
+            && self.server_name == other.server_name
     }
 
     /// How often a connection checks whether the device has another address: see
@@ -169,8 +201,7 @@ impl Connector for DtlsConnector {
     async fn connect(&self) -> io::Result<DtlsConnection> {
         let udp = self.udp.connect().await?;
         let now = Instant::now().into_std();
-        let setup = Setup::client(self.proof.clone(), self.suites.as_deref());
-        let (session, output) = Session::client(&setup, now).map_err(io_error)?;
+        let (session, output) = Session::client(&self.setup(), now).map_err(io_error)?;
         let mut connection = DtlsConnection {
             udp,
             session,

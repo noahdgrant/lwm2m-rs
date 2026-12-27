@@ -59,7 +59,7 @@ pub struct Setup {
     /// What to show, and who decides on what the peer shows. Without it there are only pre-shared
     /// keys.
     own: Option<(Own, Arc<dyn PeerVerifier>)>,
-    /// What a client asks its server for.
+    /// What a client asks its server for. With only pre-shared keys the configuration has it.
     server_name: Option<String>,
 }
 
@@ -150,14 +150,23 @@ impl Setup {
         }
     }
 
-    /// Of a client. It offers these cipher suites, or all that go with its proof.
-    pub fn client(proof: Proof, suites: Option<&[Dtls12CipherSuite]>) -> Self {
+    /// Of a client. It offers these cipher suites, or all that go with its proof. It asks for this name,
+    /// which is one of [`name_to_ask_for`](lwm2m_core::dtls::name_to_ask_for). With a certificate it is
+    /// that of the [`Verifier`].
+    pub fn client(
+        proof: Proof,
+        suites: Option<&[Dtls12CipherSuite]>,
+        server_name: Option<String>,
+    ) -> Self {
         let mut config = configure();
         if let Some(suites) = suites {
             config = config.dtls12_cipher_suites(suites);
         }
         match proof {
             Proof::PreSharedKey(identity, key) => {
+                if let Some(name) = server_name {
+                    config = config.with_psk_server_name(name);
+                }
                 Self::new(config.with_psk_client(identity, Arc::new(Only(key))), None)
             }
             Proof::RawPublicKey(own, server) => {
@@ -165,7 +174,10 @@ impl Setup {
                     raw_public_key: Some(own),
                     certificate: None,
                 };
-                Self::new(config, Some((own, Arc::new(Pinned(server)))))
+                Self {
+                    server_name,
+                    ..Self::new(config, Some((own, Arc::new(Pinned(server)))))
+                }
             }
             Proof::Certificate(own, server) => {
                 let own = Own {

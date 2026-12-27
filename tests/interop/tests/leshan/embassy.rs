@@ -220,7 +220,9 @@ fn client(stack: Stack<'static>) -> Registered {
     let runs = Rc::clone(&client);
     spawn_local(async move {
         let mut buffers = Buffers::<1280>::new();
-        let server = Remote::secure((GATEWAY, PORT), PreSharedKey::new(NAME, KEY).unwrap());
+        let key = PreSharedKey::new(NAME, KEY).unwrap();
+        let key = key.with_server_name("lwm2m.example.com").unwrap();
+        let server = Remote::secure((GATEWAY, PORT), key);
         runs.run(stack, server, &mut buffers).await
     });
     client
@@ -336,6 +338,7 @@ async fn our_endpoint_for_microcontrollers_gets_its_key_from_leshan() {
                 "publicKeyOrId": NAME.as_bytes(),
                 "serverPublicKey": [],
                 "secretKey": KEY,
+                "sni": "lwm2m.example.com",
             },
         },
     });
