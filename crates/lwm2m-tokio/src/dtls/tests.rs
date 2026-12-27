@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dimpl::crypto::Dtls12CipherSuite;
+use dimpl::{NamedGroup, crypto::Dtls12CipherSuite};
 use lwm2m_core::dtls::PlainAlerts;
 
 use super::{
@@ -794,6 +794,80 @@ fn a_client_asks_for_no_srtp() {
     let extensions = extensions(&hello[0]);
     // The Extended Master Secret is there (RFC 7627), and use_srtp is not (RFC 5764).
     assert!(extensions.contains_key(&23) && !extensions.contains_key(&14));
+}
+
+/// The same ClientHello without its Supported Groups (RFC 8422, section 5.1.1).
+fn without_groups(hello: &[u8]) -> Vec<u8> {
+    let number = |at: usize| usize::from(u16::from_be_bytes([hello[at], hello[at + 1]]));
+    // The headers, the version, the random and an empty session ID, and then the cookie.
+    let mut at = 13 + 12 + 2 + 32 + 1;
+    at += 1 + usize::from(hello[at]);
+    at += 2 + number(at);
+    at += 1 + usize::from(hello[at]);
+    let extensions = at;
+    at += 2;
+    while number(at) != 10 {
+        at += 4 + number(at + 2);
+    }
+    let length = 4 + number(at + 2);
+    let mut without = hello.to_vec();
+    without.drain(at..at + length);
+    for place in [11, 15, 23, extensions] {
+        let shorter = u16::try_from(number(place) - length).unwrap();
+        without[place..place + 2].copy_from_slice(&shorter.to_be_bytes());
+    }
+    without
+}
+
+#[test]
+fn a_client_that_does_not_say_its_curves_gets_the_one_that_all_have() {
+    let (p256, p384) = (NamedGroup::Secp256r1, NamedGroup::Secp384r1);
+    let x25519 = NamedGroup::X25519;
+
+    let now = Instant::now();
+    let suite = Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256;
+    // The curve in the ServerKeyExchange (RFC 8422, section 5.4).
+    let curve = |groups: Option<&[NamedGroup]>| {
+        let mut server = server(DtlsConfig::default(), now);
+        let config = configure()
+            .with_psk_client(b"device".to_vec(), Arc::new(Only(key(&KEY))))
+            .dtls12_cipher_suites(&[suite])
+            .kx_groups(groups.unwrap_or(&[x25519, p256, p384]));
+        let mut device = Device::start("192.0.2.1:7", &Setup::new(config, None), now);
+        let mut answer = Vec::new();
+        for _ in 0..2 {
+            for hello in device.take_sent() {
+                let hello = match groups {
+                    Some(_) => hello,
+                    None => without_groups(&hello),
+                };
+                server.receive(device.address, &hello, now);
+            }
+            answer = take_sent(&mut server);
+            for (_, datagram) in &answer {
+                device.receive(datagram, now);
+            }
+        }
+        if groups.is_some() {
+            exchange(&mut server, &mut device, now);
+            assert!(device.connected);
+        }
+        let messages = answer.iter().flat_map(|(_, datagram)| records(datagram));
+        let mut messages = messages.map(|record| record.fragment.to_vec());
+        let exchange = messages.find(|message| message[0] == 12).unwrap();
+        // After its header, and a hint for the identity.
+        let hint = usize::from(u16::from_be_bytes([exchange[12], exchange[13]]));
+        let params = &exchange[14 + hint..];
+        assert_eq!(params[0], 3);
+        u16::from_be_bytes([params[1], params[2]])
+    };
+    assert_eq!(curve(None), p256.as_u16());
+    // One that says them gets one of its own.
+    for group in [x25519, p256, p384] {
+        assert_eq!(curve(Some(&[group])), group.as_u16());
+    }
+    assert_eq!(curve(Some(&[p384, x25519])), x25519.as_u16());
+    assert_eq!(curve(Some(&[x25519, p256])), p256.as_u16());
 }
 
 #[test]

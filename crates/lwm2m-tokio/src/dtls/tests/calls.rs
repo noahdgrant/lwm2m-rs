@@ -2,6 +2,8 @@
 
 use std::io;
 
+use lwm2m_core::bootstrap::{CertificateUsage, Matching};
+
 use super::{
     certificates::{own, servers, with_certificates},
     *,
@@ -423,6 +425,42 @@ fn a_device_goes_by_the_name_that_an_authority_has_signed() {
     before.send(peer, b"down", now).unwrap();
     exchange(before, &mut device, now);
     assert_eq!(device.sessions.poll_received(), None);
+}
+
+#[test]
+fn a_server_that_connects_and_is_known_by_its_key_alone_needs_the_name() {
+    let now = Instant::now();
+    let with_key = |sni: Option<&'static str>| {
+        move || {
+            let usage = CertificateUsage::DomainIssuedCertificate;
+            let key = ServerCertificate::new(usage, Matching::Exact, SERVER.public()).unwrap();
+            expects_certificate(match sni {
+                Some(name) => key.with_server_name(name),
+                None => key,
+            })
+        }
+    };
+    // The host of the account is "localhost".
+    for (name, sni, connects) in [
+        ("localhost", None, true),
+        ("lwm2m.example.com", None, false),
+        ("lwm2m.example.com", Some("lwm2m.example.com"), true),
+        ("localhost", Some("lwm2m.example.com"), false),
+    ] {
+        let mut server = server_with_authority(name, &SERVER, now);
+        let mut device = Listening::new(with_key(sni), now);
+        call(&mut server, &of_certificate("device"), now);
+        match outcome(&mut server, &mut device, now).1 {
+            Ok(peer) => {
+                assert!(connects, "{name} {sni:?}");
+                assert!(talk(&mut server, &mut device, &peer, now));
+            }
+            Err(error) => {
+                assert!(!connects, "{name} {sni:?} {error}");
+                assert_eq!(device.sessions.poll_received(), None);
+            }
+        }
+    }
 }
 
 #[test]

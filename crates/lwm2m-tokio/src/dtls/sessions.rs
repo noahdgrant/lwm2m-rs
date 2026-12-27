@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dimpl::PeerVerifier;
+use dimpl::{NamedGroup, PeerVerifier};
 
 #[cfg(feature = "cbc")]
 use super::session::with_cbc;
@@ -43,6 +43,15 @@ const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 /// How many HelloVerifyRequests a client may have been sent before the ClientHello that has a
 /// cookie. It gets another when the cookie was too old, or lost with a server that restarted.
 const MAX_VERIFY_REQUESTS: u16 = 4;
+
+/// The curves for the key exchange. The server takes the first that the client has, and just the first
+/// when the client does not say which it has (RFC 8422, section 4). So that is the one which every
+/// client has to have (LwM2M Transport 1.1, section 5.2.3).
+const GROUPS: [NamedGroup; 3] = [
+    NamedGroup::Secp256r1,
+    NamedGroup::X25519,
+    NamedGroup::Secp384r1,
+];
 
 /// A session is found by the address its datagrams come from. With Connection IDs (RFC 9146) it
 /// will be found by those as well, and move: only this type would change.
@@ -102,7 +111,7 @@ impl Trust {
         // The library needs one of the two. Without any, no key is found.
         let has_pre_shared_keys = pre_shared_keys.is_some() || !has_own;
         let clients = Arc::new(Clients::new(pre_shared_keys, endpoints, owners));
-        let mut config = configure();
+        let mut config = configure().kx_groups(&GROUPS);
         if has_pre_shared_keys {
             config = config.with_psk_server(None, clients.clone());
         }
