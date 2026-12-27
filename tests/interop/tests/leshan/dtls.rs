@@ -4,7 +4,13 @@ use lwm2m_client::{
     Event as Said, Failure,
     objects::{Device, Server as ServerObject},
 };
-use lwm2m_core::{data::Node, path::Path, registration::Register, status::StatusCode};
+use lwm2m_core::{
+    bootstrap::{CertificateUsage, Matching},
+    data::Node,
+    path::Path,
+    registration::Register,
+    status::StatusCode,
+};
 use lwm2m_interop::{ClientCredentials, LeshanClient, LeshanServer, Network, file, soon};
 use lwm2m_server::{Config, Event};
 use lwm2m_tokio::{
@@ -258,7 +264,14 @@ async fn our_client_and_leshan_trust_the_same_authority() {
 
     // Its address is in its certificate too.
     let named = expected.clone().with_server_name(authority::SERVER_NAME);
-    for expected in [expected, named] {
+    // Of a certificate that is known by its key alone the name counts too.
+    let usage = CertificateUsage::DomainIssuedCertificate;
+    let key = ServerCertificate::new(usage, Matching::Exact, SERVER.public()).unwrap();
+    let wrong = key.clone().with_server_name("other.example.com");
+    let error = soon("the refusal", connector(&own, wrong).connect()).await;
+    assert_eq!(error.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    let named_key = key.clone().with_server_name(authority::SERVER_NAME);
+    for expected in [expected, named, key, named_key] {
         let (client, mut events) = client_with(connector(&own, expected));
         client.register().await.unwrap();
         registered(&mut events).await;

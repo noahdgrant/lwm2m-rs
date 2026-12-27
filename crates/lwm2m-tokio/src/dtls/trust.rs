@@ -204,13 +204,15 @@ impl Stored {
     }
 
     fn is_of(&self, certificate: &Certificate) -> bool {
+        self.is_certificate(certificate) || self.is_key(certificate.public_key().as_der())
+    }
+
+    /// Whether it is of the whole certificate, and not of its key alone.
+    fn is_certificate(&self, certificate: &Certificate) -> bool {
         match self {
             Self::Certificate(known) => known == certificate,
-            Self::PublicKey(_) => self.is_key(certificate.public_key().as_der()),
-            Self::Hash(matching, known) => {
-                hash(*matching, certificate.as_der()) == *known
-                    || self.is_key(certificate.public_key().as_der())
-            }
+            Self::PublicKey(_) => false,
+            Self::Hash(matching, known) => hash(*matching, certificate.as_der()) == *known,
         }
     }
 
@@ -283,6 +285,8 @@ impl ServerCertificate {
     /// [`TrustAnchorAssertion`](CertificateUsage::TrustAnchorAssertion) it is then not known until when
     /// the authority is valid, nor for [which names](CertificateChecks::with_authority) it may sign,
     /// as it could show another certificate with the same key. Store the certificate where that matters.
+    /// When it is the server's own key, its certificate also has to have [the name](Self::with_server_name)
+    /// of the server, which one that is known in full, or by its hash, need not have (section 5.2.8.3).
     pub fn new(
         usage: CertificateUsage,
         matching: Matching,
@@ -372,12 +376,19 @@ impl Verifier {
             checks,
             ..
         } = &self.expected;
-        // Only what is not known in full has to have the name (LwM2M Transport 1.1, section
-        // 5.2.8.3).
         let is_known = || known(stored.is_of(&shown.own));
         let has_name = |forms| {
             let own = shown.own.read().map_err(|_| PeerRejected::BadCertificate)?;
             known(self.name.is_in(&own, forms))
+        };
+        // Only the certificate itself does without the name. Its key alone does not, as it can be in
+        // another certificate (LwM2M Transport 1.1, section 5.2.8.3).
+        let is_certificate_or_has_name = |forms| {
+            if stored.is_certificate(&shown.own) {
+                Ok(())
+            } else {
+                has_name(forms)
+            }
         };
         match usage {
             CertificateUsage::CaConstraint => {
@@ -388,8 +399,9 @@ impl Verifier {
             }
             CertificateUsage::ServiceCertificateConstraint => {
                 is_known()?;
-                // No name of it is used.
-                checks.follow(shown, Peer::Server, |_, _| Ok(()))
+                checks.follow(shown, Peer::Server, |_, forms| {
+                    is_certificate_or_has_name(forms)
+                })
             }
             CertificateUsage::TrustAnchorAssertion => {
                 let anchors: Vec<_> = match stored {
@@ -415,7 +427,8 @@ impl Verifier {
             }
             CertificateUsage::DomainIssuedCertificate => {
                 is_known()?;
-                checks.is_valid(&shown.own)
+                checks.is_valid(&shown.own)?;
+                is_certificate_or_has_name(Forms::ALL)
             }
             _ => Err(PeerRejected::CertificateUnknown),
         }

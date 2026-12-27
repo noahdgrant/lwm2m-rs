@@ -51,6 +51,9 @@ pub enum CertificateUsage {
     TrustAnchorAssertion,
     /// It is the server's own, and it does not matter who signed it ("domain-issued certificate",
     /// 3). LwM2M 1.0 has only this.
+    ///
+    /// With this and with the second, a certificate of which only the key is known also has to have the
+    /// name of the server (section 5.2.8.3).
     #[default]
     DomainIssuedCertificate,
 }

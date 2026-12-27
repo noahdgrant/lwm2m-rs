@@ -262,6 +262,7 @@ LwM2M asks a server for the cipher suites TLS_PSK_WITH_AES_128_CBC_SHA256 and TL
 - DTLS with raw public keys or certificates on a microcontroller.
 - DTLS Connection ID. A client whose address changes needs a new handshake. It does that by itself when the address is its own. One that a NAT gives it, it cannot see, and it finds out when its next Update gets no answer.
 - To resume a DTLS session. Our clients do a whole handshake each time.
+- DTLS with a peer that does not have the Extended Master Secret (RFC 7627). It cannot connect.
 - DTLS alerts for a client whose pre-shared key is wrong. Our server answers nothing, so that nobody can find out which identities there are, and nor does Leshan's. A client takes that as a server that is away, and bootstraps only once all attempts have failed.
 - CoAP over TCP, SMS and non-IP transports, and OSCORE.
 

@@ -711,6 +711,96 @@ fn only_a_certificate_that_is_not_known_in_full_needs_the_name() {
 }
 
 #[test]
+fn a_certificate_that_is_known_by_its_key_alone_needs_the_name() {
+    use CertificateUsage::*;
+
+    let refused = Err(PeerRejected::CertificateUnknown);
+    let other = Template::new("example.org", &SERVER);
+    let shown = chain(&other, &middle());
+    let (whole, key) = (&shown[0], SERVER.public());
+    for usage in [ServiceCertificateConstraint, DomainIssuedCertificate] {
+        for (matching, whole, key) in [
+            (Matching::Exact, whole.clone(), key.clone()),
+            (
+                Matching::Sha256,
+                Sha256::digest(whole).to_vec(),
+                Sha256::digest(&key).to_vec(),
+            ),
+            (
+                Matching::Sha384,
+                Sha384::digest(whole).to_vec(),
+                Sha384::digest(&key).to_vec(),
+            ),
+            (
+                Matching::Sha512,
+                Sha512::digest(whole).to_vec(),
+                Sha512::digest(&key).to_vec(),
+            ),
+        ] {
+            let what = format!("{usage:?} {matching:?}");
+            let expect = |stored: &[u8]| {
+                let expected = ServerCertificate::new(usage, matching, stored).unwrap();
+                expected.with_checks(checks())
+            };
+            assert_eq!(client_says(expect(&whole), &shown), Ok(()), "{what}");
+            assert_eq!(client_says(expect(&key), &shown), refused, "{what}");
+            let named = |name| expect(&key).with_server_name(name);
+            assert_eq!(client_says(named("example.org"), &shown), Ok(()), "{what}");
+            // The right name does not make up for another key.
+            let strange = chain(&Template::new("example.org", &DEVICE), &middle());
+            assert_eq!(
+                client_says(named("example.org"), &strange),
+                refused,
+                "{what}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_server_at_an_ip_address_that_is_known_by_its_key_has_that_or_its_sni_name() {
+    let says = |host: &str, sni: Option<&str>, names: Names<'_>| {
+        let usage = CertificateUsage::DomainIssuedCertificate;
+        let mut expected = ServerCertificate::new(usage, Matching::Exact, SERVER.public()).unwrap();
+        if let Some(name) = sni {
+            expected = expected.with_server_name(name);
+        }
+        let shown = named("", names, &SERVER).self_signed(&SERVER);
+        let verifier = expected.verifier(host).unwrap();
+        verifier.verify_certificate(&[&shown])
+    };
+    let refused = Err(PeerRejected::CertificateUnknown);
+    let address = (IP_ADDRESS, &[192, 0, 2, 1][..]);
+    let name = (DNS_NAME, &b"example.com"[..]);
+    assert_eq!(says("192.0.2.1", None, &[address]), Ok(()));
+    assert_eq!(says("192.0.2.2", None, &[address]), refused);
+    assert_eq!(says("192.0.2.1", None, &[name]), refused);
+    assert_eq!(says("192.0.2.1", Some("example.com"), &[name]), Ok(()));
+    // The name is then what counts, and not the address (section 5.2.8.4).
+    assert_eq!(says("192.0.2.1", Some("example.com"), &[address]), refused);
+}
+
+#[test]
+fn a_confined_authority_names_a_server_with_a_known_key_only_in_a_form_that_was_compared() {
+    let says = |names: Names<'_>| {
+        let leaf = named("", names, &SERVER);
+        confined(&leaf, (&[FACTORY], &[]), |root, chain| {
+            let usage = CertificateUsage::ServiceCertificateConstraint;
+            let expected = ServerCertificate::new(usage, Matching::Exact, SERVER.public());
+            let checks = CertificateChecks::new().with_authority(root).unwrap();
+            let verifier = expected.unwrap().with_checks(checks);
+            let verifier = verifier.verifier("a.factory.example").unwrap();
+            verifier.verify_certificate(&parts(chain))
+        })
+    };
+    assert_eq!(says(&[(DNS_NAME, b"a.factory.example")]), Ok(()));
+    assert_eq!(
+        says(&[(URI, b"coaps://a.factory.example")]),
+        Err(PeerRejected::CertificateUnknown)
+    );
+}
+
+#[test]
 fn a_hash_has_the_length_of_one() {
     use Matching::*;
     for (matching, length) in [(Sha256, 32), (Sha384, 48), (Sha512, 64)] {
