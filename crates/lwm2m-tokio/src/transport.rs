@@ -7,18 +7,21 @@ use std::{
     io,
 };
 
-use lwm2m_server::{Access, bootstrap};
+use lwm2m_core::{bootstrap::BootstrapRequest, registration::Register};
+use lwm2m_server::{Access, Refusal, Registration, bootstrap};
 
 /// The kind of the error with which a connection ends because the device has another address.
 pub(crate) const NEW_ADDRESS: io::ErrorKind = io::ErrorKind::AddrNotAvailable;
 
-/// The server has ended a DTLS session, or refused a handshake, with the alert of this number
-/// (RFC 5246, section 7.2), such as 115 for an identity that it does not know.
+/// The server has sent the DTLS alert of this number (RFC 5246, section 7.2), such as 115 for an
+/// identity that it does not know.
 ///
-/// It is inside the [`io::Error`] of the connection, where [`of`](Self::of) finds it. A transport of
-/// your own can put it there too, with `io::Error::new`. An [`Endpoint`](crate::Endpoint) then acts
-/// on it ([`lwm2m_client::endpoint::Endpoint::alert_received`]), and a [`Client`](crate::Client)
-/// only notes it in its Server object.
+/// When it is why a session has ended, or a handshake has failed, it is inside the [`io::Error`] of
+/// the connection, where [`of`](Self::of) finds it. A transport of your own can put it there too,
+/// with `io::Error::new`. An [`Endpoint`](crate::Endpoint) then acts on it
+/// ([`lwm2m_client::endpoint::Endpoint::alert_received`]), and a [`Client`](crate::Client) only
+/// notes it in its Server object. One that ends nothing, such as a warning, comes from
+/// [`Connection::receive_or_alert`].
 ///
 /// It can also be a device that a server connects to (`DtlsHandle`).
 ///
@@ -29,7 +32,43 @@ pub struct Alert(pub u8);
 impl Alert {
     /// The alert that is the reason for this error, if one is.
     pub fn of(error: &io::Error) -> Option<Self> {
-        error.get_ref()?.downcast_ref().copied()
+        let inner = error.get_ref()?;
+        match inner.downcast_ref::<Beside>() {
+            Some(beside) => Self::of(&beside.error),
+            None => inner.downcast_ref().copied(),
+        }
+    }
+
+    /// The last alert that came before this error, if one did: the reason for it, or one that is only
+    /// [`beside`](Self::beside) it.
+    pub fn last_before(error: &io::Error) -> Option<Self> {
+        let beside = error.get_ref()?.downcast_ref::<Beside>();
+        beside.map(|beside| beside.alert).or(Self::of(error))
+    }
+
+    /// The same error, with this alert as the last that came before it, and not as the reason: an
+    /// [`Endpoint`](crate::Endpoint) then has it in its Server object, and does not act on it.
+    pub fn beside(self, error: io::Error) -> io::Error {
+        io::Error::new(error.kind(), Beside { error, alert: self })
+    }
+}
+
+/// An error, and an alert that is not the reason for it.
+#[derive(Debug)]
+struct Beside {
+    error: io::Error,
+    alert: Alert,
+}
+
+impl fmt::Display for Beside {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl Error for Beside {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.error)
     }
 }
 
@@ -59,6 +98,16 @@ pub trait Connector: Send + Sync + 'static {
     fn connect(&self) -> impl Future<Output = io::Result<Self::Connection>> + Send;
 }
 
+/// What comes over a [`Connection`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Received {
+    /// A datagram of this length.
+    Datagram(usize),
+    /// A DTLS alert that has not ended the connection.
+    Alert(Alert),
+}
+
 /// A client's connection to its server. Dropping it closes it.
 ///
 /// Over a secure transport it is one security context. When that ends the connection does too, and
@@ -78,6 +127,19 @@ pub trait Connection: Send + 'static {
     /// while the connection is in use, so a transport with timers of its own runs them here.
     fn receive(&mut self, buffer: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
 
+    /// The same, and also gives the alerts of the server that end nothing, which the Server object
+    /// then has (`/1/x/11`). The clients of this crate call this one.
+    ///
+    /// By default there are none. A connection that is made of another one has to pass this on, or
+    /// they are lost. One with alerts of its own gives those of a handshake only once that is done, and
+    /// of these only the last: anyone can forge them, as many as they like.
+    fn receive_or_alert(
+        &mut self,
+        buffer: &mut [u8],
+    ) -> impl Future<Output = io::Result<Received>> + Send {
+        async { self.receive(buffer).await.map(Received::Datagram) }
+    }
+
     /// Sends a datagram. If it fails the datagram is lost, as any can be.
     ///
     /// The driver does nothing else until this ends, not even for a time limit of its own. A
@@ -95,10 +157,13 @@ pub trait ServerTransport: Send + 'static {
     type Peer: Clone + Debug + Ord + Send + Sync + 'static;
 
     /// Decides who may register and which endpoint asks to be bootstrapped, unless the application
-    /// does ([`Server::new`](crate::Server::new),
-    /// [`BootstrapServer::new`](crate::BootstrapServer::new)). Over a secure transport it ties the
-    /// endpoint name to the identity (LwM2M Transport 1.1, section 5.2.6).
-    type Access: Access<Self::Peer> + bootstrap::Access<Self::Peer> + Default + Send + 'static;
+    /// does. Over a secure transport it ties the endpoint name to the identity (LwM2M Transport 1.1,
+    /// section 5.2.6).
+    ///
+    /// [`Server::new`](crate::Server::new) and [`BootstrapServer::new`](crate::BootstrapServer::new)
+    /// use its `Default`. A transport that knows no identity has [`AccessNotChosen`] here, which has
+    /// none, so that the application has to choose.
+    type Access: Access<Self::Peer> + bootstrap::Access<Self::Peer> + Send + 'static;
 
     /// Waits for the next datagram, puts it in `buffer`, and returns its length and where it came
     /// from.
@@ -150,4 +215,52 @@ pub trait ServerTransport: Send + 'static {
         to: &Self::Peer,
         datagram: &[u8],
     ) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+/// An access that a transport brings with it: each with a `Default`. It only is there for what the
+/// compiler says when there is none.
+#[diagnostic::on_unimplemented(
+    message = "this transport cannot check endpoint names, so the application has to choose",
+    note = "use `with_access` in place of `new`, with a `NamesByAddress` or `AnyNameFromAnywhere` of `lwm2m-server`"
+)]
+pub trait FromTransport: Default {}
+
+#[diagnostic::do_not_recommend]
+impl<P: Default> FromTransport for P {}
+
+/// Says that a transport cannot check endpoint names, as [`UdpServer`](crate::UdpServer) cannot. The
+/// application then has to say which names it takes, with `with_access` of
+/// [`Server`](crate::Server::with_access) and
+/// [`BootstrapServer`](crate::BootstrapServer::with_access):
+///
+/// - [`NamesByAddress`](lwm2m_server::NamesByAddress) compares the name with what the network
+///   authenticated, as the specification asks (LwM2M Transport 1.1, section 5.3).
+/// - [`AnyNameFromAnywhere`](lwm2m_server::AnyNameFromAnywhere) checks nothing.
+///
+/// There is no value of this type, and it has no `Default`, so `new` of these two does not compile:
+///
+/// ```compile_fail,E0277
+/// # async fn example() -> std::io::Result<()> {
+/// let transport = lwm2m_tokio::UdpServer::bind("[::]:5683").await?;
+/// let (server, driver) = lwm2m_tokio::Server::new(transport, Default::default());
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub enum AccessNotChosen {}
+
+impl<A> Access<A> for AccessNotChosen {
+    fn register(&mut self, _: &A, _: &Register) -> Result<String, Refusal> {
+        match *self {}
+    }
+
+    fn owns(&mut self, _: &A, _: &Registration<A>) -> bool {
+        match *self {}
+    }
+}
+
+impl<A> bootstrap::Access<A> for AccessNotChosen {
+    fn endpoint(&mut self, _: &A, _: &BootstrapRequest) -> Result<String, Refusal> {
+        match *self {}
+    }
 }

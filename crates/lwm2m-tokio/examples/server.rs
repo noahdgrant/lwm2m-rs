@@ -9,9 +9,12 @@ mod hex;
 use std::{error::Error, fmt::Display};
 
 use lwm2m_core::{data::Node, path::Path};
-use lwm2m_server::{Config, Event, ObservationEnd, RegistrationId, RequestError};
+use lwm2m_server::{
+    Access, AnyNameFromAnywhere, Config, Event, ObservationEnd, RegistrationId, RequestError,
+};
 use lwm2m_tokio::{
-    DtlsServer, Notification, PreSharedKey, Server, ServerError, ServerTransport, UdpServer,
+    DtlsServer, Notification, PreSharedKey, Server, ServerDriver, ServerError, ServerTransport,
+    UdpServer,
 };
 use tokio::sync::broadcast::error::RecvError;
 
@@ -72,20 +75,26 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let keys = move |asked: &[u8]| (asked == identity.as_bytes()).then(|| key.clone());
         let transport = DtlsServer::bind(address, keys).await?;
         println!("listening on {} with DTLS", transport.local_addr()?);
-        run(transport).await
+        // A device registers only under the name that is its identity.
+        run(Server::new(transport, Config::default())).await
     } else {
         let address = address.strip_prefix("coap://").unwrap_or(&address);
         let transport = UdpServer::bind(address).await?;
         println!("listening on {}", transport.local_addr()?);
-        run(transport).await
+        // Nobody proves who they are, so this is for a test. Where the network authenticates the
+        // devices, `NamesByAddress` takes the place of this.
+        let access = AnyNameFromAnywhere;
+        run(Server::with_access(transport, Config::default(), access)).await
     }
 }
 
-async fn run<T>(transport: T) -> Result<(), Box<dyn Error>>
+async fn run<T, P>(
+    (server, driver): (Server<T::Peer>, ServerDriver<T, P>),
+) -> Result<(), Box<dyn Error>>
 where
     T: ServerTransport<Peer: Display>,
+    P: Access<T::Peer> + Send + 'static,
 {
-    let (server, driver) = Server::new(transport, Config::default());
     let mut events = server.events()?;
     tokio::spawn(driver.run());
 

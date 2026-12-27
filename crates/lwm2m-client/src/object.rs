@@ -439,8 +439,8 @@ pub trait Object {
     /// description. Only the Server object (1) is told, for its TLS-DTLS Alert Code (11). One that
     /// does not have that resource needs nothing here.
     ///
-    /// Anyone on the network can forge one, as often as they like. So do not store it in flash each
-    /// time.
+    /// It may be a warning that ends nothing. Anyone on the network can forge one, as often as they
+    /// like. So do not store it in flash each time.
     fn alert_received(&mut self, _instance: u16, _alert: u8) {}
 
     /// Takes the Binding (7) that the server of this instance has unless something else was set on

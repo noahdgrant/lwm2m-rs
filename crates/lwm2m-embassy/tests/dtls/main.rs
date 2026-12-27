@@ -5,6 +5,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 mod secure;
+mod warnings;
 
 use std::{
     cell::{Cell, RefCell},
@@ -37,7 +38,7 @@ use lwm2m_embassy::{
     default_client_config, default_endpoint_config,
 };
 use lwm2m_server::{
-    Content, Request,
+    AnyNameFromAnywhere, Content, Request,
     bootstrap::{self, Account, BootstrapServer, Configuration},
 };
 use secure::{Fate, Front, Heard, Order};
@@ -278,7 +279,7 @@ fn nobody_can_stop_a_handshake_of_the_device_with_a_forged_alert() {
     assert_eq!(front.to_server.peers.borrow().len(), 1);
     assert_eq!(front.connected.borrow().len(), 1);
     assert_eq!(world.client.dtls_failure(), None);
-    assert_eq!(noted_alert(&world), None);
+    assert_eq!(noted_alert(&world), Some(40));
 }
 
 /// Neither does what comes beside the alert in its datagram get lost.
@@ -291,7 +292,80 @@ fn a_server_is_heard_beside_a_forged_alert() {
     assert_eq!(world.until_event(5), Event::Registered);
     assert_eq!(front.to_server.peers.borrow().len(), 1);
     assert_works(&mut world, &front);
-    assert_eq!(noted_alert(&world), None);
+    assert_eq!(noted_alert(&world), Some(40));
+}
+
+/// A warning is noted, and is not why the handshake failed. Nor does it hide the alert that is.
+#[test]
+fn a_warning_is_not_why_a_handshake_of_the_device_failed_and_hides_nothing() {
+    let mut warning = UNKNOWN_IDENTITY;
+    warning[13] = 1;
+    for (alerts, failure) in [
+        (vec![warning], DtlsFailure::TimedOut),
+        (vec![ALERT, warning], DtlsFailure::Alert(40)),
+    ] {
+        let (mut world, front) = with_key(KEY);
+        front.to_device.set(|_| Fate::Lost);
+        world.client.register();
+        world.pass(1);
+        for alert in alerts {
+            front.order.signal(Order::Forge(alert.into()));
+            world.settle();
+        }
+        world.pass(50);
+        // Not each that anyone can send, but the last once the handshake is over.
+        assert_eq!(noted_alert(&world), None);
+        world.pass(10);
+        assert_eq!(world.client.dtls_failure(), Some(failure));
+        assert_eq!(noted_alert(&world), Some(115));
+    }
+}
+
+/// The handshake is over then, also at the same address, as it had no time meanwhile.
+#[test]
+fn an_alert_of_a_handshake_that_a_change_of_the_network_ends_is_noted() {
+    for is_same_address in [true, false] {
+        let (mut world, front) = with_key(KEY);
+        front.to_device.set(|_| Fate::Lost);
+        world.client.register();
+        world.pass(1);
+        front.order.signal(Order::Forge(ALERT.into()));
+        world.settle();
+        assert_eq!(noted_alert(&world), None);
+        if is_same_address {
+            world.plug(false);
+            world.pass(1);
+            world.plug(true);
+        } else {
+            let other = Ipv4Address::new(10, 0, 0, 77);
+            world.device.set_config_v4(ConfigV4::Static(address(other)));
+        }
+        world.pass(1);
+        assert_eq!(noted_alert(&world), Some(40), "{is_same_address}");
+        front.to_device.set(|_| Fate::Arrives);
+        world.until(100, |world| world.client.is_registered());
+        assert_eq!(noted_alert(&world), Some(40), "{is_same_address}");
+    }
+}
+
+/// In a session a warning is noted when it is protected, and ends nothing.
+#[test]
+fn the_server_object_has_a_warning_of_a_session_that_goes_on() {
+    let (mut world, front) = registered();
+    front.order.signal(Order::Warn(90));
+    world.settle();
+    assert_eq!(noted_alert(&world), Some(90));
+    for alert in [ALERT, UNKNOWN_IDENTITY] {
+        front.order.signal(Order::Forge(alert.into()));
+        world.settle();
+    }
+    assert_eq!(noted_alert(&world), Some(90));
+    front.order.signal(Order::Warn(100));
+    world.settle();
+    assert_eq!(noted_alert(&world), Some(100));
+    assert_works(&mut world, &front);
+    assert_eq!(front.connected.borrow().len(), 1);
+    assert_eq!(world.client.dtls_failure(), None);
 }
 
 #[test]
@@ -661,7 +735,12 @@ fn provision(world: &mut World) -> Front {
                 .server(&account(1, SECURE_PORT, KEY));
         Ok(configuration.server(&account(2, SECOND_PORT, SECOND_KEY)))
     };
-    let server = BootstrapServer::new(bootstrap::Config::default(), count as Random, provider);
+    let server = BootstrapServer::with_access(
+        bootstrap::Config::default(),
+        count as Random,
+        provider,
+        AnyNameFromAnywhere,
+    );
     Front::start(world, BOOTSTRAP_PORT, "factory", BOOTSTRAP_KEY, server)
 }
 
@@ -746,7 +825,12 @@ fn heard(world: &mut World) -> (Front, Rc<RefCell<Vec<Said>>>) {
         let configuration = Configuration::new().delete(Path::Root);
         Ok(configuration.server(&account(1, SECURE_PORT, KEY)))
     };
-    let server = BootstrapServer::new(bootstrap::Config::default(), count as Random, provider);
+    let server = BootstrapServer::with_access(
+        bootstrap::Config::default(),
+        count as Random,
+        provider,
+        AnyNameFromAnywhere,
+    );
     let events = Rc::<RefCell<Vec<_>>>::default();
     let machine = Heard {
         server,
@@ -869,6 +953,16 @@ impl Several {
         }
     }
 
+    /// The alerts that the Server object has, by Short Server ID.
+    fn noted_alerts(&self) -> Vec<(u16, Option<u8>)> {
+        self.endpoint.with_objects(|objects| {
+            let accounts = objects.1.accounts.values();
+            accounts
+                .map(|it| (it.short_server_id, it.tls_alert))
+                .collect()
+        })
+    }
+
     #[track_caller]
     fn until_registered(&mut self, seconds: u64) {
         let endpoint = &self.endpoint;
@@ -933,14 +1027,8 @@ fn an_endpoint_goes_on_with_the_others_when_one_session_ends() {
     }
     assert_eq!(it.first.connected.borrow().len(), 1);
     assert_eq!(it.second.connected.borrow().len(), 2);
-    let alerts = it.endpoint.with_objects(|objects| {
-        let accounts = objects.1.accounts.values();
-        accounts
-            .map(|it| (it.short_server_id, it.tls_alert))
-            .collect::<Vec<_>>()
-    });
     // close_notify.
-    assert_eq!(alerts, [(1, None), (2, Some(0))]);
+    assert_eq!(it.noted_alerts(), [(1, None), (2, Some(0))]);
 
     // One that has forgotten the session is found out with the next Update.
     it.first.order.signal(Order::Forget);
@@ -1046,6 +1134,34 @@ fn an_endpoint_that_listens_keeps_a_session_with_the_bootstrap_server() {
 }
 
 #[test]
+fn an_endpoint_notes_a_warning_of_a_session_that_goes_on() {
+    let mut it = Several::new();
+    it.until_registered(5);
+    it.world.settle();
+    it.events.take();
+    it.second.order.signal(Order::Warn(90));
+    it.world.settle();
+    assert_eq!(it.noted_alerts(), [(1, None), (2, Some(90))]);
+    assert_eq!(it.events.take(), []);
+    assert_eq!(it.second.connected.borrow().len(), 1);
+}
+
+#[test]
+fn an_endpoint_notes_the_alert_of_a_handshake_that_a_new_address_ends() {
+    let mut it = Several::new();
+    it.second.to_device.set(|_| Fate::Lost);
+    it.world.pass(20);
+    it.second.order.signal(Order::Forge(ALERT.into()));
+    it.world.settle();
+    assert_eq!(it.noted_alerts(), [(1, None), (2, None)]);
+    let other = Ipv4Address::new(10, 0, 0, 77);
+    let config = ConfigV4::Static(address(other));
+    it.world.device.set_config_v4(config);
+    it.world.pass(5);
+    assert_eq!(it.noted_alerts(), [(1, None), (2, Some(40))]);
+}
+
+#[test]
 fn an_endpoint_with_a_new_address_has_new_sessions() {
     let mut it = Several::new();
     it.until_registered(5);
@@ -1088,7 +1204,14 @@ fn an_endpoint_says_which_server_it_has_no_session_with() {
 #[test]
 fn an_endpoint_whose_server_does_not_know_its_key_asks_the_bootstrap_server() {
     // Any other alert may be over by the next attempt, as may silence.
-    for (alert, bootstraps) in [(None, 1), (Some(ALERT), 1), (Some(UNKNOWN_IDENTITY), 2)] {
+    let mut warning = UNKNOWN_IDENTITY;
+    warning[13] = 1;
+    for (alert, bootstraps) in [
+        (None, 1),
+        (Some(ALERT), 1),
+        (Some(warning), 1),
+        (Some(UNKNOWN_IDENTITY), 2),
+    ] {
         let mut config = default_endpoint_config();
         config.bootstrap_pause = Duration::from_secs(10);
         let mut it = Several::with(Register::new("device", LIFETIME), config);
@@ -1101,6 +1224,11 @@ fn an_endpoint_whose_server_does_not_know_its_key_asks_the_bootstrap_server() {
         it.world.pass(45);
         assert_eq!(it.provisioning.connected.borrow().len(), bootstraps);
         assert!(it.endpoint.is_registered(1));
+        if bootstraps == 1 {
+            // A bootstrap writes the accounts anew.
+            let noted = alert.map(|alert| alert[14]);
+            assert_eq!(it.noted_alerts(), [(1, None), (2, noted)]);
+        }
         it.second.to_device.set(|_| Fate::Arrives);
         it.until_registered(300);
         assert_eq!(it.provisioning.connected.borrow().len(), bootstraps);

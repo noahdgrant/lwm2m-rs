@@ -7,6 +7,8 @@ mod common;
 #[path = "dtls/secure.rs"]
 #[expect(dead_code, reason = "for the other tests")]
 mod secure;
+#[path = "dtls/warnings.rs"]
+mod warnings;
 
 use std::{cell::RefCell, rc::Rc};
 

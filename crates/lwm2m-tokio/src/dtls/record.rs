@@ -1,6 +1,6 @@
 //! What a server reads of a datagram before there is a session, and what it answers.
 
-pub use lwm2m_core::dtls::{HANDSHAKE, Record, records, take_plain_fatal_alert};
+pub use lwm2m_core::dtls::{HANDSHAKE, Record, records, take_plain_alerts};
 
 use lwm2m_core::dtls::CLIENT_HELLO;
 

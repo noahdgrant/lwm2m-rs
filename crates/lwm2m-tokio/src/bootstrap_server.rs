@@ -7,6 +7,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use crate::{
     Closed, ServerTransport,
     runtime::{COMMAND_CAPACITY, Clock, EVENT_CAPACITY, ErrorPause, MAX_DATAGRAM, OsRandom, ask},
+    transport::FromTransport,
 };
 
 struct Start<A> {
@@ -132,7 +133,7 @@ impl<A> BootstrapHandle<A> {
 /// ```no_run
 /// use lwm2m_core::{bootstrap::BootstrapRequest, path::Path};
 /// use lwm2m_server::{
-///     Refusal,
+///     NamesByAddress, Refusal,
 ///     bootstrap::{Account, Config, Configuration, Credentials},
 /// };
 /// use lwm2m_tokio::{BootstrapServer, UdpPeer, UdpServer};
@@ -147,7 +148,11 @@ impl<A> BootstrapHandle<A> {
 ///     _ => Err(Refusal::UnknownEndpoint),
 /// };
 /// let transport = UdpServer::bind("[::]:5683").await?;
-/// let server = BootstrapServer::new(transport, Config::default(), provider);
+/// // On a network where a device cannot send from the address of another.
+/// let access = NamesByAddress::new(|from: &UdpPeer, name: &str| {
+///     name == "my-device" && from.address().ip().to_string() == "192.0.2.1"
+/// });
+/// let server = BootstrapServer::with_access(transport, Config::default(), provider, access);
 /// let mut events = server.events();
 /// tokio::spawn(server.run());
 /// println!("{:?}", events.recv().await?);
@@ -170,25 +175,27 @@ pub struct BootstrapServer<T: ServerTransport, P, C = <T as ServerTransport>::Ac
     clock: Clock,
 }
 
-impl<T: ServerTransport, P: Provider<T::Peer>> BootstrapServer<T, P> {
+impl<T: ServerTransport<Access: FromTransport>, P: Provider<T::Peer>> BootstrapServer<T, P> {
     /// A server that configures devices as `provider` says. It does nothing else while the provider
     /// runs, so that may not block or take long.
     ///
     /// Over DTLS a device gets the configuration of the endpoint whose name is its identity, and no
-    /// other: `provider` is asked for that one. Over UDP it gets that of any name it sends
-    /// ([`AllowAll`](lwm2m_server::AllowAll)), with the keys in it. There the specification wants the
-    /// name compared with what the network authenticated (LwM2M Transport 1.1, section 5.3). For
-    /// that, give [`with_access`](Self::with_access) a
-    /// [`NamesByAddress`](lwm2m_server::NamesByAddress).
+    /// other: `provider` is asked for that one.
+    ///
+    /// UDP knows no identity, so there this does not compile
+    /// ([`AccessNotChosen`](crate::AccessNotChosen)): use [`with_access`](Self::with_access).
     pub fn new(transport: T, config: Config, provider: P) -> Self {
         Self::with_access(transport, config, provider, T::Access::default())
     }
 }
 
 impl<T: ServerTransport, P: Provider<T::Peer>, C: Access<T::Peer>> BootstrapServer<T, P, C> {
-    /// A server where `access` says which endpoint a device is, such as from a table of the
-    /// identities, or over UDP from one of the addresses
+    /// The same as [`new`](BootstrapServer::new), but `access` says which endpoint a device is, such
+    /// as from a table of the identities, or over UDP from one of the addresses
     /// ([`NamesByAddress`](lwm2m_server::NamesByAddress)).
+    ///
+    /// With [`AnyNameFromAnywhere`](lwm2m_server::AnyNameFromAnywhere) a device gets the
+    /// configuration of any name it sends, with the keys in it.
     pub fn with_access(transport: T, config: Config, provider: P, access: C) -> Self {
         let server = lwm2m_server::bootstrap::BootstrapServer::with_access(
             config, OsRandom, provider, access,

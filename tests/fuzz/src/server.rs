@@ -18,8 +18,8 @@ use lwm2m_core::{
     registration::{ProtocolVersion, Register},
 };
 use lwm2m_server::{
-    Config, Content, Event, ObservationId, Observe, Registration, RegistrationId, Request,
-    RequestError, RequestId, Server,
+    AnyNameFromAnywhere, Config, Content, Event, ObservationId, Observe, Registration,
+    RegistrationId, Request, RequestError, RequestId, Server,
 };
 
 use crate::{
@@ -27,7 +27,7 @@ use crate::{
     case::{Case, memory},
     data::hex,
     generate::{FORMATS, value_type},
-    link::{self, Link, Quality, any_request, params, set, transfers_limit},
+    link::{self, Link, Quality, any_request, fresh_within, params, set, transfers_limit},
     rng::{Random, Rng},
     text::{
         LINK_WORDS, argument_text, attribute_changes, discovered, object_links, register, update,
@@ -67,6 +67,7 @@ pub const TARGET: Target = Target {
         "observed again",
         "observations stopped",
         "values sent",
+        "asked to show that it is new",
         "timeouts",
     ],
 };
@@ -94,7 +95,7 @@ struct Device {
 const LEFT: usize = 64 * 1024;
 
 struct Sim {
-    server: Server<usize, Random>,
+    server: Server<usize, Random, AnyNameFromAnywhere>,
     config: Config,
     devices: Vec<Device>,
     link: Link,
@@ -126,7 +127,8 @@ fn run(case: &mut Case) {
     config.max_all_observations = 1 + rng.below(12);
     config.awake_time = Duration::from_secs(rng.pick(&[5, 93]));
     config.grace = Duration::from_secs(rng.pick(&[0, 93]));
-    let mut server = Server::new(config.clone(), rng.source());
+    config.fresh_within = fresh_within(rng);
+    let mut server = Server::with_access(config.clone(), rng.source(), AnyNameFromAnywhere);
     server.set_model(value_type);
     let quality = rng.pick(&[
         Quality::Good,
@@ -615,6 +617,7 @@ impl Sim {
             |server| server.handle_timeout(now),
             |case, server| {
                 while let Some((to, datagram)) = server.poll_transmit(now) {
+                    link::count_challenge(case, &datagram);
                     if to < DEVICES {
                         link.send(&mut case.rng, to * 2, datagram);
                     }

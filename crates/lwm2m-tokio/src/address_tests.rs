@@ -18,7 +18,7 @@ use lwm2m_client::{
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{bootstrap::BootstrapRequest, registration::Register};
-use lwm2m_server::{Config, Event, Registration};
+use lwm2m_server::{Access, AnyNameFromAnywhere, Config, Event, Registration};
 use tokio::{
     net::UdpSocket,
     sync::{
@@ -99,8 +99,8 @@ struct TestServer<T: ServerTransport> {
 }
 
 impl<T: ServerTransport> TestServer<T> {
-    fn new(transport: T) -> Self {
-        let (server, driver) = Server::new(transport, Config::default());
+    fn new(transport: T, access: impl Access<T::Peer> + Send + 'static) -> Self {
+        let (server, driver) = Server::with_access(transport, Config::default(), access);
         let events = server.events().unwrap();
         tokio::spawn(driver.run());
         Self { server, events }
@@ -121,7 +121,7 @@ impl<T: ServerTransport> TestServer<T> {
 async fn udp_server() -> (TestServer<UdpServer>, SocketAddr) {
     let transport = UdpServer::bind("127.0.0.1:0").await.unwrap();
     let address = transport.local_addr().unwrap();
-    (TestServer::new(transport), address)
+    (TestServer::new(transport, AnyNameFromAnywhere), address)
 }
 
 fn ip(registration: &Registration<UdpPeer>) -> std::net::IpAddr {
@@ -184,14 +184,14 @@ async fn a_device_with_a_new_address_registers_again() {
 #[cfg(feature = "dtls")]
 #[tokio::test]
 async fn a_device_with_a_new_address_registers_again_in_a_new_session() {
-    use crate::{DtlsConnector, DtlsServer, PreSharedKey};
+    use crate::{DtlsConnector, DtlsServer, EndpointIsIdentity, PreSharedKey};
 
     let key = PreSharedKey::new([7; 16]).unwrap();
     let known = key.clone();
     let transport = DtlsServer::bind("127.0.0.1:0", move |_: &[u8]| Some(known.clone())).await;
     let transport = transport.unwrap();
     let address = transport.local_addr().unwrap();
-    let mut server = TestServer::new(transport);
+    let mut server = TestServer::new(transport, EndpointIsIdentity);
     let network = Network::new();
     let mut connector = DtlsConnector::new(&address.to_string(), "device", key).unwrap();
     connector.udp = often(connector.udp).in_network(network.open());
@@ -203,6 +203,42 @@ async fn a_device_with_a_new_address_registers_again_in_a_new_session() {
     assert_ne!(after.id, before.id);
     // It is another one for each session.
     assert_ne!(after.address, before.address);
+}
+
+/// The handshake is over then, and what came in it is not lost.
+#[cfg(feature = "dtls")]
+#[tokio::test]
+async fn an_alert_of_a_handshake_that_a_new_address_ends_is_noted() {
+    use crate::{DtlsConnector, PreSharedKey};
+
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = server.local_addr().unwrap();
+    let network = Network::new();
+    let key = PreSharedKey::new([7; 16]).unwrap();
+    let mut connector = DtlsConnector::new(&address.to_string(), "device", key).unwrap();
+    connector.udp = often(connector.udp).in_network(network.open());
+    let (client, mut events) = start(connector).await;
+
+    let mut buffer = [0; 2048];
+    let (_, device) = server.recv_from(&mut buffer).await.unwrap();
+    let alert = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 40];
+    server.send_to(&alert, device).await.unwrap();
+    // A HelloVerifyRequest (RFC 6347, section 4.2.1). The device has the alert once it answers.
+    let mut verify = vec![22, 254, 253, 0, 0, 0, 0, 0, 0, 0, 1, 0, 16];
+    verify.extend([3, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 254, 253, 1, 7]);
+    server.send_to(&verify, device).await.unwrap();
+    // The number of the message in the handshake.
+    while buffer[17..19] != [0, 1] {
+        server.recv_from(&mut buffer).await.unwrap();
+    }
+    network.set(&[AWAY]);
+    let event = events.recv().await.unwrap();
+    assert!(
+        matches!(&event, ClientEvent::Disconnected(error) if error.kind() == NEW_ADDRESS),
+        "{event:?}"
+    );
+    let noted = client.with_objects(|objects| objects.0.accounts[&0].tls_alert);
+    assert_eq!(noted.await.unwrap(), Some(40));
 }
 
 #[tokio::test]

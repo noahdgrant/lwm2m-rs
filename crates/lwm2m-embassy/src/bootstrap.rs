@@ -284,6 +284,9 @@ impl<O: Objects, R: Random> Machine for Running<'_, O, R> {
                     machine.disconnected(now());
                 }
             }
+            // The bootstrap server has no instance of the Server object to note it in.
+            #[cfg(feature = "dtls")]
+            Arrived::Alert(_) => {}
         }
     }
 }
@@ -426,7 +429,7 @@ impl<O: Objects, R: Random> Running<'_, O, R> {
                 address = own;
                 link.is_up = own.is_some();
                 if own.is_some() {
-                    link.network_is_back(own == last_address);
+                    link.network_is_back(own == last_address, &mut self);
                     if last_address.is_some() && (!configuring || own != last_address) {
                         self.bootstrap.machine.reconnected(now());
                     }

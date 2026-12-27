@@ -415,7 +415,7 @@ pub struct ServerInstance {
     /// Leave it `None`, and the client sets it to what its registration parameters say. An
     /// application that stores the accounts stores this too, as a server may have written it.
     pub binding: Option<String>,
-    /// The number of the last DTLS alert with which this server ended a session or a handshake
+    /// The number of the last DTLS alert that came from this server, also when it ended nothing
     /// (TLS-DTLS Alert Code, 11), such as 115 for an identity that it does not know. The client sets
     /// it ([`Client::alert_received`](crate::Client::alert_received)), and servers can read it.
     ///

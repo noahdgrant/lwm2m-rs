@@ -10,9 +10,10 @@ use lwm2m_core::{
     registration::Register,
     status::StatusCode,
 };
-use lwm2m_server::{AllowAll, Config, Event, ObservationEnd, Request, RequestError};
+use lwm2m_server::{AnyNameFromAnywhere, Config, Event, ObservationEnd, Request, RequestError};
 use lwm2m_tokio::{
-    NOTIFICATION_CAPACITY, Notification, Notifications, Server, ServerError, ServerTransport,
+    AccessNotChosen, NOTIFICATION_CAPACITY, Notification, Notifications, Server, ServerError,
+    ServerTransport,
 };
 use tokio::{sync::mpsc, time::Instant};
 
@@ -34,7 +35,7 @@ struct Devices {
 
 impl ServerTransport for Pipe {
     type Peer = u8;
-    type Access = AllowAll;
+    type Access = AccessNotChosen;
 
     async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<(usize, u8)> {
         let Some((from, packet)) = self.received.recv().await else {
@@ -162,7 +163,11 @@ fn uri(packet: &Packet) -> String {
 async fn start(devices: u8) -> (Server<u8>, Devices) {
     let (sent, from_server) = mpsc::unbounded_channel();
     let (to_server, received) = mpsc::unbounded_channel();
-    let (server, driver) = Server::new(Pipe { sent, received }, Config::default());
+    let (server, driver) = Server::with_access(
+        Pipe { sent, received },
+        Config::default(),
+        AnyNameFromAnywhere,
+    );
     tokio::spawn(driver.run());
     let mut all = Devices {
         sent: from_server,
@@ -306,7 +311,11 @@ async fn a_request_waits_for_a_device_that_sleeps() {
 async fn a_request_ends_when_the_driver_does() {
     let (sent, from_server) = mpsc::unbounded_channel();
     let (to_server, received) = mpsc::unbounded_channel();
-    let (server, driver) = Server::new(Pipe { sent, received }, Config::default());
+    let (server, driver) = Server::with_access(
+        Pipe { sent, received },
+        Config::default(),
+        AnyNameFromAnywhere,
+    );
     let driver = driver.with_model(|_, _| Some(ValueType::Float));
     let driver = tokio::spawn(driver.run());
     let mut devices = Devices {

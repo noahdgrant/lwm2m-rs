@@ -71,11 +71,13 @@ pub enum Refusal {
     Forbidden,
 }
 
-/// Lets every client register, under the name it sends. Nothing checks that the name is its own.
+/// Lets every client register and be bootstrapped, under the name it sends. Nothing checks that the
+/// name is its own.
 ///
-/// Without a secure transport the specification wants the name compared with what the network
-/// authenticated (LwM2M Transport 1.1, section 5.3; LwM2M 1.0.2, section 7.1.10). This does not do
-/// that. [`NamesByAddress`] does, with what the application knows of its network.
+/// It is for tests, and for a network that authenticates nobody, where there is nothing to compare a
+/// name with (LwM2M 1.0.2, section 7.1.10). LwM2M 1.1 does not allow such a network without a
+/// secure transport (LwM2M Transport 1.1, section 5.3). Where the network does authenticate its
+/// devices, both want the name compared with that: use [`NamesByAddress`].
 ///
 /// Whoever knows a registration's ID may update and end it. The ID cannot be guessed, but without
 /// a secure transport it can be read on the network, and anyone can register under a name that is
@@ -84,10 +86,16 @@ pub enum Refusal {
 /// Anyone can also fill the server, up to [`Config::max_registrations`](crate::Config), and keep
 /// it full: a registration with a lifetime of 0 does not end by itself. Where that matters, refuse
 /// such lifetimes and names that are not known in an [`Access`] of your own.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AllowAll;
+///
+/// It has no `Default`, so that only who writes its name gets it:
+///
+/// ```compile_fail,E0277
+/// let access: lwm2m_server::AnyNameFromAnywhere = Default::default();
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct AnyNameFromAnywhere;
 
-impl<A> Access<A> for AllowAll {
+impl<A> Access<A> for AnyNameFromAnywhere {
     fn register(&mut self, _: &A, parameters: &Register) -> Result<String, Refusal> {
         parameters.endpoint.clone().ok_or(Refusal::UnknownEndpoint)
     }

@@ -25,6 +25,8 @@ pub mod bootstrap;
 pub mod discover;
 pub mod dtls;
 pub mod exchange;
+#[doc(hidden)]
+pub mod fresh;
 
 /// CoAP messages: the types LwM2M messages are built from.
 pub use coap_lite as coap;
