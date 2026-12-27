@@ -287,6 +287,7 @@ impl ServerCertificate {
     /// as it could show another certificate with the same key. Store the certificate where that matters.
     /// When it is the server's own key, its certificate also has to have [the name](Self::with_server_name)
     /// of the server, which one that is known in full, or by its hash, need not have (section 5.2.8.3).
+    /// So for a server whose certificate has no name, store the certificate, or the hash of all of it.
     pub fn new(
         usage: CertificateUsage,
         matching: Matching,
@@ -304,6 +305,9 @@ impl ServerCertificate {
     /// The name that the certificate has to have, and that the server is asked for. Without this it
     /// is the host that the client connects to. It is for a server that is found by its IP address,
     /// or behind another name.
+    ///
+    /// The certificate is checked in the same way when the bootstrap server connects to the device. It
+    /// then has to have this name too, or the host of the bootstrap server's account.
     pub fn with_server_name(self, name: &str) -> Self {
         Self {
             name: Some(ServerName::new(name)),

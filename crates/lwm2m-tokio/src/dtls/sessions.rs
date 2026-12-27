@@ -46,7 +46,7 @@ const MAX_VERIFY_REQUESTS: u16 = 4;
 
 /// The curves for the key exchange. The server takes the first that the client has, and just the first
 /// when the client does not say which it has (RFC 8422, section 4). So that is the one which every
-/// client has to have (LwM2M Transport 1.1, section 5.2.8.3).
+/// client has to have (LwM2M Transport 1.1, section 5.2.3).
 const GROUPS: [NamedGroup; 3] = [
     NamedGroup::Secp256r1,
     NamedGroup::X25519,
