@@ -1032,6 +1032,8 @@ const PLACE: Definition<'static> = Definition::new(
         Resource::read(5700, ValueType::Float).mandatory().fixed(),
         Resource::read(5601, ValueType::Float).fixed(),
         Resource::read(5750, ValueType::String),
+        Resource::read(5751, ValueType::ObjectLink),
+        Resource::read(5752, ValueType::CoreLink),
     ],
 )
 .configurable();
@@ -1042,8 +1044,11 @@ impl Object for Place {
     }
 
     fn read(&mut self, _: u16, id: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
-        assert_eq!(id, 5750, "it is not for the bootstrap server");
-        Ok("cellar".into())
+        match id {
+            5750 => Ok("cellar".into()),
+            5751 | 5752 => Err(Error::NotFound),
+            _ => panic!("it is not for the bootstrap server"),
+        }
     }
 
     fn accepts(&self, _: &BTreeMap<u16, Change>) -> bool {
@@ -1088,6 +1093,23 @@ fn what_only_the_device_knows_is_not_written() {
     };
     let written = Change::Replace(Values::from([(5750, "attic".into())]));
     assert_eq!(changes.of(3304), Some(&BTreeMap::from([(0, written)])));
+}
+
+#[test]
+fn links_may_be_to_what_is_written_later_and_have_to_be_links() {
+    let mut setup = Setup::new();
+    setup.more = vec![Box::new(Place::default())];
+    let mut setup = setup.accepted();
+    let links = |text: &str| of(3304, 5752, Value::CoreLink(text.into()));
+    for text in ["not a link", "</1/1>,"] {
+        let answer = setup.write("/3304/0", &[links(text)]);
+        assert_eq!(answer, ResponseType::BadRequest, "{text}");
+    }
+    let to_the_server = [of(3304, 5751, Value::ObjectLink(1, 1)), links("</1/1>")];
+    let answer = setup.write("/3304/0", &to_the_server);
+    assert_eq!(answer, ResponseType::Changed);
+    setup.write_server(1, 101);
+    assert_eq!(setup.finish(), ResponseType::Changed);
 }
 
 #[test]
@@ -2168,6 +2190,48 @@ fn a_device_of_1_0_says_less() {
     let lifetime = Node::new(Path::Resource(1, 0, 1), Value::Integer(60));
     let written = setup.write_in(DataFormat::Json, "/1/0", &[lifetime]);
     assert_eq!(written, ResponseType::Changed);
+}
+
+#[test]
+fn a_bootstrap_takes_a_binding_without_udp_from_1_1_on() {
+    use ProtocolVersion::{V1_0, V1_1};
+    for (version, binding, is_taken) in [
+        (V1_1, "U", true),
+        (V1_1, "UT", true),
+        (V1_1, "T", true),
+        (V1_1, "S", true),
+        (V1_1, "N", true),
+        (V1_1, "TN", true),
+        (V1_1, "TQ", false),
+        (V1_1, "Q", false),
+        (V1_1, "TT", false),
+        (V1_1, "x", false),
+        (V1_1, "", false),
+        (V1_0, "U", true),
+        (V1_0, "UQ", true),
+        (V1_0, "S", false),
+        (V1_0, "SQ", false),
+        (V1_0, "T", false),
+    ] {
+        let config = Config {
+            version,
+            ..Config::default()
+        };
+        let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+        let mut setup = Setup::with(config, account).accepted();
+        setup.write_server(1, 101);
+        let text = Node::new(Path::Resource(1, 1, 7), Value::String(binding.into()));
+        assert_eq!(setup.write("/1/1/7", &[text]), ResponseType::Changed);
+        if is_taken {
+            let case = format!("{version} {binding}");
+            assert_eq!(setup.finish(), ResponseType::Changed, "{case}");
+            let held = setup.server.accounts[&1].binding.as_deref();
+            assert_eq!(held, Some(binding), "{case}");
+        } else {
+            setup.refused_as(Inconsistency::Object(1));
+            assert!(setup.server.accounts.is_empty());
+        }
+    }
 }
 
 #[test]

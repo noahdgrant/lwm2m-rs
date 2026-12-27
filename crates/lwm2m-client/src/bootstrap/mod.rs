@@ -126,7 +126,8 @@ pub struct Config {
     /// How many values the bootstrap server may write in one session, also those that are deleted
     /// again, and those of resources that the object does not have. A Bootstrap-Write past it is
     /// refused with 4.13. The default is 10,000. The answer to a Bootstrap-Read has no more than this
-    /// either: with more it is 5.00.
+    /// either: with more it is 5.00. A value of type Corelnk may have as many links as there may
+    /// still be values before the write that it is in, or the write is refused with 4.13.
     ///
     /// It limits the memory that the session takes together with
     /// [`max_configuration_size`](Self::max_configuration_size), as a value can come in two

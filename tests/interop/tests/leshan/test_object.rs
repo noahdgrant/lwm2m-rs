@@ -48,7 +48,7 @@ pub fn values() -> [(u16, Value); 9] {
         (OPAQUE, Value::Opaque(vec![0, 255, 7])),
         (TIME, Value::Time(1_476_186_613)),
         (OBJECT_LINK, Value::ObjectLink(1, 0)),
-        (CORE_LINK, Value::CoreLink("</3/0/1>,</4/0>".into())),
+        (CORE_LINK, Value::CoreLink("</3/0/1>,</3/0>".into())),
     ]
 }
 
@@ -68,7 +68,7 @@ pub fn json_values() -> [(u16, &'static str, Json); 9] {
             "OBJLNK",
             json!({"objectId": 1, "objectInstanceId": 0, "nullLink": false}),
         ),
-        (CORE_LINK, "CORELINK", json!("</3/0/1>,</4/0>")),
+        (CORE_LINK, "CORELINK", json!("</3/0/1>,</3/0>")),
     ]
 }
 

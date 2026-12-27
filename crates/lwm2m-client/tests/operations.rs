@@ -52,6 +52,7 @@ struct Lamp {
     dimmer: Option<i64>,
     colors: BTreeMap<u16, String>,
     link: Option<(u16, u16)>,
+    links: BTreeMap<u16, String>,
 }
 
 impl Lamp {
@@ -73,6 +74,14 @@ impl Lamp {
                         .collect();
                 }
                 (6, Contents::Single(Value::String(_))) => {}
+                (9, Contents::Multiple(links)) => {
+                    let text = |value| match value {
+                        Value::CoreLink(text) => text,
+                        value => unreachable!("{value:?}"),
+                    };
+                    let links = links.into_iter().map(|(id, link)| (id, text(link)));
+                    self.links = links.collect();
+                }
                 (7, Contents::Single(Value::ObjectLink(object, instance))) => {
                     self.link = Some((object, instance));
                 }
@@ -106,6 +115,7 @@ const LIGHT: Definition<'static> = Definition::new(
         Resource::write(6, ValueType::String),
         Resource::read_write(7, ValueType::ObjectLink),
         Resource::read(8, ValueType::Float),
+        Resource::read_write(9, ValueType::CoreLink).multiple(),
     ],
 )
 .with_version(Version(2, 1))
@@ -126,6 +136,7 @@ impl Object for Light {
             2 => light.dimmer.is_some(),
             3 => !light.colors.is_empty(),
             7 => light.link.is_some(),
+            9 => !light.links.is_empty(),
             _ => true,
         }
     }
@@ -151,6 +162,12 @@ impl Object for Light {
                 Value::ObjectLink(object, instance).into()
             }
             8 => 0.5.into(),
+            9 => {
+                let links = light.links.clone().into_iter();
+                links
+                    .map(|(id, link)| (id, Value::CoreLink(link)))
+                    .collect()
+            }
             // What can only be written is not asked for.
             _ => unreachable!("/{instance}/{resource}"),
         })
@@ -240,6 +257,7 @@ fn objects() -> AllObjects {
         dimmer: Some(30),
         colors: BTreeMap::from([(0, "red".into()), (4, "blue".into())]),
         link: None,
+        links: BTreeMap::new(),
     };
     let light = Light {
         lights: BTreeMap::from([(0, lamp), (2, Lamp::default())]),
@@ -903,6 +921,7 @@ fn an_instance_is_replaced_or_updated() {
         dimmer: Some(30),
         colors: colors(&[(0, "red"), (4, "green"), (5, "white")]),
         link: None,
+        links: BTreeMap::new(),
     };
     assert_eq!(peer.objects.2.lights[&0], updated);
 
@@ -961,6 +980,93 @@ fn an_object_link_is_to_what_is_there_or_to_nothing() {
     ] {
         assert_eq!(peer.put("/3311/0/7", TEXT, link), expected, "{link}");
     }
+}
+
+/// LwM2M Core 1.1, appendix C, table C.-2.
+#[test]
+fn a_corelnk_to_an_instance_is_to_one_that_is_there() {
+    // What is written, and the answer, which is the same for each operation that writes it.
+    let cases = [
+        ("</3/0>", true),
+        ("</3/0>;ver=1.1,</3311/2>;title=\\\"a, b\\\"", true),
+        ("", true),
+        ("</3/1>", false),
+        ("</9/9>", false),
+        ("</9/9/>;gt=5", false),
+        ("</3/0>,</3/0/1>, </9/0>", false),
+        // As those of an object link: to an object, and to nothing.
+        ("</3/65535>,</65535/65535>", true),
+        ("</9/65535>", false),
+        ("</65535/0>", false),
+        // The rule is about instances only.
+        ("</9>,</9/9/1>;gt=23,</9/9/1/0>", true),
+        (
+            "<coap://[2001:db8::1]/9/9>,<//host/9/9>,</sensors/9/9>",
+            true,
+        ),
+        ("not a link", false),
+        ("9:9", false),
+        ("</3/0>,", false),
+    ];
+    for (links, is_valid) in cases {
+        let (changed, created) = if is_valid {
+            ("2.04", "2.01")
+        } else {
+            ("4.00", "4.00")
+        };
+        let mut peer = Peer::new(objects());
+        let record = |instance| format!(r#"[{{"n":"/3311/{instance}/9/1","vs":"{links}"}}"#);
+        let write = format!("{}]", record(0));
+        let with = |instance| {
+            format!(
+                r#"{},{{"n":"/3311/{instance}/1","vb":true}}]"#,
+                record(instance)
+            )
+        };
+        assert_eq!(peer.put("/3311/0/9", JSON, &write), changed, "{links}");
+        assert_eq!(peer.post("/3311/0", JSON, &write), changed, "{links}");
+        assert_eq!(peer.put("/3311/0", JSON, with(0)), changed, "{links}");
+        let composite = peer.send(RequestType::IPatch, "/", JSON, write.as_bytes());
+        assert_eq!(composite.header.get_code(), changed, "{links}");
+        assert_eq!(peer.post("/3311", JSON, with(5)), created, "{links}");
+        let is_written = !peer.objects.2.lights[&0].links.is_empty();
+        assert_eq!(is_written, is_valid, "{links}");
+        assert_eq!(peer.objects.2.lights.contains_key(&5), is_valid, "{links}");
+    }
+}
+
+#[test]
+fn a_corelnk_is_read_with_the_alternate_path_and_has_a_limit() {
+    let mut config = Config::default();
+    config.alternate_path = Some("/lwm2m".parse().unwrap());
+    config.max_values = 3;
+    let mut peer = Peer::with(objects(), Register::new("dev", 300), config);
+    for (links, expected) in [
+        ("</lwm2m/3/0>,</3/0>", "2.04"),
+        ("</lwm2m/9/9>", "4.00"),
+        ("</9/9>", "4.00"),
+        ("</a>,</3/0>,</3/0>", "2.04"),
+        ("</a>,</3/0>,</3/0>,</a>", "4.13"),
+    ] {
+        let write = format!(r#"[{{"n":"/lwm2m/3311/0/9/1","vs":"{links}"}}]"#);
+        let answer = peer.put("/lwm2m/3311/0/9", JSON, &write);
+        assert_eq!(answer, expected, "{links}");
+    }
+}
+
+#[test]
+fn what_links_a_resource_has_already_does_not_stop_a_write_of_another() {
+    let mut peer = Peer::new(objects());
+    let light = peer.objects.2.lights.get_mut(&0).unwrap();
+    // What they were to has gone since, or the application has something else there.
+    light.links = BTreeMap::from([(0, "</9/9>".into()), (1, "none".into())]);
+    let write = r#"[{"n":"/3311/0/9/2","vs":"</3/0>"}]"#;
+    assert_eq!(peer.post("/3311/0", JSON, write), "2.04");
+    assert_eq!(peer.objects.2.lights[&0].links.len(), 3);
+    let composite = r#"[{"n":"/3311/0/9/3","vs":"</3/0>"}]"#;
+    let answer = peer.send(RequestType::IPatch, "/", JSON, composite.as_bytes());
+    assert_eq!(answer.header.get_code(), "2.04");
+    assert_eq!(peer.objects.2.lights[&0].links.len(), 4);
 }
 
 #[test]
@@ -1900,7 +2006,7 @@ fn the_server_changes_the_lifetime() {
     );
 
     assert_eq!(peer.put("/1/0/1", TEXT, "-1"), "4.00");
-    assert_eq!(peer.put("/1/0/7", TEXT, "T"), "4.00");
+    assert_eq!(peer.put("/1/0/7", TEXT, "x"), "4.00");
     assert_eq!(peer.put("/1/0/7", TEXT, "U"), "2.04");
     assert_eq!(peer.put("/1/0/0", TEXT, "5"), "4.05");
     assert!(peer.sent().is_none());
@@ -2071,6 +2177,7 @@ fn a_client_registers_with_the_binding_of_the_server_object() {
         // This one says what the device has, and Queue Mode is not in it.
         (V1_1, true, None, "b=U", "U"),
         (V1_1, false, Some("TU"), "b=U", "TU"),
+        (V1_1, true, Some("T"), "b=U", "T"),
     ] {
         let case = format!("{version} {queue_mode} {stored:?}");
         let mut peer = bound(version, queue_mode, stored);
@@ -2113,7 +2220,7 @@ fn a_binding_that_the_device_cannot_work_with_is_refused() {
     assert!(peer.sent().is_none());
 
     let mut peer = Peer::new(objects());
-    for binding in ["T", "S", "UQ", "UU", "x"] {
+    for binding in ["UQ", "Q", "TQ", "UU", "TT", "u", "x", ""] {
         assert_eq!(peer.put("/1/0/7", TEXT, binding), "4.00", "{binding}");
         let values = format!(r#"[{{"n":"/1/0/7","vs":"{binding}"}},{{"n":"/1/0/1","v":900}}]"#);
         assert_eq!(peer.put("/1/0", JSON, &values), "4.00", "{binding}");
@@ -2141,6 +2248,12 @@ fn a_binding_of_1_1_is_a_list_that_does_not_change_the_registration() {
     let mut peer = Peer::new(objects());
     assert_eq!(peer.put("/1/0/7", TEXT, "UT"), "2.04");
     assert_eq!(text(&peer.get("/1/0/7")), "UT");
+    // UDP counts as supported when it is not in it.
+    for binding in ["T", "S", "N", "NST", "UTSN"] {
+        assert_eq!(peer.put("/1/0/7", TEXT, binding), "2.04", "{binding}");
+        assert_eq!(text(&peer.get("/1/0/7")), binding);
+        assert!(peer.sent().is_none(), "{binding}");
+    }
     let values = r#"[{"n":"/1/0/7","vs":"NU"},{"n":"/3/0/14","vs":"+01:00"}]"#;
     assert_eq!(peer.write_all(values), "2.04");
     assert_eq!(text(&peer.get("/1/0/7")), "NU");

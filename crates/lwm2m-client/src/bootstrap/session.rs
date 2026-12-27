@@ -9,9 +9,9 @@ use lwm2m_core::{
     coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
     data::{DataFormat, DecodeError, DecodeOptions, Node, Value, ValueType},
     discover::{self, Link},
-    links::Version,
+    links::{self, Version},
     path::Path,
-    registration::ProtocolVersion,
+    registration::{Bindings, ProtocolVersion},
 };
 
 use super::{
@@ -23,7 +23,7 @@ use super::{
 #[cfg(feature = "access-control")]
 use crate::access::Refused;
 use crate::{
-    dispatch::{self, LINK_FORMAT, Refusal},
+    dispatch::{self, BINDING, LINK_FORMAT, Refusal},
     object::{Contents, Objects, Resource, Values},
 };
 
@@ -371,6 +371,15 @@ impl Session {
         if size_of_nodes(&nodes) > self.max_stored {
             return Err(ResponseType::RequestEntityTooLarge);
         }
+        for node in &nodes {
+            if let Value::CoreLink(text) = &node.value {
+                // What they are to may come later, as with an object link.
+                let mut links = links::linked_instances(text, options);
+                links
+                    .try_for_each(|link| link.map(drop))
+                    .map_err(dispatch::not_links)?;
+            }
+        }
         let mut written = dispatch::gather(nodes, &resources)?;
         for resource in resources.iter().filter(|resource| resource.fixed) {
             let mut is_written = id == Some(resource.id);
@@ -571,8 +580,30 @@ impl Session {
         if stored_size(&mut view) > self.max_stored {
             return Err(Inconsistency::TooLarge);
         }
+        if !self.takes_bindings(changes) {
+            return Err(Inconsistency::Object(SERVER));
+        }
         changes.check(objects)?;
         Ok((servers, account_timeout))
+    }
+
+    /// Whether a device that is reached over UDP can have each Binding that was written to the
+    /// Server object. From LwM2M 1.1 on the `U` may be missing, as a client has to assume that the
+    /// server supports UDP all the same (LwM2M Core 1.1, section 6.2.1.2). In LwM2M 1.0 the device
+    /// would have to register with what it does not have (LwM2M 1.0.2, section 5.3.1).
+    fn takes_bindings(&self, changes: &Changes) -> bool {
+        let mut written = changes.of(SERVER).into_iter().flatten();
+        written.all(|(_, change)| {
+            let (Change::Replace(values) | Change::Update(values)) = change else {
+                return true;
+            };
+            let Some(Contents::Single(Value::String(binding))) = values.get(&BINDING) else {
+                return true;
+            };
+            binding.contains('U')
+                || self.version != ProtocolVersion::V1_0
+                    && Bindings::read(binding, self.version).is_ok()
+        })
     }
 
     /// Takes away the account that the bootstrap server has when it wrote another in its place:

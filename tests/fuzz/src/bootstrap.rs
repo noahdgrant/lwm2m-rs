@@ -17,6 +17,7 @@ use lwm2m_core::{
     bootstrap::{BOOTSTRAP_PATH, BootstrapRequest, Credentials},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{DataFormat, Node, Value, ValueType},
+    discover,
     path::Path,
 };
 use lwm2m_server::{
@@ -403,7 +404,7 @@ fn run(case: &mut Case) {
             + 4 * config.max_configuration_size
             + 600 * config.max_values
             + peers * (transfers_limit(&server_config.transfers) / 4 + 16 * 1024)
-            + server_config.max_sessions * 2 * 128 * MAX_ANSWERS
+            + server_config.max_sessions * 2 * size_of::<discover::Link>() * MAX_ANSWERS
             + 64 * 1024,
         server_config: server_config.clone(),
         started,

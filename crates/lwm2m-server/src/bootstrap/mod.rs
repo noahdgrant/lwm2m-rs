@@ -212,7 +212,7 @@ pub struct Config {
     pub max_sessions: usize,
     /// How many links and values a client that is asked what it has may answer with, in all answers
     /// of a bootstrap together. Past it the bootstrap fails. They are held until its end, and each
-    /// is of up to 128 bytes where a pointer has 64 bits, besides its text.
+    /// is of up to 136 bytes where a pointer has 64 bits, besides its text.
     ///
     /// The length of one answer is limited by
     /// [`max_response_body`](blockwise::Params::max_response_body) in [`transfers`](Self::transfers).

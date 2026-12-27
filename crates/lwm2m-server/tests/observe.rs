@@ -134,6 +134,47 @@ fn a_device_is_observed_until_the_application_stops() {
     assert_eq!(server.poll_timeout(), expires_at);
 }
 
+#[test]
+fn an_object_and_an_instance_are_observed_with_all_their_values() {
+    let (mut server, mut device, id) = registered(Config::default());
+    for (path, segments) in [(Path::Object(3), 1), (Path::Instance(3, 0), 2)] {
+        let what = Observe::new(path).with_format(DataFormat::SenmlJson);
+        let observation = server.observe(&id, &what, START).unwrap();
+        let request = device.asked(&mut server, START);
+        assert_eq!(observe::action(&request), Some(Action::Register));
+        let uri = request.get_option(CoapOption::UriPath).unwrap();
+        assert_eq!(uri.len(), segments);
+
+        let values = |sequence, level| {
+            let json = r#"[{"bn":"/3/0/","n":"0","vs":"Example"},{"n":"9","v":LEVEL}]"#;
+            let mut packet = content(110, json.replace("LEVEL", level));
+            observe::set_sequence(&mut packet, sequence);
+            packet
+        };
+        let expected = |level: i64| {
+            [
+                Node::new(Path::Resource(3, 0, 0), "Example".into()),
+                Node::new(BATTERY, level.into()),
+            ]
+        };
+        device.respond(&mut server, &request, values(1, "80"), START);
+        notify(&mut server, &mut device, &request, values(2, "79"), START);
+        let events = events(&mut server);
+        let nodes = events.iter().map(|event| {
+            let (Event::Observed { id, result, .. } | Event::Notified { id, result, .. }) = event
+            else {
+                panic!("{event:?}");
+            };
+            assert_eq!(*id, observation);
+            match &result.as_ref().unwrap().content {
+                Content::Nodes(nodes) => &nodes[..],
+                other => panic!("{other:?}"),
+            }
+        });
+        assert_eq!(nodes.collect::<Vec<_>>(), [expected(80), expected(79)]);
+    }
+}
+
 /// RFC 7641, section 4.4.
 #[test]
 fn the_numbers_of_notifications_may_come_round() {
@@ -783,6 +824,48 @@ fn a_client_sends_values_of_what_it_registered() {
         panic!("nothing was sent");
     };
     assert_eq!(nodes.len(), 200);
+}
+
+/// LwM2M Core 1.1, section 5.2.2, and LwM2M Transport 1.1, table 6.7.-4.
+#[test]
+fn a_send_loses_only_the_values_of_objects_with_versions_that_cannot_be_read() {
+    let mut server = server_with(Config::default());
+    let mut device = Device::new(1);
+    let objects = "</9>;ver=x,</5>;ver=1,</3/0>,</9/0>,</5/0>,</26241/0>;ver=1.300";
+    let id = device.register(&mut server, V1_1, objects);
+    events(&mut server);
+    let mut send = |payload: &str| {
+        let answer = send(&mut server, &mut device, 110, payload.as_bytes());
+        (answer, events(&mut server))
+    };
+
+    // The state of the firmware (5) is a number in the version that is known.
+    let (answer, events) = send(
+        r#"[{"n":"/9/0/1","v":1},{"n":"/3/0/9","v":80},{"n":"/5/0/3","vs":"x"},
+            {"n":"/26241/0/1/0","vb":true}]"#,
+    );
+    assert_eq!(answer, "2.04");
+    let battery = Node::new(BATTERY, Value::Integer(80));
+    assert_eq!(sent(&events), (id, vec![battery]));
+
+    // There is nothing to tell when that is all.
+    let nothing = ("2.04".to_owned(), Vec::new());
+    assert_eq!(send(r#"[{"n":"/9/0/1","v":1}]"#), nothing);
+
+    // An instance that is not registered is still an error, of such an object too.
+    let refused = ("4.04".to_owned(), Vec::new());
+    for path in ["/9/1/1", "/3303/0/5700", "/3/1/9"] {
+        let payload =
+            format!(r#"[{{"n":"/3/0/9","v":80}},{{"n":"/9/0/1","v":1}},{{"n":"{path}","v":1}}]"#);
+        assert_eq!(send(&payload), refused, "{path}");
+    }
+}
+
+#[test]
+fn a_send_without_values_is_told_to_the_application() {
+    let (mut server, mut device, id) = registered(Config::default());
+    assert_eq!(send(&mut server, &mut device, 110, b"[]"), "2.04");
+    assert_eq!(sent(&events(&mut server)), (id, Vec::new()));
 }
 
 #[test]

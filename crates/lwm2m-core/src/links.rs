@@ -1,6 +1,6 @@
-//! The objects a client lists when it registers.
+//! The objects a client lists when it registers, and what a value with links is to.
 //!
-//! They travel in CoRE Link Format (RFC 6690). `coap-lite` has a parser for it that repairs
+//! Both are in CoRE Link Format (RFC 6690). `coap-lite` has a parser for it that repairs
 //! malformed links and can panic on a malformed quoted value, so this one is separate, and strict.
 
 use alloc::{
@@ -10,7 +10,7 @@ use alloc::{
 };
 use core::{fmt, str::FromStr};
 
-use crate::path::Path;
+use crate::{data::DecodeOptions, path::Path};
 
 /// What marks the link of the path the objects are under (LwM2M Transport 1.1, section 6.4.1).
 const RESOURCE_TYPE: &str = "oma.lwm2m";
@@ -91,6 +91,75 @@ impl ObjectLinks {
         self.alternate_path.as_ref()
     }
 
+    /// Reads them as [`from_str`](Self::from_str) does, and also gives what was left out because
+    /// the version of an object cannot be read: that object, and its instances.
+    pub fn read(text: &str) -> Result<(Self, Vec<ObjectId>), ParseLinksError> {
+        let mut found = Self::default();
+        // The root may be listed after the objects under it, and need not have its type when
+        // it is `/`, as in the example of LwM2M Core 1.1, section 6.2.1.
+        let has_type = |link: &Link<'_>| {
+            link.attribute("rt")
+                .is_some_and(|types| types.split(' ').any(|name| name == RESOURCE_TYPE))
+        };
+        let (mut typed, mut slash) = (None, None);
+        for link in parse(text) {
+            let link = link?;
+            if typed.is_none() && has_type(&link) {
+                typed = Some(link);
+            }
+            if slash.is_none() && link.target == "/" {
+                slash = Some(link);
+            }
+        }
+        if let Some(root) = typed.or(slash) {
+            if root.target != "/" {
+                found.alternate_path = Some(root.target.parse()?);
+            }
+            // They may be on a separate link to `/`.
+            let formats = (root.attribute("ct")).or_else(|| slash?.attribute("ct"));
+            if let Some(formats) = formats {
+                found.content_formats = formats
+                    .split(' ')
+                    .map(|format| number(format).ok_or(ParseLinksError::ContentFormat))
+                    .collect::<Result<_, _>>()?;
+            }
+        }
+
+        let prefix = found
+            .alternate_path
+            .as_ref()
+            .map_or("", |path| path.as_str());
+        let (mut unsupported, mut left_out) = (Vec::new(), Vec::new());
+        for link in parse(text) {
+            let link = link?;
+            let path = link.target.strip_prefix(prefix).map(str::parse);
+            let id = match path {
+                Some(Ok(Path::Object(object))) => ObjectId::Object(object),
+                Some(Ok(Path::Instance(object, instance))) => ObjectId::Instance(object, instance),
+                _ => continue,
+            };
+            let version = link.attribute("ver");
+            match version.map(|version| version.parse()).transpose() {
+                Ok(version) => found.objects.push(ObjectLink { id, version }),
+                Err(_) => {
+                    unsupported.push(id.object());
+                    left_out.push(id);
+                }
+            }
+        }
+        if !unsupported.is_empty() {
+            unsupported.sort_unstable();
+            found.objects.retain(|link| {
+                let is_supported = unsupported.binary_search(&link.id.object()).is_err();
+                if !is_supported {
+                    left_out.push(link.id);
+                }
+                is_supported
+            });
+        }
+        Ok((found, left_out))
+    }
+
     /// The same links, with the objects under `path`.
     pub fn with_alternate_path(mut self, path: AlternatePath) -> Self {
         self.alternate_path = Some(path);
@@ -124,6 +193,14 @@ impl FromStr for AlternatePath {
         valid
             .then(|| Self(text.to_owned()))
             .ok_or(ParseLinksError::AlternatePath)
+    }
+}
+
+impl ObjectId {
+    fn object(self) -> u16 {
+        match self {
+            Self::Object(object) | Self::Instance(object, _) => object,
+        }
     }
 }
 
@@ -165,55 +242,12 @@ impl FromStr for ObjectLinks {
 
     /// Links that are not to an object or an instance are left out: a client may list
     /// resources of its own that are not LwM2M's.
+    ///
+    /// So is an object whose version cannot be read, with its instances, as one that is not
+    /// supported: it does not stop the registration (LwM2M Core 1.1, section 6.2.1).
+    /// [`read`](ObjectLinks::read) says which.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let mut found = Self::default();
-        // The root may be listed after the objects under it, and need not have its type when
-        // it is `/`, as in the example of LwM2M Core 1.1, section 6.2.1.
-        let has_type = |link: &Link<'_>| {
-            link.attribute("rt")
-                .is_some_and(|types| types.split(' ').any(|name| name == RESOURCE_TYPE))
-        };
-        let (mut typed, mut slash) = (None, None);
-        for link in parse(text) {
-            let link = link?;
-            if typed.is_none() && has_type(&link) {
-                typed = Some(link);
-            }
-            if slash.is_none() && link.target == "/" {
-                slash = Some(link);
-            }
-        }
-        if let Some(root) = typed.or(slash) {
-            if root.target != "/" {
-                found.alternate_path = Some(root.target.parse()?);
-            }
-            // They may be on a separate link to `/`.
-            let formats = (root.attribute("ct")).or_else(|| slash?.attribute("ct"));
-            if let Some(formats) = formats {
-                found.content_formats = formats
-                    .split(' ')
-                    .map(|format| number(format).ok_or(ParseLinksError::ContentFormat))
-                    .collect::<Result<_, _>>()?;
-            }
-        }
-
-        let prefix = found
-            .alternate_path
-            .as_ref()
-            .map_or("", |path| path.as_str());
-        for link in parse(text) {
-            let link = link?;
-            let path = link.target.strip_prefix(prefix).map(str::parse);
-            let id = match path {
-                Some(Ok(Path::Object(object))) => ObjectId::Object(object),
-                Some(Ok(Path::Instance(object, instance))) => ObjectId::Instance(object, instance),
-                _ => continue,
-            };
-            let version = link.attribute("ver");
-            let version = version.map(|version| version.parse()).transpose()?;
-            found.objects.push(ObjectLink { id, version });
-        }
-        Ok(found)
+        Self::read(text).map(|(links, _)| links)
     }
 }
 
@@ -253,6 +287,48 @@ impl fmt::Display for ObjectLinks {
         }
         Ok(())
     }
+}
+
+/// The object instances that a [`Value::CoreLink`](crate::data::Value::CoreLink) has links to, as
+/// a [`Value::ObjectLink`](crate::data::Value::ObjectLink) has them: the object, then the instance.
+///
+/// Links to anything else are left out: to an object, a resource or a resource instance, and to
+/// what is not of LwM2M, such as a URI with a scheme. So are links to an instance that are not
+/// plainly its path, such as `</9/9>`: one with a host, a query or percent-encoding is not
+/// recognised. When the client has an alternate path, links
+/// are read with it in front, and without. Any link counts for [`DecodeOptions::max_values`].
+/// Nothing follows an error.
+pub fn linked_instances<'a>(
+    text: &'a str,
+    options: DecodeOptions<'a>,
+) -> impl Iterator<Item = Result<(u16, u16), ParseLinksError>> + 'a {
+    let prefix = options.root.map_or("", AlternatePath::as_str);
+    let instance = move |target: &str| {
+        let path = target.strip_prefix(prefix).unwrap_or(target);
+        let path = path.strip_prefix('/')?;
+        // Some of the specification's own examples of links end in a slash.
+        let path = path.strip_suffix('/').unwrap_or(path);
+        let (object, instance) = path.split_once('/')?;
+        Some((number(object)?, number(instance)?))
+    };
+    let mut left = options.max_values;
+    let mut links = parse(text);
+    core::iter::from_fn(move || {
+        loop {
+            let link = match links.next()? {
+                Ok(link) => link,
+                Err(error) => return Some(Err(error)),
+            };
+            let Some(fewer) = left.checked_sub(1) else {
+                links = parse("");
+                return Some(Err(ParseLinksError::TooManyLinks));
+            };
+            left = fewer;
+            if let Some(instance) = instance(link.target) {
+                return Some(Ok(instance));
+            }
+        }
+    })
 }
 
 /// Reads a list of links, one at a time. Nothing follows an error.
@@ -513,6 +589,99 @@ mod tests {
     }
 
     #[test]
+    fn an_object_with_a_version_that_cannot_be_read_is_left_out_with_its_instances() {
+        for version in [
+            "=1.300",
+            "=256.0",
+            "=1",
+            "=1.+1",
+            "=1.0.1",
+            "=\"1.0 \"",
+            "=x",
+            "=",
+            "",
+        ] {
+            let text = alloc::format!(
+                "</>;ct=110,</9/0>,</3/0>,</9>;ver{version},</9/1>,</10>;ver=1.1,</3>;ver=1.2"
+            );
+            let (links, left_out) = ObjectLinks::read(&text).unwrap();
+            assert_eq!(text.parse(), Ok(links.clone()));
+            let expected = [
+                instance(3, 0),
+                object(10, Some(Version(1, 1))),
+                object(3, Some(Version(1, 2))),
+            ];
+            assert_eq!(links.objects, expected, "{version}");
+            assert_eq!(links.content_formats, [110]);
+            let expected = [
+                ObjectId::Object(9),
+                ObjectId::Instance(9, 0),
+                ObjectId::Instance(9, 1),
+            ];
+            assert_eq!(left_out, expected, "{version}");
+        }
+    }
+
+    #[test]
+    fn several_objects_with_versions_that_cannot_be_read_are_left_out_in_any_order() {
+        let text = "</30/0>,</9/0>,</30>;ver=x,</3/0>,</9>;ver=x,</20>;ver=1,</5/0>,</20/0>,</9/1>,</30/1>";
+        let (links, mut left_out) = ObjectLinks::read(text).unwrap();
+        assert_eq!(links.objects, [instance(3, 0), instance(5, 0)]);
+        assert_eq!(links.to_string(), "</3/0>,</5/0>");
+        left_out.sort_unstable();
+        let expected = [
+            ObjectId::Object(9),
+            ObjectId::Object(20),
+            ObjectId::Object(30),
+            ObjectId::Instance(9, 0),
+            ObjectId::Instance(9, 1),
+            ObjectId::Instance(20, 0),
+            ObjectId::Instance(30, 0),
+            ObjectId::Instance(30, 1),
+        ];
+        assert_eq!(left_out, expected);
+    }
+
+    fn linked(text: &str, options: DecodeOptions<'_>) -> Result<Vec<(u16, u16)>, ParseLinksError> {
+        linked_instances(text, options).collect()
+    }
+
+    #[test]
+    fn the_instances_that_links_are_to_are_found_among_the_others() {
+        let default = DecodeOptions::default();
+        let text = "</3/0>;title=\"</4/4>, a\",</3>,</3/0/1>;gt=23,</9/9>,</3/0/11/0>,</1/2/>, \
+                    </65535/65535>,<coap://x/5/0>,<//5/0>,<5/0>,</5/0?a>,</a/0>,</5/65536>,</>,<>";
+        let expected = [(3, 0), (9, 9), (1, 2), (65535, 65535)];
+        assert_eq!(linked(text, default), Ok(expected.into()));
+        assert_eq!(linked("", default), Ok(Vec::new()));
+
+        let root = "/lwm2m".parse().unwrap();
+        let options = default.with_root(Some(&root));
+        let text = "</lwm2m/3/0>,</9/9>,</lwm2m>,</lwm2m/3>,</lwm2m2/3>,</a/3/0>";
+        assert_eq!(linked(text, options), Ok(vec![(3, 0), (9, 9)]));
+    }
+
+    #[test]
+    fn what_is_not_links_has_an_error_and_nothing_after_it() {
+        let default = DecodeOptions::default();
+        for text in ["not a link", "3:0", "</3/0", "</3/0>,", "</3/0>;gt=\"1"] {
+            assert!(linked(text, default).is_err(), "{text}");
+        }
+        let mut links = linked_instances("</3/0>,x,</4/0>", default);
+        assert_eq!(links.next(), Some(Ok((3, 0))));
+        assert_eq!(links.next(), Some(Err(ParseLinksError::Format)));
+        assert_eq!(links.next(), None);
+
+        // Those to anything else count too.
+        let options = default.with_max_values(2);
+        assert_eq!(linked("</a>,</3/0>", options), Ok(vec![(3, 0)]));
+        let mut links = linked_instances("</a>,</3/0>,</b>,</4/0>", options);
+        assert_eq!(links.next(), Some(Ok((3, 0))));
+        assert_eq!(links.next(), Some(Err(ParseLinksError::TooManyLinks)));
+        assert_eq!(links.next(), None);
+    }
+
+    #[test]
     fn malformed_text_is_an_error() {
         use ParseLinksError::*;
         for (text, error) in [
@@ -524,9 +693,6 @@ mod tests {
             ("</3>;ver=\"", Format),
             ("</3>;ver=\"1.0", Format),
             ("</3>;ver=\"1.0\\", Format),
-            ("</3>;ver=1", Version),
-            ("</3>;ver=1.+1", Version),
-            ("</3>;ver", Version),
             ("</>;rt=\"oma.lwm2m\";ct=\"60  110\"", ContentFormat),
             ("</>;rt=\"oma.lwm2m\";ct=65536", ContentFormat),
             ("</>;ct=+60", ContentFormat),

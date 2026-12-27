@@ -867,6 +867,22 @@ fn a_refusal_makes_the_device_bootstrap_at_once_and_the_attempts_go_on() {
     assert_eq!(world.log()[..3], expected);
 }
 
+#[test]
+fn a_device_registers_over_udp_with_a_server_whose_binding_does_not_have_it() {
+    let mut world = World::new();
+    world.answers.insert(1, Accept);
+    world.configure(&[(1, &[])]);
+    let binding = Node::new(Path::Resource(1, 1, 7), "T".into());
+    let written = (RequestType::Put, "/1/1/7".to_string(), vec![binding]);
+    world.configuration.push(written);
+    let mut world = world.start();
+    world.run(1);
+    assert_eq!(world.log(), ["0 bootstrap", "0 register 1"]);
+    assert!(world.is_registered(1));
+    let binding = world.objects.1.accounts[&1].binding.as_deref();
+    assert_eq!(binding, Some("T"));
+}
+
 /// The server does not know the identity (`unknown_psk_identity`).
 const UNKNOWN: u8 = 115;
 
