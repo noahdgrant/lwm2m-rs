@@ -45,7 +45,8 @@ pub trait Access<A> {
 
     /// Whether to take the values that a client sends by itself (LwM2M Core 1.1, section 6.4.6).
     /// It is called for each Send that is well-formed, and only of instances the client has
-    /// registered. When it does, an [`Event::Sent`](crate::Event::Sent) follows. When it does
+    /// registered. It does not get the values that are ignored, as [`Event::Sent`](crate::Event::Sent)
+    /// says, and is not called when there are no others. When it does, an [`Event::Sent`](crate::Event::Sent) follows. When it does
     /// not, the answer is 4.00, as LwM2M Transport 1.1, section 6.7, has no code for it.
     ///
     /// Values that mean nothing to the application are no reason to refuse the others. By default

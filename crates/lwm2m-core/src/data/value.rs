@@ -23,6 +23,11 @@ pub enum Value {
     /// The object and the instance linked to. Both are 65535 when it links to nothing.
     ObjectLink(u16, u16),
     /// Links to resources, in CoRE Link Format (RFC 6690).
+    ///
+    /// A client of this project refuses to have one written that has a link to an object instance
+    /// that is not there. It recognises such a link when it is plainly the path, as `</9/9>`, and
+    /// not with a host, a query or percent-encoding
+    /// ([`linked_instances`](crate::links::linked_instances)).
     CoreLink(String),
     /// Nothing: an object instance that has no resources, or a multiple-instance resource that
     /// has no instances. It is of no type, and never the value of a single resource.

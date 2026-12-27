@@ -199,8 +199,12 @@ fn discover(case: &mut Case) {
         let options = all.with_root(root.as_ref()).with_max_values(max);
         let limit = 2 * max * size_of::<Link>() + 8 * text.len() + 1024;
         match case.within("memory to read", limit, || discover::decode(&text, options)) {
-            Ok(links) => {
+            Ok(mut links) => {
                 assert!(links.len() <= max, "{} links, and not {max}", links.len());
+                // That is not written.
+                links
+                    .iter_mut()
+                    .for_each(|link| link.has_unreadable_version = false);
                 let again = discover::encode(&links);
                 same(&discover::decode(&again, all), &links, &again);
                 case.count("read again");

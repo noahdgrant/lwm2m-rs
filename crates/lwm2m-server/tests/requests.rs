@@ -420,6 +420,23 @@ fn an_answer_with_too_many_values_or_links_is_an_error() {
     }
 }
 
+/// LwM2M Core 1.1, section 6.3.2.
+#[test]
+fn a_discover_of_an_object_with_a_version_that_cannot_be_read_has_the_rest() {
+    let mut world = registered_with(Config::default(), V1_1, "</3/0>,</9>;ver=x,</9/0>");
+    let links = "</9>;ver=x;pmin=5,</9/0>,</9/0/1>";
+    let request = Request::discover(Path::Object(9));
+    let (_, result) = run(&mut world, &request, content(40, links));
+    let Ok(Content::Links(links)) = result else {
+        panic!("{result:?}");
+    };
+    let paths: Vec<_> = links.iter().map(|link| link.path.to_string()).collect();
+    assert_eq!(paths, ["/9", "/9/0", "/9/0/1"]);
+    assert!(links[0].has_unreadable_version);
+    assert_eq!(links[0].version, None);
+    assert_eq!(links[0].attributes.min_period, Some(5));
+}
+
 fn unreadable(error: RequestError) -> Option<Unreadable> {
     match error {
         RequestError::Unreadable { reason, .. } => Some(reason),

@@ -125,7 +125,7 @@ An item that is in the lists of Core and of Transport counts in both. The headin
 | JSON of 1.0, in a client of 1.0 | DF-004-C-O | – | Yes | `a_client_of_1_0_lists_its_json_and_answers_in_it`, `a_client_of_1_0_takes_its_json`, `our_client_of_1_0_takes_and_gives_what_leshan_asks_for` |
 | JSON of 1.0, in a client of 1.1 | – | IDT-004-C-O | No | `a_format_that_does_not_fit_is_not_acceptable`. On purpose: 7.4.5 of Core 1.1.1 forbids it to a client of 1.1, against its own list. |
 | CBOR | – | IDT-005-C-O | Yes | `a_resource_is_written_in_each_format`, `our_client_takes_and_gives_a_value_of_each_type_in_each_format` |
-| The data types of appendix C | – | IDT-006-C-M | Yes | `our_client_takes_and_gives_a_value_of_each_type_in_each_format`, `a_number_must_be_of_the_type_and_fit`, `an_object_link_is_to_what_is_there_or_to_nothing`, `a_corelnk_to_an_instance_is_to_one_that_is_there` |
+| The data types of appendix C | – | IDT-006-C-M | Yes | `our_client_takes_and_gives_a_value_of_each_type_in_each_format`, `a_number_must_be_of_the_type_and_fit`, `an_object_link_is_to_what_is_there_or_to_nothing`, `a_corelnk_to_an_instance_is_to_one_that_is_there`. A link in a Corelnk is checked when it is plainly the path of an instance, as `</9/9>`, and not when it has a host, a query or percent-encoding. |
 | A unique client identifier | – | IDT-007-C-M | Yes | `a_register_is_written_as_each_version_has_it`, `a_client_registers_only_under_the_name_of_its_identity`. The application chooses it, and has to choose one of its own for each device. |
 | SenML JSON and SenML CBOR | – | IDT-008-C-O | Yes | `the_specifications_device_is_the_same_in_every_format`, `our_client_takes_and_gives_an_instance_in_each_format` |
 
@@ -207,14 +207,14 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
 | Read | DMSE-001-S-M | DMSE-001-S-M | Yes | `each_operation_is_sent_and_answered_as_the_specification_has_it`, `leshan_takes_and_gives_a_value_of_each_type_in_each_format` |
-| Discover | DMSE-002-S-M | DMSE-002-S-M | Yes | `leshan_keeps_attributes_and_discovers_them`, `leshan_discovers_the_instances_of_a_resource` |
+| Discover | DMSE-002-S-M | DMSE-002-S-M | Yes | `leshan_keeps_attributes_and_discovers_them`, `leshan_discovers_the_instances_of_a_resource`, `a_discover_of_an_object_with_a_version_that_cannot_be_read_has_the_rest` |
 | Write | DMSE-003-S-M | DMSE-003-S-M | Yes | `leshan_takes_and_gives_an_instance_in_each_format`, `what_is_written_is_in_the_payload` |
 | Write-Attributes | DMSE-004-S-M | DMSE-004-S-M | Yes | `each_operation_is_sent_and_answered_as_the_specification_has_it`, `leshan_keeps_attributes_and_discovers_them` |
 | `pmin`, `pmax`, `gt`, `lt` and `st` | DMSE-005-S-M, DMSE-006-S-M, DMSE-007-S-M, DMSE-008-S-M, DMSE-009-S-M | DMSE-005-S-M, DMSE-006-S-M, DMSE-007-S-M, DMSE-008-S-M, DMSE-009-S-M | Yes | `leshan_keeps_attributes_and_discovers_them`, `a_query_reads_back_as_it_is_written` |
 | Execute | DMSE-010-S-M | DMSE-010-S-M | Yes | `leshan_executes_with_arguments` |
 | Create and Delete | DMSE-011-S-M, DMSE-012-S-M | DMSE-011-S-M, DMSE-012-S-M | Yes | `leshan_creates_and_deletes_instances` |
 | Read-Composite and Write-Composite | – | DMSE-013-S-O, DMSE-014-S-O | Yes | `values_of_several_objects_are_read_at_once`, `values_of_several_objects_are_written_at_once`, `leshan_reads_and_writes_values_of_several_objects_at_once` |
-| Send | – | DMSE-015-S-O | Yes | `a_client_sends_values_of_what_it_registered`, `leshans_client_sends_us_values` |
+| Send | – | DMSE-015-S-O | Yes | `a_client_sends_values_of_what_it_registered`, `leshans_client_sends_us_values`, `a_send_loses_only_the_values_of_objects_with_versions_that_cannot_be_read` |
 
 ### Information reporting
 
@@ -313,7 +313,7 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Transport 5.6 and 5.7 | The Echo and Request-Tag options are those of draft-ietf-core-echo-request-tag-02, of June 2018, which gives them no numbers yet, and an Echo value 4 to 40 bytes | We go by RFC 9175, which the draft became: Echo is option 252, with 1 to 40 bytes, and Request-Tag is option 292 |
 | Core E.2 | A client registers again once the Disable Timeout (`/1/x/5`) has passed | After four Disables in a short time it waits longer, so that there is one registration a minute. Without DTLS anyone who forges the server's address could have a device register all the time |
 | Core 6.2 and E.2 | A server sets the Lifetime (`/1/x/1`), and there is no shortest one | A server that writes less than 20 seconds, other than 0, gets 4.00, and the Lifetime stays as it is. One message would otherwise have the device send Updates all the time. A bootstrap server and the application can set less. The client then still renews the registration at most once each 10 seconds, and registers again when it is over by then (`with_a_very_short_lifetime_the_client_registers_each_10_seconds_and_no_request_hurries_it`) |
-| Core 5.2.2 and 5.2.3 | What is about an object or a resource that is not supported is silently ignored, when possible | A resource that is not known is left out of a Write of an instance and of a Create. A request for one that is not there, or for such an object, gets 4.04, so that the server knows, as table 6.7 of Transport has it |
+| Core 5.2.2 and 5.2.3 | What is about an object or a resource that is not supported is silently ignored, when possible | A resource that is not known is left out of a Write of an instance and of a Create. A request for one that is not there, or for such an object, gets 4.04, so that the server knows, as table 6.7 of Transport has it. Our server ignores the values in a Send of a registered object whose version it cannot read, and takes the others (`a_send_loses_only_the_values_of_objects_with_versions_that_cannot_be_read`). One with a value of an instance that is not registered gets 4.04, and nothing of it is taken |
 | Core 5.1.2 | The grammar of `gt` and `lt` has no sign | We take and send negative numbers. A temperature can be below zero |
 | Transport 6.4.4 | Two of its examples have no notification when a value goes back over a threshold: from 48 to 42 with `gt=45`, and from 17 to 24 with `lt=20` | Our client notifies the server when the value crosses `gt` or `lt` in either direction (`thresholds_and_steps_decide_what_is_a_change`). Core 5.1.2 has it so, "each time the Observed Resource value crosses this threshold", and so do the examples of 1.0.2 (8.2.5) |
 | Core 5.1.2 | The table says that `pmax` is ignored when it is not greater than `pmin`, and the text only when it is smaller | One that is the same as `pmin` counts (`pmax_notifies_without_a_change`). The table of 1.0.2 has it so too |

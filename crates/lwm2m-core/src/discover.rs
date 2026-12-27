@@ -40,6 +40,10 @@ pub struct Link {
     pub enabler_version: Option<Version>,
     /// The version of an object, when the client says (`ver`).
     pub version: Option<Version>,
+    /// Whether the client says a version that cannot be read. [`version`](Self::version) is `None`
+    /// then, which otherwise means version 1.0 of an object that LwM2M does not define itself
+    /// (LwM2M Core 1.1, section 7.2.3). It is not written.
+    pub has_unreadable_version: bool,
     /// How many instances a multiple-instance resource has (`dim`).
     pub dimension: Option<u16>,
     /// Which server an instance of the Security, the Server or the OSCORE object is for (`ssid`),
@@ -61,6 +65,7 @@ impl Link {
             path,
             enabler_version: None,
             version: None,
+            has_unreadable_version: false,
             dimension: None,
             short_server_id: None,
             server_uri: None,
@@ -122,7 +127,8 @@ pub fn encode(links: &[Link]) -> String {
 /// without.
 ///
 /// The links are in the payload's order. Those that are not of something of LwM2M are left out,
-/// and so are attributes with a name that is not known. The memory used is limited by the payload's
+/// and so are attributes with a name that is not known. An object with a version that cannot be
+/// read is there without it, with [`Link::has_unreadable_version`]. The memory used is limited by the payload's
 /// length and [`DecodeOptions::max_values`] together: a link can be of 5 bytes, and a [`Link`] is
 /// of 128 where a pointer has 64 bits.
 pub fn decode(text: &str, options: DecodeOptions<'_>) -> Result<Vec<Link>, ParseLinksError> {
@@ -146,6 +152,7 @@ pub fn decode(text: &str, options: DecodeOptions<'_>) -> Result<Vec<Link>, Parse
             let version = link.attribute(name);
             version.map(|version| version.parse()).transpose()
         };
+        let object_version = version(VERSION);
         let id = |name| {
             let id = number::<u32>(&link, name)?.map(u16::try_from).transpose();
             id.map_err(|_| ParseLinksError::Attribute)
@@ -153,7 +160,8 @@ pub fn decode(text: &str, options: DecodeOptions<'_>) -> Result<Vec<Link>, Parse
         let link = Link {
             path,
             enabler_version: version(ENABLER_VERSION)?,
-            version: version(VERSION)?,
+            has_unreadable_version: object_version.is_err(),
+            version: object_version.unwrap_or_default(),
             dimension: id(DIMENSION)?,
             short_server_id: id(SHORT_SERVER_ID)?,
             server_uri: link.attribute(SERVER_URI).map(Cow::into_owned),
@@ -332,12 +340,33 @@ mod tests {
     }
 
     #[test]
+    fn a_version_that_cannot_be_read_does_not_cost_the_rest() {
+        for version in ["=1.300", "=1", "=x", "=", ""] {
+            let text =
+                alloc::format!("</9>;pmin=5;ver{version},</9/0>,</9/0/1>;dim=2,</3>;ver=1.1");
+            let links = read(&text).unwrap();
+            let mut object = Link::new(Path::Object(9));
+            object.has_unreadable_version = true;
+            object.attributes.min_period = Some(5);
+            let mut resource = Link::new(Path::Resource(9, 0, 1));
+            resource.dimension = Some(2);
+            let mut other = Link::new(Path::Object(3));
+            other.version = Some(Version(1, 1));
+            let instance = Link::new(Path::Instance(9, 0));
+            assert_eq!(links, [object, instance, resource, other], "{version}");
+            assert_eq!(
+                encode(&links),
+                "</9>;pmin=5,</9/0>,</9/0/1>;dim=2,</3>;ver=1.1"
+            );
+        }
+    }
+
+    #[test]
     fn a_malformed_payload_is_an_error() {
         use ParseLinksError::*;
         for (text, error) in [
             ("</3/0", Format),
             ("</3/0>,", Format),
-            ("</3>;ver=1", Version),
             ("</>;lwm2m=x", Version),
             ("</3/0/7>;dim=65536", Attribute),
             ("</3/0/7>;dim", Attribute),
