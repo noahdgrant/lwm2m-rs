@@ -23,7 +23,7 @@ use lwm2m_core::{
 #[cfg(feature = "firmware-update")]
 use crate::object::Piece;
 use crate::{
-    Event,
+    Config, Event,
     access::{self, Need, Origins, Permitted, Right},
     later::{Request, TicketId},
     object::{CanWrite, Contents, Error, Object, Objects, Operations, Resource, Values},
@@ -32,8 +32,9 @@ use crate::{
 /// The objects no server gets to: Security and OSCORE.
 const HIDDEN_OBJECTS: [u16; 2] = [0, 21];
 
-/// The Server object, and its Binding.
+/// The Server object, its Lifetime and its Binding.
 const SERVER: u16 = 1;
+const LIFETIME: u16 = 1;
 pub(crate) const BINDING: u16 = 7;
 
 pub(crate) const DEVICE: u16 = 3;
@@ -336,6 +337,10 @@ pub(crate) struct Dispatcher {
     attributes: BTreeMap<Path, Attributes>,
     max_attribute_paths: usize,
     max_values: usize,
+    /// The shortest lifetime that a server can write, in seconds.
+    shortest_lifetime: u32,
+    #[cfg(feature = "access-control")]
+    keep_last_rights: bool,
     /// How many times the attributes changed.
     revision: u32,
 }
@@ -345,16 +350,18 @@ impl Dispatcher {
         root: Option<AlternatePath>,
         version: ProtocolVersion,
         supported: Bindings,
-        max_attribute_paths: usize,
-        max_values: usize,
+        config: &Config,
     ) -> Self {
         Self {
             root,
             version,
             supported,
             attributes: BTreeMap::new(),
-            max_attribute_paths,
-            max_values,
+            max_attribute_paths: config.max_attribute_paths,
+            max_values: config.max_values,
+            shortest_lifetime: config.shortest_lifetime,
+            #[cfg(feature = "access-control")]
+            keep_last_rights: config.keep_last_rights,
             revision: 0,
         }
     }
@@ -543,7 +550,11 @@ impl Dispatcher {
         if !are_there(&done.new, objects) {
             return Outcome::Answered(Reply::code(ResponseType::InternalServerError));
         }
-        let followed = access::follow(&done.events, done.server, objects);
+        #[cfg(feature = "access-control")]
+        let keep_last = self.keep_last_rights;
+        #[cfg(not(feature = "access-control"))]
+        let keep_last = false;
+        let followed = access::follow(&done.events, done.server, keep_last, objects);
         done.events.extend(followed);
         for event in &done.events {
             if let Event::Deleted(path) = event {
@@ -991,6 +1002,7 @@ impl Dispatcher {
                 target.merge(*instance, values, asking)?;
                 new.extend(target.brought(*instance, values));
                 self.check_binding((*object, *instance), values, asking.server, objects)?;
+                self.check_lifetime((*object, *instance), values, asking.server, objects)?;
             }
         }
         // The values are read, and may be large.
@@ -1313,6 +1325,7 @@ impl Dispatcher {
             target.merge(instance, &mut values, asking)?;
         }
         self.check_binding((object, instance), &values, asking.server, objects)?;
+        self.check_lifetime((object, instance), &values, asking.server, objects)?;
         // The values are read, and may be large.
         request.payload = Vec::new();
 
@@ -1437,6 +1450,29 @@ impl Dispatcher {
         let mut request = Request::new(server, None);
         match target.object.read(instance, BINDING, &mut request) {
             Ok(Contents::Single(Value::String(held))) if held == *text => Ok(()),
+            _ => Err(Code(ResponseType::BadRequest)),
+        }
+    }
+
+    /// Refuses a Lifetime of the Server object that is shorter than the application wants
+    /// ([`Config::shortest_lifetime`]). The one that is there may always be written back.
+    fn check_lifetime(
+        &self,
+        (object, instance): (u16, u16),
+        values: &Values,
+        server: u16,
+        objects: &mut dyn Objects,
+    ) -> Result<(), Refusal> {
+        let Some(Contents::Single(Value::Integer(seconds))) = values.get(&LIFETIME) else {
+            return Ok(());
+        };
+        if object != SERVER || !(1..self.shortest_lifetime.into()).contains(seconds) {
+            return Ok(());
+        }
+        let target = Target::find(objects, SERVER, Some(instance), Need::Nothing)?;
+        let mut request = Request::new(server, None);
+        match target.object.read(instance, LIFETIME, &mut request) {
+            Ok(Contents::Single(Value::Integer(held))) if held == *seconds => Ok(()),
             _ => Err(Code(ResponseType::BadRequest)),
         }
     }

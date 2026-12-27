@@ -72,19 +72,16 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(60 * 60);
 /// How long a Register or an Update waits at least when too many messages were sent for one more.
 const LATER: Duration = Duration::from_secs(1);
 
-/// The least time from one Update that only renews the registration to the next. A server that sets a
-/// very short lifetime can cause no more of them for long than one that triggers them.
-pub(crate) const RENEWAL: Duration = Duration::from_secs(10);
-
-/// How many Updates servers can cause at once, and how long after that until each of the next. The
-/// peer decides how often it asks, and can be anyone who forges the server's address.
+/// How many Updates servers can cause at once with [`Config::limit_updates`], and how long after that
+/// until each of the next.
 const PROMPTED: Allowance = Allowance::new(8, Duration::from_secs(10));
 
-/// The same for the registrations after a Disable. Each costs a De-register, all of the objects and
-/// maybe a handshake, so there are fewer.
+/// The same for the registrations after a Disable, with [`Config::limit_disables`]. Each costs a
+/// De-register, all of the objects and maybe a handshake, so there are fewer.
 ///
 /// Each client has its own, and an endpoint begins a new one when it makes a client anew: when it is
-/// started, or a bootstrap changes the account. The bootstraps that servers cause are limited.
+/// started, or a bootstrap changes the account. The bootstraps that servers cause
+/// are limited with `limit_triggers` of the endpoint's `Config`.
 const REENABLED: Allowance = Allowance::new(4, Duration::from_secs(60));
 
 /// How a client behaves. The default has the values the specifications give: start from it, and
@@ -189,6 +186,58 @@ pub struct Config {
     /// than the server's by the time that a message takes to arrive: the server counts from when it
     /// got the last one.
     pub awake_time: Duration,
+    /// Limits the Updates that servers cause, such as with Registration Update Trigger (`/1/x/8`): 8 at
+    /// once, and then one each 10 seconds, with the last of what they changed. The default is false:
+    /// each trigger has its Update, as the specification has it (LwM2M Core 1.1, table E.2-2).
+    ///
+    /// It is against a server that empties the device's battery, and without DTLS against anyone who
+    /// can forge the server's address.
+    pub limit_updates: bool,
+    /// Limits the registrations after a Disable (`/1/x/4`): 4 at once, and then one each minute. The
+    /// default is false: the client registers again as soon as the Disable Timeout has passed, however
+    /// often the server disables itself, as the specification has it (LwM2M Core 1.1, table E.2-2).
+    ///
+    /// It is against the same as [`limit_updates`](Self::limit_updates). Each such registration costs
+    /// more than an Update.
+    pub limit_disables: bool,
+    /// The shortest Lifetime (`/1/x/1`), in seconds, that a server can write. It gets 4.00 for a
+    /// shorter one, other than 0, unless that is what the Server object has. The client then also
+    /// renews no registration more often than at half of this, so that one that a bootstrap server or
+    /// the application has set even shorter ends each time, and the client registers again.
+    ///
+    /// The default is 0, for no limit, as the specification has none (LwM2M Core 1.1, sections 6.2 and
+    /// E.2). A server can then have the device send up to two Updates a second, all the time, with one
+    /// message.
+    pub shortest_lifetime: u32,
+    /// Keeps the last instance of the Access Control object when a server deletes what it is about,
+    /// as with no instance each server has all rights. The default is false: it goes with that, as the
+    /// specification has it (LwM2M Core 1.1, section 8.1.2.2).
+    ///
+    /// With this a server cannot open the device for all others.
+    /// [`bootstrap::Config::keep_rights`](crate::bootstrap::Config::keep_rights) is the same for a
+    /// bootstrap server.
+    #[cfg(feature = "access-control")]
+    pub keep_last_rights: bool,
+}
+
+impl Config {
+    /// The same, with all that protects the device beyond what the specification has, and breaks one
+    /// of its rules for that: [`limit_updates`](Self::limit_updates),
+    /// [`limit_disables`](Self::limit_disables), a [`shortest_lifetime`](Self::shortest_lifetime) of
+    /// 20 seconds, and with the feature `access-control` `keep_last_rights`.
+    ///
+    /// An [`Endpoint`](crate::endpoint::Endpoint) has
+    /// [one that does this too](crate::endpoint::Config::protected).
+    pub fn protected(mut self) -> Self {
+        self.limit_updates = true;
+        self.limit_disables = true;
+        self.shortest_lifetime = 20;
+        #[cfg(feature = "access-control")]
+        {
+            self.keep_last_rights = true;
+        }
+        self
+    }
 }
 
 /// When a device may sleep: see [`Client::may_sleep`].
@@ -219,6 +268,11 @@ impl Default for Config {
             confirm_every: Duration::ZERO,
             fresh_within: None,
             awake_time: transfers.exchange.max_transmit_wait(),
+            limit_updates: false,
+            limit_disables: false,
+            shortest_lifetime: 0,
+            #[cfg(feature = "access-control")]
+            keep_last_rights: false,
         }
     }
 }
@@ -289,8 +343,8 @@ pub enum Event {
     /// The server executed Disable, and the client is not registered any more. It drops each
     /// datagram and sends nothing until `until`, when it registers again.
     ///
-    /// That is after the Disable Timeout (`/1/x/5`), and later for a server that does this over and
-    /// over: after a Disable there are at most 4 registrations at once, and then one each minute.
+    /// That is after the Disable Timeout (`/1/x/5`), and with [`Config::limit_disables`] later for a
+    /// server that does this over and over.
     ///
     /// Whoever runs the client has to close the connection to the server once what
     /// [`Client::poll_transmit`] still has is sent, which ends the De-register, and open a new one
@@ -755,6 +809,10 @@ const MAX_TOUCHED: usize = 16;
 /// The Server object is where the lifetime is, and it can execute Registration Update Trigger and
 /// Disable, all of which the client acts on. [`objects::Server`](crate::objects::Server) is one.
 ///
+/// **By default the server decides how much of that there is**, as the specification has it. It can
+/// have the device send all the time, and so empty its battery. Without DTLS so can anyone who forges
+/// the server's address. [`Config::protected`] has limits against that.
+///
 /// # Observations
 ///
 /// The server can observe an object, an instance, a resource or a resource instance, or several of
@@ -812,8 +870,8 @@ const MAX_TOUCHED: usize = 16;
 /// [`reconnected`](Self::reconnected).
 ///
 /// The lifetime decides how long it can sleep: an Update is sent some 93 seconds before its end, or
-/// at half of it when it is short, but at most one each 10 seconds. With one below some 3 minutes the device never sleeps. `pmax`
-/// wakes it too.
+/// at half of it when it is short. With one below some 3 minutes the device never sleeps. `pmax` wakes
+/// it too.
 ///
 /// A device with several servers has a client for each. It may sleep once it may by all of them, and
 /// has to wake at the earliest [`Sleep::until`].
@@ -851,10 +909,12 @@ pub struct Client<R> {
     state: State,
     pending: Option<Pending>,
     attempts: Attempts,
-    /// The Updates that servers have caused.
-    prompted: Allowance,
-    /// The registrations that came after a Disable.
-    reenabled: Allowance,
+    /// The Updates that servers have caused, if there is a limit.
+    prompted: Option<Allowance>,
+    /// The registrations that came after a Disable, if there is a limit.
+    reenabled: Option<Allowance>,
+    /// The least time from one Update that only renews the registration to the next.
+    renewal: Duration,
     /// Whether the connection of the last registration ended soon after it was made.
     was_brief: bool,
     sending: Option<Sending>,
@@ -902,14 +962,8 @@ impl<R: Random> Client<R> {
         config: Config,
         mut random: R,
     ) -> Result<Self, RegistrationError> {
-        let root = config.alternate_path;
-        let dispatcher = Dispatcher::new(
-            root,
-            parameters.version,
-            parameters.bindings,
-            config.max_attribute_paths,
-            config.max_values,
-        );
+        let root = config.alternate_path.clone();
+        let dispatcher = Dispatcher::new(root, parameters.version, parameters.bindings, &config);
         let given = Modes::of(&parameters);
         let wanted = Registration {
             parameters,
@@ -958,8 +1012,9 @@ impl<R: Random> Client<R> {
             state: State::Idle,
             pending: None,
             attempts: Attempts::first(),
-            prompted: PROMPTED,
-            reenabled: REENABLED,
+            prompted: config.limit_updates.then_some(PROMPTED),
+            reenabled: config.limit_disables.then_some(REENABLED),
+            renewal: Duration::from_secs(config.shortest_lifetime.into()) / 2,
             was_brief: false,
             sending: None,
             #[cfg(feature = "firmware-update")]
@@ -1459,7 +1514,9 @@ impl<R: Random> Client<R> {
         if let State::Disabled(until) = self.state {
             self.look_at(objects);
             if until <= now {
-                self.reenabled.sent(now);
+                if let Some(reenabled) = &mut self.reenabled {
+                    reenabled.sent(now);
+                }
                 self.send_register(None, now);
             }
             return self.report(objects, now);
@@ -1515,7 +1572,8 @@ impl<R: Random> Client<R> {
             (None, State::Retrying(at) | State::Disabled(at)) => Some(*at),
             (None, State::Registered(registered)) => {
                 let due = registered.due.map(|(update_at, _)| update_at);
-                let held = registered.is_held.then(|| self.prompted.next_at());
+                let held = self.prompted.as_ref().filter(|_| registered.is_held);
+                let held = held.map(Allowance::next_at);
                 due.into_iter().chain(held).min()
             }
             (None, _) => None,
@@ -2128,7 +2186,7 @@ impl<R: Random> Client<R> {
                         self.state = State::Registered(Registered {
                             since: now,
                             location,
-                            due: due(&pending, self.patience, now),
+                            due: due(&pending, self.patience, self.renewal, now),
                             known: pending.registration,
                             refresh: false,
                             is_held: false,
@@ -2142,7 +2200,7 @@ impl<R: Random> Client<R> {
             }
             State::Registered(registered) => match expect(ResponseType::Changed) {
                 Ok(_) => {
-                    registered.due = due(&pending, self.patience, now);
+                    registered.due = due(&pending, self.patience, self.renewal, now);
                     registered.known = pending.registration;
                     self.events.push_back(Event::Updated);
                 }
@@ -2169,7 +2227,9 @@ impl<R: Random> Client<R> {
     }
 
     fn disabled(&mut self, timeout: Duration, now: Duration) {
-        let until = now.saturating_add(timeout).max(self.reenabled.next_at());
+        let until = now.saturating_add(timeout);
+        let allowed_at = self.reenabled.as_ref().map(Allowance::next_at);
+        let until = allowed_at.map_or(until, |at| until.max(at));
         self.forget_requests();
         self.attempts = Attempts::first();
         // Such as the acknowledgement of the server's answer to the De-register.
@@ -2225,13 +2285,14 @@ impl<R: Random> Client<R> {
         self.update_within(None, now);
     }
 
-    /// The same when it may be a server that wants it. If servers have caused too many, it waits too.
-    /// One that is due does not.
+    /// The same when it may be a server that wants it. If servers have caused too many
+    /// ([`Config::limit_updates`]), it waits too. One that is due does not.
     fn update_if_prompted(&mut self, now: Duration) {
-        self.update_within(Some(self.prompted.next_at()), now);
+        self.update_within(self.prompted.as_ref().map(Allowance::next_at), now);
     }
 
-    /// `prompted_at` is from when on a server can have one, if it may be a server that wants it.
+    /// `prompted_at` is from when on a server can have one, if it may be a server that wants it, and
+    /// there is a limit.
     fn update_within(&mut self, prompted_at: Option<Duration>, now: Duration) {
         let State::Registered(registered) = &mut self.state else {
             return;
@@ -2259,8 +2320,11 @@ impl<R: Random> Client<R> {
             return self.register(now);
         };
         match self.send(request, now) {
-            Ok(()) if is_prompted => self.prompted.sent(now),
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(prompted) = self.prompted.as_mut().filter(|_| is_prompted) {
+                    prompted.sent(now);
+                }
+            }
             // The registration is as good as before.
             Err(SendError::TooFast) => {
                 if let State::Registered(registered) = &mut self.state {
@@ -2408,16 +2472,21 @@ impl Registered {
 /// The Update counts on the first, and leaves time for all its transmissions. It leaves more in
 /// a long lifetime, for a clock that is up to 1% slow, and in a short one no more than half.
 ///
-/// It is no sooner than [`RENEWAL`]. When the lifetime is over by then, the registration counts as
+/// It is no sooner than `renewal`. When the lifetime is over by then, the registration counts as
 /// lost then and not before, so that no request in between has the client register again.
-fn due(accepted: &Pending, transmissions: Duration, now: Duration) -> Option<(Duration, Duration)> {
+fn due(
+    accepted: &Pending,
+    transmissions: Duration,
+    renewal: Duration,
+    now: Duration,
+) -> Option<(Duration, Duration)> {
     let seconds = accepted.registration.parameters.lifetime;
     if seconds == 0 {
         return None;
     }
     let lifetime = Duration::from_secs(seconds.into());
     let margin = transmissions.max(lifetime / 100).min(lifetime / 2);
-    let update_at = accepted.sent.saturating_add(RENEWAL.max(lifetime - margin));
+    let update_at = accepted.sent.saturating_add(renewal.max(lifetime - margin));
     Some((update_at, update_at.max(now.saturating_add(lifetime))))
 }
 
@@ -2711,18 +2780,30 @@ mod tests {
     #[test]
     fn an_update_leaves_time_whatever_the_lifetime_is() {
         for (lifetime, due) in [
-            (1, Some(seconds(10))),
-            (15, Some(seconds(10))),
+            (1, Some(seconds(1) / 2)),
+            (15, Some(seconds(15) / 2)),
             (20, Some(seconds(10))),
             (60, Some(seconds(30))),
             (86_400, Some(seconds(86_400 - 864))),
             (u32::MAX, Some(seconds(u64::from(u32::MAX)) * 99 / 100)),
             (0, None),
         ] {
-            let near = |at: Duration| at.abs_diff(START + due.unwrap()) < seconds(1);
+            let near = |at: Duration| at.abs_diff(START + due.unwrap()) < seconds(1) / 10;
             let at = registered(lifetime).poll_timeout();
             assert_eq!(at.is_some(), due.is_some(), "{lifetime}");
             assert!(at.is_none_or(near), "{lifetime}: {at:?}");
+        }
+    }
+
+    #[test]
+    fn the_shortest_lifetime_limits_how_often_an_update_is_sent() {
+        for lifetime in [1, 15, 20] {
+            let config = Config::default().protected();
+            let mut client = client_with(Register::new("dev", lifetime), config);
+            client.register(START);
+            let request = sent(&mut client, START);
+            answer(&mut client, &request, ResponseType::Created, START);
+            assert_eq!(client.poll_timeout(), Some(START + seconds(10)));
         }
     }
 

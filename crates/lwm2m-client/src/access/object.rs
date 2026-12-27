@@ -6,7 +6,7 @@ use lwm2m_core::{
     path::Path,
 };
 
-use super::{Right, opens};
+use super::Right;
 use crate::{
     bootstrap::{Change, view::ACCESS_CONTROL},
     later::Request,
@@ -64,15 +64,16 @@ const MAX_RIGHTS: usize = 17;
 ///   another instance gives them that right, and never write it.
 /// - A server that creates an instance of an object owns it, and gets an instance of this object
 ///   for it. That goes when the instance is deleted.
-/// - The last instance of this object stays, also when what it is about is deleted. **This is not as
-///   the specification says**, by which it goes too (LwM2M Core 1.1, section 8.1.2.2). But without
-///   any each server would have all rights, and a server that deletes something would have brought
-///   that about for the others.
-/// - When a server has no account any more after a bootstrap, its rights go as well, and what only
-///   it had access to, if that is [configurable](crate::Definition::configurable) and of an object
-///   that can have [several](crate::Definition::multiple). What the device brings stays, such as
-///   its Firmware Update object, and no server gets to it until there are rights to it. That is never
-///   the way to an object without instances: see [`Bootstrap`](crate::bootstrap::Bootstrap).
+/// - **That is also so for the last instance of this object**, as the specification has it (LwM2M Core
+///   1.1, section 8.1.2.2). Without any each server has all rights, so a server that deletes the last
+///   thing that there are rights about has opened the device for the others. With
+///   [`Config::keep_last_rights`](crate::Config::keep_last_rights) the last one stays.
+/// - When a bootstrap server deletes the account of a server, the rights of that server go as well,
+///   and with them each instance that only it had access to, such as that of the device's Firmware
+///   Update object (LwM2M Transport 1.1, section 5.2.5). Only the Device object stays. **The last
+///   rights can go in this way too**, and then each server has all. With
+///   `keep_rights` of the [`bootstrap::Config`](crate::bootstrap::Config) they do not, and what the
+///   device brings stays: see [`Bootstrap`](crate::bootstrap::Bootstrap#rights).
 /// - With one server, a client that registers with LwM2M 1.0 gives it all rights whatever there is
 ///   here. From 1.1 on the instances count for a single server as well.
 ///
@@ -87,10 +88,9 @@ const MAX_RIGHTS: usize = 17;
 /// [`Event::Written`](crate::Event::Written), [`Event::Created`](crate::Event::Created) and
 /// [`Event::Deleted`](crate::Event::Deleted) with a path in object 2.
 ///
-/// Without instances each server has all rights, so there are none only when the application made
-/// none, or a bootstrap server has [asked for that](crate::bootstrap::Bootstrap). Nothing
-/// else needs to be stored to know that: a device that was opened on purpose stores that this has no
-/// instances. But it must not begin without any because it cannot read what it stored, or found
+/// Without instances each server has all rights. That can be so on purpose: the application made none,
+/// or the last one went as the servers and the bootstrap server have it. Nothing else needs to be stored
+/// to know that: such a device stores that this has no instances. But it must not begin without any because it cannot read what it stored, or found
 /// only a part. Have it begin with one that gives nobody anything then, which only a bootstrap
 /// server can change:
 ///
@@ -348,16 +348,12 @@ impl AccessControl {
         about.map(|(id, _)| *id)
     }
 
-    /// Takes away the rights to an instance that is gone, but for the last of all: without any each
-    /// server would have all rights, which is for a bootstrap to bring about (LwM2M Core 1.1,
-    /// section 8.1.3). Returns the IDs they had.
-    pub(super) fn forget(&mut self, object: u16, instance: u16) -> Vec<u16> {
+    /// Takes away the rights to an instance that is gone (LwM2M Core 1.1, section 8.1.2.2). With
+    /// `keep_last` the last of all stay, as without any each server has all rights. Returns the IDs
+    /// they had.
+    pub(super) fn forget(&mut self, object: u16, instance: u16, keep_last: bool) -> Vec<u16> {
         let mut gone: Vec<_> = self.about(object, instance).collect();
-        if opens(
-            self.instances.len(),
-            self.instances.len() - gone.len(),
-            None,
-        ) {
+        if keep_last && gone.len() == self.instances.len() {
             gone.pop();
         }
         for id in &gone {

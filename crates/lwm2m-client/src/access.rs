@@ -5,20 +5,21 @@
 //!
 //! Without the feature `access-control` each server may do everything.
 //!
-//! That is also so while the Access Control object has no instances. So one rule goes for all that
-//! takes instances away, and is in [`opens`]: the last one only goes when the bootstrap server has
-//! deleted the whole object, and no request of it that may be about rights got an error since. The
-//! errors are noted where every answer to the bootstrap server passes, also those of the block-wise
-//! transfer, whose requests the session never hears of: see [`Refused`]. There are two places that
-//! take any away, and both ask the rule.
+//! That is also so while the Access Control object has no instances. By the specification the last
+//! one goes as any other does. An application can turn on that it does not, and there are two places
+//! that take any away:
 //!
 //! - [`AccessControl::forget`], for all that a server deletes, at once or once the object answers.
-//!   It keeps the last.
+//!   With [`Config::keep_last_rights`](crate::Config::keep_last_rights) it keeps the last.
 //! - [`Changes::check`](crate::bootstrap::Changes), for all that a bootstrap changes: when the
-//!   server finishes, and again when the changes are stored and the objects get them. It refuses
-//!   them.
+//!   server finishes, and again when the changes are stored and the objects get them. With
+//!   [`Config::keep_rights`](crate::bootstrap::Config::keep_rights) it refuses those that take the
+//!   last one away, unless the bootstrap server has deleted the whole object, and no request of it
+//!   that may be about rights got an error since ([`opens`]). The errors are noted where every answer
+//!   to the bootstrap server passes, also those of the block-wise transfer, whose requests the session
+//!   never hears of: see [`Refused`].
 //!
-//! After a restart there is what was stored, so the rule holds as long as that is all of it.
+//! After a restart there is what was stored, so that holds as long as that is all of it.
 
 #[cfg(feature = "access-control")]
 mod object;
@@ -262,8 +263,14 @@ pub(crate) fn has_room(_: &mut dyn Objects, _: usize) -> bool {
 
 /// Has the rights to instances come and go with them (LwM2M Core 1.1, section 8.1.2.2), after these
 /// events of a request of the server with this instance of the Server object. Returns what that did.
+/// With `keep_last` the last instance stays.
 #[cfg(feature = "access-control")]
-pub(crate) fn follow(events: &[Event], server: u16, objects: &mut dyn Objects) -> Vec<Event> {
+pub(crate) fn follow(
+    events: &[Event],
+    server: u16,
+    keep_last: bool,
+    objects: &mut dyn Objects,
+) -> Vec<Event> {
     use crate::bootstrap::{
         Changes,
         view::{SERVER, View},
@@ -288,7 +295,7 @@ pub(crate) fn follow(events: &[Event], server: u16, objects: &mut dyn Objects) -
             }
             Event::Deleted(Path::Instance(object, instance)) => {
                 if let Some(control) = control(objects) {
-                    let removed = control.forget(object, instance).into_iter();
+                    let removed = control.forget(object, instance, keep_last).into_iter();
                     followed.extend(removed.map(|id| Event::Deleted(object::path(id))));
                 }
             }
@@ -299,7 +306,7 @@ pub(crate) fn follow(events: &[Event], server: u16, objects: &mut dyn Objects) -
 }
 
 #[cfg(not(feature = "access-control"))]
-pub(crate) fn follow(_: &[Event], _: u16, _: &mut dyn Objects) -> Vec<Event> {
+pub(crate) fn follow(_: &[Event], _: u16, _: bool, _: &mut dyn Objects) -> Vec<Event> {
     Vec::new()
 }
 

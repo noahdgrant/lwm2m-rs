@@ -323,6 +323,12 @@ impl<O: Objects> Peer<O> {
         Self::with(objects, Register::new("dev", 300), Config::default())
     }
 
+    /// One whose client has all protections.
+    fn protected(objects: O) -> Self {
+        let config = Config::default().protected();
+        Self::with(objects, Register::new("dev", 300), config)
+    }
+
     fn with(mut objects: O, parameters: Register, config: Config) -> Self {
         let count = count as fn(&mut [u8]);
         let client = Client::new(parameters, &mut objects, config, count).unwrap();
@@ -2013,8 +2019,39 @@ fn the_server_changes_the_lifetime() {
 }
 
 #[test]
-fn a_server_cannot_write_a_very_short_lifetime() {
+fn a_server_can_write_any_lifetime() {
     let mut peer = Peer::new(objects());
+    for lifetime in ["1", "19", "20", "0", "4294967295"] {
+        assert_eq!(peer.put("/1/0/1", TEXT, lifetime), "2.04");
+        let update = peer.sent().unwrap();
+        assert_eq!(
+            options(&update, CoapOption::UriQuery),
+            [format!("lt={lifetime}")]
+        );
+        peer.accept(&update, ResponseType::Changed);
+    }
+}
+
+#[test]
+fn a_very_short_lifetime_is_renewed_in_time() {
+    let mut peer = Peer::new(objects());
+    assert_eq!(peer.put("/1/0/1", TEXT, "1"), "2.04");
+    assert!(sent_update(&mut peer, NOW).is_some());
+    let mut now = NOW;
+    for _ in 0..100 {
+        let at = peer.client.poll_timeout().unwrap();
+        assert_eq!(at, now + Duration::from_millis(500));
+        now = at;
+        peer.client.handle_timeout(&mut peer.objects, now);
+        assert!(sent_update(&mut peer, now).is_some());
+    }
+    let events = peer.events();
+    assert!(!(events.iter()).any(|event| matches!(event, Event::RegistrationLost(_))));
+}
+
+#[test]
+fn a_server_cannot_write_a_very_short_lifetime() {
+    let mut peer = Peer::protected(objects());
     for lifetime in ["1", "19"] {
         assert_eq!(peer.put("/1/0/1", TEXT, lifetime), "4.00");
         assert!(peer.sent().is_none());
@@ -2029,7 +2066,7 @@ fn a_server_cannot_write_a_very_short_lifetime() {
 
 #[test]
 fn with_a_very_short_lifetime_the_client_registers_each_10_seconds_and_no_request_hurries_it() {
-    let mut peer = Peer::new(objects());
+    let mut peer = Peer::protected(objects());
     peer.objects.0.accounts.get_mut(&0).unwrap().lifetime = 1;
     peer.client.objects_changed(&mut peer.objects, NOW);
     let update = peer.sent().unwrap();
@@ -2322,17 +2359,23 @@ fn sent_update(peer: &mut Peer<AllObjects>, now: Duration) -> Option<Packet> {
 }
 
 /// A registered client whose own Update is not due for long.
-fn peer_for_long() -> Peer<AllObjects> {
+fn peer_for_long(config: Config) -> Peer<AllObjects> {
     let mut objects = objects();
     let account = objects.0.accounts.get_mut(&0).unwrap();
     account.lifetime = 86_400;
     account.mute_send = Some(false);
-    Peer::new(objects)
+    Peer::with(objects, Register::new("dev", 300), config)
+}
+
+#[test]
+fn each_trigger_has_its_update() {
+    let mut peer = peer_for_long(Config::default());
+    assert!((0..1000).all(|id| trigger(&mut peer, id, NOW).is_some()));
 }
 
 #[test]
 fn a_flood_of_triggers_leads_to_few_updates_and_the_last_to_one() {
-    let mut peer = peer_for_long();
+    let mut peer = peer_for_long(Config::default().protected());
     let mut updates = 0;
     let mut events = Vec::new();
     for id in 0..=u16::MAX {
@@ -2360,7 +2403,7 @@ fn a_flood_of_triggers_leads_to_few_updates_and_the_last_to_one() {
 
 #[test]
 fn a_trigger_now_and_then_leads_to_an_update_at_once() {
-    let mut peer = peer_for_long();
+    let mut peer = peer_for_long(Config::default().protected());
     let mut now = NOW;
     let mut id = 0;
     let mut trigger = |now| {
@@ -2379,7 +2422,7 @@ fn a_trigger_now_and_then_leads_to_an_update_at_once() {
 
 #[test]
 fn what_a_server_writes_leads_to_few_updates_and_the_last_value_is_told() {
-    let mut peer = peer_for_long();
+    let mut peer = peer_for_long(Config::default().protected());
     let mut updates = 0;
     for count in 1..=100 {
         let lifetime = (86_400 + count).to_string();
@@ -2395,7 +2438,7 @@ fn what_a_server_writes_leads_to_few_updates_and_the_last_value_is_told() {
 
 #[test]
 fn the_application_does_not_wait_for_what_servers_trigger() {
-    let mut peer = peer_for_long();
+    let mut peer = peer_for_long(Config::default().protected());
     assert!((0..8).all(|id| trigger(&mut peer, id, NOW).is_some()));
     assert!(trigger(&mut peer, 8, NOW).is_none());
     for _ in 0..20 {
@@ -2456,15 +2499,10 @@ fn a_server_that_disables_itself_is_left_alone_for_that_long() {
     }
 }
 
-#[test]
-fn a_server_that_disables_itself_over_and_over_is_left_alone_for_longer() {
-    let mut peer = peer_for_long();
-    assert_eq!(peer.put("/1/0/5", TEXT, "1"), "2.04");
-    peer.events();
-    let mut now = NOW;
-    let second = Duration::from_secs(1);
-    let mut id = 1000;
-    let mut disable = |now: &mut Duration| {
+/// Has the server disable itself, and gives for how long the client then leaves it alone.
+fn disabler(mut peer: Peer<AllObjects>) -> impl FnMut(&mut Duration) -> Duration {
+    let mut id = 1000u16;
+    move |now: &mut Duration| {
         id += 1;
         let mut disable = request(RequestType::Post, "/1/0/4");
         disable.header.message_id = id;
@@ -2484,7 +2522,31 @@ fn a_server_that_disables_itself_over_and_over_is_left_alone_for_longer() {
         peer.accept_at(&register, ResponseType::Created, until);
         assert_eq!(peer.events(), [Event::Registered]);
         pause
-    };
+    }
+}
+
+#[test]
+fn a_server_that_disables_itself_over_and_over_is_registered_with_after_each_timeout() {
+    for (timeout, pause) in [("1", 1), ("0", 0)] {
+        let mut peer = peer_for_long(Config::default());
+        assert_eq!(peer.put("/1/0/5", TEXT, timeout), "2.04");
+        peer.events();
+        let mut now = NOW;
+        let mut disable = disabler(peer);
+        for _ in 0..100 {
+            assert_eq!(disable(&mut now), Duration::from_secs(pause));
+        }
+    }
+}
+
+#[test]
+fn a_server_that_disables_itself_over_and_over_is_left_alone_for_longer() {
+    let mut peer = peer_for_long(Config::default().protected());
+    assert_eq!(peer.put("/1/0/5", TEXT, "1"), "2.04");
+    peer.events();
+    let mut now = NOW;
+    let second = Duration::from_secs(1);
+    let mut disable = disabler(peer);
     for _ in 0..4 {
         assert_eq!(disable(&mut now), second);
     }
