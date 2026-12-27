@@ -68,10 +68,11 @@ impl<'a> ClientHello<'a> {
         })
     }
 
-    /// Whether the client has DTLS 1.2. One that has a later version too says so in an extension, where
-    /// 1.2 may be missing (RFC 9147, section 5.3).
+    /// Whether the client has DTLS 1.2. One that offers a higher version takes 1.2 too (RFC 5246, appendix
+    /// E.1), and the numbers go down. One with DTLS 1.3 has its versions in an extension, where 1.2 may be
+    /// missing (RFC 9147, section 5.3).
     pub fn has_dtls_1_2(&self) -> bool {
-        self.version == DTLS_1_2
+        self.version <= DTLS_1_2
             && (self.supported_versions())
                 .is_none_or(|versions| versions.chunks(2).any(|version| version == DTLS_1_2))
     }

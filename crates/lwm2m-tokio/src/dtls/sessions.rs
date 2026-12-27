@@ -497,8 +497,14 @@ impl Sessions {
             Hello::Useless => return,
             Hello::OtherVersion => {
                 // Somebody else could end a handshake that is under way with it, by sending such a hello
-                // from the address of the other side.
-                if !self.handshakes.contains_key(&from) && !self.calls.contains_key(&from) {
+                // from the address of the other side. For that one it goes on until it has the last
+                // message of this side, which only shows when it sends something in the session.
+                let session = self.by_address.get(&from);
+                let session = session.and_then(|number| self.sessions.get(number));
+                if !self.handshakes.contains_key(&from)
+                    && !self.calls.contains_key(&from)
+                    && session.is_none_or(|session| session.heard)
+                {
                     self.send.push_back((from, hello.refuse_version()));
                 }
                 return;

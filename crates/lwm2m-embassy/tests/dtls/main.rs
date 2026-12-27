@@ -230,6 +230,7 @@ fn an_identity_that_the_server_does_not_know_fails_as_a_wrong_key_does() {
 
 #[track_caller]
 fn is_refused((mut world, front): (World, Front)) {
+    let start = common::now();
     world.client.register();
     let failed = world.until_event(100);
     let Event::RegisterFailed {
@@ -241,6 +242,7 @@ fn is_refused((mut world, front): (World, Front)) {
     assert_eq!(failure, Failure::TimedOut);
     assert!(retry_at.is_some());
     // Anyone could have sent the alert, so the device has waited for the whole time.
+    assert!(common::now() - start >= std::time::Duration::from_secs(60));
     assert_eq!(world.client.dtls_failure(), Some(DtlsFailure::Alert(51)));
     assert_eq!(noted_alert(&world), Some(51));
     assert!(front.connected.borrow().is_empty());

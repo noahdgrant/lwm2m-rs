@@ -361,8 +361,9 @@ impl Owners {
 }
 
 impl PskResolver for Clients {
-    /// For an identity with no key `dimpl` goes on with a random one. The handshake then fails as
-    /// it does with a wrong key, with the same alert at the same time, so that nobody can find out which identities there are.
+    /// For an identity with no key `dimpl` goes on with a random one. The handshake then fails with the
+    /// same alert as with a wrong key. Its time does not show how long this took, if that was less than
+    /// 100 milliseconds.
     fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>> {
         let (key, claim) = self.find_key(identity)?;
         self.note(claim);

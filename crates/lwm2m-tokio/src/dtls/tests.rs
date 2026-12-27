@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -337,7 +337,7 @@ fn an_unknown_identity_and_a_wrong_key_look_the_same() {
         }
         assert!(!device.connected);
         assert_eq!(raw_public_keys::alert(&device), Some(DECRYPT_ERROR[1]));
-        // Later than the server needs to look for the key, so that this does not show in the time.
+        // Another test has a server that needs time to look for the key.
         assert_eq!(time, now + Duration::from_millis(100));
         // The server forgets it too, and says no more.
         server.handle_timeout(now + HANDSHAKE_TIMEOUT);
@@ -353,16 +353,71 @@ fn an_unknown_identity_and_a_wrong_key_look_the_same() {
     }
 }
 
+/// The time is taken as `DtlsServer` does, before a datagram is dealt with and again after it. The key
+/// is wrong, and to find the one of a known identity takes time.
+#[test]
+fn the_time_of_the_refusal_does_not_show_how_long_the_key_was_looked_for() {
+    let start = Instant::now();
+    let refused_after = |identity: &str, lookup: Duration, is_apart: bool| {
+        let clock = Arc::new(Mutex::new(start));
+        let now = || *clock.lock().unwrap();
+        let of_server = clock.clone();
+        let keys = move |identity: &[u8]| {
+            (identity == b"device").then(|| {
+                *of_server.lock().unwrap() += lookup;
+                key(&KEY)
+            })
+        };
+        let credentials = DtlsCredentials::new().with_pre_shared_keys(keys);
+        let mut server = Sessions::new(DtlsConfig::default(), credentials, start);
+        let mut device = Device::with("192.0.2.1:7", identity, &[8; 16], None, start);
+        let flight = raw_public_keys::flight(&mut server, &mut device, start);
+        let (plain, finished) = split_finished(&flight);
+        let datagrams = if is_apart {
+            vec![plain, finished]
+        } else {
+            vec![&flight[..]]
+        };
+        for datagram in datagrams {
+            let received = now();
+            server.receive(device.address, datagram, received);
+            server.handle_timeout(now());
+        }
+        loop {
+            let sent = take_sent(&mut server);
+            if let Some((_, alert)) = sent.first() {
+                assert_eq!(alert[13..], DECRYPT_ERROR);
+                assert_eq!(sent.len(), 1);
+                return now() - start;
+            }
+            let time = server.poll_timeout().unwrap().max(now());
+            *clock.lock().unwrap() = time;
+            server.handle_timeout(time);
+        }
+    };
+    let step = Duration::from_millis(100);
+    for is_apart in [false, true] {
+        assert_eq!(refused_after("stranger", Duration::ZERO, is_apart), step);
+        for lookup in [0, 30, 99].map(Duration::from_millis) {
+            assert_eq!(refused_after("device", lookup, is_apart), step);
+        }
+    }
+}
+
+/// What a device sends last in its handshake, before its Finished and that by itself. It is the last
+/// record, and the only one that is encrypted.
+fn split_finished(flight: &[u8]) -> (&[u8], &[u8]) {
+    let plain = records(flight).take_while(|record| record.epoch == 0);
+    flight.split_at(plain.map(|record| 13 + record.fragment.len()).sum())
+}
+
 #[test]
 fn a_forged_finished_neither_ends_a_handshake_nor_gets_a_larger_answer() {
     let start = Instant::now();
     let mut server = server(DtlsConfig::default(), start);
     let mut device = Device::new("192.0.2.1:7", "device", start);
     let flight = raw_public_keys::flight(&mut server, &mut device, start);
-    // The Finished is the last record, and the only one that is encrypted.
-    let plain = records(&flight).take_while(|record| record.epoch == 0);
-    let at = plain.map(|record| 13 + record.fragment.len()).sum();
-    let (plain, finished) = flight.split_at(at);
+    let (plain, finished) = split_finished(&flight);
     server.receive(device.address, plain, start);
     let mut forged = finished.to_vec();
     *forged.last_mut().unwrap() ^= 1;
@@ -401,9 +456,7 @@ fn a_client_that_starts_again_is_not_refused_for_what_it_sent_before() {
     connect(&mut server, &mut before, now);
     let mut device = Device::new("192.0.2.1:7", "device", now);
     let flight = raw_public_keys::flight(&mut server, &mut device, now);
-    let plain = records(&flight).take_while(|record| record.epoch == 0);
-    let at = plain.map(|record| 13 + record.fragment.len()).sum();
-    server.receive(device.address, &flight[..at], now);
+    server.receive(device.address, split_finished(&flight).0, now);
     before.send(b"late", now);
     for datagram in before.take_sent() {
         server.receive(device.address, &datagram, now);
@@ -466,7 +519,6 @@ fn a_client_without_dtls_1_2_is_told_the_version_and_nothing_is_kept() {
         for hello in [&hello, &with_cookie] {
             for (old, version) in [
                 (of_version(hello, DTLS_1_0), DTLS_1_0),
-                (of_version(hello, [0, 0]), DTLS_1_2),
                 (with_versions(hello, &[DTLS_1_3]), DTLS_1_2),
                 (with_versions(hello, &[]), DTLS_1_2),
             ] {
@@ -488,6 +540,24 @@ fn a_client_without_dtls_1_2_is_told_the_version_and_nothing_is_kept() {
 }
 
 #[test]
+fn a_client_that_offers_a_higher_version_gets_dtls_1_2() {
+    let now = Instant::now();
+    let mut server = server(DtlsConfig::default(), now);
+    let mut device = Device::new("192.0.2.1:7", "device", now);
+    let hello = of_version(&device.take_sent()[0], DTLS_1_3);
+    server.receive(device.address, &hello, now);
+    let sent = take_sent(&mut server);
+    assert_eq!(message(&sent[0].1), (3, 0));
+    device.receive(&sent[0].1, now);
+    let hello = of_version(&device.take_sent()[0], DTLS_1_3);
+    server.receive(device.address, &hello, now);
+    let answer = &take_sent(&mut server)[0].1;
+    assert_eq!(message(answer), (2, 1));
+    // The version is the first that a ServerHello has.
+    assert_eq!(answer[25..27], DTLS_1_2);
+}
+
+#[test]
 fn nobody_can_have_the_server_end_a_handshake_with_the_alert_about_the_version() {
     let now = Instant::now();
     let mut server = server(DtlsConfig::default(), now);
@@ -497,6 +567,13 @@ fn nobody_can_have_the_server_end_a_handshake_with_the_alert_about_the_version()
     server.receive(device.address, &forged, now);
     assert!(take_sent(&mut server).is_empty());
     server.receive(device.address, &flight, now);
+    // The server is done. The device is not, as it has not got the last message.
+    let last = take_sent(&mut server);
+    server.receive(device.address, &forged, now);
+    assert!(take_sent(&mut server).is_empty());
+    for (_, datagram) in last {
+        device.receive(&datagram, now);
+    }
     let peer = connect(&mut server, &mut device, now);
     // In a session what is not encrypted ends nothing.
     server.receive(device.address, &forged, now);

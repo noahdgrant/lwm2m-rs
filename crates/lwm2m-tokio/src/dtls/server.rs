@@ -81,15 +81,18 @@ impl Default for DtlsConfig {
 /// two that share one end each other's sessions.
 ///
 /// The server keeps nothing for a client until that has sent back a cookie it got at its address
-/// (RFC 6347, section 4.2.1). Without that it only answers a client that does not have DTLS 1.2, with
-/// the alert `protocol_version` (RFC 7925, section 18).
+/// (RFC 6347, section 4.2.1). Before that a client gets the cookie, or the alert `protocol_version` when
+/// it does not have DTLS 1.2 (RFC 7925, section 18), and nothing else.
 ///
 /// A client with a pre-shared key gets the alert `decrypt_error` when the server does not know its
-/// identity, and the same alert at the same time when it has a wrong key, so that nobody can find out
-/// which identities there are (RFC 7925, section 6). One whose certificate the server does not know
-/// gets `certificate_unknown`. With a raw public key that is `handshake_failure`, as the alerts about
-/// certificates are not for these. One that cannot prove that it has the private key gets
-/// `decrypt_error`. Where the server trusts authorities the alert says what is wrong with a
+/// identity, and the same alert when it has a wrong key (RFC 7925, section 6). It comes when the next
+/// whole 100 milliseconds have passed since the message with the identity came. So it does not show
+/// which identities there are, if the server has found the key and computed with it within 100
+/// milliseconds. [`DtlsServer::bind`] says what the function that finds the key has to do for that.
+///
+/// One whose certificate the server does not know gets `certificate_unknown`. With a raw
+/// public key that is `handshake_failure`, as the alerts about certificates are not for these. One
+/// that cannot prove that it has the private key gets `decrypt_error`. Where the server trusts authorities the alert says what is wrong with a
 /// certificate, such as `unknown_ca` or `certificate_expired`, or `access_denied` when the
 /// application does not want that client.
 ///
@@ -198,8 +201,11 @@ impl DtlsServer {
     ///
     /// `keys` gives the key of an identity. It is called in the middle of each handshake, with
     /// what anyone may have sent, and all clients wait for it: it should look in memory, and not
-    /// ask a database. What it reads there can change at any time. A session that was made with a
-    /// key goes on when that key is gone.
+    /// ask a database. It should take equally long for an identity that it knows and for one that it does
+    /// not. The alert for a wrong key does not show a difference below 100 milliseconds, but the server
+    /// does nothing else meanwhile, so how long it takes to answer anything else can show it, and with
+    /// that whether the identity is known. What it reads there can change at any time. A session that
+    /// was made with a key goes on when that key is gone.
     ///
     /// # Panics
     ///
@@ -384,6 +390,8 @@ impl ServerTransport for DtlsServer {
                 received = self.udp.receive(&mut self.buffer) => {
                     let (length, from) = received?;
                     let datagram = self.buffer.get(..length).unwrap_or_default();
+                    // From before a key is looked for, so that the time of an alert does not show how
+                    // long that took.
                     let now = Instant::now().into_std();
                     self.sessions.receive(from, datagram, now);
                 }
