@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use lwm2m_client::{
     Object,
     bootstrap::Failure,
@@ -19,7 +21,7 @@ use lwm2m_interop::{
     ClientCredentials, LeshanBootstrapServer, LeshanClient, LeshanServer, Network, file, soon,
 };
 use lwm2m_server::{
-    Config as ServerConfig, Event as ServerEvent, Refusal, RequestError,
+    AnyNameFromAnywhere, Config as ServerConfig, Event as ServerEvent, Refusal, RequestError,
     bootstrap::{Account, Answers, Config, Configuration, Event, Provider},
 };
 use lwm2m_tokio::{
@@ -319,7 +321,8 @@ async fn our_client_keeps_what_it_has_when_leshan_does_not_know_it() {
 async fn leshans_client_is_configured_by_us_and_registers_with_us() {
     let network = Network::new();
     let transport = UdpServer::bind("127.0.0.1:5683").await.unwrap();
-    let (server, driver) = Server::new(transport, ServerConfig::default());
+    let (server, driver) =
+        Server::with_access(transport, ServerConfig::default(), AnyNameFromAnywhere);
     let mut registrations = server.events().unwrap();
     tokio::spawn(driver.run());
 
@@ -341,7 +344,8 @@ async fn leshans_client_is_configured_by_us_and_registers_with_us() {
             _ => configuration,
         })
     };
-    let bootstrap_server = BootstrapServer::new(transport, Config::default(), provider);
+    let bootstrap_server =
+        BootstrapServer::with_access(transport, Config::default(), provider, AnyNameFromAnywhere);
     let mut events = bootstrap_server.events();
     tokio::spawn(bootstrap_server.run());
 
@@ -372,7 +376,8 @@ async fn leshans_client_is_configured_by_us_and_registers_with_us() {
 async fn leshans_client_bootstraps_again_when_we_say_so() {
     let network = Network::new();
     let transport = UdpServer::bind("127.0.0.1:5683").await.unwrap();
-    let (server, driver) = Server::new(transport, ServerConfig::default());
+    let (server, driver) =
+        Server::with_access(transport, ServerConfig::default(), AnyNameFromAnywhere);
     let mut registrations = server.events().unwrap();
     tokio::spawn(driver.run());
 
@@ -387,7 +392,8 @@ async fn leshans_client_bootstraps_again_when_we_say_so() {
             .delete(Path::Object(1))
             .server(&account))
     };
-    let bootstrap_server = BootstrapServer::new(transport, Config::default(), provider);
+    let bootstrap_server =
+        BootstrapServer::with_access(transport, Config::default(), provider, AnyNameFromAnywhere);
     let mut events = bootstrap_server.events();
     tokio::spawn(bootstrap_server.run());
 
@@ -477,7 +483,12 @@ async fn leshans_client_says_what_it_has_before_and_after_it_is_configured() {
     let network = Network::new();
     let transport = UdpServer::bind("127.0.0.1:5783").await.unwrap();
     let (sender, mut answers) = unbounded_channel();
-    let server = BootstrapServer::new(transport, Config::default(), Asks(sender));
+    let server = BootstrapServer::with_access(
+        transport,
+        Config::default(),
+        Asks(sender),
+        AnyNameFromAnywhere,
+    );
     let mut events = server.events();
     tokio::spawn(server.run());
 
@@ -816,4 +827,22 @@ async fn leshans_client_with_a_certificate_is_configured_by_us() {
     let args = ["-ccert", &own.0, "-cprik", &own.1, "-scert", &expected];
     let given = certificate(&OTHER, server_certificate());
     leshans_client_is_given(&args, given.clone(), given).await;
+}
+
+/// When a later version can, this fails, and the docs that say so have to change.
+#[tokio::test]
+async fn leshans_client_cannot_bootstrap_with_us_when_we_ask_for_the_echo_option() {
+    let network = Network::new();
+    let transport = UdpServer::bind("127.0.0.1:5783").await.unwrap();
+    let mut config = Config::default();
+    config.fresh_within = Some(Duration::from_secs(60));
+    let provider = |_: &UdpPeer, _: &BootstrapRequest| -> Result<Configuration, Refusal> {
+        panic!("the request is not shown to be new")
+    };
+    let server = BootstrapServer::with_access(transport, config, provider, AnyNameFromAnywhere);
+    tokio::spawn(server.run());
+    let mut leshan = LeshanClient::start(&network, "coap://127.0.0.1:5783", "device", &["-b"]);
+    leshan
+        .wait_for_log("Bootstrap failed: UNAUTHORIZED(401)")
+        .await;
 }

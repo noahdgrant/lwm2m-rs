@@ -34,7 +34,7 @@ use lwm2m_embassy::{
     PreSharedKey, Remote, coaps_server, default_bootstrap_config, default_endpoint_config,
 };
 use lwm2m_server::{
-    Content, Request,
+    AnyNameFromAnywhere, Content, Request,
     bootstrap::{self, Account, BootstrapServer, Configuration},
 };
 use secure::{Fate, Front, Heard, Order};
@@ -594,7 +594,12 @@ fn provision(world: &mut World) -> Front {
                 .server(&account(1, SECURE_PORT, KEY));
         Ok(configuration.server(&account(2, SECOND_PORT, SECOND_KEY)))
     };
-    let server = BootstrapServer::new(bootstrap::Config::default(), count as Random, provider);
+    let server = BootstrapServer::with_access(
+        bootstrap::Config::default(),
+        count as Random,
+        provider,
+        AnyNameFromAnywhere,
+    );
     Front::start(world, BOOTSTRAP_PORT, "factory", BOOTSTRAP_KEY, server)
 }
 
@@ -679,7 +684,12 @@ fn heard(world: &mut World) -> (Front, Rc<RefCell<Vec<Said>>>) {
         let configuration = Configuration::new().delete(Path::Root);
         Ok(configuration.server(&account(1, SECURE_PORT, KEY)))
     };
-    let server = BootstrapServer::new(bootstrap::Config::default(), count as Random, provider);
+    let server = BootstrapServer::with_access(
+        bootstrap::Config::default(),
+        count as Random,
+        provider,
+        AnyNameFromAnywhere,
+    );
     let events = Rc::<RefCell<Vec<_>>>::default();
     let machine = Heard {
         server,

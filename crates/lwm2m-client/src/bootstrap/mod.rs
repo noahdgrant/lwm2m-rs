@@ -61,10 +61,11 @@ use alloc::{collections::VecDeque, string::String, vec::Vec};
 use core::{fmt, mem, time::Duration};
 
 use lwm2m_core::{
-    blockwise::{self, Transfers},
+    blockwise::{self, Admission, Transfers},
     bootstrap::{BOOTSTRAP_PATH, BootstrapRequest},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     exchange::SendError,
+    fresh::Fresh,
     path::Path,
     random::Random,
     registration::{ParameterError, ProtocolVersion},
@@ -156,6 +157,20 @@ pub struct Config {
     /// [`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait) after a bootstrap also
     /// one to each that it deregisters from.
     pub max_servers: usize,
+    /// Has the bootstrap server show that a Bootstrap-Write, a Bootstrap-Delete or a Bootstrap-Finish
+    /// is no older than this. The default is `None`: a request counts whenever it arrives.
+    ///
+    /// It is what [`Config::fresh_within`](crate::Config::fresh_within) is for the other servers,
+    /// which says what to set, what it costs and that it is worth nothing without DTLS. Someone who
+    /// holds back a Bootstrap-Write could otherwise deliver it after a later one, as long as the
+    /// connection lasts.
+    ///
+    /// - A bootstrap server that does not know the Echo option gets 4.01 for each such request, and
+    ///   cannot configure the device. The one of this project knows it.
+    /// - A request that is not shown to be new does nothing: it is not part of the bootstrap, does
+    ///   not give the server more time, and does not start one ([`Bootstrap::listen`]).
+    /// - Bootstrap-Discover and Bootstrap-Read are answered at once.
+    pub fresh_within: Option<Duration>,
 }
 
 impl Default for Config {
@@ -168,6 +183,7 @@ impl Default for Config {
             max_values: 10_000,
             max_stored_size: 1024 * 1024,
             max_servers: usize::MAX,
+            fresh_within: None,
         }
     }
 }
@@ -486,6 +502,8 @@ pub struct Bootstrap<R> {
     config: Config,
     random: R,
     transfers: Transfers,
+    /// The Echo values of this connection.
+    fresh: Fresh,
     state: State,
     attempts: Attempts,
     /// The instance of the Security object that is about the bootstrap server.
@@ -510,6 +528,7 @@ impl<R: Random> Bootstrap<R> {
         Ok(Self {
             parameters,
             transfers: watched(new_transfers(config.transfers, &mut random)),
+            fresh: Fresh::new(config.fresh_within),
             config,
             random,
             state: State::Idle,
@@ -700,7 +719,7 @@ impl<R: Random> Bootstrap<R> {
     /// A bootstrap that is under way fails, and is tried again as [`Config::retry`] says. One whose
     /// changes are being stored does not: the device has all of it.
     pub fn disconnected(&mut self, now: Duration) {
-        self.transfers = watched(new_transfers(self.config.transfers, &mut self.random));
+        self.drop_connection();
         match &mut self.state {
             State::Idle | State::Waiting(_) => {}
             State::Storing(request) => *request = None,
@@ -716,7 +735,7 @@ impl<R: Random> Bootstrap<R> {
     /// fails, as it belongs to the connection before, but not when its changes are being stored.
     /// Messages that were not sent yet are dropped.
     pub fn reconnected(&mut self, now: Duration) {
-        self.transfers = watched(new_transfers(self.config.transfers, &mut self.random));
+        self.drop_connection();
         match &mut self.state {
             State::Requesting(_) => self.send_request(now),
             State::Configuring(..) => self.failed(Failure::Disconnected, now),
@@ -727,7 +746,16 @@ impl<R: Random> Bootstrap<R> {
 
     /// Takes a datagram from the bootstrap server, and has `objects` do what it asks.
     pub fn receive(&mut self, datagram: &[u8], objects: &mut dyn Objects, now: Duration) {
-        self.transfers.receive(datagram, now);
+        let is_answering = !matches!(self.state, State::Requesting(_) | State::Storing(_));
+        let (fresh, random) = (&mut self.fresh, &mut self.random);
+        let admit = |request: &Packet| match is_answering {
+            true => fresh.admit(request, random, now),
+            // Not even its first block, as the rest could come when there is an answer.
+            false if fresh.has_to_ask(request, now) => Admission::Ignore,
+            false => Admission::Take,
+        };
+        let body = |_: &Packet| blockwise::Body::Whole(usize::MAX);
+        self.transfers.receive_as(datagram, now, admit, body);
         self.handle_transfers(objects, now);
     }
 
@@ -765,6 +793,12 @@ impl<R: Random> Bootstrap<R> {
     /// What happened next.
     pub fn poll_event(&mut self) -> Option<Event> {
         self.events.pop_front()
+    }
+
+    /// Forgets the messages of the connection there was.
+    fn drop_connection(&mut self) {
+        self.transfers = watched(new_transfers(self.config.transfers, &mut self.random));
+        self.fresh.forget();
     }
 
     fn request_if_due(&mut self, now: Duration) {

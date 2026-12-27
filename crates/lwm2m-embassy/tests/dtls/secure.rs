@@ -18,7 +18,10 @@ use embassy_net::{
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::{Instant, Timer};
 use lwm2m_embassy::instant;
-use lwm2m_server::bootstrap::{self, BootstrapServer, Provider};
+use lwm2m_server::{
+    AnyNameFromAnywhere,
+    bootstrap::{self, BootstrapServer, Provider},
+};
 
 use crate::common::{Random, TestServer, World, now};
 
@@ -48,7 +51,9 @@ impl Machine for Rc<RefCell<TestServer>> {
     }
 }
 
-impl<P: Provider<IpEndpoint>> Machine for BootstrapServer<IpEndpoint, Random, P> {
+impl<P: Provider<IpEndpoint>> Machine
+    for BootstrapServer<IpEndpoint, Random, P, AnyNameFromAnywhere>
+{
     fn receive(&mut self, from: IpEndpoint, datagram: &[u8]) {
         self.receive(from, datagram, now());
     }
@@ -159,7 +164,7 @@ pub enum Order {
 
 /// A bootstrap server, and what it has said.
 pub struct Heard<P: Provider<IpEndpoint>> {
-    pub server: BootstrapServer<IpEndpoint, Random, P>,
+    pub server: BootstrapServer<IpEndpoint, Random, P, AnyNameFromAnywhere>,
     pub events: Rc<RefCell<Vec<bootstrap::Event<IpEndpoint>>>>,
 }
 

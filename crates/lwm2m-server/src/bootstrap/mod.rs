@@ -15,9 +15,10 @@ use core::{fmt, time::Duration};
 use lwm2m_core::bootstrap::BOOTSTRAP_PATH;
 pub use lwm2m_core::bootstrap::BootstrapRequest;
 use lwm2m_core::{
-    blockwise::{self, Transfers},
+    blockwise::{self, Admission, Body, Transfers},
     coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
     data::DecodeOptions,
+    fresh::Fresh,
     path::Path,
     random::Random,
     registration::ParameterError,
@@ -28,7 +29,7 @@ pub use configuration::{
 };
 
 use crate::{
-    AllowAll, Answer, Content, Refusal, RequestError,
+    Answer, AnyNameFromAnywhere, Content, Refusal, RequestError,
     request::{Expected, message},
     server::{TOKEN_LENGTH, check_options, response, take_due},
     well_known_type,
@@ -70,7 +71,7 @@ where
 /// Anyone who knows a name then gets the configuration of that endpoint, with the keys in it, and can
 /// end a bootstrap of it that is under way. Over plain `coap` only the network can say more of a
 /// client, and [`NamesByAddress`](crate::NamesByAddress) compares the name with that.
-impl<A> Access<A> for AllowAll {
+impl<A> Access<A> for AnyNameFromAnywhere {
     fn endpoint(&mut self, _: &A, request: &BootstrapRequest) -> Result<String, Refusal> {
         request.endpoint.clone().ok_or(Refusal::UnknownEndpoint)
     }
@@ -229,6 +230,21 @@ pub struct Config {
     pub max_rounds: usize,
     /// How long a client may take for each request before the session fails.
     pub request_timeout: Duration,
+    /// Has a client show that a Bootstrap-Request is no older than this. The default is `None`: one
+    /// counts whenever it arrives.
+    ///
+    /// It is what [`Config::fresh_within`](crate::Config::fresh_within) is for the other requests of
+    /// clients, which says what to set, what it costs and that it is worth little without DTLS. Each
+    /// Bootstrap-Request has the client configured from the beginning, and ends what is under way.
+    /// Someone who holds one back could otherwise do that later.
+    ///
+    /// **A client that does not know the Echo option cannot bootstrap then**, as Leshan's client
+    /// 2.0.0-M18: it gets 4.01 each time. A bootstrap that the application has the server
+    /// [`start`](BootstrapServer::start) takes no request, so this does not matter to it.
+    ///
+    /// Neither [`Access`] nor the [`Provider`] is asked before the client has shown it, and there is
+    /// no event.
+    pub fresh_within: Option<Duration>,
 }
 
 impl Default for Config {
@@ -247,6 +263,7 @@ impl Default for Config {
             max_rounds: 10,
             max_unregistered_addresses: 1_000,
             request_timeout: Duration::from_secs(120),
+            fresh_within: None,
         }
     }
 }
@@ -421,6 +438,8 @@ struct Sent {
 
 struct Peer {
     transfers: Transfers,
+    /// The Echo values that were sent there.
+    fresh: Fresh,
     session: Option<Session>,
     /// When to forget the address, if it has no session. It is in [`BootstrapServer::idle`] then.
     forget_at: Option<Duration>,
@@ -457,7 +476,7 @@ fn question(steps: &[(Step, Packet)]) -> Option<Step> {
 ///
 /// It does not start a bootstrap by itself: a client asks for one, or the application has it
 /// [`start`](Self::start) one, which is only for clients that take one they did not ask for.
-pub struct BootstrapServer<A, R, P, C = AllowAll> {
+pub struct BootstrapServer<A, R, P, C> {
     config: Config,
     random: R,
     provider: P,
@@ -473,18 +492,12 @@ pub struct BootstrapServer<A, R, P, C = AllowAll> {
     events: VecDeque<Event<A>>,
 }
 
-impl<A: Clone + Ord, R: Random, P: Provider<A>> BootstrapServer<A, R, P> {
-    /// A server that configures clients as `provider` says, and takes each for the endpoint it says
-    /// it is: see [`AllowAll`]. That is for plain `coap` only, and there the specification wants the
-    /// name compared with what the network authenticated (LwM2M Transport 1.1, section 5.3):
-    /// [`with_access`](Self::with_access) and [`NamesByAddress`](crate::NamesByAddress) do that.
-    pub fn new(config: Config, random: R, provider: P) -> Self {
-        Self::with_access(config, random, provider, AllowAll)
-    }
-}
-
 impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A, R, P, C> {
-    /// A server where `access` says which endpoint a client is.
+    /// A server that configures clients as `provider` says, where `access` says which endpoint a
+    /// client is. Over a secure transport that is an [`Access`] of yours, which goes by the client's
+    /// identity. Without one it is [`NamesByAddress`](crate::NamesByAddress), or
+    /// [`AnyNameFromAnywhere`], which gives anyone who knows a name the configuration of that
+    /// endpoint.
     pub fn with_access(config: Config, random: R, provider: P, access: C) -> Self {
         Self {
             config,
@@ -555,7 +568,20 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             self.add_peer(from.clone());
         }
         if let Some(peer) = self.peers.get_mut(&from) {
-            peer.transfers.receive(datagram, now);
+            let (fresh, random) = (&mut peer.fresh, &mut self.random);
+            let mut challenged = false;
+            let admit = |request: &Packet| {
+                let admission = fresh.admit(request, random, now);
+                challenged |= matches!(admission, Admission::Echo(_));
+                admission
+            };
+            let body = |_: &Packet| Body::Whole(usize::MAX);
+            peer.transfers.receive_as(datagram, now, admit, body);
+            // It is kept from now on, so that the client has as long to send it again as any other
+            // has to be heard.
+            if challenged && let Some(at) = peer.forget_at.take() {
+                self.idle.remove(&(at, from.clone()));
+            }
         }
         self.handle_transfers(&from, now);
     }
@@ -615,6 +641,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         self.random.fill(&mut seed);
         let peer = Peer {
             transfers: Transfers::new(self.config.transfers, u32::from_ne_bytes(seed)),
+            fresh: Fresh::new(self.config.fresh_within),
             session: None,
             forget_at: None,
             timer: None,

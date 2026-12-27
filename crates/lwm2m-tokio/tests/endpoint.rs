@@ -24,8 +24,8 @@ use lwm2m_core::{
     status::StatusCode,
 };
 use lwm2m_server::{
-    Access, Config as ServerConfig, Event as ServerEvent, ObservationEnd, Refusal, Registration,
-    RegistrationId, RequestError,
+    Access, AnyNameFromAnywhere, Config as ServerConfig, Event as ServerEvent, ObservationEnd,
+    Refusal, Registration, RegistrationId, RequestError,
     bootstrap::{Account, Config as BootstrapConfig, Configuration, Event as BootstrapEvent},
 };
 use lwm2m_tokio::{
@@ -132,7 +132,12 @@ async fn bootstrap_server_with_handle(
     let address = transport.local_addr().unwrap();
     let provider =
         move |_: &UdpPeer, _: &BootstrapRequest| Ok::<_, Refusal>(configuration.borrow().clone());
-    let server = BootstrapServer::new(transport, BootstrapConfig::default(), provider);
+    let server = BootstrapServer::with_access(
+        transport,
+        BootstrapConfig::default(),
+        provider,
+        AnyNameFromAnywhere,
+    );
     let (events, handle) = (server.events(), server.handle());
     tokio::spawn(server.run());
     (address, events, handle)
@@ -547,7 +552,12 @@ async fn a_bootstrap_that_is_refused_is_tried_again_over_a_new_connection() {
         let _ = asked.send(*peer);
         Err::<Configuration, _>(Refusal::Forbidden)
     };
-    let server = BootstrapServer::new(transport, BootstrapConfig::default(), provider);
+    let server = BootstrapServer::with_access(
+        transport,
+        BootstrapConfig::default(),
+        provider,
+        AnyNameFromAnywhere,
+    );
     tokio::spawn(server.run());
     let mut config = Config::default();
     config.bootstrap.retry.timer = Duration::from_millis(1);

@@ -23,7 +23,7 @@ use lwm2m_core::{
     registration::{Register, Update},
     status::StatusCode,
 };
-use lwm2m_server::{Config, Event, NamesByAddress, Observe, RequestError};
+use lwm2m_server::{AnyNameFromAnywhere, Config, Event, NamesByAddress, Observe, RequestError};
 use lwm2m_tokio::{
     Client, ClientDriver, ClientError, ClientEvent, Closed, Connector, Notification, Server,
     ServerError, UdpConnector, UdpPeer, UdpServer, default_client_config,
@@ -81,7 +81,7 @@ fn objects() -> Objects {
 async fn serve(address: &str) -> (Server, Events<Event<UdpPeer>>, SocketAddr) {
     let transport = UdpServer::bind(address).await.unwrap();
     let address = transport.local_addr().unwrap();
-    let (server, driver) = Server::new(transport, Config::default());
+    let (server, driver) = Server::with_access(transport, Config::default(), AnyNameFromAnywhere);
     let events = server.events().unwrap();
     tokio::spawn(driver.run());
     (server, events, address)
@@ -334,7 +334,7 @@ async fn a_slow_receiver_misses_events_and_stops_nothing() {
 async fn a_driver_ends_with_its_last_handle() {
     let transport = UdpServer::bind("127.0.0.1:0").await.unwrap();
     let address = transport.local_addr().unwrap();
-    let (server, driver) = Server::new(transport, Config::default());
+    let (server, driver) = Server::with_access(transport, Config::default(), AnyNameFromAnywhere);
     let mut server_events = server.events().unwrap();
     let server_task = tokio::spawn(driver.run());
     let (client, driver) = client(address, "device");
@@ -378,7 +378,7 @@ async fn handles_know_when_the_driver_is_gone() {
 async fn a_question_that_is_called_off_leaves_the_driver_working() {
     let (server, driver) = {
         let transport = UdpServer::bind("127.0.0.1:0").await.unwrap();
-        Server::new(transport, Config::default())
+        Server::with_access(transport, Config::default(), AnyNameFromAnywhere)
     };
     // More than the commands that fit, with nobody to take them yet.
     let asking: Vec<JoinHandle<_>> = (0..200)
@@ -725,7 +725,7 @@ async fn a_device_in_queue_mode_sleeps_and_the_server_waits_for_it() {
     let address = transport.local_addr().unwrap();
     let mut config = Config::default();
     config.awake_time = AWAKE;
-    let (server, driver) = Server::new(transport, config);
+    let (server, driver) = Server::with_access(transport, config, AnyNameFromAnywhere);
     let mut server_events = server.events().unwrap();
     tokio::spawn(driver.run());
 

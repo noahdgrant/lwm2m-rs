@@ -14,8 +14,8 @@ use std::{error::Error, fmt::Display};
 
 use lwm2m_core::{bootstrap::BootstrapRequest, path::Path};
 use lwm2m_server::{
-    Refusal,
-    bootstrap::{Account, Config, Configuration, Credentials, Event, Provider},
+    AnyNameFromAnywhere, Refusal,
+    bootstrap::{Access, Account, Config, Configuration, Credentials, Event, Provider},
 };
 use lwm2m_tokio::{BootstrapServer, DtlsServer, PreSharedKey, ServerTransport, UdpServer};
 use tokio::sync::broadcast::error::RecvError;
@@ -54,14 +54,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let transport = DtlsServer::bind(address, keys).await?;
         println!("listening on {} with DTLS", transport.local_addr()?);
         // The name in the request is the identity: nobody gets the key of another device.
-        run(
-            transport,
-            move |_: &_, request: &BootstrapRequest| match &request.endpoint {
-                Some(name) if *name == endpoint => Ok(configuration(&account)),
-                _ => Err(Refusal::UnknownEndpoint),
-            },
-        )
-        .await
+        let provider = move |_: &_, request: &BootstrapRequest| match &request.endpoint {
+            Some(name) if *name == endpoint => Ok(configuration(&account)),
+            _ => Err(Refusal::UnknownEndpoint),
+        };
+        run(BootstrapServer::new(transport, Config::default(), provider)).await
     } else {
         // Nobody proves who they are, and anyone can read what is sent, so no keys are given here.
         if is_secure {
@@ -71,21 +68,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let address = address.strip_prefix("coap://").unwrap_or(&address);
         let transport = UdpServer::bind(address).await?;
         println!("listening on {}", transport.local_addr()?);
-        run(transport, move |_: &_, _: &BootstrapRequest| {
-            Ok(configuration(&account))
-        })
+        let provider = move |_: &_, _: &BootstrapRequest| Ok(configuration(&account));
+        let (config, access) = (Config::default(), AnyNameFromAnywhere);
+        run(BootstrapServer::with_access(
+            transport, config, provider, access,
+        ))
         .await
     }
 }
 
-async fn run<T>(
-    transport: T,
-    provider: impl Provider<T::Peer> + Send + 'static,
-) -> Result<(), Box<dyn Error>>
+async fn run<T, P, C>(server: BootstrapServer<T, P, C>) -> Result<(), Box<dyn Error>>
 where
     T: ServerTransport<Peer: Display>,
+    P: Provider<T::Peer> + Send + 'static,
+    C: Access<T::Peer> + Send + 'static,
 {
-    let server = BootstrapServer::new(transport, Config::default(), provider);
     let mut events = server.events();
     tokio::spawn(server.run());
     loop {

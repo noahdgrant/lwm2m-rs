@@ -25,7 +25,7 @@ It waits for devices, and reads the Device object and a temperature of each one 
 ```rust,no_run
 use lwm2m::{
     core::{data::ValueType, path::Path},
-    server::{Config, Event, RegistrationId, well_known_type},
+    server::{AnyNameFromAnywhere, Config, Event, RegistrationId, well_known_type},
     tokio::{Server, UdpPeer, UdpServer},
 };
 use tokio::sync::broadcast::error::RecvError;
@@ -58,7 +58,9 @@ async fn show(server: Server<UdpPeer>, id: RegistrationId) {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let transport = UdpServer::bind("[::]:5683").await?;
-    let (server, driver) = Server::new(transport, Config::default());
+    // For a test: see below.
+    let access = AnyNameFromAnywhere;
+    let (server, driver) = Server::with_access(transport, Config::default(), access);
     let driver = driver.with_model(model);
     let mut events = server.events()?;
     // The driver does the work, so it has to run.
@@ -166,7 +168,7 @@ Wx-Y0HsxzIPN3wcZ registered
 /3303/0/5700 = Float(20.0)
 ```
 
-This is plain UDP, which anyone on the network can read and forge. The server takes every client for the endpoint it says it is, and a bootstrap server like that gives anyone who knows a name the keys of that device. Use DTLS outside of a test: `DtlsServer` and `DtlsConnector` take the place of `UdpServer` and `UdpConnector`. The [README of `lwm2m-tokio`](https://github.com/noahdgrant/lwm2m-rs/blob/main/crates/lwm2m-tokio/README.md) shows how. If your network authenticates the devices instead, as a private mobile network can, give the server a `NamesByAddress`, also shown there: a function of yours that says which names may come from which addresses.
+This is plain UDP, which anyone on the network can read and forge. With `AnyNameFromAnywhere` the server takes every client for the endpoint it says it is, and a bootstrap server like that gives anyone who knows a name the keys of that device. Use DTLS outside of a test: `DtlsServer` and `DtlsConnector` take the place of `UdpServer` and `UdpConnector`, and `Server::new` that of `Server::with_access`, as the key says which device it is. The [README of `lwm2m-tokio`](https://github.com/noahdgrant/lwm2m-rs/blob/main/crates/lwm2m-tokio/README.md) shows how. If your network authenticates the devices instead, as a private mobile network can, give the server a `NamesByAddress` in place of `AnyNameFromAnywhere`, also shown there: a function of yours that says which names may come from which addresses.
 
 ### More examples
 
@@ -225,14 +227,14 @@ Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https:/
 | Text, opaque, CBOR, TLV, SenML JSON and SenML CBOR | Yes | Yes |
 | The JSON of LwM2M 1.0 | Yes | Yes |
 | Block-wise transfers | Yes | Yes |
-| The Echo option (RFC 9175), so that a request which someone held back is not done later | Yes. It asks for it when the application says so, and answers a server that asks | It answers a client that asks |
+| The Echo option (RFC 9175), so that a request which someone held back is not done later, nor one in blocks whose last was held back | Yes. It asks for it when the application says so, a bootstrap server too, and answers a server that asks | Yes. It asks for it when the application says so, and answers a client that asks |
 | Connectivity Monitoring, Location and Connectivity Statistics objects | Yes | As any other object |
 | Firmware Update object, by push and pull | Yes, with the feature `firmware-update` | As any other object |
 | UDP over IPv4 and IPv6 | Yes | Yes |
 | DTLS 1.2 with pre-shared keys | Yes | Yes |
 | DTLS 1.2 with raw public keys | Yes, on Tokio | Yes, also on one port with the others |
 | DTLS 1.2 with certificates, known to the other side or signed by an authority | Yes, on Tokio | Yes, also on one port with the others |
-| Without DTLS, only names that may come from the client's address | | Yes, when the application says which. By default any name is taken |
+| Without DTLS, only names that may come from the client's address | | Yes. The application says which, or that it takes any name from anywhere: there is no default |
 | A bootstrap when a DTLS alert says that the credentials are wrong | Yes | |
 | On a microcontroller with Embassy | Yes, with bootstrap and several servers, over UDP and DTLS | No |
 
@@ -251,7 +253,7 @@ LwM2M asks a server for the cipher suites TLS_PSK_WITH_AES_128_CBC_SHA256 and TL
 - A bootstrap server that connects over DTLS to a device on a microcontroller. There it can only start a bootstrap while the device keeps the session from its last one, as our `Endpoint` does with `listen`.
 - Three rules of the Access Control object, which would open the device to every server without anybody asking for it. Its last instance stays when what it is about is deleted. A server whose account a bootstrap deletes and writes again keeps its rights. And a bootstrap server that deletes each instance by itself until none is left cannot finish: to open the device it deletes the whole object.
 - A bootstrap server that begins a firmware update. It can delete the Firmware Update object and make it again, but not write a package or a URI to it.
-- A server that asks for the Echo option. And Leshan 2.0.0-M18 does not know it, so a client that asks for it cannot be written to by Leshan's server.
+- The Echo option with Leshan 2.0.0-M18, which does not know it. Asking for it is off by default. Once your code turns it on, Leshan's servers cannot write to a client or bootstrap it, and Leshan's client cannot register or bootstrap with a server.
 - LwM2M 1.2. A client that registers as 1.2 is refused.
 - Getting a firmware package from the URI that a server gives. The application does that, and the Firmware Update object says how it went.
 - More than one Observe-Composite of a device at a time in our server. One can have as many paths as you like. When its values take more than one block, the device has to send an ETag option with them, as our client does and Leshan's does not. Without it nobody can tell the values from those of a Read-Composite, so your code gets an error in their place.
@@ -267,7 +269,7 @@ DTLS is done by [`dimpl`](https://crates.io/crates/dimpl), with the cryptography
 
 ## How it is tested
 
-- Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap, with pre-shared keys, with raw public keys and with certificates that both sides know, all on one port of our server, and a bootstrap that gives raw public keys or certificates to a device that has a pre-shared key. They also cover certificates that an authority has signed, in both directions, with each of the four usages for Leshan's client, and a bootstrap that gives the authority. Leshan's client also connects with only the cipher suites with CBC, with each kind of credentials, when our server allows it. It does not offer encrypt-then-MAC, so that is not tested here. Observe is tested in both directions over UDP, with attributes, blocks and stored notifications from our client, and Send in both directions too, with a history and blocks from our client. Our server goes on with its observations when Leshan's client is killed and starts again. Composite reads, writes and observations are tested in both directions. Our bootstrap server also asks its client what it has, with Bootstrap-Discover and Bootstrap-Read. A server that tells a registered device to bootstrap again is tested in both directions. Leshan's bootstrap server deletes everything that our client has, but it cannot write other objects than those with accounts and rights: that is tested with messages made by hand and with our own server. A bootstrap that the bootstrap server starts is not, as Leshan does not have it: that is tested with our client and our server only. Leshan's server pushes a firmware package of 400 KiB to our client, as opaque bytes and in TLV, has it installed, cancels it, and gives a URI. It also reads and observes the network, the location and the statistics of our client, and starts and stops the counting. Queue Mode is tested in both directions as well: our client says when it may sleep, does not hear Leshan's server then, and gets the request that waited once it wakes. The client of `lwm2m-embassy` registers with Leshan's server over DTLS, is read and written, gets a new address, and gets its key from Leshan's bootstrap server, while some datagrams are lost, repeated or late.
+- Against [Eclipse Leshan](https://github.com/eclipse-leshan/leshan) 2.0.0-M18 in both directions, on each change: our client with its server, and our server with its client. Over UDP the tests cover registration, bootstrap, and the device operations in each data format. Over DTLS they cover registration, a read, and bootstrap, with pre-shared keys, with raw public keys and with certificates that both sides know, all on one port of our server, and a bootstrap that gives raw public keys or certificates to a device that has a pre-shared key. They also cover certificates that an authority has signed, in both directions, with each of the four usages for Leshan's client, and a bootstrap that gives the authority. Leshan's client also connects with only the cipher suites with CBC, with each kind of credentials, when our server allows it. It does not offer encrypt-then-MAC, so that is not tested here. Observe is tested in both directions over UDP, with attributes, blocks and stored notifications from our client, and Send in both directions too, with a history and blocks from our client. Our server goes on with its observations when Leshan's client is killed and starts again. Composite reads, writes and observations are tested in both directions. Our bootstrap server also asks its client what it has, with Bootstrap-Discover and Bootstrap-Read. A server that tells a registered device to bootstrap again is tested in both directions. Leshan's bootstrap server deletes everything that our client has, but it cannot write other objects than those with accounts and rights: that is tested with messages made by hand and with our own server. A bootstrap that the bootstrap server starts is not, as Leshan does not have it: that is tested with our client and our server only. Leshan's server pushes a firmware package of 400 KiB to our client, as opaque bytes and in TLV, has it installed, cancels it, and gives a URI. It also reads and observes the network, the location and the statistics of our client, and starts and stops the counting. Queue Mode is tested in both directions as well: our client says when it may sleep, does not hear Leshan's server then, and gets the request that waited once it wakes. The client of `lwm2m-embassy` registers with Leshan's server over DTLS, is read and written, gets a new address, and gets its key from Leshan's bootstrap server, while some datagrams are lost, repeated or late. The Echo option is tested between our own client and servers. With Leshan there is only the test that its client and its server cannot go on when it is asked for.
 - With unit tests of the protocol crates. They read no clock, so each test sets the time itself, and does not wait. Block-wise transfers also go over a simulated link that loses, repeats, delays and reorders datagrams.
 - With a device whose servers have different rights: each operation with the right it takes and with all others, and every CoAP method and kind of path from a server that has none, which may not get to the objects. In random sequences of what servers, objects that answer late, a bootstrap server and restarts do, no server may get a right that neither the bootstrap server nor an owner gave it. Leshan's bootstrap server also writes the rights, and Leshan's server is then refused what it may not do.
 - With a device that has several servers and a bootstrap server, against servers of the test that accept, refuse or are silent: the order, the delays and retries, and what a bootstrap changes. It is run over UDP against our own servers too, on Tokio and on Embassy. There the bootstrap server also starts by itself, and on Tokio over DTLS as well, where it also connects to a device that has no session, with each kind of credentials, and fails to with a wrong key or without leave.

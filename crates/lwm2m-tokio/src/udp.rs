@@ -13,14 +13,16 @@ use std::{
     time::Duration,
 };
 
-use lwm2m_server::AllowAll;
 use tokio::{
     io::ReadBuf,
     net::{ToSocketAddrs, UdpSocket, lookup_host},
     time::{Instant, sleep_until},
 };
 
-use crate::{Connection, Connector, ServerTransport, runtime::ErrorPause, transport::NEW_ADDRESS};
+use crate::{
+    AccessNotChosen, Connection, Connector, ServerTransport, runtime::ErrorPause,
+    transport::NEW_ADDRESS,
+};
 
 /// How often a connection asks for the device's address, unless the application says otherwise.
 const CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -418,7 +420,7 @@ impl fmt::Display for UdpPeer {
 
 impl ServerTransport for UdpServer {
     type Peer = UdpPeer;
-    type Access = AllowAll;
+    type Access = AccessNotChosen;
 
     fn find(&mut self, peer: UdpPeer) -> io::Result<UdpPeer> {
         let bound = self.socket.local_addr()?;
