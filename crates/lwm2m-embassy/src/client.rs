@@ -20,7 +20,7 @@ use lwm2m_core::{
     data::{DataFormat, Node},
     path::Path,
     random::Random,
-    registration::{Register, Update},
+    registration::{ProtocolVersion, Register, Update},
 };
 
 #[cfg(feature = "dtls")]
@@ -184,6 +184,7 @@ impl<E: Waits> Waiting<E> {
 
 struct State<O, R> {
     client: lwm2m_client::Client<R>,
+    version: ProtocolVersion,
     objects: O,
     waiting: Waiting<Event>,
     /// The device's address, while it has one and the link is up.
@@ -329,10 +330,12 @@ impl<O: Objects, R: Random> Client<O, R> {
         config: Config,
         random: R,
     ) -> Result<Self, RegistrationError> {
+        let version = parameters.version;
         let client = lwm2m_client::Client::new(parameters, &mut objects, config, random)?;
         Ok(Self {
             state: RefCell::new(State {
                 client,
+                version,
                 objects,
                 waiting: Waiting::new(),
                 address: None,
@@ -394,7 +397,7 @@ impl<O: Objects, R: Random> Client<O, R> {
             &mut sent_metadata,
             sent.as_flattened_mut(),
         );
-        link.open(server.into());
+        link.open(server.into(), self.state().version);
         {
             let mut state = self.state();
             state.address = None;

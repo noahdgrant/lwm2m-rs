@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+use lwm2m_core::registration::ProtocolVersion;
 use tokio::{
     io::ReadBuf,
     net::{ToSocketAddrs, UdpSocket, lookup_host},
@@ -164,7 +165,7 @@ impl std::error::Error for InvalidServer {}
 impl Connector for UdpConnector {
     type Connection = UdpConnection;
 
-    async fn connect(&self) -> io::Result<UdpConnection> {
+    async fn connect(&self, _: ProtocolVersion) -> io::Result<UdpConnection> {
         let mut addresses: Vec<SocketAddr> = lookup_host((self.host.as_str(), self.port))
             .await?
             .collect();
@@ -615,7 +616,7 @@ mod tests {
         let address = server.local_addr().unwrap();
         drop(server);
         let connector = UdpConnector::new(&address.to_string()).unwrap();
-        let mut connection = connector.connect().await.unwrap();
+        let mut connection = connector.connect(ProtocolVersion::V1_1).await.unwrap();
         connection.send(b"refused").await.unwrap();
         let server = UdpSocket::bind(address).await.unwrap();
         connection.send(b"taken").await.unwrap();

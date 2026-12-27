@@ -1,7 +1,7 @@
 //! The name that a client asks its server for (RFC 6066, section 3).
 
 use lwm2m_client::objects::{Credentials, SecurityAccount};
-use lwm2m_core::dtls::name_to_ask_for;
+use lwm2m_core::{dtls::name_to_ask_for, registration::ProtocolVersion};
 
 use super::{
     certificates::{own, servers, with_certificates},
@@ -56,7 +56,7 @@ fn name_in(sent: &[Vec<u8>]) -> Option<String> {
 fn asked(account: &SecurityAccount) -> Option<String> {
     let now = Instant::now();
     let connector = AccountConnector::new(account).unwrap().into_dtls();
-    let mut device = Device::start(HERE, &connector.unwrap().setup(), now);
+    let mut device = Device::start(HERE, &connector.unwrap().setup(ProtocolVersion::V1_1), now);
     let mut server = server(now);
     let name = name_in(&device.sent);
     for hello in device.take_sent() {
@@ -170,7 +170,7 @@ fn whatever_an_account_has_as_a_name_a_handshake_begins_or_the_account_is_refuse
         for name in odd_names() {
             account.handshake.server_name = Some(name.clone());
             let asked = AccountConnector::new(&account).map(|connector| {
-                let setup = connector.into_dtls().unwrap().setup();
+                let setup = connector.into_dtls().unwrap().setup(ProtocolVersion::V1_1);
                 let (_, output) = Session::client(&setup, now).unwrap();
                 name_in(&output.send)
             });

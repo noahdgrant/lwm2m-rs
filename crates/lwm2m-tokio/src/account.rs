@@ -43,8 +43,9 @@ const CIPHER_SUITES: u16 = 16;
 /// An account has one kind of keys, and only that one is used.
 ///
 /// The server of [`Credentials::Certificate`] is checked as the account says (LwM2M Transport 1.1,
-/// section 5.2.8.7). By default it has to show exactly the certificate that is there, and for a client of
-/// LwM2M 1.0 that also has to have the name of the server ([`of_version`](Connector::of_version)).
+/// section 5.2.8.7). By default it has to show exactly the certificate that is there, and for a
+/// client of LwM2M 1.0 that also has to have the name of the server
+/// ([`connect`](Connector::connect)).
 ///
 /// The name in SNI (`/0/x/14`) is what the server is asked for, with every kind of credentials (LwM2M
 /// Core 1.1, appendix E.1). An IP address is no name to ask for (RFC 6066, section 3), so nothing is
@@ -195,8 +196,9 @@ impl AccountConnector {
         })
     }
 
-    /// Has a DTLS handshake go on after an alert that ends it and that anyone could have forged: see
-    /// [`DtlsConnector::outlast_alerts`]. Without DTLS it changes nothing.
+    /// Has a DTLS handshake go on after an alert that ends it and that anyone could have forged,
+    /// which can keep the device from ever registering: see [`DtlsConnector::outlast_alerts`].
+    /// Without DTLS it changes nothing.
     #[cfg(feature = "dtls")]
     pub fn outlast_alerts(self) -> Self {
         Self(match self.0 {
@@ -254,19 +256,11 @@ fn with_port(authority: &str, port: u16) -> String {
 impl Connector for AccountConnector {
     type Connection = AccountConnection;
 
-    fn of_version(self, version: ProtocolVersion) -> Self {
-        Self(match self.0 {
-            Kind::Udp(connector) => Kind::Udp(connector.of_version(version)),
-            #[cfg(feature = "dtls")]
-            Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.of_version(version))),
-        })
-    }
-
-    async fn connect(&self) -> io::Result<AccountConnection> {
+    async fn connect(&self, version: ProtocolVersion) -> io::Result<AccountConnection> {
         Ok(AccountConnection(match &self.0 {
-            Kind::Udp(connector) => Carrier::Udp(connector.connect().await?),
+            Kind::Udp(connector) => Carrier::Udp(connector.connect(version).await?),
             #[cfg(feature = "dtls")]
-            Kind::Dtls(connector) => Carrier::Dtls(Box::new(connector.connect().await?)),
+            Kind::Dtls(connector) => Carrier::Dtls(Box::new(connector.connect(version).await?)),
         }))
     }
 }

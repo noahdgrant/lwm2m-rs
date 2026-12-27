@@ -191,33 +191,35 @@ impl DtlsCredentials {
     }
 
     /// Refuses clients that have no cipher suite but TLS_PSK_WITH_AES_128_CBC_SHA256 or
-    /// TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256. Without this a server takes them, as the specification
-    /// says that it has to have these two (LwM2M Transport 1.1, sections 5.2.8.1 to 5.2.8.3; LwM2M 1.0.2,
-    /// sections 7.1.7 to 7.1.9). In the same place it says that a client should not use the first. They
-    /// go with the kinds of credentials that the server has.
+    /// TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256. Without this a server takes them, as the
+    /// specification says that it has to have these two (LwM2M Transport 1.1, sections 5.2.8.1 to
+    /// 5.2.8.3; LwM2M 1.0.2, sections 7.1.7 to 7.1.9). In the same place it says that a client
+    /// should not use the first. They go with the kinds of credentials that the server has.
     ///
     /// It holds for both roles of DTLS. When the server connects to a device
-    /// ([`DtlsHandle::connect`](crate::DtlsHandle::connect)) it offers these two after all others, and with
-    /// this not at all: a device that has nothing else cannot be reached then.
+    /// ([`DtlsHandle::connect`](crate::DtlsHandle::connect)) it offers these two after all others,
+    /// and with this not at all: a device that has nothing else cannot be reached then.
     ///
-    /// **They are weaker than the others, so turn them off unless you have devices that need them.** With
-    /// such a suite, how long a server takes to refuse a forged record can give away what is in the
-    /// records of others (RFC 7457, section 2.4). `dimpl` is written so that it does not, but cannot
-    /// promise it: for one, nothing in Rust makes sure that a compiler keeps such code as it was
-    /// written. The documentation of `ConfigBuilder::dtls12_cipher_suites` in
-    /// [our fork of it](https://github.com/noahdgrant/dimpl) says all that is not promised.
+    /// **They are weaker than the others, so turn them off unless you have devices that need
+    /// them.** With such a suite, how long a server takes to refuse a forged record can give away
+    /// what is in the records of others (RFC 7457, section 2.4). `dimpl` is written so that it does
+    /// not, but cannot promise it: for one, nothing in Rust makes sure that a compiler keeps such
+    /// code as it was written. The documentation of `ConfigBuilder::dtls12_cipher_suites` in [our
+    /// fork of it](https://github.com/noahdgrant/dimpl) says all that is not promised.
     ///
-    /// Only the clients that have nothing better are at risk. One that has any of the other suites gets
-    /// that, in whatever order it says them, and nobody on the way can change that: a handshake whose
-    /// ClientHello was altered fails (RFC 5246, section 7.4.9). When the server connects to a device, the
-    /// device chooses. **One that chooses CBC although it has better cannot be told from one that has
-    /// nothing else.** Again nobody on the way can bring that about.
+    /// Only the clients that have nothing better are at risk. One that has any of the other suites
+    /// gets that, in whatever order it says them, and nobody on the way can change that: a
+    /// handshake whose ClientHello was altered fails (RFC 5246, section 7.4.9). When the server
+    /// connects to a device, the device chooses. **One that chooses CBC although it has better
+    /// cannot be told from one that has nothing else.** Again nobody on the way can bring that
+    /// about.
     ///
-    /// With a client or device that has encrypt-then-MAC (RFC 7366) that is used, and a forged record is
-    /// then refused before any of it is decrypted. [`DtlsConnector`](crate::DtlsConnector) never offers a suite with CBC.
+    /// With a client or device that has encrypt-then-MAC (RFC 7366) that is used, and a forged
+    /// record is then refused before any of it is decrypted.
+    /// [`DtlsConnector`](crate::DtlsConnector) never offers a suite with CBC.
     ///
-    /// Without the feature `cbc`, which is on by default, no server has them, and the code for them is
-    /// not there. This then changes nothing.
+    /// Without the feature `cbc`, which is on by default, no server has them, and the code for them
+    /// is not there. This then changes nothing.
     ///
     /// ```
     /// # use lwm2m_tokio::{DtlsCredentials, PreSharedKey};
@@ -440,8 +442,8 @@ impl PeerVerifier for Expected {
 
     fn verify_certificate(&self, chain: &[&[u8]]) -> Result<(), PeerRejected> {
         if let Some(name) = &self.name {
-            // The server is the DTLS client here, which has to compare the name also when it knows the
-            // certificate (LwM2M 1.0.2, sections 7.1.6 and 7.1.9).
+            // The server is the DTLS client here, which has to compare the name also when it knows
+            // the certificate (LwM2M 1.0.2, sections 7.1.6 and 7.1.9).
             let shown = Shown::read(chain)?;
             let own = shown.own.read().map_err(|_| PeerRejected::BadCertificate)?;
             if !name.is_in(&own, Forms::ALL) {

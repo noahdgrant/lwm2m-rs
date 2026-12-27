@@ -2,7 +2,7 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use core::time::Duration;
 
 use dimpl::{Arc, Config, Instant, Output, PskClient, PskResolver, crypto::Dtls12CipherSuite};
-use lwm2m_core::dtls::take_plain_alerts;
+use lwm2m_core::{dtls::take_plain_alerts, registration::ProtocolVersion};
 
 use super::{DtlsFailure, PreSharedKey, crypto, random};
 
@@ -31,7 +31,7 @@ pub(crate) struct Setup {
 
 /// What a session with the server that has this key is made with. The key and the name were checked
 /// before. If that let something through that the library does not take, only the session fails.
-pub(crate) fn configure(key: PreSharedKey) -> Result<Setup, DtlsFailure> {
+pub(crate) fn configure(key: PreSharedKey, version: ProtocolVersion) -> Result<Setup, DtlsFailure> {
     let PreSharedKey {
         identity,
         key,
@@ -58,7 +58,8 @@ pub(crate) fn configure(key: PreSharedKey) -> Result<Setup, DtlsFailure> {
     let config = config.map(Arc::new).map_err(|_| DtlsFailure::Unusable)?;
     Ok(Setup {
         config,
-        outlasts_alerts,
+        // LwM2M 1.0 does not say what comes of an alert.
+        outlasts_alerts: outlasts_alerts || version == ProtocolVersion::V1_0,
     })
 }
 

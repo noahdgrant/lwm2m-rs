@@ -198,7 +198,9 @@ async fn our_client_talks_with_leshan_with_raw_public_keys() {
     };
     // One that expects another server does not go on with this one.
     let wrong = connector(&DEVICE, public_key(&OTHER));
-    let error = soon("the refusal", wrong.connect()).await.unwrap_err();
+    let error = soon("the refusal", wrong.connect(ProtocolVersion::V1_1))
+        .await
+        .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error}");
     // Leshan takes any key in the handshake, and then only registers the client whose key it is.
     let (thief, mut events) = client_with(connector(&OTHER, leshans.clone()));
@@ -240,7 +242,9 @@ async fn our_client_talks_with_leshan_with_certificates() {
     };
     // One that expects another server does not go on with this one.
     let wrong = connector(certified("localhost", &OTHER).certificate().clone());
-    let error = soon("the refusal", wrong.connect()).await.unwrap_err();
+    let error = soon("the refusal", wrong.connect(ProtocolVersion::V1_1))
+        .await
+        .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error}");
 
     let (client, mut events) = client_with(connector(leshans));
@@ -273,15 +277,25 @@ async fn our_client_and_leshan_trust_the_same_authority() {
         DtlsConnector::with_certificate("127.0.0.1:5684", own.clone(), expected).unwrap()
     };
     let wrong = expected.clone().with_server_name("other.example.com");
-    let error = soon("the refusal", connector(&own, wrong).connect()).await;
+    let error = soon(
+        "the refusal",
+        connector(&own, wrong).connect(ProtocolVersion::V1_1),
+    )
+    .await;
     assert_eq!(error.unwrap_err().kind(), ErrorKind::PermissionDenied);
-    // Leshan refuses one that the authority has not signed, and says so. That ends the handshake, unless
-    // the client goes on because anyone could have sent it.
+    // Leshan refuses one that the authority has not signed, and says so. That ends the handshake,
+    // unless the client goes on because anyone could have sent it.
     let strange = || connector(&certified(NAME, &OTHER), expected.clone());
-    let error = soon("the refusal", strange().connect()).await.unwrap_err();
+    let error = soon("the refusal", strange().connect(ProtocolVersion::V1_1))
+        .await
+        .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
     assert_eq!(Alert::of(&error), Some(Alert(42)));
-    let error = strange().outlast_alerts().connect().await.unwrap_err();
+    let error = strange()
+        .outlast_alerts()
+        .connect(ProtocolVersion::V1_1)
+        .await
+        .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::TimedOut);
     assert_eq!(Alert::of(&error), Some(Alert(42)));
 
@@ -293,8 +307,8 @@ async fn our_client_and_leshan_trust_the_same_authority() {
         (ProtocolVersion::V1_1, "other.example.com", true),
     ] {
         let known = ServerCertificate::exactly(known.clone()).with_server_name(name);
-        let connector = connector(&own, known).of_version(version);
-        let connection = soon("the handshake", connector.connect()).await;
+        let connector = connector(&own, known);
+        let connection = soon("the handshake", connector.connect(version)).await;
         assert_eq!(connection.is_ok(), connects, "{version:?} {name}");
     }
 
@@ -304,7 +318,11 @@ async fn our_client_and_leshan_trust_the_same_authority() {
     let usage = CertificateUsage::DomainIssuedCertificate;
     let key = ServerCertificate::new(usage, Matching::Exact, SERVER.public()).unwrap();
     let wrong = key.clone().with_server_name("other.example.com");
-    let error = soon("the refusal", connector(&own, wrong).connect()).await;
+    let error = soon(
+        "the refusal",
+        connector(&own, wrong).connect(ProtocolVersion::V1_1),
+    )
+    .await;
     assert_eq!(error.unwrap_err().kind(), ErrorKind::PermissionDenied);
     let named_key = key.clone().with_server_name(authority::SERVER_NAME);
     for expected in [expected, named, key, named_key] {
@@ -531,9 +549,9 @@ async fn leshans_clients_that_have_only_cbc_get_no_answer_when_we_have_turned_it
     }
 }
 
-/// Somebody between a client and our server, who takes this cipher suite out of what the client offers.
-/// Gives the cipher suite of each ServerHello, and `None` for each fatal alert of the server that is not
-/// encrypted.
+/// Somebody between a client and our server, who takes this cipher suite out of what the client
+/// offers. Gives the cipher suite of each ServerHello, and `None` for each fatal alert of the
+/// server that is not encrypted.
 async fn strip(port: u16, suite: u16) -> UnboundedReceiver<Option<u16>> {
     let near = UdpSocket::bind(("127.0.0.1", port)).await.unwrap();
     let far = UdpSocket::bind("127.0.0.1:0").await.unwrap();

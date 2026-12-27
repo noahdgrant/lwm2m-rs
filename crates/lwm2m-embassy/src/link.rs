@@ -11,6 +11,7 @@ use core::{
 use embassy_futures::poll_once;
 use embassy_net::{IpAddress, IpEndpoint, Stack, udp::PacketMetadata, udp::UdpSocket};
 use lwm2m_client::Event;
+use lwm2m_core::registration::ProtocolVersion;
 
 #[cfg(feature = "dtls")]
 use crate::time::now;
@@ -179,14 +180,16 @@ impl<'a> Link<'a> {
         }
     }
 
-    /// Goes to this server from now on, from a new port.
-    pub fn open(&mut self, server: Remote) {
+    /// Goes to this server from now on, from a new port, as a client of this version of LwM2M. The
+    /// version is only for DTLS.
+    #[cfg_attr(not(feature = "dtls"), expect(unused_variables))]
+    pub fn open(&mut self, server: Remote, version: ProtocolVersion) {
         self.bind();
         self.server = server.endpoint;
         #[cfg(feature = "dtls")]
         {
             self.secure = server.key.map(|key| Secure {
-                config: configure(key),
+                config: configure(key, version),
                 session: None,
                 has_failed: false,
                 needs_port: false,

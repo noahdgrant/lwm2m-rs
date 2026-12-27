@@ -21,7 +21,7 @@ use lwm2m_core::{
     data::{DataFormat, Node},
     path::Path,
     random::Random,
-    registration::Register,
+    registration::{ProtocolVersion, Register},
 };
 
 #[cfg(feature = "dtls")]
@@ -161,6 +161,7 @@ impl Line<'_> {
 
 struct State<O, R> {
     endpoint: endpoint::Endpoint<R>,
+    version: ProtocolVersion,
     objects: O,
     waiting: Waiting<Event>,
     /// Whether the bootstrap server configures the device.
@@ -382,7 +383,7 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
             return;
         };
         let Some(line) = self.free(lines) else { return };
-        line.link.open(server);
+        line.link.open(server, self.version);
         line.peer = Some(peer);
         line.address = own_address(stack, &line.link.server);
         line.link.is_up = line.address.is_some();
@@ -564,9 +565,11 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
         random: R,
     ) -> Result<Self, RegistrationError> {
         config.bootstrap.max_servers = config.bootstrap.max_servers.min(Self::SERVERS);
+        let version = parameters.version;
         Ok(Self {
             state: RefCell::new(State {
                 endpoint: endpoint::Endpoint::new(parameters, config, random)?,
+                version,
                 objects,
                 waiting: Waiting::new(),
                 is_configuring: false,

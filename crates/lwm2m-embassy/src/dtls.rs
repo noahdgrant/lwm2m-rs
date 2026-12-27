@@ -82,14 +82,18 @@ impl PreSharedKey {
     }
 
     /// Has a handshake go on after an alert that ends it and is not encrypted, as all are until the
-    /// handshake is almost done. It still has its 60 seconds, and when it was not completed by then the
-    /// alert says why.
+    /// handshake is almost done. It still has its 60 seconds, and when it was not completed by then
+    /// the alert says why.
     ///
-    /// Without this it ends at once, because LwM2M says that a client has to consider the handshake
-    /// failed then (LwM2M Transport 1.1, section 5.2.9). **So anyone who can send datagrams to the
-    /// device from the address of its server can keep it from connecting**, with an alert for each
-    /// handshake. With this an alert does not do that. What it costs is that a device which the server
-    /// does refuse finds out only after the 60 seconds, and that it breaks that rule.
+    /// Without this, such an alert ends the handshake of a client of LwM2M 1.1 at once. That has to
+    /// consider the handshake failed after the alerts that a table has as "Fail" or "Retry" (LwM2M
+    /// Transport 1.1, section 5.2.9). **So anyone who can send datagrams to the device from the
+    /// address of its server can keep it from ever registering**, with an alert for each handshake,
+    /// while the server works. With this they cannot. It costs that a device which the server does
+    /// refuse finds out only after the 60 seconds, and it breaks that rule.
+    ///
+    /// It changes nothing for a client of LwM2M 1.0, whose handshakes go on in any case: its text
+    /// does not say what comes of an alert. Nor does it for the other alerts, which end nothing.
     pub fn outlast_alerts(self) -> Self {
         Self {
             outlasts_alerts: true,
@@ -145,10 +149,11 @@ pub enum DtlsFailure {
     /// does not know the identity. 51 is for an identity that it does not know and for a wrong key
     /// alike (RFC 4279, section 2, and RFC 7925, section 6), and is what our own server says.
     ///
-    /// During the handshake an alert is not protected, so anyone can forge it. It ends the handshake
-    /// all the same, as LwM2M has it. With [`PreSharedKey::outlast_alerts`] the handshake goes on for
-    /// its 60 seconds, and this says that it was not completed in that time and which fatal alert came
-    /// last.
+    /// During the handshake an alert is not protected, so anyone can forge it. It ends a handshake
+    /// of a client of LwM2M 1.1 all the same, if the table in LwM2M Transport 1.1, section 5.2.9,
+    /// says so. For other alerts, for a client of LwM2M 1.0 and with
+    /// [`PreSharedKey::outlast_alerts`] the handshake goes on for its 60 seconds, and this says
+    /// that it was not completed in that time and which fatal alert came last.
     Alert(u8),
     /// The server closed the session, or the handshake, such as when it stops.
     Closed,
@@ -207,6 +212,7 @@ mod tests {
     use core::time::Duration;
 
     use lwm2m_client::objects::{Credentials, SecurityAccount};
+    use lwm2m_core::registration::ProtocolVersion;
 
     use super::*;
     use crate::coaps_server;
@@ -240,7 +246,7 @@ mod tests {
 
     /// The name in the first datagram that is sent with this key.
     fn asked(key: PreSharedKey) -> Result<Option<String>, DtlsFailure> {
-        let config = configure(key)?;
+        let config = configure(key, ProtocolVersion::V1_1)?;
         let mut session = Session::new(config, |seed| seed.fill(7), Duration::ZERO);
         let mut sent = Vec::new();
         let said = |said: Said<'_>| {

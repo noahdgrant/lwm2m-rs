@@ -77,11 +77,11 @@
 //!   a new address of its own soon, but one that a NAT gives it only when its next Update gets no
 //!   answer. Until then the server cannot reach it.
 //! - The specification asks a server for TLS_PSK_WITH_AES_128_CBC_SHA256 and
-//!   TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256 (LwM2M Transport 1.1, sections 5.2.8.1 to 5.2.8.3). They
-//!   are weaker than the others, so a server uses them only with a client that has no other, and
-//!   offers them last to a device that it connects to. If none of your devices needs them, turn them off
-//!   with `DtlsCredentials::without_cbc_cipher_suites`, or leave out the feature `cbc`, which is on by
-//!   default. Our client never offers them.
+//!   TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256 (LwM2M Transport 1.1, sections 5.2.8.1 to 5.2.8.3).
+//!   They are weaker than the others, so a server uses them only with a client that has no other,
+//!   and offers them last to a device that it connects to. If none of your devices needs them, turn
+//!   them off with `DtlsCredentials::without_cbc_cipher_suites`, or leave out the feature `cbc`,
+//!   which is on by default. Our client never offers them.
 //! - A certificate is one that the other side knows, or it leads to an authority that is trusted
 //!   there. It has to be valid now, by the clock of the system
 #![cfg_attr(
@@ -96,9 +96,11 @@
 //!   compares with a list of its own, or gives its devices certificates that end soon.
 //! - The protocol is that of the crate `dimpl`, with the cryptography of the RustCrypto crates. No
 //!   independent audit of `dimpl` is known.
-//! - An [`Alert`] of the server ends a handshake, as LwM2M has it (LwM2M Transport 1.1, section 5.2.9).
-//!   Before a handshake is done anyone can forge one, so **anyone who can send datagrams to the device
-//!   from the address of its server can keep it from connecting**. With `outlast_alerts` of the
+//! - An [`Alert`] of the server ends a handshake of a client of LwM2M 1.1, if it is one of those
+//!   after which that has to consider the handshake failed (LwM2M Transport 1.1, section 5.2.9).
+//!   Before a handshake is done anyone can forge one, so **anyone who can send datagrams to the
+//!   device from the address of its server can keep it from ever registering**, with an alert for
+//!   each handshake, while the server works. With `outlast_alerts` of the
 #![cfg_attr(
     feature = "dtls",
     doc = "  [`DtlsConnector`](DtlsConnector::outlast_alerts) or the [`AccountConnector`](AccountConnector::outlast_alerts)"
@@ -107,13 +109,14 @@
     not(feature = "dtls"),
     doc = "  `DtlsConnector` or the `AccountConnector`"
 )]
-//!   an alert does not do that: the handshake then goes on for its 60 seconds, as the server may still
-//!   answer, and only when it fails is the last fatal alert the reason. An [`Endpoint`] whose server
-//!   says that the credentials are wrong bootstraps, no more often than its limits say, and goes on
-//!   trying with those it has. What a forged one can cost is in [`lwm2m_client::endpoint`].
-//! - A client of LwM2M 1.0 always compares the name of its server with the certificate (LwM2M 1.0.2,
-//!   section 7.1.9). One of 1.1 does not when it knows the certificate in full (LwM2M Transport 1.1,
-//!   section 5.2.8.3).
+//!   an alert does not do that: the handshake then goes on for its 60 seconds, as the server may
+//!   still answer, and only when it fails is the last fatal alert the reason. That is always so for
+//!   a client of LwM2M 1.0, whose text does not say what comes of an alert. An [`Endpoint`] whose
+//!   server says that the credentials are wrong bootstraps, no more often than its limits say, and
+//!   goes on trying with those it has. What a forged one can cost is in [`lwm2m_client::endpoint`].
+//! - A client of LwM2M 1.0 that connects to its server always compares the name with the
+//!   certificate (LwM2M 1.0.2, section 7.1.9). One of 1.1 does not when it knows the certificate in
+//!   full (LwM2M Transport 1.1, section 5.2.8.3).
 //! - The Server object has the last alert that came from its server (`/1/x/11`), also one that ends
 //!   nothing, such as a warning. Of those of a handshake it gets only the last, once the handshake is
 //!   over, whatever came of it. So a server that observes it is not notified of each that somebody

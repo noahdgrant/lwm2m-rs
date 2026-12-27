@@ -131,7 +131,7 @@ impl<C: Connector> Bootstrap<C> {
     ) -> Result<Self, ParameterError> {
         machine(&parameters, config.clone())?;
         Ok(Self {
-            connector: Arc::new(connector.of_version(config.version)),
+            connector: Arc::new(connector),
             parameters,
             config,
             events: broadcast::channel(EVENT_CAPACITY).0,
@@ -270,7 +270,7 @@ impl<C: Connector> Bootstrap<C> {
                     // A datagram that is not sent is one that is lost.
                     Link::Up(connection) => drop(connection.send(&datagram).await),
                     // The Bootstrap-Request is sent again once there is a connection.
-                    Link::Down => link.connect(&self.connector),
+                    Link::Down => link.connect(&self.connector, self.config.version),
                     Link::Connecting(_) => {}
                 }
             }
@@ -299,7 +299,7 @@ impl<C: Connector> Bootstrap<C> {
                             let has_moved = link.has_moved(&error);
                             link = Link::Down;
                             if has_moved {
-                                link.connect(&self.connector);
+                                link.connect(&self.connector, self.config.version);
                             } else if mem::take(&mut is_connected) {
                                 machine.disconnected(now);
                             }

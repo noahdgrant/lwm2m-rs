@@ -9,7 +9,11 @@ use lwm2m_client::{
     bootstrap::{self, Changes, Config, Event, Failure, Inconsistency, ServerAccount, StoredError},
     objects::{Credentials, SecurityAccount},
 };
-use lwm2m_core::{bootstrap::BootstrapRequest, random::Random, registration::ParameterError};
+use lwm2m_core::{
+    bootstrap::BootstrapRequest,
+    random::Random,
+    registration::{ParameterError, ProtocolVersion},
+};
 
 #[cfg(feature = "dtls")]
 use crate::{DtlsFailure, PreSharedKey};
@@ -253,6 +257,7 @@ pub struct Bootstrapped {
 /// ```
 pub struct Bootstrap<R> {
     machine: bootstrap::Bootstrap<R>,
+    version: ProtocolVersion,
     #[cfg(feature = "dtls")]
     dtls_failure: Option<DtlsFailure>,
 }
@@ -317,10 +322,12 @@ impl<R: Random> Bootstrap<R> {
         config: Config,
         random: R,
     ) -> Result<Self, ParameterError> {
+        let version = config.version;
         let machine = bootstrap::Bootstrap::new(parameters, config, random)?;
         let machine = machine.store_first();
         Ok(Self {
             machine,
+            version,
             #[cfg(feature = "dtls")]
             dtls_failure: None,
         })
@@ -400,7 +407,7 @@ impl<R: Random> Bootstrap<R> {
             &mut sent_metadata,
             sent.as_flattened_mut(),
         );
-        link.open(server.into());
+        link.open(server.into(), self.version);
         let run = Running {
             bootstrap: self,
             objects,

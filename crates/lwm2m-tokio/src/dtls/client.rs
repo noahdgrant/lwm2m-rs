@@ -19,16 +19,17 @@ const CLOSE_NOTIFY: Alert = Alert(0);
 /// Connects a client to its server over DTLS 1.2, with a pre-shared key, raw public keys or
 /// certificates. It has one of the three, and connects to no server that has only the others.
 ///
-/// Each connection starts with a full handshake, which has 60 seconds. When the server ends it with an
-/// alert it is over at once, as LwM2M has it (LwM2M Transport 1.1, section 5.2.9), with an error of the
-/// kind [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) that has the [`Alert`]. Anyone can forge
-/// one: see [`outlast_alerts`](Self::outlast_alerts). A server that does not know the identity of a
-/// pre-shared key, or has another key for it, may also answer nothing at all, and then it ends after
-/// those 60 seconds.
+/// Each connection starts with a full handshake, which has 60 seconds. When the server ends it with
+/// an alert it is over at once for a client of LwM2M 1.1 (LwM2M Transport 1.1, section 5.2.9), with
+/// an error of the kind [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) that has the
+/// [`Alert`]. **Anyone can forge one**, and so keep the client from connecting: see
+/// [`outlast_alerts`](Self::outlast_alerts). A server that does not know the identity of a
+/// pre-shared key, or has another key for it, may also answer nothing at all, and then it ends
+/// after those 60 seconds.
 ///
-/// It also ends at once when the server shows something else than the client expects, with an error of
-/// the kind [`PermissionDenied`](io::ErrorKind::PermissionDenied), and with `ConnectionAborted` when it
-/// shows the right thing and does not prove that it has the private key.
+/// It also ends at once when the server shows something else than the client expects, with an error
+/// of the kind [`PermissionDenied`](io::ErrorKind::PermissionDenied), and with `ConnectionAborted`
+/// when it shows the right thing and does not prove that it has the private key.
 ///
 /// The cipher suites with a pre-shared key are TLS_PSK_WITH_AES_128_CCM_8, which every server has
 /// to support, and TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. With the others they are
@@ -116,8 +117,8 @@ impl DtlsConnector {
     /// The server is told the host in `server`, or the name in the [`ServerCertificate`], if that is
     /// a DNS name (Server Name Indication, RFC 6066, section 3). Anyone on the way can read it.
     ///
-    /// For a client of LwM2M 1.0 the certificate always has to have that name, also when it is known in
-    /// full: see [`of_version`](Connector::of_version).
+    /// For a client of LwM2M 1.0 the certificate always has to have that name, also when it is
+    /// known in full: see [`connect`](Connector::connect).
     pub fn with_certificate(
         server: &str,
         own: CertificateKeyPair,
@@ -167,14 +168,19 @@ impl DtlsConnector {
         Ok(Self { suites, ..self })
     }
 
-    /// What its sessions are made with.
-    pub(super) fn setup(&self) -> Setup {
+    /// What its sessions are made with, for a client of this version.
+    pub(super) fn setup(&self, version: ProtocolVersion) -> Setup {
         let (suites, name) = (self.suites.as_deref(), self.server_name.clone());
-        Setup::client(self.proof.clone(), suites, name)
+        let proof = match self.proof.clone() {
+            Proof::Certificate(own, server) => Proof::Certificate(own, server.of_version(version)),
+            proof => proof,
+        };
+        Setup::client(proof, suites, name)
     }
 
     /// The same with the roles of DTLS the other way round: what this side takes when that server
-    /// connects to it. LwM2M asks only a server for the cipher suites with CBC, so it has none of them.
+    /// connects to it. LwM2M asks only a server for the cipher suites with CBC, so it has none of
+    /// them.
     pub(crate) fn to_credentials(&self) -> DtlsCredentials {
         let credentials = DtlsCredentials::new();
         let mut credentials = match self.proof.clone() {
@@ -205,14 +211,18 @@ impl DtlsConnector {
     }
 
     /// Has a handshake go on after an alert that ends it and is not encrypted, as all are until the
-    /// handshake is almost done. It still has its 60 seconds, and when it was not completed by then the
-    /// error has the last fatal alert, with the kind [`TimedOut`](io::ErrorKind::TimedOut).
+    /// handshake is almost done. It still has its 60 seconds, and when it was not completed by then
+    /// the error has the last fatal alert, with the kind [`TimedOut`](io::ErrorKind::TimedOut).
     ///
-    /// Without this it ends at once, because LwM2M says that a client has to consider the handshake
-    /// failed then (LwM2M Transport 1.1, section 5.2.9). **So anyone who can send datagrams to the
-    /// device from the address of its server can keep it from connecting**, with an alert for each
-    /// handshake. With this an alert does not do that. What it costs is that a device which the server
-    /// does refuse finds out only after the 60 seconds, and that it breaks that rule.
+    /// Without this, such an alert ends the handshake of a client of LwM2M 1.1 at once. That has to
+    /// consider the handshake failed after the alerts that a table has as "Fail" or "Retry" (LwM2M
+    /// Transport 1.1, section 5.2.9). **So anyone who can send datagrams to the device from the
+    /// address of its server can keep it from ever registering**, with an alert for each handshake,
+    /// while the server works. With this they cannot. It costs that a device which the server does
+    /// refuse finds out only after the 60 seconds, and it breaks that rule.
+    ///
+    /// It changes nothing for a client of LwM2M 1.0, whose handshakes go on in any case: its text
+    /// does not say what comes of an alert. Nor does it for the other alerts, which end nothing.
     pub fn outlast_alerts(self) -> Self {
         Self {
             outlasts_alerts: true,
@@ -224,18 +234,10 @@ impl DtlsConnector {
 impl Connector for DtlsConnector {
     type Connection = DtlsConnection;
 
-    fn of_version(self, version: ProtocolVersion) -> Self {
-        let proof = match self.proof {
-            Proof::Certificate(own, server) => Proof::Certificate(own, server.of_version(version)),
-            proof => proof,
-        };
-        Self { proof, ..self }
-    }
-
-    async fn connect(&self) -> io::Result<DtlsConnection> {
-        let udp = self.udp.connect().await?;
+    async fn connect(&self, version: ProtocolVersion) -> io::Result<DtlsConnection> {
+        let udp = self.udp.connect(version).await?;
         let now = Instant::now().into_std();
-        let (session, output) = Session::client(&self.setup(), now).map_err(io_error)?;
+        let (session, output) = Session::client(&self.setup(version), now).map_err(io_error)?;
         let mut connection = DtlsConnection {
             udp,
             session,
@@ -246,7 +248,8 @@ impl Connector for DtlsConnector {
             alert: None,
             reason: None,
             failed: None,
-            outlasts_alerts: self.outlasts_alerts,
+            // LwM2M 1.0 does not say what comes of an alert.
+            outlasts_alerts: self.outlasts_alerts || version == ProtocolVersion::V1_0,
             buffer: vec![0; MAX_DATAGRAM],
         };
         connection.take(output);
