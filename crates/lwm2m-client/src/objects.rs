@@ -783,8 +783,9 @@ pub struct Device {
     /// or without a clock, a server cannot write the time and gets 4.05.
     ///
     /// The time is what the server says, and may be any. A bootstrap server can set it too, once the
-    /// bootstrap is done, so some seconds late. **Nobody is told when that fails**, or when the device
-    /// cannot set its clock: a bootstrap is done as a whole or not at all, and this may not be undone.
+    /// bootstrap is done, so some seconds late. **Nobody is told when that fails**: a bootstrap is done
+    /// as a whole or not at all, and this may not be undone. Without this, or without a clock, a
+    /// bootstrap that writes the time by itself is refused (4.06), and among others it is left out.
     /// To [apply](crate::bootstrap::Changes::apply) the changes to a copy calls this too. With
     /// [`bootstrap::Config::only_configurable`](crate::bootstrap::Config::only_configurable) a bootstrap
     /// server cannot set it: a write of the time gets 4.00, and in a write of the whole object the time
@@ -1036,7 +1037,11 @@ impl Object for Device {
     }
 
     fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {
-        configure::configure(&mut Self::default(), changes).is_some()
+        // Among others the time is one more optional resource that the device does not have.
+        let is_of_time =
+            |change: &Change| matches!(change, Change::Update(values) if values.contains_key(&13));
+        (self.has_settable_clock() || !changes.values().any(is_of_time))
+            && configure::configure(&mut Self::default(), changes).is_some()
     }
 
     fn configure(&mut self, changes: BTreeMap<u16, Change>) {

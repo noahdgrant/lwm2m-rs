@@ -8,6 +8,7 @@ const LAMP: u16 = 3311;
 const IS_ON: u16 = 5850;
 const DIMMER: u16 = 5851;
 const HOURS: u16 = 5852;
+const COLOUR: u16 = 5706;
 
 /// Lamps of an application, which has written nothing for a bootstrap server.
 #[derive(Default)]
@@ -15,6 +16,8 @@ struct Lamps {
     values: BTreeMap<u16, Values>,
     /// Whether servers can delete one.
     can_delete: bool,
+    /// Whether they can write to one and make one.
+    is_read_only: bool,
 }
 
 const LAMPS: Definition<'static> = Definition::new(
@@ -23,6 +26,7 @@ const LAMPS: Definition<'static> = Definition::new(
         Resource::read_write(IS_ON, ValueType::Boolean).mandatory(),
         Resource::read_write(DIMMER, ValueType::Integer),
         Resource::read(HOURS, ValueType::Integer).mandatory(),
+        Resource::read(COLOUR, ValueType::String),
     ],
 )
 .multiple();
@@ -54,11 +58,17 @@ impl Object for Lamps {
 
     fn write(&mut self, instance: u16, values: Values, request: &mut Request) -> Result<(), Error> {
         assert_eq!(request.server(), u16::MAX);
+        if self.is_read_only {
+            return Err(Error::NotAllowed);
+        }
         self.values.get_mut(&instance).unwrap().extend(values);
         Ok(())
     }
 
     fn can_write(&self, values: &BTreeMap<u16, Values>, _: u16) -> CanWrite {
+        if self.is_read_only {
+            return CanWrite::CannotTell;
+        }
         let too_bright = |values: &Values| values.get(&DIMMER) == Some(&101.into());
         match values.values().any(too_bright) {
             true => CanWrite::No(Error::BadRequest),
@@ -67,6 +77,9 @@ impl Object for Lamps {
     }
 
     fn create(&mut self, new: BTreeMap<u16, Values>, _: &mut Request) -> Result<(), Error> {
+        if self.is_read_only {
+            return Err(Error::NotAllowed);
+        }
         self.values.extend(new);
         Ok(())
     }
@@ -82,13 +95,21 @@ impl Object for Lamps {
 
 /// A device with these lamps, which the bootstrap server has given an account.
 fn with_lamps(config: Config, lamps: &[u16], can_delete: bool) -> Setup {
+    let mut setup = with_object(config, lamps, can_delete, false).accepted();
+    setup.write_server(1, 101);
+    setup
+}
+
+fn with_object(config: Config, lamps: &[u16], can_delete: bool, is_read_only: bool) -> Setup {
     let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
     let mut setup = Setup::with(config, account);
     let off = Values::from([(IS_ON, false.into()), (DIMMER, 10.into())]);
     let values = lamps.iter().map(|id| (*id, off.clone())).collect();
-    setup.more = vec![Box::new(Lamps { values, can_delete })];
-    let mut setup = setup.accepted();
-    setup.write_server(1, 101);
+    setup.more = vec![Box::new(Lamps {
+        values,
+        can_delete,
+        is_read_only,
+    })];
     setup
 }
 
@@ -99,8 +120,10 @@ fn lamp(instance: u16, resource: u16, value: impl Into<Value>) -> Node {
 #[test]
 fn an_object_of_the_application_is_written_made_and_deleted() {
     let mut setup = with_lamps(Config::default(), &[0, 1], true);
-    // The hours are for the device to say, and the rest counts.
-    let on = [lamp(0, IS_ON, true), lamp(0, HOURS, 1)];
+    // What is for the device to say is left out when the device need not have it.
+    let hours = [lamp(0, IS_ON, true), lamp(0, HOURS, 1)];
+    assert_eq!(setup.write("/3311/0", &hours), ResponseType::BadRequest);
+    let on = [lamp(0, IS_ON, true), lamp(0, COLOUR, "red")];
     assert_eq!(setup.write("/3311/0", &on), ResponseType::Changed);
     let dimmed = [lamp(0, DIMMER, 20)];
     assert_eq!(setup.write("/3311/0/5851", &dimmed), ResponseType::Changed);
@@ -119,6 +142,120 @@ fn an_object_of_the_application_is_written_made_and_deleted() {
     assert_eq!(setup.holds(LAMP, IS_ON), Some(true.into()));
     assert_eq!(setup.holds(LAMP, DIMMER), Some(20.into()));
     assert_eq!(setup.holds(LAMP, HOURS), Some(7.into()));
+}
+
+#[test]
+fn a_write_that_leaves_a_value_out_is_done_also_when_the_object_cannot_clear_it() {
+    let mut setup = with_lamps(Config::default(), &[0], true);
+    let on = [lamp(0, IS_ON, true)];
+    assert_eq!(setup.write("/3311/0", &on), ResponseType::Changed);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    assert_eq!(setup.holds(LAMP, IS_ON), Some(true.into()));
+    assert_eq!(setup.holds(LAMP, DIMMER), Some(10.into()));
+}
+
+#[test]
+fn a_bootstrap_server_is_told_that_an_object_of_the_application_has_not_taken_a_write() {
+    for (id, stores_first) in [(0, false), (5, false), (0, true), (5, true)] {
+        let mut setup = with_object(Config::default(), &[0], true, true);
+        if stores_first {
+            setup.bootstrap.store_first = true;
+        }
+        let mut setup = setup.accepted();
+        setup.write_server(1, 101);
+        let path = format!("/3311/{id}");
+        let on = [lamp(id, IS_ON, true)];
+        assert_eq!(setup.write(&path, &on), ResponseType::Changed);
+        let offset = [of(3, 14, "+01:00")];
+        assert_eq!(setup.write("/3/0/14", &offset), ResponseType::Changed);
+        let what = Inconsistency::Object(LAMP);
+        if stores_first {
+            setup.receive(&request(RequestType::Post, "/bs"));
+            let Event::Finished { changes, .. } = setup.event() else {
+                panic!("it goes on");
+            };
+            let stored = setup.call(|it, objects, now| it.stored(&changes, objects, now));
+            assert_eq!(stored, Err(StoredError::NotTaken(what.clone())));
+            assert_eq!(code(&setup.sent()), ResponseType::NotAcceptable);
+            let Event::Failed { failure, .. } = setup.event() else {
+                panic!("it has not failed");
+            };
+            assert_eq!(failure, Failure::NotTaken(what));
+        } else {
+            setup.refused_as(what);
+        }
+        // Nothing else is done either.
+        assert_eq!(setup.instances(LAMP), [0]);
+        assert_eq!(setup.device.utc_offset, None);
+        assert!(setup.server.accounts.is_empty());
+        if !stores_first {
+            // It goes on without that.
+            assert_eq!(setup.delete(&path), ResponseType::Deleted);
+            assert_eq!(setup.finish(), ResponseType::Changed);
+            assert_eq!(setup.device.utc_offset.as_deref(), Some("+01:00"));
+        }
+    }
+}
+
+#[test]
+fn what_an_object_of_the_application_holds_counts_once_it_is_written() {
+    for (lamps, is_written, fits) in [(1, true, true), (40, false, true), (40, true, false)] {
+        let config = Config {
+            max_stored_size: 4000,
+            ..Config::default()
+        };
+        let lamps: Vec<_> = (0..lamps).collect();
+        let mut setup = with_lamps(config, &lamps, true);
+        if is_written {
+            let on = [lamp(0, IS_ON, true)];
+            assert_eq!(setup.write("/3311/0", &on), ResponseType::Changed);
+        }
+        match fits {
+            true => assert_eq!(setup.finish(), ResponseType::Changed),
+            false => setup.refused_as(Inconsistency::TooLarge),
+        }
+    }
+}
+
+#[test]
+fn an_object_with_accounts_or_rights_that_is_not_configurable_is_closed() {
+    for id in [2, 21] {
+        let mut setup = Setup::new();
+        setup.more = vec![Box::new(Closed(id))];
+        let mut setup = setup.accepted();
+        setup.write_server(1, 101);
+        let path = format!("/{id}/0");
+        let written = setup.write(&path, &[of(id, 0, 3)]);
+        assert_eq!(written, ResponseType::BadRequest);
+        assert_eq!(setup.delete(&path), ResponseType::BadRequest);
+        assert_eq!(setup.delete(&format!("/{id}")), ResponseType::BadRequest);
+    }
+}
+
+/// An object that takes everything, and does not say that a bootstrap server can configure it.
+struct Closed(u16);
+
+impl Object for Closed {
+    fn definition(&self) -> Definition<'_> {
+        const RESOURCES: &[Resource] = &[Resource::read_write(0, ValueType::Integer)];
+        Definition::new(self.0, RESOURCES).multiple()
+    }
+
+    fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+        Ok(3.into())
+    }
+
+    fn write(&mut self, _: u16, _: Values, _: &mut Request) -> Result<(), Error> {
+        panic!("it is written");
+    }
+
+    fn delete(&mut self, _: u16, _: &mut Request) -> Result<(), Error> {
+        panic!("it is deleted");
+    }
+
+    fn accepts(&self, _: &BTreeMap<u16, Change>) -> bool {
+        true
+    }
 }
 
 #[test]
@@ -187,9 +324,12 @@ fn a_bootstrap_server_sets_the_clock_but_not_what_only_the_device_knows() {
     let measured = [of(3304, 5700, 1.5)];
     let refused = setup.write("/3304/0/5700", &measured);
     assert_eq!(refused, ResponseType::BadRequest);
-    // Among others it is left out, also when it is mandatory.
-    let place = [of(3304, 5750, "attic"), of(3304, 5700, 1.5)];
-    assert_eq!(setup.write("/3304/0", &place), ResponseType::Changed);
+    // Among others an optional one is left out, and a mandatory one is not.
+    let place = of(3304, 5750, "attic");
+    let refused = [place.clone(), of(3304, 5700, 1.5)];
+    assert_eq!(setup.write("/3304/0", &refused), ResponseType::BadRequest);
+    let taken = [place, of(3304, 5601, 1.5)];
+    assert_eq!(setup.write("/3304/0", &taken), ResponseType::Changed);
     assert_eq!(setup.holds(3, 13), Some(Value::Time(5).into()));
     assert_eq!(setup.finish(), ResponseType::Changed);
     assert_eq!(setup.holds(3, 13), Some(Value::Time(7).into()));
@@ -198,6 +338,23 @@ fn a_bootstrap_server_sets_the_clock_but_not_what_only_the_device_knows() {
     };
     let written = Change::Replace(Values::from([(5750, "attic".into())]));
     assert_eq!(changes.of(3304), Some(&BTreeMap::from([(0, written)])));
+}
+
+#[test]
+fn a_time_that_the_device_cannot_set_is_refused_and_left_out_among_others() {
+    let mut setup = Setup::new();
+    setup.device.clock = Some(|| 5);
+    let mut setup = setup.accepted();
+    setup.write_server(1, 101);
+    let time = of(3, 13, Value::Time(7));
+    let both = [time.clone(), of(3, 14, "+01:00")];
+    assert_eq!(setup.write("/3/0", &both), ResponseType::Changed);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    assert_eq!(setup.holds(3, 14), Some("+01:00".into()));
+    setup.event();
+    let mut setup = setup.accepted();
+    assert_eq!(setup.write("/3/0/13", &[time]), ResponseType::Changed);
+    setup.refused_as(Inconsistency::Object(3));
 }
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -249,12 +406,72 @@ fn a_bootstrap_by_itself_deletes_the_account_of_its_server_in_time() {
     assert_eq!(setup.start(), Err(NoAccount));
 }
 
+/// With no other protection.
+fn keeps_last_account() -> Config {
+    Config {
+        keep_last_account: true,
+        ..Config::default()
+    }
+}
+
+#[test]
+fn an_account_that_stayed_as_the_last_goes_once_there_is_another() {
+    for looks_at_once in [true, false] {
+        let mut setup = done(keeps_last_account(), |bootstrap| bootstrap);
+        let security = setup.security.accounts.remove(&1).unwrap();
+        let server = setup.server.accounts.remove(&1).unwrap();
+        wait(&mut setup, 5 * TIMEOUT);
+        assert_eq!(setup.bootstrap.poll_event(), None);
+        // It does not look all the time.
+        let next = setup.bootstrap.poll_timeout().unwrap();
+        assert!(next > setup.now + TIMEOUT);
+
+        setup.security.accounts.insert(1, security);
+        setup.server.accounts.insert(1, server);
+        match looks_at_once {
+            true => setup.at(setup.now),
+            false => setup.at(next),
+        }
+        assert!(matches!(setup.event(), Event::AccountPurged { .. }));
+        assert!(setup.security.accounts.keys().eq([&1]));
+        assert_eq!(setup.bootstrap.poll_timeout(), None);
+    }
+}
+
+#[test]
+fn an_account_does_not_go_while_its_server_configures_the_device() {
+    let mut setup = done(Config::default(), |bootstrap| bootstrap);
+    setup.now += TIMEOUT / 2;
+    let mut setup = setup.accepted();
+    setup.at(setup.now + TIMEOUT);
+    assert_eq!(setup.bootstrap.poll_event(), None);
+    assert!(setup.security.accounts.contains_key(&0));
+    let offset = [of(3, 14, "+01:00")];
+    assert_eq!(setup.write("/3/0/14", &offset), ResponseType::Changed);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    assert!(matches!(setup.event(), Event::Finished { .. }));
+    // The time begins again.
+    let done_at = setup.now;
+    setup.at(done_at + TIMEOUT - Duration::from_secs(1));
+    assert_eq!(setup.bootstrap.poll_event(), None);
+    setup.at(done_at + TIMEOUT);
+    assert!(matches!(setup.event(), Event::AccountPurged { .. }));
+}
+
+#[test]
+fn an_account_that_the_application_has_put_in_the_place_of_the_first_stays() {
+    let mut setup = done(Config::default(), |bootstrap| bootstrap);
+    let account = setup.security.accounts.remove(&0).unwrap();
+    setup.security.accounts.insert(7, account);
+    wait(&mut setup, 2 * TIMEOUT);
+    assert_eq!(setup.bootstrap.poll_event(), None);
+    assert!(setup.security.accounts.contains_key(&7));
+    assert_eq!(setup.bootstrap.poll_timeout(), None);
+}
+
 #[test]
 fn the_account_of_the_bootstrap_server_goes_also_when_it_is_the_last() {
-    for (config, stays) in [
-        (Config::default(), false),
-        (Config::default().protected(), true),
-    ] {
+    for (config, stays) in [(Config::default(), false), (keeps_last_account(), true)] {
         let mut setup = done(config, |bootstrap| bootstrap);
         setup.security.accounts.remove(&1);
         setup.server.accounts.clear();

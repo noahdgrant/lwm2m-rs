@@ -15,7 +15,7 @@ use lwm2m_core::{
 };
 
 #[cfg(feature = "access-control")]
-use super::rights::{self, Manner};
+use super::rights;
 use super::{
     Change, Changes, INSTANCE_SIZE, Inconsistency, ServerAccount, VALUE_SIZE, operate,
     view::{
@@ -42,6 +42,8 @@ pub(super) struct Limits {
     pub only_configurable: bool,
     #[cfg(feature = "access-control")]
     pub keep_rights: bool,
+    /// Whether the objects have the changes before the Bootstrap-Finish is answered.
+    pub applies: bool,
 }
 
 pub(super) struct Session {
@@ -64,9 +66,7 @@ pub(super) struct Session {
     only_configurable: bool,
     #[cfg(feature = "access-control")]
     keep_rights: bool,
-    /// The servers whose account was deleted, by Short Server ID.
-    #[cfg(feature = "access-control")]
-    unbootstrapped: Vec<u16>,
+    applies: bool,
     /// Whether the server wrote access rights that this device cannot take.
     lost_access_rights: bool,
 }
@@ -82,8 +82,8 @@ pub(super) struct Outcome {
 pub(super) enum Answer {
     /// It is answered, and the session goes on.
     Done(Packet),
-    /// It is a Bootstrap-Finish. When it is accepted, the changes are for the objects to have, and
-    /// the session has nothing any more.
+    /// It is a Bootstrap-Finish. When it is accepted, the objects have the changes, or are to have them
+    /// ([`Limits::applies`]), and the session has nothing any more.
     Finished(Result<Outcome, Inconsistency>),
 }
 
@@ -125,8 +125,7 @@ impl Session {
             only_configurable: limits.only_configurable,
             #[cfg(feature = "access-control")]
             keep_rights: limits.keep_rights,
-            #[cfg(feature = "access-control")]
-            unbootstrapped: Vec::new(),
+            applies: limits.applies,
             lost_access_rights: false,
         }
     }
@@ -365,8 +364,8 @@ impl Session {
         };
         let definition = target.definition();
         let multiple = definition.multiple;
-        // What the device says itself, and cannot be told. The rest of a write is done all the same,
-        // unless the application wants it refused.
+        // What the device says itself, and cannot be told. An optional one is left out, as one that the
+        // object does not have, and a write of another is refused.
         let is_left_out = |resource: &&Resource| match only_configurable {
             true => resource.fixed,
             false => {
@@ -418,7 +417,7 @@ impl Session {
             let mut is_written = id == Some(resource.id);
             for values in written.values_mut() {
                 let had = values.remove(&resource.id).is_some();
-                is_written |= had && resource.mandatory && only_configurable;
+                is_written |= had && resource.mandatory;
             }
             if is_written {
                 return Err(BAD_REQUEST);
@@ -560,23 +559,10 @@ impl Session {
         {
             let left = rights::accounts(&self.changes, objects);
             let gone = accounts.into_iter().filter(|server| !left.contains(server));
-            let gone: Vec<_> = gone.collect();
-            for server in &gone {
-                if !self.unbootstrapped.contains(server) {
-                    self.unbootstrapped.push(*server);
-                }
-            }
-            rights::unbootstrap(gone, self.manner(), &mut self.changes, objects);
+            let gone = gone.collect();
+            rights::unbootstrap(gone, self.only_configurable, &mut self.changes, objects);
         }
         Ok(())
-    }
-
-    #[cfg(feature = "access-control")]
-    fn manner(&self) -> Manner {
-        Manner {
-            keep_rights: self.keep_rights,
-            only_configurable: self.only_configurable,
-        }
     }
 
     /// A Bootstrap-Finish: checks the configuration, and gives it (LwM2M Core 1.1, sections 6.1.3.3
@@ -589,14 +575,13 @@ impl Session {
         #[cfg_attr(not(feature = "access-control"), expect(unused_mut))]
         let mut replaced = self.replace_account(&mut changes, objects);
         #[cfg(feature = "access-control")]
-        rights::clean_up(
-            &self.unbootstrapped,
-            self.manner(),
-            &mut changes,
-            objects,
-            &mut replaced,
-        );
-        let checked = self.check(&changes, objects);
+        rights::clean_up(self.only_configurable, &mut changes, objects, &mut replaced);
+        let checked = self.check(&changes, objects).and_then(|checked| {
+            if self.applies {
+                changes.apply_all(objects)?;
+            }
+            Ok(checked)
+        });
         match checked {
             Ok((servers, account_timeout)) => Ok(Outcome {
                 changes,

@@ -773,12 +773,41 @@ fn the_last_rights_go_too_with_what_they_are_about() {
 #[test]
 fn the_last_rights_stay_when_what_they_are_about_is_deleted() {
     let things = things([Rights::new(3311, 0, 1)]);
-    let config = Config::default().protected();
+    let mut config = Config::default();
+    config.keep_last_rights = true;
     let mut world = World::configured(things, ProtocolVersion::V1_1, config);
     assert_eq!(world.plain(1, RequestType::Delete, "/3311/0"), "2.02");
     // Without any, server 2 could do everything.
     assert_eq!(world.access().instances.len(), 1);
     assert_eq!(code(&world.get(2, "/3311/1/1")), "4.01");
+}
+
+#[test]
+fn a_server_that_does_not_own_the_last_rights_cannot_take_them_away() {
+    for config in [Config::default(), Config::default().protected()] {
+        let last = Rights::new(3311, 0, 1).grant(2, DELETE);
+        // Of an owner that may not manage them, and one that nobody is.
+        for owner in [last.owner, 9] {
+            let mut rights = last.clone();
+            rights.owner = owner;
+            let mut world = World::configured(
+                things([rights.clone()]),
+                ProtocolVersion::V1_1,
+                config.clone(),
+            );
+            assert_eq!(world.plain(2, RequestType::Delete, "/3311/0"), "2.02");
+            assert_eq!(code(&world.get(2, "/3311/1/1")), "4.01");
+            assert!(world.access().instances.values().eq([&rights]));
+        }
+        // Others go.
+        let rights = [
+            Rights::new(3311, 0, 1).grant(2, DELETE),
+            Rights::new(3311, 1, 1),
+        ];
+        let mut world = World::configured(things(rights.clone()), ProtocolVersion::V1_1, config);
+        assert_eq!(world.plain(2, RequestType::Delete, "/3311/0"), "2.02");
+        assert!(world.access().instances.values().eq([&rights[1]]));
+    }
 }
 
 #[test]

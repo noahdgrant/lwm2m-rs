@@ -41,24 +41,29 @@ pub(super) fn accepts(object: &dyn Object, changes: &BTreeMap<u16, Change>) -> b
     writes.is_empty() || !matches!(object.can_write(&writes, BOOTSTRAP_SERVER), CanWrite::No(_))
 }
 
-/// Does these changes, each that the object takes.
-pub(super) fn configure(object: &mut dyn Object, changes: BTreeMap<u16, Change>) {
+/// Does these changes, up to the first write that the object refuses. An instance that it does not
+/// delete stays, and that is no error.
+pub(super) fn configure(
+    object: &mut dyn Object,
+    changes: &BTreeMap<u16, Change>,
+) -> Result<(), Error> {
     for (instance, change) in changes {
-        let is_there = object.instances().contains(&instance);
-        // There is nobody to tell what came of it.
-        let _ = match change {
-            Change::Delete if is_there => {
-                object.delete(instance, &mut Request::new(BOOTSTRAP_SERVER, None))
+        let is_there = object.instances().contains(instance);
+        match change {
+            Change::Delete => {
+                if is_there {
+                    let _ = object.delete(*instance, &mut Request::new(BOOTSTRAP_SERVER, None));
+                }
             }
-            Change::Delete => Ok(()),
-            Change::Replace(values) if is_there => replace(object, instance, values),
-            Change::Update(values) if is_there => write(object, instance, values),
+            Change::Replace(values) if is_there => replace(object, *instance, values.clone())?,
+            Change::Update(values) if is_there => write(object, *instance, values.clone())?,
             Change::Replace(values) | Change::Update(values) => {
-                let new = BTreeMap::from([(instance, values)]);
-                object.create(new, &mut Request::new(BOOTSTRAP_SERVER, None))
+                let new = BTreeMap::from([(*instance, values.clone())]);
+                object.create(new, &mut Request::new(BOOTSTRAP_SERVER, None))?;
             }
-        };
+        }
     }
+    Ok(())
 }
 
 /// Writes the values also when the object cannot clear the others.

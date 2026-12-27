@@ -62,16 +62,21 @@ use crate::{bootstrap::Change, later::Request};
 /// the servers: [`create`](Self::create), [`write`](Self::write), [`replace`](Self::replace) and
 /// [`delete`](Self::delete). They are called once the bootstrap is done, also for
 /// [`Changes::apply`](crate::bootstrap::Changes::apply) to a copy, and [`Request::server`] is 65535
-/// then. What these cannot do is lost, and only this says so:
+/// then. There is no [`later`](Request::later) in any of these. What they cannot do:
 ///
+/// - **When `write` or `create` refuses something, so does the whole bootstrap**: the bootstrap server is
+///   told that it is not consistent (4.06), and that this object is why is in the
+///   [event](crate::bootstrap::Inconsistency::Object). So a bootstrap that writes to an object which has
+///   neither never succeeds. The objects that are not configurable are done first, so the others are as
+///   they were. **But what these have done before stays.** An object that has
+///   [`can_write`](Self::can_write) is asked before any is done.
+/// - A new instance that lacks a mandatory resource which can be written is refused in the same way.
 /// - **An instance that `delete` does not take away stays**, though the bootstrap server got 2.02. An
 ///   object without a `delete` is so left as it is.
-/// - **A value that `write` or `create` refuses is not there**, though the bootstrap server got 2.04.
-///   An object that has [`can_write`](Self::can_write) says it in time for what it has already: the
-///   whole bootstrap is then refused (4.06). It is also when a new instance lacks a mandatory resource
-///   that can be written. There is no [`later`](Request::later) in any of these.
-/// - A value of a resource that a server can only read is left out, as that is the device's own. A write
-///   of nothing but such a resource gets 4.00.
+/// - A write of an instance does not clear what it leaves out, unless there is a
+///   [`replace`](Self::replace) that does.
+/// - A value of a resource that a server can only read is the device's own. A write of the resource gets
+///   4.00, and so does one of an instance with it when it is mandatory. An optional one is left out.
 ///
 /// An object that is to do it as a whole, and take what servers can only read, says that it is
 /// [`configurable`](Definition::configurable). An object with accounts or rights (0, 1, 2 or 21) has to,
@@ -181,8 +186,9 @@ use crate::{bootstrap::Change, later::Request};
 /// ```
 ///
 /// An object with one of ours inside, whose definition it passes on, has to pass on these two as
-/// well. Otherwise a write to it is refused, and a Delete of everything leaves it. One with our accounts or rights inside (0, 1, 2 or
-/// 21) then has a bootstrap that writes to it or deletes it refused as a whole.
+/// well. Otherwise a write to it is refused, and a Delete of everything leaves it. One with our
+/// accounts or rights inside (0, 1, 2 or 21) then has a bootstrap that writes to it or deletes it
+/// refused as a whole.
 pub trait Object {
     /// What the object is. It has to be the same each time.
     fn definition(&self) -> Definition<'_>;
@@ -277,7 +283,8 @@ pub trait Object {
     /// A value has a piece with the [`offset`](Piece::offset) 0, and each other begins where the
     /// one before ended. After [`Piece::is_last`] the value is whole. A value that fits in one
     /// message comes with [`write`](Self::write), and so does one in a format that cannot be taken
-    /// apart, such as SenML, up to the size that `write` takes.
+    /// apart, such as SenML, up to the size that `write` takes. What a bootstrap server writes comes
+    /// whole in any case.
     ///
     /// An error ends the transfer, and the server gets it. When a transfer ends before the last
     /// piece is answered with `Ok`, there is a [`write_ended`](Self::write_ended).
@@ -440,8 +447,7 @@ pub trait Object {
     /// The values have the types that the definition says. Nothing else about them is checked: they
     /// may be of any resource that has values, also of one that a server can only read, and mandatory
     /// ones may be missing. There are none of a resource that is [`fixed`](Resource::fixed), unless a
-    /// server can write it. Limit how many instances
-    /// there can be.
+    /// server can write it. Limit how many instances there can be.
     ///
     /// It is also asked with no changes at all, and has to say yes to that. Otherwise the object
     /// counts as one that is not configurable, and a write to it is refused at once. So an object
@@ -672,13 +678,13 @@ impl Resource {
     /// The same, but that is for the device to say, of an object that a bootstrap server can otherwise
     /// [configure](Definition::configurable). It changes nothing for the other servers.
     ///
-    /// When no server can write it, it is what only the device knows: it is left out of a Bootstrap-Write
-    /// of an instance, and one of the resource alone gets 4.00. **When a server can, a bootstrap server
+    /// When no server can write it, it is what only the device knows. A Bootstrap-Write of the resource
+    /// gets 4.00. In one of a whole instance it is left out when it is optional, as one that the object
+    /// does not have, and gets 4.00 when it is mandatory. **When a server can write it, a bootstrap server
     /// can too**, as the specification has it (LwM2M Core 1.1, section 6.1.7.5).
     ///
     /// With [`bootstrap::Config::only_configurable`](crate::bootstrap::Config::only_configurable) a
-    /// bootstrap server can write no such resource. Then a write of an instance also gets 4.00 when it
-    /// has one that is mandatory.
+    /// bootstrap server can write no resource that is `fixed`, also when a server can.
     pub const fn fixed(mut self) -> Self {
         self.fixed = true;
         self

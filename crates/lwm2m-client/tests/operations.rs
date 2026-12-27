@@ -323,9 +323,10 @@ impl<O: Objects> Peer<O> {
         Self::with(objects, Register::new("dev", 300), Config::default())
     }
 
-    /// One whose client has all protections.
-    fn protected(objects: O) -> Self {
-        let config = Config::default().protected();
+    /// One whose client takes no shorter lifetime than 20 seconds, and has no other protection.
+    fn with_shortest_lifetime(objects: O) -> Self {
+        let mut config = Config::default();
+        config.shortest_lifetime = 20;
         Self::with(objects, Register::new("dev", 300), config)
     }
 
@@ -2051,13 +2052,19 @@ fn a_very_short_lifetime_is_renewed_in_time() {
 
 #[test]
 fn a_server_cannot_write_a_very_short_lifetime() {
-    let mut peer = Peer::protected(objects());
+    let mut peer = Peer::with_shortest_lifetime(objects());
     for lifetime in ["1", "19"] {
         assert_eq!(peer.put("/1/0/1", TEXT, lifetime), "4.00");
         assert!(peer.sent().is_none());
     }
+    // Nor among other values.
+    let composite = br#"[{"n":"/1/0/1","v":1},{"n":"/1/0/5","v":7}]"#;
+    let answer = peer.send(RequestType::IPatch, "/", JSON, composite);
+    assert_eq!(code(&answer), "4.00");
+    let account = peer.objects.0.accounts.get_mut(&0).unwrap();
+    assert_eq!((account.lifetime, account.disable_timeout), (300, None));
     // What is there already can be written again.
-    peer.objects.0.accounts.get_mut(&0).unwrap().lifetime = 5;
+    account.lifetime = 5;
     assert_eq!(peer.put("/1/0/1", TEXT, "5"), "2.04");
     for lifetime in ["20", "0"] {
         assert_eq!(peer.put("/1/0/1", TEXT, lifetime), "2.04");
@@ -2066,7 +2073,7 @@ fn a_server_cannot_write_a_very_short_lifetime() {
 
 #[test]
 fn with_a_very_short_lifetime_the_client_registers_each_10_seconds_and_no_request_hurries_it() {
-    let mut peer = Peer::protected(objects());
+    let mut peer = Peer::with_shortest_lifetime(objects());
     peer.objects.0.accounts.get_mut(&0).unwrap().lifetime = 1;
     peer.client.objects_changed(&mut peer.objects, NOW);
     let update = peer.sent().unwrap();
@@ -2373,9 +2380,16 @@ fn each_trigger_has_its_update() {
     assert!((0..1000).all(|id| trigger(&mut peer, id, NOW).is_some()));
 }
 
+/// With no other protection.
+fn few_updates() -> Config {
+    let mut config = Config::default();
+    config.limit_updates = true;
+    config
+}
+
 #[test]
 fn a_flood_of_triggers_leads_to_few_updates_and_the_last_to_one() {
-    let mut peer = peer_for_long(Config::default().protected());
+    let mut peer = peer_for_long(few_updates());
     let mut updates = 0;
     let mut events = Vec::new();
     for id in 0..=u16::MAX {
@@ -2403,7 +2417,7 @@ fn a_flood_of_triggers_leads_to_few_updates_and_the_last_to_one() {
 
 #[test]
 fn a_trigger_now_and_then_leads_to_an_update_at_once() {
-    let mut peer = peer_for_long(Config::default().protected());
+    let mut peer = peer_for_long(few_updates());
     let mut now = NOW;
     let mut id = 0;
     let mut trigger = |now| {
@@ -2422,7 +2436,7 @@ fn a_trigger_now_and_then_leads_to_an_update_at_once() {
 
 #[test]
 fn what_a_server_writes_leads_to_few_updates_and_the_last_value_is_told() {
-    let mut peer = peer_for_long(Config::default().protected());
+    let mut peer = peer_for_long(few_updates());
     let mut updates = 0;
     for count in 1..=100 {
         let lifetime = (86_400 + count).to_string();
@@ -2438,7 +2452,7 @@ fn what_a_server_writes_leads_to_few_updates_and_the_last_value_is_told() {
 
 #[test]
 fn the_application_does_not_wait_for_what_servers_trigger() {
-    let mut peer = peer_for_long(Config::default().protected());
+    let mut peer = peer_for_long(few_updates());
     assert!((0..8).all(|id| trigger(&mut peer, id, NOW).is_some()));
     assert!(trigger(&mut peer, 8, NOW).is_none());
     for _ in 0..20 {
@@ -2541,7 +2555,9 @@ fn a_server_that_disables_itself_over_and_over_is_registered_with_after_each_tim
 
 #[test]
 fn a_server_that_disables_itself_over_and_over_is_left_alone_for_longer() {
-    let mut peer = peer_for_long(Config::default().protected());
+    let mut config = Config::default();
+    config.limit_disables = true;
+    let mut peer = peer_for_long(config);
     assert_eq!(peer.put("/1/0/5", TEXT, "1"), "2.04");
     peer.events();
     let mut now = NOW;

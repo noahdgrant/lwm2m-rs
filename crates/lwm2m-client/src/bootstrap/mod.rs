@@ -101,6 +101,9 @@ const INSTANCE_SIZE: usize = 128;
 const START_PAUSE: Duration = Duration::from_secs(60);
 const LONGEST_START_PAUSE: Duration = Duration::from_secs(60 * 60);
 
+/// How often to look whether an account that stayed as the last one can go.
+const NEXT_LOOK: Duration = Duration::from_secs(60 * 60);
+
 /// What a value is counted as, besides its text or bytes.
 const VALUE_SIZE: usize = 32;
 
@@ -178,8 +181,10 @@ pub struct Config {
     /// when its time is over, whatever else there is, as the specification has it (LwM2M Core 1.1,
     /// section 6.1.3.3).
     ///
-    /// It is against a device that can reach nobody any more, and has to be fetched. An
-    /// [`Endpoint`](crate::endpoint::Endpoint) goes by this too.
+    /// It is against a device that can reach nobody any more, and has to be fetched. Once it has such an
+    /// account, the other goes: a [`Bootstrap`] looks each hour, and whenever its
+    /// [`handle_timeout`](Bootstrap::handle_timeout) is called. An
+    /// [`Endpoint`](crate::endpoint::Endpoint) goes by this too, and begins the whole time again then.
     pub keep_last_account: bool,
     /// Has the bootstrap server write and delete only the objects that are
     /// [`configurable`](crate::Definition::configurable), and of those no resource that is
@@ -192,10 +197,11 @@ pub struct Config {
     /// It is against a bootstrap that takes what the application did not mean to give, and against one
     /// that sets the clock or begins to update the firmware.
     pub only_configurable: bool,
-    /// Keeps rights that a bootstrap would take away by the way, so that it does not open the device to
-    /// each server, which has all rights when there are none. The default is false: they go as the
-    /// specification has it (LwM2M Core 1.1, section 6.1.7.6, and Transport 1.1, section 5.2.5). See
-    /// [`Bootstrap`](Bootstrap#rights).
+    /// Keeps the rights of a server whose account the bootstrap server deletes and writes again, and the
+    /// last rights unless it deletes the whole Access Control object, as with none each server has all.
+    /// The default is false. Then the rights that a server has go when its account is deleted (LwM2M
+    /// Transport 1.1, section 5.2.5), and the bootstrap server can delete each instance of the object by
+    /// itself, also the last (Core 1.1, section 6.1.7.6). See [`Bootstrap`](Bootstrap#rights).
     #[cfg(feature = "access-control")]
     pub keep_rights: bool,
 }
@@ -347,15 +353,16 @@ pub enum Inconsistency {
     /// There are access rights for several servers, and the device has no Access Control object (2)
     /// that can be configured (LwM2M Core 1.1, section 6.1.6).
     ///
-    /// With `Config::keep_rights` also that that object would have no instances, with which every
-    /// server had all rights, and the bootstrap server has not asked for that. The last ones may be of servers that have no
-    /// account any more, a server has deleted what they are about meanwhile, or those that the
-    /// bootstrap server wrote were refused. It has to write others, or to delete the whole object
-    /// (`/2`, or `/`) if it wants that, as the last thing that gets an error or is about rights. To
-    /// delete each instance by itself does not say so, as it need not know which one is the last.
+    /// Also that that object would have no instances, with which every server had all rights, and the
+    /// bootstrap server has not asked for that. Those that it wrote were refused, or the last ones were
+    /// of servers that others took the place of. It has to write others, or to delete the whole object
+    /// (`/2`, or `/`) if it wants that. With `Config::keep_rights` it has to do so also when it has
+    /// deleted each instance by itself, as it need not know which one is the last, or when a server has
+    /// deleted what they are about meanwhile.
     AccessControl,
     /// This object does not take what is written to it: see
-    /// [`Object::accepts`](crate::Object::accepts).
+    /// [`Object::accepts`](crate::Object::accepts), and [`Object`](crate::Object#bootstrap) for one that
+    /// is not configurable.
     Object(u16),
     /// The objects would hold more than [`Config::max_stored_size`].
     TooLarge,
@@ -514,7 +521,9 @@ struct Pending {
 /// [`Config::only_configurable`] is set. A Delete of everything leaves its own account and the Device
 /// object. The objects have nothing of it until the server says
 /// that it is done, and the whole is consistent. Then they have all of it. So a bootstrap that
-/// ends half-way changes nothing, and the device still has what it needs to try again.
+/// ends half-way changes nothing, and the device still has what it needs to try again. There is one
+/// exception: an object of the application can refuse a write only then. The bootstrap server is told
+/// (4.06), and the others have nothing of it, but what such objects have done before stays.
 ///
 /// It deletes the account of the bootstrap server once the time is over for which that may be kept
 /// after a bootstrap ([`Event::AccountPurged`]). For that, go on calling
@@ -522,34 +531,38 @@ struct Pending {
 ///
 /// # Rights
 ///
-/// When the bootstrap server deletes the account of a server, that server's access rights go at once,
-/// with each instance that only it had access to, also that of an object that can have no other, such
-/// as Firmware Update (LwM2M Transport 1.1, section 5.2.5, points 2 and 3). An account that is written
-/// again starts without rights. So a bootstrap server that deletes the accounts and writes the same ones
-/// again has to write the rights again too. **When there are none left, each server may do everything.**
-/// That is also so after it has deleted them one by one.
+/// When the bootstrap server deletes the account of a server, the rights that others gave that server
+/// go at once. So does what it owned and nobody else had access to, with the instance of the object,
+/// also that of an object that can have no other, such as Firmware Update (LwM2M Transport 1.1, section
+/// 5.2.5, points 2 and 3). An account that is written again starts without these. So a bootstrap server
+/// that deletes the accounts and writes the same ones again has to write the rights again too.
 ///
-/// When it writes another server in the place of one, without a Bootstrap-Delete, the rights of the one
-/// before go when the bootstrap is done.
+/// The specification asks for no more, so what is safer is done for the rest:
 ///
-/// With `Config::keep_rights` all of that is done at the end. An instance then stays when the bootstrap
-/// server wrote it, or gave others rights to it, before or after it deleted the account. So does that of
-/// an object that can have no other, as no server made it: nobody but a bootstrap server gets to it
-/// then, until there are rights to it again. A server whose account is deleted and written again keeps
-/// its rights, as they belong to its Short Server ID. So give a new server an ID that no other had, or
-/// write the rights again: with the ID of one that goes in the same bootstrap it gets the rights of that
-/// one.
+/// - What the bootstrap server has written in the same bootstrap stays, whatever accounts it deletes.
+/// - Rights that nobody owns (65535) stay, also when nobody has any by them. They keep the device
+///   closed.
+/// - When it writes another server in the place of one, without a Bootstrap-Delete, the rights of the
+///   one before go at the end, and with them each instance that nobody else had access to. That of an
+///   object that can have no other stays, as no server made it: nobody but a bootstrap server gets to
+///   it then, until there are rights to it again. So it is with rights that were written for a server
+///   that has no account at the end.
 ///
-/// All rights then only go when the bootstrap server asks for it: when it deletes the whole Access
-/// Control object, with a Delete of `/2` or `/`, and after that writes nothing to it, and gets no
-/// error. In any other way the last rights do not go, and the bootstrap is
-/// [refused](Inconsistency::AccessControl).
+/// **When there are no rights left, each server may do everything.** That can come about when the
+/// bootstrap server deletes the whole Access Control object, with a Delete of `/2` or `/`, or each
+/// instance of it, or the accounts of those that own them. In any other way the last rights do not go,
+/// and the bootstrap is [refused](Inconsistency::AccessControl). It is also refused when there are none,
+/// and one that the bootstrap server wrote was refused: it may have wanted to close the device. Then it
+/// has to write some, or to delete `/2`.
 ///
-/// Whatever the error was, it may have kept the server from giving rights. Only one to a request
-/// about another object does not count, or to a Bootstrap-Finish: a server may well delete something
-/// that is not there. After an error it can delete `/2` once more. A device whose Access Control
-/// object was empty before stays open, unless a write of rights gets an error: then the server has
-/// to write some, or to delete `/2`.
+/// With `Config::keep_rights` nothing goes at the Bootstrap-Delete of an account, and all is done at the
+/// end. A server whose account is deleted and written again then keeps its rights, as they belong to its
+/// Short Server ID. So give a new server an ID that no other had, or write the rights again: with the ID
+/// of one that goes in the same bootstrap it gets the rights of that one. All rights then only go when
+/// the bootstrap server deletes the whole Access Control object, and after that writes nothing to it,
+/// and gets no error. Whatever the error was, it may have kept the server from giving rights. Only one to
+/// a request about another object does not count, or to a Bootstrap-Finish: a server may well delete
+/// something that is not there. After an error it can delete `/2` once more.
 ///
 /// An Access Control object that is not [configurable](crate::Definition::configurable) stays as it
 /// is through all of this.
@@ -594,6 +607,8 @@ pub struct Bootstrap<R> {
     account_timeout: Option<Duration>,
     /// The instance of the Security object that is to be purged, and when.
     purge: Option<(u16, Duration)>,
+    /// When to look again whether it can go, as it was the last account when its time was over.
+    look_at: Option<Duration>,
 }
 
 impl<R: Random> Bootstrap<R> {
@@ -622,6 +637,7 @@ impl<R: Random> Bootstrap<R> {
             leaves_account: false,
             account_timeout: None,
             purge: None,
+            look_at: None,
         })
     }
 
@@ -655,7 +671,9 @@ impl<R: Random> Bootstrap<R> {
     /// answer, unless the connection has ended meanwhile. That server then takes the bootstrap as
     /// failed, as when the answer is lost.
     ///
-    /// After an error the objects have none of them, and the storage has something else.
+    /// After an error the bootstrap server is told that the configuration is not consistent (4.06). The
+    /// objects have none of the changes, but for what one of the application has done before it
+    /// refused something ([`Object`](crate::Object#bootstrap)), and the storage has something else.
     pub fn stored(
         &mut self,
         changes: &Changes,
@@ -666,6 +684,10 @@ impl<R: Random> Bootstrap<R> {
             return Err(StoredError::NotWaiting);
         };
         if let Err(what) = changes.apply_all(objects) {
+            if let Some(request) = request {
+                let response = dispatch::response(ResponseType::NotAcceptable);
+                respond(&mut self.transfers, request, response);
+            }
             self.failed(Failure::NotTaken(what.clone()), now);
             return Err(StoredError::NotTaken(what));
         }
@@ -863,9 +885,10 @@ impl<R: Random> Bootstrap<R> {
             State::Waiting(at) | State::Configuring(_, at) => Some(*at),
             State::Requesting(pending) => pending.respond_by,
         };
+        let purge_at = self.purge_at();
         own.into_iter()
             .chain(self.transfers.poll_timeout())
-            .chain(self.purge_at())
+            .chain(purge_at.map(|at| at.max(self.look_at.unwrap_or_default())))
             .min()
     }
 
@@ -898,11 +921,16 @@ impl<R: Random> Bootstrap<R> {
         if self.purge_at().is_none_or(|at| at > now) {
             return;
         }
-        let account = self.purge.take().map(|(account, _)| account);
+        let account = self.purge.map(|(account, _)| account);
         // The application may have changed it.
-        if first_account(objects) != account
-            || self.config.keep_last_account && servers(objects).is_empty()
-        {
+        let is_there = first_account(objects) == account;
+        if is_there && self.config.keep_last_account && servers(objects).is_empty() {
+            self.look_at = Some(now.saturating_add(NEXT_LOOK));
+            return;
+        }
+        self.purge = None;
+        self.look_at = None;
+        if !is_there {
             return;
         }
         if let Some(changes) = purge_account(objects) {
@@ -979,6 +1007,7 @@ impl<R: Random> Bootstrap<R> {
 
     fn succeeded(&mut self, objects: &mut dyn Objects, now: Duration) {
         let timeout = self.account_timeout.filter(|_| !self.leaves_account);
+        self.look_at = None;
         self.purge = timeout.and_then(|timeout| {
             let account = first_account(objects)?;
             Some((account, now.saturating_add(timeout)))
@@ -1045,6 +1074,7 @@ impl<R: Random> Bootstrap<R> {
                 only_configurable: self.config.only_configurable,
                 #[cfg(feature = "access-control")]
                 keep_rights: self.config.keep_rights,
+                applies: !self.store_first,
             },
         )
     }
@@ -1112,10 +1142,6 @@ impl<R: Random> Bootstrap<R> {
                 match session.handle(request, objects) {
                     Answer::Done(response) => response,
                     Answer::Finished(Ok(outcome)) => {
-                        if !self.store_first {
-                            // The session has just asked them.
-                            let _ = outcome.changes.apply_all(objects);
-                        }
                         let timeout = outcome.account_timeout;
                         let timeout = timeout.map(|seconds| Duration::from_secs(seconds.into()));
                         self.account_timeout = timeout;

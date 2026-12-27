@@ -407,6 +407,12 @@ impl<R: Random> Bootstrap<R> {
         }
         if let Err(StoredError::NotTaken(what)) = machine.stored(&done.changes, objects, now()) {
             // An object is not what it was, though nobody else has it.
+            transmit(
+                machine,
+                &socket,
+                &server,
+                own_address(&stack, &server).is_some(),
+            );
             let retry_at = match machine.poll_event() {
                 Some(Event::Failed { retry_at, .. }) => retry_at.map(instant),
                 _ => None,

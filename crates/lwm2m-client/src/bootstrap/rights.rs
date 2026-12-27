@@ -14,13 +14,13 @@ use crate::{
 /// What there was of an instance in the changes, by object and instance.
 type Before = (u16, u16, Option<Change>);
 
-/// How a session does it.
-#[derive(Clone, Copy)]
-pub(super) struct Manner {
-    /// [`Config::keep_rights`](super::Config).
-    pub keep_rights: bool,
-    /// [`Config::only_configurable`](super::Config).
-    pub only_configurable: bool,
+/// When what a server leaves behind is taken away.
+#[derive(Clone, Copy, PartialEq)]
+enum When {
+    /// At the Bootstrap-Delete of its account, as the specification has it.
+    Deleted,
+    /// At the end of the session.
+    Finished,
 }
 
 /// Whether the rights are in our own Access Control object, and it is configurable. That of an
@@ -31,23 +31,17 @@ fn are_ours(objects: &mut dyn Objects) -> bool {
 }
 
 /// Takes away the rights of the servers that have an account now, and none after these changes, and
-/// what nobody else can get to (LwM2M Transport 1.1, section 5.2.5, points 2 and 3), at the end of a
-/// session.
+/// what nobody else can get to, at the end of a session.
 ///
-/// Those that were `unbootstrapped` have had that when their account was deleted. What the bootstrap
-/// server has written about them since is as it wants it.
-///
-/// With [`Config::keep_rights`](super::Config) there are none of those, and all is done here, so that a
-/// server whose account is deleted and written again keeps its rights. What the bootstrap server said
-/// about an instance then counts in whichever order it did: one that it wrote stays, and one that
-/// other rights are about. So does the instance of an object that can have no other, as that is the
-/// device's own, such as Firmware Update. Without rights to it no server gets to it. Nothing may be
-/// left of the rights after this. [`Changes::check`] refuses that then.
+/// What the bootstrap server said about an instance counts in whichever order it did: one that it
+/// wrote stays, and one that other rights are about. So does the instance of an object that can have
+/// no other, as that is the device's own, such as Firmware Update. Without rights to it no server gets
+/// to it. Nothing may be left of the rights after this: no sentence of the specification asks for it,
+/// so [`Changes::check`] refuses that then.
 ///
 /// `before` gets what has to be restored for the session to go on.
 pub(super) fn clean_up(
-    unbootstrapped: &[u16],
-    manner: Manner,
+    only_configurable: bool,
     changes: &mut Changes,
     objects: &mut dyn Objects,
     before: &mut Vec<Before>,
@@ -63,27 +57,43 @@ pub(super) fn clean_up(
         }
         return;
     }
-    let mut gone = accounts(&Changes::default(), objects);
-    gone.retain(|server| !unbootstrapped.contains(server));
-    take_from(gone, manner, changes, objects, before);
+    let gone = accounts(&Changes::default(), objects);
+    take_from(
+        gone,
+        When::Finished,
+        only_configurable,
+        changes,
+        objects,
+        before,
+    );
 }
 
-/// Does the same for these servers now, if they have no account any more. The bootstrap server has
-/// just deleted those they had.
+/// Takes away the rights of these servers, whose accounts the bootstrap server has just deleted, and
+/// what only they could get to (LwM2M Transport 1.1, section 5.2.5, points 2 and 3). What it has
+/// written in this session stays, and [`clean_up`] looks at that.
 pub(super) fn unbootstrap(
     gone: Vec<u16>,
-    manner: Manner,
+    only_configurable: bool,
     changes: &mut Changes,
     objects: &mut dyn Objects,
 ) {
     if are_ours(objects) {
-        take_from(gone, manner, changes, objects, &mut Vec::new());
+        let mut before = Vec::new();
+        take_from(
+            gone,
+            When::Deleted,
+            only_configurable,
+            changes,
+            objects,
+            &mut before,
+        );
     }
 }
 
 fn take_from(
     mut gone: Vec<u16>,
-    manner: Manner,
+    when: When,
+    only_configurable: bool,
     changes: &mut Changes,
     objects: &mut dyn Objects,
     before: &mut Vec<Before>,
@@ -97,6 +107,9 @@ fn take_from(
     let mut lost = Vec::new();
     let mut view = View { objects, changes };
     for id in view.instances(ACCESS_CONTROL) {
+        if when == When::Deleted && is_written(changes, (ACCESS_CONTROL, id)) {
+            continue;
+        }
         let mut view = View { objects, changes };
         // What cannot be one is refused in the end.
         let Some(mut entry) = entry(id, &mut view) else {
@@ -112,14 +125,18 @@ fn take_from(
         let held = changes.get(ACCESS_CONTROL, id).cloned();
         before.push((ACCESS_CONTROL, id, held));
         let is_idle = (entry.rights.values()).all(|rights| *rights == AccessRights::NONE);
-        if is_idle && (is_owner || entry.owner == dispatch::RESERVED_ID) {
+        // At a Bootstrap-Delete only what the server owns goes.
+        let is_unmanaged = when == When::Finished && entry.owner == dispatch::RESERVED_ID;
+        if is_idle && (is_owner || is_unmanaged) {
             if is_owner {
                 lost.push((entry.object, entry.instance));
             }
             changes.delete(ACCESS_CONTROL, id, there);
-            // Also when there were none before: that the bootstrap server wrote these and no others
-            // does not ask for a device that is open.
-            changes.set_opens(Some(false));
+            if when == When::Finished {
+                // Also when there were none before: that the bootstrap server wrote these and no
+                // others does not ask for a device that is open.
+                changes.set_opens(Some(false));
+            }
             continue;
         }
         if is_owner {
@@ -146,7 +163,7 @@ fn take_from(
     let others: Vec<_> = ids.filter_map(|id| entry(id, &mut view)).collect();
     for target in lost {
         if !(others.iter()).any(|other| (other.object, other.instance) == target) {
-            delete(target, manner, changes, objects, before);
+            delete(target, when, only_configurable, changes, objects, before);
         }
     }
 }
@@ -207,24 +224,31 @@ fn heir(entry: &AccessControlInstance, accounts: &[u16]) -> Option<u16> {
         })
 }
 
-/// Deletes an instance as a Bootstrap-Delete does. An account stays, and so does the Device object. With
-/// [`Config::keep_rights`](super::Config) so does each other that can only have one instance, and what
-/// the bootstrap server wrote.
+fn is_written(changes: &Changes, (object, instance): (u16, u16)) -> bool {
+    matches!(
+        changes.get(object, instance),
+        Some(Change::Replace(_) | Change::Update(_))
+    )
+}
+
+/// Deletes an instance as a Bootstrap-Delete does. An account stays, and so do the Device object and
+/// what the bootstrap server wrote. At the end of a session so does each other that can only have one
+/// instance.
 fn delete(
-    (object, instance): (u16, u16),
-    manner: Manner,
+    target @ (object, instance): (u16, u16),
+    when: When,
+    only_configurable: bool,
     changes: &mut Changes,
     objects: &mut dyn Objects,
     before: &mut Vec<Before>,
 ) {
+    if is_written(changes, target) {
+        return;
+    }
     let mut view = View { objects, changes };
     let multiple = view.definition(object, |definition| definition.multiple);
-    let written = matches!(
-        view.changes.get(object, instance),
-        Some(Change::Replace(_) | Change::Update(_))
-    );
-    if !(manner.keep_rights && (multiple != Some(true) || written))
-        && view.is_open_to_bootstrap(object, manner.only_configurable)
+    if (when == When::Deleted || multiple == Some(true))
+        && view.is_open_to_bootstrap(object, only_configurable)
         && !matches!(object, SECURITY | SERVER | ACCESS_CONTROL | DEVICE | OSCORE)
         && view.instances(object).contains(&instance)
     {

@@ -198,10 +198,14 @@ impl Setup {
         Self::new().accepted()
     }
 
-    /// The same, with all protections.
-    fn protected() -> Self {
+    /// The same, whose bootstrap server can only change what is configurable, and no other protection.
+    fn only_configurable() -> Self {
         let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
-        Self::with(Config::default().protected(), account)
+        let config = Config {
+            only_configurable: true,
+            ..Config::default()
+        };
+        Self::with(config, account)
     }
 
     fn accepted(mut self) -> Self {
@@ -795,7 +799,7 @@ fn a_new_connection_repeats_the_request_and_ends_a_session() {
 
 #[test]
 fn deleting_everything_leaves_the_bootstrap_account_and_what_is_fixed() {
-    let mut setup = Setup::protected();
+    let mut setup = Setup::only_configurable();
     let other = SecurityAccount::server(5, URI, Credentials::None);
     setup.security.accounts.insert(3, other);
     setup.server = Server::new(5, 60);
@@ -820,7 +824,7 @@ fn deleting_everything_leaves_the_bootstrap_account_and_what_is_fixed() {
 
 #[test]
 fn a_delete_of_one_thing_is_refused_when_it_cannot_be_done() {
-    let mut setup = Setup::protected().accepted();
+    let mut setup = Setup::only_configurable().accepted();
     for path in [
         "/0/0", "/3/0", "/3303", "/3303/0", "/1/0", "/77", "/1/0/1", "/x",
     ] {
@@ -858,7 +862,7 @@ fn no_delete_reaches_a_device_object_that_can_be_configured() {
 
 #[test]
 fn a_delete_of_everything_takes_the_instances_of_all_our_objects_but_the_device() {
-    let mut setup = Setup::protected();
+    let mut setup = Setup::only_configurable();
     setup.more = ours();
     setup.device.manufacturer = Some("us".into());
     let mut setup = setup.accepted();
@@ -1071,7 +1075,7 @@ impl Object for Place {
 
 #[test]
 fn what_only_the_device_knows_is_not_written() {
-    let mut setup = Setup::protected();
+    let mut setup = Setup::only_configurable();
     setup.device.clock = Some(|| 5);
     setup.more = vec![Box::new(Place::default())];
     let mut setup = setup.accepted();
@@ -1146,6 +1150,8 @@ mod firmware {
     use alloc::rc::Rc;
     use core::cell::RefCell;
 
+    use lwm2m_core::arguments::Arguments;
+
     use super::*;
     use crate::{
         Piece,
@@ -1171,7 +1177,7 @@ mod firmware {
 
     #[test]
     fn the_accounts_are_stored_when_a_bootstrap_changes_more_than_them() {
-        let mut setup = Setup::protected();
+        let mut setup = Setup::only_configurable();
         setup.more = vec![Box::new(FirmwareUpdate::new(Untouched))];
         let mut setup = setup.accepted();
         assert_eq!(setup.delete("/"), ResponseType::Deleted);
@@ -1220,9 +1226,8 @@ mod firmware {
         const URI: &str = "coap://example.com/firmware";
         let uri = of(5, 1, URI);
         let package = of(5, 0, Value::Opaque(vec![1; 10]));
-        // The state is for the device to say, and left out.
         for (nodes, asked, state) in [
-            (vec![uri.clone(), of(5, 3, 0)], format!("fetch {URI}"), 1),
+            (vec![uri.clone()], format!("fetch {URI}"), 1),
             (vec![package.clone()], "store 10".to_string(), 2),
         ] {
             let firmware = Asked::default();
@@ -1250,9 +1255,60 @@ mod firmware {
         setup.refused_as(Inconsistency::Object(5));
     }
 
+    /// A firmware that is done with nothing at once.
+    struct Slow;
+
+    impl Firmware for Slow {
+        fn store(&mut self, _: Piece, _: Work) -> Progress {
+            Progress::Later
+        }
+
+        fn install(&mut self, _: Work) -> Progress {
+            Progress::Later
+        }
+    }
+
+    #[test]
+    fn a_package_that_the_device_cannot_take_is_not_consistent() {
+        let package = of(5, 0, Value::Opaque(vec![1; 10]));
+        let uri = |len: usize| of(5, 1, format!("coap://{}", "x".repeat(len - 7)));
+        let mut installing = FirmwareUpdate::new(Slow).with_package();
+        let arguments = Arguments::default();
+        let mut request = Request::new(0, None);
+        (installing.execute(0, 2, &arguments, &mut request)).unwrap();
+        let pull = || FirmwareUpdate::new(Untouched).with_pull([Protocol::Https]);
+        let objects: [(Box<dyn Object>, Node); 3] = [
+            (Box::new(pull().without_push()), package.clone()),
+            (Box::new(pull()), uri(256)),
+            (Box::new(installing), package),
+        ];
+        for (object, node) in objects {
+            let mut setup = Setup::new();
+            setup.more = vec![object];
+            let mut setup = setup.accepted();
+            setup.write_server(1, 101);
+            assert_eq!(setup.write("/5/0", &[node]), ResponseType::Changed);
+            setup.refused_as(Inconsistency::Object(5));
+        }
+    }
+
+    #[test]
+    fn a_package_that_comes_while_the_flash_is_busy_has_failed() {
+        let mut object = FirmwareUpdate::new(Slow);
+        let mut request = Request::new(u16::MAX, None);
+        let package = || Values::from([(0, Value::Opaque(vec![1; 10]).into())]);
+        // The flash is at this for a while.
+        assert_eq!(object.write(0, package(), &mut request), Err(Error::Later));
+        let changes = BTreeMap::from([(0, Change::Update(package()))]);
+        assert!(object.accepts(&changes));
+        object.configure(changes);
+        let result = object.read(0, 5, &mut Request::new(0, None));
+        assert_eq!(result, Ok(8.into()));
+    }
+
     #[test]
     fn a_bootstrap_makes_and_deletes_the_firmware_object_and_begins_no_update() {
-        let mut setup = Setup::protected();
+        let mut setup = Setup::only_configurable();
         let object = FirmwareUpdate::new(Untouched).with_package();
         setup.more = vec![Box::new(object)];
         let mut setup = setup.accepted();
@@ -1409,7 +1465,7 @@ fn several_instances_are_written_at_once_and_each_is_replaced() {
 
 #[test]
 fn a_write_that_cannot_be_done_is_refused_and_leaves_no_trace() {
-    let mut setup = Setup::protected().accepted();
+    let mut setup = Setup::only_configurable().accepted();
     let refused = |setup: &mut Setup, path: &str, format: u16, payload: &[u8]| {
         let mut request = request(RequestType::Put, path);
         request.add_option_as(CoapOption::ContentFormat, OptionValueU16(format));
@@ -1797,6 +1853,8 @@ fn objects_that_were_changed_while_the_changes_were_stored_get_all_of_them_or_no
     assert!(setup.security.accounts.is_empty());
     assert!(setup.server.accounts.is_empty());
     let now = setup.now;
+    let answer = setup.sent();
+    assert_eq!(code(&answer), ResponseType::NotAcceptable);
     assert_eq!(setup.bootstrap.poll_transmit(now), None);
     let Event::Failed { failure, retry_at } = setup.event() else {
         panic!("it has not failed");
@@ -1901,6 +1959,7 @@ fn an_object_that_passes_on_only_the_definition_of_ours_is_refused_at_once() {
         only_configurable: false,
         #[cfg(feature = "access-control")]
         keep_rights: false,
+        applies: true,
     };
     let mut session = session::Session::new(0, ProtocolVersion::V1_1, None, limits);
     let mut write = request(RequestType::Put, "/3/0/14");
@@ -2317,12 +2376,19 @@ mod rights {
     }
 
     /// A device with these rights and four lights, which knows servers 101 and 102 (as instances 1
-    /// and 2) and is configured anew, with all protections.
+    /// and 2) and is configured anew. It keeps rights, and has no other protection.
     fn setup(rights: &[Rights]) -> Setup {
-        setup_with(Config::default().protected(), rights)
+        setup_with(keeps_rights(), rights)
     }
 
-    /// The same without any.
+    fn keeps_rights() -> Config {
+        Config {
+            keep_rights: true,
+            ..Config::default()
+        }
+    }
+
+    /// The same as the specification has it.
     fn by_the_letter(rights: &[Rights]) -> Setup {
         setup_with(Config::default(), rights)
     }
@@ -2403,7 +2469,7 @@ mod rights {
     /// The setup with our objects of one instance too, whose bootstrap server replaces server 101
     /// with 103.
     fn moved(rights: &[Rights], more: impl FnOnce(&mut Setup)) -> Setup {
-        let mut setup = idle(Config::default().protected(), rights);
+        let mut setup = idle(keeps_rights(), rights);
         setup.more.extend(ours());
         let mut setup = setup.accepted();
         more(&mut setup);
@@ -2530,11 +2596,16 @@ mod rights {
             Rights::to_create(3311).grant(102, AccessRights::CREATE),
             Rights::to_create(3301).grant(0, AccessRights::CREATE),
         ];
-        for setup in [setup, by_the_letter] {
-            let mut setup = setup(&there);
-            assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
-            assert_eq!(finished(setup), (expected.to_vec(), vec![0]));
-        }
+        let mut protected = setup(&there);
+        assert_eq!(protected.delete("/0/1"), ResponseType::Deleted);
+        assert_eq!(finished(protected), (expected.to_vec(), vec![0]));
+
+        // By the letter only what it owns goes.
+        let mut expected = expected.to_vec();
+        expected.insert(4, Rights::to_create(3300));
+        let mut setup = by_the_letter(&there);
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        assert_eq!(finished(setup), (expected, vec![0]));
     }
 
     /// What the rights and the lights are after a bootstrap that changes neither.
@@ -2645,6 +2716,101 @@ mod rights {
     }
 
     #[test]
+    fn a_server_that_is_replaced_without_a_delete_takes_nothing_with_it_that_was_written() {
+        let rights = [
+            Rights::new(4, 0, 101),
+            Rights::new(3311, 1, 101),
+            Rights::new(3, 0, 102),
+        ];
+        for config in [Config::default(), keeps_rights()] {
+            let mut setup = idle(config, &rights);
+            setup.more.extend(ours());
+            let mut setup = setup.accepted();
+            let light = [Node::new(Path::Resource(3311, 1, 5850), true.into())];
+            assert_eq!(setup.write("/3311/1", &light), ResponseType::Changed);
+            setup.write_server(1, 103);
+            assert_eq!(setup.finish(), ResponseType::Changed);
+            let Event::Finished { changes, .. } = setup.event() else {
+                panic!("it is not done");
+            };
+            let lights = changes.of(3311).unwrap();
+            assert!(matches!(lights[&1], Change::Replace(_)));
+            // It is the only one that the device has.
+            assert_eq!(setup.instances(4), [0]);
+            let access = setup.more[0].access_control().unwrap();
+            assert!(access.instances.values().eq([&rights[2]]));
+        }
+    }
+
+    #[test]
+    fn a_server_that_is_replaced_without_a_delete_does_not_open_the_device() {
+        for setup in [setup, by_the_letter] {
+            let mut setup = setup(&[Rights::new(3311, 1, 101)]);
+            setup.write_server(1, 103);
+            setup.refused_as(Inconsistency::AccessControl);
+            setup.refused_as(Inconsistency::AccessControl);
+            assert_eq!(
+                setup.write("/2/5", &about(5, 3, 0, 103)),
+                ResponseType::Changed
+            );
+            assert_eq!(finished(setup), (vec![Rights::new(3, 0, 103)], vec![1]));
+        }
+    }
+
+    #[test]
+    fn what_a_bootstrap_server_has_written_does_not_go_with_an_account_that_it_deletes_then() {
+        let others = Rights::new(3, 0, 102);
+        let rights = [
+            Rights::new(3311, 1, 101),
+            Rights::new(3311, 2, 101),
+            others.clone(),
+        ];
+        for is_back in [true, false] {
+            let mut setup = by_the_letter(&rights);
+            let light = [Node::new(Path::Resource(3311, 1, 5850), true.into())];
+            assert_eq!(setup.write("/3311/1", &light), ResponseType::Changed);
+            let written = setup.write("/2/9", &about(9, 3311, 3, 101));
+            assert_eq!(written, ResponseType::Changed);
+            assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+            if is_back {
+                setup.write_server(1, 101);
+            }
+            assert_eq!(setup.finish(), ResponseType::Changed);
+            let Event::Finished { changes, .. } = setup.event() else {
+                panic!("it is not done");
+            };
+            let lights = changes.of(3311).unwrap();
+            assert!(matches!(lights[&1], Change::Replace(_)));
+            assert_eq!(lights[&2], Change::Delete);
+            assert_eq!(lights.contains_key(&3), !is_back);
+            let access = setup.more[0].access_control().unwrap();
+            let mut left = vec![others.clone()];
+            left.extend(is_back.then(|| Rights::new(3311, 3, 101)));
+            assert!(access.instances.values().eq(&left));
+        }
+    }
+
+    #[test]
+    fn rights_that_nobody_owns_stay_empty_when_the_only_server_that_has_any_is_deleted() {
+        for rights in [
+            Rights::to_create(3311).grant(101, AccessRights::CREATE),
+            Rights::new(3311, 0, u16::MAX).grant(101, ALL),
+        ] {
+            let mut setup = by_the_letter(slice::from_ref(&rights));
+            assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+            setup.write_server(1, 101);
+            let empty = Rights::new(3311, rights.instance, u16::MAX);
+            assert_eq!(finished(setup), (vec![empty], vec![]));
+
+            // With the setting it has them again.
+            let mut setup = setup_with(keeps_rights(), slice::from_ref(&rights));
+            assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+            setup.write_server(1, 101);
+            is_kept(setup, &[rights]);
+        }
+    }
+
+    #[test]
     fn a_bootstrap_is_refused_that_would_take_all_rights_away_by_the_way() {
         let rights = [Rights::new(3311, 0, 101), Rights::new(3, 0, 101)];
         let mut setup = setup(&rights);
@@ -2691,17 +2857,19 @@ mod rights {
     }
 
     /// With it a bootstrap server cannot write much.
-    fn small_config() -> Config {
+    fn small_config(keep_rights: bool) -> Config {
         let mut config = Config {
             max_values: 64,
-            ..Config::default().protected()
+            keep_rights,
+            ..Config::default()
         };
         config.transfers.max_request_body = 1000;
         config
     }
 
-    fn small(rights: &[Rights]) -> Setup {
-        setup_with(small_config(), rights)
+    /// One that keeps rights and one that does not.
+    fn small(rights: &[Rights]) -> [Setup; 2] {
+        [true, false].map(|keeps| setup_with(small_config(keeps), rights))
     }
 
     /// Each way that a write of rights is refused.
@@ -2731,8 +2899,9 @@ mod rights {
     #[test]
     fn a_refused_write_of_rights_does_not_open_the_device() {
         for refused in REFUSED {
-            for path in ["/2", "/"] {
-                let mut setup = small(&[Rights::new(3, 0, 101)]);
+            let setups = ["/2", "/"].map(|path| (path, small(&[Rights::new(3, 0, 101)])));
+            let setups = setups.map(|(path, both)| both.map(|setup| (path, setup)));
+            for (path, mut setup) in setups.into_iter().flatten() {
                 assert_eq!(setup.delete(path), ResponseType::Deleted);
                 setup.write_server(1, 101);
                 setup.write_server(2, 102);
@@ -2749,11 +2918,12 @@ mod rights {
     #[test]
     fn a_device_does_not_stay_open_when_a_write_of_rights_is_refused() {
         for refused in REFUSED {
-            let mut setup = small(&[]);
-            refused(&mut setup);
-            setup.refused_as(Inconsistency::AccessControl);
-            assert_eq!(setup.delete("/2"), ResponseType::Deleted);
-            assert_eq!(finished(setup).0, []);
+            for mut setup in small(&[]) {
+                refused(&mut setup);
+                setup.refused_as(Inconsistency::AccessControl);
+                assert_eq!(setup.delete("/2"), ResponseType::Deleted);
+                assert_eq!(finished(setup).0, []);
+            }
         }
     }
 
@@ -2768,13 +2938,19 @@ mod rights {
             ("/x", true),
         ];
         for (path, keeps) in errors {
-            let mut setup = setup(&[Rights::new(3, 0, 101)]);
-            assert_eq!(setup.delete("/2"), ResponseType::Deleted);
-            assert_eq!(setup.delete(path), ResponseType::BadRequest);
-            if keeps {
-                setup.refused_as(Inconsistency::AccessControl);
-            } else {
-                assert_eq!(finished(setup).0, []);
+            for (setup, is_letter) in [
+                (setup as fn(&[Rights]) -> Setup, false),
+                (by_the_letter, true),
+            ] {
+                let mut setup = setup(&[Rights::new(3, 0, 101)]);
+                assert_eq!(setup.delete("/2"), ResponseType::Deleted);
+                assert_eq!(setup.delete(path), ResponseType::BadRequest);
+                // By default only one to a write does.
+                if keeps && !is_letter {
+                    setup.refused_as(Inconsistency::AccessControl);
+                } else {
+                    assert_eq!(finished(setup).0, []);
+                }
             }
         }
     }
@@ -2844,14 +3020,16 @@ mod rights {
 
     #[test]
     fn rights_that_go_with_an_account_do_not_leave_the_device_open() {
-        let mut setup = setup(&[]);
-        let written = setup.write("/2/0", &owned_by(0, 101.into()));
-        assert_eq!(written, ResponseType::Changed);
-        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
-        setup.refused_as(Inconsistency::AccessControl);
-        // It deletes them by itself, so that there are none as before.
-        assert_eq!(setup.delete("/2/0"), ResponseType::Deleted);
-        assert_eq!(finished(setup).0, []);
+        for setup in [setup, by_the_letter] {
+            let mut setup = setup(&[]);
+            let written = setup.write("/2/0", &owned_by(0, 101.into()));
+            assert_eq!(written, ResponseType::Changed);
+            assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+            setup.refused_as(Inconsistency::AccessControl);
+            // It deletes them by itself, so that there are none as before.
+            assert_eq!(setup.delete("/2/0"), ResponseType::Deleted);
+            assert_eq!(finished(setup).0, []);
+        }
     }
 
     /// Rights from the factory, which a bootstrap server cannot change.
@@ -2895,7 +3073,7 @@ mod rights {
     }
 
     fn fixed(rights: &[Rights], accepts: bool) -> Setup {
-        let mut setup = setup(rights);
+        let mut setup = by_the_letter(rights);
         let access = setup.more[0].access_control().unwrap().clone();
         setup.more[0] = Box::new(Fixed { access, accepts });
         setup
@@ -2934,23 +3112,25 @@ mod rights {
 
     #[test]
     fn an_open_device_stays_open_after_an_error_that_is_not_to_a_write() {
-        let mut setup = small(&[]);
-        assert_eq!(setup.delete("/"), ResponseType::Deleted);
-        assert_eq!(setup.delete("/2/0"), ResponseType::BadRequest);
-        assert_eq!(code(&setup.get("/2/0", 112)), ResponseType::NotFound);
-        setup.write_server(1, 101);
-        assert_eq!(finished(setup).0, []);
+        for mut setup in small(&[]) {
+            assert_eq!(setup.delete("/"), ResponseType::Deleted);
+            assert_eq!(setup.delete("/2/0"), ResponseType::BadRequest);
+            assert_eq!(code(&setup.get("/2/0", 112)), ResponseType::NotFound);
+            setup.write_server(1, 101);
+            assert_eq!(finished(setup).0, []);
+        }
 
         // A write before it is not forgotten.
-        let mut setup = small(&[]);
-        REFUSED[0](&mut setup);
-        assert_eq!(setup.delete("/2/0"), ResponseType::BadRequest);
-        setup.refused_as(Inconsistency::AccessControl);
+        for mut setup in small(&[]) {
+            REFUSED[0](&mut setup);
+            assert_eq!(setup.delete("/2/0"), ResponseType::BadRequest);
+            setup.refused_as(Inconsistency::AccessControl);
+        }
     }
 
     /// One whose bootstrap server may start.
     fn listening() -> Setup {
-        let mut setup = idle(small_config(), &[]);
+        let mut setup = idle(small_config(false), &[]);
         setup.call(|it, objects, _| it.listen(objects)).unwrap();
         setup
     }
@@ -2981,7 +3161,7 @@ mod rights {
         let lifetime = Config::default().transfers.exchange.exchange_lifetime();
         for refused in REFUSED {
             // The device asks for the next one.
-            let mut setup = small(&[]);
+            let [_, mut setup] = small(&[]);
             refused(&mut setup);
             setup.at(setup.now + lifetime);
             let Event::Failed { retry_at, .. } = setup.event() else {
@@ -3009,15 +3189,17 @@ mod rights {
 
     #[test]
     fn a_write_of_rights_that_is_ignored_does_not_open_the_device() {
-        let mut setup = setup(&[Rights::new(3, 0, 101)]);
-        assert_eq!(setup.delete("/2"), ResponseType::Deleted);
-        let mut write = request(RequestType::Put, "/2");
-        write.header.set_type(MessageType::NonConfirmable);
-        // A Block option has three bytes at most.
-        write.add_option(CoapOption::Block1, vec![1; 4]);
-        setup.receive(&write);
-        assert_eq!(setup.bootstrap.poll_transmit(setup.now), None);
-        setup.refused_as(Inconsistency::AccessControl);
+        for setup in [setup, by_the_letter] {
+            let mut setup = setup(&[Rights::new(3, 0, 101)]);
+            assert_eq!(setup.delete("/2"), ResponseType::Deleted);
+            let mut write = request(RequestType::Put, "/2");
+            write.header.set_type(MessageType::NonConfirmable);
+            // A Block option has three bytes at most.
+            write.add_option(CoapOption::Block1, vec![1; 4]);
+            setup.receive(&write);
+            assert_eq!(setup.bootstrap.poll_transmit(setup.now), None);
+            setup.refused_as(Inconsistency::AccessControl);
+        }
     }
 }
 

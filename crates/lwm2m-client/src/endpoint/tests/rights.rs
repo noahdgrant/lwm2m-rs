@@ -404,11 +404,31 @@ struct Given {
     created: Option<(u16, About)>,
     /// What the bootstrap server wrote and what it deleted, and which of it was last.
     wrote: BTreeMap<About, bool>,
+    /// This server deleted something.
+    deleter: Option<u16>,
+    /// The rights that the bootstrap server deleted, and the servers whose account it deleted.
+    gone: Gone,
+}
+
+/// What may leave a device without any rights, as the specification has it.
+#[derive(Default)]
+struct Gone {
+    /// All that there were.
+    all: bool,
+    ids: BTreeSet<u16>,
+    servers: BTreeSet<u16>,
+}
+
+impl Gone {
+    fn has(&self, id: u16, rights: &Rights) -> bool {
+        self.all || self.ids.contains(&id) || self.servers.contains(&rights.owner)
+    }
 }
 
 /// What the bootstrap server did since it was asked.
 #[derive(Default)]
 struct Configured {
+    gone: Gone,
     is_opened: bool,
     is_refused: bool,
     /// The instances of object 2 that it wrote to, as they are then.
@@ -431,6 +451,7 @@ impl Configured {
         match method {
             RequestType::Delete if path.len() <= 2 && !is_error => {
                 self.is_opened = true;
+                self.gone.all = true;
                 self.is_refused = false;
                 self.written.clear();
             }
@@ -606,6 +627,7 @@ impl Run {
                     3..6 => {
                         let path = format!("/3311/{part}");
                         world.result(peer, RequestType::Delete, &path, &[]);
+                        given.deleter = Some(server);
                     }
                     _ => self.owner_writes(peer, server, &mut given),
                 }
@@ -623,8 +645,9 @@ impl Run {
                     drop(tickets.remove(index));
                     return given;
                 };
-                if let Act::Create(instance) = tickets[index].1 {
-                    given.created = Some((asked, (PARTS, instance)));
+                match tickets[index].1 {
+                    Act::Create(instance) => given.created = Some((asked, (PARTS, instance))),
+                    Act::Delete(_) => given.deleter = Some(asked),
                 }
                 self.world.does(index);
                 self.happened.answered_while_stored += u32::from(self.world.changes.is_some());
@@ -635,6 +658,7 @@ impl Run {
                     let configured = mem::take(&mut self.configured);
                     given.is_opened = configured.is_opened;
                     given.is_refused = configured.is_refused;
+                    given.gone = configured.gone;
                     given.rights = configured.written.into_values().collect();
                     match self.world.stored() {
                         Ok(()) => {
@@ -695,6 +719,7 @@ impl Run {
         let node = Node::new(Path::Resource(PARTS, new, 0), 1.into());
         let answer = world.result(peer, RequestType::Post, "/3311", &[node]);
         given.created = Some((server, (PARTS, new)));
+        given.deleter = Some(server);
         self.happened.swapped += u32::from(answer == Some(ResponseType::Created));
     }
 
@@ -744,6 +769,12 @@ impl Run {
                     self.configured.written.remove(&id);
                 }
                 if answer == Some(ResponseType::Deleted) {
+                    let gone = &mut self.configured.gone;
+                    if path == format!("/2/{id}") {
+                        gone.ids.insert(id);
+                    } else if path == format!("/0/{server}") {
+                        gone.servers.insert(server);
+                    }
                     let wrote = &mut self.configured.wrote;
                     if path == "/" {
                         wrote.values_mut().for_each(|is_there| *is_there = false);
@@ -893,15 +924,16 @@ impl Run {
         // What the bootstrap server wrote is there, and what the device brings only goes when it
         // is deleted, whatever becomes of the accounts and the rights.
         let network = given.wrote.get(&NETWORK).copied();
-        if self.protected {
+        let may_lose = !self.protected && network != Some(true) && {
+            let owner = before.entry(NETWORK).map(|rights| rights.owner);
+            owner.is_some_and(|owner| given.gone.servers.contains(&owner))
+        };
+        if !may_lose || after.has_network {
             assert_eq!(after.has_network, network.unwrap_or(before.has_network));
         }
         for ((_, part), _) in (given.wrote.iter()).filter(|(about, is)| about.0 == PARTS && **is) {
             let is_there = after.parts.contains(part);
-            assert!(
-                is_there || !self.protected,
-                "{part} was written and is gone"
-            );
+            assert!(is_there, "{part} was written and is gone");
             self.happened.part_written += 1;
         }
         self.happened.network_written += u32::from(network == Some(true));
@@ -911,8 +943,13 @@ impl Run {
             self.happened.network_alone += 1;
         }
         if after.rights.is_empty() && !before.rights.is_empty() {
+            // By default each may go by itself, where the specification has it go.
+            let may_go = |(id, rights): (&u16, &Rights)| {
+                given.gone.has(*id, rights) || given.deleter == Some(rights.owner)
+            };
+            let is_asked = !self.protected && before.rights.iter().all(may_go);
             assert!(
-                given.is_opened || !self.protected,
+                (given.is_opened || is_asked) && !given.is_refused,
                 "it is open to everybody"
             );
             self.happened.opened += 1;
@@ -920,8 +957,7 @@ impl Run {
         }
         if before.rights.is_empty() {
             let is_open = after.rights.is_empty();
-            let may_be = !given.is_refused || !self.protected;
-            assert!(!is_open || may_be, "it is still open");
+            assert!(!is_open || !given.is_refused, "it is still open");
             return;
         }
         for about in after.about() {
@@ -997,9 +1033,15 @@ fn no_server_gets_a_right_that_nobody_gave_it() {
 }
 
 #[test]
-fn without_protections_a_server_only_gets_a_right_that_nobody_gave_it_when_all_are_gone() {
+fn without_protections_a_server_only_gets_a_right_that_nobody_gave_it_when_all_may_go() {
     let happened = happened(false);
-    assert!(happened.opened > 0 && happened.taken > 0, "{happened:?}");
+    let counts = [
+        happened.opened,
+        happened.taken,
+        happened.refused,
+        happened.part_written,
+    ];
+    assert!(counts.iter().all(|count| *count > 0), "{happened:?}");
 }
 
 fn happened(protected: bool) -> Happened {

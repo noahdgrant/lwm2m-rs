@@ -51,7 +51,7 @@ pub struct Changes {
     /// it said nothing, or has since written rights or got another error that may be about them.
     #[cfg(feature = "access-control")]
     opens: Option<bool>,
-    /// Whether these may not leave the device without rights unless `opens` says so
+    /// Whether these may leave the device without rights only when `opens` says so
     /// ([`Config::keep_rights`](super::Config)).
     #[cfg(feature = "access-control")]
     keeps_rights: bool,
@@ -95,8 +95,7 @@ impl Changes {
             return Err(Inconsistency::Object(id));
         }
         self.check_those(objects)?;
-        self.give(objects);
-        Ok(())
+        self.give(objects)
     }
 
     /// The objects that a bootstrap server changed and that are not among these, by ID. These are
@@ -106,21 +105,28 @@ impl Changes {
         ids.filter(|id| find(objects, *id).is_none()).collect()
     }
 
-    /// Gives the objects of the device the changes: all of them, or none.
+    /// Gives the objects of the device the changes: all of them, or none, but for what
+    /// [`give`](Self::give) says.
     pub(super) fn apply_all(&self, objects: &mut dyn Objects) -> Result<(), Inconsistency> {
         self.check(objects)?;
-        self.give(objects);
-        Ok(())
+        self.give(objects)
     }
 
-    fn give(&self, objects: &mut dyn Objects) {
+    /// Those that are not configurable may refuse something only now, so they are first. Then the
+    /// others have nothing yet, and only what these have done before stays.
+    fn give(&self, objects: &mut dyn Objects) -> Result<(), Inconsistency> {
         for (id, changes) in &self.of {
-            match find(objects, *id) {
-                Some(object) if object.definition().configurable => {
-                    object.configure(changes.clone());
-                }
-                Some(object) => operate::configure(object, changes.clone()),
-                None => {}
+            if let Some(object) = find(objects, *id)
+                && !object.definition().configurable
+            {
+                operate::configure(object, changes).map_err(|_| Inconsistency::Object(*id))?;
+            }
+        }
+        for (id, changes) in &self.of {
+            if let Some(object) = find(objects, *id)
+                && object.definition().configurable
+            {
+                object.configure(changes.clone());
             }
         }
         // A server may have got rights since the bootstrap server finished, when an object said only
@@ -132,6 +138,7 @@ impl Changes {
         {
             control.instances.clear();
         }
+        Ok(())
     }
 
     /// Whether each object is there and takes its changes.
@@ -155,7 +162,7 @@ impl Changes {
             }
         }
         #[cfg(feature = "access-control")]
-        if self.keeps_rights && crate::access::would_open(self, objects) {
+        if crate::access::would_open(self, self.keeps_rights, objects) {
             return Err(Inconsistency::AccessControl);
         }
         Ok(())
@@ -167,7 +174,8 @@ impl Changes {
         self.opens
     }
 
-    /// The same, but that may not leave the device without rights by the way.
+    /// The same, but that may leave the device without rights only when the bootstrap server has asked
+    /// for that as a whole.
     #[cfg(feature = "access-control")]
     pub(super) fn keeping_rights(mut self, keeps_rights: bool) -> Self {
         self.keeps_rights = keeps_rights;

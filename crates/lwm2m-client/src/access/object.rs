@@ -63,17 +63,19 @@ const MAX_RIGHTS: usize = 17;
 /// - An instance of this object can be read and written by its owner. Others can read it when
 ///   another instance gives them that right, and never write it.
 /// - A server that creates an instance of an object owns it, and gets an instance of this object
-///   for it. That goes when the instance is deleted.
-/// - **That is also so for the last instance of this object**, as the specification has it (LwM2M Core
-///   1.1, section 8.1.2.2). Without any each server has all rights, so a server that deletes the last
-///   thing that there are rights about has opened the device for the others. With
-///   [`Config::keep_last_rights`](crate::Config::keep_last_rights) the last one stays.
+///   for it. That goes when the instance is deleted, unless it is the last of this object, as without
+///   any each server has all rights.
+/// - **When its owner deletes the instance, also the last one goes**, as the specification has it (LwM2M
+///   Core 1.1, section 8.1.2.2). So a server that owns the last thing that there are rights about can
+///   open the device for the others. With
+///   [`Config::keep_last_rights`](crate::Config::keep_last_rights) it cannot.
 /// - When a bootstrap server deletes the account of a server, the rights of that server go as well,
-///   and with them each instance that only it had access to, such as that of the device's Firmware
-///   Update object (LwM2M Transport 1.1, section 5.2.5). Only the Device object stays. **The last
-///   rights can go in this way too**, and then each server has all. With
-///   `keep_rights` of the [`bootstrap::Config`](crate::bootstrap::Config) they do not, and what the
-///   device brings stays: see [`Bootstrap`](crate::bootstrap::Bootstrap#rights).
+///   and with them each instance that it owned and nobody else had access to, such as that of the
+///   device's Firmware Update object (LwM2M Transport 1.1, section 5.2.5). Only the Device object
+///   stays, and what the bootstrap server has written. **The last rights can go in this way too**, and
+///   then each server has all. With `keep_rights` of the
+///   [`bootstrap::Config`](crate::bootstrap::Config) they do not, and what the device brings stays: see
+///   [`Bootstrap`](crate::bootstrap::Bootstrap#rights).
 /// - With one server, a client that registers with LwM2M 1.0 gives it all rights whatever there is
 ///   here. From 1.1 on the instances count for a single server as well.
 ///
@@ -90,9 +92,9 @@ const MAX_RIGHTS: usize = 17;
 ///
 /// Without instances each server has all rights. That can be so on purpose: the application made none,
 /// or the last one went as the servers and the bootstrap server have it. Nothing else needs to be stored
-/// to know that: such a device stores that this has no instances. But it must not begin without any because it cannot read what it stored, or found
-/// only a part. Have it begin with one that gives nobody anything then, which only a bootstrap
-/// server can change:
+/// to know that: such a device stores that this has no instances. But it must not begin without any
+/// because it cannot read what it stored, or found only a part. Have it begin with one that gives
+/// nobody anything then, which only a bootstrap server can change:
 ///
 /// ```
 /// use lwm2m_client::objects::{AccessControl, AccessControlInstance};
@@ -346,6 +348,13 @@ impl AccessControl {
             .iter()
             .filter(move |(_, rights)| (rights.object, rights.instance) == (object, instance));
         about.map(|(id, _)| *id)
+    }
+
+    /// Whether this server owns the instance, and so the rights to it.
+    pub(super) fn is_owner(&self, server: Option<u16>, object: u16, instance: u16) -> bool {
+        let about = self.about(object, instance).next();
+        let about = about.and_then(|id| self.instances.get(&id));
+        about.is_some_and(|rights| Some(rights.owner) == server)
     }
 
     /// Takes away the rights to an instance that is gone (LwM2M Core 1.1, section 8.1.2.2). With

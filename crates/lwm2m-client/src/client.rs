@@ -209,9 +209,10 @@ pub struct Config {
     /// E.2). A server can then have the device send up to two Updates a second, all the time, with one
     /// message.
     pub shortest_lifetime: u32,
-    /// Keeps the last instance of the Access Control object when a server deletes what it is about,
-    /// as with no instance each server has all rights. The default is false: it goes with that, as the
-    /// specification has it (LwM2M Core 1.1, section 8.1.2.2).
+    /// Keeps the last instance of the Access Control object also when the server that owns it deletes
+    /// what it is about, as with no instance each server has all rights. The default is false: it goes
+    /// with that, as the specification has it (LwM2M Core 1.1, section 8.1.2.2). When another server
+    /// deletes that, the last instance always stays.
     ///
     /// With this a server cannot open the device for all others.
     /// [`bootstrap::Config::keep_rights`](crate::bootstrap::Config::keep_rights) is the same for a
@@ -2796,9 +2797,24 @@ mod tests {
     }
 
     #[test]
+    fn the_protections_are_off_and_turned_on_together() {
+        let config = Config::default();
+        assert!(!config.limit_updates && !config.limit_disables);
+        assert_eq!(config.shortest_lifetime, 0);
+        let config = config.protected();
+        assert!(config.limit_updates && config.limit_disables);
+        assert_eq!(config.shortest_lifetime, 20);
+        #[cfg(feature = "access-control")]
+        assert!(config.keep_last_rights && !Config::default().keep_last_rights);
+    }
+
+    #[test]
     fn the_shortest_lifetime_limits_how_often_an_update_is_sent() {
         for lifetime in [1, 15, 20] {
-            let config = Config::default().protected();
+            let config = Config {
+                shortest_lifetime: 20,
+                ..Config::default()
+            };
             let mut client = client_with(Register::new("dev", lifetime), config);
             client.register(START);
             let request = sent(&mut client, START);

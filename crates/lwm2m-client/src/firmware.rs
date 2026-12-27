@@ -87,7 +87,8 @@
 //! again with a Bootstrap-Write of `/5/0` that has no values. Either ends a download, and forgets a
 //! package that is not installed yet. An install that a server has started goes on.
 //!
-//! It can also write a package or a URI, as a server can, but not both in one bootstrap. **So a bootstrap
+//! It can also write a package or a URI, as a server can, but not both in one bootstrap, and not while
+//! the device installs one. Then the bootstrap is refused (4.06). **So a bootstrap
 //! can begin a download**, once it is done. A package comes whole, and so only when it fits in
 //! [`max_configuration_size`](crate::bootstrap::Config::max_configuration_size). What came of it only the
 //! state and the result say, which no bootstrap server can write. To install it takes an Update (2),
@@ -101,8 +102,8 @@
 //! bootstrap, and calls [`objects_changed`](crate::Client::objects_changed). When it does not store
 //! the deletion, the instance is there again after a restart, as the object is made anew.
 //!
-//! That can also come about when a bootstrap takes away the account of a server: when no other had rights
-//! to the instance, it goes with it. With `Config::keep_rights` it does not, but then nobody can update
+//! That can also come about when a bootstrap deletes the account of the server that owns the instance:
+//! when no other had rights to it, it goes with that. With `Config::keep_rights` it does not, but then nobody can update
 //! the firmware until a bootstrap server writes rights to it: see
 //! [`Bootstrap`](crate::bootstrap::Bootstrap#rights).
 //!
@@ -873,8 +874,15 @@ impl<F: Firmware> Object for FirmwareUpdate<F> {
                 && match change {
                     Change::Delete => true,
                     Change::Replace(values) | Change::Update(values) => {
+                        let mut packages =
+                            values.iter().filter(|(_, contents)| is_package(contents));
+                        let package = packages.next();
                         // Nobody would know which of two it is to be.
-                        values.values().filter(|it| is_package(it)).count() <= 1
+                        packages.next().is_none()
+                            && package.is_none_or(|(resource, _)| {
+                                self.state != State::Updating
+                                    && (*resource != PACKAGE || self.takes_push)
+                            })
                             && values.iter().all(|value| match value {
                                 (&PACKAGE, Contents::Single(Value::Opaque(_))) => true,
                                 (&PACKAGE_URI, Contents::Single(Value::String(uri))) => {
@@ -902,7 +910,7 @@ impl<F: Firmware> Object for FirmwareUpdate<F> {
                 let written = Values::from([(resource, contents)]);
                 let mut request = Request::new(BOOTSTRAP_SERVER, None);
                 let answer = self.write(0, written, &mut request);
-                // Only the result can say that the object does not take it now.
+                // The flash may still be at a piece of the package before. Only the result can say so.
                 if !matches!(answer, Ok(()) | Err(Error::Later))
                     && self.state == State::Idle
                     && self.result == UpdateResult::Initial

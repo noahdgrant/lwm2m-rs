@@ -59,8 +59,9 @@
 //!   With outages at the worst times there can be some 40 a day, where without alerts there may be
 //!   none. An application that has to spare its flash can set a longer [`Config::bootstrap_pause`],
 //!   or Bootstrap on Registration Failure (16) to false.
-//! - What a server triggers does not wait for that: it bootstraps at once, or once the bootstrap is
-//!   over that is under way. **So by default a server can have the device bootstrap all the time**, and
+//! - What a server triggers does not wait for that: it bootstraps at once. A trigger that comes while
+//!   the device bootstraps by itself is met by that one, and one that comes while the bootstrap server
+//!   has started one waits until it is over. **So by default a server can have the device bootstrap all the time**, and
 //!   write its flash each time. Without DTLS so can anyone who forges that server's address.
 //!   [`Config::limit_triggers`] is against that.
 //! - It counts these waits in memory only, so they begin anew when the device restarts. See
@@ -311,8 +312,8 @@ pub struct Config {
     /// Has the bootstraps wait that a server triggers (Bootstrap-Request Trigger, `/1/x/9`): for a minute
     /// after the last one that this server has triggered has ended, which doubles up to an hour. It is a
     /// minute again once the server has not triggered any for a day. A server that is new in the place of
-    /// another waits as that one would. The default is false: each trigger has the device bootstrap at
-    /// once, as the specification has it (LwM2M Core 1.1, table E.2-2).
+    /// another waits as that one would. The default is false: the device bootstraps at once, as the
+    /// specification has it (LwM2M Core 1.1, table E.2-2), or the one that it has begun is for that too.
     ///
     /// Each bootstrap may write the flash. So this is against a server that wears it out, and without
     /// DTLS against anyone who can forge the server's address.
