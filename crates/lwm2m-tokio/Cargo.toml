@@ -40,7 +40,7 @@ lwm2m-server.workspace = true
 rustls-pki-types = { version = "1.12", default-features = false, optional = true }
 # Follows a certificate to an authority. It is given the cryptography, as what it can come with builds
 # C. Even its feature `alloc` puts that in Cargo.lock.
-rustls-webpki = { version = "0.103.17", default-features = false, optional = true }
+rustls-webpki = { workspace = true, optional = true }
 # DTLS has it in any case.
 sha2 = { version = "0.11", default-features = false, optional = true }
 tokio = { version = "1.44", features = ["macros", "net", "rt", "sync", "time"] }
