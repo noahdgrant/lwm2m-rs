@@ -48,11 +48,13 @@
 //!
 //! # Security
 //!
-//! Over UDP alone anyone can read and forge everything. A server takes each client for the endpoint
-//! it says it is, and a bootstrap server gives it the configuration of that one, with its keys. Where
-//! the network authenticates the devices instead, [`NamesByAddress`](lwm2m_server::NamesByAddress)
-//! says which names may come from which addresses, as the specification asks (LwM2M Transport 1.1,
-//! section 5.3). It encrypts nothing. With the feature `dtls`, on by default,
+//! Over UDP alone anyone can read and forge everything, and send any endpoint name. So a server and a
+//! bootstrap server over UDP are only made with a choice of the names they take. Where the network
+//! authenticates the devices, [`NamesByAddress`](lwm2m_server::NamesByAddress) says which may come
+//! from which addresses, as the specification asks (LwM2M Transport 1.1, section 5.3). It encrypts
+//! nothing. [`AnyNameFromAnywhere`](lwm2m_server::AnyNameFromAnywhere) takes each client for the
+//! endpoint it says it is, and a bootstrap server then gives it the configuration of that one, with
+//! its keys. With the feature `dtls`, on by default,
 #![cfg_attr(feature = "dtls", doc = "[`DtlsConnector`] and [`DtlsServer`]")]
 #![cfg_attr(not(feature = "dtls"), doc = "`DtlsConnector` and `DtlsServer`")]
 //! take the place of [`UdpConnector`] and [`UdpServer`]: DTLS 1.2, with a pre-shared key for each
@@ -128,7 +130,7 @@ pub use endpoint::{Endpoint, EndpointDriver, EndpointEvent};
 pub use observation::{NOTIFICATION_CAPACITY, Notification, Notifications};
 pub use runtime::{Closed, EVENT_CAPACITY};
 pub use server::{DeviceId, Server, ServerDriver, ServerError};
-pub use transport::{Alert, Connection, Connector, ServerTransport};
+pub use transport::{AccessNotChosen, Alert, Connection, Connector, ServerTransport};
 pub use udp::{InvalidServer, UdpConnection, UdpConnector, UdpPeer, UdpServer};
 
 /// Compiles and runs the example in the README.

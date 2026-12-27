@@ -14,7 +14,7 @@ use lwm2m_core::{
     path::Path,
     registration::Register,
 };
-use lwm2m_server::{AllowAll, Config, Event};
+use lwm2m_server::{AnyNameFromAnywhere, Config, Event};
 use lwm2m_tokio::{
     Client, ClientError, ClientEvent, Connection, Connector, Endpoint, Server, ServerTransport,
 };
@@ -499,7 +499,7 @@ struct Failing {
 
 impl ServerTransport for Failing {
     type Peer = u8;
-    type Access = AllowAll;
+    type Access = AnyNameFromAnywhere;
 
     async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<(usize, u8)> {
         if self.errors > 0 {

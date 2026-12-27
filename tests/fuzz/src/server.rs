@@ -18,8 +18,8 @@ use lwm2m_core::{
     registration::{ProtocolVersion, Register},
 };
 use lwm2m_server::{
-    Config, Content, Event, ObservationId, Observe, Registration, RegistrationId, Request,
-    RequestError, RequestId, Server,
+    AnyNameFromAnywhere, Config, Content, Event, ObservationId, Observe, Registration,
+    RegistrationId, Request, RequestError, RequestId, Server,
 };
 
 use crate::{
@@ -94,7 +94,7 @@ struct Device {
 const LEFT: usize = 64 * 1024;
 
 struct Sim {
-    server: Server<usize, Random>,
+    server: Server<usize, Random, AnyNameFromAnywhere>,
     config: Config,
     devices: Vec<Device>,
     link: Link,
@@ -126,7 +126,7 @@ fn run(case: &mut Case) {
     config.max_all_observations = 1 + rng.below(12);
     config.awake_time = Duration::from_secs(rng.pick(&[5, 93]));
     config.grace = Duration::from_secs(rng.pick(&[0, 93]));
-    let mut server = Server::new(config.clone(), rng.source());
+    let mut server = Server::with_access(config.clone(), rng.source(), AnyNameFromAnywhere);
     server.set_model(value_type);
     let quality = rng.pick(&[
         Quality::Good,

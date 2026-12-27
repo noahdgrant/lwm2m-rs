@@ -23,8 +23,8 @@ use lwm2m_core::{
 };
 
 use crate::{
-    Access, AllowAll, Answer, ObservationEnd, ObservationId, Observe, Refusal, Registration,
-    RegistrationId, Request, RequestError, RequestId,
+    Access, Answer, ObservationEnd, ObservationId, Observe, Refusal, Registration, RegistrationId,
+    Request, RequestError, RequestId,
     observation::{Observation, Observations},
     pending::{Pending, Requests, Stage},
     registry::Registry,
@@ -447,7 +447,7 @@ struct Move<A> {
 /// waiting. Whoever registers under the device's name, or knows the ID of its registration and sends
 /// an Update, is sent all that waits. DTLS prevents this, with an [`Access`] that goes by the
 /// identities it gives.
-pub struct Server<A, R, P = AllowAll> {
+pub struct Server<A, R, P> {
     config: Config,
     random: R,
     access: P,
@@ -472,17 +472,11 @@ pub struct Server<A, R, P = AllowAll> {
     events: VecDeque<Event<A>>,
 }
 
-impl<A: Clone + Ord, R: Random> Server<A, R> {
-    /// A server that any client can register with, under any name. [`AllowAll`] says what that means.
-    /// [`with_access`](Self::with_access) takes what checks the names, such as
-    /// [`NamesByAddress`](crate::NamesByAddress).
-    pub fn new(config: Config, random: R) -> Self {
-        Self::with_access(config, random, AllowAll)
-    }
-}
-
 impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
-    /// A server that `access` lets clients register with.
+    /// A server that `access` lets clients register with. Over a secure transport that is an
+    /// [`Access`] of yours, which compares the endpoint name with the client's identity. Without
+    /// one it is [`NamesByAddress`](crate::NamesByAddress), or
+    /// [`AnyNameFromAnywhere`](crate::AnyNameFromAnywhere), which checks nothing.
     pub fn with_access(config: Config, random: R, access: P) -> Self {
         Self {
             config,
@@ -1858,14 +1852,14 @@ mod tests {
     extern crate std;
 
     use super::*;
-    use crate::{NamesByAddress, ParseRegistrationIdError};
+    use crate::{AnyNameFromAnywhere, NamesByAddress, ParseRegistrationIdError};
     use alloc::{borrow::ToOwned, vec};
     use core::cell::Cell;
     use lwm2m_client::{Client, Event as ClientEvent, objects};
 
     /// An address: a host and a port.
     type Address = (&'static str, u16);
-    type TestServer<P = AllowAll> = Server<Address, fn(&mut [u8]), P>;
+    type TestServer<P = AnyNameFromAnywhere> = Server<Address, fn(&mut [u8]), P>;
 
     const START: Duration = Duration::from_secs(1000);
     const HOME: Address = ("home", 1);
@@ -1891,7 +1885,7 @@ mod tests {
     }
 
     fn server_with(config: Config) -> TestServer {
-        Server::new(config, count as fn(&mut [u8]))
+        Server::with_access(config, count as fn(&mut [u8]), AnyNameFromAnywhere)
     }
 
     fn server() -> TestServer {

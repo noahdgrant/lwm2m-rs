@@ -18,7 +18,8 @@ use lwm2m_core::{
     bootstrap::BootstrapRequest, path::Path, registration::Register, status::StatusCode,
 };
 use lwm2m_server::{
-    Config as ServerConfig, Event as ServerEvent, NamesByAddress, Refusal, RequestError,
+    AnyNameFromAnywhere, Config as ServerConfig, Event as ServerEvent, NamesByAddress, Refusal,
+    RequestError,
     bootstrap::{Account, Config, Configuration, Event, Provider, StartError},
 };
 use lwm2m_tokio::{
@@ -65,7 +66,7 @@ async fn serve_at(
     let address = transport.local_addr().unwrap();
     let mut config = Config::default();
     config.transfers.exchange.ack_timeout = Duration::from_millis(50);
-    let server = BootstrapServer::new(transport, config, provider);
+    let server = BootstrapServer::with_access(transport, config, provider, AnyNameFromAnywhere);
     let (events, handle) = (server.events(), server.handle());
     tokio::spawn(server.run());
     (address, events, handle)
@@ -79,7 +80,8 @@ fn anywhere() -> SocketAddr {
 async fn a_device_registers_with_the_server_it_is_given() {
     let transport = UdpServer::bind("127.0.0.1:0").await.unwrap();
     let address = transport.local_addr().unwrap();
-    let (server, driver) = Server::new(transport, ServerConfig::default());
+    let (server, driver) =
+        Server::with_access(transport, ServerConfig::default(), AnyNameFromAnywhere);
     let mut registered = server.events().unwrap();
     tokio::spawn(driver.run());
     let provider = move |_: &UdpPeer, _: &BootstrapRequest| Ok(configuration(address));

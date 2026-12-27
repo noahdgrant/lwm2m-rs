@@ -25,7 +25,7 @@ It waits for devices, and reads the Device object and a temperature of each one 
 ```rust,no_run
 use lwm2m::{
     core::{data::ValueType, path::Path},
-    server::{Config, Event, RegistrationId, well_known_type},
+    server::{AnyNameFromAnywhere, Config, Event, RegistrationId, well_known_type},
     tokio::{Server, UdpPeer, UdpServer},
 };
 use tokio::sync::broadcast::error::RecvError;
@@ -58,7 +58,9 @@ async fn show(server: Server<UdpPeer>, id: RegistrationId) {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let transport = UdpServer::bind("[::]:5683").await?;
-    let (server, driver) = Server::new(transport, Config::default());
+    // For a test: see below.
+    let access = AnyNameFromAnywhere;
+    let (server, driver) = Server::with_access(transport, Config::default(), access);
     let driver = driver.with_model(model);
     let mut events = server.events()?;
     // The driver does the work, so it has to run.
@@ -166,7 +168,7 @@ Wx-Y0HsxzIPN3wcZ registered
 /3303/0/5700 = Float(20.0)
 ```
 
-This is plain UDP, which anyone on the network can read and forge. The server takes every client for the endpoint it says it is, and a bootstrap server like that gives anyone who knows a name the keys of that device. Use DTLS outside of a test: `DtlsServer` and `DtlsConnector` take the place of `UdpServer` and `UdpConnector`. The [README of `lwm2m-tokio`](https://github.com/noahdgrant/lwm2m-rs/blob/main/crates/lwm2m-tokio/README.md) shows how. If your network authenticates the devices instead, as a private mobile network can, give the server a `NamesByAddress`, also shown there: a function of yours that says which names may come from which addresses.
+This is plain UDP, which anyone on the network can read and forge. With `AnyNameFromAnywhere` the server takes every client for the endpoint it says it is, and a bootstrap server like that gives anyone who knows a name the keys of that device. Use DTLS outside of a test: `DtlsServer` and `DtlsConnector` take the place of `UdpServer` and `UdpConnector`, and `Server::new` that of `Server::with_access`, as the key says which device it is. The [README of `lwm2m-tokio`](https://github.com/noahdgrant/lwm2m-rs/blob/main/crates/lwm2m-tokio/README.md) shows how. If your network authenticates the devices instead, as a private mobile network can, give the server a `NamesByAddress` in place of `AnyNameFromAnywhere`, also shown there: a function of yours that says which names may come from which addresses.
 
 ### More examples
 
@@ -230,7 +232,7 @@ Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https:/
 | Firmware Update object, by push and pull | Yes, with the feature `firmware-update` | As any other object |
 | UDP over IPv4 and IPv6 | Yes | Yes |
 | DTLS 1.2 with pre-shared keys | Yes | Yes |
-| Without DTLS, only names that may come from the client's address | | Yes, when the application says which. By default any name is taken |
+| Without DTLS, only names that may come from the client's address | | Yes. The application says which, or that it takes any name from anywhere: there is no default |
 | A bootstrap when a DTLS alert says that the credentials are wrong | Yes, on Tokio | |
 | On a microcontroller with Embassy | Yes, with bootstrap and several servers, over UDP | No |
 

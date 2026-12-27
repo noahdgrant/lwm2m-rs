@@ -7,7 +7,8 @@ use std::{
     io,
 };
 
-use lwm2m_server::{Access, bootstrap};
+use lwm2m_core::{bootstrap::BootstrapRequest, registration::Register};
+use lwm2m_server::{Access, Refusal, Registration, bootstrap};
 
 /// The kind of the error with which a connection ends because the device has another address.
 pub(crate) const NEW_ADDRESS: io::ErrorKind = io::ErrorKind::AddrNotAvailable;
@@ -89,10 +90,13 @@ pub trait ServerTransport: Send + 'static {
     type Peer: Clone + Debug + Ord + Send + Sync + 'static;
 
     /// Decides who may register and which endpoint asks to be bootstrapped, unless the application
-    /// does ([`Server::new`](crate::Server::new),
-    /// [`BootstrapServer::new`](crate::BootstrapServer::new)). Over a secure transport it ties the
-    /// endpoint name to the identity (LwM2M Transport 1.1, section 5.2.6).
-    type Access: Access<Self::Peer> + bootstrap::Access<Self::Peer> + Default + Send + 'static;
+    /// does. Over a secure transport it ties the endpoint name to the identity (LwM2M Transport 1.1,
+    /// section 5.2.6).
+    ///
+    /// [`Server::new`](crate::Server::new) and [`BootstrapServer::new`](crate::BootstrapServer::new)
+    /// use its `Default`. A transport that knows no identity has [`AccessNotChosen`] here, which has
+    /// none, so that the application has to choose.
+    type Access: Access<Self::Peer> + bootstrap::Access<Self::Peer> + Send + 'static;
 
     /// Waits for the next datagram, puts it in `buffer`, and returns its length and where it came
     /// from.
@@ -126,4 +130,41 @@ pub trait ServerTransport: Send + 'static {
         to: &Self::Peer,
         datagram: &[u8],
     ) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+/// Says that a transport cannot check endpoint names, as [`UdpServer`](crate::UdpServer) cannot. The
+/// application then has to say which names it takes, with `with_access` of
+/// [`Server`](crate::Server::with_access) and
+/// [`BootstrapServer`](crate::BootstrapServer::with_access):
+///
+/// - [`NamesByAddress`](lwm2m_server::NamesByAddress) compares the name with what the network
+///   authenticated, as the specification asks (LwM2M Transport 1.1, section 5.3).
+/// - [`AnyNameFromAnywhere`](lwm2m_server::AnyNameFromAnywhere) checks nothing.
+///
+/// There is no value of this type, and it has no `Default`, so `new` of these two does not compile:
+///
+/// ```compile_fail,E0277
+/// # async fn example() -> std::io::Result<()> {
+/// let transport = lwm2m_tokio::UdpServer::bind("[::]:5683").await?;
+/// let (server, driver) = lwm2m_tokio::Server::new(transport, Default::default());
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub enum AccessNotChosen {}
+
+impl<A> Access<A> for AccessNotChosen {
+    fn register(&mut self, _: &A, _: &Register) -> Result<String, Refusal> {
+        match *self {}
+    }
+
+    fn owns(&mut self, _: &A, _: &Registration<A>) -> bool {
+        match *self {}
+    }
+}
+
+impl<A> bootstrap::Access<A> for AccessNotChosen {
+    fn endpoint(&mut self, _: &A, _: &BootstrapRequest) -> Result<String, Refusal> {
+        match *self {}
+    }
 }
