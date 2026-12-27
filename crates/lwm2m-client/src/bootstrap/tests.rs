@@ -2,6 +2,7 @@ use alloc::{boxed::Box, collections::BTreeMap, format, string::ToString, vec};
 use core::slice;
 
 use lwm2m_core::{
+    blockwise::ECHO,
     coap::option_value::OptionValueU16,
     data::{DataFormat, DecodeOptions, Node, Value, ValueType},
 };
@@ -2755,4 +2756,187 @@ mod rights {
         assert_eq!(setup.bootstrap.poll_transmit(setup.now), None);
         setup.refused_as(Inconsistency::AccessControl);
     }
+}
+
+const WITHIN: Duration = Duration::from_secs(20);
+
+/// One that wants to be shown that what it is asked is no older than this.
+fn careful() -> Setup {
+    let mut setup = Setup::new();
+    let config = Config {
+        fresh_within: Some(WITHIN),
+        ..Config::default()
+    };
+    let parameters = setup.bootstrap.parameters.clone();
+    // Not random, but different each time.
+    let random: Closure = |bytes| {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let next = NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+        bytes[..4].copy_from_slice(&next);
+    };
+    setup.bootstrap = Bootstrap::new(parameters, config, random).unwrap();
+    setup
+}
+
+fn write_of(path: &str, nodes: &[Node]) -> Packet {
+    let format = DataFormat::SenmlCbor;
+    let mut write = request(RequestType::Put, path);
+    let number = OptionValueU16(format.content_format());
+    write.add_option_as(CoapOption::ContentFormat, number);
+    write.payload = format.encode(path.parse().unwrap(), None, nodes).unwrap();
+    write
+}
+
+/// The value for the server to send, which is all that it gets.
+fn value(refusal: &Packet) -> Vec<u8> {
+    assert_eq!(code(refusal), ResponseType::Unauthorized);
+    assert!(refusal.payload.is_empty());
+    refusal
+        .get_first_option(ECHO)
+        .expect("an Echo option")
+        .clone()
+}
+
+fn with_echo(mut request: Packet, value: &[u8]) -> Packet {
+    request.add_option(ECHO, value.to_vec());
+    request
+}
+
+#[test]
+fn what_a_bootstrap_server_changes_is_done_only_with_an_echo_option_when_that_is_turned_on() {
+    let mut setup = careful().accepted();
+    // Nothing changes by these.
+    assert!(setup.discover("/").starts_with("</>"));
+    assert_eq!(code(&setup.get("/1", 112)), ResponseType::Content);
+
+    let steps = [
+        (request(RequestType::Delete, "/"), ResponseType::Deleted),
+        (write_of("/0/1", &security(1, 101)), ResponseType::Changed),
+        (write_of("/1/1", &server(1, 101)), ResponseType::Changed),
+        (request(RequestType::Post, "/bs"), ResponseType::Changed),
+    ];
+    for (step, done) in steps {
+        setup.now += WITHIN;
+        let refusal = setup.ask(step.clone());
+        let forged = setup.ask(with_echo(step.clone(), b"forged!!"));
+        assert_eq!(value(&forged), value(&refusal));
+        assert_eq!(setup.bootstrap.poll_event(), None);
+        let shown = with_echo(step, &value(&refusal));
+        assert_eq!(code(&setup.ask(shown)), done);
+    }
+    assert!(matches!(setup.event(), Event::Finished { .. }));
+    assert_eq!(setup.instances(0), [0, 1]);
+}
+
+#[test]
+fn a_bootstrap_server_that_shows_nothing_gets_no_more_time() {
+    let mut setup = careful().accepted();
+    let lifetime = Config::default().transfers.exchange.exchange_lifetime();
+    setup.at(START + lifetime - Duration::from_secs(1));
+    value(&setup.ask(request(RequestType::Delete, "/")));
+    setup.at(START + lifetime);
+    assert!(matches!(
+        setup.event(),
+        Event::Failed {
+            failure: Failure::Unfinished,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn an_echo_value_is_worth_nothing_on_the_next_connection() {
+    let mut setup = careful().accepted();
+    let delete = request(RequestType::Delete, "/");
+    let old = value(&setup.ask(delete.clone()));
+    setup.call(|bootstrap, _, now| bootstrap.reconnected(now));
+    assert!(matches!(setup.event(), Event::Failed { .. }));
+    let mut setup = setup.accepted();
+    let next = value(&setup.ask(with_echo(delete.clone(), &old)));
+    assert_ne!(next, old);
+    let deleted = setup.ask(with_echo(delete, &next));
+    assert_eq!(code(&deleted), ResponseType::Deleted);
+}
+
+#[test]
+fn a_bootstrap_that_the_server_starts_begins_once_it_has_shown_it() {
+    let mut setup = careful();
+    let delete = request(RequestType::Delete, "/");
+    // Without it a server that may not start is not told so either.
+    let shown = value(&setup.ask(delete.clone()));
+    let refusal = setup.ask(with_echo(delete.clone(), &shown));
+    assert_eq!(code(&refusal), ResponseType::Unauthorized);
+    assert_eq!(refusal.get_option(ECHO), None);
+
+    setup.call(|it, objects, _| it.listen(objects)).unwrap();
+    value(&setup.ask(delete.clone()));
+    assert!(!setup.bootstrap.is_active());
+    let deleted = setup.ask(with_echo(delete, &shown));
+    assert_eq!(code(&deleted), ResponseType::Deleted);
+    assert_eq!(setup.event(), Event::Started);
+}
+
+#[test]
+fn a_write_in_blocks_shows_it_with_the_first_whenever_that_comes() {
+    let mut setup = careful();
+    let block = |number: u8, more: bool, whole: &Packet| {
+        let mut block = whole.clone();
+        let at = usize::from(number) * 64;
+        let end = whole.payload.len().min(at + 64);
+        block.payload = whole.payload[at..end].to_vec();
+        let option = number << 4 | u8::from(more) << 3 | 2;
+        block.add_option(CoapOption::Block1, vec![option]);
+        block
+    };
+    let write = write_of("/0/1", &security(1, 101));
+    assert!((65..=128).contains(&write.payload.len()));
+
+    // While the device waits for the answer to its request, it takes no block to go on with later.
+    setup.start().unwrap();
+    let asked = setup.sent();
+    let mut first = block(0, true, &write);
+    first.header.message_id = 1;
+    setup.receive(&first);
+    assert_eq!(setup.bootstrap.poll_transmit(setup.now), None);
+    setup.receive(&reply(&asked, ResponseType::Changed));
+    assert_eq!(setup.event(), Event::Started);
+    let rest = setup.ask(block(1, false, &write));
+    assert_eq!(code(&rest), ResponseType::RequestEntityIncomplete);
+
+    let shown = value(&setup.ask(block(0, true, &write)));
+    let first = setup.ask(with_echo(block(0, true, &write), &shown));
+    assert_eq!(code(&first), ResponseType::Continue);
+    // Later than the value counts.
+    setup.now += WITHIN;
+    let rest = setup.ask(block(1, false, &write));
+    assert_eq!(code(&rest), ResponseType::Changed);
+}
+
+#[cfg(feature = "access-control")]
+#[test]
+fn rights_are_written_as_ever_when_each_request_is_asked_for_twice() {
+    use crate::objects::AccessControl as Ours;
+    let mut setup = careful();
+    setup.more.push(Box::new(Ours::default()));
+    let mut setup = setup.accepted();
+    let do_it = |setup: &mut Setup, step: Packet| {
+        setup.now += WITHIN;
+        let shown = value(&setup.ask(step.clone()));
+        code(&setup.ask(with_echo(step, &shown)))
+    };
+    // It opens the device to all servers with the last Delete, which an error after it would undo.
+    for (path, nodes) in [
+        ("/0/1", security(1, 101)),
+        ("/1/1", server(1, 101)),
+        ("/0/2", security(2, 102)),
+        ("/1/2", server(2, 102)),
+    ] {
+        let done = do_it(&mut setup, write_of(path, &nodes));
+        assert_eq!(done, ResponseType::Changed);
+    }
+    let deleted = do_it(&mut setup, request(RequestType::Delete, "/2"));
+    assert_eq!(deleted, ResponseType::Deleted);
+    let finished = do_it(&mut setup, request(RequestType::Post, "/bs"));
+    assert_eq!(finished, ResponseType::Changed);
 }

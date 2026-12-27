@@ -1239,20 +1239,7 @@ impl Transfers {
     /// that was sent, or a block of one, as
     /// [`Exchanges::receive`](crate::exchange::Exchanges::receive) does.
     pub fn receive(&mut self, datagram: &[u8], now: Duration) -> bool {
-        self.receive_limited(datagram, now, |_| usize::MAX)
-    }
-
-    /// Takes a datagram from the peer, as [`receive`](Self::receive) does. `limit` gives how large
-    /// the body of a request may be when it comes in blocks, from any one of its messages. It
-    /// counts where it is lower than [`Params::max_request_body`].
-    #[doc(hidden)]
-    pub fn receive_limited(
-        &mut self,
-        datagram: &[u8],
-        now: Duration,
-        limit: impl Fn(&Packet) -> usize,
-    ) -> bool {
-        let body = |request: &Packet| Body::Whole(limit(request));
+        let body = |_: &Packet| Body::Whole(usize::MAX);
         self.receive_as(datagram, now, |_| Admission::Take, body)
     }
 

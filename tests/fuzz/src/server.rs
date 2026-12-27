@@ -27,7 +27,7 @@ use crate::{
     case::{Case, memory},
     data::hex,
     generate::{FORMATS, value_type},
-    link::{self, Link, Quality, any_request, params, set, transfers_limit},
+    link::{self, Link, Quality, any_request, fresh_within, params, set, transfers_limit},
     rng::{Random, Rng},
     text::{
         LINK_WORDS, argument_text, attribute_changes, discovered, object_links, register, update,
@@ -67,6 +67,7 @@ pub const TARGET: Target = Target {
         "observed again",
         "observations stopped",
         "values sent",
+        "asked to show that it is new",
         "timeouts",
     ],
 };
@@ -126,6 +127,7 @@ fn run(case: &mut Case) {
     config.max_all_observations = 1 + rng.below(12);
     config.awake_time = Duration::from_secs(rng.pick(&[5, 93]));
     config.grace = Duration::from_secs(rng.pick(&[0, 93]));
+    config.fresh_within = fresh_within(rng);
     let mut server = Server::with_access(config.clone(), rng.source(), AnyNameFromAnywhere);
     server.set_model(value_type);
     let quality = rng.pick(&[
@@ -615,6 +617,7 @@ impl Sim {
             |server| server.handle_timeout(now),
             |case, server| {
                 while let Some((to, datagram)) = server.poll_transmit(now) {
+                    link::count_challenge(case, &datagram);
                     if to < DEVICES {
                         link.send(&mut case.rng, to * 2, datagram);
                     }

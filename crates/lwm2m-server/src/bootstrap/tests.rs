@@ -8,7 +8,7 @@ use lwm2m_client::{
     objects::{Device, Security, SecurityAccount, Server},
 };
 use lwm2m_core::{
-    blockwise::{Event as Received, Failure, Params},
+    blockwise::{ECHO, Event as Received, Failure, Params},
     coap::option_value::OptionValueU16,
     data::{DataFormat, DecodeError, DecodeOptions, Node, ValueType},
     discover::Link,
@@ -1367,4 +1367,114 @@ fn a_client_that_asks_while_the_server_has_started_gets_the_whole_from_the_begin
         endpoint: String::from("dev"),
     };
     assert_eq!(events(&mut server), [abandoned, started("dev")]);
+}
+
+const WITHIN: Duration = Duration::from_secs(20);
+
+fn asking(within: impl Into<Option<Duration>>) -> TestServer {
+    server_with(Config {
+        fresh_within: within.into(),
+        ..Config::default()
+    })
+}
+
+/// The value that a Bootstrap-Request is refused with, when it has none that is good.
+fn refused(server: &mut TestServer, address: Address, id: u16, now: Duration) -> Vec<u8> {
+    let mut request = message(RequestType::Post, None, Path::Root);
+    request.add_option(CoapOption::UriPath, BOOTSTRAP_PATH.into());
+    request.add_option(CoapOption::UriQuery, b"ep=dev".to_vec());
+    request.add_option(ECHO, b"forged!!".to_vec());
+    request.header.message_id = id;
+    server.receive(address, &request.to_bytes().unwrap(), now);
+    let (_, datagram) = server.poll_transmit(now).unwrap();
+    let refusal = Packet::from_bytes(&datagram).unwrap();
+    assert_eq!(refusal.header.get_code(), "4.01");
+    assert!(refusal.payload.is_empty());
+    refusal.get_first_option(ECHO).unwrap().clone()
+}
+
+#[test]
+fn a_bootstrap_request_counts_only_with_an_echo_option_when_that_is_turned_on() {
+    let mut server = asking(WITHIN);
+    let first = refused(&mut server, HOME, 800, START);
+    assert_eq!(refused(&mut server, HOME, 800, START), first);
+    assert_ne!(refused(&mut server, 2, 1, START), first);
+    assert_eq!((server.sessions(), events(&mut server)), (0, vec![]));
+
+    let mut peer = Peer::new(HOME);
+    let (code, asked) = peer.bootstrap(&mut server, &["ep=dev"], START);
+    assert_eq!(code, "2.04");
+    assert_eq!(events(&mut server), [started("dev")]);
+    // One that is late, or of another that takes the name, does not end what is under way.
+    refused(&mut server, HOME, 900, START + WITHIN);
+    refused(&mut server, 3, 1, START + WITHIN);
+    assert_eq!((server.sessions(), events(&mut server)), (1, vec![]));
+    let mut asked = asked;
+    while let Some(request) = asked {
+        let done = match method(&request) {
+            RequestType::Delete => ResponseType::Deleted,
+            _ => ResponseType::Changed,
+        };
+        asked = peer.answer(&mut server, &request, done, START + WITHIN);
+    }
+    assert_eq!(events(&mut server), [finished("dev")]);
+}
+
+#[test]
+fn a_server_that_asks_for_the_echo_option_can_start_by_itself() {
+    let mut server = asking(WITHIN);
+    server
+        .start(HOME, &BootstrapRequest::new("dev"), START)
+        .unwrap();
+    assert!(server.poll_transmit(START).is_some());
+    assert_eq!(events(&mut server), [started("dev")]);
+}
+
+#[test]
+fn our_client_and_our_server_can_both_ask_for_the_echo_option() {
+    let run = |server: &mut TestServer, client_within| {
+        let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+        let mut objects = (
+            Security::new(account),
+            Server::new(3, 60),
+            Device::default(),
+        );
+        let mut config = client::Config::default();
+        config.fresh_within = client_within;
+        let parameters = BootstrapRequest::new("dev");
+        let mut client = Bootstrap::new(parameters, config, count as fn(&mut [u8])).unwrap();
+        client.start(&mut objects, START).unwrap();
+        pass_all(&mut client, &mut objects, server);
+        let has_account = objects.0.accounts.contains_key(&7);
+        let events: Vec<_> = core::iter::from_fn(|| client.poll_event()).collect();
+        (has_account, events)
+    };
+    for (server_within, client_within) in [
+        (None, Some(WITHIN)),
+        (Some(WITHIN), None),
+        (Some(WITHIN), Some(WITHIN)),
+    ] {
+        let mut server = asking(server_within);
+        assert!(run(&mut server, client_within).0);
+        assert_eq!(events(&mut server), [started("dev"), finished("dev")]);
+    }
+
+    // What is never content gets each request twice, and that is all.
+    let mut server = asking(Duration::ZERO);
+    let (has_account, heard) = run(&mut server, None);
+    assert!(!has_account);
+    let [client::Event::Failed { failure, .. }] = &heard[..] else {
+        panic!("{heard:?}");
+    };
+    assert!(
+        matches!(failure, client::Failure::Refused { code, .. } if *code == StatusCode::UNAUTHORIZED)
+    );
+    assert_eq!(events(&mut server), []);
+
+    let mut server = server_with(Config::default());
+    assert!(!run(&mut server, Some(Duration::ZERO)).0);
+    assert!(matches!(
+        &events(&mut server)[..],
+        [Event::Started { .. }, Event::Failed { .. }]
+    ));
 }
