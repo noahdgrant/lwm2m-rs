@@ -1409,13 +1409,12 @@ impl Dispatcher {
         asking.conclude(done, |request| target.object.create(new, request))
     }
 
-    /// Refuses a Binding of the Server object that is not one the LwM2M version has, or that the
-    /// device cannot work with (LwM2M Core 1.1 and LwM2M 1.0.2, appendix E.2: the client has to use
-    /// what is there if it supports it).
+    /// Refuses a Binding of the Server object that is not one the LwM2M version has, and in LwM2M 1.0
+    /// one that the device does not support. The one that is there may always be written back.
     ///
-    /// In LwM2M 1.0 the device is reached over all that it says (section 5.3.1.1). Later it is a list
-    /// that one is picked from (LwM2M Core 1.1, section 6.2.1.2). The one that is there may always be
-    /// written back.
+    /// In LwM2M 1.0 the device is reached over all that it says, and registers with it (LwM2M 1.0.2,
+    /// sections 5.3.1 and 5.3.1.1). Later it is what the server supports, which UDP always counts as,
+    /// and the registration stays as it is (LwM2M Core 1.1, section 6.2.1.2).
     fn check_binding(
         &self,
         (object, instance): (u16, u16),
@@ -1430,11 +1429,7 @@ impl Dispatcher {
             return Ok(());
         }
         let is_usable = Bindings::read(text, self.version).is_ok_and(|(new, _)| {
-            let common = common(new, self.supported);
-            match self.version {
-                ProtocolVersion::V1_0 => common == Some(new),
-                _ => common.is_some(),
-            }
+            self.version != ProtocolVersion::V1_0 || common(new, self.supported) == Some(new)
         });
         if is_usable {
             return Ok(());
