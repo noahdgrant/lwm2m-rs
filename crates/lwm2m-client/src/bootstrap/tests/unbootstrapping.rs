@@ -216,6 +216,12 @@ impl Model {
 
     /// Core, section 6.1.7.6.
     fn delete_thing(&mut self, about: About) {
+        if about.0 == ACCESS_CONTROL
+            && let Some(entry) = self.state.entries.remove(&about.1)
+            && entry.is_touched
+        {
+            self.opens = Some(false); // S2
+        }
         self.state.things.remove(&about);
         if about.0 == SERVER {
             self.state.names.remove(&about.1);
@@ -236,8 +242,8 @@ impl Model {
         }
     }
 
-    /// A Bootstrap-Delete of these accounts.
-    fn delete_accounts(&mut self, instances: &[u16]) {
+    /// A Bootstrap-Delete of these accounts. Gives how many rights went as what others were about.
+    fn delete_accounts(&mut self, instances: &[u16]) -> u32 {
         let gone = instances.iter();
         let gone: BTreeSet<_> = gone
             .filter_map(|instance| self.state.accounts.remove(instance))
@@ -249,19 +255,30 @@ impl Model {
             }
         }
         if self.protections.keep_rights {
-            return;
+            return 0;
         }
         let left = self.state.servers();
+        // The owners in the instances of Access Control: Core, section 8.1.2.2, "MUST only be managed by
+        // the LwM2M Server declared as the "Access Control Owner" in it". Rights to create are managed
+        // by the bootstrap server only (8.1.2.1).
+        let managed = self.state.entries.iter();
+        let managed = managed.filter(|(_, it)| it.owner != NOBODY && it.about.1 != TO_CREATE);
+        let managers: BTreeMap<About, u16> = managed
+            .map(|(id, entry)| ((ACCESS_CONTROL, *id), entry.owner))
+            .collect();
         let mut lost = Vec::new();
         for (id, entry) in self.state.entries.clone() {
             // Points 2 and 3 are about what can be accessed by the server: any other stays.
-            let can_access =
-                |it: &&Account| entry.about.0 != OSCORE && entry.access(it.server) != 0;
+            let manager = managers.get(&entry.about).copied();
+            let can_access = |it: &&Account| {
+                let is_manager = manager == Some(it.server);
+                entry.about.0 != OSCORE && (entry.access(it.server) != 0 || is_manager)
+            };
             let servers: Vec<Account> = gone.iter().filter(can_access).copied().collect();
             if servers.is_empty() {
                 continue;
             }
-            match unbootstrapped(&entry, &servers, &left) {
+            match unbootstrapped(&entry, manager, &servers, &left) {
                 Ok(new) => drop(self.state.entries.insert(id, new)),
                 // Point 2: "the Object Instance and the corresponding Access Control Object Instance
                 // MUST be deleted".
@@ -274,14 +291,27 @@ impl Model {
                 }
             }
         }
-        for (about, owner) in lost {
+        // "If there is an Object Instance that can be accessed only by" the server is asked of all before
+        // any is deleted (R9), and of each object there is, also of Access Control (R7).
+        lost.retain(|(about, owner)| {
             // Core, section 6.1.7.5: what is written is to be there (W1), but for W3. Section 6.1.7.6:
-            // the Device object cannot be deleted (R5). N1: nor is what holds rights.
-            let is_kept = self.written.contains(&about) && !owner.is_new;
-            let stays = matches!(about.0, DEVICE | ACCESS_CONTROL) || !self.can_be_changed(about.0);
-            if !is_kept && !stays && !self.state.is_about(about) {
-                self.delete_thing(about);
-            }
+            // the Device object cannot be deleted (R5).
+            let is_kept = self.is_written(*about) && !owner.is_new;
+            let stays = about.0 == DEVICE || !self.can_be_changed(about.0);
+            !is_kept && !stays && !self.state.is_about(*about)
+        });
+        let before = self.state.entries.len();
+        for (about, _) in lost {
+            self.delete_thing(about);
+        }
+        (before - self.state.entries.len()) as u32
+    }
+
+    fn is_written(&self, about: About) -> bool {
+        let entry = self.state.entries.get(&about.1);
+        match about.0 {
+            ACCESS_CONTROL => entry.is_some_and(|entry| !entry.written.is_empty()),
+            _ => self.written.contains(&about),
         }
     }
 
@@ -317,7 +347,7 @@ impl Model {
                 continue;
             }
             if is_owner {
-                change_owner(&mut entry, &left);
+                change_owner(&mut entry, None, &left);
             }
             end.entries.insert(id, entry);
         }
@@ -340,6 +370,7 @@ impl Model {
 /// account any more. When point 2 has them go, the account of their owner is the error.
 fn unbootstrapped(
     entry: &Entry,
+    manager: Option<u16>,
     servers: &[Account],
     left: &BTreeSet<u16>,
 ) -> Result<Entry, Account> {
@@ -363,21 +394,25 @@ fn unbootstrapped(
 
     // Point 2: "the LwM2M Server is Access Control Owner and the LwM2M Server can access the Object
     // Instance only". The right to create is about no instance (R3).
-    let is_only_its = new.acl.values().all(|bits| *bits == 0);
+    // Who manages an instance of Access Control can access it too, but not one that goes as well.
+    let is_managed = manager.is_some_and(|it| servers.iter().all(|gone| gone.server != it));
+    let is_only_its = new.acl.values().all(|bits| *bits == 0) && !is_managed;
     if is_only_its && !is_kept(!entry.written.is_empty(), owner) && entry.about.1 != TO_CREATE {
         return Err(*owner);
     }
-    change_owner(&mut new, left);
+    change_owner(&mut new, manager, left);
     Ok(new)
 }
 
 /// Point 3: "the Access Control Owner MUST be changed to another LwM2M Server", who "has highest sum of
 /// each number assigned to an access right (Write: 1, Delete: 1)". Without any it is R3 or R4.
-fn change_owner(entry: &mut Entry, servers: &BTreeSet<u16>) {
+fn change_owner(entry: &mut Entry, manager: Option<u16>, servers: &BTreeSet<u16>) {
     let mut highest = 0;
     let mut owner = (NOBODY, 0);
     for server in servers.iter().filter(|_| entry.about.1 != TO_CREATE) {
-        let rights = entry.access(*server);
+        // Who manages it reads and writes it.
+        let managing = if manager == Some(*server) { 0b11 } else { 0 };
+        let rights = entry.access(*server) | managing;
         let sum = 1 + (rights >> 1 & 1) + (rights >> 3 & 1);
         if rights != 0 && sum > highest {
             (highest, owner) = (sum, (*server, rights));
@@ -386,7 +421,7 @@ fn change_owner(entry: &mut Entry, servers: &BTreeSet<u16>) {
     entry.owner = owner.0;
     entry.written.remove(&3);
     if owner.0 != NOBODY {
-        entry.acl.insert(owner.0, owner.1);
+        entry.acl.entry(owner.0).or_insert(owner.1);
     }
 }
 
@@ -429,12 +464,12 @@ impl Dice {
     }
 
     fn about(&mut self) -> About {
-        match self.below(12) {
+        match self.below(16) {
             0 => (CLOCK, 0),
             1 => (DEVICE, 0),
             2 => (LIGHT, TO_CREATE),
             3 | 4 => (SERVER, 1 + self.below(4)),
-            5 => (ACCESS_CONTROL, self.below(6)),
+            5 | 12..16 => (ACCESS_CONTROL, self.below(6)),
             6 => (OSCORE, self.below(2)),
             7 | 8 => (LOCK, self.below(2)),
             _ => (LIGHT, self.below(3)),
@@ -448,7 +483,11 @@ impl Dice {
             _ if self.percent(10) => NOBODY,
             _ => self.server(),
         };
-        let acl = self.acl(about);
+        // Rights to rights are often of one server only, so that they go with it.
+        let acl = match about.0 {
+            ACCESS_CONTROL if self.percent(60) => BTreeMap::new(),
+            _ => self.acl(about),
+        };
         Entry::new(about, owner, acl)
     }
 }
@@ -460,6 +499,8 @@ struct Happened {
     refused: u32,
     opened: u32,
     unbootstrapped: u32,
+    /// Rights that went as what other rights were about.
+    lost_rights: u32,
 }
 
 struct Run {
@@ -468,6 +509,7 @@ struct Run {
     there: There,
     dice: Dice,
     log: Vec<String>,
+    is_small: bool,
 }
 
 impl Run {
@@ -501,8 +543,24 @@ impl Run {
             .extend(all.into_iter().filter(|_| dice.percent(70)));
         device.things.insert((CLOCK, 0));
         let mut access = AccessControl::default();
-        for id in 0..dice.below(6) {
-            let entry = dice.entry();
+        // Some have only rights and those to them, so that the last ones go.
+        let is_small = dice.percent(30);
+        for id in 0..dice.below(7) {
+            let mut entry = dice.entry();
+            if is_small {
+                entry = match id {
+                    0 => {
+                        let owner = if dice.percent(60) { NOBODY } else { 101 };
+                        Entry::new((LIGHT, 0), owner, BTreeMap::from([(102, 1)]))
+                    }
+                    // The owner has all, or is refused everything.
+                    2 => {
+                        let refused = dice.percent(25).then_some((101, 0));
+                        Entry::new((ACCESS_CONTROL, 0), 101, refused.into_iter().collect())
+                    }
+                    _ => continue,
+                };
+            }
             // Some ID is free between others.
             if id != 1 && !device.is_about(entry.about) {
                 access.instances.insert(id, entry.rights());
@@ -527,6 +585,7 @@ impl Run {
             there,
             dice,
             log: Vec::new(),
+            is_small,
         };
         run.note(|run| format!("{:?}", run.model.device));
         run
@@ -561,6 +620,35 @@ impl Run {
             let things: Vec<_> = things.map(|(_, instance)| *instance).collect();
             assert_eq!(shown(&mut self.setup, object), things, "/{object}");
         }
+        if entries.is_empty() {
+            return;
+        }
+        // Also what they say, but for an owner that cannot be.
+        let format = DataFormat::SenmlCbor;
+        let answer = self.setup.get("/2", format.content_format());
+        let kind = |_, _| Some(ValueType::Integer);
+        let path = Path::Object(ACCESS_CONTROL);
+        let read = format.decode(path, &answer.payload, DecodeOptions::default(), kind);
+        let read: BTreeSet<_> = read.unwrap().into_iter().map(|it| numbers(&it)).collect();
+        let mut expected = BTreeSet::new();
+        for (id, entry) in &self.model.state.entries {
+            let owner = if entry.is_bad {
+                70_000
+            } else {
+                entry.owner.into()
+            };
+            let of = [
+                (0, entry.about.0.into()),
+                (1, entry.about.1.into()),
+                (3, owner),
+            ];
+            expected.extend(of.map(|(it, value)| (Path::Resource(2, *id, it), value)));
+            let acl = entry.acl.iter();
+            expected.extend(acl.map(|(server, bits)| {
+                (Path::ResourceInstance(2, *id, 2, *server), i64::from(*bits))
+            }));
+        }
+        assert_eq!(read, expected);
     }
 
     fn step(&mut self, happened: &mut Happened) {
@@ -568,17 +656,17 @@ impl Run {
         let state = &self.model.state;
         let ids: Vec<u16> = state.entries.keys().copied().collect();
         let accounts: Vec<u16> = state.accounts.keys().copied().collect();
-        match self.dice.below(20) {
+        match self.dice.below(22) {
             0..4 => {
                 if let Some(instance) = self.dice.pick(&accounts) {
                     assert!(self.delete(&format!("/0/{instance}")));
-                    self.model.delete_accounts(&[instance]);
+                    happened.lost_rights += self.model.delete_accounts(&[instance]);
                     happened.unbootstrapped += 1;
                 }
             }
             4 => {
                 assert!(self.delete("/0"));
-                self.model.delete_accounts(&accounts);
+                happened.lost_rights += self.model.delete_accounts(&accounts);
                 happened.unbootstrapped += 1;
             }
             5 if self.dice.percent(50) => {
@@ -599,8 +687,9 @@ impl Run {
             }
             9..13 => self.write_account(),
             13 | 14 => self.write_entry(),
-            15 => self.write_part(&ids),
+            15 => self.write_part(&ids, &[0, 1, 2, 2, 2, 3, 3]),
             16 => self.write_thing(),
+            19 => self.delete_who_has_rights_to_rights(happened),
             17 if self.dice.percent(30) => {
                 self.note(|_| "refused rights".to_string());
                 let nodes = [of(2, 0, 3), of(2, 1, 0), of(2, 3, "nobody")];
@@ -617,6 +706,37 @@ impl Run {
         }
     }
 
+    /// Deletes the account of a server that has rights to others, of which some are written, and at times
+    /// the account too.
+    fn delete_who_has_rights_to_rights(&mut self, happened: &mut Happened) {
+        let state = &self.model.state;
+        let accounts = state.accounts.iter();
+        let accounts: BTreeMap<_, _> = accounts.map(|(id, it)| (it.server, *id)).collect();
+        let to_rights = state.entries.values().filter_map(|entry| {
+            let is_there = state.entries.contains_key(&entry.about.1);
+            let account = accounts.get(&entry.owner)?;
+            (entry.about.0 == ACCESS_CONTROL && is_there).then_some((*account, entry.about.1))
+        });
+        let to_rights: Vec<_> = to_rights.collect();
+        let Some((account, id)) = self.dice.pick(&to_rights) else {
+            return;
+        };
+        if self.dice.percent(70) {
+            self.write_part(&[id], &[2, 2, 2, 0, 3]);
+        }
+        if self.dice.percent(50) {
+            let server = self.model.state.accounts[&account].server;
+            self.write_account_of(server, account);
+        }
+        assert!(self.delete(&format!("/0/{account}")));
+        happened.lost_rights += self.model.delete_accounts(&[account]);
+        happened.unbootstrapped += 1;
+        if self.dice.percent(50) {
+            self.write_account();
+            self.finish(happened);
+        }
+    }
+
     fn write_account(&mut self) {
         let server = self.dice.server();
         // Mostly where it was, and at times where another is. There is only one of each.
@@ -628,6 +748,10 @@ impl Run {
         if others.any(|(id, account)| *id != instance && account.server == server) {
             return;
         }
+        self.write_account_of(server, instance);
+    }
+
+    fn write_account_of(&mut self, server: u16, instance: u16) {
         self.note(|_| format!("account {server} as {instance}"));
         self.setup.write_server(instance, server.into());
         let is_new = true;
@@ -670,13 +794,13 @@ impl Run {
         }
     }
 
-    /// One resource.
-    fn write_part(&mut self, ids: &[u16]) {
+    /// One of these resources.
+    fn write_part(&mut self, ids: &[u16], resources: &[u16]) {
         let Some(id) = self.dice.pick(ids) else {
             return;
         };
         let mut entry = self.model.state.entries[&id].clone();
-        let resource = self.dice.pick(&[0, 1, 2, 2, 2, 3, 3]).unwrap();
+        let resource = self.dice.pick(resources).unwrap();
         let about = self.dice.about();
         let value = match resource {
             0 => {
@@ -768,6 +892,13 @@ fn again(setup: &mut Setup) {
     assert_eq!(setup.event(), Event::Started);
 }
 
+fn numbers(node: &Node) -> (Path, i64) {
+    match node.value {
+        Value::Integer(value) => (node.path, value),
+        _ => panic!("{node:?}"),
+    }
+}
+
 fn acl_nodes(id: u16, acl: &BTreeMap<u16, u16>) -> Vec<Node> {
     if acl.is_empty() {
         return vec![Node::new(Path::Resource(2, id, 2), Value::Empty)];
@@ -788,10 +919,14 @@ impl Drop for Run {
     }
 }
 
-fn check(protections: Protections) {
+/// Gives how many rights went as what others were about.
+fn check(protections: Protections) -> u32 {
     let mut happened = Happened::default();
     for seed in 0..SEEDS {
         let mut run = Run::new(seed, protections);
+        if run.is_small {
+            run.delete_who_has_rights_to_rights(&mut happened);
+        }
         for _ in 0..25 {
             run.step(&mut happened);
         }
@@ -802,26 +937,30 @@ fn check(protections: Protections) {
         refused,
         opened,
         unbootstrapped,
+        lost_rights,
     } = happened;
     let least = [finished, refused, opened, unbootstrapped];
     assert!(least.iter().all(|count| *count > 5), "{happened:?}");
+    lost_rights
 }
 
 #[test]
 fn what_an_account_takes_with_it_is_what_the_text_says() {
-    check(Protections {
+    let lost_rights = check(Protections {
         keep_rights: false,
         only_configurable: false,
     });
+    assert!(lost_rights > 5, "{lost_rights}");
 }
 
 #[test]
 fn what_an_account_takes_with_it_waits_for_the_end_with_the_protections() {
     for only_configurable in [false, true] {
-        check(Protections {
+        let lost_rights = check(Protections {
             keep_rights: true,
             only_configurable,
         });
+        assert_eq!(lost_rights, 0);
     }
 }
 
@@ -1075,13 +1214,376 @@ fn a_part_of_rights_that_have_gone_with_an_account_is_not_enough() {
     setup.refused_as(Inconsistency::Object(2));
 }
 
-/// The specification has these deleted too.
 #[test]
-fn the_rights_of_others_stay_though_only_a_deleted_server_could_get_to_them() {
+fn the_rights_of_others_go_with_the_only_server_that_could_get_to_them_unless_they_are_kept() {
     let others = Rights::new(LIGHT, 0, NOBODY).grant(102, AccessRights::READ);
-    for (mut setup, _, _) in both(&[(0, others.clone()), (1, Rights::new(2, 0, 101))]) {
+    let more = Rights::new(DEVICE, 0, 102);
+    let rights = [
+        (0, others.clone()),
+        (1, Rights::new(ACCESS_CONTROL, 0, 101)),
+        (2, more.clone()),
+    ];
+    for (mut setup, there, is_protected) in both(&rights) {
         assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        let expected = match is_protected {
+            true => vec![others.clone(), more.clone()],
+            false => vec![more.clone()],
+        };
+        assert_eq!(done(setup), expected);
+        // What they were about was not only for the server that is gone.
+        assert!(there.borrow().contains(&(LIGHT, 0)));
+    }
+}
+
+#[test]
+fn the_last_rights_can_go_as_what_a_deleted_server_had_rights_to_unless_they_are_kept() {
+    let others = Rights::new(LIGHT, 0, NOBODY).grant(102, AccessRights::READ);
+    let rights = [
+        (0, others.clone()),
+        (1, Rights::new(ACCESS_CONTROL, 0, 101)),
+    ];
+    for (mut setup, _, is_protected) in both(&rights) {
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        let expected = if is_protected {
+            slice::from_ref(&others)
+        } else {
+            &[]
+        };
+        assert_eq!(done(setup), expected);
+    }
+}
+
+#[test]
+fn rights_to_rights_that_another_server_can_get_to_as_well_only_change_their_owner() {
+    let others = Rights::new(LIGHT, 0, 102);
+    let shared = Rights::new(ACCESS_CONTROL, 0, 101).grant(102, AccessRights::READ);
+    for (mut setup, _, _) in both(&[(0, others.clone()), (1, shared.clone())]) {
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        let mut shared = shared.clone();
+        shared.owner = 102;
+        assert_eq!(done(setup), [others.clone(), shared]);
+    }
+}
+
+/// What rights are about: other rights, by their place in the list, or something else.
+#[derive(Clone, Copy)]
+enum Of {
+    Rights(usize),
+    Thing(u16),
+}
+
+/// Each order of the numbers below this.
+fn orders(count: u16) -> Vec<Vec<u16>> {
+    let Some(last) = count.checked_sub(1) else {
+        return vec![vec![]];
+    };
+    let with_last = orders(last).into_iter().flat_map(|order| {
+        (0..=order.len()).map(move |place| {
+            let mut order = order.clone();
+            order.insert(place, last);
+            order
+        })
+    });
+    with_last.collect()
+}
+
+#[test]
+fn rights_to_rights_go_in_a_chain_whatever_their_ids_are() {
+    use Of::{Rights as Entry, Thing};
+    // What each is about, its owner, and the owner when the account of 101 has gone, if it is there
+    // then. Server 102 can read what nobody owns. Then whether the light stays.
+    type Case<'a> = (&'a [(Of, u16, Option<u16>)], bool);
+    let device = (Thing(DEVICE), 102, Some(102));
+    let light = (Thing(LIGHT), 102, Some(102));
+    let cases: [Case<'_>; 11] = [
+        // Of 101 are the first two. So the second and the third go, and the fourth is not about it.
+        (
+            &[
+                (Entry(1), 101, None),
+                (Entry(2), 101, None),
+                (Entry(3), NOBODY, None),
+                light,
+            ],
+            true,
+        ),
+        // All are, and so all goes.
+        (
+            &[
+                (Entry(1), 101, None),
+                (Entry(2), 101, None),
+                (Thing(LIGHT), 101, None),
+                device,
+            ],
+            false,
+        ),
+        // What the second is about is not asked again once it is gone.
+        (
+            &[
+                (Entry(1), 101, None),
+                (Entry(2), NOBODY, None),
+                (Thing(LIGHT), 101, None),
+                device,
+            ],
+            false,
+        ),
+        (
+            &[
+                (Entry(1), 102, Some(102)),
+                (Entry(2), 101, None),
+                (Thing(LIGHT), NOBODY, None),
+                device,
+            ],
+            true,
+        ),
+        // The owner in the third can get to that, and so owns the rights to it next. In the second it is
+        // 101 when the account goes.
+        (
+            &[(Entry(1), 101, None), (Entry(2), 101, None), light, device],
+            true,
+        ),
+        (
+            &[
+                (Entry(1), 102, Some(102)),
+                (Entry(2), 101, Some(102)),
+                light,
+            ],
+            true,
+        ),
+        // About each other.
+        (&[(Entry(1), 101, None), (Entry(0), 101, None), light], true),
+        (
+            &[(Entry(1), 101, None), (Entry(0), NOBODY, None), light],
+            true,
+        ),
+        (
+            &[
+                (Entry(1), 101, Some(102)),
+                (Entry(0), 102, Some(102)),
+                light,
+            ],
+            true,
+        ),
+        // About themselves.
+        (
+            &[(Entry(0), 101, None), (Entry(1), 102, Some(102)), light],
+            true,
+        ),
+        // Server 102 could get to the light too when the account went, by what goes only then.
+        (
+            &[
+                (Entry(1), 101, None),
+                (Thing(LIGHT), NOBODY, None),
+                (Thing(LIGHT), 101, None),
+                device,
+            ],
+            true,
+        ),
+    ];
+    let read = AccessRights::READ;
+    for (case, (entries, light_stays)) in cases.iter().enumerate() {
+        for ids in orders(entries.len() as u16) {
+            let mut rights = BTreeMap::new();
+            let mut expected = BTreeMap::new();
+            for ((of, owner, next), id) in entries.iter().zip(&ids) {
+                let about = match *of {
+                    Entry(place) => (ACCESS_CONTROL, ids[place]),
+                    Thing(object) => (object, 0),
+                };
+                let mut entry = Rights::new(about.0, about.1, *owner);
+                if *owner == NOBODY {
+                    entry = entry.grant(102, read);
+                }
+                rights.insert(*id, entry.clone());
+                if let Some(next) = next {
+                    if next != owner {
+                        entry.owner = *next;
+                        entry = entry.grant(*next, read | AccessRights::WRITE);
+                    }
+                    expected.insert(*id, entry);
+                }
+            }
+            let list: Vec<_> = rights.into_iter().collect();
+            let [(mut setup, there, _), _] = both(&list);
+            assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+            assert_eq!(setup.finish(), ResponseType::Changed);
+            assert_eq!(*access(&mut setup), expected, "case {case}, {ids:?}");
+            let has_light = there.borrow().contains(&(LIGHT, 0));
+            assert_eq!(has_light, *light_stays, "case {case}, {ids:?}");
+        }
+    }
+}
+
+#[test]
+fn the_last_rights_stay_when_another_server_owns_them_whoever_had_rights_to_them() {
+    // Also when that one has no account (R1).
+    for owner in [102, 104] {
+        let others = Rights::new(LIGHT, 0, owner);
+        let to_them = Rights::new(ACCESS_CONTROL, 0, 101);
+        for (mut setup, there, is_protected) in both(&[(0, others.clone()), (1, to_them)]) {
+            assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+            let both = AccessRights::READ | AccessRights::WRITE;
+            let next = match owner {
+                102 => Rights::new(ACCESS_CONTROL, 0, 102).grant(102, both),
+                _ => Rights::new(ACCESS_CONTROL, 0, NOBODY),
+            };
+            let mut expected = vec![others.clone()];
+            expected.extend((!is_protected).then_some(next));
+            assert_eq!(done(setup), expected);
+            assert!(there.borrow().contains(&(LIGHT, 0)));
+        }
+    }
+}
+
+/// The rights, and whether the light is there, after these Deletes on a device that has an account of 103
+/// too, and a new account.
+fn after(rights: &[(u16, Rights)], paths: &[&str]) -> (BTreeMap<u16, Rights>, bool) {
+    let [(mut setup, there, _), _] = both(rights);
+    setup.write_server(3, 103);
+    for path in paths {
+        assert_eq!(setup.delete(path), ResponseType::Deleted);
+    }
+    setup.write_server(5, 105);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    let has_light = there.borrow().contains(&(LIGHT, 0));
+    (access(&mut setup).clone(), has_light)
+}
+
+const ORDERS: [&[&str]; 3] = [&["/0/1", "/0/2"], &["/0/2", "/0/1"], &["/0"]];
+
+#[test]
+fn rights_and_those_to_them_go_with_both_accounts_in_whatever_order_these_are_deleted() {
+    let rights = [
+        (0, Rights::new(LIGHT, 0, 102)),
+        (1, Rights::new(ACCESS_CONTROL, 0, 101)),
+    ];
+    for paths in ORDERS {
+        assert_eq!(after(&rights, paths), (BTreeMap::new(), false), "{paths:?}");
+    }
+}
+
+/// The first Delete changes who can get to what the second is about.
+#[test]
+fn the_order_of_the_deletes_counts_where_the_text_has_the_first_change_who_has_access() {
+    let read = AccessRights::READ;
+    let to_them = (1, Rights::new(ACCESS_CONTROL, 0, 101));
+    // Server 102 can still get to the light when 101 goes, and not when it has gone before.
+    let rights = [
+        (0, Rights::new(LIGHT, 0, 101).grant(102, read)),
+        to_them.clone(),
+    ];
+    let has_light = ORDERS.map(|paths| after(&rights, paths).1);
+    assert_eq!(has_light, [true, false, false]);
+
+    // When 101 goes first, 102 owns both and takes both along. When 102 does, 103 owns the first, and
+    // then the second too.
+    let rights = [(0, Rights::new(LIGHT, 0, 102).grant(103, read)), to_them];
+    let [first, second] = [ORDERS[0], ORDERS[1]].map(|paths| after(&rights, paths));
+    assert_eq!(first, (BTreeMap::new(), true));
+    let of_103 = [
+        (0, Rights::new(LIGHT, 0, 103).grant(103, read)),
+        (
+            1,
+            Rights::new(ACCESS_CONTROL, 0, 103).grant(103, read | AccessRights::WRITE),
+        ),
+    ];
+    assert_eq!(second, (of_103.into(), true));
+}
+
+#[test]
+fn rights_that_were_written_stay_when_only_a_deleted_server_could_get_to_them() {
+    let others = Rights::new(LIGHT, 0, NOBODY).grant(102, AccessRights::READ);
+    let rights = [
+        (0, others.clone()),
+        (1, Rights::new(ACCESS_CONTROL, 0, 101)),
+    ];
+    for (mut setup, _, _) in both(&rights) {
+        let nodes = acl_nodes(0, &BTreeMap::from([(103, 1)]));
+        assert_eq!(setup.write("/2/0/2", &nodes), ResponseType::Changed);
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        let written = Rights::new(LIGHT, 0, NOBODY).grant(103, AccessRights::READ);
+        assert_eq!(done(setup), [written]);
+    }
+}
+
+#[test]
+fn rights_that_only_changed_with_the_accounts_are_not_taken_for_written_ones() {
+    let shared = Rights::new(LIGHT, 0, 101).grant(102, AccessRights::READ);
+    let more = Rights::new(DEVICE, 0, 102);
+    // Its own change is made before the others are looked at, or after.
+    for (id, other) in [(0, 1), (1, 0)] {
+        let mut rights = [
+            (id, shared.clone()),
+            (other, Rights::new(ACCESS_CONTROL, id, 101)),
+            (2, more.clone()),
+        ];
+        rights.sort_by_key(|(id, _)| *id);
+        let [(mut setup, there, _), _] = both(&rights);
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        assert_eq!(done(setup), slice::from_ref(&more));
+        assert!(there.borrow().contains(&(LIGHT, 0)));
+    }
+}
+
+#[test]
+fn written_rights_that_go_with_an_account_that_was_written_too_do_not_leave_the_device_open() {
+    let rights = [
+        (0, Rights::new(LIGHT, 0, NOBODY)),
+        (
+            1,
+            Rights::new(ACCESS_CONTROL, 0, 101).grant(103, AccessRights::READ),
+        ),
+    ];
+    for is_written in [false, true] {
+        let [(mut setup, _, _), _] = both(&rights);
+        if is_written {
+            let nodes = acl_nodes(0, &BTreeMap::from([(102, 1)]));
+            assert_eq!(setup.write("/2/0/2", &nodes), ResponseType::Changed);
+        }
+        // The new server becomes the owner of the second, which the bootstrap server has not written.
+        setup.write_server(3, 103);
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        assert_eq!(shown(&mut setup, ACCESS_CONTROL), [0, 1]);
+        assert_eq!(setup.delete("/0/3"), ResponseType::Deleted);
+        assert!(shown(&mut setup, ACCESS_CONTROL).is_empty());
+        if is_written {
+            setup.refused_as(Inconsistency::AccessControl);
+            assert_eq!(setup.delete("/2"), ResponseType::Deleted);
+        }
+        assert_eq!(done(setup), []);
+    }
+}
+
+#[test]
+fn rights_to_rights_stay_behind_when_their_server_is_replaced_without_a_delete() {
+    let others = Rights::new(LIGHT, 0, 102);
+    let rights = [
+        (0, others.clone()),
+        (1, Rights::new(ACCESS_CONTROL, 0, 101)),
+    ];
+    for (mut setup, _, _) in both(&rights) {
+        setup.write_server(1, 103);
         assert_eq!(done(setup), slice::from_ref(&others));
+    }
+}
+
+#[test]
+fn rights_in_an_object_of_the_application_stay_with_what_only_a_deleted_server_could_get_to() {
+    let rights = [
+        (
+            0,
+            Rights::new(LIGHT, 0, NOBODY).grant(102, AccessRights::READ),
+        ),
+        (1, Rights::new(ACCESS_CONTROL, 0, 101)),
+    ];
+    let values = rights.map(|(id, rights)| (id, rights.values()));
+    for (mut setup, there, _) in both(&[]) {
+        // It says nothing of being ours, and has these.
+        setup.more.remove(0);
+        setup.access = Some(super::AccessControl(values.clone().into()));
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        assert_eq!(setup.access.unwrap().0, BTreeMap::from(values.clone()));
+        assert!(there.borrow().contains(&(LIGHT, 0)));
     }
 }
 
