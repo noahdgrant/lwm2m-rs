@@ -469,10 +469,15 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
     ///
     /// The future it returns has to end, and should within 2 seconds: the servers get no answers
     /// meanwhile. It may be dropped half-way with that of [`run`](Self::run), so have it store all
-    /// or nothing. The handle can be used while it goes on. But when the application then changes the
-    /// instances of the objects, so that they do not take the changes any more, they get none of
-    /// them, and the bootstrap has failed ([`NotTaken`](lwm2m_client::bootstrap::Failure::NotTaken)).
-    /// The storage has something else then: store the objects as they are.
+    /// or nothing. The handle can be used while it goes on.
+    ///
+    /// The objects may still not take the changes after that: when the application has changed their
+    /// instances meanwhile, or when an object of its own refuses what the bootstrap server has written
+    /// ([`Object`](lwm2m_client::Object#bootstrap)). Then the bootstrap has failed
+    /// ([`NotTaken`](lwm2m_client::bootstrap::Failure::NotTaken)), and the bootstrap server is told that
+    /// it is refused. The objects have none of the changes, but for what those of the application have
+    /// done before one refused. **The storage has all of them, and the device would use these accounts
+    /// after a restart. So store the objects as they are.**
     pub fn with_store<F>(
         self,
         mut store: impl FnMut(&O, &Changes, Option<Duration>) -> F + Send + 'static,

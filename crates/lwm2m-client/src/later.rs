@@ -75,6 +75,15 @@ use crate::object::{Contents, Error};
 /// application to undo if it has to. No server is told of it either: when the work may end after
 /// the client has stopped waiting, call
 /// [`Client::values_changed`](crate::Client::values_changed) too, with what it changed.
+///
+/// So it is with rights. An instance that an object makes after that has none, so with access control
+/// no server gets to it. Of one that it deletes after that the rights stay, and go for the next
+/// instance that the application or a bootstrap server makes with that ID. Undo the work, or put the
+/// rights right in [`AccessControl`](crate::objects::AccessControl), and then call
+/// [`Client::objects_changed`](crate::Client::objects_changed) or that of the
+/// [`Endpoint`](crate::endpoint::Endpoint). Not during a bootstrap, which goes by what there was when
+/// it began to change something: it waits for the objects until the client has stopped waiting, and no
+/// longer.
 #[derive(Debug)]
 pub struct Request<T = ()> {
     server: u16,

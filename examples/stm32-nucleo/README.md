@@ -23,10 +23,10 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`:
 
 | | Flash | RAM that is set aside |
 |---|---|---|
-| With the client | 378 KiB | 86 KiB |
-| With bootstrap and two servers (`--features bootstrap`) | 457 KiB | 161 KiB |
-| With the client and DTLS (`--features dtls`) | 474 KiB | 102 KiB |
-| With bootstrap, two servers and DTLS (`--features bootstrap,dtls`) | 554 KiB | 185 KiB |
+| With the client | 382 KiB | 86 KiB |
+| With bootstrap and two servers (`--features bootstrap`) | 467 KiB | 161 KiB |
+| With the client and DTLS (`--features dtls`) | 477 KiB | 102 KiB |
+| With bootstrap, two servers and DTLS (`--features bootstrap,dtls`) | 564 KiB | 185 KiB |
 | Only the network (`--no-default-features`) | 24 KiB | 13 KiB |
 
 Of the RAM, 64 KiB is the heap and 6 KiB the socket's buffers. With bootstrap and two servers they are 128 KiB, and 16 KiB for three sockets. With DTLS the heap of the client is 80 KiB, and that of bootstrap 152 KiB: [below](#with-dtls) is why.

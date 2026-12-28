@@ -505,6 +505,28 @@ fn is_purged(event: &Event) -> bool {
 }
 
 #[test]
+fn the_protections_of_a_configuration_count_and_are_off_by_default() {
+    let config = default_endpoint_config;
+    for (config, is_protected) in [(config(), false), (config().protected(), true)] {
+        let mut world = world();
+        let endpoint = endpoint_with(with_accounts(objects(), &[(1, PORT)]), config);
+        run_unheard(&mut world, &endpoint);
+        endpoint.start().unwrap();
+        world.until(1, |_| endpoint.is_registered(1));
+        let lifetime = Path::Resource(1, 1, 1);
+        let short = vec![Node::new(lifetime, 10.into())];
+        world.send(&Request::write(lifetime, short));
+        let mut result = None;
+        world.until(10, |world| {
+            result = world.result();
+            result.is_some()
+        });
+        let result = result.unwrap();
+        assert_eq!(result.is_err(), is_protected, "{result:?}");
+    }
+}
+
+#[test]
 fn the_account_of_the_bootstrap_server_goes_by_itself_and_that_is_stored() {
     let mut world = world();
     let _provisioning = Provisioning::start(&mut world, || Ok(configuration()));

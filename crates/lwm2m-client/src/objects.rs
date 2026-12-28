@@ -34,7 +34,6 @@ use lwm2m_core::{
 
 use crate::{
     bootstrap::Change,
-    client::RENEWAL,
     later::Request,
     object::{CanWrite, Contents, Definition, Error, Object, Resource, Values},
 };
@@ -363,11 +362,9 @@ impl Object for Security {
 /// writing false to Mute Send (23). No server can create or delete an account, but a bootstrap server
 /// can.
 ///
-/// A lifetime below 20 seconds, other than 0, is refused with 4.00 when a server writes it, as it would
-/// have the device send Updates all the time.
-///
-/// The Updates that servers cause have a limit: 8 at once, and then one each 10 seconds. What they
-/// ask for past that is in the next one.
+/// By default a server can write any lifetime, and trigger any number of Updates, as the specification
+/// has it. With one second the device sends Updates all the time. There are limits for a device that
+/// has to be protected against that: [`Config::protected`](crate::Config::protected).
 ///
 /// When [`can_bootstrap`](Self::can_bootstrap) is set, a server can also execute Bootstrap-Request
 /// Trigger (9). Then the application has to [bootstrap](crate::bootstrap) once it gets
@@ -401,9 +398,8 @@ pub struct ServerInstance {
     pub short_server_id: u16,
     /// For how many seconds a registration lasts without an Update. With 0 it does not end.
     ///
-    /// The client renews it at half the time or later, but at most once each 10 seconds. A lifetime of
-    /// 10 seconds or less, which only the application or a bootstrap server can set, is over by then:
-    /// the client registers again each time.
+    /// The client renews it at half the time or later, but no more often than
+    /// [`Config::shortest_lifetime`](crate::Config::shortest_lifetime) allows.
     pub lifetime: u32,
     /// The `pmin` of an observation that has none, in seconds.
     pub default_min_period: Option<u32>,
@@ -583,9 +579,6 @@ impl ServerInstance {
             match (resource, contents) {
                 (1, Contents::Single(Value::Integer(seconds))) => {
                     let seconds = seconds.try_into().map_err(|_| Error::BadRequest)?;
-                    if (1..SHORTEST_LIFETIME).contains(&seconds) && seconds != self.lifetime {
-                        return Err(Error::BadRequest);
-                    }
                     self.lifetime = seconds;
                 }
                 (6, Contents::Single(Value::Boolean(store))) => self.store_notifications = store,
@@ -605,9 +598,6 @@ impl ServerInstance {
         Ok(())
     }
 }
-
-/// The shortest lifetime that a server can write. It is renewed at half of it.
-const SHORTEST_LIFETIME: u32 = 2 * RENEWAL.as_secs() as u32;
 
 /// Whether this can be a Binding: the letters of LwM2M 1.0 and 1.1, each once at most, with one of
 /// a transport. The object does not know the version, so whoever writes to it checks the rest.
@@ -838,9 +828,14 @@ pub struct Device {
     /// error is the answer to the server, and then nothing of what it wrote is taken. Without this,
     /// or without a clock, a server cannot write the time and gets 4.05.
     ///
-    /// The time is what the server says, and may be any. A bootstrap server cannot set it, as this
-    /// may fail and cannot be undone, and a bootstrap is done as a whole or not at all: a write of
-    /// the time gets 4.00, and in a write of the whole object the time is left out.
+    /// The time is what the server says, and may be any. A bootstrap server can set it too, once the
+    /// bootstrap is done, so some seconds late. **Nobody is told when that fails**: a bootstrap is done
+    /// as a whole or not at all, and this may not be undone. Without this, or without a clock, a
+    /// write of the time by itself gets 4.00, and in one of the whole object the time is left out.
+    /// To [apply](crate::bootstrap::Changes::apply) the changes to a copy calls this too. With
+    /// [`bootstrap::Config::only_configurable`](crate::bootstrap::Config::only_configurable) a bootstrap
+    /// server cannot set it: a write of the time gets 4.00, and in a write of the whole object the time
+    /// is left out.
     pub set_clock: Option<fn(i64) -> Result<(), Error>>,
     /// UTC Offset (14), such as `+01:00`. The server can write it, in at most 64 bytes.
     pub utc_offset: Option<String>,
@@ -860,9 +855,9 @@ pub struct Device {
     pub memory_total: Option<u32>,
 }
 
-const DEVICE: Definition<'static> = Definition::new(
-    3,
-    &[
+/// The resources of the Device object, with this one for the time.
+const fn device(time: Resource) -> [Resource; 22] {
+    [
         Resource::read(0, ValueType::String),
         Resource::read(1, ValueType::String),
         Resource::read(2, ValueType::String),
@@ -878,7 +873,7 @@ const DEVICE: Definition<'static> = Definition::new(
             .multiple()
             .mandatory(),
         Resource::execute(12),
-        Resource::read_write(13, ValueType::Time).fixed(),
+        time.fixed(),
         Resource::read_write(14, ValueType::String),
         Resource::read_write(15, ValueType::String),
         Resource::read(16, ValueType::String).mandatory(),
@@ -887,10 +882,23 @@ const DEVICE: Definition<'static> = Definition::new(
         Resource::read(19, ValueType::String),
         Resource::read(20, ValueType::Integer),
         Resource::read(21, ValueType::Integer),
-    ],
-)
-.with_version(Version(1, 1))
-.configurable();
+    ]
+}
+
+const DEVICE: Definition<'static> = {
+    const RESOURCES: &[Resource] = &device(Resource::read_write(13, ValueType::Time));
+    Definition::new(3, RESOURCES)
+        .with_version(Version(1, 1))
+        .configurable()
+};
+
+/// That of a device that cannot set its clock: what time it is, only it can say.
+const DEVICE_WITH_FIXED_TIME: Definition<'static> = {
+    const RESOURCES: &[Resource] = &device(Resource::read(13, ValueType::Time));
+    Definition::new(3, RESOURCES)
+        .with_version(Version(1, 1))
+        .configurable()
+};
 
 impl Default for Device {
     /// A device that is reached over UDP, and says nothing else.
@@ -1015,7 +1023,10 @@ impl Written {
 
 impl Object for Device {
     fn definition(&self) -> Definition<'_> {
-        DEVICE
+        match self.has_settable_clock() {
+            true => DEVICE,
+            false => DEVICE_WITH_FIXED_TIME,
+        }
     }
 
     fn has(&self, _instance: u16, resource: u16) -> bool {

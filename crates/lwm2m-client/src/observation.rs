@@ -775,6 +775,7 @@ impl Observations {
             next: Some(context.next_ticket),
             read: &read,
             reserved: &|_| false,
+            held: None,
             touched: Vec::new(),
         };
         let (scope, format) = (&observation.scope, observation.format);

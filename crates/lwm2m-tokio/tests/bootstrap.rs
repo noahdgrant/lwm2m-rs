@@ -91,6 +91,7 @@ async fn a_device_registers_with_the_server_it_is_given() {
     let (bootstrap_server, mut events) = serve(provider).await;
 
     let mut objects = objects(bootstrap_server);
+    objects.0.accounts.get_mut(&0).unwrap().account_timeout = Some(1);
     let parameters = BootstrapRequest::new("device");
     let bootstrap = Bootstrap::new(connector(&objects), parameters).unwrap();
     let done = bootstrap.run(&mut objects).await.unwrap();
@@ -98,6 +99,9 @@ async fn a_device_registers_with_the_server_it_is_given() {
     // The server is not told before the application has stored it.
     assert!(events.is_empty());
     assert_eq!(done.servers, bootstrap::servers(&mut objects));
+    // The account is for the application to delete, which has the objects.
+    assert_eq!(done.account_timeout, Some(Duration::from_secs(1)));
+    assert!(bootstrap::purge_account(&mut objects).is_some());
     tokio::spawn(done.answer.send());
     assert!(matches!(events.recv().await, Ok(Event::Finished { .. })));
 

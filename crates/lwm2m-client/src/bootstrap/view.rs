@@ -42,22 +42,26 @@ pub(crate) struct View<'a> {
     pub changes: &'a Changes,
 }
 
-/// Whether a bootstrap server can write and delete the instances of an object.
+/// Whether a bootstrap server can write and delete the instances of an object. That is every one (LwM2M
+/// Core 1.1, sections 6.1.7.5 and 6.1.7.6), unless the application wants `only_configurable` ones.
 ///
-/// One that says so, and does not even take no changes, has another inside whose definition it
+/// One with accounts or rights has to be configurable, as the bootstrap goes by what it takes. One
+/// that says that it is, and does not even take no changes, has another inside whose definition it
 /// passes on without the rest. It would refuse the whole bootstrap in the end. The accounts and the
 /// rights are not asked: they may hold something that only a bootstrap can put right.
-pub(crate) fn is_configurable(object: &dyn Object) -> bool {
+pub(crate) fn is_open_to_bootstrap(object: &dyn Object, only_configurable: bool) -> bool {
     let definition = object.definition();
-    definition.configurable
-        && (matches!(definition.id, SECURITY | SERVER | ACCESS_CONTROL | OSCORE)
-            || object.accepts(&BTreeMap::new()))
+    let is_account = matches!(definition.id, SECURITY | SERVER | ACCESS_CONTROL | OSCORE);
+    match definition.configurable {
+        true => is_account || object.accepts(&BTreeMap::new()),
+        false => !is_account && !only_configurable,
+    }
 }
 
 impl View<'_> {
     /// Whether a bootstrap server can write and delete the instances of this object.
-    pub fn is_configurable(&mut self, id: u16) -> bool {
-        find(self.objects, id).is_some_and(|object| is_configurable(object))
+    pub fn is_open_to_bootstrap(&mut self, id: u16, only_configurable: bool) -> bool {
+        find(self.objects, id).is_some_and(|object| is_open_to_bootstrap(object, only_configurable))
     }
 
     /// What an object is, if the device has it.

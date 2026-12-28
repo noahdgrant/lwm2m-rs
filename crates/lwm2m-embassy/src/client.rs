@@ -51,6 +51,10 @@ pub(crate) const DATAGRAMS: usize = 4;
 /// Each observation keeps a copy of the values that it reports. An object should therefore limit
 /// the length of the text and the bytes that a server can write to it, as `max_request_body` alone
 /// lets each be almost 4 KiB.
+///
+/// The server decides how often the device has to send. There is no DTLS here, so anyone who forges
+/// its address can too, and empty a battery with it. [`Config::protected`] of this configuration has
+/// limits against that, which break a rule of the specification.
 pub fn default_client_config() -> Config {
     let mut config = Config::default();
     config.retry.sequence_delay = Duration::from_secs(15 * 60);

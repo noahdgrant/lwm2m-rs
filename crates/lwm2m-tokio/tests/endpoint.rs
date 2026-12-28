@@ -315,6 +315,29 @@ async fn after_a_restart_the_account_goes_when_the_application_says() {
 }
 
 #[tokio::test]
+async fn the_protections_of_a_configuration_count_and_are_off_by_default() {
+    for (config, is_protected) in [
+        (Config::default(), false),
+        (Config::default().protected(), true),
+    ] {
+        let mut server = TestServer::new(true).await;
+        let configuration = Configuration::new().server(&server.account(1));
+        let (_configuration, given) = watch::channel(configuration);
+        let (address, _events) = bootstrap_server(given).await;
+        let (endpoint, driver) = endpoint(objects(address), config);
+        let mut events = endpoint.events().unwrap();
+        tokio::spawn(driver.run());
+        endpoint.start().await.unwrap();
+        let id = server.registered().await;
+        wait_for(&mut events, is_registered(1)).await;
+        let lifetime = Path::Resource(1, 1, 1);
+        let short = [Node::new(lifetime, 10.into())];
+        let written = server.server.write(id, lifetime, short).await;
+        assert_eq!(written.is_err(), is_protected, "{written:?}");
+    }
+}
+
+#[tokio::test]
 async fn the_account_of_the_bootstrap_server_goes_by_itself_and_that_is_stored() {
     for is_worn_out in [false, true] {
         let mut server = TestServer::new(true).await;

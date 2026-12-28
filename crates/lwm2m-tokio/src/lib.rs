@@ -60,6 +60,12 @@
 //!
 //! # Security
 //!
+//! By default a device does all that the specification has a server ask of it, however often that is:
+//! each Update, each new registration, each bootstrap. Over UDP alone anyone who forges the server's
+//! address can ask for it too. [`protected`](lwm2m_client::endpoint::Config::protected) of each
+//! configuration has limits against that: see
+//! [`lwm2m_client::endpoint`](lwm2m_client::endpoint#protections).
+//!
 //! Over UDP alone anyone can read and forge everything, and send any endpoint name. So a server and a
 //! bootstrap server over UDP are only made with a choice of the names they take. Where the network
 //! authenticates the devices, [`NamesByAddress`](lwm2m_server::NamesByAddress) says which may come

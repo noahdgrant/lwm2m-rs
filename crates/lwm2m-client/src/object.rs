@@ -57,11 +57,34 @@ use crate::{bootstrap::Change, later::Request};
 ///
 /// By the specification a bootstrap server can write and delete the instances of every object, also
 /// what the other servers can only read, and a Delete of everything takes away all of them but the
-/// Device object and its own account (LwM2M Core 1.1, sections 6.1.7.5 and 6.1.7.6). The objects of
-/// this crate do that. **One of your own does it only when it says that it is
-/// [`configurable`](Definition::configurable)**, as nobody else knows what it can take. Otherwise a
-/// write is refused with 4.00, and a Delete of everything leaves it as it is, so that a device with
-/// such an object does not meet these two sections in full.
+/// Device object and its own account (LwM2M Core 1.1, sections 6.1.7.5 and 6.1.7.6). **So a bootstrap
+/// server can change and delete what is in an object of your own**, with the methods that it has for
+/// the servers: [`create`](Self::create), [`write`](Self::write), [`replace`](Self::replace) and
+/// [`delete`](Self::delete). They are called once the bootstrap is done, also for
+/// [`Changes::apply`](crate::bootstrap::Changes::apply) to a copy, and [`Request::server`] is 65535
+/// then. There is no [`later`](Request::later) in any of these. What they cannot do:
+///
+/// - **When `write` or `create` refuses something, so does the whole bootstrap**: the bootstrap server is
+///   told that it is not consistent (4.06), and that this object is why is in the
+///   [event](crate::bootstrap::Inconsistency::Object). So a bootstrap that writes to an object which has
+///   neither never succeeds. The objects that are not configurable are done first, so the others are as
+///   they were. **But what these have done before stays.** An object that has
+///   [`can_write`](Self::can_write) is asked before any is done.
+/// - A new instance that lacks a mandatory resource which can be written is refused in the same way.
+/// - **An instance that `delete` does not take away stays**, though the bootstrap server got 2.02. An
+///   object without a `delete` is so left as it is.
+/// - A write of an instance does not clear what it leaves out, unless there is a
+///   [`replace`](Self::replace) that does.
+/// - A value of a resource that a server can only read is the device's own. A write of the resource gets
+///   4.00, and so does one of an instance with it when it is mandatory. An optional one is left out.
+///
+/// An object that is to do it as a whole, and take what servers can only read, says that it is
+/// [`configurable`](Definition::configurable). An object with accounts or rights (0, 1, 2 or 21) has to,
+/// or a write to it is refused with 4.00.
+///
+/// With [`bootstrap::Config::only_configurable`](crate::bootstrap::Config::only_configurable) nothing
+/// else is open to a bootstrap server: a write to another object is refused with 4.00, and a Delete of
+/// everything leaves it as it is.
 ///
 /// A configurable object has [`accepts`](Self::accepts) and [`configure`](Self::configure). What
 /// only the device can know, such as what a sensor measures, is [`fixed`](Resource::fixed):
@@ -163,8 +186,9 @@ use crate::{bootstrap::Change, later::Request};
 /// ```
 ///
 /// An object with one of ours inside, whose definition it passes on, has to pass on these two as
-/// well. Otherwise it is not configurable either. One with our accounts or rights inside (0, 1, 2 or
-/// 21) then has a bootstrap that writes to it or deletes it refused as a whole.
+/// well. Otherwise a write to it is refused, and a Delete of everything leaves it. One with our
+/// accounts or rights inside (0, 1, 2 or 21) then has a bootstrap that writes to it or deletes it
+/// refused as a whole.
 pub trait Object {
     /// What the object is. It has to be the same each time.
     fn definition(&self) -> Definition<'_>;
@@ -259,7 +283,8 @@ pub trait Object {
     /// A value has a piece with the [`offset`](Piece::offset) 0, and each other begins where the
     /// one before ended. After [`Piece::is_last`] the value is whole. A value that fits in one
     /// message comes with [`write`](Self::write), and so does one in a format that cannot be taken
-    /// apart, such as SenML, up to the size that `write` takes.
+    /// apart, such as SenML, up to the size that `write` takes. What a bootstrap server writes comes
+    /// whole in any case.
     ///
     /// An error ends the transfer, and the server gets it. When a transfer ends before the last
     /// piece is answered with `Ok`, there is a [`write_ended`](Self::write_ended).
@@ -362,7 +387,8 @@ pub trait Object {
     /// An object that makes instances [later](Error::Later) has to check that it is not making one
     /// with the same ID already, and refuse then, such as with [`Error::Unavailable`]. The client
     /// only keeps apart the Creates that wait in it: it does not know of those of another server's
-    /// client, nor of one that it has given up and the object is still at.
+    /// client, nor of one that it has given up and the object is still at. The rights of the server to
+    /// what it makes come with the answer, and not when that is too late: see [`Request`].
     ///
     /// The object has to limit how many instances it takes.
     fn create(
@@ -374,6 +400,10 @@ pub trait Object {
     }
 
     /// Removes an instance. The client never asks for this of Device (3).
+    ///
+    /// The rights to the instance go with the answer. An object that answers [later](Error::Later) has
+    /// to do that before it makes another with the same ID, which these rights would go for until
+    /// then. They stay when the answer is too late: see [`Request`].
     fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
         Err(Error::NotAllowed)
     }
@@ -420,9 +450,9 @@ pub trait Object {
     /// configuration is done, and the bootstrap server is told that it is not consistent.
     ///
     /// The values have the types that the definition says. Nothing else about them is checked: they
-    /// may be of any resource that has values and is not [`fixed`](Resource::fixed), also of one
-    /// that a server can only read, and mandatory ones may be missing. Limit how many instances
-    /// there can be.
+    /// may be of any resource that has values, also of one that a server can only read, and mandatory
+    /// ones may be missing. There are none of a resource that is [`fixed`](Resource::fixed), unless a
+    /// server can write it. Limit how many instances there can be.
     ///
     /// It is also asked with no changes at all, and has to say yes to that. Otherwise the object
     /// counts as one that is not configurable, and a write to it is refused at once. So an object
@@ -536,10 +566,9 @@ pub struct Definition<'a> {
     pub multiple: bool,
     /// The resources it has or may have. Leave out the optional ones it never has.
     pub resources: &'a [Resource],
-    /// Whether a bootstrap server can write and delete its instances, with
-    /// [`Object::configure`]. The instances of an object that is not are fixed: a Bootstrap-Write
-    /// to it is refused, and a Bootstrap-Delete of everything leaves it as it is. The specification
-    /// has every object configurable: see [`Object`](Object#bootstrap).
+    /// Whether a bootstrap server writes and deletes its instances with [`Object::configure`]. For an
+    /// object that is not it does so with what the object has for servers, or not at all: see
+    /// [`Object`](Object#bootstrap).
     pub configurable: bool,
 }
 
@@ -558,8 +587,8 @@ pub struct Resource {
     /// Whether each instance of the object has it. A Create that lacks a mandatory resource which
     /// can be written is refused.
     pub mandatory: bool,
-    /// Whether its values only come from the device, so that a bootstrap server cannot write them
-    /// either: see [`fixed`](Self::fixed).
+    /// Whether its values are for the device to say, and not for a bootstrap server: see
+    /// [`fixed`](Self::fixed).
     pub fixed: bool,
     /// Whether a large value of it comes with [`Object::write_piece`].
     #[cfg(feature = "firmware-update")]
@@ -606,7 +635,7 @@ impl<'a> Definition<'a> {
         self
     }
 
-    /// The same, but that a bootstrap server can configure.
+    /// The same, but that has [`Object::accepts`] and [`Object::configure`] for a bootstrap server.
     pub const fn configurable(mut self) -> Self {
         self.configurable = true;
         self
@@ -651,12 +680,16 @@ impl Resource {
         self
     }
 
-    /// The same, but that a bootstrap server cannot write it, of an object that it can otherwise
-    /// [configure](Definition::configurable). It is for what only the device knows. It changes
-    /// nothing for the other servers.
+    /// The same, but that is for the device to say, of an object that a bootstrap server can otherwise
+    /// [configure](Definition::configurable). It changes nothing for the other servers.
     ///
-    /// A Bootstrap-Write of the resource gets 4.00. In one of a whole instance it is left out when it
-    /// is optional, as one that the object does not have, and gets 4.00 when it is mandatory.
+    /// When no server can write it, it is what only the device knows. A Bootstrap-Write of the resource
+    /// gets 4.00. In one of a whole instance it is left out when it is optional, as one that the object
+    /// does not have, and gets 4.00 when it is mandatory. **When a server can write it, a bootstrap server
+    /// can too**, as the specification has it (LwM2M Core 1.1, section 6.1.7.5).
+    ///
+    /// With [`bootstrap::Config::only_configurable`](crate::bootstrap::Config::only_configurable) a
+    /// bootstrap server can write no resource that is `fixed`, also when a server can.
     pub const fn fixed(mut self) -> Self {
         self.fixed = true;
         self

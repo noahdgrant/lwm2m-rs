@@ -76,4 +76,6 @@ With the feature `dtls` a server can be reached over `coaps`, with a pre-shared 
 
 The randomness that the application gives has to be good enough for keys. The [documentation](https://docs.rs/lwm2m-embassy/latest/lwm2m_embassy/#dtls) says what follows if it is not, and what the application needs in its `.cargo/config.toml`.
 
+By default the device also does all that the specification has a server ask of it, however often. So a server, and without DTLS anyone who forges its address, can empty its battery or wear out its flash. `default_endpoint_config().protected()` has [limits against that](https://github.com/noahdgrant/lwm2m-rs#protections), which each break a rule of the specification.
+
 What is supported, what is not and how it is tested is in the [README of the repository](https://github.com/noahdgrant/lwm2m-rs#what-is-supported). The oldest supported Rust is 1.89. The license is [MIT](https://github.com/noahdgrant/lwm2m-rs/blob/main/LICENSE).

@@ -1,11 +1,17 @@
-//! A bootstrap server and a device that it configures, with others that send both anything.
+//! A bootstrap server and a device that it configures, with others that send both anything. Half of the
+//! devices have the protections. The others also give it their firmware and an object of the application.
 
-use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+    time::Duration,
+};
 
 use lwm2m_client::{
-    Object, Objects as _, Piece,
+    CanWrite, Contents, Definition, Error, Object, Objects as _, Piece, Request, Resource, Values,
     bootstrap::{self, Bootstrap, Change, Changes},
-    firmware::{Firmware, FirmwareUpdate, Progress, State, Work},
+    firmware::{Firmware, FirmwareUpdate, Progress, Protocol, State, Work},
     objects::{
         AccessControl, AccessControlInstance, AccessRights, ConnectivityMonitoring,
         ConnectivityStatistics, Device, Location, NetworkBearer, Position, Security,
@@ -13,7 +19,7 @@ use lwm2m_client::{
     },
 };
 use lwm2m_core::{
-    blockwise::Transfers,
+    blockwise::{ECHO, Transfers},
     bootstrap::{BOOTSTRAP_PATH, BootstrapRequest, Credentials},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{DataFormat, Node, Value, ValueType},
@@ -59,6 +65,12 @@ pub const TARGET: Target = Target {
         "written in a flood",
         "an object with one instance written",
         "an object with one instance deleted",
+        "an object of the application changed",
+        "a package stored",
+        "a download begun",
+        "left without rights",
+        "purged its account",
+        "a first change waited",
     ],
 };
 
@@ -128,19 +140,30 @@ type Objects = (
     ConnectivityMonitoring,
     Location,
     ConnectivityStatistics,
-    FirmwareUpdate<Untouched>,
+    FirmwareUpdate<Asked>,
+    Notes,
 );
 
-/// Firmware that no bootstrap may do anything with.
-struct Untouched;
+/// Firmware that says what it was asked to do. No bootstrap may do anything with that of a device with
+/// protections.
+#[derive(Default)]
+struct Asked {
+    is_protected: bool,
+    stored: usize,
+    fetched: usize,
+}
 
-impl Firmware for Untouched {
+impl Firmware for Asked {
     fn store(&mut self, _: Piece, _: Work) -> Progress {
-        panic!("a bootstrap stores a package");
+        assert!(!self.is_protected, "a bootstrap stores a package");
+        self.stored += 1;
+        Progress::Done
     }
 
     fn fetch(&mut self, _: &str, _: Work) -> Progress {
-        panic!("a bootstrap fetches a package");
+        assert!(!self.is_protected, "a bootstrap fetches a package");
+        self.fetched += 1;
+        Progress::Later
     }
 
     fn install(&mut self, _: Work) -> Progress {
@@ -148,7 +171,75 @@ impl Firmware for Untouched {
     }
 }
 
-/// What the objects with one instance have.
+/// Texts of an application that has written nothing for a bootstrap server.
+#[derive(Clone, Default, PartialEq)]
+struct Notes(BTreeMap<u16, Values>);
+
+const NOTES: u16 = 3400;
+const MAX_NOTES: usize = 10;
+
+impl Object for Notes {
+    fn definition(&self) -> Definition<'_> {
+        const RESOURCES: &[Resource] = &[
+            Resource::read_write(0, ValueType::String).mandatory(),
+            Resource::read_write(1, ValueType::Integer),
+            Resource::read(2, ValueType::Integer).mandatory(),
+        ];
+        Definition::new(NOTES, RESOURCES).multiple()
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        self.0.keys().copied().collect()
+    }
+
+    fn has(&self, instance: u16, resource: u16) -> bool {
+        resource == 2 || self.0[&instance].contains_key(&resource)
+    }
+
+    fn read(
+        &mut self,
+        instance: u16,
+        resource: u16,
+        _: &mut Request<Contents>,
+    ) -> Result<Contents, Error> {
+        match resource {
+            2 => Ok(1.into()),
+            _ => Ok(self.0[&instance][&resource].clone()),
+        }
+    }
+
+    fn write(&mut self, instance: u16, values: Values, _: &mut Request) -> Result<(), Error> {
+        assert!(!values.contains_key(&2), "it is for the device to say");
+        self.0
+            .get_mut(&instance)
+            .expect("it is there")
+            .extend(values);
+        Ok(())
+    }
+
+    fn can_write(&self, values: &BTreeMap<u16, Values>, _: u16) -> CanWrite {
+        match values.values().any(|values| values.len() > 1) {
+            true => CanWrite::No(Error::BadRequest),
+            false => CanWrite::Yes,
+        }
+    }
+
+    fn create(&mut self, new: BTreeMap<u16, Values>, _: &mut Request) -> Result<(), Error> {
+        assert!(new.values().all(|values| values.contains_key(&0)));
+        if self.0.len() + new.len() > MAX_NOTES {
+            return Err(Error::Internal);
+        }
+        self.0.extend(new);
+        Ok(())
+    }
+
+    fn delete(&mut self, instance: u16, _: &mut Request) -> Result<(), Error> {
+        self.0.remove(&instance).expect("it is there");
+        Ok(())
+    }
+}
+
+/// What the other objects have.
 #[derive(PartialEq)]
 struct Held {
     device: String,
@@ -156,6 +247,7 @@ struct Held {
     location: Location,
     statistics: ConnectivityStatistics,
     firmware: (State, bool),
+    notes: Notes,
 }
 
 impl Held {
@@ -166,6 +258,7 @@ impl Held {
             location: objects.5.clone(),
             statistics: objects.6.clone(),
             firmware: (objects.7.state(), objects.7.is_deleted),
+            notes: objects.8.clone(),
         }
     }
 }
@@ -194,8 +287,13 @@ struct Sim {
     /// The most memory for the device to receive a datagram.
     to_receive: usize,
     started: usize,
+    /// What may leave the device without rights.
+    asked_for: AskedFor,
+    is_protected: bool,
     /// Whether the device has sent a Bootstrap-Request since the last bootstrap began.
     asks: bool,
+    /// Until when an object may still answer what another server has asked.
+    open_until: Option<Duration>,
 }
 
 fn credentials(rng: &mut Rng) -> Credentials {
@@ -216,19 +314,27 @@ fn written(rng: &mut Rng) -> (Path, Vec<Node>) {
         ConnectivityMonitoring::new(NetworkBearer::Wlan, -50),
         Location::default(),
         ConnectivityStatistics::default(),
-        FirmwareUpdate::new(Untouched),
+        FirmwareUpdate::new(Asked::default()),
+        Notes::default(),
     );
-    let index = rng.pick(&[0, 1, 2, 3, 4]);
-    let object = objects.get(index).expect("there are five");
+    let index = rng.pick(&[0, 1, 2, 3, 4, 5]);
+    let object = objects.get(index).expect("there are six");
     let definition = object.definition();
-    let instance = Path::Instance(definition.id, 0);
-    let one = rng.percent(30).then(|| rng.pick(definition.resources));
+    let id = match definition.multiple {
+        true => rng.below(12) as u16,
+        false => 0,
+    };
+    let instance = Path::Instance(definition.id, id);
+    let one = match definition.id {
+        // The package or its address: of the others few can be written.
+        5 if rng.percent(80) => Some(definition.resources[rng.below(2)]),
+        _ => rng.percent(30).then(|| rng.pick(definition.resources)),
+    };
     let mut nodes = Vec::new();
     for resource in definition.resources {
         let is_left_out = match one {
             Some(one) => one.id != resource.id,
-            // The firmware has none that can be written.
-            None => definition.id == 5 && rng.percent(90) || !resource.mandatory && rng.percent(60),
+            None => !resource.mandatory && rng.percent(60),
         };
         if is_left_out {
             continue;
@@ -237,17 +343,19 @@ fn written(rng: &mut Rng) -> (Path, Vec<Node>) {
             _ if rng.percent(3) => rng.value(resource.value_type),
             Some(ValueType::Integer) => Value::Integer(rng.below(8) as i64),
             Some(ValueType::Float) => Value::Float(rng.below(90) as f64),
+            // Where to get a package, as another text is refused.
+            Some(ValueType::String) if definition.id == 5 => "coap://example.com/a".into(),
             Some(ValueType::String) => Value::String("U".to_owned()),
             other => rng.value(other),
         };
-        let path = Path::Resource(definition.id, 0, resource.id);
+        let path = Path::Resource(definition.id, id, resource.id);
         let path = match resource.multiple {
             true => rng.below_path(path, 4),
             false => path,
         };
         nodes.push(Node::new(path, value));
     }
-    let path = one.map(|one| Path::Resource(definition.id, 0, one.id));
+    let path = one.map(|one| Path::Resource(definition.id, id, one.id));
     (path.unwrap_or(instance), nodes)
 }
 
@@ -319,6 +427,10 @@ fn run(case: &mut Case) {
     config.max_configuration_size = rng.pick(&[1000, 10_000]);
     config.max_values = rng.pick(&[100, 300]);
     config.fresh_within = fresh_within(rng);
+    let is_protected = rng.percent(50);
+    if is_protected {
+        config = config.protected();
+    }
     let mut server_config = server::Config::default();
     server_config.transfers = params(rng);
     server_config.max_sessions = 1 + rng.below(3);
@@ -345,8 +457,15 @@ fn run(case: &mut Case) {
         ConnectivityMonitoring::new(NetworkBearer::Wlan, -50),
         Location::default(),
         ConnectivityStatistics::default(),
-        FirmwareUpdate::new(Untouched),
+        FirmwareUpdate::new(Asked {
+            is_protected,
+            ..Asked::default()
+        })
+        .with_pull([Protocol::Coap]),
+        Notes::default(),
     );
+    let note = Values::from([(0, "one".into())]);
+    objects.8.0.insert(0, note);
     objects.5.position = rng.pick(&[None, Some(position)]);
     if rng.percent(50) {
         objects.7 = objects.7.with_package();
@@ -409,6 +528,9 @@ fn run(case: &mut Case) {
         server_config: server_config.clone(),
         started,
         asks: false,
+        open_until: None,
+        asked_for: AskedFor::default(),
+        is_protected,
     };
     if case.rng.percent(50) {
         let End { bootstrap, objects } = &mut sim.device;
@@ -419,6 +541,109 @@ fn run(case: &mut Case) {
         sim.step(case);
     }
     sim.finish(case);
+}
+
+/// What a device was asked in a bootstrap that may leave it without any rights, taken from the
+/// messages alone.
+#[derive(Default)]
+struct AskedFor {
+    /// The requests that have no answer yet, and all there were, by token.
+    waiting: BTreeMap<Vec<u8>, (RequestType, Vec<String>)>,
+    seen: BTreeSet<Vec<u8>>,
+    /// The tokens of the requests to delete all rights.
+    all_tokens: BTreeSet<Vec<u8>>,
+    /// To delete all rights, or these.
+    all: bool,
+    rights: BTreeSet<u16>,
+    /// To delete an account.
+    accounts: bool,
+    /// Whether rights were refused since the last time that all were deleted.
+    is_refused: bool,
+}
+
+impl AskedFor {
+    fn hears(&mut self, datagram: &[u8]) {
+        let Ok(packet) = Packet::from_bytes(datagram) else {
+            return;
+        };
+        let MessageClass::Request(method) = packet.header.code else {
+            return;
+        };
+        let segments = packet.get_option(CoapOption::UriPath).into_iter().flatten();
+        let path: Vec<_> = (segments.map(|it| String::from_utf8_lossy(it).into_owned())).collect();
+        let token = packet.get_token().to_vec();
+        if method == RequestType::Delete {
+            // Also when it is refused, which only makes this less strict.
+            let path = Path::from_segments(path.iter().map(String::as_str));
+            match path {
+                Ok(Path::Root | Path::Object(2)) => {
+                    self.all = true;
+                    self.all_tokens.insert(token.clone());
+                }
+                Ok(Path::Instance(2, id)) => drop(self.rights.insert(id)),
+                _ => {}
+            }
+            let is_account = matches!(path, Ok(Path::Object(0) | Path::Instance(0, _)));
+            self.accounts |= is_account;
+        }
+        let asked = (method, path);
+        if self.seen.insert(token.clone()) {
+            self.waiting.insert(token, asked);
+        } else if self.waiting.get(&token).is_some_and(|it| *it != asked) {
+            // One of the two was changed on its way, and nobody can tell which is answered.
+            self.waiting.remove(&token);
+        }
+    }
+
+    fn is_answered(&mut self, answer: &Packet) {
+        let MessageClass::Response(code) = answer.header.code else {
+            return;
+        };
+        // It is asked for once more, or for the next block.
+        if answer.get_option(ECHO).is_some() || code == ResponseType::Continue {
+            return;
+        }
+        // Also when the request was seen before: a changed or late copy of it is carried out as a
+        // new one, and from here that looks the same as an answer sent once more.
+        if code == ResponseType::Deleted && self.all_tokens.contains(answer.get_token()) {
+            self.is_refused = false;
+        }
+        let Some((method, path)) = self.waiting.remove(answer.get_token()) else {
+            return;
+        };
+        let is_error = u8::from(answer.header.code) >= 0x80;
+        let is_rights = path.first().is_some_and(|first| first == "2");
+        if method == RequestType::Put && is_error && is_rights {
+            self.is_refused = true;
+        }
+    }
+
+    /// What there was in the bootstrap that is over. A request of it that comes once more gets the
+    /// answer it had, and says nothing about the next.
+    fn take(&mut self) -> Self {
+        let next = Self {
+            seen: self.seen.clone(),
+            all_tokens: self.all_tokens.clone(),
+            ..Self::default()
+        };
+        std::mem::replace(self, next)
+    }
+
+    /// Checks that a device may be without rights now, which had these accounts and rights before.
+    fn check(&self, is_protected: bool, security: &Security, before: &AccessControl) {
+        assert!(!self.is_refused, "rights were refused, and there are none");
+        let accounts = security.accounts.values();
+        let may_go = |(id, rights): (&u16, &AccessControlInstance)| {
+            let is_owned = accounts
+                .clone()
+                .any(|it| it.short_server_id == Some(rights.owner));
+            !is_protected && (self.rights.contains(id) || self.accounts && is_owned)
+        };
+        assert!(
+            self.all || before.instances.iter().all(may_go),
+            "the rights are gone, and nobody asked for that"
+        );
+    }
 }
 
 impl Sim {
@@ -473,6 +698,14 @@ impl Sim {
                     case.count("started by the server");
                 }
             }
+            10 if rng.percent(40) => {
+                // Another server has asked an object for something that it is still at, or no longer.
+                let seconds = rng.below(94) as u64;
+                self.open_until = rng
+                    .percent(70)
+                    .then(|| self.now + Duration::from_secs(seconds));
+                bootstrap.wait_for_rights(self.open_until, objects, self.now);
+            }
             _ => {
                 self.deliver(case);
             }
@@ -488,9 +721,15 @@ impl Sim {
         if to == TO_DEVICE {
             let End { bootstrap, objects } = &mut self.device;
             let now = self.now;
+            self.asked_for.hears(&datagram);
+            let was_held = bootstrap.holds_rights_until().is_some();
             case.within("memory to receive", self.to_receive, || {
                 bootstrap.receive(&datagram, objects, now);
             });
+            let is_open = self.open_until.is_some_and(|until| until > now);
+            if is_open && !was_held && bootstrap.holds_rights_until().is_some() {
+                case.count("a first change waited");
+            }
         } else {
             // The device has one server, so the other hears what is for that too.
             self.serve(case, DEVICE, &datagram);
@@ -515,6 +754,7 @@ impl Sim {
         let now = self.now;
         let link = &mut self.link;
         let asks = &mut self.asks;
+        let asked_for = &mut self.asked_for;
         link::settle(
             case,
             &mut self.device,
@@ -525,6 +765,7 @@ impl Sim {
                 while let Some(datagram) = end.bootstrap.poll_transmit(now) {
                     let packet = Packet::from_bytes(&datagram).expect("a message");
                     *asks |= matches!(packet.header.code, MessageClass::Request(_));
+                    asked_for.is_answered(&packet);
                     link::count_challenge(case, &datagram);
                     link.send(&mut case.rng, TO_SERVER, datagram);
                 }
@@ -594,6 +835,22 @@ impl Sim {
             case.count("accepted from the server");
         }
         case.note(|| format!("the device: {event:?}"));
+        match &event {
+            // What came before was not for this one, or is not known to be.
+            bootstrap::Event::Started => self.asked_for.is_refused = false,
+            bootstrap::Event::Failed { .. } => drop(self.asked_for.take()),
+            bootstrap::Event::Finished { .. } => {
+                let asked_for = self.asked_for.take();
+                if self.device.objects.3.instances.is_empty() {
+                    let (security, _, rights) = &self.accounts;
+                    asked_for.check(self.is_protected, security, rights);
+                    if !rights.instances.is_empty() {
+                        case.count("left without rights");
+                    }
+                }
+            }
+            _ => {}
+        }
         if let bootstrap::Event::Finished { changes, .. } = &event {
             check(case, changes, &mut self.device.objects);
             self.held = Held::of(&self.device.objects);
@@ -606,6 +863,11 @@ impl Sim {
                 self.accounts = (objects.0.clone(), objects.1.clone(), objects.3.clone());
                 assert!(objects.3.instances.len() <= objects.3.max_instances);
                 "finished"
+            }
+            bootstrap::Event::AccountPurged { .. } => {
+                let objects = &self.device.objects;
+                self.accounts = (objects.0.clone(), objects.1.clone(), objects.3.clone());
+                "purged its account"
             }
             bootstrap::Event::Inconsistent(_) => "inconsistent",
             bootstrap::Event::Failed { .. } => "failed",
@@ -645,6 +907,8 @@ impl Sim {
         self.link.heal();
         self.other = Transfers::new(params(&mut case.rng), 1);
         self.device.bootstrap.reconnected(self.now);
+        let End { bootstrap, objects } = &mut self.device;
+        bootstrap.wait_for_rights(None, objects, self.now);
         for _ in 0..40 {
             self.now += Duration::from_secs(100);
             self.settle(case);
@@ -703,14 +967,29 @@ fn check(case: &mut Case, changes: &Changes, objects: &mut Objects) {
             index += 1;
         };
         let is_there = found.instances().contains(&instance);
+        if object == NOTES {
+            case.count("an object of the application changed");
+        }
         assert_eq!(is_there, !is_deleted, "{path} after {change:?}");
-        if object > 2 {
+        if object > 2 && object != NOTES {
             case.count(match is_deleted {
                 true => "an object with one instance deleted",
                 false => "an object with one instance written",
             });
         }
-        assert!(object != 5 || objects.7.state() == State::Idle);
+    }
+    let firmware = std::mem::take(&mut objects.7.firmware);
+    for (what, times) in [
+        ("a package stored", firmware.stored),
+        ("a download begun", firmware.fetched),
+    ] {
+        if times > 0 {
+            case.count(what);
+        }
+    }
+    objects.7.firmware.is_protected = firmware.is_protected;
+    if firmware.is_protected && changes.of(5).is_some() {
+        assert_eq!(objects.7.state(), State::Idle);
     }
 }
 
@@ -773,7 +1052,7 @@ fn bootstrap_request(name: usize) -> Packet {
 fn request(rng: &mut Rng) -> Packet {
     let mut path = rng.path();
     if rng.percent(70) {
-        let object = rng.pick(&[0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 7]);
+        let object = rng.pick(&[0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 7, NOTES]);
         let ids = 1 + rng.below(3);
         path = rng.below_path(Path::Object(object), ids);
     }

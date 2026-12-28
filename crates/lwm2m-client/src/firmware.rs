@@ -87,17 +87,25 @@
 //! again with a Bootstrap-Write of `/5/0` that has no values. Either ends a download, and forgets a
 //! package that is not installed yet. An install that a server has started goes on.
 //!
-//! A bootstrap never begins an update: a Bootstrap-Write with a package, a URI or a state is refused
-//! with 4.00. That is for the servers to do, once the device is registered.
+//! It can also write a package or a URI, as a server can, but not both in one bootstrap, and not while
+//! the device installs one. Then the bootstrap is refused (4.06). **So a bootstrap
+//! can begin a download**, once it is done. A package comes whole, and so only when it fits in
+//! [`max_configuration_size`](crate::bootstrap::Config::max_configuration_size). What came of it only the
+//! state and the result say, which no bootstrap server can write. To install it takes an Update (2),
+//! which only a server can execute.
+//!
+//! With [`bootstrap::Config::only_configurable`](crate::bootstrap::Config::only_configurable) a
+//! Bootstrap-Write with a package, a URI or a state is refused with 4.00.
 //!
 //! **Without the instance no server can update the firmware.** An application that is to have it
 //! whatever the bootstrap server deletes sets [`FirmwareUpdate::is_deleted`] to false after the
 //! bootstrap, and calls [`objects_changed`](crate::Client::objects_changed). When it does not store
 //! the deletion, the instance is there again after a restart, as the object is made anew.
 //!
-//! A bootstrap that only takes away the account of a server does not delete the instance, also when
-//! no other server had rights to it. But then nobody can update the firmware until a bootstrap server
-//! writes rights to it: see [`Bootstrap`](crate::bootstrap::Bootstrap).
+//! That can also come about when a bootstrap deletes the account of the server that owns the instance:
+//! when no other had rights to it, it goes with that. With `Config::keep_rights` it does not, but then nobody can update
+//! the firmware until a bootstrap server writes rights to it: see
+//! [`Bootstrap`](crate::bootstrap::Bootstrap#rights).
 //!
 //! # Example
 //!
@@ -174,7 +182,7 @@ use lwm2m_core::{
 };
 
 use crate::{
-    bootstrap::Change,
+    bootstrap::{Change, view::BOOTSTRAP_SERVER},
     later::{Request, Ticket},
     object::{Contents, Definition, Error, Object, Piece, Resource, Values},
 };
@@ -189,7 +197,7 @@ const VERSION: u16 = 7;
 const PROTOCOLS: u16 = 8;
 const DELIVERY_METHOD: u16 = 9;
 
-// All are fixed, so that a bootstrap server begins no update.
+// All are fixed, so that a bootstrap server begins no update when the application wants that.
 const FIRMWARE_UPDATE: Definition<'static> = Definition::new(
     5,
     &[
@@ -669,8 +677,11 @@ impl<F: Firmware> FirmwareUpdate<F> {
             }
             self.check_idle()?;
         }
-        // Whether the firmware needs it is known too late.
-        let ticket = request.later()?;
+        // Whether the firmware needs it is known too late. A bootstrap server waits for nothing.
+        let ticket = match server {
+            BOOTSTRAP_SERVER => None,
+            _ => Some(request.later()?),
+        };
         if piece.offset == 0 && self.push.is_none() {
             self.state = State::Downloading;
             self.result = UpdateResult::Initial;
@@ -705,7 +716,7 @@ impl<F: Firmware> FirmwareUpdate<F> {
             return Ok(());
         }
         let is_last = piece.is_last;
-        self.start(Task::Store { is_last }, Some(ticket), |firmware, work| {
+        self.start(Task::Store { is_last }, ticket, |firmware, work| {
             firmware.store(piece, work)
         })
     }
@@ -862,7 +873,24 @@ impl<F: Firmware> Object for FirmwareUpdate<F> {
             *instance == 0
                 && match change {
                     Change::Delete => true,
-                    Change::Replace(values) | Change::Update(values) => values.is_empty(),
+                    Change::Replace(values) | Change::Update(values) => {
+                        let mut packages =
+                            values.iter().filter(|(_, contents)| is_package(contents));
+                        let package = packages.next();
+                        // Nobody would know which of two it is to be.
+                        packages.next().is_none()
+                            && package.is_none_or(|(resource, _)| {
+                                self.state != State::Updating
+                                    && (*resource != PACKAGE || self.takes_push)
+                            })
+                            && values.iter().all(|value| match value {
+                                (&PACKAGE, Contents::Single(Value::Opaque(_))) => true,
+                                (&PACKAGE_URI, Contents::Single(Value::String(uri))) => {
+                                    uri.len() <= MAX_URI
+                                }
+                                _ => false,
+                            })
+                    }
                 }
         })
     }
@@ -874,6 +902,31 @@ impl<F: Firmware> Object for FirmwareUpdate<F> {
                 self.abandon(UpdateResult::Initial);
             }
             self.is_deleted = change == Change::Delete;
+            if let Change::Replace(values) | Change::Update(values) = change
+                && let Some((resource, contents)) = values
+                    .into_iter()
+                    .find(|(_, contents)| is_package(contents))
+            {
+                let written = Values::from([(resource, contents)]);
+                let mut request = Request::new(BOOTSTRAP_SERVER, None);
+                let answer = self.write(0, written, &mut request);
+                // The flash may still be at a piece of the package before. Only the result can say so.
+                if !matches!(answer, Ok(()) | Err(Error::Later))
+                    && self.state == State::Idle
+                    && self.result == UpdateResult::Initial
+                {
+                    self.result = UpdateResult::Failed(Failure::UpdateFailed);
+                }
+            }
         }
+    }
+}
+
+/// Whether what is written to Package or Package URI is one, and not empty, which cancels an update.
+fn is_package(contents: &Contents) -> bool {
+    match contents {
+        Contents::Single(Value::Opaque(bytes)) => !matches!(bytes.as_slice(), [] | [0]),
+        Contents::Single(Value::String(uri)) => !uri.is_empty(),
+        _ => false,
     }
 }

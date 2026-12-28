@@ -69,10 +69,11 @@
 //!   With outages at the worst times there can be some 40 a day, where without alerts there may be
 //!   none. An application that has to spare its flash can set a longer [`Config::bootstrap_pause`],
 //!   or Bootstrap on Registration Failure (16) to false.
-//! - What a server triggers does not wait for that. It waits for a minute after the last bootstrap
-//!   that this server has triggered has ended, and that doubles up to an hour. It is a minute again
-//!   once the server has not triggered any for a day. A server that is new in the place of
-//!   another waits as that one would.
+//! - What a server triggers does not wait for that: it bootstraps at once. A trigger that comes while
+//!   the device bootstraps by itself is met by that one, and one that comes while the bootstrap server
+//!   has started one waits until it is over. **So by default a server can have the device bootstrap all the time**, and
+//!   write its flash each time. Without DTLS so can anyone who forges that server's address.
+//!   [`Config::limit_triggers`] is against that.
 //! - It counts these waits in memory only, so they begin anew when the device restarts. See
 //!   [`Config::bootstrap_pause`] for what that means for the flash.
 //! - The attempts to register with a server are at least a second apart, also when the resources
@@ -120,7 +121,8 @@
 //!   For the time to go on over a restart, as the specification has it, the application stores when it
 //!   is over, and after a restart says how much is left:
 //!   [`keep_account_for`](Endpoint::keep_account_for).
-//! - The account stays while the device has none of another server.
+//! - It goes also when the device has none of another server, unless
+//!   [`keep_last_account`](bootstrap::Config::keep_last_account) is set.
 //!
 //! It takes the accounts from the objects when it starts and after each bootstrap. An application
 //! that changes them by itself has to call [`start`](Endpoint::start) again. That, and
@@ -175,6 +177,12 @@
 //! }
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
+//!
+//! # Protections
+//!
+//! By default a server gets all that the specification gives it. Some of that can empty the battery of
+//! the device, wear out its flash, or lock it out. [`Config::protected`] turns on all that this library
+//! has against it and that breaks a rule of the specification.
 
 #[cfg(test)]
 mod tests;
@@ -282,7 +290,7 @@ pub struct Config {
     /// The endpoint does not know of a bootstrap from before the device restarted. One that resets
     /// again and again, or loses its memory when it sleeps, may bootstrap and write its flash once
     /// after each start, for as long as one of its servers fails. The same goes for the waits after
-    /// what a server triggers. If that can happen, have the application count what it stores, and
+    /// what a server triggers, with [`limit_triggers`](Self::limit_triggers). If that can happen, have the application count what it stores, and
     /// not start the endpoint at once when it is too often.
     pub bootstrap_pause: Duration,
     /// How long after a server has failed it all begins again for that server, unless a bootstrap
@@ -325,6 +333,34 @@ pub struct Config {
     /// cannot start one during those waits either: it gets 5.03. But who can also finish one
     /// has the shorter waits, and writes the flash each time. Use `coaps` where that matters.
     pub listen: bool,
+    /// Has the bootstraps wait that a server triggers (Bootstrap-Request Trigger, `/1/x/9`): for a minute
+    /// after the last one that this server has triggered has ended, which doubles up to an hour. It is a
+    /// minute again once the server has not triggered any for a day. A server that is new in the place of
+    /// another waits as that one would. The default is false: the device bootstraps at once, as the
+    /// specification has it (LwM2M Core 1.1, table E.2-2), or the one that it has begun is for that too.
+    ///
+    /// Each bootstrap may write the flash. So this is against a server that wears it out, and without
+    /// DTLS against anyone who can forge the server's address.
+    pub limit_triggers: bool,
+}
+
+impl Config {
+    /// The same, with all that protects the device beyond what the specification has, and breaks one
+    /// of its rules for that: [`limit_triggers`](Self::limit_triggers), and what
+    /// [`crate::Config::protected`] and [`bootstrap::Config::protected`] turn on.
+    ///
+    /// ```
+    /// use lwm2m_client::endpoint::Config;
+    ///
+    /// let config = Config::default().protected();
+    /// assert!(config.limit_triggers && config.client.limit_updates);
+    /// ```
+    pub fn protected(mut self) -> Self {
+        self.limit_triggers = true;
+        self.client = self.client.protected();
+        self.bootstrap = self.bootstrap.protected();
+        self
+    }
 }
 
 impl Default for Config {
@@ -336,6 +372,7 @@ impl Default for Config {
             bootstrap_pause: Duration::from_secs(15 * 60),
             last_resort: Some(DAY),
             listen: false,
+            limit_triggers: false,
         }
     }
 }
@@ -448,7 +485,18 @@ impl<R: Random> Configuring<R> {
 
     /// Whether nothing is under way, or only waits for its time.
     fn is_waiting(&self) -> bool {
-        !self.bootstrap.is_active() || self.bootstrap.waits_until().is_some()
+        let is_idle = !self.bootstrap.is_active() || self.bootstrap.waits_until().is_some();
+        is_idle && !self.bootstrap.has_first_change()
+    }
+
+    /// Has the connection be replaced soon, when the server has used it up without a bootstrap.
+    fn renew_if_used(&mut self, now: Duration) {
+        if self.is_secure && self.goes_on() && self.is_waiting() {
+            // The answer may have to be sent again. After a bootstrap there is `until` for that.
+            let is_done = self.until.is_some();
+            let renew_at = now.saturating_add(LINGER);
+            self.renew_at = self.renew_at.or(Some(renew_at)).filter(|_| !is_done);
+        }
     }
 
     /// Whether the device still has the account that this is for.
@@ -902,10 +950,14 @@ impl<R: Random + Clone> Endpoint<R> {
     /// no instances after this, also not one that came with something an object made meanwhile. Store
     /// that it has none, if one was stored.
     ///
-    /// The application should not change the instances of the objects meanwhile either. If they do
-    /// not take the changes any more, that is the error, and they have none of them: store the
-    /// objects as they are, as the storage has something else. The bootstrap has failed then
-    /// ([`Failure::NotTaken`](bootstrap::Failure::NotTaken)). It is
+    /// It is an error when the objects do not take the changes. That is so when the application has
+    /// changed their instances meanwhile, which it should not, and **when one of its own objects refuses
+    /// what the bootstrap server has written**, which it can say only now ([`Object`](crate::Object#bootstrap)).
+    /// Then the bootstrap has failed ([`Failure::NotTaken`](bootstrap::Failure::NotTaken)), and the
+    /// bootstrap server is told that it is refused. It cannot correct that with another
+    /// Bootstrap-Finish, as this bootstrap is over. The objects have none of the changes, but for what
+    /// those of the application have done before one refused. **The storage has all of them, and the
+    /// device would use these accounts after a restart. So store the objects as they are.** It is
     /// [`StoredError::NotWaiting`] when no bootstrap waits for this, also when this was called before.
     pub fn stored(
         &mut self,
@@ -1114,7 +1166,8 @@ impl<R: Random + Clone> Endpoint<R> {
     /// Takes a datagram from this peer, and has `objects` do what it asks. It is dropped while the
     /// changes of a bootstrap are being stored: see [`stored`](Self::stored). While the bootstrap
     /// server configures the device without having been asked, the requests of the others are dropped
-    /// too (LwM2M 1.0.2, sections 5.4 and 5.5).
+    /// too (LwM2M 1.0.2, sections 5.4 and 5.5). In any other bootstrap they are done, but for those
+    /// that would make or delete an instance or change rights: see [`Client::hold_rights`].
     pub fn receive(
         &mut self,
         peer: Peer,
@@ -1135,15 +1188,11 @@ impl<R: Random + Clone> Endpoint<R> {
             server.client.receive(datagram, &mut no_objects(), now);
         } else if let Some(configuring) = self.configuring(peer) {
             configuring.bootstrap.receive(datagram, objects, now);
-            if configuring.is_secure && configuring.goes_on() && configuring.is_waiting() {
-                // The answer may have to be sent again. After a bootstrap there is `until` for that.
-                let renew_at = now.saturating_add(LINGER);
-                let is_done = configuring.until.is_some();
-                configuring.renew_at = configuring.renew_at.or(Some(renew_at)).filter(|_| !is_done);
-            }
+            configuring.renew_if_used(now);
             // Over DTLS each new connection takes a handshake. So there it is only short again after a
             // bootstrap, or a server that sends something else each time would cause them without end.
-            if !configuring.is_secure || !configuring.is_waiting() {
+            let has_begun = !configuring.is_waiting() && !configuring.bootstrap.has_first_change();
+            if !configuring.is_secure || has_begun {
                 self.listening.pause = Duration::ZERO;
             }
         }
@@ -1434,7 +1483,10 @@ impl<R: Random + Clone> Endpoint<R> {
         }
         let own = self.needs_bootstrap().then(|| self.own_from());
         let asking = self.servers.iter().filter(|server| server.is_asking);
-        let triggered = asking.map(|server| server.triggers.limit.from(TRIGGER_PAUSE));
+        let triggered = asking.map(|server| match self.config.limit_triggers {
+            true => server.triggers.limit.from(TRIGGER_PAUSE),
+            false => Duration::ZERO,
+        });
         let wanted = self.is_wanted.then_some(Duration::ZERO);
         triggered.chain(own).chain(wanted).min()
     }
@@ -1570,15 +1622,27 @@ impl<R: Random + Clone> Endpoint<R> {
         if self.is_bootstrapping() {
             return Ok(());
         }
-        let mut configuring = self.new_bootstrap(objects)?;
-        configuring.bootstrap.start(objects, now)?;
-        self.end_bootstrap(now);
+        // Over DTLS each bootstrap needs a session of its own. The server sees that this one ends.
+        let is_waited_for = |it: &&mut Configuring<R>| {
+            it.bootstrap.has_first_change() && it.goes_on() && !it.is_secure
+        };
+        if let Some(configuring) = self.bootstrap.as_mut().filter(is_waited_for) {
+            // Its server gets an answer, which would be lost with the connection.
+            configuring.bootstrap.start(objects, now)?;
+            configuring.until = None;
+            configuring.is_own = false;
+            self.forget_asked();
+        } else {
+            let mut configuring = self.new_bootstrap(objects)?;
+            configuring.bootstrap.start(objects, now)?;
+            self.end_bootstrap(now);
+            self.bootstrap = Some(configuring);
+        }
         self.is_wanted = false;
         for server in &mut self.servers {
             // This is what those that ask want too.
             server.has_asked = mem::take(&mut server.is_asking);
         }
-        self.bootstrap = Some(configuring);
         Ok(())
     }
 
@@ -1589,7 +1653,8 @@ impl<R: Random + Clone> Endpoint<R> {
             self.random.clone(),
         );
         // `new` has checked the parameters.
-        let mut bootstrap = bootstrap.map_err(|_| NoAccount)?.store_first();
+        let bootstrap = bootstrap.map_err(|_| NoAccount)?;
+        let mut bootstrap = bootstrap.store_first().leave_account();
         let before = self.bootstrap.as_ref();
         bootstrap.set_starts(before.map_or(self.listening.starts, |it| it.bootstrap.starts()));
         Ok(Configuring {
@@ -1690,7 +1755,7 @@ impl<R: Random + Clone> Endpoint<R> {
             self.time_account(objects, now);
             return false;
         }
-        if bootstrap::servers(objects).is_empty() {
+        if self.config.bootstrap.keep_last_account && bootstrap::servers(objects).is_empty() {
             return false;
         }
         let Some(changes) = bootstrap::purge_account(objects) else {
@@ -1799,10 +1864,34 @@ impl<R: Random + Clone> Endpoint<R> {
             let purged = self.purge_if_due(objects, now);
             let bootstraps = self.bootstrap_if_due(objects, now);
             self.listen(objects);
-            if !happened && !configured && !advanced && !purged && !bootstraps {
-                return;
+            let changed = self.change_if_free(objects, now);
+            if !happened && !configured && !advanced && !purged && !bootstraps && !changed {
+                break;
             }
         }
+        let configuring = self.bootstrap.as_ref();
+        let until = configuring.and_then(|it| it.bootstrap.holds_rights_until());
+        for server in &mut self.servers {
+            server.client.hold_rights(until);
+        }
+    }
+
+    /// Tells the bootstrap what its first change has to wait for. Returns whether that is done now.
+    fn change_if_free(&mut self, objects: &mut dyn Objects, now: Duration) -> bool {
+        let Some(configuring) = &mut self.bootstrap else {
+            return false;
+        };
+        let clients = self.servers.iter().map(|server| &server.client);
+        let open_until = clients.filter_map(Client::rights_open_until).max();
+        let bootstrap = &mut configuring.bootstrap;
+        let waited = bootstrap.has_first_change();
+        bootstrap.wait_for_rights(open_until, objects, now);
+        let is_done = waited && !bootstrap.has_first_change();
+        if is_done {
+            // It may be refused, and then begins no bootstrap.
+            configuring.renew_if_used(now);
+        }
+        is_done
     }
 
     /// Has the Server object take the alerts that came, once nobody stores what is in it.
