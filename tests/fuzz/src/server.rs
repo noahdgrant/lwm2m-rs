@@ -772,6 +772,8 @@ impl Sim {
         for device in &mut self.devices {
             *device = Device::new(self.config.transfers, &mut case.rng);
         }
+        // One that waited for its turn until now is of a device that is gone.
+        self.link.heal();
         let held = memory().saturating_sub(self.started);
         case.check_memory("memory left", held, LEFT);
 
