@@ -598,11 +598,11 @@ pub enum RequestError {
 pub enum Unreadable {
     /// It is a success, but not one that this operation has.
     Code,
-    /// It has the option with this number, which is critical and not understood (RFC 7252,
-    /// section 5.4.1).
+    /// It has the option with this number, which is critical and not understood, so it was rejected
+    /// (RFC 7252, section 5.4.1).
     Option(u16),
-    /// It is in the format with this number, which is not supported here. `None` when its
-    /// Content-Format option is malformed, or when it has none and none was asked for.
+    /// It is in the format with this number, which is not supported here. `None` when it
+    /// does not say its format, and none was asked for.
     Format(Option<u16>),
     /// The values cannot be read, such as when one is not of its resource's type.
     Data(DecodeError),
@@ -665,6 +665,17 @@ impl fmt::Display for RequestError {
 
 impl core::error::Error for RequestError {}
 
+impl From<Failure> for RequestError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Option(number) => Self::Unreadable {
+                reason: Unreadable::Option(number),
+            },
+            failure => Self::Transfer(failure),
+        }
+    }
+}
+
 impl RequestError {
     /// For `lwm2m-tokio`: the error for content of another operation, which no answer has.
     #[doc(hidden)]
@@ -685,8 +696,6 @@ fn retry_after(response: &Packet) -> Option<Duration> {
     if response.header.code != MessageClass::Response(ResponseType::ServiceUnavailable) {
         return None;
     }
-    // The option is elective, so one that is malformed is ignored, and so are all after the first
-    // (RFC 7252, sections 5.4.3 and 5.4.5).
     let seconds = response.get_first_option_as::<OptionValueU32>(CoapOption::MaxAge);
     let seconds = seconds.and_then(Result::ok);
     let seconds = seconds.map_or(DEFAULT_MAX_AGE, |seconds| seconds.0);
@@ -718,14 +727,7 @@ impl Expected {
                 retry_after: retry_after(&packet),
             });
         }
-        // One that is critical has an odd number, and none that is understood here is (RFC 7252,
-        // section 5.4.1).
-        let unknown = packet.options().find(|(number, _)| *number % 2 == 1);
-        let content = match unknown {
-            Some((number, _)) => Err(Unreadable::Option(*number)),
-            None => self.content(&packet, options, value_type),
-        };
-        match content {
+        match self.content(&packet, options, value_type) {
             Ok((content, format)) => Ok(Answer { content, format }),
             Err(reason) => Err(RequestError::Unreadable { reason }),
         }
@@ -745,11 +747,8 @@ impl Expected {
         if packet.header.code != MessageClass::Response(code) {
             return Err(Unreadable::Code);
         }
-        // The first, as it is not a critical option that must not be repeated.
-        let format = match packet.get_first_option_as::<OptionValueU16>(CoapOption::ContentFormat) {
-            Some(number) => Some(number.map_err(|_| Unreadable::Format(None))?.0),
-            None => None,
-        };
+        let format = packet.get_first_option_as::<OptionValueU16>(CoapOption::ContentFormat);
+        let format = format.and_then(Result::ok).map(|format| format.0);
         let content = match self {
             Self::Nodes(path, asked) => {
                 let known = match format {

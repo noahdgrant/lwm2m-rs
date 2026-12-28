@@ -16,7 +16,7 @@ use core::{fmt, time::Duration};
 
 use coap_lite::{MessageClass, MessageType, Packet};
 
-use crate::observe;
+use crate::{observe, options};
 
 /// How messages are sent again and how much is remembered (RFC 7252, section 4.8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,12 +140,27 @@ impl Params {
 #[non_exhaustive]
 pub enum Event {
     /// The peer asks for something. Answer with [`Exchanges::respond`].
+    ///
+    /// Its options are as they came: only those of responses are checked here.
+    /// [`Transfers`](crate::blockwise::Transfers) checks those of a request too, and refuses one
+    /// with a critical option that is not understood.
     Request(Packet),
     /// The answer to a request that was sent, which has the same token.
     Response(Packet),
     /// One more response with a token given to [`Exchanges::expect`]. The peer was told that it
     /// arrived.
     Notification(Packet),
+    /// A response or a notification was rejected, as it has a critical option that is not understood
+    /// (RFC 7252, section 5.4.1). A confirmable one got a Reset.
+    #[non_exhaustive]
+    BadOption {
+        /// The message, which must not be used but to know what it was for.
+        response: Packet,
+        /// The number of the first such option.
+        option: u16,
+        /// Whether it is to a request, which gets no other answer. If not, it is a notification.
+        answers: bool,
+    },
     /// The peer has the message with this ID. The answer to a request is still to come.
     Acknowledged(u16),
     /// The peer has no use for the message with this ID. A request gets no answer.
@@ -303,7 +318,8 @@ struct Received {
     id: u16,
     token: Vec<u8>,
     expires: Duration,
-    /// The acknowledgement it was answered with, which a repeated one is answered with again.
+    /// The acknowledgement or the reset it was answered with, which a repeated one is answered with
+    /// again.
     reply: Option<Vec<u8>>,
     /// Whether it is a request that was answered, by `reply` or in a message of its own.
     answered: bool,
@@ -695,7 +711,7 @@ impl Exchanges {
     }
 
     /// Gives whether it is of a request.
-    fn receive_acknowledgement(&mut self, packet: Packet) -> bool {
+    fn receive_acknowledgement(&mut self, mut packet: Packet) -> bool {
         let id = packet.header.message_id;
         match Kind::of(&packet) {
             Kind::Empty => {
@@ -711,7 +727,17 @@ impl Exchanges {
                     Some(Some(token)) if token == packet.get_token() => {
                         self.take_in_flight(id);
                         self.stop_waiting_for(Some(packet.get_token()));
-                        self.events.push_back(Event::Response(packet));
+                        // Rejecting an acknowledgement is to ignore it (section 4.2). The request is
+                        // given up as well, which is allowed at any time: the peer has it, and would
+                        // only repeat the same answer.
+                        self.events.push_back(match options::check(&mut packet) {
+                            Ok(()) => Event::Response(packet),
+                            Err(option) => Event::BadOption {
+                                response: packet,
+                                option,
+                                answers: true,
+                            },
+                        });
                         return true;
                     }
                     // What acknowledges a response is taken as empty (section 5.2.2).
@@ -728,7 +754,7 @@ impl Exchanges {
     }
 
     /// Takes a confirmable or a non-confirmable message. Gives whether it answers a request.
-    fn receive_message(&mut self, packet: Packet, confirmable: bool, now: Duration) -> bool {
+    fn receive_message(&mut self, mut packet: Packet, confirmable: bool, now: Duration) -> bool {
         let id = packet.header.message_id;
         self.received.retain(|received| received.expires > now);
         if let Some(repeated) = self.received.iter().find(|received| received.id == id) {
@@ -748,13 +774,24 @@ impl Exchanges {
                 let answers = self.unanswered.iter().any(|unanswered| unanswered == token);
                 // The response also says that the request arrived (section 5.2.2).
                 self.end_request(token);
-                let reply = confirmable.then(|| empty(MessageType::Acknowledgement, id));
+                // Before it is acknowledged: one with a critical option that is not understood is
+                // rejected (sections 4.2, 4.3 and 5.4.1).
+                let checked = options::check(&mut packet);
+                let kind = match checked {
+                    Ok(()) => MessageType::Acknowledgement,
+                    Err(_) => MessageType::Reset,
+                };
+                let reply = confirmable.then(|| empty(kind, id));
                 self.ready.extend(reply.clone());
                 self.remember(&packet, confirmable, reply, now);
-                self.events.push_back(if answers {
-                    Event::Response(packet)
-                } else {
-                    Event::Notification(packet)
+                self.events.push_back(match checked {
+                    Err(option) => Event::BadOption {
+                        response: packet,
+                        option,
+                        answers,
+                    },
+                    Ok(()) if answers => Event::Response(packet),
+                    Ok(()) => Event::Notification(packet),
                 });
                 return answers;
             }
@@ -1081,6 +1118,88 @@ mod tests {
         exchanges.receive(&bytes(&separate), START);
         assert_eq!(events(&mut exchanges), [Event::Response(separate)]);
         assert_eq!(exchanges.poll_timeout(), None);
+    }
+
+    /// One that has to be understood, and is not.
+    const CRITICAL: u16 = 65001;
+
+    fn with_critical(mut packet: Packet) -> Packet {
+        packet.add_option(coap_lite::CoapOption::from(CRITICAL), vec![1]);
+        packet
+    }
+
+    fn bad(response: Packet, answers: bool) -> Event {
+        Event::BadOption {
+            response,
+            option: CRITICAL,
+            answers,
+        }
+    }
+
+    #[test]
+    fn a_response_with_a_critical_option_that_is_not_understood_is_rejected() {
+        for (kind, reply) in [
+            (MessageType::Confirmable, Some(RST)),
+            (MessageType::NonConfirmable, None),
+        ] {
+            for is_acknowledged in [true, false] {
+                let mut exchanges = exchanges();
+                let id = exchanges.send(request(b"a")).unwrap();
+                sent(&mut exchanges, START);
+                if is_acknowledged {
+                    exchanges.receive(&header(ACK, id), START);
+                    assert_eq!(events(&mut exchanges), [Event::Acknowledged(id)]);
+                }
+                let separate = with_critical(response(kind, 9, b"a"));
+                for is_first in [true, false] {
+                    assert_eq!(exchanges.receive(&bytes(&separate), START), is_first);
+                    let replies: Vec<_> = reply.iter().map(|kind| header(*kind, 9)).collect();
+                    assert_eq!(sent(&mut exchanges, START), replies);
+                }
+                assert_eq!(events(&mut exchanges), [bad(separate, true)]);
+                // Nothing is sent again, and the token is free.
+                assert_eq!(exchanges.poll_timeout(), None);
+                assert!(exchanges.send(request(b"a")).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn an_acknowledgement_with_a_response_that_is_not_understood_ends_the_request() {
+        let mut exchanges = exchanges();
+        let id = exchanges.send(request(b"a")).unwrap();
+        exchanges.send(request(b"b")).unwrap();
+        sent(&mut exchanges, START);
+        let answer = with_critical(response(MessageType::Acknowledgement, id, b"a"));
+        assert!(exchanges.receive(&bytes(&answer), START));
+        assert!(!exchanges.receive(&bytes(&answer), START));
+        assert_eq!(events(&mut exchanges), [bad(answer, true)]);
+        // No reset, and the next request does not have to wait.
+        let next = sent(&mut exchanges, START);
+        let next: Vec<_> = next
+            .iter()
+            .map(|it| Packet::from_bytes(it).unwrap())
+            .collect();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].get_token(), b"b");
+    }
+
+    #[test]
+    fn a_notification_with_a_critical_option_that_is_not_understood_is_rejected() {
+        for (kind, reply) in [
+            (MessageType::Confirmable, Some(RST)),
+            (MessageType::NonConfirmable, None),
+        ] {
+            let mut exchanges = exchanges();
+            exchanges.expect(b"a");
+            let notification = with_critical(response(kind, 9, b"a"));
+            for _ in 0..2 {
+                exchanges.receive(&bytes(&notification), START);
+                let replies: Vec<_> = reply.iter().map(|kind| header(*kind, 9)).collect();
+                assert_eq!(sent(&mut exchanges, START), replies);
+            }
+            assert_eq!(events(&mut exchanges), [bad(notification, false)]);
+        }
     }
 
     #[test]

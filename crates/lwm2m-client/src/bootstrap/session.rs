@@ -161,7 +161,6 @@ impl Session {
         request: &Packet,
         objects: &mut dyn Objects,
     ) -> Result<Answer, ResponseType> {
-        dispatch::check_options(request)?;
         let MessageClass::Request(method) = request.header.code else {
             return Err(ResponseType::MethodNotAllowed);
         };
@@ -187,7 +186,7 @@ impl Session {
         let response = match method {
             RequestType::Get => {
                 let path = path.map_err(|_| ResponseType::NotFound)?;
-                match dispatch::number(request, CoapOption::Accept)? {
+                match dispatch::number(request, CoapOption::Accept) {
                     Some(LINK_FORMAT) => self.discover(path, &mut view)?,
                     accept => self.read(path, accept, &mut view)?,
                 }
@@ -391,7 +390,7 @@ impl Session {
             .collect();
         let there = target.instances();
 
-        let format = dispatch::number(request, CoapOption::ContentFormat)?;
+        let format = dispatch::number(request, CoapOption::ContentFormat);
         let format = format.ok_or(BAD_REQUEST)?;
         let format = dispatch::known_format(format, self.version)
             .ok_or(ResponseType::UnsupportedContentFormat)?;

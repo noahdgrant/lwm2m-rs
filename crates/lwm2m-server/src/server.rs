@@ -10,7 +10,7 @@ use core::time::Duration;
 use lwm2m_core::{
     blockwise::{self, Admission, Body, Transfers},
     coap::{
-        CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
+        CoapOption, ContentFormat, MessageClass, Packet, RequestType, ResponseType,
         option_value::{OptionValueU16, OptionValueU32},
     },
     data::{DataFormat, DecodeError, DecodeOptions, Node, ValueType},
@@ -38,16 +38,6 @@ const DATA_PATH: &str = "dp";
 
 /// The longest a token may be (RFC 7252, section 3). It is random, so that nobody can guess it.
 pub(crate) const TOKEN_LENGTH: usize = 8;
-
-/// The critical options that are understood. A request with another is refused (RFC 7252, section
-/// 5.4.1). Those of block-wise transfers do not get here.
-const KNOWN_CRITICAL_OPTIONS: [CoapOption; 5] = [
-    CoapOption::UriHost,
-    CoapOption::UriPort,
-    CoapOption::UriPath,
-    CoapOption::UriQuery,
-    CoapOption::Accept,
-];
 
 /// How a server behaves, and how much clients can make it store. Start from the default, and set
 /// the fields that differ.
@@ -949,9 +939,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             let by_message = |id| self.requests.by_message(&device?, id);
             let (request, error) = match event {
                 blockwise::Event::Request(request) => {
-                    if let Some(response) = self.handle_request(address, &request, now)
-                        && let Some(peer) = self.peers.get_mut(address)
-                    {
+                    let response = self.handle_request(address, &request, now);
+                    if let Some(peer) = self.peers.get_mut(address) {
                         // It fails only when the request is not confirmable, and too many messages
                         // were sent to the peer in a short time. Then it gets none, as if the response
                         // were lost.
@@ -974,7 +963,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                     ..
                 } => {
                     if let Some((id, _)) = self.observations.by_token(&token) {
-                        let error = failure.map_or(RequestError::TimedOut, RequestError::Transfer);
+                        let error = failure.map_or(RequestError::TimedOut, RequestError::from);
                         self.lose_notification(id, error, last);
                     }
                     continue;
@@ -990,9 +979,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 }
                 blockwise::Event::Rejected(id) => (by_message(id), RequestError::Rejected),
                 blockwise::Event::TimedOut(id) => (by_message(id), RequestError::TimedOut),
-                blockwise::Event::Failed(id, failure) => {
-                    (by_message(id), RequestError::Transfer(failure))
-                }
+                blockwise::Event::Failed(id, failure) => (by_message(id), failure.into()),
                 _ => continue,
             };
             if let Some(request) = request {
@@ -1285,11 +1272,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         }
     }
 
-    /// The response to a request, if it gets one.
-    fn handle_request(&mut self, from: &A, request: &Packet, now: Duration) -> Option<Packet> {
-        if let Err(refused) = check_options(request) {
-            return refused;
-        }
+    /// The response to a request.
+    fn handle_request(&mut self, from: &A, request: &Packet, now: Duration) -> Packet {
         let path = request.get_option(CoapOption::UriPath);
         let path: Vec<&[u8]> = path.into_iter().flatten().map(Vec::as_slice).collect();
         let result = match (path.as_slice(), request.header.code) {
@@ -1308,7 +1292,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             },
             _ => Err(ResponseType::NotFound.into()),
         };
-        Some(result.unwrap_or_else(|error| {
+        result.unwrap_or_else(|error| {
             let mut response = response(error.code);
             response.payload = error.diagnostic.into_bytes();
             if let Some(size) = error.max_size {
@@ -1316,7 +1300,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 response.add_option_as(CoapOption::Size1, OptionValueU32(size));
             }
             response
-        }))
+        })
     }
 
     /// Takes a Register (LwM2M Core 1.1, section 6.2.1).
@@ -1915,30 +1899,6 @@ pub(crate) fn response(code: ResponseType) -> Packet {
     response
 }
 
-/// Refuses a request that has options no server here takes, with the response it gets if any.
-pub(crate) fn check_options(request: &Packet) -> Result<(), Option<Packet>> {
-    // Whatever else it has (RFC 7252, section 5.10.2).
-    if [CoapOption::ProxyUri, CoapOption::ProxyScheme]
-        .into_iter()
-        .any(|option| request.get_option(option).is_some())
-    {
-        return Err(Some(response(ResponseType::ProxyingNotSupported)));
-    }
-    if has_unknown_critical_option(request) {
-        // One that is not confirmable is ignored (RFC 7252, section 5.4.1).
-        let answered = request.header.get_type() == MessageType::Confirmable;
-        return Err(answered.then(|| response(ResponseType::BadOption)));
-    }
-    Ok(())
-}
-
-fn has_unknown_critical_option(request: &Packet) -> bool {
-    // A critical option has an odd number (RFC 7252, section 5.4.6).
-    request.options().any(|(number, _)| {
-        number % 2 == 1 && !KNOWN_CRITICAL_OPTIONS.contains(&CoapOption::from(*number))
-    })
-}
-
 /// Takes the address of a timer that has passed, if one has.
 pub(crate) fn take_due<A: Ord>(timers: &mut BTreeSet<(Duration, A)>, now: Duration) -> Option<A> {
     if timers.first()?.0 > now {
@@ -1956,6 +1916,7 @@ mod tests {
     use alloc::{borrow::ToOwned, vec};
     use core::cell::Cell;
     use lwm2m_client::{Client, Event as ClientEvent, objects};
+    use lwm2m_core::coap::MessageType;
 
     /// An address: a host and a port.
     type Address = (&'static str, u16);
@@ -2310,6 +2271,34 @@ mod tests {
         }
 
         assert_eq!(server.registrations().len(), 0);
+    }
+
+    #[test]
+    fn an_option_that_is_malformed_or_repeated_is_as_one_that_is_not_understood() {
+        for (option, values, expected) in [
+            // Elective. The one that is there already is the first.
+            (CoapOption::ContentFormat, &[&[1, 2, 3][..]][..], "2.01"),
+            (CoapOption::Unknown(65000), &[&[]], "2.01"),
+            // Critical.
+            (CoapOption::UriPort, &[&[0x16, 0x33]], "2.01"),
+            (CoapOption::UriPort, &[&[1], &[1]], "4.02"),
+            (CoapOption::UriHost, &[&[]], "4.02"),
+            (CoapOption::Accept, &[&[1, 2, 3]], "4.02"),
+        ] {
+            let mut register = register_request("dev", 60);
+            for value in values {
+                register.add_option(option, value.to_vec());
+            }
+            let mut server = server();
+            assert_eq!(code(&mut server, HOME, &register, START), expected);
+            let registered = usize::from(expected == "2.01");
+            assert_eq!(server.registrations().len(), registered);
+        }
+
+        // With no other, it is as if there were none.
+        let mut register = register_request("dev", 60);
+        register.set_option(CoapOption::ContentFormat, [vec![1, 2, 3]].into());
+        assert_eq!(code(&mut server(), HOME, &register, START), "2.01");
     }
 
     #[test]

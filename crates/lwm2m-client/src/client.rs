@@ -498,7 +498,8 @@ pub enum Failure {
     GivenUp,
     /// The message could not be sent.
     NotSent(SendError),
-    /// The block-wise transfer of the message, or of the response, could not go on.
+    /// The block-wise transfer of the message, or of the response, could not go on, or
+    /// the response was rejected.
     Transfer(blockwise::Failure),
 }
 
@@ -1539,9 +1540,8 @@ impl<R: Random> Client<R> {
         let (fresh, random) = (&mut self.fresh, &mut self.random);
         let admit = |request: &Packet| match is_registered {
             true => fresh.admit(request, random, now),
-            // As all it asks until it has answered the Register.
-            false if fresh.has_to_ask(request, now) => Admission::Ignore,
-            false => Admission::Take,
+            // As all it asks until it has answered the Register, also what would be refused.
+            false => Admission::Ignore,
         };
         #[cfg(feature = "firmware-update")]
         let body = uploads::body(&self.dispatcher, objects);
@@ -3298,6 +3298,12 @@ mod tests {
         let datagram = read.to_bytes().unwrap();
         client.receive(&datagram, START);
         assert!(events(&mut client).is_empty());
+        assert_eq!(client.poll_transmit(START), None);
+        // Also one that would be refused.
+        let mut wrong = read.clone();
+        wrong.header.message_id = 8;
+        wrong.add_option(CoapOption::IfMatch, vec![]);
+        client.receive(&wrong.to_bytes().unwrap(), START);
         assert_eq!(client.poll_transmit(START), None);
 
         answer(&mut client, &register, ResponseType::Created, START);

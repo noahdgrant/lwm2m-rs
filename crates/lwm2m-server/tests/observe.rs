@@ -657,6 +657,29 @@ fn a_last_notification_whose_first_block_is_no_use_ends_the_observation() {
 }
 
 #[test]
+fn a_notification_that_is_not_understood_is_rejected_and_told() {
+    let (mut server, mut device, id, observation, request) = observed();
+    let mut critical = level(2, "79");
+    critical.add_option(CoapOption::Unknown(65001), Vec::new());
+    let received = notify(&mut server, &mut device, &request, critical, START);
+    assert!(is_rejected(&received));
+    let reason = Unreadable::Option(65001);
+    let events = events(&mut server);
+    let [
+        Event::Notified { id: of, result, .. },
+        Event::ObservationEnded { reason: why, .. },
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(*of, observation);
+    assert!(matches!(result, Err(RequestError::Unreadable { reason: it, .. }) if *it == reason));
+    assert_eq!(*why, ObservationEnd::Stopped);
+    // It can be observed again.
+    server.observe(&id, &BATTERY.into(), START).unwrap();
+}
+
+#[test]
 fn the_rest_of_an_only_answer_is_not_asked_for_once_the_application_stops() {
     let (mut server, mut device, id) = registered(Config::default());
     let observation = server.observe(&id, &PACKAGE.into(), START).unwrap();

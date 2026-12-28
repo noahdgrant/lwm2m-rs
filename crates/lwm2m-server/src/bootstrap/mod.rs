@@ -29,7 +29,7 @@ pub use configuration::{Account, Answers, Configuration, Credentials};
 use crate::{
     Answer, AnyNameFromAnywhere, Content, Refusal, RequestError,
     request::{Expected, message},
-    server::{TOKEN_LENGTH, check_options, response, take_due},
+    server::{TOKEN_LENGTH, response, take_due},
     well_known_type,
 };
 
@@ -725,7 +725,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
                 }
                 blockwise::Event::Rejected(id) => (id, RequestError::Rejected),
                 blockwise::Event::TimedOut(id) => (id, RequestError::TimedOut),
-                blockwise::Event::Failed(id, failure) => (id, RequestError::Transfer(failure)),
+                blockwise::Event::Failed(id, failure) => (id, failure.into()),
                 _ => continue,
             };
             if self.sent(address).is_some_and(|sent| sent.message_id == id) {
@@ -736,12 +736,6 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
     }
 
     fn handle_request(&mut self, address: &A, request: &Packet, now: Duration) {
-        if let Err(refused) = check_options(request) {
-            if let Some(refused) = refused {
-                self.respond(address, request, refused);
-            }
-            return;
-        }
         let path = request.get_option(CoapOption::UriPath);
         let mut path = path.into_iter().flatten();
         let code = match (path.next(), path.next()) {
