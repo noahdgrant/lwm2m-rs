@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use dimpl::VerifiedClientHello;
 use tokio::{
     net::ToSocketAddrs,
     time::{Instant, sleep_until},
@@ -64,8 +65,8 @@ pub struct DtlsListener {
     account: Option<DtlsConnector>,
     /// The one that has sent something last.
     session: Option<DtlsPeer>,
-    /// A datagram that a handshake can begin with, until the credentials for it are there.
-    waiting: Option<(UdpPeer, Vec<u8>)>,
+    /// What a handshake can begin with, until the credentials for it are there.
+    waiting: Option<(UdpPeer, VerifiedClientHello)>,
     pace: Pace,
     pause: ErrorPause,
     buffer: Vec<u8>,
@@ -144,13 +145,12 @@ impl DtlsListener {
                     self.pause.succeeded();
                     let datagram = self.buffer.get(..length).unwrap_or_default();
                     let now = Instant::now();
-                    if self.sessions.begins(&from, datagram, now.into_std()) {
-                        if is_open && self.pace.allows(network(&from), now) {
-                            self.waiting = Some((from, datagram.to_vec()));
-                            return Arrived::Handshake;
-                        }
-                    } else {
-                        self.sessions.receive(from, datagram, now.into_std());
+                    if let Some(hello) = self.sessions.receive(from, datagram, now.into_std())
+                        && is_open
+                        && self.pace.allows(network(&from), now)
+                    {
+                        self.waiting = Some((from, hello));
+                        return Arrived::Handshake;
                     }
                 }
                 () = timeout => {}
@@ -162,7 +162,7 @@ impl DtlsListener {
 
     /// Goes on with the handshake that [`Self::next`] has told of.
     pub(crate) fn begin(&mut self, account: Option<DtlsConnector>) {
-        if let Some((from, datagram)) = self.waiting.take()
+        if let Some((from, hello)) = self.waiting.take()
             && let Some(account) = account
         {
             if !self.is_of(&account) {
@@ -170,7 +170,7 @@ impl DtlsListener {
             }
             let now = Instant::now().into_std();
             let credentials = account.to_credentials();
-            self.sessions.begin(from, &datagram, credentials, now);
+            self.sessions.begin(from, &hello, credentials, now);
             self.account = Some(account);
         }
     }

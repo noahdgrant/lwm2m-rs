@@ -22,15 +22,19 @@ const SERVER_HELLO: u8 = 2;
 /// The number of the extension (RFC 7366, section 5).
 const ENCRYPT_THEN_MAC: usize = 22;
 
-/// Where the cipher suites are in a ClientHello with a cookie: after the headers, the version, the
-/// random, an empty session ID and the cookie.
-const SUITES: usize = 13 + 12 + 2 + 32 + 1 + 33;
+/// Where the cipher suites are in a ClientHello: after the headers, the version, the random, an empty
+/// session ID and the cookie.
+fn suites_at(hello: &[u8]) -> usize {
+    let cookie = 13 + 12 + 2 + 32 + 1;
+    assert_eq!(hello[cookie - 1], 0);
+    cookie + 1 + usize::from(hello[cookie])
+}
 
-/// The cipher suites that this ClientHello with a cookie offers.
+/// The cipher suites that this ClientHello offers.
 fn offered(hello: &[u8]) -> Vec<u16> {
-    assert_eq!(hello[SUITES - 34..SUITES - 32], [0, 32]);
-    let length = usize::from(u16::from_be_bytes([hello[SUITES], hello[SUITES + 1]]));
-    let suites = hello[SUITES + 2..][..length].chunks(2);
+    let at = suites_at(hello);
+    let length = usize::from(u16::from_be_bytes([hello[at], hello[at + 1]]));
+    let suites = hello[at + 2..][..length].chunks(2);
     suites
         .map(|suite| u16::from_be_bytes(suite.try_into().unwrap()))
         .collect()
@@ -38,14 +42,15 @@ fn offered(hello: &[u8]) -> Vec<u16> {
 
 /// Puts these in the place of the cipher suites that it offers.
 fn offering(hello: &[u8], suites: &[u16]) -> Vec<u8> {
+    let at = suites_at(hello);
     let old = 2 * offered(hello).len();
     let new: Vec<u8> = suites
         .iter()
         .flat_map(|suite| suite.to_be_bytes())
         .collect();
     let mut hello = hello.to_vec();
-    hello.splice(SUITES + 2..SUITES + 2 + old, new.iter().copied());
-    for length in [11, 15, 23, SUITES] {
+    hello.splice(at + 2..at + 2 + old, new.iter().copied());
+    for length in [11, 15, 23, at] {
         let before = usize::from(u16::from_be_bytes([hello[length], hello[length + 1]]));
         let after = u16::try_from(before - old + new.len()).unwrap();
         hello[length..length + 2].copy_from_slice(&after.to_be_bytes());
@@ -53,18 +58,24 @@ fn offering(hello: &[u8], suites: &[u16]) -> Vec<u8> {
     hello
 }
 
-/// The ClientHello that this client sends with the cookie of the server.
-fn hello(server: &mut Sessions, setup: &Setup, now: Instant) -> Vec<u8> {
-    let mut device = Device::start(HERE, setup, now);
-    server.receive(device.address, &device.take_sent().remove(0), now);
+/// The ClientHello that this client sends with the cookie of the server. Each that it sends is altered
+/// like this on the way, as the cookie is for what the first one offers (RFC 6347, section 4.2.1).
+fn hello(
+    server: &mut Sessions,
+    device: &mut Device,
+    alter: impl Fn(&[u8]) -> Vec<u8>,
+    now: Instant,
+) -> Vec<u8> {
+    server.receive(device.address, &alter(&device.take_sent().remove(0)), now);
     device.receive(&take_sent(server).remove(0).1, now);
-    device.take_sent().remove(0)
+    alter(&device.take_sent().remove(0))
 }
 
 /// Which of these cipher suites a new server with these credentials takes, if it takes one.
 fn taken(credentials: DtlsCredentials, setup: &Setup, suites: &[u16], now: Instant) -> Option<u16> {
     let mut server = Sessions::new(DtlsConfig::default(), credentials, now);
-    let hello = offering(&hello(&mut server, setup, now), suites);
+    let mut device = Device::start(HERE, setup, now);
+    let hello = hello(&mut server, &mut device, |it| offering(it, suites), now);
     assert_eq!(offered(&hello), suites);
     server.receive(address(HERE), &hello, now);
     let sent = take_sent(&mut server);
@@ -106,7 +117,7 @@ fn extensions_of_server(answer: &[u8]) -> Vec<usize> {
 /// The same ClientHello with the empty extension that offers encrypt-then-MAC at its end.
 fn with_encrypt_then_mac(hello: &[u8]) -> Vec<u8> {
     // After the cipher suites, and the one compression method with its length.
-    let extensions = SUITES + 2 + 2 * offered(hello).len() + 2;
+    let extensions = suites_at(hello) + 2 + 2 * offered(hello).len() + 2;
     let mut hello = hello.to_vec();
     hello.extend([0, u8::try_from(ENCRYPT_THEN_MAC).unwrap(), 0, 0]);
     for length in [11, 15, 23, extensions] {
@@ -175,7 +186,9 @@ fn a_server_uses_encrypt_then_mac_when_the_client_has_it_and_the_cipher_suite_cb
         ] {
             let credentials = (kind.credentials)();
             let mut server = Sessions::new(DtlsConfig::default(), credentials, now);
-            let mut hello = offering(&hello(&mut server, &kind.client, now), &[suite]);
+            let mut device = Device::start(HERE, &kind.client, now);
+            let alter = |hello: &[u8]| offering(hello, &[suite]);
+            let mut hello = hello(&mut server, &mut device, alter, now);
             assert!(!extensions(&hello).contains_key(&ENCRYPT_THEN_MAC));
             if offers {
                 hello = with_encrypt_then_mac(&hello);
@@ -196,9 +209,8 @@ fn our_client_goes_on_with_no_server_that_was_told_it_has_only_cbc() {
     for kind in kinds() {
         let mut server = Sessions::new(DtlsConfig::default(), (kind.credentials)(), now);
         let mut device = Device::start(HERE, &kind.client, now);
-        server.receive(device.address, &device.take_sent().remove(0), now);
-        device.receive(&take_sent(&mut server).remove(0).1, now);
-        let altered = offering(&device.take_sent().remove(0), &[kind.cbc]);
+        let alter = |hello: &[u8]| offering(hello, &[kind.cbc]);
+        let altered = hello(&mut server, &mut device, alter, now);
         server.receive(device.address, &altered, now);
         exchange(&mut server, &mut device, now);
         assert!(device.failed.is_some() && !device.connected);
@@ -238,8 +250,9 @@ fn a_server_with_cbc_has_all_the_other_cipher_suites_too() {
     let now = Instant::now();
     for kind in kinds() {
         let mut server = Sessions::new(DtlsConfig::default(), (kind.credentials)(), now);
+        let mut device = Device::start(HERE, &kind.client, now);
         // What a client offers by default is all that there is.
-        for suite in offered(&hello(&mut server, &kind.client, now)) {
+        for suite in offered(&device.take_sent()[0]) {
             let answer = taken((kind.credentials)(), &kind.client, &[suite], now);
             assert_eq!(answer, Some(suite));
         }
@@ -254,7 +267,9 @@ fn our_client_never_offers_cbc() {
     let now = Instant::now();
     for kind in kinds() {
         let mut server = Sessions::new(DtlsConfig::default(), (kind.credentials)(), now);
-        let offered = offered(&hello(&mut server, &kind.client, now));
+        let mut device = Device::start(HERE, &kind.client, now);
+        let hello = hello(&mut server, &mut device, <[u8]>::to_vec, now);
+        let offered = offered(&hello);
         assert!(offered.contains(&kind.better));
         assert!(!offered.contains(&PSK_CBC) && !offered.contains(&ECDSA_CBC));
     }
@@ -295,10 +310,21 @@ fn device_with(account: Account, suites: &[u16], now: Instant) -> Listening {
 
 /// The ClientHello that the server sends with the cookie of the device.
 fn hello_to(server: &mut Sessions, device: &mut Listening, now: Instant) -> Vec<u8> {
-    device.receive(address(SERVER_AT), &take_sent(server).remove(0).1, now);
+    altered_hello_to(server, device, <[u8]>::to_vec, now)
+}
+
+/// The same, when each ClientHello is altered like this on the way.
+fn altered_hello_to(
+    server: &mut Sessions,
+    device: &mut Listening,
+    alter: impl Fn(&[u8]) -> Vec<u8>,
+    now: Instant,
+) -> Vec<u8> {
+    let first = alter(&take_sent(server).remove(0).1);
+    device.receive(address(SERVER_AT), &first, now);
     let verify = take_sent(&mut device.sessions).remove(0).1;
     server.receive(address(DEVICE_AT), &verify, now);
-    take_sent(server).remove(0).1
+    alter(&take_sent(server).remove(0).1)
 }
 
 /// Which cipher suite the device takes, and whether it does encrypt-then-MAC. The server gets the
@@ -381,7 +407,8 @@ fn nobody_on_the_way_can_make_a_server_use_cbc_with_a_device() {
         let mut server = Sessions::new(DtlsConfig::default(), credentials(), now);
         let mut device = device_with(account, &[cbc, better], now);
         call(&mut server, &called, now);
-        let altered = offering(&hello_to(&mut server, &mut device, now), &[cbc]);
+        let alter = |hello: &[u8]| offering(hello, &[cbc]);
+        let altered = altered_hello_to(&mut server, &mut device, alter, now);
         // The device believes it.
         let taken = answer(&mut server, &mut device, &altered, now);
         assert_eq!(taken, Some((cbc, true)), "{called:?}");
@@ -398,7 +425,8 @@ fn a_device_of_ours_takes_no_cbc_from_a_server_that_connects() {
         let mut server = Sessions::new(DtlsConfig::default(), credentials(), now);
         let mut device = Listening::new(account, now);
         call(&mut server, &called, now);
-        let altered = offering(&hello_to(&mut server, &mut device, now), &[cbc]);
+        let alter = |hello: &[u8]| offering(hello, &[cbc]);
+        let altered = altered_hello_to(&mut server, &mut device, alter, now);
         assert_eq!(answer(&mut server, &mut device, &altered, now), None);
     }
 }

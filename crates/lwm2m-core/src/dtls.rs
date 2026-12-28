@@ -9,7 +9,7 @@ const WARNING: u8 = 1;
 /// The level of an alert that says that there is no connection any more (RFC 5246, section 7.2).
 pub const FATAL: u8 = 2;
 /// The type of a ClientHello (RFC 5246, section 7.4).
-pub const CLIENT_HELLO: u8 = 1;
+const CLIENT_HELLO: u8 = 1;
 
 /// A record (RFC 6347, section 4.1).
 #[derive(Clone, Copy, Debug)]
@@ -18,8 +18,6 @@ pub struct Record<'a> {
     pub content_type: u8,
     /// How often the keys have changed. In 0 nothing is encrypted.
     pub epoch: u16,
-    /// The number of the record in its epoch.
-    pub sequence: [u8; 6],
     /// What it carries.
     pub fragment: &'a [u8],
 }
@@ -99,13 +97,12 @@ pub fn records(mut datagram: &[u8]) -> impl Iterator<Item = Record<'_>> {
         let content_type = take(&mut datagram, 1)?.first().copied()?;
         let _version = take(&mut datagram, 2)?;
         let epoch = u16::from_be_bytes(take_array(&mut datagram)?);
-        let sequence = take_array(&mut datagram)?;
+        let _sequence = take(&mut datagram, 6)?;
         let length = u16::from_be_bytes(take_array(&mut datagram)?);
         let fragment = take(&mut datagram, length.into())?;
         Some(Record {
             content_type,
             epoch,
-            sequence,
             fragment,
         })
     })

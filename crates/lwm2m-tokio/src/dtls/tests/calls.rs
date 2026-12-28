@@ -51,12 +51,10 @@ impl Listening {
     }
 
     pub fn receive(&mut self, from: UdpPeer, datagram: &[u8], now: Instant) {
-        if self.sessions.begins(&from, datagram, now) {
+        if let Some(hello) = self.sessions.receive(from, datagram, now) {
             let mut credentials = (self.account)().to_credentials();
             credentials.suites = self.suites.clone().or(credentials.suites);
-            self.sessions.begin(from, datagram, credentials, now);
-        } else {
-            self.sessions.receive(from, datagram, now);
+            self.sessions.begin(from, &hello, credentials, now);
         }
     }
 }
@@ -440,8 +438,7 @@ fn a_device_sends_no_more_than_it_gets_until_an_address_is_proved() {
     let hello = take_sent(&mut server).remove(0).1;
     for port in 1..1000 {
         let from = address(&format!("198.51.100.1:{port}"));
-        assert!(!device.sessions.begins(&from, &hello, now));
-        device.receive(from, &hello, now);
+        assert!(device.sessions.receive(from, &hello, now).is_none());
         let sent = take_sent(&mut device.sessions);
         assert_eq!(sent.len(), 1);
         assert!(sent[0].1.len() < hello.len());
@@ -566,6 +563,10 @@ fn hello_of_relay(
 ) -> Vec<u8> {
     let mut hello = own.to_vec();
     hello[13 + 12 + 2] ^= 1;
+    server.receive(relay, &hello, now);
+    let sent = take_sent(server);
+    let (_, verify) = sent.iter().find(|(to, _)| *to == relay).unwrap();
+    let cookie = verify.last_chunk().unwrap();
     if is_malformed {
         hello.push(0);
         // The record, the message and its fragment.
@@ -574,12 +575,7 @@ fn hello_of_relay(
             hello[at..at + 2].copy_from_slice(&length.to_be_bytes());
         }
     }
-    server.receive(relay, &hello, now);
-    let sent = take_sent(server);
-    let (_, verify) = sent.iter().find(|(to, _)| *to == relay).unwrap();
-    let cookie = verify.last_chunk().unwrap();
-    let first = records(&hello).next().unwrap();
-    with_cookie(&ClientHello::read(&first).unwrap(), 1, cookie)
+    with_cookie(&hello, 1, cookie)
 }
 
 #[test]

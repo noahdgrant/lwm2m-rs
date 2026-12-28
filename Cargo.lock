@@ -357,7 +357,7 @@ dependencies = [
 [[package]]
 name = "dimpl"
 version = "0.10.0"
-source = "git+https://github.com/noahdgrant/dimpl?rev=8c6189373d7f04c761a4c9656b84addb615abe31#8c6189373d7f04c761a4c9656b84addb615abe31"
+source = "git+https://github.com/noahdgrant/dimpl?rev=6b1a19575caadfbd151383a258d6740e02d504d6#6b1a19575caadfbd151383a258d6740e02d504d6"
 dependencies = [
  "aes",
  "aes-gcm",

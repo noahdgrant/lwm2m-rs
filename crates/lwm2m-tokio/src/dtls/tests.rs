@@ -8,10 +8,9 @@ use std::{
 };
 
 use dimpl::{NamedGroup, crypto::Dtls12CipherSuite};
-use lwm2m_core::dtls::FATAL;
+use lwm2m_core::dtls::{FATAL, HANDSHAKE, records};
 
 use super::{
-    record::{ClientHello, HANDSHAKE, records},
     session::{
         HANDSHAKE_TIMEOUT, MAX_PLAINTEXT, Only, Output, Proof, Session, Setup, configure, io_error,
     },
@@ -287,22 +286,22 @@ fn a_client_may_need_a_second_cookie() {
     let mut server = server(DtlsConfig::default(), now);
     let mut device = Device::new("192.0.2.1:7", "device", now);
     let hello = device.take_sent().remove(0);
-    let first = records(&hello).next().unwrap();
     // As from a client whose first two were answered with a cookie.
-    let third = ClientHello::read(&first).unwrap().without_cookie(2);
+    let mut third = hello.clone();
+    third[13 + 5] = 2;
     server.receive(device.address, &third, now);
     let verify = take_sent(&mut server).remove(0).1;
     assert_eq!(message(&verify), (3, 2));
     let cookie: [u8; 32] = verify[verify.len() - 32..].try_into().unwrap();
-    let first = records(&hello).next().unwrap();
-    let fourth = with_cookie(&ClientHello::read(&first).unwrap(), 3, &cookie);
+    let fourth = with_cookie(&hello, 3, &cookie);
     server.receive(device.address, &fourth, now);
     assert_eq!(message(&take_sent(&mut server)[0].1), (2, 3));
 }
 
-/// Puts a cookie in the place of the empty one.
-fn with_cookie(hello: &ClientHello<'_>, number: u16, cookie: &[u8; 32]) -> Vec<u8> {
-    let mut datagram = hello.without_cookie(number);
+/// The same ClientHello with this number, and a cookie in the place of the empty one.
+fn with_cookie(hello: &[u8], number: u8, cookie: &[u8; 32]) -> Vec<u8> {
+    let mut datagram = hello.to_vec();
+    datagram[13 + 5] = number;
     // The headers, the version, the random and an empty session ID.
     let at = 13 + 12 + 2 + 32 + 1;
     assert_eq!(datagram[at - 1..=at], [0, 0]);
@@ -530,8 +529,7 @@ fn a_client_without_dtls_1_2_is_told_the_version_and_nothing_is_kept() {
                 (with_versions(hello, &[DTLS_1_3]), DTLS_1_2),
                 (with_versions(hello, &[]), DTLS_1_2),
             ] {
-                assert!(!server.begins(&device.address, &old, now));
-                server.receive(device.address, &old, now);
+                assert!(server.receive(device.address, &old, now).is_none());
                 let sent = take_sent(&mut server);
                 assert_eq!(sent, [(device.address, answer(version, &old))]);
                 // It is no use to flood another address with.
@@ -1321,26 +1319,6 @@ fn datagrams_that_are_damaged_do_no_harm() {
                 device.receive(&damage(&datagram), now);
                 device.receive(&datagram, now);
             }
-        }
-    }
-}
-
-#[test]
-fn a_client_hello_is_read_whole_or_not_at_all() {
-    let hello = Device::new("192.0.2.1:7", "device", Instant::now())
-        .take_sent()
-        .remove(0);
-    let first = records(&hello).next().unwrap();
-    let read = ClientHello::read(&first).unwrap();
-    assert_eq!(read.without_cookie(0), hello);
-    for length in 0..hello.len() {
-        assert!(records(&hello[..length]).next().is_none());
-        // Cut short, with a header that agrees.
-        if let Some(body) = length.checked_sub(13) {
-            let mut short = hello[..length].to_vec();
-            short[11..13].copy_from_slice(&(body as u16).to_be_bytes());
-            let record = records(&short).next().unwrap();
-            assert!(ClientHello::read(&record).is_none());
         }
     }
 }

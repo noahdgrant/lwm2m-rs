@@ -8,11 +8,12 @@ use std::{
 
 use dimpl::{
     CertificateError, Config, ConfigBuilder, Credentials, Dtls, Error, PeerRejected, PeerVerifier,
-    PskResolver, ReceivedAlert, SecurityError, crypto::Dtls12CipherSuite,
+    PskResolver, ReceivedAlert, SecurityError, VerifiedClientHello,
+    crypto::{Dtls12CipherSuite, rust_crypto::default_provider},
 };
 
 use super::{
-    CertificateKeyPair, PreSharedKey, RawKeyPair, cookie,
+    CertificateKeyPair, PreSharedKey, RawKeyPair,
     trust::{Stored, Verifier},
 };
 use crate::Alert;
@@ -43,7 +44,7 @@ const MAX_QUEUED_BYTES: usize = 8 * 1024;
 /// fit in every IPv6 network with room to spare.
 pub fn configure() -> ConfigBuilder {
     Config::builder()
-        .with_crypto_provider(cookie::provider())
+        .with_crypto_provider(default_provider())
         .handshake_timeout(HANDSHAKE_TIMEOUT)
         .flight_retries(RETRANSMISSIONS)
         .max_queue_rx(MAX_QUEUED)
@@ -290,16 +291,35 @@ pub struct Session {
 
 impl Session {
     pub fn client(setup: &Setup, now: Instant) -> Result<(Self, Output), Error> {
-        let mut session = Self::server(setup, now)?;
-        session.dtls.set_active(true);
+        let mut dtls = setup.make(now)?;
+        dtls.handle_timeout(now)?;
+        dtls.set_active(true);
+        let mut session = Self { dtls, timeout: now };
         let output = session.handle_timeout(now);
         Ok((session, output))
     }
 
-    pub fn server(setup: &Setup, now: Instant) -> Result<Self, Error> {
-        let mut dtls = setup.make(now)?;
-        dtls.handle_timeout(now)?;
-        Ok(Self { dtls, timeout: now })
+    /// Of a server, for a client that has sent this.
+    pub fn server(
+        setup: &Setup,
+        hello: &VerifiedClientHello,
+        now: Instant,
+    ) -> Result<(Self, Output), Error> {
+        let dtls = setup.make(now)?;
+        let mut session = Self { dtls, timeout: now };
+        let result = session.dtls.handle_client_hello(hello, now);
+        let output = session.after(result);
+        Ok((session, output))
+    }
+
+    /// Whether its handshake began with this ClientHello.
+    pub fn began_with(&self, hello: &VerifiedClientHello) -> bool {
+        self.dtls.client_random() == Some(hello.random())
+    }
+
+    /// Whether this side has started it.
+    pub fn is_client(&self) -> bool {
+        self.dtls.is_active()
     }
 
     /// Of a client that does what [`Setup`] does not let one do.

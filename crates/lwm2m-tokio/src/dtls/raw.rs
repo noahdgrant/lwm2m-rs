@@ -4,11 +4,11 @@ use std::fmt;
 
 use dimpl::{
     CryptoError,
-    crypto::{Buf, HashAlgorithm, SignatureAlgorithm},
+    crypto::{Buf, HashAlgorithm, SignatureAlgorithm, rust_crypto::default_provider},
 };
 use zeroize::Zeroizing;
 
-use super::{DtlsError, cookie::provider};
+use super::DtlsError;
 
 /// A public key as a client and a server show it to each other: a SubjectPublicKeyInfo in DER, as
 /// `openssl pkey -pubout -outform DER` writes it and the Security object has it (LwM2M Transport
@@ -67,7 +67,7 @@ impl RawKeyPair {
         private_key: impl Into<Vec<u8>>,
     ) -> Result<Self, DtlsError> {
         let private_key = Zeroizing::new(private_key.into());
-        let mut key = (provider().key_provider)
+        let mut key = (default_provider().key_provider)
             .load_private_key(&private_key)
             .map_err(|_| DtlsError::PrivateKey)?;
         // Without this the other side finds out, which tells the application nothing.
@@ -103,7 +103,7 @@ impl fmt::Debug for RawKeyPair {
 /// Whether this is a signature of nothing with the private key of `public_key`.
 fn verify(public_key: &[u8], signature: &[u8], hash: HashAlgorithm) -> Result<(), CryptoError> {
     let ecdsa = SignatureAlgorithm::ECDSA;
-    (provider().signature_verification).verify_signature_with_public_key(
+    (default_provider().signature_verification).verify_signature_with_public_key(
         public_key,
         &[],
         signature,
