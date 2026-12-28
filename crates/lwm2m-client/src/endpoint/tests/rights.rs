@@ -1789,3 +1789,44 @@ impl Happened {
         self.part_written += other.part_written;
     }
 }
+
+#[test]
+fn a_connection_on_which_a_first_change_waits_is_still_one_that_listens() {
+    for mut world in [
+        listening_and_busy(Config::default()),
+        listening_and_busy_over_dtls(),
+    ] {
+        world.first_change(RequestType::Delete, "/2");
+        assert!(world.endpoint.is_listening(world.asked_by.unwrap()));
+    }
+}
+
+#[test]
+fn a_first_change_that_waited_too_long_and_is_refused_uses_up_its_dtls_session() {
+    let mut world = listening_and_busy_over_dtls();
+    let mut first = world.request(RequestType::Put, "/0/2/0/0/0");
+    first.header.set_type(MessageType::NonConfirmable);
+    assert_eq!(world.result_of(world.asked_by.unwrap(), &first), None);
+    world.log();
+    // The object never answers.
+    world.run(10);
+    let refused = world.code_since(&first);
+    assert!(refused.is_some_and(|code| code.is_error()), "{refused:?}");
+    assert!(!world.endpoint.is_bootstrapping());
+    assert_eq!(world.connects_since(), 1);
+}
+
+#[test]
+fn a_first_change_that_waits_right_after_a_bootstrap_keeps_its_dtls_session() {
+    let mut world = listening_and_busy_over_dtls();
+    world.does(0);
+    world.begin();
+    world.asked_by = world.bootstrap_peer();
+    world.finishes();
+    assert_eq!(world.creates(1, 6), None);
+    // While the last answer may still have to be sent again.
+    let first = world.first_change(RequestType::Delete, "/2");
+    world.run(1);
+    world.does(0);
+    assert_eq!(world.code_since(&first), Some(ResponseType::Deleted));
+}

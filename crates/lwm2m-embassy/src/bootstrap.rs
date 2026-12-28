@@ -28,8 +28,7 @@ use crate::{
 /// time.
 const LINGER: embassy_time::Duration = embassy_time::Duration::from_secs(5);
 
-/// How long the end of a DTLS session has to leave.
-#[cfg(feature = "dtls")]
+/// How long the last datagrams have to leave, such as the end of a DTLS session.
 const FAREWELL: embassy_time::Duration = embassy_time::Duration::from_secs(1);
 
 /// The port of a `coap` URI that has none (RFC 7252, section 6.1).
@@ -418,11 +417,9 @@ impl<R: Random> Bootstrap<R> {
             objects,
         };
         let result = run.attempt(stack, &mut link, datagram, store).await;
-        #[cfg(feature = "dtls")]
-        if !link.is_plain() {
-            link.close(datagram);
-            select(link.flush(), Timer::after(FAREWELL)).await;
-        }
+        link.close(datagram);
+        // What has not left by the time that the socket is dropped is lost.
+        select(link.flush(), Timer::after(FAREWELL)).await;
         result
     }
 }

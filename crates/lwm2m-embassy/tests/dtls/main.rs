@@ -1518,3 +1518,100 @@ fn an_account_with_a_key_and_one_without_are_not_taken_for_each_other() {
     account.credentials = Credentials::None;
     assert!(remote(account).is_none());
 }
+
+/// An object that takes no more changes once it says so.
+#[derive(Default)]
+struct Fickle {
+    is_closed: Cell<bool>,
+}
+
+impl lwm2m_client::Object for Fickle {
+    fn definition(&self) -> lwm2m_client::Definition<'_> {
+        const DEFINITION: lwm2m_client::Definition<'static> = lwm2m_client::Definition::new(
+            3311,
+            &[lwm2m_client::Resource::read_write(
+                5850,
+                lwm2m_core::data::ValueType::Boolean,
+            )],
+        )
+        .configurable();
+        DEFINITION
+    }
+
+    fn read(
+        &mut self,
+        _: u16,
+        _: u16,
+        _: &mut lwm2m_client::Request<lwm2m_client::Contents>,
+    ) -> Result<lwm2m_client::Contents, lwm2m_client::Error> {
+        Ok(true.into())
+    }
+
+    fn accepts(
+        &self,
+        _: &std::collections::BTreeMap<u16, lwm2m_client::bootstrap::Change>,
+    ) -> bool {
+        !self.is_closed.get()
+    }
+}
+
+#[test]
+fn a_bootstrap_server_is_told_over_dtls_when_an_object_refuses_what_was_stored() {
+    let mut world = quiet_world();
+    let provider = |_: &_, _: &BootstrapRequest| {
+        let on = Node::new(ON, Value::Boolean(true));
+        let configuration = Configuration::new().delete(Path::Root);
+        let configuration = configuration.write(Path::Instance(3311, 0), [on]);
+        Ok(configuration.server(&account(1, SECURE_PORT, KEY)))
+    };
+    let server = BootstrapServer::with_access(
+        bootstrap::Config::default(),
+        count as Random,
+        provider,
+        AnyNameFromAnywhere,
+    );
+    let events = Rc::<RefCell<Vec<_>>>::default();
+    let machine = Heard {
+        server,
+        events: Rc::clone(&events),
+    };
+    let _front = Front::start(
+        &mut world,
+        BOOTSTRAP_PORT,
+        "factory",
+        BOOTSTRAP_KEY,
+        machine,
+    );
+    let ended = Rc::<RefCell<Option<Ended>>>::default();
+    let (done, stack) = (Rc::clone(&ended), world.device);
+    world.spawn(async move {
+        let (security, server, about) = objects();
+        let mut objects = (security, server, about, Fickle::default());
+        let server = remote(&objects.0.accounts[&0]).unwrap();
+        let mut buffers = Buffers::<1280>::new();
+        let parameters = BootstrapRequest::new("device");
+        let config = default_bootstrap_config();
+        let mut device = Bootstrap::new(parameters, config, count as Random).unwrap();
+        let store = async |_: &Bootstrapped, objects: &(Security, Server, Device, Fickle)| {
+            objects.3.is_closed.set(true);
+            Ok(())
+        };
+        let run = device.run(stack, server, &mut buffers, &mut objects, store);
+        let result = run.await;
+        *done.borrow_mut() = Some(result);
+        pending().await
+    });
+    world.until(10, |_| ended.borrow().is_some());
+    let result = ended.take().unwrap();
+    let Err(BootstrapError::Failed { failure, .. }) = result else {
+        panic!("{result:?}");
+    };
+    assert!(
+        matches!(failure, BootstrapFailure::NotTaken(_)),
+        "{failure:?}"
+    );
+    world.settle();
+    let events = events.borrow();
+    let told = |event: &Said| matches!(event, Said::Failed { .. });
+    assert!(events.iter().any(told), "{events:?}");
+}

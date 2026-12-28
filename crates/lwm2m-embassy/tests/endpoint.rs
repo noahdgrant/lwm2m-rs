@@ -988,3 +988,116 @@ fn a_run_after_one_that_was_dropped_listens_again() {
     world.pass(60);
     assert_eq!(asked.get(), 2);
 }
+
+/// An object that takes its time to make an instance.
+#[derive(Default)]
+struct Slow {
+    instances: Vec<u16>,
+    asked: Option<lwm2m_client::Ticket<()>>,
+}
+
+impl lwm2m_client::Object for Slow {
+    fn definition(&self) -> lwm2m_client::Definition<'_> {
+        const DEFINITION: lwm2m_client::Definition<'static> = lwm2m_client::Definition::new(
+            3311,
+            &[lwm2m_client::Resource::read_write(
+                5850,
+                lwm2m_core::data::ValueType::Boolean,
+            )],
+        )
+        .multiple()
+        .configurable();
+        DEFINITION
+    }
+    fn instances(&self) -> Vec<u16> {
+        self.instances.clone()
+    }
+    fn read(
+        &mut self,
+        _: u16,
+        _: u16,
+        _: &mut lwm2m_client::Request<lwm2m_client::Contents>,
+    ) -> Result<lwm2m_client::Contents, lwm2m_client::Error> {
+        Ok(true.into())
+    }
+    fn create(
+        &mut self,
+        _: std::collections::BTreeMap<u16, lwm2m_client::Values>,
+        request: &mut lwm2m_client::Request,
+    ) -> Result<(), lwm2m_client::Error> {
+        self.asked = Some(request.later()?);
+        Err(lwm2m_client::Error::Later)
+    }
+    fn accepts(
+        &self,
+        _: &std::collections::BTreeMap<u16, lwm2m_client::bootstrap::Change>,
+    ) -> bool {
+        true
+    }
+    fn configure(
+        &mut self,
+        changes: std::collections::BTreeMap<u16, lwm2m_client::bootstrap::Change>,
+    ) {
+        let _ = changes;
+        self.instances.clear();
+    }
+}
+
+#[test]
+fn a_first_change_that_waits_goes_on_when_the_device_is_back_at_the_same_address() {
+    let mut world = world();
+    let second = OtherServer::start(&mut world, SECOND);
+    let provisioning = Provisioning::start(&mut world, || servers(&[(2, SECOND)]));
+    let mut config = default_endpoint_config();
+    config.listen = true;
+    let (security, server, device) = with_accounts(objects(), &[(1, PORT)]);
+    let objects = (security, server, device, Slow::default());
+    let parameters = Register::new("device", LIFETIME);
+    let endpoint = Endpoint::<_, _, SOCKETS>::new(parameters, objects, config, count as Random);
+    let endpoint = Rc::new(endpoint.unwrap());
+    let (runs, stack) = (Rc::clone(&endpoint), world.device);
+    world.spawn(async move {
+        let mut buffers = EndpointBuffers::<SOCKETS>::new();
+        let store = |_: &_, _: &_, _| ready(Ok::<_, ()>(()));
+        let address = |objects: &(Security, Server, Device, Slow), instance| {
+            let (host, port) = coap_server(objects.0.accounts.get(&instance)?)?;
+            Some(IpEndpoint::from((
+                host.parse::<Ipv4Address>().unwrap(),
+                port,
+            )))
+        };
+        runs.run(stack, &mut buffers, address, store).await
+    });
+    endpoint.start().unwrap();
+    world.until(5, |_| endpoint.is_registered(1));
+    // The bootstrap server gets to know where the device is.
+    endpoint.bootstrap().unwrap();
+    world.until(5, |_| endpoint.is_registered(2));
+    world.pass(60);
+    let node = Node::new(Path::Resource(3311, 5, 5850), Value::Boolean(true));
+    let id = second.registration().unwrap().id;
+    let create = Request::create(3311, [node]);
+    second
+        .server
+        .borrow_mut()
+        .send(&id, &create, now())
+        .unwrap();
+    second.poke.signal(());
+    world.until(1, |_| {
+        endpoint.with_objects(|objects| objects.3.asked.is_some())
+    });
+    let device = provisioning.asked.borrow()[0].0;
+    provisioning.start_with.signal(device);
+    world.settle();
+    world.plug(false);
+    world.pass(1);
+    world.plug(true);
+    world.settle();
+    let ticket = endpoint.with_objects(|objects| objects.3.asked.take());
+    endpoint.answer(ticket.unwrap(), Ok(()));
+    let finished = |event: &Provisioned<_>| matches!(event, Provisioned::Finished { .. });
+    world.until(5, |_| {
+        let events = provisioning.events.borrow();
+        events.iter().filter(|event| finished(event)).count() == 2
+    });
+}

@@ -218,7 +218,6 @@ impl<'a> Link<'a> {
     }
 
     /// Waits until all that was sent has left.
-    #[cfg(feature = "dtls")]
     pub async fn flush(&mut self) {
         self.socket.flush().await;
     }

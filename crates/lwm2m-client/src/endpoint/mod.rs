@@ -485,8 +485,12 @@ impl<R: Random> Configuring<R> {
 
     /// Whether nothing is under way, or only waits for its time.
     fn is_waiting(&self) -> bool {
-        let is_idle = !self.bootstrap.is_active() || self.bootstrap.waits_until().is_some();
-        is_idle && !self.bootstrap.has_first_change()
+        self.is_idle() && !self.bootstrap.has_first_change()
+    }
+
+    /// The same, also while the first change of the bootstrap server waits for the other servers.
+    fn is_idle(&self) -> bool {
+        !self.bootstrap.is_active() || self.bootstrap.waits_until().is_some()
     }
 
     /// Has the connection be replaced soon, when the server has used it up without a bootstrap.
@@ -1062,7 +1066,7 @@ impl<R: Random + Clone> Endpoint<R> {
     /// ([`Config::listen`]).
     pub fn is_listening(&self, peer: Peer) -> bool {
         let mut configuring = self.bootstrap.iter();
-        configuring.any(|it| it.peer == peer && it.listens && it.is_waiting())
+        configuring.any(|it| it.peer == peer && it.listens && it.is_idle())
     }
 
     /// The bootstrap server, while that may start a bootstrap ([`Config::listen`]). It is for a caller
@@ -1214,7 +1218,11 @@ impl<R: Random + Clone> Endpoint<R> {
         }
         if let Some(configuring) = &mut self.bootstrap {
             if is_due(configuring.bootstrap.poll_timeout()) {
+                let waited = configuring.bootstrap.has_first_change();
                 configuring.bootstrap.handle_timeout(objects, now);
+                if waited && !configuring.bootstrap.has_first_change() {
+                    configuring.renew_if_used(now);
+                }
             }
             let is_over = is_due(configuring.until);
             let is_used = is_due(configuring.renew_at);
@@ -1226,10 +1234,15 @@ impl<R: Random + Clone> Endpoint<R> {
                 self.renew_connection(now);
             }
             if is_over && self.waits_on(objects) {
+                let mut waits = false;
                 if let Some(configuring) = &mut self.bootstrap {
                     configuring.until = None;
+                    waits = configuring.bootstrap.has_first_change();
                 }
-                self.renew_connection(now);
+                // What waits begins a bootstrap, or is refused and has the connection renewed then.
+                if !waits {
+                    self.renew_connection(now);
+                }
             } else if is_over {
                 self.end_bootstrap(now);
             }
