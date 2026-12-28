@@ -582,8 +582,12 @@ impl AskedFor {
             let is_account = matches!(path, Ok(Path::Object(0) | Path::Instance(0, _)));
             self.accounts |= is_account;
         }
+        let asked = (method, path);
         if self.seen.insert(token.clone()) {
-            self.waiting.insert(token, (method, path));
+            self.waiting.insert(token, asked);
+        } else if self.waiting.get(&token).is_some_and(|it| *it != asked) {
+            // One of the two was changed on its way, and nobody can tell which is answered.
+            self.waiting.remove(&token);
         }
     }
 
