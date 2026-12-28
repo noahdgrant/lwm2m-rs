@@ -166,8 +166,7 @@ fn control(objects: &mut dyn Objects) -> Option<&mut AccessControl> {
 }
 
 /// Whether every server would get all rights by these changes of a bootstrap, though the bootstrap
-/// server has not asked for that: it has not deleted the whole object, and there is one that no
-/// sentence of the specification has go. An object that checks by itself has its own way, and one that
+/// server has not asked for that and no sentence of the specification has it so. An object that checks by itself has its own way, and one that
 /// is not configurable stays as it is.
 #[cfg(feature = "access-control")]
 pub(crate) fn would_open(changes: &crate::bootstrap::Changes, objects: &mut dyn Objects) -> bool {
@@ -178,13 +177,11 @@ pub(crate) fn would_open(changes: &crate::bootstrap::Changes, objects: &mut dyn 
     let Some(object) = object else {
         return false;
     };
-    let before = object.instances();
-    let after = (View { objects, changes }).instances(ACCESS_CONTROL);
-    after.is_empty()
-        && match changes.opens() {
-            Some(is_asked) => !is_asked,
-            None => !before.into_iter().all(|id| changes.may_go(id, objects)),
-        }
+    let had_any = !object.instances().is_empty();
+    let is_open = (View { objects, changes })
+        .instances(ACCESS_CONTROL)
+        .is_empty();
+    is_open && !changes.may_open(had_any)
 }
 
 /// What requests of the bootstrap server were about that got an error, whatever part of the client

@@ -278,6 +278,10 @@ impl Default for Config {
     }
 }
 
+/// How long a server is told to wait at most, as a bootstrap may end long before it has to. It is what
+/// a server takes an answer to say that does not (RFC 7252, section 5.10.5).
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
 /// When to try again after a Register fails (LwM2M Core 1.1, section 6.2.1.1). These are
 /// resources of the Server object. Start from the default, and set the fields that differ.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -894,6 +898,8 @@ pub struct Client<R> {
     waiting: Vec<Waiting>,
     max_waiting_requests: usize,
     fresh: Fresh,
+    /// Until when the server may not change rights or instances: see [`Client::hold_rights`].
+    held_until: Option<Duration>,
     observations: Observations,
     /// How long to wait for a response once the request is acknowledged, and how long before
     /// the lifetime ends an Update is sent.
@@ -998,6 +1004,7 @@ impl<R: Random> Client<R> {
             random,
             retry: config.retry,
             server_instance: config.server_instance,
+            held_until: None,
             dispatcher,
             next_ticket,
             waiting: Vec::new(),
@@ -1157,6 +1164,18 @@ impl<R: Random> Client<R> {
         self.dispatcher.set_supported(given.bindings);
         self.update_if_needed(now);
         Ok(())
+    }
+
+    /// Has the server wait that wants to make or delete an instance, or write to the Access Control
+    /// object (2), until this time or until this is called with `None`. It gets a 5.03 (Service
+    /// Unavailable) that says when to try again, within a minute. All else goes on, and so does what an
+    /// object has begun and answers later.
+    ///
+    /// It is for a bootstrap ([`Bootstrap::holds_rights_until`](crate::bootstrap::Bootstrap::holds_rights_until)),
+    /// which goes by the rights and the instances that there were when it began to change them. During one
+    /// a client may ignore requests (LwM2M Core 1.1, section 6.1.1).
+    pub fn hold_rights(&mut self, until: Option<Duration>) {
+        self.held_until = until;
     }
 
     /// Tells the client that something of the objects changed: their instances, or the lifetime in
@@ -2007,6 +2026,9 @@ impl<R: Random> Client<R> {
     ) {
         let acknowledged = before.is_some();
         let (read, told) = before.unwrap_or_default();
+        let left = (self.held_until).filter(|until| *until > now);
+        let left = left.map(|until| until.saturating_sub(now).min(LONGEST_WAIT));
+        let held = left.map(|left| left.as_secs().max(1) as u32);
         let waiting = &self.waiting;
         let mut asking = Asking {
             server: self.server_instance,
@@ -2016,6 +2038,7 @@ impl<R: Random> Client<R> {
                 let mut waiting = waiting.iter().map(|waiting| &waiting.later.then);
                 waiting.any(|then| matches!(then, Then::Conclude(done) if done.creates(path)))
             },
+            held,
             touched: Vec::new(),
         };
         let outcome = question(&mut self.dispatcher, &mut request, &mut asking, objects);

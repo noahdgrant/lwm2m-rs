@@ -318,7 +318,8 @@ pub enum Failure {
     Reset,
     /// The bootstrap server began, and then sent nothing for as long as
     /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime), which is about 4
-    /// minutes by default.
+    /// minutes by default. Also when it is not done after twice that, whatever it sent, as other servers
+    /// wait for the end ([`Bootstrap::holds_rights_until`]).
     Unfinished,
     /// The connection to the bootstrap server ended.
     Disconnected,
@@ -357,8 +358,7 @@ pub enum Inconsistency {
     /// bootstrap server has not asked for that. Those that it wrote were refused, or the last ones were
     /// of servers that others took the place of. It has to write others, or to delete the whole object
     /// (`/2`, or `/`) if it wants that. With `Config::keep_rights` it has to do so also when it has
-    /// deleted each instance by itself, as it need not know which one is the last, or when a server has
-    /// deleted what they are about meanwhile.
+    /// deleted each instance by itself, as it need not know which one is the last.
     AccessControl,
     /// This object does not take what is written to it: see
     /// [`Object::accepts`](crate::Object::accepts), and [`Object`](crate::Object#bootstrap) for one that
@@ -475,7 +475,6 @@ enum Origin {
     Device,
     /// The bootstrap server.
     Server {
-        began_at: Duration,
         /// When the device would have sent a Bootstrap-Request, if it was going to.
         waited_until: Option<Duration>,
     },
@@ -556,9 +555,10 @@ struct Pending {
 /// - What the bootstrap server has written in the same bootstrap stays when it deletes an account that
 ///   the device had. If it has written only the rights to an instance and not who owns it, the owner
 ///   goes. When it deletes an account that it has itself written, all that it wrote for that goes too.
-/// - Servers go on during a bootstrap. What goes with an account is settled when that is deleted. What is
-///   deleted does not come back, whatever a server makes of it before the end, and what a server makes
-///   or takes away after that stays as it leaves it.
+/// - From the first change of the bootstrap server until the end no other server makes or deletes
+///   anything, or writes to the Access Control object: see
+///   [`holds_rights_until`](Self::holds_rights_until). The application still can. What the bootstrap
+///   server has made of the same instance replaces that at the end.
 /// - Rights that nobody owns (65535) stay at a Bootstrap-Delete, also when nobody has any by them. They
 ///   keep the device closed.
 /// - When it writes another server in the place of one, without a Bootstrap-Delete, the rights of the
@@ -622,6 +622,8 @@ pub struct Bootstrap<R> {
     /// Whether the bootstrap server may start.
     listens: bool,
     origin: Origin,
+    /// When the bootstrap server began to configure the device.
+    began_at: Duration,
     starts: Starts,
     /// Whether the caller purges the account.
     leaves_account: bool,
@@ -655,6 +657,7 @@ impl<R: Random> Bootstrap<R> {
             store_first: false,
             listens: false,
             origin: Origin::Device,
+            began_at: Duration::ZERO,
             starts: Starts::default(),
             leaves_account: false,
             account_timeout: None,
@@ -773,10 +776,8 @@ impl<R: Random> Bootstrap<R> {
     /// request that the device does. When it fails the device does not ask for another by itself, but
     /// for the Bootstrap-Request that it was going to send.
     ///
-    /// Without DTLS anyone who can forge the server's address can start one. So that this does not go
-    /// on for ever, it fails after twice the
-    /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime) at most, about 8
-    /// minutes by default, whatever the server still sends. The next one has to wait for as long as
+    /// Without DTLS anyone who can forge the server's address can start one. As any other, it fails after
+    /// about 8 minutes at most, whatever the server still sends ([`Failure::Unfinished`]). The next one has to wait for as long as
     /// the last one took, and after one that failed for at least a minute, which doubles with each up
     /// to an hour. Until then the server gets a 5.03 (Service Unavailable).
     ///
@@ -828,6 +829,19 @@ impl<R: Random> Bootstrap<R> {
     pub(crate) fn waits_until(&self) -> Option<Duration> {
         match self.state {
             State::Waiting(at) => Some(at),
+            _ => None,
+        }
+    }
+
+    /// Until when no other server may make or delete anything, or write rights, at the latest: from
+    /// when the bootstrap server first changes something, until the bootstrap ends. `None` when they
+    /// may. An application with a [`Client`](crate::Client) for each server gives them this
+    /// ([`Client::hold_rights`](crate::Client::hold_rights)) after each call to the bootstrap. An
+    /// [`Endpoint`](crate::endpoint::Endpoint) does that by itself.
+    pub fn holds_rights_until(&self) -> Option<Duration> {
+        match &self.state {
+            State::Configuring(session, _) if session.has_changes() => Some(self.over_at()),
+            State::Storing(_) => Some(Duration::MAX),
             _ => None,
         }
     }
@@ -1015,11 +1029,8 @@ impl<R: Random> Bootstrap<R> {
                 let delay = self.attempts.failed(&self.config.retry);
                 delay.map(|delay| now.saturating_add(delay))
             }
-            Origin::Server {
-                began_at,
-                waited_until,
-            } => {
-                self.starts.ended(true, began_at, now);
+            Origin::Server { waited_until } => {
+                self.starts.ended(true, self.began_at, now);
                 waited_until.map(|at| at.max(now))
             }
         };
@@ -1034,8 +1045,8 @@ impl<R: Random> Bootstrap<R> {
             let account = first_account(objects)?;
             Some((account, now.saturating_add(timeout)))
         });
-        if let Origin::Server { began_at, .. } = mem::replace(&mut self.origin, Origin::Device) {
-            self.starts.ended(false, began_at, now);
+        if let Origin::Server { .. } = mem::replace(&mut self.origin, Origin::Device) {
+            self.starts.ended(false, self.began_at, now);
         }
         self.forget_refused();
         self.state = State::Idle;
@@ -1102,6 +1113,7 @@ impl<R: Random> Bootstrap<R> {
     }
 
     fn begin(&mut self, session: Session, origin: Origin, now: Duration) {
+        self.began_at = now;
         self.state = State::Configuring(session, self.unfinished_at(now));
         self.origin = origin;
         self.events.push_back(Event::Started);
@@ -1132,7 +1144,6 @@ impl<R: Random> Bootstrap<R> {
         if status(response.header.code) < StatusCode::BAD_REQUEST {
             self.forget_refused();
             let origin = Origin::Server {
-                began_at: now,
                 waited_until: self.waits_until(),
             };
             self.begin(session, origin, now);
@@ -1143,7 +1154,15 @@ impl<R: Random> Bootstrap<R> {
     /// When the bootstrap has failed if nothing more comes after `now` (LwM2M 1.0, section
     /// 5.2.3.3, step 2: the later versions do not say what the time counts from).
     fn unfinished_at(&self, now: Duration) -> Duration {
-        now.saturating_add(self.config.transfers.exchange.exchange_lifetime())
+        let lifetime = self.config.transfers.exchange.exchange_lifetime();
+        now.saturating_add(lifetime).min(self.over_at())
+    }
+
+    /// When it has failed whatever still comes. A second start, after one that the server gave up on,
+    /// has enough time too.
+    fn over_at(&self) -> Duration {
+        let lifetime = self.config.transfers.exchange.exchange_lifetime();
+        self.began_at.saturating_add(lifetime.saturating_mul(2))
     }
 
     fn handle_request(&mut self, request: &Packet, objects: &mut dyn Objects, now: Duration) {
@@ -1152,12 +1171,7 @@ impl<R: Random> Bootstrap<R> {
         if let State::Configuring(session, _) = &mut self.state {
             session.note_refused(Refused::take(&mut self.transfers));
         }
-        let mut unfinished_at = self.unfinished_at(now);
-        if let Origin::Server { began_at, .. } = self.origin {
-            // A second start, after one that the server gave up on, has enough time too.
-            let lifetime = self.config.transfers.exchange.exchange_lifetime();
-            unfinished_at = unfinished_at.min(began_at.saturating_add(lifetime.saturating_mul(2)));
-        }
+        let unfinished_at = self.unfinished_at(now);
         let response = match &mut self.state {
             State::Configuring(session, until) => {
                 *until = unfinished_at;

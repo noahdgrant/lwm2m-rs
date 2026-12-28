@@ -1075,7 +1075,8 @@ impl<R: Random + Clone> Endpoint<R> {
     /// Takes a datagram from this peer, and has `objects` do what it asks. It is dropped while the
     /// changes of a bootstrap are being stored: see [`stored`](Self::stored). While the bootstrap
     /// server configures the device without having been asked, the requests of the others are dropped
-    /// too (LwM2M 1.0.2, sections 5.4 and 5.5).
+    /// too (LwM2M 1.0.2, sections 5.4 and 5.5). In any other bootstrap they are done, but for those
+    /// that would make or delete an instance or change rights: see [`Client::hold_rights`].
     pub fn receive(
         &mut self,
         peer: Peer,
@@ -1723,8 +1724,13 @@ impl<R: Random + Clone> Endpoint<R> {
             let bootstraps = self.bootstrap_if_due(objects, now);
             self.listen(objects);
             if !happened && !configured && !advanced && !purged && !bootstraps {
-                return;
+                break;
             }
+        }
+        let configuring = self.bootstrap.as_ref();
+        let until = configuring.and_then(|it| it.bootstrap.holds_rights_until());
+        for server in &mut self.servers {
+            server.client.hold_rights(until);
         }
     }
 

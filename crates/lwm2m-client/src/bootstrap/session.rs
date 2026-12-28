@@ -53,6 +53,8 @@ pub(super) struct Session {
     /// What a Read is answered in when it does not say.
     format: DataFormat,
     changes: Changes,
+    #[cfg(feature = "access-control")]
+    written: rights::Written,
     /// How much was written, also what was deleted since, as
     /// [`Config::max_configuration_size`](super::Config) counts it.
     size: usize,
@@ -91,8 +93,8 @@ impl From<Refusal> for ResponseType {
     fn from(refusal: Refusal) -> Self {
         match refusal {
             Refusal::Code(code) => code,
-            // Nothing that is asked of an object here has a later answer.
-            Refusal::Later(_) => Self::InternalServerError,
+            // Nothing that is asked of an object here has a later answer, or is held.
+            Refusal::Later(_) | Refusal::Held(_) => Self::InternalServerError,
         }
     }
 }
@@ -116,6 +118,8 @@ impl Session {
             changes: Changes::default().keeping_rights(limits.keep_rights),
             #[cfg(not(feature = "access-control"))]
             changes: Changes::default(),
+            #[cfg(feature = "access-control")]
+            written: rights::Written::default(),
             size: 0,
             max_size: limits.size,
             max_stored: limits.stored,
@@ -128,6 +132,11 @@ impl Session {
             applies: limits.applies,
             lost_access_rights: false,
         }
+    }
+
+    /// Whether the objects are to get something else than they have.
+    pub fn has_changes(&self) -> bool {
+        !self.changes.is_empty()
     }
 
     /// Hears what the errors were about that requests got since the last time.
@@ -465,19 +474,20 @@ impl Session {
         for (instance, values) in written {
             #[cfg(feature = "access-control")]
             if object == ACCESS_CONTROL {
-                rights::write(instance, id, &mut self.changes, objects);
+                self.written.note(instance, id);
+                let mut whole = match id {
+                    Some(_) => {
+                        let changes = &self.changes;
+                        rights::values(instance, &mut View { objects, changes })
+                    }
+                    None => Values::new(),
+                };
+                whole.extend(values);
+                self.changes.replace(object, instance, whole);
+                continue;
             }
             if id.is_some() {
                 let there = there.contains(&instance);
-                #[cfg(feature = "access-control")]
-                let values = match object {
-                    ACCESS_CONTROL => {
-                        let changes = &self.changes;
-                        let mut view = View { objects, changes };
-                        rights::with_target(instance, values, &mut view)
-                    }
-                    _ => values,
-                };
                 self.changes.update(object, instance, values, there);
             } else {
                 self.changes.replace(object, instance, values);
@@ -548,7 +558,7 @@ impl Session {
                 find(objects, object).is_some_and(|object| object.instances().contains(&instance));
             #[cfg(feature = "access-control")]
             if object == ACCESS_CONTROL {
-                self.changes.rights.delete(instance, objects);
+                self.written.forget(instance);
             }
             self.changes.delete(object, instance, there);
         }
@@ -565,7 +575,13 @@ impl Session {
                 Path::Root | Path::Object(SECURITY) | Path::Instance(SECURITY, _)
             )
         {
-            rights::unbootstrap(accounts, self.only_configurable, &mut self.changes, objects);
+            rights::unbootstrap(
+                accounts,
+                self.only_configurable,
+                &mut self.written,
+                &mut self.changes,
+                objects,
+            );
         }
         Ok(())
     }

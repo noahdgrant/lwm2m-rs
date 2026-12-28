@@ -55,9 +55,6 @@ pub struct Changes {
     /// ([`Config::keep_rights`](super::Config)).
     #[cfg(feature = "access-control")]
     keeps_rights: bool,
-    /// What the bootstrap server did to rights, and what went without it having said so.
-    #[cfg(feature = "access-control")]
-    pub(super) rights: super::rights::Record,
 }
 
 impl Changes {
@@ -177,14 +174,13 @@ impl Changes {
         self.opens
     }
 
-    /// Whether these rights, which the device has, may go though they are the last, without the
-    /// bootstrap server having deleted all at once.
+    /// Whether the device may be left without rights, which it has now if `had_any`.
     #[cfg(feature = "access-control")]
-    pub(crate) fn may_go(&self, id: u16, objects: &mut dyn Objects) -> bool {
-        !self.keeps_rights && self.rights.may_go(id, objects)
+    pub(crate) fn may_open(&self, had_any: bool) -> bool {
+        self.opens.unwrap_or(!self.keeps_rights || !had_any)
     }
 
-    /// The same, but that may leave the device without rights only when the bootstrap server has asked
+    /// The same, but they may leave the device without rights only when the bootstrap server has asked
     /// for that as a whole.
     #[cfg(feature = "access-control")]
     pub(super) fn keeping_rights(mut self, keeps_rights: bool) -> Self {

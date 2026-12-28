@@ -3,6 +3,10 @@
 
 extern crate std;
 
+use core::slice;
+
+use lwm2m_core::coap::option_value;
+
 use super::*;
 use crate::{
     bootstrap::{Change, Inconsistency},
@@ -159,12 +163,16 @@ impl World {
     }
 
     fn result_of(&mut self, peer: Peer, request: &Packet) -> Option<ResponseType> {
+        self.answer_to(peer, request).map(|(code, _)| code)
+    }
+
+    fn answer_to(&mut self, peer: Peer, request: &Packet) -> Option<(ResponseType, Packet)> {
         self.answered.clear();
         self.receive(peer, request);
         self.settle();
         let mut answers = mem::take(&mut self.answered).into_iter();
         answers.find_map(|(_, packet)| match packet.header.code {
-            MessageClass::Response(code) => Some(code),
+            MessageClass::Response(code) => Some((code, packet)),
             _ => None,
         })
     }
@@ -184,14 +192,6 @@ impl World {
         (self.endpoint).answer(ticket, Ok(()), &mut self.objects, self.now);
         self.settle();
     }
-
-    fn inconsistency(&mut self) -> Option<Inconsistency> {
-        let mut events = self.bootstrap_events().into_iter();
-        events.find_map(|event| match event {
-            bootstrap::Event::Inconsistent(what) => Some(what),
-            _ => None,
-        })
-    }
 }
 
 /// Server 2 has a part, and server 1 the Device object, which server 2 has no right to.
@@ -202,32 +202,6 @@ fn divided() -> World {
     assert_eq!(read, Some(ResponseType::Unauthorized));
     world.begin();
     world
-}
-
-#[test]
-fn a_server_that_deletes_during_a_bootstrap_does_not_open_the_device() {
-    let mut world = divided();
-    let deleted = world.configures(RequestType::Delete, "/2/1");
-    assert_eq!(deleted, Some(ResponseType::Deleted));
-    // It is the last that the bootstrap server left.
-    let deleted = world.says(2, RequestType::Delete, "/3311/0");
-    assert_eq!(deleted, Some(ResponseType::Deleted));
-    // Also when it does the same once more.
-    for _ in 0..2 {
-        let finished = world.configures(RequestType::Post, "/bs");
-        assert_eq!(finished, Some(ResponseType::NotAcceptable));
-        assert_eq!(world.inconsistency(), Some(Inconsistency::AccessControl));
-    }
-    let read = world.says(2, RequestType::Get, "/3/0/16");
-    assert_eq!(read, Some(ResponseType::Unauthorized));
-    // It can still say that it wants that.
-    let deleted = world.configures(RequestType::Delete, "/2");
-    assert_eq!(deleted, Some(ResponseType::Deleted));
-    assert_eq!(world.configures(RequestType::Post, "/bs"), None);
-    world.stored().unwrap();
-    world.settle();
-    let read = world.says(2, RequestType::Get, "/3/0/16");
-    assert_eq!(read, Some(ResponseType::Content));
 }
 
 #[test]
@@ -246,27 +220,6 @@ fn a_delete_that_is_answered_while_a_bootstrap_is_stored_does_not_open_the_devic
     world.settle();
     let read = world.says(2, RequestType::Get, "/3/0/16");
     assert_eq!(read, Some(ResponseType::Unauthorized));
-}
-
-#[test]
-fn a_device_that_is_opened_during_a_bootstrap_is_open_whatever_the_servers_do_meanwhile() {
-    let create = Rights::to_create(PARTS).grant(2, AccessRights::CREATE);
-    let mut world = World::shared(&[1, 2], &[], &[create, Rights::new(3, 0, 1)]);
-    world.begin();
-    let deleted = world.configures(RequestType::Delete, "/2");
-    assert_eq!(deleted, Some(ResponseType::Deleted));
-    // It gets rights to the new one, which are to go too.
-    let nodes = [Node::new(Path::Resource(PARTS, 5, 0), 1.into())];
-    let created = world.result(world.peer(2), RequestType::Post, "/3311", &nodes);
-    assert_eq!(created, Some(ResponseType::Created));
-    assert_eq!(world.objects.5.instances.len(), 3);
-    assert_eq!(world.configures(RequestType::Post, "/bs"), None);
-    // The application stores that they are gone.
-    let changes = world.changes.as_ref().unwrap().of(2).unwrap();
-    let deleted: Vec<_> = changes.iter().map(|(id, it)| (*id, it.clone())).collect();
-    assert_eq!(deleted, [0, 1, 2].map(|id| (id, Change::Delete)));
-    world.stored().unwrap();
-    assert!(world.objects.5.instances.is_empty());
 }
 
 #[test]
@@ -290,32 +243,131 @@ fn a_part_that_is_made_while_a_bootstrap_is_stored_does_not_close_a_device_that_
     assert_eq!(read, Some(ResponseType::Content));
 }
 
-#[test]
-fn rights_that_are_written_in_part_stay_with_what_they_were_about() {
+/// Server 1 may make parts, and owns part 0 and its account.
+fn held(config: Config) -> World {
     let rights = [
-        Rights::new(PARTS, 0, 1),
+        Rights::new(PARTS, 0, 1).grant(1, ALL),
+        Rights::new(1, 1, 1),
         Rights::to_create(PARTS).grant(1, AccessRights::CREATE),
     ];
-    let mut world = World::shared(&[1, 2], &[0], &rights);
-    world.begin();
-    // Server 2 may read part 0.
-    let node = Node::new(Path::ResourceInstance(2, 0, 2, 2), 1.into());
-    let peer = world.asked_by.unwrap();
-    let written = world.result(peer, RequestType::Put, "/2/0/2", &[node]);
-    assert_eq!(written, Some(ResponseType::Changed));
-    // Part 5 takes the place of it, and its rights that of the others.
-    let deleted = world.says(1, RequestType::Delete, "/3311/0");
-    assert_eq!(deleted, Some(ResponseType::Deleted));
-    let nodes = [Node::new(Path::Resource(PARTS, 5, 0), 1.into())];
-    let created = world.result(world.peer(1), RequestType::Post, "/3311", &nodes);
-    assert_eq!(created, Some(ResponseType::Created));
-    assert_eq!(world.objects.5.instances[&0].instance, 5);
-    if world.configures(RequestType::Post, "/bs").is_none() {
+    World::shared_with(config, &[1, 2], &[0], &rights)
+}
+
+/// What server 1 asks that has to wait while a bootstrap goes on.
+fn held_requests(world: &World) -> Vec<Packet> {
+    let create = Node::new(Path::Resource(PARTS, 5, 0), 1.into());
+    let right = Node::new(Path::ResourceInstance(2, 0, 2, 1), 15.into());
+    let owner = Node::new(Path::Resource(2, 0, 3), 1.into());
+    let lifetime = Node::new(Path::Resource(1, 1, 1), 300.into());
+    let whole = [owner.clone(), right.clone()];
+    let both = [lifetime, right.clone()];
+    let requests: [(_, _, &[Node]); 10] = [
+        (RequestType::Put, "/2/0", &whole),
+        (RequestType::Post, "/2/0", slice::from_ref(&right)),
+        (RequestType::Put, "/2/0/2", slice::from_ref(&right)),
+        (RequestType::Post, "/2/0/2", slice::from_ref(&right)),
+        (RequestType::Put, "/2/0/2/1", slice::from_ref(&right)),
+        (RequestType::Put, "/2/0/3", slice::from_ref(&owner)),
+        (RequestType::IPatch, "/", slice::from_ref(&right)),
+        (RequestType::IPatch, "/", &both),
+        (RequestType::Post, "/3311", slice::from_ref(&create)),
+        (RequestType::Delete, "/3311/0", &[]),
+    ];
+    let requests = requests.map(|(method, path, nodes)| world.request_with(method, path, nodes));
+    requests.into()
+}
+
+#[test]
+fn servers_wait_with_rights_and_instances_while_a_bootstrap_changes_something() {
+    for config in [Config::default(), Config::default().protected()] {
+        let mut world = held(config);
+        world.begin();
+        // The bootstrap server has only looked yet.
+        let read = world.configures(RequestType::Get, "/2");
+        assert_eq!(read, Some(ResponseType::Content));
+        let peer = world.peer(1);
+        let owner = Node::new(Path::Resource(2, 0, 3), 1.into());
+        let written = world.result(peer, RequestType::Put, "/2/0/3", &[owner]);
+        assert_eq!(written, Some(ResponseType::Changed));
+
+        let deleted = world.configures(RequestType::Delete, "/0/2");
+        assert_eq!(deleted, Some(ResponseType::Deleted));
+        let before = world.objects.5.instances.clone();
+        for request in held_requests(&world) {
+            let (code, answer) = world.answer_to(peer, &request).unwrap();
+            assert_eq!(code, ResponseType::ServiceUnavailable, "{request:?}");
+            let wait =
+                answer.get_first_option_as::<option_value::OptionValueU32>(CoapOption::MaxAge);
+            assert_eq!(wait.unwrap().unwrap().0, 60);
+        }
+        assert_eq!(world.objects.5.instances, before);
+        assert!(world.objects.6.instances.contains(&0));
+        // All else goes on.
+        world.observe(1, "/3311/0/0");
+        let read = world.says(1, RequestType::Get, "/3311/0/0");
+        assert_eq!(read, Some(ResponseType::Content));
+        let lifetime = [Node::new(Path::Resource(1, 1, 1), 400.into())];
+        let written = world.result(peer, RequestType::Put, "/1/1/1", &lifetime);
+        assert_eq!(written, Some(ResponseType::Changed));
+
+        // It is over with the bootstrap.
+        world.configures(RequestType::Delete, "/1/2");
+        assert_eq!(world.configures(RequestType::Post, "/bs"), None);
         world.stored().unwrap();
         world.settle();
+        let requests = held_requests(&world);
+        for request in requests {
+            let code = world.result_of(world.peer(1), &request);
+            assert_ne!(code, Some(ResponseType::ServiceUnavailable), "{request:?}");
+        }
+        assert_eq!(world.objects.6.instances, BTreeSet::from([5]));
     }
-    let read = world.says(2, RequestType::Get, "/3311/5/0");
-    assert_eq!(read, Some(ResponseType::Unauthorized));
+}
+
+#[test]
+fn a_bootstrap_server_that_never_ends_has_the_others_wait_for_8_minutes_at_most() {
+    let mut world = held(Config::default());
+    world.begin();
+    let mut held = 0;
+    for _ in 0..30 {
+        // Without an account there is no end that is accepted.
+        if world.asked_by.is_none() {
+            break;
+        }
+        world.configures(RequestType::Delete, "/0");
+        let finished = world.configures(RequestType::Post, "/bs");
+        assert_eq!(finished, Some(ResponseType::NotAcceptable));
+        let deleted = world.says(1, RequestType::Delete, "/3311/0");
+        assert_eq!(deleted, Some(ResponseType::ServiceUnavailable));
+        held += 1;
+        world.run(1);
+        let events = world.bootstrap_events();
+        if (events.iter()).any(|event| matches!(event, bootstrap::Event::Failed { .. })) {
+            world.asked_by = None;
+        }
+    }
+    assert_eq!(held, 9);
+    let deleted = world.says(1, RequestType::Delete, "/3311/0");
+    assert_eq!(deleted, Some(ResponseType::Deleted));
+}
+
+#[test]
+fn what_an_object_has_begun_before_a_bootstrap_it_ends_with_the_rights_to_it() {
+    let mut world = held(Config::default());
+    world.objects.6.is_slow = true;
+    let nodes = [Node::new(Path::Resource(PARTS, 5, 0), 1.into())];
+    let created = world.result(world.peer(1), RequestType::Post, "/3311", &nodes);
+    assert_eq!(created, None);
+    world.begin();
+    let deleted = world.configures(RequestType::Delete, "/0/2");
+    assert_eq!(deleted, Some(ResponseType::Deleted));
+    world.does(0);
+    world.configures(RequestType::Delete, "/1/2");
+    assert_eq!(world.configures(RequestType::Post, "/bs"), None);
+    world.stored().unwrap();
+    let mut rights = world.objects.5.instances.values();
+    assert!(rights.any(|entry| *entry == Rights::new(PARTS, 5, 1)));
+    assert!(world.objects.6.instances.contains(&5));
 }
 
 /// Numbers that are the same for the same seed.
@@ -469,7 +521,6 @@ impl Configured {
 struct Happened {
     opened: u32,
     refused: u32,
-    not_taken: u32,
     taken: u32,
     answered_while_stored: u32,
     created: u32,
@@ -660,16 +711,10 @@ impl Run {
                     given.is_refused = configured.is_refused;
                     given.gone = configured.gone;
                     given.rights = configured.written.into_values().collect();
-                    match self.world.stored() {
-                        Ok(()) => {
-                            self.happened.taken += 1;
-                            given.wrote = configured.wrote;
-                        }
-                        Err(StoredError::NotTaken(Inconsistency::AccessControl)) => {
-                            self.happened.not_taken += 1;
-                        }
-                        // Such as two about the same.
-                        Err(_) => {}
+                    // It can fail, such as for two about the same.
+                    if self.world.stored().is_ok() {
+                        self.happened.taken += 1;
+                        given.wrote = configured.wrote;
                     }
                     self.world.settle();
                     self.stored = self.world.objects.5.instances.clone();
@@ -748,6 +793,12 @@ impl Run {
         let Some(peer) = self.world.asked_by else {
             if self.world.changes.is_none() {
                 self.configured = Configured::default();
+                // Often an object is still at something when the application stores.
+                if let Some(peer) = self.peer(server) {
+                    self.world.objects.6.is_slow = true;
+                    let path = format!("/3311/{part}");
+                    (self.world).result(peer, RequestType::Delete, &path, &[]);
+                }
                 self.world.begin();
             }
             return;
@@ -840,12 +891,6 @@ impl Run {
                 }
             }
             _ => {
-                // Often an object is still at something when the application stores.
-                if let Some(peer) = self.peer(server) {
-                    self.world.objects.6.is_slow = true;
-                    let path = format!("/3311/{part}");
-                    (self.world).result(peer, RequestType::Delete, &path, &[]);
-                }
                 self.world.result(peer, RequestType::Post, "/bs", &[]);
             }
         }
@@ -1086,11 +1131,10 @@ impl Drop for Context {
 }
 
 impl Happened {
-    fn counts(&self) -> [u32; 17] {
+    fn counts(&self) -> [u32; 16] {
         [
             self.opened,
             self.refused,
-            self.not_taken,
             self.taken,
             self.answered_while_stored,
             self.created,
@@ -1111,7 +1155,6 @@ impl Happened {
     fn add(&mut self, other: &Self) {
         self.opened += other.opened;
         self.refused += other.refused;
-        self.not_taken += other.not_taken;
         self.taken += other.taken;
         self.answered_while_stored += other.answered_while_stored;
         self.created += other.created;

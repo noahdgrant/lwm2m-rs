@@ -11,7 +11,7 @@ use core::time::Duration;
 use lwm2m_core::{
     arguments::Arguments,
     attributes::{AttributeChanges, Attributes},
-    coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
+    coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType, option_value},
     data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     discover::{self, Link},
     links::{self, AlternatePath, ObjectId, ObjectLink, ObjectLinks, ParseLinksError, Version},
@@ -25,6 +25,7 @@ use crate::object::Piece;
 use crate::{
     Config, Event,
     access::{self, Need, Origins, Permitted, Right},
+    bootstrap::view::ACCESS_CONTROL,
     later::{Request, TicketId},
     object::{CanWrite, Contents, Error, Object, Objects, Operations, Resource, Values},
 };
@@ -239,6 +240,9 @@ pub(crate) struct Asking<'a> {
     pub(crate) read: &'a BTreeMap<Place, Result<Contents, Error>>,
     /// Whether another request that waits creates the instance.
     pub(crate) reserved: &'a dyn Fn(Path) -> bool,
+    /// How many seconds a server is told to wait that wants to make or delete an instance, or write
+    /// rights, while these are held.
+    pub(crate) held: Option<u32>,
     /// What the objects were asked to change. They may have changed something there also when they
     /// refused, or answer later.
     pub(crate) touched: Vec<Path>,
@@ -262,17 +266,34 @@ impl Asking<'_> {
         })
     }
 
+    fn check_held(&self) -> Result<(), Refusal> {
+        self.held
+            .map_or(Ok(()), |seconds| Err(Refusal::Held(seconds)))
+    }
+
     /// Asks an object to do something, which then comes to `done`.
     fn conclude(
         &mut self,
         done: Done,
         action: impl FnOnce(&mut Request) -> Result<(), Error>,
     ) -> Answer {
+        if done.events.iter().any(changes_rights) {
+            self.check_held()?;
+        }
         self.touched.extend(done.touched());
         match self.ask(action) {
             Ok(()) => Ok(done),
             Err(none) => Err(none.then(Then::Conclude(Box::new(done)))),
         }
+    }
+}
+
+/// Whether this changes which instances there are, or who may do what.
+fn changes_rights(event: &Event) -> bool {
+    match event {
+        Event::Created(_) | Event::Deleted(_) => true,
+        Event::Written(path) => object_id(path) == Some(ACCESS_CONTROL),
+        _ => false,
     }
 }
 
@@ -296,6 +317,8 @@ impl NoAnswer {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Refusal {
     Later(Later),
+    /// A bootstrap is under way, and the server may try again after so many seconds.
+    Held(u32),
     Code(ResponseType),
 }
 
@@ -462,6 +485,13 @@ impl Dispatcher {
         match answer {
             Ok(done) => self.settle(done, objects),
             Err(Refusal::Later(later)) => Outcome::Later(later),
+            Err(Refusal::Held(seconds)) => {
+                // RFC 7252, section 5.9.3.4.
+                let mut reply = Reply::code(ResponseType::ServiceUnavailable);
+                let seconds = option_value::OptionValueU32(seconds);
+                (reply.response).add_option_as(CoapOption::MaxAge, seconds);
+                Outcome::Answered(reply)
+            }
             Err(Code(code)) => Outcome::Answered(Reply::code(code)),
         }
     }
@@ -573,6 +603,7 @@ impl Dispatcher {
     pub(crate) fn refuse(refusal: impl Into<Refusal>) -> Packet {
         response(match refusal.into() {
             Code(code) => code,
+            Refusal::Held(_) => ResponseType::ServiceUnavailable,
             Refusal::Later(_) => ResponseType::InternalServerError,
         })
     }
@@ -900,7 +931,9 @@ impl Dispatcher {
                     }
                     let mut read = Vec::new();
                     match target.read_into(instance, &resource, asking, &mut read) {
-                        Err(Refusal::Later(later)) => return Err(Refusal::Later(later)),
+                        Err(refusal @ (Refusal::Later(_) | Refusal::Held(_))) => {
+                            return Err(refusal);
+                        }
                         Err(Code(ResponseType::Unauthorized)) => is_denied = true,
                         Err(Code(code)) => {
                             // The server could not tell from no value that too many wait.
@@ -1004,6 +1037,9 @@ impl Dispatcher {
                 self.check_binding((*object, *instance), values, asking.server, objects)?;
                 self.check_lifetime((*object, *instance), values, asking.server, objects)?;
             }
+        }
+        if writes.iter().any(|(object, _)| *object == ACCESS_CONTROL) {
+            asking.check_held()?;
         }
         // The values are read, and may be large.
         request.payload = Vec::new();
