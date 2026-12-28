@@ -287,6 +287,10 @@ impl<O: Objects, R: Random> Client<O, R> {
     /// the server. Run it again to go on, also with another server: a client that was registered
     /// registers again. Run it once at a time.
     ///
+    /// What has not left the device by then is lost. So an application that drops it because of an
+    /// [event](Self::next_event) waits a moment first, or the server does not get the answer to what
+    /// brought that about, such as to the Execute that asks for a bootstrap.
+    ///
     /// The network may come and go. When the device has another address the client registers again,
     /// and when it is back with the same one it sends an Update. While an earlier Update waits for
     /// its answer there is no new one: that one is sent again when it is due, or given up, at most

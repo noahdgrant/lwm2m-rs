@@ -27,8 +27,9 @@ use crate::{
 /// time.
 const LINGER: embassy_time::Duration = embassy_time::Duration::from_secs(5);
 
-/// How long the last datagram has to leave.
-const FAREWELL: embassy_time::Duration = embassy_time::Duration::from_secs(1);
+/// How long the last datagrams have to leave. The network stack asks again for the address of a
+/// neighbour after a second.
+const FAREWELL: embassy_time::Duration = embassy_time::Duration::from_secs(3);
 
 /// The port of a `coap` URI that has none (RFC 7252, section 6.1).
 const COAP_PORT: u16 = 5683;
@@ -381,6 +382,8 @@ impl<R: Random> Bootstrap<R> {
                     Event::Failed {
                         failure, retry_at, ..
                     } => {
+                        // It may be the acknowledgement of why it failed.
+                        transmit_all(machine, &mut socket, &server, address.is_some()).await;
                         return Err(BootstrapError::Failed {
                             failure,
                             inconsistency,
@@ -410,14 +413,8 @@ impl<R: Random> Bootstrap<R> {
         }
         if let Err(StoredError::NotTaken(what)) = machine.stored(&done.changes, objects, now()) {
             // An object is not what it was, though nobody else has it.
-            transmit(
-                machine,
-                &socket,
-                &server,
-                own_address(&stack, &server).is_some(),
-            );
-            // What has not left by the time that the socket is dropped is lost.
-            select(socket.flush(), Timer::after(FAREWELL)).await;
+            let is_up = own_address(&stack, &server).is_some();
+            transmit_all(machine, &mut socket, &server, is_up).await;
             let retry_at = match machine.poll_event() {
                 Some(Event::Failed { retry_at, .. }) => retry_at.map(instant),
                 _ => None,
@@ -471,6 +468,18 @@ fn transmit<R: Random>(
             let _ = poll_once(socket.send_to(&datagram, *server));
         }
     }
+}
+
+/// Does the same, and waits until it has left. What has not by the time that the socket is dropped is
+/// lost.
+async fn transmit_all<R: Random>(
+    machine: &mut bootstrap::Bootstrap<R>,
+    socket: &mut UdpSocket<'_>,
+    server: &IpEndpoint,
+    is_up: bool,
+) {
+    transmit(machine, socket, server, is_up);
+    select(socket.flush(), Timer::after(FAREWELL)).await;
 }
 
 /// The host and the port of a server that the device has an account of, for
