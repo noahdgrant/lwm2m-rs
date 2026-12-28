@@ -2,10 +2,7 @@
 
 use std::fmt;
 
-use dimpl::{
-    CryptoError,
-    crypto::{Buf, HashAlgorithm, SignatureAlgorithm, rust_crypto::default_provider},
-};
+use dimpl::crypto::{Buf, SignatureAlgorithm, rust_crypto::default_provider};
 use zeroize::Zeroizing;
 
 use super::DtlsError;
@@ -23,14 +20,10 @@ impl RawPublicKey {
     /// It is [`DtlsError::PublicKey`] when it is not such a key.
     pub fn new(der: impl Into<Vec<u8>>) -> Result<Self, DtlsError> {
         let der = der.into();
-        // There is no signature here. The library only finds that out once it has read the key, and
-        // each curve goes with a hash of its own.
-        let is_key = |hash| verify(&der, &[], hash) == Err(CryptoError::InvalidSignatureFormat);
-        if is_key(HashAlgorithm::SHA256) || is_key(HashAlgorithm::SHA384) {
-            Ok(Self(der))
-        } else {
-            Err(DtlsError::PublicKey)
-        }
+        (default_provider().signature_verification)
+            .check_public_key(&der)
+            .map_err(|_| DtlsError::PublicKey)?;
+        Ok(Self(der))
     }
 
     /// The key in DER.
@@ -75,7 +68,15 @@ impl RawKeyPair {
         let mut signature = Buf::new();
         key.sign(&[], hash, &mut signature)
             .map_err(|_| DtlsError::PrivateKey)?;
-        verify(&public_key.0, &signature, hash).map_err(|_| DtlsError::KeyPair)?;
+        (default_provider().signature_verification)
+            .verify_signature_with_public_key(
+                &public_key.0,
+                &[],
+                &signature,
+                hash,
+                SignatureAlgorithm::ECDSA,
+            )
+            .map_err(|_| DtlsError::KeyPair)?;
         Ok(Self {
             public_key,
             private_key,
@@ -98,18 +99,6 @@ impl fmt::Debug for RawKeyPair {
             .field("public_key", &self.public_key)
             .finish_non_exhaustive()
     }
-}
-
-/// Whether this is a signature of nothing with the private key of `public_key`.
-fn verify(public_key: &[u8], signature: &[u8], hash: HashAlgorithm) -> Result<(), CryptoError> {
-    let ecdsa = SignatureAlgorithm::ECDSA;
-    (default_provider().signature_verification).verify_signature_with_public_key(
-        public_key,
-        &[],
-        signature,
-        hash,
-        ecdsa,
-    )
 }
 
 /// Bytes in hex.
