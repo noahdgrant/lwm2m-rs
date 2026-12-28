@@ -1723,7 +1723,8 @@ impl<R: Random + Clone> Endpoint<R> {
             let purged = self.purge_if_due(objects, now);
             let bootstraps = self.bootstrap_if_due(objects, now);
             self.listen(objects);
-            if !happened && !configured && !advanced && !purged && !bootstraps {
+            let changed = self.change_if_free(objects, now);
+            if !happened && !configured && !advanced && !purged && !bootstraps && !changed {
                 break;
             }
         }
@@ -1732,6 +1733,19 @@ impl<R: Random + Clone> Endpoint<R> {
         for server in &mut self.servers {
             server.client.hold_rights(until);
         }
+    }
+
+    /// Tells the bootstrap what its first change has to wait for. Returns whether that is done now.
+    fn change_if_free(&mut self, objects: &mut dyn Objects, now: Duration) -> bool {
+        let Some(configuring) = &mut self.bootstrap else {
+            return false;
+        };
+        let clients = self.servers.iter().map(|server| &server.client);
+        let open_until = clients.filter_map(Client::rights_open_until).max();
+        let bootstrap = &mut configuring.bootstrap;
+        let waited = bootstrap.has_first_change();
+        bootstrap.wait_for_rights(open_until, objects, now);
+        waited && !bootstrap.has_first_change()
     }
 
     /// Has the Server object take the alerts that came, once nobody stores what is in it.

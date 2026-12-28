@@ -555,10 +555,12 @@ struct Pending {
 /// - What the bootstrap server has written in the same bootstrap stays when it deletes an account that
 ///   the device had. If it has written only the rights to an instance and not who owns it, the owner
 ///   goes. When it deletes an account that it has itself written, all that it wrote for that goes too.
-/// - From the first change of the bootstrap server until the end no other server makes or deletes
-///   anything, or writes to the Access Control object: see
-///   [`holds_rights_until`](Self::holds_rights_until). The application still can. What the bootstrap
-///   server has made of the same instance replaces that at the end.
+/// - From when the bootstrap server asks for its first change until the end no other server makes or
+///   deletes anything, or writes to the Access Control object: see
+///   [`holds_rights_until`](Self::holds_rights_until). When an object still has to answer such a request
+///   from before, the first change waits for that, for 93 seconds at most by default: see
+///   [`wait_for_rights`](Self::wait_for_rights). The application can still change all. What the
+///   bootstrap server has made of the same instance replaces that at the end.
 /// - Rights that nobody owns (65535) stay at a Bootstrap-Delete, also when nobody has any by them. They
 ///   keep the device closed.
 /// - When it writes another server in the place of one, without a Bootstrap-Delete, the rights of the
@@ -621,6 +623,10 @@ pub struct Bootstrap<R> {
     store_first: bool,
     /// Whether the bootstrap server may start.
     listens: bool,
+    /// Until when a request of another server may still change rights or instances.
+    open_until: Option<Duration>,
+    /// The request that is to make the first change, and waits for that.
+    first_change: Option<Packet>,
     origin: Origin,
     /// When the bootstrap server began to configure the device.
     began_at: Duration,
@@ -656,6 +662,8 @@ impl<R: Random> Bootstrap<R> {
             events: VecDeque::new(),
             store_first: false,
             listens: false,
+            open_until: None,
+            first_change: None,
             origin: Origin::Device,
             began_at: Duration::ZERO,
             starts: Starts::default(),
@@ -751,6 +759,7 @@ impl<R: Random> Bootstrap<R> {
             changes: &Changes::default(),
         };
         let hold_off = view.seconds(self.account, HOLD_OFF).unwrap_or(0);
+        self.refuse_first_change();
         self.forget_request();
         self.forget_refused();
         self.origin = Origin::Device;
@@ -834,16 +843,49 @@ impl<R: Random> Bootstrap<R> {
     }
 
     /// Until when no other server may make or delete anything, or write rights, at the latest: from
-    /// when the bootstrap server first changes something, until the bootstrap ends. `None` when they
+    /// when the bootstrap server asks for its first change, until the bootstrap ends. `None` when they
     /// may. An application with a [`Client`](crate::Client) for each server gives them this
     /// ([`Client::hold_rights`](crate::Client::hold_rights)) after each call to the bootstrap. An
     /// [`Endpoint`](crate::endpoint::Endpoint) does that by itself.
     pub fn holds_rights_until(&self) -> Option<Duration> {
         match &self.state {
+            _ if self.first_change.is_some() => {
+                let lifetime = self.config.transfers.exchange.exchange_lifetime();
+                let open_until = self.open_until.unwrap_or_default();
+                Some(open_until.saturating_add(lifetime.saturating_mul(2)))
+            }
             State::Configuring(session, _) if session.has_changes() => Some(self.over_at()),
             State::Storing(_) => Some(Duration::MAX),
             _ => None,
         }
+    }
+
+    /// Says until when an object may still answer a request of another server that changes rights or
+    /// instances ([`Client::rights_open_until`](crate::Client::rights_open_until)), the latest of all of
+    /// them.
+    ///
+    /// The first change of the bootstrap server waits for that, so that nothing changes what it goes by.
+    /// It is acknowledged and answered once this is called with `None`, or the time is over. The client
+    /// has given up on the object then, and takes no answer of it any more. That is 93 seconds by
+    /// default. No other server can make the wait longer, as [`holds_rights_until`](Self::holds_rights_until)
+    /// goes for them from the start of it.
+    ///
+    /// An application with a [`Client`](crate::Client) for each server calls this before it gives the
+    /// bootstrap a datagram, and after each call to a client. An
+    /// [`Endpoint`](crate::endpoint::Endpoint) does that by itself.
+    pub fn wait_for_rights(
+        &mut self,
+        until: Option<Duration>,
+        objects: &mut dyn Objects,
+        now: Duration,
+    ) {
+        self.open_until = until;
+        self.change_if_free(objects, now);
+    }
+
+    /// Whether the first change waits for what other servers have asked.
+    pub(crate) fn has_first_change(&self) -> bool {
+        self.first_change.is_some()
     }
 
     /// Whether a bootstrap is under way, or waits for its time.
@@ -905,11 +947,9 @@ impl<R: Random> Bootstrap<R> {
             State::Requesting(pending) if pending.respond_by.is_some_and(|at| at <= now) => {
                 self.failed(Failure::TimedOut, now);
             }
-            State::Configuring(_, until) if *until <= now => {
-                self.failed(Failure::Unfinished, now);
-            }
-            _ => {}
+            _ => self.end_if_over(now),
         }
+        self.change_if_free(objects, now);
         self.purge_if_due(objects, now);
         self.request_if_due(now);
     }
@@ -917,12 +957,15 @@ impl<R: Random> Bootstrap<R> {
     /// When to call [`handle_timeout`](Self::handle_timeout), if nothing happens before.
     pub fn poll_timeout(&self) -> Option<Duration> {
         let own = match &self.state {
+            State::Waiting(_) if self.first_change.is_some() => None,
             State::Idle | State::Storing(_) => None,
             State::Waiting(at) | State::Configuring(_, at) => Some(*at),
             State::Requesting(pending) => pending.respond_by,
         };
         let purge_at = self.purge_at();
+        let open_until = self.open_until.filter(|_| self.first_change.is_some());
         own.into_iter()
+            .chain(open_until)
             .chain(self.transfers.poll_timeout())
             .chain(purge_at.map(|at| at.max(self.look_at.unwrap_or_default())))
             .min()
@@ -940,6 +983,7 @@ impl<R: Random> Bootstrap<R> {
 
     /// Forgets the messages of the connection there was.
     fn drop_connection(&mut self) {
+        self.first_change = None;
         self.transfers = watched(new_transfers(self.config.transfers, &mut self.random));
         self.fresh.forget();
     }
@@ -976,7 +1020,7 @@ impl<R: Random> Bootstrap<R> {
     }
 
     fn request_if_due(&mut self, now: Duration) {
-        if matches!(self.state, State::Waiting(at) if at <= now) {
+        if matches!(self.state, State::Waiting(at) if at <= now) && self.first_change.is_none() {
             self.send_request(now);
         }
     }
@@ -1019,6 +1063,7 @@ impl<R: Random> Bootstrap<R> {
 
     fn failed(&mut self, failure: Failure, now: Duration) {
         self.forget_request();
+        self.refuse_first_change();
         self.forget_refused();
         let retry_at = match mem::replace(&mut self.origin, Origin::Device) {
             Origin::Device if failure == Failure::NotSent(SendError::TooFast) => {
@@ -1128,7 +1173,7 @@ impl<R: Random> Bootstrap<R> {
         now: Duration,
     ) -> Packet {
         let unauthorized = dispatch::response(ResponseType::Unauthorized);
-        if !self.listens || first_account(objects) != Some(self.account) {
+        if !self.may_start(objects) {
             return unauthorized;
         }
         if now < self.starts.from {
@@ -1165,7 +1210,70 @@ impl<R: Random> Bootstrap<R> {
         self.began_at.saturating_add(lifetime.saturating_mul(2))
     }
 
+    /// Ends a bootstrap whose time is over.
+    fn end_if_over(&mut self, now: Duration) {
+        if matches!(&self.state, State::Configuring(_, until) if *until <= now) {
+            self.failed(Failure::Unfinished, now);
+        }
+    }
+
     fn handle_request(&mut self, request: &Packet, objects: &mut dyn Objects, now: Duration) {
+        if self.first_change.is_some() {
+            // It is to be done after that one.
+            return self.transfers.ignore(request);
+        }
+        self.end_if_over(now);
+        if !self.has_to_wait(request, objects, now) {
+            return self.do_request(request, objects, now);
+        }
+        self.transfers.acknowledge(request);
+        self.first_change = Some(request.clone());
+        let unfinished_at = self.unfinished_at(now);
+        if let State::Configuring(_, until) = &mut self.state {
+            *until = unfinished_at;
+        }
+    }
+
+    /// Whether this may be the first change, while another server's request may still change what it
+    /// goes by.
+    fn has_to_wait(&self, request: &Packet, objects: &mut dyn Objects, now: Duration) -> bool {
+        let is_change = matches!(
+            request.header.code,
+            MessageClass::Request(RequestType::Put | RequestType::Delete)
+        );
+        is_change
+            && self.open_until.is_some_and(|until| until > now)
+            && match &self.state {
+                State::Configuring(session, _) => !session.has_changes(),
+                State::Idle | State::Waiting(_) => {
+                    self.may_start(objects) && now >= self.starts.from
+                }
+                State::Requesting(_) | State::Storing(_) => false,
+            }
+    }
+
+    /// Does the first change once nothing keeps it waiting.
+    fn change_if_free(&mut self, objects: &mut dyn Objects, now: Duration) {
+        if self.open_until.is_none_or(|until| until <= now)
+            && let Some(request) = self.first_change.take()
+        {
+            self.do_request(&request, objects, now);
+        }
+    }
+
+    fn refuse_first_change(&mut self) {
+        if let Some(request) = self.first_change.take() {
+            let response = dispatch::response(ResponseType::ServiceUnavailable);
+            respond(&mut self.transfers, &request, response);
+        }
+    }
+
+    /// Whether the bootstrap server may start a bootstrap by itself.
+    fn may_start(&self, objects: &mut dyn Objects) -> bool {
+        self.listens && first_account(objects) == Some(self.account)
+    }
+
+    fn do_request(&mut self, request: &Packet, objects: &mut dyn Objects, now: Duration) {
         // Before the request is done: it may be the one that asks for all rights again.
         #[cfg(feature = "access-control")]
         if let State::Configuring(session, _) = &mut self.state {

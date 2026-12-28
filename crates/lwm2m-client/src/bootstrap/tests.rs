@@ -668,6 +668,173 @@ fn the_bootstrap_server_can_be_first_while_the_device_waits_to_ask() {
     assert!(!setup.bootstrap.is_active());
 }
 
+impl Setup {
+    /// Says until when an object may still answer what another server has asked.
+    fn open_until(&mut self, until: Option<Duration>) {
+        self.call(|bootstrap, objects, now| bootstrap.wait_for_rights(until, objects, now));
+    }
+
+    /// Has the bootstrap server ask for something that has to wait, so that it is only acknowledged.
+    fn asks(&mut self, mut request: Packet) -> Packet {
+        self.next_id += 1;
+        request.header.message_id = self.next_id;
+        request.set_token(self.next_id.to_be_bytes().to_vec());
+        self.receive(&request);
+        let answer = self.sent();
+        assert_eq!(answer.header.code, MessageClass::Empty);
+        assert_eq!(answer.header.get_type(), MessageType::Acknowledgement);
+        assert_eq!(answer.header.message_id, request.header.message_id);
+        request
+    }
+
+    /// What a request gets that was acknowledged before.
+    fn gets(&mut self, request: &Packet) -> ResponseType {
+        let answer = self.sent();
+        assert_eq!(answer.header.get_type(), MessageType::Confirmable);
+        assert_eq!(answer.get_token(), request.get_token());
+        let mut acknowledgement = Packet::new();
+        let header = &mut acknowledgement.header;
+        header.set_type(MessageType::Acknowledgement);
+        header.code = MessageClass::Empty;
+        header.message_id = answer.header.message_id;
+        self.receive(&acknowledgement);
+        code(&answer)
+    }
+
+    fn is_silent(&mut self) -> bool {
+        self.bootstrap.poll_transmit(self.now).is_none()
+    }
+}
+
+#[test]
+fn the_first_change_waits_for_what_other_servers_have_asked() {
+    let mut setup = Setup::started();
+    let until = START + Duration::from_secs(90);
+    setup.open_until(Some(until));
+    // It can look, and nobody waits for that.
+    assert_eq!(code(&setup.get("/1", 112)), ResponseType::Content);
+    assert_eq!(setup.bootstrap.holds_rights_until(), None);
+    let first = setup.asks(request(RequestType::Delete, "/1"));
+    assert!(setup.bootstrap.holds_rights_until() > Some(until));
+    // The same again changes nothing, and any other is not lost: the server sends it again.
+    setup.receive(&first);
+    assert_eq!(setup.sent().header.code, MessageClass::Empty);
+    let mut second = request(RequestType::Delete, "/3303");
+    second.header.message_id = 7;
+    second.set_token(vec![7]);
+    setup.receive(&second);
+    assert!(setup.is_silent());
+    setup.at(START + Duration::from_secs(5));
+    assert!(setup.is_silent());
+
+    setup.open_until(None);
+    assert_eq!(setup.gets(&first), ResponseType::Deleted);
+    assert!(setup.is_silent());
+    setup.receive(&second);
+    assert_eq!(code(&setup.sent()), ResponseType::Deleted);
+    // What there is now to wait for is no matter to the next.
+    setup.open_until(Some(until));
+    assert_eq!(setup.delete("/"), ResponseType::Deleted);
+    setup.write_server(1, 101);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+}
+
+#[test]
+fn the_first_change_waits_no_longer_than_it_is_said() {
+    let mut setup = Setup::started();
+    let until = START + Duration::from_secs(90);
+    setup.open_until(Some(until));
+    let first = setup.asks(request(RequestType::Delete, "/"));
+    assert_eq!(setup.bootstrap.poll_timeout(), Some(until));
+    setup.at(until - Duration::from_millis(1));
+    assert!(setup.is_silent());
+    setup.at(until);
+    assert_eq!(setup.gets(&first), ResponseType::Deleted);
+    // One that is over is nothing to wait for.
+    let mut setup = Setup::started();
+    setup.open_until(Some(START));
+    assert_eq!(setup.delete("/"), ResponseType::Deleted);
+}
+
+#[test]
+fn the_bootstrap_server_that_starts_waits_too() {
+    let mut account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    account.hold_off = Some(20);
+    let mut setup = Setup::with(Config::default(), account);
+    setup.call(|it, objects, _| it.listen(objects)).unwrap();
+    setup.start().unwrap();
+    let until = START + Duration::from_secs(90);
+    setup.open_until(Some(until));
+    let first = setup.asks(request(RequestType::Delete, "/"));
+    assert!(setup.bootstrap.holds_rights_until() > Some(until));
+    assert_eq!(setup.bootstrap.poll_event(), None);
+    // The device does not ask meanwhile.
+    assert_eq!(setup.bootstrap.poll_timeout(), Some(until));
+    setup.at(START + Duration::from_secs(20));
+    assert!(setup.is_silent());
+    setup.at(until);
+    assert_eq!(setup.gets(&first), ResponseType::Deleted);
+    assert_eq!(setup.event(), Event::Started);
+    setup.write_server(1, 101);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+
+    // One that may not start does not wait.
+    let mut setup = Setup::new();
+    setup.open_until(Some(until));
+    assert_eq!(setup.delete("/"), ResponseType::Unauthorized);
+}
+
+#[test]
+fn a_first_change_that_waits_when_a_bootstrap_ends_changes_nothing() {
+    let until = START + Duration::from_secs(90);
+    let waiting = || {
+        let mut setup = Setup::started();
+        setup.open_until(Some(until));
+        let first = setup.asks(request(RequestType::Delete, "/"));
+        (setup, first)
+    };
+    // The application begins another.
+    let (mut setup, first) = waiting();
+    setup.start().unwrap();
+    assert_eq!(setup.gets(&first), ResponseType::ServiceUnavailable);
+    assert_eq!(queries(&setup.sent())[0], "ep=dev");
+    assert_eq!(setup.bootstrap.holds_rights_until(), None);
+
+    // The time for the bootstrap is over.
+    let lifetime = Config::default().transfers.exchange.exchange_lifetime();
+    let mut setup = Setup::started();
+    let over_at = START + 2 * lifetime;
+    while setup.now < over_at - Duration::from_secs(100) {
+        setup.now += Duration::from_secs(100);
+        assert_eq!(code(&setup.get("/1", 112)), ResponseType::Content);
+    }
+    setup.open_until(Some(over_at + Duration::from_secs(1)));
+    let first = setup.asks(request(RequestType::Delete, "/"));
+    setup.at(over_at);
+    assert_eq!(setup.gets(&first), ResponseType::ServiceUnavailable);
+    assert!(matches!(setup.event(), Event::Failed { .. }));
+
+    // The connection is gone, and so is who asked.
+    let (mut setup, _) = waiting();
+    setup.call(|bootstrap, _, now| bootstrap.disconnected(now));
+    assert!(matches!(setup.event(), Event::Failed { .. }));
+    setup.open_until(None);
+    assert!(setup.is_silent());
+    assert_eq!(setup.bootstrap.poll_event(), None);
+    assert_eq!(setup.bootstrap.holds_rights_until(), None);
+}
+
+#[test]
+fn a_request_after_the_end_of_a_bootstrap_is_not_taken_before_the_timer() {
+    let mut setup = Setup::started();
+    assert_eq!(setup.delete("/"), ResponseType::Deleted);
+    let over_at = setup.bootstrap.poll_timeout().unwrap();
+    setup.now = over_at;
+    assert_eq!(setup.finish(), ResponseType::Unauthorized);
+    let failure = Failure::Unfinished;
+    assert!(matches!(setup.event(), Event::Failed { failure: it, .. } if it == failure));
+}
+
 #[test]
 fn a_device_with_no_account_of_a_bootstrap_server_cannot_bootstrap() {
     let mut setup = Setup::new();

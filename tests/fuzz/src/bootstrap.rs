@@ -70,6 +70,7 @@ pub const TARGET: Target = Target {
         "a download begun",
         "left without rights",
         "purged its account",
+        "a first change waited",
     ],
 };
 
@@ -286,11 +287,13 @@ struct Sim {
     /// The most memory for the device to receive a datagram.
     to_receive: usize,
     started: usize,
-    /// Whether the device has sent a Bootstrap-Request since the last bootstrap began.
     /// What may leave the device without rights.
     asked_for: AskedFor,
     is_protected: bool,
+    /// Whether the device has sent a Bootstrap-Request since the last bootstrap began.
     asks: bool,
+    /// Until when an object may still answer what another server has asked.
+    open_until: Option<Duration>,
 }
 
 fn credentials(rng: &mut Rng) -> Credentials {
@@ -525,6 +528,7 @@ fn run(case: &mut Case) {
         server_config: server_config.clone(),
         started,
         asks: false,
+        open_until: None,
         asked_for: AskedFor::default(),
         is_protected,
     };
@@ -694,6 +698,14 @@ impl Sim {
                     case.count("started by the server");
                 }
             }
+            10 if rng.percent(40) => {
+                // Another server has asked an object for something that it is still at, or no longer.
+                let seconds = rng.below(94) as u64;
+                self.open_until = rng
+                    .percent(70)
+                    .then(|| self.now + Duration::from_secs(seconds));
+                bootstrap.wait_for_rights(self.open_until, objects, self.now);
+            }
             _ => {
                 self.deliver(case);
             }
@@ -710,9 +722,14 @@ impl Sim {
             let End { bootstrap, objects } = &mut self.device;
             let now = self.now;
             self.asked_for.hears(&datagram);
+            let was_held = bootstrap.holds_rights_until().is_some();
             case.within("memory to receive", self.to_receive, || {
                 bootstrap.receive(&datagram, objects, now);
             });
+            let is_open = self.open_until.is_some_and(|until| until > now);
+            if is_open && !was_held && bootstrap.holds_rights_until().is_some() {
+                case.count("a first change waited");
+            }
         } else {
             // The device has one server, so the other hears what is for that too.
             self.serve(case, DEVICE, &datagram);
@@ -890,6 +907,8 @@ impl Sim {
         self.link.heal();
         self.other = Transfers::new(params(&mut case.rng), 1);
         self.device.bootstrap.reconnected(self.now);
+        let End { bootstrap, objects } = &mut self.device;
+        bootstrap.wait_for_rights(None, objects, self.now);
         for _ in 0..40 {
             self.now += Duration::from_secs(100);
             self.settle(case);

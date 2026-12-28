@@ -224,6 +224,15 @@ impl Done {
         self.events.iter().filter_map(Event::touched)
     }
 
+    /// Whether this changes which instances there are, or who may do what.
+    pub(crate) fn changes_rights(&self) -> bool {
+        self.events.iter().any(|event| match event {
+            Event::Created(_) | Event::Deleted(_) => true,
+            Event::Written(path) => object_id(path) == Some(ACCESS_CONTROL),
+            _ => false,
+        })
+    }
+
     /// Whether this creates the instance.
     pub(crate) fn creates(&self, path: Path) -> bool {
         self.events.contains(&Event::Created(path))
@@ -277,7 +286,7 @@ impl Asking<'_> {
         done: Done,
         action: impl FnOnce(&mut Request) -> Result<(), Error>,
     ) -> Answer {
-        if done.events.iter().any(changes_rights) {
+        if done.changes_rights() {
             self.check_held()?;
         }
         self.touched.extend(done.touched());
@@ -285,15 +294,6 @@ impl Asking<'_> {
             Ok(()) => Ok(done),
             Err(none) => Err(none.then(Then::Conclude(Box::new(done)))),
         }
-    }
-}
-
-/// Whether this changes which instances there are, or who may do what.
-fn changes_rights(event: &Event) -> bool {
-    match event {
-        Event::Created(_) | Event::Deleted(_) => true,
-        Event::Written(path) => object_id(path) == Some(ACCESS_CONTROL),
-        _ => false,
     }
 }
 

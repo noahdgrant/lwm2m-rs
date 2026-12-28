@@ -2,10 +2,13 @@
 //!
 //! This is the one place that says so, and each function here says which of these rules it does.
 //!
-//! What the bootstrap server does is in the changes, and the device has it at the end. Until then no
-//! server makes or deletes anything, or writes rights: see
-//! [`Client::hold_rights`](crate::Client::hold_rights). So the changes alone say what the rights are to
-//! be.
+//! What the bootstrap server does is in the changes, and the device has it at the end. From when it asks
+//! for the first one until then no other server begins to make or delete anything, or to write rights:
+//! see [`Client::hold_rights`](crate::Client::hold_rights). What an object has begun for one before that
+//! is answered or given up before the first change is done: see
+//! [`Bootstrap::wait_for_rights`](super::Bootstrap::wait_for_rights). So no other server changes what
+//! the changes go by, and they alone say what the rights are to be. Only the application can still
+//! change something.
 //!
 //! # What the text demands
 //!

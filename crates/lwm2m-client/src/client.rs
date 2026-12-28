@@ -1168,14 +1168,29 @@ impl<R: Random> Client<R> {
 
     /// Has the server wait that wants to make or delete an instance, or write to the Access Control
     /// object (2), until this time or until this is called with `None`. It gets a 5.03 (Service
-    /// Unavailable) that says when to try again, within a minute. All else goes on, and so does what an
-    /// object has begun and answers later.
+    /// Unavailable) that says when to try again, within a minute. All else goes on. What an
+    /// object has begun before and answers later is done too: see
+    /// [`rights_open_until`](Self::rights_open_until).
     ///
     /// It is for a bootstrap ([`Bootstrap::holds_rights_until`](crate::bootstrap::Bootstrap::holds_rights_until)),
     /// which goes by the rights and the instances that there were when it began to change them. During one
     /// a client may ignore requests (LwM2M Core 1.1, section 6.1.1).
     pub fn hold_rights(&mut self, until: Option<Duration>) {
         self.held_until = until;
+    }
+
+    /// Until when an object may still answer that it has made or deleted an instance, or written rights,
+    /// for a request that it answers [later](crate::Request::later). `None` when there is no such
+    /// request. No answer counts after that. A bootstrap waits for that before
+    /// it changes anything: see
+    /// [`Bootstrap::wait_for_rights`](crate::bootstrap::Bootstrap::wait_for_rights).
+    pub fn rights_open_until(&self) -> Option<Duration> {
+        let changes = |waiting: &&Waiting| match &waiting.later.then {
+            Then::Conclude(done) => done.changes_rights(),
+            Then::Read(_) => false,
+        };
+        let waiting = self.waiting.iter().filter(changes);
+        waiting.map(|waiting| waiting.expires).max()
     }
 
     /// Tells the client that something of the objects changed: their instances, or the lifetime in
@@ -1376,6 +1391,11 @@ impl<R: Random> Client<R> {
         let of_ticket = |waiting: &Waiting| waiting.later.id == ticket.id;
         if let Some(index) = self.waiting.iter().position(of_ticket) {
             let mut waiting = self.waiting.remove(index);
+            // A bootstrap may count on it from then on, before `handle_timeout` is called.
+            let result = match waiting.expires <= now {
+                true => Err(Error::Unavailable),
+                false => result,
+            };
             match (waiting.later.then, T::answered(result)) {
                 (Then::Read(place), Answered::Read(result)) => {
                     waiting.read.insert(place, result);
@@ -1492,6 +1512,13 @@ impl<R: Random> Client<R> {
     /// Whether a ticket was taken from a request of this client's server.
     pub(crate) fn has_given<T>(&self, ticket: &Ticket<T>) -> bool {
         ticket.id.client == self.next_ticket.client
+    }
+
+    /// Whether a request still waits for the answer with this ticket.
+    #[cfg(all(test, feature = "access-control"))]
+    pub(crate) fn awaits(&self, ticket: &Ticket) -> bool {
+        let mut waiting = self.waiting.iter();
+        waiting.any(|waiting| waiting.later.id == ticket.id)
     }
 
     /// Changes when it tries again after the next failure.

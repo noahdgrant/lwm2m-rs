@@ -387,7 +387,8 @@ pub trait Object {
     /// An object that makes instances [later](Error::Later) has to check that it is not making one
     /// with the same ID already, and refuse then, such as with [`Error::Unavailable`]. The client
     /// only keeps apart the Creates that wait in it: it does not know of those of another server's
-    /// client, nor of one that it has given up and the object is still at.
+    /// client, nor of one that it has given up and the object is still at. The rights of the server to
+    /// what it makes come with the answer, and not when that is too late: see [`Request`].
     ///
     /// The object has to limit how many instances it takes.
     fn create(
@@ -399,6 +400,10 @@ pub trait Object {
     }
 
     /// Removes an instance. The client never asks for this of Device (3).
+    ///
+    /// The rights to the instance go with the answer. An object that answers [later](Error::Later) has
+    /// to do that before it makes another with the same ID, which these rights would go for until
+    /// then. They stay when the answer is too late: see [`Request`].
     fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
         Err(Error::NotAllowed)
     }
