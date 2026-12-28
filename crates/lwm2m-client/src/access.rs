@@ -14,7 +14,7 @@
 //! - [`Changes::check`](crate::bootstrap::Changes), for all that a bootstrap changes: when the
 //!   server finishes, and again when the changes are stored and the objects get them. It refuses
 //!   those that take the last one away ([`opens`]), unless the bootstrap server has deleted the whole
-//!   object, or each instance, or the account of its owner, or of the only server that had access to
+//!   object, or each instance, or the account of its owner, or of the last server that could access
 //!   it. It also refuses them when a write of rights got an error, and the bootstrap server has not
 //!   deleted the whole object since. With
 //!   [`Config::keep_rights`](crate::bootstrap::Config::keep_rights) only that counts, and any error

@@ -774,7 +774,7 @@ fn a_server_loses_its_rights_when_only_a_deleted_one_could_get_to_them() {
     for config in configs() {
         let is_kept = config.bootstrap.keep_rights;
         let rights = [
-            Rights::new(PARTS, 0, 2),
+            Rights::new(PARTS, 0, NEW).grant(2, READ),
             Rights::new(2, 0, 1),
             Rights::new(3, 0, 2),
         ];
@@ -795,6 +795,48 @@ fn a_server_loses_its_rights_when_only_a_deleted_one_could_get_to_them() {
         assert_eq!(read, Some(expected));
         let read = world.says(2, RequestType::Get, "/3/0/16");
         assert_eq!(read, Some(ResponseType::Content));
+    }
+}
+
+#[test]
+fn a_server_still_manages_the_rights_that_it_owns_when_one_that_had_rights_to_them_is_deleted() {
+    for config in configs() {
+        let rights = [
+            Rights::new(PARTS, 0, 2),
+            Rights::new(2, 0, 1),
+            Rights::new(3, 0, 2),
+        ];
+        let mut world = World::shared_with(config, &[1, 2], &[0], &rights);
+        world.begin();
+        let deleted = world.configures(RequestType::Delete, "/0/1");
+        assert_eq!(deleted, Some(ResponseType::Deleted));
+        world.finishes();
+        let read = world.says(2, RequestType::Get, "/2/0");
+        assert_eq!(read, Some(ResponseType::Content));
+        let right = Node::new(Path::ResourceInstance(2, 0, 2, 2), 15.into());
+        let written = world.result(world.peer(2), RequestType::Put, "/2/0/2", &[right]);
+        assert_eq!(written, Some(ResponseType::Changed));
+        let read = world.says(2, RequestType::Get, "/3311/0/0");
+        assert_eq!(read, Some(ResponseType::Content));
+    }
+}
+
+#[test]
+fn rights_that_another_server_owns_keep_the_device_closed_when_one_that_had_rights_to_them_is_deleted()
+ {
+    for config in configs() {
+        let rights = [Rights::new(PARTS, 0, 2), Rights::new(2, 0, 1)];
+        let mut world = World::shared_with(config, &[1, 2, 3], &[0], &rights);
+        for is_done in [false, true] {
+            if is_done {
+                world.begin();
+                let deleted = world.configures(RequestType::Delete, "/0/1");
+                assert_eq!(deleted, Some(ResponseType::Deleted));
+                world.finishes();
+            }
+            let read = world.says(3, RequestType::Get, "/3311/0/0");
+            assert_eq!(read, Some(ResponseType::Unauthorized), "{is_done}");
+        }
     }
 }
 
@@ -907,13 +949,21 @@ impl Gone {
         self.all || self.ids.contains(&id) || self.servers.contains(&rights.owner)
     }
 
-    /// The account of this server goes, while there are these rights. An instance of object 2 that only
-    /// it can access goes too, whoever has rights by that ("the Object Instance and the corresponding
-    /// Access Control Object Instance MUST be deleted": LwM2M Transport 1.1, section 5.2.5).
-    fn server<'a>(&mut self, server: u16, rights: impl Iterator<Item = &'a Rights>) {
-        let owned = rights.filter(|it| it.object == 2 && it.owner == server);
-        self.ids.extend(owned.map(|it| it.instance));
+    /// The account of this server goes, while there are these rights by ID. An instance of object 2 that
+    /// only it can access goes too, whoever has rights by that ("the Object Instance and the
+    /// corresponding Access Control Object Instance MUST be deleted": LwM2M Transport 1.1, section
+    /// 5.2.5). The owner in an instance can access it (Core 1.1, section 8.1.2.2).
+    fn server(&mut self, server: u16, rights: &BTreeMap<u16, Rights>) {
         self.servers.insert(server);
+        // One that has gone may have left what it owned to another.
+        let is_gone = |owner| self.servers.contains(&owner);
+        let owned = (rights.values()).filter(|it| it.object == 2 && is_gone(it.owner));
+        let lost = owned.map(|it| it.instance).filter(|id| {
+            let managed = rights.get(id).filter(|it| it.instance != NEW);
+            managed.is_none_or(|it| it.owner == NEW || is_gone(it.owner))
+        });
+        let lost: Vec<_> = lost.collect();
+        self.ids.extend(lost);
     }
 }
 
@@ -1057,8 +1107,8 @@ impl Run {
         // Some devices begin without any rights.
         let kind = dice.roll(8);
         if kind == 1 {
-            // Few, of which the first goes with the account of the server that has the second.
-            access.put(Rights::new(3, 0, 1));
+            // Few, of which the first can go with the account of the server that has the second.
+            access.put(Rights::new(3, 0, dice.one_of(&[1, NEW])).grant(1, ALL));
             access.put(Rights::new(2, 0, 2));
         } else if kind > 1 {
             access.put(Rights::new(3, 0, 1));
@@ -1335,9 +1385,9 @@ impl Run {
             }
             Effect::DeleteAccount(server) => {
                 configured.gone.own |= configured.accounts.contains(&server);
-                let there = self.world.objects.5.instances.values();
-                let there = there.chain(configured.written.values());
-                configured.gone.server(server, there);
+                let mut there = self.world.objects.5.instances.clone();
+                there.extend(configured.written.clone());
+                configured.gone.server(server, &there);
             }
             Effect::DeleteAll => {
                 let wrote = &mut configured.wrote;
