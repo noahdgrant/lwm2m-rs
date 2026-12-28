@@ -18,6 +18,7 @@ use lwm2m_client::{
 };
 use lwm2m_core::{
     bootstrap::BootstrapRequest,
+    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{DataFormat, Node, Value, ValueType},
     path::Path,
     registration::Register,
@@ -33,7 +34,10 @@ use lwm2m_tokio::{
     EndpointDriver, EndpointEvent, Notification, Server, ServerError, UdpConnector, UdpPeer,
     UdpServer,
 };
-use tokio::sync::{broadcast::Receiver, mpsc, watch};
+use tokio::{
+    net::UdpSocket,
+    sync::{broadcast::Receiver, mpsc, watch},
+};
 
 type Objects = (Security, ServerObject, Device);
 
@@ -900,4 +904,99 @@ async fn each_of_two_servers_may_do_what_the_bootstrap_server_and_the_other_let_
         ),
         "{ended:?}"
     );
+}
+
+/// Takes the next message, which is to be a confirmable request, and answers it.
+async fn answer(socket: &UdpSocket, code: ResponseType) -> SocketAddr {
+    let mut buffer = [0; 1500];
+    let (length, from) = socket.recv_from(&mut buffer).await.unwrap();
+    let request = Packet::from_bytes(&buffer[..length]).unwrap();
+    assert!(matches!(request.header.code, MessageClass::Request(_)));
+    let mut answer = Packet::new();
+    answer.header.set_type(MessageType::Acknowledgement);
+    answer.header.code = MessageClass::Response(code);
+    answer.header.message_id = request.header.message_id;
+    answer.set_token(request.get_token().to_vec());
+    let answer = answer.to_bytes().unwrap();
+    socket.send_to(&answer, from).await.unwrap();
+    from
+}
+
+#[tokio::test]
+async fn a_server_learns_when_to_try_again_what_a_bootstrap_holds_up() {
+    let mut server = TestServer::new(true).await;
+    // It begins to change something, and does not go on.
+    let bootstrap_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (mut security, mut servers, device) = objects(bootstrap_server.local_addr().unwrap());
+    let uri = format!("coap://{}", server.address);
+    let account = SecurityAccount::server(1, uri, Credentials::None);
+    security.accounts.insert(1, account);
+    servers.accounts = ServerObject::new(1, 300).accounts;
+    let level = Path::Resource(3311, 0, LEVEL);
+    let lights = Lights([(0, 7.into()), (1, 7.into())].into());
+    let mut access = AccessControl::default();
+    let mut creates = AccessControlInstance::new(3311, u16::MAX, u16::MAX);
+    creates.rights.insert(1, AccessRights::CREATE);
+    let owned = AccessControlInstance::new(3311, 0, 1);
+    access.instances = [(0, owned), (1, creates)].into();
+    let objects = (security, servers, device, access, lights);
+    // A bootstrap takes twice the EXCHANGE_LIFETIME at most. That is less than a minute here, so
+    // that the device says less than what is assumed when it says nothing.
+    let mut config = Config::default();
+    config.bootstrap.transfers.exchange.max_latency = Duration::ZERO;
+    config.bootstrap.transfers.exchange.max_retransmit = 1;
+    config.bootstrap.transfers.exchange.ack_timeout = Duration::from_secs(5);
+    let longest = config.bootstrap.transfers.exchange.exchange_lifetime() * 2;
+    assert!(longest < Duration::from_secs(60));
+    let (endpoint, driver) = Endpoint::new(
+        |objects: &(Security, ServerObject, Device, AccessControl, Lights), instance| {
+            AccountConnector::new(&objects.0.accounts[&instance])
+        },
+        Register::new("device", 300),
+        objects,
+        config,
+    )
+    .unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    let id = server.registered().await;
+
+    endpoint.bootstrap().await.unwrap();
+    let device = answer(&bootstrap_server, ResponseType::Changed).await;
+    let mut delete = Packet::new();
+    delete.header.set_type(MessageType::Confirmable);
+    delete.header.code = MessageClass::Request(RequestType::Delete);
+    delete.header.message_id = 1;
+    delete.set_token(vec![1]);
+    for segment in ["3311", "1"] {
+        delete.add_option(CoapOption::UriPath, segment.into());
+    }
+    let delete = delete.to_bytes().unwrap();
+    bootstrap_server.send_to(&delete, device).await.unwrap();
+    let mut buffer = [0; 1500];
+    let (length, _) = bootstrap_server.recv_from(&mut buffer).await.unwrap();
+    let deleted = Packet::from_bytes(&buffer[..length]).unwrap();
+    assert_eq!(deleted.header.get_code(), "2.02");
+
+    let server = &server.server;
+    let new = [Node::new(Path::Resource(3311, 2, LEVEL), 7.into())];
+    let rights = Path::Instance(2, 0);
+    let owner = [Node::new(Path::Resource(2, 0, 3), 1.into())];
+    for refused in [
+        server.create(id, 3311, new).await.map(|_| ()),
+        server.delete(id, Path::Instance(3311, 0)).await,
+        server.write(id, rights, owner).await,
+    ] {
+        let Err(ServerError::Request(RequestError::Refused {
+            code, retry_after, ..
+        })) = refused
+        else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        let wait = retry_after.unwrap();
+        assert!(wait > Duration::ZERO && wait <= longest, "{wait:?}");
+    }
+    // All else goes on.
+    server.read(id, level).await.unwrap();
 }

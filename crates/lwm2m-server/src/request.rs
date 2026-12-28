@@ -6,7 +6,7 @@ use lwm2m_core::{
     blockwise::Failure,
     coap::{
         CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType,
-        option_value::OptionValueU16,
+        option_value::{OptionValueU16, OptionValueU32},
     },
     data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     discover::{self, Link},
@@ -21,6 +21,9 @@ use crate::{ObservationId, Registration};
 
 /// The CoAP Content-Format number of CoRE Link Format.
 pub(crate) const LINK_FORMAT: u16 = 40;
+
+/// The Max-Age of a response that does not say it (RFC 7252, section 5.10.5).
+const DEFAULT_MAX_AGE: u32 = 60;
 
 /// What a device is asked to do (LwM2M Core 1.1, section 6.3).
 ///
@@ -571,6 +574,14 @@ pub enum RequestError {
         code: StatusCode,
         /// What the device says to a person, which is often nothing.
         diagnostic: String,
+        /// With 5.03 (Service Unavailable), how long after the answer to try again. The device says
+        /// it in the Max-Age option (RFC 7252, section 5.9.3.4). It is 60 seconds when the option is
+        /// not there or malformed (section 5.10.5). With any other code it is `None`.
+        ///
+        /// The server does not send the request again by itself: wait for this long, and then do.
+        /// A device can say anything from nothing to 136 years, so have your own least and longest
+        /// wait, and give up after some attempts.
+        retry_after: Option<Duration>,
     },
     /// The device's answer is not one to the request, or cannot be read. The device may have acted
     /// on the request.
@@ -635,10 +646,14 @@ impl fmt::Display for RequestError {
             Self::TimedOut => f.write_str("the device did not answer in time"),
             Self::Rejected => f.write_str("the device rejected the message"),
             Self::Transfer(_) => f.write_str("the transfer of a large body failed"),
-            Self::Refused { code, diagnostic } if diagnostic.is_empty() => {
+            Self::Refused {
+                code, diagnostic, ..
+            } if diagnostic.is_empty() => {
                 write!(f, "the device refused with {code}")
             }
-            Self::Refused { code, diagnostic } => {
+            Self::Refused {
+                code, diagnostic, ..
+            } => {
                 write!(f, "the device refused with {code}: {diagnostic}")
             }
             Self::Unreadable { reason } => {
@@ -665,6 +680,19 @@ pub(crate) fn succeeded(response: &Packet) -> bool {
     u8::from(response.header.code) >> 5 == 2
 }
 
+/// How long to wait before the next attempt, if the response is 5.03.
+fn retry_after(response: &Packet) -> Option<Duration> {
+    if response.header.code != MessageClass::Response(ResponseType::ServiceUnavailable) {
+        return None;
+    }
+    // The option is elective, so one that is malformed is ignored, and so are all after the first
+    // (RFC 7252, sections 5.4.3 and 5.4.5).
+    let seconds = response.get_first_option_as::<OptionValueU32>(CoapOption::MaxAge);
+    let seconds = seconds.and_then(Result::ok);
+    let seconds = seconds.map_or(DEFAULT_MAX_AGE, |seconds| seconds.0);
+    Some(Duration::from_secs(seconds.into()))
+}
+
 /// What the answer to a request is when it succeeds.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Expected {
@@ -687,6 +715,7 @@ impl Expected {
             return Err(RequestError::Refused {
                 code: u8::from(packet.header.code).into(),
                 diagnostic: String::from_utf8_lossy(&packet.payload).into_owned(),
+                retry_after: retry_after(&packet),
             });
         }
         // One that is critical has an odd number, and none that is understood here is (RFC 7252,

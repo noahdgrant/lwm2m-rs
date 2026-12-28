@@ -1068,8 +1068,17 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let result = observation
             .expected
             .read(notification, options, &self.model);
-        let reason = if let Err(RequestError::Refused { code, diagnostic }) = result {
-            ObservationEnd::Refused { code, diagnostic }
+        let reason = if let Err(RequestError::Refused {
+            code,
+            diagnostic,
+            retry_after,
+        }) = result
+        {
+            ObservationEnd::Refused {
+                code,
+                diagnostic,
+                retry_after,
+            }
         } else {
             self.events.push_back(Event::Notified { id, result });
             ObservationEnd::Stopped

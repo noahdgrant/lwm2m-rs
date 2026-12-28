@@ -430,10 +430,37 @@ fn a_client_that_refuses_a_step_is_sent_no_more() {
             error: RequestError::Refused {
                 code: StatusCode::NOT_ACCEPTABLE,
                 diagnostic: String::new(),
+                retry_after: None,
             },
         };
         assert_eq!(events(&mut server), [failed]);
         assert_eq!(server.sessions(), 0);
+    }
+}
+
+#[test]
+fn a_client_that_cannot_take_a_step_now_says_when_to_try_again() {
+    for (max_age, seconds) in [(Some(vec![7]), 7), (None, 60)] {
+        let mut server = server();
+        let mut peer = Peer::new(HOME);
+        let asked = peer.bootstrap(&mut server, &["ep=dev"], START).1.unwrap();
+        events(&mut server);
+        let mut busy = response(ResponseType::ServiceUnavailable);
+        if let Some(value) = max_age {
+            busy.add_option(CoapOption::MaxAge, value);
+        }
+        assert_eq!(peer.reply(&mut server, &asked, busy, START), None);
+        let failed = Event::Failed {
+            address: HOME,
+            endpoint: String::from("dev"),
+            step: Step::Delete(SECURITY),
+            error: RequestError::Refused {
+                code: StatusCode::SERVICE_UNAVAILABLE,
+                diagnostic: String::new(),
+                retry_after: Some(Duration::from_secs(seconds)),
+            },
+        };
+        assert_eq!(events(&mut server), [failed]);
     }
 }
 
@@ -906,6 +933,7 @@ fn a_client_without_an_object_is_told_apart_from_one_that_says_nothing_of_itself
         error: RequestError::Refused {
             code: StatusCode::NOT_FOUND,
             diagnostic: String::new(),
+            retry_after: None,
         },
     };
     assert_eq!(events(&mut server).pop(), Some(failed));
@@ -1059,6 +1087,7 @@ fn a_wrong_answer_ends_the_bootstrap_of_that_client_only() {
     let refused = RequestError::Refused {
         code: StatusCode::METHOD_NOT_ALLOWED,
         diagnostic: String::new(),
+        retry_after: None,
     };
     let mut critical = content(11542, b"");
     critical.add_option(CoapOption::Unknown(65001), Vec::new());

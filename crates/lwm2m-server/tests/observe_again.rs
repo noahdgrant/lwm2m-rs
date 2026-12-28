@@ -198,6 +198,29 @@ fn the_format_that_was_asked_for_is_asked_for_again() {
     assert_eq!((*id, code.to_string().as_str()), (observation, "4.06"));
 }
 
+#[test]
+fn a_device_that_cannot_observe_now_says_when_to_try_again() {
+    let mut busy = response(ResponseType::ServiceUnavailable);
+    busy.add_option(CoapOption::MaxAge, vec![30]);
+    for registers_again in [false, true] {
+        let (mut server, mut device, _, observation, mut request) = observed();
+        if registers_again {
+            send_register(&mut device, NAME, OBJECTS);
+            request = device.asked(&mut server, START);
+            events(&mut server);
+            device.respond(&mut server, &request, busy.clone(), START);
+        } else {
+            let token = request.get_token();
+            notify(&mut server, &mut device, token, busy.clone(), START);
+        }
+        let ended = ended(&events(&mut server));
+        let [(id, ObservationEnd::Refused { retry_after, .. })] = &ended[..] else {
+            panic!("{ended:?}");
+        };
+        assert_eq!((*id, *retry_after), (observation, Some(seconds(30))));
+    }
+}
+
 /// Adds observations of these to a device that answers.
 fn observe_more(server: &mut TestServer, device: &mut Device, id: &RegistrationId, paths: &[Path]) {
     for path in paths {
