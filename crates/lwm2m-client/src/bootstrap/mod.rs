@@ -258,6 +258,9 @@ pub enum Event {
     Started,
     /// The bootstrap server said that it is done, and was told that the configuration is not
     /// consistent. It may correct that and finish again.
+    ///
+    /// With an [`Inconsistency::Object`] the objects may not be as they were: see
+    /// [`Failed`](Self::Failed).
     Inconsistent(Inconsistency),
     /// The bootstrap is done, and the objects are as the bootstrap server wants them. It has no
     /// more rights.
@@ -284,7 +287,16 @@ pub enum Event {
         /// the Security object).
         account_timeout: Option<Duration>,
     },
-    /// The bootstrap failed. The objects are as they were before it.
+    /// The bootstrap failed. The objects are as they were before it, unless one of the application has
+    /// refused what the bootstrap server has written or deleted. That is so with [`Failure::NotTaken`],
+    /// and after an [`Inconsistent`](Self::Inconsistent) with an [`Inconsistency::Object`], whatever the
+    /// failure is. Then what such objects have done before stays, such as instances that they have
+    /// deleted ([`Object`](crate::Object#bootstrap)).
+    ///
+    /// A [`Client`](crate::Client) that is there from before has to look at the objects again then
+    /// ([`Client::objects_changed`](crate::Client::objects_changed)), and has to be told of the objects of
+    /// the application ([`Client::values_changed`](crate::Client::values_changed)). An
+    /// [`Endpoint`](crate::endpoint::Endpoint) does that by itself.
     #[non_exhaustive]
     Failed {
         /// Why.
@@ -365,17 +377,23 @@ pub enum Inconsistency {
     /// of servers that others took the place of. It has to write others, or to delete the whole object
     /// (`/2`, or `/`) if it wants that. With `Config::keep_rights` it has to do so also when it has
     /// deleted each instance by itself, as it need not know which one is the last.
+    ///
+    /// And that a device of LwM2M 1.0 has several servers, the bootstrap server not counted, and no
+    /// instance of that object, whether it supports it or not (LwM2M 1.0.2, sections 5.2.6 and 7.3.1.3).
+    /// From 1.1 on it can: each server has all rights then (LwM2M Core 1.1, section 8).
     AccessControl,
     /// This object does not take what is written to it: see
     /// [`Object::accepts`](crate::Object::accepts), and [`Object`](crate::Object#bootstrap) for one that
-    /// is not configurable.
+    /// is not configurable. Also that it still has an instance that was deleted, by itself or with
+    /// everything (LwM2M Core 1.1, section 6.1.7.6).
     Object(u16),
     /// The objects would hold more than [`Config::max_stored_size`].
     TooLarge,
 }
 
 /// Why the objects do not have the changes that the application has stored. They are as they were, but
-/// for what [`Bootstrap::stored`] says of those of the application. Store the objects as they are then, as the device would start with something else otherwise.
+/// for what [`Bootstrap::stored`] says of those of the application. Store the objects as they are then,
+/// as the device would start with something else otherwise.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StoredError {
@@ -527,8 +545,10 @@ struct Pending {
 /// object. The objects have nothing of it until the server says
 /// that it is done, and the whole is consistent. Then they have all of it. So a bootstrap that
 /// ends half-way changes nothing, and the device still has what it needs to try again. There is one
-/// exception: an object of the application can refuse a write only then. The bootstrap server is told
-/// (4.06), and the others have nothing of it, but what such objects have done before stays.
+/// exception: an object of the application can refuse a write or a delete only then. The bootstrap server is
+/// told (4.06), and the others have nothing of it, but what such objects have done before stays. That
+/// server can go on, such as write again what cannot be deleted, unless the changes were
+/// [stored first](Self::store_first): then the bootstrap has failed.
 ///
 /// It deletes the account of the bootstrap server once the time is over for which that may be kept
 /// after a bootstrap ([`Event::AccountPurged`]). For that, go on calling
@@ -601,7 +621,8 @@ struct Pending {
 /// something that is not there. After an error it can delete `/2` once more.
 ///
 /// An Access Control object that is not [configurable](crate::Definition::configurable) stays as it
-/// is through all of this.
+/// is through all of this. When it has an instance, a Delete of everything has the bootstrap refused, as
+/// that instance cannot go.
 ///
 /// That is so with the Access Control object of this crate, which takes the feature
 /// `access-control`. An application with its own has to clean up when it gets [`Event::Finished`],
@@ -718,7 +739,8 @@ impl<R: Random> Bootstrap<R> {
     ///
     /// After an error the bootstrap server is told that the configuration is not consistent (4.06). The
     /// objects have none of the changes, but for what one of the application has done before it
-    /// refused something ([`Object`](crate::Object#bootstrap)), and the storage has something else.
+    /// refused something ([`Object`](crate::Object#bootstrap)), and the storage has something else. What a
+    /// [`Client`](crate::Client) has to be told then is at [`Event::Failed`].
     pub fn stored(
         &mut self,
         changes: &Changes,

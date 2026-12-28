@@ -2629,6 +2629,10 @@ mod tests {
         ) -> Result<Contents, Error> {
             Err(Error::NotFound)
         }
+
+        fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+            Err(Error::NotAllowed)
+        }
     }
 
     /// Objects such as `</1/0>,</5>`.

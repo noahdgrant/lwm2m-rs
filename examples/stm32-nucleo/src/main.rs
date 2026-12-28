@@ -7,7 +7,7 @@
 #![no_std]
 #![no_main]
 
-#[cfg(feature = "bootstrap")]
+#[cfg(feature = "client")]
 extern crate alloc;
 
 use embassy_executor::Spawner;
@@ -127,6 +127,7 @@ async fn application(
 
 #[cfg(feature = "client")]
 mod client {
+    use alloc::{collections::BTreeMap, vec::Vec};
     use core::{cell::RefCell, mem::MaybeUninit, net::Ipv4Addr, ptr::addr_of_mut};
 
     use embassy_net::Stack;
@@ -158,11 +159,24 @@ mod client {
         &[Resource::read_write(5850, ValueType::Boolean).mandatory()],
     );
 
-    pub struct Light(Output<'static>);
+    pub struct Light {
+        led: Output<'static>,
+        /// By a bootstrap server, until it writes the light again or the board restarts.
+        is_deleted: bool,
+    }
+
+    /// Whether a bootstrap server asks, and not one of the others.
+    fn is_bootstrap(request: &Request) -> bool {
+        request.server() == u16::MAX
+    }
 
     impl Object for Light {
         fn definition(&self) -> Definition<'_> {
             LIGHT
+        }
+
+        fn instances(&self) -> Vec<u16> {
+            (!self.is_deleted).then_some(0).into_iter().collect()
         }
 
         fn read(
@@ -171,7 +185,7 @@ mod client {
             _resource: u16,
             _request: &mut Request<Contents>,
         ) -> Result<Contents, Error> {
-            Ok(self.0.is_set_high().into())
+            Ok(self.led.is_set_high().into())
         }
 
         fn write(
@@ -181,8 +195,29 @@ mod client {
             _request: &mut Request,
         ) -> Result<(), Error> {
             if let Some(Contents::Single(Value::Boolean(on))) = values.remove(&5850) {
-                self.0.set_level(on.into());
+                self.led.set_level(on.into());
             }
+            Ok(())
+        }
+
+        fn create(
+            &mut self,
+            mut instances: BTreeMap<u16, Values>,
+            request: &mut Request,
+        ) -> Result<(), Error> {
+            let Some(values) = instances.remove(&0).filter(|_| is_bootstrap(request)) else {
+                return Err(Error::NotAllowed);
+            };
+            self.is_deleted = false;
+            self.write(0, values, request)
+        }
+
+        // Many bootstrap servers delete everything first, and a bootstrap fails when something stays.
+        fn delete(&mut self, _instance: u16, request: &mut Request) -> Result<(), Error> {
+            if !is_bootstrap(request) {
+                return Err(Error::NotAllowed);
+            }
+            self.is_deleted = true;
             Ok(())
         }
     }
@@ -201,7 +236,11 @@ mod client {
         let random = RefCell::new(random);
         // All that draw from it have the same source.
         let random = |bytes: &mut [u8]| random.borrow_mut().fill_bytes(bytes);
-        run(stack, server, random, registered, Light(light)).await;
+        let light = Light {
+            led: light,
+            is_deleted: false,
+        };
+        run(stack, server, random, registered, light).await;
     }
 }
 

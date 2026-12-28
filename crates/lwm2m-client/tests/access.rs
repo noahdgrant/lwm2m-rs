@@ -869,6 +869,15 @@ fn rights_that_cannot_be_are_refused() {
     assert_eq!(world.put(1, "/2/0/2", &of(18)), "4.00");
     assert_eq!(world.things.access, before);
     assert_eq!(world.put(1, "/2/0/2", &of(17)), "2.04");
+
+    // The client itself can have added those of a new owner. As many as there are can be written back.
+    let rights = &mut world.access().instances.get_mut(&0).unwrap().rights;
+    rights.insert(17, READ);
+    assert_eq!(world.put(1, "/2/0/2", &of(19)), "4.00");
+    // But no other in the place of one.
+    let other = of(18).replace("/2/0/2/17", "/2/0/2/99");
+    assert_eq!(world.put(1, "/2/0/2", &other), "4.00");
+    assert_eq!(world.put(1, "/2/0/2", &of(18)), "2.04");
 }
 
 #[test]
@@ -1293,6 +1302,23 @@ fn the_only_server_has_all_rights_in_1_0() {
     assert_eq!(world.plain(1, RequestType::Get, "/3311/0/1"), "4.01");
 }
 
+/// LwM2M 1.0.2, section 7.3.1.2.1.
+#[test]
+fn several_servers_of_1_0_create_nothing_while_there_are_no_rights() {
+    let new = r#"[{"n":"/3311/9/1","v":1}]"#;
+    for (version, expected) in [
+        (ProtocolVersion::V1_0, "4.01"),
+        (ProtocolVersion::V1_1, "2.01"),
+    ] {
+        let mut world = World::with(things([]), version);
+        assert_eq!(world.post(1, "/3311", new), expected);
+        assert_eq!(world.plain(1, RequestType::Get, "/3311/0/1"), "2.05");
+    }
+    let to_create = Rights::new(3311, 65535, 65535).grant(1, CREATE);
+    let mut world = World::with(things([to_create]), ProtocolVersion::V1_0);
+    assert_eq!(world.post(1, "/3311", new), "2.01");
+}
+
 #[test]
 fn a_server_whose_account_has_no_number_has_no_rights() {
     let mut world = World::new([Rights::new(3311, 0, 1).grant(0, READ)]);
@@ -1455,10 +1481,18 @@ impl Object for Stored {
     fn access_control(&mut self) -> Option<&mut AccessControl> {
         self.0.access_control()
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 impl Object for Forgetful {
     passes_on!();
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 impl Object for Own {
@@ -1466,6 +1500,10 @@ impl Object for Own {
 
     fn checks_access(&self) -> bool {
         true
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
     }
 }
 

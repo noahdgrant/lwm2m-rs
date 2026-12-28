@@ -37,9 +37,11 @@
 //! - **R3.** Rights to create are about no instance. T3 goes for them, and T2 does not: they stay, owned
 //!   by nobody (65535), as Core 1.1, section 8.2.1 has it.
 //! - **R4.** T4 when no other server with an account can access it: then nobody owns it. The new owner
-//!   gets the rights it has without that as its own, or it would have all by being the owner.
+//!   gets the rights it has without that as its own, or it would have all by being the owner. The limit to
+//!   how many rights an instance has is for what a peer writes, and not for these ([`has_too_many`]).
 //! - **R5.** The Device object (3) stays, as no Delete affects it (Core 1.1, section 6.1.7.6), and so
-//!   does an instance of an object that the bootstrap server itself cannot delete. The rights go.
+//!   does an instance of an object that the bootstrap server itself cannot delete. The rights go. When
+//!   an object is asked to delete one and does not, the Bootstrap-Finish gets 4.06.
 //! - **R6.** No server can access the objects 0 and 21 (Core 1.1, sections E.1 and E.9), whatever the
 //!   rights to them say. So those stay until S1.
 //! - **R7.** T2 to T4 also go for an instance of the Access Control object (2), as the text has no
@@ -106,6 +108,7 @@ use super::{
     view::{ACCESS_CONTROL, OSCORE, SECURITY, SERVER, View, find},
 };
 use crate::{
+    access::MAX_RIGHTS,
     dispatch::{self, DEVICE},
     object::{Contents, Objects, Values},
     objects::{AccessControlInstance, AccessRights},
@@ -153,6 +156,35 @@ fn target(entry: &AccessControlInstance) -> Target {
 fn are_ours(objects: &mut dyn Objects) -> bool {
     find(objects, ACCESS_CONTROL)
         .is_some_and(|object| object.definition().configurable && object.access_control().is_some())
+}
+
+/// Whether the bootstrap server writes more rights to an instance than it may.
+///
+/// Those of servers with an account do not count to the limit, as the client may have added them (R4),
+/// and a bootstrap server can write back what it has read. Accounts from before the bootstrap are such
+/// too, as it may write the rights before it writes these again.
+///
+/// Most go with the account, by T3 or S1. But those that the client added for a server stay when its
+/// account came in the same bootstrap and another takes its place there without a Delete. So a bootstrap
+/// server can have them add up over many bootstraps, and what limits them then is
+/// [`max_stored_size`](super::Config::max_stored_size).
+pub(super) fn has_too_many(
+    written: &BTreeMap<u16, Values>,
+    changes: &Changes,
+    objects: &mut dyn Objects,
+) -> bool {
+    if !are_ours(objects) {
+        return false;
+    }
+    let mut accounts = self::accounts(changes, objects);
+    accounts.extend(self::accounts(&Changes::default(), objects));
+    written.values().any(|new| {
+        let Some(Contents::Multiple(rights)) = new.get(&RIGHTS) else {
+            return false;
+        };
+        let others = rights.keys().filter(|server| !accounts.contains(server));
+        others.count() > MAX_RIGHTS || rights.len() > 2 * MAX_RIGHTS
+    })
 }
 
 /// The servers with an account before a Bootstrap-Delete, and whether the bootstrap server has itself

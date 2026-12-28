@@ -64,6 +64,10 @@ impl Object for Light {
         }
         Ok(())
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 const THERMOMETER: Definition<'static> =
@@ -88,6 +92,10 @@ impl Object for Temperature {
         _request: &mut Request<Contents>,
     ) -> Result<Contents, Error> {
         Ok(self.celsius.into())
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
     }
 }
 

@@ -52,6 +52,10 @@ impl Object for Temperature {
             _ => Err(Error::NotFound),
         }
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 /// An IPSO Light Control.
@@ -89,6 +93,10 @@ impl Object for Light {
             println!("the light is {}", if self.on { "on" } else { "off" });
         }
         Ok(())
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
     }
 }
 

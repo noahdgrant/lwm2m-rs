@@ -200,4 +200,9 @@ impl Object for Location {
             *self = configured;
         }
     }
+
+    /// Only a bootstrap server deletes one, with `configure`.
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }

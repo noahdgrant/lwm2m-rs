@@ -163,6 +163,10 @@ impl Object for Slow {
             self.ended.push(server);
         }
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 /// Has an instance for each value.
@@ -171,6 +175,8 @@ struct Many {
     values: BTreeMap<u16, i64>,
     /// The instance that refuses what is written, but has changed by then.
     refuses: Option<u16>,
+    /// Whether an instance can be deleted, unless it refuses.
+    can_delete: bool,
     reads: usize,
 }
 
@@ -212,6 +218,14 @@ impl Object for Many {
 
     fn can_write(&self, _: &BTreeMap<u16, Values>, _: u16) -> crate::CanWrite {
         crate::CanWrite::Yes
+    }
+
+    fn delete(&mut self, instance: u16, _: &mut Request) -> Result<(), Error> {
+        if !self.can_delete || self.refuses == Some(instance) {
+            return Err(Error::NotAllowed);
+        }
+        self.values.remove(&instance);
+        Ok(())
     }
 }
 
@@ -2242,6 +2256,55 @@ fn changes_that_the_objects_do_not_take_any_more_are_an_error() {
     };
     assert_eq!(*failure, bootstrap::Failure::NotTaken(what));
     assert!(world.is_registered(1));
+}
+
+/// Those that did what was asked before another one refused stay changed.
+#[test]
+fn the_servers_are_told_of_what_a_refused_bootstrap_has_changed_all_the_same() {
+    for is_deleted in [true, false] {
+        let mut world = World::new().server(1, Accept, any);
+        world.objects.4 = Many {
+            values: BTreeMap::from([(0, 5), (1, 5)]),
+            refuses: Some(1),
+            can_delete: true,
+            reads: 0,
+        };
+        world.stores_later = true;
+        if is_deleted {
+            world.delete("/10");
+        } else {
+            for instance in [0, 1] {
+                let path = format!("/10/{instance}/0");
+                let value = Node::new(Path::Resource(10, instance, 0), 1.into());
+                let write = (RequestType::Put, path, vec![value]);
+                world.configuration.push(write);
+            }
+        }
+        let mut world = world.start();
+        world.observe(1, "/10/0/0");
+        world.settle();
+        world.answered.clear();
+        world.log();
+
+        let (now, objects) = (world.now, &mut world.objects);
+        world.endpoint.bootstrap(objects, now).unwrap();
+        world.settle();
+        let what = bootstrap::Inconsistency::Object(10);
+        assert_eq!(world.stored(), Err(StoredError::NotTaken(what)));
+        world.settle();
+        world.run(1);
+        assert!(world.is_registered(1));
+        // The end of the observation, or the new value.
+        let mut to_server = world.answered.iter().filter(|(id, _)| *id == 1);
+        let answer = &to_server.next().expect("it is told").1;
+        let expected = match is_deleted {
+            true => ResponseType::NotFound,
+            false => ResponseType::Content,
+        };
+        assert_eq!(answer.header.code, MessageClass::Response(expected));
+        let updates = world.log.iter().any(|(_, what)| what == "update 1");
+        assert_eq!(updates, is_deleted);
+    }
 }
 
 #[test]

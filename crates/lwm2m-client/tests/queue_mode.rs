@@ -37,6 +37,10 @@ impl Object for Slow {
         self.0.push(request.later()?);
         Err(Error::Later)
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 /// A client, seen from its server.

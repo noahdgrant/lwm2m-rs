@@ -237,6 +237,10 @@ impl Object for Meters {
         }
         Ok(contents)
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 /// What comes at a time.

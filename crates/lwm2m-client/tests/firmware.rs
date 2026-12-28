@@ -1158,6 +1158,10 @@ impl Object for Two {
     fn write_ended(&mut self, instance: u16, resource: u16, server: u16) {
         self.ended.push((instance, resource, server));
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 #[test]

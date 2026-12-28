@@ -40,6 +40,10 @@ impl Object for Temperature {
             _ => self.application.clone().into(),
         })
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 pub type Objects = (ServerObject, Device, Temperature);

@@ -47,6 +47,11 @@ use crate::object::{Contents, Error};
 ///         // Start the motor here.
 ///         Err(Error::Later)
 ///     }
+///
+///     // The valve is part of the device.
+///     fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+///         Err(Error::NotAllowed)
+///     }
 /// }
 ///
 /// # use core::time::Duration;

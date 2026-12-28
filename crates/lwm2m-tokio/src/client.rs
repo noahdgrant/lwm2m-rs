@@ -167,6 +167,11 @@ type Reply = oneshot::Sender<Result<(), ClientError>>;
 ///         sent.map_err(|_| Error::Internal)?;
 ///         Err(Error::Later)
 ///     }
+///
+///     // The sensor is part of the device.
+///     fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+///         Err(Error::NotAllowed)
+///     }
 /// }
 ///
 /// # async fn measure() -> f64 { 40.0 }

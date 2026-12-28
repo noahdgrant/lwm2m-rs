@@ -75,7 +75,11 @@ pub fn default_bootstrap_config() -> Config {
 pub enum BootstrapError<E> {
     /// The objects have no account of a bootstrap server.
     NoAccount,
-    /// The attempt failed. The objects are as they were.
+    /// The attempt failed. The objects are as they were, but with [`Failure::NotTaken`]: then what
+    /// objects of the application have done before one refused stays, such as instances that they have
+    /// deleted ([`Object`](lwm2m_client::Object#bootstrap)). The storage has all the changes, so store the
+    /// objects as they are. A [`Client`](crate::Client) that goes on with them has to be told
+    /// ([`Event::Failed`]). An [`Endpoint`](crate::Endpoint) does all but the storing by itself.
     #[non_exhaustive]
     Failed {
         /// Why.
@@ -289,6 +293,10 @@ impl<R: Random> Bootstrap<R> {
     /// take no more than 2 seconds for that: the server's pauses double, and when it has asked for
     /// longer its next request may come later than this waits. It then takes the bootstrap as
     /// failed, and the device has the changes.
+    ///
+    /// When the attempt fails it goes on until the last datagrams have left, such as the one that tells the
+    /// server that the objects do not take the changes, but for no more than 3 seconds. They are not sent
+    /// again.
     ///
     /// The network may come and go. An attempt begins once there is one, however long that takes,
     /// and when the device gets another address meanwhile it asks again from there. When the server

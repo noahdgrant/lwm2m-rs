@@ -54,7 +54,14 @@ pub enum BootstrapEvent {
 pub enum BootstrapError {
     /// The objects have no account of a bootstrap server.
     NoAccount,
-    /// The last attempt that [`Config::retry`] allows failed. The objects are as they were.
+    /// The last attempt that [`Config::retry`] allows failed. The objects are as they were, unless one of
+    /// the application has refused something in any of the attempts: that is [`Failure::NotTaken`], or an
+    /// [`Event::Inconsistent`] with an
+    /// [`Inconsistency::Object`](lwm2m_client::bootstrap::Inconsistency::Object). Then what such objects
+    /// have done before stays, such as instances that they have deleted
+    /// ([`Object`](lwm2m_client::Object#bootstrap)). After [`Bootstrap::run_with_store`] store the
+    /// objects as they are then. A [`Client`](crate::Client) that goes on with them has to be told
+    /// ([`Event::Failed`]). An [`Endpoint`](crate::Endpoint) does all but the storing by itself.
     Failed(Failure),
 }
 

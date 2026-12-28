@@ -258,15 +258,141 @@ impl Object for Closed {
     }
 }
 
+/// LwM2M Core 1.1, section 6.1.7.6.
 #[test]
 fn a_delete_of_everything_takes_what_an_application_can_delete() {
-    for (can_delete, left) in [(true, &[][..]), (false, &[0, 1])] {
-        let mut setup = with_lamps(Config::default(), &[0, 1], can_delete);
+    let mut setup = with_lamps(Config::default(), &[0, 1], true);
+    assert_eq!(setup.delete("/"), ResponseType::Deleted);
+    setup.write_server(1, 101);
+    assert_eq!(setup.finish(), ResponseType::Changed);
+    assert!(setup.instances(LAMP).is_empty());
+    assert_eq!(setup.instances(3), [0]);
+}
+
+#[test]
+fn a_bootstrap_server_is_told_that_an_object_of_the_application_has_not_deleted_an_instance() {
+    for path in ["/", "/3311", "/3311/1"] {
+        for stores_first in [false, true] {
+            let mut setup = with_object(Config::default(), &[0, 1], false, false);
+            setup.bootstrap.store_first = stores_first;
+            let mut setup = setup.accepted();
+            assert_eq!(setup.delete(path), ResponseType::Deleted);
+            setup.write_server(1, 101);
+            let what = Inconsistency::Object(LAMP);
+            if stores_first {
+                setup.receive(&request(RequestType::Post, "/bs"));
+                let Event::Finished { changes, .. } = setup.event() else {
+                    panic!("it goes on");
+                };
+                let stored = setup.call(|it, objects, now| it.stored(&changes, objects, now));
+                assert_eq!(stored, Err(StoredError::NotTaken(what.clone())));
+                assert_eq!(code(&setup.sent()), ResponseType::NotAcceptable);
+                let Event::Failed { failure, .. } = setup.event() else {
+                    panic!("it has not failed");
+                };
+                assert_eq!(failure, Failure::NotTaken(what));
+            } else {
+                setup.refused_as(what);
+            }
+            // The accounts are as they were.
+            assert!(setup.server.accounts.is_empty());
+            assert!(setup.security.accounts.keys().eq([&0]));
+            assert_eq!(setup.instances(LAMP), [0, 1]);
+            if stores_first {
+                continue;
+            }
+            // It can keep them, by writing them again.
+            for id in [0, 1] {
+                let path = format!("/3311/{id}");
+                let on = [lamp(id, IS_ON, true)];
+                assert_eq!(setup.write(&path, &on), ResponseType::Changed);
+            }
+            assert_eq!(setup.finish(), ResponseType::Changed);
+            assert_eq!(setup.instances(LAMP), [0, 1]);
+            assert_eq!(setup.holds(LAMP, IS_ON), Some(true.into()));
+            assert!(setup.server.accounts.keys().eq([&1]));
+        }
+    }
+}
+
+/// An object that says it has deleted its instance, and still has it.
+struct Stubborn {
+    id: u16,
+    is_configurable: bool,
+    /// Whether it says that it can be configured.
+    accepts: bool,
+}
+
+impl Object for Stubborn {
+    fn definition(&self) -> Definition<'_> {
+        const RESOURCES: &[Resource] = &[Resource::read_write(0, ValueType::Integer)];
+        let definition = Definition::new(self.id, RESOURCES);
+        match self.is_configurable {
+            true => definition.configurable(),
+            false => definition,
+        }
+    }
+
+    fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+        Ok(3.into())
+    }
+
+    fn delete(&mut self, _: u16, _: &mut Request) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn accepts(&self, _: &BTreeMap<u16, Change>) -> bool {
+        self.accepts
+    }
+
+    fn configure(&mut self, _: BTreeMap<u16, Change>) {}
+}
+
+#[test]
+fn an_instance_that_is_still_there_after_a_delete_is_not_consistent_whatever_the_object_says() {
+    for (id, is_configurable, accepts) in [
+        (LAMP, false, false),
+        (LAMP, true, true),
+        // These are not even asked, as they are not open to a bootstrap server.
+        (LAMP, true, false),
+        (21, false, false),
+    ] {
+        let mut setup = with_lamps(Config::default(), &[], true);
+        setup.more = vec![Box::new(Stubborn {
+            id,
+            is_configurable,
+            accepts,
+        })];
         assert_eq!(setup.delete("/"), ResponseType::Deleted);
         setup.write_server(1, 101);
+        setup.refused_as(Inconsistency::Object(id));
+        assert!(setup.server.accounts.is_empty());
+        // Without that Delete nothing is wrong with it.
+        let mut setup = with_lamps(Config::default(), &[], true);
+        setup.more = vec![Box::new(Stubborn {
+            id,
+            is_configurable,
+            accepts,
+        })];
         assert_eq!(setup.finish(), ResponseType::Changed);
-        assert_eq!(setup.instances(LAMP), left);
     }
+}
+
+#[test]
+fn what_other_objects_of_the_application_have_deleted_before_one_refuses_stays_deleted() {
+    let mut setup = with_lamps(Config::default(), &[0], true);
+    let later = Stubborn {
+        id: LAMP + 1,
+        is_configurable: false,
+        accepts: false,
+    };
+    setup.more.push(Box::new(later));
+    assert_eq!(setup.delete("/"), ResponseType::Deleted);
+    setup.write_server(1, 101);
+    setup.refused_as(Inconsistency::Object(LAMP + 1));
+    assert!(setup.instances(LAMP).is_empty());
+    // Those that are configurable have nothing of it.
+    assert!(setup.server.accounts.is_empty());
 }
 
 #[test]
@@ -291,7 +417,8 @@ fn only_what_is_configurable_changes_when_the_application_wants_that() {
         only_configurable: true,
         ..Config::default()
     };
-    let mut setup = with_lamps(config, &[0], true);
+    // Whether it could delete one does not matter.
+    let mut setup = with_lamps(config, &[0], false);
     let on = [lamp(0, IS_ON, true)];
     for path in ["/3311/0", "/3311/0/5850"] {
         assert_eq!(setup.write(path, &on), ResponseType::BadRequest);
