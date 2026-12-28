@@ -769,6 +769,35 @@ fn a_request_in_blocks_that_is_half_there_when_a_bootstrap_begins_waits_too() {
     }
 }
 
+#[test]
+fn a_server_loses_its_rights_when_only_a_deleted_one_could_get_to_them() {
+    for config in configs() {
+        let is_kept = config.bootstrap.keep_rights;
+        let rights = [
+            Rights::new(PARTS, 0, 2),
+            Rights::new(2, 0, 1),
+            Rights::new(3, 0, 2),
+        ];
+        let mut world = World::shared_with(config, &[1, 2], &[0], &rights);
+        let read = world.says(2, RequestType::Get, "/3311/0/0");
+        assert_eq!(read, Some(ResponseType::Content));
+        world.begin();
+        let deleted = world.configures(RequestType::Delete, "/0/1");
+        assert_eq!(deleted, Some(ResponseType::Deleted));
+        world.finishes();
+        // The part is there, and nobody has access to it.
+        assert!(world.objects.6.instances.contains(&0));
+        let expected = match is_kept {
+            true => ResponseType::Content,
+            false => ResponseType::Unauthorized,
+        };
+        let read = world.says(2, RequestType::Get, "/3311/0/0");
+        assert_eq!(read, Some(expected));
+        let read = world.says(2, RequestType::Get, "/3/0/16");
+        assert_eq!(read, Some(ResponseType::Content));
+    }
+}
+
 /// Numbers that are the same for the same seed.
 struct Dice(u64);
 
@@ -876,6 +905,15 @@ struct Gone {
 impl Gone {
     fn has(&self, id: u16, rights: &Rights) -> bool {
         self.all || self.ids.contains(&id) || self.servers.contains(&rights.owner)
+    }
+
+    /// The account of this server goes, while there are these rights. An instance of object 2 that only
+    /// it can access goes too, whoever has rights by that ("the Object Instance and the corresponding
+    /// Access Control Object Instance MUST be deleted": LwM2M Transport 1.1, section 5.2.5).
+    fn server<'a>(&mut self, server: u16, rights: impl Iterator<Item = &'a Rights>) {
+        let owned = rights.filter(|it| it.object == 2 && it.owner == server);
+        self.ids.extend(owned.map(|it| it.instance));
+        self.servers.insert(server);
     }
 }
 
@@ -1017,8 +1055,16 @@ impl Run {
         let few = dice.one_of(&[1, 4]);
         let mut access = AccessControl::default();
         // Some devices begin without any rights.
-        if dice.roll(8) > 0 {
+        let kind = dice.roll(8);
+        if kind == 1 {
+            // Few, of which the first goes with the account of the server that has the second.
             access.put(Rights::new(3, 0, 1));
+            access.put(Rights::new(2, 0, 2));
+        } else if kind > 1 {
+            access.put(Rights::new(3, 0, 1));
+            if dice.roll(3) == 0 {
+                access.put(Rights::new(2, dice.roll(3), dice.one_of(&SERVERS)));
+            }
             if dice.roll(3) == 0 {
                 access.put(Rights::new(NETWORK.0, NETWORK.1, dice.one_of(&SERVERS)));
             }
@@ -1289,7 +1335,9 @@ impl Run {
             }
             Effect::DeleteAccount(server) => {
                 configured.gone.own |= configured.accounts.contains(&server);
-                configured.gone.servers.insert(server);
+                let there = self.world.objects.5.instances.values();
+                let there = there.chain(configured.written.values());
+                configured.gone.server(server, there);
             }
             Effect::DeleteAll => {
                 let wrote = &mut configured.wrote;
@@ -1390,9 +1438,15 @@ impl Run {
                 }
             }
             what @ 9..14 => {
-                let about =
-                    self.dice
-                        .one_of(&[(PARTS, 0), (PARTS, 1), (PARTS, NEW), (3, 0), NETWORK]);
+                let about = self.dice.one_of(&[
+                    (PARTS, 0),
+                    (PARTS, 1),
+                    (PARTS, NEW),
+                    (3, 0),
+                    NETWORK,
+                    (2, id),
+                    (2, 0),
+                ]);
                 let rights = self.some_rights(about);
                 let whole = what < 11;
                 let nodes = Self::nodes(id, &rights, whole);
