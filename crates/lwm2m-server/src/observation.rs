@@ -178,6 +178,9 @@ pub enum ObservationEnd {
         code: StatusCode,
         /// What the device says to a person, which is often nothing.
         diagnostic: String,
+        /// With 5.03 (Service Unavailable), how long after that to observe again, as in
+        /// [`RequestError::Refused`]. With any other code it is `None`.
+        retry_after: Option<Duration>,
     },
     /// The device sent a value and did not say that more follow. A device that does not observe
     /// does so with the first. Also when what it sent last, a value or an error, was large and
@@ -191,10 +194,14 @@ impl fmt::Display for ObservationEnd {
             Self::NotRegistered => f.write_str("the device is not registered any more"),
             Self::NotListed => f.write_str("the device does not have it any more"),
             Self::NotRestarted(error) => write!(f, "it could not be started again: {error}"),
-            Self::Refused { code, diagnostic } if diagnostic.is_empty() => {
+            Self::Refused {
+                code, diagnostic, ..
+            } if diagnostic.is_empty() => {
                 write!(f, "the device ended it with {code}")
             }
-            Self::Refused { code, diagnostic } => {
+            Self::Refused {
+                code, diagnostic, ..
+            } => {
                 write!(f, "the device ended it with {code}: {diagnostic}")
             }
             Self::Stopped => f.write_str("the device does not notify any more"),

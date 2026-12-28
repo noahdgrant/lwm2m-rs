@@ -646,6 +646,38 @@ fn a_refusal_gives_its_code_and_what_it_says() {
 }
 
 #[test]
+fn a_device_that_cannot_do_it_now_says_when_to_try_again() {
+    let unavailable = ResponseType::ServiceUnavailable;
+    let longest = u64::from(u32::MAX);
+    let mut world = registered(Config::default());
+    for (code, max_age, expected) in [
+        (unavailable, &[&[30][..]][..], Some(30)),
+        (unavailable, &[&[0, 0, 1, 0]], Some(256)),
+        (unavailable, &[&[]], Some(0)),
+        (unavailable, &[&[0xFF; 4]], Some(longest)),
+        // Not there, or longer than it may be.
+        (unavailable, &[], Some(60)),
+        (unavailable, &[&[1; 5]], Some(60)),
+        (unavailable, &[&[0xFF; 300]], Some(60)),
+        // Only the first counts.
+        (unavailable, &[&[5], &[9]], Some(5)),
+        // With other codes it is about caches.
+        (ResponseType::NotFound, &[&[30]], None),
+        (ResponseType::InternalServerError, &[], None),
+    ] {
+        let mut answer = response(code);
+        for value in max_age {
+            answer.add_option(CoapOption::MaxAge, value.to_vec());
+        }
+        let (_, result) = run(&mut world, &Request::delete(DEVICE), answer);
+        let Err(RequestError::Refused { retry_after, .. }) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(retry_after, expected.map(seconds), "{code:?} {max_age:?}");
+    }
+}
+
+#[test]
 fn an_answer_that_cannot_be_read_says_why() {
     let mut world = registered(Config::default());
     let mut no_format = response(ResponseType::Content);

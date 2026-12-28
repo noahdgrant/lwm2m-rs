@@ -218,6 +218,7 @@ Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https:/
 | Queue Mode, which in LwM2M 1.0 the server can turn on and off | Yes | Yes |
 | Observe and Notify | Yes | Yes. It goes on when a device registers again |
 | Send | Yes | Yes |
+| When to try again after 5.03 (Service Unavailable) | It says so while a bootstrap changes something | The error of the request has it. The application sends it again |
 | Bootstrap, over UDP and DTLS | Yes | Yes |
 | Bootstrap-Discover and Bootstrap-Read | Yes | Yes |
 | Bootstrap-Write and Bootstrap-Delete of any object | Yes, also of an object of your own | Yes |
