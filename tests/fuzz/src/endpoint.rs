@@ -186,7 +186,8 @@ enum Style {
     Steady,
     /// They change their mind.
     Fickle,
-    /// Each always takes the device or never does, and those that do trigger all the time.
+    /// Each always takes the device or never does, and those that do trigger all the time. When the
+    /// device has no limit for that, they do so for a day, and then once an hour.
     Eager,
 }
 
@@ -651,6 +652,9 @@ impl Sim {
             self.answers.insert(0, Answers::Accept);
         }
         let end = self.now + case.rng.pick(&[11, 15]) * DAY;
+        // Without a limit a day has thousands of bootstraps, each with all registrations anew.
+        let first_day = self.now + DAY;
+        let mut trigger_at = self.now;
         while self.now < end {
             self.deliver_all(case);
             match style {
@@ -661,7 +665,11 @@ impl Sim {
                         self.answers.insert(id, answers(&mut case.rng));
                     }
                 }
+                Style::Eager if self.now < trigger_at => {}
                 Style::Eager => {
+                    if !self.config.limit_triggers && self.now >= first_day {
+                        trigger_at = self.now + HOUR;
+                    }
                     for index in 0..self.peers.len() {
                         let peer = self.peers[index];
                         if self.connected.contains(&peer)
@@ -1086,7 +1094,7 @@ impl Sim {
         case.check_memory("memory", held, self.limit);
     }
 
-    /// The memory for what this takes note of itself. Without protections there can be a hundred
+    /// The memory for what this takes note of itself. Without protections there can be ten
     /// thousand connections in ten days.
     fn noted(&self) -> usize {
         let times = self.triggered.values().map(Vec::capacity).sum::<usize>() + self.own.capacity();
