@@ -60,6 +60,10 @@ impl SignatureVerifier for NoCertificates {
     ) -> Result<(), CryptoError> {
         Err(failed(CryptoOperation::VerifySignature))
     }
+
+    fn check_public_key(&self, _: &[u8]) -> Result<(), CryptoError> {
+        Err(CryptoError::UnsupportedPublicKeyAlgorithm)
+    }
 }
 
 impl KeyProvider for NoCertificates {
