@@ -281,6 +281,98 @@ fn nothing_is_kept_until_a_client_sends_back_its_cookie() {
 }
 
 #[test]
+fn a_cookie_is_still_good_when_the_next_period_has_begun() {
+    let start = Instant::now();
+    let mut server = server(DtlsConfig::default(), start);
+    // New cookies are for the next period after a minute.
+    let now = start + Duration::from_secs(59);
+    let mut device = Device::new("192.0.2.1:7", "device", now);
+    server.receive(device.address, &device.take_sent()[0], now);
+    device.receive(&take_sent(&mut server)[0].1, now);
+    let with_cookie = device.take_sent().remove(0);
+    let next = start + Duration::from_secs(61);
+    server.receive(device.address, &with_cookie, next);
+    assert_eq!(message(&take_sent(&mut server)[0].1), (2, 1));
+}
+
+/// A hello with something behind it, which the library does not look at.
+#[test]
+fn a_hello_is_only_taken_in_a_datagram_that_is_not_too_large() {
+    let now = Instant::now();
+    let mut server = server(DtlsConfig::default(), now);
+    let mut device = Device::new("192.0.2.1:7", "device", now);
+    let mut hello = device.take_sent().remove(0);
+    hello.resize(2049, 0);
+    server.receive(device.address, &hello, now);
+    assert!(take_sent(&mut server).is_empty());
+    hello.truncate(2048);
+    server.receive(device.address, &hello, now);
+    assert_eq!(message(&take_sent(&mut server)[0].1), (3, 0));
+}
+
+/// A record that is no part of a handshake, with this many bytes in all.
+fn padding(length: usize) -> Vec<u8> {
+    let fragment = vec![0; length - 13];
+    let start = [23, 254, 253, 0, 0, 0, 0, 0, 0, 1, 0];
+    let length = u16::try_from(fragment.len()).unwrap().to_be_bytes();
+    [&start[..], &length, &fragment].concat()
+}
+
+/// Whether the server ends its side of the handshake with this.
+fn is_finished_by(server: &mut Sessions, device: &Device, datagram: &[u8], now: Instant) -> bool {
+    server.receive(device.address, datagram, now);
+    !take_sent(server).is_empty()
+}
+
+#[test]
+fn a_datagram_of_a_handshake_has_no_more_than_a_client_has_to_say() {
+    let now = Instant::now();
+    let with_key = || configuration("device", &KEY, None);
+    for (make, setup, most) in [
+        (server as fn(DtlsConfig, Instant) -> Sessions, with_key(), 3),
+        (server_of_both, raw(&DEVICE), 5),
+    ] {
+        let mut server = make(DtlsConfig::default(), now);
+        let mut device = Device::start("192.0.2.1:7", &setup, now);
+        let flight = raw_public_keys::flight(&mut server, &mut device, now);
+        assert_eq!(records(&flight).count(), most);
+        let one_more = [padding(20), flight.clone()].concat();
+        assert!(!is_finished_by(&mut server, &device, &one_more, now));
+        assert!(is_finished_by(&mut server, &device, &flight, now));
+    }
+
+    let mut server = server_of_both(DtlsConfig::default(), now);
+    let mut device = Device::start("192.0.2.1:7", &with_key(), now);
+    let flight = raw_public_keys::flight(&mut server, &mut device, now);
+    let of_size = |size: usize| [padding(size - flight.len()), flight.clone()].concat();
+    assert!(!is_finished_by(&mut server, &device, &of_size(2049), now));
+    assert!(is_finished_by(&mut server, &device, &of_size(2048), now));
+}
+
+/// The record of a handshake message that cannot be read.
+fn message_that_is_none(length: u16) -> Vec<u8> {
+    let start = [HANDSHAKE, 254, 253, 0, 0, 0, 0, 0, 0, 0, 9];
+    let content = vec![9; usize::from(length)];
+    [&start[..], &length.to_be_bytes(), &content].concat()
+}
+
+/// No client needs more than 16 KiB.
+#[test]
+fn a_client_that_sends_too_much_in_a_handshake_does_not_get_to_its_end() {
+    let now = Instant::now();
+    for (count, ends) in [(7, true), (9, false)] {
+        let mut server = server(DtlsConfig::default(), now);
+        let mut device = Device::new("192.0.2.1:7", "device", now);
+        let flight = raw_public_keys::flight(&mut server, &mut device, now);
+        for _ in 0..count {
+            server.receive(device.address, &message_that_is_none(2000), now);
+        }
+        let finished = is_finished_by(&mut server, &device, &flight, now);
+        assert_eq!(finished, ends, "{count}");
+    }
+}
+
+#[test]
 fn a_client_may_need_a_second_cookie() {
     let now = Instant::now();
     let mut server = server(DtlsConfig::default(), now);
@@ -923,6 +1015,18 @@ fn a_client_that_moves_has_one_session() {
     let mut other = Device::new("192.0.2.1:8", "other", now);
     let neighbour = connect(&mut server, &mut other, now);
     let mut moved = Device::new("198.51.100.1:7", "device", now);
+    let mut told = Vec::new();
+    while !moved.connected {
+        for datagram in moved.take_sent() {
+            server.receive(moved.address, &datagram, now);
+        }
+        for (to, datagram) in take_sent(&mut server) {
+            told.push(to);
+            moved.receive(&datagram, now);
+        }
+    }
+    // It is not there any more, so nobody is told at its address.
+    assert!(told.iter().all(|to| *to == moved.address));
     let after = connect(&mut server, &mut moved, now);
     assert!(server.send(&before, b"late", now).is_err());
     assert!(works(&mut server, &mut moved, &after, now));

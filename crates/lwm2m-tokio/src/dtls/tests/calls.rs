@@ -240,6 +240,34 @@ fn nobody_without_the_key_of_the_account_connects_to_a_device() {
     }
 }
 
+/// It may still use the session that it has, as the server was the one to start another.
+#[test]
+fn a_device_that_the_server_connects_to_is_told_that_its_last_session_is_over() {
+    let now = Instant::now();
+    let mut server = server(now);
+    let mut before = Device::new(DEVICE_AT, "device", now);
+    connect(&mut server, &mut before, now);
+    let mut device = Listening::new(with_key("device", KEY), now);
+    call(&mut server, &of_key("device"), now);
+    let result = loop {
+        for (_, datagram) in take_sent(&mut server) {
+            before.receive(&datagram, now);
+            device.receive(address(SERVER_AT), &datagram, now);
+        }
+        if let Some((_, result)) = server.poll_called() {
+            break result;
+        }
+        for (_, datagram) in take_sent(&mut device.sessions) {
+            server.receive(address(DEVICE_AT), &datagram, now);
+        }
+    };
+    for (_, datagram) in take_sent(&mut server) {
+        before.receive(&datagram, now);
+    }
+    result.unwrap();
+    assert!(before.closed);
+}
+
 #[test]
 fn a_server_takes_no_other_device_than_the_one_it_connects_to() {
     let now = Instant::now();
