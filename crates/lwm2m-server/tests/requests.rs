@@ -727,6 +727,26 @@ fn an_answer_that_cannot_be_read_says_why() {
 }
 
 #[test]
+fn a_separate_answer_that_is_not_understood_is_rejected() {
+    let (mut server, mut device, id) = registered(Config::default());
+    let sent = server.send(&id, &Request::read(MANUFACTURER), START);
+    let asked = device.asked(&mut server, START);
+    device.transfers.acknowledge(&asked);
+    device.exchange(&mut server, START);
+    let mut critical = content(0, "x");
+    critical.add_option(CoapOption::Unknown(65001), Vec::new());
+    device.transfers.respond(&asked, critical).unwrap();
+    let received = device.exchange(&mut server, START);
+    assert!(matches!(received[..], [Received::Rejected(_)]));
+    let (ended, result) = ended(&mut server);
+    assert_eq!(Ok(ended), sent);
+    let Err(RequestError::Unreadable { reason, .. }) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(reason, Unreadable::Option(65001));
+}
+
+#[test]
 fn the_types_of_values_come_from_the_model() {
     let mut world = registered(Config::default());
     let path = Path::Resource(3300, 0, 5700);

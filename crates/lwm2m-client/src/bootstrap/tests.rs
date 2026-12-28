@@ -2273,6 +2273,60 @@ fn only_the_server_and_the_access_control_objects_can_be_read() {
 }
 
 #[test]
+fn the_options_of_a_request_are_checked_in_a_bootstrap_too() {
+    let mut setup = Setup::started();
+    let get = |option: CoapOption, values: &[&[u8]]| {
+        let mut get = request(RequestType::Get, "/1");
+        get.add_option_as(CoapOption::Accept, OptionValueU16(40));
+        for value in values {
+            get.add_option(option, value.to_vec());
+        }
+        get
+    };
+    for (request, expected) in [
+        (get(CoapOption::UriHost, &[b"a"]), ResponseType::Content),
+        (
+            get(CoapOption::UriHost, &[b"a", b"a"]),
+            ResponseType::BadOption,
+        ),
+        (
+            get(CoapOption::UriPort, &[&[1; 3]]),
+            ResponseType::BadOption,
+        ),
+        (get(CoapOption::Accept, &[&[40]]), ResponseType::BadOption),
+        (
+            get(CoapOption::Unknown(65001), &[&[]]),
+            ResponseType::BadOption,
+        ),
+        (
+            get(CoapOption::ContentFormat, &[&[1; 3]]),
+            ResponseType::Content,
+        ),
+    ] {
+        assert_eq!(code(&setup.ask(request.clone())), expected);
+        if expected == ResponseType::BadOption {
+            let mut quiet = request;
+            quiet.header.set_type(MessageType::NonConfirmable);
+            quiet.header.message_id = setup.next_id + 1000;
+            setup.receive(&quiet);
+            assert_eq!(setup.bootstrap.poll_transmit(setup.now), None);
+        }
+    }
+}
+
+#[test]
+fn an_answer_that_is_not_understood_starts_no_bootstrap() {
+    let mut setup = Setup::new();
+    setup.start().unwrap();
+    let request = setup.sent();
+    let mut answer = reply(&request, ResponseType::Changed);
+    answer.add_option(CoapOption::Unknown(65001), Vec::new());
+    setup.receive(&answer);
+    let expected = Failure::Transfer(blockwise::Failure::Option(65001));
+    assert!(matches!(setup.event(), Event::Failed { failure, .. } if failure == expected));
+}
+
+#[test]
 fn more_servers_than_the_device_can_have_are_refused() {
     let config = Config {
         max_servers: 2,

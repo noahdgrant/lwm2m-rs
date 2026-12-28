@@ -336,7 +336,8 @@ pub enum Failure {
     /// The Bootstrap-Request could not be sent. With [`SendError::TooFast`] it does not count as one
     /// of the attempts ([`Retry::count`]).
     NotSent(SendError),
-    /// The block-wise transfer of the Bootstrap-Request, or of the response, could not go on.
+    /// The block-wise transfer of the Bootstrap-Request, or of the response, could not go on,
+    /// or the response was rejected.
     Transfer(blockwise::Failure),
 }
 

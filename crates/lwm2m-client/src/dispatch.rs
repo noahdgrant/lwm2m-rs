@@ -11,7 +11,10 @@ use core::time::Duration;
 use lwm2m_core::{
     arguments::Arguments,
     attributes::{AttributeChanges, Attributes},
-    coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType, option_value},
+    coap::{
+        CoapOption, MessageClass, Packet, RequestType, ResponseType,
+        option_value::{self, OptionValueU16},
+    },
     data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     discover::{self, Link},
     links::{self, AlternatePath, ObjectId, ObjectLink, ObjectLinks, ParseLinksError, Version},
@@ -526,7 +529,7 @@ impl Dispatcher {
         if !fits || request.get_option(CoapOption::UriQuery).is_some() {
             return None;
         }
-        let format = number(request, CoapOption::ContentFormat).ok()??;
+        let format = number(request, CoapOption::ContentFormat)?;
         let format = known_format(format, self.version)?;
         let start = format.opaque_start(id, &request.payload)?;
         Some(((object, instance, id), start))
@@ -537,12 +540,10 @@ impl Dispatcher {
     #[cfg(feature = "firmware-update")]
     pub(crate) fn takes_pieces(
         &self,
-        request: &Packet,
         (object, instance, _): Place,
         server: u16,
         objects: &mut dyn Objects,
     ) -> Result<(), Refusal> {
-        check_options(request)?;
         let need = self.need_of(Right::Write, server);
         Target::find(objects, object, Some(instance), need).map(|_| ())
     }
@@ -551,7 +552,6 @@ impl Dispatcher {
     #[cfg(feature = "firmware-update")]
     pub(crate) fn write_piece(
         &mut self,
-        request: &Packet,
         (object, instance, id): Place,
         piece: Piece,
         asking: &mut Asking<'_>,
@@ -569,8 +569,7 @@ impl Dispatcher {
             false => Done::new(response(ResponseType::Continue), Vec::new(), asking.server),
         };
         let need = self.need(Right::Write, asking);
-        let target = check_options(request)
-            .and_then(|()| Target::find(objects, object, Some(instance), need));
+        let target = Target::find(objects, object, Some(instance), need);
         let answer = target.and_then(|target| {
             asking.conclude(done, |request| {
                 target.object.write_piece(instance, id, piece, request)
@@ -635,17 +634,16 @@ impl Dispatcher {
         {
             return Err(Code(ResponseType::Unauthorized));
         }
-        check_options(request)?;
         let MessageClass::Request(method) = request.header.code else {
             return Err(Code(ResponseType::MethodNotAllowed));
         };
         match method {
-            RequestType::Get => match number(request, CoapOption::Accept)? {
+            RequestType::Get => match number(request, CoapOption::Accept) {
                 Some(LINK_FORMAT) => self.discover(path, asking, objects),
                 accept => self.read(path, accept, asking, objects),
             },
             RequestType::Put => {
-                let has_format = number(request, CoapOption::ContentFormat)?.is_some();
+                let has_format = number(request, CoapOption::ContentFormat).is_some();
                 let has_query = request.get_option(CoapOption::UriQuery).is_some();
                 match (has_format, has_query) {
                     (true, false) => self.write(path, Mode::Replace, request, asking, objects),
@@ -673,7 +671,7 @@ impl Dispatcher {
         objects: &mut dyn Objects,
     ) -> Answer {
         const NOT_ALLOWED: Refusal = Code(ResponseType::MethodNotAllowed);
-        let format = number(request, CoapOption::ContentFormat)?;
+        let format = number(request, CoapOption::ContentFormat);
         let has_no_format = format.is_none();
         // Nothing but a resource has its values in plain text.
         let has_arguments = has_no_format || format == Some(DataFormat::Text.content_format());
@@ -719,7 +717,7 @@ impl Dispatcher {
     /// The arguments of an Execute. In LwM2M 1.0 they are plain text only (LwM2M 1.0.2, section 8.2.5).
     fn arguments(&self, resource: Path, request: &Packet) -> Result<Arguments, Refusal> {
         const TEXT: DataFormat = DataFormat::Text;
-        let format = number(request, CoapOption::ContentFormat)?;
+        let format = number(request, CoapOption::ContentFormat);
         let payload = &request.payload;
         let arguments = match format.map_or(Some(TEXT), DataFormat::from_content_format) {
             _ if payload.is_empty() => Some(Arguments::new()),
@@ -853,7 +851,6 @@ impl Dispatcher {
         asking: &mut Asking<'_>,
         objects: &mut dyn Objects,
     ) -> Answer {
-        check_options(request)?;
         let format = composite_format(request)?;
         let paths = format.decode_paths(&request.payload, self.decode_options());
         let paths = paths.map_err(undecoded)?;
@@ -862,7 +859,7 @@ impl Dispatcher {
             return Err(Code(ResponseType::BadRequest));
         }
         let paths: BTreeSet<_> = paths.into_iter().collect();
-        let accept = number(request, CoapOption::Accept)?;
+        let accept = number(request, CoapOption::Accept);
         let format = match accept {
             None => format,
             Some(accept) => senml(accept).ok_or(Code(ResponseType::NotAcceptable))?,
@@ -979,7 +976,6 @@ impl Dispatcher {
         asking: &mut Asking<'_>,
         objects: &mut dyn Objects,
     ) -> Answer {
-        check_options(request)?;
         let format = composite_format(request)?;
         let mut types = BTreeMap::new();
         let mut index = 0;
@@ -1554,7 +1550,7 @@ impl Dispatcher {
         resources: &[Resource],
     ) -> Result<Vec<Node>, DecodeFailure> {
         let refuse = |code| DecodeFailure::Refused(Code(code));
-        let format = number(request, CoapOption::ContentFormat).map_err(DecodeFailure::Refused)?;
+        let format = number(request, CoapOption::ContentFormat);
         let format = format.ok_or(refuse(ResponseType::BadRequest))?;
         let format = known_format(format, self.version)
             .ok_or(refuse(ResponseType::UnsupportedContentFormat))?;
@@ -1607,7 +1603,7 @@ fn check_link(link: (u16, u16), objects: &mut dyn Objects) -> Result<(), Refusal
 /// The format of the payload of a composite operation (LwM2M Transport 1.1, tables 6.4.4.-1 and
 /// 6.4.5.-1).
 fn composite_format(request: &Packet) -> Result<DataFormat, Refusal> {
-    let format = number(request, CoapOption::ContentFormat)?;
+    let format = number(request, CoapOption::ContentFormat);
     let format = format.ok_or(Code(ResponseType::BadRequest))?;
     senml(format).ok_or(Code(ResponseType::UnsupportedContentFormat))
 }
@@ -2055,37 +2051,10 @@ pub(crate) fn gather(
     Ok(instances)
 }
 
-/// Refuses options that have to be understood, and are not (RFC 7252, sections 5.4.1 and
-/// 5.10.2).
-pub(crate) fn check_options(request: &Packet) -> Result<(), Refusal> {
-    for (option, _) in request.options() {
-        match CoapOption::from(*option) {
-            CoapOption::ProxyUri | CoapOption::ProxyScheme => {
-                return Err(Code(ResponseType::ProxyingNotSupported));
-            }
-            CoapOption::UriHost
-            | CoapOption::UriPort
-            | CoapOption::UriPath
-            | CoapOption::UriQuery
-            | CoapOption::Accept => {}
-            // The odd ones are critical.
-            _ if option % 2 == 1 => return Err(Code(ResponseType::BadOption)),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// The value of an option that is there at most once, and is a number of up to two bytes.
-pub(crate) fn number(request: &Packet, option: CoapOption) -> Result<Option<u16>, Refusal> {
-    let mut values = request.get_option(option).into_iter().flatten();
-    match (values.next().map(Vec::as_slice), values.next()) {
-        (None, _) => Ok(None),
-        (Some([]), None) => Ok(Some(0)),
-        (Some([low]), None) => Ok(Some(u16::from(*low))),
-        (Some([high, low]), None) => Ok(Some(u16::from_be_bytes([*high, *low]))),
-        _ => Err(Code(ResponseType::BadOption)),
-    }
+/// The value of an option that is a number of up to two bytes, as every one that gets here is.
+pub(crate) fn number(request: &Packet, option: CoapOption) -> Option<u16> {
+    let value = request.get_first_option_as::<OptionValueU16>(option)?;
+    value.ok().map(|value| value.0)
 }
 
 pub(crate) fn object_id(path: &Path) -> Option<u16> {
