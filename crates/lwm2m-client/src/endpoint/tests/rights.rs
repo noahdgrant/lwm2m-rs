@@ -621,6 +621,93 @@ fn a_first_change_waits_for_what_each_of_the_servers_has_asked() {
 }
 
 #[test]
+fn a_first_change_waits_for_all_that_one_server_has_asked() {
+    let mut world = held(Config::default());
+    world.objects.6.is_slow = true;
+    assert_eq!(world.creates(1, 5), None);
+    world.now += Duration::from_secs(10);
+    assert_eq!(world.creates(1, 6), None);
+    assert_eq!(world.open_until(1), Some(world.now + PATIENCE));
+    world.begin();
+    let deleted = world.first_change(RequestType::Delete, "/0/2");
+    world.does(0);
+    assert_eq!(world.code_since(&deleted), None);
+    world.does(0);
+    assert_eq!(world.code_since(&deleted), Some(ResponseType::Deleted));
+}
+
+/// Server 1 has access to all there is, and may make parts. The bootstrap server may start, and an
+/// object is at a part.
+fn listening_and_busy(mut config: Config) -> World {
+    config.listen = true;
+    let mut world = held(config);
+    world.objects.6.is_slow = true;
+    assert_eq!(world.creates(1, 5), None);
+    world.asked_by = world.bootstrap_peer();
+    world
+}
+
+#[test]
+fn rights_that_are_refused_while_the_first_change_waits_do_not_open_the_device() {
+    for config in configs() {
+        for is_by_server in [false, true] {
+            let mut world = listening_and_busy(config.clone());
+            if !is_by_server {
+                world.begin();
+            }
+            let deleted = world.first_change(RequestType::Delete, "/2");
+            let mut large = world.request(RequestType::Put, "/2");
+            large.add_option(CoapOption::Block1, vec![0b1110]);
+            large.payload = vec![0; 1024];
+            let refused = world.result_of(world.asked_by.unwrap(), &large);
+            assert_eq!(refused, Some(ResponseType::RequestEntityTooLarge));
+            world.does(0);
+            assert_eq!(world.code_since(&deleted), Some(ResponseType::Deleted));
+            let started = |event: &bootstrap::Event| *event == bootstrap::Event::Started;
+            assert!(world.bootstrap_events().iter().any(started));
+            let finished = world.configures(RequestType::Post, "/bs");
+            assert_eq!(finished, Some(ResponseType::NotAcceptable));
+
+            // It can still ask for that, once nothing is refused after it.
+            let deleted = world.configures(RequestType::Delete, "/2");
+            assert_eq!(deleted, Some(ResponseType::Deleted));
+            world.finishes();
+            assert!(world.objects.5.instances.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_bootstrap_that_waited_to_start_says_at_once_that_it_has() {
+    let mut world = listening_and_busy(Config::default());
+    world.first_change(RequestType::Delete, "/2");
+    world.events.clear();
+    let open = world.objects.6.tickets.remove(0);
+    (world.endpoint).answer(open.ticket, Ok(()), &mut world.objects, world.now);
+    let mut events = core::iter::from_fn(|| world.endpoint.poll_event());
+    assert!(events.any(|event| event == Event::Bootstrap(bootstrap::Event::Started)));
+}
+
+#[test]
+fn a_first_change_that_waits_is_answered_when_the_device_bootstraps_by_itself() {
+    let mut world = listening_and_busy(Config::default());
+    let peer = world.asked_by;
+    let first = world.first_change(RequestType::Delete, "/2");
+    world.log.clear();
+    world.begin();
+    let refused = world.code_since(&first);
+    assert_eq!(refused, Some(ResponseType::ServiceUnavailable));
+    assert_eq!(world.bootstraps().len(), 1);
+    assert_eq!(world.bootstrap_peer(), peer);
+    // This one waits for the object too.
+    let deleted = world.first_change(RequestType::Delete, "/0/2");
+    world.does(0);
+    assert_eq!(world.code_since(&deleted), Some(ResponseType::Deleted));
+    world.finishes();
+    assert_eq!(world.rights_to(5), [Rights::new(PARTS, 5, 1)]);
+}
+
+#[test]
 fn a_first_change_that_waits_goes_on_when_the_other_server_is_gone() {
     let mut world = held(Config::default());
     world.objects.6.is_slow = true;
@@ -869,6 +956,8 @@ struct Happened {
     /// Objects that answered while the first change waited, and that did not answer in time.
     answered_in_time: u32,
     given_up: u32,
+    /// Requests that were refused while the first change waited.
+    refused_meanwhile: u32,
     created: u32,
     deleted: u32,
     swapped: u32,
@@ -893,6 +982,8 @@ struct Run {
     configured: Configured,
     /// The first change, while it waits.
     waiting: Option<Asked>,
+    /// What was answered meanwhile. The bootstrap server asked for it after that one.
+    meanwhile: Vec<(Asked, ResponseType)>,
     happened: Happened,
     /// Of how many instances one is taken. With few it is often the last.
     few: u16,
@@ -952,6 +1043,7 @@ impl Run {
             stored: rights,
             configured: Configured::default(),
             waiting: None,
+            meanwhile: Vec::new(),
             happened: Happened::default(),
             few,
             protected,
@@ -1091,6 +1183,7 @@ impl Run {
                 );
                 self.configured = Configured::default();
                 self.waiting = None;
+                self.meanwhile.clear();
             }
         }
         given
@@ -1120,9 +1213,15 @@ impl Run {
             return;
         };
         match self.world.code_since(&asked.request) {
-            Some(code) => self.answered(asked, code),
+            Some(code) => {
+                self.answered(asked, code);
+                for (asked, code) in mem::take(&mut self.meanwhile) {
+                    self.happened.refused_meanwhile += 1;
+                    self.answered(asked, code);
+                }
+            }
             None if self.world.asked_by.is_some() => self.waiting = Some(asked),
-            None => {}
+            None => self.meanwhile.clear(),
         }
     }
 
@@ -1141,6 +1240,7 @@ impl Run {
             effect,
         };
         match answer {
+            Some(code) if self.waiting.is_some() => self.meanwhile.push((asked, code)),
             Some(code) => self.answered(asked, code),
             // Any other while one waits is lost.
             None if self.waiting.is_none() => self.waiting = Some(asked),
@@ -1266,7 +1366,12 @@ impl Run {
             return;
         }
         let id = self.dice.roll(self.few + 1);
-        match self.dice.roll(25) {
+        let what = match self.waiting {
+            // Its next request is often one that is refused at once.
+            Some(_) if self.dice.roll(2) == 0 => 14,
+            _ => self.dice.roll(25),
+        };
+        match what {
             what @ 0..7 => {
                 let (path, effect) = match what {
                     0 => ("/2".to_string(), Effect::Nothing),
@@ -1567,13 +1672,14 @@ impl Drop for Context {
 }
 
 impl Happened {
-    fn counts(&self) -> [u32; 17] {
+    fn counts(&self) -> [u32; 18] {
         [
             self.opened,
             self.refused,
             self.taken,
             self.answered_in_time,
             self.given_up,
+            self.refused_meanwhile,
             self.created,
             self.deleted,
             self.swapped,
@@ -1595,6 +1701,7 @@ impl Happened {
         self.taken += other.taken;
         self.answered_in_time += other.answered_in_time;
         self.given_up += other.given_up;
+        self.refused_meanwhile += other.refused_meanwhile;
         self.created += other.created;
         self.deleted += other.deleted;
         self.swapped += other.swapped;

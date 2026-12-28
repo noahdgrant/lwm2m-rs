@@ -870,6 +870,11 @@ impl<R: Random> Bootstrap<R> {
     /// default. No other server can make the wait longer, as [`holds_rights_until`](Self::holds_rights_until)
     /// goes for them from the start of it.
     ///
+    /// Its other requests are ignored meanwhile, for the bootstrap server to send again.
+    /// With the default times a server only does so for about 45 seconds. One that does not wait for the
+    /// answer to the first change can so lose the next one when the wait is longer, and has to
+    /// begin again.
+    ///
     /// An application with a [`Client`](crate::Client) for each server calls this before it gives the
     /// bootstrap a datagram, and after each call to a client. An
     /// [`Endpoint`](crate::endpoint::Endpoint) does that by itself.
@@ -1232,6 +1237,10 @@ impl<R: Random> Bootstrap<R> {
         if let State::Configuring(_, until) = &mut self.state {
             *until = unfinished_at;
         }
+        #[cfg(feature = "access-control")]
+        if let State::Configuring(session, _) = &mut self.state {
+            session.note_refused(Refused::take(&mut self.transfers));
+        }
     }
 
     /// Whether this may be the first change, while another server's request may still change what it
@@ -1257,7 +1266,15 @@ impl<R: Random> Bootstrap<R> {
         if self.open_until.is_none_or(|until| until <= now)
             && let Some(request) = self.first_change.take()
         {
+            // The bootstrap server asked for that after this change. When this one begins the
+            // bootstrap, what was refused before it counts as well, as nobody can tell them apart.
+            #[cfg(feature = "access-control")]
+            let refused = Refused::seen(&self.transfers);
             self.do_request(&request, objects, now);
+            #[cfg(feature = "access-control")]
+            if let State::Configuring(session, _) = &mut self.state {
+                session.note_refused(refused);
+            }
         }
     }
 

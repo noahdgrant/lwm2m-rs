@@ -1520,15 +1520,25 @@ impl<R: Random + Clone> Endpoint<R> {
         if self.is_bootstrapping() {
             return Ok(());
         }
-        let mut configuring = self.new_bootstrap()?;
-        configuring.bootstrap.start(objects, now)?;
-        self.end_bootstrap(now);
+        let is_waited_for =
+            |it: &&mut Configuring<R>| it.bootstrap.has_first_change() && it.goes_on();
+        if let Some(configuring) = self.bootstrap.as_mut().filter(is_waited_for) {
+            // Its server gets an answer, which would be lost with the connection.
+            configuring.bootstrap.start(objects, now)?;
+            configuring.until = None;
+            configuring.is_own = false;
+            self.forget_asked();
+        } else {
+            let mut configuring = self.new_bootstrap()?;
+            configuring.bootstrap.start(objects, now)?;
+            self.end_bootstrap(now);
+            self.bootstrap = Some(configuring);
+        }
         self.is_wanted = false;
         for server in &mut self.servers {
             // This is what those that ask want too.
             server.has_asked = mem::take(&mut server.is_asking);
         }
-        self.bootstrap = Some(configuring);
         Ok(())
     }
 

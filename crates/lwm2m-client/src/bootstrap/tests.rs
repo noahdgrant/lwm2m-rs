@@ -716,7 +716,7 @@ fn the_first_change_waits_for_what_other_servers_have_asked() {
     assert_eq!(setup.bootstrap.holds_rights_until(), None);
     let first = setup.asks(request(RequestType::Delete, "/1"));
     assert!(setup.bootstrap.holds_rights_until() > Some(until));
-    // The same again changes nothing, and any other is not lost: the server sends it again.
+    // The same again changes nothing. Any other is done when the server sends it again after the wait.
     setup.receive(&first);
     assert_eq!(setup.sent().header.code, MessageClass::Empty);
     let mut second = request(RequestType::Delete, "/3303");
@@ -754,6 +754,20 @@ fn the_first_change_waits_no_longer_than_it_is_said() {
     let mut setup = Setup::started();
     setup.open_until(Some(START));
     assert_eq!(setup.delete("/"), ResponseType::Deleted);
+}
+
+#[test]
+fn a_first_change_that_waits_has_the_bootstrap_go_on_for_longer() {
+    let mut setup = Setup::started();
+    let lifetime = Config::default().transfers.exchange.exchange_lifetime();
+    setup.now += lifetime - Duration::from_secs(10);
+    let until = setup.now + Duration::from_secs(90);
+    setup.open_until(Some(until));
+    let first = setup.asks(request(RequestType::Delete, "/"));
+    setup.at(START + lifetime);
+    assert!(setup.is_silent());
+    setup.at(until);
+    assert_eq!(setup.gets(&first), ResponseType::Deleted);
 }
 
 #[test]
