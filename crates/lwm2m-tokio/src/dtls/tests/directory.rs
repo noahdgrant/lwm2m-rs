@@ -521,6 +521,9 @@ fn names_and_constraints_that_are_malformed_anywhere_let_nothing_through() {
     };
     // They differ in the first part, so what follows would not have to be looked at.
     assert_eq!(says(&device(&others), &not(middle(), &ours)), Ok(()));
+    // Nor when there are only constraints on names of another form.
+    let only_dns = middle().constrained(&[FACTORY], &[]);
+    assert_eq!(says(&device(&others), &only_dns), Ok(()));
     for malformed in [
         // Types of attributes that no identifier is written like (X.690, section 8.19.2).
         with_type(&[]),
@@ -532,6 +535,7 @@ fn names_and_constraints_that_are_malformed_anywhere_let_nothing_through() {
     ] {
         refused(&malformed, &ours);
         refused(&ours, &malformed);
+        assert!(says(&device(&malformed), &only_dns).is_err());
     }
     // It is so for a certificate without any directory name too.
     let unnamed = device(&directory_name(&[]));

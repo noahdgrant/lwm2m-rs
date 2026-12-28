@@ -1286,7 +1286,7 @@ checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
 [[package]]
 name = "rustls-webpki"
 version = "0.103.17"
-source = "git+https://github.com/noahdgrant/webpki?rev=1efb22fe5c8cb88d3751784a910f95dc1dd062ec#1efb22fe5c8cb88d3751784a910f95dc1dd062ec"
+source = "git+https://github.com/noahdgrant/webpki?rev=53d30a4db8c9c88664ed8d2615fc38678127a303#53d30a4db8c9c88664ed8d2615fc38678127a303"
 dependencies = [
  "rustls-pki-types",
  "untrusted",

@@ -103,19 +103,23 @@ fn model(rng: &mut Rng, least: usize) -> Model {
     parts.map(|_| part(rng)).collect()
 }
 
-/// One of the ways to write the name. Several attributes that belong together only differ in case and
-/// type, as with other spaces they could be in another order, and are then not known to be the same.
-fn written(rng: &mut Rng, name: &Model) -> Vec<u8> {
+/// One of the ways to write the name. Odd ones may not be known to be the same: they have control
+/// characters, or several attributes that belong together with other spaces, which can put them in
+/// another order.
+fn written(rng: &mut Rng, name: &Model, is_odd: bool) -> Vec<u8> {
     let parts = name.iter().map(|part| {
-        let is_alone = part.len() == 1;
+        let has_spaces = is_odd || part.len() == 1;
         let attributes = part.iter().map(|(attribute, value)| {
-            let mut spaces = |some: &[&'static str]| match is_alone {
+            let mut spaces = |some: &[&'static str]| match has_spaces {
                 true => rng.pick(some),
                 false => some[0],
             };
             let (before, after) = (spaces(&["", "", " ", "\t"]), spaces(&["", "", " "]));
             let between = spaces(&[" ", "  ", "\t\n "]);
             let mut text = String::from(before);
+            if is_odd {
+                text.push_str(rng.pick(&["", "", "\0"]));
+            }
             for (at, word) in VALUES[*value].iter().enumerate() {
                 if at > 0 {
                     text.push_str(between);
@@ -160,6 +164,7 @@ fn extension(number: u8, value: &[u8]) -> Vec<u8> {
 /// The names are given with how they are written, and `number` makes the key another one.
 fn make(
     rng: &mut Rng,
+    is_odd: bool,
     number: u8,
     (subject, subject_der): &(Model, Vec<u8>),
     (issuer, issuer_der): &(Model, Vec<u8>),
@@ -175,7 +180,7 @@ fn make(
     let (permitted, excluded) = (models(30, 4, 0), models(30, 2, 1));
     let mut general = |models: &[Model]| -> Vec<Vec<u8>> {
         let names = models.iter();
-        let names = names.map(|name| tlv(DIRECTORY_NAME, &[&written(rng, name)]));
+        let names = names.map(|name| tlv(DIRECTORY_NAME, &[&written(rng, name, is_odd)]));
         names.collect()
     };
     let mut names = general(&others);
@@ -282,6 +287,7 @@ fn follow(path: &[&[u8]]) -> Result<(), Error> {
 
 fn run(case: &mut Case) {
     let rng = &mut case.rng;
+    let is_odd = rng.percent(20);
     // The names are often below each other, as the constraints want them, or the same.
     let mut names = vec![model(rng, 1)];
     for _ in 0..1 + rng.below(4) {
@@ -296,7 +302,7 @@ fn run(case: &mut Case) {
     // An issuer is found by how its name is written, so there is one path at most.
     let mut known: Vec<(Model, Vec<u8>)> = Vec::new();
     for name in names {
-        let der = written(rng, &name);
+        let der = written(rng, &name, is_odd);
         if known.iter().all(|(_, known)| *known != der) {
             known.push((name, der));
         }
@@ -305,11 +311,11 @@ fn run(case: &mut Case) {
     known.push(first);
     let numbered = known.windows(2).zip(0..);
     let mut path: Vec<_> = numbered
-        .map(|(two, number)| make(rng, number, &two[0], &two[1]))
+        .map(|(two, number)| make(rng, is_odd, number, &two[0], &two[1]))
         .collect();
     if path.len() == 1 {
         let trusted = (known[0].0.clone(), known[0].1.clone());
-        path.push(make(rng, 1, &trusted, &trusted));
+        path.push(make(rng, is_odd, 1, &trusted, &trusted));
     }
 
     let ders: Vec<_> = path.iter().map(|made| &made.der[..]).collect();
@@ -318,10 +324,11 @@ fn run(case: &mut Case) {
         let lists = [&made.others, &made.permitted, &made.excluded];
         is_plain(&made.subject) && lists.into_iter().flatten().all(is_plain)
     });
+    let is_known = is_plain && !is_odd;
     let expected = is_allowed(&path);
     match &result {
         Ok(()) => assert!(expected),
-        Err(Error::NameConstraintViolation) => assert!(!expected || !is_plain),
+        Err(Error::NameConstraintViolation) => assert!(!expected || !is_known),
         Err(error) => panic!("{error:?}"),
     }
     case.count(match (&result, expected) {
