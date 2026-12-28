@@ -627,3 +627,80 @@ fn datagrams_of_others_are_dropped() {
     let (ended, _) = wait(&mut world, 20, &ended);
     ended.unwrap();
 }
+
+/// An object that takes no more changes once it says so.
+#[derive(Default)]
+struct Fickle {
+    is_closed: Cell<bool>,
+}
+
+impl lwm2m_client::Object for Fickle {
+    fn definition(&self) -> lwm2m_client::Definition<'_> {
+        const DEFINITION: lwm2m_client::Definition<'static> = lwm2m_client::Definition::new(
+            3311,
+            &[lwm2m_client::Resource::read_write(
+                5850,
+                lwm2m_core::data::ValueType::Boolean,
+            )],
+        )
+        .configurable();
+        DEFINITION
+    }
+
+    fn read(
+        &mut self,
+        _: u16,
+        _: u16,
+        _: &mut lwm2m_client::Request<lwm2m_client::Contents>,
+    ) -> Result<lwm2m_client::Contents, lwm2m_client::Error> {
+        Ok(true.into())
+    }
+
+    fn accepts(&self, _: &std::collections::BTreeMap<u16, bootstrap::Change>) -> bool {
+        !self.is_closed.get()
+    }
+}
+
+#[test]
+fn a_bootstrap_server_is_told_when_an_object_refuses_what_was_stored() {
+    let mut world = world();
+    let provisioning = Provisioning::start(&mut world, || {
+        let on = Node::new(Path::Resource(3311, 0, 5850), Value::Boolean(true));
+        Ok(configuration().write(Path::Instance(3311, 0), [on]))
+    });
+    let slot: Slot<Ended<Infallible>> = Slot::default();
+    let (done, stack) = (Rc::clone(&slot), world.device);
+    world.spawn(async move {
+        let (security, server, about) = objects();
+        let mut objects = (security, server, about, Fickle::default());
+        let mut buffers = Buffers::<1280>::new();
+        let server = endpoint(&objects.0.accounts[&0]);
+        let mut device = device();
+        let store = async |_: &Bootstrapped, objects: &(Security, Server, Device, Fickle)| {
+            objects.3.is_closed.set(true);
+            Ok(())
+        };
+        let ended = device
+            .run(stack, server, &mut buffers, &mut objects, store)
+            .await;
+        *done.borrow_mut() = Some(ended);
+        std::future::pending().await
+    });
+    let ended = wait(&mut world, 5, &slot);
+    let Err(BootstrapError::Failed { failure, .. }) = ended else {
+        panic!("{ended:?}");
+    };
+    assert!(matches!(failure, Failure::NotTaken(_)), "{failure:?}");
+    world.settle();
+    let events = provisioning.events.borrow();
+    let told = |event: &Event<_>| {
+        matches!(
+            event,
+            Event::Failed {
+                step: Step::Finish,
+                ..
+            }
+        )
+    };
+    assert!(events.iter().any(told), "{events:?}");
+}
