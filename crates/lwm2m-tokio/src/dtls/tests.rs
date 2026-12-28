@@ -700,17 +700,36 @@ fn a_client_that_misses_the_end_of_the_handshake_gets_it_again() {
     connect(&mut server, &mut device, later);
 }
 
+/// The record of an alert that is not encrypted, with something behind it.
+fn plain_alert(alert: [u8; 2], more: usize) -> Vec<u8> {
+    let length = u16::try_from(2 + more).unwrap().to_be_bytes();
+    let start = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 9];
+    [&start[..], &length, &alert, &vec![0; more]].concat()
+}
+
+/// Many datagrams with forged alerts: with one, with several, and large ones.
+fn many_forged_alerts() -> impl Iterator<Item = Vec<u8>> {
+    let kinds = [
+        plain_alert([2, 40], 0),
+        plain_alert([1, 0], 0),
+        plain_alert([2, 40], 0).repeat(3),
+        plain_alert([2, 40], 0).repeat(8),
+        plain_alert([2, 40], 2000),
+    ];
+    kinds
+        .into_iter()
+        .flat_map(|kind| std::iter::repeat_n(kind, 2000))
+}
+
 #[test]
 fn nobody_can_stop_a_handshake_of_a_client_with_a_forged_alert() {
     let now = Instant::now();
     let mut server = server(DtlsConfig::default(), now);
     let mut device = Device::new("192.0.2.1:7", "device", now);
-    let start = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2];
-    let alerts = [[2, 40], [1, 0]].map(|alert| [&start[..], &alert].concat());
     while !device.connected {
         for datagram in device.take_sent() {
-            for alert in &alerts {
-                server.receive(device.address, alert, now);
+            for alerts in many_forged_alerts() {
+                server.receive(device.address, &alerts, now);
             }
             server.receive(device.address, &datagram, now);
         }

@@ -311,16 +311,20 @@ fn a_server_needs_the_credentials_to_connect_with() {
 #[test]
 fn nobody_can_stop_a_handshake_of_the_server_with_a_forged_alert() {
     let now = Instant::now();
-    let alert = [21, 254, 253, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2, 2, 40];
     let mut server = server(now);
     call(&mut server, &of_key("device"), now);
-    server.receive(address(DEVICE_AT), &alert, now);
+    for alerts in many_forged_alerts() {
+        server.receive(address(DEVICE_AT), &alerts, now);
+    }
     let mut device = Listening::new(with_key("device", KEY), now);
     assert!(outcome(&mut server, &mut device, now).1.is_ok());
 
-    // It is the reason when nothing better comes, here as there is no device.
+    // The last fatal one is the reason when nothing better comes, here as there is no device. A
+    // warning is not, and hides none, in the same datagram or later.
     call(&mut server, &of_key("other"), now);
-    server.receive(address(DEVICE_AT), &alert, now);
+    let alerts = [[2, 80], [2, 40], [1, 90]].map(|alert| plain_alert(alert, 0));
+    server.receive(address(DEVICE_AT), &alerts.concat(), now);
+    server.receive(address(DEVICE_AT), &plain_alert([1, 100], 0), now);
     let result = loop {
         take_sent(&mut server);
         if let Some((_, result)) = server.poll_called() {

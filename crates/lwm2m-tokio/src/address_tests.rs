@@ -232,7 +232,10 @@ async fn an_alert_of_a_handshake_that_a_new_address_ends_is_noted() {
     server.send_to(&verify, device).await.unwrap();
     // The number of the message in the handshake.
     while buffer[17..19] != [0, 1] {
-        server.recv_from(&mut buffer).await.unwrap();
+        tokio::select! {
+            received = server.recv_from(&mut buffer) => drop(received.unwrap()),
+            event = events.recv() => panic!("the alert has ended the handshake: {event:?}"),
+        }
     }
     network.set(&[AWAY]);
     let event = events.recv().await.unwrap();

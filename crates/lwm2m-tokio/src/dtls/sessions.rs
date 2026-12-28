@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dimpl::{NamedGroup, PeerVerifier, crypto::Dtls12CipherSuite};
+use dimpl::{NamedGroup, PeerVerifier, ReceivedAlert, crypto::Dtls12CipherSuite};
 
 use super::{
     DtlsConfig, DtlsCredentials, DtlsPeer,
@@ -143,7 +143,7 @@ struct Handshake {
     /// Who the client says it is.
     claim: Option<Claim>,
     session: Session,
-    /// How much the client has sent.
+    /// How much the client has sent, without the alerts that are not encrypted.
     bytes: usize,
     /// When it has something to do. It is in [`Sessions::timers`].
     timer: Instant,
@@ -573,11 +573,14 @@ impl Sessions {
             {
                 return;
             }
-            handshake.bytes += datagram.len();
-            if handshake.bytes > MAX_HANDSHAKE_BYTES {
+            if handshake.bytes + datagram.len() > MAX_HANDSHAKE_BYTES {
                 return;
             }
             let output = handshake.session.receive(datagram, now);
+            // Alerts that are not encrypted do not count: with them anyone could use up what the
+            // client may send.
+            let alerts = output.plain_alerts.iter().map(ReceivedAlert::record_len);
+            handshake.bytes += datagram.len().saturating_sub(alerts.sum());
             self.after_handshake(from, output, now);
         }
     }
