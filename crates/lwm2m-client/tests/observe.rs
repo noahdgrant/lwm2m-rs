@@ -556,16 +556,59 @@ fn pmax_notifies_without_a_change() {
     peer.quiet(seconds(59));
     peer.pass(seconds(1));
     assert_eq!(peer.value(), "21");
-    // One that is the same as `pmin` counts.
-    peer.write_attributes("/3300/0?pmin=60");
-    peer.quiet(seconds(59));
-    peer.pass(seconds(1));
-    assert_eq!(peer.value(), "21");
-    // One less than `pmin` is ignored, and so is 0.
-    peer.write_attributes("/3300/0?pmin=61");
+    // One of 0 is ignored.
+    peer.write_attributes("/3300/0?pmax=0");
     peer.quiet(seconds(1000));
-    peer.write_attributes("/3300/0?pmin&pmax=0");
-    peer.quiet(seconds(1000));
+}
+
+/// LwM2M Core 1.1, table 5.1.2.-2, and LwM2M 1.0.2, table 4.
+#[test]
+fn a_pmax_that_is_the_same_as_pmin_counts_in_1_0_only() {
+    // Whether each is set by a Write-Attributes, or is the default of the Server object.
+    for (sets_min, sets_max) in [(true, true), (true, false), (false, true), (false, false)] {
+        for (version, min, max, counts) in [
+            (ProtocolVersion::V1_1, 60, 59, false),
+            (ProtocolVersion::V1_1, 60, 60, false),
+            (ProtocolVersion::V1_1, 60, 61, true),
+            (ProtocolVersion::V1_0, 60, 59, false),
+            (ProtocolVersion::V1_0, 60, 60, true),
+        ] {
+            let mut parameters = Register::new("dev", 0);
+            parameters.version = version;
+            let mut peer = Peer::registered(parameters, Config::default());
+            let account = peer.objects.0.accounts.get_mut(&0).unwrap();
+            account.default_min_period = (!sets_min).then_some(min);
+            account.default_max_period = (!sets_max).then_some(max);
+            if sets_min {
+                peer.write_attributes(&format!("/3300/0/0?pmin={min}"));
+            }
+            if sets_max {
+                peer.write_attributes(&format!("/3300/0/0?pmax={max}"));
+            }
+            peer.observe("/3300/0/0", None, b"t");
+            if counts {
+                peer.quiet(seconds(u64::from(max) - 1));
+                peer.pass(seconds(1));
+                assert_eq!(peer.value(), "20");
+            } else {
+                peer.quiet(seconds(1000));
+            }
+        }
+    }
+}
+
+/// Neither the default of the Server object nor a level above gives another.
+#[test]
+fn a_pmax_that_is_ignored_leaves_none() {
+    for ignored in ["pmin=60&pmax=60", "pmax=0"] {
+        let mut peer = Peer::new();
+        let account = peer.objects.0.accounts.get_mut(&0).unwrap();
+        account.default_max_period = Some(100);
+        peer.write_attributes("/3300?pmax=200");
+        peer.write_attributes(&format!("/3300/0/0?{ignored}"));
+        peer.observe("/3300/0/0", None, b"t");
+        peer.quiet(seconds(1000));
+    }
 }
 
 #[test]
