@@ -226,10 +226,11 @@ impl<C: Connector> Bootstrap<C> {
     {
         let clock = self.clock;
         let mut link = Link::Down;
+        // Whether the device has another address since it last sent something, so that no answer comes
+        // to that.
+        let mut has_new_address = false;
         // Whether the machine takes it that there is one.
         let mut is_connected = false;
-        // When a datagram was last given to a connection that is not a session.
-        let mut left_at = None;
         let mut buffer = vec![0; MAX_DATAGRAM];
         machine
             .start(objects, clock.now())
@@ -285,23 +286,25 @@ impl<C: Connector> Bootstrap<C> {
                 };
                 match &mut link {
                     Link::Up(connection) => {
-                        if !connection.is_session() {
-                            left_at = Some(now);
-                        }
                         // A datagram that is not sent is one that is lost.
-                        drop(connection.send(&datagram).await);
+                        if connection.send(&datagram).await.is_ok() {
+                            continue;
+                        }
                     }
                     // The Bootstrap-Request is sent again once there is a connection.
                     Link::Down => link.connect(&self.connector),
                     Link::Connecting(_) => {}
                 }
+                machine.not_sent(&datagram);
             }
             if failed {
+                let is_session = matches!(&link, Link::Up(connection) if connection.is_session());
+                let is_over = is_session || has_new_address;
                 // The server may have another address by now.
                 link = Link::Down;
                 is_connected = false;
                 let now = clock.now();
-                if !machine.has_outstanding(left_at, now) {
+                if is_over || !machine.has_outstanding(now) {
                     machine.reconnected(now);
                 }
             }
@@ -311,9 +314,10 @@ impl<C: Connector> Bootstrap<C> {
                     let now = clock.now();
                     match incoming {
                         Incoming::Connected(connection) => {
+                            let is_new = connection.is_session() || mem::take(&mut has_new_address);
                             link = Link::Up(connection);
                             is_connected = true;
-                            if !machine.has_outstanding(left_at, now) {
+                            if is_new || !machine.has_outstanding(now) {
                                 machine.reconnected(now);
                             }
                         }
@@ -324,11 +328,8 @@ impl<C: Connector> Bootstrap<C> {
                         Incoming::Failed(error) => {
                             let has_moved = link.has_moved(&error);
                             link = Link::Down;
-                            if has_moved || is_connected {
-                                // What was sent belongs to that connection.
-                                left_at = None;
-                            }
                             if has_moved {
+                                has_new_address = true;
                                 link.connect(&self.connector);
                             } else if mem::take(&mut is_connected) {
                                 machine.disconnected(now);

@@ -193,8 +193,6 @@ struct State<O, R> {
     address: Option<IpAddress>,
     /// The last one it had, since [`Client::run`] was called.
     last_address: Option<IpAddress>,
-    /// When a datagram last left from there.
-    left_at: Option<Duration>,
     /// Whether the client waits to register again after an attempt that had no network.
     failed_offline: bool,
 }
@@ -212,7 +210,7 @@ impl<O, R: Random> State<O, R> {
         if address == self.last_address && self.client.is_registered() {
             // The server may have given up on a request to the device in the meantime.
             self.client.update(now);
-        } else if address != self.last_address || !self.client.has_outstanding(self.left_at, now) {
+        } else if address != self.last_address || !self.client.has_outstanding(now) {
             // Without a registration this sends again what was on its way.
             self.client.reconnected(now);
         }
@@ -231,7 +229,7 @@ impl<O, R: Random> State<O, R> {
             self.failed_offline = retries && self.address.is_none();
             if let Event::RegisterFailed { failure, .. } | Event::RegistrationLost(failure) = &event
                 && matches!(failure, Failure::TimedOut | Failure::Expired)
-                && !self.client.has_outstanding(self.left_at, now())
+                && !self.client.has_outstanding(now())
             {
                 // The next attempt does not wait for what never left the device.
                 self.client.reconnected(now());
@@ -285,7 +283,6 @@ impl<O: Objects, R: Random> Client<O, R> {
                 waiting: Waiting::new(),
                 address: None,
                 last_address: None,
-                left_at: None,
                 failed_offline: false,
             }),
             changed: Signal::new(),
@@ -398,11 +395,10 @@ impl<O: Objects, R: Random> Client<O, R> {
             let Some(datagram) = state.client.poll_transmit(now) else {
                 break;
             };
-            if address.is_some() {
-                state.left_at = Some(now);
-                // One that there is no room for is lost, as it may be on its way. Waiting for room
-                // would let the server make the client hold more and more answers.
-                let _ = poll_once(socket.send_to(&datagram, *server));
+            // One that there is no room for is lost, as it may be on its way. Waiting for room would
+            // let the server make the client hold more and more answers.
+            if address.is_none() || !is_sent(socket, &datagram, *server) {
+                state.client.not_sent(&datagram);
             }
         }
         state.collect();
@@ -514,8 +510,11 @@ impl<O: Objects, R: Random> Client<O, R> {
 
     /// Ends the registration. [`Event::Deregistered`] or [`Event::DeregisterFailed`] says when that
     /// is done, also when there was none. When the server does not answer that takes as long as all
-    /// transmissions, at most 93 seconds by default, and up to 247 seconds more when the server has not
-    /// acknowledged the request before it. Go on with [`run`](Self::run) until then.
+    /// transmissions, at most 93 seconds by default. When it has not acknowledged a request before this
+    /// one either, the De-register only goes out once that does not count any more, at most 247 seconds
+    /// after it was first sent, and the 93 seconds begin then ([`lwm2m_client::Client::deregister`]). Go
+    /// on with [`run`](Self::run) until then, or for as long as the device can: if the De-register has
+    /// not gone out by then, the server has the registration until its lifetime ends.
     ///
     /// # Panics
     ///
@@ -638,6 +637,11 @@ pub(crate) async fn until(time: Option<Duration>) {
         Some(time) => Timer::at(instant(time)).await,
         None => pending().await,
     }
+}
+
+/// Gives a datagram to the network stack. Gives whether it has taken it: it does not wait for room.
+pub(crate) fn is_sent(socket: &UdpSocket<'_>, datagram: &[u8], to: IpEndpoint) -> bool {
+    matches!(poll_once(socket.send_to(datagram, to)), Poll::Ready(Ok(())))
 }
 
 /// The address the device reaches the server from, if the network is up.

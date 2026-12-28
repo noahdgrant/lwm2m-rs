@@ -28,6 +28,8 @@ use tokio::{
 struct Pipe {
     sent: mpsc::UnboundedSender<Vec<u8>>,
     received: mpsc::UnboundedReceiver<Vec<u8>>,
+    /// Nothing can be sent before.
+    works_from: Instant,
 }
 
 struct ServerEnd {
@@ -42,7 +44,12 @@ fn pipe() -> (Pipe, ServerEnd) {
         sent: from_client,
         received: to_client,
     };
-    (Pipe { sent, received }, end)
+    let pipe = Pipe {
+        sent,
+        received,
+        works_from: Instant::now(),
+    };
+    (pipe, end)
 }
 
 impl Connection for Pipe {
@@ -54,6 +61,9 @@ impl Connection for Pipe {
     }
 
     async fn send(&mut self, datagram: &[u8]) -> io::Result<()> {
+        if Instant::now() < self.works_from {
+            return Err(io::ErrorKind::NetworkUnreachable.into());
+        }
         let sent = self.sent.send(datagram.to_vec());
         sent.map_err(|_| io::ErrorKind::ConnectionAborted.into())
     }
@@ -163,6 +173,18 @@ async fn a_register_goes_on_when_it_could_not_connect_at_first() {
     let event = events.recv().await.unwrap();
     assert!(is_registered(&event), "{event:?}");
     assert!(start_time.elapsed() <= Duration::from_secs(3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_register_that_never_left_does_not_hold_up_the_next() {
+    let ((mut first, _first_server), (second, mut server)) = (pipe(), pipe());
+    let start_time = Instant::now();
+    first.works_from = start_time + Duration::from_secs(1000);
+    let (_client, mut events) = start([Some(first), Some(second)]).await;
+    server.accept().await;
+    wait_for(&mut events, is_registered).await;
+    // It gave up on the first after 93 seconds at most, and then waited for the retry timer.
+    assert!(start_time.elapsed() < Duration::from_secs(93 + 61));
 }
 
 #[tokio::test(start_paused = true)]

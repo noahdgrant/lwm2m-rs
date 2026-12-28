@@ -1481,14 +1481,22 @@ impl<R: Random> Client<R> {
     }
 
     /// Ends the registration. [`Event::Deregistered`] or [`Event::DeregisterFailed`] says when
-    /// that is done, also when there was none. If the server does not answer, that is at most
-    /// [`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait) from now, whatever happens to
-    /// the connection, and also when the request could not be sent by then, as one that nobody
-    /// acknowledged was still outstanding ([`nstart`](lwm2m_core::exchange::Params::nstart)). A [`register`](Self::register) before then calls
-    /// it off, and there is neither.
+    /// that is done, also when there was none. If the server does not answer, that is mostly at most
+    /// [`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait) from now, 93 seconds by
+    /// default, whatever happens to the connection. It can be later in one case:
+    ///
+    /// When the server has not acknowledged a request before this one, the De-register waits until it
+    /// does, or until that request does not count any more
+    /// ([`nstart`](lwm2m_core::exchange::Params::nstart)), at most 247 seconds after it was first sent.
+    /// The 93 seconds begin then. A device that cannot stay for so long may stop at any time. The server
+    /// then has the registration until its lifetime is over, unless the De-register went out by then.
+    ///
+    /// A [`register`](Self::register) meanwhile calls it off, and there is neither event.
     pub fn deregister(&mut self, now: Duration) {
         self.observations.clear();
-        let until = now.saturating_add(self.patience);
+        self.transfers.note_time(now);
+        let free_by = self.transfers.free_by().unwrap_or(now);
+        let until = free_by.max(now).saturating_add(self.patience);
         match &mut self.state {
             State::Idle | State::Retrying(_) | State::Disabled(_) => {
                 self.state = State::Idle;
@@ -1737,33 +1745,33 @@ impl<R: Random> Client<R> {
         (until.is_none_or(|until| from < until)).then_some(Sleep { from, until })
     }
 
-    /// Whether a request is outstanding that the server may have: it has neither acknowledged nor
-    /// answered it, and that still counts, also when the client has given up on it
+    /// Whether a request is outstanding that has left the device: the server has neither acknowledged
+    /// nor answered it, and that still counts, also when the client has given up on it
     /// ([`nstart`](lwm2m_core::exchange::Params::nstart)).
     ///
-    /// `left_at` is when a datagram last left the device. One that was first sent after that got lost
-    /// for want of a network, and is not outstanding. Whoever runs the client can tell by this whether
-    /// it may call [`reconnected`](Self::reconnected) when the network is back at the same address.
-    pub fn has_outstanding(&self, left_at: Option<Duration>, now: Duration) -> bool {
-        self.transfers.has_outstanding(left_at, now)
+    /// Whoever runs the client can tell by this whether it may call
+    /// [`reconnected`](Self::reconnected) when the network is back at the same address.
+    pub fn has_outstanding(&self, now: Duration) -> bool {
+        self.transfers.has_outstanding(now)
     }
 
-    /// Takes that one of another client of the same server is.
-    pub(crate) fn note_outstanding(&mut self, first_sent: Duration) {
-        self.transfers.note_outstanding(first_sent);
+    /// Tells the client that a datagram that [`poll_transmit`](Self::poll_transmit) has just given could
+    /// not be sent, such as without a network. It counts as one that is lost, but a request that has
+    /// never left the device is [not outstanding](Self::has_outstanding) either. Without this the next
+    /// may wait for it for up to 247 seconds.
+    pub fn not_sent(&mut self, datagram: &[u8]) {
+        self.transfers.not_sent(datagram);
     }
 
-    /// Takes that it is not any more.
-    pub(crate) fn forget_outstanding(&mut self, first_sent: Duration) {
-        self.transfers.forget_outstanding(first_sent);
-    }
-
-    /// What it has sent to the server, to hear what is still acknowledged.
     pub(crate) fn transfers(&self) -> &Transfers {
         &self.transfers
     }
 
-    /// The same, when there is nothing else to do any more.
+    pub(crate) fn transfers_mut(&mut self) -> &mut Transfers {
+        &mut self.transfers
+    }
+
+    /// Its messages, when there is nothing else to do any more.
     pub(crate) fn into_transfers(self) -> Transfers {
         self.transfers
     }
@@ -3086,7 +3094,7 @@ mod tests {
     fn an_update_that_waits_past_the_lifetime_is_a_register_instead() {
         // The De-register of a client before, or a Send, that nobody acknowledged.
         let mut client = registered(120);
-        client.transfers.note_outstanding(START);
+        client.transfers.set_elsewhere(vec![START + seconds(247)]);
         client.update(START);
         assert_eq!(client.poll_transmit(START), None);
         let (now, events) = run(&mut client, START);
@@ -3100,7 +3108,7 @@ mod tests {
     #[test]
     fn the_lifetime_counts_from_when_an_update_that_waited_is_sent() {
         let mut client = registered(1000);
-        client.transfers.note_outstanding(START);
+        client.transfers.set_elsewhere(vec![START + seconds(247)]);
         client.update(START);
         let sent_at = START + seconds(247);
         client.handle_timeout(sent_at);
@@ -3395,6 +3403,42 @@ mod tests {
             let failed = Event::DeregisterFailed(Failure::TimedOut);
             assert_eq!(events(&mut client), [failed]);
             assert_eq!(client.poll_timeout(), None);
+        }
+    }
+
+    #[test]
+    fn a_deregister_waits_for_a_request_that_was_not_acknowledged() {
+        let (update_ends, answered) = (seconds(247), seconds(3));
+        for is_answered in [false, true] {
+            let mut client = registered(1000);
+            client.update(START);
+            let update = sent(&mut client, START);
+            client.deregister(START);
+            let mut now = START;
+            let request = loop {
+                if let Some(datagram) = client.poll_transmit(now) {
+                    let packet = Packet::from_bytes(&datagram).unwrap();
+                    if packet.header.message_id != update.header.message_id {
+                        break packet;
+                    }
+                    continue;
+                }
+                assert_eq!(client.poll_event(), None);
+                now = client.poll_timeout().unwrap();
+                if is_answered && now >= START + answered {
+                    now = START + answered;
+                    answer(&mut client, &update, ResponseType::Changed, now);
+                }
+                client.handle_timeout(now);
+            };
+            assert_eq!(text(&request), "DELETE /rd/5a3f?");
+            let waited = if is_answered { answered } else { update_ends };
+            assert_eq!(now, START + waited);
+            // It has all of its own time.
+            let (ended, events) = run(&mut client, now);
+            let failed = Event::DeregisterFailed(Failure::TimedOut);
+            assert_eq!(events, [failed]);
+            assert!(ended > now + seconds(60) && ended <= now + seconds(93));
         }
     }
 

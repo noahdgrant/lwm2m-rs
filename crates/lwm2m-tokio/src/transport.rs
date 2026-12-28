@@ -84,6 +84,10 @@ pub trait Connection: Send + 'static {
     /// An acknowledgement only counts in the one that the request went in (RFC 7252, section 9.1.1).
     /// So the client does not wait in a new one for a request that nobody acknowledged in the last,
     /// as it does without security ([`nstart`](lwm2m_core::exchange::Params::nstart)).
+    ///
+    /// A transport that has sessions and does not say so only has the client wait for longer than it
+    /// has to. So one that wraps another has to pass this on. An [`Endpoint`](crate::Endpoint) does not
+    /// ask: it goes by the URI of the account, where `coaps` has sessions.
     fn is_session(&self) -> bool {
         false
     }

@@ -853,8 +853,8 @@ impl Transfers {
         }
     }
 
-    /// What is left when nothing is to be sent or taken any more, but the peer may still acknowledge
-    /// a request.
+    /// What is left when nothing new is to be sent or taken any more, but the peer has not
+    /// acknowledged a request. That is sent again until it does.
     #[doc(hidden)]
     pub fn into_unheard(self) -> Self {
         Self {
@@ -1136,25 +1136,15 @@ impl Transfers {
         }
     }
 
-    /// Sends the requests that end observations no more, nor those that were [let
-    /// go](Self::let_go), for when another peer may have the address. A peer that did not get one that
-    /// ends an observation is told when it sends its next notification, which is rejected.
+    /// See [`Exchanges::forget_unsafe`].
     #[doc(hidden)]
-    pub fn forget_cancels(&mut self) {
-        for cancel in self.cancels.drain(..) {
-            self.exchanges.forget(cancel.request.get_token());
-        }
-        self.forget_let_go();
+    pub fn forget_unsafe(&mut self) {
+        self.exchanges.forget_unsafe();
     }
 
-    /// See [`Exchanges::forget_let_go`].
-    #[doc(hidden)]
-    pub fn forget_let_go(&mut self) {
-        self.exchanges.forget_let_go();
-    }
-
-    /// Does not end observations any more, when it is the same peer that has forgotten them. One that
-    /// is under way is [let go](Self::let_go).
+    /// Sends no more requests that end observations, as the peer has forgotten them or is gone. The one
+    /// that is under way is [let go](Self::let_go). A peer that did not get one is told when it sends
+    /// its next notification, which is rejected.
     #[doc(hidden)]
     pub fn let_go_cancels(&mut self) {
         for cancel in self.cancels.drain(..) {
@@ -1266,26 +1256,38 @@ impl Transfers {
 
     /// See [`Exchanges::has_outstanding`].
     #[doc(hidden)]
-    pub fn has_outstanding(&self, left_at: Option<Duration>, now: Duration) -> bool {
-        self.exchanges.has_outstanding(left_at, now)
+    pub fn has_outstanding(&self, now: Duration) -> bool {
+        self.exchanges.has_outstanding(now)
     }
 
-    /// See [`Exchanges::sent_and_unheard`].
+    /// See [`Exchanges::requests_until`].
     #[doc(hidden)]
-    pub fn sent_and_unheard(&self) -> impl Iterator<Item = Duration> {
-        self.exchanges.sent_and_unheard()
+    pub fn requests_until(&self) -> impl Iterator<Item = Duration> {
+        self.exchanges.requests_until()
     }
 
-    /// See [`Exchanges::forget_outstanding`].
+    /// See [`Exchanges::outstanding_until`].
     #[doc(hidden)]
-    pub fn forget_outstanding(&mut self, first_sent: Duration) {
-        self.exchanges.forget_outstanding(first_sent);
+    pub fn outstanding_until(&self) -> impl Iterator<Item = Duration> {
+        self.exchanges.outstanding_until()
     }
 
-    /// See [`Exchanges::note_outstanding`].
+    /// See [`Exchanges::set_elsewhere`].
     #[doc(hidden)]
-    pub fn note_outstanding(&mut self, first_sent: Duration) {
-        self.exchanges.note_outstanding(first_sent);
+    pub fn set_elsewhere(&mut self, until: Vec<Duration>) {
+        self.exchanges.set_elsewhere(until);
+    }
+
+    /// See [`Exchanges::free_by`].
+    #[doc(hidden)]
+    pub fn free_by(&self) -> Option<Duration> {
+        self.exchanges.free_by()
+    }
+
+    /// Takes that a datagram that [`poll_transmit`](Self::poll_transmit) has just given could not be
+    /// sent: see [`Exchanges::not_sent`].
+    pub fn not_sent(&mut self, datagram: &[u8]) {
+        self.exchanges.not_sent(datagram);
     }
 
     /// When the request with this token, or the block of it that is on its way, was last sent,

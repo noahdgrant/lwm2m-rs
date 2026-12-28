@@ -33,8 +33,8 @@ use lwm2m_core::{
 use crate::{
     bootstrap::default_bootstrap_config,
     client::{
-        DATAGRAMS, Waiting, Waits, default_client_config, own_address, until, until_network,
-        until_sleep,
+        DATAGRAMS, Waiting, Waits, default_client_config, is_sent, own_address, until,
+        until_network, until_sleep,
     },
     time::now,
 };
@@ -143,8 +143,6 @@ struct Line<'a> {
     /// The device's address on the way to the server, while it has one.
     address: Option<IpAddress>,
     last_address: Option<IpAddress>,
-    /// When a datagram last left from there.
-    left_at: Option<Duration>,
     /// Since when it is free, or is wanted for another peer.
     given_up_at: Option<Duration>,
 }
@@ -224,7 +222,7 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
             line.last_address = address;
             if is_same && self.is_settled(peer) {
                 is_back = true;
-            } else if !is_same || !self.endpoint.has_outstanding(peer, line.left_at, now()) {
+            } else if !is_same || !self.endpoint.has_outstanding(peer, now()) {
                 // This sends again what was on its way.
                 (self.endpoint).connected(peer, &mut self.objects, now());
             }
@@ -281,11 +279,13 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
                 }
                 Transmit::Datagram(peer, datagram) => {
                     match lines.iter_mut().find(|line| line.peer == Some(peer)) {
-                        Some(line) if line.address.is_some() => {
-                            line.left_at = Some(now);
-                            let _ = poll_once(line.socket.send_to(&datagram, line.server));
+                        Some(line) => {
+                            let has_left = line.address.is_some()
+                                && is_sent(&line.socket, &datagram, line.server);
+                            if !has_left {
+                                self.endpoint.not_sent(peer, &datagram);
+                            }
                         }
-                        Some(_) => {}
                         None => self.connect(peer, stack, lines, address),
                     }
                 }
@@ -317,7 +317,6 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
         line.server = server;
         line.address = own_address(stack, &server);
         line.last_address = line.address;
-        line.left_at = None;
         line.given_up_at = None;
         // Without an address nothing can leave. `network` says when there is one.
         if line.address.is_some() {
@@ -589,7 +588,6 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
                     server: NOWHERE,
                     address: None,
                     last_address: None,
-                    left_at: None,
                     given_up_at: None,
                 },
             )
@@ -744,9 +742,12 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
 
     /// Ends all registrations, and does nothing more until [`start`](Self::start) is called.
     /// [`is_active`](Self::is_active) says whether that is done, which each event may change. When a
-    /// server does not answer that takes as long as all transmissions, at most 93 seconds by default,
-    /// and up to 247 seconds more when it has not acknowledged the request before either.
-    /// Go on with [`run`](Self::run) until then.
+    /// server does not answer that takes as long as all transmissions, at most 93 seconds by default.
+    /// When it has not acknowledged a request before either, the De-register only goes out once that
+    /// does not count any more, at most 247 seconds after it was first sent, and the 93 seconds begin
+    /// then ([`lwm2m_client::Client::deregister`]). Go on with [`run`](Self::run) until then, or for as
+    /// long as the device can: a server that has not got the De-register by then has the registration
+    /// until its lifetime ends.
     pub fn deregister(&self) {
         self.tell(|endpoint, objects, now| endpoint.deregister(objects, now));
     }

@@ -736,6 +736,16 @@ impl World {
         let Some(receiver) = self.places.get(&to).filter(|device| **device != meant) else {
             return is_new;
         };
+        // What is only sent again does no harm if it is a read, or if the device is not registered, and
+        // so ignores it (LwM2M Core 1.1, section 6.3).
+        let is_read = matches!(
+            request.header.code,
+            MessageClass::Request(RequestType::Get | RequestType::Fetch)
+        ) && observe::action(request) != Some(Action::Register);
+        let is_ignored = !self.registered().any(|known| known.device == *receiver);
+        if !is_new && (is_read || is_ignored) {
+            return is_new;
+        }
         assert!(
             self.misplaced.contains(&meant) || self.misplaced.contains(receiver),
             "device {receiver} got a request for device {meant}"

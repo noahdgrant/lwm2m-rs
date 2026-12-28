@@ -76,10 +76,13 @@
 //!   One whose instance of the Server object was written is so only while it is registered with, or
 //!   has disabled itself, and then the new values count from then on.
 //! - A bootstrap that fails changes nothing.
-//! - Without DTLS a request that a server did not acknowledge has all later ones to the same address
-//!   wait until 247 seconds after it was first sent (RFC 7252, section 4.7), also when they are of a
-//!   new account, a new [`start`](Endpoint::start) or a bootstrap. Over DTLS the next goes in a new
-//!   session, where nothing can acknowledge the last (section 9.1.1), so it does not wait.
+//! - Without DTLS there is one limit for all that ask the same server
+//!   ([`nstart`](lwm2m_core::exchange::Params::nstart)): two accounts whose URIs have the same host and
+//!   port, a bootstrap server that is also a server, and what was there before a new
+//!   [`start`](Endpoint::start) or a bootstrap. A request that the server did not acknowledge has the
+//!   others wait until 247 seconds after it was first sent (RFC 7252, section 4.7). It does not see
+//!   that two names are of one address. Over DTLS each connection is a session of its own, where
+//!   nothing can acknowledge a request of another (section 9.1.1), so none waits for another.
 //! - While a bootstrap goes on that the bootstrap server has started, the requests of the other
 //!   servers are dropped, as the specification has it (LwM2M 1.0.2, sections 5.4 and 5.5). They get
 //!   answers again once it has ended, which is after 8 minutes at the latest, and after 4 when
@@ -223,7 +226,7 @@ const LINGER: Duration = Duration::from_secs(5);
 /// processor and the battery.
 const LEAST_PAUSE: Duration = Duration::from_secs(1);
 
-/// How many requests that nobody acknowledged are remembered of clients and bootstraps that are gone.
+/// How many requests that nobody acknowledged are remembered of connections that are closed.
 const MAX_OUTSTANDING: usize = 16;
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -448,11 +451,6 @@ impl Peer {
 }
 
 impl<R: Random> Configuring<R> {
-    /// The Bootstrap-Requests that are outstanding on the next connection too.
-    fn outstanding(&self) -> Vec<Duration> {
-        still_outstanding(self.bootstrap.transfers(), self.left_at, &self.uri)
-    }
-
     /// Whether the bootstrap server can still start one when this is done.
     fn goes_on(&self) -> bool {
         self.listens && !self.is_outdated
@@ -657,21 +655,18 @@ struct Server<R> {
     /// The last DTLS alert, until the Server object has it.
     alert: Option<u8>,
     connected: bool,
-    /// When something was last sent on a connection.
-    left_at: Option<Duration>,
     /// Whether to close the connection once all is sent.
     close: bool,
 }
 
-/// A connection that the device is done with, but for a request that the server may still acknowledge.
-/// Until then others wait that ask the same server (RFC 7252, section 4.7).
+/// A connection that the device is done with, but for a request that the server has not acknowledged.
+/// That is sent again until it is, as until then others wait that ask the same server (RFC 7252,
+/// section 4.7).
 struct Unheard {
     peer: Peer,
-    uri: String,
-    /// It sends nothing any more.
+    /// Where the server is: see [`place`].
+    place: String,
     transfers: Transfers,
-    /// When those requests were first sent.
-    first_sent: Vec<Duration>,
 }
 
 struct Configuring<R> {
@@ -682,8 +677,6 @@ struct Configuring<R> {
     is_own: bool,
     bootstrap: Bootstrap<R>,
     connected: bool,
-    /// When something was last sent on a connection.
-    left_at: Option<Duration>,
     /// Whether the bootstrap server may start one over this connection.
     listens: bool,
     /// Whether the bootstrap server has started the one that is under way.
@@ -702,14 +695,6 @@ struct Timed {
     instance: u16,
     /// For how many seconds it may be kept.
     timeout: u32,
-}
-
-impl Unheard {
-    /// Until when an acknowledgement may come, when one counts for so long.
-    fn until(&self, lifetime: Duration) -> Option<Duration> {
-        let last = self.first_sent.iter().max()?;
-        Some(last.saturating_add(lifetime))
-    }
 }
 
 impl Timed {
@@ -794,13 +779,15 @@ pub struct Endpoint<R> {
     /// Whether to bootstrap when there is no server.
     is_started: bool,
     next_peer: u32,
-    /// The requests that nobody acknowledged, of clients and bootstraps that are gone: where they
-    /// went without security, and when they were first sent. Another to the same server waits as the
-    /// one before had to (RFC 7252, section 4.7).
+    /// The requests that nobody acknowledged on connections that are closed: the [`place`] of the
+    /// server, and until when they count. Others to the same server wait for that (RFC 7252, section
+    /// 4.7).
     outstanding: VecDeque<(String, Duration)>,
-    /// The connections on which one of those may still be acknowledged. At most
-    /// [`MAX_OUTSTANDING`].
+    /// The connections on which one may still be acknowledged. At most [`MAX_OUTSTANDING`].
     unheard: Vec<Unheard>,
+    /// Which client has its turn to send, so that those of one server that share a place in its queue
+    /// each get it.
+    turn: usize,
     /// The connections to close now.
     closing: VecDeque<Peer>,
     events: VecDeque<Event>,
@@ -837,6 +824,7 @@ impl<R: Random + Clone> Endpoint<R> {
             next_peer: 0,
             outstanding: VecDeque::new(),
             unheard: Vec::new(),
+            turn: 0,
             closing: VecDeque::new(),
             events: VecDeque::new(),
         };
@@ -876,7 +864,7 @@ impl<R: Random + Clone> Endpoint<R> {
             let is_blamed = same.is_some_and(|same| same.is_blamed && same.account == account);
             let triggers = same.map_or_else(Triggers::default, |same| same.triggers);
             let has_asked = same.is_some_and(|same| same.has_asked);
-            self.add(account, is_blamed, triggers, objects, now);
+            self.add(account, is_blamed, triggers, objects);
             // The bootstrap that it is for may still be stored.
             for server in &mut self.servers {
                 server.has_asked |= has_asked && server.account.short_server_id == id;
@@ -1073,49 +1061,101 @@ impl<R: Random + Clone> Endpoint<R> {
         configuring.any(|it| it.peer == peer && it.listens && it.is_waiting())
     }
 
-    /// Whether a request to this peer is outstanding that it may have
-    /// ([`Client::has_outstanding`]).
-    pub fn has_outstanding(&self, peer: Peer, left_at: Option<Duration>, now: Duration) -> bool {
-        let servers = self.servers.iter().chain(&self.leaving);
-        let servers = servers.map(|it| (it.peer, it.client.transfers()));
-        let bootstrap = self.bootstrap.iter();
-        let bootstrap = bootstrap.map(|it| (it.peer, it.bootstrap.transfers()));
-        let unheard = self.unheard.iter().map(|it| (it.peer, &it.transfers));
-        let mut all = servers.chain(bootstrap).chain(unheard);
-        all.any(|(of, transfers)| of == peer && transfers.has_outstanding(left_at, now))
+    /// Whether a request is outstanding that has left the device for the server of this peer
+    /// ([`Client::has_outstanding`]), also on another connection.
+    pub fn has_outstanding(&self, peer: Peer, now: Duration) -> bool {
+        let mut all = self.all_transfers();
+        all.any(|(of, _, transfers)| of == peer && transfers.has_outstanding(now))
     }
 
-    /// Tells it that there is a new connection to this peer, also in place of another
-    /// ([`Client::reconnected`]).
-    pub fn connected(&mut self, peer: Peer, objects: &mut dyn Objects, now: Duration) {
-        if let Some(server) = self.server(peer) {
-            // One that was closed as the server did not answer may have left requests behind.
-            let was_connected = mem::replace(&mut server.connected, true);
-            let own = (!was_connected).then(|| server.outstanding());
-            let own = own.unwrap_or_default();
-            server.client.reconnected(now);
-            let uri = server.account.uri.clone();
-            self.note_outstanding(&uri, &own);
-            for first_sent in self.outstanding_at(&uri, now) {
-                if let Some(server) = self.server(peer) {
-                    server.client.note_outstanding(first_sent);
-                }
+    /// Tells it that a datagram that [`poll_transmit`](Self::poll_transmit) has just given for this peer
+    /// could not be sent ([`Client::not_sent`]). It knows that by itself of a peer that there is no
+    /// connection to.
+    pub fn not_sent(&mut self, peer: Peer, datagram: &[u8]) {
+        let mut all = self.all_transfers_mut();
+        if let Some((_, _, transfers)) = all.find(|(of, ..)| *of == peer) {
+            transfers.not_sent(datagram);
+        }
+    }
+
+    /// All the messages there are: with whom, the URI of the server, and the messages.
+    fn all_transfers(&self) -> impl Iterator<Item = (Peer, &str, &Transfers)> {
+        let servers = self.servers.iter().chain(&self.leaving);
+        let servers = servers.map(|it| (it.peer, it.account.uri.as_str(), it.client.transfers()));
+        let bootstrap = self.bootstrap.iter();
+        let bootstrap = bootstrap.map(|it| (it.peer, it.uri.as_str(), it.bootstrap.transfers()));
+        let unheard = self.unheard.iter();
+        let unheard = unheard.map(|it| (it.peer, it.place.as_str(), &it.transfers));
+        servers.chain(bootstrap).chain(unheard)
+    }
+
+    fn all_transfers_mut(&mut self) -> impl Iterator<Item = (Peer, &str, &mut Transfers)> {
+        let servers = self.servers.iter_mut().chain(&mut self.leaving);
+        let servers =
+            servers.map(|it| (it.peer, it.account.uri.as_str(), it.client.transfers_mut()));
+        let bootstrap = self.bootstrap.iter_mut();
+        let bootstrap =
+            bootstrap.map(|it| (it.peer, it.uri.as_str(), it.bootstrap.transfers_mut()));
+        let unheard = self.unheard.iter_mut();
+        let unheard = unheard.map(|it| (it.peer, it.place.as_str(), &mut it.transfers));
+        servers.chain(bootstrap).chain(unheard)
+    }
+
+    /// Tells each client what is outstanding on the other connections to its server, for all of which
+    /// there is one limit (RFC 7252, section 4.7).
+    fn share(&mut self, now: Duration) {
+        (self.outstanding).retain(|(_, until)| *until > now);
+        let closed = self.outstanding.iter();
+        let mut all: Vec<_> = closed
+            .map(|(place, until)| (None, place.clone(), *until))
+            .collect();
+        for (peer, uri, transfers) in self.all_transfers() {
+            let mut until = transfers.outstanding_until().peekable();
+            if until.peek().is_some()
+                && let Some(place) = place(uri)
+            {
+                all.extend(until.map(|until| (Some(peer), place.clone(), until)));
             }
+        }
+        for (peer, uri, transfers) in self.all_transfers_mut() {
+            let mut elsewhere = Vec::new();
+            if !all.is_empty()
+                && let Some(here) = place(uri)
+            {
+                let others = (all.iter()).filter(|(of, at, _)| *of != Some(peer) && *at == here);
+                elsewhere.extend(others.map(|(.., until)| *until));
+            }
+            transfers.set_elsewhere(elsewhere);
+        }
+    }
+
+    /// Tells it that there is a new connection to this peer. When there is one already, that is over,
+    /// and the device has another address: no request from the one before is outstanding any more. So
+    /// do not call it then for a socket that has the same address
+    /// ([`has_outstanding`](Self::has_outstanding)).
+    pub fn connected(&mut self, peer: Peer, objects: &mut dyn Objects, now: Duration) {
+        let mut all = self.all_transfers();
+        let place = all.find_map(|(of, uri, _)| place(uri).filter(|_| of == peer));
+        drop(all);
+        let is_spare = self.is_spare(peer);
+        let was_connected = if let Some(server) = self.server(peer) {
+            let was_connected = mem::replace(&mut server.connected, true);
+            server.client.reconnected(now);
+            was_connected
         } else if let Some(configuring) = self.configuring(peer) {
             let was_connected = mem::replace(&mut configuring.connected, true);
-            let own = (!was_connected).then(|| configuring.outstanding());
-            let own = own.unwrap_or_default();
             configuring.bootstrap.reconnected(now);
-            let uri = configuring.uri.clone();
-            self.note_outstanding(&uri, &own);
-            for first_sent in self.outstanding_at(&uri, now) {
-                if let Some(configuring) = self.configuring(peer) {
-                    configuring.bootstrap.note_outstanding(first_sent);
-                }
-            }
-        } else if self.is_spare(peer) {
+            was_connected
+        } else {
+            is_spare
+        };
+        if is_spare {
+            // Nothing can acknowledge its requests now.
             self.unheard.retain(|it| it.peer != peer);
             self.closing.push_back(peer);
+        }
+        if was_connected {
+            (self.outstanding).retain(|(at, _)| Some(at) != place.as_ref());
         }
         self.process(objects, now);
     }
@@ -1125,22 +1165,25 @@ impl<R: Random + Clone> Endpoint<R> {
     ///
     /// One that could not be made is asked for again with the next transmission of the message that
     /// it was for.
+    ///
+    /// Of a [spare](Self::is_spare) one the requests still count, as no new connection says that the
+    /// device has another address. If it has, call [`connected`](Self::connected) in place of this.
     pub fn disconnected(&mut self, peer: Peer, objects: &mut dyn Objects, now: Duration) {
         if let Some(server) = self.server(peer) {
             // A server cannot reach a client that is registered without one.
             if mem::take(&mut server.connected) || server.client.is_registered() {
                 server.client.disconnected(now);
-                // What was sent belongs to that connection.
-                server.left_at = None;
             }
         } else if let Some(configuring) = self.configuring(peer)
             && mem::take(&mut configuring.connected)
         {
             configuring.bootstrap.disconnected(now);
-            configuring.left_at = None;
             self.listening.wait(now);
         }
-        self.unheard.retain(|it| it.peer != peer);
+        if let Some(index) = self.unheard.iter().position(|it| it.peer == peer) {
+            let unheard = self.unheard.remove(index);
+            note(&mut self.outstanding, &unheard.place, &unheard.transfers);
+        }
         self.process(objects, now);
     }
 
@@ -1209,15 +1252,13 @@ impl<R: Random + Clone> Endpoint<R> {
     /// Does what is due.
     pub fn handle_timeout(&mut self, objects: &mut dyn Objects, now: Duration) {
         let is_due = |at: Option<Duration>| at.is_some_and(|at| at <= now);
-        let lifetime = self.outstanding_for();
-        for unheard in mem::take(&mut self.unheard) {
-            if is_due(unheard.until(lifetime)) {
-                self.closing.push_back(unheard.peer);
-            } else {
-                self.unheard.push(unheard);
+        for unheard in &mut self.unheard {
+            if is_due(unheard.transfers.poll_timeout()) {
+                unheard.transfers.handle_timeout(now);
             }
         }
-        for server in &mut self.servers {
+        self.close_heard(now);
+        for server in self.servers.iter_mut().filter(|server| !server.close) {
             if is_due(server.client.poll_timeout()) {
                 server.client.handle_timeout(objects, now);
             }
@@ -1252,7 +1293,8 @@ impl<R: Random + Clone> Endpoint<R> {
     /// [last resort](Config::last_resort), or has a registration that does not end, and that no
     /// bootstrap is to come.
     pub fn poll_timeout(&self) -> Option<Duration> {
-        let clients = self.servers.iter().chain(&self.leaving);
+        let servers = self.servers.iter().filter(|server| !server.close);
+        let clients = servers.chain(&self.leaving);
         let bootstrap = self.bootstrap.iter();
         (clients.filter_map(|server| server.client.poll_timeout()))
             .chain(bootstrap.filter_map(|configuring| configuring.bootstrap.poll_timeout()))
@@ -1265,41 +1307,83 @@ impl<R: Random + Clone> Endpoint<R> {
         if let Some(peer) = self.closing.pop_front() {
             return Some(Transmit::Close(peer));
         }
-        for server in self.servers.iter_mut().chain(&mut self.leaving) {
-            if let Some(datagram) = server.client.poll_transmit(now) {
-                if server.connected {
-                    server.left_at = Some(now);
-                }
-                return Some(Transmit::Datagram(server.peer, datagram));
+        self.share(now);
+        for unheard in &mut self.unheard {
+            if let Some(datagram) = unheard.transfers.poll_transmit(now) {
+                return Some(Transmit::Datagram(unheard.peer, datagram));
             }
-            if mem::take(&mut server.close) {
-                server.connected = false;
-                let peer = server.peer;
-                // It is only among those that leave when it is done.
-                let mut leaving = self.leaving.iter();
-                if let Some(index) = leaving.position(|server| server.peer == peer) {
-                    let server = self.leaving.remove(index);
-                    let first_sent = server.outstanding();
-                    let transfers = server.client.into_transfers();
-                    if self.wait_for(peer, server.account.uri, transfers, first_sent) {
-                        return self.poll_transmit(now);
-                    }
-                }
-                return Some(Transmit::Close(peer));
+        }
+        // The last is the bootstrap.
+        let count = self.servers.len() + self.leaving.len() + 1;
+        let first = self.turn;
+        for index in (0..count).map(|offset| first.wrapping_add(offset) % count) {
+            let transmit = self.poll_transmit_of(index, now);
+            if transmit.is_some() {
+                // Otherwise they send in their order.
+                self.turn = if self.shares_server(index) {
+                    index + 1
+                } else {
+                    0
+                };
+                return transmit;
             }
         }
         let configuring = self.bootstrap.as_mut()?;
-        if let Some(datagram) = configuring.bootstrap.poll_transmit(now) {
-            if configuring.connected {
-                configuring.left_at = Some(now);
-            }
-            return Some(Transmit::Datagram(configuring.peer, datagram));
-        }
         let is_due = configuring.needs_connection() && self.listening.at <= now;
         is_due.then(|| {
             self.listening.ask(now);
             Transmit::Connect(configuring.peer)
         })
+    }
+
+    /// Whether another client, or the bootstrap, has the same server as the one with this index.
+    fn shares_server(&self, index: usize) -> bool {
+        let mut places = self.all_transfers().map(|(_, uri, _)| place(uri));
+        let here = places.nth(index).flatten();
+        let mut places = self
+            .all_transfers()
+            .map(|(_, uri, _)| place(uri))
+            .enumerate();
+        here.is_some() && places.any(|(other, place)| other != index && place == here)
+    }
+
+    fn poll_transmit_of(&mut self, index: usize, now: Duration) -> Option<Transmit> {
+        let mut servers = self.servers.iter_mut().chain(&mut self.leaving);
+        let Some(server) = servers.nth(index) else {
+            let configuring = self.bootstrap.as_mut()?;
+            let datagram = configuring.bootstrap.poll_transmit(now)?;
+            if !configuring.connected {
+                configuring.bootstrap.not_sent(&datagram);
+            }
+            return Some(Transmit::Datagram(configuring.peer, datagram));
+        };
+        if let Some(datagram) = server.client.poll_transmit(now) {
+            if !server.connected {
+                // It is what the connection is asked for with.
+                server.client.not_sent(&datagram);
+            }
+            return Some(Transmit::Datagram(server.peer, datagram));
+        }
+        if !mem::take(&mut server.close) {
+            return None;
+        }
+        server.connected = false;
+        let peer = server.peer;
+        // It is only among those that leave when it is done.
+        if let Some(index) = self.leaving.iter().position(|server| server.peer == peer) {
+            let server = self.leaving.remove(index);
+            let transfers = server.client.into_transfers();
+            if self.stays_open(peer, &server.account.uri, transfers) {
+                return self.poll_transmit(now);
+            }
+        } else if let Some(server) = self.servers.iter_mut().find(|server| server.peer == peer) {
+            // It may still have been sending with more than one at a time.
+            if let Some(place) = place(&server.account.uri) {
+                note(&mut self.outstanding, &place, server.client.transfers());
+            }
+            server.client.reconnected(now);
+        }
+        Some(Transmit::Close(peer))
     }
 
     /// What happened next.
@@ -1320,6 +1404,10 @@ impl<R: Random + Clone> Endpoint<R> {
             if !waits && !is_idle {
                 return None;
             }
+        }
+        // Not while a request is sent again.
+        if self.unheard.iter().any(|it| !it.transfers.is_idle()) {
+            return None;
         }
         let mut from = Duration::ZERO;
         for server in self.servers.iter().chain(&self.leaving) {
@@ -1448,7 +1536,10 @@ impl<R: Random + Clone> Endpoint<R> {
         (stages.chain(until).chain(connect_at))
             .chain(self.bootstrap_at())
             .chain(self.purge_at())
-            .chain((self.unheard.iter()).filter_map(|it| it.until(self.outstanding_for())))
+            .chain(self.unheard.iter().flat_map(|it| {
+                let until = it.transfers.outstanding_until().max();
+                it.transfers.poll_timeout().into_iter().chain(until)
+            }))
             .min()
     }
 
@@ -1554,7 +1645,6 @@ impl<R: Random + Clone> Endpoint<R> {
         is_blamed: bool,
         triggers: Triggers,
         objects: &mut dyn Objects,
-        now: Duration,
     ) {
         let instance = account.server_instance;
         let settings = Settings::read(instance, &self.config, objects);
@@ -1568,10 +1658,7 @@ impl<R: Random + Clone> Endpoint<R> {
             self.random.clone(),
         );
         // `new` has checked the parameters.
-        let Ok(mut client) = client else { return };
-        for first_sent in self.outstanding_at(&account.uri, now) {
-            client.note_outstanding(first_sent);
-        }
+        let Ok(client) = client else { return };
         let peer = self.new_peer(Some(account.short_server_id));
         self.servers.push(Server {
             peer,
@@ -1590,7 +1677,6 @@ impl<R: Random + Clone> Endpoint<R> {
             has_asked: false,
             alert: None,
             connected: false,
-            left_at: None,
             close: false,
         });
         self.sort();
@@ -1632,105 +1718,63 @@ impl<R: Random + Clone> Endpoint<R> {
         self.tell_changed(server.peer, &changed, objects, now);
     }
 
-    /// Has others that ask the same server wait for the requests that it has not acknowledged. Gives
-    /// whether the connection has to stay for that. Those that it was closed for before are noted
-    /// again, and wait out their time.
-    fn wait_for(
-        &mut self,
-        peer: Peer,
-        uri: String,
-        transfers: Transfers,
-        first_sent: Vec<Duration>,
-    ) -> bool {
-        for first_sent in &first_sent {
-            for server in self.servers.iter_mut().filter(|it| it.account.uri == uri) {
-                server.client.note_outstanding(*first_sent);
-            }
-            if let Some(configuring) = self.bootstrap.as_mut().filter(|it| it.uri == uri) {
-                configuring.bootstrap.note_outstanding(*first_sent);
-            }
+    /// Gives whether the connection of a client or a bootstrap that is gone has to stay, as the server
+    /// has not acknowledged a request.
+    fn stays_open(&mut self, peer: Peer, uri: &str, transfers: Transfers) -> bool {
+        let Some(place) = place(uri) else {
+            // The next connection is another session, in which no acknowledgement of this one can come
+            // (RFC 7252, section 9.1.1).
+            return false;
+        };
+        let transfers = transfers.into_unheard();
+        if transfers.requests_until().next().is_none() {
+            return false;
         }
-        self.note_outstanding(&uri, &first_sent);
-        let frees_early = self.config.client.transfers.exchange.free_slot_early;
-        let stays = !first_sent.is_empty() && !frees_early && self.unheard.len() < MAX_OUTSTANDING;
-        if stays {
-            self.unheard.push(Unheard {
-                peer,
-                uri,
-                transfers: transfers.into_unheard(),
-                first_sent,
-            });
+        if self.unheard.len() >= MAX_OUTSTANDING {
+            note(&mut self.outstanding, &place, &transfers);
+            return false;
         }
-        stays
+        self.unheard.push(Unheard {
+            peer,
+            place,
+            transfers,
+        });
+        true
     }
 
     /// Takes a datagram from a peer that the device is done with. If it acknowledges a request, the
     /// others do not wait for that any more.
     fn hear(&mut self, peer: Peer, datagram: &[u8], now: Duration) {
-        let Some(index) = self.unheard.iter().position(|it| it.peer == peer) else {
-            return;
-        };
-        let Some(unheard) = self.unheard.get_mut(index) else {
-            return;
-        };
-        let body = |_: &Packet| blockwise::Body::Whole(0);
-        (unheard.transfers).receive_as(datagram, now, |_| Admission::Ignore, body);
-        while unheard.transfers.poll_event().is_some() {}
-        let left: Vec<_> = unheard.transfers.sent_and_unheard().collect();
-        let (uri, before) = (unheard.uri.clone(), unheard.first_sent.clone());
-        unheard.first_sent.retain(|it| left.contains(it));
-        if unheard.first_sent.is_empty() {
-            self.unheard.remove(index);
-            self.closing.push_back(peer);
-        }
-        for heard in before.into_iter().filter(|it| !left.contains(it)) {
-            let mut noted = self.outstanding.iter();
-            let noted = noted.position(|(of, first_sent)| *of == uri && *first_sent == heard);
-            if let Some(noted) = noted {
-                self.outstanding.remove(noted);
-            }
-            for server in self.servers.iter_mut().filter(|it| it.account.uri == uri) {
-                server.client.forget_outstanding(heard);
-            }
-            if let Some(configuring) = self.bootstrap.as_mut().filter(|it| it.uri == uri) {
-                configuring.bootstrap.forget_outstanding(heard);
-            }
+        let mut unheard = self.unheard.iter_mut();
+        if let Some(unheard) = unheard.find(|it| it.peer == peer) {
+            let body = |_: &Packet| blockwise::Body::Whole(0);
+            (unheard.transfers).receive_as(datagram, now, |_| Admission::Ignore, body);
+            self.close_heard(now);
         }
     }
 
-    /// Remembers requests to this server for the connections that are still to come.
-    fn note_outstanding(&mut self, uri: &str, first_sent: &[Duration]) {
-        for first_sent in first_sent {
-            if self.outstanding.len() >= MAX_OUTSTANDING {
-                self.outstanding.pop_front();
+    /// Closes the connections on which nothing is outstanding any more.
+    fn close_heard(&mut self, now: Duration) {
+        let closing = &mut self.closing;
+        self.unheard.retain_mut(|it| {
+            while it.transfers.poll_event().is_some() {}
+            let stays = it.transfers.requests_until().any(|until| until > now);
+            if !stays {
+                closing.push_back(it.peer);
             }
-            self.outstanding.push_back((uri.into(), *first_sent));
-        }
-    }
-
-    /// For how long a request counts that nobody acknowledges.
-    fn outstanding_for(&self) -> Duration {
-        self.config.client.transfers.exchange.exchange_lifetime()
-    }
-
-    /// The requests to this server that are outstanding on connections that the device is done with.
-    fn outstanding_at(&mut self, uri: &str, now: Duration) -> Vec<Duration> {
-        let lifetime = self.outstanding_for();
-        (self.outstanding).retain(|(_, first_sent)| first_sent.saturating_add(lifetime) > now);
-        let here = self.outstanding.iter().filter(|(of, _)| of == uri);
-        here.map(|(_, first_sent)| *first_sent).collect()
+            stays
+        });
     }
 
     /// Is done with a server at once.
     fn discard(&mut self, mut server: Server<R>, objects: &mut dyn Objects, now: Duration) {
         self.let_go(&mut server, objects, now);
-        let first_sent = server.outstanding();
         server.client.drop_sending(Failure::Unregistered);
         while let Some(event) = server.client.poll_event() {
             self.events.extend(server.peer.event(event));
         }
         let transfers = server.client.into_transfers();
-        if !self.wait_for(server.peer, server.account.uri, transfers, first_sent) {
+        if !self.stays_open(server.peer, &server.account.uri, transfers) {
             self.closing.push_back(server.peer);
         }
     }
@@ -1755,11 +1799,7 @@ impl<R: Random + Clone> Endpoint<R> {
             self.forget_asked();
         } else {
             let mut configuring = self.new_bootstrap(objects)?;
-            // This notes what the one before has sent.
             self.end_bootstrap(now);
-            for first_sent in self.outstanding_at(&configuring.uri, now) {
-                configuring.bootstrap.note_outstanding(first_sent);
-            }
             configuring.bootstrap.start(objects, now)?;
             self.bootstrap = Some(configuring);
         }
@@ -1789,7 +1829,6 @@ impl<R: Random + Clone> Endpoint<R> {
             is_own: false,
             bootstrap,
             connected: false,
-            left_at: None,
             listens: false,
             is_by_server: false,
             until: None,
@@ -1908,9 +1947,8 @@ impl<R: Random + Clone> Endpoint<R> {
         self.forget_asked();
         if let Some(configuring) = self.bootstrap.take() {
             self.listening.starts = configuring.bootstrap.starts();
-            let first_sent = configuring.outstanding();
             let transfers = configuring.bootstrap.into_transfers();
-            if !self.wait_for(configuring.peer, configuring.uri, transfers, first_sent) {
+            if !self.stays_open(configuring.peer, &configuring.uri, transfers) {
                 self.closing.push_back(configuring.peer);
             }
         }
@@ -1979,6 +2017,7 @@ impl<R: Random + Clone> Endpoint<R> {
         for server in &mut self.servers {
             server.client.hold_rights(until);
         }
+        self.share(now);
     }
 
     /// Tells the bootstrap what its first change has to wait for. Returns whether that is done now.
@@ -2101,13 +2140,11 @@ impl<R: Random + Clone> Endpoint<R> {
                     // The server may have another address by now.
                     self.closing.push_back(peer);
                 }
-                if server.outstanding().is_empty() {
-                    // The next connection does not have to wait for it.
-                    server.client.reconnected(now);
-                    let others =
-                        (self.outstanding.iter()).filter(|(uri, _)| *uri == server.account.uri);
-                    others.for_each(|(_, first_sent)| server.client.note_outstanding(*first_sent));
+                // The next one waits for what this one sent, unless it is a session.
+                if let Some(place) = place(&server.account.uri) {
+                    note(&mut self.outstanding, &place, server.client.transfers());
                 }
+                server.client.reconnected(now);
             }
             // There is nothing to send for long, if ever.
             server.close |= is_last && server.connected;
@@ -2199,16 +2236,13 @@ impl<R: Random + Clone> Endpoint<R> {
                         self.closing.push_back(configuring.peer);
                         self.listening.wait(now);
                     }
-                    if *failure == bootstrap::Failure::TimedOut
-                        && configuring.outstanding().is_empty()
-                    {
-                        // The next connection does not have to wait for it.
+                    if *failure == bootstrap::Failure::TimedOut {
+                        // The next one waits for what this one sent, unless it is a session.
+                        if let Some(place) = place(&configuring.uri) {
+                            let transfers = configuring.bootstrap.transfers();
+                            note(&mut self.outstanding, &place, transfers);
+                        }
                         configuring.bootstrap.reconnected(now);
-                        let others =
-                            (self.outstanding.iter()).filter(|(uri, _)| *uri == configuring.uri);
-                        others.for_each(|(_, first_sent)| {
-                            configuring.bootstrap.note_outstanding(*first_sent);
-                        });
                     }
                 } else if self.is_started && configuring.goes_on() && is_there {
                     // That server knows the device by this connection.
@@ -2274,7 +2308,7 @@ impl<R: Random + Clone> Endpoint<R> {
                     let is_same = is_own || same.account == *account;
                     (same.is_blamed && is_same, same.triggers)
                 });
-                self.add(account.clone(), is_blamed, triggers, objects, now);
+                self.add(account.clone(), is_blamed, triggers, objects);
                 continue;
             };
             let instance = account.server_instance;
@@ -2297,11 +2331,6 @@ impl<R: Random + Clone> Endpoint<R> {
 }
 
 impl<R: Random> Server<R> {
-    /// The requests that are outstanding on the next connection too.
-    fn outstanding(&self) -> Vec<Duration> {
-        still_outstanding(self.client.transfers(), self.left_at, &self.account.uri)
-    }
-
     /// Tells the server of what a bootstrap has changed, or may have.
     fn look_again(&mut self, changes: &Changes, objects: &mut dyn Objects, now: Duration) {
         self.client.objects_changed(objects, now);
@@ -2352,18 +2381,36 @@ impl<R> Server<R> {
     }
 }
 
-/// When the requests were first sent that are outstanding on the next connection to the same server.
-/// None is that never left the device. Over DTLS none is at all: the next connection is another
-/// session, in which no acknowledgement of this one can come (RFC 7252, section 9.1.1).
-fn still_outstanding(transfers: &Transfers, left_at: Option<Duration>, uri: &str) -> Vec<Duration> {
-    let left = |at: &Duration| !is_secure(uri) && left_at.is_some_and(|left_at| left_at >= *at);
-    transfers.sent_and_unheard().filter(left).collect()
+/// Remembers the requests of a connection that is closed.
+fn note(outstanding: &mut VecDeque<(String, Duration)>, place: &str, transfers: &Transfers) {
+    for until in transfers.requests_until() {
+        if outstanding.len() >= MAX_OUTSTANDING {
+            outstanding.pop_front();
+        }
+        outstanding.push_back((place.into(), until));
+    }
 }
 
-/// Whether messages go over DTLS, and so in a session.
-fn is_secure(uri: &str) -> bool {
-    let scheme = uri.split("://").next().unwrap_or_default();
-    scheme.to_ascii_lowercase().starts_with("coaps")
+/// Where the server is, for all that has to be the same for two connections to be to the same one: the
+/// host and the port. `None` over DTLS, where each connection is a session of its own (RFC 7252, section
+/// 9.1.1).
+fn place(uri: &str) -> Option<String> {
+    let (scheme, rest) = uri.split_once("://").unwrap_or(("coap", uri));
+    let is_secure = scheme
+        .get(..5)
+        .is_some_and(|it| it.eq_ignore_ascii_case("coaps"));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let mut place = authority.to_ascii_lowercase();
+    // The colons of an IPv6 address are in brackets.
+    let port = place
+        .rsplit_once(':')
+        .filter(|(_, port)| !port.contains(']'));
+    match port.map(|(_, port)| port.is_empty()) {
+        None => place.push_str(":5683"),
+        Some(true) => place.push_str("5683"),
+        Some(false) => {}
+    }
+    (!is_secure).then_some(place)
 }
 
 /// Whether the server does not want the device, and does not only say that it cannot do it now, as

@@ -276,6 +276,8 @@ struct Peer {
     /// The registrations that have this address. The last is the one that was made or updated
     /// last, and the only one that requests may be sent to: see [`Self::current`].
     registrations: Vec<RegistrationId>,
+    /// The name of the client that requests were last sent to, also when its registration has ended.
+    endpoint: String,
     /// How many of them, from the first, were heard before a client whose registration ended
     /// without a word from it. That client may still be here.
     superseded: usize,
@@ -289,17 +291,6 @@ struct Peer {
     /// The IDs of the last requests that were sent and not acknowledged, and when each was first
     /// sent. There are at most as many as may be outstanding.
     unacknowledged: VecDeque<(u16, Duration)>,
-}
-
-/// What is known of a client when a registration does not have its address any more.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Left {
-    /// It may still be there.
-    No,
-    /// It has said that it is not there any more, or it registers again.
-    Yes,
-    /// It registers again from the same address.
-    Stays,
 }
 
 impl Peer {
@@ -596,7 +587,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     /// Others that registered from its address before it are not sent requests until they are
     /// heard again, as these could reach the client that was removed.
     pub fn remove(&mut self, id: &RegistrationId, now: Duration) -> Option<Registration<A>> {
-        self.end(id, Left::No, now)
+        self.end(id, false, now)
     }
 
     /// Sends a request to a device. An [`Event::Answered`] with the ID that this returns says
@@ -913,6 +904,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             transfers: Transfers::new(self.config.transfers, u32::from_ne_bytes(seed)),
             fresh: Fresh::new(self.config.fresh_within),
             registrations: Vec::new(),
+            endpoint: String::new(),
             superseded: 0,
             forget_at: Some(forget_at),
             timer: None,
@@ -1386,13 +1378,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             self.restart_observations(&existing, id, &objects, now);
         }
         // Another client does not say where the one before it is.
-        let last = existing.and_then(|existing| self.registry.get(&existing));
-        let left = match last {
-            Some(last) if is_same && last.address == *from => Left::Stays,
-            _ if is_same => Left::Yes,
-            _ => Left::No,
-        };
-        let replaced = existing.and_then(|existing| self.end(&existing, left, now));
+        let replaced = existing.and_then(|existing| self.end(&existing, is_same, now));
         self.registry.insert(Registration {
             id,
             endpoint,
@@ -1452,7 +1438,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             let previous = registration.address.clone();
             // Those that wait are sent to the new address.
             self.interrupt(&id, true, &RequestError::Moved);
-            self.detach(&previous, &id, Left::Yes, now);
+            self.detach(&previous, &id, true, now);
             let moved = Move {
                 from: previous,
                 message_id: request.header.message_id,
@@ -1460,9 +1446,6 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 until: self.forget_at(now),
             };
             self.move_observations(&id, &moved.from, from, &RequestError::Moved);
-            if let Some(peer) = self.peers.get_mut(&moved.from) {
-                peer.transfers.forget_let_go();
-            }
             self.expect_as_before(&moved.from, from);
             left = Some(moved.from.clone());
             self.moves.insert(id, moved);
@@ -1493,7 +1476,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
     /// Takes a De-register (LwM2M Core 1.1, section 6.2.3).
     fn deregister(&mut self, from: &A, id: &[u8], now: Duration) -> Result<Packet, Error> {
         let id = self.owned(from, id)?;
-        let registration = self.end(&id, Left::Yes, now);
+        let registration = self.end(&id, true, now);
         // The client is here, and carries out requests until it has the answer.
         self.hold(from);
         if let Some(registration) = registration {
@@ -1658,13 +1641,14 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             self.fall_asleep(&id);
         }
         while let Some(id) = self.registry.expired(now) {
-            let registration = self.end(&id, Left::No, now);
+            let registration = self.end(&id, false, now);
             self.events.extend(registration.map(Event::Expired));
         }
     }
 
-    /// Ends a registration.
-    fn end(&mut self, id: &RegistrationId, left: Left, now: Duration) -> Option<Registration<A>> {
+    /// Ends a registration. `left` is whether its client has said that it is not at its address any
+    /// more, or registers again.
+    fn end(&mut self, id: &RegistrationId, left: bool, now: Duration) -> Option<Registration<A>> {
         let requests: Vec<_> = self.requests.of(id).map(|(id, _)| id).collect();
         for request in requests {
             self.finish(request, Err(RequestError::NotRegistered));
@@ -1834,6 +1818,18 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         if let Some(last) = last.filter(|last| *last != id) {
             self.silence(&last, address);
         }
+        self.meet(address);
+    }
+
+    /// Sees which client has this address now. What another was asked to do is not for that one.
+    fn meet(&mut self, address: &A) {
+        if let Some(peer) = self.peers.get_mut(address)
+            && let Some(registration) = peer.current().and_then(|id| self.registry.get(&id))
+            && peer.endpoint != registration.endpoint
+        {
+            peer.transfers.forget_unsafe();
+            peer.endpoint.clone_from(&registration.endpoint);
+        }
     }
 
     /// Stops all that is under way to the device that had this address until now.
@@ -1844,8 +1840,9 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         self.interrupt(device, asleep, &error);
         self.move_observations(device, address, address, &error);
         if let Some(peer) = self.peers.get_mut(address) {
-            peer.transfers.forget_cancels();
+            peer.transfers.let_go_cancels();
         }
+        self.schedule(address);
     }
 
     /// Sends no more requests to an address, until a client with a registration is heard there.
@@ -1858,24 +1855,24 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         }
     }
 
-    /// Notes that this registration does not have this address any more.
-    fn detach(&mut self, address: &A, id: &RegistrationId, left: Left, now: Duration) {
+    /// Notes that this registration does not have this address any more. `left` is whether its
+    /// client has said so.
+    fn detach(&mut self, address: &A, id: &RegistrationId, left: bool, now: Duration) {
         let forget_at = self.forget_at(now);
         if let Some(peer) = self.peers.get_mut(address) {
             if peer.current() == Some(*id) {
-                match left {
-                    // What was sent goes on until the client has it. Otherwise the next would wait
-                    // until that does not count any more.
-                    Left::Stays => peer.transfers.let_go_cancels(),
-                    Left::Yes | Left::No => peer.transfers.forget_cancels(),
-                }
+                // What was sent goes on until the client has it, as it may still be there. Otherwise the
+                // next request to this address would wait until that does not count any more.
+                peer.transfers.let_go_cancels();
             }
-            peer.take(id, left != Left::No);
+            peer.take(id, left);
             if peer.registrations.is_empty() && peer.forget_at.is_none() {
                 peer.forget_at = Some(forget_at);
                 self.forgetting.insert((forget_at, address.clone()));
             }
         }
+        self.meet(address);
+        self.schedule(address);
     }
 }
 

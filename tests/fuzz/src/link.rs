@@ -273,8 +273,26 @@ struct Asked {
 }
 
 impl Outstanding {
+    /// How many there are at this time.
+    pub fn count(&self, now: Duration) -> usize {
+        let counts = |asked: &&Asked| !asked.is_heard && asked.first_sent + COUNTS > now;
+        self.0.iter().filter(counts).count()
+    }
+
     /// Notes a datagram that leaves, and checks that no more are outstanding than may be.
     pub fn sent(&mut self, case: &mut Case, datagram: &[u8], nstart: usize, now: Duration) {
+        self.sent_with(case, datagram, nstart, 0, now);
+    }
+
+    /// The same when there are others outstanding on other connections to the same peer.
+    pub fn sent_with(
+        &mut self,
+        case: &mut Case,
+        datagram: &[u8],
+        nstart: usize,
+        others: usize,
+        now: Duration,
+    ) {
         let packet = Packet::from_bytes(datagram).expect("a message");
         self.0.retain(|asked| asked.first_sent + COUNTS > now);
         let message_id = packet.header.message_id;
@@ -291,7 +309,7 @@ impl Outstanding {
             stops: observe::action(&packet) == Some(Action::Deregister),
             is_heard: false,
         });
-        let count = self.0.iter().filter(|asked| !asked.is_heard).count();
+        let count = self.count(now) + others;
         assert!(count <= nstart, "{count} are outstanding at {now:?}");
         if count == nstart {
             case.count("as many outstanding as may be");

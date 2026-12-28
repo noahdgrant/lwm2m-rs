@@ -526,7 +526,7 @@ fn an_observation_stays_when_another_gets_the_address_but_sends_nothing_there() 
 }
 
 #[test]
-fn nothing_of_an_observation_is_sent_to_another_that_gets_the_address() {
+fn nothing_new_of_an_observation_is_sent_to_another_that_gets_the_address() {
     for stopped in [false, true] {
         let (mut server, mut device, _, observation, request) = observed();
         if stopped {
@@ -555,10 +555,23 @@ fn nothing_of_an_observation_is_sent_to_another_that_gets_the_address() {
             };
             assert_eq!(*result, Err(RequestError::AddressTaken));
         }
-        while let Some(at) = server.poll_timeout() {
-            server.handle_timeout(at);
-            assert_eq!(server.poll_transmit(at), None);
-        }
+        assert_only_repeats(&mut server);
+    }
+}
+
+/// Checks that the server only repeats one read, which does no harm at another device. Without that
+/// the first request to that device would have to wait until the read does not count any more.
+fn assert_only_repeats(server: &mut TestServer) {
+    let mut sent = Vec::new();
+    while let Some(at) = server.poll_timeout() {
+        server.handle_timeout(at);
+        sent.extend(server.poll_transmit(at));
+    }
+    assert!(sent.windows(2).all(|two| two[0] == two[1]));
+    for (_, datagram) in &sent {
+        let request = Packet::from_bytes(datagram).unwrap();
+        assert_eq!(request.header.code, MessageClass::Request(RequestType::Get));
+        assert_ne!(observe::action(&request), Some(Action::Register));
     }
 }
 
@@ -732,10 +745,7 @@ fn a_last_notification_is_lost_when_another_gets_the_address() {
     };
     assert_eq!(*result, Err(RequestError::AddressTaken));
     assert_eq!(*reason, ObservationEnd::Stopped);
-    while let Some(at) = server.poll_timeout() {
-        server.handle_timeout(at);
-        assert_eq!(server.poll_transmit(at), None);
-    }
+    assert_only_repeats(&mut server);
 }
 
 #[test]

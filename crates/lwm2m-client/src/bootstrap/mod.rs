@@ -1020,28 +1020,27 @@ impl<R: Random> Bootstrap<R> {
         self.events.pop_front()
     }
 
-    /// Whether a Bootstrap-Request is outstanding that the server may have
+    /// Whether a Bootstrap-Request is outstanding that has left the device
     /// ([`Client::has_outstanding`](crate::Client::has_outstanding)).
-    pub fn has_outstanding(&self, left_at: Option<Duration>, now: Duration) -> bool {
-        self.transfers.has_outstanding(left_at, now)
+    pub fn has_outstanding(&self, now: Duration) -> bool {
+        self.transfers.has_outstanding(now)
     }
 
-    /// Takes that one of another bootstrap from the same server is.
-    pub(crate) fn note_outstanding(&mut self, first_sent: Duration) {
-        self.transfers.note_outstanding(first_sent);
+    /// Tells it that a datagram that [`poll_transmit`](Self::poll_transmit) has just given could not be
+    /// sent ([`Client::not_sent`](crate::Client::not_sent)).
+    pub fn not_sent(&mut self, datagram: &[u8]) {
+        self.transfers.not_sent(datagram);
     }
 
-    /// Takes that it is not any more.
-    pub(crate) fn forget_outstanding(&mut self, first_sent: Duration) {
-        self.transfers.forget_outstanding(first_sent);
-    }
-
-    /// What it has sent to the server, to hear what is still acknowledged.
     pub(crate) fn transfers(&self) -> &Transfers {
         &self.transfers
     }
 
-    /// The same, when there is nothing else to do any more.
+    pub(crate) fn transfers_mut(&mut self) -> &mut Transfers {
+        &mut self.transfers
+    }
+
+    /// Its messages, when there is nothing else to do any more.
     pub(crate) fn into_transfers(self) -> Transfers {
         self.transfers
     }

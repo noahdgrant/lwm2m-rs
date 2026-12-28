@@ -321,6 +321,8 @@ impl Reuse {
 #[derive(Clone)]
 struct Asked {
     token: Vec<u8>,
+    /// Whether it begins an observation.
+    registers: bool,
     /// Whether it ends an observation, so that a notification with its token does not answer it.
     deregisters: bool,
 }
@@ -344,22 +346,25 @@ struct Outgoing {
 
 /// A request that was sent and has no response.
 struct Open {
-    /// Its message ID, and what it is. `None` when it was sent in a way that no message here can
-    /// answer.
-    message: Option<(u16, Asked)>,
+    id: u16,
+    asked: Asked,
     /// Until when an acknowledgement may still come.
     until: Duration,
 }
 
 impl Open {
     fn is(&self, wanted: impl Fn(u16, &Asked) -> bool) -> bool {
-        (self.message.as_ref()).is_some_and(|(id, asked)| wanted(*id, asked))
+        wanted(self.id, &self.asked)
     }
 }
 
 struct InFlight {
     message: Outgoing,
+    /// When it was given to be sent for the first time.
     first_sent: Duration,
+    /// How many transmissions have left the device, and when the first of them did.
+    left: u32,
+    left_at: Duration,
     last_sent: Duration,
     timeout: Duration,
     deadline: Duration,
@@ -396,6 +401,9 @@ pub struct Exchanges {
     /// Requests that were acknowledged, also those that were given up since. At most
     /// `max_outstanding`.
     acknowledged: Vec<Open>,
+    /// Until when at most each message counts that is outstanding on other connections to the same
+    /// peer, or was on earlier ones.
+    elsewhere: Vec<Duration>,
     /// The last non-confirmable messages sent, as many as `max_remembered`, to know which one a
     /// reset is for: the ID, and the token of a request.
     unconfirmed: VecDeque<(u16, Option<Vec<u8>>)>,
@@ -428,6 +436,7 @@ impl Exchanges {
             in_flight: Vec::new(),
             unheard: Vec::new(),
             acknowledged: Vec::new(),
+            elsewhere: Vec::new(),
             unconfirmed: VecDeque::new(),
             unanswered: Vec::new(),
             expected: Vec::new(),
@@ -459,6 +468,7 @@ impl Exchanges {
         let request = match Kind::of(&packet) {
             Kind::Request => Some(Asked {
                 token: packet.get_token().to_vec(),
+                registers: observe::action(&packet) == Some(Action::Register),
                 deregisters: observe::action(&packet) == Some(Action::Deregister),
             }),
             Kind::Response => None,
@@ -612,11 +622,18 @@ impl Exchanges {
         self.end_request(token, !self.params.free_slot_early);
     }
 
-    /// Sends those no more that were [let go](Self::let_go), for when another peer may have the
-    /// address.
+    /// Sends those no more that were [let go](Self::let_go) and would change something, such as begin an
+    /// observation, for when another device has the address. The others do no harm there, and without
+    /// them the next request would have to wait until they do not count any more.
     #[doc(hidden)]
-    pub fn forget_let_go(&mut self) {
-        let let_go = self.in_flight.extract_if(.., |sent| sent.message.is_let_go);
+    pub fn forget_unsafe(&mut self) {
+        // GET and FETCH (RFC 7252, section 5.1; RFC 8132, section 2).
+        let is_safe = |message: &Outgoing| {
+            let observes = (message.request.as_ref()).is_some_and(|asked| asked.registers);
+            matches!(message.datagram.get(1), Some(1 | 5)) && !observes
+        };
+        let is_it = |sent: &mut InFlight| sent.message.is_let_go && !is_safe(&sent.message);
+        let let_go = self.in_flight.extract_if(.., is_it);
         for sent in let_go.collect::<Vec<_>>() {
             self.give_up(sent);
         }
@@ -649,27 +666,42 @@ impl Exchanges {
         }
     }
 
-    /// What is left of it when only the requests matter that the peer may still acknowledge.
-    pub(crate) fn into_unheard(mut self) -> Self {
-        for sent in core::mem::take(&mut self.in_flight) {
-            self.give_up(sent);
+    /// What is left of it when only the requests matter that the peer has not acknowledged. They are
+    /// all [let go](Self::let_go).
+    pub(crate) fn into_unheard(self) -> Self {
+        let mut in_flight = self.in_flight;
+        in_flight.retain(|sent| sent.message.request.is_some() && !self.params.free_slot_early);
+        for sent in &mut in_flight {
+            sent.message.is_let_go = true;
         }
         Self {
+            in_flight,
             unheard: self.unheard,
+            ready: self.ready,
+            received: self.received,
             ..Self::new(self.params, 0)
         }
     }
 
     /// Notes that a message is not sent again, though nothing says that the peer has it.
     fn give_up(&mut self, sent: InFlight) {
-        if let Some(asked) = sent.message.request
-            && !self.params.free_slot_early
+        if let Some(until) = self.counts_until(&sent)
+            && let Some(asked) = sent.message.request
         {
             self.unheard.push(Open {
-                message: Some((sent.message.id, asked)),
-                until: (sent.first_sent).saturating_add(self.params.exchange_lifetime()),
+                id: sent.message.id,
+                asked,
+                until,
             });
         }
+    }
+
+    /// Until when a request counts that nobody acknowledges, if it does once it is given up. One that
+    /// never left the device does not.
+    fn counts_until(&self, sent: &InFlight) -> Option<Duration> {
+        let counts =
+            sent.message.request.is_some() && sent.left > 0 && !self.params.free_slot_early;
+        counts.then(|| (sent.left_at).saturating_add(self.params.exchange_lifetime()))
     }
 
     /// Takes that the peer has answered the requests that a response with this token is to, also
@@ -714,6 +746,7 @@ impl Exchanges {
     pub fn note_time(&mut self, now: Duration) {
         self.reuse.note_time(now);
         self.unheard.retain(|open| open.until > now);
+        self.elsewhere.retain(|until| *until > now);
         let mut acknowledged = core::mem::take(&mut self.acknowledged);
         acknowledged.retain(|open| open.until > now || self.is_waited_for(open));
         self.acknowledged = acknowledged;
@@ -832,16 +865,18 @@ impl Exchanges {
     }
 
     fn outstanding(&self) -> usize {
-        self.in_flight.len() + self.unheard.len()
+        self.in_flight.len() + self.unheard.len() + self.elsewhere.len()
     }
 
-    /// When the first of the requests that were given up does not count any more, if there is one.
+    /// When the first of the requests that were given up, or are outstanding elsewhere, does not count
+    /// any more, if there is one.
     #[doc(hidden)]
     pub fn room_at(&self, in_queue_mode: bool) -> Option<Duration> {
         let acknowledged = self.acknowledged.iter();
         let acknowledged = acknowledged.filter(|open| in_queue_mode && !self.is_waited_for(open));
         let given_up = self.unheard.iter().chain(acknowledged);
-        given_up.map(|open| open.until).min()
+        let given_up = given_up.map(|open| open.until);
+        given_up.chain(self.elsewhere.iter().copied()).min()
     }
 
     /// The same, when all there is to do is to wait for that before a message can be sent.
@@ -858,52 +893,61 @@ impl Exchanges {
         requests.any(|asked| asked.token == token)
     }
 
-    /// Whether a request is outstanding, also if it was given up, that was first sent no later than
-    /// this.
+    /// Whether a request is outstanding that has left the device, also if it was given up.
     #[doc(hidden)]
-    pub fn has_outstanding(&self, left_at: Option<Duration>, now: Duration) -> bool {
-        let lifetime = self.params.exchange_lifetime();
-        let counts = |at: Duration| {
-            at.saturating_add(lifetime) > now && left_at.is_some_and(|left_at| at <= left_at)
-        };
-        let mut requests = (self.in_flight.iter()).filter(|it| it.message.request.is_some());
-        let mut unheard = self.unheard.iter();
-        !self.params.free_slot_early
-            && (requests.any(|sent| counts(sent.first_sent))
-                || unheard.any(|open| counts(open.until.saturating_sub(lifetime))))
+    pub fn has_outstanding(&self, now: Duration) -> bool {
+        let mut elsewhere = self.elsewhere.iter().copied();
+        self.requests_until().any(|until| until > now) || elsewhere.any(|until| until > now)
     }
 
-    /// When each request that is outstanding was first sent, also if it was given up, but not those
-    /// that were sent in another way.
+    /// Until when at most each request counts that is outstanding and has left the device, on whatever
+    /// connection to the peer. Not those that are outstanding elsewhere already.
     #[doc(hidden)]
-    pub fn sent_and_unheard(&self) -> impl Iterator<Item = Duration> {
-        let lifetime = self.params.exchange_lifetime();
-        let requests = (self.in_flight.iter()).filter(|sent| sent.message.request.is_some());
-        let unheard = (self.unheard.iter()).filter(|open| open.message.is_some());
-        let unheard = unheard.map(move |open| open.until.saturating_sub(lifetime));
-        requests.map(|sent| sent.first_sent).chain(unheard)
+    pub fn requests_until(&self) -> impl Iterator<Item = Duration> {
+        let in_flight = self.in_flight.iter();
+        (in_flight.filter_map(|sent| self.counts_until(sent)))
+            .chain(self.unheard.iter().map(|open| open.until))
     }
 
-    /// Takes that one that was sent in another way at this time is not outstanding any more.
+    /// The same for each message, for as long as this connection is there.
     #[doc(hidden)]
-    pub fn forget_outstanding(&mut self, first_sent: Duration) {
-        let until = first_sent.saturating_add(self.params.exchange_lifetime());
-        let is_it = |open: &Open| open.message.is_none() && open.until == until;
-        if let Some(index) = self.unheard.iter().position(is_it) {
-            self.unheard.remove(index);
+    pub fn outstanding_until(&self) -> impl Iterator<Item = Duration> {
+        let others = self.in_flight.iter().filter(|sent| sent.left > 0);
+        let others = others.filter(|sent| self.counts_until(sent).is_none());
+        let wait = self.params.max_transmit_wait();
+        (self.requests_until()).chain(others.map(move |sent| sent.first_sent.saturating_add(wait)))
+    }
+
+    /// Takes that these are outstanding on other connections to the same peer, or were on earlier
+    /// ones, each until this time at most.
+    #[doc(hidden)]
+    pub fn set_elsewhere(&mut self, until: Vec<Duration>) {
+        self.elsewhere = until;
+    }
+
+    /// Until when at most another message may have to wait for those that are outstanding.
+    #[doc(hidden)]
+    pub fn free_by(&self) -> Option<Duration> {
+        (self.outstanding_until())
+            .chain(self.elsewhere.iter().copied())
+            .max()
+    }
+
+    /// Takes that a datagram that [`poll_transmit`](Self::poll_transmit) has just given could not be
+    /// sent, such as without a network. A request of which no transmission has left the device is not
+    /// outstanding once it is given up. It is sent again when it is due, as one that was lost is.
+    pub fn not_sent(&mut self, datagram: &[u8]) {
+        if let Some(sent) = self.transmitted(datagram) {
+            sent.left = sent.left.saturating_sub(1);
         }
     }
 
-    /// Takes that a request is outstanding that was sent to the peer in another way, first at this
-    /// time.
-    #[doc(hidden)]
-    pub fn note_outstanding(&mut self, first_sent: Duration) {
-        if !self.params.free_slot_early && self.unheard.len() < self.params.nstart.max(1) {
-            self.unheard.push(Open {
-                message: None,
-                until: first_sent.saturating_add(self.params.exchange_lifetime()),
-            });
-        }
+    /// The confirmable message that this is a transmission of.
+    fn transmitted(&mut self, datagram: &[u8]) -> Option<&mut InFlight> {
+        let &[first, _, high, low] = datagram.first_chunk()?;
+        let id = u16::from_be_bytes([high, low]);
+        let mut in_flight = self.in_flight.iter_mut();
+        in_flight.find(|sent| (first >> 4) & 0b11 == 0 && sent.message.id == id)
     }
 
     /// When the request with this token was last sent, while it waits for its acknowledgement.
@@ -936,6 +980,12 @@ impl Exchanges {
         self.note_time(now);
         let lifetime = self.params.exchange_lifetime();
         if let Some(datagram) = self.ready.pop_front() {
+            if let Some(sent) = self.transmitted(&datagram) {
+                if sent.left == 0 {
+                    sent.left_at = now;
+                }
+                sent.left = sent.left.saturating_add(1);
+            }
             // The IDs of acknowledgements and resets are the peer's, and a confirmable message here
             // is one sent again.
             if let Some(&[first, _, high, low]) = datagram.first_chunk()
@@ -964,6 +1014,8 @@ impl Exchanges {
         self.in_flight.push(InFlight {
             message,
             first_sent: now,
+            left: 1,
+            left_at: now,
             last_sent: now,
             timeout,
             deadline: self.params.deadline(now, now, timeout, 0),
@@ -997,9 +1049,9 @@ impl Exchanges {
                     let is_request = sent.message.request.is_some();
                     if let Some(asked) = sent.message.request {
                         self.note_acknowledged(Open {
-                            message: Some((id, asked)),
-                            until: (sent.first_sent)
-                                .saturating_add(self.params.exchange_lifetime()),
+                            id,
+                            asked,
+                            until: (sent.left_at).saturating_add(self.params.exchange_lifetime()),
                         });
                     }
                     if sent.message.is_let_go {
@@ -1398,6 +1450,76 @@ mod tests {
             assert_eq!(sent(&mut exchanges, START).len(), usize::from(!was_sent));
             let later = START + LIFETIME;
             assert_eq!(sent(&mut exchanges, later).len(), usize::from(was_sent));
+        }
+    }
+
+    #[test]
+    fn a_forgotten_request_is_not_outstanding_if_it_never_left_the_device() {
+        let mut exchanges = exchanges();
+        exchanges.send(request(b"a")).unwrap();
+        let [datagram] = &sent(&mut exchanges, START)[..] else {
+            panic!("one datagram");
+        };
+        exchanges.not_sent(datagram);
+        assert!(!exchanges.has_outstanding(START));
+        // One that is on its way holds up others also then: it is sent again.
+        exchanges.send(request(b"b")).unwrap();
+        assert!(sent(&mut exchanges, START).is_empty());
+        exchanges.forget(b"a");
+        assert_eq!(tokens(&sent(&mut exchanges, START)), [b"b"]);
+    }
+
+    #[test]
+    fn a_request_is_outstanding_from_its_first_transmission_that_left() {
+        let mut exchanges = exchanges();
+        exchanges.send(request(b"a")).unwrap();
+        let first = sent(&mut exchanges, START);
+        exchanges.not_sent(&first[0]);
+        let again = exchanges.poll_timeout().unwrap();
+        exchanges.handle_timeout(again);
+        assert_eq!(sent(&mut exchanges, again).len(), 1);
+        exchanges.forget(b"a");
+        exchanges.send(request(b"b")).unwrap();
+        assert_eq!(exchanges.poll_timeout(), Some(again + LIFETIME));
+    }
+
+    #[test]
+    fn what_is_outstanding_elsewhere_holds_up_a_message() {
+        let mut exchanges = exchanges();
+        let until = START + TICK;
+        exchanges.set_elsewhere(vec![until]);
+        exchanges.send(request(b"a")).unwrap();
+        assert!(sent(&mut exchanges, START).is_empty());
+        assert_eq!(exchanges.poll_timeout(), Some(until));
+        exchanges.handle_timeout(until);
+        assert_eq!(tokens(&sent(&mut exchanges, until)), [b"a"]);
+    }
+
+    #[test]
+    fn only_what_changes_nothing_is_sent_again_where_another_may_be() {
+        let of = |method| {
+            message(
+                MessageType::Confirmable,
+                MessageClass::Request(method),
+                b"a",
+            )
+        };
+        let mut observe = of(RequestType::Get);
+        observe.add_option(crate::coap::CoapOption::Observe, Vec::new());
+        for (request, goes_on) in [
+            (of(RequestType::Get), true),
+            (of(RequestType::Fetch), true),
+            (observe, false),
+            (of(RequestType::Put), false),
+            (of(RequestType::Post), false),
+        ] {
+            let mut exchanges = exchanges();
+            exchanges.send(request.clone()).unwrap();
+            sent(&mut exchanges, START);
+            exchanges.let_go(b"a");
+            exchanges.forget_unsafe();
+            assert_eq!(exchanges.poll_timeout().is_some(), goes_on, "{request:?}");
+            assert!(exchanges.has_outstanding(START));
         }
     }
 
