@@ -874,6 +874,9 @@ fn rights_that_cannot_be_are_refused() {
     let rights = &mut world.access().instances.get_mut(&0).unwrap().rights;
     rights.insert(17, READ);
     assert_eq!(world.put(1, "/2/0/2", &of(19)), "4.00");
+    // But no other in the place of one.
+    let other = of(18).replace("/2/0/2/17", "/2/0/2/99");
+    assert_eq!(world.put(1, "/2/0/2", &other), "4.00");
     assert_eq!(world.put(1, "/2/0/2", &of(18)), "2.04");
 }
 

@@ -75,7 +75,11 @@ pub fn default_bootstrap_config() -> Config {
 pub enum BootstrapError<E> {
     /// The objects have no account of a bootstrap server.
     NoAccount,
-    /// The attempt failed. The objects are as they were.
+    /// The attempt failed. The objects are as they were, but with [`Failure::NotTaken`]: then what
+    /// objects of the application have done before one refused stays, such as instances that they have
+    /// deleted ([`Object`](lwm2m_client::Object#bootstrap)). The storage has all the changes, so store the
+    /// objects as they are. A [`Client`](crate::Client) that goes on with them has to be told
+    /// ([`Event::Failed`]). An [`Endpoint`](crate::Endpoint) does all but the storing by itself.
     #[non_exhaustive]
     Failed {
         /// Why.

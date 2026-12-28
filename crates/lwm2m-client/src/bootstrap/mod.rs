@@ -258,6 +258,9 @@ pub enum Event {
     Started,
     /// The bootstrap server said that it is done, and was told that the configuration is not
     /// consistent. It may correct that and finish again.
+    ///
+    /// With an [`Inconsistency::Object`] the objects may not be as they were: see
+    /// [`Failed`](Self::Failed).
     Inconsistent(Inconsistency),
     /// The bootstrap is done, and the objects are as the bootstrap server wants them. It has no
     /// more rights.
@@ -284,7 +287,16 @@ pub enum Event {
         /// the Security object).
         account_timeout: Option<Duration>,
     },
-    /// The bootstrap failed. The objects are as they were before it.
+    /// The bootstrap failed. The objects are as they were before it, unless one of the application has
+    /// refused what the bootstrap server has written or deleted. That is so with [`Failure::NotTaken`],
+    /// and after an [`Inconsistent`](Self::Inconsistent) with an [`Inconsistency::Object`], whatever the
+    /// failure is. Then what such objects have done before stays, such as instances that they have
+    /// deleted ([`Object`](crate::Object#bootstrap)).
+    ///
+    /// A [`Client`](crate::Client) that is there from before has to look at the objects again then
+    /// ([`Client::objects_changed`](crate::Client::objects_changed)), and has to be told of the objects of
+    /// the application ([`Client::values_changed`](crate::Client::values_changed)). An
+    /// [`Endpoint`](crate::endpoint::Endpoint) does that by itself.
     #[non_exhaustive]
     Failed {
         /// Why.
@@ -380,7 +392,8 @@ pub enum Inconsistency {
 }
 
 /// Why the objects do not have the changes that the application has stored. They are as they were, but
-/// for what [`Bootstrap::stored`] says of those of the application. Store the objects as they are then, as the device would start with something else otherwise.
+/// for what [`Bootstrap::stored`] says of those of the application. Store the objects as they are then,
+/// as the device would start with something else otherwise.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StoredError {
@@ -608,7 +621,8 @@ struct Pending {
 /// something that is not there. After an error it can delete `/2` once more.
 ///
 /// An Access Control object that is not [configurable](crate::Definition::configurable) stays as it
-/// is through all of this.
+/// is through all of this. When it has an instance, a Delete of everything has the bootstrap refused, as
+/// that instance cannot go.
 ///
 /// That is so with the Access Control object of this crate, which takes the feature
 /// `access-control`. An application with its own has to clean up when it gets [`Event::Finished`],
@@ -725,7 +739,8 @@ impl<R: Random> Bootstrap<R> {
     ///
     /// After an error the bootstrap server is told that the configuration is not consistent (4.06). The
     /// objects have none of the changes, but for what one of the application has done before it
-    /// refused something ([`Object`](crate::Object#bootstrap)), and the storage has something else.
+    /// refused something ([`Object`](crate::Object#bootstrap)), and the storage has something else. What a
+    /// [`Client`](crate::Client) has to be told then is at [`Event::Failed`].
     pub fn stored(
         &mut self,
         changes: &Changes,

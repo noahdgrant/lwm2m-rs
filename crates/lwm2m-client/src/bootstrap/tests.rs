@@ -2834,25 +2834,64 @@ mod rights {
         }
     }
 
+    fn rights_of(ids: &[u16]) -> Vec<Node> {
+        let of = |id: &u16| Node::new(Path::ResourceInstance(2, 0, 2, *id), 1.into());
+        ids.iter().map(of).collect()
+    }
+
     #[test]
-    fn a_bootstrap_server_can_write_as_many_rights_as_there_are_but_no_more_than_17_others() {
-        let with = |count: u16| {
+    fn a_bootstrap_server_can_write_17_rights_and_those_of_servers_with_an_account() {
+        let others: Vec<u16> = (200..218).collect();
+        let both = [101, 102];
+        let mut setup = setup(&[Rights::new(3311, 1, 101)]);
+        let too_many = [&others[..], &both].concat();
+        // Also when they have come over the limit before.
+        let with = |ids: &[u16]| {
             let own = Rights::new(3311, 1, 101);
-            (0..count).fold(own, |rights, id| rights.grant(id, AccessRights::READ))
+            (ids.iter()).fold(own, |rights, id| rights.grant(*id, AccessRights::READ))
         };
-        let nodes = |count: u16| -> Vec<Node> {
-            let rights = (0..count).map(|id| {
-                let path = Path::ResourceInstance(2, 0, 2, id);
-                Node::new(path, 1.into())
+        let access = setup.more[0].access_control().unwrap();
+        access.instances.insert(0, with(&too_many));
+        let refused = setup.write("/2/0/2", &rights_of(&too_many));
+        assert_eq!(refused, ResponseType::RequestEntityTooLarge);
+        let most = [&others[1..], &both].concat();
+        // The accounts may come after the rights.
+        assert_eq!(setup.delete("/0"), ResponseType::Deleted);
+        let written = [&about(0, 3311, 1, 101)[..], &rights_of(&most)].concat();
+        assert_eq!(setup.write("/2/0", &written), ResponseType::Changed);
+        setup.write_server(1, 101);
+        setup.write_server(2, 102);
+        assert_eq!(finished(setup).0, [with(&most)]);
+    }
+
+    /// The client adds the rights of each new owner, and the bootstrap server writes as many as it can
+    /// in their place.
+    #[test]
+    fn rights_do_not_grow_with_each_bootstrap() {
+        let mut setup = setup(&[Rights::new(3311, 1, 101).grant(0, AccessRights::READ)]);
+        for round in 0..30u16 {
+            let count = |setup: &mut Setup| {
+                let access = setup.more[0].access_control().unwrap();
+                access.instances[&0].rights.len()
+            };
+            let there = u16::try_from(count(&mut setup)).unwrap();
+            let mut writes = [there.max(17), 17].into_iter().map(|count| {
+                let ids: Vec<u16> = [0].into_iter().chain(1000..1000 + count - 1).collect();
+                setup.write("/2/0/2", &rights_of(&ids))
             });
-            rights.collect()
-        };
-        for (there, most) in [(1, 17), (18, 18)] {
-            let mut setup = setup(&[with(there)]);
-            let too_many = setup.write("/2/0/2", &nodes(most + 1));
-            assert_eq!(too_many, ResponseType::RequestEntityTooLarge);
-            assert_eq!(setup.write("/2/0/2", &nodes(most)), ResponseType::Changed);
-            assert_eq!(finished(setup).0, [with(most)]);
+            assert!(writes.any(|answer| answer == ResponseType::Changed));
+            // Its owner goes, and another comes.
+            let (old, new) = (1 + round % 2, 101 + round);
+            assert_eq!(setup.delete(&format!("/0/{old}")), ResponseType::Deleted);
+            setup.write_server(old, i64::from(new) + 2);
+            assert_eq!(setup.finish(), ResponseType::Changed);
+            assert!(
+                count(&mut setup) <= 18,
+                "{} in round {round}",
+                count(&mut setup)
+            );
+            while setup.bootstrap.poll_event().is_some() {}
+            setup = setup.accepted();
         }
     }
 

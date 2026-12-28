@@ -38,7 +38,7 @@
 //!   by nobody (65535), as Core 1.1, section 8.2.1 has it.
 //! - **R4.** T4 when no other server with an account can access it: then nobody owns it. The new owner
 //!   gets the rights it has without that as its own, or it would have all by being the owner. The limit to
-//!   how many rights an instance has is for what a peer writes, and not for these.
+//!   how many rights an instance has is for what a peer writes, and not for these ([`has_too_many`]).
 //! - **R5.** The Device object (3) stays, as no Delete affects it (Core 1.1, section 6.1.7.6), and so
 //!   does an instance of an object that the bootstrap server itself cannot delete. The rights go. When
 //!   an object is asked to delete one and does not, the Bootstrap-Finish gets 4.06.
@@ -108,7 +108,7 @@ use super::{
     view::{ACCESS_CONTROL, OSCORE, SECURITY, SERVER, View, find},
 };
 use crate::{
-    access::is_too_many,
+    access::MAX_RIGHTS,
     dispatch::{self, DEVICE},
     object::{Contents, Objects, Values},
     objects::{AccessControlInstance, AccessRights},
@@ -159,18 +159,28 @@ fn are_ours(objects: &mut dyn Objects) -> bool {
 }
 
 /// Whether the bootstrap server writes more rights to an instance than it may.
+///
+/// Those of servers with an account do not count to the limit, as the client may have added them (R4),
+/// and a bootstrap server can write back what it has read. They go with the account, by T3 or S1. So
+/// however many bootstraps there are, what stays is what has counted here. Accounts from before the
+/// bootstrap are such too, as it may write the rights before it writes these again.
 pub(super) fn has_too_many(
     written: &BTreeMap<u16, Values>,
     changes: &Changes,
     objects: &mut dyn Objects,
 ) -> bool {
-    are_ours(objects)
-        && written.iter().any(|(id, new)| {
-            new.get(&RIGHTS).is_some_and(|new| {
-                let had = legible(&values(*id, &mut View { objects, changes }));
-                is_too_many(new, had.rights.len())
-            })
-        })
+    if !are_ours(objects) {
+        return false;
+    }
+    let mut accounts = self::accounts(changes, objects);
+    accounts.extend(self::accounts(&Changes::default(), objects));
+    written.values().any(|new| {
+        let Some(Contents::Multiple(rights)) = new.get(&RIGHTS) else {
+            return false;
+        };
+        let others = rights.keys().filter(|server| !accounts.contains(server));
+        others.count() > MAX_RIGHTS || rights.len() > 2 * MAX_RIGHTS
+    })
 }
 
 /// The servers with an account before a Bootstrap-Delete, and whether the bootstrap server has itself

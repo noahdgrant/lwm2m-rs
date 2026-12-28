@@ -900,9 +900,9 @@ impl<R: Random + Clone> Endpoint<R> {
     /// Then the bootstrap has failed ([`Failure::NotTaken`](bootstrap::Failure::NotTaken)), and the
     /// bootstrap server is told that it is refused. It cannot correct that with another
     /// Bootstrap-Finish, as this bootstrap is over. The objects have none of the changes, but for what
-    /// those of the application have done before one refused. **The storage has all of them, and the
-    /// device would use these accounts after a restart. So store the objects as they are.** It is
-    /// [`StoredError::NotWaiting`] when no bootstrap waits for this, also when this was called before.
+    /// those of the application have done before one refused. The servers are told of that. **The storage
+    /// has all of them, and the device would use these accounts after a restart. So store the objects as
+    /// they are.** It is [`StoredError::NotWaiting`] when no bootstrap waits for this, also when this was called before.
     pub fn stored(
         &mut self,
         changes: &Changes,
@@ -937,6 +937,11 @@ impl<R: Random + Clone> Endpoint<R> {
                 self.configured(changes, &accounts, is_own, objects, now);
             }
             self.forget_asked();
+        } else if let Err(StoredError::NotTaken(_)) = stored {
+            // What objects of the application did before one refused stays.
+            for server in &mut self.servers {
+                server.look_again(changes, objects, now);
+            }
         }
         self.process(objects, now);
         stored
@@ -2026,18 +2031,7 @@ impl<R: Random + Clone> Endpoint<R> {
             server.settings = Settings::read(instance, &self.config, objects);
             server.needs_help = false;
             server.client.set_retry(server.settings.retry);
-            server.client.objects_changed(objects, now);
-            // It may observe what the bootstrap server wrote, or have lost the right to what it
-            // observes.
-            let mut last = None;
-            for (path, _) in changes.iter() {
-                let Path::Instance(object, _) = path else {
-                    continue;
-                };
-                if last.replace(object) != Some(object) {
-                    (server.client).values_changed(Path::Object(object), objects, now);
-                }
-            }
+            server.look_again(changes, objects, now);
             self.servers.push(server);
         }
         self.sort();
@@ -2047,6 +2041,24 @@ impl<R: Random + Clone> Endpoint<R> {
                 self.discard(server, objects, now);
             } else {
                 self.leave(server, objects, now);
+            }
+        }
+    }
+}
+
+impl<R: Random> Server<R> {
+    /// Tells the server of what a bootstrap has changed, or may have.
+    fn look_again(&mut self, changes: &Changes, objects: &mut dyn Objects, now: Duration) {
+        self.client.objects_changed(objects, now);
+        // It may observe what the bootstrap server wrote, or have lost the right to what it
+        // observes.
+        let mut last = None;
+        for (path, _) in changes.iter() {
+            let Path::Instance(object, _) = path else {
+                continue;
+            };
+            if last.replace(object) != Some(object) {
+                (self.client).values_changed(Path::Object(object), objects, now);
             }
         }
     }

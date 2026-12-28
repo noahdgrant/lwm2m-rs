@@ -22,13 +22,16 @@ const MAX_ID: u16 = u16::MAX;
 const DEFAULT: u16 = 0;
 
 /// For how many servers a peer may write rights to an instance: as many as there can be accounts, and
-/// the default.
-const MAX_RIGHTS: usize = 17;
+/// the default. The client itself adds those of a new owner to that.
+pub(crate) const MAX_RIGHTS: usize = 17;
 
-/// Whether a peer writes more rights than it may to an instance that `had` this many. It may write as
-/// many as there are, as the client itself may have added one, for a new owner.
-pub(crate) fn is_too_many(rights: &Contents, had: usize) -> bool {
-    matches!(rights, Contents::Multiple(rights) if rights.len() > MAX_RIGHTS.max(had))
+/// Whether a server writes more rights than it may to an instance that has these. It may write what is
+/// there back, but not put others in the place of those that the client has added.
+fn is_too_many(new: &Contents, there: &BTreeMap<u16, AccessRights>) -> bool {
+    let Contents::Multiple(new) = new else {
+        return false;
+    };
+    new.len() > MAX_RIGHTS && !new.keys().all(|server| there.contains_key(server))
 }
 
 /// The Access Control object (2): which server may do what (LwM2M Core 1.1, section 8).
@@ -134,11 +137,12 @@ pub struct AccessControl {
     /// that wait at the same time. Each check looks at all instances, and compares them with each
     /// other, so with some hundreds a request takes much longer.
     ///
-    /// A server and a bootstrap server can write the rights of at most 16 servers and the default to an
-    /// instance, or as many as it has already. When its owner loses its account, the client may have
-    /// to add those of the new one (LwM2M Transport 1.1, section 5.2.5, point 3), and does that also when
-    /// it has 17. In a bootstrap all of them count to
-    /// [`max_stored_size`](crate::bootstrap::Config::max_stored_size).
+    /// A server can write the rights of at most 16 servers and the default to an instance. So can a
+    /// bootstrap server, and those of servers with an account on top, up to 34 in all. When the owner of an
+    /// instance loses its account, the client may have to add the rights of the new one (LwM2M Transport
+    /// 1.1, section 5.2.5, point 3), and does that also when there are as many already. A server can
+    /// write these back. They go with the account of their server, so they do not add up over many
+    /// bootstraps.
     pub max_instances: usize,
 }
 
@@ -302,7 +306,7 @@ impl AccessControlInstance {
     fn write(&mut self, values: Values) -> Result<(), Error> {
         for (resource, contents) in values {
             match (resource, contents) {
-                (2, rights) if is_too_many(&rights, self.rights.len()) => {
+                (2, rights) if is_too_many(&rights, &self.rights) => {
                     return Err(Error::BadRequest);
                 }
                 (2, rights) => self.rights = read_rights(rights).ok_or(Error::BadRequest)?,

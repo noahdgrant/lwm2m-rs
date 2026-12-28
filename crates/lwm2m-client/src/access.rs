@@ -48,7 +48,7 @@ use crate::{
 };
 
 #[cfg(feature = "access-control")]
-pub(crate) use object::is_too_many;
+pub(crate) use object::MAX_RIGHTS;
 #[cfg(feature = "access-control")]
 pub use object::{AccessControl, AccessControlInstance, AccessRights};
 

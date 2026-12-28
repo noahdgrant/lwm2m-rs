@@ -512,7 +512,7 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
     /// or deleted ([`Object`](lwm2m_client::Object#bootstrap)). Then the bootstrap has failed
     /// ([`Failure::NotTaken`](bootstrap::Failure::NotTaken)), and the bootstrap server is told that it is
     /// refused. The objects have none of the changes, but for what those of the application have done
-    /// before one refused. **The storage has all of them, and the device would use these accounts after a
+    /// before one refused, which the servers are told of. **The storage has all of them, and the device would use these accounts after a
     /// restart. So store the objects as they are.**
     ///
     /// After the time that `store` got, the endpoint deletes the account of the bootstrap server by
