@@ -27,6 +27,9 @@ use crate::{
 /// time.
 const LINGER: embassy_time::Duration = embassy_time::Duration::from_secs(5);
 
+/// How long the last datagram has to leave.
+const FAREWELL: embassy_time::Duration = embassy_time::Duration::from_secs(1);
+
 /// The port of a `coap` URI that has none (RFC 7252, section 6.1).
 const COAP_PORT: u16 = 5683;
 
@@ -413,6 +416,8 @@ impl<R: Random> Bootstrap<R> {
                 &server,
                 own_address(&stack, &server).is_some(),
             );
+            // What has not left by the time that the socket is dropped is lost.
+            select(socket.flush(), Timer::after(FAREWELL)).await;
             let retry_at = match machine.poll_event() {
                 Some(Event::Failed { retry_at, .. }) => retry_at.map(instant),
                 _ => None,
