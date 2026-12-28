@@ -59,8 +59,8 @@
 //!   counted as such.
 //!
 //!   For the same reason the order of several Deletes can make a difference, where the first changes who
-//!   can access what the second is about. An example is `/2/1`, by which S has the rights to `/2/0`, and
-//!   other servers have rights in `/2/0`:
+//!   can access what the second is about. Two of these cases, with `/2/1`, by which S has the rights to
+//!   `/2/0`, and other servers with rights in `/2/0`:
 //!   - S owns `/2/0` too. When S goes first, that goes, and what it is about stays for the others. When
 //!     the others go first, only S can access that as well, and it goes with S.
 //!   - Another server owns `/2/0`. When S goes first, that one gets the rights to it by T4, and takes

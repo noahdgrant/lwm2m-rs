@@ -36,7 +36,7 @@ pub struct Attributes {
     /// The least time between two notifications, in seconds (`pmin`).
     pub min_period: Option<u32>,
     /// The most time between two notifications, in seconds (`pmax`). It does not count when it
-    /// is 0, or less than `min_period`.
+    /// is 0, or not greater than `min_period`. For a client of LwM2M 1.0 one that is the same counts.
     pub max_period: Option<u32>,
     /// A high threshold: crossing it, either way, is reported (`gt`).
     pub greater_than: Option<f64>,
@@ -237,7 +237,7 @@ impl AttributeChanges {
     }
 
     /// The rules for the attributes of one Write-Attributes (LwM2M Core 1.1, section 5.1.2). A
-    /// `pmax` less than `pmin` is not against them.
+    /// `pmax` that is not greater than `pmin` is not against them.
     fn check(&self) -> Result<(), AttributeError> {
         let step = self.step.set();
         if step.is_some_and(|step| step < 0.0) {

@@ -13,16 +13,25 @@ The specifications list what an implementation has to have in their appendix B, 
 
 | | Mandatory: yes | partly | no | Optional: yes | partly | no |
 |---|---|---|---|---|---|---|
-| Client, LwM2M 1.0.2 | 28 | 2 | 0 | 26 | 2 | 10 |
+| Client, LwM2M 1.0.2 | 27 | 3 | 0 | 24 | 4 | 10 |
 | Client, Core 1.1.1 | 35 | 2 | 0 | 34 | 1 | 8 |
 | Client, Transport 1.1.1 | 3 | 2 | 0 | 8 | 2 | 6 |
-| Server, LwM2M 1.0.2 | 34 | 4 | 2 | 5 | 0 | 1 |
-| Server, Core 1.1.1 | 45 | 1 | 0 | 11 | 0 | 2 |
+| Server, LwM2M 1.0.2 | 33 | 5 | 2 | 5 | 0 | 1 |
+| Server, Core 1.1.1 | 44 | 2 | 0 | 11 | 0 | 2 |
 | Server, Transport 1.1.1 | 1 | 2 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 147 | 13 | 4 | 84 | 5 | 27 |
+| All | 144 | 16 | 4 | 82 | 7 | 27 |
 
 An item that is in the lists of Core and of Transport counts in both. The headings below say where that is so, and an item without a word about it is in Core's. `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
+
+### Which build this is about
+
+The tables are about `lwm2m` with its default features, `client`, `server`, `tokio` and `dtls`, and with `access-control` and `firmware-update`, which are off by default. The totals count these two as there. In other builds:
+
+- Without `dtls`, in `lwm2m` or `lwm2m-tokio`, there is only NoSec. So SEC-001-C-M, SEC-002-S-M, SEC-006-S-M and both BOOT-010 are a no, and all of these are mandatory.
+- `lwm2m-embassy`, or the feature `embassy`, has the client only, and that with NoSec only, so SEC-001-C-M and BOOT-010-C-M are a no.
+- `lwm2m-client` and `lwm2m-server` by themselves have no sockets and no DTLS: these are the application's then.
+- Without `access-control`, SEC-008-C-O and OBJ-003-C-O are a no, and without `firmware-update` OBJ-006-C-O is. All three are optional.
 
 ## How to read the tables
 
@@ -41,7 +50,7 @@ An item that is in the lists of Core and of Transport counts in both. The headin
 |---|---|---|---|---|
 | Attributes, what they can be attached to, and their characteristics | – | ATTR-001-C-M, ATTR-002-C-M, ATTR-003-C-M | Yes | `attributes_are_kept_where_they_are_written_and_discovered`, `the_nearest_level_sets_an_attribute_and_the_server_object_the_rest`, `each_server_has_attributes_of_its_own` |
 | `<PROPERTIES>` attributes: `dim` and `ver` | – | ATTR-004-C-M | Yes | `a_discover_lists_what_there_is`, `a_register_has_the_lifetime_and_the_versions_of_the_objects` |
-| `<NOTIFICATION>` attributes | – | ATTR-005-C-M | Yes | `thresholds_and_steps_decide_what_is_a_change`, `pmax_notifies_without_a_change`, `the_evaluation_periods_say_when_to_look`. `gt` and `lt` can be negative too, which the grammar does not have. |
+| `<NOTIFICATION>` attributes | – | ATTR-005-C-M | Yes | `thresholds_and_steps_decide_what_is_a_change`, `pmax_notifies_without_a_change`, `a_pmax_that_is_the_same_as_pmin_counts_in_1_0_only`, `the_evaluation_periods_say_when_to_look`. `gt` and `lt` can be negative too, which the grammar does not have. |
 | The operations of each interface, and who starts them | – | INTR-001-C-M | Yes | `our_client_registers_with_leshan_over_ipv4`, `our_client_takes_and_gives_an_instance_in_each_format`, `leshan_observes_our_client_in_each_format`, `leshan_observes_several_paths_in_one_request`, `our_client_is_configured_by_leshan_and_registers_with_leshan`, and for Execute, Discover, Delete and Send `our_client_executes_with_arguments`, `our_client_keeps_attributes_and_is_discovered_with_them`, `our_client_creates_and_deletes_instances`, `leshan_turns_send_on_and_takes_values`. The first has a De-register too. |
 
 ### Bootstrap
@@ -63,7 +72,8 @@ An item that is in the lists of Core and of Transport counts in both. The headin
 | Bootstrap security | BOOT-010-C-M | BOOT-010-C-M | Partly | `our_client_is_configured_by_leshan_over_dtls_and_registers_with_the_key_it_got`, `a_server_with_a_key_is_not_reached_without_it`, `a_server_whose_key_a_bootstrap_changes_gets_a_new_connection`. DTLS with a pre-shared key on Tokio. None on Embassy. When a bootstrap writes the instance of the Security object of a server, the endpoint closes the connection to it, and registers over a new one, which on Tokio is a new DTLS session with the new key. An application that uses a `Client` without the endpoint has to do that itself. |
 | Bootstrap-Request | BOOT-014-C-O | BOOT-014-C-O | Yes | `the_parameters_are_written_as_each_version_has_them`, `a_request_that_fails_is_tried_again_as_often_as_the_configuration_says` |
 | Bootstrap-Finish, -Discover, -Write and -Delete, and in 1.1 -Read | BOOT-015-C-O | BOOT-015-C-O | Yes | `deleting_everything_leaves_the_bootstrap_account_and_what_is_fixed`, `a_delete_of_everything_takes_the_instances_of_all_our_objects_but_the_device`, `leshan_deletes_everything_our_client_has_but_the_device`, `only_the_server_and_the_access_control_objects_can_be_read`, `several_instances_are_written_at_once_and_each_is_replaced`, `the_client_of_this_workspace_says_what_it_has`. `a_delete_of_everything_takes_what_an_application_can_delete`. An object that the application writes is written and deleted with what it has for the servers, or in one go when it is `configurable`. One that cannot delete its instances [keeps them](#where-we-differ-on-purpose). No other implementation has written our Device, Connectivity Monitoring, Location or Connectivity Statistics object in a bootstrap, as Leshan's bootstrap server cannot. |
-| Finding and reporting a configuration that is not consistent | BOOT-016-C-O | BOOT-016-C-O | Yes | `a_configuration_that_is_not_consistent_can_be_corrected` |
+| Finding and reporting a configuration that is not consistent, in 1.0.2 | BOOT-016-C-O | – | Partly | The same test as below. That several servers have no Access Control object [is not reported](#rules-of-the-text-that-we-do-not-meet). |
+| Finding and reporting a configuration that is not consistent, in 1.1.1 | – | BOOT-016-C-O | Yes | `a_configuration_that_is_not_consistent_can_be_corrected` |
 | Bootstrap again when one does not finish in time | – | BOOT-017-C-O | Yes | `a_session_that_ends_half_way_changes_nothing_and_is_tried_again`. The EXCHANGE_LIFETIME counts from the last request, and twice of it from the first is the most. |
 | No answers to other servers during a bootstrap | – | BOOT-018-C-O | Partly | `other_servers_are_ignored_while_the_bootstrap_server_configures_the_device`. Only in a bootstrap that the bootstrap server started. In one that the device asked for, the others get answers, but for [what would change instances or rights](#where-we-differ-on-purpose). |
 
@@ -95,7 +105,7 @@ An item that is in the lists of Core and of Transport counts in both. The headin
 | Write | DMSE-003-C-M | DMSE-003-C-M | Yes | `a_write_that_is_wrong_changes_nothing`, `an_instance_is_replaced_or_updated`, `our_client_takes_and_gives_an_instance_in_each_format` |
 | Write-Attributes | DMSE-004-C-M | DMSE-004-C-M | Yes | `attributes_are_kept_where_they_are_written_and_discovered`, `what_does_not_fit_together_is_refused` |
 | `pmin` | DMSE-005-C-O | DMSE-005-C-O | Yes | `a_change_waits_until_pmin_is_over_and_is_sent_then` |
-| `pmax` | DMSE-006-C-O | DMSE-006-C-O | Yes | `pmax_notifies_without_a_change` |
+| `pmax` | DMSE-006-C-O | DMSE-006-C-O | Yes | `pmax_notifies_without_a_change`, `a_pmax_that_is_the_same_as_pmin_counts_in_1_0_only` |
 | `gt`, `lt` and `st` | DMSE-007-C-O, DMSE-008-C-O, DMSE-009-C-O | DMSE-007-C-O, DMSE-008-C-O, DMSE-009-C-O | Yes | `thresholds_and_steps_decide_what_is_a_change`, `a_step_counts_from_the_last_value_notified` |
 | Cancel parameter: an attribute without a value is unset | DMSE-010-C-O | DMSE-010-C-O | Yes | `a_change_sets_unsets_or_keeps_each_attribute`, `attributes_are_kept_where_they_are_written_and_discovered`. Only this is meant as far as we can tell: 6.3.4 (5.4.4 in 1.0.2) has no parameter of that name. |
 | Execute, in 1.0.2 | DMSE-011-C-M | – | Yes | `a_resource_is_executed_with_its_arguments`, `an_execute_of_anything_but_a_resource_is_not_allowed`, `our_client_executes_with_arguments` |
@@ -140,7 +150,8 @@ An item that is in the lists of Core and of Transport counts in both. The headin
 | NoSec | SEC-005-C-O | SEC-005-C-O | Yes | `a_client_registers_and_deregisters_over_ipv4`, `it_registers_and_its_objects_answer_the_server` |
 | UDP channel security | SEC-006-C-O | SEC-006-C-O | Partly | `our_client_talks_with_leshan_over_dtls_and_ipv4`. DTLS 1.2 with pre-shared keys, on Tokio. |
 | Smartcard secure channel | SEC-007-C-O, SEC-009-C-O | SEC-007-C-O, SEC-009-C-O | No | No smartcard. |
-| Access control | SEC-008-C-O | SEC-008-C-O | Yes | `each_operation_on_an_instance_takes_its_right_and_no_other`, `no_request_gets_to_an_object_without_a_right`, `no_server_gets_a_right_that_nobody_gave_it`, `a_server_is_not_notified_of_what_it_may_not_read_any_more`. With the feature `access-control`. |
+| Access control, in 1.0.2 | SEC-008-C-O | – | Partly | The same tests as below. With the feature `access-control`. A device with several servers and no Access Control object [is open to all of them](#rules-of-the-text-that-we-do-not-meet). When the account of an owner is deleted, there is a case in which it [stays the owner](#rules-of-the-text-that-we-do-not-meet). |
+| Access control, in 1.1.1 | – | SEC-008-C-O | Yes | `each_operation_on_an_instance_takes_its_right_and_no_other`, `no_request_gets_to_an_object_without_a_right`, `no_server_gets_a_right_that_nobody_gave_it`, `a_server_is_not_notified_of_what_it_may_not_read_any_more`. With the feature `access-control`. |
 
 ### Mechanisms (1.1.1: in Core and in Transport)
 
@@ -154,7 +165,8 @@ An item that is in the lists of Core and of Transport counts in both. The headin
 
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
-| Security | OBJ-001-C-M | OBJ-001-C-M | Yes | `credentials_are_what_their_resources_say`, `a_device_from_the_factory_gets_a_server_to_register_with`, `the_account_of_the_bootstrap_server_goes_when_its_time_is_over`, `the_time_goes_on_over_a_restart_when_the_application_says_how_much_is_left`. These are optional, and not there: those for SMS (6 to 9), which we do not have, and those of 1.1.1 for certificates and cipher suites (13 to 16), which are being worked on. The link to an OSCORE object (17) can only say that there is none. |
+| Security, in 1.0.2 | OBJ-001-C-M | – | Partly | The same tests as below, and the same is not there. When an account is deleted, there is a case in which its server [stays the owner](#rules-of-the-text-that-we-do-not-meet) of an instance (E.1.3). |
+| Security, in 1.1.1 | – | OBJ-001-C-M | Yes | `credentials_are_what_their_resources_say`, `a_device_from_the_factory_gets_a_server_to_register_with`, `the_account_of_the_bootstrap_server_goes_when_its_time_is_over`, `the_time_goes_on_over_a_restart_when_the_application_says_how_much_is_left`. These are optional, and not there: those for SMS (6 to 9), which we do not have, and those of 1.1.1 for certificates and cipher suites (13 to 16), which are being worked on. The link to an OSCORE object (17) can only say that there is none. |
 | Server, in 1.0.2 | OBJ-002-C-M | – | Yes | `the_server_object_is_replaced_whole_or_not_at_all`, `the_server_changes_the_lifetime`, `a_server_that_disables_itself_is_left_alone_for_that_long`, `the_server_triggers_an_update`, `each_trigger_has_its_update`, `a_server_that_disables_itself_over_and_over_is_registered_with_after_each_timeout`, `a_server_can_write_any_lifetime`, `a_server_can_have_the_device_bootstrap_as_often_as_it_wants`, `the_server_object_has_the_last_alert_and_other_servers_are_told`, `a_binding_that_the_device_cannot_work_with_is_refused`. A server can write a Binding (`/1/x/7`) that the device supports, so `U` or `UQ` over UDP, and gets 4.00 for another. A bootstrap server gets 4.06 for one without `U` when it finishes (`a_bootstrap_takes_a_binding_without_udp_from_1_1_on`). Each trigger, Disable and Lifetime counts, unless the application turns on a [protection](#protections-off-by-default). |
 | Server, in 1.1.1 | – | OBJ-002-C-M | Partly | The same tests. A Binding (`/1/x/7`) can be any that 1.1.1 has, from a server and in a bootstrap, also without `U`: the client goes on over UDP (`a_binding_of_1_1_is_a_list_that_does_not_change_the_registration`, `a_bootstrap_takes_a_binding_without_udp_from_1_1_on`, `a_device_registers_over_udp_with_a_server_whose_binding_does_not_have_it`). One with the `Q` of 1.0.2 gets 4.00 from a server's Write. The TLS-DTLS Alert Code (11) has only an alert that [ended something](#rules-of-the-text-that-we-do-not-meet), and not each. These are optional, and not there: APN Link (10), as the device picks its network itself, Last Bootstrapped (12), Trigger (21), as there is no SMS, and Preferred Transport (22), as there is only UDP. |
 | Access Control | OBJ-003-C-O | OBJ-003-C-O | Yes | `an_owner_manages_the_rights_to_what_it_owns`, `a_bootstrap_server_writes_and_reads_access_rights`, `rights_that_cannot_be_are_refused`. `the_last_rights_go_too_with_what_they_are_about`. With the feature `access-control`. |
@@ -252,7 +264,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 
 | What | 1.0.2 | 1.1.1 | Have | Shown by |
 |---|---|---|---|---|
-| Queue Mode | MEC-001-S-M | MEC-001-S-M | Yes | `requests_wait_for_a_device_that_sleeps_and_go_in_order`, `what_waits_goes_only_to_the_client_it_is_for`, `requests_wait_for_leshans_client_in_queue_mode` |
+| Queue Mode | MEC-001-S-M | MEC-001-S-M | Partly | `requests_wait_for_a_device_that_sleeps_and_go_in_order`, `what_waits_goes_only_to_the_client_it_is_for`, `requests_wait_for_leshans_client_in_queue_mode`. The next request [does not wait for the response](#rules-of-the-text-that-we-do-not-meet) to the one before, only for its acknowledgement. |
 | UDP binding | MEC-002-S-M | MEC-002-S-M | Yes | `leshans_client_registers_with_us_over_ipv4`, `leshans_client_registers_with_us_over_ipv6` |
 | SMS binding | MEC-003-S-O | MEC-003-S-O | No | No SMS. |
 
@@ -275,7 +287,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 
 ## Rules of the text that we do not meet
 
-The text of the specifications has more rules than appendix B. These are the MUSTs that apply to what we have, and that we do not meet, or not in full. "Core" and "Transport" are of 1.1.1.
+The text of the specifications has more rules than appendix B. These are the MUSTs that apply to what we have, and that we know we do not meet, or not in full, and one that says "has to". There may be more. "Core" and "Transport" are of 1.1.1.
 
 ### Client
 
@@ -283,6 +295,9 @@ The text of the specifications has more rules than appendix B. These are the MUS
 |---|---|---|
 | Transport 5.1; 1.0.2, 7.1.1 | A client authenticates its server, and encrypts what it sends | Only on Tokio, with DTLS. On Embassy all is sent in the clear, also the keys that a bootstrap server gives |
 | Core E.2 | The TLS-DTLS Alert Code (`/1/x/11`), when it is there, has the most recent alert that came from the server | It has the last that ended a session or a handshake. One that ends nothing, such as a warning, is not in it: `dimpl`, the DTLS library, does not say that it came. Nor is a forged one that comes before a handshake that succeeds |
+| Transport 5.2.5, point 3; 1.0.2, E.1.3, point 2 | When the account of the server that owns an instance is deleted, and others can access the instance, one of them becomes the owner | Not when the rights to the instance have 17 entries already, and neither the deleted server nor the new owner has one of its own. The Bootstrap-Finish gets 4.06 then, and the deleted server stays the owner |
+| 1.0.2, 5.2.6, 7.3.1.3 and 7.3.2 | A device with several servers has an Access Control object, and without rights in it no server can create an instance. A configuration that is not consistent gets an error at the Bootstrap-Finish | A device of 1.0 with several servers and no such object finishes its bootstrap, and each server can do everything. 1.1.1 allows that (Core 8) |
+| Core 6.1.7.6; 1.0.2, 5.2.7.5 | A Delete of everything removes all instances but the Device object and the bootstrap server's own account | An instance of an object of the application that has no `delete`, or refuses, stays, and the bootstrap server is not told: [see below](#where-we-differ-on-purpose) |
 
 ### Server and bootstrap server
 
@@ -291,6 +306,19 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Transport 5.2.8.1; 1.0.2, 7.1.7 | A server has the cipher suites TLS_PSK_WITH_AES_128_CCM_8 and TLS_PSK_WITH_AES_128_CBC_SHA256 | Only the first of the two, and TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. A device that has only the one with CBC cannot connect. The specification itself tells clients not to use it |
 | Transport 5.2.4; 1.0.2, 7.1.4 | A bootstrap server takes pre-shared keys, raw public keys and certificates | Pre-shared keys only |
 | 1.0.2, 5.2.3.4 and 5.2.5 | A bootstrap server can start a bootstrap, over a secure session | Over DTLS only with a device that has a session with it (`a_server_cannot_start_with_a_device_that_has_no_session`) |
+| Transport 6.5; 1.0.2, 8.3 | In Queue Mode the server "has to wait for a response to a request before sending out the next request from the queue". An acknowledgement without a response is none | Our server sends the next once the one before is acknowledged, to any device |
+
+### Client and server
+
+No item of the lists is about CoAP itself, which both MUST support (Transport 6.1), so these rules change no row above.
+
+| Section | The rule | What we do |
+|---|---|---|
+| RFC 7252, 5.4.1, 5.4.3 and 5.4.5 | An option with a length outside its range, or one too many of an option that is not repeatable, is treated like one that is not understood: ignored when it is elective, and 4.02 when it is critical | Not for each option. The client answers 4.02 to a second Content-Format, which it should ignore, and 2.05 to two Uri-Host, which it should refuse. Of two Observe options it takes neither, and not the first. The server answers 4.15 to a Register with a Content-Format of 3 bytes, and 2.01 to one with an Accept of 3 bytes |
+| RFC 7252, 5.4.1 | A non-confirmable request with a critical option that is not understood is rejected: with a Reset, or silence (4.3) | The client answers it with a non-confirmable 4.02. It does not do what was asked. The server is silent |
+| RFC 7252, 5.4.1 | A response with a critical option that is not understood is rejected | The client takes it for the answer, such as a 2.01 for its registration. The server gives the application an error. Both acknowledge it when it comes in a message of its own |
+| RFC 7252, 4.7 | Only one request (NSTART) may be outstanding to a peer. One that nobody acknowledges is so until EXCHANGE_LIFETIME, 247 seconds after it was first sent | The next goes out once we have given up on it. That is after 62 to 93 seconds (4.8.2 has a sender give up on an acknowledgement after 93, but 4.7 has it go on to expect the response), or sooner:<br>- The server gives a request `request_timeout`, 2 minutes, or what the application says (`with_timeout`). That counts from when the server is given it, so one that has waited for others has less left. With a short time it can send one new request after another to a device that is silent.<br>- The client gives up a Send for an Update that the lifetime makes due, which can be 2 seconds after it went out (`a_send_that_is_not_acknowledged_is_given_up_for_an_update_that_is_due`).<br>- It registers at once after an Update without an answer. After a Register without one it waits for the Communication Retry Timer, 60 seconds by default (Core 6.2.1.1), so the next goes out 122 to 153 seconds after the first, and sooner when `/1/x/18` is less |
+| RFC 5246, 7.2.2 | Who meets a condition that is a fatal alert sends that alert before it ends the DTLS session | A handshake that fails ends without one, on both sides, such as when there is no common cipher suite or the Finished of the peer is wrong. `dimpl`, the DTLS library, sends none then |
 
 ### Not tested
 
@@ -314,7 +342,6 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Core 5.2.2 and 5.2.3 | What is about an object or a resource that is not supported is silently ignored, when possible | A resource that is not known is left out of a Write of an instance and of a Create. A request for one that is not there, or for such an object, gets 4.04, so that the server knows, as table 6.7 of Transport has it. The text says "when possible", and the table has a code for it, so we take the table. Our server ignores the values in a Send of a registered object whose version it cannot read, and takes the others (`a_send_loses_only_the_values_of_objects_with_versions_that_cannot_be_read`). One with a value of an instance that is not registered gets 4.04, and nothing of it is taken |
 | Core 5.1.2 | The grammar of `gt` and `lt` has no sign | We take and send negative numbers. A temperature can be below zero. No MUST is broken: all that the grammar allows is taken |
 | Transport 6.4.4 | Two of its examples have no notification when a value goes back over a threshold: from 48 to 42 with `gt=45`, and from 17 to 24 with `lt=20` | Our client notifies the server when the value crosses `gt` or `lt` in either direction (`thresholds_and_steps_decide_what_is_a_change`). Core 5.1.2 has it so, "each time the Observed Resource value crosses this threshold", and so do the examples of 1.0.2 (8.2.5). No MUST is broken: the examples contradict the rule, and we take the rule |
-| Core 5.1.2 | The table says that `pmax` is ignored when it is not greater than `pmin`, and the text only when it is smaller | One that is the same as `pmin` counts (`pmax_notifies_without_a_change`). The text and the table contradict each other, and the text and the table of 1.0.2 both have it as we do |
 | Core, table C.-2 | A Time in CBOR and SenML CBOR is a date and time as a string | We write the seconds as a number, as the specification's own example of SenML CBOR does (Core 7.4.6), and read both. The table and the example contradict each other (`an_object_link_and_a_time_are_read_in_each_form_senml_has`) |
 | Core 6.4.2 and 8.2.2 | A notification is sent when its conditions are met, and one of an object or an instance has all its resources that can be read | When an object cannot say one of them now, the server is notified without it, rather than not at all: a value that is not there cannot be sent, and the notification has to be (`a_notification_of_an_instance_or_object_leaves_out_what_cannot_be_read_now`). The client asks for it again each half a minute, and notifies the server once it is there. A Read, and the request to observe, are refused, as the server sees that (`an_instance_is_not_observed_when_one_of_its_values_cannot_be_read`) |
 | Core 6.2.1.1 | A client gives up on a server when all its attempts have failed | It tries again after a day, so that an outage does not lose the server for good. `last_resort` in the configuration turns that off. No MUST is broken: the text does not say that a client may never try again |
@@ -325,7 +352,7 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | 1.0.2, 5.2.3.4 | A bootstrap server may configure a device that did not ask | Our client takes that only when the application turns on `listen`, as someone who can forge a message could do it too. No MUST is broken: for a client this mode is optional (BOOT-005-C-O) |
 | Core 6.1.7.6; 1.0.2, 5.2.7.5 | A Delete of everything removes all instances but the Device object and the bootstrap server's own account | It does, and the objects of this project do that. An object of the application does it with its own `delete`. If that has none, or refuses, the instance stays (`a_delete_of_everything_takes_what_an_application_can_delete`): nothing but the application can take it away, and it is as one that the device has made again at once. The bootstrap server gets 2.02 all the same. **This breaks the MUST for such an object.** The documentation of `Object` says so to who writes one |
 | Core 6.1.7.5; 1.0.2, 5.2.7.4 | A client writes the value of a Bootstrap-Write whatever is there. Only optional resources that it does not support are ignored | What only the device can say cannot be written, such as what a sensor measures, the serial number of the hardware or the state of an update. The text has nothing for that. A write of such a resource gets 4.00, the only error that table 6.4.2 of Transport has for it, and so does one of an instance with it when it is mandatory. An optional one is left out, as one that the device does not support (`a_bootstrap_server_sets_the_clock_but_not_what_only_the_device_knows`). It is what an object marks as `fixed` and no server can write either, and in an object of the application that is not `configurable` what the servers can only read. **An object of the application takes a write with its own `write`, `replace` and `create`. One that has none, or refuses a value, breaks the MUST.** The bootstrap server is not told that it is written: the Bootstrap-Finish gets 4.06 (`what_an_object_of_the_application_does_not_take_is_not_consistent`, `a_bootstrap_server_is_told_that_an_object_of_the_application_has_not_taken_a_write`). It gets it too for a firmware package that the device cannot take (`a_package_that_the_device_cannot_take_is_not_consistent`). The time is what only the device can say when the device cannot set its clock (`a_time_that_the_device_cannot_set_is_refused_and_the_bootstrap_goes_on`). There is one case where nobody is told: the function of the application that sets the clock fails, after the bootstrap is accepted. An object of the application that has no `replace` keeps the values that a write of the instance leaves out (`a_write_that_leaves_a_value_out_is_done_also_when_the_object_cannot_clear_it`). One with accounts or rights (0, 1, 2 and 21) has to be `configurable`, or a write to it gets 4.00. The resources of Device and Connectivity Monitoring that a write of the instance leaves out stay as they were, as the device knows them itself |
-| 1.0.2 and 1.1.1 | No limits to what a peer can send | There are limits to sizes and counts, so that nobody can fill the memory. What is over one is refused, with 4.13 for a body, or 5.00 for attributes at too many paths. The configuration sets them. No MUST is broken: the text says nothing of how much a device has to take |
+| 1.0.2 and 1.1.1 | No limits to what a peer can send | There are limits to sizes and counts, so that nobody can fill the memory. What is over one is refused, with 4.13 for a body, or 5.00 for attributes at too many paths. The configuration sets most of them. The text says nothing of how much a device has to take, so to refuse what a peer sends breaks no MUST. The one of 17 entries does, where it stops [what the client has to do itself](#rules-of-the-text-that-we-do-not-meet).<br>These are the main ones that are constants. In a client: 16 accounts, 17 entries in the rights to an instance, 255 bytes for the URI of a server or a package and for a text that a bootstrap server writes, 64 for the UTC offset and the time zone of the Device object, whoever writes them, and 512 for the location that a server gives at a Register. In both: 16 levels in a field of SenML CBOR that is not known. With DTLS: 1024 bytes for an identity and 256 for a key, where Transport 5.2.8.1 asks for 128 and 64, and for what a client sends in a handshake 2048 bytes and 3 records in a datagram, and 16 KiB in all |
 
 Some rules contradict each other, and we had to take one:
 
@@ -344,6 +371,17 @@ Where the text says nothing of rights, we do what keeps a device closed:
 
 The whole list is at the top of [`rights.rs`](crates/lwm2m-client/src/bootstrap/rights.rs). Random bootstraps are compared with a model of the text (`what_an_account_takes_with_it_is_what_the_text_says`).
 
+## Questions of reading
+
+Where the text can be read in more than one way, and what we do:
+
+| Section | The question | What we do, and why |
+|---|---|---|
+| Core 6.4.1; 1.0.2, 5.5.1 | A server MUST start its observations again whenever a client registers. Also after a De-register? | No. The same section has the server take the observations for gone when a client deregisters, so there are none to start again, and Core 6.2 has it remove them when the lifetime is over. The application is told, and can observe again (`an_observation_ends_with_the_registration`). When a client registers again without a De-register, all start again (`an_observation_goes_on_with_the_next_registration_and_takes_nothing_of_the_last`) |
+| RFC 7252, 4.7 | How long a client waits for the answer to a request that is acknowledged, or is not confirmable, is its own choice. But it MUST NOT send more than 1 byte a second (PROBING_RATE) on average to a peer that does not respond. Does one respond that acknowledges and never answers? | We say yes: the same section does not count a request that is acknowledged as outstanding. For a server LwM2M says more, which we [do not meet](#rules-of-the-text-that-we-do-not-meet). Our client and servers send no request that is not confirmable |
+| Core 5.1.2 | A `pmax` that does not fit `pmin` is ignored. Does the default (`/1/x/3`), or one from a level above, count in its place? | No, there is no `pmax` then. The default is for when the parameter is absent, and it is there (`a_pmax_that_is_ignored_leaves_none`). The same goes for a `pmax` of 0 |
+| Core E.6; 1.0.2, E.6.1 | Errors of a firmware update MUST be reported only by the Update Result. But the example there has a Write return "a Success or Failure" | A Write that has done its part gets 2.04, whatever is wrong with the package or the URI (`what_is_wrong_with_a_whole_package_only_the_result_says`, `a_uri_that_cannot_be_fetched_never_reaches_the_firmware`). One whose package cannot be stored has failed, so it gets an error code, and the Update Result says why (`a_piece_that_cannot_be_stored_ends_the_transfer_with_its_result`). The server then does not send the rest |
+
 ## Protections, off by default
 
 By default we follow the text, also where that lets a server empty the battery of a device, wear out its flash, or lock it out. **Without DTLS so can anyone who forges the address of that server.** Each setting below protects against one of these, and breaks a rule for that, so all are off. `Config::protected` of an `Endpoint` turns all of them on, and that of a `Client` and of a `Bootstrap` their own. The [module `endpoint`](https://docs.rs/lwm2m-client/latest/lwm2m_client/endpoint/index.html#protections) says more. A conformance test needs them off.
@@ -359,7 +397,7 @@ By default we follow the text, also where that lets a server empty the battery o
 | `keep_last_rights` of a client | Core 8.1.2.2: when the server that owns an instance deletes it, the rights to it go | Also the last there are (`the_last_rights_go_too_with_what_they_are_about`). Then each server may do everything, so the owner of the last can bring that about for all. No other server can | The last instance of the Access Control object stays (`the_last_rights_stay_when_what_they_are_about_is_deleted`) |
 | `keep_rights` of a bootstrap | Transport 5.2.5, points 2 and 3, and Core 6.1.7.6: at a Bootstrap-Delete of the account of a server, the rights that it has go, and with them what it owns and nobody else can get to. A bootstrap server can delete any instance of the Access Control object | They go then, also when the account is written again (`the_rights_go_with_the_account_also_when_it_is_written_again`), with an instance of Firmware Update that it owns and nobody else has rights to (`what_only_a_deleted_server_could_get_to_goes_but_for_the_device_object`). An instance of the Access Control object that only it had access to, and that no other server owns, goes too, and other servers lose the rights in it (`the_rights_of_others_go_with_the_only_server_that_could_get_to_them_unless_they_are_kept`). When none are left after that, or after the bootstrap server has deleted each, each server may do everything (`the_last_rights_can_be_deleted_one_by_one_and_go_with_an_account`) | They go at the end, and only when the account is not there again then (`a_server_whose_account_is_written_again_keeps_its_rights`). Rights that were written for an account which was made and deleted in the same bootstrap stay. An object that can have no other instance keeps its one, without rights (`what_the_device_brings_stays_without_rights_when_its_server_goes`). The rights of other servers stay (`the_rights_of_others_go_with_the_only_server_that_could_get_to_them_unless_they_are_kept`). A bootstrap that would leave no rights is refused with 4.06 (`a_bootstrap_is_refused_that_would_take_all_rights_away_by_the_way`), unless the bootstrap server has deleted the whole object, with `/2` or `/`, and got no error that may be about rights after that (`only_an_error_that_may_be_about_rights_keeps_a_device_from_being_opened`) |
 
-The limits to sizes and counts are no such settings: they are always on, and each has its own value.
+The limits to sizes and counts are no such settings: they are always on, and [most can be set](#where-we-differ-on-purpose).
 
 ## What is not planned
 

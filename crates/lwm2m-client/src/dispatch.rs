@@ -393,6 +393,10 @@ impl Dispatcher {
         self.supported = supported;
     }
 
+    pub(crate) fn version(&self) -> ProtocolVersion {
+        self.version
+    }
+
     /// Another number each time an attribute changed.
     pub(crate) fn revision(&self) -> u32 {
         self.revision

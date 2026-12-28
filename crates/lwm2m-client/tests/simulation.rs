@@ -160,7 +160,7 @@ impl Attributes {
 
     fn max_period(&self, leaf: Path) -> Option<Duration> {
         let max = self.of(leaf, "pmax").filter(|max| *max > 0.0).map(seconds);
-        max.filter(|max| *max >= self.min_period(leaf))
+        max.filter(|max| *max > self.min_period(leaf))
     }
 
     fn min_evaluation(&self, leaf: Path) -> Duration {
