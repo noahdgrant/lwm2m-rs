@@ -269,11 +269,12 @@ mod tests {
         }
     }
 
-    /// What a session sends first whose source gives only this number.
-    fn first_datagram(source: u8) -> Vec<u8> {
+    /// What a session sends first whose source gives this.
+    fn first_datagram(source: [u8; 32]) -> Vec<u8> {
         let key = PreSharedKey::new("dev", "SECRET").unwrap();
         let config = configure(key, ProtocolVersion::V1_1).unwrap();
-        let mut session = Session::new(config, |seed| seed.fill(source), Duration::ZERO);
+        let mut session =
+            Session::new(config, |seed| seed.copy_from_slice(&source), Duration::ZERO);
         let mut sent = Vec::new();
         let said = |said: Said<'_>| {
             if let Said::Send(datagram) = said {
@@ -286,9 +287,14 @@ mod tests {
 
     #[test]
     fn the_random_numbers_of_a_session_come_from_the_source_of_its_client_alone() {
-        let first = first_datagram(1);
-        assert_ne!(first_datagram(2), first);
-        assert_eq!(first_datagram(1), first);
+        let first = first_datagram([1; 32]);
+        assert_eq!(first_datagram([1; 32]), first);
+        // Each byte of it counts.
+        for at in 0..32 {
+            let mut other = [1; 32];
+            other[at] = 2;
+            assert_ne!(first_datagram(other), first, "{at}");
+        }
     }
 
     /// The name in the first datagram that is sent with this key.
