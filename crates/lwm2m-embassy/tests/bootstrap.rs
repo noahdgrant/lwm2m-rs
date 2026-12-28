@@ -313,28 +313,73 @@ fn it_waits_for_a_network() {
 }
 
 #[test]
-fn a_request_is_made_again_after_the_network_was_away_or_from_a_new_address() {
-    for other in [None, Some(Ipv4Address::new(10, 0, 0, 77))] {
-        let mut world = world();
-        let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
-        provisioning.hears.set(Some(0));
-        let ended = run(&mut world);
-        world.pass(20);
-        world.plug(false);
-        // The attempt would have failed by then.
-        world.pass(200);
-        assert!(ended.borrow().is_none());
-        provisioning.hears.set(None);
-        if let Some(other) = other {
-            world.device.set_config_v4(ConfigV4::Static(address(other)));
+fn a_request_is_made_again_from_a_new_address() {
+    let other = Ipv4Address::new(10, 0, 0, 77);
+    let mut world = world();
+    let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
+    provisioning.hears.set(Some(0));
+    let ended = run(&mut world);
+    world.pass(20);
+    world.plug(false);
+    // The attempt would have failed by then.
+    world.pass(200);
+    assert!(ended.borrow().is_none());
+    provisioning.hears.set(None);
+    world.device.set_config_v4(ConfigV4::Static(address(other)));
+    world.plug(true);
+    let (ended, _) = wait(&mut world, 6, &ended);
+    ended.unwrap();
+    let asked = provisioning.asked.borrow();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0.addr, other.into());
+}
+
+#[test]
+fn a_request_goes_on_when_the_network_is_back_at_the_same_address() {
+    let mut world = world();
+    let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
+    provisioning.hears.set(Some(0));
+    let ended = run(&mut world);
+    world.pass(1);
+    world.plug(false);
+    world.pass(10);
+    provisioning.hears.set(None);
+    world.plug(true);
+    // The last pause between two transmissions is 48 seconds at most.
+    let (ended, _) = wait(&mut world, 60, &ended);
+    ended.unwrap();
+    assert_eq!(provisioning.asked.borrow().len(), 1);
+}
+
+#[test]
+fn a_run_waits_for_a_request_of_the_last_one_that_nobody_acknowledged() {
+    let mut world = world();
+    let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
+    provisioning.hears.set(Some(0));
+    let stack = world.device;
+    let failed: Slot<Instant> = Slot::default();
+    let ended: Slot<Instant> = Slot::default();
+    let (fails, ends) = (Rc::clone(&failed), Rc::clone(&ended));
+    let began = Instant::now();
+    world.spawn(async move {
+        let mut objects = objects();
+        let mut buffers = Buffers::<1280>::new();
+        let mut device = device();
+        let server = (SERVER, BOOTSTRAP_PORT);
+        loop {
+            let run = device.run(stack, server, &mut buffers, &mut objects, stored);
+            if run.await.is_ok() {
+                return *ends.borrow_mut() = Some(Instant::now());
+            }
+            *fails.borrow_mut() = Some(Instant::now());
         }
-        world.plug(true);
-        let (ended, _) = wait(&mut world, 6, &ended);
-        ended.unwrap();
-        let asked = provisioning.asked.borrow();
-        assert_eq!(asked.len(), 1);
-        assert_eq!(asked[0].0.addr, other.unwrap_or(DEVICE).into());
-    }
+    });
+    let failed = wait(&mut world, 94, &failed);
+    assert!(failed - began >= Duration::from_secs(62));
+    provisioning.hears.set(None);
+    let ended = wait(&mut world, 200, &ended);
+    assert!(ended - began >= Duration::from_secs(247));
+    assert_eq!(provisioning.asked.borrow().len(), 1);
 }
 
 #[test]

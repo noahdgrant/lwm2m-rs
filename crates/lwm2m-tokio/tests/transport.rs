@@ -212,7 +212,7 @@ impl ServerEnd {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_send_that_was_lost_is_given_up_for_an_update() {
+async fn an_update_that_is_due_waits_for_a_send_that_was_lost() {
     let nodes = || vec![Node::new(Path::Resource(1, 0, 1), 300.into())];
     let registered = Instant::now();
     // The Update is due 93 seconds before the lifetime ends.
@@ -231,8 +231,8 @@ async fn a_send_that_was_lost_is_given_up_for_an_update() {
         client.send_values(nodes(), DataFormat::SenmlCbor),
         server.answer_from(registered + back)
     );
-    assert_eq!(sent, Err(ClientError::Send(Failure::GivenUp)));
-    assert_eq!(answered, b"rd");
+    assert_eq!(sent, Ok(()));
+    assert_eq!(answered, b"dp");
 }
 
 /// The server serves all but Sends, and the application sends again whenever it can.
@@ -275,7 +275,7 @@ async fn a_server_that_never_answers_a_send_costs_one_update_and_no_connection()
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_send_of_an_endpoint_that_was_lost_is_given_up_for_an_update() {
+async fn an_update_of_an_endpoint_waits_for_a_send_that_was_lost() {
     let mut objects = (
         Security::default(),
         ServerObject::new(1, 300),
@@ -303,8 +303,8 @@ async fn a_send_of_an_endpoint_that_was_lost_is_given_up_for_an_update() {
         endpoint.send_values(1, nodes, DataFormat::SenmlCbor),
         server.answer_from(registered + Duration::from_secs(214))
     );
-    assert_eq!(sent, Err(ClientError::Send(Failure::GivenUp)));
-    assert_eq!(answered, b"rd");
+    assert_eq!(sent, Ok(()));
+    assert_eq!(answered, b"dp");
 }
 
 /// Accepts each Register, and then ends the connection.

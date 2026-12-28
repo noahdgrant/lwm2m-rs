@@ -109,6 +109,8 @@ async fn start_impatient(server: impl ToString) -> (Client<Objects>, Events<Clie
     let mut config = default_client_config();
     config.transfers.exchange.ack_timeout = Duration::from_millis(50);
     config.transfers.exchange.max_retransmit = 2;
+    // Or the next Register waits for the last.
+    config.transfers.exchange.free_slot_early = true;
     config.retry.timer = Duration::from_millis(50);
     config.retry.sequence_delay = Duration::from_millis(50);
     let client = Client::with_config(

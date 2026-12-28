@@ -97,7 +97,7 @@ fn a_server_gets_the_values_that_the_client_sends() {
 }
 
 #[test]
-fn a_send_that_was_lost_with_the_link_is_given_up_for_an_update() {
+fn an_update_that_is_due_waits_for_a_send_that_was_lost() {
     let mut world = World::registered();
     world.client.with_objects(|(server, ..)| {
         server.accounts.get_mut(&0).unwrap().mute_send = Some(false);
@@ -110,8 +110,8 @@ fn a_send_that_was_lost_with_the_link_is_given_up_for_an_update() {
     assert_eq!(sent, Ok(()));
     world.pass(9);
     world.deaf.set(false);
-    let given_up = Event::SendFailed(Failure::GivenUp);
-    assert_eq!(world.until_event(12), given_up);
+    // It is sent again, and only one may be on its way.
+    assert_eq!(world.until_event(30), Event::Sent);
     assert_eq!(world.until_event(12), Event::Updated);
     let sent = world.client.send_values(&nodes, DataFormat::SenmlCbor);
     assert_eq!(sent, Ok(()));
@@ -134,7 +134,9 @@ fn an_update_follows_when_sends_begin_to_time_out() {
         world.deaf.set(false);
     };
     time_out(&mut world);
-    assert_eq!(world.until_event(12), Event::Updated);
+    // Nobody acknowledged the Send, which counts for 247 seconds from when it was first sent.
+    world.pass(247 - 94);
+    assert_eq!(world.until_event(33), Event::Updated);
     // The registration is still there, so there is no other for the next.
     time_out(&mut world);
     world.pass(12);
@@ -314,6 +316,7 @@ fn a_server_that_is_silent_is_tried_again_when_the_client_says() {
     let mut world = World::new();
     world.listen();
     world.deaf.set(true);
+    let began = Instant::now();
     world.client.register();
     let failed = world.until_event(100);
     let Event::RegisterFailed { retry_at, .. } = failed else {
@@ -324,8 +327,10 @@ fn a_server_that_is_silent_is_tried_again_when_the_client_says() {
     world.pass(1);
     world.plug(true);
     world.deaf.set(false);
-    assert_eq!(world.until_event(100), Event::Registered);
+    // And the server may still acknowledge the first, until 247 seconds are over.
+    assert_eq!(world.until_event(200), Event::Registered);
     assert!(Instant::now() >= instant(retry_at.unwrap()));
+    assert!(Instant::now() - began >= embassy_time::Duration::from_secs(247));
 }
 
 #[test]

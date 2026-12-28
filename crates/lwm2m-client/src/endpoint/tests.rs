@@ -2202,18 +2202,20 @@ fn a_bootstrap_that_a_server_has_triggered_counts_when_the_application_starts_ag
             world.settle();
         }
         assert_eq!(world.bootstraps(), [0], "{what}");
-        // The answer to a Register was dropped, so it is sent again.
+        // The answer to a Register was dropped, so it is sent again. That of a client that has made
+        // place for another counts as outstanding (RFC 7252, section 4.7).
         while !world.is_registered(1) {
             world.now = world.endpoint.poll_timeout().unwrap();
             (world.endpoint).handle_timeout(&mut world.objects, world.now);
             world.settle();
         }
-        assert!(world.now < Duration::from_secs(5));
+        assert!(world.now <= Duration::from_secs(247), "{what}");
         let peer = world.peer(1);
         world.ask(peer, RequestType::Post, "/1/1/9", &[]);
         world.settle();
         world.run(1);
-        assert_eq!(world.bootstraps(), [60], "{what}");
+        let due = world.now.as_secs().saturating_sub(60).max(60);
+        assert_eq!(world.bootstraps(), [due], "{what}");
     }
 }
 
@@ -2466,7 +2468,8 @@ fn a_server_whose_account_is_gone_gets_to_nothing_any_more() {
     assert_eq!(world.answer(peer), ResponseType::NotFound);
     assert!(world.is_registered(2));
     assert_eq!(world.endpoint.security_instance(peer), None);
-    world.run(2);
+    // The De-register may be acknowledged for 247 seconds.
+    world.run(5);
     assert!(!world.connected.contains_key(&peer));
 }
 
@@ -2645,16 +2648,97 @@ fn a_new_connection_is_made_after_a_server_did_not_answer() {
     assert!(world.connected.is_empty());
     assert_eq!(world.endpoint.security_instance(first), Some(1));
     world.answers.insert(1, Accept);
-    world.run(2);
+    // EXCHANGE_LIFETIME after the first Register (RFC 7252, section 4.7).
+    world.run(3);
     assert!(world.is_registered(1));
     assert_eq!(world.peer(1), first);
+    assert_eq!(world.log(), ["0 register 1", "247 register 1"]);
 
     // And when it ends.
-    world.log();
     world.connected.clear();
     (world.endpoint).disconnected(first, &mut world.objects, world.now);
     world.settle();
-    assert_eq!(world.log(), ["240 register 1"]);
+    assert_eq!(world.log(), ["300 register 1"]);
+}
+
+#[test]
+fn over_dtls_the_next_register_does_not_wait_for_the_last() {
+    let mut world = World::new().server(1, Nothing, any);
+    let account = world.objects.0.accounts.get_mut(&1).unwrap();
+    account.uri = "COAPS://server-1.example.com".into();
+    let mut world = world.start();
+    world.run(4);
+    // The last transmission fails after 62 to 93 seconds, and the next attempt is a minute later.
+    let log = world.log();
+    assert_eq!(log.len(), 2, "{log:?}");
+    let second = log[1].strip_suffix(" register 1").unwrap();
+    assert!((122..=153).contains(&second.parse::<u32>().unwrap()));
+}
+
+#[test]
+fn another_client_of_the_same_server_waits_for_the_request_of_the_last() {
+    let mut world = World::new().server(1, Nothing, any).start();
+    world.run(1);
+    world.answers.insert(1, Accept);
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    world.settle();
+    world.run(4);
+    assert_eq!(world.log(), ["0 register 1", "247 register 1"]);
+}
+
+#[test]
+fn another_client_goes_on_once_the_request_of_the_last_is_acknowledged() {
+    let mut world = World::new().server(1, Accept, any).start();
+    world.log();
+    let old = *world.connected.keys().next().unwrap();
+    // An Update is on its way when the application starts anew.
+    (world.endpoint).update(&mut world.objects, world.now);
+    let Some(Transmit::Datagram(peer, update)) = world.endpoint.poll_transmit(world.now) else {
+        panic!("there is no Update");
+    };
+    assert_eq!(peer, old);
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    world.settle();
+    assert_eq!(world.log(), [""; 0]);
+    assert!(world.endpoint.is_spare(old) && world.connected.contains_key(&old));
+
+    let mut acknowledgement = Packet::new();
+    acknowledgement
+        .header
+        .set_type(MessageType::Acknowledgement);
+    let update = Packet::from_bytes(&update).unwrap();
+    acknowledgement.header.message_id = update.header.message_id;
+    acknowledgement.header.code = MessageClass::Empty;
+    world.receive(old, &acknowledgement);
+    world.settle();
+    assert_eq!(world.log(), ["0 register 1"]);
+    assert!(!world.endpoint.is_spare(old) && !world.connected.contains_key(&old));
+}
+
+#[test]
+fn a_connection_that_waits_for_an_acknowledgement_is_closed_in_the_end() {
+    let mut world = World::new().server(1, Accept, any).start();
+    world.log();
+    let old = *world.connected.keys().next().unwrap();
+    (world.endpoint).update(&mut world.objects, world.now);
+    assert!(world.endpoint.poll_transmit(world.now).is_some());
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    world.settle();
+    world.run(5);
+    assert_eq!(world.log(), ["247 register 1"]);
+    assert!(!world.connected.contains_key(&old));
+}
+
+#[test]
+fn another_bootstrap_waits_for_the_request_of_the_last() {
+    let mut world = World::new();
+    world.answers.insert(0, Nothing);
+    let mut world = world.start();
+    world.run(1);
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    world.settle();
+    world.run(4);
+    assert_eq!(world.log(), ["0 bootstrap", "247 bootstrap"]);
 }
 
 #[test]

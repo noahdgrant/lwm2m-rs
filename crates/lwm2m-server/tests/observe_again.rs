@@ -283,8 +283,12 @@ fn one_with_no_values_yet_goes_on_and_keeps_its_time() {
     let limited = server.observe(&id, &what, START).unwrap();
     let path = Path::Resource(3, 0, 2);
     let waiting = server.observe(&id, &path.into(), START).unwrap();
-    // The device never answers the first of them.
-    device.asked(&mut server, START);
+    // The device never answers them.
+    for _ in 0..2 {
+        let request = device.asked(&mut server, START);
+        device.transfers.acknowledge(&request);
+    }
+    device.exchange(&mut server, START);
 
     let later = START + seconds(6);
     send_register(&mut device, NAME, OBJECTS);
@@ -378,7 +382,8 @@ fn a_slow_device_has_time_for_all_and_one_that_is_gone_ends_them() {
     events(&mut server);
 
     let mut all = Vec::new();
-    let end = now + seconds(120);
+    // Those behind the first have their time from when that does not count any more.
+    let end = now + seconds(247 + 120);
     while let Some(at) = server.poll_timeout().filter(|at| *at <= end) {
         server.handle_timeout(at);
         requests(&mut server, at);
@@ -400,6 +405,7 @@ fn the_application_can_end_one_that_starts_again() {
     let request = device.asked(&mut server, START);
     events(&mut server);
     server.stop_observing(observation);
+    device.transfers.acknowledge(&request);
     let cancel = device.asked(&mut server, START);
     assert_eq!(observe::action(&cancel), Some(Action::Deregister));
     assert_eq!(cancel.get_token(), request.get_token());
@@ -459,9 +465,9 @@ fn a_device_that_registers_all_the_time_gets_little_and_makes_nothing_grow() {
         }
         register.payload = OBJECTS.into();
         server.receive(1, &register.to_bytes().unwrap(), START);
-        // The answer, and one request.
+        // The answer, and one request, which the device never acknowledges.
         let sent = std::iter::from_fn(|| server.poll_transmit(START)).count();
-        assert_eq!(sent, 2);
+        assert_eq!(sent, 1 + usize::from(number == 0));
         let happened = events(&mut server);
         assert!(matches!(happened[..], [Event::Registered { .. }]));
     }
@@ -684,6 +690,8 @@ fn a_restart_is_sent_when_another_client_leaves_the_address() {
         let (mut server, mut device, _, observation, _) = observed();
         send_register(&mut device, NAME, OBJECTS);
         let before = device.asked(&mut server, START);
+        device.transfers.acknowledge(&before);
+        device.exchange(&mut server, START);
         let mut other_device = Device::new(1);
         other_device.transfers =
             lwm2m_core::blockwise::Transfers::new(Default::default(), 0x7000_0000);
@@ -730,7 +738,9 @@ fn a_restart_is_not_sent_where_a_client_may_be_whose_name_another_took() {
         let request = device.asked(&mut server, START);
         device.respond(&mut server, &request, level(1, 80), START);
         send_register(&mut device, NAME, OBJECTS);
-        device.asked(&mut server, START);
+        let before = device.asked(&mut server, START);
+        device.transfers.acknowledge(&before);
+        device.exchange(&mut server, START);
         let mut second = Device::new(1);
         second.transfers = lwm2m_core::blockwise::Transfers::new(Default::default(), 0x7000_0000);
         send_register(&mut second, other, OBJECTS);
@@ -791,7 +801,9 @@ fn a_restart_of_a_device_that_sleeps_waits_when_another_client_gets_the_address(
 fn one_with_no_values_yet_is_asked_for_whatever_is_listed() {
     let (mut server, mut device, id, ..) = observed();
     let object = server.observe(&id, &Path::Object(5).into(), START).unwrap();
-    device.asked(&mut server, START);
+    let first = device.asked(&mut server, START);
+    device.transfers.acknowledge(&first);
+    device.exchange(&mut server, START);
     events(&mut server);
     send_register(&mut device, NAME, "</3/0>");
     let request = device.asked(&mut server, START);
@@ -834,6 +846,8 @@ fn any_answer_gives_the_restarts_more_time_but_not_the_requests() {
     };
     assert_eq!((*id, result), (reads[2], &Err(RequestError::TimedOut)));
 
+    // Once the device has acknowledged the last.
+    device.transfers.acknowledge(&request);
     let request = device.asked(&mut server, end);
     assert_eq!(uri(&request), "3/0/1");
     let later = START + seconds(165);

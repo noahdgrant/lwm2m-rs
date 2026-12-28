@@ -40,7 +40,7 @@ use crate::{
     Target,
     case::{Case, memory},
     data::hex,
-    link::{self, Link, Quality, any_request, params, set, transfers_limit},
+    link::{self, Link, Outstanding, Quality, any_request, params, set, transfers_limit},
     rng::Rng,
 };
 
@@ -265,6 +265,12 @@ struct Sim {
     device: End,
     config: Config,
     link: Link,
+    /// The requests that the device sent, by the URI of the server.
+    outstanding: BTreeMap<String, Outstanding>,
+    /// The URI that each peer was connected to.
+    uris: BTreeMap<Peer, String>,
+    /// When the device last sent a request to a bootstrap server.
+    requested_at: Option<Duration>,
     now: Duration,
     /// Each that there was. Its place says where a datagram goes: twice that to the device, and
     /// one more to the server.
@@ -535,6 +541,9 @@ fn run(case: &mut Case) {
     let mut sim = Sim {
         device: End { endpoint, objects },
         link: Link::new(quality),
+        outstanding: BTreeMap::new(),
+        uris: BTreeMap::new(),
+        requested_at: None,
         now: link::start(&mut case.rng),
         peers: Vec::new(),
         asked_over: Vec::new(),
@@ -624,6 +633,8 @@ impl Sim {
             3 if !self.connected.is_empty() => {
                 let peers: Vec<_> = self.connected.iter().copied().collect();
                 let peer = rng.pick(&peers);
+                let uri = &self.uris[&peer];
+                self.outstanding.entry(uri.clone()).or_default().clear();
                 let End { endpoint, objects } = &mut self.device;
                 if rng.percent(50) {
                     self.connected.remove(&peer);
@@ -732,7 +743,9 @@ impl Sim {
         self.is_wanted = self.by_server;
         self.is_stopped &= !act(self);
         self.settle(case);
-        self.is_asked = false;
+        // What it wants may have to wait for a request that nobody acknowledged.
+        let waits = (self.requested_at).is_some_and(|at| at + link::COUNTS > self.now);
+        self.is_wanted |= std::mem::take(&mut self.is_asked) && waits;
     }
 
     fn start(&mut self, case: &mut Case) {
@@ -952,6 +965,9 @@ impl Sim {
         // What was sent over a connection is lost with it.
         if self.connected.contains(&peer) {
             if to % 2 == 0 {
+                let uri = &self.uris[&peer];
+                let outstanding = self.outstanding.entry(uri.clone()).or_default();
+                outstanding.received(&datagram);
                 let End { endpoint, objects } = &mut self.device;
                 endpoint.receive(peer, &datagram, objects, self.now);
             } else if let Ok(packet) = Packet::from_bytes(&datagram) {
@@ -984,6 +1000,8 @@ impl Sim {
             Answers::Nothing => return,
             Answers::HangUp => {
                 self.connected.remove(&peer);
+                let uri = &self.uris[&peer];
+                self.outstanding.entry(uri.clone()).or_default().clear();
                 let End { endpoint, objects } = &mut self.device;
                 if case.rng.percent(50) {
                     case.count("ended with an alert");
@@ -1234,6 +1252,7 @@ impl Sim {
             }
             Transmit::Close(peer) => {
                 self.connected.remove(&peer);
+                self.uris.remove(&peer);
                 return;
             }
             Transmit::Datagram(peer, datagram) => (peer, datagram),
@@ -1255,6 +1274,16 @@ impl Sim {
         }
         self.check_register(case, peer, &datagram);
         if self.connected.contains(&peer) {
+            let transfers = match peer.short_server_id() {
+                Some(_) => &self.config.client.transfers,
+                None => &self.config.bootstrap.transfers,
+            };
+            let outstanding = self.outstanding.entry(self.uris[&peer].clone());
+            let nstart = transfers.exchange.nstart;
+            if peer.short_server_id().is_none() && is_request {
+                self.requested_at = Some(self.now);
+            }
+            (outstanding.or_default()).sent(case, &datagram, nstart, self.now);
             return self.link.send(&mut case.rng, 2 * index + 1, datagram);
         }
         self.connect(case, peer);
@@ -1267,6 +1296,7 @@ impl Sim {
             assert_eq!(account.short_server_id, peer.short_server_id());
             if case.rng.percent(95) {
                 self.connected.insert(peer);
+                self.uris.insert(peer, account.uri.clone());
                 endpoint.connected(peer, objects, self.now);
             } else {
                 // It may be forged.

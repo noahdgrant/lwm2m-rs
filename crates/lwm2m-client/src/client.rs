@@ -491,10 +491,10 @@ pub enum Failure {
     Disconnected,
     /// The registration that a Send was part of ended.
     Unregistered,
-    /// The client gave up on a Send that the server did not acknowledge, because an Update was due
-    /// ([`Client::send_values`]). The server may have the values or not. They can be
-    /// sent again now, unless the lifetime was over by then too, as after a long sleep: then an
-    /// [`Event::RegistrationLost`] follows.
+    /// The client gave up on a Send that the server did not acknowledge, because an Update was due.
+    /// Only with [`free_slot_early`](lwm2m_core::exchange::Params::free_slot_early). The server may
+    /// have the values or not. They can be sent again now, unless the lifetime was over by then too,
+    /// as after a long sleep: then an [`Event::RegistrationLost`] follows.
     GivenUp,
     /// The message could not be sent.
     NotSent(SendError),
@@ -752,7 +752,10 @@ struct Unanswered {
 struct Pending {
     token: Vec<u8>,
     message_id: u16,
+    /// When it was first sent, or given to be sent while [`is_unsent`](Self::is_unsent).
     sent: Duration,
+    /// Whether it still waits for messages that are outstanding.
+    is_unsent: bool,
     /// When to give up on the response, once the server has acknowledged the request. Until
     /// then the message layer gives up on it.
     respond_by: Option<Duration>,
@@ -807,10 +810,14 @@ const MAX_TOUCHED: usize = 16;
 /// registers again when it has to.
 ///
 /// One message at a time waits for its acknowledgement
-/// ([`nstart`](lwm2m_core::exchange::Params::nstart)), and the others wait for that. An Update that
-/// is due for the lifetime does not wait long for a [Send](Self::send_values): the client gives up
-/// on it. The Update does wait for each notification or later answer that was there before it, for
-/// 93 seconds at most by default.
+/// ([`nstart`](lwm2m_core::exchange::Params::nstart)), and the others wait for that. A notification
+/// or a later answer that the server does not acknowledge keeps them waiting for 93 seconds at most
+/// by default, and a request for 247 seconds from when it was first sent, also once it has failed
+/// (RFC 7252, section 4.7). So a client whose Update or Register got no answer registers again some 4
+/// minutes after it sent that, or later if [`Retry`] says so. It does so at once on a new connection:
+/// see [`reconnected`](Self::reconnected). With
+/// [`free_slot_early`](lwm2m_core::exchange::Params::free_slot_early) it does not wait, which breaks
+/// that rule.
 ///
 /// The Server object is where the lifetime is, and it can execute Registration Update Trigger and
 /// Disable, all of which the client acts on. [`objects::Server`](crate::objects::Server) is one.
@@ -1104,7 +1111,10 @@ impl<R: Random> Client<R> {
     /// more frequent. A client that is doing nothing goes on doing nothing.
     ///
     /// Messages belong to the connection they were sent on (RFC 7252, section 9.1). Those not
-    /// sent yet are dropped, as are the requests that wait for an object.
+    /// sent yet are dropped, as are the requests that wait for an object. Those that nobody
+    /// acknowledged are not outstanding any more, as no acknowledgement can match them now. So do not
+    /// call this for a socket that has the same address as before, or that is only opened anew without
+    /// security: the client goes on by itself.
     pub fn reconnected(&mut self, now: Duration) {
         self.drop_connection();
         match &mut self.state {
@@ -1288,12 +1298,19 @@ impl<R: Random> Client<R> {
     /// was so](Node::with_age). A Send that fails is not tried again, so keep the values until
     /// they are sent.
     ///
-    /// When the lifetime makes an Update due and the server has not acknowledged the Send for
-    /// [`ack_timeout`](lwm2m_core::exchange::Params::ack_timeout) since it was last sent, the
-    /// client gives up on it, as RFC 7252, section 4.2 allows, so that the Update can go.
-    /// [`Event::SendFailed`] then has [`Failure::GivenUp`]. The server may have the values all the
-    /// same, and when they are sent again it takes them for new ones: give them their
-    /// [times](Node::with_time) if it has to tell.
+    /// A Send that the server does not acknowledge keeps an Update waiting for up to 247 seconds
+    /// ([`nstart`](lwm2m_core::exchange::Params::nstart)). So that the registration does not run out
+    /// meanwhile, the client first sends an Update when the lifetime is over soon after that. It does
+    /// so with a lifetime of 680 seconds or more. With a shorter one the registration may run out, and
+    /// the client registers again. The numbers are those of the default parameters.
+    ///
+    /// With [`free_slot_early`](lwm2m_core::exchange::Params::free_slot_early) the client gives up on
+    /// the Send instead, once the lifetime makes an Update due and the server has not acknowledged the
+    /// Send for [`ack_timeout`](lwm2m_core::exchange::Params::ack_timeout) since it was last sent.
+    /// [`Event::SendFailed`] then has [`Failure::GivenUp`].
+    ///
+    /// The server may have the values of a Send that failed all the same, and when they are sent
+    /// again it takes them for new ones: give them their [times](Node::with_time) if it has to tell.
     ///
     /// It takes a registration: after [`register`](Self::register), wait for
     /// [`Event::Registered`]. When the server refuses the values with 4.04 or 4.00, it may have
@@ -1359,6 +1376,10 @@ impl<R: Random> Client<R> {
             request.add_option(CoapOption::ContentFormat, value.clone());
         }
         request.payload = content.payload;
+        self.renew_before_send(now);
+        if !self.is_registered() {
+            return Err(SendValuesError::NotRegistered);
+        }
         let token = self.new_token();
         request.set_token(token.clone());
         self.transfers.note_time(now);
@@ -1371,6 +1392,31 @@ impl<R: Random> Client<R> {
             respond_by: None,
         });
         Ok(())
+    }
+
+    /// Sends an Update if a Send could keep the next one waiting until the lifetime is over. When that
+    /// is more than half of the lifetime, it is not worth twice the Updates.
+    fn renew_before_send(&mut self, now: Duration) {
+        let exchange = self.params.exchange;
+        let outstanding = exchange.exchange_lifetime();
+        let State::Registered(registered) = &mut self.state else {
+            return;
+        };
+        let Some((update_at, _)) = registered.due else {
+            return;
+        };
+        let lifetime = registered.known.parameters.lifetime;
+        let lifetime = Duration::from_secs(lifetime.into());
+        let needed = outstanding.saturating_add(self.patience);
+        if exchange.free_slot_early || self.pending.is_some() || lifetime / 2 < needed {
+            return;
+        }
+        // The Update is due earlier in a long lifetime than its transmissions need.
+        let spare = (lifetime / 100).saturating_sub(self.patience);
+        if now.saturating_add(outstanding) > update_at.saturating_add(spare) {
+            registered.refresh = true;
+            self.update_if_needed(now);
+        }
     }
 
     /// Answers the request that an object took this ticket for ([`Request::later`]).
@@ -1437,7 +1483,8 @@ impl<R: Random> Client<R> {
     /// Ends the registration. [`Event::Deregistered`] or [`Event::DeregisterFailed`] says when
     /// that is done, also when there was none. If the server does not answer, that is at most
     /// [`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait) from now, whatever happens to
-    /// the connection. A [`register`](Self::register) before then calls
+    /// the connection, and also when the request could not be sent by then, as one that nobody
+    /// acknowledged was still outstanding ([`nstart`](lwm2m_core::exchange::Params::nstart)). A [`register`](Self::register) before then calls
     /// it off, and there is neither.
     pub fn deregister(&mut self, now: Duration) {
         self.observations.clear();
@@ -1597,7 +1644,10 @@ impl<R: Random> Client<R> {
             self.send_timed_out(now);
         }
         if self.leave_by().is_some_and(|at| at <= now) {
-            self.drop_pending();
+            // Nothing more is sent for the client to be done.
+            if let Some(pending) = self.pending.take() {
+                self.transfers.forget(&pending.token);
+            }
             self.deregister_failed(Failure::TimedOut, now);
         }
         if matches!(self.state, State::Retrying(at) if at <= now) {
@@ -1615,6 +1665,10 @@ impl<R: Random> Client<R> {
             return Some(Duration::ZERO);
         }
         let own = match (&self.pending, &self.state) {
+            // The lifetime may be over before it is sent.
+            (Some(pending), State::Registered(registered)) if pending.is_unsent => {
+                registered.due.map(|(_, expires)| expires)
+            }
             (Some(pending), _) => pending.respond_by,
             (None, State::Retrying(at) | State::Disabled(at)) => Some(*at),
             (None, State::Registered(registered)) => {
@@ -1649,8 +1703,9 @@ impl<R: Random> Client<R> {
     ///
     /// A client that is registered in [Queue Mode](#queue-mode) may sleep [`Config::awake_time`]
     /// after its last message to or from the server. One that is not registered, and is not about
-    /// to be, may do so at once, in Queue Mode or not: it waits to try again, or the server disabled
-    /// itself, or it does nothing at all.
+    /// to be, may do so at once, in Queue Mode or not: it waits to try again, or for a request that
+    /// nobody acknowledged to not count any more, or the server disabled itself, or it does nothing at
+    /// all.
     ///
     /// It is `None`
     /// - when the client is registered and not in Queue Mode,
@@ -1669,6 +1724,9 @@ impl<R: Random> Client<R> {
             // Nothing more is sent or received by then.
             State::Disabled(_) => (self.last.is_empty(), Duration::ZERO),
             State::Idle | State::Retrying(_) => (self.transfers.is_idle(), Duration::ZERO),
+            State::Registering { leaving: None } => {
+                (self.transfers.waits_until().is_some(), Duration::ZERO)
+            }
             State::Registering { .. } | State::Deregistering { .. } => return None,
         };
         if !is_done || !self.waiting.is_empty() || self.observations.is_looking() {
@@ -1679,10 +1737,47 @@ impl<R: Random> Client<R> {
         (until.is_none_or(|until| from < until)).then_some(Sleep { from, until })
     }
 
+    /// Whether a request is outstanding that the server may have: it has neither acknowledged nor
+    /// answered it, and that still counts, also when the client has given up on it
+    /// ([`nstart`](lwm2m_core::exchange::Params::nstart)).
+    ///
+    /// `left_at` is when a datagram last left the device. One that was first sent after that got lost
+    /// for want of a network, and is not outstanding. Whoever runs the client can tell by this whether
+    /// it may call [`reconnected`](Self::reconnected) when the network is back at the same address.
+    pub fn has_outstanding(&self, left_at: Option<Duration>, now: Duration) -> bool {
+        self.transfers.has_outstanding(left_at, now)
+    }
+
+    /// Takes that one of another client of the same server is.
+    pub(crate) fn note_outstanding(&mut self, first_sent: Duration) {
+        self.transfers.note_outstanding(first_sent);
+    }
+
+    /// Takes that it is not any more.
+    pub(crate) fn forget_outstanding(&mut self, first_sent: Duration) {
+        self.transfers.forget_outstanding(first_sent);
+    }
+
+    /// What it has sent to the server, to hear what is still acknowledged.
+    pub(crate) fn transfers(&self) -> &Transfers {
+        &self.transfers
+    }
+
+    /// The same, when there is nothing else to do any more.
+    pub(crate) fn into_transfers(self) -> Transfers {
+        self.transfers
+    }
+
     /// The next datagram to send now.
     pub fn poll_transmit(&mut self, now: Duration) -> Option<Vec<u8>> {
         let datagram = self.next_datagram(now)?;
         self.active_at = now;
+        if let Some(pending) = self.pending.as_mut().filter(|pending| pending.is_unsent)
+            && !self.transfers.is_waiting(&pending.token)
+        {
+            pending.is_unsent = false;
+            pending.sent = now;
+        }
         Some(datagram)
     }
 
@@ -1924,24 +2019,29 @@ impl<R: Random> Client<R> {
 
     pub(crate) fn drop_sending(&mut self, failure: Failure) {
         if let Some(sending) = self.sending.take() {
-            self.transfers.forget(&sending.token);
+            self.transfers.let_go(&sending.token);
             self.events.push_back(Event::SendFailed(failure));
         }
     }
 
     /// When to give up on a Send that is not acknowledged, because it keeps an Update waiting that
-    /// the lifetime makes due (RFC 7252, section 4.2). No sooner than it could be sent again.
+    /// the lifetime makes due. No sooner than it could be sent again. `None` when it counts as
+    /// outstanding all the same, so that it would gain nothing (RFC 7252, section 4.7).
     fn give_up_at(&self) -> Option<Duration> {
+        if !self.params.exchange.free_slot_early {
+            return None;
+        }
         let State::Registered(registered) = &self.state else {
             return None;
         };
         let (update_at, _) = registered.due?;
         let sent = self.transfers.last_sent(&self.sending.as_ref()?.token)?;
         // An Update may wait already, which the application asked for before.
-        let has_gone = |update: &Pending| {
-            update.respond_by.is_some() || self.transfers.last_sent(&update.token).is_some()
-        };
-        if self.transfers.has_room() || self.pending.as_ref().is_some_and(has_gone) {
+        let has_gone = self
+            .pending
+            .as_ref()
+            .is_some_and(|update| !update.is_unsent);
+        if self.transfers.has_room() || has_gone {
             return None;
         }
         let ack_timeout = self.params.exchange.ack_timeout;
@@ -2349,13 +2449,16 @@ impl<R: Random> Client<R> {
             return;
         };
         registered.is_held = false;
-        if self.pending.is_some() {
+        if self.pending.as_ref().is_some_and(|it| !it.is_unsent) {
             return;
         }
         let reached = |at: Option<Duration>| at.is_some_and(|at| at <= now);
         // An Update is not sufficient then (LwM2M Core 1.1, section 6.2).
         if reached(registered.due.map(|(_, expires)| expires)) {
             return self.registration_lost(Failure::Expired, now);
+        }
+        if self.pending.is_some() {
+            return;
         }
         let due = reached(registered.due.map(|(update_at, _)| update_at));
         if !due && !registered.refresh && registered.known == self.wanted {
@@ -2442,6 +2545,7 @@ impl<R: Random> Client<R> {
             token,
             message_id,
             sent: now,
+            is_unsent: true,
             respond_by: None,
             registration: self.wanted.clone(),
         });
@@ -2477,7 +2581,7 @@ impl<R: Random> Client<R> {
 
     fn drop_pending(&mut self) -> Option<Pending> {
         let pending = self.pending.take()?;
-        self.transfers.forget(&pending.token);
+        self.transfers.let_go(&pending.token);
         Some(pending)
     }
 }
@@ -2954,7 +3058,56 @@ mod tests {
         client.update(START);
         let (now, events) = run(&mut client, START);
         assert_eq!(events, [Event::RegistrationLost(Failure::TimedOut)]);
+        assert!(now <= START + seconds(93));
+        // The Update is outstanding for 247 seconds, and the device may sleep until then.
+        assert_eq!(client.poll_transmit(now), None);
+        let free = START + seconds(247);
+        assert_eq!(client.poll_timeout(), Some(free));
+        assert_eq!(client.may_sleep().unwrap().until, Some(free));
+        client.handle_timeout(free);
+        assert!(text(&sent(&mut client, free)).starts_with("POST /rd?ep=dev"));
+    }
+
+    #[test]
+    fn an_update_that_is_not_answered_is_followed_at_once_when_that_is_asked_for() {
+        let mut config = Config::default();
+        config.transfers.exchange.free_slot_early = true;
+        let mut client = client_with(Register::new("dev", 300), config);
+        client.register(START);
+        let request = sent(&mut client, START);
+        answer(&mut client, &request, ResponseType::Created, START);
+        events(&mut client);
+        client.update(START);
+        let (now, _) = run(&mut client, START);
         assert!(text(&sent(&mut client, now)).starts_with("POST /rd?ep=dev"));
+    }
+
+    #[test]
+    fn an_update_that_waits_past_the_lifetime_is_a_register_instead() {
+        // The De-register of a client before, or a Send, that nobody acknowledged.
+        let mut client = registered(120);
+        client.transfers.note_outstanding(START);
+        client.update(START);
+        assert_eq!(client.poll_transmit(START), None);
+        let (now, events) = run(&mut client, START);
+        assert_eq!(events, [Event::RegistrationLost(Failure::Expired)]);
+        assert_eq!(now, START + seconds(120));
+        let free = START + seconds(247);
+        client.handle_timeout(free);
+        assert!(text(&sent(&mut client, free)).starts_with("POST /rd?ep=dev"));
+    }
+
+    #[test]
+    fn the_lifetime_counts_from_when_an_update_that_waited_is_sent() {
+        let mut client = registered(1000);
+        client.transfers.note_outstanding(START);
+        client.update(START);
+        let sent_at = START + seconds(247);
+        client.handle_timeout(sent_at);
+        let update = sent(&mut client, sent_at);
+        answer(&mut client, &update, ResponseType::Changed, sent_at);
+        let due = sent_at + seconds(1000 - 93);
+        assert_eq!(client.poll_timeout(), Some(due));
     }
 
     #[test]
@@ -3118,10 +3271,12 @@ mod tests {
             let mut client = registered(300);
             // The answer to this no longer matters.
             client.update(START);
-            sent(&mut client, START);
+            let update = sent(&mut client, START);
             client.deregister(START);
             client.deregister(START);
             assert!(!client.is_registered());
+            assert_eq!(client.poll_transmit(START), None);
+            answer(&mut client, &update, ResponseType::Changed, START);
             let request = sent(&mut client, START);
             assert_eq!(text(&request), "DELETE /rd/5a3f?");
             answer(&mut client, &request, code, START);
@@ -3282,11 +3437,13 @@ mod tests {
         client.update(START);
         let old = sent(&mut client, START);
         client.register(START);
+        // Only once the server has the other.
+        assert_eq!(client.poll_transmit(START), None);
+        answer(&mut client, &old, ResponseType::NotFound, START);
+        assert!(events(&mut client).is_empty());
         let new = sent(&mut client, START);
         assert!(text(&new).starts_with("POST /rd?ep=dev"));
         assert_ne!(old.get_token(), new.get_token());
-        answer(&mut client, &old, ResponseType::NotFound, START);
-        assert!(events(&mut client).is_empty());
         answer(&mut client, &new, ResponseType::Created, START);
         assert_eq!(events(&mut client), [Event::Registered]);
     }

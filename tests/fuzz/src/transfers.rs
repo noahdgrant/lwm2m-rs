@@ -15,7 +15,7 @@ use crate::{
     Target,
     case::{Case, memory},
     data::hex,
-    link::{self, Link, Quality, any_request, params, transfers_limit},
+    link::{self, Link, Outstanding, Quality, any_request, params, transfers_limit},
     rng::Rng,
 };
 
@@ -40,6 +40,7 @@ pub const TARGET: Target = Target {
         "notifications fetched",
         "observations cancelled",
         "observations resumed",
+        "as many outstanding as may be",
     ],
 };
 
@@ -84,6 +85,8 @@ struct Open {
 
 struct Sim {
     ends: [Transfers; 2],
+    /// The requests that each sent.
+    outstanding: [Outstanding; 2],
     params: [Params; 2],
     link: Link,
     now: Duration,
@@ -120,6 +123,7 @@ fn run(case: &mut Case) {
         received: remembers.then(HashMap::new),
         ends: params.map(|params| Transfers::new(params, rng.next() as u32)),
         params,
+        outstanding: Default::default(),
         link: Link::new(quality),
         now: link::start(rng),
         tokens: 0,
@@ -411,6 +415,7 @@ impl Sim {
         if let Some((to, datagram)) = self.link.arrive(&mut case.rng) {
             case.note(|| format!("{to} receives {} at {:?}", hex(&datagram), self.now));
             let limit = link::receive_limit(&self.params[to], datagram.len());
+            self.outstanding[to].received(&datagram);
             let (end, now) = (&mut self.ends[to], self.now);
             case.within("memory to receive", limit, || end.receive(&datagram, now));
         }
@@ -437,6 +442,8 @@ impl Sim {
         let now = self.now;
         for end in 0..2 {
             let link = &mut self.link;
+            let outstanding = &mut self.outstanding[end];
+            let nstart = self.params[end].exchange.nstart;
             link::settle(
                 case,
                 &mut self.ends[end],
@@ -445,6 +452,7 @@ impl Sim {
                 |transfers| transfers.handle_timeout(now),
                 |case, transfers| {
                     while let Some(datagram) = transfers.poll_transmit(now) {
+                        outstanding.sent(case, &datagram, nstart, now);
                         link.send(&mut case.rng, 1 - end, datagram);
                     }
                 },

@@ -325,8 +325,10 @@ impl<O: Objects> Endpoint<O> {
     /// Ends all registrations and what else is under way, and waits until that is done. It does
     /// nothing more until [`start`](Self::start).
     ///
-    /// When a server does not answer that takes at most 93 seconds by default. It is an error when
-    /// it failed with one of them.
+    /// When a server does not answer that takes at most 93 seconds by default, and up to 247 seconds
+    /// more when it has not acknowledged the request before either
+    /// ([`nstart`](lwm2m_core::exchange::Params::nstart)). It is an error when it failed with one of
+    /// them.
     pub async fn deregister(&self) -> Result<(), ClientError> {
         ask(&self.commands, Command::Deregister).await?
     }

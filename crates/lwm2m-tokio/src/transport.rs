@@ -78,6 +78,15 @@ pub trait Connection: Send + 'static {
     /// The driver does nothing else until this ends, not even for a time limit of its own. A
     /// transport that would have to wait long drops the datagram instead.
     fn send(&mut self, datagram: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Whether it is a security context, such as a DTLS session. By default it is not.
+    ///
+    /// An acknowledgement only counts in the one that the request went in (RFC 7252, section 9.1.1).
+    /// So the client does not wait in a new one for a request that nobody acknowledged in the last,
+    /// as it does without security ([`nstart`](lwm2m_core::exchange::Params::nstart)).
+    fn is_session(&self) -> bool {
+        false
+    }
 }
 
 /// Carries a server's datagrams, from and to all its clients.

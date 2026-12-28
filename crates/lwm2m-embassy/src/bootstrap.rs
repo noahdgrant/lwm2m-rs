@@ -6,7 +6,7 @@ use embassy_futures::{
     select::{select, select3},
 };
 use embassy_net::{
-    IpEndpoint, Stack,
+    IpAddress, IpEndpoint, Stack,
     udp::{PacketMetadata, UdpSocket},
 };
 use embassy_time::{Instant, Timer};
@@ -251,6 +251,10 @@ pub struct Bootstrapped {
 /// ```
 pub struct Bootstrap<R> {
     machine: bootstrap::Bootstrap<R>,
+    /// The server of the last run, and the device's address then.
+    last: Option<(IpEndpoint, IpAddress)>,
+    /// When a datagram last left from there.
+    left_at: Option<Duration>,
 }
 
 impl<R: Random> Bootstrap<R> {
@@ -268,14 +272,20 @@ impl<R: Random> Bootstrap<R> {
         let machine = bootstrap::Bootstrap::new(parameters, config, random)?;
         // The application has the objects back by the time that is over.
         let machine = machine.store_first().leave_account();
-        Ok(Self { machine })
+        Ok(Self {
+            machine,
+            last: None,
+            left_at: None,
+        })
     }
 
     /// Makes one attempt to bootstrap with the server at this address, over CoAP without security,
     /// and says how it ended.
     ///
     /// Run it again after [`BootstrapError::Failed`] or [`BootstrapError::NotStored`], with the same
-    /// objects. It waits until the time that said, and tries again with a new socket. In between the application can do something
+    /// objects. It waits until the time that said, and tries again with a new socket. When the server
+    /// acknowledged nothing it waits for 247 seconds from the first message, if that is longer
+    /// ([`nstart`](lwm2m_core::exchange::Params::nstart)). In between the application can do something
     /// else, or ask for the address of the server again. That wait counts on when the future is
     /// dropped, so that a device does not ask too often. After any other end, or when the last
     /// attempt has failed, the next run starts over. To start over before that, make a new `Bootstrap`.
@@ -316,18 +326,28 @@ impl<R: Random> Bootstrap<R> {
         objects: &mut O,
         store: impl AsyncFnOnce(&Bootstrapped, &O) -> Result<(), E>,
     ) -> Result<Bootstrapped, BootstrapError<E>> {
-        let machine = &mut self.machine;
+        let server = server.into();
+        let Self {
+            machine,
+            last,
+            left_at,
+        } = self;
         // What is left of a run that was dropped. If the server had begun, that attempt failed, also
         // when it was being stored.
         machine.not_stored(now());
-        machine.reconnected(now());
+        // The next attempt asks the same server from the same address, so it waits for the last request
+        // as if there had been no new socket.
+        *last =
+            last.filter(|(asked, _)| *asked == server && machine.has_outstanding(*left_at, now()));
+        if last.is_none() {
+            machine.reconnected(now());
+        }
         while machine.poll_event().is_some() {}
         if !machine.is_active() {
             let started = machine.start(objects, now());
             started.map_err(|_| BootstrapError::NoAccount)?;
         }
 
-        let server = server.into();
         let Buffers {
             received,
             sent,
@@ -346,7 +366,6 @@ impl<R: Random> Bootstrap<R> {
         debug_assert!(bound.is_ok(), "a new socket can be bound to a free port");
 
         let mut address = None;
-        let mut last_address = None;
         // Whether the server configures the device.
         let mut configuring = false;
         let mut inconsistency = None;
@@ -354,11 +373,12 @@ impl<R: Random> Bootstrap<R> {
             let own = own_address(&stack, &server);
             if own != address {
                 address = own;
-                if own.is_some() {
-                    if last_address.is_some() && (!configuring || own != last_address) {
+                if let Some(own) = own {
+                    let goes_on = configuring || machine.has_outstanding(*left_at, now());
+                    if last.is_some_and(|(_, last)| own != last || !goes_on) {
                         machine.reconnected(now());
                     }
-                    last_address = own;
+                    *last = Some((server, own));
                 }
             }
             if address.is_none() && !configuring {
@@ -373,7 +393,11 @@ impl<R: Random> Bootstrap<R> {
             }
             while let Some(event) = machine.poll_event() {
                 match event {
-                    Event::Started => configuring = true,
+                    Event::Started => {
+                        configuring = true;
+                        // The next run has to begin anew, on its new socket.
+                        *left_at = None;
+                    }
                     Event::Inconsistent(what) => inconsistency = Some(what),
                     Event::Finished {
                         changes,
@@ -391,7 +415,8 @@ impl<R: Random> Bootstrap<R> {
                         failure, retry_at, ..
                     } => {
                         // It may be the acknowledgement of why it failed.
-                        transmit_all(machine, &mut socket, &server, address.is_some()).await;
+                        transmit_all(machine, &mut socket, &server, address.is_some(), left_at)
+                            .await;
                         return Err(BootstrapError::Failed {
                             failure,
                             inconsistency,
@@ -401,7 +426,7 @@ impl<R: Random> Bootstrap<R> {
                     _ => {}
                 }
             }
-            transmit(machine, &socket, &server, address.is_some());
+            transmit(machine, &socket, &server, address.is_some(), left_at);
             select3(
                 socket.wait_recv_ready(),
                 until(machine.poll_timeout()),
@@ -422,7 +447,7 @@ impl<R: Random> Bootstrap<R> {
         if let Err(StoredError::NotTaken(what)) = machine.stored(&done.changes, objects, now()) {
             // An object is not what it was, though nobody else has it.
             let is_up = own_address(&stack, &server).is_some();
-            transmit_all(machine, &mut socket, &server, is_up).await;
+            transmit_all(machine, &mut socket, &server, is_up, left_at).await;
             let retry_at = match machine.poll_event() {
                 Some(Event::Failed { retry_at, .. }) => retry_at.map(instant),
                 _ => None,
@@ -438,7 +463,7 @@ impl<R: Random> Bootstrap<R> {
             // The server has no more rights, so nothing gets to any object.
             receive(machine, &socket, &server, datagram, objects);
             let is_up = own_address(&stack, &server).is_some();
-            transmit(machine, &socket, &server, is_up);
+            transmit(machine, &socket, &server, is_up, left_at);
             select(socket.wait_recv_ready(), Timer::at(end)).await;
         }
         Ok(done)
@@ -470,9 +495,15 @@ fn transmit<R: Random>(
     socket: &UdpSocket<'_>,
     server: &IpEndpoint,
     is_up: bool,
+    left_at: &mut Option<Duration>,
 ) {
-    while let Some(datagram) = machine.poll_transmit(now()) {
+    loop {
+        let now = now();
+        let Some(datagram) = machine.poll_transmit(now) else {
+            break;
+        };
         if is_up {
+            *left_at = Some(now);
             let _ = poll_once(socket.send_to(&datagram, *server));
         }
     }
@@ -485,8 +516,9 @@ async fn transmit_all<R: Random>(
     socket: &mut UdpSocket<'_>,
     server: &IpEndpoint,
     is_up: bool,
+    left_at: &mut Option<Duration>,
 ) {
-    transmit(machine, socket, server, is_up);
+    transmit(machine, socket, server, is_up, left_at);
     select(socket.flush(), Timer::after(FAREWELL)).await;
 }
 
