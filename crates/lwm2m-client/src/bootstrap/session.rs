@@ -152,9 +152,6 @@ impl Session {
         request: &Packet,
         objects: &mut dyn Objects,
     ) -> Result<Answer, ResponseType> {
-        // A server may have changed or made rights since the last one.
-        #[cfg(feature = "access-control")]
-        rights::catch_up(self.only_configurable, &mut self.changes, objects);
         dispatch::check_options(request)?;
         let MessageClass::Request(method) = request.header.code else {
             return Err(ResponseType::MethodNotAllowed);
@@ -468,7 +465,7 @@ impl Session {
         for (instance, values) in written {
             #[cfg(feature = "access-control")]
             if object == ACCESS_CONTROL {
-                self.changes.rights.write(instance, id);
+                rights::write(instance, id, &mut self.changes, objects);
             }
             if id.is_some() {
                 let there = there.contains(&instance);

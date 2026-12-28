@@ -3,9 +3,9 @@
 //! written from the text and from the list at the top of `bootstrap/rights.rs`, whose names of rules
 //! it uses, and shares nothing with what it checks.
 //!
-//! It holds nothing that is to come. It has only what the device has now, and the list of what the
-//! bootstrap server has asked. What there is to be is that list done from its beginning to what the
-//! device has, each time that it is needed (S3). Servers delete, create and change rights in between.
+//! It does each thing when it comes, to what there is to be then, and never again: "when the Delete
+//! operation is sent [...], the Client MUST execute the following procedure". What servers do in between
+//! is done to what the device has, and as much to what there is to be.
 
 extern crate std;
 
@@ -99,11 +99,16 @@ struct Entry {
     about: About,
     acl: BTreeMap<u16, u16>,
     owner: u16,
-    /// What the bootstrap server has written of it.
+    /// What the bootstrap server has written of it. Core, section 6.1.7.5: it is written "regardless"
+    /// of what is there, so what a server does to that is over with the end.
     acl_is_written: bool,
     owner_is_written: bool,
-    /// Whether that was only a part of what the device has.
-    is_part: bool,
+    /// Whether it has written the instance, and not only these.
+    is_whole: bool,
+    /// Whether the owner is one that the bootstrap server has written, and not one of T4 since.
+    owner_is_its: bool,
+    /// Whether the owner is one of T4, which has no more rights than it has without that (R4).
+    is_heir: bool,
 }
 
 impl Entry {
@@ -114,19 +119,35 @@ impl Entry {
             owner,
             acl_is_written: false,
             owner_is_written: false,
-            is_part: false,
+            is_whole: false,
+            owner_is_its: false,
+            is_heir: false,
         }
+    }
+
+    fn is_written(&self) -> bool {
+        self.acl_is_written || self.owner_is_written
     }
 
     /// Core, section 8.2.1, in its order.
     fn access(&self, server: u16) -> u16 {
-        if self.owner == server && !self.acl.contains_key(&server) {
+        let is_owner = self.owner == server && !self.is_heir;
+        if is_owner && !self.acl.contains_key(&server) {
             return ALL;
         }
         if let Some(own) = self.acl.get(&server) {
             return *own;
         }
         self.acl.get(&0).copied().unwrap_or(0)
+    }
+
+    /// Says what an owner of T4 may do, as the device has to.
+    fn say_heir(&mut self) {
+        if self.is_heir {
+            let bits = self.access(self.owner);
+            self.acl.insert(self.owner, bits);
+            self.is_heir = false;
+        }
     }
 
     fn rights(&self) -> Rights {
@@ -170,41 +191,25 @@ struct Protections {
     only_configurable: bool,
 }
 
-/// What the bootstrap server asked, or what is deleted because of it.
-#[derive(Clone, Debug)]
-enum Asked {
-    Account(u16, Account),
-    /// Of these instances.
-    NoAccounts(Vec<u16>),
-    /// These have lost their accounts, and these servers have one.
-    Unbootstrapped(BTreeSet<Account>, BTreeSet<u16>),
-    Rights(u16, Entry),
-    Acl(u16, BTreeMap<u16, u16>),
-    Owner(u16, u16),
-    /// The rights with an ID, and what they were about.
-    NoRights(u16, About),
-    /// These rights, by T2. Others that get the ID are not meant.
-    Lost(u16, About),
-    Thing(About),
-    NoThing(About),
-}
-
-/// The list done to what the device has.
-struct Done {
-    state: State,
-    /// The instances of other objects that the bootstrap server has written.
-    written: BTreeSet<About>,
-    /// The rights that go by T2 and that the list does not say yet, and their owner.
-    lost: Vec<(u16, Entry, Account)>,
-}
-
 /// What a bootstrap makes of a device.
 #[derive(Debug)]
 struct Model {
     protections: Protections,
     /// What the device has now.
     device: State,
-    asked: Vec<Asked>,
+    /// What it is to have.
+    state: State,
+    /// The instances of other objects that the bootstrap server has written.
+    written: BTreeSet<About>,
+    /// What is deleted that the device has: instances, the rights with an ID, and rights by T2, which
+    /// is not about others that get the ID.
+    no_things: BTreeSet<About>,
+    no_rights: BTreeMap<u16, About>,
+    lost: BTreeMap<u16, About>,
+    /// The rights that servers had when T3 took them, and the owners that T4 changed. When a server
+    /// makes the very same again the device cannot tell.
+    taken: BTreeSet<(u16, u16, u16)>,
+    owners: BTreeSet<(u16, u16)>,
     /// Whether the bootstrap server wants a device without rights, if it said.
     opens: Option<bool>,
 }
@@ -219,8 +224,14 @@ impl Model {
         }
         Self {
             protections,
+            state: device.clone(),
             device,
-            asked: Vec::new(),
+            written: BTreeSet::new(),
+            no_things: BTreeSet::new(),
+            no_rights: BTreeMap::new(),
+            lost: BTreeMap::new(),
+            taken: BTreeSet::new(),
+            owners: BTreeSet::new(),
             opens: None,
         }
     }
@@ -229,179 +240,134 @@ impl Model {
         object != LOCK || !self.protections.only_configurable
     }
 
-    /// Whether what comes later in the list writes these rights whole, or deletes them.
-    fn is_settled(&self, after: usize, id: u16, about: About) -> bool {
-        self.asked[after..].iter().any(|asked| match asked {
-            Asked::Rights(of, _) => *of == id,
-            Asked::NoRights(of, _) => *of == id,
-            Asked::Lost(of, was) => (*of, *was) == (id, about),
-            _ => false,
-        })
-    }
-
-    fn done(&self) -> Done {
-        let mut state = self.device.clone();
-        let mut written = BTreeSet::new();
-        let mut rights_written = BTreeSet::new();
-        let mut lost = Vec::new();
-        for (index, asked) in self.asked.iter().enumerate() {
-            match asked {
-                Asked::Account(instance, account) => {
-                    state.accounts.insert(*instance, *account);
-                }
-                Asked::NoAccounts(instances) => {
-                    state.accounts.retain(|it, _| !instances.contains(it));
-                }
-                Asked::Unbootstrapped(gone, left) => {
-                    for (id, entry) in state.entries.clone() {
-                        if self.is_settled(index, id, entry.about) {
-                            continue;
-                        }
-                        match unbootstrapped(&entry, gone, left) {
-                            Ok(new) => drop(state.entries.insert(id, new)),
-                            Err(owner) => {
-                                state.entries.remove(&id);
-                                lost.push((id, entry, owner));
-                            }
-                        }
-                    }
-                }
-                Asked::Rights(id, entry) => {
-                    state.entries.insert(*id, entry.clone());
-                    rights_written.insert(*id);
-                }
-                Asked::Acl(id, acl) => {
-                    // A server can only have deleted these when the list has them go too.
-                    let Some(entry) = state.entries.get_mut(id) else {
-                        continue;
-                    };
-                    entry.acl = acl.clone();
-                    entry.acl_is_written = true;
-                    entry.is_part |= rights_written.insert(*id);
-                }
-                Asked::Owner(id, owner) => {
-                    // A server can only have deleted these when the list has them go too.
-                    let Some(entry) = state.entries.get_mut(id) else {
-                        continue;
-                    };
-                    entry.owner = *owner;
-                    entry.owner_is_written = true;
-                    entry.is_part |= rights_written.insert(*id);
-                }
-                Asked::NoRights(id, _) => {
-                    rights_written.remove(id);
-                    state.entries.remove(id);
-                    lost.retain(|(it, ..)| it != id);
-                }
-                Asked::Lost(id, about) => {
-                    if state.entries.get(id).is_some_and(|it| it.about == *about) {
-                        state.entries.remove(id);
-                    }
-                }
-                Asked::Thing(about) => {
-                    state.things.insert(*about);
-                    written.insert(*about);
-                }
-                Asked::NoThing(about) => {
-                    state.things.remove(about);
-                    written.remove(about);
-                }
-            }
-        }
-        Done {
-            state,
-            written,
-            lost,
-        }
-    }
-
-    fn state(&self) -> State {
-        self.done().state
-    }
-
-    /// A request of the bootstrap server is there. What T2 has go by now is deleted for good.
-    fn look(&mut self, is_first: bool) {
-        let done = self.done();
-        for (id, entry, owner) in done.lost {
-            let about = entry.about;
-            if entry.acl_is_written || entry.owner_is_written || entry.is_part {
-                self.no_rights(id);
-                self.opens = Some(false); // S2
-            } else {
-                self.asked.push(Asked::Lost(id, about));
-            }
-            // W1 and W3.
-            let is_kept = done.written.contains(&about) && !(is_first && owner.is_new);
-            let is_there = done.state.things.contains(&about);
-            if is_there && !is_kept && about.0 != DEVICE && self.can_be_changed(about.0) {
-                self.no_thing(about);
-            }
-        }
-    }
-
-    /// What the device does not have was only asked for, and then nothing is asked any more.
-    fn no_rights(&mut self, id: u16) {
+    /// Core, section 6.1.7.6.
+    fn delete_rights(&mut self, id: u16) {
+        self.state.entries.remove(&id);
+        self.forget(id);
         if let Some(entry) = self.device.entries.get(&id) {
-            self.asked.push(Asked::NoRights(id, entry.about));
-            return;
+            self.no_rights.insert(id, entry.about);
         }
-        self.asked.retain(|asked| match asked {
-            Asked::Rights(of, _)
-            | Asked::Acl(of, _)
-            | Asked::Owner(of, _)
-            | Asked::NoRights(of, _)
-            | Asked::Lost(of, _) => *of != id,
-            _ => true,
-        });
     }
 
-    fn no_thing(&mut self, about: About) {
-        if self.device.things.contains(&about) {
-            self.asked.push(Asked::NoThing(about));
-            return;
-        }
-        self.asked.retain(|asked| match asked {
-            Asked::Thing(of) | Asked::NoThing(of) => *of != about,
-            _ => true,
-        });
+    /// What was deleted under this ID does not count any more.
+    fn forget(&mut self, id: u16) {
+        self.no_rights.remove(&id);
+        self.lost.remove(&id);
     }
 
-    fn no_rights_at_all(&mut self) {
-        for id in self.state().entries.into_keys() {
-            self.no_rights(id);
+    fn delete_thing(&mut self, about: About) {
+        self.state.things.remove(&about);
+        self.written.remove(&about);
+        match self.device.things.contains(&about) {
+            true => self.no_things.insert(about),
+            false => self.no_things.remove(&about),
+        };
+    }
+
+    fn delete_all_rights(&mut self) {
+        for id in self.state.entries.clone().into_keys() {
+            self.delete_rights(id);
         }
         self.opens = Some(true);
     }
 
-    fn no_things(&mut self, object: impl Fn(u16) -> bool) {
-        let things = self.state().things;
-        for about in things.into_iter().filter(|about| object(about.0)) {
-            if self.can_be_changed(about.0) {
-                self.no_thing(about);
+    fn delete_things(&mut self, object: impl Fn(u16) -> bool) {
+        for about in self.state.things.clone() {
+            if object(about.0) && self.can_be_changed(about.0) {
+                self.delete_thing(about);
             }
         }
     }
 
     /// A Bootstrap-Delete of these accounts.
-    fn no_accounts(&mut self, instances: &[u16]) {
-        let accounts = self.state().accounts.into_iter();
-        let gone = accounts.filter(|(instance, _)| instances.contains(instance));
-        let gone = gone.map(|(_, account)| account).collect();
-        self.asked.push(Asked::NoAccounts(instances.to_vec()));
-        if !self.protections.keep_rights {
-            let left = self.state().servers();
-            self.asked.push(Asked::Unbootstrapped(gone, left));
-            self.look(true);
+    fn delete_accounts(&mut self, instances: &[u16]) {
+        let gone = instances.iter();
+        let gone: BTreeSet<_> = gone
+            .filter_map(|instance| self.state.accounts.remove(instance))
+            .collect();
+        if self.protections.keep_rights {
+            return;
         }
+        let left = self.state.servers();
+        for (id, entry) in self.state.entries.clone() {
+            // Points 2 and 3 are about what can be accessed by the server: any other stays.
+            let can_access = gone.iter().filter(|it| entry.access(it.server) != 0);
+            let servers: Vec<Account> = can_access.copied().collect();
+            if servers.is_empty() {
+                continue;
+            }
+            let rights = servers
+                .iter()
+                .map(|it| (id, it.server, entry.access(it.server)));
+            self.taken.extend(rights);
+            match unbootstrapped(&entry, &servers, &left) {
+                Ok(new) => {
+                    if new.owner != entry.owner {
+                        self.owners.insert((id, entry.owner));
+                    }
+                    self.state.entries.insert(id, new);
+                }
+                Err(owner) => self.lose(id, &entry, owner),
+            }
+        }
+    }
+
+    /// Point 2: "the Object Instance and the corresponding Access Control Object Instance MUST be
+    /// deleted".
+    fn lose(&mut self, id: u16, entry: &Entry, owner: Account) {
+        let about = entry.about;
+        if entry.acl_is_written || entry.owner_is_its || entry.is_whole {
+            self.delete_rights(id);
+            self.opens = Some(false); // S2
+        } else {
+            self.state.entries.remove(&id);
+            self.lost.insert(id, about);
+        }
+        // Core, section 6.1.7.5: what is written is to be there (W1), but for W3. Section 6.1.7.6: the
+        // Device object cannot be deleted (R5).
+        let is_kept = self.written.contains(&about) && !owner.is_new;
+        if !is_kept && about.0 != DEVICE && self.can_be_changed(about.0) {
+            let is_there = self.state.things.contains(&about);
+            is_there.then(|| self.delete_thing(about));
+        }
+    }
+
+    /// A server makes these rights of those with this ID.
+    fn change_rights(&mut self, id: u16, new: &Entry) {
+        let old = self.device.entries.insert(id, new.clone()).unwrap();
+        let planned = self.state.entries.get_mut(&id);
+        let Some(planned) = planned.filter(|it| !it.is_whole && it.about == new.about) else {
+            return;
+        };
+        if !planned.acl_is_written {
+            for server in [0, 101, 102, 103] {
+                let bits = new.acl.get(&server);
+                if bits != old.acl.get(&server) {
+                    planned.acl.remove(&server);
+                    planned.acl.extend(bits.map(|bits| (server, *bits)));
+                }
+            }
+        }
+        if !planned.owner_is_its && new.owner != old.owner {
+            (planned.owner, planned.is_heir) = (new.owner, false);
+        }
+    }
+
+    /// Whether nobody can tell the rights that a server makes from those that a Delete has changed.
+    fn is_the_same_again(&self, id: u16, old: &Entry, new: &Entry) -> bool {
+        let rights = new
+            .acl
+            .iter()
+            .filter(|(it, bits)| old.acl.get(it) != Some(bits));
+        let mut rights = rights.map(|(server, bits)| (id, *server, *bits));
+        rights.any(|it| self.taken.contains(&it))
+            || old.owner != new.owner && self.owners.contains(&(id, new.owner))
     }
 
     /// What there is after a Bootstrap-Finish, or `None` when it is refused.
     fn finish(&self) -> Option<State> {
-        let Done {
-            state: mut end,
-            written,
-            ..
-        } = self.done();
+        let mut end = self.state.clone();
+        end.entries.values_mut().for_each(Entry::say_heir);
         if end.accounts.is_empty() {
             return None;
         }
@@ -432,85 +398,74 @@ impl Model {
             }
             if is_owner {
                 change_owner(&mut entry, &left);
+                entry.say_heir();
             }
             end.entries.insert(id, entry);
         }
         for about in lost {
-            if about.0 == LIGHT && !written.contains(&about) && !end.is_about(about) {
+            if about.0 == LIGHT && !self.written.contains(&about) && !end.is_about(about) {
                 end.things.remove(&about);
             }
         }
         // S2.
         let may_go = |(id, entry): (&u16, &Entry)| {
-            let is_deleted = |asked: &Asked| match asked {
-                Asked::NoRights(of, was) | Asked::Lost(of, was) => {
-                    (*of, *was) == (*id, entry.about)
-                }
-                _ => false,
-            };
-            !self.protections.keep_rights && self.asked.iter().any(is_deleted)
+            let mut deleted = [&self.no_rights, &self.lost].into_iter();
+            !self.protections.keep_rights && deleted.any(|it| it.get(id) == Some(&entry.about))
         };
         let may_open = opens.unwrap_or(self.device.entries.iter().all(may_go));
         (!end.entries.is_empty() || may_open).then_some(end)
     }
 }
 
-/// Transport, section 5.2.5, for the servers that are `gone`: what there is of these rights after it.
-/// When they go by T2, the account of their owner is the error.
+/// Transport, section 5.2.5, for rights by which these `servers` can access something and have no
+/// account any more. When point 2 has them go, the account of their owner is the error.
 fn unbootstrapped(
     entry: &Entry,
-    gone: &BTreeSet<Account>,
+    servers: &[Account],
     left: &BTreeSet<u16>,
 ) -> Result<Entry, Account> {
-    // It says nothing of a server that cannot access the instance.
-    let mut can_access = gone.iter().filter(|it| entry.access(it.server) != 0);
-    // W1 is not for what was written for an account that is new (W3).
+    // Core, section 6.1.7.5: "the Client MUST write the values included in the payload" (W1). That is not
+    // for an account that is itself written and deleted (W3).
     let is_kept = |is_written: bool, account: &Account| is_written && !account.is_new;
-    let owner = can_access.clone().find(|it| it.server == entry.owner);
+    let owner = servers.iter().find(|it| it.server == entry.owner);
     let stays_owner = owner.is_some_and(|owner| is_kept(entry.owner_is_written, owner));
 
+    // Point 3: "The ACL Resource Instance for the LwM2M Server [...] MUST be deleted."
     let mut new = entry.clone();
-    new.acl.retain(|server, _| {
-        let goes = can_access.clone().find(|it| it.server == *server);
-        let is_own = stays_owner && *server == entry.owner; // W2
-        goes.is_none_or(|account| is_own || is_kept(entry.acl_is_written, account))
-    });
-    if can_access.next().is_none() || stays_owner {
-        return Ok(new);
+    for account in servers {
+        let is_own = stays_owner && account.server == entry.owner; // W2
+        if !is_own && !is_kept(entry.acl_is_written, account) {
+            new.acl.remove(&account.server);
+        }
     }
-    let Some(owner) = owner else {
+    let Some(owner) = owner.filter(|_| !stays_owner) else {
         return Ok(new);
     };
+
+    // Point 2: "the LwM2M Server is Access Control Owner and the LwM2M Server can access the Object
+    // Instance only". The right to create is about no instance (R3).
     let is_only_its = new.acl.values().all(|bits| *bits == 0);
-    let is_written = entry.acl_is_written || entry.owner_is_written;
-    if is_only_its && !is_kept(is_written, owner) && entry.about.1 != TO_CREATE {
+    if is_only_its && !is_kept(entry.is_written(), owner) && entry.about.1 != TO_CREATE {
         return Err(*owner);
     }
     change_owner(&mut new, left);
-    new.owner_is_written = false;
     Ok(new)
 }
 
-/// "The Client MUST choose the LwM2M Server who has highest sum of each number assigned to an access
-/// right (Write: 1, Delete: 1)", and R3 and R4.
+/// Point 3: "the Access Control Owner MUST be changed to another LwM2M Server", who "has highest sum of
+/// each number assigned to an access right (Write: 1, Delete: 1)". Without any it is R3 or R4.
 fn change_owner(entry: &mut Entry, servers: &BTreeSet<u16>) {
-    entry.owner = NOBODY;
-    if entry.about.1 == TO_CREATE {
-        return;
-    }
     let mut highest = 0;
-    let bits = entry.clone();
-    for server in servers {
-        let rights = bits.access(*server);
+    let mut owner = NOBODY;
+    for server in servers.iter().filter(|_| entry.about.1 != TO_CREATE) {
+        let rights = entry.access(*server);
         let sum = 1 + (rights >> 1 & 1) + (rights >> 3 & 1);
         if rights != 0 && sum > highest {
-            highest = sum;
-            entry.owner = *server;
+            (highest, owner) = (sum, *server);
         }
     }
-    if entry.owner != NOBODY {
-        entry.acl.insert(entry.owner, bits.access(entry.owner));
-    }
+    (entry.owner, entry.owner_is_written) = (owner, false);
+    entry.is_heir = owner != NOBODY;
 }
 
 /// Numbers that are the same each time.
@@ -666,8 +621,7 @@ impl Run {
 
     /// The bootstrap server looks at what there is by now.
     fn look(&mut self) {
-        self.model.look(false);
-        let state = self.model.state();
+        let state = &self.model.state;
         let entries: Vec<u16> = state.entries.keys().copied().collect();
         assert_eq!(shown(&mut self.setup, 2), entries);
         for object in [LIGHT, LOCK, CLOCK] {
@@ -684,36 +638,36 @@ impl Run {
             25 | 26 => return self.a_server_changes_rights(happened),
             _ => self.look(),
         }
-        let state = self.model.state();
+        let state = &self.model.state;
         let ids: Vec<u16> = state.entries.keys().copied().collect();
         let accounts: Vec<u16> = state.accounts.keys().copied().collect();
         match self.dice.below(20) {
             0..4 => {
                 if let Some(instance) = self.dice.pick(&accounts) {
                     assert!(self.delete(&format!("/0/{instance}")));
-                    self.model.no_accounts(&[instance]);
+                    self.model.delete_accounts(&[instance]);
                     happened.unbootstrapped += 1;
                 }
             }
             4 => {
                 assert!(self.delete("/0"));
-                self.model.no_accounts(&accounts);
+                self.model.delete_accounts(&accounts);
                 happened.unbootstrapped += 1;
             }
             5 if self.dice.percent(50) => {
                 assert!(self.delete("/"));
-                self.model.no_rights_at_all();
-                self.model.no_things(|_| true);
-                self.model.no_accounts(&accounts);
+                self.model.delete_all_rights();
+                self.model.delete_things(|_| true);
+                self.model.delete_accounts(&accounts);
             }
             6 if self.dice.percent(50) => {
                 assert!(self.delete("/2"));
-                self.model.no_rights_at_all();
+                self.model.delete_all_rights();
             }
             7 | 8 => {
                 if let Some(id) = self.dice.pick(&ids) {
                     assert!(self.delete(&format!("/2/{id}")));
-                    self.model.no_rights(id);
+                    self.model.delete_rights(id);
                 }
             }
             9..13 => self.write_account(),
@@ -729,7 +683,7 @@ impl Run {
             18 => {
                 let object = self.dice.pick(&[LIGHT, LOCK, CLOCK]).unwrap();
                 if self.delete(&format!("/{object}")) {
-                    self.model.no_things(|it| it == object);
+                    self.model.delete_things(|it| it == object);
                 }
             }
             _ => self.finish(happened),
@@ -743,8 +697,7 @@ impl Run {
             true => server - 100,
             false => 1 + self.dice.below(3),
         };
-        let accounts = self.model.state().accounts;
-        let mut others = accounts.iter();
+        let mut others = self.model.state.accounts.iter();
         if others.any(|(id, account)| *id != instance && account.server == server) {
             return;
         }
@@ -752,14 +705,15 @@ impl Run {
         self.setup.write_server(instance, server.into());
         let is_new = true;
         let account = Account { server, is_new };
-        self.model.asked.push(Asked::Account(instance, account));
+        self.model.state.accounts.insert(instance, account);
     }
 
     fn write_entry(&mut self) {
         let mut entry = self.dice.entry();
         (entry.acl_is_written, entry.owner_is_written) = (true, true);
+        (entry.is_whole, entry.owner_is_its) = (true, true);
         // In the place of what there is, or where none ever was.
-        let entries = self.model.state().entries;
+        let entries = &self.model.state.entries;
         let same = entries.iter().find(|(_, it)| it.about == entry.about);
         let next = 100 + u16::try_from(self.log.len()).unwrap();
         let id = same.map_or(next, |(id, _)| *id);
@@ -776,11 +730,12 @@ impl Run {
         nodes.extend(acl_nodes(id, &entry.acl));
         let written = self.setup.write(&format!("/2/{id}"), &nodes);
         assert_eq!(written, ResponseType::Changed);
-        self.wrote_rights(Asked::Rights(id, entry));
+        self.wrote_rights(id, entry);
     }
 
-    fn wrote_rights(&mut self, asked: Asked) {
-        self.model.asked.push(asked);
+    fn wrote_rights(&mut self, id: u16, entry: Entry) {
+        self.model.forget(id);
+        self.model.state.entries.insert(id, entry);
         if self.model.opens == Some(true) {
             self.model.opens = None;
         }
@@ -791,22 +746,24 @@ impl Run {
         let Some(id) = self.dice.pick(ids) else {
             return;
         };
-        let (resource, nodes, asked) = match self.dice.percent(60) {
+        let mut entry = self.model.state.entries[&id].clone();
+        let (resource, nodes) = match self.dice.percent(60) {
             true => {
-                let about = self.model.state().entries[&id].about;
-                let acl = self.dice.acl(about);
-                (2, acl_nodes(id, &acl), Asked::Acl(id, acl))
+                entry.acl = self.dice.acl(entry.about);
+                (entry.acl_is_written, entry.is_heir) = (true, false);
+                (2, acl_nodes(id, &entry.acl))
             }
             false => {
-                let owner = self.dice.server();
-                let node = Node::new(Path::Resource(2, id, 3), i64::from(owner).into());
-                (3, vec![node], Asked::Owner(id, owner))
+                (entry.owner, entry.is_heir) = (self.dice.server(), false);
+                (entry.owner_is_written, entry.owner_is_its) = (true, true);
+                let owner = i64::from(entry.owner).into();
+                (3, vec![Node::new(Path::Resource(2, id, 3), owner)])
             }
         };
-        self.note(|_| format!("part {asked:?}"));
+        self.note(|_| format!("part {id}/{resource} {entry:?}"));
         let written = self.setup.write(&format!("/2/{id}/{resource}"), &nodes);
         assert_eq!(written, ResponseType::Changed);
-        self.wrote_rights(asked);
+        self.wrote_rights(id, entry);
     }
 
     fn write_thing(&mut self) {
@@ -818,14 +775,9 @@ impl Run {
         let node = Node::new(Path::Resource(object, instance, 0), 1.into());
         let written = self.setup.write(&format!("/{object}/{instance}"), &[node]);
         assert_eq!(written, ResponseType::Changed);
-        self.model.asked.push(Asked::Thing(about));
-    }
-
-    /// Whether the bootstrap server has written only a part of these rights. Whether the rest is what
-    /// the device had then, or has at the end, is not in the rules.
-    fn is_part(&self, id: u16) -> bool {
-        let entries = self.model.state().entries;
-        entries.get(&id).is_some_and(|entry| entry.is_part)
+        self.model.state.things.insert(about);
+        self.model.written.insert(about);
+        self.model.no_things.remove(&about);
     }
 
     /// Core, section 8.1.2.2.
@@ -844,7 +796,12 @@ impl Run {
             Some((_, entry)) => entry.access(server) & DELETE != 0,
             None => device.entries.is_empty(),
         };
-        let is_part = rights.as_ref().is_some_and(|(id, _)| self.is_part(*id));
+        // Of what is written in part and then has nothing to be a part of, the rules say nothing.
+        let planned = |(id, _): &(u16, Entry)| self.model.state.entries.get(id);
+        let is_part = rights
+            .as_ref()
+            .and_then(planned)
+            .is_some_and(|entry| !entry.is_whole && (entry.acl_is_written || entry.owner_is_its));
         if !may || about.0 == CLOCK || is_part {
             return;
         }
@@ -852,30 +809,44 @@ impl Run {
         happened.deleted_by_a_server += 1;
         self.there.borrow_mut().remove(&about);
         self.model.device.things.remove(&about);
+        if !self.model.written.contains(&about) {
+            self.model.state.things.remove(&about);
+        }
         // Of a server that is not the owner the last rights stay.
         if let Some((id, entry)) = rights
             && (entry.owner == server || self.model.device.entries.len() > 1)
         {
             self.access().instances.remove(&id);
             self.model.device.entries.remove(&id);
+            let entries = &mut self.model.state.entries;
+            if entries
+                .get(&id)
+                .is_some_and(|it| !it.is_whole && it.about == about)
+            {
+                entries.remove(&id);
+            }
         }
     }
 
     /// Core, section 8.2.1: what the owner makes of it.
     fn a_server_changes_rights(&mut self, happened: &mut Happened) {
         let ids: Vec<u16> = self.model.device.entries.keys().copied().collect();
-        let Some(id) = self.dice.pick(&ids).filter(|id| !self.is_part(*id)) else {
+        let Some(id) = self.dice.pick(&ids) else {
             return;
         };
-        let mut entry = self.model.device.entries[&id].clone();
+        let old = self.model.device.entries[&id].clone();
+        let mut entry = old.clone();
         match self.dice.percent(70) {
             true => entry.acl = self.dice.acl(entry.about),
             false => entry.owner = self.dice.server(),
         }
+        if self.model.is_the_same_again(id, &old, &entry) {
+            return;
+        }
         self.note(|_| format!("a server makes rights {id} {entry:?}"));
         happened.changed_by_a_server += 1;
         self.access().instances.insert(id, entry.rights());
-        self.model.device.entries.insert(id, entry);
+        self.model.change_rights(id, &entry);
     }
 
     /// Core, section 8.1.2.2.
@@ -885,11 +856,13 @@ impl Run {
         let servers: Vec<_> = model.device.servers().into_iter().collect();
         let is_there = model.device.things.contains(&about)
             || model.device.is_about(about)
-            || model.state().is_about(about);
+            || model.state.is_about(about);
         // The first ID that is free is that of the new rights.
         let id = (0..).find(|id| !model.device.entries.contains_key(id));
         let id = id.unwrap();
-        if is_there || model.device.entries.is_empty() {
+        // As with rights that are the same again.
+        let is_again = model.owners.iter().any(|(of, _)| *of == id);
+        if is_there || is_again || model.device.entries.is_empty() {
             return;
         }
         let Some(server) = self.dice.pick(&servers) else {
@@ -900,8 +873,16 @@ impl Run {
         let entry = Entry::new(about, server, BTreeMap::new());
         self.access().instances.insert(id, entry.rights());
         self.there.borrow_mut().insert(about);
-        self.model.device.entries.insert(id, entry);
-        self.model.device.things.insert(about);
+        let model = &mut self.model;
+        let is_deleted = model.no_rights.contains_key(&id) || model.lost.get(&id) == Some(&about);
+        if !is_deleted && !model.state.entries.contains_key(&id) {
+            model.state.entries.insert(id, entry.clone());
+        }
+        if !model.no_things.contains(&about) {
+            model.state.things.insert(about);
+        }
+        model.device.entries.insert(id, entry);
+        model.device.things.insert(about);
     }
 
     fn finish(&mut self, happened: &mut Happened) {
@@ -1268,16 +1249,71 @@ fn rights_of_which_nothing_is_left_that_was_written_go_with_the_only_server_that
     assert!(!there.borrow().contains(&(LIGHT, 0)));
 }
 
-/// It is the only sentence of the text that the list of rules says we do not follow.
 #[test]
-fn the_account_of_a_server_stays_though_only_a_deleted_server_could_get_to_it() {
+fn an_account_that_only_a_deleted_server_could_get_to_goes_and_has_to_be_written_again() {
     let other = Rights::new(DEVICE, 0, 102);
     let rights = [(0, Rights::new(1, 2, 101)), (1, other.clone())];
     for (mut setup, _, is_protected) in both(&rights) {
         assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        if !is_protected {
+            let account = Path::Instance(0, 2);
+            setup.refused_as(Inconsistency::Unpaired(account));
+            setup.write_server(2, 102);
+        }
         assert_eq!(setup.finish(), ResponseType::Changed);
-        assert!(access(&mut setup).values().eq([&other]), "{is_protected}");
+        assert!(access(&mut setup).values().eq([&other]));
         assert!(setup.server.accounts.contains_key(&2));
+    }
+}
+
+#[test]
+fn rights_to_what_no_server_can_get_to_do_not_open_the_device_as_the_last() {
+    for (mut setup, _, _) in both(&[(0, Rights::new(21, 2, 101))]) {
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        setup.refused_as(Inconsistency::AccessControl);
+    }
+}
+
+#[test]
+fn what_a_server_makes_after_its_account_was_deleted_stays_when_that_is_written_again() {
+    let others = [
+        Rights::to_create(LIGHT).grant(101, AccessRights::CREATE),
+        Rights::new(DEVICE, 0, 102),
+    ];
+    let rights = [(0, others[0].clone()), (1, others[1].clone())];
+    for (mut setup, there, _) in both(&rights) {
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        setup.write_server(1, 101);
+        let made = Rights::new(LIGHT, 5, 101);
+        there.borrow_mut().insert((LIGHT, 5));
+        access(&mut setup).insert(2, made.clone());
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        assert_eq!(access(&mut setup)[&2], made);
+        assert!(there.borrow().contains(&(LIGHT, 5)));
+    }
+}
+
+#[test]
+fn a_right_that_is_taken_away_during_a_bootstrap_does_not_come_back() {
+    let read = AccessRights::READ;
+    let rights = Rights::new(LIGHT, 0, 102).grant(101, read).grant(103, read);
+    // The bootstrap server writes nothing of these rights, or only the owner.
+    for is_written in [false, true] {
+        for (mut setup, _, is_protected) in both(&[(0, rights.clone())]) {
+            if is_written {
+                let owner = [Node::new(Path::Resource(2, 0, 3), 102.into())];
+                assert_eq!(setup.write("/2/0/3", &owner), ResponseType::Changed);
+            }
+            assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+            let left = Rights::new(LIGHT, 0, 102).grant(101, read);
+            access(&mut setup).insert(0, left.clone());
+            setup.write_server(1, 101);
+            let expected = match is_protected {
+                true => left,
+                false => Rights::new(LIGHT, 0, 102),
+            };
+            assert_eq!(done(setup), [expected]);
+        }
     }
 }
 

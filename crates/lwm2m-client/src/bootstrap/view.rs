@@ -2,6 +2,8 @@ use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 use lwm2m_core::data::Value;
 
+#[cfg(feature = "access-control")]
+use super::rights;
 use super::{Change, Changes};
 use crate::{
     dispatch,
@@ -97,10 +99,31 @@ impl View<'_> {
                 _ => {}
             }
         }
+        #[cfg(feature = "access-control")]
+        if object == ACCESS_CONTROL {
+            let changes = self.changes;
+            let is_there =
+                |id: &u16| !changes.rights.has_settled(*id) || rights::entry(*id, self).is_some();
+            instances.retain(is_there);
+        }
         instances
     }
 
     pub fn contents(
+        &mut self,
+        object: u16,
+        instance: u16,
+        resource: &Resource,
+    ) -> Option<Contents> {
+        #[cfg(feature = "access-control")]
+        if object == ACCESS_CONTROL && self.changes.rights.has_settled(instance) {
+            return rights::entry(instance, self)?.values().remove(&resource.id);
+        }
+        self.held(object, instance, resource)
+    }
+
+    /// The same, without what is settled about the rights.
+    pub(super) fn held(
         &mut self,
         object: u16,
         instance: u16,
