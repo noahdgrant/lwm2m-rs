@@ -63,6 +63,6 @@ With the feature `firmware-update` of `lwm2m-client`, a server can [update the f
 
 There are examples for a [DWM3001CDK](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/dwm3001cdk), with an nRF52833, and for an [STM32 Nucleo board](https://github.com/noahdgrant/lwm2m-rs/tree/main/examples/stm32-nucleo), which say how much flash and RAM they take. The first has run on its board, and `Bootstrap` was tried there in a changed copy, but `Endpoint` was not. The second only builds, and has not. The tests run on a computer.
 
-There is no DTLS in this crate yet. So everything is sent in the clear, also the keys that a bootstrap server gives, and anyone on the network can read and forge it.
+There is no DTLS in this crate yet. So everything is sent in the clear, also the keys that a bootstrap server gives, and anyone on the network can read and forge it. By default the device also does all that the specification has a server ask of it, however often. So who forges the server's address can empty its battery or wear out its flash. `default_endpoint_config().protected()` has [limits against that](https://github.com/noahdgrant/lwm2m-rs#protections), which each break a rule of the specification.
 
 What is supported, what is not and how it is tested is in the [README of the repository](https://github.com/noahdgrant/lwm2m-rs#what-is-supported). The oldest supported Rust is 1.89. The license is [MIT](https://github.com/noahdgrant/lwm2m-rs/blob/main/LICENSE).

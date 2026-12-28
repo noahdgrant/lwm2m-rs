@@ -47,6 +47,9 @@ const COAP_PORT: u16 = 5683;
 /// three servers with pre-shared keys. Make `max_values`, `max_configuration_size`, `transfers.max_request_body` and
 /// `max_stored_size` larger for more, for certificates, or for other objects that the bootstrap
 /// server is to write.
+///
+/// [`Config::protected`] of it turns on what protects the device and breaks a rule of the
+/// specification.
 pub fn default_bootstrap_config() -> Config {
     const MAX_CONFIGURATION: usize = 2 * 1024;
     let client = default_client_config();
@@ -111,10 +114,11 @@ pub struct Bootstrapped {
     pub changes: Changes,
     /// The servers to register with, at least one.
     pub servers: Vec<ServerAccount>,
-    /// How long the account of the bootstrap server may be kept from now on. The application has to
-    /// call [`purge_account`](lwm2m_client::bootstrap::purge_account) then, also when the device has
-    /// restarted since: store when that is with the changes. An [`Endpoint`](crate::Endpoint) does
-    /// it by itself. `None` when it stays.
+    /// How long the account of the bootstrap server may be kept from now on. **The application has to
+    /// call [`purge_account`](lwm2m_client::bootstrap::purge_account) then** (LwM2M Core 1.1, section
+    /// 6.1.3.3), also when the device has restarted since: store when that is with the changes. The
+    /// objects are the application's again, so this does not do it. An
+    /// [`Endpoint`](crate::Endpoint) does. `None` when it stays.
     pub account_timeout: Option<Duration>,
 }
 
@@ -254,7 +258,8 @@ impl<R: Random> Bootstrap<R> {
         random: R,
     ) -> Result<Self, ParameterError> {
         let machine = bootstrap::Bootstrap::new(parameters, config, random)?;
-        let machine = machine.store_first();
+        // The application has the objects back by the time that is over.
+        let machine = machine.store_first().leave_account();
         Ok(Self { machine })
     }
 
@@ -402,6 +407,12 @@ impl<R: Random> Bootstrap<R> {
         }
         if let Err(StoredError::NotTaken(what)) = machine.stored(&done.changes, objects, now()) {
             // An object is not what it was, though nobody else has it.
+            transmit(
+                machine,
+                &socket,
+                &server,
+                own_address(&stack, &server).is_some(),
+            );
             let retry_at = match machine.poll_event() {
                 Some(Event::Failed { retry_at, .. }) => retry_at.map(instant),
                 _ => None,

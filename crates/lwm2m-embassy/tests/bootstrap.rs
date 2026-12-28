@@ -108,6 +108,7 @@ fn a_device_with_only_its_bootstrap_server_is_configured_and_registers() {
     let (to, wait_for, stack) = (Rc::clone(&flash), Rc::clone(&written), world.device);
     world.spawn(async move {
         let mut objects = objects();
+        objects.0.accounts.get_mut(&0).unwrap().account_timeout = Some(1);
         let mut buffers = Buffers::<1280>::new();
         let server = endpoint(&objects.0.accounts[&0]);
         let store = async |done: &Bootstrapped, objects: &Objects| {
@@ -123,6 +124,8 @@ fn a_device_with_only_its_bootstrap_server_is_configured_and_registers() {
         let done = run.await.unwrap();
 
         assert_eq!(bootstrap::servers(&mut objects), done.servers);
+        // That is for the application to do, which has the objects.
+        assert!(bootstrap::purge_account(&mut objects).is_some());
         let account = &done.servers[0];
         let server = endpoint(&objects.0.accounts[&account.security_instance]);
         let lifetime = objects.1.accounts[&account.server_instance].lifetime;
@@ -137,7 +140,8 @@ fn a_device_with_only_its_bootstrap_server_is_configured_and_registers() {
     let (done, mut objects) = wait(&mut world, 5, &flash);
     assert_eq!(done.servers[0].short_server_id, 7);
     assert!(done.changes.of(0).is_some() && done.changes.of(1).is_some());
-    assert_eq!(done.account_timeout, None);
+    let timeout = core::time::Duration::from_secs(1);
+    assert_eq!(done.account_timeout, Some(timeout));
     // What is stored is what the device has from now on.
     assert_eq!(bootstrap::servers(&mut objects), done.servers);
     // The flash is slow, and the server waits until it is done.

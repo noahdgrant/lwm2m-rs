@@ -14,10 +14,12 @@ use lwm2m_core::{
     registration::{Bindings, ProtocolVersion},
 };
 
+#[cfg(feature = "access-control")]
+use super::rights;
 use super::{
-    Change, Changes, INSTANCE_SIZE, Inconsistency, ServerAccount, VALUE_SIZE,
+    Change, Changes, INSTANCE_SIZE, Inconsistency, ServerAccount, VALUE_SIZE, operate,
     view::{
-        ACCESS_CONTROL, ACCOUNT_TIMEOUT, OSCORE, SECURITY, SERVER, View, find, is_configurable,
+        ACCESS_CONTROL, ACCOUNT_TIMEOUT, OSCORE, SECURITY, SERVER, View, find, is_open_to_bootstrap,
     },
 };
 #[cfg(feature = "access-control")]
@@ -37,6 +39,11 @@ pub(super) struct Limits {
     pub values: usize,
     pub stored: usize,
     pub servers: usize,
+    pub only_configurable: bool,
+    #[cfg(feature = "access-control")]
+    pub keep_rights: bool,
+    /// Whether the objects have the changes before the Bootstrap-Finish is answered.
+    pub applies: bool,
 }
 
 pub(super) struct Session {
@@ -46,6 +53,8 @@ pub(super) struct Session {
     /// What a Read is answered in when it does not say.
     format: DataFormat,
     changes: Changes,
+    #[cfg(feature = "access-control")]
+    written: rights::Written,
     /// How much was written, also what was deleted since, as
     /// [`Config::max_configuration_size`](super::Config) counts it.
     size: usize,
@@ -56,6 +65,10 @@ pub(super) struct Session {
     values_left: usize,
     max_values: usize,
     max_servers: usize,
+    only_configurable: bool,
+    #[cfg(feature = "access-control")]
+    keep_rights: bool,
+    applies: bool,
     /// Whether the server wrote access rights that this device cannot take.
     lost_access_rights: bool,
 }
@@ -71,8 +84,8 @@ pub(super) struct Outcome {
 pub(super) enum Answer {
     /// It is answered, and the session goes on.
     Done(Packet),
-    /// It is a Bootstrap-Finish. When it is accepted, the changes are for the objects to have, and
-    /// the session has nothing any more.
+    /// It is a Bootstrap-Finish. When it is accepted, the objects have the changes, or are to have them
+    /// ([`Limits::applies`]), and the session has nothing any more.
     Finished(Result<Outcome, Inconsistency>),
 }
 
@@ -80,8 +93,8 @@ impl From<Refusal> for ResponseType {
     fn from(refusal: Refusal) -> Self {
         match refusal {
             Refusal::Code(code) => code,
-            // Nothing that is asked of an object here has a later answer.
-            Refusal::Later(_) => Self::InternalServerError,
+            // Nothing that is asked of an object here has a later answer, or is held.
+            Refusal::Later(_) | Refusal::Held(_) => Self::InternalServerError,
         }
     }
 }
@@ -101,15 +114,29 @@ impl Session {
             account,
             version,
             format: format.unwrap_or(default),
+            #[cfg(feature = "access-control")]
+            changes: Changes::default().keeping_rights(limits.keep_rights),
+            #[cfg(not(feature = "access-control"))]
             changes: Changes::default(),
+            #[cfg(feature = "access-control")]
+            written: rights::Written::default(),
             size: 0,
             max_size: limits.size,
             max_stored: limits.stored,
             values_left: limits.values,
             max_values: limits.values,
             max_servers: limits.servers,
+            only_configurable: limits.only_configurable,
+            #[cfg(feature = "access-control")]
+            keep_rights: limits.keep_rights,
+            applies: limits.applies,
             lost_access_rights: false,
         }
+    }
+
+    /// Whether the objects are to get something else than they have.
+    pub fn has_changes(&self) -> bool {
+        !self.changes.is_empty()
     }
 
     /// Hears what the errors were about that requests got since the last time.
@@ -337,13 +364,27 @@ impl Session {
             Path::Resource(object, instance, id) => (object, Some(instance), Some(id)),
             Path::Root | Path::ResourceInstance(..) => return Err(BAD_REQUEST),
         };
-        let target = find(objects, object).filter(|found| is_configurable(*found));
+        let only_configurable = self.only_configurable;
+        let target =
+            find(objects, object).filter(|found| is_open_to_bootstrap(*found, only_configurable));
         let Some(target) = target else {
             self.lost_access_rights |= object == ACCESS_CONTROL;
             return Err(BAD_REQUEST);
         };
         let definition = target.definition();
         let multiple = definition.multiple;
+        // What the device says itself, and cannot be told. An optional one is left out, as one that the
+        // object does not have, and a write of another is refused.
+        let is_left_out = |resource: &&Resource| match only_configurable {
+            true => resource.fixed,
+            false => {
+                (resource.fixed || !definition.configurable) && !operate::is_writable(resource)
+            }
+        };
+        let left_out: Vec<Resource> = (definition.resources.iter())
+            .filter(is_left_out)
+            .copied()
+            .collect();
         let resources: Vec<Resource> = (definition.resources.iter())
             .filter(|resource| resource.value_type.is_some())
             .copied()
@@ -381,10 +422,11 @@ impl Session {
             }
         }
         let mut written = dispatch::gather(nodes, &resources)?;
-        for resource in resources.iter().filter(|resource| resource.fixed) {
+        for resource in left_out {
             let mut is_written = id == Some(resource.id);
             for values in written.values_mut() {
-                is_written |= values.remove(&resource.id).is_some() && resource.mandatory;
+                let had = values.remove(&resource.id).is_some();
+                is_written |= had && resource.mandatory;
             }
             if is_written {
                 return Err(BAD_REQUEST);
@@ -430,17 +472,22 @@ impl Session {
             self.changes.set_opens(None);
         }
         for (instance, values) in written {
+            #[cfg(feature = "access-control")]
+            if object == ACCESS_CONTROL {
+                self.written.note(instance, id);
+                let mut whole = match id {
+                    Some(_) => {
+                        let changes = &self.changes;
+                        rights::values(instance, &mut View { objects, changes })
+                    }
+                    None => Values::new(),
+                };
+                whole.extend(values);
+                self.changes.replace(object, instance, whole);
+                continue;
+            }
             if id.is_some() {
                 let there = there.contains(&instance);
-                #[cfg(feature = "access-control")]
-                let values = match object {
-                    ACCESS_CONTROL => {
-                        let changes = &self.changes;
-                        let mut view = View { objects, changes };
-                        super::rights::with_target(instance, values, &mut view)
-                    }
-                    _ => values,
-                };
                 self.changes.update(object, instance, values, there);
             } else {
                 self.changes.replace(object, instance, values);
@@ -450,10 +497,12 @@ impl Session {
     }
 
     /// A Bootstrap-Delete (LwM2M Core 1.1, section 6.1.7.6). The Device object, the account of the
-    /// bootstrap server and what is not configurable stay when they are among others, and are
+    /// bootstrap server and what is not open to it stay when they are among others, and are
     /// refused by themselves.
     fn delete(&mut self, path: Path, objects: &mut dyn Objects) -> Result<(), ResponseType> {
         const BAD_REQUEST: ResponseType = ResponseType::BadRequest;
+        #[cfg(feature = "access-control")]
+        let accounts = rights::accounts_before(&self.changes, objects);
         let mut view = View {
             objects: &mut *objects,
             changes: &self.changes,
@@ -468,14 +517,14 @@ impl Session {
         match path {
             Path::Root => {
                 for object in view.objects() {
-                    if view.is_configurable(object) {
+                    if view.is_open_to_bootstrap(object, self.only_configurable) {
                         let instances = view.instances(object).into_iter();
                         targets.extend(instances.map(|instance| (object, instance)));
                     }
                 }
             }
             Path::Object(object) | Path::Instance(object, _) => {
-                if !view.is_configurable(object) {
+                if !view.is_open_to_bootstrap(object, self.only_configurable) {
                     return Err(BAD_REQUEST);
                 }
                 let mut instances = view.instances(object);
@@ -507,6 +556,10 @@ impl Session {
         for (object, instance) in targets.into_iter().chain(orphans) {
             let there =
                 find(objects, object).is_some_and(|object| object.instances().contains(&instance));
+            #[cfg(feature = "access-control")]
+            if object == ACCESS_CONTROL {
+                self.written.forget(instance);
+            }
             self.changes.delete(object, instance, there);
         }
         #[cfg(feature = "access-control")]
@@ -514,6 +567,21 @@ impl Session {
             && find(objects, ACCESS_CONTROL).is_some_and(|object| object.definition().configurable)
         {
             self.changes.set_opens(Some(true));
+        }
+        #[cfg(feature = "access-control")]
+        if !self.keep_rights
+            && matches!(
+                path,
+                Path::Root | Path::Object(SECURITY) | Path::Instance(SECURITY, _)
+            )
+        {
+            rights::unbootstrap(
+                accounts,
+                self.only_configurable,
+                &mut self.written,
+                &mut self.changes,
+                objects,
+            );
         }
         Ok(())
     }
@@ -528,8 +596,13 @@ impl Session {
         #[cfg_attr(not(feature = "access-control"), expect(unused_mut))]
         let mut replaced = self.replace_account(&mut changes, objects);
         #[cfg(feature = "access-control")]
-        super::rights::clean_up(&mut changes, objects, &mut replaced);
-        let checked = self.check(&changes, objects);
+        rights::clean_up(&mut changes, objects, &mut replaced);
+        let checked = self.check(&changes, objects).and_then(|checked| {
+            if self.applies {
+                changes.apply_all(objects)?;
+            }
+            Ok(checked)
+        });
         match checked {
             Ok((servers, account_timeout)) => Ok(Outcome {
                 changes,
@@ -706,8 +779,13 @@ fn stored_size(view: &mut View<'_>) -> usize {
     for object in view.objects() {
         let is_changed = view.changes.of(object).is_some();
         let resources = view.definition(object, |definition| {
-            let counts = definition.configurable && (definition.multiple || is_changed);
-            let resources = definition.resources.iter().filter(|it| counts && !it.fixed);
+            let resources = definition.resources.iter().filter(|resource| {
+                match definition.configurable {
+                    true => (definition.multiple || is_changed) && !resource.fixed,
+                    // It limits by itself what servers can make of it.
+                    false => is_changed && operate::is_writable(resource),
+                }
+            });
             resources.copied().collect::<Vec<_>>()
         });
         let resources = resources.unwrap_or_default();

@@ -405,6 +405,9 @@ fn run(case: &mut Case) {
         .pick(&[None, Some(0), Some(10), Some(1000)])
         .map(Duration::from_secs);
     config.confirm_every = Duration::from_secs(rng.pick(&[0, 0, 100]));
+    if rng.percent(50) {
+        config = config.protected();
+    }
     // Each has the values it was sent, those to send, and those that are stored.
     let copies = config.max_observations * (config.max_stored_notifications + 2);
     let observations_limit = copies * OBSERVED;

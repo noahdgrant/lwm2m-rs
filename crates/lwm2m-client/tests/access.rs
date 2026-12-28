@@ -291,10 +291,14 @@ impl World {
         Self::with(things(access), ProtocolVersion::V1_1)
     }
 
-    fn with(mut things: Things, version: ProtocolVersion) -> Self {
+    fn with(things: Things, version: ProtocolVersion) -> Self {
+        Self::configured(things, version, Config::default())
+    }
+
+    fn configured(mut things: Things, version: ProtocolVersion, config: Config) -> Self {
         let mut clients = Vec::new();
         for instance in things.server.accounts.clone().into_keys() {
-            let mut config = Config::default();
+            let mut config = config.clone();
             config.server_instance = instance;
             let mut parameters = Register::new("dev", 0);
             parameters.version = version;
@@ -754,12 +758,56 @@ fn servers_can_make_no_more_instances_than_there_is_room_for() {
 }
 
 #[test]
-fn the_last_rights_stay_when_what_they_are_about_is_deleted() {
+fn the_last_rights_go_too_with_what_they_are_about() {
     let mut world = World::new([Rights::new(3311, 0, 1)]);
+    assert_eq!(code(&world.get(2, "/3311/1/1")), "4.01");
+    world.events(1);
+    assert_eq!(world.plain(1, RequestType::Delete, "/3311/0"), "2.02");
+    let deleted = ["/3311/0", "/2/0"].map(|at| Event::Deleted(path(at)));
+    assert_eq!(world.tell(1), deleted);
+    assert!(world.access().instances.is_empty());
+    // Without any, each server can do everything.
+    assert_eq!(code(&world.get(2, "/3311/1/1")), "2.05");
+}
+
+#[test]
+fn the_last_rights_stay_when_what_they_are_about_is_deleted() {
+    let things = things([Rights::new(3311, 0, 1)]);
+    let mut config = Config::default();
+    config.keep_last_rights = true;
+    let mut world = World::configured(things, ProtocolVersion::V1_1, config);
     assert_eq!(world.plain(1, RequestType::Delete, "/3311/0"), "2.02");
     // Without any, server 2 could do everything.
     assert_eq!(world.access().instances.len(), 1);
     assert_eq!(code(&world.get(2, "/3311/1/1")), "4.01");
+}
+
+#[test]
+fn a_server_that_does_not_own_the_last_rights_cannot_take_them_away() {
+    for config in [Config::default(), Config::default().protected()] {
+        let last = Rights::new(3311, 0, 1).grant(2, DELETE);
+        // Of an owner that may not manage them, and one that nobody is.
+        for owner in [last.owner, 9] {
+            let mut rights = last.clone();
+            rights.owner = owner;
+            let mut world = World::configured(
+                things([rights.clone()]),
+                ProtocolVersion::V1_1,
+                config.clone(),
+            );
+            assert_eq!(world.plain(2, RequestType::Delete, "/3311/0"), "2.02");
+            assert_eq!(code(&world.get(2, "/3311/1/1")), "4.01");
+            assert!(world.access().instances.values().eq([&rights]));
+        }
+        // Others go.
+        let rights = [
+            Rights::new(3311, 0, 1).grant(2, DELETE),
+            Rights::new(3311, 1, 1),
+        ];
+        let mut world = World::configured(things(rights.clone()), ProtocolVersion::V1_1, config);
+        assert_eq!(world.plain(2, RequestType::Delete, "/3311/0"), "2.02");
+        assert!(world.access().instances.values().eq([&rights[1]]));
+    }
 }
 
 #[test]

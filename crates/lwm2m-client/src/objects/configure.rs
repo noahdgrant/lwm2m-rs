@@ -133,6 +133,11 @@ impl Configure for Device {
             *field = Some(text(contents, max)?);
             return Some(());
         }
+        if let (13, Contents::Single(Value::Time(time))) = (resource, contents) {
+            // The rest is done whether the application takes the time or not.
+            let _ = self.set_time(Some(*time));
+            return Some(());
+        }
         let small = |max| number(contents, 0..=max)?.try_into().ok();
         match resource {
             6..=8 => {

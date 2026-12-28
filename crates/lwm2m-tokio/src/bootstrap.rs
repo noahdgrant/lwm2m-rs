@@ -24,6 +24,9 @@ type Machine = lwm2m_client::bootstrap::Bootstrap<OsRandom>;
 /// The specifications' values, except that the device never gives up: after several attempts it
 /// waits 15 minutes, and goes on for ever, as a client with
 /// [`default_client_config`](crate::default_client_config) does.
+///
+/// [`Config::protected`] of it turns on what protects the device and breaks a rule of the
+/// specification.
 pub fn default_bootstrap_config() -> Config {
     let mut config = Config::default();
     config.retry = crate::default_client_config().retry;
@@ -85,7 +88,8 @@ impl std::error::Error for BootstrapError {}
 /// if bootstrap::servers(&mut objects).is_empty() {
 ///     let bootstrap = Bootstrap::new(connector, BootstrapRequest::new("my-device"))?;
 ///     let done = bootstrap.run(&mut objects).await?;
-///     // Store `done.changes` here.
+///     // Store `done.changes` here. When `done.account_timeout` is over, the application has to
+///     // call `bootstrap::purge_account`.
 ///     tokio::spawn(done.answer.send());
 /// }
 ///
@@ -319,7 +323,8 @@ impl<C: Connector> Bootstrap<C> {
 }
 
 fn machine(parameters: &BootstrapRequest, config: Config) -> Result<Machine, ParameterError> {
-    Machine::new(parameters.clone(), config, OsRandom)
+    // The application has the objects back by the time that is over.
+    Machine::new(parameters.clone(), config, OsRandom).map(Machine::leave_account)
 }
 
 /// What a [`Bootstrap`] came to. The objects have it already.
@@ -331,10 +336,11 @@ pub struct Bootstrapped<C: Connection> {
     pub changes: Changes,
     /// The servers to register with, at least one.
     pub servers: Vec<ServerAccount>,
-    /// How long the account of the bootstrap server may be kept from now on. The application has to
-    /// call [`purge_account`](lwm2m_client::bootstrap::purge_account) then, also when the device has
-    /// restarted since: store when that is with the changes. An [`Endpoint`](crate::Endpoint) does
-    /// it by itself. `None` when it stays.
+    /// How long the account of the bootstrap server may be kept from now on. **The application has to
+    /// call [`purge_account`](lwm2m_client::bootstrap::purge_account) then** (LwM2M Core 1.1, section
+    /// 6.1.3.3), also when the device has restarted since: store when that is with the changes. The
+    /// objects are the application's again, so this does not do it. An
+    /// [`Endpoint`](crate::Endpoint) does. `None` when it stays.
     pub account_timeout: Option<Duration>,
     /// What tells the bootstrap server that the device has it.
     pub answer: FinishAnswer<C>,

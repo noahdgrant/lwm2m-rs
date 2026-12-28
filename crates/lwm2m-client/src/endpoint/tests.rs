@@ -263,6 +263,13 @@ fn uri(id: u16) -> String {
     format!("coap://server-{id}.example.com")
 }
 
+fn listening() -> Config {
+    Config {
+        listen: true,
+        ..Config::default()
+    }
+}
+
 impl World {
     /// One with an account of the bootstrap server, as instance 0 of the Security object.
     fn new() -> Self {
@@ -308,11 +315,15 @@ impl World {
 
     /// One that lets the bootstrap server start.
     fn listening() -> Self {
-        let config = Config {
-            listen: true,
+        Self::with(listening())
+    }
+
+    /// One with a limit to the bootstraps that servers trigger, and no other protection.
+    fn with_few_triggers() -> Self {
+        Self::with(Config {
+            limit_triggers: true,
             ..Config::default()
-        };
-        Self::with(config)
+        })
     }
 
     /// The connection to the bootstrap server.
@@ -1097,7 +1108,11 @@ fn an_alert_gets_to_an_object_behind_a_pointer() {
 
 #[test]
 fn updates_that_one_server_triggers_for_another_have_a_limit() {
-    let mut world = World::new().server(1, Accept, any).server(2, Accept, any);
+    let mut config = Config::default();
+    config.client.limit_updates = true;
+    let mut world = World::with(config)
+        .server(1, Accept, any)
+        .server(2, Accept, any);
     world.objects.1.accounts.get_mut(&2).unwrap().lifetime = 86_400;
     let mut world = world.start();
     world.log.clear();
@@ -1504,7 +1519,7 @@ fn a_reason_to_bootstrap_that_is_gone_does_not_make_it_do_so_later() {
 
 #[test]
 fn what_a_server_triggers_has_a_limit_of_its_own() {
-    let mut world = World::new().server(1, Accept, any);
+    let mut world = World::with_few_triggers().server(1, Accept, any);
     world.objects.1.can_bootstrap = true;
     let mut world = world.start();
     let peer = world.peer(1);
@@ -1531,7 +1546,7 @@ fn what_a_server_triggers_has_a_limit_of_its_own() {
     assert_eq!(world.bootstraps(), [172_800, 172_860, 172_980]);
 
     // It does not have to wait for the others.
-    let mut world = World::new();
+    let mut world = World::with_few_triggers();
     world.objects.1.can_bootstrap = true;
     world.configure(&[(1, &[])]);
     let mut world = world.start();
@@ -1556,10 +1571,25 @@ fn trigger_for(world: &mut World, days: u64) {
 }
 
 #[test]
+fn a_server_can_have_the_device_bootstrap_as_often_as_it_wants() {
+    let mut world = World::new().server(1, Accept, any);
+    world.objects.1.can_bootstrap = true;
+    let mut world = world.start();
+    let peer = world.peer(1);
+    for _ in 0..30 {
+        world.ask(peer, RequestType::Post, "/1/1/9", &[]);
+        world.settle();
+        world.run(1);
+    }
+    let each_minute: Vec<_> = (0..30).map(|minute| minute * 60).collect();
+    assert_eq!(world.bootstraps(), each_minute);
+}
+
+#[test]
 fn a_new_registration_does_not_lift_the_limit_of_what_a_server_triggers() {
     // The bootstrap server writes the account each time, or gives it to another server.
     for others in [vec![1], vec![1, 2]] {
-        let mut world = World::new();
+        let mut world = World::with_few_triggers();
         world.objects.1.can_bootstrap = true;
         world.delete("/0");
         world.configure(&[(1, &[])]);
@@ -1577,7 +1607,9 @@ fn a_new_registration_does_not_lift_the_limit_of_what_a_server_triggers() {
 
 #[test]
 fn a_new_server_waits_as_the_one_that_has_triggered_the_bootstrap_would() {
-    let mut world = World::new().server(1, Accept, any).server(2, Accept, any);
+    let mut world = World::with_few_triggers()
+        .server(1, Accept, any)
+        .server(2, Accept, any);
     world.objects.1.can_bootstrap = true;
     let mut world = world.start();
     let [first, second] = [1, 2].map(|id| world.peer(id));
@@ -1601,7 +1633,7 @@ fn a_new_server_waits_as_the_one_that_has_triggered_the_bootstrap_would() {
 
 #[test]
 fn a_new_start_does_not_lift_the_limits() {
-    let mut world = World::new()
+    let mut world = World::with_few_triggers()
         .server(1, Accept, any)
         .server(2, FORBIDDEN, any);
     world.objects.1.can_bootstrap = true;
@@ -1633,7 +1665,7 @@ fn a_new_start_does_not_lift_the_limits() {
     world.run(DAY);
     assert_eq!(world.bootstraps(), [now + 900]);
 
-    let mut world = World::new().server(1, Accept, any);
+    let mut world = World::with_few_triggers().server(1, Accept, any);
     world.objects.1.can_bootstrap = true;
     let mut world = world.start();
     trigger_for(&mut world, 1);
@@ -2138,7 +2170,7 @@ fn a_bootstrap_that_a_server_has_triggered_counts_when_the_application_starts_ag
         "deregister, start, store",
         "deregister, store, start",
     ] {
-        let mut world = World::new().server(1, Accept, any);
+        let mut world = World::with_few_triggers().server(1, Accept, any);
         world.objects.1.can_bootstrap = true;
         world.stores_later = true;
         let mut world = world.start();
@@ -2173,7 +2205,7 @@ fn a_bootstrap_that_a_server_has_triggered_counts_when_the_application_starts_ag
 
 #[test]
 fn the_wait_after_a_bootstrap_begins_when_it_is_stored_however_late_that_is() {
-    let mut world = World::new().server(1, Accept, any);
+    let mut world = World::with_few_triggers().server(1, Accept, any);
     world.objects.1.can_bootstrap = true;
     world.stores_later = true;
     let mut world = world.start();
@@ -3174,8 +3206,8 @@ fn starts_that_never_finish_leave_the_servers_most_of_the_time() {
 }
 
 /// A device whose server may have it bootstrap.
-fn triggered() -> World {
-    let mut world = World::listening().server(1, Accept, any);
+fn triggered(world: World) -> World {
+    let mut world = world.server(1, Accept, any);
     world.objects.1.can_bootstrap = true;
     world.configure(&[(1, &[])]);
     let mut world = world.start();
@@ -3191,7 +3223,7 @@ fn trigger(world: &mut World) {
 
 #[test]
 fn a_trigger_that_waits_outlives_a_bootstrap_of_the_server_that_fails() {
-    let mut world = triggered();
+    let mut world = triggered(World::with(listening().protected()));
     trigger(&mut world);
     assert_eq!(world.bootstraps(), [0]);
     // The next one waits for a minute.
@@ -3217,7 +3249,7 @@ fn a_trigger_that_waits_outlives_a_bootstrap_of_the_server_that_fails() {
 
 #[test]
 fn a_trigger_during_a_bootstrap_of_the_server_is_not_taken_and_lost() {
-    let mut world = triggered();
+    let mut world = triggered(World::listening());
     begin(&mut world);
     // It gets no answer, so the server asks again.
     trigger(&mut world);
@@ -3235,7 +3267,7 @@ fn a_trigger_during_a_bootstrap_of_the_server_is_not_taken_and_lost() {
 
 #[test]
 fn a_bootstrap_that_the_application_wants_comes_after_one_of_the_server_that_fails() {
-    let mut world = triggered();
+    let mut world = triggered(World::listening());
     begin(&mut world);
     (world.endpoint)
         .bootstrap(&mut world.objects, world.now)
@@ -3366,7 +3398,7 @@ fn can_begin(world: &mut World) -> bool {
 /// Has the bootstrap server start five times and never finish, so that the next one has to wait
 /// until 1207 seconds after the last one began. That was 300 seconds ago.
 fn after_failed_starts() -> World {
-    let mut world = triggered();
+    let mut world = triggered(World::listening());
     for minutes in [10, 10, 10, 15, 5] {
         world.bootstrap_events();
         begin(&mut world);
@@ -3430,7 +3462,7 @@ fn a_start_that_finishes_makes_the_waits_short_again() {
 #[test]
 fn a_bootstrap_that_the_application_wants_is_not_needed_after_one_of_the_server() {
     let wanted = || {
-        let mut world = triggered();
+        let mut world = triggered(World::listening());
         begin(&mut world);
         (world.endpoint)
             .bootstrap(&mut world.objects, world.now)
@@ -3707,10 +3739,17 @@ fn the_time_goes_on_when_the_device_has_deregistered() {
     assert!(!world.endpoint.is_active());
 }
 
+/// With no other protection.
+fn keeps_last_account() -> Config {
+    let mut config = Config::default();
+    config.bootstrap.keep_last_account = true;
+    config
+}
+
 #[test]
 fn what_the_application_does_to_the_account_counts() {
     let start = || {
-        let mut world = kept_for(100, Config::default());
+        let mut world = kept_for(100, keeps_last_account());
         world.configure(&[(1, &[])]);
         let mut world = world.start();
         world.log();
@@ -3738,6 +3777,32 @@ fn what_the_application_does_to_the_account_counts() {
     world.run(5);
     assert_eq!(world.log(), [""; 0]);
     assert!(world.objects.0.accounts.contains_key(&0));
+}
+
+#[test]
+fn the_account_of_the_bootstrap_server_goes_also_when_there_is_no_other() {
+    for (config, stays) in [(Config::default(), false), (keeps_last_account(), true)] {
+        let mut world = kept_for(100, config);
+        world.configure(&[(1, &[])]);
+        let mut world = world.start();
+        world.log();
+        world.objects.0.accounts.remove(&1);
+        world.objects.1.accounts.clear();
+        world.run(5);
+        assert_eq!(world.log().contains(&"100 purged".to_string()), !stays);
+        assert_eq!(world.objects.0.accounts.contains_key(&0), stays);
+    }
+}
+
+#[test]
+fn the_protections_of_an_endpoint_are_those_of_all_it_has() {
+    let config = Config::default();
+    assert!(!config.limit_triggers);
+    let config = config.protected();
+    assert!(config.limit_triggers);
+    assert_eq!(config.client, crate::Config::default().protected());
+    let bootstrap = bootstrap::Config::default().protected();
+    assert_eq!(config.bootstrap, bootstrap);
 }
 
 #[test]

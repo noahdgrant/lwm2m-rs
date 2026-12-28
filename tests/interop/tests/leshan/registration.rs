@@ -104,7 +104,8 @@ async fn our_client_registers_with_leshan(host: &str, version: ProtocolVersion) 
 
     // Leshan goes by the Updates, so a Write that is refused changes nothing there either.
     let resource = format!("{path}/1/0/1?format=TEXT");
-    for (lifetime, answer, expected) in [(1, "BAD_REQUEST(400)", 600), (120, "CHANGED(204)", 120)] {
+    for (lifetime, answer, expected) in [(-1, "BAD_REQUEST(400)", 600), (120, "CHANGED(204)", 120)]
+    {
         let value = json!({"id": 1, "kind": "singleResource", "type": "INTEGER", "value": lifetime.to_string()});
         let (_, answered) = leshan.request("PUT", &resource, Some(&value)).await;
         assert_eq!(answered["status"], answer);

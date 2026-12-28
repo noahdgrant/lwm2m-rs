@@ -56,6 +56,11 @@
 //! datagram can be forged. That goes for a bootstrap too: the keys that a bootstrap server gives are
 //! sent in the clear.
 //!
+//! By default a server gets all that the specification gives it, such as an Update each time it asks
+//! for one. So anyone who forges its address can have the device send all the time, and bootstrap and
+//! write its flash. [`protected`](lwm2m_client::endpoint::Config::protected) of each configuration
+//! has limits against that: see [`lwm2m_client::endpoint`](lwm2m_client::endpoint#protections).
+//!
 //! # Features
 //!
 //! `proto-ipv4` and `medium-ethernet` are on by default, and `proto-ipv6` is not. Each turns on the

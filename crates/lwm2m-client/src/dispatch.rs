@@ -11,7 +11,7 @@ use core::time::Duration;
 use lwm2m_core::{
     arguments::Arguments,
     attributes::{AttributeChanges, Attributes},
-    coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
+    coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType, option_value},
     data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     discover::{self, Link},
     links::{self, AlternatePath, ObjectId, ObjectLink, ObjectLinks, ParseLinksError, Version},
@@ -23,8 +23,9 @@ use lwm2m_core::{
 #[cfg(feature = "firmware-update")]
 use crate::object::Piece;
 use crate::{
-    Event,
+    Config, Event,
     access::{self, Need, Origins, Permitted, Right},
+    bootstrap::view::ACCESS_CONTROL,
     later::{Request, TicketId},
     object::{CanWrite, Contents, Error, Object, Objects, Operations, Resource, Values},
 };
@@ -32,8 +33,9 @@ use crate::{
 /// The objects no server gets to: Security and OSCORE.
 const HIDDEN_OBJECTS: [u16; 2] = [0, 21];
 
-/// The Server object, and its Binding.
+/// The Server object, its Lifetime and its Binding.
 const SERVER: u16 = 1;
+const LIFETIME: u16 = 1;
 pub(crate) const BINDING: u16 = 7;
 
 pub(crate) const DEVICE: u16 = 3;
@@ -222,6 +224,15 @@ impl Done {
         self.events.iter().filter_map(Event::touched)
     }
 
+    /// Whether this changes which instances there are, or who may do what.
+    pub(crate) fn changes_rights(&self) -> bool {
+        self.events.iter().any(|event| match event {
+            Event::Created(_) | Event::Deleted(_) => true,
+            Event::Written(path) => object_id(path) == Some(ACCESS_CONTROL),
+            _ => false,
+        })
+    }
+
     /// Whether this creates the instance.
     pub(crate) fn creates(&self, path: Path) -> bool {
         self.events.contains(&Event::Created(path))
@@ -238,6 +249,9 @@ pub(crate) struct Asking<'a> {
     pub(crate) read: &'a BTreeMap<Place, Result<Contents, Error>>,
     /// Whether another request that waits creates the instance.
     pub(crate) reserved: &'a dyn Fn(Path) -> bool,
+    /// How many seconds a server is told to wait that wants to make or delete an instance, or write
+    /// rights, while these are held.
+    pub(crate) held: Option<u32>,
     /// What the objects were asked to change. They may have changed something there also when they
     /// refused, or answer later.
     pub(crate) touched: Vec<Path>,
@@ -261,12 +275,20 @@ impl Asking<'_> {
         })
     }
 
+    fn check_held(&self) -> Result<(), Refusal> {
+        self.held
+            .map_or(Ok(()), |seconds| Err(Refusal::Held(seconds)))
+    }
+
     /// Asks an object to do something, which then comes to `done`.
     fn conclude(
         &mut self,
         done: Done,
         action: impl FnOnce(&mut Request) -> Result<(), Error>,
     ) -> Answer {
+        if done.changes_rights() {
+            self.check_held()?;
+        }
         self.touched.extend(done.touched());
         match self.ask(action) {
             Ok(()) => Ok(done),
@@ -295,6 +317,8 @@ impl NoAnswer {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Refusal {
     Later(Later),
+    /// A bootstrap is under way, and the server may try again after so many seconds.
+    Held(u32),
     Code(ResponseType),
 }
 
@@ -336,6 +360,10 @@ pub(crate) struct Dispatcher {
     attributes: BTreeMap<Path, Attributes>,
     max_attribute_paths: usize,
     max_values: usize,
+    /// The shortest lifetime that a server can write, in seconds.
+    shortest_lifetime: u32,
+    #[cfg(feature = "access-control")]
+    keep_last_rights: bool,
     /// How many times the attributes changed.
     revision: u32,
 }
@@ -345,16 +373,18 @@ impl Dispatcher {
         root: Option<AlternatePath>,
         version: ProtocolVersion,
         supported: Bindings,
-        max_attribute_paths: usize,
-        max_values: usize,
+        config: &Config,
     ) -> Self {
         Self {
             root,
             version,
             supported,
             attributes: BTreeMap::new(),
-            max_attribute_paths,
-            max_values,
+            max_attribute_paths: config.max_attribute_paths,
+            max_values: config.max_values,
+            shortest_lifetime: config.shortest_lifetime,
+            #[cfg(feature = "access-control")]
+            keep_last_rights: config.keep_last_rights,
             revision: 0,
         }
     }
@@ -455,6 +485,13 @@ impl Dispatcher {
         match answer {
             Ok(done) => self.settle(done, objects),
             Err(Refusal::Later(later)) => Outcome::Later(later),
+            Err(Refusal::Held(seconds)) => {
+                // RFC 7252, section 5.9.3.4.
+                let mut reply = Reply::code(ResponseType::ServiceUnavailable);
+                let seconds = option_value::OptionValueU32(seconds);
+                (reply.response).add_option_as(CoapOption::MaxAge, seconds);
+                Outcome::Answered(reply)
+            }
             Err(Code(code)) => Outcome::Answered(Reply::code(code)),
         }
     }
@@ -543,7 +580,11 @@ impl Dispatcher {
         if !are_there(&done.new, objects) {
             return Outcome::Answered(Reply::code(ResponseType::InternalServerError));
         }
-        let followed = access::follow(&done.events, done.server, objects);
+        #[cfg(feature = "access-control")]
+        let keep_last = self.keep_last_rights;
+        #[cfg(not(feature = "access-control"))]
+        let keep_last = false;
+        let followed = access::follow(&done.events, done.server, keep_last, objects);
         done.events.extend(followed);
         for event in &done.events {
             if let Event::Deleted(path) = event {
@@ -562,6 +603,7 @@ impl Dispatcher {
     pub(crate) fn refuse(refusal: impl Into<Refusal>) -> Packet {
         response(match refusal.into() {
             Code(code) => code,
+            Refusal::Held(_) => ResponseType::ServiceUnavailable,
             Refusal::Later(_) => ResponseType::InternalServerError,
         })
     }
@@ -889,7 +931,9 @@ impl Dispatcher {
                     }
                     let mut read = Vec::new();
                     match target.read_into(instance, &resource, asking, &mut read) {
-                        Err(Refusal::Later(later)) => return Err(Refusal::Later(later)),
+                        Err(refusal @ (Refusal::Later(_) | Refusal::Held(_))) => {
+                            return Err(refusal);
+                        }
                         Err(Code(ResponseType::Unauthorized)) => is_denied = true,
                         Err(Code(code)) => {
                             // The server could not tell from no value that too many wait.
@@ -991,7 +1035,11 @@ impl Dispatcher {
                 target.merge(*instance, values, asking)?;
                 new.extend(target.brought(*instance, values));
                 self.check_binding((*object, *instance), values, asking.server, objects)?;
+                self.check_lifetime((*object, *instance), values, asking.server, objects)?;
             }
+        }
+        if writes.iter().any(|(object, _)| *object == ACCESS_CONTROL) {
+            asking.check_held()?;
         }
         // The values are read, and may be large.
         request.payload = Vec::new();
@@ -1313,6 +1361,7 @@ impl Dispatcher {
             target.merge(instance, &mut values, asking)?;
         }
         self.check_binding((object, instance), &values, asking.server, objects)?;
+        self.check_lifetime((object, instance), &values, asking.server, objects)?;
         // The values are read, and may be large.
         request.payload = Vec::new();
 
@@ -1437,6 +1486,29 @@ impl Dispatcher {
         let mut request = Request::new(server, None);
         match target.object.read(instance, BINDING, &mut request) {
             Ok(Contents::Single(Value::String(held))) if held == *text => Ok(()),
+            _ => Err(Code(ResponseType::BadRequest)),
+        }
+    }
+
+    /// Refuses a Lifetime of the Server object that is shorter than the application wants
+    /// ([`Config::shortest_lifetime`]). The one that is there may always be written back.
+    fn check_lifetime(
+        &self,
+        (object, instance): (u16, u16),
+        values: &Values,
+        server: u16,
+        objects: &mut dyn Objects,
+    ) -> Result<(), Refusal> {
+        let Some(Contents::Single(Value::Integer(seconds))) = values.get(&LIFETIME) else {
+            return Ok(());
+        };
+        if object != SERVER || !(1..self.shortest_lifetime.into()).contains(seconds) {
+            return Ok(());
+        }
+        let target = Target::find(objects, SERVER, Some(instance), Need::Nothing)?;
+        let mut request = Request::new(server, None);
+        match target.object.read(instance, LIFETIME, &mut request) {
+            Ok(Contents::Single(Value::Integer(held))) if held == *seconds => Ok(()),
             _ => Err(Code(ResponseType::BadRequest)),
         }
     }
