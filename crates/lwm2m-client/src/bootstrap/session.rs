@@ -152,6 +152,9 @@ impl Session {
         request: &Packet,
         objects: &mut dyn Objects,
     ) -> Result<Answer, ResponseType> {
+        // A server may have changed or made rights since the last one.
+        #[cfg(feature = "access-control")]
+        rights::catch_up(self.only_configurable, &mut self.changes, objects);
         dispatch::check_options(request)?;
         let MessageClass::Request(method) = request.header.code else {
             return Err(ResponseType::MethodNotAllowed);
@@ -575,8 +578,6 @@ impl Session {
     fn finish(&mut self, objects: &mut dyn Objects) -> Result<Outcome, Inconsistency> {
         // Not a copy, for which a small device may have no room.
         let mut changes = mem::take(&mut self.changes);
-        #[cfg(feature = "access-control")]
-        rights::catch_up(self.only_configurable, &mut changes, objects);
         #[cfg(feature = "access-control")]
         let opens = changes.opens();
         #[cfg_attr(not(feature = "access-control"), expect(unused_mut))]
