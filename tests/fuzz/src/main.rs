@@ -19,8 +19,10 @@
 //! - `endpoint` has a device with several servers and a bootstrap server, that take it, refuse it or
 //!   say nothing. It may not register or bootstrap again before its time, nor bootstrap too often in
 //!   ten days, and always has a next time to do something, unless it is to have none.
+//! - `directory` has certificates with constraints on directory names, which the library that
+//!   follows certificates checks. A model says which names an authority may sign for.
 //!
-//! In the last five nothing may be due in the past once it was done, the memory in use has a
+//! In the five before the last nothing may be due in the past once it was done, the memory in use has a
 //! limit, and whatever came before, everything ends and the next exchange works.
 //!
 //! It is plain Rust and not libFuzzer, which needs a nightly compiler and C++, and so could be
@@ -35,6 +37,7 @@ mod bootstrap;
 mod case;
 mod client;
 mod data;
+mod directory;
 mod endpoint;
 mod generate;
 mod link;
@@ -65,7 +68,7 @@ Usage: scripts/fuzz.sh [TARGET...] [--cases N | --minutes N] [--jobs N]
 
 Without TARGET it runs all of them. Without --cases and --minutes it runs what CI does.
 Targets: data, links, discover, attributes, arguments, registration, transfers, client, server,
-         bootstrap, endpoint
+         bootstrap, endpoint, directory
   --cases N    this many cases of each target, always the same ones
   --minutes N  as many cases as there is time for, other ones each time
   --jobs N     this many processes (default: one for each core)
@@ -100,6 +103,7 @@ const TARGETS: &[Target] = &[
     server::TARGET,
     bootstrap::TARGET,
     endpoint::TARGET,
+    directory::TARGET,
 ];
 
 fn main() -> ExitCode {

@@ -35,4 +35,4 @@ deny = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = ["https://github.com/noahdgrant/dimpl"]
+allow-git = ["https://github.com/noahdgrant/dimpl", "https://github.com/noahdgrant/webpki"]

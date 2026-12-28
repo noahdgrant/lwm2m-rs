@@ -62,8 +62,16 @@ impl CertificateChecks {
     ///
     /// **A URI and a Common Name never count then**, nor an address that is written as a DNS name. So
     /// clients with names such as `urn:dev:ops:32473-1` cannot have an authority with name
-    /// constraints. Constraints on URIs refuse each certificate that has one, and those on directory
-    /// names refuse every certificate.
+    /// constraints. Constraints on URIs refuse each certificate that has one.
+    ///
+    /// Those on directory names, such as `O=Factory`, are compared with the subject of each certificate
+    /// below, and with the directory names in its Subject Alternative Name (section 7.1). Nobody is
+    /// known here by such a name, so an authority also needs constraints on DNS names or IP addresses
+    /// for one that counts. Without those it can sign for no client, and only for a server whose
+    /// certificate a client of LwM2M 1.1 knows. Letters of ASCII are the same in both cases, and spaces beside each other
+    /// are one. A value with other characters, or of an attribute that is not in RFC 5280 or one of a
+    /// few in RFC 4519, is only the same when it is so in each byte. If it is not, nobody can say
+    /// whether it is the same, and the certificate is refused.
     pub fn with_authority(mut self, authority: Certificate) -> Result<Self, DtlsError> {
         self.authorities.push(of_authority(authority)?);
         Ok(self)

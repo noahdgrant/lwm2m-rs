@@ -26,6 +26,7 @@ mod calls;
 #[cfg(feature = "cbc")]
 mod cbc;
 mod certificates;
+mod directory;
 mod names;
 mod raw_public_keys;
 mod server_name;

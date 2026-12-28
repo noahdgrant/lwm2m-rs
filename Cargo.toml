@@ -28,6 +28,8 @@ base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 # Our fork, which has raw public keys, builds with no_std, and has a client with only pre-shared
 # keys. crates.io takes no crate that depends on it, so this cannot be on main.
 dimpl = { git = "https://github.com/noahdgrant/dimpl", rev = "61b103db9edb197cc932141f634da8fd7fcb0de6", default-features = false }
+# Our fork, which has name constraints on directory names. The same goes for it.
+rustls-webpki = { git = "https://github.com/noahdgrant/webpki", rev = "f262db75d3a148d49a9c07291c87a4373cf0193c", default-features = false }
 coap-lite = { version = "0.13.3", default-features = false }
 serde_core = { version = "1.0.228", default-features = false, features = ["alloc"] }
 serde_json = { version = "1.0.145", default-features = false, features = ["alloc", "float_roundtrip"] }

@@ -23,17 +23,17 @@ use crate::keys::{
 const PAST: (&str, &str) = ("20200101000000Z", "20210101000000Z");
 const FUTURE: (&str, &str) = ("20900101000000Z", "20910101000000Z");
 
-fn certificate(der: Vec<u8>) -> Certificate {
+pub(super) fn certificate(der: Vec<u8>) -> Certificate {
     Certificate::new(der).unwrap()
 }
 
 /// An authority that has signed itself.
-fn root() -> Template {
+pub(super) fn root() -> Template {
     Template::new("root", &P384).authority()
 }
 
 /// An authority that the first has signed.
-fn middle() -> Template {
+pub(super) fn middle() -> Template {
     let usage = SIGNS_CERTIFICATES;
     Template::new("middle", &OTHER).authority().usage(usage)
 }
@@ -50,34 +50,40 @@ fn device() -> Template {
         .purpose(CLIENT_AUTH)
 }
 
-fn trusted() -> Certificate {
+pub(super) fn trusted() -> Certificate {
     certificate(root().self_signed(&P384))
 }
 
 /// The certificate, and that of the authority between it and the root.
-fn chain(leaf: &Template, middle: &Template) -> Vec<Vec<u8>> {
+pub(super) fn chain(leaf: &Template, middle: &Template) -> Vec<Vec<u8>> {
     vec![
         leaf.signed_by("middle", &OTHER),
         middle.signed_by("root", &P384),
     ]
 }
 
-fn checks() -> CertificateChecks {
+pub(super) fn checks() -> CertificateChecks {
     CertificateChecks::new().with_authority(trusted()).unwrap()
 }
 
-fn parts(chain: &[Vec<u8>]) -> Vec<&[u8]> {
+pub(super) fn parts(chain: &[Vec<u8>]) -> Vec<&[u8]> {
     chain.iter().map(Vec::as_slice).collect()
 }
 
 /// What a client that wants `example.com` says to these certificates.
-fn client_says(expected: ServerCertificate, chain: &[Vec<u8>]) -> Result<(), PeerRejected> {
+pub(super) fn client_says(
+    expected: ServerCertificate,
+    chain: &[Vec<u8>],
+) -> Result<(), PeerRejected> {
     let verifier = expected.verifier("example.com").unwrap();
     verifier.verify_certificate(&parts(chain))
 }
 
 /// What a server says to these, and the name that it has the client by.
-fn server_says(checks: CertificateChecks, chain: &[Vec<u8>]) -> Result<String, PeerRejected> {
+pub(super) fn server_says(
+    checks: CertificateChecks,
+    chain: &[Vec<u8>],
+) -> Result<String, PeerRejected> {
     let own = CertificateKeyPair::new(certificate(server().self_signed(&SERVER)), SERVER.private());
     let credentials = DtlsCredentials::new().with_certificate_authorities(
         own.unwrap(),

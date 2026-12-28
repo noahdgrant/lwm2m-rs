@@ -929,6 +929,8 @@ dependencies = [
  "lwm2m-core",
  "lwm2m-server",
  "peak_alloc",
+ "rustls-pki-types",
+ "rustls-webpki",
 ]
 
 [[package]]
@@ -1284,8 +1286,7 @@ checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
 [[package]]
 name = "rustls-webpki"
 version = "0.103.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
+source = "git+https://github.com/noahdgrant/webpki?rev=f262db75d3a148d49a9c07291c87a4373cf0193c#f262db75d3a148d49a9c07291c87a4373cf0193c"
 dependencies = [
  "rustls-pki-types",
  "untrusted",
