@@ -22,42 +22,6 @@ const SERVER_HELLO: u8 = 2;
 /// The number of the extension (RFC 7366, section 5).
 const ENCRYPT_THEN_MAC: usize = 22;
 
-/// Where the cipher suites are in a ClientHello: after the headers, the version, the random, an empty
-/// session ID and the cookie.
-fn suites_at(hello: &[u8]) -> usize {
-    let cookie = 13 + 12 + 2 + 32 + 1;
-    assert_eq!(hello[cookie - 1], 0);
-    cookie + 1 + usize::from(hello[cookie])
-}
-
-/// The cipher suites that this ClientHello offers.
-fn offered(hello: &[u8]) -> Vec<u16> {
-    let at = suites_at(hello);
-    let length = usize::from(u16::from_be_bytes([hello[at], hello[at + 1]]));
-    let suites = hello[at + 2..][..length].chunks(2);
-    suites
-        .map(|suite| u16::from_be_bytes(suite.try_into().unwrap()))
-        .collect()
-}
-
-/// Puts these in the place of the cipher suites that it offers.
-fn offering(hello: &[u8], suites: &[u16]) -> Vec<u8> {
-    let at = suites_at(hello);
-    let old = 2 * offered(hello).len();
-    let new: Vec<u8> = suites
-        .iter()
-        .flat_map(|suite| suite.to_be_bytes())
-        .collect();
-    let mut hello = hello.to_vec();
-    hello.splice(at + 2..at + 2 + old, new.iter().copied());
-    for length in [11, 15, 23, at] {
-        let before = usize::from(u16::from_be_bytes([hello[length], hello[length + 1]]));
-        let after = u16::try_from(before - old + new.len()).unwrap();
-        hello[length..length + 2].copy_from_slice(&after.to_be_bytes());
-    }
-    hello
-}
-
 /// The ClientHello that this client sends with the cookie of the server. Each that it sends is altered
 /// like this on the way, as the cookie is for what the first one offers (RFC 6347, section 4.2.1).
 fn hello(

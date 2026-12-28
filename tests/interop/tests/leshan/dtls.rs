@@ -535,15 +535,14 @@ async fn leshans_clients_that_have_better_than_cbc_use_that_with_us() {
 }
 
 #[tokio::test]
-async fn leshans_clients_that_have_only_cbc_get_no_answer_when_we_have_turned_it_off() {
+async fn leshans_clients_that_have_only_cbc_are_told_when_we_have_turned_it_off() {
     let network = Network::new();
     let credentials = credentials_of_every_kind().without_cbc_cipher_suites();
     let (_server, mut events) = serve_every_kind(credentials).await;
     for (name, args) in devices_of_every_kind() {
         let [cbc, _] = suites_of(name);
         let mut leshan = start_device(&network, name, &args, &["-oc", "-c", cbc, "-vv"]);
-        // The ClientHello with the cookie, after 2 seconds.
-        leshan.wait_for_log("Resending flight 3").await;
+        leshan.wait_for_log("fatal alert/HANDSHAKE_FAILURE").await;
         assert!(events.try_recv().is_err());
         leshan.kill().await;
     }

@@ -545,6 +545,66 @@ fn a_client_without_dtls_1_2_is_told_the_version_and_nothing_is_kept() {
     }
 }
 
+/// Where the cipher suites are in a ClientHello: after the headers, the version, the random, an empty
+/// session ID and the cookie.
+fn suites_at(hello: &[u8]) -> usize {
+    let cookie = 13 + 12 + 2 + 32 + 1;
+    assert_eq!(hello[cookie - 1], 0);
+    cookie + 1 + usize::from(hello[cookie])
+}
+
+/// The cipher suites that this ClientHello offers.
+fn offered(hello: &[u8]) -> Vec<u16> {
+    let at = suites_at(hello);
+    let length = usize::from(u16::from_be_bytes([hello[at], hello[at + 1]]));
+    let suites = hello[at + 2..][..length].chunks(2);
+    suites
+        .map(|suite| u16::from_be_bytes(suite.try_into().unwrap()))
+        .collect()
+}
+
+/// Puts these in the place of the cipher suites that it offers.
+fn offering(hello: &[u8], suites: &[u16]) -> Vec<u8> {
+    let at = suites_at(hello);
+    let old = 2 * offered(hello).len();
+    let new: Vec<u8> = suites
+        .iter()
+        .flat_map(|suite| suite.to_be_bytes())
+        .collect();
+    let mut hello = hello.to_vec();
+    hello.splice(at + 2..at + 2 + old, new.iter().copied());
+    for length in [11, 15, 23, at] {
+        let before = usize::from(u16::from_be_bytes([hello[length], hello[length + 1]]));
+        let after = u16::try_from(before - old + new.len()).unwrap();
+        hello[length..length + 2].copy_from_slice(&after.to_be_bytes());
+    }
+    hello
+}
+
+/// RFC 5246, section 7.4.1.3.
+#[test]
+fn a_client_without_a_cipher_suite_of_ours_is_told_so_and_nothing_is_kept() {
+    let now = Instant::now();
+    // One that nobody has, and one that goes with another kind of credentials.
+    for suite in [0x00ff, 0xc0ae] {
+        let mut server = server(DtlsConfig::default(), now);
+        let mut device = Device::new("192.0.2.1:7", "device", now);
+        let first = offering(&device.take_sent()[0], &[suite]);
+        server.receive(device.address, &first, now);
+        // It gets a cookie first, or anyone could have the alert sent to it.
+        let request = take_sent(&mut server).remove(0).1;
+        assert_eq!(message(&request), (3, 0));
+        device.receive(&request, now);
+        let with_cookie = offering(&device.take_sent()[0], &[suite]);
+        server.receive(device.address, &with_cookie, now);
+        let sent = take_sent(&mut server);
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].1[0], &sent[0].1[13..]), (21, &[2, 40][..]));
+        assert_eq!(server.poll_timeout(), None);
+        assert!(server.is_empty());
+    }
+}
+
 #[test]
 fn a_client_that_offers_a_higher_version_gets_dtls_1_2() {
     let now = Instant::now();
