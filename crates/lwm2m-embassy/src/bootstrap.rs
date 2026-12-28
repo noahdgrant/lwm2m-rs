@@ -28,8 +28,9 @@ use crate::{
 /// time.
 const LINGER: embassy_time::Duration = embassy_time::Duration::from_secs(5);
 
-/// How long the last datagrams have to leave, such as the end of a DTLS session.
-const FAREWELL: embassy_time::Duration = embassy_time::Duration::from_secs(1);
+/// How long the last datagrams have to leave, such as the end of a DTLS session. The network stack
+/// asks again for the address of a neighbour after a second.
+const FAREWELL: embassy_time::Duration = embassy_time::Duration::from_secs(3);
 
 /// The port of a `coap` URI that has none (RFC 7252, section 6.1).
 const COAP_PORT: u16 = 5683;
@@ -481,6 +482,8 @@ impl<O: Objects, R: Random> Running<'_, O, R> {
                     Event::Failed {
                         failure, retry_at, ..
                     } => {
+                        // It may be the acknowledgement of why it failed.
+                        self.transmit(link, buffer);
                         return Err(BootstrapError::Failed {
                             failure,
                             inconsistency,

@@ -202,6 +202,11 @@ pub struct Config {
     /// The default is false. Then the rights that a server has go when its account is deleted (LwM2M
     /// Transport 1.1, section 5.2.5), and the bootstrap server can delete each instance of the object by
     /// itself, also the last (Core 1.1, section 6.1.7.6). See [`Bootstrap`](Bootstrap#rights).
+    ///
+    /// It also keeps the rights of the other servers. By default one of them can lose its access to
+    /// something when the account of another is deleted: an instance of the Access Control object that
+    /// only the deleted server could access, and that no other server owns, goes with the account,
+    /// whoever has the rights in it.
     #[cfg(feature = "access-control")]
     pub keep_rights: bool,
 }
@@ -538,12 +543,16 @@ struct Pending {
 /// fewer rights than the default gives, it has the default then. But where it had none at all, it still
 /// has none.
 ///
-/// Instances of two objects stay all the same, and only the rights to them go:
+/// **Other servers can lose rights by that too.** An instance of the Access Control object (2) that
+/// only the deleted server had access to goes as any other, with the rights that it holds. The
+/// owner in it always has access to it, so it goes only when that is the deleted server, one that
+/// is deleted with it, or nobody (65535). What the rights in it are about stays, but no server has
+/// access to that any more until there are new rights to it, and neither the servers nor the
+/// bootstrap server are told. The bootstrap server can read the object before it finishes.
+/// `Config::keep_rights` is against this.
 ///
-/// - Device (3), as no Delete affects it (LwM2M Core 1.1, section 6.1.7.6).
-/// - Access Control (2). The specification has one deleted that no other server owns, and **here we do
-///   not follow it**: it holds the rights of other servers to something else, which they would lose
-///   without anybody being told. The bootstrap server can delete it by itself.
+/// The Device object (3) stays, as no Delete affects it (LwM2M Core 1.1, section 6.1.7.6), and only the
+/// rights to it go.
 ///
 /// An instance of the Server object (1) goes, also that of another server. The bootstrap server has to
 /// write it again then, or the bootstrap is refused. Rights to an instance of Security (0) or OSCORE (21)
@@ -565,16 +574,18 @@ struct Pending {
 /// - When it writes another server in the place of one, without a Bootstrap-Delete, the rights of the
 ///   one before go at the end, also those that nobody owns. With them goes each instance that nobody
 ///   else had access to, of an object that is [configurable](crate::Definition::configurable) and can
-///   have several. Any other stays: nobody but a bootstrap server gets to it then, until there are
-///   rights to it again. So it is with what was written for a server that had an account before the
-///   bootstrap and has none at the end. **Rights that are written for a server that never had one stay.**
+///   have several, but none of the Access Control object. Any other stays: nobody but a bootstrap
+///   server gets to it then, until there are rights to it again. So it is with what was written for
+///   a server that had an account before the bootstrap and has none at the end. **Rights that are
+///   written for a server that never had one stay.**
 ///
 /// **When there are no rights left, each server may do everything.** That can come about when the
 /// bootstrap server deletes the whole Access Control object, with a Delete of `/2` or `/`, or each
-/// instance of it, or the accounts of those that own them. In any other way the last rights do not go,
-/// and the bootstrap is [refused](Inconsistency::AccessControl). It is also refused when there are none,
-/// and one that the bootstrap server wrote was refused: it may have wanted to close the device. Then it
-/// has to write some, or to delete `/2`.
+/// instance of it, or the accounts of those that own them or have the only rights to them. In any
+/// other way the last rights do not go, and the bootstrap is
+/// [refused](Inconsistency::AccessControl). It is also refused when there are none, and one that
+/// the bootstrap server wrote was refused: it may have wanted to close the device. Then it has to
+/// write some, or to delete `/2`.
 ///
 /// With `Config::keep_rights` nothing goes at the Bootstrap-Delete of an account, and all is done at the
 /// end, as for a server that another takes the place of. That is only for servers that had an account

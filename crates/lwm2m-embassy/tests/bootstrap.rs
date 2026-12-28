@@ -704,3 +704,39 @@ fn a_bootstrap_server_is_told_when_an_object_refuses_what_was_stored() {
     };
     assert!(events.iter().any(told), "{events:?}");
 }
+
+#[test]
+fn a_refusal_that_comes_on_its_own_is_acknowledged() {
+    let mut world = world();
+    let acknowledged = Slot::default();
+    let (done, stack) = (Rc::clone(&acknowledged), world.server_stack);
+    world.spawn(async move {
+        let (mut rx, mut tx) = ([0; 512], [0; 512]);
+        let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 4], [PacketMetadata::EMPTY; 4]);
+        let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
+        socket.bind(BOOTSTRAP_PORT).unwrap();
+        let mut buffer = [0; 256];
+        let (length, device) = socket.recv_from(&mut buffer).await.unwrap();
+        let token = &buffer[4..4 + usize::from(buffer[0] & 0xF)];
+        assert!(length > 4 + token.len());
+        let id = [buffer[2], buffer[3]];
+        // An empty acknowledgement, and then a confirmable 4.00.
+        let empty = [&[0x60, 0], &id[..]].concat();
+        let refusal = [&[0x40 | token.len() as u8, 0x80, 0x77, 0x77], token].concat();
+        socket.send_to(&empty, device).await.unwrap();
+        socket.send_to(&refusal, device).await.unwrap();
+        let (length, _) = socket.recv_from(&mut buffer).await.unwrap();
+        *done.borrow_mut() = Some(buffer[..length].to_vec());
+    });
+    let ended = run(&mut world);
+    let (ended, _) = wait(&mut world, 5, &ended);
+    assert!(matches!(
+        ended,
+        Err(BootstrapError::Failed {
+            failure: Failure::Refused { .. },
+            ..
+        })
+    ));
+    world.settle();
+    assert_eq!(acknowledged.take(), Some(vec![0x60, 0, 0x77, 0x77]));
+}

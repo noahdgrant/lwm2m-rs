@@ -42,12 +42,30 @@
 //!   does an instance of an object that the bootstrap server itself cannot delete. The rights go.
 //! - **R6.** No server can access the objects 0 and 21 (Core 1.1, sections E.1 and E.9), whatever the
 //!   rights to them say. So those stay until S1.
+//! - **R7.** T2 to T4 also go for an instance of the Access Control object (2), as the text has no
+//!   exception. **The owner in it can access it too**, whatever another instance says of it: that one
+//!   manages it (Core 1.1, section 8.1.2.2, and E.3, resource 3), so it reads and writes it. That is not
+//!   so for rights to create, which only a bootstrap changes (8.1.2.1). So T2 is only for one that S or
+//!   nobody (65535) owns, or a server whose account the same Delete takes, as `/0` does with all. An
+//!   owner without an account counts, as in R1 and for the same reason: the bootstrap server may still
+//!   write its account. When the owner in it is another, the rights to it are for that one by T4, unless
+//!   somebody has a higher sum. Its own number is 1, for Write.
+//! - **R8.** With one that goes by T2 go the rights that it holds, whoever has them. What these are about
+//!   stays, unless T2 goes for that too. No server can access it then (Core 1.1, section 8.2.1), or each
+//!   can when there are no rights left at all (S2). Nobody is told.
+//! - **R9.** T2 to T4 ask what there is when the Delete comes. So the instances of object 2 can be about
+//!   each other, or one about itself, and their IDs make no difference: first each is looked at by
+//!   itself, and then goes what those that went by T2 were about. Rights that go only then have still
+//!   counted as such.
 //!
-//! # What we do not do
-//!
-//! - **N1.** An instance of the Access Control object (2) stays at T2, and only the rights to it go. It
-//!   holds the rights of other servers to something else, which they would lose without anybody hearing
-//!   of it.
+//!   For the same reason the order of several Deletes can make a difference, where the first changes who
+//!   can access what the second is about. An example is `/2/1`, by which S has the rights to `/2/0`, and
+//!   other servers have rights in `/2/0`:
+//!   - S owns `/2/0` too. When S goes first, that goes, and what it is about stays for the others. When
+//!     the others go first, only S can access that as well, and it goes with S.
+//!   - Another server owns `/2/0`. When S goes first, that one gets the rights to it by T4, and takes
+//!     both along when it goes. When it goes first, `/2/0` gets another owner, who can access it when S
+//!     goes.
 //!
 //! # Where two sentences contradict each other
 //!
@@ -55,7 +73,8 @@
 //! away when it deletes an account after that.
 //!
 //! - **W1.** What it has written in this bootstrap stays: the rights (resource 2), the owner (resource
-//!   3) and what they are about, each by itself, and the instance of another object.
+//!   3) and what they are about, each by itself, and an instance of any object of which it has written
+//!   something.
 //! - **W2.** When the owner stays by that, so do its own rights, as without them it would have all.
 //! - **W3.** That is not so for an account that it has itself written in this bootstrap. What it wrote
 //!   was for that one, so T2 to T4 go for all of it.
@@ -65,13 +84,14 @@
 //! - **S1.** A server is replaced without a Delete. At the end the rights of each server go that had an
 //!   account before the bootstrap and has none then, so that no later server with this ID gets them.
 //!   Each instance that only it could access is deleted, but only if a server can have made it: its
-//!   object can have several and is configurable, and the bootstrap server has not written it.
+//!   object can have several and is configurable, and the bootstrap server has not written it. So none of
+//!   object 2 is, as no server makes one itself.
 //! - **S2.** No rights at all means that each server may do everything. So the last only go when the
 //!   bootstrap server deletes them, or by T2. When they would go by S1, or the bootstrap server wrote
 //!   some that then went by T2, or was refused some, the Bootstrap-Finish gets 4.06.
 //!
-//! With [`Config::keep_rights`](super::Config) there is only S1 and S2, and the last rights only go
-//! when the bootstrap server deletes the whole object.
+//! With [`Config::keep_rights`](super::Config) there is only S1 and S2, so also nothing of R7 and R8, and the
+//! last rights only go when the bootstrap server deletes the whole object.
 
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -93,6 +113,10 @@ use crate::{
 
 const RIGHTS: u16 = 2;
 const OWNER: u16 = 3;
+
+/// What the owner in an instance of the Access Control object can do with that instance (R7).
+const MANAGES: AccessRights =
+    AccessRights::from_bits(AccessRights::READ.bits() | AccessRights::WRITE.bits());
 
 /// What there was of an instance in the changes, by object and instance.
 type Before = (u16, u16, Option<Change>);
@@ -159,6 +183,7 @@ pub(super) fn unbootstrap(
     if gone.is_empty() {
         return;
     }
+    let managers = managers(changes, objects);
     let mut lost = Vec::new();
     for id in (View { objects, changes }).instances(ACCESS_CONTROL) {
         let mut view = View { objects, changes };
@@ -167,7 +192,11 @@ pub(super) fn unbootstrap(
         if matches!(entry.object, SECURITY | OSCORE) {
             continue; // R6
         }
-        let Some(new) = becomes(&entry, written.0.get(&id), &gone, &accounts) else {
+        let manager = match target(&entry) {
+            (ACCESS_CONTROL, about) => managers.get(&about).copied(),
+            _ => None,
+        };
+        let Some(new) = becomes(&entry, manager, written.0.get(&id), &gone, &accounts) else {
             lost.push((target(&entry), gone[&entry.owner]));
             let there = view.was_there(ACCESS_CONTROL, id);
             changes.delete(ACCESS_CONTROL, id, there);
@@ -199,18 +228,30 @@ pub(super) fn unbootstrap(
         }
         changes.replace(ACCESS_CONTROL, id, values);
     }
-    for (target, is_new) in lost {
-        let is_kept = is_written(changes, target) && !is_new; // W1, W3
-        if !is_kept && !is_about(target, changes, objects) {
-            delete(target, only_configurable, changes, objects);
+    // R9: all are chosen before the first goes.
+    lost.retain(|(target, is_new)| {
+        let is_written = match *target {
+            // The changes also have what T3 and T4 made of these.
+            (ACCESS_CONTROL, id) => written.0.get(&id).is_some_and(|it| !it.is_empty()),
+            target => is_written(changes, target),
+        };
+        let is_kept = is_written && !is_new; // W1, W3
+        !is_kept && !is_about(*target, changes, objects)
+    });
+    for (target, _) in lost {
+        delete(target, only_configurable, changes, objects);
+        if target.0 == ACCESS_CONTROL && written.0.remove(&target.1).is_some() {
+            changes.set_opens(Some(false)); // S2
         }
     }
 }
 
 /// What T2 to T4 make of these rights, of which the bootstrap server has `written` some resources.
-/// `None` when they go, and what they are about with them.
+/// `None` when they go, and what they are about with them. The `manager` is who can access that without
+/// them (R7).
 fn becomes(
     entry: &AccessControlInstance,
+    manager: Option<u16>,
     written: Option<&BTreeSet<u16>>,
     gone: &BTreeMap<u16, bool>,
     accounts: &[u16],
@@ -219,7 +260,8 @@ fn becomes(
         let is_new = gone[&server];
         !is_new && written.is_some_and(|written| written.contains(&resource)) // W1, W3
     };
-    let can_access = |server: &u16| entry.rights_of(*server) != AccessRights::NONE;
+    let can_access =
+        |server: &u16| entry.rights_of(*server) != AccessRights::NONE || manager == Some(*server);
     let had_access: Vec<u16> = gone.keys().copied().filter(can_access).collect();
     let owner = entry.owner;
     let was_owner = had_access.contains(&owner);
@@ -233,13 +275,14 @@ fn becomes(
         }
     }
     if was_owner && !stays_owner {
-        let is_shared = (new.rights.values()).any(|rights| *rights != AccessRights::NONE);
+        let is_shared = (new.rights.values()).any(|rights| *rights != AccessRights::NONE)
+            || manager.is_some_and(|manager| !gone.contains_key(&manager));
         let is_written = written.is_some_and(|written| !written.is_empty()) && !gone[&owner]; // W1, W3
         let is_to_create = entry.instance == dispatch::RESERVED_ID; // R3
         if !is_shared && !is_written && !is_to_create {
             return None; // T2
         }
-        pass_on(&mut new, accounts); // T4
+        pass_on(&mut new, manager, accounts); // T4
     }
     Some(new)
 }
@@ -283,14 +326,14 @@ pub(super) fn clean_up(changes: &mut Changes, objects: &mut dyn Objects, before:
             continue;
         }
         if is_owner {
-            pass_on(&mut entry, &accounts);
+            pass_on(&mut entry, None, &accounts);
         }
         changes.replace(ACCESS_CONTROL, id, entry.values());
     }
     for target in lost {
         let multiple = (View { objects, changes }).definition(target.0, |it| it.multiple);
         if multiple == Some(true)
-            && target.0 != SERVER
+            && !matches!(target.0, SERVER | ACCESS_CONTROL)
             && !is_written(changes, target)
             && !is_about(target, changes, objects)
         {
@@ -299,6 +342,17 @@ pub(super) fn clean_up(changes: &mut Changes, objects: &mut dyn Objects, before:
             before.extend(delete(target, only_configurable, changes, objects));
         }
     }
+}
+
+/// Who can read and write the instances of the Access Control object as the owner in each (R7), by ID.
+fn managers(changes: &Changes, objects: &mut dyn Objects) -> BTreeMap<u16, u16> {
+    let mut view = View { objects, changes };
+    let ids = view.instances(ACCESS_CONTROL).into_iter();
+    let entries = ids.map(|id| (id, legible(&values(id, &mut view))));
+    let managed = entries.filter(|(_, entry)| {
+        entry.owner != dispatch::RESERVED_ID && entry.instance != dispatch::RESERVED_ID
+    });
+    managed.map(|(id, entry)| (id, entry.owner)).collect()
 }
 
 /// The Short Server IDs that there are accounts of after these changes.
@@ -360,17 +414,21 @@ fn legible(values: &Values) -> AccessControlInstance {
 }
 
 /// Changes the owner, who has no account any more (T4 and R4), to one of these servers.
-fn pass_on(entry: &mut AccessControlInstance, accounts: &[u16]) {
+fn pass_on(entry: &mut AccessControlInstance, manager: Option<u16>, accounts: &[u16]) {
     // Nobody manages who may create, and the default does not count there. As a right of its own it
     // would.
     let heir = match entry.instance {
         dispatch::RESERVED_ID => None,
-        _ => heir(entry, accounts),
+        _ => heir(entry, manager, accounts),
     };
     entry.owner = heir.unwrap_or(dispatch::RESERVED_ID);
     if let Some(heir) = heir {
         let rights = own_or_default(entry, heir);
-        entry.rights.insert(heir, rights);
+        let rights = match manager == Some(heir) {
+            true => rights | MANAGES,
+            false => rights,
+        };
+        entry.rights.entry(heir).or_insert(rights);
     }
 }
 
@@ -381,11 +439,15 @@ fn own_or_default(entry: &AccessControlInstance, server: u16) -> AccessRights {
 
 /// Who is to own it next, of the servers that have an account and any right: the one that may both
 /// write and delete before one that may do either. Of those that are the same, the lowest.
-fn heir(entry: &AccessControlInstance, accounts: &[u16]) -> Option<u16> {
-    let may = |server, right| u8::from(own_or_default(entry, server).contains(right));
+fn heir(entry: &AccessControlInstance, manager: Option<u16>, accounts: &[u16]) -> Option<u16> {
+    let rights = |server| match manager == Some(server) {
+        true => own_or_default(entry, server) | MANAGES,
+        false => own_or_default(entry, server),
+    };
+    let may = |server, right| u8::from(rights(server).contains(right));
     let servers = accounts.iter().copied();
     servers
-        .filter(|server| own_or_default(entry, *server) != AccessRights::NONE)
+        .filter(|server| rights(*server) != AccessRights::NONE)
         .max_by_key(|server| {
             let sum = may(*server, AccessRights::WRITE) + may(*server, AccessRights::DELETE);
             (sum, Reverse(*server))
@@ -415,7 +477,7 @@ fn delete(
     objects: &mut dyn Objects,
 ) -> Option<Before> {
     let mut view = View { objects, changes };
-    if matches!(object, SECURITY | ACCESS_CONTROL | DEVICE | OSCORE)
+    if matches!(object, SECURITY | DEVICE | OSCORE)
         || !view.is_open_to_bootstrap(object, only_configurable)
         || !view.instances(object).contains(&instance)
     {

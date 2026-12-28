@@ -318,7 +318,9 @@ pub enum Event<A> {
         /// What went wrong.
         step: Step,
         /// Why. A client answers [`Step::Finish`] with 4.06 when what it now has is not consistent
-        /// (LwM2M Core 1.1, section 6.1.6, and LwM2M Transport 1.1, table 6.4.2.-1).
+        /// (LwM2M Core 1.1, section 6.1.6, and LwM2M Transport 1.1, table 6.4.2.-1). After 5.03 the
+        /// error says how long to wait before the next [`start`](BootstrapServer::start), if the
+        /// application had the server do that.
         error: RequestError,
     },
     /// The provider refused the client once it had answered: see [`Provider::answered`]. No more is

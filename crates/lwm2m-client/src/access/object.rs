@@ -72,10 +72,12 @@ const MAX_RIGHTS: usize = 17;
 /// - When a bootstrap server deletes the account of a server, the rights of that server go as well,
 ///   and with them each instance that it owned and nobody else had access to, such as that of the
 ///   device's Firmware Update object (LwM2M Transport 1.1, section 5.2.5). What the bootstrap server
-///   has written stays, and so do instances of the objects Access Control (2) and Device (3):
-///   [`Bootstrap`](crate::bootstrap::Bootstrap#rights) says why.
-///   **The last rights can go in this way too**, and then each server has all. With `keep_rights` of
-///   the [`bootstrap::Config`](crate::bootstrap::Config) they do not, and what the device brings stays.
+///   has written stays, and so does the Device object (3). An instance of this object can go in
+///   this way too, when no other server owns it, and then **other servers lose the rights that it
+///   holds**: see [`Bootstrap`](crate::bootstrap::Bootstrap#rights). **The last rights can go in
+///   this way too**, and then each server has all. With `keep_rights` of the
+///   [`bootstrap::Config`](crate::bootstrap::Config) they do not, and what the device brings stays,
+///   as do the rights of others.
 /// - With one server, a client that registers with LwM2M 1.0 gives it all rights whatever there is
 ///   here. From 1.1 on the instances count for a single server as well.
 ///
