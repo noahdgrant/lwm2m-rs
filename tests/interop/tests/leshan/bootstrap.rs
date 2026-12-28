@@ -155,13 +155,12 @@ async fn our_endpoint_is_configured_by_leshan_whenever_leshan_says_so() {
 
 #[tokio::test]
 async fn our_client_is_configured_by_leshan_in_each_format() {
-    use ProtocolVersion::{V1_0, V1_1};
+    use ProtocolVersion::V1_1;
 
     let network = Network::new();
     let mut leshan = LeshanBootstrapServer::start(&network).await;
     leshan.configure(NAME, &configuration(false)).await;
     for (version, format) in [
-        (V1_0, None),
         (V1_1, None),
         (V1_1, Some(DataFormat::Tlv)),
         (V1_1, Some(DataFormat::SenmlJson)),
@@ -194,6 +193,47 @@ async fn our_client_is_configured_by_leshan_in_each_format() {
         assert_eq!(objects.1.accounts[&0].lifetime, 600);
         assert_eq!(objects.1.accounts[&1].lifetime, 700);
     }
+}
+
+/// LwM2M 1.0.2, section 7.3.1.3: with several servers there have to be instances of Access Control.
+#[tokio::test]
+async fn leshan_has_to_give_our_client_of_1_0_rights_with_several_servers() {
+    let network = Network::new();
+    let mut leshan = LeshanBootstrapServer::start(&network).await;
+    let mut configuration = configuration(false);
+    leshan.configure(NAME, &configuration).await;
+    let (security, servers, device) = objects();
+    let mut objects = (security, servers, device, AccessControl::default());
+    let bootstrap = |objects: &(Security, _, _, _)| {
+        let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
+        let mut config = default_bootstrap_config();
+        config.version = ProtocolVersion::V1_0;
+        Bootstrap::with_config(connector, BootstrapRequest::new(NAME), config).unwrap()
+    };
+    let refused = bootstrap(&objects);
+    tokio::select! {
+        _ = refused.run(&mut objects) => panic!("it is over"),
+        _ = leshan.session_event("failed", NAME) => {}
+    }
+    assert_eq!(objects.0.accounts.len(), 1);
+
+    configuration["acls"] = json!({
+        "0": {
+            "objectId": 3,
+            "objectInstanceId": 0,
+            "acls": {"0": 1},
+            "AccessControlOwner": 124,
+        },
+    });
+    leshan.configure(NAME, &configuration).await;
+    let accepted = bootstrap(&objects);
+    let done = soon("the bootstrap", accepted.run(&mut objects)).await;
+    tokio::spawn(done.unwrap().answer.send());
+    leshan.session_event("finished", NAME).await;
+    assert_eq!(objects.0.accounts.len(), 3);
+    assert_eq!(objects.1.accounts[&1].lifetime, 700);
+    let rights = AccessControlInstance::new(3, 0, 124).grant(0, AccessRights::READ);
+    assert!(objects.3.instances.values().eq([&rights]));
 }
 
 /// Leshan's bootstrap server writes nothing but accounts and rights, so this is all that it can do

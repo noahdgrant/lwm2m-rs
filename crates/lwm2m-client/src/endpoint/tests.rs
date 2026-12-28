@@ -163,6 +163,10 @@ impl Object for Slow {
             self.ended.push(server);
         }
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 /// Has an instance for each value.
@@ -212,6 +216,10 @@ impl Object for Many {
 
     fn can_write(&self, _: &BTreeMap<u16, Values>, _: u16) -> crate::CanWrite {
         crate::CanWrite::Yes
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
     }
 }
 

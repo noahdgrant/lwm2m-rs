@@ -920,6 +920,11 @@ impl<F: Firmware> Object for FirmwareUpdate<F> {
             }
         }
     }
+
+    /// Only a bootstrap server deletes one, with `configure`.
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 /// Whether what is written to Package or Package URI is one, and not empty, which cancels an update.

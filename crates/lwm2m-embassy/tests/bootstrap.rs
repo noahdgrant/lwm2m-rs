@@ -659,6 +659,14 @@ impl lwm2m_client::Object for Fickle {
     fn accepts(&self, _: &std::collections::BTreeMap<u16, bootstrap::Change>) -> bool {
         !self.is_closed.get()
     }
+
+    fn delete(
+        &mut self,
+        _instance: u16,
+        _request: &mut lwm2m_client::Request,
+    ) -> Result<(), lwm2m_client::Error> {
+        Err(lwm2m_client::Error::NotAllowed)
+    }
 }
 
 #[test]

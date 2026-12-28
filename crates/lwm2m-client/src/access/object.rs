@@ -21,9 +21,15 @@ const MAX_ID: u16 = u16::MAX;
 /// The ID of the rights of each server that has none of its own.
 const DEFAULT: u16 = 0;
 
-/// For how many servers an instance may have rights: as many as there can be accounts, and the
-/// default.
+/// For how many servers a peer may write rights to an instance: as many as there can be accounts, and
+/// the default.
 const MAX_RIGHTS: usize = 17;
+
+/// Whether a peer writes more rights than it may to an instance that `had` this many. It may write as
+/// many as there are, as the client itself may have added one, for a new owner.
+pub(crate) fn is_too_many(rights: &Contents, had: usize) -> bool {
+    matches!(rights, Contents::Multiple(rights) if rights.len() > MAX_RIGHTS.max(had))
+}
 
 /// The Access Control object (2): which server may do what (LwM2M Core 1.1, section 8).
 ///
@@ -35,6 +41,11 @@ const MAX_RIGHTS: usize = 17;
 ///
 /// Then each server may do everything, as without the object. So a device with one server that is
 /// given another needs nothing until a bootstrap server writes the first instance.
+///
+/// **A device of LwM2M 1.0 needs instances once it has several servers** (LwM2M 1.0.2, section 7.3.1.3).
+/// A bootstrap that gives it several servers and no instances is
+/// [refused](crate::bootstrap::Inconsistency::AccessControl). When it has come to that in another way,
+/// no server can create an instance of any object (section 7.3.1.2.1). They can still do the rest.
 ///
 /// # With instances
 ///
@@ -121,8 +132,13 @@ pub struct AccessControl {
     ///
     /// Objects that answer a Create [later](crate::Error::Later) can bring it over this, by those
     /// that wait at the same time. Each check looks at all instances, and compares them with each
-    /// other, so with some hundreds a request takes much longer. An instance has rights for at most
-    /// 16 servers and the default.
+    /// other, so with some hundreds a request takes much longer.
+    ///
+    /// A server and a bootstrap server can write the rights of at most 16 servers and the default to an
+    /// instance, or as many as it has already. When its owner loses its account, the client may have
+    /// to add those of the new one (LwM2M Transport 1.1, section 5.2.5, point 3), and does that also when
+    /// it has 17. In a bootstrap all of them count to
+    /// [`max_stored_size`](crate::bootstrap::Config::max_stored_size).
     pub max_instances: usize,
 }
 
@@ -286,6 +302,9 @@ impl AccessControlInstance {
     fn write(&mut self, values: Values) -> Result<(), Error> {
         for (resource, contents) in values {
             match (resource, contents) {
+                (2, rights) if is_too_many(&rights, self.rights.len()) => {
+                    return Err(Error::BadRequest);
+                }
                 (2, rights) => self.rights = read_rights(rights).ok_or(Error::BadRequest)?,
                 (3, Contents::Single(Value::Integer(owner))) => {
                     self.owner = owner.try_into().map_err(|_| Error::BadRequest)?;
@@ -301,9 +320,6 @@ fn read_rights(contents: Contents) -> Option<BTreeMap<u16, AccessRights>> {
     let Contents::Multiple(values) = contents else {
         return None;
     };
-    if values.len() > MAX_RIGHTS {
-        return None;
-    }
     let mut rights = BTreeMap::new();
     for (server, value) in values {
         let Value::Integer(bits) = value else {
@@ -529,5 +545,10 @@ impl Object for AccessControl {
 
     fn access_control(&mut self) -> Option<&mut AccessControl> {
         Some(self)
+    }
+
+    /// Only a bootstrap server deletes one, with `configure`.
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
     }
 }

@@ -37,9 +37,11 @@
 //! - **R3.** Rights to create are about no instance. T3 goes for them, and T2 does not: they stay, owned
 //!   by nobody (65535), as Core 1.1, section 8.2.1 has it.
 //! - **R4.** T4 when no other server with an account can access it: then nobody owns it. The new owner
-//!   gets the rights it has without that as its own, or it would have all by being the owner.
+//!   gets the rights it has without that as its own, or it would have all by being the owner. The limit to
+//!   how many rights an instance has is for what a peer writes, and not for these.
 //! - **R5.** The Device object (3) stays, as no Delete affects it (Core 1.1, section 6.1.7.6), and so
-//!   does an instance of an object that the bootstrap server itself cannot delete. The rights go.
+//!   does an instance of an object that the bootstrap server itself cannot delete. The rights go. When
+//!   an object is asked to delete one and does not, the Bootstrap-Finish gets 4.06.
 //! - **R6.** No server can access the objects 0 and 21 (Core 1.1, sections E.1 and E.9), whatever the
 //!   rights to them say. So those stay until S1.
 //! - **R7.** T2 to T4 also go for an instance of the Access Control object (2), as the text has no
@@ -106,6 +108,7 @@ use super::{
     view::{ACCESS_CONTROL, OSCORE, SECURITY, SERVER, View, find},
 };
 use crate::{
+    access::is_too_many,
     dispatch::{self, DEVICE},
     object::{Contents, Objects, Values},
     objects::{AccessControlInstance, AccessRights},
@@ -153,6 +156,21 @@ fn target(entry: &AccessControlInstance) -> Target {
 fn are_ours(objects: &mut dyn Objects) -> bool {
     find(objects, ACCESS_CONTROL)
         .is_some_and(|object| object.definition().configurable && object.access_control().is_some())
+}
+
+/// Whether the bootstrap server writes more rights to an instance than it may.
+pub(super) fn has_too_many(
+    written: &BTreeMap<u16, Values>,
+    changes: &Changes,
+    objects: &mut dyn Objects,
+) -> bool {
+    are_ours(objects)
+        && written.iter().any(|(id, new)| {
+            new.get(&RIGHTS).is_some_and(|new| {
+                let had = legible(&values(*id, &mut View { objects, changes }));
+                is_too_many(new, had.rights.len())
+            })
+        })
 }
 
 /// The servers with an account before a Bootstrap-Delete, and whether the bootstrap server has itself

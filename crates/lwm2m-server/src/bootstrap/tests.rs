@@ -738,8 +738,21 @@ fn bootstrapped(
 
     let mut server = server();
     pass_all(&mut client, &mut objects, &mut server);
-    let expected = [started(endpoint), finished(endpoint)];
-    assert_eq!(events(&mut server), expected);
+    // A device of 1.0 that has two servers then would need rights (LwM2M 1.0.2, section 7.3.1.3).
+    let end = match (endpoint, version) {
+        ("asked", ProtocolVersion::V1_0) => Event::Failed {
+            address: HOME,
+            endpoint: endpoint.into(),
+            step: Step::Finish,
+            error: RequestError::Refused {
+                code: StatusCode::NOT_ACCEPTABLE,
+                diagnostic: String::new(),
+                retry_after: None,
+            },
+        },
+        _ => finished(endpoint),
+    };
+    assert_eq!(events(&mut server), [started(endpoint), end]);
     (objects.0, objects.1, server.provider.heard)
 }
 
@@ -1232,8 +1245,12 @@ fn the_client_of_this_workspace_says_what_it_has() {
         (ProtocolVersion::V1_1, Some(DataFormat::SenmlJson)),
     ] {
         let (_, server, heard) = bootstrapped("asked", version, preferred_format);
-        // The account it had is still there.
-        assert!(server.accounts.keys().eq([&0, &7]));
+        // The account it had is still there, and alone when it refuses a second.
+        let accounts: &[u16] = match version {
+            ProtocolVersion::V1_0 => &[0],
+            _ => &[0, 7],
+        };
+        assert!(server.accounts.keys().eq(accounts));
         let expected = match version {
             ProtocolVersion::V1_0 => Version(1, 0),
             _ => Version(1, 1),

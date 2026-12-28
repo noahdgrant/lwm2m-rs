@@ -23,7 +23,7 @@ use std::{
 };
 
 use lwm2m_client::{
-    Contents, Definition, Error, Event as ClientEvent, Object, Piece, Request, Resource,
+    Contents, Definition, Error, Event as ClientEvent, Object, Piece, Request, Resource, Values,
     bootstrap::{self, Change, Inconsistency, StoredError},
     endpoint::{Config, Endpoint, Event, Peer, Transmit},
     objects::{Credentials, Device, Security, SecurityAccount, Server, ServerInstance},
@@ -123,6 +123,7 @@ struct Large {
     whole: u64,
     ended: u64,
     refused: u64,
+    is_deleted: bool,
 }
 
 const LARGE: u16 = 33000;
@@ -131,6 +132,10 @@ impl Object for Large {
     fn definition(&self) -> Definition<'_> {
         const RESOURCES: &[Resource] = &[Resource::write(0, ValueType::Opaque).in_pieces()];
         Definition::new(LARGE, RESOURCES)
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        (!self.is_deleted).then_some(0).into_iter().collect()
     }
 
     fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
@@ -170,6 +175,20 @@ impl Object for Large {
         {
             self.ended += 1;
         }
+    }
+
+    // For a bootstrap server, which can bring back what it has deleted.
+    fn create(&mut self, new: BTreeMap<u16, Values>, _: &mut Request) -> Result<(), Error> {
+        if new.values().any(|values| !values.is_empty()) {
+            return Err(Error::NotAllowed);
+        }
+        self.is_deleted = false;
+        Ok(())
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        self.is_deleted = true;
+        Ok(())
     }
 }
 

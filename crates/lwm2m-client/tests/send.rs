@@ -45,6 +45,10 @@ impl Object for Meters {
     fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
         panic!("a Send reads nothing");
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 /// A registered client, seen from its server.

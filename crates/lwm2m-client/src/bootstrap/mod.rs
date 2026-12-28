@@ -365,10 +365,15 @@ pub enum Inconsistency {
     /// of servers that others took the place of. It has to write others, or to delete the whole object
     /// (`/2`, or `/`) if it wants that. With `Config::keep_rights` it has to do so also when it has
     /// deleted each instance by itself, as it need not know which one is the last.
+    ///
+    /// And that a device of LwM2M 1.0 has several servers, the bootstrap server not counted, and no
+    /// instance of that object, whether it supports it or not (LwM2M 1.0.2, sections 5.2.6 and 7.3.1.3).
+    /// From 1.1 on it can: each server has all rights then (LwM2M Core 1.1, section 8).
     AccessControl,
     /// This object does not take what is written to it: see
     /// [`Object::accepts`](crate::Object::accepts), and [`Object`](crate::Object#bootstrap) for one that
-    /// is not configurable.
+    /// is not configurable. Also that it still has an instance that was deleted, by itself or with
+    /// everything (LwM2M Core 1.1, section 6.1.7.6).
     Object(u16),
     /// The objects would hold more than [`Config::max_stored_size`].
     TooLarge,
@@ -527,8 +532,10 @@ struct Pending {
 /// object. The objects have nothing of it until the server says
 /// that it is done, and the whole is consistent. Then they have all of it. So a bootstrap that
 /// ends half-way changes nothing, and the device still has what it needs to try again. There is one
-/// exception: an object of the application can refuse a write only then. The bootstrap server is told
-/// (4.06), and the others have nothing of it, but what such objects have done before stays.
+/// exception: an object of the application can refuse a write or a delete only then. The bootstrap server is
+/// told (4.06), and the others have nothing of it, but what such objects have done before stays. That
+/// server can go on, such as write again what cannot be deleted, unless the changes were
+/// [stored first](Self::store_first): then the bootstrap has failed.
 ///
 /// It deletes the account of the bootstrap server once the time is over for which that may be kept
 /// after a bootstrap ([`Event::AccountPurged`]). For that, go on calling

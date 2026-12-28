@@ -65,6 +65,10 @@ impl Object for Slow {
         let _ = self.reads.send(request.later()?);
         Err(Error::Later)
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 fn objects() -> Objects {

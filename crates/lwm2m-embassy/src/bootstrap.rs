@@ -290,6 +290,10 @@ impl<R: Random> Bootstrap<R> {
     /// longer its next request may come later than this waits. It then takes the bootstrap as
     /// failed, and the device has the changes.
     ///
+    /// When the attempt fails it goes on until the last datagrams have left, such as the one that tells the
+    /// server that the objects do not take the changes, but for no more than 3 seconds. They are not sent
+    /// again.
+    ///
     /// The network may come and go. An attempt begins once there is one, however long that takes,
     /// and when the device gets another address meanwhile it asks again from there. When the server
     /// had begun to configure the device, that attempt has failed. As for

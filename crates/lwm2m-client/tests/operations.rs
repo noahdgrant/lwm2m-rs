@@ -768,6 +768,10 @@ fn no_server_gets_to_the_security_and_oscore_objects() {
         ) -> Result<Contents, Error> {
             unreachable!("a server gets to the secret");
         }
+
+        fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+            Err(Error::NotAllowed)
+        }
     }
     let mut peer = Peer::new((
         Server::new(1, 300),
@@ -814,6 +818,10 @@ fn a_value_that_is_not_of_its_type_is_an_error_of_the_client() {
                 2 => Ok(f64::NAN.into()),
                 _ => Err(Error::Internal),
             }
+        }
+
+        fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+            Err(Error::NotAllowed)
         }
     }
     let mut peer = Peer::new((Wrong, Server::new(1, 300), Device::default()));
@@ -1636,6 +1644,10 @@ impl Object for Notes {
         self.notes.append(&mut instances);
         Ok(())
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 #[test]
@@ -1827,6 +1839,10 @@ impl Object for Odd {
         _request: &mut Request,
     ) -> Result<(), Error> {
         (self.write)(self, values)
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
     }
 }
 
@@ -2132,6 +2148,10 @@ fn the_numbers_of_a_server_object_may_be_unsigned() {
             _request: &mut Request,
         ) -> Result<(), Error> {
             Ok(())
+        }
+
+        fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+            Err(Error::NotAllowed)
         }
     }
 
@@ -3018,6 +3038,10 @@ fn large_bodies_go_both_ways() {
             }
             Ok(())
         }
+
+        fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+            Err(Error::NotAllowed)
+        }
     }
 
     let file: Vec<u8> = (0..3000).map(|at| at as u8).collect();
@@ -3081,6 +3105,10 @@ fn a_register_with_many_objects_goes_in_blocks() {
             _request: &mut Request<Contents>,
         ) -> Result<Contents, Error> {
             Err(Error::NotFound)
+        }
+
+        fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+            Err(Error::NotAllowed)
         }
     }
     let mut objects = (Server::new(1, 300), Device::default(), Many);
@@ -3297,6 +3325,10 @@ impl Object for Untold {
             }
             _ => unreachable!(),
         }
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
     }
 }
 
@@ -3598,6 +3630,10 @@ fn an_object_that_breaks_its_word_in_a_composite_write_is_an_error_of_the_client
         fn can_write(&self, _: &BTreeMap<u16, Values>, _: u16) -> CanWrite {
             CanWrite::Yes
         }
+
+        fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+            Err(Error::NotAllowed)
+        }
     }
     let mut peer = Peer::new((Device::default(), Liar(Untold(7, 0)), Server::new(1, 300)));
     let write = r#"[{"n":"/3/0/14","vs":"x"},{"n":"/7/0/0","v":9}]"#;
@@ -3663,6 +3699,10 @@ fn a_composite_read_leaves_out_what_the_format_cannot_have() {
                 _ => [(u16::MAX, 2.5)].into_iter().collect(),
             })
         }
+
+        fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+            Err(Error::NotAllowed)
+        }
     }
     let mut peer = Peer::new((Broken, Server::new(1, 300), Device::default()));
     let response = peer.read_all(&["/9"]);
@@ -3698,6 +3738,10 @@ impl Object for Forgetful {
 
     fn can_write(&self, _: &BTreeMap<u16, Values>, _: u16) -> CanWrite {
         self.1.clone()
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
     }
 }
 
@@ -3753,4 +3797,32 @@ fn a_composite_read_that_would_be_one_too_many_to_wait_is_refused() {
     peer.objects.2.busy = true;
     peer.begin(fetch(&["/3311/0/2"]));
     assert_eq!(code(&peer.read_all(&["/3311/0/2", "/3/0/0"])), "5.03");
+}
+
+/// LwM2M 1.0.2, section 7.3.1.2.1: with several servers and no instance of the Access Control object, no
+/// server may create one of any object. The text has no such rule for the other operations, and LwM2M
+/// 1.1 has all servers do everything then (section 8).
+#[test]
+fn with_several_servers_and_no_rights_a_server_of_1_0_creates_nothing() {
+    let new = tlv("/3311/0", &[node("/3311/0/1", true)]);
+    for (register, servers, expected) in [
+        (as_1_0(), 1, "2.01"),
+        (as_1_0(), 2, "4.01"),
+        (Register::new("dev", 300), 2, "2.01"),
+    ] {
+        let mut objects = objects();
+        if servers == 2 {
+            let other = lwm2m_client::objects::ServerInstance::new(2, 300);
+            objects.0.accounts.insert(1, other);
+        }
+        let mut peer = Peer::with(objects, register, Config::default());
+        assert_eq!(peer.post("/3311", TLV, &new), expected);
+        assert_eq!(peer.objects.2.lights.contains_key(&1), expected == "2.01");
+        peer.events();
+        while peer.sent().is_some() {}
+        assert_eq!(code(&peer.get("/3311/0/2")), "2.05");
+        assert_eq!(peer.put("/3311/0/2", TEXT, "7"), "2.04");
+        assert_eq!(peer.execute("/3311/0/4", ""), "2.04");
+        assert_eq!(peer.delete("/3311/2"), "2.02");
+    }
 }

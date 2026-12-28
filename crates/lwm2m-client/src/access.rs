@@ -3,7 +3,8 @@
 //! A server's request gets to an object through a `Target` of the dispatcher, which is only made
 //! with a [`Need`]. So an operation cannot leave out to say which right it takes.
 //!
-//! Without the feature `access-control` each server may do everything.
+//! Without the feature `access-control` each server may do everything, but for what [`lacks_rights`]
+//! says of LwM2M 1.0, which is so with and without it.
 //!
 //! That is also so while the Access Control object has no instances. So the last one only goes where
 //! the specification has it go. There are two places that take any away:
@@ -40,8 +41,14 @@ use lwm2m_core::{
 };
 use lwm2m_core::{data::Node, path::Path, registration::ProtocolVersion};
 
-use crate::{Event, object::Objects};
+use crate::{
+    Event,
+    bootstrap::view::{self, View},
+    object::Objects,
+};
 
+#[cfg(feature = "access-control")]
+pub(crate) use object::is_too_many;
 #[cfg(feature = "access-control")]
 pub use object::{AccessControl, AccessControlInstance, AccessRights};
 
@@ -107,10 +114,7 @@ impl Permitted {
 /// The instances of an object that a server may do this to.
 #[cfg(feature = "access-control")]
 pub(crate) fn permitted(objects: &mut dyn Objects, object: u16, need: Need) -> Permitted {
-    use crate::bootstrap::{
-        Changes,
-        view::{SERVER, View},
-    };
+    use crate::bootstrap::{Changes, view::SERVER};
 
     let Need::Right(right, server, version) = need else {
         return Permitted::ALL;
@@ -171,7 +175,7 @@ fn control(objects: &mut dyn Objects) -> Option<&mut AccessControl> {
 /// is not configurable stays as it is.
 #[cfg(feature = "access-control")]
 pub(crate) fn would_open(changes: &crate::bootstrap::Changes, objects: &mut dyn Objects) -> bool {
-    use crate::bootstrap::view::{ACCESS_CONTROL, View, find};
+    use crate::bootstrap::view::{ACCESS_CONTROL, find};
 
     let object = find(objects, ACCESS_CONTROL)
         .filter(|object| !object.checks_access() && object.definition().configurable);
@@ -248,6 +252,16 @@ impl Refused {
     }
 }
 
+/// Whether a device with this many servers has no instance of an Access Control object, and is of LwM2M
+/// 1.0, where it MUST have one then (LwM2M 1.0.2, section 7.3.1.3). No server may create an instance of
+/// anything without one that says so (section 7.3.1.2.1). From 1.1 on each server may do everything
+/// then (LwM2M Core 1.1, section 8).
+pub(crate) fn lacks_rights(version: ProtocolVersion, servers: usize, view: &mut View<'_>) -> bool {
+    version == ProtocolVersion::V1_0
+        && servers > 1
+        && view.instances(view::ACCESS_CONTROL).is_empty()
+}
+
 /// Whether there is room for the rights to this many new instances.
 #[cfg(feature = "access-control")]
 pub(crate) fn has_room(objects: &mut dyn Objects, new: usize) -> bool {
@@ -270,10 +284,7 @@ pub(crate) fn follow(
     keep_last: bool,
     objects: &mut dyn Objects,
 ) -> Vec<Event> {
-    use crate::bootstrap::{
-        Changes,
-        view::{SERVER, View},
-    };
+    use crate::bootstrap::{Changes, view::SERVER};
 
     let mut followed = Vec::new();
     for event in events {

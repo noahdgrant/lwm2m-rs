@@ -307,6 +307,11 @@ impl Object for Security {
             self.accounts = accounts;
         }
     }
+
+    /// Only a bootstrap server deletes one, with `configure`.
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 /// The Server object (1): what the device knows of each server it registers with.
@@ -734,6 +739,11 @@ impl Object for Server {
             account.binding.get_or_insert_with(|| binding.to_owned());
         }
     }
+
+    /// Only a bootstrap server deletes one, with `configure`.
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 /// The Device object (3): what the device is, and how it is doing.
@@ -1058,5 +1068,10 @@ impl Object for Device {
 
     fn configure(&mut self, changes: BTreeMap<u16, Change>) {
         configure::configure(self, &changes);
+    }
+
+    /// Nobody does (LwM2M Core 1.1, sections 6.1.7.6 and 6.3.7).
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
     }
 }

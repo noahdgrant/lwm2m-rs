@@ -49,7 +49,10 @@ fn server(instance: u16, id: i64) -> Vec<Node> {
 }
 
 /// A Temperature, which nobody can configure.
-struct Sensor;
+#[derive(Default)]
+struct Sensor {
+    is_deleted: bool,
+}
 
 const SENSOR: Definition<'static> =
     Definition::new(3303, &[Resource::read(5700, ValueType::Float).mandatory()]);
@@ -59,8 +62,17 @@ impl Object for Sensor {
         SENSOR
     }
 
+    fn instances(&self) -> Vec<u16> {
+        (!self.is_deleted).then_some(0).into_iter().collect()
+    }
+
     fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
         Ok(21.5.into())
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        self.is_deleted = true;
+        Ok(())
     }
 }
 
@@ -117,6 +129,10 @@ impl Object for AccessControl {
             }
         }
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 /// A Device object whose UTC offset can be configured. It has more, which no server can read.
@@ -154,6 +170,10 @@ impl Object for Clock {
     fn configure(&mut self, changes: BTreeMap<u16, Change>) {
         self.changes.extend(changes.into_values());
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 type Closure = fn(&mut [u8]);
@@ -166,6 +186,7 @@ struct Setup {
     access: Option<AccessControl>,
     clock: Option<Clock>,
     device: Device,
+    sensor: Sensor,
     more: Vec<Box<dyn Object>>,
     now: Duration,
     next_id: u16,
@@ -189,6 +210,7 @@ impl Setup {
             access: None,
             clock: None,
             device: Device::default(),
+            sensor: Sensor::default(),
             more: Vec::new(),
             now: START,
             next_id: 100,
@@ -225,7 +247,7 @@ impl Setup {
         let mut objects: Vec<Box<dyn Object + '_>> = vec![
             Box::new(&mut self.security),
             Box::new(&mut self.server),
-            Box::new(Sensor),
+            Box::new(&mut self.sensor),
         ];
         match &mut self.clock {
             Some(clock) => objects.push(Box::new(clock)),
@@ -856,7 +878,10 @@ fn a_device_with_no_account_of_a_bootstrap_server_cannot_bootstrap() {
     assert_eq!(setup.start(), Err(NoAccount));
     assert!(!setup.bootstrap.is_active());
     let bootstrap = &mut setup.bootstrap;
-    assert_eq!(bootstrap.start(&mut (Sensor,), START), Err(NoAccount));
+    assert_eq!(
+        bootstrap.start(&mut (Sensor::default(),), START),
+        Err(NoAccount)
+    );
 }
 
 #[test]
@@ -1253,6 +1278,10 @@ impl Object for Place {
     fn configure(&mut self, changes: BTreeMap<u16, Change>) {
         assert!(self.0.is_empty());
         self.0.extend(changes.into_values());
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
     }
 }
 
@@ -2093,6 +2122,10 @@ impl Object for Wrapped {
     fn configure(&mut self, changes: BTreeMap<u16, Change>) {
         self.security.configure(changes);
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 /// An object of an application that has our Device inside, and passes on its definition, but
@@ -2119,6 +2152,10 @@ impl Object for WrappedDevice {
         request: &mut Request<Contents>,
     ) -> Result<Contents, Error> {
         self.0.read(instance, resource, request)
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
     }
 }
 
@@ -2582,7 +2619,7 @@ mod rights {
 
     const ALL: AccessRights = AccessRights::from_bits(0b1111);
 
-    /// Lights that can be configured, and hold nothing.
+    /// Lights that can be configured, of which it only holds which there are.
     struct Lights(Vec<u16>);
 
     const LIGHTS: Definition<'static> = Definition::new(
@@ -2609,7 +2646,18 @@ mod rights {
             true
         }
 
-        fn configure(&mut self, _: BTreeMap<u16, Change>) {}
+        fn configure(&mut self, changes: BTreeMap<u16, Change>) {
+            for (instance, change) in changes {
+                self.0.retain(|there| *there != instance);
+                if change != Change::Delete {
+                    self.0.push(instance);
+                }
+            }
+        }
+
+        fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+            Err(Error::NotAllowed)
+        }
     }
 
     /// A device with these rights and four lights, which knows servers 101 and 102 (as instances 1
@@ -2783,6 +2831,28 @@ mod rights {
             assert_eq!(setup.holds(4, 2), Some((-80).into()));
             let access = setup.more[0].access_control().unwrap();
             assert!(access.instances.values().eq([&rights[2]]));
+        }
+    }
+
+    #[test]
+    fn a_bootstrap_server_can_write_as_many_rights_as_there_are_but_no_more_than_17_others() {
+        let with = |count: u16| {
+            let own = Rights::new(3311, 1, 101);
+            (0..count).fold(own, |rights, id| rights.grant(id, AccessRights::READ))
+        };
+        let nodes = |count: u16| -> Vec<Node> {
+            let rights = (0..count).map(|id| {
+                let path = Path::ResourceInstance(2, 0, 2, id);
+                Node::new(path, 1.into())
+            });
+            rights.collect()
+        };
+        for (there, most) in [(1, 17), (18, 18)] {
+            let mut setup = setup(&[with(there)]);
+            let too_many = setup.write("/2/0/2", &nodes(most + 1));
+            assert_eq!(too_many, ResponseType::RequestEntityTooLarge);
+            assert_eq!(setup.write("/2/0/2", &nodes(most)), ResponseType::Changed);
+            assert_eq!(finished(setup).0, [with(most)]);
         }
     }
 
@@ -3307,6 +3377,16 @@ mod rights {
         fn configure(&mut self, changes: BTreeMap<u16, Change>) {
             self.access.configure(changes);
         }
+
+        fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+            Err(Error::NotAllowed)
+        }
+    }
+
+    fn is_refused_and_kept(mut setup: Setup, rights: &[Rights]) {
+        setup.refused_as(Inconsistency::Object(2));
+        let access = setup.more[0].access_control().unwrap();
+        assert!(access.instances.values().eq(rights));
     }
 
     fn fixed(rights: &[Rights], accepts: bool) -> Setup {
@@ -3328,7 +3408,11 @@ mod rights {
                 assert_eq!(setup.delete(path), answer);
                 setup.write_server(1, 101);
                 setup.write_server(2, 102);
-                assert_eq!(finished(setup).0, rights);
+                match path {
+                    // They had to go, and cannot.
+                    "/" => is_refused_and_kept(setup, &rights),
+                    _ => assert_eq!(finished(setup).0, rights),
+                }
             }
             // Also when their server goes.
             let mut setup = fixed(&rights, accepts);
@@ -3623,4 +3707,51 @@ fn rights_are_written_as_ever_when_each_request_is_asked_for_twice() {
     assert_eq!(deleted, ResponseType::Deleted);
     let finished = do_it(&mut setup, request(RequestType::Post, "/bs"));
     assert_eq!(finished, ResponseType::Changed);
+}
+
+/// The bootstrap server's side of a device of this version, which it gives this many servers.
+fn with_servers(version: ProtocolVersion, count: u16) -> Setup {
+    let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+    let config = Config {
+        version,
+        ..Config::default()
+    };
+    let mut setup = Setup::with(config, account);
+    setup.access = Some(AccessControl::default());
+    let mut setup = setup.accepted();
+    for instance in 1..=count {
+        setup.write_server(instance, 100 + i64::from(instance));
+    }
+    setup
+}
+
+/// LwM2M 1.0.2, sections 5.2.6 and 7.3.1.3. The account of the bootstrap server does not count.
+#[test]
+fn a_device_of_1_0_with_several_servers_and_no_rights_is_not_consistent() {
+    for (version, servers, is_consistent) in [
+        (ProtocolVersion::V1_0, 1, true),
+        (ProtocolVersion::V1_0, 2, false),
+        (ProtocolVersion::V1_1, 2, true),
+    ] {
+        // Whether the device has the object or not.
+        for has_object in [true, false] {
+            let mut setup = with_servers(version, servers);
+            if !has_object {
+                setup.access = None;
+            }
+            if is_consistent {
+                assert_eq!(setup.finish(), ResponseType::Changed);
+                continue;
+            }
+            setup.refused_as(Inconsistency::AccessControl);
+            assert!(setup.server.accounts.is_empty());
+            if has_object {
+                let rights = [of(2, 0, 3), of(2, 1, 0), of(2, 3, 101)];
+                assert_eq!(setup.write("/2/0", &rights), ResponseType::Changed);
+            } else {
+                assert_eq!(setup.delete("/0/2"), ResponseType::Deleted);
+            }
+            assert_eq!(setup.finish(), ResponseType::Changed);
+        }
+    }
 }

@@ -39,6 +39,10 @@ impl Object for Temperatures {
     ) -> Result<Contents, Error> {
         Ok(21.5.into())
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 #[tokio::test]

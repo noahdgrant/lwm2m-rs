@@ -25,6 +25,7 @@ use super::{
 #[cfg(feature = "access-control")]
 use crate::access::Refused;
 use crate::{
+    access,
     dispatch::{self, BINDING, LINK_FORMAT, Refusal},
     object::{Contents, Objects, Resource, Values},
 };
@@ -71,6 +72,9 @@ pub(super) struct Session {
     applies: bool,
     /// Whether the server wrote access rights that this device cannot take.
     lost_access_rights: bool,
+    /// The instances that the last Bootstrap-Delete of everything had to leave, as their objects are not
+    /// open to a bootstrap server, though the application has not asked for that.
+    left: Vec<(u16, u16)>,
 }
 
 /// What a session that ended well comes to.
@@ -131,6 +135,7 @@ impl Session {
             keep_rights: limits.keep_rights,
             applies: limits.applies,
             lost_access_rights: false,
+            left: Vec::new(),
         }
     }
 
@@ -463,6 +468,10 @@ impl Session {
         if held.chain(new).fold(0, usize::saturating_add) > self.max_stored {
             return Err(ResponseType::RequestEntityTooLarge);
         }
+        #[cfg(feature = "access-control")]
+        if object == ACCESS_CONTROL && rights::has_too_many(&written, &self.changes, objects) {
+            return Err(ResponseType::RequestEntityTooLarge);
+        }
         self.size = size;
         self.values_left = values_left;
 
@@ -498,6 +507,9 @@ impl Session {
     /// A Bootstrap-Delete (LwM2M Core 1.1, section 6.1.7.6). The Device object, the account of the
     /// bootstrap server and what is not open to it stay when they are among others, and are
     /// refused by themselves.
+    ///
+    /// An object may still refuse to delete an instance, and says so only when it gets the changes: see
+    /// [`Changes::give`]. What is not even asked is noted here. Both are for the Bootstrap-Finish to say.
     fn delete(&mut self, path: Path, objects: &mut dyn Objects) -> Result<(), ResponseType> {
         const BAD_REQUEST: ResponseType = ResponseType::BadRequest;
         #[cfg(feature = "access-control")]
@@ -515,12 +527,18 @@ impl Session {
         let mut targets = Vec::new();
         match path {
             Path::Root => {
+                self.left.clear();
                 for object in view.objects() {
+                    let instances = view.instances(object).into_iter();
+                    let instances = instances.map(|instance| (object, instance));
+                    let is_configurable = view.definition(object, |it| it.configurable);
                     if view.is_open_to_bootstrap(object, self.only_configurable) {
-                        let instances = view.instances(object).into_iter();
-                        targets.extend(instances.map(|instance| (object, instance)));
+                        targets.extend(instances);
+                    } else if !self.only_configurable || is_configurable == Some(true) {
+                        self.left.extend(instances);
                     }
                 }
+                self.left.retain(|(object, id)| !stays(*object, *id));
             }
             Path::Object(object) | Path::Instance(object, _) => {
                 if !view.is_open_to_bootstrap(object, self.only_configurable) {
@@ -646,8 +664,15 @@ impl Session {
         if servers.len() > self.max_servers {
             return Err(Inconsistency::TooManyServers);
         }
-        if self.lost_access_rights && servers.len() > 1 {
+        if self.lost_access_rights && servers.len() > 1
+            || access::lacks_rights(self.version, servers.len(), &mut view)
+        {
             return Err(Inconsistency::AccessControl);
+        }
+        // What a Bootstrap-Delete has to take, and nothing can.
+        let mut left = self.left.iter();
+        if let Some((object, _)) = left.find(|(object, id)| view.was_there(*object, *id)) {
+            return Err(Inconsistency::Object(*object));
         }
         if stored_size(&mut view) > self.max_stored {
             return Err(Inconsistency::TooLarge);

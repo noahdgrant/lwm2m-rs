@@ -1726,3 +1726,23 @@ fn rights_that_are_written_and_deleted_leave_nothing_to_others_that_get_their_id
     setup.write_server(1, 101);
     assert_eq!(done(setup), [other]);
 }
+
+/// The limit to how many rights an instance has is for what a peer writes (R4). LwM2M Transport 1.1,
+/// section 5.2.5, point 3 has the client change the owner whatever there is.
+#[test]
+fn an_owner_that_the_text_puts_there_gets_its_rights_also_when_there_are_as_many_as_can_be_written()
+{
+    // Those of 16 servers without an account, and the default.
+    let ids: Vec<u16> = [0].into_iter().chain(200..216).collect();
+    let full = rights((LIGHT, 0), 101, &ids);
+    for (mut setup, there, _) in both(&[(0, full.clone())]) {
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        let mut with_heir = full.clone();
+        with_heir.owner = 102;
+        // What it had by the default.
+        with_heir = with_heir.grant(102, AccessRights::READ);
+        assert_eq!(with_heir.rights.len(), 18);
+        assert_eq!(done(setup), [with_heir]);
+        assert!(there.borrow().contains(&(LIGHT, 0)));
+    }
+}
