@@ -249,6 +249,27 @@ mod tests {
         );
     }
 
+    /// The pauses before a message is sent again are random, so there are many handshakes.
+    #[test]
+    fn a_handshake_that_is_not_answered_ends_after_its_time_and_not_before() {
+        for number in 0..100 {
+            let key = PreSharedKey::new("dev", "SECRET").unwrap();
+            let config = configure(key, ProtocolVersion::V1_1).unwrap();
+            let start = Duration::from_secs(5);
+            let mut session = Session::new(config, |seed| seed.fill(number), start);
+            let mut now = start;
+            let failure = loop {
+                if let Err(failure) = session.handle_timeout(&mut [0; 1280], now, |_| ()) {
+                    break failure;
+                }
+                assert!(session.timeout > now, "a time that has passed");
+                now = session.timeout;
+            };
+            assert_eq!(failure, DtlsFailure::TimedOut);
+            assert_eq!(now, start + Duration::from_secs(60));
+        }
+    }
+
     /// The name in the first datagram that is sent with this key.
     fn asked(key: PreSharedKey) -> Result<Option<String>, DtlsFailure> {
         let config = configure(key, ProtocolVersion::V1_1)?;

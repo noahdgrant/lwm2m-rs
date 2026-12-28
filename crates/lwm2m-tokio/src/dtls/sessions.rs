@@ -38,7 +38,7 @@ const MAX_HANDSHAKE_RECORDS_WITH_KEYS: usize = 5;
 
 /// How many bytes a client may send in all for one handshake. With the longest identity a client
 /// needs 1.5 kB, less with a raw public key, and 0.5 kB more than its certificate has. It repeats
-/// that 5 times at most, and mostly not once.
+/// that 6 times at most, and mostly not once.
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 
 /// A cookie is good for one to two of these.

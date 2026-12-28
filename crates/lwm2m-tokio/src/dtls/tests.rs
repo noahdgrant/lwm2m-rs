@@ -618,6 +618,47 @@ impl Trouble {
     }
 }
 
+/// The pauses before a message is sent again are random, so there are many handshakes.
+#[test]
+fn a_handshake_that_is_not_answered_ends_after_its_time_and_not_before() {
+    let start = Instant::now();
+    let end = start + HANDSHAKE_TIMEOUT;
+    for _ in 0..100 {
+        let mut device = Device::new("192.0.2.1:7", "device", start);
+        // Its second hello has the cookie, and is answered with what gets lost.
+        let mut server = server(DtlsConfig::default(), start);
+        for is_lost in [false, true] {
+            for datagram in device.take_sent() {
+                server.receive(device.address, &datagram, start);
+            }
+            for (_, datagram) in take_sent(&mut server) {
+                if !is_lost {
+                    device.receive(&datagram, start);
+                }
+            }
+        }
+        assert!(server.poll_timeout().is_some());
+        let mut now = start;
+        while let Some(next) = server.poll_timeout() {
+            assert!(next > now, "a time that has passed");
+            now = next;
+            server.handle_timeout(now);
+        }
+        assert_eq!(now, end);
+
+        now = start;
+        while device.failed.is_none() {
+            assert!(device.session.timeout > now, "a time that has passed");
+            now = device.session.timeout;
+            let output = device.session.handle_timeout(now);
+            device.take(output);
+        }
+        assert_eq!(now, end);
+        let failed = device.failed.take().map(io_error);
+        assert_eq!(failed.unwrap().kind(), std::io::ErrorKind::TimedOut);
+    }
+}
+
 #[test]
 fn a_handshake_survives_a_bad_network() {
     // A quarter of all datagrams is lost.
@@ -640,7 +681,9 @@ fn connected_over_a_bad_network(mut server: Sessions, setup: &Setup) -> u32 {
         let mut device = Device::start(&format!("192.0.2.1:{}", 1000 + seed), setup, now);
         let mut got = Vec::new();
         let mut numbers = 0u8..20;
-        while device.failed.is_none() && now < start + HANDSHAKE_TIMEOUT {
+        // One that is done at the last moment has the time to send its numbers.
+        let end = start + HANDSHAKE_TIMEOUT + Duration::from_secs(3);
+        while device.failed.is_none() && now < end {
             if device.connected
                 && let Some(number) = numbers.next()
             {

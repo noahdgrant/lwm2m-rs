@@ -24,10 +24,14 @@ pub const MAX_PLAINTEXT: usize = 1 << 14;
 /// The largest datagram that is taken: a record that is full, and what protects it.
 pub const MAX_DATAGRAM: usize = MAX_PLAINTEXT + 2048;
 
-/// How long a handshake may take. It is also how long a message is sent again for: after 1 second,
-/// and then twice as long each time.
+/// How long a handshake may take, from the first message that a client sends or a server takes.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
-const RETRANSMISSIONS: usize = 5;
+
+/// How often a message is sent again at most: after 1 second, and then after twice as long each time.
+/// The library makes each wait up to a quarter shorter or longer, and gives up after the last. With one
+/// less the waits can be over after 47 seconds. These take 95 at least, so the time above always ends a
+/// handshake, and the last is mostly not sent.
+const RETRANSMISSIONS: usize = 6;
 
 /// How many datagrams of a handshake are kept until those before them arrive. A message in more
 /// fragments than this never gets through.

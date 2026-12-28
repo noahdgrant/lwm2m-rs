@@ -148,7 +148,7 @@
 //! These are not settings, and are chosen for a chip with 128 KiB of RAM:
 //!
 //! - A handshake has 60 seconds. What is not answered is sent again after about a second, and then
-//!   after twice as long each time, at most 5 times.
+//!   after twice as long each time.
 //! - At most 5 datagrams wait, each way, and those of a handshake that is not authenticated yet have
 //!   at most 4 KiB. What comes past that is dropped.
 //!
