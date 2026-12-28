@@ -1294,6 +1294,81 @@ fn what_a_server_makes_after_its_account_was_deleted_stays_when_that_is_written_
 }
 
 #[test]
+fn what_a_server_makes_of_rights_after_a_deleted_account_has_changed_them_is_its_own() {
+    let (read, write) = (AccessRights::READ, AccessRights::WRITE);
+    let rights = Rights::new(LIGHT, 0, 101).grant(101, read).grant(102, read);
+    // Another right for the server, and another owner.
+    let more = rights.clone().grant(101, write);
+    let mut given = rights.clone();
+    given.owner = 103;
+    let stays = Rights::new(LIGHT, 0, 102)
+        .grant(101, write)
+        .grant(102, read);
+    let owned = Rights::new(LIGHT, 0, 103).grant(102, read);
+    for (made, expected) in [(more, stays), (given, owned)] {
+        let [(mut setup, _, _), _] = both(&[(0, rights.clone())]);
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        setup.write_server(1, 101);
+        access(&mut setup).insert(0, made);
+        assert_eq!(done(setup), [expected]);
+    }
+}
+
+#[test]
+fn a_bootstrap_server_can_write_again_what_has_gone_with_an_account() {
+    let read = AccessRights::READ;
+    let rights = Rights::new(LIGHT, 0, 101).grant(101, read).grant(102, read);
+    let [(mut setup, _, _), _] = both(&[(0, rights.clone())]);
+    assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+    setup.write_server(1, 101);
+    let nodes = acl_nodes(0, &BTreeMap::from([(101, 1), (102, 1)]));
+    assert_eq!(setup.write("/2/0/2", &nodes), ResponseType::Changed);
+    let owner = [Node::new(Path::Resource(2, 0, 3), 101.into())];
+    assert_eq!(setup.write("/2/0/3", &owner), ResponseType::Changed);
+    assert_eq!(done(setup), [rights]);
+}
+
+#[test]
+fn a_part_of_rights_that_have_gone_with_an_account_is_not_enough() {
+    let rights = [
+        (0, Rights::new(LIGHT, 0, 101)),
+        (1, Rights::new(DEVICE, 0, 102)),
+    ];
+    let [(mut setup, _, _), _] = both(&rights);
+    assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+    let owner = [Node::new(Path::Resource(2, 0, 3), 102.into())];
+    assert_eq!(setup.write("/2/0/3", &owner), ResponseType::Changed);
+    setup.refused_as(Inconsistency::Object(2));
+}
+
+#[test]
+fn rights_that_have_got_the_id_of_others_do_not_go_when_the_account_is_deleted_again() {
+    let read = AccessRights::READ;
+    let rights = [
+        (0, Rights::new(LIGHT, 0, 101)),
+        (1, Rights::new(DEVICE, 0, 102)),
+    ];
+    let [(mut setup, _, _), _] = both(&rights);
+    assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+    let made = Rights::new(LIGHT, 1, 102).grant(101, read);
+    access(&mut setup).insert(0, made);
+    setup.write_server(1, 101);
+    assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+    let expected = [Rights::new(LIGHT, 1, 102), rights[1].1.clone()];
+    assert_eq!(done(setup), expected);
+}
+
+/// The specification has these deleted too.
+#[test]
+fn the_rights_of_others_stay_though_only_a_deleted_server_could_get_to_them() {
+    let others = Rights::new(LIGHT, 0, NOBODY).grant(102, AccessRights::READ);
+    for (mut setup, _, _) in both(&[(0, others.clone()), (1, Rights::new(2, 0, 101))]) {
+        assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
+        assert_eq!(done(setup), slice::from_ref(&others));
+    }
+}
+
+#[test]
 fn a_right_that_is_taken_away_during_a_bootstrap_does_not_come_back() {
     let read = AccessRights::READ;
     let rights = Rights::new(LIGHT, 0, 102).grant(101, read).grant(103, read);

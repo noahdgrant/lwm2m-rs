@@ -172,7 +172,6 @@ impl Record {
     /// The bootstrap server deletes an instance.
     pub fn delete(&mut self, id: u16, objects: &mut dyn Objects) {
         self.written.remove(&id);
-        self.settled.remove(&id);
         self.deleted.insert(id, target_now(id, objects));
     }
 
