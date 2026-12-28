@@ -1,11 +1,6 @@
 //! The handshakes that a server starts, with devices that let it.
 
-use std::{
-    io,
-    net::SocketAddr,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{io, net::SocketAddr, sync::Arc, time::Instant};
 
 use lwm2m_core::dtls::FATAL;
 
@@ -13,7 +8,6 @@ use super::{
     DtlsPeer,
     credentials::{Claim, Expected},
     names::ServerName,
-    record::{ClientHello, records},
     session::{Output, Own, Proof, Session, Setup, io_error},
     sessions::{MAX_HANDSHAKE_DATAGRAM, Made, Sessions, Timer},
 };
@@ -71,21 +65,13 @@ impl DtlsDevice {
 pub struct Call {
     number: u64,
     device: DtlsDevice,
-    /// That of its ClientHello, which is the same in the second.
-    random: [u8; 32],
-    session: Session,
-    /// Who it is, once that is known.
+    pub session: Session,
+    /// Who it is, if that is known before: whoever has the pre-shared key.
     claim: Option<Claim>,
     /// The last that came and was not encrypted, so that it may be forged.
     alert: Option<Alert>,
     /// When it has something to do. It is in the timers of the [`Sessions`].
     timer: Instant,
-}
-
-impl Call {
-    pub fn random(&self) -> [u8; 32] {
-        self.random
-    }
 }
 
 /// Another has asked for a handshake with the same address.
@@ -108,11 +94,6 @@ impl Sessions {
             return Err(io::Error::new(io::ErrorKind::QuotaExceeded, error));
         }
         let (session, output) = Session::client(&setup, now).map_err(io_error)?;
-        let first = output.send.first().and_then(|sent| records(sent).next());
-        let hello = first.as_ref().and_then(ClientHello::read);
-        let random =
-            hello.ok_or_else(|| io::Error::other("the ClientHello is not in one record"))?;
-        let random = random.random;
         self.count += 1;
         let number = self.count;
         let timer = session.timeout;
@@ -120,7 +101,6 @@ impl Sessions {
         let call = Call {
             number,
             device: device.clone(),
-            random,
             session,
             claim,
             alert: None,
@@ -151,7 +131,8 @@ impl Sessions {
         // One way and no other: see `Proof`.
         let (own, endpoint) = match &device.who {
             Who::PreSharedKey(identity) => {
-                let (key, claim) = trust.clients.find_key(identity).ok_or_else(none)?;
+                let key = trust.clients.find_key(identity).ok_or_else(none)?;
+                let claim = Claim::with_pre_shared_key(identity);
                 let name = claim.endpoint.as_deref().and_then(name);
                 let proof = Proof::PreSharedKey(identity.clone(), key);
                 let setup = Setup::client(proof, suites, name);
@@ -208,11 +189,6 @@ impl Sessions {
         let Some(call) = self.calls.get_mut(&to) else {
             return;
         };
-        if let Some(trust) = &self.trust
-            && let Some(claim) = trust.clients.take_found()
-        {
-            call.claim = Some(claim);
-        }
         if !output.connected || output.failed.is_some() {
             // Also when it has failed, which tells a device that is refused.
             let sent = output.send.into_iter().map(|sent| (to, sent));
@@ -228,17 +204,15 @@ impl Sessions {
             }
             let timer = Timer::Call(to);
             self.timers.remove(&(call.timer, timer));
-            // Never at once again, whatever the session says.
-            call.timer = call.session.timeout.max(now + Duration::from_millis(1));
+            call.timer = call.session.timeout;
             self.timers.insert((call.timer, timer));
             return;
         }
-        if let Some(call) = self.take_call(&to)
-            && let Some(claim) = call.claim
+        if let Some(mut call) = self.take_call(&to)
+            && let Some(claim) = call.claim.take().or_else(|| call.session.take_peer())
         {
             let made = Made {
                 number: call.number,
-                random: None,
                 session: call.session,
                 claim,
             };

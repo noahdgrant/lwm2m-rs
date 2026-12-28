@@ -540,12 +540,10 @@ fn a_warning_is_not_why_a_handshake_of_the_device_failed_and_hides_nothing() {
             front.order.signal(Order::Forge(alert.into()));
             world.settle();
         }
-        // The pauses before a message is sent again are up to a quarter shorter or longer, at random. So
-        // the handshake can be given up after 47 seconds.
-        world.pass(45);
+        world.pass(58);
         // Not each that anyone can send, but the last once the handshake is over.
         assert_eq!(noted_alert(&world), None);
-        world.pass(15);
+        world.pass(1);
         assert_eq!(world.client.dtls_failure(), Some(failure));
         assert_eq!(noted_alert(&world), Some(115));
     }

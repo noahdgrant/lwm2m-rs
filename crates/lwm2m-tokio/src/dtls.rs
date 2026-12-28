@@ -3,13 +3,11 @@
 mod calls;
 mod certificate;
 mod client;
-mod cookie;
 mod credentials;
 mod listener;
 mod names;
 mod path;
 mod raw;
-mod record;
 mod server;
 mod session;
 mod sessions;

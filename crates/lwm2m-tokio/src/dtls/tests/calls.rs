@@ -51,12 +51,10 @@ impl Listening {
     }
 
     pub fn receive(&mut self, from: UdpPeer, datagram: &[u8], now: Instant) {
-        if self.sessions.begins(&from, datagram, now) {
+        if let Some(hello) = self.sessions.receive(from, datagram, now) {
             let mut credentials = (self.account)().to_credentials();
             credentials.suites = self.suites.clone().or(credentials.suites);
-            self.sessions.begin(from, datagram, credentials, now);
-        } else {
-            self.sessions.receive(from, datagram, now);
+            self.sessions.begin(from, &hello, credentials, now);
         }
     }
 }
@@ -240,6 +238,52 @@ fn nobody_without_the_key_of_the_account_connects_to_a_device() {
         device.sessions.handle_timeout(now + 2 * HANDSHAKE_TIMEOUT);
         assert_eq!(device.sessions.poll_timeout(), None, "{called:?}");
     }
+}
+
+/// It may still use the session that it has, as the server was the one to start another.
+#[test]
+fn a_device_that_the_server_connects_to_is_told_that_its_last_session_is_over() {
+    let now = Instant::now();
+    let mut server = server(now);
+    let mut before = Device::new(DEVICE_AT, "device", now);
+    connect(&mut server, &mut before, now);
+    let mut device = Listening::new(with_key("device", KEY), now);
+    call(&mut server, &of_key("device"), now);
+    let result = loop {
+        for (_, datagram) in take_sent(&mut server) {
+            before.receive(&datagram, now);
+            device.receive(address(SERVER_AT), &datagram, now);
+        }
+        if let Some((_, result)) = server.poll_called() {
+            break result;
+        }
+        for (_, datagram) in take_sent(&mut device.sessions) {
+            server.receive(address(DEVICE_AT), &datagram, now);
+        }
+    };
+    for (_, datagram) in take_sent(&mut server) {
+        before.receive(&datagram, now);
+    }
+    result.unwrap();
+    assert!(before.closed);
+}
+
+#[test]
+fn a_device_only_answers_in_a_datagram_that_is_not_too_large() {
+    let now = Instant::now();
+    let mut server = server(now);
+    call(&mut server, &of_key("device"), now);
+    let mut device = Listening::new(with_key("device", KEY), now);
+    for (_, hello) in take_sent(&mut server) {
+        device.receive(address(SERVER_AT), &hello, now);
+    }
+    let request = take_sent(&mut device.sessions).remove(0).1;
+    let of_size = |size: usize| [request.clone(), padding(size - request.len())].concat();
+    server.receive(address(DEVICE_AT), &of_size(2049), now);
+    assert!(take_sent(&mut server).is_empty());
+    server.receive(address(DEVICE_AT), &of_size(2048), now);
+    // Its hello again, with the cookie.
+    assert_eq!(message(&take_sent(&mut server)[0].1), (1, 1));
 }
 
 #[test]
@@ -440,8 +484,7 @@ fn a_device_sends_no_more_than_it_gets_until_an_address_is_proved() {
     let hello = take_sent(&mut server).remove(0).1;
     for port in 1..1000 {
         let from = address(&format!("198.51.100.1:{port}"));
-        assert!(!device.sessions.begins(&from, &hello, now));
-        device.receive(from, &hello, now);
+        assert!(device.sessions.receive(from, &hello, now).is_none());
         let sent = take_sent(&mut device.sessions);
         assert_eq!(sent.len(), 1);
         assert!(sent[0].1.len() < hello.len());
@@ -566,6 +609,10 @@ fn hello_of_relay(
 ) -> Vec<u8> {
     let mut hello = own.to_vec();
     hello[13 + 12 + 2] ^= 1;
+    server.receive(relay, &hello, now);
+    let sent = take_sent(server);
+    let (_, verify) = sent.iter().find(|(to, _)| *to == relay).unwrap();
+    let cookie = verify.last_chunk().unwrap();
     if is_malformed {
         hello.push(0);
         // The record, the message and its fragment.
@@ -574,12 +621,7 @@ fn hello_of_relay(
             hello[at..at + 2].copy_from_slice(&length.to_be_bytes());
         }
     }
-    server.receive(relay, &hello, now);
-    let sent = take_sent(server);
-    let (_, verify) = sent.iter().find(|(to, _)| *to == relay).unwrap();
-    let cookie = verify.last_chunk().unwrap();
-    let first = records(&hello).next().unwrap();
-    with_cookie(&ClientHello::read(&first).unwrap(), 1, cookie)
+    with_cookie(&hello, 1, cookie)
 }
 
 #[test]

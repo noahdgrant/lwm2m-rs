@@ -8,11 +8,13 @@ use std::{
 
 use dimpl::{
     CertificateError, Config, ConfigBuilder, Credentials, Dtls, Error, PeerRejected, PeerVerifier,
-    PskResolver, ReceivedAlert, SecurityError, crypto::Dtls12CipherSuite,
+    PskResolver, ReceivedAlert, SecurityError, VerifiedClientHello,
+    crypto::{Dtls12CipherSuite, rust_crypto::default_provider},
 };
 
 use super::{
-    CertificateKeyPair, PreSharedKey, RawKeyPair, cookie,
+    Certificate, CertificateKeyPair, PreSharedKey, RawKeyPair,
+    credentials::{Claim, Identity},
     trust::{Stored, Verifier},
 };
 use crate::Alert;
@@ -23,10 +25,14 @@ pub const MAX_PLAINTEXT: usize = 1 << 14;
 /// The largest datagram that is taken: a record that is full, and what protects it.
 pub const MAX_DATAGRAM: usize = MAX_PLAINTEXT + 2048;
 
-/// How long a handshake may take. It is also how long a message is sent again for: after 1 second,
-/// and then twice as long each time.
+/// How long a handshake may take, from the first message that a client sends or a server takes.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
-const RETRANSMISSIONS: usize = 5;
+
+/// How often a message is sent again at most: after 1 second, and then after twice as long each time.
+/// The library makes each wait up to a quarter shorter or longer, and gives up after the last. With one
+/// less the waits can be over after 47 seconds. These take 95 at least, so the time above always ends a
+/// handshake, and the last is mostly not sent.
+const RETRANSMISSIONS: usize = 6;
 
 /// How many datagrams of a handshake are kept until those before them arrive. A message in more
 /// fragments than this never gets through.
@@ -43,7 +49,7 @@ const MAX_QUEUED_BYTES: usize = 8 * 1024;
 /// fit in every IPv6 network with room to spare.
 pub fn configure() -> ConfigBuilder {
     Config::builder()
-        .with_crypto_provider(cookie::provider())
+        .with_crypto_provider(default_provider())
         .handshake_timeout(HANDSHAKE_TIMEOUT)
         .flight_retries(RETRANSMISSIONS)
         .max_queue_rx(MAX_QUEUED)
@@ -253,9 +259,9 @@ impl PskResolver for Only {
 struct Pinned(Stored);
 
 impl PeerVerifier for Pinned {
-    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<(), PeerRejected> {
+    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<Option<String>, PeerRejected> {
         if self.0.is_key(public_key) {
-            Ok(())
+            Ok(None)
         } else {
             Err(PeerRejected::CertificateUnknown)
         }
@@ -284,22 +290,62 @@ pub struct Output {
 
 pub struct Session {
     dtls: Dtls,
+    /// What the peer has shown, if that was not a pre-shared key.
+    shown: Option<Identity>,
     /// When to call [`Self::handle_timeout`].
     pub timeout: Instant,
 }
 
 impl Session {
+    fn new(dtls: Dtls, now: Instant) -> Self {
+        Self {
+            dtls,
+            shown: None,
+            timeout: now,
+        }
+    }
+
     pub fn client(setup: &Setup, now: Instant) -> Result<(Self, Output), Error> {
-        let mut session = Self::server(setup, now)?;
-        session.dtls.set_active(true);
+        let mut dtls = setup.make(now)?;
+        dtls.handle_timeout(now)?;
+        dtls.set_active(true);
+        let mut session = Self::new(dtls, now);
         let output = session.handle_timeout(now);
         Ok((session, output))
     }
 
-    pub fn server(setup: &Setup, now: Instant) -> Result<Self, Error> {
-        let mut dtls = setup.make(now)?;
-        dtls.handle_timeout(now)?;
-        Ok(Self { dtls, timeout: now })
+    /// Of a server, for a client that has sent this.
+    pub fn server(
+        setup: &Setup,
+        hello: &VerifiedClientHello,
+        now: Instant,
+    ) -> Result<(Self, Output), Error> {
+        let mut session = Self::new(setup.make(now)?, now);
+        let result = session.dtls.handle_client_hello(hello, now);
+        let output = session.after(result);
+        Ok((session, output))
+    }
+
+    /// Whether its handshake began with this ClientHello.
+    pub fn began_with(&self, hello: &VerifiedClientHello) -> bool {
+        self.dtls.client_random() == Some(hello.random())
+    }
+
+    /// Who the peer has proved to be, once connected. It is there once. A client with a pre-shared key
+    /// does not learn that of its server: it is whoever has the same key.
+    pub fn take_peer(&mut self) -> Option<Claim> {
+        if let Some(identity) = self.dtls.peer_psk_identity() {
+            return Some(Claim::with_pre_shared_key(identity));
+        }
+        Some(Claim {
+            identity: self.shown.take()?,
+            endpoint: self.dtls.peer_name().map(Arc::from),
+        })
+    }
+
+    /// Whether this side has started it.
+    pub fn is_client(&self) -> bool {
+        self.dtls.is_active()
     }
 
     /// Of a client that does what [`Setup`] does not let one do.
@@ -307,7 +353,7 @@ impl Session {
     pub fn of(mut dtls: Dtls, now: Instant) -> (Self, Output) {
         dtls.handle_timeout(now).unwrap();
         dtls.set_active(true);
-        let mut session = Self { dtls, timeout: now };
+        let mut session = Self::new(dtls, now);
         let output = session.handle_timeout(now);
         (session, output)
     }
@@ -358,6 +404,13 @@ impl Session {
                 dimpl::Output::Packet(datagram) => output.send.push(datagram.to_vec()),
                 dimpl::Output::ApplicationData(data) => output.received.push(data.to_vec()),
                 dimpl::Output::Connected => output.connected = true,
+                dimpl::Output::PeerRawPublicKey(key) => {
+                    self.shown = Some(Identity::RawPublicKey(key.into()));
+                }
+                dimpl::Output::PeerCert(der) => {
+                    let certificate = Certificate::new(der).ok();
+                    self.shown = certificate.map(|it| Identity::Certificate(it.into()));
+                }
                 dimpl::Output::CloseNotify => output.closed = true,
                 dimpl::Output::BufferTooSmall { needed } => buffer.resize(needed, 0),
                 dimpl::Output::Timeout(at) => {

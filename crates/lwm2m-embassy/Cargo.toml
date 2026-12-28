@@ -28,7 +28,6 @@ dtls = [
   "dep:ccm",
   "dep:dimpl",
   "dep:hmac",
-  "dep:rand",
   "dep:sha2",
   "lwm2m-client/certificates",
 ]
@@ -46,8 +45,6 @@ embassy-time = "0.5.0"
 hmac = { version = "0.13", default-features = false, optional = true }
 lwm2m-client.workspace = true
 lwm2m-core.workspace = true
-# The generator of dimpl.
-rand = { version = "0.10", default-features = false, features = ["std_rng"], optional = true }
 sha2 = { version = "0.11", default-features = false, optional = true }
 
 [dev-dependencies]

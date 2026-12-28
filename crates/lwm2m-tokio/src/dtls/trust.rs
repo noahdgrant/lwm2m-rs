@@ -480,7 +480,7 @@ impl Verifier {
 }
 
 impl PeerVerifier for Verifier {
-    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<(), PeerRejected> {
-        self.check(&Shown::read(chain)?)
+    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
+        self.check(&Shown::read(chain)?).map(|()| None)
     }
 }

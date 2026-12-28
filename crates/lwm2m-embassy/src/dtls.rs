@@ -1,7 +1,6 @@
 //! DTLS 1.2 with pre-shared keys: what coaps is on UDP.
 
 mod crypto;
-mod random;
 mod session;
 
 use alloc::{string::String, vec::Vec};
@@ -247,6 +246,55 @@ mod tests {
             format!("{key:?}"),
             r#"PreSharedKey { identity: "dev", server_name: "example.com", .. }"#
         );
+    }
+
+    /// The pauses before a message is sent again are random, so there are many handshakes.
+    #[test]
+    fn a_handshake_that_is_not_answered_ends_after_its_time_and_not_before() {
+        for number in 0..100 {
+            let key = PreSharedKey::new("dev", "SECRET").unwrap();
+            let config = configure(key, ProtocolVersion::V1_1).unwrap();
+            let start = Duration::from_secs(5);
+            let mut session = Session::new(config, |seed| seed.fill(number), start);
+            let mut now = start;
+            let failure = loop {
+                if let Err(failure) = session.handle_timeout(&mut [0; 1280], now, |_| ()) {
+                    break failure;
+                }
+                assert!(session.timeout > now, "a time that has passed");
+                now = session.timeout;
+            };
+            assert_eq!(failure, DtlsFailure::TimedOut);
+            assert_eq!(now, start + Duration::from_secs(60));
+        }
+    }
+
+    /// What a session sends first whose source gives this.
+    fn first_datagram(source: [u8; 32]) -> Vec<u8> {
+        let key = PreSharedKey::new("dev", "SECRET").unwrap();
+        let config = configure(key, ProtocolVersion::V1_1).unwrap();
+        let mut session =
+            Session::new(config, |seed| seed.copy_from_slice(&source), Duration::ZERO);
+        let mut sent = Vec::new();
+        let said = |said: Said<'_>| {
+            if let Said::Send(datagram) = said {
+                sent.extend_from_slice(datagram);
+            }
+        };
+        (session.handle_timeout(&mut [0; 1280], Duration::ZERO, said)).unwrap();
+        sent
+    }
+
+    #[test]
+    fn the_random_numbers_of_a_session_come_from_the_source_of_its_client_alone() {
+        let first = first_datagram([1; 32]);
+        assert_eq!(first_datagram([1; 32]), first);
+        // Each byte of it counts.
+        for at in 0..32 {
+            let mut other = [1; 32];
+            other[at] = 2;
+            assert_ne!(first_datagram(other), first, "{at}");
+        }
     }
 
     /// The name in the first datagram that is sent with this key.

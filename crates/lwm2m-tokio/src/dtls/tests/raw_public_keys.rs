@@ -24,12 +24,12 @@ pub const HERE: &str = "192.0.2.1:7";
 struct Anyone;
 
 impl PeerVerifier for Anyone {
-    fn verify_raw_public_key(&self, _: &[u8]) -> Result<(), PeerRejected> {
-        Ok(())
+    fn verify_raw_public_key(&self, _: &[u8]) -> Result<Option<String>, PeerRejected> {
+        Ok(None)
     }
 
-    fn verify_certificate(&self, _: &[&[u8]]) -> Result<(), PeerRejected> {
-        Ok(())
+    fn verify_certificate(&self, _: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
+        Ok(None)
     }
 }
 

@@ -357,7 +357,7 @@ dependencies = [
 [[package]]
 name = "dimpl"
 version = "0.10.0"
-source = "git+https://github.com/noahdgrant/dimpl?rev=8c6189373d7f04c761a4c9656b84addb615abe31#8c6189373d7f04c761a4c9656b84addb615abe31"
+source = "git+https://github.com/noahdgrant/dimpl?rev=2a54a6e7a8b19b6fb597439bfc92f9923be64a0b#2a54a6e7a8b19b6fb597439bfc92f9923be64a0b"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -917,7 +917,6 @@ dependencies = [
  "lwm2m-core",
  "lwm2m-server",
  "peak_alloc",
- "rand",
  "sha2",
 ]
 

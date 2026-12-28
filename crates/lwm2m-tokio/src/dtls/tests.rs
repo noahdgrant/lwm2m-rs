@@ -8,10 +8,9 @@ use std::{
 };
 
 use dimpl::{NamedGroup, crypto::Dtls12CipherSuite};
-use lwm2m_core::dtls::FATAL;
+use lwm2m_core::dtls::{FATAL, HANDSHAKE, records};
 
 use super::{
-    record::{ClientHello, HANDSHAKE, records},
     session::{
         HANDSHAKE_TIMEOUT, MAX_PLAINTEXT, Only, Output, Proof, Session, Setup, configure, io_error,
     },
@@ -282,27 +281,119 @@ fn nothing_is_kept_until_a_client_sends_back_its_cookie() {
 }
 
 #[test]
+fn a_cookie_is_still_good_when_the_next_period_has_begun() {
+    let start = Instant::now();
+    let mut server = server(DtlsConfig::default(), start);
+    // New cookies are for the next period after a minute.
+    let now = start + Duration::from_secs(59);
+    let mut device = Device::new("192.0.2.1:7", "device", now);
+    server.receive(device.address, &device.take_sent()[0], now);
+    device.receive(&take_sent(&mut server)[0].1, now);
+    let with_cookie = device.take_sent().remove(0);
+    let next = start + Duration::from_secs(61);
+    server.receive(device.address, &with_cookie, next);
+    assert_eq!(message(&take_sent(&mut server)[0].1), (2, 1));
+}
+
+/// A hello with something behind it, which the library does not look at.
+#[test]
+fn a_hello_is_only_taken_in_a_datagram_that_is_not_too_large() {
+    let now = Instant::now();
+    let mut server = server(DtlsConfig::default(), now);
+    let mut device = Device::new("192.0.2.1:7", "device", now);
+    let mut hello = device.take_sent().remove(0);
+    hello.resize(2049, 0);
+    server.receive(device.address, &hello, now);
+    assert!(take_sent(&mut server).is_empty());
+    hello.truncate(2048);
+    server.receive(device.address, &hello, now);
+    assert_eq!(message(&take_sent(&mut server)[0].1), (3, 0));
+}
+
+/// A record that is no part of a handshake, with this many bytes in all.
+fn padding(length: usize) -> Vec<u8> {
+    let fragment = vec![0; length - 13];
+    let start = [23, 254, 253, 0, 0, 0, 0, 0, 0, 1, 0];
+    let length = u16::try_from(fragment.len()).unwrap().to_be_bytes();
+    [&start[..], &length, &fragment].concat()
+}
+
+/// Whether the server ends its side of the handshake with this.
+fn is_finished_by(server: &mut Sessions, device: &Device, datagram: &[u8], now: Instant) -> bool {
+    server.receive(device.address, datagram, now);
+    !take_sent(server).is_empty()
+}
+
+#[test]
+fn a_datagram_of_a_handshake_has_no_more_than_a_client_has_to_say() {
+    let now = Instant::now();
+    let with_key = || configuration("device", &KEY, None);
+    for (make, setup, most) in [
+        (server as fn(DtlsConfig, Instant) -> Sessions, with_key(), 3),
+        (server_of_both, raw(&DEVICE), 5),
+    ] {
+        let mut server = make(DtlsConfig::default(), now);
+        let mut device = Device::start("192.0.2.1:7", &setup, now);
+        let flight = raw_public_keys::flight(&mut server, &mut device, now);
+        assert_eq!(records(&flight).count(), most);
+        let one_more = [padding(20), flight.clone()].concat();
+        assert!(!is_finished_by(&mut server, &device, &one_more, now));
+        assert!(is_finished_by(&mut server, &device, &flight, now));
+    }
+
+    let mut server = server_of_both(DtlsConfig::default(), now);
+    let mut device = Device::start("192.0.2.1:7", &with_key(), now);
+    let flight = raw_public_keys::flight(&mut server, &mut device, now);
+    let of_size = |size: usize| [padding(size - flight.len()), flight.clone()].concat();
+    assert!(!is_finished_by(&mut server, &device, &of_size(2049), now));
+    assert!(is_finished_by(&mut server, &device, &of_size(2048), now));
+}
+
+/// The record of a handshake message that cannot be read.
+fn message_that_is_none(length: u16) -> Vec<u8> {
+    let start = [HANDSHAKE, 254, 253, 0, 0, 0, 0, 0, 0, 0, 9];
+    let content = vec![9; usize::from(length)];
+    [&start[..], &length.to_be_bytes(), &content].concat()
+}
+
+/// No client needs more than 16 KiB.
+#[test]
+fn a_client_that_sends_too_much_in_a_handshake_does_not_get_to_its_end() {
+    let now = Instant::now();
+    for (count, ends) in [(7, true), (9, false)] {
+        let mut server = server(DtlsConfig::default(), now);
+        let mut device = Device::new("192.0.2.1:7", "device", now);
+        let flight = raw_public_keys::flight(&mut server, &mut device, now);
+        for _ in 0..count {
+            server.receive(device.address, &message_that_is_none(2000), now);
+        }
+        let finished = is_finished_by(&mut server, &device, &flight, now);
+        assert_eq!(finished, ends, "{count}");
+    }
+}
+
+#[test]
 fn a_client_may_need_a_second_cookie() {
     let now = Instant::now();
     let mut server = server(DtlsConfig::default(), now);
     let mut device = Device::new("192.0.2.1:7", "device", now);
     let hello = device.take_sent().remove(0);
-    let first = records(&hello).next().unwrap();
     // As from a client whose first two were answered with a cookie.
-    let third = ClientHello::read(&first).unwrap().without_cookie(2);
+    let mut third = hello.clone();
+    third[13 + 5] = 2;
     server.receive(device.address, &third, now);
     let verify = take_sent(&mut server).remove(0).1;
     assert_eq!(message(&verify), (3, 2));
     let cookie: [u8; 32] = verify[verify.len() - 32..].try_into().unwrap();
-    let first = records(&hello).next().unwrap();
-    let fourth = with_cookie(&ClientHello::read(&first).unwrap(), 3, &cookie);
+    let fourth = with_cookie(&hello, 3, &cookie);
     server.receive(device.address, &fourth, now);
     assert_eq!(message(&take_sent(&mut server)[0].1), (2, 3));
 }
 
-/// Puts a cookie in the place of the empty one.
-fn with_cookie(hello: &ClientHello<'_>, number: u16, cookie: &[u8; 32]) -> Vec<u8> {
-    let mut datagram = hello.without_cookie(number);
+/// The same ClientHello with this number, and a cookie in the place of the empty one.
+fn with_cookie(hello: &[u8], number: u8, cookie: &[u8; 32]) -> Vec<u8> {
+    let mut datagram = hello.to_vec();
+    datagram[13 + 5] = number;
     // The headers, the version, the random and an empty session ID.
     let at = 13 + 12 + 2 + 32 + 1;
     assert_eq!(datagram[at - 1..=at], [0, 0]);
@@ -530,8 +621,7 @@ fn a_client_without_dtls_1_2_is_told_the_version_and_nothing_is_kept() {
                 (with_versions(hello, &[DTLS_1_3]), DTLS_1_2),
                 (with_versions(hello, &[]), DTLS_1_2),
             ] {
-                assert!(!server.begins(&device.address, &old, now));
-                server.receive(device.address, &old, now);
+                assert!(server.receive(device.address, &old, now).is_none());
                 let sent = take_sent(&mut server);
                 assert_eq!(sent, [(device.address, answer(version, &old))]);
                 // It is no use to flood another address with.
@@ -544,6 +634,66 @@ fn a_client_without_dtls_1_2_is_told_the_version_and_nothing_is_kept() {
         let several = with_versions(&hello, &[DTLS_1_3, DTLS_1_2]);
         server.receive(device.address, &several, now);
         assert_eq!(message(&take_sent(&mut server)[0].1), (3, 0));
+    }
+}
+
+/// Where the cipher suites are in a ClientHello: after the headers, the version, the random, an empty
+/// session ID and the cookie.
+fn suites_at(hello: &[u8]) -> usize {
+    let cookie = 13 + 12 + 2 + 32 + 1;
+    assert_eq!(hello[cookie - 1], 0);
+    cookie + 1 + usize::from(hello[cookie])
+}
+
+/// The cipher suites that this ClientHello offers.
+fn offered(hello: &[u8]) -> Vec<u16> {
+    let at = suites_at(hello);
+    let length = usize::from(u16::from_be_bytes([hello[at], hello[at + 1]]));
+    let suites = hello[at + 2..][..length].chunks(2);
+    suites
+        .map(|suite| u16::from_be_bytes(suite.try_into().unwrap()))
+        .collect()
+}
+
+/// Puts these in the place of the cipher suites that it offers.
+fn offering(hello: &[u8], suites: &[u16]) -> Vec<u8> {
+    let at = suites_at(hello);
+    let old = 2 * offered(hello).len();
+    let new: Vec<u8> = suites
+        .iter()
+        .flat_map(|suite| suite.to_be_bytes())
+        .collect();
+    let mut hello = hello.to_vec();
+    hello.splice(at + 2..at + 2 + old, new.iter().copied());
+    for length in [11, 15, 23, at] {
+        let before = usize::from(u16::from_be_bytes([hello[length], hello[length + 1]]));
+        let after = u16::try_from(before - old + new.len()).unwrap();
+        hello[length..length + 2].copy_from_slice(&after.to_be_bytes());
+    }
+    hello
+}
+
+/// RFC 5246, section 7.4.1.3.
+#[test]
+fn a_client_without_a_cipher_suite_of_ours_is_told_so_and_nothing_is_kept() {
+    let now = Instant::now();
+    // One that nobody has, and one that goes with another kind of credentials.
+    for suite in [0x00ff, 0xc0ae] {
+        let mut server = server(DtlsConfig::default(), now);
+        let mut device = Device::new("192.0.2.1:7", "device", now);
+        let first = offering(&device.take_sent()[0], &[suite]);
+        server.receive(device.address, &first, now);
+        // It gets a cookie first, or anyone could have the alert sent to it.
+        let request = take_sent(&mut server).remove(0).1;
+        assert_eq!(message(&request), (3, 0));
+        device.receive(&request, now);
+        let with_cookie = offering(&device.take_sent()[0], &[suite]);
+        server.receive(device.address, &with_cookie, now);
+        let sent = take_sent(&mut server);
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].1[0], &sent[0].1[13..]), (21, &[2, 40][..]));
+        assert_eq!(server.poll_timeout(), None);
+        assert!(server.is_empty());
     }
 }
 
@@ -620,6 +770,47 @@ impl Trouble {
     }
 }
 
+/// The pauses before a message is sent again are random, so there are many handshakes.
+#[test]
+fn a_handshake_that_is_not_answered_ends_after_its_time_and_not_before() {
+    let start = Instant::now();
+    let end = start + HANDSHAKE_TIMEOUT;
+    for _ in 0..100 {
+        let mut device = Device::new("192.0.2.1:7", "device", start);
+        // Its second hello has the cookie, and is answered with what gets lost.
+        let mut server = server(DtlsConfig::default(), start);
+        for is_lost in [false, true] {
+            for datagram in device.take_sent() {
+                server.receive(device.address, &datagram, start);
+            }
+            for (_, datagram) in take_sent(&mut server) {
+                if !is_lost {
+                    device.receive(&datagram, start);
+                }
+            }
+        }
+        assert!(server.poll_timeout().is_some());
+        let mut now = start;
+        while let Some(next) = server.poll_timeout() {
+            assert!(next > now, "a time that has passed");
+            now = next;
+            server.handle_timeout(now);
+        }
+        assert_eq!(now, end);
+
+        now = start;
+        while device.failed.is_none() {
+            assert!(device.session.timeout > now, "a time that has passed");
+            now = device.session.timeout;
+            let output = device.session.handle_timeout(now);
+            device.take(output);
+        }
+        assert_eq!(now, end);
+        let failed = device.failed.take().map(io_error);
+        assert_eq!(failed.unwrap().kind(), std::io::ErrorKind::TimedOut);
+    }
+}
+
 #[test]
 fn a_handshake_survives_a_bad_network() {
     // A quarter of all datagrams is lost.
@@ -642,7 +833,9 @@ fn connected_over_a_bad_network(mut server: Sessions, setup: &Setup) -> u32 {
         let mut device = Device::start(&format!("192.0.2.1:{}", 1000 + seed), setup, now);
         let mut got = Vec::new();
         let mut numbers = 0u8..20;
-        while device.failed.is_none() && now < start + HANDSHAKE_TIMEOUT {
+        // One that is done at the last moment has the time to send its numbers.
+        let end = start + HANDSHAKE_TIMEOUT + Duration::from_secs(3);
+        while device.failed.is_none() && now < end {
             if device.connected
                 && let Some(number) = numbers.next()
             {
@@ -822,6 +1015,18 @@ fn a_client_that_moves_has_one_session() {
     let mut other = Device::new("192.0.2.1:8", "other", now);
     let neighbour = connect(&mut server, &mut other, now);
     let mut moved = Device::new("198.51.100.1:7", "device", now);
+    let mut told = Vec::new();
+    while !moved.connected {
+        for datagram in moved.take_sent() {
+            server.receive(moved.address, &datagram, now);
+        }
+        for (to, datagram) in take_sent(&mut server) {
+            told.push(to);
+            moved.receive(&datagram, now);
+        }
+    }
+    // It is not there any more, so nobody is told at its address.
+    assert!(told.iter().all(|to| *to == moved.address));
     let after = connect(&mut server, &mut moved, now);
     assert!(server.send(&before, b"late", now).is_err());
     assert!(works(&mut server, &mut moved, &after, now));
@@ -1321,26 +1526,6 @@ fn datagrams_that_are_damaged_do_no_harm() {
                 device.receive(&damage(&datagram), now);
                 device.receive(&datagram, now);
             }
-        }
-    }
-}
-
-#[test]
-fn a_client_hello_is_read_whole_or_not_at_all() {
-    let hello = Device::new("192.0.2.1:7", "device", Instant::now())
-        .take_sent()
-        .remove(0);
-    let first = records(&hello).next().unwrap();
-    let read = ClientHello::read(&first).unwrap();
-    assert_eq!(read.without_cookie(0), hello);
-    for length in 0..hello.len() {
-        assert!(records(&hello[..length]).next().is_none());
-        // Cut short, with a header that agrees.
-        if let Some(body) = length.checked_sub(13) {
-            let mut short = hello[..length].to_vec();
-            short[11..13].copy_from_slice(&(body as u16).to_be_bytes());
-            let record = records(&short).next().unwrap();
-            assert!(ClientHello::read(&record).is_none());
         }
     }
 }

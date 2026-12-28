@@ -7,15 +7,19 @@ use lwm2m_core::{
     registration::ProtocolVersion,
 };
 
-use super::{DtlsFailure, PreSharedKey, crypto, random};
+use super::{DtlsFailure, PreSharedKey, crypto};
 
 /// The most a record can carry (RFC 6347, section 4.1.1).
 const MAX_PLAINTEXT: usize = 1 << 14;
 
-/// How long a handshake may take. It is also how long a message is sent again for: after 1 second,
-/// and then twice as long each time.
+/// How long a handshake may take, from the first message.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
-const RETRANSMISSIONS: usize = 5;
+
+/// How often a message is sent again at most: after 1 second, and then after twice as long each time.
+/// The library makes each wait up to a quarter shorter or longer, and gives up after the last. With one
+/// less the waits can be over after 47 seconds. These take 95 at least, so the time above always ends a
+/// handshake, and the last is mostly not sent.
+const RETRANSMISSIONS: usize = 6;
 
 /// How many datagrams are kept until those before them arrive, each way. A flight with a pre-shared
 /// key has at most three messages, which fit in one or two.
@@ -110,11 +114,12 @@ fn instant(now: Duration) -> Instant {
 
 impl Session {
     /// It starts with the first [`Self::handle_timeout`], which is due. `fill` fills a slice from
-    /// the application's source of randomness.
+    /// the application's source of randomness, and all that is random in the session comes from that.
     pub fn new(setup: Setup, fill: impl FnOnce(&mut [u8]), now: Duration) -> Box<Self> {
-        random::add(fill);
+        let mut seed = [0; 32];
+        fill(&mut seed);
         Box::new(Self {
-            dtls: PskClient::new(setup.config, instant(now)),
+            dtls: PskClient::with_random_seed(setup.config, seed, instant(now)),
             is_connected: false,
             alert: None,
             reason: None,
