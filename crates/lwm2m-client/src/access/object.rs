@@ -71,11 +71,11 @@ const MAX_RIGHTS: usize = 17;
 ///   [`Config::keep_last_rights`](crate::Config::keep_last_rights) it cannot.
 /// - When a bootstrap server deletes the account of a server, the rights of that server go as well,
 ///   and with them each instance that it owned and nobody else had access to, such as that of the
-///   device's Firmware Update object (LwM2M Transport 1.1, section 5.2.5). Only the Device object
-///   stays, and what the bootstrap server has written. **The last rights can go in this way too**, and
-///   then each server has all. With `keep_rights` of the
-///   [`bootstrap::Config`](crate::bootstrap::Config) they do not, and what the device brings stays: see
-///   [`Bootstrap`](crate::bootstrap::Bootstrap#rights).
+///   device's Firmware Update object (LwM2M Transport 1.1, section 5.2.5). What the bootstrap server
+///   has written stays, and so do instances of the objects Security (0), Server (1), Access Control
+///   (2), Device (3) and OSCORE (21): [`Bootstrap`](crate::bootstrap::Bootstrap#rights) says why.
+///   **The last rights can go in this way too**, and then each server has all. With `keep_rights` of
+///   the [`bootstrap::Config`](crate::bootstrap::Config) they do not, and what the device brings stays.
 /// - With one server, a client that registers with LwM2M 1.0 gives it all rights whatever there is
 ///   here. From 1.1 on the instances count for a single server as well.
 ///

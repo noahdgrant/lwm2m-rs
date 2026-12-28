@@ -540,11 +540,21 @@ struct Pending {
 /// fewer rights than the default gives, it has the default then. But where it had none at all, it still
 /// has none.
 ///
+/// Instances of these objects stay all the same, and only the rights to them go:
+///
+/// - Device (3), as no Delete affects it (LwM2M Core 1.1, section 6.1.7.6).
+/// - Security (0), Server (1), Access Control (2) and OSCORE (21). The specification has these deleted
+///   too, and **here we do not follow it**: they are the accounts and the keys of other servers, which
+///   would lose the device with them, and the rights to something else. The bootstrap server can delete
+///   them by themselves.
+///
 /// The specification asks for no more, so what is safer is done for the rest:
 ///
 /// - What the bootstrap server has written in the same bootstrap stays when it deletes an account that
 ///   the device had. If it has written only the rights to an instance and not who owns it, the owner
 ///   goes. When it deletes an account that it has itself written, all that it wrote for that goes too.
+/// - Servers go on during a bootstrap. What is deleted does not come back, whatever they make of it before
+///   the end. Of rights that only change with a deleted account, what they have made of them counts.
 /// - Rights that nobody owns (65535) stay at a Bootstrap-Delete, also when nobody has any by them. They
 ///   keep the device closed.
 /// - When it writes another server in the place of one, without a Bootstrap-Delete, the rights of the
