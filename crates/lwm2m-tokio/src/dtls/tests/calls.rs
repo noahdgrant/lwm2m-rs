@@ -269,6 +269,24 @@ fn a_device_that_the_server_connects_to_is_told_that_its_last_session_is_over() 
 }
 
 #[test]
+fn a_device_only_answers_in_a_datagram_that_is_not_too_large() {
+    let now = Instant::now();
+    let mut server = server(now);
+    call(&mut server, &of_key("device"), now);
+    let mut device = Listening::new(with_key("device", KEY), now);
+    for (_, hello) in take_sent(&mut server) {
+        device.receive(address(SERVER_AT), &hello, now);
+    }
+    let request = take_sent(&mut device.sessions).remove(0).1;
+    let of_size = |size: usize| [request.clone(), padding(size - request.len())].concat();
+    server.receive(address(DEVICE_AT), &of_size(2049), now);
+    assert!(take_sent(&mut server).is_empty());
+    server.receive(address(DEVICE_AT), &of_size(2048), now);
+    // Its hello again, with the cookie.
+    assert_eq!(message(&take_sent(&mut server)[0].1), (1, 1));
+}
+
+#[test]
 fn a_server_takes_no_other_device_than_the_one_it_connects_to() {
     let now = Instant::now();
     // The server knows both. With another pre-shared key there is no session at all.
