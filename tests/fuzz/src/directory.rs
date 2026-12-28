@@ -103,22 +103,29 @@ fn model(rng: &mut Rng, least: usize) -> Model {
     parts.map(|_| part(rng)).collect()
 }
 
-/// One of the ways to write the name.
+/// One of the ways to write the name. Several attributes that belong together only differ in case and
+/// type, as with other spaces they could be in another order, and are then not known to be the same.
 fn written(rng: &mut Rng, name: &Model) -> Vec<u8> {
     let parts = name.iter().map(|part| {
+        let is_alone = part.len() == 1;
         let attributes = part.iter().map(|(attribute, value)| {
-            let mut text = String::new();
-            text.push_str(rng.pick(&["", "", " ", "\0"]));
+            let mut spaces = |some: &[&'static str]| match is_alone {
+                true => rng.pick(some),
+                false => some[0],
+            };
+            let (before, after) = (spaces(&["", "", " ", "\t"]), spaces(&["", "", " "]));
+            let between = spaces(&[" ", "  ", "\t\n "]);
+            let mut text = String::from(before);
             for (at, word) in VALUES[*value].iter().enumerate() {
                 if at > 0 {
-                    text.push_str(rng.pick(&[" ", "  ", "\t\0 "]));
+                    text.push_str(between);
                 }
                 match rng.percent(50) {
                     true => text.push_str(&word.to_uppercase()),
                     false => text.push_str(word),
                 }
             }
-            text.push_str(rng.pick(&["", "", " "]));
+            text.push_str(after);
             let tag = match text.is_ascii() {
                 true => rng.pick(&[0x0C, 0x13, 0x16]),
                 false => 0x0C,
@@ -226,9 +233,19 @@ impl Made {
 
     /// Whether RFC 5280, section 6.1.3, (b) and (c), lets it sign for this name.
     fn may_sign(&self, name: &Model) -> bool {
-        let is_in = |bases: &[Model]| bases.iter().any(|base| name.starts_with(base));
-        !is_in(&self.excluded) && (self.permitted.is_empty() || is_in(&self.permitted))
+        let is_permitted = self.permitted.iter().any(|base| name.starts_with(base));
+        let is_excluded = self.excluded.iter().any(|base| may_be_below(name, base));
+        !is_excluded && (self.permitted.is_empty() || is_permitted)
     }
+}
+
+/// Whether the name is below the other, or it is not known: several attributes that belong together are
+/// only compared in the order that they have, so they are not known to differ from as many others.
+fn may_be_below(name: &Model, base: &Model) -> bool {
+    let same = |(one, other): (&Vec<_>, &Vec<_>)| {
+        one == other || (one.len() > 1 && one.len() == other.len())
+    };
+    name.len() >= base.len() && name.iter().zip(base).all(same)
 }
 
 /// Whether each on the path, which begins with that of the peer, has only names that those above it

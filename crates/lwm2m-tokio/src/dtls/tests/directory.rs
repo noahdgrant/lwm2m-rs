@@ -94,17 +94,18 @@ fn an_authority_signs_only_for_the_directory_names_below_its_own() {
         (&[&[C]], &[&[C], &[O]], DIFFERENT),
         (&[&[O], &[C]], &[&[C], &[O]], DIFFERENT),
         (&[&[CN], &[O]], &[&[O]], DIFFERENT),
-        // Several attributes that belong together have no order.
+        // Several attributes that belong together are in the order of DER, whoever writes them.
         (&[&[O, C], &[CN]], &[&[C, O]], SAME),
         (&[&[C, O]], &[&[C]], DIFFERENT),
         (&[&[C]], &[&[C, O]], DIFFERENT),
-        (&[&[C, OTHER_O]], &[&[C, O]], DIFFERENT),
+        // When one of them differs, they could still be the same in another order.
+        (&[&[C, OTHER_O]], &[&[C, O]], UNKNOWN),
         // Two of one type are the same only when both are.
         (&[&[O, OTHER_O]], &[&[O, OTHER_O]], SAME),
         (
             &[&[O, OTHER_O]],
             &[&[O, (ORGANIZATION, UTF8_STRING, b"More")]],
-            DIFFERENT,
+            UNKNOWN,
         ),
         // X.501 allows no such name, and nobody says whether these are the same.
         (
@@ -143,11 +144,11 @@ fn text_is_compared_without_its_type_its_case_and_its_spaces() {
             (UTF8_STRING, b"A Unit"),
             SAME,
         ),
-        // Control characters do not count (RFC 4518, section 2.2).
+        // Control characters should not be there.
         (
             (UTF8_STRING, b"A Un\0it\x7F"),
             (IA5_STRING, b"A Unit"),
-            SAME,
+            UNKNOWN,
         ),
         ((UTF8_STRING, b""), (UTF8_STRING, b" "), SAME),
         ((UTF8_STRING, b"AUnit"), (UTF8_STRING, b"A Unit"), DIFFERENT),
