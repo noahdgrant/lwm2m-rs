@@ -341,6 +341,9 @@ fn answer(
         server.receive(address(DEVICE_AT), datagram, now);
     }
     let first = &sent.first()?.1;
+    if first[0] != HANDSHAKE {
+        return None;
+    }
     let with_mac = extensions_of_server(first).contains(&ENCRYPT_THEN_MAC);
     Some((suite_of(first), with_mac))
 }

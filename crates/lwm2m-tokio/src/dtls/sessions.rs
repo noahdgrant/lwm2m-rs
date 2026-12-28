@@ -141,9 +141,6 @@ impl Trust {
 
 struct Handshake {
     number: u64,
-    trust: Arc<Trust>,
-    /// Who the client says it is.
-    claim: Option<Claim>,
     session: Session,
     /// When it has something to do. It is in [`Sessions::timers`].
     timer: Instant,
@@ -244,7 +241,7 @@ impl Sessions {
         credentials: DtlsCredentials,
         now: Instant,
     ) {
-        self.start(from, hello, Arc::new(Trust::new(credentials)), now);
+        self.start(from, hello, &Trust::new(credentials), now);
     }
 
     /// Takes a datagram that came from this address. It gives a hello that a handshake can begin with, when
@@ -452,7 +449,7 @@ impl Sessions {
                 self.send.push_back((from, request));
                 return None;
             }
-            HelloVerdict::RefuseVersion(alert) => {
+            HelloVerdict::Refuse(alert) => {
                 // Somebody else could end a handshake that is under way with it, by sending such a hello
                 // from the address of the other side. For that one it goes on until it has the last
                 // message of this side, which only shows when it sends something in the session.
@@ -482,33 +479,31 @@ impl Sessions {
         let Some(trust) = self.trust.clone() else {
             return Some(hello);
         };
-        self.start(from, &hello, trust, now);
+        self.start(from, &hello, &trust, now);
         None
     }
 
     fn verify(&self, from: &UdpPeer, datagram: &[u8], now: Instant) -> HelloVerdict {
         let (key, start) = &self.cookie_key;
         let period = now.saturating_duration_since(*start).as_secs() / COOKIE_PERIOD.as_secs();
-        let secret = |period: u64| [&key[..], &period.to_be_bytes()].concat();
+        let provider = default_provider();
+        let hmac = provider.hmac_provider;
+        let secret = |period: u64| hmac.hmac_sha256(key, &period.to_be_bytes());
         // The one before the first is one that no cookie is made with.
-        let (current, last) = (secret(period), secret(period.wrapping_sub(1)));
+        let (Ok(current), Ok(last)) = (secret(period), secret(period.wrapping_sub(1))) else {
+            return HelloVerdict::Ignore;
+        };
         let address = from.address();
         let ip = match address.ip() {
             IpAddr::V4(ip) => ip.to_ipv6_mapped(),
             IpAddr::V6(ip) => ip,
         };
         let address = [&ip.octets()[..], &address.port().to_be_bytes()].concat();
-        verify_client_hello(&default_provider(), &[&current, &last], &address, datagram)
+        verify_client_hello(&provider, &[current, last], &address, datagram)
     }
 
     /// Begins a handshake with a client that is at this address.
-    fn start(
-        &mut self,
-        from: UdpPeer,
-        hello: &VerifiedClientHello,
-        trust: Arc<Trust>,
-        now: Instant,
-    ) {
+    fn start(&mut self, from: UdpPeer, hello: &VerifiedClientHello, trust: &Trust, now: Instant) {
         let Ok((session, output)) = Session::server(&trust.setup, hello, now) else {
             return;
         };
@@ -528,8 +523,6 @@ impl Sessions {
         self.timers.insert((timer, Timer::Handshake(from)));
         let handshake = Handshake {
             number: self.count,
-            trust,
-            claim: None,
             session,
             timer,
         };
@@ -547,12 +540,6 @@ impl Sessions {
     }
 
     fn after_handshake(&mut self, from: UdpPeer, output: Output, now: Instant) {
-        // Whoever was found is of this handshake, and must not be left there for the next.
-        if let Some(handshake) = self.handshakes.get_mut(&from)
-            && let Some(claim) = handshake.trust.clients.take_found()
-        {
-            handshake.claim = Some(claim);
-        }
         // An alert that is not encrypted is not looked at, as it may be from anyone. A client that gives
         // up on a handshake starts another, or it ends by itself.
         if output.failed.is_some() {
@@ -563,8 +550,8 @@ impl Sessions {
             return;
         }
         if output.connected {
-            if let Some(handshake) = self.drop_handshake(&from)
-                && let Some(claim) = handshake.claim
+            if let Some(mut handshake) = self.drop_handshake(&from)
+                && let Some(claim) = handshake.session.take_peer()
             {
                 let made = Made {
                     number: handshake.number,

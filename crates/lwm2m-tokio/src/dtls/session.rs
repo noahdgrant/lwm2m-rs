@@ -13,7 +13,8 @@ use dimpl::{
 };
 
 use super::{
-    CertificateKeyPair, PreSharedKey, RawKeyPair,
+    Certificate, CertificateKeyPair, PreSharedKey, RawKeyPair,
+    credentials::{Claim, Identity},
     trust::{Stored, Verifier},
 };
 use crate::Alert;
@@ -258,9 +259,9 @@ impl PskResolver for Only {
 struct Pinned(Stored);
 
 impl PeerVerifier for Pinned {
-    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<(), PeerRejected> {
+    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<Option<String>, PeerRejected> {
         if self.0.is_key(public_key) {
-            Ok(())
+            Ok(None)
         } else {
             Err(PeerRejected::CertificateUnknown)
         }
@@ -289,16 +290,26 @@ pub struct Output {
 
 pub struct Session {
     dtls: Dtls,
+    /// What the peer has shown, if that was not a pre-shared key.
+    shown: Option<Identity>,
     /// When to call [`Self::handle_timeout`].
     pub timeout: Instant,
 }
 
 impl Session {
+    fn new(dtls: Dtls, now: Instant) -> Self {
+        Self {
+            dtls,
+            shown: None,
+            timeout: now,
+        }
+    }
+
     pub fn client(setup: &Setup, now: Instant) -> Result<(Self, Output), Error> {
         let mut dtls = setup.make(now)?;
         dtls.handle_timeout(now)?;
         dtls.set_active(true);
-        let mut session = Self { dtls, timeout: now };
+        let mut session = Self::new(dtls, now);
         let output = session.handle_timeout(now);
         Ok((session, output))
     }
@@ -309,8 +320,7 @@ impl Session {
         hello: &VerifiedClientHello,
         now: Instant,
     ) -> Result<(Self, Output), Error> {
-        let dtls = setup.make(now)?;
-        let mut session = Self { dtls, timeout: now };
+        let mut session = Self::new(setup.make(now)?, now);
         let result = session.dtls.handle_client_hello(hello, now);
         let output = session.after(result);
         Ok((session, output))
@@ -319,6 +329,18 @@ impl Session {
     /// Whether its handshake began with this ClientHello.
     pub fn began_with(&self, hello: &VerifiedClientHello) -> bool {
         self.dtls.client_random() == Some(hello.random())
+    }
+
+    /// Who the peer has proved to be, once connected. It is there once. A client with a pre-shared key
+    /// does not learn that of its server: it is whoever has the same key.
+    pub fn take_peer(&mut self) -> Option<Claim> {
+        if let Some(identity) = self.dtls.peer_psk_identity() {
+            return Some(Claim::with_pre_shared_key(identity));
+        }
+        Some(Claim {
+            identity: self.shown.take()?,
+            endpoint: self.dtls.peer_name().map(Arc::from),
+        })
     }
 
     /// Whether this side has started it.
@@ -331,7 +353,7 @@ impl Session {
     pub fn of(mut dtls: Dtls, now: Instant) -> (Self, Output) {
         dtls.handle_timeout(now).unwrap();
         dtls.set_active(true);
-        let mut session = Self { dtls, timeout: now };
+        let mut session = Self::new(dtls, now);
         let output = session.handle_timeout(now);
         (session, output)
     }
@@ -382,6 +404,13 @@ impl Session {
                 dimpl::Output::Packet(datagram) => output.send.push(datagram.to_vec()),
                 dimpl::Output::ApplicationData(data) => output.received.push(data.to_vec()),
                 dimpl::Output::Connected => output.connected = true,
+                dimpl::Output::PeerRawPublicKey(key) => {
+                    self.shown = Some(Identity::RawPublicKey(key.into()));
+                }
+                dimpl::Output::PeerCert(der) => {
+                    let certificate = Certificate::new(der).ok();
+                    self.shown = certificate.map(|it| Identity::Certificate(it.into()));
+                }
                 dimpl::Output::CloseNotify => output.closed = true,
                 dimpl::Output::BufferTooSmall { needed } => buffer.resize(needed, 0),
                 dimpl::Output::Timeout(at) => {

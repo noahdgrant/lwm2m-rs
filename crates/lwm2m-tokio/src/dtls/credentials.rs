@@ -1,10 +1,6 @@
 //! Whom a server trusts, and who a client has proved to be.
 
-use std::{
-    fmt,
-    panic::AssertUnwindSafe,
-    sync::{Arc, Mutex, PoisonError},
-};
+use std::{fmt, panic::AssertUnwindSafe, sync::Arc};
 
 use dimpl::{PeerRejected, PeerVerifier, PskResolver, crypto::Dtls12CipherSuite};
 
@@ -303,7 +299,7 @@ impl Identity {
     }
 }
 
-/// Who a client says it is, which its handshake then has to prove.
+/// Who a client is.
 #[derive(Clone)]
 pub struct Claim {
     pub identity: Identity,
@@ -311,12 +307,21 @@ pub struct Claim {
     pub endpoint: Option<Arc<str>>,
 }
 
-/// Answers `dimpl` for a server, and notes who was found last.
+impl Claim {
+    /// Of a client with the pre-shared key of this identity.
+    pub fn with_pre_shared_key(identity: &[u8]) -> Self {
+        Self {
+            identity: Identity::PreSharedKey(identity.into()),
+            endpoint: str::from_utf8(identity).ok().map(Arc::from),
+        }
+    }
+}
+
+/// Answers `dimpl` for a server.
 pub struct Clients {
     pre_shared_keys: AssertUnwindSafe<Option<Box<FindKey>>>,
     endpoints: AssertUnwindSafe<Option<Box<FindEndpoint>>>,
     owners: Owners,
-    found: Mutex<Option<Claim>>,
 }
 
 impl Clients {
@@ -329,33 +334,15 @@ impl Clients {
             pre_shared_keys: AssertUnwindSafe(pre_shared_keys),
             endpoints: AssertUnwindSafe(endpoints),
             owners,
-            found: Mutex::new(None),
         }
     }
 
-    /// Who was found since the last call.
-    pub fn take_found(&self) -> Option<Claim> {
-        self.found
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-    }
-
-    fn note(&self, claim: Claim) {
-        *self.found.lock().unwrap_or_else(PoisonError::into_inner) = Some(claim);
-    }
-
-    /// The key of this identity, and who proves to have it.
-    pub fn find_key(&self, identity: &[u8]) -> Option<(PreSharedKey, Claim)> {
+    /// The key of this identity.
+    pub fn find_key(&self, identity: &[u8]) -> Option<PreSharedKey> {
         if !(1..=MAX_IDENTITY).contains(&identity.len()) {
             return None;
         }
-        let key = self.pre_shared_keys.as_ref()?(identity)?;
-        let claim = Claim {
-            identity: Identity::PreSharedKey(identity.into()),
-            endpoint: str::from_utf8(identity).ok().map(Arc::from),
-        };
-        Some((key, claim))
+        self.pre_shared_keys.as_ref()?(identity)
     }
 }
 
@@ -385,32 +372,22 @@ impl PskResolver for Clients {
     /// same alert as with a wrong key. Its time does not show how long this took, if that was less than
     /// 100 milliseconds.
     fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>> {
-        let (key, claim) = self.find_key(identity)?;
-        self.note(claim);
-        Some(key.to_vec())
+        self.find_key(identity).map(|key| key.to_vec())
     }
 }
 
 impl PeerVerifier for Clients {
-    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<(), PeerRejected> {
+    /// Gives the endpoint name, which the session then has.
+    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<Option<String>, PeerRejected> {
         let endpoints = self.endpoints.as_ref();
         let endpoint = endpoints
             .and_then(|endpoints| endpoints(public_key))
             .ok_or(PeerRejected::CertificateUnknown)?;
-        self.note(Claim {
-            identity: Identity::RawPublicKey(public_key.into()),
-            endpoint: Some(endpoint.into()),
-        });
-        Ok(())
+        Ok(Some(endpoint))
     }
-    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<(), PeerRejected> {
-        let shown = Shown::read(chain)?;
-        let endpoint = self.owners.endpoint(&shown)?;
-        self.note(Claim {
-            identity: Identity::Certificate(shown.own.into()),
-            endpoint: Some(endpoint.into()),
-        });
-        Ok(())
+
+    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
+        self.owners.endpoint(&Shown::read(chain)?).map(Some)
     }
 }
 
@@ -423,24 +400,21 @@ pub struct Expected {
 }
 
 impl Expected {
-    fn compare(&self, checked: Result<(), PeerRejected>) -> Result<(), PeerRejected> {
-        checked?;
-        match self.clients.take_found() {
-            Some(claim) if claim.endpoint.as_ref() == Some(&self.endpoint) => {
-                self.clients.note(claim);
-                Ok(())
-            }
-            _ => Err(PeerRejected::AccessDenied),
+    fn compare(&self, endpoint: Option<String>) -> Result<Option<String>, PeerRejected> {
+        if endpoint.as_deref() == Some(&*self.endpoint) {
+            Ok(endpoint)
+        } else {
+            Err(PeerRejected::AccessDenied)
         }
     }
 }
 
 impl PeerVerifier for Expected {
-    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<(), PeerRejected> {
-        self.compare(self.clients.verify_raw_public_key(public_key))
+    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<Option<String>, PeerRejected> {
+        self.compare(self.clients.verify_raw_public_key(public_key)?)
     }
 
-    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<(), PeerRejected> {
+    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
         if let Some(name) = &self.name {
             // The server is the DTLS client here, which has to compare the name also when it knows
             // the certificate (LwM2M 1.0.2, sections 7.1.6 and 7.1.9).
@@ -450,6 +424,6 @@ impl PeerVerifier for Expected {
                 return Err(PeerRejected::CertificateUnknown);
             }
         }
-        self.compare(self.clients.verify_certificate(chain))
+        self.compare(self.clients.verify_certificate(chain)?)
     }
 }

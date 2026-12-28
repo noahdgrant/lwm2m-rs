@@ -76,7 +76,7 @@ pub(super) fn client_says(
     chain: &[Vec<u8>],
 ) -> Result<(), PeerRejected> {
     let verifier = expected.verifier("example.com").unwrap();
-    verifier.verify_certificate(&parts(chain))
+    verifier.verify_certificate(&parts(chain)).map(drop)
 }
 
 /// What a server says to these, and the name that it has the client by.
@@ -91,9 +91,8 @@ pub(super) fn server_says(
         Certificate::endpoint_name,
     );
     let clients = Clients::new(None, None, credentials.owners);
-    clients.verify_certificate(&parts(chain))?;
-    let endpoint = clients.take_found().unwrap().endpoint.unwrap();
-    Ok(endpoint.to_string())
+    let endpoint = clients.verify_certificate(&parts(chain))?;
+    Ok(endpoint.unwrap())
 }
 
 fn signed_by_root() -> ServerCertificate {
@@ -344,7 +343,7 @@ fn a_confined_authority_names_a_server_only_in_a_form_that_was_compared() {
         let says = |root: Certificate, chain: &[Vec<u8>]| {
             let expected = ServerCertificate::signed_by(root).unwrap();
             let verifier = expected.verifier(host).unwrap();
-            verifier.verify_certificate(&parts(chain))
+            verifier.verify_certificate(&parts(chain)).map(drop)
         };
         confined(&leaf, constraints, says).is_ok()
     };
@@ -500,7 +499,7 @@ fn an_authority_cannot_widen_what_the_one_above_it_may_sign() {
             first.signed_by("root", &P384),
         ];
         let verifier = signed_by_root().verifier(host).unwrap();
-        verifier.verify_certificate(&parts(&shown))
+        verifier.verify_certificate(&parts(&shown)).map(drop)
     };
     let address = (IP_ADDRESS, &[10, 0, 0, 1][..]);
     assert_eq!(
@@ -596,7 +595,6 @@ fn a_certificate_that_is_known_has_to_be_valid_too() {
         let old = device().valid(from, to).self_signed(&DEVICE);
         let says = clients.verify_certificate(&[&old]);
         assert_eq!(says, Err(PeerRejected::CertificateExpired));
-        assert!(clients.take_found().is_none());
     }
 }
 
@@ -773,7 +771,7 @@ fn a_server_at_an_ip_address_that_is_known_by_its_key_has_that_or_its_sni_name()
         }
         let shown = named("", names, &SERVER).self_signed(&SERVER);
         let verifier = expected.verifier(host).unwrap();
-        verifier.verify_certificate(&[&shown])
+        verifier.verify_certificate(&[&shown]).map(drop)
     };
     let refused = Err(PeerRejected::CertificateUnknown);
     let address = (IP_ADDRESS, &[192, 0, 2, 1][..]);
@@ -796,7 +794,7 @@ fn a_confined_authority_names_a_server_with_a_known_key_only_in_a_form_that_was_
             let checks = CertificateChecks::new().with_authority(root).unwrap();
             let verifier = expected.unwrap().with_checks(checks);
             let verifier = verifier.verifier("a.factory.example").unwrap();
-            verifier.verify_certificate(&parts(chain))
+            verifier.verify_certificate(&parts(chain)).map(drop)
         })
     };
     assert_eq!(says(&[(DNS_NAME, b"a.factory.example")]), Ok(()));

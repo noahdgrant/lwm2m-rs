@@ -27,7 +27,7 @@ lwm2m-tokio = { version = "=0.1.0", path = "crates/lwm2m-tokio", default-feature
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 # Our fork, which has raw public keys, builds with no_std, and has a client with only pre-shared
 # keys. crates.io takes no crate that depends on it, so this cannot be on main.
-dimpl = { git = "https://github.com/noahdgrant/dimpl", rev = "6b1a19575caadfbd151383a258d6740e02d504d6", default-features = false }
+dimpl = { git = "https://github.com/noahdgrant/dimpl", rev = "10b567c880dbf75bc802c7e53de469280e158aad", default-features = false }
 # Our fork, which has name constraints on directory names. The same goes for it.
 rustls-webpki = { git = "https://github.com/noahdgrant/webpki", rev = "f262db75d3a148d49a9c07291c87a4373cf0193c", default-features = false }
 coap-lite = { version = "0.13.3", default-features = false }

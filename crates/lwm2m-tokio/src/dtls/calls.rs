@@ -66,7 +66,7 @@ pub struct Call {
     number: u64,
     device: DtlsDevice,
     pub session: Session,
-    /// Who it is, once that is known.
+    /// Who it is, if that is known before: whoever has the pre-shared key.
     claim: Option<Claim>,
     /// The last that came and was not encrypted, so that it may be forged.
     alert: Option<Alert>,
@@ -131,7 +131,8 @@ impl Sessions {
         // One way and no other: see `Proof`.
         let (own, endpoint) = match &device.who {
             Who::PreSharedKey(identity) => {
-                let (key, claim) = trust.clients.find_key(identity).ok_or_else(none)?;
+                let key = trust.clients.find_key(identity).ok_or_else(none)?;
+                let claim = Claim::with_pre_shared_key(identity);
                 let name = claim.endpoint.as_deref().and_then(name);
                 let proof = Proof::PreSharedKey(identity.clone(), key);
                 let setup = Setup::client(proof, suites, name);
@@ -188,11 +189,6 @@ impl Sessions {
         let Some(call) = self.calls.get_mut(&to) else {
             return;
         };
-        if let Some(trust) = &self.trust
-            && let Some(claim) = trust.clients.take_found()
-        {
-            call.claim = Some(claim);
-        }
         if !output.connected || output.failed.is_some() {
             // Also when it has failed, which tells a device that is refused.
             let sent = output.send.into_iter().map(|sent| (to, sent));
@@ -212,8 +208,8 @@ impl Sessions {
             self.timers.insert((call.timer, timer));
             return;
         }
-        if let Some(call) = self.take_call(&to)
-            && let Some(claim) = call.claim
+        if let Some(mut call) = self.take_call(&to)
+            && let Some(claim) = call.claim.take().or_else(|| call.session.take_peer())
         {
             let made = Made {
                 number: call.number,
