@@ -12,21 +12,19 @@ use dimpl::{
     CryptoError, CryptoOperation,
     crypto::{
         Aad, Buf, Cipher, CryptoProvider, Dtls12CipherSuite, HashAlgorithm, HashContext,
-        HashProvider, HmacProvider, KeyProvider, Nonce, SignatureAlgorithm, SignatureVerifier,
-        SigningKey, SupportedDtls12CipherSuite, TmpBuf,
+        HashProvider, HmacProvider, KeyProvider, Nonce, SecureRandom, SignatureAlgorithm,
+        SignatureVerifier, SigningKey, SupportedDtls12CipherSuite, TmpBuf,
     },
 };
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
-
-use super::random::Generator;
 
 pub fn provider() -> CryptoProvider {
     CryptoProvider {
         kx_groups: &[],
         signature_verification: &NoCertificates,
         key_provider: &NoCertificates,
-        secure_random: &Generator,
+        secure_random: &NoRandom,
         hash_provider: &Sha256Only,
         hmac_provider: &Sha256Only,
         cipher_suites: &[&PskCcm8],
@@ -36,6 +34,16 @@ pub fn provider() -> CryptoProvider {
 
 fn failed(operation: CryptoOperation) -> CryptoError {
     CryptoError::OperationFailed(operation)
+}
+
+/// Each session has a seed of its own from the application, and draws nothing from here.
+#[derive(Debug)]
+struct NoRandom;
+
+impl SecureRandom for NoRandom {
+    fn fill(&self, _: &mut [u8]) -> Result<(), CryptoError> {
+        Err(failed(CryptoOperation::FillRandom))
+    }
 }
 
 #[derive(Debug)]

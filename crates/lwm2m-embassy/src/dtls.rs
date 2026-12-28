@@ -1,7 +1,6 @@
 //! DTLS 1.2 with pre-shared keys: what coaps is on UDP.
 
 mod crypto;
-mod random;
 mod session;
 
 use alloc::{string::String, vec::Vec};
@@ -268,6 +267,28 @@ mod tests {
             assert_eq!(failure, DtlsFailure::TimedOut);
             assert_eq!(now, start + Duration::from_secs(60));
         }
+    }
+
+    /// What a session sends first whose source gives only this number.
+    fn first_datagram(source: u8) -> Vec<u8> {
+        let key = PreSharedKey::new("dev", "SECRET").unwrap();
+        let config = configure(key, ProtocolVersion::V1_1).unwrap();
+        let mut session = Session::new(config, |seed| seed.fill(source), Duration::ZERO);
+        let mut sent = Vec::new();
+        let said = |said: Said<'_>| {
+            if let Said::Send(datagram) = said {
+                sent.extend_from_slice(datagram);
+            }
+        };
+        (session.handle_timeout(&mut [0; 1280], Duration::ZERO, said)).unwrap();
+        sent
+    }
+
+    #[test]
+    fn the_random_numbers_of_a_session_come_from_the_source_of_its_client_alone() {
+        let first = first_datagram(1);
+        assert_ne!(first_datagram(2), first);
+        assert_eq!(first_datagram(1), first);
     }
 
     /// The name in the first datagram that is sent with this key.

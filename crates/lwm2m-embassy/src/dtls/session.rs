@@ -7,7 +7,7 @@ use lwm2m_core::{
     registration::ProtocolVersion,
 };
 
-use super::{DtlsFailure, PreSharedKey, crypto, random};
+use super::{DtlsFailure, PreSharedKey, crypto};
 
 /// The most a record can carry (RFC 6347, section 4.1.1).
 const MAX_PLAINTEXT: usize = 1 << 14;
@@ -114,11 +114,12 @@ fn instant(now: Duration) -> Instant {
 
 impl Session {
     /// It starts with the first [`Self::handle_timeout`], which is due. `fill` fills a slice from
-    /// the application's source of randomness.
+    /// the application's source of randomness, and all that is random in the session comes from that.
     pub fn new(setup: Setup, fill: impl FnOnce(&mut [u8]), now: Duration) -> Box<Self> {
-        random::add(fill);
+        let mut seed = [0; 32];
+        fill(&mut seed);
         Box::new(Self {
-            dtls: PskClient::new(setup.config, instant(now)),
+            dtls: PskClient::with_random_seed(setup.config, seed, instant(now)),
             is_connected: false,
             alert: None,
             reason: None,

@@ -122,9 +122,9 @@
 //!
 //! ## The randomness has to be good
 //!
-//! The sessions of all clients draw from one ChaCha12 generator, to which each new one adds 32 bytes
-//! of the `random` of its client. That has to be a cryptographically secure source, such as the
-//! hardware's: one that nobody can guess, and that does not give the same again after a restart. A
+//! Each session has a ChaCha12 generator of its own, whose seed is 32 bytes of the `random` of its
+//! client. That has to be a cryptographically secure source, such as the hardware's: one that nobody can
+//! guess, and that does not give the same again, not after a restart and not to another client. A
 //! counter, the time or the serial number of the chip is not.
 //!
 //! Every record has 8 random bytes as its nonce. If these repeat with the same keys, whoever listens

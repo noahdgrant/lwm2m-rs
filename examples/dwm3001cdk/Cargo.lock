@@ -910,7 +910,6 @@ dependencies = [
  "hmac",
  "lwm2m-client",
  "lwm2m-core",
- "rand",
  "sha2",
 ]
 
