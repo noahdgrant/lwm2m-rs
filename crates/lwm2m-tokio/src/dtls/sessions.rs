@@ -580,11 +580,7 @@ impl Sessions {
         if let Some(handshake) = self.handshakes.get_mut(&from) {
             let timer = Timer::Handshake(from);
             self.timers.remove(&(handshake.timer, timer));
-            // Never at once again, whatever the session says.
-            handshake.timer = handshake
-                .session
-                .timeout
-                .max(now + Duration::from_millis(1));
+            handshake.timer = handshake.session.timeout;
             self.timers.insert((handshake.timer, timer));
         }
     }

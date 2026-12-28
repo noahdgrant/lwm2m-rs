@@ -1,11 +1,6 @@
 //! The handshakes that a server starts, with devices that let it.
 
-use std::{
-    io,
-    net::SocketAddr,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{io, net::SocketAddr, sync::Arc, time::Instant};
 
 use lwm2m_core::dtls::FATAL;
 
@@ -213,8 +208,7 @@ impl Sessions {
             }
             let timer = Timer::Call(to);
             self.timers.remove(&(call.timer, timer));
-            // Never at once again, whatever the session says.
-            call.timer = call.session.timeout.max(now + Duration::from_millis(1));
+            call.timer = call.session.timeout;
             self.timers.insert((call.timer, timer));
             return;
         }
