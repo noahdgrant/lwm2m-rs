@@ -427,8 +427,8 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
     /// or deleted ([`Object`](lwm2m_client::Object#bootstrap)). Then the bootstrap has failed
     /// ([`NotTaken`](lwm2m_client::bootstrap::Failure::NotTaken)), and the bootstrap server is told that
     /// it is refused. The objects have none of the changes, but for what those of the application have
-    /// done before one refused, which the servers are told of. **The storage has all of them, and the device would use these accounts
-    /// after a restart. So store the objects as they are.**
+    /// done before one refused, which the servers are told of. **The storage has all of them,
+    /// and the device would use these accounts after a restart. So store the objects as they are.**
     pub fn with_store<F>(
         self,
         mut store: impl FnMut(&O, &Changes, Option<Duration>) -> F + Send + 'static,

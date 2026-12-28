@@ -902,7 +902,8 @@ impl<R: Random + Clone> Endpoint<R> {
     /// Bootstrap-Finish, as this bootstrap is over. The objects have none of the changes, but for what
     /// those of the application have done before one refused. The servers are told of that. **The storage
     /// has all of them, and the device would use these accounts after a restart. So store the objects as
-    /// they are.** It is [`StoredError::NotWaiting`] when no bootstrap waits for this, also when this was called before.
+    /// they are.** It is [`StoredError::NotWaiting`] when no bootstrap waits for this, also when
+    /// this was called before.
     pub fn stored(
         &mut self,
         changes: &Changes,

@@ -141,8 +141,10 @@ pub struct AccessControl {
     /// bootstrap server, and those of servers with an account on top, up to 34 in all. When the owner of an
     /// instance loses its account, the client may have to add the rights of the new one (LwM2M Transport
     /// 1.1, section 5.2.5, point 3), and does that also when there are as many already. A server can
-    /// write these back. They go with the account of their server, so they do not add up over many
-    /// bootstraps.
+    /// write these back. They go with the account of their server, but not when that was written in the
+    /// same bootstrap and another took its place without a Delete. So a bootstrap server can have them add
+    /// up over many bootstraps, and what limits them then is
+    /// [`max_stored_size`](crate::bootstrap::Config::max_stored_size).
     pub max_instances: usize,
 }
 

@@ -161,9 +161,13 @@ fn are_ours(objects: &mut dyn Objects) -> bool {
 /// Whether the bootstrap server writes more rights to an instance than it may.
 ///
 /// Those of servers with an account do not count to the limit, as the client may have added them (R4),
-/// and a bootstrap server can write back what it has read. They go with the account, by T3 or S1. So
-/// however many bootstraps there are, what stays is what has counted here. Accounts from before the
-/// bootstrap are such too, as it may write the rights before it writes these again.
+/// and a bootstrap server can write back what it has read. Accounts from before the bootstrap are such
+/// too, as it may write the rights before it writes these again.
+///
+/// Most go with the account, by T3 or S1. But those that the client added for a server stay when its
+/// account came in the same bootstrap and another takes its place there without a Delete. So a bootstrap
+/// server can have them add up over many bootstraps, and what limits them then is
+/// [`max_stored_size`](super::Config::max_stored_size).
 pub(super) fn has_too_many(
     written: &BTreeMap<u16, Values>,
     changes: &Changes,
