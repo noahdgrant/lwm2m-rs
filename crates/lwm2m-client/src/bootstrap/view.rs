@@ -42,6 +42,11 @@ pub(crate) struct View<'a> {
     pub changes: &'a Changes,
 }
 
+/// Whether an object has the accounts of servers, or their rights.
+pub(super) fn is_of_servers(object: u16) -> bool {
+    matches!(object, SECURITY | SERVER | ACCESS_CONTROL | OSCORE)
+}
+
 /// Whether a bootstrap server can write and delete the instances of an object. That is every one (LwM2M
 /// Core 1.1, sections 6.1.7.5 and 6.1.7.6), unless the application wants `only_configurable` ones.
 ///
@@ -51,7 +56,7 @@ pub(crate) struct View<'a> {
 /// rights are not asked: they may hold something that only a bootstrap can put right.
 pub(crate) fn is_open_to_bootstrap(object: &dyn Object, only_configurable: bool) -> bool {
     let definition = object.definition();
-    let is_account = matches!(definition.id, SECURITY | SERVER | ACCESS_CONTROL | OSCORE);
+    let is_account = is_of_servers(definition.id);
     match definition.configurable {
         true => is_account || object.accepts(&BTreeMap::new()),
         false => !is_account && !only_configurable,

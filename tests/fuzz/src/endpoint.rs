@@ -23,12 +23,13 @@ use std::{
 };
 
 use lwm2m_client::{
-    Contents, Definition, Error, Event as ClientEvent, Object, Piece, Request, Resource,
+    Contents, Definition, Error, Event as ClientEvent, Object, Piece, Request, Resource, Values,
     bootstrap::{self, Change, Inconsistency, StoredError},
     endpoint::{Config, Endpoint, Event, Peer, Transmit},
     objects::{Credentials, Device, Security, SecurityAccount, Server, ServerInstance},
 };
 use lwm2m_core::{
+    blockwise::Params,
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{DataFormat, Node, Value, ValueType},
     path::Path,
@@ -40,7 +41,7 @@ use crate::{
     Target,
     case::{Case, memory},
     data::hex,
-    link::{self, Link, Quality, any_request, params, set, transfers_limit},
+    link::{self, Link, Outstanding, Quality, any_request, params, set, transfers_limit},
     rng::Rng,
 };
 
@@ -72,6 +73,10 @@ pub const TARGET: Target = Target {
         "deregistered",
         "slept",
         "nothing more to do",
+        "outstanding on another connection to the server",
+        "not sent",
+        "values sent",
+        "waited for others of the same server",
         "timeouts",
         "written in pieces",
         "pieces that ended",
@@ -123,6 +128,7 @@ struct Large {
     whole: u64,
     ended: u64,
     refused: u64,
+    is_deleted: bool,
 }
 
 const LARGE: u16 = 33000;
@@ -131,6 +137,10 @@ impl Object for Large {
     fn definition(&self) -> Definition<'_> {
         const RESOURCES: &[Resource] = &[Resource::write(0, ValueType::Opaque).in_pieces()];
         Definition::new(LARGE, RESOURCES)
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        (!self.is_deleted).then_some(0).into_iter().collect()
     }
 
     fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
@@ -171,6 +181,20 @@ impl Object for Large {
             self.ended += 1;
         }
     }
+
+    // For a bootstrap server, which can bring back what it has deleted.
+    fn create(&mut self, new: BTreeMap<u16, Values>, _: &mut Request) -> Result<(), Error> {
+        if new.values().any(|values| !values.is_empty()) {
+            return Err(Error::NotAllowed);
+        }
+        self.is_deleted = false;
+        Ok(())
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        self.is_deleted = true;
+        Ok(())
+    }
 }
 
 struct End {
@@ -186,7 +210,8 @@ enum Style {
     Steady,
     /// They change their mind.
     Fickle,
-    /// Each always takes the device or never does, and those that do trigger all the time.
+    /// Each always takes the device or never does, and those that do trigger all the time. When the
+    /// device has no limit for that, they do so for a day, and then once an hour.
     Eager,
 }
 
@@ -241,10 +266,32 @@ enum Cause {
     Application,
 }
 
+/// The host, and which one of all connections it is.
+type Connection = (String, usize);
+
 struct Sim {
     device: End,
     config: Config,
     link: Link,
+    /// The requests that the device sent, by the server and the connection.
+    outstanding: BTreeMap<Connection, Outstanding>,
+    /// The last connection to each peer.
+    links: BTreeMap<Peer, Connection>,
+    /// How many connections there were.
+    connections: usize,
+    /// Out of a hundred datagrams, how many cannot be sent.
+    unsent: usize,
+    /// Those whose last request could not be sent, or whose answer may have been dropped.
+    untold: BTreeSet<Peer>,
+    /// The ID of the last new request to each peer.
+    last_ids: BTreeMap<Peer, u16>,
+    /// The server that much is sent to, one value after another, and how many are left.
+    sends: (u16, usize),
+    /// Those that have an Update to send, and how many requests others have sent since to the same
+    /// server.
+    waiting: BTreeMap<Peer, usize>,
+    /// When the device last sent a request to the bootstrap server, or to a server that is the same.
+    requested_at: Option<Duration>,
     now: Duration,
     /// Each that there was. Its place says where a datagram goes: twice that to the device, and
     /// one more to the server.
@@ -269,6 +316,9 @@ struct Sim {
     bootstrap: Option<Cause>,
     /// The servers that have triggered one that has not begun, and the one that is under way.
     asking: BTreeSet<u16>,
+    /// Those of them that a bootstrap which waited to be sent may have done for already: it does not
+    /// count as theirs.
+    covered: BTreeSet<u16>,
     /// Whether the bootstrap server configures the device without having been asked.
     by_server: bool,
     /// Whether the application wants a bootstrap if that fails.
@@ -307,8 +357,19 @@ fn settings(rng: &mut Rng, instance: &mut ServerInstance) {
     instance.disable_timeout = number(rng, &[0, 10, 4000]);
 }
 
+/// Some have the same server, also the bootstrap server, which is written in more than one way.
 fn uri(id: u16) -> String {
-    format!("coap://server-{id}.example.com")
+    match id {
+        3 => "coap://server-0.example.com/".into(),
+        4 => "coap://Server-1.example.com:5683".into(),
+        id => format!("coap://server-{id}.example.com"),
+    }
+}
+
+/// The server that a URI of [`uri`] is of.
+fn host(uri: &str) -> String {
+    let host = uri.trim_start_matches("coap://").to_lowercase();
+    host.trim_end_matches([':', '/', '5', '6', '8', '3']).into()
 }
 
 fn security_nodes(instance: u16, id: u16) -> Vec<Node> {
@@ -486,7 +547,10 @@ fn run(case: &mut Case) {
         }
         objects.0.accounts.insert(0, account);
     }
-    for id in 1..=rng.pick(&[0, 1, 1, 2, 3]) {
+    let count = rng.pick(&[0, 1, 1, 2, 3]);
+    // The last has the server of the first.
+    let another = (count > 0 && style.is_none() && rng.percent(40)).then_some(4);
+    for id in (1..=count).chain(another) {
         let account = SecurityAccount::server(id, uri(id), Credentials::None);
         objects.0.accounts.insert(id, account);
         let mut instance = ServerInstance::new(id, rng.pick(&[30, 600, 86_400]));
@@ -515,6 +579,19 @@ fn run(case: &mut Case) {
     let mut sim = Sim {
         device: End { endpoint, objects },
         link: Link::new(quality),
+        outstanding: BTreeMap::new(),
+        links: BTreeMap::new(),
+        connections: 0,
+        // The limits to the bootstraps in ten days are for a network that works.
+        unsent: match style {
+            Some(_) => 0,
+            None => case.rng.pick(&[0, 0, 10, 50]),
+        },
+        untold: BTreeSet::new(),
+        last_ids: BTreeMap::new(),
+        sends: (0, 0),
+        waiting: BTreeMap::new(),
+        requested_at: None,
         now: link::start(&mut case.rng),
         peers: Vec::new(),
         asked_over: Vec::new(),
@@ -529,6 +606,7 @@ fn run(case: &mut Case) {
         triggered: BTreeMap::new(),
         bootstrap: None,
         asking: BTreeSet::new(),
+        covered: BTreeSet::new(),
         by_server: false,
         is_wanted: false,
         asked: BTreeSet::new(),
@@ -604,8 +682,10 @@ impl Sim {
             3 if !self.connected.is_empty() => {
                 let peers: Vec<_> = self.connected.iter().copied().collect();
                 let peer = rng.pick(&peers);
+                let ends = rng.percent(50);
+                self.forget_outstanding(peer, ends);
                 let End { endpoint, objects } = &mut self.device;
-                if rng.percent(50) {
+                if ends {
                     self.connected.remove(&peer);
                     if rng.percent(50) {
                         endpoint.alert_received(peer, alert(rng), objects, self.now);
@@ -620,10 +700,7 @@ impl Sim {
                     endpoint.connected(peer, objects, self.now);
                 }
             }
-            4 => {
-                let End { endpoint, objects } = &mut self.device;
-                endpoint.update(objects, self.now);
-            }
+            4 => self.update(case),
             5..8 => {
                 let id = rng.below(5) as u16;
                 self.answers.insert(id, answers(rng));
@@ -650,12 +727,92 @@ impl Sim {
         self.settle(case);
     }
 
+    /// All send an Update, and one of them has much more to send.
+    fn update(&mut self, case: &mut Case) {
+        let End { endpoint, objects } = &mut self.device;
+        // While changes are stored the objects have to stay as they are.
+        if self.storing.is_none() && case.rng.percent(50) {
+            for account in objects.1.accounts.values_mut() {
+                account.mute_send = Some(false);
+            }
+            self.sends = (1 + case.rng.below(4) as u16, 20);
+        }
+        endpoint.update(objects, self.now);
+        self.send_value(case);
+        let End { endpoint, .. } = &self.device;
+        // Of one that has something under way it is not known whether it sends another.
+        self.waiting.clear();
+        if self.link.quality == Quality::Hostile || self.storing.is_some() {
+            return;
+        }
+        for (peer, link) in &self.links {
+            let client = peer.short_server_id().and_then(|id| endpoint.client(id));
+            let outstanding = self.outstanding.get(link);
+            if endpoint.security_instance(*peer).is_some()
+                && client.is_some_and(lwm2m_client::Client::is_registered)
+                && outstanding.is_none_or(|it| it.count(self.now) == 0)
+                && !self.untold.contains(peer)
+            {
+                self.waiting.insert(*peer, 0);
+            }
+        }
+    }
+
+    /// The server that much is sent to gets the next value.
+    fn send_value(&mut self, case: &mut Case) {
+        let (id, left) = &mut self.sends;
+        if *left == 0 {
+            return;
+        }
+        let End { endpoint, objects } = &mut self.device;
+        let values = [Node::new(Path::Resource(3, 0, 16), "U".into())];
+        // It fails when that one is not registered with, or still sends the last.
+        let sent = endpoint.send_values(*id, &values, DataFormat::SenmlCbor, objects, self.now);
+        if sent.is_ok() {
+            *left -= 1;
+            case.count("values sent");
+        }
+    }
+
+    /// Checks that none waits for more requests to its server than one of each other connection.
+    fn take_turns(&mut self, case: &mut Case, peer: Peer, message_id: u16) {
+        let last = self.last_ids.insert(peer, message_id);
+        if last.is_some_and(|last| !(1..0x8000).contains(&message_id.wrapping_sub(last))) {
+            self.last_ids.extend(last.map(|last| (peer, last)));
+            // One that is sent again is its last request too.
+            self.waiting.entry(peer).and_modify(|since| *since = 0);
+            return;
+        }
+        self.waiting.remove(&peer);
+        self.untold.remove(&peer);
+        let End { endpoint, .. } = &self.device;
+        let is_registered = |peer: &Peer| {
+            let client = peer.short_server_id().and_then(|id| endpoint.client(id));
+            endpoint.security_instance(*peer).is_some()
+                && client.is_some_and(lwm2m_client::Client::is_registered)
+        };
+        let (links, connected) = (&self.links, &self.connected);
+        (self.waiting).retain(|peer, _| connected.contains(peer) && is_registered(peer));
+        let host = &links[&peer].0;
+        let others = links.values().filter(|link| link.0 == *host).count() - 1;
+        for (peer, since) in &mut self.waiting {
+            if links[peer].0 == *host {
+                *since += 1;
+                case.count("waited for others of the same server");
+                assert!(*since <= others, "{peer:?} waited for {since} others");
+            }
+        }
+    }
+
     /// Goes on for more than ten days, and counts the bootstraps.
     fn run_for_days(&mut self, case: &mut Case, style: Style) {
         if case.rng.percent(80) {
             self.answers.insert(0, Answers::Accept);
         }
         let end = self.now + case.rng.pick(&[11, 15]) * DAY;
+        // Without a limit a day has thousands of bootstraps, each with all registrations anew.
+        let first_day = self.now + DAY;
+        let mut trigger_at = self.now;
         while self.now < end {
             self.deliver_all(case);
             match style {
@@ -666,7 +823,11 @@ impl Sim {
                         self.answers.insert(id, answers(&mut case.rng));
                     }
                 }
+                Style::Eager if self.now < trigger_at => {}
                 Style::Eager => {
+                    if !self.config.limit_triggers && self.now >= first_day {
+                        trigger_at = self.now + HOUR;
+                    }
                     for index in 0..self.peers.len() {
                         let peer = self.peers[index];
                         if self.connected.contains(&peer)
@@ -710,7 +871,12 @@ impl Sim {
         self.is_wanted = self.by_server;
         self.is_stopped &= !act(self);
         self.settle(case);
-        self.is_asked = false;
+        self.is_wanted |= std::mem::take(&mut self.is_asked) && self.may_wait();
+    }
+
+    /// Whether a bootstrap may have to wait for a request that nobody acknowledged.
+    fn may_wait(&self) -> bool {
+        (self.requested_at).is_some_and(|at| at + link::COUNTS > self.now)
     }
 
     fn start(&mut self, case: &mut Case) {
@@ -731,7 +897,7 @@ impl Sim {
         if self.storing.is_none() && self.bootstrap.is_some() {
             self.bootstrap_ended();
         }
-        self.asking.clear();
+        self.take_asking();
         self.is_wanted = false;
         if self.storing.is_none() {
             self.by_server = false;
@@ -764,7 +930,8 @@ impl Sim {
         let mut accounts = objects.0.accounts.values();
         self.is_blind |= accounts.any(|account| account.is_bootstrap && account.hold_off.is_some());
         if std::mem::take(&mut self.by_server) {
-            self.asked.append(&mut self.asking);
+            let mut asked = self.take_asking();
+            self.asked.append(&mut asked);
             self.is_wanted = false;
         }
         self.purge_at = self.timeout().map(|timeout| self.now + timeout);
@@ -790,10 +957,17 @@ impl Sim {
         assert!(accounts.values().all(|account| !account.is_bootstrap));
         let keeps = self.config.bootstrap.keep_last_account;
         assert!(!accounts.is_empty() || !keeps, "it has no server left");
-        self.asking.clear();
+        self.take_asking();
         if self.bootstrap.is_some() {
             self.bootstrap_ended();
         }
+    }
+
+    /// Those that have triggered the bootstrap that begins, for sure.
+    fn take_asking(&mut self) -> BTreeSet<u16> {
+        let covered = std::mem::take(&mut self.covered);
+        let asking = std::mem::take(&mut self.asking);
+        asking.difference(&covered).copied().collect()
     }
 
     fn bootstrap_ended(&mut self) {
@@ -921,6 +1095,31 @@ impl Sim {
         }
     }
 
+    /// A connection ends, or has another address. When a [spare](Endpoint::is_spare) one ends, what was
+    /// sent over it still counts. When a device has another address, nothing counts that was sent over
+    /// this connection and over those that have ended.
+    fn forget_outstanding(&mut self, peer: Peer, ends: bool) {
+        let link = self.links[&peer].clone();
+        if !ends || !self.device.endpoint.is_spare(peer) {
+            self.outstanding.remove(&link);
+        }
+        if !ends {
+            let others = self.connected.iter().filter(|other| **other != peer);
+            let others: Vec<_> = others.map(|other| &self.links[other]).collect();
+            (self.outstanding).retain(|at, _| at.0 != link.0 || others.contains(&at));
+            self.link(peer, link.0);
+        }
+    }
+
+    /// There is a new connection to this host.
+    fn link(&mut self, peer: Peer, host: String) {
+        self.connections += 1;
+        self.untold.remove(&peer);
+        self.last_ids.remove(&peer);
+        self.waiting.remove(&peer);
+        self.links.insert(peer, (host, self.connections));
+    }
+
     fn deliver(&mut self, case: &mut Case) -> bool {
         let Some((to, datagram)) = self.link.arrive(&mut case.rng) else {
             return false;
@@ -930,6 +1129,12 @@ impl Sim {
         // What was sent over a connection is lost with it.
         if self.connected.contains(&peer) {
             if to % 2 == 0 {
+                let at = self.links[&peer].clone();
+                self.outstanding.entry(at).or_default().received(&datagram);
+                if self.storing.is_some() {
+                    // The endpoint drops it, so the request may still wait for its answer.
+                    self.untold.insert(peer);
+                }
                 let End { endpoint, objects } = &mut self.device;
                 endpoint.receive(peer, &datagram, objects, self.now);
             } else if let Ok(packet) = Packet::from_bytes(&datagram) {
@@ -956,12 +1161,13 @@ impl Sim {
         let peer = self.peers[index];
         let answers = self.answers[&peer.short_server_id().unwrap_or(0)];
         let path = packet.get_option(CoapOption::UriPath);
-        let is_register = path.is_some_and(|path| path.len() == 1);
+        let is_register = path.is_some_and(|path| path.iter().eq([b"rd"]));
         let code = match answers {
             Answers::Refuse(code) => code,
             Answers::Nothing => return,
             Answers::HangUp => {
                 self.connected.remove(&peer);
+                self.forget_outstanding(peer, true);
                 let End { endpoint, objects } = &mut self.device;
                 if case.rng.percent(50) {
                     case.count("ended with an alert");
@@ -1041,8 +1247,11 @@ impl Sim {
 
     /// What is to be so whenever the device is done.
     fn check(&mut self, case: &mut Case, due: Option<Duration>) {
+        // It keeps the account for one that has begun, which shows once its request is sent.
+        let begins = self.may_wait();
         if self.bootstrap.is_none()
             && !self.by_server
+            && !begins
             && self.purge_at.is_some_and(|at| at <= self.now)
         {
             let servers = bootstrap::servers(&mut self.device.objects);
@@ -1091,7 +1300,7 @@ impl Sim {
         case.check_memory("memory", held, self.limit);
     }
 
-    /// The memory for what this takes note of itself. Without protections there can be a hundred
+    /// The memory for what this takes note of itself. Without protections there can be ten
     /// thousand connections in ten days.
     fn noted(&self) -> usize {
         let times = self.triggered.values().map(Vec::capacity).sum::<usize>() + self.own.capacity();
@@ -1172,11 +1381,14 @@ impl Sim {
             }
             ClientEvent::Disabled { .. } => case.count("disabled"),
             ClientEvent::Executed(Path::Resource(1, _, 9)) => {
-                if self.bootstrap.is_none() {
-                    self.asking.insert(id);
+                // One that the application wants, and that waits to be sent, will do.
+                let will_do = self.bootstrap.is_some() || (self.is_wanted && !self.by_server);
+                if !will_do && self.asking.insert(id) && self.may_wait() {
+                    self.covered.insert(id);
                 }
             }
             ClientEvent::Deregistered => case.count("deregistered"),
+            ClientEvent::Sent => self.send_value(case),
             _ => {}
         }
     }
@@ -1212,6 +1424,7 @@ impl Sim {
             }
             Transmit::Close(peer) => {
                 self.connected.remove(&peer);
+                self.links.remove(&peer);
                 return;
             }
             Transmit::Datagram(peer, datagram) => (peer, datagram),
@@ -1222,8 +1435,9 @@ impl Sim {
             self.peers.push(peer);
             self.peers.len() - 1
         });
-        let is_request = Packet::from_bytes(&datagram)
-            .is_ok_and(|packet| matches!(packet.header.code, MessageClass::Request(_)));
+        let packet = Packet::from_bytes(&datagram).expect("a message");
+        let is_request = matches!(packet.header.code, MessageClass::Request(_));
+        let request_id = is_request.then_some(packet.header.message_id);
         self.asked_over.resize(self.peers.len(), false);
         if peer.short_server_id().is_none()
             && is_request
@@ -1231,8 +1445,43 @@ impl Sim {
         {
             self.bootstrap_began(case);
         }
+        // Also one that cannot be sent keeps its place.
+        let instance = self.device.endpoint.security_instance(peer);
+        let is_there = instance.is_some_and(|instance| {
+            host(&self.device.objects.0.accounts[&instance].uri) == host(&uri(0))
+        });
+        let is_linked = self.links.get(&peer);
+        if is_request && (is_there || is_linked.is_some_and(|link| link.0 == host(&uri(0)))) {
+            self.requested_at = Some(self.now);
+        }
         self.check_register(case, peer, &datagram);
         if self.connected.contains(&peer) {
+            // The smaller limit goes for all.
+            let nstart = |params: &Params| params.exchange.nstart;
+            let nstart =
+                nstart(&self.config.client.transfers).min(nstart(&self.config.bootstrap.transfers));
+            let at = self.links[&peer].clone();
+            if let Some(id) = request_id {
+                self.take_turns(case, peer, id);
+            }
+            if case.rng.percent(self.unsent) {
+                case.count("not sent");
+                if is_request {
+                    self.untold.insert(peer);
+                }
+                return self.device.endpoint.not_sent(peer, &datagram);
+            }
+            // Over a connection that is there it may be sent again also when an answer came.
+            let links: Vec<_> = self.links.values().collect();
+            (self.outstanding).retain(|other, it| links.contains(&other) || it.count(self.now) > 0);
+            let others = self.outstanding.iter();
+            let others = others.filter(|(other, _)| other.0 == at.0 && **other != at);
+            let others = others.map(|(_, it)| it.count(self.now)).sum::<usize>();
+            if others > 0 {
+                case.count("outstanding on another connection to the server");
+            }
+            let outstanding = self.outstanding.entry(at).or_default();
+            outstanding.sent_with(case, &datagram, nstart, others, self.now);
             return self.link.send(&mut case.rng, 2 * index + 1, datagram);
         }
         self.connect(case, peer);
@@ -1245,6 +1494,9 @@ impl Sim {
             assert_eq!(account.short_server_id, peer.short_server_id());
             if case.rng.percent(95) {
                 self.connected.insert(peer);
+                let host = host(&account.uri);
+                self.link(peer, host);
+                let End { endpoint, objects } = &mut self.device;
                 endpoint.connected(peer, objects, self.now);
             } else {
                 // It may be forged.
@@ -1261,7 +1513,7 @@ impl Sim {
         let packet = Packet::from_bytes(datagram).expect("a message");
         let path = packet.get_option(CoapOption::UriPath);
         let is_register = packet.header.code == MessageClass::Request(RequestType::Post)
-            && path.is_some_and(|path| path.len() == 1)
+            && path.is_some_and(|path| path.iter().eq([b"rd"]))
             && peer.short_server_id().is_some();
         // One that the device is about to deregister from may send again a Register that was on its
         // way, while there is another account with its ID.
@@ -1322,7 +1574,7 @@ impl Sim {
             self.triggered.entry(*id).or_default().push(self.now);
         }
         self.bootstrap = Some(cause);
-        self.asked = std::mem::take(&mut self.asking);
+        self.asked = self.take_asking();
         self.is_asked = false;
     }
 
@@ -1330,6 +1582,7 @@ impl Sim {
     fn finish(&mut self, case: &mut Case) {
         case.note(|| "all works from now on".to_owned());
         self.link.heal();
+        self.unsent = 0;
         self.is_sensible = true;
         self.store(case);
         for answers in self.answers.values_mut() {

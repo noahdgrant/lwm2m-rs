@@ -162,7 +162,8 @@ fn what_answers_a_request_keeps_the_device_awake() {
     let (mut server, _, id) = registered();
     let until = |server: &TestServer| server.by_id(&id).unwrap().awake_until;
     let mut now = START;
-    for kind in ["answer", "acknowledgement", "separate answer", "reset"] {
+    // The next would wait for the answer after an acknowledgement.
+    for kind in ["answer", "separate answer", "reset", "acknowledgement"] {
         now += seconds(20);
         let sent = now;
         let request = server.send(&id, &Request::read(MODEL), now).unwrap();
@@ -171,7 +172,11 @@ fn what_answers_a_request_keeps_the_device_awake() {
         let [high, low] = asked.header.message_id.to_be_bytes();
         let mut answer = content(0, "80");
         answer.set_token(asked.get_token().to_vec());
-        answer.header.message_id = asked.header.message_id;
+        // The separate answer has an ID of its own.
+        answer.header.message_id = match kind {
+            "answer" => asked.header.message_id,
+            _ => 0x5555,
+        };
         answer.header.set_type(match kind {
             "answer" => MessageType::Acknowledgement,
             _ => MessageType::NonConfirmable,
@@ -469,8 +474,22 @@ fn a_device_that_does_not_acknowledge_is_asleep() {
     // The last transmission is after 14 seconds or more.
     let (mut server, mut device, id, now) = unanswered(START + seconds(10));
     assert!(server.by_id(&id).unwrap().is_asleep());
-    let later = now + seconds(100);
-    assert_eq!(update(&mut server, &mut device, id, later), ["3/0/9"]);
+    // One that wakes soon is not sent the next before EXCHANGE_LIFETIME is over (RFC 7252, section
+    // 4.7), and gets it by then if it is still awake.
+    let soon = START + seconds(247 - 30);
+    assert!(soon > now);
+    assert!(update(&mut server, &mut device, id, soon).is_empty());
+    let free = std::iter::from_fn(|| {
+        let at = server.poll_timeout()?;
+        server.handle_timeout(at);
+        Some(at)
+    });
+    let free = free.take(10).find(|at| *at >= START + seconds(247));
+    assert_eq!(free, Some(START + seconds(247)));
+    assert_eq!(
+        answer_all(&mut server, &mut device, free.unwrap()),
+        ["3/0/9"]
+    );
     assert_eq!(ended(&events(&mut server))[0].1, None);
 }
 
@@ -540,7 +559,10 @@ fn a_device_that_was_heard_since_it_was_asked_is_awake() {
     let (mut server, mut device, id, now) = unanswered(START + seconds(50));
     let registration = server.by_id(&id).unwrap();
     assert_eq!(registration.awake_until, Some(START + seconds(50) + AWAKE));
-    assert_eq!(answer_all(&mut server, &mut device, now), ["3/0/9"]);
+    // The next waits for longer than that.
+    assert!(answer_all(&mut server, &mut device, now).is_empty());
+    let morning = now + seconds(1000);
+    assert_eq!(update(&mut server, &mut device, id, morning), ["3/0/9"]);
 }
 
 #[test]
@@ -852,8 +874,47 @@ fn a_request_behind_an_unacknowledged_cancel_is_not_sent_once_the_device_sleeps(
     assert!(now > MORNING + AWAKE);
     assert_eq!(events(&mut server), [Event::FellAsleep(id)]);
 
+    let now = MORNING + seconds(80 + 247);
     assert_eq!(update(&mut server, &mut device, id, now), ["3/0/1"]);
     assert_eq!(ended(&events(&mut server)), [(request, None)]);
+}
+
+#[test]
+fn a_request_waits_for_the_answer_to_the_one_before_it() {
+    // LwM2M Transport 1.1, section 6.5.
+    for (query, waits) in [(V1_1, true), ("ep=dev&lt=86400&lwm2m=1.1", false)] {
+        for is_answered in [true, false] {
+            let mut server = server_with(Config::default());
+            let mut device = Device::new(1);
+            let id = device.register(&mut server, query, OBJECTS);
+            let [first, _] = [MODEL, MANUFACTURER]
+                .map(|path| server.send(&id, &Request::read(path), START).unwrap());
+            let asked = device.asked(&mut server, START);
+            device.transfers.acknowledge(&asked);
+            let next = device.exchange(&mut server, START);
+            assert_eq!(next.is_empty(), waits);
+            if !waits {
+                continue;
+            }
+            events(&mut server);
+            if is_answered {
+                device.transfers.respond(&asked, content(0, "80")).unwrap();
+                assert_eq!(answer_all(&mut server, &mut device, START), ["3/0/0"]);
+                continue;
+            }
+            // The answer never comes. That is known after a while, and the device sleeps by the time
+            // that the next may go.
+            server.handle_timeout(START + seconds(120));
+            let timed_out = Some(RequestError::TimedOut);
+            assert_eq!(ended(&events(&mut server)), [(first, timed_out)]);
+            let awake = START + seconds(200);
+            assert!(update(&mut server, &mut device, id, awake).is_empty());
+            assert_eq!(server.poll_timeout(), Some(START + seconds(247)));
+            server.handle_timeout(START + seconds(247));
+            let later = START + seconds(247);
+            assert_eq!(answer_all(&mut server, &mut device, later), ["3/0/0"]);
+        }
+    }
 }
 
 #[test]

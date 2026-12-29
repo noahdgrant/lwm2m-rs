@@ -36,6 +36,7 @@ use lwm2m_core::{
     exchange::SendError,
     observe,
     path::Path,
+    registration::ProtocolVersion,
 };
 
 use crate::{
@@ -225,13 +226,15 @@ impl Periods {
         let mut min_evaluation = None;
         let mut least_min = None;
         let own = nodes.is_empty().then_some(path);
+        let counts_same = dispatcher.version() == ProtocolVersion::V1_0;
         for path in own.into_iter().chain(nodes.iter().map(|node| node.path)) {
             let attributes = dispatcher.applying(&path);
             let max = attributes.max_period.or(defaults.max_period);
-            // One that is 0, or less than `pmin`, is ignored.
+            // One that is 0 is ignored, and so is one that is not greater than `pmin` (LwM2M Core 1.1,
+            // table 5.1.2.-2). In LwM2M 1.0 one that is the same counts (LwM2M 1.0.2, table 4).
             let max = max.filter(|max| *max > 0).map(seconds);
             let min = min_period(&attributes, defaults);
-            let max = max.filter(|max| *max >= min);
+            let max = max.filter(|max| *max > min || counts_same && *max == min);
             least_min = least(least_min, Some(min));
             periods.max = least(periods.max, max);
 

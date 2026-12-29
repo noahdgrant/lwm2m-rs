@@ -12,6 +12,7 @@ use lwm2m_client::{
 };
 use lwm2m_core::{
     arguments::Arguments,
+    blockwise,
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{DataFormat, DecodeOptions, Node, Value, ValueType},
     links::Version,
@@ -767,6 +768,10 @@ fn no_server_gets_to_the_security_and_oscore_objects() {
         ) -> Result<Contents, Error> {
             unreachable!("a server gets to the secret");
         }
+
+        fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+            Err(Error::NotAllowed)
+        }
     }
     let mut peer = Peer::new((
         Server::new(1, 300),
@@ -813,6 +818,10 @@ fn a_value_that_is_not_of_its_type_is_an_error_of_the_client() {
                 2 => Ok(f64::NAN.into()),
                 _ => Err(Error::Internal),
             }
+        }
+
+        fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+            Err(Error::NotAllowed)
         }
     }
     let mut peer = Peer::new((Wrong, Server::new(1, 300), Device::default()));
@@ -1635,6 +1644,10 @@ impl Object for Notes {
         self.notes.append(&mut instances);
         Ok(())
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 #[test]
@@ -1826,6 +1839,10 @@ impl Object for Odd {
         _request: &mut Request,
     ) -> Result<(), Error> {
         (self.write)(self, values)
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
     }
 }
 
@@ -2131,6 +2148,10 @@ fn the_numbers_of_a_server_object_may_be_unsigned() {
             _request: &mut Request,
         ) -> Result<(), Error> {
             Ok(())
+        }
+
+        fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+            Err(Error::NotAllowed)
         }
     }
 
@@ -3017,6 +3038,10 @@ fn large_bodies_go_both_ways() {
             }
             Ok(())
         }
+
+        fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+            Err(Error::NotAllowed)
+        }
     }
 
     let file: Vec<u8> = (0..3000).map(|at| at as u8).collect();
@@ -3081,6 +3106,10 @@ fn a_register_with_many_objects_goes_in_blocks() {
         ) -> Result<Contents, Error> {
             Err(Error::NotFound)
         }
+
+        fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+            Err(Error::NotAllowed)
+        }
     }
     let mut objects = (Server::new(1, 300), Device::default(), Many);
     let parameters = Register::new("dev", 300);
@@ -3117,26 +3146,137 @@ fn a_register_with_many_objects_goes_in_blocks() {
 #[test]
 fn an_option_that_has_to_be_understood_and_is_not_refuses_the_request() {
     let mut peer = Peer::new(objects());
-    for (option, expected) in [
-        (CoapOption::IfMatch, "4.02"),
-        (CoapOption::IfNoneMatch, "4.02"),
-        (CoapOption::Unknown(65001), "4.02"),
-        (CoapOption::ProxyUri, "5.05"),
+    for (option, values, expected) in [
+        (CoapOption::IfMatch, &[""][..], "4.02"),
+        (CoapOption::IfNoneMatch, &[""], "4.02"),
+        (CoapOption::Unknown(65001), &[""], "4.02"),
+        (CoapOption::ProxyUri, &["coap://host"], "5.05"),
+        (CoapOption::ProxyScheme, &["coap"], "5.05"),
+        // These have at least one byte.
+        (CoapOption::ProxyUri, &[""], "4.02"),
+        (CoapOption::UriHost, &[""], "4.02"),
+        (CoapOption::UriHost, &["host"], "2.05"),
+        // One too many, or too long.
+        (CoapOption::UriHost, &["host", "host"], "4.02"),
+        (CoapOption::UriPort, &["\x16\x33"], "2.05"),
+        (CoapOption::UriPort, &["\x16", "\x16"], "4.02"),
+        (CoapOption::UriPort, &["123"], "4.02"),
+        (CoapOption::Accept, &["123"], "4.02"),
+        (CoapOption::Accept, &["", ""], "4.02"),
         // These may be ignored.
-        (CoapOption::Unknown(65000), "2.05"),
-        (CoapOption::Observe, "2.05"),
-        (CoapOption::UriHost, "2.05"),
+        (CoapOption::Unknown(65000), &["", ""], "2.05"),
+        (CoapOption::Observe, &[""], "2.05"),
+        (CoapOption::Observe, &["1234"], "2.05"),
+        (CoapOption::ContentFormat, &["123"], "2.05"),
     ] {
         let mut get = request(RequestType::Get, "/3/0/0");
-        get.add_option(option, Vec::new());
-        assert_eq!(code(&peer.ask(get)), expected, "{option:?}");
+        for value in values {
+            get.add_option(option, value.as_bytes().to_vec());
+        }
+        assert_eq!(
+            code(&peer.ask(get.clone())),
+            expected,
+            "{option:?} {values:?}"
+        );
+        // One that is not confirmable gets no answer instead of a 4.02.
+        get.header.set_type(MessageType::NonConfirmable);
+        peer.give(get);
+        let answer = peer.sent().map(|answer| code(&answer));
+        let expected = Some(expected.to_owned()).filter(|expected| expected != "4.02");
+        assert_eq!(answer, expected, "{option:?} {values:?}");
     }
-    let mut get = request(RequestType::Get, "/3/0/0");
-    get.add_option(CoapOption::Accept, vec![1, 2, 3]);
-    assert_eq!(code(&peer.ask(get)), "4.02");
+    // It is refused before anything else about it.
+    let mut hidden = request(RequestType::Get, "/0/0/0");
+    hidden.add_option(CoapOption::IfMatch, Vec::new());
+    assert_eq!(code(&peer.ask(hidden)), "4.02");
     for method in [RequestType::Fetch, RequestType::IPatch, RequestType::Patch] {
         assert_eq!(code(&peer.ask(request(method, "/3/0/0"))), "4.05");
     }
+}
+
+#[test]
+fn of_an_option_that_may_be_ignored_the_first_counts() {
+    let mut peer = Peer::new(objects());
+    // The second format is not one there is.
+    let mut write = request(RequestType::Put, "/1/0/1");
+    write.add_option(CoapOption::ContentFormat, Vec::new());
+    write.add_option(CoapOption::ContentFormat, number(9999));
+    write.payload = b"100".to_vec();
+    assert_eq!(code(&peer.ask(write)), "2.04");
+    assert_eq!(text(&peer.get("/1/0/1")), "100");
+    peer.events();
+    while peer.sent().is_some() {}
+
+    let mut execute = request(RequestType::Post, "/1/0/8");
+    execute.add_option(CoapOption::ContentFormat, vec![1, 2, 3]);
+    assert_eq!(code(&peer.ask(execute)), "2.04");
+    while peer.sent().is_some() {}
+
+    let mut observed = request(RequestType::Get, "/3/0/0");
+    observed.add_option(CoapOption::Observe, Vec::new());
+    observed.add_option(CoapOption::Observe, vec![1]);
+    let answer = peer.ask(observed);
+    assert_eq!(code(&answer), "2.05");
+    assert!(observe::sequence(&answer).is_some());
+}
+
+/// The answer to a request of the client, with an option that is not understood.
+fn not_understood(request: &Packet, kind: MessageType, code: ResponseType) -> Vec<u8> {
+    let mut response = Packet::new();
+    response.header.set_type(kind);
+    response.header.message_id = match kind {
+        MessageType::Acknowledgement => request.header.message_id,
+        _ => 0x7777,
+    };
+    response.header.code = MessageClass::Response(code);
+    response.set_token(request.get_token().to_vec());
+    if code == ResponseType::Created {
+        response.add_option(CoapOption::LocationPath, b"rd".to_vec());
+    }
+    response.add_option(CoapOption::Unknown(65001), Vec::new());
+    response.to_bytes().unwrap()
+}
+
+#[test]
+fn an_answer_that_is_not_understood_is_no_success() {
+    let not_taken = || Failure::Transfer(blockwise::Failure::Option(65001));
+    for kind in [
+        MessageType::Acknowledgement,
+        MessageType::Confirmable,
+        MessageType::NonConfirmable,
+    ] {
+        let mut objects = objects();
+        let register = Register::new("dev", 300);
+        let random = count as fn(&mut [u8]);
+        let client = Client::new(register, &mut objects, Config::default(), random);
+        let mut client = client.unwrap();
+        client.register(NOW);
+        let sent = client.poll_transmit(NOW).unwrap();
+        let sent = Packet::from_bytes(&sent).unwrap();
+        let created = not_understood(&sent, kind, ResponseType::Created);
+        client.receive(&created, &mut objects, NOW);
+        assert!(!client.is_registered());
+        assert!(
+            matches!(
+                client.poll_event(),
+                Some(Event::RegisterFailed { failure, .. }) if failure == not_taken()
+            ),
+            "{kind:?}"
+        );
+        // Only the reset of a confirmable one is sent.
+        let reset = client.poll_transmit(NOW);
+        let expected = (kind == MessageType::Confirmable).then(|| vec![0x70, 0, 0x77, 0x77]);
+        assert_eq!(reset, expected);
+        assert_eq!(client.poll_transmit(NOW), None);
+    }
+
+    let mut peer = Peer::new(objects());
+    peer.client.update(NOW);
+    let update = peer.sent().unwrap();
+    let changed = not_understood(&update, MessageType::Confirmable, ResponseType::Changed);
+    peer.client.receive(&changed, &mut peer.objects, NOW);
+    assert_eq!(peer.sent().unwrap().header.get_type(), MessageType::Reset);
+    assert!(!peer.events().contains(&Event::Updated));
 }
 
 #[test]
@@ -3185,6 +3325,10 @@ impl Object for Untold {
             }
             _ => unreachable!(),
         }
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
     }
 }
 
@@ -3486,6 +3630,10 @@ fn an_object_that_breaks_its_word_in_a_composite_write_is_an_error_of_the_client
         fn can_write(&self, _: &BTreeMap<u16, Values>, _: u16) -> CanWrite {
             CanWrite::Yes
         }
+
+        fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+            Err(Error::NotAllowed)
+        }
     }
     let mut peer = Peer::new((Device::default(), Liar(Untold(7, 0)), Server::new(1, 300)));
     let write = r#"[{"n":"/3/0/14","vs":"x"},{"n":"/7/0/0","v":9}]"#;
@@ -3551,6 +3699,10 @@ fn a_composite_read_leaves_out_what_the_format_cannot_have() {
                 _ => [(u16::MAX, 2.5)].into_iter().collect(),
             })
         }
+
+        fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+            Err(Error::NotAllowed)
+        }
     }
     let mut peer = Peer::new((Broken, Server::new(1, 300), Device::default()));
     let response = peer.read_all(&["/9"]);
@@ -3586,6 +3738,10 @@ impl Object for Forgetful {
 
     fn can_write(&self, _: &BTreeMap<u16, Values>, _: u16) -> CanWrite {
         self.1.clone()
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
     }
 }
 
@@ -3641,4 +3797,32 @@ fn a_composite_read_that_would_be_one_too_many_to_wait_is_refused() {
     peer.objects.2.busy = true;
     peer.begin(fetch(&["/3311/0/2"]));
     assert_eq!(code(&peer.read_all(&["/3311/0/2", "/3/0/0"])), "5.03");
+}
+
+/// LwM2M 1.0.2, section 7.3.1.2.1: with several servers and no instance of the Access Control object, no
+/// server may create one of any object. The text has no such rule for the other operations, and LwM2M
+/// 1.1 has all servers do everything then (section 8).
+#[test]
+fn with_several_servers_and_no_rights_a_server_of_1_0_creates_nothing() {
+    let new = tlv("/3311/0", &[node("/3311/0/1", true)]);
+    for (register, servers, expected) in [
+        (as_1_0(), 1, "2.01"),
+        (as_1_0(), 2, "4.01"),
+        (Register::new("dev", 300), 2, "2.01"),
+    ] {
+        let mut objects = objects();
+        if servers == 2 {
+            let other = lwm2m_client::objects::ServerInstance::new(2, 300);
+            objects.0.accounts.insert(1, other);
+        }
+        let mut peer = Peer::with(objects, register, Config::default());
+        assert_eq!(peer.post("/3311", TLV, &new), expected);
+        assert_eq!(peer.objects.2.lights.contains_key(&1), expected == "2.01");
+        peer.events();
+        while peer.sent().is_some() {}
+        assert_eq!(code(&peer.get("/3311/0/2")), "2.05");
+        assert_eq!(peer.put("/3311/0/2", TEXT, "7"), "2.04");
+        assert_eq!(peer.execute("/3311/0/4", ""), "2.04");
+        assert_eq!(peer.delete("/3311/2"), "2.02");
+    }
 }

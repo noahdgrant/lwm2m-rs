@@ -39,8 +39,9 @@ mod listening {
             self.listener.begin(connector.and_then(self.account));
         }
 
-        pub async fn send(&mut self, datagram: &[u8]) {
-            self.listener.send(datagram).await;
+        /// Gives whether it was sent.
+        pub async fn send(&mut self, datagram: &[u8]) -> bool {
+            self.listener.send(datagram).await
         }
 
         /// Whether there is anything that belongs to an account.
@@ -88,7 +89,7 @@ mod listening {
             match self.0 {}
         }
 
-        pub async fn send(&mut self, _: &[u8]) {
+        pub async fn send(&mut self, _: &[u8]) -> bool {
             match self.0 {}
         }
 

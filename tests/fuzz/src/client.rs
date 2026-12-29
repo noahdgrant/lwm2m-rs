@@ -25,7 +25,7 @@ use crate::{
     case::{Case, memory},
     data::hex,
     generate::{FORMATS, distinct, is_multiple, value_type},
-    link::{self, Link, Quality, any_request, params, set, transfers_limit},
+    link::{self, Link, Outstanding, Quality, any_request, params, set, transfers_limit},
     rng::{Random, Rng},
     text::{argument_text, attribute_changes, update},
 };
@@ -363,6 +363,8 @@ struct Sim {
     peer: Transfers,
     params: Params,
     link: Link,
+    /// The requests that the client sent.
+    outstanding: Outstanding,
     now: Duration,
     tokens: u64,
     /// What the server asked, by token.
@@ -461,6 +463,7 @@ fn run(case: &mut Case) {
         peer: Transfers::new(peer_params, rng.next() as u32),
         params: transfers,
         link: Link::new(quality),
+        outstanding: Outstanding::default(),
         now: link::start(rng),
         tokens: 0,
         asked: HashMap::new(),
@@ -527,6 +530,7 @@ impl Sim {
     fn receive(&mut self, case: &mut Case, to: usize, datagram: &[u8]) {
         case.note(|| format!("{to} receives {} at {:?}", hex(datagram), self.now));
         if to == CLIENT {
+            self.outstanding.received(datagram);
             let End { client, objects } = &mut self.end;
             // It may have the client read all there is and send that, with what it has stored of it.
             let held: usize = objects.2.instances.values().map(size).sum();
@@ -576,7 +580,10 @@ impl Sim {
                 account.disable_timeout = rng.pick(&[None, Some(0), Some(100), Some(u32::MAX)]);
                 client.objects_changed(objects, now);
             }
-            9 => client.disconnected(now),
+            9 => {
+                client.disconnected(now);
+                self.outstanding.clear();
+            }
             _ => self.reconnect(rng.next() as u32),
         }
     }
@@ -646,6 +653,7 @@ impl Sim {
         self.asked.clear();
         self.observed.clear();
         self.end.client.reconnected(self.now);
+        self.outstanding.clear();
     }
 
     fn answer_later(&mut self, case: &mut Case) {
@@ -984,6 +992,8 @@ impl Sim {
         }
         let now = self.now;
         let link = &mut self.link;
+        let outstanding = &mut self.outstanding;
+        let nstart = self.params.exchange.nstart;
         link::settle(
             case,
             &mut self.end,
@@ -992,6 +1002,7 @@ impl Sim {
             |end| end.client.handle_timeout(&mut end.objects, now),
             |case, end| {
                 while let Some(datagram) = end.client.poll_transmit(now) {
+                    outstanding.sent(case, &datagram, nstart, now);
                     link.send(&mut case.rng, PEER, datagram);
                 }
             },

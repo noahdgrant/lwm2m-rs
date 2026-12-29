@@ -50,6 +50,14 @@ impl Object for Meter {
     ) -> Result<Contents, Error> {
         Ok(self.0.into())
     }
+
+    fn delete(
+        &mut self,
+        _instance: u16,
+        _request: &mut lwm2m_client::Request,
+    ) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 /// Both ends, and what happened to them.

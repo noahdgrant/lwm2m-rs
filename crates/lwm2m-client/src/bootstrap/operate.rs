@@ -41,8 +41,8 @@ pub(super) fn accepts(object: &dyn Object, changes: &BTreeMap<u16, Change>) -> b
     writes.is_empty() || !matches!(object.can_write(&writes, BOOTSTRAP_SERVER), CanWrite::No(_))
 }
 
-/// Does these changes, up to the first write that the object refuses. An instance that it does not
-/// delete stays, and that is no error.
+/// Does these changes, up to the first that the object refuses. It has refused a delete when the
+/// instance is still there, whatever it says.
 pub(super) fn configure(
     object: &mut dyn Object,
     changes: &BTreeMap<u16, Change>,
@@ -52,7 +52,11 @@ pub(super) fn configure(
         match change {
             Change::Delete => {
                 if is_there {
-                    let _ = object.delete(*instance, &mut Request::new(BOOTSTRAP_SERVER, None));
+                    let deleted =
+                        object.delete(*instance, &mut Request::new(BOOTSTRAP_SERVER, None));
+                    if object.instances().contains(instance) {
+                        return deleted.and(Err(Error::NotAllowed));
+                    }
                 }
             }
             Change::Replace(values) if is_there => replace(object, *instance, values.clone())?,

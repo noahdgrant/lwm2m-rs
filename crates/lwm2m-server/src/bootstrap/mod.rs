@@ -31,7 +31,7 @@ pub use configuration::{
 use crate::{
     Answer, AnyNameFromAnywhere, Content, Refusal, RequestError,
     request::{Expected, message},
-    server::{TOKEN_LENGTH, check_options, response, take_due},
+    server::{TOKEN_LENGTH, response, take_due},
     well_known_type,
 };
 
@@ -228,7 +228,9 @@ pub struct Config {
     /// What was deleted and written before that may stay so, as after a refusal
     /// ([`Provider::answered`]).
     pub max_rounds: usize,
-    /// How long a client may take for each request before the session fails.
+    /// How long a client may take for each request before the session fails. The time that the first
+    /// waits for one of a session before, which the client did not acknowledge, does not count
+    /// ([`nstart`](lwm2m_core::exchange::Params::nstart)).
     pub request_timeout: Duration,
     /// Has a client show that a Bootstrap-Request is no older than this. The default is `None`: one
     /// counts whenever it arrives.
@@ -732,7 +734,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
                 }
                 blockwise::Event::Rejected(id) => (id, RequestError::Rejected),
                 blockwise::Event::TimedOut(id) => (id, RequestError::TimedOut),
-                blockwise::Event::Failed(id, failure) => (id, RequestError::Transfer(failure)),
+                blockwise::Event::Failed(id, failure) => (id, failure.into()),
                 _ => continue,
             };
             if self.sent(address).is_some_and(|sent| sent.message_id == id) {
@@ -743,12 +745,6 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
     }
 
     fn handle_request(&mut self, address: &A, request: &Packet, now: Duration) {
-        if let Err(refused) = check_options(request) {
-            if let Some(refused) = refused {
-                self.respond(address, request, refused);
-            }
-            return;
-        }
         let path = request.get_option(CoapOption::UriPath);
         let mut path = path.into_iter().flatten();
         let code = match (path.next(), path.next()) {
@@ -946,7 +942,9 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         packet.set_token(token.to_vec());
         match peer.transfers.send(packet) {
             Ok(message_id) => {
-                let expires = now.saturating_add(self.config.request_timeout);
+                // It may wait for one of the session before that the client did not acknowledge.
+                let sent_at = peer.transfers.room_at(false).map_or(now, |at| at.max(now));
+                let expires = sent_at.saturating_add(self.config.request_timeout);
                 let sent = Sent {
                     step,
                     message_id,

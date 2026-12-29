@@ -44,6 +44,11 @@ use crate::{bootstrap::Change, later::Request};
 ///     ) -> Result<Contents, Error> {
 ///         Ok(self.celsius.into())
 ///     }
+///
+///     // The sensor is part of the device. See below for what that means to a bootstrap server.
+///     fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+///         Err(Error::NotAllowed)
+///     }
 /// }
 /// ```
 ///
@@ -64,19 +69,48 @@ use crate::{bootstrap::Change, later::Request};
 /// [`Changes::apply`](crate::bootstrap::Changes::apply) to a copy, and [`Request::server`] is 65535
 /// then. There is no [`later`](Request::later) in any of these. What they cannot do:
 ///
-/// - **When `write` or `create` refuses something, so does the whole bootstrap**: the bootstrap server is
-///   told that it is not consistent (4.06), and that this object is why is in the
+/// - **When `write`, `create` or `delete` refuses something, so does the whole bootstrap**: the bootstrap
+///   server is told that it is not consistent (4.06), and that this object is why is in the
 ///   [event](crate::bootstrap::Inconsistency::Object). So a bootstrap that writes to an object which has
-///   neither never succeeds. The objects that are not configurable are done first, so the others are as
-///   they were. **But what these have done before stays.** An object that has
-///   [`can_write`](Self::can_write) is asked before any is done.
+///   neither `write` nor `create` never succeeds. The objects that are not configurable are done first, so
+///   the others are as they were, with the accounts and the rights. **But what these have done before
+///   stays**, also the instances that they have deleted. An object that has
+///   [`can_write`](Self::can_write) is asked about the writes before any is done.
+/// - **`delete` has refused when the instance is still there after it**, whatever it returned. The
+///   bootstrap server got 2.02 for the Bootstrap-Delete itself, as nothing is done before the end. It is
+///   the same for a Delete of everything, of this instance, or of the account of the only server that could
+///   access it (LwM2M Transport 1.1, section 5.2.5). It is no error when the bootstrap server has
+///   written the instance again since. **So an object that refuses keeps the device from any bootstrap that
+///   begins with a Delete of everything**, which many do.
 /// - A new instance that lacks a mandatory resource which can be written is refused in the same way.
-/// - **An instance that `delete` does not take away stays**, though the bootstrap server got 2.02. An
-///   object without a `delete` is so left as it is.
 /// - A write of an instance does not clear what it leaves out, unless there is a
 ///   [`replace`](Self::replace) that does.
 /// - A value of a resource that a server can only read is the device's own. A write of the resource gets
 ///   4.00, and so does one of an instance with it when it is mandatory. An optional one is left out.
+///
+/// To let only a bootstrap server delete an instance, look at who asks:
+///
+/// ```
+/// # use lwm2m_client::{Contents, Definition, Error, Object, Request};
+/// # struct Light { is_deleted: bool }
+/// # impl Object for Light {
+/// # fn definition(&self) -> Definition<'_> { Definition::new(3311, &[]) }
+/// # fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
+/// #     Err(Error::NotFound)
+/// # }
+/// fn instances(&self) -> Vec<u16> {
+///     if self.is_deleted { vec![] } else { vec![0] }
+/// }
+///
+/// fn delete(&mut self, _instance: u16, request: &mut Request) -> Result<(), Error> {
+///     if request.server() != 65535 {
+///         return Err(Error::NotAllowed);
+///     }
+///     self.is_deleted = true;
+///     Ok(())
+/// }
+/// # }
+/// ```
 ///
 /// An object that is to do it as a whole, and take what servers can only read, says that it is
 /// [`configurable`](Definition::configurable). An object with accounts or rights (0, 1, 2 or 21) has to,
@@ -84,7 +118,7 @@ use crate::{bootstrap::Change, later::Request};
 ///
 /// With [`bootstrap::Config::only_configurable`](crate::bootstrap::Config::only_configurable) nothing
 /// else is open to a bootstrap server: a write to another object is refused with 4.00, and a Delete of
-/// everything leaves it as it is.
+/// everything leaves it as it is, which is no error then.
 ///
 /// A configurable object has [`accepts`](Self::accepts) and [`configure`](Self::configure). What
 /// only the device can know, such as what a sensor measures, is [`fixed`](Resource::fixed):
@@ -175,6 +209,11 @@ use crate::{bootstrap::Change, later::Request};
 ///             *self = configured;
 ///         }
 ///     }
+///
+///     // For the servers. A bootstrap server has `configure`.
+///     fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+///         Err(Error::NotAllowed)
+///     }
 /// }
 /// # let mut object = Temperature::default();
 /// # let place = |place: &str| Change::Update(Values::from([(5750, place.into())]));
@@ -186,9 +225,9 @@ use crate::{bootstrap::Change, later::Request};
 /// ```
 ///
 /// An object with one of ours inside, whose definition it passes on, has to pass on these two as
-/// well. Otherwise a write to it is refused, and a Delete of everything leaves it. One with our
-/// accounts or rights inside (0, 1, 2 or 21) then has a bootstrap that writes to it or deletes it
-/// refused as a whole.
+/// well. Otherwise a write to it is refused, and a Delete of everything cannot take it away, so that the
+/// Bootstrap-Finish gets 4.06. One with our accounts or rights inside (0, 1, 2 or 21) then has a
+/// bootstrap that writes to it or deletes it refused as a whole.
 pub trait Object {
     /// What the object is. It has to be the same each time.
     fn definition(&self) -> Definition<'_>;
@@ -399,14 +438,18 @@ pub trait Object {
         Err(Error::NotAllowed)
     }
 
-    /// Removes an instance. The client never asks for this of Device (3).
+    /// Removes an instance, or says that it cannot be, such as with [`Error::NotAllowed`]. The client never
+    /// asks for this of Device (3).
+    ///
+    /// There is no default, as it is for the application to choose. The specification has a bootstrap server
+    /// delete any instance (LwM2M Core 1.1, section 6.1.7.6). When one is to go and is still there after
+    /// this, the bootstrap is refused: see [above](Self#bootstrap). For an object that is
+    /// [`configurable`](Definition::configurable) only the other servers get here.
     ///
     /// The rights to the instance go with the answer. An object that answers [later](Error::Later) has
     /// to do that before it makes another with the same ID, which these rights would go for until
     /// then. They stay when the answer is too late: see [`Request`].
-    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
-        Err(Error::NotAllowed)
-    }
+    fn delete(&mut self, instance: u16, request: &mut Request) -> Result<(), Error>;
 
     /// This object, if it is the [`AccessControl`](crate::objects::AccessControl) of this crate, or
     /// has that inside: which server may do what. An object around it has to pass this on. It has to
@@ -423,7 +466,8 @@ pub trait Object {
 
     /// Whether this is an Access Control object of the application's own, for which the application
     /// checks by itself what each server may do, with [`Request::server`]. The client checks nothing
-    /// then.
+    /// then, but that a device of LwM2M 1.0 with several servers has an instance of it before any of
+    /// them creates something (LwM2M 1.0.2, section 7.3.1.2.1).
     ///
     /// It is only asked of an object with the ID 2 without an
     /// [`access_control`](Self::access_control).
@@ -453,6 +497,9 @@ pub trait Object {
     /// may be of any resource that has values, also of one that a server can only read, and mandatory
     /// ones may be missing. There are none of a resource that is [`fixed`](Resource::fixed), unless a
     /// server can write it. Limit how many instances there can be.
+    ///
+    /// Say no to the [`Change::Delete`] of an instance that cannot go: it may not be there after
+    /// `configure`.
     ///
     /// It is also asked with no changes at all, and has to say yes to that. Otherwise the object
     /// counts as one that is not configurable, and a write to it is refused at once. So an object

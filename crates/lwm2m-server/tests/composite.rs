@@ -631,35 +631,22 @@ fn a_device_whose_first_values_are_lost_is_told_to_stop() {
 
 #[test]
 fn an_end_that_is_not_confirmed_leaves_large_composite_reads_in_doubt() {
-    for case in ["acknowledged", "refused", "before the request"] {
+    for case in ["acknowledged", "refused"] {
         let mut device = Forgetful::new(false);
         let observation = device.observe();
-        let delayed = match case {
-            "before the request" => device.asked(),
-            _ => {
-                device.exchange(1);
-                vec![]
-            }
-        };
+        device.exchange(1);
         device.server.stop_observing(observation);
         let cancel = device.asked();
         assert_eq!(observe::action(&cancel[0]), Some(Action::Deregister));
-        if case == "before the request" {
-            device.respond(&cancel[0], 1);
-            // This makes the device observe, though it was told to stop.
-            device.respond(&delayed[0], 1);
-            device.up.pop_back();
-        } else {
-            let mut answer = Packet::new();
-            answer.header.set_type(MessageType::Acknowledgement);
-            answer.header.message_id = cancel[0].header.message_id;
-            answer.header.code = MessageClass::Empty;
-            if case == "refused" {
-                answer.header.code = MessageClass::Response(ResponseType::ServiceUnavailable);
-                answer.set_token(cancel[0].get_token().to_vec());
-            }
-            device.up.push_back(answer.to_bytes().unwrap());
+        let mut answer = Packet::new();
+        answer.header.set_type(MessageType::Acknowledgement);
+        answer.header.message_id = cancel[0].header.message_id;
+        answer.header.code = MessageClass::Empty;
+        if case == "refused" {
+            answer.header.code = MessageClass::Response(ResponseType::ServiceUnavailable);
+            answer.set_token(cancel[0].get_token().to_vec());
         }
+        device.up.push_back(answer.to_bytes().unwrap());
         while device.deliver(START) {}
         events(&mut device.server);
         assert_eq!(device.tokens.len(), 1, "{case}");

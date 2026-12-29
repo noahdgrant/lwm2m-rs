@@ -532,8 +532,8 @@ fn a_client_that_asks_again_starts_from_the_beginning() {
 
     let (code, asked) = peer.bootstrap(&mut server, &["ep=dev"], START);
     assert_eq!(code, "2.04");
-    let asked = asked.unwrap();
-    assert_eq!(shown(&asked), "Delete /0");
+    // What was sent before that has no acknowledgement yet (RFC 7252, section 4.7).
+    assert_eq!(asked, None);
     let abandoned = Event::Abandoned {
         address: HOME,
         endpoint: String::from("dev"),
@@ -543,7 +543,8 @@ fn a_client_that_asks_again_starts_from_the_beginning() {
 
     // The answer to what was sent before that does not count.
     let next = peer.answer(&mut server, &late, ResponseType::Deleted, START);
-    assert_eq!(next, None);
+    let asked = next.unwrap();
+    assert_eq!(shown(&asked), "Delete /0");
     let next = peer.answer(&mut server, &asked, ResponseType::Deleted, START);
     assert_eq!(shown(&next.unwrap()), "Delete /1");
 }
@@ -757,8 +758,21 @@ fn bootstrapped(
 
     let mut server = server();
     pass_all(&mut client, &mut objects, &mut server);
-    let expected = [started(endpoint), finished(endpoint)];
-    assert_eq!(events(&mut server), expected);
+    // A device of 1.0 that has two servers then would need rights (LwM2M 1.0.2, section 7.3.1.3).
+    let end = match (endpoint, version) {
+        ("asked", ProtocolVersion::V1_0) => Event::Failed {
+            address: HOME,
+            endpoint: endpoint.into(),
+            step: Step::Finish,
+            error: RequestError::Refused {
+                code: StatusCode::NOT_ACCEPTABLE,
+                diagnostic: String::new(),
+                retry_after: None,
+            },
+        },
+        _ => finished(endpoint),
+    };
+    assert_eq!(events(&mut server), [started(endpoint), end]);
     (objects.0, objects.1, server.provider.heard)
 }
 
@@ -953,12 +967,14 @@ fn a_client_without_an_object_is_told_apart_from_one_that_says_nothing_of_itself
     let mut peer = Peer::new(HOME);
     let asked = peer.bootstrap(&mut server, &["ep=asked of one"], START).1;
     let next = peer.answer(&mut server, &asked.unwrap(), ResponseType::NotFound, START);
-    assert_eq!(shown(&next.unwrap()), "Put /0/7");
+    let next = next.unwrap();
+    assert_eq!(shown(&next), "Put /0/7");
     assert_eq!(server.provider.heard, [Answers::default()]);
     events(&mut server);
 
     // Of everything it has, there is always something.
-    let asked = peer.bootstrap(&mut server, &["ep=asked"], START).1;
+    peer.bootstrap(&mut server, &["ep=asked"], START);
+    let asked = peer.answer(&mut server, &next, ResponseType::Changed, START);
     let next = peer.answer(&mut server, &asked.unwrap(), ResponseType::NotFound, START);
     assert_eq!(next, None);
     let failed = Event::Failed {
@@ -1267,8 +1283,12 @@ fn the_client_of_this_workspace_says_what_it_has() {
         (ProtocolVersion::V1_1, Some(DataFormat::SenmlJson)),
     ] {
         let (_, server, heard) = bootstrapped("asked", version, preferred_format);
-        // The account it had is still there.
-        assert!(server.accounts.keys().eq([&0, &7]));
+        // The account it had is still there, and alone when it refuses a second.
+        let accounts: &[u16] = match version {
+            ProtocolVersion::V1_0 => &[0],
+            _ => &[0, 7],
+        };
+        assert!(server.accounts.keys().eq(accounts));
         let expected = match version {
             ProtocolVersion::V1_0 => Version(1, 0),
             _ => Version(1, 1),
@@ -1421,10 +1441,12 @@ fn a_client_that_asks_while_the_server_has_started_gets_the_whole_from_the_begin
     let mut server = server();
     let mut peer = Peer::new(HOME);
     let asked = start(&mut server, &mut peer, "dev");
-    peer.answer(&mut server, &asked, ResponseType::Deleted, START);
+    let next = peer.answer(&mut server, &asked, ResponseType::Deleted, START);
     events(&mut server);
     let (code, asked) = peer.bootstrap(&mut server, &["ep=dev"], START);
-    assert_eq!(code, "2.04");
+    assert_eq!((code.as_str(), asked), ("2.04", None));
+    // Once the client has what was sent before.
+    let asked = peer.answer(&mut server, &next.unwrap(), ResponseType::Deleted, START);
     assert_eq!(shown(&asked.unwrap()), "Delete /0");
     let abandoned = Event::Abandoned {
         address: HOME,
@@ -1556,4 +1578,34 @@ fn our_client_and_our_server_can_both_ask_for_the_echo_option() {
         &events(&mut server)[..],
         [Event::Started { .. }, Event::Failed { .. }]
     ));
+}
+
+#[test]
+fn a_session_waits_for_a_request_of_the_last_one_and_has_all_its_time_after_that() {
+    let mut server = server();
+    let mut peer = Peer::new(HOME);
+    peer.bootstrap(&mut server, &["ep=dev"], START);
+    let again = START + Duration::from_secs(20);
+    let (code, asked) = peer.bootstrap(&mut server, &["ep=dev"], again);
+    assert_eq!((code.as_str(), asked), ("2.04", None));
+    events(&mut server);
+    // What was sent before is not sent again, as it is not of this session.
+    let mut sent = Vec::new();
+    let failed_at = loop {
+        let now = server.poll_timeout().unwrap();
+        server.handle_timeout(now);
+        while let Some((_, datagram)) = server.poll_transmit(now) {
+            sent.push((
+                now,
+                Packet::from_bytes(&datagram).unwrap().header.message_id,
+            ));
+        }
+        if matches!(events(&mut server)[..], [Event::Failed { .. }]) {
+            break now;
+        }
+    };
+    let free = START + Params::default().exchange.exchange_lifetime();
+    assert_eq!(sent[0].0, free);
+    assert!(sent.iter().all(|(_, id)| *id == sent[0].1) && sent.len() > 1);
+    assert!(failed_at > free + Duration::from_secs(30));
 }

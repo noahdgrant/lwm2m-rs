@@ -798,6 +798,10 @@ impl Object for Lights {
         }
         Ok(())
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 fn is_refused<T>(result: Result<T, ServerError>) -> bool {

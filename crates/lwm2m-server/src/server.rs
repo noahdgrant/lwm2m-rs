@@ -10,7 +10,7 @@ use core::time::Duration;
 use lwm2m_core::{
     blockwise::{self, Admission, Body, Transfers},
     coap::{
-        CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
+        CoapOption, ContentFormat, MessageClass, Packet, RequestType, ResponseType,
         option_value::{OptionValueU16, OptionValueU32},
     },
     data::{DataFormat, DecodeError, DecodeOptions, Node, ValueType},
@@ -38,16 +38,6 @@ const DATA_PATH: &str = "dp";
 
 /// The longest a token may be (RFC 7252, section 3). It is random, so that nobody can guess it.
 pub(crate) const TOKEN_LENGTH: usize = 8;
-
-/// The critical options that are understood. A request with another is refused (RFC 7252, section
-/// 5.4.1). Those of block-wise transfers do not get here.
-const KNOWN_CRITICAL_OPTIONS: [CoapOption; 5] = [
-    CoapOption::UriHost,
-    CoapOption::UriPort,
-    CoapOption::UriPath,
-    CoapOption::UriQuery,
-    CoapOption::Accept,
-];
 
 /// How a server behaves, and how much clients can make it store. Start from the default, and set
 /// the fields that differ.
@@ -83,7 +73,11 @@ pub struct Config {
     /// one is answered 4.13. Each of the other parameters is at most 255 bytes.
     pub max_objects_size: usize,
     /// How long a request may take, unless [`Request::with_timeout`] says. The time that a device
-    /// in Queue Mode sleeps does not count: see [Queue Mode](Server#queue-mode).
+    /// in Queue Mode sleeps does not count: see [Queue Mode](Server#queue-mode). Nor does the time
+    /// that it waits for one before it that the device did not acknowledge
+    /// ([`nstart`](lwm2m_core::exchange::Params::nstart)), up to
+    /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime). So with the defaults a
+    /// device that is awake has 367 seconds at most.
     pub request_timeout: Duration,
     /// How many requests to one device may be under way or wait, also for it to wake. Past it, one
     /// more is [`RequestError::TooManyRequests`].
@@ -393,8 +387,18 @@ struct Move<A> {
 /// [`send`](Self::send) takes a [`Request`], and an [`Event::Answered`] always follows. The
 /// requests to one device are sent in the order they were made, each once the device has
 /// acknowledged the one before it
-/// ([`nstart`](lwm2m_core::exchange::Params::nstart)). Those to other devices do not wait for
-/// them. A composite read also waits for the answer to the one before it, and for the rest of a large
+/// ([`nstart`](lwm2m_core::exchange::Params::nstart)). One that the device neither acknowledges nor
+/// answers has the others wait until 247 seconds after it was first sent, also once it has ended (RFC
+/// 7252, section 4.7). With [`free_slot_early`](lwm2m_core::exchange::Params::free_slot_early) it
+/// does not, which breaks that rule. Those to other devices do not wait for them.
+///
+/// When a registration ends, moves to another address or makes place for a new one, the server sends
+/// again only a plain read that the device has not acknowledged. It gives up any other request, as the
+/// device could do that a second time, such as restart once more. It may still do it once, as the
+/// request can be on its way. So a device that restarts without having acknowledged one gets the next
+/// request later, as above.
+///
+/// A composite read also waits for the answer to the one before it, and for the rest of a large
 /// notification of a [composite observation](Observe::composite), and holds up the requests to the
 /// device that were made after it.
 ///
@@ -472,6 +476,10 @@ struct Move<A> {
 ///   [`RequestError::Asleep`] if the device sleeps at the end and it was never sent.
 /// - Without, it waits as long as the registration lasts, and has [`Config::request_timeout`] from
 ///   when the device wakes.
+///
+/// Each is sent once the one before it is answered, and not only acknowledged. When the answer never
+/// comes, the next goes once that has ended, and no sooner than 247 seconds after it was first sent. A
+/// device that sleeps by then gets it when it wakes the next time.
 ///
 /// Many devices register again when they wake. So the requests that wait are not lost when the
 /// device registers again: they go on with its new registration, as observations do for any device,
@@ -636,7 +644,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         if was_sent && let Some(peer) = self.peers.get_mut(&address) {
             let there = peer.transfers.take_observation(&observation.token);
             // Also the rest of the answer of a device that does not observe.
-            peer.transfers.forget(&observation.token);
+            peer.transfers.let_go(&observation.token);
             if let Some(there) = there {
                 let stopped = self.stopped.entry(observation.device).or_default();
                 stopped.push_back((observation.token, there));
@@ -684,9 +692,11 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         }
         let limit = request.timeout();
         let timeout = limit.or((!asleep).then_some(self.config.request_timeout));
+        let expires = timeout.map(|timeout| now.saturating_add(timeout));
         let id = self.requests.add(Pending {
             device: *device,
-            expires: timeout.map(|timeout| now.saturating_add(timeout)),
+            expires,
+            allowed_until: expires,
             limited: limit.is_some(),
             token: token.to_vec(),
             expected,
@@ -925,7 +935,17 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let Some(peer) = self.peers.get_mut(address) else {
             return;
         };
-        let timer = peer.transfers.poll_timeout();
+        let device = peer.current();
+        let registration = device.and_then(|device| self.registry.get(&device));
+        let room_at = registration.and_then(|registration| {
+            let waits = self.stopped.contains_key(&registration.id)
+                || self.requests.has_waiting(&registration.id);
+            let queue_mode = registration.parameters.queue_mode;
+            let room_at = peer.transfers.room_at(queue_mode);
+            room_at.filter(|_| waits && !registration.is_asleep())
+        });
+        let timer = peer.transfers.poll_timeout().into_iter().chain(room_at);
+        let timer = timer.min();
         if timer != peer.timer {
             if let Some(at) = peer.timer {
                 self.transfer_timers.remove(&(at, address.clone()));
@@ -949,9 +969,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             let by_message = |id| self.requests.by_message(&device?, id);
             let (request, error) = match event {
                 blockwise::Event::Request(request) => {
-                    if let Some(response) = self.handle_request(address, &request, now)
-                        && let Some(peer) = self.peers.get_mut(address)
-                    {
+                    let response = self.handle_request(address, &request, now);
+                    if let Some(peer) = self.peers.get_mut(address) {
                         // It fails only when the request is not confirmable, and too many messages
                         // were sent to the peer in a short time. Then it gets none, as if the response
                         // were lost.
@@ -974,7 +993,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                     ..
                 } => {
                     if let Some((id, _)) = self.observations.by_token(&token) {
-                        let error = failure.map_or(RequestError::TimedOut, RequestError::Transfer);
+                        let error = failure.map_or(RequestError::TimedOut, RequestError::from);
                         self.lose_notification(id, error, last);
                     }
                     continue;
@@ -990,9 +1009,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 }
                 blockwise::Event::Rejected(id) => (by_message(id), RequestError::Rejected),
                 blockwise::Event::TimedOut(id) => (by_message(id), RequestError::TimedOut),
-                blockwise::Event::Failed(id, failure) => {
-                    (by_message(id), RequestError::Transfer(failure))
-                }
+                blockwise::Event::Failed(id, failure) => (by_message(id), failure.into()),
                 _ => continue,
             };
             if let Some(request) = request {
@@ -1160,15 +1177,31 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
 
     /// Sends the requests that wait for the device with this address, as many as may be sent
     /// now. Those to stop observing go first.
+    ///
+    /// In Queue Mode one that was acknowledged has to be answered before the next (LwM2M Transport 1.1,
+    /// section 6.5). When it never is, it counts until it has ended here, and for as long as one that
+    /// was not acknowledged does (RFC 7252, section 4.7).
     fn send_waiting(&mut self, address: &A) {
         let limit = self.config.transfers.exchange.nstart.max(1);
         while let Some(peer) = self.peers.get_mut(address)
             && let Some(device) = peer.current()
             && let Some(registration) = self.registry.get(&device)
             && !registration.is_asleep()
-            // It would wait there also while the device sleeps.
-            && peer.transfers.has_room()
         {
+            // It would wait there also while the device sleeps.
+            let queue_mode = registration.parameters.queue_mode;
+            let has_room = match queue_mode {
+                true => peer.transfers.has_room_in_queue_mode(),
+                false => peer.transfers.has_room(),
+            };
+            if !has_room {
+                if let Some(room_at) = peer.transfers.room_at(queue_mode) {
+                    let timeout = self.config.request_timeout;
+                    let longest = self.config.transfers.exchange.exchange_lifetime();
+                    (self.requests).wait_for_room(&device, room_at, timeout, longest);
+                }
+                break;
+            }
             let stopped = self.stopped.get_mut(&device);
             if let Some((_, next)) = stopped.as_ref().and_then(|stopped| stopped.front())
                 && peer.transfers.is_in_the_way(next)
@@ -1254,7 +1287,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         {
             // The device may observe though its first values are lost, and is told to stop.
             if !peer.transfers.is_cancelling(&pending.token) {
-                peer.transfers.forget(&pending.token);
+                peer.transfers.let_go(&pending.token);
             }
             self.schedule(&address);
         }
@@ -1285,11 +1318,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         }
     }
 
-    /// The response to a request, if it gets one.
-    fn handle_request(&mut self, from: &A, request: &Packet, now: Duration) -> Option<Packet> {
-        if let Err(refused) = check_options(request) {
-            return refused;
-        }
+    /// The response to a request.
+    fn handle_request(&mut self, from: &A, request: &Packet, now: Duration) -> Packet {
         let path = request.get_option(CoapOption::UriPath);
         let path: Vec<&[u8]> = path.into_iter().flatten().map(Vec::as_slice).collect();
         let result = match (path.as_slice(), request.header.code) {
@@ -1308,7 +1338,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             },
             _ => Err(ResponseType::NotFound.into()),
         };
-        Some(result.unwrap_or_else(|error| {
+        result.unwrap_or_else(|error| {
             let mut response = response(error.code);
             response.payload = error.diagnostic.into_bytes();
             if let Some(size) = error.max_size {
@@ -1316,7 +1346,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 response.add_option_as(CoapOption::Size1, OptionValueU32(size));
             }
             response
-        }))
+        })
     }
 
     /// Takes a Register (LwM2M Core 1.1, section 6.2.1).
@@ -1651,7 +1681,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             && let Some(registration) = self.registry.get(&observation.device)
             && let Some(peer) = self.peers.get_mut(&registration.address)
         {
-            peer.transfers.forget(&observation.token);
+            peer.transfers.let_go(&observation.token);
         }
     }
 
@@ -1725,6 +1755,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let pending = Pending {
             device,
             expires,
+            allowed_until: expires,
             limited,
             token: token.to_vec(),
             expected: observation.expected,
@@ -1802,8 +1833,9 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         self.interrupt(device, asleep, &error);
         self.move_observations(device, address, address, &error);
         if let Some(peer) = self.peers.get_mut(address) {
-            peer.transfers.forget_cancels();
+            peer.transfers.keep_reads();
         }
+        self.schedule(address);
     }
 
     /// Sends no more requests to an address, until a client with a registration is heard there.
@@ -1822,7 +1854,9 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let forget_at = self.forget_at(now);
         if let Some(peer) = self.peers.get_mut(address) {
             if peer.current() == Some(*id) {
-                peer.transfers.forget_cancels();
+                // A read that was sent goes on until the client has it, so that the next request to this
+                // address does not have to wait until it does not count any more.
+                peer.transfers.keep_reads();
             }
             peer.take(id, left);
             if peer.registrations.is_empty() && peer.forget_at.is_none() {
@@ -1830,6 +1864,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 self.forgetting.insert((forget_at, address.clone()));
             }
         }
+        self.schedule(address);
     }
 }
 
@@ -1915,30 +1950,6 @@ pub(crate) fn response(code: ResponseType) -> Packet {
     response
 }
 
-/// Refuses a request that has options no server here takes, with the response it gets if any.
-pub(crate) fn check_options(request: &Packet) -> Result<(), Option<Packet>> {
-    // Whatever else it has (RFC 7252, section 5.10.2).
-    if [CoapOption::ProxyUri, CoapOption::ProxyScheme]
-        .into_iter()
-        .any(|option| request.get_option(option).is_some())
-    {
-        return Err(Some(response(ResponseType::ProxyingNotSupported)));
-    }
-    if has_unknown_critical_option(request) {
-        // One that is not confirmable is ignored (RFC 7252, section 5.4.1).
-        let answered = request.header.get_type() == MessageType::Confirmable;
-        return Err(answered.then(|| response(ResponseType::BadOption)));
-    }
-    Ok(())
-}
-
-fn has_unknown_critical_option(request: &Packet) -> bool {
-    // A critical option has an odd number (RFC 7252, section 5.4.6).
-    request.options().any(|(number, _)| {
-        number % 2 == 1 && !KNOWN_CRITICAL_OPTIONS.contains(&CoapOption::from(*number))
-    })
-}
-
 /// Takes the address of a timer that has passed, if one has.
 pub(crate) fn take_due<A: Ord>(timers: &mut BTreeSet<(Duration, A)>, now: Duration) -> Option<A> {
     if timers.first()?.0 > now {
@@ -1956,6 +1967,7 @@ mod tests {
     use alloc::{borrow::ToOwned, vec};
     use core::cell::Cell;
     use lwm2m_client::{Client, Event as ClientEvent, objects};
+    use lwm2m_core::coap::MessageType;
 
     /// An address: a host and a port.
     type Address = (&'static str, u16);
@@ -2310,6 +2322,34 @@ mod tests {
         }
 
         assert_eq!(server.registrations().len(), 0);
+    }
+
+    #[test]
+    fn an_option_that_is_malformed_or_repeated_is_as_one_that_is_not_understood() {
+        for (option, values, expected) in [
+            // Elective. The one that is there already is the first.
+            (CoapOption::ContentFormat, &[&[1, 2, 3][..]][..], "2.01"),
+            (CoapOption::Unknown(65000), &[&[]], "2.01"),
+            // Critical.
+            (CoapOption::UriPort, &[&[0x16, 0x33]], "2.01"),
+            (CoapOption::UriPort, &[&[1], &[1]], "4.02"),
+            (CoapOption::UriHost, &[&[]], "4.02"),
+            (CoapOption::Accept, &[&[1, 2, 3]], "4.02"),
+        ] {
+            let mut register = register_request("dev", 60);
+            for value in values {
+                register.add_option(option, value.to_vec());
+            }
+            let mut server = server();
+            assert_eq!(code(&mut server, HOME, &register, START), expected);
+            let registered = usize::from(expected == "2.01");
+            assert_eq!(server.registrations().len(), registered);
+        }
+
+        // With no other, it is as if there were none.
+        let mut register = register_request("dev", 60);
+        register.set_option(CoapOption::ContentFormat, [vec![1, 2, 3]].into());
+        assert_eq!(code(&mut server(), HOME, &register, START), "2.01");
     }
 
     #[test]

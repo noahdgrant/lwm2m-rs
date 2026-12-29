@@ -76,7 +76,7 @@ Targets: data, links, discover, attributes, arguments, registration, transfers, 
   --jobs N     this many processes (default: one for each core)
   --seed N     one case, and prints what is in it";
 
-/// How long a case may take. All take less than a second.
+/// How long a case may take. The longest take about a second.
 const PATIENCE: Duration = Duration::from_secs(60);
 
 /// From how many cases on a target has to have reached all it should.

@@ -66,7 +66,7 @@ impl<R: Random> Client<R> {
                         self.dispatcher.in_pieces(&request, objects)
                 {
                     let server = self.server_instance;
-                    let taken = (self.dispatcher).takes_pieces(&request, place, server, objects);
+                    let taken = (self.dispatcher).takes_pieces(place, server, objects);
                     if let Err(refusal) = taken {
                         // Before the object knows of it.
                         let _ = self.respond(&request, Dispatcher::refuse(refusal));
@@ -123,8 +123,8 @@ impl<R: Random> Client<R> {
                     None,
                     objects,
                     now,
-                    |dispatcher, request, asking, objects| {
-                        dispatcher.write_piece(request, place, piece, asking, objects)
+                    |dispatcher, _, asking, objects| {
+                        dispatcher.write_piece(place, piece, asking, objects)
                     },
                 );
                 if offset == 0 {

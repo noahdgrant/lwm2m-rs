@@ -37,6 +37,7 @@ pub mod data;
 mod limit;
 pub mod links;
 pub mod observe;
+mod options;
 pub mod path;
 pub mod random;
 pub mod registration;

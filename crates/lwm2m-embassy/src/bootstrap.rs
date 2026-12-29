@@ -1,8 +1,8 @@
 use alloc::vec::Vec;
-use core::{fmt, time::Duration};
+use core::{fmt, mem, time::Duration};
 
 use embassy_futures::select::{select, select3};
-use embassy_net::{Stack, udp::PacketMetadata};
+use embassy_net::{IpAddress, IpEndpoint, Stack, udp::PacketMetadata};
 use embassy_time::{Instant, Timer};
 use lwm2m_client::{
     Objects,
@@ -85,7 +85,11 @@ pub fn default_bootstrap_config() -> Config {
 pub enum BootstrapError<E> {
     /// The objects have no account of a bootstrap server.
     NoAccount,
-    /// The attempt failed. The objects are as they were.
+    /// The attempt failed. The objects are as they were, but with [`Failure::NotTaken`]: then what
+    /// objects of the application have done before one refused stays, such as instances that they have
+    /// deleted ([`Object`](lwm2m_client::Object#bootstrap)). The storage has all the changes, so store the
+    /// objects as they are. A [`Client`](crate::Client) that goes on with them has to be told
+    /// ([`Event::Failed`]). An [`Endpoint`](crate::Endpoint) does all but the storing by itself.
     #[non_exhaustive]
     Failed {
         /// Why.
@@ -262,6 +266,11 @@ pub struct Bootstrapped {
 pub struct Bootstrap<R> {
     machine: bootstrap::Bootstrap<R>,
     version: ProtocolVersion,
+    /// The server of the last run, and the device's address then.
+    last: Option<(IpEndpoint, IpAddress)>,
+    /// Whether nothing of the last run goes on in the next: the server has begun to configure the
+    /// device, or there was a key, so that the next has another DTLS session.
+    begins_anew: bool,
     #[cfg(feature = "dtls")]
     dtls_failure: Option<DtlsFailure>,
 }
@@ -308,7 +317,9 @@ impl<O: Objects, R: Random> Machine for Running<'_, O, R> {
 impl<O: Objects, R: Random> Running<'_, O, R> {
     fn transmit(&mut self, link: &mut Link<'_>, buffer: &mut [u8]) {
         while let Some(datagram) = self.bootstrap.machine.poll_transmit(now()) {
-            link.send(&datagram, buffer, self);
+            if !link.send(&datagram, buffer, self) {
+                self.bootstrap.machine.not_sent(&datagram);
+            }
         }
     }
 }
@@ -333,6 +344,8 @@ impl<R: Random> Bootstrap<R> {
         Ok(Self {
             machine,
             version,
+            last: None,
+            begins_anew: false,
             #[cfg(feature = "dtls")]
             dtls_failure: None,
         })
@@ -349,11 +362,12 @@ impl<R: Random> Bootstrap<R> {
     /// or with a key over [DTLS](crate#dtls), and says how it ended: see [`Remote`].
     ///
     /// Run it again after [`BootstrapError::Failed`] or [`BootstrapError::NotStored`], with the same
-    /// objects. It waits until the time that said, and tries again with a new socket. In between the
-    /// application can do something else, or ask for the address of the server again. That wait counts
-    /// on when the future is dropped, so that a device does not ask too often. After any other end, or
-    /// when the last attempt has failed, the next run starts over. To start over before that, make a
-    /// new `Bootstrap`.
+    /// objects. It waits until the time that said, and tries again with a new socket. When the server
+    /// acknowledged nothing it waits for 247 seconds from the first message, if that is longer and there
+    /// is no key ([`nstart`](lwm2m_core::exchange::Params::nstart)). In between the application can do
+    /// something else, or ask for the address of the server again. That wait counts on when the future is
+    /// dropped, so that a device does not ask too often. After any other end, or when the last
+    /// attempt has failed, the next run starts over. To start over before that, make a new `Bootstrap`.
     ///
     /// Once the bootstrap server has said that it is done, `store` gets what changed and the objects
     /// as they were, and has to store what the device needs after a restart. To store them whole,
@@ -368,6 +382,10 @@ impl<R: Random> Bootstrap<R> {
     /// take no more than 2 seconds for that: the server's pauses double, and when it has asked for
     /// longer its next request may come later than this waits. It then takes the bootstrap as
     /// failed, and the device has the changes.
+    ///
+    /// When the attempt fails it goes on until the last datagrams have left, such as the one that tells the
+    /// server that the objects do not take the changes, but for no more than 3 seconds. They are not sent
+    /// again.
     ///
     /// The network may come and go. An attempt begins once there is one, however long that takes,
     /// and when the device gets another address meanwhile it asks again from there. When the server
@@ -387,17 +405,6 @@ impl<R: Random> Bootstrap<R> {
         objects: &mut O,
         store: impl AsyncFnOnce(&Bootstrapped, &O) -> Result<(), E>,
     ) -> Result<Bootstrapped, BootstrapError<E>> {
-        let machine = &mut self.machine;
-        // What is left of a run that was dropped. If the server had begun, that attempt failed, also
-        // when it was being stored.
-        machine.not_stored(now());
-        machine.reconnected(now());
-        while machine.poll_event().is_some() {}
-        if !machine.is_active() {
-            let started = machine.start(objects, now());
-            started.map_err(|_| BootstrapError::NoAccount)?;
-        }
-
         let Buffers {
             received,
             sent,
@@ -413,6 +420,31 @@ impl<R: Random> Bootstrap<R> {
             sent.as_flattened_mut(),
         );
         link.open(server.into(), self.version);
+
+        let Self {
+            machine,
+            last,
+            begins_anew,
+            ..
+        } = &mut *self;
+        // What is left of a run that was dropped. If the server had begun, that attempt failed, also
+        // when it was being stored.
+        machine.not_stored(now());
+        // The next attempt asks the same server from the same address, so it waits for the last request
+        // as if there had been no new socket. In another DTLS session nothing can acknowledge that
+        // (RFC 7252, section 9.1.1).
+        let is_over = mem::replace(begins_anew, !link.is_plain()) || !link.is_plain();
+        let goes_on = machine.has_outstanding(now()) && !is_over;
+        *last = last.filter(|(asked, _)| *asked == link.server && goes_on);
+        if last.is_none() {
+            machine.reconnected(now());
+        }
+        while machine.poll_event().is_some() {}
+        if !machine.is_active() {
+            let started = machine.start(objects, now());
+            started.map_err(|_| BootstrapError::NoAccount)?;
+        }
+
         let run = Running {
             bootstrap: self,
             objects,
@@ -434,7 +466,6 @@ impl<O: Objects, R: Random> Running<'_, O, R> {
         store: impl AsyncFnOnce(&Bootstrapped, &O) -> Result<(), E>,
     ) -> Result<Bootstrapped, BootstrapError<E>> {
         let mut address = None;
-        let mut last_address = None;
         // Whether the server configures the device.
         let mut configuring = false;
         let mut inconsistency = None;
@@ -443,12 +474,15 @@ impl<O: Objects, R: Random> Running<'_, O, R> {
             if own != address {
                 address = own;
                 link.is_up = own.is_some();
-                if own.is_some() {
-                    link.network_is_back(own == last_address, &mut self);
-                    if last_address.is_some() && (!configuring || own != last_address) {
-                        self.bootstrap.machine.reconnected(now());
+                if let Some(own) = own {
+                    let last = self.bootstrap.last.map(|(_, last)| last);
+                    link.network_is_back(last == Some(own), &mut self);
+                    let machine = &mut self.bootstrap.machine;
+                    let goes_on = configuring || machine.has_outstanding(now());
+                    if last.is_some_and(|last| own != last || !goes_on) {
+                        machine.reconnected(now());
                     }
-                    last_address = own;
+                    self.bootstrap.last = Some((link.server, own));
                 }
             }
             if address.is_none() && !configuring {
@@ -465,7 +499,10 @@ impl<O: Objects, R: Random> Running<'_, O, R> {
             }
             while let Some(event) = machine.poll_event() {
                 match event {
-                    Event::Started => configuring = true,
+                    Event::Started => {
+                        configuring = true;
+                        self.bootstrap.begins_anew = true;
+                    }
                     Event::Inconsistent(what) => inconsistency = Some(what),
                     Event::Finished {
                         changes,

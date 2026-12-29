@@ -699,7 +699,6 @@ fn an_answer_that_cannot_be_read_says_why() {
     let changed = response(ResponseType::Changed);
     let no_content = response(ResponseType::Content);
     for (request, answer, expected) in [
-        (&read, critical, Unreadable::Option(9)),
         (&read_all, content(110, "x"), malformed),
         (
             &read_all,
@@ -717,6 +716,8 @@ fn an_answer_that_cannot_be_read_says_why() {
         (&discover, content(40, [0xFF]), links),
         (&discover, content(0, "</3>"), Unreadable::Format(Some(0))),
         (&execute, no_content, Unreadable::Code),
+        // The last, as it acknowledges nothing (RFC 7252, section 4.2).
+        (&read, critical, Unreadable::Option(9)),
     ] {
         let (_, result) = run(&mut world, request, answer.clone());
         let Err(RequestError::Unreadable { reason, .. }) = result else {
@@ -724,6 +725,26 @@ fn an_answer_that_cannot_be_read_says_why() {
         };
         assert_eq!(reason, expected);
     }
+}
+
+#[test]
+fn a_separate_answer_that_is_not_understood_is_rejected() {
+    let (mut server, mut device, id) = registered(Config::default());
+    let sent = server.send(&id, &Request::read(MANUFACTURER), START);
+    let asked = device.asked(&mut server, START);
+    device.transfers.acknowledge(&asked);
+    device.exchange(&mut server, START);
+    let mut critical = content(0, "x");
+    critical.add_option(CoapOption::Unknown(65001), Vec::new());
+    device.transfers.respond(&asked, critical).unwrap();
+    let received = device.exchange(&mut server, START);
+    assert!(matches!(received[..], [Received::Rejected(_)]));
+    let (ended, result) = ended(&mut server);
+    assert_eq!(Ok(ended), sent);
+    let Err(RequestError::Unreadable { reason, .. }) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(reason, Unreadable::Option(65001));
 }
 
 #[test]
@@ -1220,10 +1241,12 @@ fn a_request_that_is_cancelled_is_forgotten() {
     let asked = device.asked(&mut server, START);
     server.cancel(second);
     server.cancel(first);
-    // The one that waited for it goes out.
+    // The one that waited for it goes out once the device has the first (RFC 7252, section 4.7).
+    assert_eq!(server.poll_transmit(START), None);
+    let answer = content(110, "[]");
+    device.transfers.respond(&asked, answer).unwrap();
     let next = device.asked(&mut server, START);
     assert_eq!(show(&next), "Get /3/0/14");
-    device.respond(&mut server, &asked, content(110, "[]"), START);
     assert_eq!(server.poll_event(), None);
     device.respond(&mut server, &next, content(0, "x"), START);
     assert_eq!(ended(&mut server).0, third);
@@ -1292,4 +1315,63 @@ fn a_timeout_that_never_ends_does_no_harm() {
     server.send(&id, &request, START).unwrap();
     server.handle_timeout(START);
     assert_eq!(server.poll_event(), None);
+}
+
+/// How long the requests to a device that is gone take, one that is there again after this time.
+#[test]
+fn a_request_waits_for_one_that_nobody_acknowledged_and_that_time_does_not_count() {
+    let mut early = Config::default();
+    early.transfers.exchange.free_slot_early = true;
+    for (config, is_early) in [(Config::default(), false), (early, true)] {
+        let (mut server, mut device, id) = registered(config);
+        let read = |path| Request::read(path);
+        let first = server.send(&id, &read(DEVICE), START).unwrap();
+        let limited = read(MANUFACTURER).with_timeout(Duration::from_secs(200));
+        let limited = server.send(&id, &limited, START).unwrap();
+        let second = server.send(&id, &read(OFFSET), START).unwrap();
+        let mut all = Vec::new();
+        let mut sent_at = None;
+        server.poll_transmit(START).unwrap();
+        while sent_at.is_none() {
+            let now = server.poll_timeout().unwrap();
+            // Nothing the device was sent arrived.
+            server.handle_timeout(now);
+            while let Some(event) = server.poll_event() {
+                all.push((now, event));
+            }
+            while let Some((_, datagram)) = server.poll_transmit(now) {
+                let packet = Packet::from_bytes(&datagram).unwrap();
+                let is_next = !show(&packet).ends_with("/3/0");
+                sent_at = sent_at.or(is_next.then_some((now, datagram)));
+            }
+        }
+        let failed = |id| {
+            let of = |(at, event): &(Duration, Event<_>)| match event {
+                Event::Answered { id: of, result, .. } if *of == id => {
+                    assert_eq!(*result, Err(RequestError::TimedOut));
+                    Some(*at - START)
+                }
+                _ => None,
+            };
+            all.iter().find_map(of)
+        };
+        // The first ends as early as ever.
+        assert!(failed(first).unwrap() <= Duration::from_secs(93));
+        let (at, datagram) = sent_at.unwrap();
+        if is_early {
+            assert_eq!(at - START, failed(first).unwrap());
+            continue;
+        }
+        assert_eq!(at - START, Duration::from_secs(247));
+        assert_eq!(failed(limited), Some(Duration::from_secs(200)));
+        assert_eq!(failed(second), None);
+        device.transfers.receive(&datagram, at);
+        let Some(lwm2m_core::blockwise::Event::Request(asked)) = device.transfers.poll_event()
+        else {
+            panic!("no request");
+        };
+        let later = at + Duration::from_secs(1);
+        device.respond(&mut server, &asked, content(0, "1"), later);
+        assert_eq!(ended(&mut server).0, second);
+    }
 }

@@ -21,9 +21,18 @@ const MAX_ID: u16 = u16::MAX;
 /// The ID of the rights of each server that has none of its own.
 const DEFAULT: u16 = 0;
 
-/// For how many servers an instance may have rights: as many as there can be accounts, and the
-/// default.
-const MAX_RIGHTS: usize = 17;
+/// For how many servers a peer may write rights to an instance: as many as there can be accounts, and
+/// the default. The client itself adds those of a new owner to that.
+pub(crate) const MAX_RIGHTS: usize = 17;
+
+/// Whether a server writes more rights than it may to an instance that has these. It may write what is
+/// there back, but not put others in the place of those that the client has added.
+fn is_too_many(new: &Contents, there: &BTreeMap<u16, AccessRights>) -> bool {
+    let Contents::Multiple(new) = new else {
+        return false;
+    };
+    new.len() > MAX_RIGHTS && !new.keys().all(|server| there.contains_key(server))
+}
 
 /// The Access Control object (2): which server may do what (LwM2M Core 1.1, section 8).
 ///
@@ -35,6 +44,11 @@ const MAX_RIGHTS: usize = 17;
 ///
 /// Then each server may do everything, as without the object. So a device with one server that is
 /// given another needs nothing until a bootstrap server writes the first instance.
+///
+/// **A device of LwM2M 1.0 needs instances once it has several servers** (LwM2M 1.0.2, section 7.3.1.3).
+/// A bootstrap that gives it several servers and no instances is
+/// [refused](crate::bootstrap::Inconsistency::AccessControl). When it has come to that in another way,
+/// no server can create an instance of any object (section 7.3.1.2.1). They can still do the rest.
 ///
 /// # With instances
 ///
@@ -121,8 +135,16 @@ pub struct AccessControl {
     ///
     /// Objects that answer a Create [later](crate::Error::Later) can bring it over this, by those
     /// that wait at the same time. Each check looks at all instances, and compares them with each
-    /// other, so with some hundreds a request takes much longer. An instance has rights for at most
-    /// 16 servers and the default.
+    /// other, so with some hundreds a request takes much longer.
+    ///
+    /// A server can write the rights of at most 16 servers and the default to an instance. So can a
+    /// bootstrap server, and those of servers with an account on top, up to 34 in all. When the owner of an
+    /// instance loses its account, the client may have to add the rights of the new one (LwM2M Transport
+    /// 1.1, section 5.2.5, point 3), and does that also when there are as many already. A server can
+    /// write these back. They go with the account of their server, but not when that was written in the
+    /// same bootstrap and another took its place without a Delete. So a bootstrap server can have them add
+    /// up over many bootstraps, and what limits them then is
+    /// [`max_stored_size`](crate::bootstrap::Config::max_stored_size).
     pub max_instances: usize,
 }
 
@@ -286,6 +308,9 @@ impl AccessControlInstance {
     fn write(&mut self, values: Values) -> Result<(), Error> {
         for (resource, contents) in values {
             match (resource, contents) {
+                (2, rights) if is_too_many(&rights, &self.rights) => {
+                    return Err(Error::BadRequest);
+                }
                 (2, rights) => self.rights = read_rights(rights).ok_or(Error::BadRequest)?,
                 (3, Contents::Single(Value::Integer(owner))) => {
                     self.owner = owner.try_into().map_err(|_| Error::BadRequest)?;
@@ -301,9 +326,6 @@ fn read_rights(contents: Contents) -> Option<BTreeMap<u16, AccessRights>> {
     let Contents::Multiple(values) = contents else {
         return None;
     };
-    if values.len() > MAX_RIGHTS {
-        return None;
-    }
     let mut rights = BTreeMap::new();
     for (server, value) in values {
         let Value::Integer(bits) = value else {
@@ -529,5 +551,10 @@ impl Object for AccessControl {
 
     fn access_control(&mut self) -> Option<&mut AccessControl> {
         Some(self)
+    }
+
+    /// Only a bootstrap server deletes one, with `configure`.
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
     }
 }

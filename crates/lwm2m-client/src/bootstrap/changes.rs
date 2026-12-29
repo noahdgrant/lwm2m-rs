@@ -8,7 +8,7 @@ use lwm2m_core::path::Path;
 
 use super::{
     Inconsistency, operate,
-    view::{OSCORE, find},
+    view::{find, is_of_servers},
 };
 use crate::object::{Objects, Values};
 
@@ -78,7 +78,9 @@ impl Changes {
 
     /// Gives a copy of the objects the changes, as a bootstrap does. They get all of them, or none
     /// when one does not [accept](crate::Object::accepts) its own, which is the error. An object that is
-    /// not [configurable](crate::Definition::configurable) gets them as writes, creates and deletes.
+    /// not [configurable](crate::Definition::configurable) gets them as writes, creates and deletes. When
+    /// it refuses one, that is the error too, and what such objects have done before stays
+    /// ([`Object`](crate::Object#bootstrap)).
     ///
     /// It is for an application that stores its objects whole: with
     /// [`Bootstrap::store_first`](super::Bootstrap::store_first) those do not have the changes yet
@@ -91,7 +93,7 @@ impl Changes {
     /// Security (0), Server (1), Access Control (2) or OSCORE (21).
     pub fn apply(&self, objects: &mut dyn Objects) -> Result<(), Inconsistency> {
         let mut missing = self.missing(objects).into_iter();
-        if let Some(id) = missing.find(|id| matches!(*id, 0..=2 | OSCORE)) {
+        if let Some(id) = missing.find(|id| is_of_servers(*id)) {
             return Err(Inconsistency::Object(id));
         }
         self.check_those(objects)?;
@@ -113,20 +115,36 @@ impl Changes {
     }
 
     /// Those that are not configurable may refuse something only now, so they are first. Then the
-    /// others have nothing yet, and only what these have done before stays.
+    /// others have nothing yet, and only what these have done before stays. One that is configurable has
+    /// said that it takes its changes. If it keeps an instance all the same that it was to delete, that
+    /// is an error too, so the accounts and the rights are last.
     fn give(&self, objects: &mut dyn Objects) -> Result<(), Inconsistency> {
-        for (id, changes) in &self.of {
-            if let Some(object) = find(objects, *id)
-                && !object.definition().configurable
-            {
-                operate::configure(object, changes).map_err(|_| Inconsistency::Object(*id))?;
-            }
-        }
-        for (id, changes) in &self.of {
-            if let Some(object) = find(objects, *id)
-                && object.definition().configurable
-            {
-                object.configure(changes.clone());
+        for turn in 0..3 {
+            for (id, changes) in &self.of {
+                let Some(object) = find(objects, *id) else {
+                    continue;
+                };
+                let is_configurable = object.definition().configurable;
+                let its_turn = match is_configurable {
+                    false => 0,
+                    true if is_of_servers(*id) => 2,
+                    true => 1,
+                };
+                if turn != its_turn {
+                    continue;
+                }
+                let is_done = match is_configurable {
+                    false => operate::configure(object, changes).is_ok(),
+                    true => {
+                        object.configure(changes.clone());
+                        let there = object.instances();
+                        !(changes.iter())
+                            .any(|(id, change)| *change == Change::Delete && there.contains(id))
+                    }
+                };
+                if !is_done {
+                    return Err(Inconsistency::Object(*id));
+                }
             }
         }
         // A server may have got rights since the bootstrap server finished, when an object said only

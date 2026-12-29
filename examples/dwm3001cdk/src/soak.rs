@@ -278,4 +278,8 @@ impl Object for Large {
             _ => Err(Error::BadRequest),
         }
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }

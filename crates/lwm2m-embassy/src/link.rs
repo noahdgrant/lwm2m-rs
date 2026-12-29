@@ -116,7 +116,7 @@ pub(crate) struct Link<'a> {
     secure: Option<Secure>,
 }
 
-/// Gives the machine what a session says, or its end.
+/// Gives the machine what a session says, or its end. Gives whether a datagram has left with it.
 #[cfg(feature = "dtls")]
 fn step(
     socket: &UdpSocket<'_>,
@@ -124,13 +124,14 @@ fn step(
     secure: &mut Secure,
     machine: &mut impl Machine,
     action: impl FnOnce(&mut Session, &mut dyn FnMut(Said<'_>)) -> Result<(), DtlsFailure>,
-) {
+) -> bool {
     let Some(session) = &mut secure.session else {
-        return;
+        return false;
     };
+    let mut has_left = false;
     let has_failed = &mut secure.has_failed;
     let result = action(session, &mut |said| match said {
-        Said::Send(datagram) => transmit(socket, to, datagram),
+        Said::Send(datagram) => has_left |= transmit(socket, to, datagram),
         Said::Connected => {
             *has_failed = false;
             machine.arrived(Arrived::Connected);
@@ -152,14 +153,14 @@ fn step(
             machine.arrived(Arrived::Alert(alert));
         }
     }
+    has_left
 }
 
-/// Sends a datagram, if there is a network. One that there is no room for is lost, as it may be on
-/// its way. Waiting for room would let the server make the device hold more and more answers.
-fn transmit(socket: &UdpSocket<'_>, to: Option<IpEndpoint>, datagram: &[u8]) {
-    if let Some(to) = to {
-        let _ = poll_once(socket.send_to(datagram, to));
-    }
+/// Sends a datagram, if there is a network, and gives whether the network stack has taken it. One that
+/// there is no room for is lost, as it may be on its way. Waiting for room would let the server make the
+/// device hold more and more answers.
+fn transmit(socket: &UdpSocket<'_>, to: Option<IpEndpoint>, datagram: &[u8]) -> bool {
+    to.is_some_and(|to| matches!(poll_once(socket.send_to(datagram, to)), Poll::Ready(Ok(()))))
 }
 
 impl<'a> Link<'a> {
@@ -253,25 +254,27 @@ impl<'a> Link<'a> {
         true
     }
 
-    /// Sends a datagram. It is lost when there is no session yet, which it then begins. The buffer
-    /// is only for DTLS.
+    /// Sends a datagram, and gives whether it has left. It is lost when there is no session yet, which
+    /// it then begins. The buffer is only for DTLS.
     #[cfg_attr(not(feature = "dtls"), expect(unused_variables))]
-    pub fn send(&mut self, datagram: &[u8], buffer: &mut [u8], machine: &mut impl Machine) {
+    pub fn send(&mut self, datagram: &[u8], buffer: &mut [u8], machine: &mut impl Machine) -> bool {
         let to = self.to();
         #[cfg(feature = "dtls")]
         if let Some(secure) = &mut self.secure {
-            match &secure.session {
+            return match &secure.session {
                 Some(session) if session.is_connected => {
                     step(&self.socket, to, secure, machine, |session, said| {
                         session.send(datagram, buffer, now(), said)
-                    });
+                    })
                 }
-                Some(_) => {}
-                None => self.connect(buffer, machine),
-            }
-            return;
+                Some(_) => false,
+                None => {
+                    self.connect(buffer, machine);
+                    false
+                }
+            };
         }
-        transmit(&self.socket, to, datagram);
+        transmit(&self.socket, to, datagram)
     }
 
     /// Whether datagrams get to the server as soon as they are sent. Otherwise there has to be a

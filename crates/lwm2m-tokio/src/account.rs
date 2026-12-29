@@ -300,6 +300,14 @@ impl Connection for AccountConnection {
             Carrier::Dtls(connection) => connection.send(datagram).await,
         }
     }
+
+    fn is_session(&self) -> bool {
+        match &self.0 {
+            Carrier::Udp(connection) => connection.is_session(),
+            #[cfg(feature = "dtls")]
+            Carrier::Dtls(connection) => connection.is_session(),
+        }
+    }
 }
 
 /// The server of an account cannot be reached here: its URI is malformed or of another scheme, the

@@ -8,6 +8,8 @@ use core::time::Duration;
 
 use coap_lite::{CoapOption, Packet, option_value::OptionValueU32};
 
+use crate::options;
+
 /// A sequence number has 24 bits.
 const MODULUS: u32 = 1 << 24;
 
@@ -58,11 +60,7 @@ pub fn set_sequence(response: &mut Packet, number: u32) {
 }
 
 fn value(packet: &Packet) -> Option<u32> {
-    let mut values = packet.get_option(CoapOption::Observe)?.iter();
-    let value = values.next()?;
-    if value.len() > 3 || values.next().is_some() {
-        return None;
-    }
+    let value = options::first(packet, CoapOption::Observe)?;
     Some((value.iter()).fold(0, |number, byte| number << 8 | u32::from(*byte)))
 }
 
@@ -122,11 +120,16 @@ mod tests {
             let mut packet = Packet::new();
             packet.add_option(CoapOption::Observe, value.clone());
             assert_eq!(action(&packet), None, "{value:?}");
+            // The second is one too many also when the first is wrong.
+            packet.add_option(CoapOption::Observe, vec![1]);
+            assert_eq!(action(&packet), None, "{value:?}");
         }
         let mut packet = Packet::new();
         packet.add_option(CoapOption::Observe, vec![1]);
         packet.add_option(CoapOption::Observe, vec![2]);
-        assert_eq!((action(&packet), sequence(&packet)), (None, None));
+        // Only the first counts.
+        assert_eq!(action(&packet), Some(Action::Deregister));
+        assert_eq!(sequence(&packet), Some(1));
     }
 
     #[test]

@@ -45,6 +45,10 @@ impl Object for Meters {
     fn read(&mut self, _: u16, _: u16, _: &mut Request<Contents>) -> Result<Contents, Error> {
         panic!("a Send reads nothing");
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 /// A registered client, seen from its server.
@@ -92,7 +96,7 @@ impl Peer {
 
     /// Accepts the Register that is sent next.
     fn register(&mut self) {
-        let register = self.only();
+        let register = self.next();
         assert_eq!(code(&register), "0.02");
         self.answer(&register, ResponseType::Created);
         assert_eq!(self.events(), [Event::Registered]);
@@ -108,6 +112,20 @@ impl Peer {
         let mut sent = self.sent();
         assert_eq!(sent.len(), 1, "{sent:?}");
         sent.remove(0)
+    }
+
+    /// The next request, which may have to wait for one that nobody acknowledged (RFC 7252, section
+    /// 4.7).
+    fn next(&mut self) -> Packet {
+        loop {
+            let mut sent = self.sent();
+            if let Some(packet) = sent.pop() {
+                assert_eq!(sent, []);
+                return packet;
+            }
+            self.now = self.client.poll_timeout().expect("nothing is to come");
+            (self.client).handle_timeout(&mut self.objects, self.now);
+        }
     }
 
     fn events(&mut self) -> Vec<Event> {
@@ -446,13 +464,13 @@ fn it_ends_when_the_server_disables_itself() {
     let executed = Event::Executed(Path::Resource(1, 0, 4));
     let failed = Event::SendFailed(Failure::Unregistered);
     assert_eq!(peer.events(), [executed, failed]);
-    let sent = peer.sent();
-    let codes: Vec<_> = sent.iter().map(code).collect();
-    assert_eq!(codes, ["2.04", "0.04"]);
+    assert_eq!(code(&peer.only()), "2.04");
     // The answer to the Send comes too late.
     peer.answer(&request, ResponseType::Changed);
     assert_eq!(peer.events(), []);
-    peer.answer(&sent[1], ResponseType::Deleted);
+    let deregister = peer.only();
+    assert_eq!(code(&deregister), "0.04");
+    peer.answer(&deregister, ResponseType::Deleted);
     let events = peer.events();
     assert!(matches!(events[..], [Event::Disabled { .. }]), "{events:?}");
 }
@@ -478,7 +496,8 @@ fn a_failure_says_why_and_leaves_the_registration() {
     assert_eq!(peer.wait(), [Event::SendFailed(Failure::TimedOut)]);
     let longest = Params::default().max_transmit_wait();
     assert!(peer.now <= sent + longest);
-    let update = peer.only();
+    let update = peer.next();
+    assert_eq!(peer.now, sent + LIFETIME);
     peer.answer(&update, ResponseType::Changed);
     assert_eq!(peer.events(), [Event::Updated]);
 
@@ -498,10 +517,13 @@ fn a_failure_says_why_and_leaves_the_registration() {
     assert!(peer.client.is_registered());
 }
 
+/// EXCHANGE_LIFETIME.
+const LIFETIME: Duration = Duration::from_secs(247);
+
 /// A Send that times out, with or without an acknowledgement before.
 fn time_out(peer: &mut Peer, is_acknowledged: bool) {
     peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
-    let request = peer.only();
+    let request = peer.next();
     if is_acknowledged {
         peer.empty(MessageType::Acknowledgement, &request);
     }
@@ -517,7 +539,7 @@ fn an_update_follows_when_sends_begin_to_time_out() {
             time_out(&mut peer, is_acknowledged);
             // It goes before the values that are sent again at once, which go once.
             peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
-            let update = peer.only();
+            let update = peer.next();
             assert_eq!(update.get_option(CoapOption::UriPath).unwrap().len(), 1);
             assert!(update.payload.is_empty());
             peer.answer(&update, ResponseType::Changed);
@@ -527,12 +549,10 @@ fn an_update_follows_when_sends_begin_to_time_out() {
 
             // The server answers no Send, and is not asked each time.
             assert_eq!(peer.sent(), []);
-            time_out(&mut peer, is_acknowledged);
-            assert_eq!(peer.sent(), []);
 
             // Until it has answered one again.
             peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
-            let request = peer.only();
+            let request = peer.next();
             peer.answer(&request, answered);
             assert_eq!(peer.events().len(), 1);
             assert_eq!(peer.sent(), []);
@@ -545,12 +565,17 @@ fn an_update_follows_when_sends_begin_to_time_out() {
 fn updates_while_no_send_is_answered(peer: &mut Peer, until: Duration) -> Vec<Duration> {
     let mut updates = Vec::new();
     while peer.now < until {
-        time_out(peer, false);
-        for update in peer.sent() {
+        peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
+        let mut request = peer.next();
+        if request.get_option(CoapOption::UriPath).unwrap().len() == 1 && request.payload.is_empty()
+        {
             updates.push(peer.now);
-            peer.answer(&update, ResponseType::Changed);
+            peer.answer(&request, ResponseType::Changed);
             assert_eq!(peer.events(), [Event::Updated]);
+            request = peer.next();
         }
+        values(&request, SenmlCbor);
+        assert_eq!(peer.wait(), [Event::SendFailed(Failure::TimedOut)]);
     }
     updates
 }
@@ -571,13 +596,19 @@ fn updates_come_ever_later_while_no_send_is_answered() {
         assert!(updates.len() > PAUSES.len(), "{updates:?}");
         for (two, pause) in updates.windows(2).zip(PAUSES) {
             let waited = two[1] - two[0];
-            // The Send that is on its way by then has to time out first.
-            let longest = minutes(pause) + Params::default().max_transmit_wait();
+            // The Send that is on its way by then, or waits for the one before, has to time out
+            // first, and does not make place at once.
+            let longest = minutes(pause) + 2 * LIFETIME;
             assert!(waited >= minutes(pause) && waited <= longest, "{updates:?}");
         }
         // The pauses begin anew once a Send is answered.
         peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
-        let request = peer.only();
+        let mut request = peer.next();
+        if request.payload.is_empty() {
+            peer.answer(&request, ResponseType::Changed);
+            assert_eq!(peer.events(), [Event::Updated]);
+            request = peer.next();
+        }
         peer.answer(&request, ResponseType::Changed);
         assert_eq!(peer.events(), [Event::Sent]);
     }
@@ -585,14 +616,13 @@ fn updates_come_ever_later_while_no_send_is_answered() {
 
 #[test]
 fn a_registration_that_is_lost_later_is_noticed_within_the_pause() {
-    let wait = Params::default().max_transmit_wait();
     for lost_after in [3, 30, 100, 300].map(minutes) {
         let mut peer = Peer::new();
         let lost_at = peer.now + lost_after;
         updates_while_no_send_is_answered(&mut peer, lost_at);
         // From here on the server answers nothing.
-        // The pause, the Send that is on its way by then, and the Update.
-        let latest = peer.now + minutes(60) + 2 * wait;
+        // The pause, the Send that is on its way by then, the one after it, and the Update.
+        let latest = peer.now + minutes(60) + 3 * LIFETIME;
         let noticed = loop {
             let _ = peer.send(&[celsius(1.0)], SenmlCbor);
             let events = peer.wait();
@@ -605,7 +635,7 @@ fn a_registration_that_is_lost_later_is_noticed_within_the_pause() {
         peer.register();
         // The pauses begin anew.
         let updates = updates_while_no_send_is_answered(&mut peer, noticed + minutes(20));
-        assert!(updates[1] - updates[0] <= minutes(5) + wait);
+        assert!(updates[1] - updates[0] <= minutes(5) + 2 * LIFETIME);
     }
 }
 
@@ -613,7 +643,7 @@ fn a_registration_that_is_lost_later_is_noticed_within_the_pause() {
 fn a_device_that_sends_nothing_more_sends_no_updates_either() {
     let mut peer = Peer::new();
     time_out(&mut peer, false);
-    let update = peer.only();
+    let update = peer.next();
     peer.answer(&update, ResponseType::Changed);
     assert_eq!(peer.events(), [Event::Updated]);
     // The lifetime has no end here.
@@ -625,7 +655,7 @@ fn a_registration_that_was_lost_is_noticed_when_a_send_times_out() {
     let mut peer = Peer::new();
     for _ in 0..2 {
         time_out(&mut peer, false);
-        let update = peer.only();
+        let update = peer.next();
         peer.answer(&update, ResponseType::NotFound);
         assert!(matches!(peer.events()[..], [Event::RegistrationLost(_)]));
         // The next registration begins anew.
@@ -640,7 +670,7 @@ fn an_update_that_waits_when_a_send_times_out_is_enough() {
     peer.only();
     peer.client.update(peer.now);
     assert_eq!(peer.wait(), [Event::SendFailed(Failure::TimedOut)]);
-    let update = peer.only();
+    let update = peer.next();
     peer.answer(&update, ResponseType::Changed);
     assert_eq!(peer.events(), [Event::Updated]);
     assert_eq!(peer.sent(), []);
@@ -658,18 +688,20 @@ fn it_ends_with_the_registration() {
     let request = send(&mut peer);
     peer.client.deregister(peer.now);
     assert_eq!(peer.events(), failed(Failure::Unregistered));
-    // The De-register does not wait for it.
-    let deregister = peer.only();
-    assert_eq!(code(&deregister), "0.04");
+    // The server has to have it before the De-register may go.
+    assert_eq!(peer.sent(), []);
     peer.answer(&request, ResponseType::Changed);
     assert_eq!(peer.events(), []);
+    let deregister = peer.only();
+    assert_eq!(code(&deregister), "0.04");
     peer.answer(&deregister, ResponseType::Deleted);
     assert_eq!(peer.events(), [Event::Deregistered]);
 
     let mut peer = Peer::new();
-    send(&mut peer);
+    let request = send(&mut peer);
     peer.client.register(peer.now);
     assert_eq!(peer.events(), failed(Failure::Unregistered));
+    peer.answer(&request, ResponseType::Changed);
     peer.register();
     assert_eq!(peer.send(&[celsius(1.0)], SenmlJson), Ok(()));
 
@@ -836,22 +868,30 @@ mod an_update_and_a_send {
         Duration::from_secs(seconds)
     }
 
-    /// A client that was registered at [`START`], and sends this now.
+    /// A client that was registered at [`START`], and sends this now. It does not wait for what it
+    /// has given up.
     fn sending(values: &[Node], now: Duration) -> (Peer, Packet) {
-        sending_with(Config::default(), values, now)
+        let mut config = Config::default();
+        config.transfers.exchange.free_slot_early = true;
+        sending_with(config, values, now)
     }
 
-    fn sending_with(config: Config, values: &[Node], now: Duration) -> (Peer, Packet) {
-        let mut objects = Server::new(1, 300);
+    fn with_lifetime(config: Config, lifetime: u32) -> Peer {
+        let mut objects = Server::new(1, lifetime);
         objects.accounts.get_mut(&0).unwrap().mute_send = Some(false);
         let mut peer = Peer::new();
         peer.objects.0 = objects;
         let random = count as fn(&mut [u8]);
-        let parameters = Register::new("dev", 300);
+        let parameters = Register::new("dev", lifetime);
         let client = Client::new(parameters, &mut peer.objects, config, random);
         peer.client = client.unwrap();
         peer.client.register(START);
         peer.register();
+        peer
+    }
+
+    fn sending_with(config: Config, values: &[Node], now: Duration) -> (Peer, Packet) {
+        let mut peer = with_lifetime(config, 300);
         peer.now = now;
         peer.send(values, SenmlCbor).unwrap();
         let send = peer.only();
@@ -922,6 +962,72 @@ mod an_update_and_a_send {
             peer.answer(&again, ResponseType::Changed);
             assert_eq!(peer.events(), [Event::Sent]);
         }
+    }
+
+    #[test]
+    fn an_update_waits_for_a_send_that_nobody_acknowledges_and_is_a_register_in_the_end() {
+        let (mut peer, _) = sending_with(Config::default(), &[celsius(1.0)], DUE - seconds(1));
+        let all = pass(&mut peer, DUE + seconds(245));
+        // It has all its transmissions, and nothing else is outstanding.
+        assert_eq!(times(&all, "dp").len(), 4);
+        assert_eq!(all.len(), 4);
+        let expired = Event::RegistrationLost(Failure::Expired);
+        let timed_out = Event::SendFailed(Failure::TimedOut);
+        assert_eq!(peer.events(), [timed_out, expired]);
+        let register = peer.next();
+        assert_eq!(peer.now, DUE - seconds(1) + LIFETIME);
+        assert_eq!(path(&register), "rd");
+        peer.answer(&register, ResponseType::Created);
+        assert_eq!(peer.events(), [Event::Registered]);
+    }
+
+    #[test]
+    fn a_send_that_is_lost_does_not_cost_a_registration_of_680_seconds_or_more() {
+        for lifetime in [680, 681, 1000, 40_000, 86_400] {
+            for left in (1..=700).step_by(3) {
+                let mut peer = with_lifetime(Config::default(), lifetime);
+                let end = START + seconds(lifetime.into());
+                // The Update is due before in a long lifetime.
+                let margin = seconds((lifetime / 100).into()).max(seconds(93));
+                let now = end.checked_sub(margin + seconds(left));
+                peer.now = now.filter(|now| *now > START).unwrap_or(START);
+                peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
+                // Nobody has the Send, and the server answers all else.
+                loop {
+                    for packet in peer.sent() {
+                        if path(&packet) == "rd" {
+                            peer.answer(&packet, ResponseType::Changed);
+                        }
+                    }
+                    let events = peer.events();
+                    let is_kept = |event: &Event| !matches!(event, Event::RegistrationLost(_));
+                    assert!(events.iter().all(is_kept), "{lifetime} {left}: {events:?}");
+                    if peer.now > end {
+                        break;
+                    }
+                    peer.now = peer.client.poll_timeout().unwrap();
+                    (peer.client).handle_timeout(&mut peer.objects, peer.now);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sends_that_are_answered_cost_at_most_twice_the_updates() {
+        let mut peer = with_lifetime(Config::default(), 680);
+        let end = START + seconds(100 * 680);
+        let mut updates = 0;
+        while peer.now < end {
+            peer.send(&[celsius(1.0)], SenmlCbor).unwrap();
+            while let Some(packet) = peer.sent().pop() {
+                updates += usize::from(path(&packet) == "rd");
+                peer.answer(&packet, ResponseType::Changed);
+            }
+            peer.events();
+            peer.now += seconds(10);
+            (peer.client).handle_timeout(&mut peer.objects, peer.now);
+        }
+        assert!((100..=200).contains(&updates), "{updates}");
     }
 
     #[test]

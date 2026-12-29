@@ -308,6 +308,11 @@ impl Object for ConnectivityMonitoring {
     fn configure(&mut self, changes: BTreeMap<u16, Change>) {
         configure::configure(self, &changes);
     }
+
+    /// Only a bootstrap server deletes one, with `configure`.
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 /// The Connectivity Statistics object (7): how much the device sent and received since the server
@@ -512,5 +517,10 @@ impl Object for ConnectivityStatistics {
 
     fn configure(&mut self, changes: BTreeMap<u16, Change>) {
         configure::configure(self, &changes);
+    }
+
+    /// Only a bootstrap server deletes one, with `configure`.
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
     }
 }

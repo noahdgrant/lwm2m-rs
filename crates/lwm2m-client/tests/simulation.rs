@@ -83,9 +83,14 @@ const QUIET: Duration = Duration::from_secs(600);
 /// The same when the network had none before either.
 const CALM_QUIET: Duration = Duration::from_secs(100);
 
-/// How long the client goes on at least with a message that is never acknowledged: 31 times
-/// ACK_TIMEOUT (RFC 7252, section 4.2).
+/// How long the client goes on at least with a notification or an answer that is never
+/// acknowledged: 31 times ACK_TIMEOUT (RFC 7252, section 4.2). Then it does not count any more (RFC
+/// 7641, section 4.5.1).
 const GOES_ON: Duration = Duration::from_secs(62);
+
+/// How long a request that is never acknowledged counts, whatever the client says of it:
+/// EXCHANGE_LIFETIME (RFC 7252, sections 4.7 and 4.8.2).
+const COUNTS: Duration = Duration::from_secs(247);
 
 /// A limit of stored notifications that no run reaches.
 const ROOM: usize = 100_000;
@@ -160,7 +165,7 @@ impl Attributes {
 
     fn max_period(&self, leaf: Path) -> Option<Duration> {
         let max = self.of(leaf, "pmax").filter(|max| *max > 0.0).map(seconds);
-        max.filter(|max| *max >= self.min_period(leaf))
+        max.filter(|max| *max > self.min_period(leaf))
     }
 
     fn min_evaluation(&self, leaf: Path) -> Duration {
@@ -237,6 +242,10 @@ impl Object for Meters {
         }
         Ok(contents)
     }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
 }
 
 /// What comes at a time.
@@ -286,14 +295,12 @@ type Written = (String, Vec<(&'static str, Option<f64>)>);
 /// A message of the client: whether it is an acknowledgement, and its ID.
 type Message = (bool, u16);
 
-/// A confirmable message of the client that is not acknowledged.
+/// A confirmable message of the client that the client was given no acknowledgement of.
 struct Outstanding {
     id: u16,
     token: Vec<u8>,
     first_sent: Duration,
     is_request: bool,
-    is_send: bool,
-    is_deregister: bool,
 }
 
 /// A large notification that the server fetches.
@@ -392,8 +399,8 @@ struct World {
     disabled_until: Duration,
     /// Whether there is a Send that nothing was said of yet.
     sending: bool,
-    /// How many the client gave up for an Update.
-    given_up: usize,
+    /// How many requests counted for as long as that.
+    unheard: usize,
     /// What happened, if it is to be told.
     course: Option<Vec<String>>,
 }
@@ -526,7 +533,7 @@ impl World {
             ended: BTreeSet::new(),
             disabled_until: Duration::ZERO,
             sending: false,
-            given_up: 0,
+            unheard: 0,
             course: tell.then(Vec::new),
         };
         world.client.register(world.now);
@@ -752,9 +759,6 @@ impl World {
             }
             Next::Deregister => {
                 self.note(|| "the device deregisters".into());
-                if self.client.is_registered() {
-                    self.end(|one| one.is_request);
-                }
                 self.disabled_until = now;
                 self.client.deregister(now);
                 self.leaving = true;
@@ -762,7 +766,6 @@ impl World {
             }
             Next::Register => {
                 self.note(|| "the device registers".into());
-                self.end(|one| one.is_request);
                 self.disabled_until = now;
                 self.client.register(now);
             }
@@ -848,8 +851,12 @@ impl World {
         if self.outstanding.iter().any(|one| one.id == id) {
             return Ok(());
         }
-        // Nothing tells when the client gives up on a late answer to a request.
+        // What the client says of a request does not matter, and nothing tells when it gives up on a
+        // late answer.
         let now = self.now;
+        let before = self.outstanding.len();
+        self.end(|one| one.is_request && one.first_sent + COUNTS <= now);
+        self.unheard += before - self.outstanding.len();
         self.end(|one| !one.is_request && one.first_sent + GOES_ON <= now);
         let path = packet.get_first_option(CoapOption::UriPath);
         self.outstanding.push(Outstanding {
@@ -857,8 +864,6 @@ impl World {
             token: packet.get_token().to_vec(),
             first_sent: now,
             is_request: path.is_some(),
-            is_send: path.is_some_and(|path| path == b"dp"),
-            is_deregister: packet.header.code == MessageClass::Request(RequestType::Delete),
         });
         let ids: Vec<_> = self.outstanding.iter().map(|one| one.id).collect();
         self.note(|| format!("outstanding are {ids:?}"));
@@ -879,17 +884,9 @@ impl World {
                     if !std::mem::take(&mut self.sending) {
                         return Err(format!("{event:?} of a Send that has ended"));
                     }
-                    self.given_up += usize::from(event == Event::SendFailed(Failure::GivenUp));
-                    self.end(|one| one.is_send);
-                }
-                Event::RegistrationLost(_)
-                | Event::RegisterFailed { .. }
-                | Event::Deregistered
-                | Event::DeregisterFailed(_)
-                | Event::Disabled { .. } => self.end(|one| one.is_request),
-                // It deregisters, if it does not do so already.
-                Event::Executed(Path::Resource(1, 0, 4)) => {
-                    self.end(|one| one.is_request && !one.is_deregister);
+                    if event == Event::SendFailed(Failure::GivenUp) {
+                        return Err("a Send is given up for nothing".into());
+                    }
                 }
                 _ => {}
             }
@@ -1563,17 +1560,17 @@ fn runs() -> Range<u64> {
 #[test]
 fn the_server_gets_what_it_has_to_whatever_happens() {
     let mut faults = vec![];
-    let mut given_up = 0;
+    let mut unheard = 0;
     for run in runs() {
         let mut world = World::new(run, false);
         if let Err(fault) = world.run() {
             faults.push((run, format!("run {run}, at {:?}: {fault}", world.now)));
         }
-        given_up += world.given_up;
+        unheard += world.unheard;
     }
     let Some((first, _)) = faults.first() else {
         // Otherwise the runs do not show what happens then.
-        assert!(given_up > 0 || runs() != (0..RUNS));
+        assert!(unheard > 0 || runs() != (0..RUNS));
         return;
     };
     let mut world = World::new(*first, true);

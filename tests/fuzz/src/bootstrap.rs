@@ -37,7 +37,9 @@ use crate::{
     Target,
     case::{Case, memory},
     data::hex,
-    link::{self, Link, Quality, any_request, fresh_within, params, set, transfers_limit},
+    link::{
+        self, Link, Outstanding, Quality, any_request, fresh_within, params, set, transfers_limit,
+    },
     rng::{Random, Rng},
 };
 
@@ -278,6 +280,10 @@ struct Sim {
     /// What asks the device in the place of the server.
     other: Transfers,
     link: Link,
+    /// The requests that the device sent, and those that the server sent it.
+    outstanding: [Outstanding; 2],
+    /// How many may be.
+    nstart: [usize; 2],
     now: Duration,
     tokens: u64,
     /// How many sessions the server says there are at each address.
@@ -436,7 +442,7 @@ fn run(case: &mut Case) {
     server_config.max_sessions = 1 + rng.below(3);
     server_config.max_rounds = 1 + rng.below(4);
     server_config.max_values = rng.pick(&[5, MAX_ANSWERS]);
-    server_config.max_unregistered_addresses = rng.below(4);
+    server_config.max_unregistered_addresses = rng.pick(&[0, 1, 3, 25]);
     server_config.fresh_within = fresh_within(rng);
     let mut parameters = BootstrapRequest::new("device");
     parameters.preferred_format = rng.pick(&[
@@ -513,6 +519,8 @@ fn run(case: &mut Case) {
         answered,
         other: Transfers::new(config.transfers, rng.next() as u32),
         link: Link::new(quality),
+        outstanding: Default::default(),
+        nstart: [&config.transfers, &server_config.transfers].map(|it| it.exchange.nstart),
         now: link::start(rng),
         tokens: 0,
         sessions: BTreeMap::new(),
@@ -656,8 +664,14 @@ impl Sim {
                 // There is no account when the last bootstrap has purged it.
                 let _ = bootstrap.start(objects, self.now);
             }
-            2 if rng.percent(10) => bootstrap.disconnected(self.now),
-            3 if rng.percent(10) => bootstrap.reconnected(self.now),
+            2 if rng.percent(10) => {
+                bootstrap.disconnected(self.now);
+                self.outstanding[0].clear();
+            }
+            3 if rng.percent(10) => {
+                bootstrap.reconnected(self.now);
+                self.outstanding[0].clear();
+            }
             4..6 => {
                 let due = [
                     bootstrap.poll_timeout(),
@@ -722,6 +736,7 @@ impl Sim {
             let End { bootstrap, objects } = &mut self.device;
             let now = self.now;
             self.asked_for.hears(&datagram);
+            self.outstanding[0].received(&datagram);
             let was_held = bootstrap.holds_rights_until().is_some();
             case.within("memory to receive", self.to_receive, || {
                 bootstrap.receive(&datagram, objects, now);
@@ -741,6 +756,9 @@ impl Sim {
     /// The server receives a datagram.
     fn serve(&mut self, case: &mut Case, from: usize, datagram: &[u8]) {
         // The configuration that the provider makes is in it too, and what the device answers.
+        if from == DEVICE {
+            self.outstanding[1].received(datagram);
+        }
         let limit = link::receive_limit(&self.server_config.transfers, datagram.len())
             + 16 * 1024
             + 4 * 128 * MAX_ANSWERS;
@@ -753,6 +771,10 @@ impl Sim {
     fn settle(&mut self, case: &mut Case) {
         let now = self.now;
         let link = &mut self.link;
+        let [asked, asked_back] = &mut self.outstanding;
+        let nstart = self.nstart;
+        // An address that the server had to forget is a new one.
+        let remembers = self.server_config.max_unregistered_addresses > 20;
         let asks = &mut self.asks;
         let asked_for = &mut self.asked_for;
         link::settle(
@@ -767,6 +789,7 @@ impl Sim {
                     *asks |= matches!(packet.header.code, MessageClass::Request(_));
                     asked_for.is_answered(&packet);
                     link::count_challenge(case, &datagram);
+                    asked.sent(case, &datagram, nstart[0], now);
                     link.send(&mut case.rng, TO_SERVER, datagram);
                 }
             },
@@ -781,6 +804,9 @@ impl Sim {
                 while let Some((to, datagram)) = server.poll_transmit(now) {
                     link::count_challenge(case, &datagram);
                     if to == DEVICE {
+                        if remembers {
+                            asked_back.sent(case, &datagram, nstart[1], now);
+                        }
                         link.send(&mut case.rng, TO_DEVICE, datagram);
                     }
                 }
@@ -907,6 +933,7 @@ impl Sim {
         self.link.heal();
         self.other = Transfers::new(params(&mut case.rng), 1);
         self.device.bootstrap.reconnected(self.now);
+        self.outstanding[0].clear();
         let End { bootstrap, objects } = &mut self.device;
         bootstrap.wait_for_rights(None, objects, self.now);
         for _ in 0..40 {
@@ -930,10 +957,13 @@ impl Sim {
             choices: None,
             answered: self.answered.clone(),
         };
+        self.outstanding[1].clear();
+        self.nstart[1] = config.transfers.exchange.nstart;
         self.server =
             BootstrapServer::with_access(config, case.rng.source(), provider, AnyNameFromAnywhere);
         // The last connection, and what the device remembers of it, is over.
         self.device.bootstrap.reconnected(self.now);
+        self.outstanding[0].clear();
         let End { bootstrap, objects } = &mut self.device;
         bootstrap
             .start(objects, self.now)

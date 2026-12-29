@@ -395,6 +395,9 @@ fn an_observation_that_is_given_up_early_is_cancelled_at_the_device() {
     let request = device.asked(&mut server, START);
     server.stop_observing(second);
     server.stop_observing(first);
+    // Only once the device has the other (RFC 7252, section 4.7).
+    assert_eq!(server.poll_transmit(START), None);
+    device.transfers.acknowledge(&request);
     let cancel = device.asked(&mut server, START);
     assert_eq!(observe::action(&cancel), Some(Action::Deregister));
     assert_eq!(cancel.get_token(), request.get_token());
@@ -523,7 +526,7 @@ fn an_observation_stays_when_another_gets_the_address_but_sends_nothing_there() 
 }
 
 #[test]
-fn nothing_of_an_observation_is_sent_to_another_that_gets_the_address() {
+fn nothing_new_of_an_observation_is_sent_to_another_that_gets_the_address() {
     for stopped in [false, true] {
         let (mut server, mut device, _, observation, request) = observed();
         if stopped {
@@ -552,10 +555,23 @@ fn nothing_of_an_observation_is_sent_to_another_that_gets_the_address() {
             };
             assert_eq!(*result, Err(RequestError::AddressTaken));
         }
-        while let Some(at) = server.poll_timeout() {
-            server.handle_timeout(at);
-            assert_eq!(server.poll_transmit(at), None);
-        }
+        assert_only_repeats(&mut server);
+    }
+}
+
+/// Checks that the server only repeats one read, which does no harm at another device. Without that
+/// the first request to that device would have to wait until the read does not count any more.
+fn assert_only_repeats(server: &mut TestServer) {
+    let mut sent = Vec::new();
+    while let Some(at) = server.poll_timeout() {
+        server.handle_timeout(at);
+        sent.extend(server.poll_transmit(at));
+    }
+    assert!(sent.windows(2).all(|two| two[0] == two[1]));
+    for (_, datagram) in &sent {
+        let request = Packet::from_bytes(datagram).unwrap();
+        assert_eq!(request.header.code, MessageClass::Request(RequestType::Get));
+        assert_ne!(observe::action(&request), Some(Action::Register));
     }
 }
 
@@ -657,6 +673,29 @@ fn a_last_notification_whose_first_block_is_no_use_ends_the_observation() {
 }
 
 #[test]
+fn a_notification_that_is_not_understood_is_rejected_and_told() {
+    let (mut server, mut device, id, observation, request) = observed();
+    let mut critical = level(2, "79");
+    critical.add_option(CoapOption::Unknown(65001), Vec::new());
+    let received = notify(&mut server, &mut device, &request, critical, START);
+    assert!(is_rejected(&received));
+    let reason = Unreadable::Option(65001);
+    let events = events(&mut server);
+    let [
+        Event::Notified { id: of, result, .. },
+        Event::ObservationEnded { reason: why, .. },
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(*of, observation);
+    assert!(matches!(result, Err(RequestError::Unreadable { reason: it, .. }) if *it == reason));
+    assert_eq!(*why, ObservationEnd::Stopped);
+    // It can be observed again.
+    server.observe(&id, &BATTERY.into(), START).unwrap();
+}
+
+#[test]
 fn the_rest_of_an_only_answer_is_not_asked_for_once_the_application_stops() {
     let (mut server, mut device, id) = registered(Config::default());
     let observation = server.observe(&id, &PACKAGE.into(), START).unwrap();
@@ -668,18 +707,23 @@ fn the_rest_of_an_only_answer_is_not_asked_for_once_the_application_stops() {
     answer.set_token(request.get_token().to_vec());
     server.receive(1, &answer.to_bytes().unwrap(), START);
     let (_, next) = server.poll_transmit(START).unwrap();
-    let next = Packet::from_bytes(&next).unwrap();
-    assert_eq!(next.get_first_option(CoapOption::Block2).unwrap(), &[0x16]);
+    let block = Packet::from_bytes(&next).unwrap();
+    assert_eq!(block.get_first_option(CoapOption::Block2).unwrap(), &[0x16]);
 
-    // The device does not answer that, so it would be sent again.
+    // The device does not acknowledge that, so it is sent again until it is given up.
     server.stop_observing(observation);
     while let Some(at) = server
         .poll_timeout()
         .filter(|at| *at < START + seconds(300))
     {
         server.handle_timeout(at);
-        assert_eq!(server.poll_transmit(at), None);
+        assert!(
+            server
+                .poll_transmit(at)
+                .is_none_or(|(_, sent)| sent == next)
+        );
     }
+    assert_eq!(events(&mut server), []);
 }
 
 #[test]
@@ -701,10 +745,7 @@ fn a_last_notification_is_lost_when_another_gets_the_address() {
     };
     assert_eq!(*result, Err(RequestError::AddressTaken));
     assert_eq!(*reason, ObservationEnd::Stopped);
-    while let Some(at) = server.poll_timeout() {
-        server.handle_timeout(at);
-        assert_eq!(server.poll_transmit(at), None);
-    }
+    assert_only_repeats(&mut server);
 }
 
 #[test]
@@ -744,16 +785,12 @@ fn the_rest_of_a_late_notification_is_not_asked_of_another_at_the_address() {
 
 #[test]
 fn a_device_that_always_sends_the_option_is_not_told_to_stop_for_ever() {
-    for (kind, count) in [
-        (MessageType::Acknowledgement, 1),
-        (MessageType::NonConfirmable, 4),
-    ] {
+    for kind in [MessageType::Acknowledgement, MessageType::NonConfirmable] {
         let (mut server, _, _, observation, _) = observed();
         server.stop_observing(observation);
         let mut asked = 0;
         while let Some((to, datagram)) = server.poll_transmit(START) {
             asked += 1;
-            assert!(asked <= count);
             let cancel = Packet::from_bytes(&datagram).unwrap();
             let mut answer = level(9, "1");
             answer.set_token(cancel.get_token().to_vec());
@@ -764,7 +801,7 @@ fn a_device_that_always_sends_the_option_is_not_told_to_stop_for_ever() {
             };
             server.receive(to, &answer.to_bytes().unwrap(), START);
         }
-        assert_eq!(asked, count);
+        assert_eq!(asked, 1);
     }
 }
 

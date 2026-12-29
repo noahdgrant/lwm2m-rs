@@ -20,6 +20,7 @@ use common::{LIFETIME, Light, Random, SERVER, World, address, count, test_server
 use embassy_futures::select::select;
 use embassy_net::{ConfigV4, IpEndpoint, Ipv4Address};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
+use embassy_time::Instant;
 use lwm2m_client::{
     AccountState, Event, Failure,
     bootstrap::{Changes, Failure as BootstrapFailure},
@@ -73,11 +74,16 @@ fn with(key: PreSharedKey) -> (World, Front) {
 
 /// The same with a client of this version.
 fn of_version(version: ProtocolVersion) -> (World, Front) {
-    let mut world = World::new();
     let mut parameters = Register::new("device", LIFETIME);
     parameters.version = version;
+    registers_with(parameters)
+}
+
+/// The same with a client that registers with these parameters.
+fn registers_with(parameters: Register) -> (World, Front) {
+    let mut world = World::new();
     let objects = (
-        Server::new(1, LIFETIME),
+        Server::new(1, parameters.lifetime),
         Light::default(),
         Device::default(),
     );
@@ -107,6 +113,18 @@ fn goes_with(mut world: World, key: PreSharedKey) -> (World, Front) {
 #[track_caller]
 fn registered() -> (World, Front) {
     let (mut world, front) = with_key(KEY);
+    world.client.register();
+    assert_eq!(world.until_event(1), Event::Registered);
+    (world, front)
+}
+
+/// How long a registration lasts whose Update does not come by itself in these tests.
+const LONG_LIFETIME: u32 = 3000;
+
+/// One whose client is registered, and has no Update to send for a long time.
+#[track_caller]
+fn registered_for_long() -> (World, Front) {
+    let (mut world, front) = registers_with(Register::new("device", LONG_LIFETIME));
     world.client.register();
     assert_eq!(world.until_event(1), Event::Registered);
     (world, front)
@@ -308,13 +326,15 @@ fn a_session_that_the_server_has_lost_is_noticed_and_there_is_another() {
 /// server would have to observe again.
 #[test]
 fn a_send_that_gets_no_answer_does_not_end_a_session_that_works() {
-    let (mut world, front) = registered();
+    let (mut world, front) = registered_for_long();
     let before = world.registration().unwrap().id;
     front.to_server.set(|_| Fate::Lost);
     send(&world);
     assert_eq!(world.until_event(94), Event::SendFailed(Failure::TimedOut));
     front.to_server.set(|_| Fate::Arrives);
-    world.pass(100);
+    // The Update waits until the request that nobody acknowledged is 247 seconds old (RFC 7252, section
+    // 4.7), as this is still its session.
+    world.pass(190);
     assert_eq!(world.events(), [Event::Updated]);
     assert_eq!(world.registration().unwrap().id, before);
     assert_eq!(front.connected.borrow().len(), 1);
@@ -324,15 +344,15 @@ fn a_send_that_gets_no_answer_does_not_end_a_session_that_works() {
 /// A Send does not tell why it got no answer, but the Update after it does.
 #[test]
 fn an_update_after_a_send_finds_out_that_the_session_is_lost() {
-    let (mut world, front) = registered();
+    let (mut world, front) = registered_for_long();
     let before = world.registration().unwrap().id;
     front.order.signal(Order::Forget);
     world.settle();
     send(&world);
     assert_eq!(world.until_event(94), Event::SendFailed(Failure::TimedOut));
-    // The Update that is due by itself comes later.
+    // The Update waits as above, and times out too.
     let lost = Event::RegistrationLost(Failure::TimedOut);
-    assert_eq!(world.until_event(94), lost);
+    assert_eq!(world.until_event(280), lost);
     assert_eq!(world.until_event(5), Event::Registered);
     assert_ne!(world.registration().unwrap().id, before);
     assert_eq!(front.connected.borrow().len(), 2);
@@ -440,20 +460,24 @@ fn an_alert_ends_no_handshake_of_an_endpoint_or_a_bootstrap_of_lwm2m_1_0() {
     for (version, handshakes) in [(ProtocolVersion::V1_0, 1), (ProtocolVersion::V1_1, 2)] {
         let mut parameters = Register::new("device", LIFETIME);
         parameters.version = version;
-        let mut it = Several::with(parameters, default_endpoint_config());
+        // In 1.0 a device with more than one also needs access rights.
+        let accounts = vec![account(2, SECOND_PORT, SECOND_KEY)];
+        let config = default_endpoint_config();
+        let mut it = Several::given(accounts.clone(), remote, parameters, config);
         it.second.to_device.set(|_| Fate::Lost);
         it.world.pass(1);
         it.second.order.signal(Order::Forge(ALERT.into()));
         it.world.settle();
         it.second.to_device.set(|_| Fate::Arrives);
-        it.until_registered(300);
+        let endpoint = &it.endpoint;
+        it.world.until(300, |_| endpoint.is_registered(2));
         let peers = it.second.to_server.peers.borrow().len();
         assert_eq!(peers, handshakes, "{version:?}");
         // There is one world at a time.
         drop(it);
 
         let mut world = quiet_world();
-        let front = provision(&mut world);
+        let front = provision_with(&mut world, accounts);
         front.to_device.set(|_| Fate::Lost);
         let outcome = bootstrap_as(version, &mut world, None);
         world.pass(1);
@@ -962,12 +986,21 @@ fn a_client_that_has_given_up_registers_with_the_key_that_a_bootstrap_gives_it()
 
 /// A bootstrap server that gives the device two others.
 fn provision(world: &mut World) -> Front {
-    let provider = |_: &_, _: &BootstrapRequest| {
-        let configuration =
-            Configuration::new()
-                .delete(Path::Root)
-                .server(&account(1, SECURE_PORT, KEY));
-        Ok(configuration.server(&account(2, SECOND_PORT, SECOND_KEY)))
+    provision_with(world, two_accounts())
+}
+
+fn two_accounts() -> Vec<Account> {
+    vec![
+        account(1, SECURE_PORT, KEY),
+        account(2, SECOND_PORT, SECOND_KEY),
+    ]
+}
+
+/// One that gives the device these.
+fn provision_with(world: &mut World, accounts: Vec<Account>) -> Front {
+    let provider = move |_: &_, _: &BootstrapRequest| {
+        let configuration = Configuration::new().delete(Path::Root);
+        Ok(accounts.iter().fold(configuration, Configuration::server))
     };
     let server = BootstrapServer::with_access(
         bootstrap::Config::default(),
@@ -1060,6 +1093,53 @@ fn a_bootstrap_with_a_wrong_key_fails_and_says_why() {
     assert_eq!(why, BootstrapFailure::TimedOut);
     assert_eq!(failure, Some(DtlsFailure::Alert(51)));
     assert!(front.connected.borrow().is_empty());
+}
+
+/// Nothing acknowledges a request of a session that is over (RFC 7252, section 9.1.1), so the next run
+/// waits only for its retry timer, and not for the 247 seconds of section 4.7.
+#[test]
+fn a_bootstrap_over_dtls_does_not_wait_for_a_request_of_the_run_before() {
+    const APPLICATION_DATA: u8 = 23;
+    let mut world = quiet_world();
+    let front = provision(&mut world);
+    // The handshake is done, and the server does not take what comes after it.
+    front.to_server.with(|datagram| {
+        let mut datagram = datagram.to_vec();
+        if datagram[0] == APPLICATION_DATA {
+            *datagram.last_mut().unwrap() ^= 1;
+        }
+        datagram
+    });
+    let failed = Rc::new(Cell::new(false));
+    let finished = Rc::new(Cell::new(false));
+    let (fails, finishes) = (Rc::clone(&failed), Rc::clone(&finished));
+    let stack = world.device;
+    let began = Instant::now();
+    world.spawn(async move {
+        let mut objects = objects();
+        let server = remote(&objects.0.accounts[&0]).unwrap();
+        let mut buffers = Buffers::<1280>::new();
+        let parameters = BootstrapRequest::new("device");
+        let config = default_bootstrap_config();
+        let mut device = Bootstrap::new(parameters, config, count as Random).unwrap();
+        let store = async |_: &Bootstrapped, _: &Objects| Ok::<_, Infallible>(());
+        let run = device.run(stack, server.clone(), &mut buffers, &mut objects, store);
+        let Err(BootstrapError::Failed { failure, .. }) = run.await else {
+            panic!("the server has not got the request");
+        };
+        assert_eq!(failure, BootstrapFailure::TimedOut);
+        fails.set(true);
+        let run = device.run(stack, server, &mut buffers, &mut objects, store);
+        run.await.unwrap();
+        finishes.set(true);
+        pending().await
+    });
+    world.until(100, |_| failed.get());
+    assert_eq!(front.connected.borrow().len(), 1);
+    front.to_server.with(<[u8]>::to_vec);
+    world.until(100, |_| finished.get());
+    assert!(Instant::now() - began < embassy_time::Duration::from_secs(200));
+    assert_eq!(front.connected.borrow().len(), 2);
 }
 
 /// A bootstrap server that says what it has seen.
@@ -1166,8 +1246,18 @@ impl Several {
         parameters: Register,
         config: lwm2m_client::endpoint::Config,
     ) -> Self {
+        Self::given(two_accounts(), remote, parameters, config)
+    }
+
+    /// The same, and the device gets these accounts.
+    fn given(
+        accounts: Vec<Account>,
+        remote: fn(&SecurityAccount) -> Option<Remote>,
+        parameters: Register,
+        config: lwm2m_client::endpoint::Config,
+    ) -> Self {
         let mut world = quiet_world();
-        let provisioning = provision(&mut world);
+        let provisioning = provision_with(&mut world, accounts);
         world.server = Rc::new(RefCell::new(test_server()));
         let server = Rc::clone(&world.server);
         let first = Front::start(&mut world, SECURE_PORT, IDENTITY, KEY, server);
@@ -1292,7 +1382,12 @@ fn an_endpoint_goes_on_with_the_others_when_one_session_ends() {
 
 #[test]
 fn an_endpoint_finds_out_with_the_update_after_a_send_that_a_session_is_lost() {
-    let mut it = Several::new();
+    let mut accounts = two_accounts();
+    for account in &mut accounts {
+        account.lifetime = LONG_LIFETIME;
+    }
+    let parameters = Register::new("device", LONG_LIFETIME);
+    let mut it = Several::given(accounts, remote, parameters, default_endpoint_config());
     it.until_registered(5);
     it.world.pass(10);
     it.second.order.signal(Order::Forget);
@@ -1309,8 +1404,8 @@ fn an_endpoint_finds_out_with_the_update_after_a_send_that_a_session_is_lost() {
     let sent = (it.endpoint).send_values(2, &values, DataFormat::SenmlCbor);
     sent.unwrap();
     let second = &it.second;
-    // The Send and the Update after it time out. The Update that is due by itself comes later.
-    (it.world).until(195, |_| second.connected.borrow().len() == 2);
+    // The Send times out. The Update after it waits until that is 247 seconds old, and times out too.
+    (it.world).until(345, |_| second.connected.borrow().len() == 2);
     it.until_registered(5);
     it.world.settle();
     let events = it.events.take();
@@ -1545,6 +1640,10 @@ impl lwm2m_client::Object for Fickle {
         _: &mut lwm2m_client::Request<lwm2m_client::Contents>,
     ) -> Result<lwm2m_client::Contents, lwm2m_client::Error> {
         Ok(true.into())
+    }
+
+    fn delete(&mut self, _: u16, _: &mut lwm2m_client::Request) -> Result<(), lwm2m_client::Error> {
+        Err(lwm2m_client::Error::NotAllowed)
     }
 
     fn accepts(

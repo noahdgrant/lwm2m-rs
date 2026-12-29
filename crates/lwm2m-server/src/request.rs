@@ -202,8 +202,9 @@ impl Request {
 
     /// How long until it ends with [`RequestError::TimedOut`] if there is no answer, in place of
     /// [`Config::request_timeout`](crate::Config::request_timeout). It counts from when the
-    /// request is given to the server, so it has the time the request waits for others in it, and
-    /// for a device that sleeps. If the device sleeps all that time, the end is
+    /// request is given to the server, so it has the time the request waits for others in it, also
+    /// for one that the device never acknowledged ([`Config::request_timeout`](crate::Config::request_timeout)
+    /// leaves that out), and for a device that sleeps. If the device sleeps all that time, the end is
     /// [`RequestError::Asleep`]. For a device that wakes once a day, give more than a day or leave
     /// it out: see [Queue Mode](crate::Server#queue-mode).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -521,14 +522,15 @@ pub enum Content {
 #[non_exhaustive]
 pub enum RequestError {
     /// There is no such registration, or it has ended. If it ended after the request was sent,
-    /// the device may have acted on it.
+    /// the device may have acted on it, or may still, as it can be on its way.
     NotRegistered,
     /// Another client has registered, or sent an Update or a De-register, from the device's address
     /// since the device did, and may still be there. A request could reach that one. It stays so
-    /// when that client has no registration, until the device is heard again.
+    /// when that client has no registration, until the device is heard again. If the request was sent
+    /// before, the device may have acted on it, or may still.
     AddressTaken,
     /// The device has another address since the request was sent. An answer from it would not
-    /// count, and the device may have acted on the request.
+    /// count, and the device may have acted on the request, or may still.
     Moved,
     /// [`Config::max_requests`](crate::Config::max_requests) of the device are under way.
     TooManyRequests,
@@ -557,7 +559,8 @@ pub enum RequestError {
     Attributes(AttributeError),
     /// The message cannot be sent.
     NotSent(SendError),
-    /// There was no answer in time. The device may have acted on the request, or may still.
+    /// There was no answer in time. The device may have acted on the request, or may still. It may also
+    /// not have been sent, as it waited for others all the time.
     TimedOut,
     /// The device is in Queue Mode and slept until the time of the request was over. It was not
     /// sent.
@@ -598,11 +601,11 @@ pub enum RequestError {
 pub enum Unreadable {
     /// It is a success, but not one that this operation has.
     Code,
-    /// It has the option with this number, which is critical and not understood (RFC 7252,
-    /// section 5.4.1).
+    /// It has the option with this number, which is critical and not understood, so it was rejected
+    /// (RFC 7252, section 5.4.1).
     Option(u16),
-    /// It is in the format with this number, which is not supported here. `None` when its
-    /// Content-Format option is malformed, or when it has none and none was asked for.
+    /// It is in the format with this number, which is not supported here. `None` when it
+    /// does not say its format, and none was asked for.
     Format(Option<u16>),
     /// The values cannot be read, such as when one is not of its resource's type.
     Data(DecodeError),
@@ -665,6 +668,17 @@ impl fmt::Display for RequestError {
 
 impl core::error::Error for RequestError {}
 
+impl From<Failure> for RequestError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Option(number) => Self::Unreadable {
+                reason: Unreadable::Option(number),
+            },
+            failure => Self::Transfer(failure),
+        }
+    }
+}
+
 impl RequestError {
     /// For `lwm2m-tokio`: the error for content of another operation, which no answer has.
     #[doc(hidden)]
@@ -685,8 +699,6 @@ fn retry_after(response: &Packet) -> Option<Duration> {
     if response.header.code != MessageClass::Response(ResponseType::ServiceUnavailable) {
         return None;
     }
-    // The option is elective, so one that is malformed is ignored, and so are all after the first
-    // (RFC 7252, sections 5.4.3 and 5.4.5).
     let seconds = response.get_first_option_as::<OptionValueU32>(CoapOption::MaxAge);
     let seconds = seconds.and_then(Result::ok);
     let seconds = seconds.map_or(DEFAULT_MAX_AGE, |seconds| seconds.0);
@@ -718,14 +730,7 @@ impl Expected {
                 retry_after: retry_after(&packet),
             });
         }
-        // One that is critical has an odd number, and none that is understood here is (RFC 7252,
-        // section 5.4.1).
-        let unknown = packet.options().find(|(number, _)| *number % 2 == 1);
-        let content = match unknown {
-            Some((number, _)) => Err(Unreadable::Option(*number)),
-            None => self.content(&packet, options, value_type),
-        };
-        match content {
+        match self.content(&packet, options, value_type) {
             Ok((content, format)) => Ok(Answer { content, format }),
             Err(reason) => Err(RequestError::Unreadable { reason }),
         }
@@ -745,11 +750,8 @@ impl Expected {
         if packet.header.code != MessageClass::Response(code) {
             return Err(Unreadable::Code);
         }
-        // The first, as it is not a critical option that must not be repeated.
-        let format = match packet.get_first_option_as::<OptionValueU16>(CoapOption::ContentFormat) {
-            Some(number) => Some(number.map_err(|_| Unreadable::Format(None))?.0),
-            None => None,
-        };
+        let format = packet.get_first_option_as::<OptionValueU16>(CoapOption::ContentFormat);
+        let format = format.and_then(Result::ok).map(|format| format.0);
         let content = match self {
             Self::Nodes(path, asked) => {
                 let known = match format {
