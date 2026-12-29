@@ -285,6 +285,10 @@ struct Sim {
     untold: BTreeSet<Peer>,
     /// The ID of the last new request to each peer.
     last_ids: BTreeMap<Peer, u16>,
+    /// The place of the last request to each peer among all requests, also of one that was sent again.
+    last_turns: BTreeMap<Peer, usize>,
+    /// How many requests there were.
+    turns: usize,
     /// The server that much is sent to, one value after another, and how many are left.
     sends: (u16, usize),
     /// Those that have an Update to send, and how many requests others have sent since to the same
@@ -366,10 +370,13 @@ fn uri(id: u16) -> String {
     }
 }
 
-/// The server that a URI of [`uri`] is of.
+/// The server that a URI of [`uri`] is of, also when the network has changed that.
 fn host(uri: &str) -> String {
-    let host = uri.trim_start_matches("coap://").to_lowercase();
-    host.trim_end_matches([':', '/', '5', '6', '8', '3']).into()
+    let rest = uri.split_once("://").map_or(uri, |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.to_ascii_lowercase();
+    let without_port = host.strip_suffix(":5683").or(host.strip_suffix(':'));
+    without_port.unwrap_or(&host).into()
 }
 
 fn security_nodes(instance: u16, id: u16) -> Vec<Node> {
@@ -589,6 +596,8 @@ fn run(case: &mut Case) {
         },
         untold: BTreeSet::new(),
         last_ids: BTreeMap::new(),
+        last_turns: BTreeMap::new(),
+        turns: 0,
         sends: (0, 0),
         waiting: BTreeMap::new(),
         requested_at: None,
@@ -769,8 +778,11 @@ impl Sim {
         }
     }
 
-    /// Checks that none waits for more requests to its server than one of each other connection.
+    /// Checks that none waits for more requests to its server than one of each other connection, and
+    /// that the one goes first whose last request is the longest ago.
     fn take_turns(&mut self, case: &mut Case, peer: Peer, message_id: u16) {
+        self.turns += 1;
+        let last_turn = self.last_turns.insert(peer, self.turns);
         let last = self.last_ids.insert(peer, message_id);
         if last.is_some_and(|last| !(1..0x8000).contains(&message_id.wrapping_sub(last))) {
             self.last_ids.extend(last.map(|last| (peer, last)));
@@ -790,8 +802,14 @@ impl Sim {
         (self.waiting).retain(|peer, _| connected.contains(peer) && is_registered(peer));
         let host = &links[&peer].0;
         let others = links.values().filter(|link| link.0 == *host).count() - 1;
+        // The first over a connection may be one that is sent again, as nothing was sent without it.
+        let last_turn = last.and(last_turn);
         for (peer, since) in &mut self.waiting {
             if links[peer].0 == *host {
+                assert!(
+                    last_turn.is_none_or(|turn| turn < self.last_turns[peer]),
+                    "{peer:?} waited longer than the one that goes first"
+                );
                 *since += 1;
                 case.count("waited for others of the same server");
                 assert!(*since <= others, "{peer:?} waited for {since} others");
@@ -1593,6 +1611,8 @@ impl Sim {
         self.unsent = 0;
         self.is_sensible = true;
         self.store(case);
+        // When it fails, the pause before the next bootstrap begins now.
+        self.settle(case);
         for answers in self.answers.values_mut() {
             *answers = Answers::Accept;
         }
