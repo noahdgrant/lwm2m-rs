@@ -112,7 +112,13 @@ fn alert(rng: &mut Rng) -> u8 {
 
 /// All clients of an endpoint draw from the same source.
 #[derive(Clone)]
-struct Shared(Rc<RefCell<Rng>>);
+pub struct Shared(Rc<RefCell<Rng>>);
+
+impl Shared {
+    pub fn new(rng: &mut Rng) -> Self {
+        Self(Rc::new(RefCell::new(Rng::new(rng.next()))))
+    }
+}
 
 impl Random for Shared {
     fn fill(&mut self, bytes: &mut [u8]) {
@@ -568,7 +574,7 @@ fn run(case: &mut Case) {
         }
         objects.1.accounts.insert(id, instance);
     }
-    let random = Shared(Rc::new(RefCell::new(Rng::new(rng.next()))));
+    let random = Shared::new(rng);
     let endpoint = Endpoint::new(parameters, config.clone(), random).expect("valid parameters");
     let quality = match style {
         Some(_) => Quality::Good,
