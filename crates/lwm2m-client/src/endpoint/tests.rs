@@ -2868,6 +2868,57 @@ fn an_unanswered_register_is_sent_again_only_to_a_server_that_the_device_still_h
     }
 }
 
+/// Has this many requests outstanding at a time.
+fn with_nstart(nstart: usize) -> Config {
+    let mut config = Config::default();
+    config.client.transfers.exchange.nstart = nstart;
+    config.bootstrap.transfers.exchange.nstart = nstart;
+    config
+}
+
+#[test]
+fn no_register_is_sent_again_after_a_newer_one_to_the_same_server() {
+    for nstart in 1..4 {
+        let mut world = World::with(with_nstart(nstart)).server(1, Nothing, any);
+        for at in 0..3 {
+            world.run_until(Duration::from_secs(at));
+            (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+            world.settle();
+        }
+        world.run(1);
+        // Each connection has a number that is one more.
+        let mut registers = mem::take(&mut world.registers);
+        assert!(registers.is_sorted(), "{nstart}: {registers:?}");
+        assert!(registers.len() > nstart, "{registers:?}");
+        registers.dedup();
+        assert_eq!(registers.len(), nstart);
+    }
+}
+
+#[test]
+fn a_server_whose_account_a_bootstrap_replaces_gets_no_register_of_the_old_one_after_the_new() {
+    let mut world = World::with(with_nstart(2)).server(1, Nothing, any).start();
+    world.configure(&[(2, &[])]);
+    // It is the same server with another number, and written in another way.
+    for (_, _, nodes) in &mut world.configuration {
+        for node in nodes.iter_mut().filter(|it| it.value == uri(2).into()) {
+            node.value = format!("{}:5683/", uri(1)).into();
+        }
+    }
+    world.delete("/0/1");
+    world.delete("/1/1");
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    let first = world.registers[0];
+    assert!(world.is_registered(2));
+    assert!(world.endpoint.is_spare(first));
+    world.run(1);
+    assert_eq!(world.registers.len(), 2);
+    assert_ne!(world.registers[1], first);
+}
+
 #[test]
 fn a_request_counts_from_when_its_message_was_first_sent() {
     // The same one that is sent again is no other message. One over a new connection is.
@@ -2891,6 +2942,21 @@ fn a_request_counts_from_when_its_message_was_first_sent() {
         world.run(5);
         assert_eq!(world.log(), [format!("{expected} register 1")]);
     }
+}
+
+#[test]
+fn of_the_registers_of_two_accounts_of_a_server_only_the_last_goes_on_after_a_start() {
+    let mut world = World::with(with_nstart(2))
+        .server(1, Nothing, any)
+        .server(2, Nothing, any);
+    world.objects.0.accounts.get_mut(&2).unwrap().uri = uri(1);
+    let mut world = world.start();
+    let last = *world.registers.last().unwrap();
+    assert_eq!(mem::take(&mut world.registers).len(), 2);
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    world.run_until(Duration::from_secs(10));
+    assert!(!world.registers.is_empty());
+    assert!(world.registers.iter().all(|peer| *peer == last));
 }
 
 #[test]

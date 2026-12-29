@@ -186,12 +186,12 @@ use core::{fmt, mem, time::Duration};
 use lwm2m_core::{
     blockwise::{self, Admission, Transfers},
     bootstrap::BootstrapRequest,
-    coap::{CoapOption, MessageClass, Packet, RequestType},
+    coap::Packet,
     data::{DataFormat, Node},
     exchange::SendError,
     path::Path,
     random::Random,
-    registration::{ProtocolVersion, REGISTER_PATH, Register},
+    registration::{ProtocolVersion, Register},
     status::StatusCode,
 };
 
@@ -202,7 +202,7 @@ use crate::{
         self, Bootstrap, Changes, NoAccount, ServerAccount, Starts, StoredError,
         view::{ACCOUNT_TIMEOUT, SECURITY, SERVER, View},
     },
-    client::{missing_object, no_object},
+    client::{is_register, missing_object, no_object},
     needs_credentials,
     objects::Device,
 };
@@ -665,6 +665,17 @@ struct Server<R> {
     close: bool,
     /// When it last sent a request, as [`Endpoint::requests`] counts.
     asked: u64,
+    last_register: Option<LastRegister>,
+    /// Whether another account of the same server has sent a Register since that one.
+    has_older_register: bool,
+}
+
+/// The last Register of a client that has left the device.
+struct LastRegister {
+    /// Its message ID and its token. After a new connection the ID may be the same.
+    id: (u16, Vec<u8>),
+    /// Whether it has left only once.
+    is_first: bool,
 }
 
 /// A connection that the device is done with, but for a request that the server has not acknowledged.
@@ -1101,6 +1112,15 @@ impl<R: Random + Clone> Endpoint<R> {
         if let Some((_, _, transfers)) = all.find(|(of, ..)| *of == peer) {
             transfers.not_sent(datagram);
         }
+        drop(all);
+        // When nothing of it has left the device, the next transmission is the first.
+        if let Ok(packet) = Packet::from_bytes(datagram)
+            && let Some(server) = self.server(peer)
+        {
+            let (id, token) = (packet.header.message_id, packet.get_token());
+            let is_it = |last: &LastRegister| last.id.0 == id && last.id.1 == token;
+            (server.last_register).take_if(|last| last.is_first && is_it(last));
+        }
     }
 
     /// All the messages there are: with whom, the URI of the server, and the messages.
@@ -1401,6 +1421,20 @@ impl<R: Random + Clone> Endpoint<R> {
             } else if is_request(&datagram) {
                 self.requests += 1;
                 server.asked = self.requests;
+                let peer = server.peer;
+                if let Ok(packet) = Packet::from_bytes(&datagram)
+                    && is_register(&packet)
+                {
+                    let id = (packet.header.message_id, packet.get_token().to_vec());
+                    let last = server.last_register.as_ref();
+                    let is_first = last.is_none_or(|last| last.id != id);
+                    server.last_register = Some(LastRegister { id, is_first });
+                    if is_first {
+                        let uri = server.account.uri.clone();
+                        self.note_register(peer, &uri);
+                    }
+                }
+                return Some(Transmit::Datagram(peer, datagram));
             }
             return Some(Transmit::Datagram(server.peer, datagram));
         }
@@ -1412,7 +1446,10 @@ impl<R: Random + Clone> Endpoint<R> {
         // It is only among those that leave when it is done.
         if let Some(index) = self.leaving.iter().position(|server| server.peer == peer) {
             let server = self.leaving.remove(index);
-            let transfers = server.client.into_transfers();
+            let mut transfers = server.client.into_transfers();
+            if server.has_older_register {
+                transfers.give_up_requests(is_register);
+            }
             if self.stays_open(peer, &server.account.uri, transfers) {
                 return self.poll_transmit(now);
             }
@@ -1720,6 +1757,8 @@ impl<R: Random + Clone> Endpoint<R> {
             close: false,
             // Behind those that wait already.
             asked: self.requests,
+            last_register: None,
+            has_older_register: false,
         });
         self.sort();
     }
@@ -1812,6 +1851,25 @@ impl<R: Random + Clone> Endpoint<R> {
         self.close_heard(now);
     }
 
+    /// Notes that a new Register goes to this server. Those before it do not go out again from a client
+    /// that is gone, now or later: they would take the place of the newer one there (LwM2M Core 1.1,
+    /// section 6.2.1). Each account of a server that the device goes on with registers for itself.
+    fn note_register(&mut self, newer: Peer, uri: &str) {
+        let here = place(uri);
+        for unheard in &mut self.unheard {
+            if here.as_ref() == Some(&unheard.place) {
+                unheard.transfers.give_up_requests(is_register);
+            }
+        }
+        for server in self.servers.iter_mut().chain(&mut self.leaving) {
+            if server.peer == newer {
+                server.has_older_register = false;
+            } else if here.is_some() && place(&server.account.uri) == here {
+                server.has_older_register = true;
+            }
+        }
+    }
+
     /// Closes the connections on which nothing is outstanding any more.
     fn close_heard(&mut self, now: Duration) {
         let closing = &mut self.closing;
@@ -1832,7 +1890,10 @@ impl<R: Random + Clone> Endpoint<R> {
         while let Some(event) = server.client.poll_event() {
             self.events.extend(server.peer.event(event));
         }
-        let transfers = server.client.into_transfers();
+        let mut transfers = server.client.into_transfers();
+        if server.has_older_register {
+            transfers.give_up_requests(is_register);
+        }
         if !self.stays_open(server.peer, &server.account.uri, transfers) {
             self.closing.push_back(server.peer);
         }
@@ -2387,7 +2448,7 @@ impl<R: Random + Clone> Endpoint<R> {
         self.sort();
         for server in before {
             // A new registration with the same server takes the place of this one.
-            if (accounts.iter()).any(|account| account.uri == server.account.uri) {
+            if (accounts.iter()).any(|account| is_same(&account.uri, &server.account.uri)) {
                 self.discard(server, objects, now);
             } else {
                 self.leave(server, objects, now);
@@ -2447,13 +2508,6 @@ impl<R> Server<R> {
     }
 }
 
-/// Whether it is a Register, and not an Update, which has the path of the registration.
-fn is_register(packet: &Packet) -> bool {
-    let path = packet.get_option(CoapOption::UriPath);
-    packet.header.code == MessageClass::Request(RequestType::Post)
-        && path.is_some_and(|path| path.iter().eq([REGISTER_PATH.as_bytes()]))
-}
-
 /// Remembers the requests of a connection that is closed.
 fn note(outstanding: &mut VecDeque<(String, Duration)>, place: &str, transfers: &Transfers) {
     for until in transfers.requests_until() {
@@ -2484,6 +2538,11 @@ fn place(uri: &str) -> Option<String> {
         Some(false) => {}
     }
     (!is_secure).then_some(place)
+}
+
+/// Whether both are of one server, also when they are not written in the same way.
+fn is_same(uri: &str, other: &str) -> bool {
+    uri == other || place(uri).is_some_and(|here| place(other) == Some(here))
 }
 
 /// Whether the server does not want the device, and does not only say that it cannot do it now, as
