@@ -13,6 +13,9 @@
 //! In the end the network works. Whatever came before, each server then has a registration, and no
 //! connection is left over, as soon as no request from before can count any more. When the device has
 //! moved, that is at once.
+//!
+//! In a few cases it has more accounts than there may be requests outstanding in all, each with a
+//! server of its own, and most requests are not answered. None of the above changes by that.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -42,6 +45,7 @@ pub const TARGET: Target = Target {
     run,
     cases: 200_000,
     reaches: &[
+        "as many outstanding as there is room for",
         "as many outstanding as may be",
         "started",
         "started without an account",
@@ -59,17 +63,18 @@ pub const TARGET: Target = Target {
 };
 
 /// More than there is ever to do at one time.
-const PATIENCE: usize = 500;
+const PATIENCE: usize = 2000;
 
 /// Beside [`COUNTS`], for what is sent again.
 const MARGIN: Duration = Duration::from_secs(5);
 
+/// How many requests may be outstanding to all servers together.
+const ROOM: usize = 64;
+
 /// The first and the third account have the same server.
-fn host(id: u16) -> &'static str {
-    match id {
-        2 => "server-2.example.com",
-        _ => "server-1.example.com",
-    }
+fn host(id: u16) -> String {
+    let server = if id == 3 { 1 } else { id };
+    format!("server-{server}.example.com")
 }
 
 fn uri(id: u16) -> String {
@@ -97,12 +102,15 @@ struct Sim {
     endpoint: Endpoint<Shared>,
     objects: (Security, Server, Device),
     nstart: usize,
+    /// Whether there are so many accounts that not all can have a request outstanding. The network is
+    /// there then, so that they do.
+    is_crowded: bool,
     now: Duration,
     /// Which connection there is to each peer. Each has a number of its own.
     connected: BTreeMap<Peer, usize>,
     connections: usize,
     /// What was sent over each connection that counts, and to which server.
-    outstanding: BTreeMap<usize, (&'static str, Outstanding)>,
+    outstanding: BTreeMap<usize, (String, Outstanding)>,
     /// The last requests, which may still be answered.
     sent: VecDeque<Sent>,
     /// In the order in which they left for the first time.
@@ -126,6 +134,7 @@ fn run(case: &mut Case) {
         endpoint: Endpoint::new(parameters, config, random).expect("valid parameters"),
         objects: Default::default(),
         nstart,
+        is_crowded: false,
         now: start(rng),
         connected: BTreeMap::new(),
         connections: 0,
@@ -137,7 +146,17 @@ fn run(case: &mut Case) {
     };
     case.note(|| format!("NSTART {nstart}"));
     sim.change_account(1);
+    sim.is_crowded = case.rng.below(500) == 0;
+    if sim.is_crowded {
+        for id in 4..84 {
+            sim.change_account(id);
+        }
+        case.count("more servers than there is room for");
+    }
     sim.start(case);
+    if sim.is_crowded {
+        sim.transmit_all(case, false);
+    }
     for _ in 0..case.rng.pick(&[10, 30, 100]) {
         sim.step(case);
     }
@@ -267,7 +286,7 @@ impl Sim {
         (!peers.is_empty()).then(|| rng.pick(&peers))
     }
 
-    fn host(peer: Peer) -> &'static str {
+    fn host(peer: Peer) -> String {
         host(peer.short_server_id().expect("no bootstrap server"))
     }
 
@@ -338,14 +357,14 @@ impl Sim {
         };
         let Some(&connection) = self.connected.get(&peer) else {
             // It asks for a connection with that.
-            if is_good || case.rng.percent(60) {
+            if is_good || self.is_crowded || case.rng.percent(60) {
                 self.connect(case, peer);
             } else if case.rng.percent(30) {
                 self.disconnect(case, peer);
             }
             return true;
         };
-        if !is_good && case.rng.percent(20) {
+        if !is_good && !self.is_crowded && case.rng.percent(20) {
             case.note(|| format!("{:?} not sent to {peer:?}: {datagram:02x?}", self.now));
             case.count("not sent");
             self.endpoint.not_sent(peer, &datagram);
@@ -382,9 +401,15 @@ impl Sim {
             .filter(|(other, (host, _))| **other != connection && *host == here)
             .map(|(_, (_, outstanding))| outstanding.count(self.now))
             .sum();
-        let (_, outstanding) =
-            (self.outstanding.entry(connection)).or_insert_with(|| (here, Outstanding::default()));
+        let (_, outstanding) = (self.outstanding.entry(connection))
+            .or_insert_with(|| (here.clone(), Outstanding::default()));
         outstanding.sent_with(case, datagram, self.nstart, others, self.now);
+        let all = self.outstanding.values();
+        let all: usize = all.map(|(_, it)| it.count(self.now)).sum();
+        assert!(all <= ROOM, "{all} are outstanding to all servers");
+        if all == ROOM {
+            case.count("as many outstanding as there is room for");
+        }
 
         let packet = Packet::from_bytes(datagram).expect("a message");
         let path = packet.get_option(CoapOption::UriPath);

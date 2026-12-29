@@ -4703,3 +4703,138 @@ fn a_bootstrap_that_the_application_wants_does_not_come_once_the_account_is_gone
     let next = world.endpoint.poll_timeout();
     assert!(next.is_none_or(|at| at > world.now), "{next:?}");
 }
+
+/// With so many servers of which none answers, but for those with one of these IDs.
+fn with_silent_servers(count: u16, answering: &[u16]) -> World {
+    let mut world = World::new().without_bootstrap_server();
+    for id in 1..=count {
+        let answers = if answering.contains(&id) {
+            Accept
+        } else {
+            Nothing
+        };
+        world = world.server(id, answers, |instance| {
+            instance.bootstrap_on_failure = Some(false);
+        });
+    }
+    world.start()
+}
+
+/// Goes on for so long. No Register may follow another to a silent server that still counts, and no more
+/// may be outstanding to all of them than there is room for. Returns how often each has got one.
+fn registers_in(world: &mut World, minutes: u64) -> BTreeMap<String, u32> {
+    world.run(minutes);
+    let mut sent = Vec::new();
+    let mut counts = BTreeMap::new();
+    for (at, what) in mem::take(&mut world.log) {
+        let id = what.rsplit_once(' ').unwrap().1.parse().unwrap();
+        if !what.starts_with("register") || !matches!(world.answers[&id], Nothing) {
+            continue;
+        }
+        sent.retain(|(before, _)| before + 247 > at);
+        assert!(sent.iter().all(|(_, to)| *to != what), "{at} {what}");
+        sent.push((at, what.clone()));
+        assert!(sent.len() <= 64, "{} at {at}", sent.len());
+        *counts.entry(what).or_default() += 1;
+    }
+    counts
+}
+
+#[test]
+fn no_request_that_still_counts_is_forgotten_however_many_servers_are_silent() {
+    for count in [16, 17, 20, 40, 64, 65, 100] {
+        let mut world = with_silent_servers(count, &[]);
+        let counts = registers_in(&mut world, 60);
+        // None is passed over.
+        assert_eq!(counts.len(), usize::from(count));
+    }
+}
+
+#[test]
+fn starting_again_forgets_no_request_that_still_counts() {
+    let mut world = with_silent_servers(40, &[]);
+    for _ in 0..3 {
+        world.run_until(world.now + Duration::from_secs(10));
+        (world.endpoint)
+            .start(&mut world.objects, world.now)
+            .unwrap();
+        world.settle();
+    }
+    // Only so many connections stay open for them.
+    let peers = world.endpoint.peers();
+    assert_eq!(peers.filter(|it| world.endpoint.is_spare(*it)).count(), 16);
+    assert_eq!(registers_in(&mut world, 20).len(), 40);
+}
+
+#[test]
+fn a_server_that_answers_has_its_turn_among_more_silent_ones_than_there_is_room_for() {
+    let mut world = with_silent_servers(100, &[100]);
+    world.run(10);
+    assert!(world.is_registered(100));
+    for _ in 0..10 {
+        world.log.clear();
+        (world.endpoint).update(&mut world.objects, world.now);
+        world.settle();
+        world.run(5);
+        assert!(world.log.iter().any(|(_, what)| what == "update 100"));
+    }
+    world.log.clear();
+    (world.endpoint).deregister(&mut world.objects, world.now);
+    world.settle();
+    world.run(8);
+    let what: Vec<_> = world.log.iter().map(|(_, what)| what.as_str()).collect();
+    assert_eq!(what, ["deregister 100"]);
+}
+
+#[test]
+fn a_request_is_sent_again_also_when_there_is_no_room_for_another() {
+    let mut world = with_silent_servers(100, &[]);
+    world.run(2);
+    let mut counts: BTreeMap<Peer, u32> = BTreeMap::new();
+    for peer in &world.registers {
+        *counts.entry(*peer).or_default() += 1;
+    }
+    // Each is sent once and 4 times again (RFC 7252, section 4.8).
+    assert_eq!(counts.into_values().collect::<Vec<_>>(), [5; 64]);
+    // A server that waits for room is not one that has a request outstanding.
+    let waiting = world.endpoint.servers.last().unwrap().peer;
+    assert!(!world.endpoint.has_outstanding(waiting, world.now));
+}
+
+#[test]
+fn servers_without_a_connection_do_not_keep_the_turn_of_others() {
+    let mut world = World::new().without_bootstrap_server();
+    for id in 1..=200 {
+        world = world.server(id, Accept, |instance| {
+            instance.bootstrap_on_failure = Some(false);
+            // They are back at once after each attempt.
+            instance.retry_count = Some(1);
+            instance.retry_timer = Some(1);
+            instance.sequence_delay = Some(1);
+            instance.sequence_count = Some(1000);
+        });
+    }
+    (world.endpoint)
+        .start(&mut world.objects, world.now)
+        .unwrap();
+    // Only the last can be reached.
+    while !world.is_registered(200) {
+        assert!(world.now < Duration::from_secs(10 * MINUTE));
+        while world.endpoint.poll_event().is_some() {}
+        match world.endpoint.poll_transmit(world.now) {
+            Some(Transmit::Datagram(peer, datagram)) if peer.short_server_id() == Some(200) => {
+                if world.connected.contains_key(&peer) {
+                    world.serve(peer, &Packet::from_bytes(&datagram).unwrap());
+                } else {
+                    world.connects(peer, Some(200));
+                    (world.endpoint).connected(peer, &mut world.objects, world.now);
+                }
+            }
+            Some(_) => {}
+            None => {
+                world.now = world.endpoint.poll_timeout().unwrap();
+                (world.endpoint).handle_timeout(&mut world.objects, world.now);
+            }
+        }
+    }
+}
