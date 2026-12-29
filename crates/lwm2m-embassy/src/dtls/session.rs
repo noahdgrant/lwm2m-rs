@@ -21,11 +21,13 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// handshake, and the last is mostly not sent.
 const RETRANSMISSIONS: usize = 6;
 
-/// How many datagrams are kept until those before them arrive, each way. A flight with a pre-shared
-/// key has at most three messages, which fit in one or two.
+/// How many datagrams wait to be sent, and how many records with data are kept until the handshake is
+/// done, or until all of their datagram has been read. A flight with a pre-shared key has at most three
+/// messages, which fit in one or two datagrams.
 const MAX_QUEUED: usize = 5;
 
-/// How many bytes are kept of datagrams that cannot be checked yet. What all of a handshake takes
+/// How many bytes are kept of handshake messages that wait for those before them or for the rest of
+/// their fragments. What all of a handshake takes
 /// is limited by a few times this, whatever is forged.
 const MAX_QUEUED_BYTES: usize = 4 * 1024;
 

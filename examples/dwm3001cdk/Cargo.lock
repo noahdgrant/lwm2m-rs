@@ -343,7 +343,7 @@ dependencies = [
 [[package]]
 name = "dtls-rs"
 version = "0.1.0"
-source = "git+https://github.com/noahdgrant/dtls-rs?rev=986feb7c589ee150e243b1965ad88d046023baba#986feb7c589ee150e243b1965ad88d046023baba"
+source = "git+https://github.com/noahdgrant/dtls-rs?rev=1e183d6ec2a3762fe8bc17522d8588cd2c01bdab#1e183d6ec2a3762fe8bc17522d8588cd2c01bdab"
 dependencies = [
  "arrayvec",
  "log",
