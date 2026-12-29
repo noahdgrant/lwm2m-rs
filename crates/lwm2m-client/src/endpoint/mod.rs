@@ -1208,6 +1208,9 @@ impl<R: Random + Clone> Endpoint<R> {
             // Nothing can acknowledge its requests now.
             self.unheard.retain(|it| it.peer != peer);
             self.closing.push_back(peer);
+        } else if self.security_instance(peer).is_some() {
+            // That was the one before.
+            self.closing.retain(|it| *it != peer);
         }
         if was_connected {
             (self.outstanding).retain(|(at, _)| Some(at) != place.as_ref());

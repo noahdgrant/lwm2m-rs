@@ -2959,6 +2959,25 @@ fn of_the_registers_of_two_accounts_of_a_server_only_the_last_goes_on_after_a_st
     assert!(world.registers.iter().all(|peer| *peer == last));
 }
 
+#[test]
+fn a_new_connection_is_not_closed_in_place_of_the_last() {
+    let mut world = World::new().server(1, Nothing, any).start();
+    let peer = world.peer(1);
+    while !(world.endpoint.closing).contains(&peer) {
+        assert!(sends_only(&mut world));
+        world.now = world.endpoint.poll_timeout().unwrap();
+        (world.endpoint).handle_timeout(&mut world.objects, world.now);
+    }
+    (world.endpoint).connected(peer, &mut world.objects, world.now);
+    assert!(sends_only(&mut world));
+}
+
+/// Sends what is due. Returns whether that was all there was to do with a connection.
+fn sends_only(world: &mut World) -> bool {
+    let mut transmits = core::iter::from_fn(|| world.endpoint.poll_transmit(world.now));
+    transmits.all(|it| matches!(it, Transmit::Datagram(..)))
+}
+
 /// How many Registers leave, with what else there is to do now.
 fn registers_that_leave(world: &mut World) -> usize {
     let transmits = core::iter::from_fn(|| world.endpoint.poll_transmit(world.now));
