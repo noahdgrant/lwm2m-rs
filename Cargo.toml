@@ -27,7 +27,7 @@ lwm2m-tokio = { version = "=0.1.0", path = "crates/lwm2m-tokio", default-feature
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 # In code it is `dtls`. crates.io takes no crate that depends on a Git repository, so this cannot be on
 # main until it is there too.
-dtls-rs = { git = "https://github.com/noahdgrant/dtls-rs", rev = "5d7cc51ea20afb16c67f4a4996558cf69ecd18c8", default-features = false }
+dtls-rs = { git = "https://github.com/noahdgrant/dtls-rs", rev = "986feb7c589ee150e243b1965ad88d046023baba", default-features = false }
 # Our fork, which has name constraints on directory names. The same goes for it.
 rustls-webpki = { git = "https://github.com/noahdgrant/webpki", rev = "53d30a4db8c9c88664ed8d2615fc38678127a303", default-features = false }
 coap-lite = { version = "0.13.3", default-features = false }

@@ -34,12 +34,13 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// handshake, and the last is mostly not sent.
 const RETRANSMISSIONS: usize = 6;
 
-/// How many datagrams of a handshake are kept until those before them arrive. A message in more
-/// fragments than this never gets through.
+/// How many records with data are kept until the handshake is done, or until all of their datagram has
+/// been read. Those after them are dropped.
 const MAX_QUEUED: usize = 5;
 
-/// The most memory for them, and for the buffers that wait to be used again. A message larger than
-/// this never gets through. With certificates of 4,000 bytes on both sides nine of ten handshakes
+/// The most memory for the messages of a handshake that wait for those before them or for the rest of
+/// their fragments, and for the buffers that wait to be used again. A message larger than this never
+/// gets through. With certificates of 4,000 bytes on both sides nine of ten handshakes
 /// were done over a network that loses a quarter of all datagrams, and more room did not help.
 const MAX_QUEUED_BYTES: usize = 8 * 1024;
 

@@ -27,15 +27,6 @@ use crate::UdpPeer;
 /// The largest datagram that is taken for a handshake. All that a client sends in one fits in it.
 pub const MAX_HANDSHAKE_DATAGRAM: usize = 2048;
 
-/// How many records a datagram may have during a handshake. Each takes the library memory and time,
-/// however small it is. A client with a pre-shared key never has more to send at once than a
-/// ClientKeyExchange, a ChangeCipherSpec and a Finished.
-const MAX_HANDSHAKE_RECORDS: usize = 3;
-
-/// The same for a server that takes raw public keys or certificates. Such a client also has a
-/// Certificate and a CertificateVerify.
-const MAX_HANDSHAKE_RECORDS_WITH_KEYS: usize = 5;
-
 /// How many bytes a client may send in all for one handshake. With the longest identity a client
 /// needs 1.5 kB, less with a raw public key, and 0.5 kB more than its certificate has. It repeats
 /// that 6 times at most, and mostly not once.
@@ -113,14 +104,8 @@ impl Trust {
         // The library needs one of the two. Without any, no key is found.
         let has_pre_shared_keys = pre_shared_keys.is_some() || !has_own;
         let clients = Arc::new(Clients::new(pre_shared_keys, endpoints, owners));
-        let max_records = if has_own {
-            MAX_HANDSHAKE_RECORDS_WITH_KEYS
-        } else {
-            MAX_HANDSHAKE_RECORDS
-        };
         let mut config = configure()
             .kx_groups(&GROUPS)
-            .max_handshake_records(max_records)
             .max_handshake_bytes(MAX_HANDSHAKE_BYTES);
         if has_pre_shared_keys {
             config = config.with_psk_server(None, clients.clone());

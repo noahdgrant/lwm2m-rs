@@ -17,6 +17,6 @@ async fn handshakes_that_are_never_completed_take_little_memory() {
     let address = server.local_addr().unwrap();
     tokio::spawn(async move { server.receive(&mut [0; 2048]).await.map(drop) });
     let probe = Probe::new(address, |silent| connector(silent, "device")).await;
-    let grown = grown_by_handshakes(address, &probe, None, 3).await;
+    let grown = grown_by_handshakes(address, &probe, None).await;
     assert!(grown < MOST, "{grown} bytes");
 }

@@ -44,17 +44,17 @@ async fn relay(client: UdpSocket, server: Arc<UdpSocket>) {
 async fn attack(forged: &UdpSocket, probe: &Probe) {
     let mut number = 0;
     for size in [2030, 2035, 18_418, 18_419] {
-        for count in 1..=8 {
-            number += 10;
+        for count in (1..=8).chain([100]) {
+            number += 200;
             let small = (0..count).map(|n| record(CHANGE_CIPHER_SPEC, 0, number + n, &[1]));
             let small = small.collect::<Vec<_>>().concat();
             // Behind one that seems to be encrypted.
             let hidden = [record(APPLICATION_DATA, 1, number, &[0; 40]), small.clone()].concat();
             forged.send(&small).await.unwrap();
-            let plain = record(CHANGE_CIPHER_SPEC, 0, number + 9, &vec![1; size]);
+            let plain = record(CHANGE_CIPHER_SPEC, 0, number + 199, &vec![1; size]);
             forged.send(&plain).await.unwrap();
             forged.send(&hidden).await.unwrap();
-            let encrypted = record(APPLICATION_DATA, 1, number + 9, &vec![0; size]);
+            let encrypted = record(APPLICATION_DATA, 1, number + 199, &vec![0; size]);
             forged.send(&encrypted).await.unwrap();
             probe.wait().await;
         }

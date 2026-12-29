@@ -326,24 +326,10 @@ fn is_finished_by(server: &mut Sessions, device: &Device, datagram: &[u8], now: 
 }
 
 #[test]
-fn a_datagram_of_a_handshake_has_no_more_than_a_client_has_to_say() {
+fn a_datagram_of_a_handshake_is_only_taken_if_it_is_not_too_large() {
     let now = Instant::now();
-    let with_key = || configuration("device", &KEY, None);
-    for (make, setup, most) in [
-        (server as fn(DtlsConfig, Instant) -> Sessions, with_key(), 3),
-        (server_of_both, raw(&DEVICE), 5),
-    ] {
-        let mut server = make(DtlsConfig::default(), now);
-        let mut device = Device::start("192.0.2.1:7", &setup, now);
-        let flight = raw_public_keys::flight(&mut server, &mut device, now);
-        assert_eq!(records(&flight).count(), most);
-        let one_more = [padding(20), flight.clone()].concat();
-        assert!(!is_finished_by(&mut server, &device, &one_more, now));
-        assert!(is_finished_by(&mut server, &device, &flight, now));
-    }
-
-    let mut server = server_of_both(DtlsConfig::default(), now);
-    let mut device = Device::start("192.0.2.1:7", &with_key(), now);
+    let mut server = server(DtlsConfig::default(), now);
+    let mut device = Device::new("192.0.2.1:7", "device", now);
     let flight = raw_public_keys::flight(&mut server, &mut device, now);
     let of_size = |size: usize| [padding(size - flight.len()), flight.clone()].concat();
     assert!(!is_finished_by(&mut server, &device, &of_size(2049), now));
@@ -357,19 +343,24 @@ fn message_that_is_none(length: u16) -> Vec<u8> {
     [&start[..], &length.to_be_bytes(), &content].concat()
 }
 
-/// No client needs more than 16 KiB.
+/// No client needs more than 16 KiB. All that comes counts, however many records it is in.
 #[test]
 fn a_client_that_sends_too_much_in_a_handshake_does_not_get_to_its_end() {
     let now = Instant::now();
-    for (count, ends) in [(7, true), (9, false)] {
-        let mut server = server(DtlsConfig::default(), now);
-        let mut device = Device::new("192.0.2.1:7", "device", now);
-        let flight = raw_public_keys::flight(&mut server, &mut device, now);
-        for _ in 0..count {
-            server.receive(device.address, &message_that_is_none(2000), now);
+    // Less than the client has to say, so what is left at the end is not enough for that.
+    for useless in [message_that_is_none(40 - 13), padding(20).repeat(2)] {
+        assert_eq!(useless.len(), 40);
+        for (count, ends) in [(380, true), (410, false)] {
+            let mut server = server(DtlsConfig::default(), now);
+            let mut device = Device::new("192.0.2.1:7", "device", now);
+            let flight = raw_public_keys::flight(&mut server, &mut device, now);
+            assert!(flight.len() > useless.len());
+            for _ in 0..count {
+                server.receive(device.address, &useless, now);
+            }
+            let finished = is_finished_by(&mut server, &device, &flight, now);
+            assert_eq!(finished, ends, "{count}");
         }
-        let finished = is_finished_by(&mut server, &device, &flight, now);
-        assert_eq!(finished, ends, "{count}");
     }
 }
 

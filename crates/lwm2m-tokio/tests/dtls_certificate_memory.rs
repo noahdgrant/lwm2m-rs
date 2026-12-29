@@ -57,7 +57,7 @@ async fn handshakes_with_the_certificate_of_another_take_little_memory() {
     };
     let probe = Probe::new(address, connector).await;
     let shown = certificates(&shown.each_ref().map(Vec::as_slice));
-    let grown = grown_by_handshakes(address, &probe, Some(&shown), 5).await;
+    let grown = grown_by_handshakes(address, &probe, Some(&shown)).await;
     assert!(FOLLOWED.load(Ordering::Relaxed) > 0);
     assert!(grown < MOST, "{grown} bytes");
 }

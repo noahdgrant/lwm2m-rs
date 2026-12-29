@@ -92,7 +92,7 @@ const CLIENTS: usize = 300;
 const SERVER_HELLO: u8 = 2;
 const CERTIFICATE: u8 = 11;
 
-/// How much of a Certificate message comes in one datagram. The server takes 5 of them.
+/// How much of a Certificate message comes in one datagram. The server takes one of 8 KiB in all.
 const PART: usize = 1400;
 
 /// A length of a handshake message, which has 3 bytes.
@@ -144,17 +144,13 @@ fn useless(message: u8, number: u16, offset: u16, sizes: &[usize]) -> Vec<u8> {
 }
 
 /// The memory that a server in this process takes more once many clients have sent it what makes a
-/// handshake as large as it can be. `records` is how many it takes in a datagram. They first show
-/// what is `shown`, the body of a Certificate message.
-pub async fn grown_by_handshakes(
-    server: SocketAddr,
-    probe: &Probe,
-    shown: Option<&[u8]>,
-    records: usize,
-) -> usize {
+/// handshake as large as it can be. They first show what is `shown`, the body of a Certificate message.
+pub async fn grown_by_handshakes(server: SocketAddr, probe: &Probe, shown: Option<&[u8]>) -> usize {
     let before = memory();
     let mut clients = Vec::new();
-    for _ in 0..CLIENTS {
+    for n in 0..CLIENTS {
+        // In a datagram: as many as a client has to say, or many more.
+        let records = if n % 2 == 0 { 5 } else { 40 };
         let client = connected(server).await;
         client.send(&probe.hello).await.unwrap();
         let verify = answer(&client, HELLO_VERIFY_REQUEST).await;
@@ -173,25 +169,27 @@ pub async fn grown_by_handshakes(
             }
             message += 1;
         }
-        for records in [records, records + 1] {
-            // The first round only fills the queue. The sizes of the others are such that a buffer
-            // has to grow, and gets twice what it had.
-            for size in [0, 900, 910, 1850] {
-                for _ in 0..6 {
-                    // Of an earlier part than all before it, so it is kept and the last is not. It
-                    // is small, but gets the buffers that were made large.
-                    offset -= 10;
-                    let mut sizes = vec![1; records];
-                    let small = useless(message, number, offset, &sizes);
-                    client.send(&small).await.unwrap();
+        // The first round only fills the queue. The sizes of the others are such that a buffer
+        // has to grow, and gets twice what it had.
+        for size in [0, 900, 910, 1850] {
+            for _ in 0..6 {
+                // Of an earlier part than all before it, so it is kept and the last is not. It
+                // is small, but gets the buffers that were made large.
+                offset -= 10;
+                let mut sizes = vec![1; records];
+                let small = useless(message, number, offset, &sizes);
+                client.send(&small).await.unwrap();
+                number += 10;
+                for place in 0..if size == 0 { 0 } else { records } {
+                    // Taken for a repetition, so it is copied to free buffers and dropped.
+                    sizes[place] = size;
+                    let large = useless(message, number, offset, &sizes);
+                    client.send(&large).await.unwrap();
+                    sizes[place] = 1;
                     number += 10;
-                    for place in 0..if size == 0 { 0 } else { records } {
-                        // Taken for a repetition, so it is copied to free buffers and dropped.
-                        sizes[place] = size;
-                        let large = useless(message, number, offset, &sizes);
-                        client.send(&large).await.unwrap();
-                        sizes[place] = 1;
-                        number += 10;
+                    // Or there is no room for them in the socket of the server.
+                    if place % 10 == 9 {
+                        probe.wait().await;
                     }
                 }
                 probe.wait().await;

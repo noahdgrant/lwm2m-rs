@@ -39,6 +39,6 @@ async fn handshakes_with_the_public_key_of_another_take_little_memory() {
     };
     let probe = Probe::new(address, connector).await;
     let shown = raw_public_key(&DEVICE.public());
-    let grown = grown_by_handshakes(address, &probe, Some(&shown), 5).await;
+    let grown = grown_by_handshakes(address, &probe, Some(&shown)).await;
     assert!(grown < MOST, "{grown} bytes");
 }
