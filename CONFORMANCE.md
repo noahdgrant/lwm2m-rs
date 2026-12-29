@@ -29,7 +29,7 @@ An item that is in the lists of Core and of Transport counts in both. The headin
 The tables are about `lwm2m` with its default features, `client`, `server`, `tokio`, `dtls` and `cbc`, and with `access-control` and `firmware-update`, which are off by default. The totals count these two as there. In other builds:
 
 - Without `dtls`, in `lwm2m` or `lwm2m-tokio`, there is only NoSec. So SEC-001-C-M, SEC-002-S-M, SEC-006-S-M and both BOOT-010 are a no, and all of these are mandatory.
-- Without `cbc`, which has the two cipher suites with CBC, a server has no more than those with CCM.
+- Without `cbc` a server does not have the two cipher suites with CBC, which it MUST have (Transport 5.2.8).
 - `lwm2m-embassy`, or the feature `embassy`, has the client only. With its feature `dtls`, which is off by default there, it has DTLS with pre-shared keys. Without it there is only NoSec, and SEC-001-C-M and BOOT-010-C-M are a no.
 - `lwm2m-client` and `lwm2m-server` by themselves have no sockets and no DTLS: these are the application's then.
 - Without `access-control`, SEC-008-C-O and OBJ-003-C-O are a no, and without `firmware-update` OBJ-006-C-O is. All three are optional.
