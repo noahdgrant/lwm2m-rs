@@ -40,7 +40,7 @@ use crate::{
 pub const TARGET: Target = Target {
     name: "calls",
     run,
-    cases: 6000,
+    cases: 200_000,
     reaches: &[
         "as many outstanding as may be",
         "started",
@@ -152,7 +152,18 @@ impl Sim {
                 self.change_account(1 + case.rng.below(3) as u16);
                 self.start(case);
             }
-            2 => self.deregister(case),
+            2 => {
+                // What is due then may not leave any more.
+                if case.rng.percent(50) {
+                    self.endpoint.handle_timeout(&mut self.objects, self.now);
+                }
+                self.deregister(case);
+                if case.rng.percent(50)
+                    && let Some(peer) = self.any_peer(&mut case.rng)
+                {
+                    self.disconnect(case, peer);
+                }
+            }
             3 if case.rng.percent(30) => self.move_away(case),
             4 => {
                 if let Some(peer) = self.any_peer(&mut case.rng) {
