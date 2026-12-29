@@ -593,6 +593,22 @@ async fn a_move_that_the_application_tells_of_between_two_attempts_counts() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_move_that_the_application_tells_of_has_a_connection_made_that_failed() {
+    let fates = [
+        Fate::Ends(NEW_ADDRESS),
+        Fate::None,
+        // It says when the Register was sent.
+        Fate::Ends(io::ErrorKind::ConnectionAborted),
+    ];
+    let (endpoint, mut events, _) = scripted_endpoint(&fates).await;
+    until_ended(&mut events, io::ErrorKind::AddrNotAvailable).await;
+    endpoint.reconnect().await.unwrap();
+    // And not only when the Register is due again.
+    let after = until_ended(&mut events, io::ErrorKind::ConnectionAborted).await;
+    assert!(after < Duration::from_secs(1), "{after:?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_connection_that_cannot_be_made_is_tried_again_with_pauses_whatever_the_error() {
     // The Register, and its four retransmissions.
     assert_eq!(connections_of_a_client(&[Fate::None]).await, 5);
