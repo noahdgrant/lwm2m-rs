@@ -863,6 +863,12 @@ impl Transfers {
         }
     }
 
+    /// See [`Exchanges::give_up_requests`].
+    #[doc(hidden)]
+    pub fn give_up_requests(&mut self, is_it: impl Fn(&Packet) -> bool) {
+        self.exchanges.give_up_requests(is_it);
+    }
+
     /// Sends a request, or a response with no request to answer, which is not split: see
     /// [`notify`](Self::notify). Returns the message ID it was given, which the events about it
     /// carry.

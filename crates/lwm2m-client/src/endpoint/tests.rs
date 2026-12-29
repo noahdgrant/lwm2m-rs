@@ -2804,6 +2804,76 @@ fn a_new_address_after_a_start_does_not_wait_for_a_request_from_the_last() {
     assert!(!world.connected.contains_key(&old));
 }
 
+/// The device has moved, but only its new connection says so.
+#[test]
+fn a_new_connection_after_a_start_does_not_say_that_the_device_has_moved() {
+    let mut world = World::new().server(1, Accept, any).start();
+    world.log();
+    let old = world.peer(1);
+    (world.endpoint).update(&mut world.objects, world.now);
+    assert!(world.endpoint.poll_transmit(world.now).is_some());
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    let new = world.endpoint.servers[0].peer;
+    world.connects(new, Some(1));
+    (world.endpoint).connected(new, &mut world.objects, world.now);
+    world.settle();
+    assert_eq!(world.log(), [""; 0]);
+    (world.endpoint).connected(old, &mut world.objects, world.now);
+    world.settle();
+    assert_eq!(world.log(), ["0 register 1"]);
+}
+
+#[test]
+fn an_unanswered_register_is_sent_again_only_to_a_server_that_the_device_still_has() {
+    for (stays, starts, expected) in [
+        (true, 1, &["0 register 1", "2 register 1"][..]),
+        (false, 1, &["0 register 1", "0 register 2"]),
+        // It is on a spare connection already.
+        (false, 2, &["0 register 1", "0 register 2"]),
+    ] {
+        let mut world = World::new().server(1, Nothing, any).start();
+        for _ in 1..starts {
+            (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+            world.settle();
+        }
+        if !stays {
+            world.objects.0.accounts.remove(&1);
+            world.objects.1.accounts.remove(&1);
+            world = world.server(2, Accept, any);
+        }
+        // From now on each that is sent again shows.
+        world.seen.clear();
+        (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+        world.answers.insert(1, Accept);
+        world.settle();
+        world.run(5);
+        let log = world.log();
+        assert!(log.starts_with(&expected.iter().map(|it| it.to_string()).collect::<Vec<_>>()));
+        assert_eq!(log.len(), if stays { 3 } else { 2 }, "{log:?}");
+        assert!(
+            !world
+                .endpoint
+                .peers()
+                .any(|peer| world.endpoint.is_spare(peer))
+        );
+    }
+}
+
+#[test]
+fn a_register_that_is_not_sent_again_still_counts() {
+    let mut world = World::new().server(1, Nothing, any).start();
+    let account = world.objects.0.accounts.remove(&1).unwrap();
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    world.settle();
+    world.objects.0.accounts.insert(1, account);
+    world.answers.insert(1, Accept);
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    world.run(5);
+    let log = world.log();
+    let registers: Vec<_> = log.iter().filter(|it| it.ends_with("register 1")).collect();
+    assert_eq!(registers, ["0 register 1", "247 register 1"]);
+}
+
 #[test]
 fn a_spare_connection_that_ends_leaves_its_request_outstanding() {
     let mut world = World::new().server(1, Accept, any).start();

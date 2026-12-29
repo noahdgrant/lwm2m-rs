@@ -186,12 +186,12 @@ use core::{fmt, mem, time::Duration};
 use lwm2m_core::{
     blockwise::{self, Admission, Transfers},
     bootstrap::BootstrapRequest,
-    coap::Packet,
+    coap::{CoapOption, MessageClass, Packet, RequestType},
     data::{DataFormat, Node},
     exchange::SendError,
     path::Path,
     random::Random,
-    registration::{ProtocolVersion, Register},
+    registration::{ProtocolVersion, REGISTER_PATH, Register},
     status::StatusCode,
 };
 
@@ -851,7 +851,9 @@ impl<R: Random + Clone> Endpoint<R> {
     /// when there are none. From then on it goes on by itself.
     ///
     /// Whatever was under way ends. The servers are not told that a registration ends, as a new one
-    /// takes its place: call [`deregister`](Self::deregister) before when that is not so.
+    /// takes its place: call [`deregister`](Self::deregister) before when that is not so. A Register
+    /// that a server has not acknowledged is not sent again when the device has no account of that
+    /// server any more. One that did arrive has it hold a registration until the lifetime ends.
     ///
     /// The first bootstrap does not wait. Those after it do as if this had not been called, but for
     /// servers that the application has given another number, address or instance.
@@ -1153,9 +1155,17 @@ impl<R: Random + Clone> Endpoint<R> {
     }
 
     /// Tells it that there is a new connection to this peer. When there is one already, that is over,
-    /// and the device has another address: no request from the one before is outstanding any more. So
-    /// do not call it then for a socket that has the same address
-    /// ([`has_outstanding`](Self::has_outstanding)).
+    /// and the device has another address: no request over the one before to this peer is outstanding any
+    /// more, nor over those to its server that have ended. So do not call it then for a socket that has
+    /// the same address ([`has_outstanding`](Self::has_outstanding)).
+    ///
+    /// When a device has another address, call this for each of its [`peers`](Self::peers), also for the
+    /// [spare](Self::is_spare) ones, which get no other connection by that. The first connection to a
+    /// new peer, such as after a [`start`](Self::start), does not say that the device has moved. So a
+    /// request over a spare one to the same server goes on counting, up to 247 seconds after it was
+    /// first sent, until this is called for that one too: from the same address the server can still
+    /// acknowledge it, and only [`nstart`](lwm2m_core::exchange::Params::nstart) may be outstanding (RFC
+    /// 7252, sections 4.4 and 4.7).
     pub fn connected(&mut self, peer: Peer, objects: &mut dyn Objects, now: Duration) {
         let mut all = self.all_transfers();
         let place = all.find_map(|(of, uri, _)| place(uri).filter(|_| of == peer));
@@ -1785,6 +1795,23 @@ impl<R: Random + Clone> Endpoint<R> {
         }
     }
 
+    /// Has no Register go out again to a server that the device is done with. It would have the server
+    /// hold a registration that nothing ends before its lifetime does. A server that the device goes on
+    /// with has the next Register take its place (LwM2M Core 1.1, section 6.2.1).
+    fn give_up_registers(&mut self, now: Duration) {
+        if self.unheard.is_empty() {
+            return;
+        }
+        let servers = self.servers.iter().chain(&self.leaving);
+        let places: Vec<_> = servers.map(|it| place(&it.account.uri)).collect();
+        for unheard in &mut self.unheard {
+            if !places.iter().flatten().any(|place| *place == unheard.place) {
+                unheard.transfers.give_up_requests(is_register);
+            }
+        }
+        self.close_heard(now);
+    }
+
     /// Closes the connections on which nothing is outstanding any more.
     fn close_heard(&mut self, now: Duration) {
         let closing = &mut self.closing;
@@ -2055,6 +2082,7 @@ impl<R: Random + Clone> Endpoint<R> {
         for server in &mut self.servers {
             server.client.hold_rights(until);
         }
+        self.give_up_registers(now);
         self.share(now);
     }
 
@@ -2417,6 +2445,13 @@ impl<R> Server<R> {
     fn proven_at(&self) -> Option<Duration> {
         Some(self.accepted_at?.saturating_add(PROOF))
     }
+}
+
+/// Whether it is a Register, and not an Update, which has the path of the registration.
+fn is_register(packet: &Packet) -> bool {
+    let path = packet.get_option(CoapOption::UriPath);
+    packet.header.code == MessageClass::Request(RequestType::Post)
+        && path.is_some_and(|path| path.iter().eq([REGISTER_PATH.as_bytes()]))
 }
 
 /// Remembers the requests of a connection that is closed.
