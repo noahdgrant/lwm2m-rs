@@ -824,6 +824,26 @@ fn a_server_whose_address_is_not_known_yet_is_asked_for_again() {
 }
 
 #[test]
+fn a_register_that_never_left_does_not_hold_up_the_next() {
+    let mut world = world();
+    let endpoint = endpoint(with_accounts(objects(), &[(1, PORT)]));
+    let (device, stack) = (Rc::clone(&endpoint), world.device);
+    let began = Instant::now();
+    world.spawn(async move {
+        let mut buffers = EndpointBuffers::<SOCKETS>::new();
+        let store = |_: &_, _: &_, _| ready(Ok::<_, ()>(()));
+        // Nothing can be sent to port 0.
+        let mut ports = [0, PORT].into_iter();
+        let address = |_: &Objects, _| Some(IpEndpoint::from((SERVER, ports.next().unwrap())));
+        device.run(stack, &mut buffers, address, store).await
+    });
+    endpoint.start().unwrap();
+    // It gives up after 93 seconds at most, and waits for the retry timer.
+    world.until(93 + 61, |_| endpoint.is_registered(1));
+    assert!(Instant::now() - began >= Duration::from_secs(62));
+}
+
+#[test]
 fn a_server_whose_address_nobody_has_does_not_use_up_the_sockets() {
     let mut world = world();
     let endpoint = endpoint(with_accounts(objects(), &[(1, PORT)]));

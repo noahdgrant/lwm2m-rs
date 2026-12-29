@@ -276,8 +276,6 @@ struct Peer {
     /// The registrations that have this address. The last is the one that was made or updated
     /// last, and the only one that requests may be sent to: see [`Self::current`].
     registrations: Vec<RegistrationId>,
-    /// The name of the client that requests were last sent to, also when its registration has ended.
-    endpoint: String,
     /// How many of them, from the first, were heard before a client whose registration ended
     /// without a word from it. That client may still be here.
     superseded: usize,
@@ -392,7 +390,15 @@ struct Move<A> {
 /// ([`nstart`](lwm2m_core::exchange::Params::nstart)). One that the device neither acknowledges nor
 /// answers has the others wait until 247 seconds after it was first sent, also once it has ended (RFC
 /// 7252, section 4.7). With [`free_slot_early`](lwm2m_core::exchange::Params::free_slot_early) it
-/// does not, which breaks that rule. Those to other devices do not wait for them. A composite read also waits for the answer to the one before it, and for the rest of a large
+/// does not, which breaks that rule. Those to other devices do not wait for them.
+///
+/// When a registration ends, moves to another address or makes place for a new one, the server sends
+/// again only a plain read that the device has not acknowledged. It gives up any other request, as the
+/// device could do that a second time, such as restart once more. It may still do it once, as the
+/// request can be on its way. So a device that restarts without having acknowledged one gets the next
+/// request later, as above.
+///
+/// A composite read also waits for the answer to the one before it, and for the rest of a large
 /// notification of a [composite observation](Observe::composite), and holds up the requests to the
 /// device that were made after it.
 ///
@@ -904,7 +910,6 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             transfers: Transfers::new(self.config.transfers, u32::from_ne_bytes(seed)),
             fresh: Fresh::new(self.config.fresh_within),
             registrations: Vec::new(),
-            endpoint: String::new(),
             superseded: 0,
             forget_at: Some(forget_at),
             timer: None,
@@ -1818,18 +1823,6 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         if let Some(last) = last.filter(|last| *last != id) {
             self.silence(&last, address);
         }
-        self.meet(address);
-    }
-
-    /// Sees which client has this address now. What another was asked to do is not for that one.
-    fn meet(&mut self, address: &A) {
-        if let Some(peer) = self.peers.get_mut(address)
-            && let Some(registration) = peer.current().and_then(|id| self.registry.get(&id))
-            && peer.endpoint != registration.endpoint
-        {
-            peer.transfers.forget_unsafe();
-            peer.endpoint.clone_from(&registration.endpoint);
-        }
     }
 
     /// Stops all that is under way to the device that had this address until now.
@@ -1840,7 +1833,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         self.interrupt(device, asleep, &error);
         self.move_observations(device, address, address, &error);
         if let Some(peer) = self.peers.get_mut(address) {
-            peer.transfers.let_go_cancels();
+            peer.transfers.keep_reads();
         }
         self.schedule(address);
     }
@@ -1861,9 +1854,9 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let forget_at = self.forget_at(now);
         if let Some(peer) = self.peers.get_mut(address) {
             if peer.current() == Some(*id) {
-                // What was sent goes on until the client has it, as it may still be there. Otherwise the
-                // next request to this address would wait until that does not count any more.
-                peer.transfers.let_go_cancels();
+                // A read that was sent goes on until the client has it, so that the next request to this
+                // address does not have to wait until it does not count any more.
+                peer.transfers.keep_reads();
             }
             peer.take(id, left);
             if peer.registrations.is_empty() && peer.forget_at.is_none() {
@@ -1871,7 +1864,6 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 self.forgetting.insert((forget_at, address.clone()));
             }
         }
-        self.meet(address);
         self.schedule(address);
     }
 }

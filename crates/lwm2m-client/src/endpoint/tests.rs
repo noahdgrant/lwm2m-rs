@@ -2869,6 +2869,7 @@ fn a_bootstrap_server_that_is_a_server_has_one_request_outstanding() {
     world.log();
     world.answers.insert(1, Nothing);
     (world.endpoint).update(&mut world.objects, world.now);
+    world.settle();
     (world.endpoint)
         .bootstrap(&mut world.objects, world.now)
         .unwrap();
@@ -2880,25 +2881,228 @@ fn a_bootstrap_server_that_is_a_server_has_one_request_outstanding() {
     assert_eq!(world.log()[0], "2 bootstrap");
 }
 
+/// The accounts 1 and 3 have the same server.
+fn sharing() -> World {
+    let mut world = World::new()
+        .server(1, Accept, any)
+        .server(2, Accept, any)
+        .server(3, Accept, any);
+    let accounts = &mut world.objects.0.accounts;
+    accounts.get_mut(&3).unwrap().uri = accounts[&1].uri.clone();
+    let mut world = world.start();
+    assert!((1..=3).all(|id| world.is_registered(id)));
+    world.log();
+    world
+}
+
 #[test]
 fn a_client_that_always_has_something_to_send_leaves_room_for_another_of_its_server() {
-    let mut world = World::new().server(1, Accept, any).server(2, Accept, any);
-    let accounts = &mut world.objects.0.accounts;
-    accounts.get_mut(&2).unwrap().uri = accounts[&1].uri.clone();
-    let mut world = world.start();
-    assert!(world.is_registered(1) && world.is_registered(2));
-    world.log();
-    for _ in 0..3 {
-        (world.endpoint).update(&mut world.objects, world.now);
-        // The first has another at once.
-        let Some(Transmit::Datagram(peer, update)) = world.endpoint.poll_transmit(world.now) else {
-            panic!("there is no Update");
-        };
-        let update = Packet::from_bytes(&update).unwrap();
-        world.serve(peer, &update);
-        (world.endpoint).update(&mut world.objects, world.now);
+    // Nor do the answers to a server that asks all the time count, of whichever account it is.
+    for reader in [None, Some(1), Some(2), Some(3)] {
+        let mut world = sharing();
+        for _ in 0..3 {
+            (world.endpoint).update(&mut world.objects, world.now);
+            if let Some(reader) = reader {
+                world.ask(world.peer(reader), RequestType::Get, "/3/0/11", &[]);
+            }
+            for _ in 0..3 {
+                let transmit = world.endpoint.poll_transmit(world.now);
+                let Some(Transmit::Datagram(peer, datagram)) = transmit else {
+                    break;
+                };
+                world.serve(peer, &Packet::from_bytes(&datagram).unwrap());
+                // The first has another at once.
+                world.endpoint.servers[0].client.update(world.now);
+            }
+        }
+        let log = world.whole_log();
+        assert!(log.contains(&"0 update 3".into()), "{reader:?}: {log:?}");
     }
-    assert!(world.whole_log().iter().any(|it| it == "0 update 2"));
+}
+
+#[test]
+fn a_new_bootstrap_does_not_go_before_a_client_of_its_server_that_waits() {
+    let mut config = Config::default();
+    config.bootstrap.retry.count = 1;
+    config.bootstrap.retry.sequence_count = 1;
+    let mut world = World::with(config).server(1, Accept, any);
+    let accounts = &mut world.objects.0.accounts;
+    accounts.get_mut(&0).unwrap().uri = accounts[&1].uri.clone();
+    world.answers.insert(0, Nothing);
+    let mut world = world.start();
+    world.log();
+    let bootstrap = |world: &mut World| {
+        (world.endpoint)
+            .bootstrap(&mut world.objects, world.now)
+            .unwrap();
+        world.settle();
+    };
+    bootstrap(&mut world);
+    (world.endpoint).update(&mut world.objects, world.now);
+    world.settle();
+    // The first has failed, and still counts.
+    world.run(2);
+    bootstrap(&mut world);
+    world.run(3);
+    let expected = ["0 bootstrap", "247 update 1", "247 bootstrap"];
+    assert_eq!(world.whole_log(), expected);
+}
+
+#[test]
+fn a_request_that_could_not_be_sent_keeps_its_place() {
+    let mut world = sharing();
+    (world.endpoint).update(&mut world.objects, world.now);
+    let mut ids = BTreeSet::new();
+    let end = world.now + Duration::from_secs(90);
+    for round in 0.. {
+        while let Some(transmit) = world.endpoint.poll_transmit(world.now) {
+            let Transmit::Datagram(peer, datagram) = transmit else {
+                continue;
+            };
+            if peer.short_server_id() == Some(2) {
+                continue;
+            }
+            if round < 2 {
+                (world.endpoint).not_sent(peer, &datagram);
+            } else {
+                // Nobody answers.
+                ids.insert((peer, datagram[2..4].to_vec()));
+            }
+        }
+        let next = world.endpoint.poll_timeout().unwrap();
+        if next > end {
+            break;
+        }
+        world.now = next;
+        (world.endpoint).handle_timeout(&mut world.objects, next);
+    }
+    assert_eq!(ids.len(), 1, "{ids:?}");
+}
+
+/// The accounts 1 and 3 have the same server, which may have two requests outstanding. It has not
+/// acknowledged an Update of the first, and has disabled it for 10 seconds.
+fn disabled_with_a_lost_update() -> World {
+    let mut config = Config::default();
+    config.client.transfers.exchange.nstart = 2;
+    config.bootstrap.transfers.exchange.nstart = 2;
+    let mut world = World::with(config)
+        .server(1, Accept, |server| server.disable_timeout = Some(10))
+        .server(3, Accept, any);
+    let accounts = &mut world.objects.0.accounts;
+    accounts.get_mut(&3).unwrap().uri = accounts[&1].uri.clone();
+    let mut world = world.start();
+    let peer = world.peer(1);
+    world.endpoint.servers[0].client.update(world.now);
+    assert!(world.endpoint.poll_transmit(world.now).is_some());
+    world.ask(peer, RequestType::Post, "/1/1/4", &[]);
+    world.settle();
+    assert_eq!(world.log().last().unwrap(), "0 deregister 1");
+    assert!(!world.connected.contains_key(&peer));
+    world
+}
+
+#[test]
+fn a_request_from_before_a_server_was_disabled_counts_once() {
+    let mut world = disabled_with_a_lost_update();
+    world.run(1);
+    assert_eq!(world.log(), ["10 register 1"]);
+
+    let mut world = disabled_with_a_lost_update();
+    world.answers.insert(3, Nothing);
+    (world.endpoint).update(&mut world.objects, world.now);
+    world.settle();
+    world.run(1);
+    assert_eq!(world.log(), [""; 0]);
+}
+
+#[test]
+fn a_new_address_ends_the_wait_for_requests_of_connections_that_are_closed() {
+    let mut world = disabled_with_a_lost_update();
+    world.answers.insert(3, Nothing);
+    (world.endpoint).update(&mut world.objects, world.now);
+    world.settle();
+    world.now += Duration::from_secs(11);
+    (world.endpoint).handle_timeout(&mut world.objects, world.now);
+    world.settle();
+    assert_eq!(world.log(), [""; 0]);
+    world.answers.insert(1, Nothing);
+    let peer = world.peer(3);
+    (world.endpoint).connected(peer, &mut world.objects, world.now);
+    world.settle();
+    assert_eq!(world.log(), ["11 register 1", "11 register 3"]);
+}
+
+#[test]
+fn a_request_that_got_no_connection_does_not_hold_up_the_next() {
+    for is_bootstrap in [false, true] {
+        let mut world = World::new();
+        if !is_bootstrap {
+            world = world.server(1, Accept, any);
+        }
+        (world.endpoint)
+            .start(&mut world.objects, world.now)
+            .unwrap();
+        // It is unreachable until the first request has failed.
+        let mut has_failed = false;
+        while !has_failed {
+            while let Some(transmit) = world.endpoint.poll_transmit(world.now) {
+                let Transmit::Datagram(peer, _) = transmit else {
+                    continue;
+                };
+                (world.endpoint).disconnected(peer, &mut world.objects, world.now);
+            }
+            world.now = world.endpoint.poll_timeout().unwrap();
+            (world.endpoint).handle_timeout(&mut world.objects, world.now);
+            has_failed =
+                std::iter::from_fn(|| world.endpoint.poll_event()).any(|event| match event {
+                    Event::Server { event, .. } => {
+                        matches!(event, crate::Event::RegisterFailed { .. })
+                    }
+                    Event::Bootstrap(event) => matches!(event, bootstrap::Event::Failed { .. }),
+                    Event::AccountPurged { .. } => false,
+                });
+        }
+        world.settle();
+        world.run(3);
+        let log = world.log();
+        let (at, _) = log[0].split_once(' ').unwrap();
+        assert!(at.parse::<u64>().unwrap() < 93 + 61, "{log:?}");
+    }
+}
+
+#[test]
+fn a_device_that_deregisters_and_then_cannot_bootstrap_registers_again() {
+    let mut world = kept_for(100, Config::default());
+    world.configure(&[(1, &[])]);
+    let mut world = world.start();
+    world.run(1);
+    (world.endpoint).deregister(&mut world.objects, world.now);
+    world.settle();
+    world.answers.insert(0, BUSY);
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    world.run(DAY);
+    let log = world.log();
+    let purged = log.iter().position(|it| it.ends_with(" purged")).unwrap();
+    assert!(log[purged + 1].ends_with(" register 1"), "{log:?}");
+    assert!(world.is_registered(1));
+}
+
+#[test]
+fn the_smaller_limit_goes_for_the_clients_and_the_bootstrap() {
+    for (clients, bootstrap) in [(3, 2), (2, 3)] {
+        let mut config = Config::default();
+        config.client.transfers.exchange.nstart = clients;
+        config.bootstrap.transfers.exchange.nstart = bootstrap;
+        let endpoint = World::with(config).endpoint;
+        let limits = [
+            endpoint.config.client.transfers.exchange.nstart,
+            endpoint.config.bootstrap.transfers.exchange.nstart,
+        ];
+        assert_eq!(limits, [2, 2]);
+    }
 }
 
 #[test]

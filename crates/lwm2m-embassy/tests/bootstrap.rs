@@ -383,6 +383,34 @@ fn a_run_waits_for_a_request_of_the_last_one_that_nobody_acknowledged() {
 }
 
 #[test]
+fn a_run_does_not_wait_for_a_request_of_the_last_one_that_never_left() {
+    let mut world = world();
+    let provisioning = Provisioning::start(&mut world, || Ok(configuration()));
+    let stack = world.device;
+    let failed: Slot<Instant> = Slot::default();
+    let fails = Rc::clone(&failed);
+    let began = Instant::now();
+    world.spawn(async move {
+        let mut objects = objects();
+        let mut device = device();
+        let server = (SERVER, BOOTSTRAP_PORT);
+        // The network stack has no room for any datagram.
+        let mut buffers = Buffers::<1>::new();
+        let run = device.run(stack, server, &mut buffers, &mut objects, stored);
+        assert!(run.await.is_err());
+        *fails.borrow_mut() = Some(Instant::now());
+        let mut buffers = Buffers::<1280>::new();
+        let run = device.run(stack, server, &mut buffers, &mut objects, stored);
+        run.await.unwrap();
+    });
+    wait(&mut world, 94, &failed);
+    assert!(provisioning.asked.borrow().is_empty());
+    // It waits for the retry timer.
+    world.until(62, |_| provisioning.has_finished());
+    assert!(Instant::now() - began < Duration::from_secs(247));
+}
+
+#[test]
 fn a_new_address_ends_an_attempt_that_the_server_had_begun() {
     let mut world = world();
     let provisioning = Provisioning::start(&mut world, || Ok(configuration()));

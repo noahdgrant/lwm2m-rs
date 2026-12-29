@@ -595,7 +595,7 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                 self.client.not_sent(&datagram);
             }
             if mem::take(&mut self.disabled) {
-                self.link = Link::Down;
+                self.leave();
             }
 
             let may_sleep_at = self.let_sleep();
@@ -617,8 +617,7 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                     let now = self.clock.now();
                     match incoming {
                         Incoming::Connected(connection) => {
-                            let is_new = connection.is_session() || self.has_moved;
-                            self.has_moved = false;
+                            let is_new = mem::take(&mut self.has_moved);
                             self.link = Link::Up(connection);
                             // With more than one at a time, a request that the server did not
                             // acknowledge on the last connection still counts. The next is then sent
@@ -662,6 +661,20 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
         }
     }
 
+    /// Closes the connection there is. The next does not wait for a request that never left the device,
+    /// nor for one of a session.
+    fn leave(&mut self) {
+        let mut is_over = self.has_moved;
+        if let Link::Up(connection) = &self.link {
+            is_over |= connection.is_session();
+            self.link = Link::Down;
+        }
+        let now = self.clock.now();
+        if is_over || !self.client.has_outstanding(now) {
+            self.client.reconnected(now);
+        }
+    }
+
     fn publish(&mut self) {
         while let Some(event) = self.client.poll_event() {
             match &event {
@@ -669,17 +682,7 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                 Event::RegisterFailed { failure, .. } | Event::RegistrationLost(failure)
                     if matches!(failure, Failure::TimedOut | Failure::Expired) =>
                 {
-                    let mut is_over = self.has_moved;
-                    if let Link::Up(connection) = &self.link {
-                        is_over |= connection.is_session();
-                        self.link = Link::Down;
-                    }
-                    let now = self.clock.now();
-                    // The next connection does not wait for one that never left the device, nor for one
-                    // of a session.
-                    if is_over || !self.client.has_outstanding(now) {
-                        self.client.reconnected(now);
-                    }
+                    self.leave();
                 }
                 Event::Disabled { .. } => self.disabled = true,
                 Event::Deregistered => self.deregistered(Ok(())),

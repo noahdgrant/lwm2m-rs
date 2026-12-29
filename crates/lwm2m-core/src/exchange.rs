@@ -51,6 +51,12 @@ pub struct Params {
     ///
     /// With it a device or a server that nobody answered tries again after some 1 to 2 minutes, in
     /// place of 4. It adds to the load of a network that may already have too much.
+    ///
+    /// A server meets this in one ordinary case: a device restarts, or registers anew, without having
+    /// acknowledged a request. If that was a plain read it is sent again, and the device acknowledges it.
+    /// Any other is given up then, as the device could do it a second time, and the application is told at
+    /// once. The next request to the device waits until 247 seconds after that one was first sent, unless
+    /// this is on, or its acknowledgement was only late.
     pub free_slot_early: bool,
     /// The longest a datagram is expected to take to arrive (MAX_LATENCY).
     pub max_latency: Duration,
@@ -605,8 +611,7 @@ impl Exchanges {
     }
 
     /// Gives up on the request with this token: it is not sent again, and a response to it is
-    /// rejected. A datagram of it that [`poll_transmit`](Self::poll_transmit) has yet to give is
-    /// still sent.
+    /// rejected.
     ///
     /// Once sent it stays outstanding, and may keep others waiting: see [`Params::nstart`].
     pub fn forget(&mut self, token: &[u8]) {
@@ -622,19 +627,20 @@ impl Exchanges {
         self.end_request(token, !self.params.free_slot_early);
     }
 
-    /// Sends those no more that were [let go](Self::let_go) and would change something, such as begin an
-    /// observation, for when another device has the address. The others do no harm there, and without
-    /// them the next request would have to wait until they do not count any more.
+    /// Gives up those that were [let go](Self::let_go) now, but for plain reads, as the device they were
+    /// for has registered anew, has moved or is gone. It could do the others again, such as restart
+    /// once more, or do them after what it was asked since.
     #[doc(hidden)]
-    pub fn forget_unsafe(&mut self) {
-        // GET and FETCH (RFC 7252, section 5.1; RFC 8132, section 2).
-        let is_safe = |message: &Outgoing| {
+    pub fn keep_reads(&mut self) {
+        // GET and FETCH change nothing (RFC 7252, section 5.1; RFC 8132, section 2), unless they begin
+        // an observation.
+        let is_read = |message: &Outgoing| {
             let observes = (message.request.as_ref()).is_some_and(|asked| asked.registers);
             matches!(message.datagram.get(1), Some(1 | 5)) && !observes
         };
-        let is_it = |sent: &mut InFlight| sent.message.is_let_go && !is_safe(&sent.message);
-        let let_go = self.in_flight.extract_if(.., is_it);
-        for sent in let_go.collect::<Vec<_>>() {
+        let is_it = |sent: &mut InFlight| sent.message.is_let_go && !is_read(&sent.message);
+        let given_up: Vec<_> = self.in_flight.extract_if(.., is_it).collect();
+        for sent in given_up {
             self.give_up(sent);
         }
     }
@@ -670,7 +676,8 @@ impl Exchanges {
     /// all [let go](Self::let_go).
     pub(crate) fn into_unheard(self) -> Self {
         let mut in_flight = self.in_flight;
-        in_flight.retain(|sent| sent.message.request.is_some() && !self.params.free_slot_early);
+        let leaves = |sent: &InFlight| sent.left == 0 || sent.message.request.is_none();
+        in_flight.retain(|sent| !leaves(sent) && !self.params.free_slot_early);
         for sent in &mut in_flight {
             sent.message.is_let_go = true;
         }
@@ -685,6 +692,8 @@ impl Exchanges {
 
     /// Notes that a message is not sent again, though nothing says that the peer has it.
     fn give_up(&mut self, sent: InFlight) {
+        self.ready
+            .retain(|datagram| *datagram != sent.message.datagram);
         if let Some(until) = self.counts_until(&sent)
             && let Some(asked) = sent.message.request
         {
@@ -912,7 +921,8 @@ impl Exchanges {
     /// The same for each message, for as long as this connection is there.
     #[doc(hidden)]
     pub fn outstanding_until(&self) -> impl Iterator<Item = Duration> {
-        let others = self.in_flight.iter().filter(|sent| sent.left > 0);
+        // Also a request that has not left yet: it keeps its place, and may leave when it is due.
+        let others = self.in_flight.iter();
         let others = others.filter(|sent| self.counts_until(sent).is_none());
         let wait = self.params.max_transmit_wait();
         (self.requests_until()).chain(others.map(move |sent| sent.first_sent.saturating_add(wait)))
@@ -1496,7 +1506,7 @@ mod tests {
     }
 
     #[test]
-    fn only_what_changes_nothing_is_sent_again_where_another_may_be() {
+    fn only_reads_are_sent_again_to_a_device_that_has_registered_anew() {
         let of = |method| {
             message(
                 MessageType::Confirmable,
@@ -1517,10 +1527,39 @@ mod tests {
             exchanges.send(request.clone()).unwrap();
             sent(&mut exchanges, START);
             exchanges.let_go(b"a");
-            exchanges.forget_unsafe();
+            exchanges.keep_reads();
             assert_eq!(exchanges.poll_timeout().is_some(), goes_on, "{request:?}");
             assert!(exchanges.has_outstanding(START));
+
+            // Also when it was just about to be sent again.
+            let mut exchanges = self::exchanges();
+            exchanges.send(request.clone()).unwrap();
+            sent(&mut exchanges, START);
+            let again = exchanges.poll_timeout().unwrap();
+            exchanges.handle_timeout(again);
+            exchanges.let_go(b"a");
+            exchanges.keep_reads();
+            let sent = sent(&mut exchanges, again);
+            assert_eq!(sent.len(), usize::from(goes_on), "{request:?}");
         }
+    }
+
+    #[test]
+    fn a_request_that_never_left_is_not_sent_after_the_end_of_its_client() {
+        let params = Params {
+            nstart: 2,
+            ..Params::default()
+        };
+        let mut exchanges = Exchanges::new(params, 0);
+        exchanges.send(request(b"a")).unwrap();
+        exchanges.send(request(b"b")).unwrap();
+        let datagrams = sent(&mut exchanges, START);
+        exchanges.not_sent(&datagrams[1]);
+        let mut exchanges = exchanges.into_unheard();
+        // Both would have been sent again by then (section 4.8).
+        let later = START + Duration::from_secs(3);
+        exchanges.handle_timeout(later);
+        assert_eq!(tokens(&sent(&mut exchanges, later)), [b"a"]);
     }
 
     #[test]

@@ -270,6 +270,10 @@ struct Asked {
     /// Whether it ends an observation, so that a notification does not answer it.
     stops: bool,
     is_heard: bool,
+    /// Whether it changes something, or begins an observation.
+    changes: bool,
+    /// Whether the registration it was for has ended, or has another address.
+    is_over: bool,
 }
 
 impl Outstanding {
@@ -295,19 +299,36 @@ impl Outstanding {
     ) {
         let packet = Packet::from_bytes(datagram).expect("a message");
         self.0.retain(|asked| asked.first_sent + COUNTS > now);
-        let message_id = packet.header.message_id;
-        if packet.header.get_type() != MessageType::Confirmable
-            || !matches!(packet.header.code, MessageClass::Request(_))
-            || self.0.iter().any(|asked| asked.message_id == message_id)
-        {
+        let MessageClass::Request(method) = packet.header.code else {
+            return;
+        };
+        if packet.header.get_type() != MessageType::Confirmable {
             return;
         }
+        let (message_id, token) = (packet.header.message_id, packet.get_token());
+        let is_it = |asked: &Asked| asked.message_id == message_id && asked.token == token;
+        if let Some(at) = self.0.iter().position(is_it) {
+            let asked = &self.0[at];
+            assert!(
+                !asked.changes || !asked.is_over,
+                "{message_id} is sent again after its registration"
+            );
+            assert!(
+                nstart > 1 || at + 1 == self.0.len(),
+                "{message_id} is sent again after a newer one"
+            );
+            return;
+        }
+        let action = observe::action(&packet);
+        let is_read = matches!(method, RequestType::Get | RequestType::Fetch);
         self.0.push(Asked {
             message_id,
             token: packet.get_token().to_vec(),
             first_sent: now,
-            stops: observe::action(&packet) == Some(Action::Deregister),
+            stops: action == Some(Action::Deregister),
             is_heard: false,
+            changes: !is_read || action == Some(Action::Register),
+            is_over: false,
         });
         let count = self.count(now) + others;
         assert!(count <= nstart, "{count} are outstanding at {now:?}");
@@ -325,13 +346,23 @@ impl Outstanding {
             packet.header.get_type(),
             MessageType::Acknowledgement | MessageType::Reset
         );
-        let answers = matches!(packet.header.code, MessageClass::Response(_));
-        let is_notification = packet.get_option(CoapOption::Observe).is_some();
+        // Also a code that has no name (RFC 7252, section 12.1). An option that is too long is none
+        // (section 5.4.3).
+        let answers = matches!(u8::from(packet.header.code), 64..192);
+        let observe = packet.get_first_option(CoapOption::Observe);
+        let is_notification = observe.is_some_and(|value| value.len() <= 3);
         for asked in &mut self.0 {
             asked.is_heard |= ends && asked.message_id == packet.header.message_id
                 || answers
                     && asked.token == packet.get_token()
                     && !(asked.stops && is_notification);
+        }
+    }
+
+    /// The registration that all of them were for has ended, or has another address.
+    pub fn end_registration(&mut self) {
+        for asked in &mut self.0 {
+            asked.is_over = true;
         }
     }
 

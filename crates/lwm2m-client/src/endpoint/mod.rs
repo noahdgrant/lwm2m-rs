@@ -80,9 +80,11 @@
 //!   ([`nstart`](lwm2m_core::exchange::Params::nstart)): two accounts whose URIs have the same host and
 //!   port, a bootstrap server that is also a server, and what was there before a new
 //!   [`start`](Endpoint::start) or a bootstrap. A request that the server did not acknowledge has the
-//!   others wait until 247 seconds after it was first sent (RFC 7252, section 4.7). It does not see
-//!   that two names are of one address. Over DTLS each connection is a session of its own, where
-//!   nothing can acknowledge a request of another (section 9.1.1), so none waits for another.
+//!   others wait until 247 seconds after it was first sent (RFC 7252, section 4.7). One that could
+//!   not be sent has them wait until it is given up, after 93 seconds at most. The one goes first whose
+//!   last request is the longest ago. It does not see that two names are of one address. Over DTLS
+//!   each connection is a session of its own, where nothing can acknowledge a request of another
+//!   (section 9.1.1), so none waits for another.
 //! - While a bootstrap goes on that the bootstrap server has started, the requests of the other
 //!   servers are dropped, as the specification has it (LwM2M 1.0.2, sections 5.4 and 5.5). They get
 //!   answers again once it has ended, which is after 8 minutes at the latest, and after 4 when
@@ -261,6 +263,10 @@ const PROOF: Duration = HOUR;
 #[non_exhaustive]
 pub struct Config {
     /// Of the client of each server.
+    ///
+    /// As a bootstrap server can be one of the servers too, the smaller
+    /// [`nstart`](lwm2m_core::exchange::Params::nstart) of this and of [`bootstrap`](Self::bootstrap)
+    /// goes for all.
     ///
     /// Its [`retry`](crate::Config::retry) is for what the server's instance of the Server object
     /// does not say. Do not have it go on for ever: the endpoint only bootstraps once it ends. The
@@ -657,6 +663,8 @@ struct Server<R> {
     connected: bool,
     /// Whether to close the connection once all is sent.
     close: bool,
+    /// When it last sent a request, as [`Endpoint::requests`] counts.
+    asked: u64,
 }
 
 /// A connection that the device is done with, but for a request that the server has not acknowledged.
@@ -686,6 +694,8 @@ struct Configuring<R> {
     /// Whether the account of the bootstrap server is another since, so that the connection is of no
     /// use after that.
     is_outdated: bool,
+    /// When it last sent a request, as [`Endpoint::requests`] counts.
+    asked: u64,
 }
 
 /// An account of a bootstrap server that may not stay.
@@ -785,9 +795,8 @@ pub struct Endpoint<R> {
     outstanding: VecDeque<(String, Duration)>,
     /// The connections on which one may still be acknowledged. At most [`MAX_OUTSTANDING`].
     unheard: Vec<Unheard>,
-    /// Which client has its turn to send, so that those of one server that share a place in its queue
-    /// each get it.
-    turn: usize,
+    /// How many requests the clients and the bootstrap have sent.
+    requests: u64,
     /// The connections to close now.
     closing: VecDeque<Peer>,
     events: VecDeque<Event>,
@@ -824,10 +833,14 @@ impl<R: Random + Clone> Endpoint<R> {
             next_peer: 0,
             outstanding: VecDeque::new(),
             unheard: Vec::new(),
-            turn: 0,
+            requests: 0,
             closing: VecDeque::new(),
             events: VecDeque::new(),
         };
+        let clients = &mut endpoint.config.client.transfers.exchange.nstart;
+        let bootstrap = &mut endpoint.config.bootstrap.transfers.exchange.nstart;
+        *clients = (*clients).min(*bootstrap);
+        *bootstrap = *clients;
         endpoint.config.bootstrap.version = endpoint.parameters.version;
         endpoint.config.bootstrap.retry = with_pauses(endpoint.config.bootstrap.retry);
         (endpoint.bootstrap_request()).write(&mut Packet::new(), endpoint.parameters.version)?;
@@ -889,6 +902,10 @@ impl<R: Random + Clone> Endpoint<R> {
     /// Does nothing when a bootstrap is under way, or waits to be tried again. When the bootstrap
     /// server has started the one that is under way, this one begins if that fails. The errors are
     /// those of [`start`](Self::start).
+    ///
+    /// After [`deregister`](Self::deregister) there are no registrations. It then goes on with the
+    /// servers that the bootstrap leaves. If none succeeds until the account of the bootstrap server is
+    /// deleted, it registers with those that there are.
     pub fn bootstrap(
         &mut self,
         objects: &mut dyn Objects,
@@ -903,10 +920,16 @@ impl<R: Random + Clone> Endpoint<R> {
         Ok(())
     }
 
-    /// Ends all registrations, and does nothing more until [`start`](Self::start) is called, but
-    /// delete the account of the bootstrap server when its time is over. There is an [`Event::Deregistered`](crate::Event::Deregistered) or
+    /// Ends all registrations, and does nothing more until [`start`](Self::start) or
+    /// [`bootstrap`](Self::bootstrap) is called, but delete the account of the bootstrap server when its
+    /// time is over. There is an [`Event::Deregistered`](crate::Event::Deregistered) or
     /// [`Event::DeregisterFailed`](crate::Event::DeregisterFailed) of each server that it has a
     /// registration with, and a connection to. [`is_active`](Self::is_active) says when all is done.
+    ///
+    /// With a server that does not answer that is at most 93 seconds from now by default. It is up to
+    /// 247 seconds later when a request to that server was not acknowledged before: see
+    /// [`Client::deregister`]. Accounts that have the same server send their De-registers one after the
+    /// other. When that server does not answer the first, the others can fail without having been sent.
     pub fn deregister(&mut self, objects: &mut dyn Objects, now: Duration) {
         self.forgive(now);
         self.stop(now);
@@ -1313,18 +1336,9 @@ impl<R: Random + Clone> Endpoint<R> {
                 return Some(Transmit::Datagram(unheard.peer, datagram));
             }
         }
-        // The last is the bootstrap.
-        let count = self.servers.len() + self.leaving.len() + 1;
-        let first = self.turn;
-        for index in (0..count).map(|offset| first.wrapping_add(offset) % count) {
+        for index in self.turns() {
             let transmit = self.poll_transmit_of(index, now);
             if transmit.is_some() {
-                // Otherwise they send in their order.
-                self.turn = if self.shares_server(index) {
-                    index + 1
-                } else {
-                    0
-                };
                 return transmit;
             }
         }
@@ -1336,15 +1350,25 @@ impl<R: Random + Clone> Endpoint<R> {
         })
     }
 
-    /// Whether another client, or the bootstrap, has the same server as the one with this index.
-    fn shares_server(&self, index: usize) -> bool {
-        let mut places = self.all_transfers().map(|(_, uri, _)| place(uri));
-        let here = places.nth(index).flatten();
-        let mut places = self
-            .all_transfers()
-            .map(|(_, uri, _)| place(uri))
-            .enumerate();
-        here.is_some() && places.any(|(other, place)| other != index && place == here)
+    /// The clients, and the bootstrap as the last, in the order in which they may send. Of those that
+    /// share a server, the one goes first that has waited the longest since its last request, which may
+    /// be one that it has sent again.
+    fn turns(&self) -> Vec<usize> {
+        let servers = self.servers.iter().chain(&self.leaving);
+        let servers = servers.map(|server| (server.asked, server.account.uri.as_str()));
+        let bootstrap = self.bootstrap.iter().map(|it| (it.asked, it.uri.as_str()));
+        let all = servers.chain(bootstrap);
+        let all: Vec<_> = all.map(|(asked, uri)| (asked, place(uri))).collect();
+        let is_shared = |here: &Option<String>| {
+            here.is_some() && all.iter().filter(|(_, at)| at == here).count() > 1
+        };
+        let mut turns: Vec<_> = (0..all.len()).collect();
+        turns.sort_by_key(|index| {
+            all.get(*index)
+                .filter(|(_, at)| is_shared(at))
+                .map(|(asked, _)| *asked)
+        });
+        turns
     }
 
     fn poll_transmit_of(&mut self, index: usize, now: Duration) -> Option<Transmit> {
@@ -1354,6 +1378,9 @@ impl<R: Random + Clone> Endpoint<R> {
             let datagram = configuring.bootstrap.poll_transmit(now)?;
             if !configuring.connected {
                 configuring.bootstrap.not_sent(&datagram);
+            } else if is_request(&datagram) {
+                self.requests += 1;
+                configuring.asked = self.requests;
             }
             return Some(Transmit::Datagram(configuring.peer, datagram));
         };
@@ -1361,6 +1388,9 @@ impl<R: Random + Clone> Endpoint<R> {
             if !server.connected {
                 // It is what the connection is asked for with.
                 server.client.not_sent(&datagram);
+            } else if is_request(&datagram) {
+                self.requests += 1;
+                server.asked = self.requests;
             }
             return Some(Transmit::Datagram(server.peer, datagram));
         }
@@ -1678,6 +1708,8 @@ impl<R: Random + Clone> Endpoint<R> {
             alert: None,
             connected: false,
             close: false,
+            // Behind those that wait already.
+            asked: self.requests,
         });
         self.sort();
     }
@@ -1833,6 +1865,8 @@ impl<R: Random + Clone> Endpoint<R> {
             is_by_server: false,
             until: None,
             is_outdated: false,
+            // Behind those that wait already.
+            asked: self.requests,
         })
     }
 
@@ -1878,6 +1912,10 @@ impl<R: Random + Clone> Endpoint<R> {
                 server.is_blamed |= is_own && server.needs_bootstrap(are_lost);
             }
             return true;
+        }
+        if self.servers.is_empty() && !bootstrap::servers(objects).is_empty() {
+            // The application had the device deregister, and then bootstrap.
+            return self.start(objects, now).is_ok();
         }
         // Without an account there is nobody to ask, until the application calls `start`.
         self.is_started = !self.servers.is_empty();

@@ -522,14 +522,15 @@ pub enum Content {
 #[non_exhaustive]
 pub enum RequestError {
     /// There is no such registration, or it has ended. If it ended after the request was sent,
-    /// the device may have acted on it.
+    /// the device may have acted on it, or may still, as it can be on its way.
     NotRegistered,
     /// Another client has registered, or sent an Update or a De-register, from the device's address
     /// since the device did, and may still be there. A request could reach that one. It stays so
-    /// when that client has no registration, until the device is heard again.
+    /// when that client has no registration, until the device is heard again. If the request was sent
+    /// before, the device may have acted on it, or may still.
     AddressTaken,
     /// The device has another address since the request was sent. An answer from it would not
-    /// count, and the device may have acted on the request.
+    /// count, and the device may have acted on the request, or may still.
     Moved,
     /// [`Config::max_requests`](crate::Config::max_requests) of the device are under way.
     TooManyRequests,

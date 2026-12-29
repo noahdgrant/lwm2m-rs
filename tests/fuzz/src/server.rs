@@ -71,6 +71,7 @@ pub const TARGET: Target = Target {
         "values sent",
         "asked to show that it is new",
         "as many outstanding as may be",
+        "another registration at an address",
         "timeouts",
     ],
 };
@@ -107,6 +108,8 @@ struct Sim {
     link: Link,
     /// The requests that the server sent, by where.
     outstanding: [Outstanding; DEVICES],
+    /// The registration that each address has.
+    current: [Option<RegistrationId>; DEVICES],
     now: Duration,
     tokens: u64,
     /// The requests of the server that have not ended, and the endpoint each is for. It keeps them
@@ -153,6 +156,7 @@ fn run(case: &mut Case) {
             .collect(),
         link: Link::new(quality),
         outstanding: Default::default(),
+        current: Default::default(),
         now: link::start(rng),
         tokens: 0,
         open: BTreeMap::new(),
@@ -309,6 +313,7 @@ impl Sim {
             case.within("memory to receive", limit, || {
                 server.receive(from, datagram, now);
             });
+            note_registrations(case, server, &mut self.outstanding, &mut self.current);
         } else {
             self.devices[to].transfers.receive(datagram, self.now);
         }
@@ -591,7 +596,7 @@ impl Sim {
     fn settle(&mut self, case: &mut Case) {
         let now = self.now;
         let link = &mut self.link;
-        let outstanding = &mut self.outstanding;
+        let (outstanding, current) = (&mut self.outstanding, &mut self.current);
         let nstart = self.config.transfers.exchange.nstart;
         // An address that the server had to forget is a new one.
         let remembers = self.config.max_unregistered_addresses == REMEMBERED;
@@ -638,12 +643,12 @@ impl Sim {
             Server::poll_timeout,
             |server| server.handle_timeout(now),
             |case, server| {
+                note_registrations(case, server, outstanding, current);
                 while let Some((to, datagram)) = server.poll_transmit(now) {
                     link::count_challenge(case, &datagram);
                     if to < DEVICES {
-                        if remembers {
-                            outstanding[to].sent(case, &datagram, nstart, now);
-                        }
+                        let nstart = if remembers { nstart } else { usize::MAX };
+                        outstanding[to].sent(case, &datagram, nstart, now);
                         link.send(&mut case.rng, to * 2, datagram);
                     }
                 }
@@ -861,6 +866,25 @@ impl Sim {
             }
         }
         panic!("the messages do not end");
+    }
+}
+
+/// Sees which registration each address has now. What the server sent to the last is over.
+fn note_registrations(
+    case: &mut Case,
+    server: &Server<usize, Random, AnyNameFromAnywhere>,
+    outstanding: &mut [Outstanding],
+    current: &mut [Option<RegistrationId>],
+) {
+    for (at, (outstanding, current)) in outstanding.iter_mut().zip(current).enumerate() {
+        let id = server.by_address(&at).map(|registration| &registration.id);
+        if current.as_ref() != id {
+            if current.is_some() && id.is_some() {
+                case.count("another registration at an address");
+            }
+            *current = id.cloned();
+            outstanding.end_registration();
+        }
     }
 }
 

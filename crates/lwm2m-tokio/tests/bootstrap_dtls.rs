@@ -200,6 +200,7 @@ async fn a_device_that_starts_over_in_a_new_session_ends_the_one_before() {
     let mut gone = connector.connect().await.unwrap();
     // A POST to /bs?ep=device.
     let request = b"\x41\x02\x00\x01\x01\xb2bs\x49ep=device";
+    assert!(gone.is_session());
     gone.send(request).await.unwrap();
     let started = events.recv().await.unwrap();
     let Event::Started {

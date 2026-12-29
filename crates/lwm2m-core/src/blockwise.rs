@@ -1136,20 +1136,16 @@ impl Transfers {
         }
     }
 
-    /// See [`Exchanges::forget_unsafe`].
+    /// Sends only plain reads again, for when the peer has registered anew, has moved or is gone: see
+    /// [`Exchanges::keep_reads`]. Requests that end observations are not sent any more, but for the one
+    /// that is under way. A peer that did not get one is told when it sends its next notification,
+    /// which is rejected.
     #[doc(hidden)]
-    pub fn forget_unsafe(&mut self) {
-        self.exchanges.forget_unsafe();
-    }
-
-    /// Sends no more requests that end observations, as the peer has forgotten them or is gone. The one
-    /// that is under way is [let go](Self::let_go). A peer that did not get one is told when it sends
-    /// its next notification, which is rejected.
-    #[doc(hidden)]
-    pub fn let_go_cancels(&mut self) {
+    pub fn keep_reads(&mut self) {
         for cancel in self.cancels.drain(..) {
             self.exchanges.let_go(cancel.request.get_token());
         }
+        self.exchanges.keep_reads();
     }
 
     /// Drops the large response or notification that [is kept](Self::is_kept) for this observer.

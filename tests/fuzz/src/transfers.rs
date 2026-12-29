@@ -41,6 +41,7 @@ pub const TARGET: Target = Target {
         "observations cancelled",
         "observations resumed",
         "as many outstanding as may be",
+        "not sent",
     ],
 };
 
@@ -100,6 +101,8 @@ struct Sim {
     received: Option<HashMap<(usize, u16), Duration>>,
     /// When what is observed with a token got each of its values.
     changed: HashMap<Vec<u8>, Vec<Duration>>,
+    /// Out of a hundred datagrams, how many cannot be sent.
+    unsent: usize,
     started: usize,
 }
 
@@ -132,6 +135,7 @@ fn run(case: &mut Case) {
         observing: BTreeMap::new(),
         watched: Vec::new(),
         changed: HashMap::new(),
+        unsent: rng.pick(&[0, 10, 50]),
     };
     case.note(|| format!("{quality:?} {params:?}"));
     for _ in 0..steps {
@@ -444,6 +448,7 @@ impl Sim {
             let link = &mut self.link;
             let outstanding = &mut self.outstanding[end];
             let nstart = self.params[end].exchange.nstart;
+            let unsent = self.unsent;
             link::settle(
                 case,
                 &mut self.ends[end],
@@ -452,6 +457,11 @@ impl Sim {
                 |transfers| transfers.handle_timeout(now),
                 |case, transfers| {
                     while let Some(datagram) = transfers.poll_transmit(now) {
+                        if case.rng.percent(unsent) {
+                            case.count("not sent");
+                            transfers.not_sent(&datagram);
+                            continue;
+                        }
                         outstanding.sent(case, &datagram, nstart, now);
                         link.send(&mut case.rng, 1 - end, datagram);
                     }
@@ -602,6 +612,7 @@ impl Sim {
     fn finish(&mut self, case: &mut Case) {
         case.note(|| "the network works from now on".to_owned());
         self.link.heal();
+        self.unsent = 0;
         self.asked.clear();
         self.watched.clear();
         let tokens = self.open.keys().chain(self.observing.keys());

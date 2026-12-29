@@ -314,7 +314,7 @@ impl<C: Connector> Bootstrap<C> {
                     let now = clock.now();
                     match incoming {
                         Incoming::Connected(connection) => {
-                            let is_new = connection.is_session() || mem::take(&mut has_new_address);
+                            let is_new = mem::take(&mut has_new_address);
                             link = Link::Up(connection);
                             is_connected = true;
                             if is_new || !machine.has_outstanding(now) {

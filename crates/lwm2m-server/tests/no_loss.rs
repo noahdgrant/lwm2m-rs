@@ -13,6 +13,7 @@ use common::{Device, START, TestServer, events, seconds, server};
 use lwm2m_client::{Client, Event as ClientEvent, objects};
 use lwm2m_core::{
     coap::{MessageClass, MessageType, Packet, RequestType},
+    data::Node,
     path::Path,
     registration::Register,
 };
@@ -23,18 +24,23 @@ const TIME: Path = Path::Resource(3, 0, 13);
 /// 4.8.2). So a device that has come back has every request by then that was sent while it was gone.
 const LONGEST: Duration = Duration::from_secs(45);
 
+/// Acknowledges a request of the server.
+fn acknowledge(server: &mut TestServer, datagram: &[u8], now: Duration) {
+    let mut acknowledgement = Packet::new();
+    let header = &mut acknowledgement.header;
+    header.set_type(MessageType::Acknowledgement);
+    header.code = MessageClass::Empty;
+    header.message_id = Packet::from_bytes(datagram).unwrap().header.message_id;
+    server.receive(1, &acknowledgement.to_bytes().unwrap(), now);
+}
+
 #[test]
-fn a_request_that_crosses_a_deregistration_does_not_hold_up_the_next() {
-    for (name, method) in [("dev", "read"), ("dev", "write"), ("other", "read")] {
+fn a_read_that_crosses_a_deregistration_does_not_hold_up_the_next() {
+    for name in ["dev", "other"] {
         let mut server = server();
         let mut device = Device::new(1);
-        let query = "ep=dev&lt=300&lwm2m=1.1";
-        let id = device.register(&mut server, query, "</3/0>");
-        let request = match method {
-            "read" => Request::read(TIME),
-            _ => Request::execute(Path::Resource(3, 0, 4), ""),
-        };
-        server.send(&id, &request, START).unwrap();
+        let id = device.register(&mut server, "ep=dev&lt=300&lwm2m=1.1", "</3/0>");
+        server.send(&id, &Request::read(TIME), START).unwrap();
         let (_, crossed) = server.poll_transmit(START).unwrap();
         let location = format!("/rd/{}", id.as_str());
         device.ask(&mut server, RequestType::Delete, &location, "", START);
@@ -46,33 +52,87 @@ fn a_request_that_crosses_a_deregistration_does_not_hold_up_the_next() {
         assert_eq!(server.poll_transmit(START), None);
         // The first is sent again, and the next goes once the device has that.
         let at = server.poll_timeout().unwrap();
-        assert!(at <= START + seconds(3), "{name}, {method}: {at:?}");
+        assert!(at <= START + seconds(3), "{name}: {at:?}");
         server.handle_timeout(at);
         let (_, again) = server.poll_transmit(at).unwrap();
         assert_eq!(again, crossed);
-        let mut acknowledgement = Packet::new();
-        let header = &mut acknowledgement.header;
-        header.set_type(lwm2m_core::coap::MessageType::Acknowledgement);
-        header.code = MessageClass::Empty;
-        header.message_id = Packet::from_bytes(&again).unwrap().header.message_id;
-        server.receive(1, &acknowledgement.to_bytes().unwrap(), at);
+        acknowledge(&mut server, &again, at);
         let (_, next) = server.poll_transmit(at).unwrap();
         assert_ne!(next, crossed);
     }
 }
 
+fn changes() -> [Request; 4] {
+    let value = Node::new(Path::Resource(3, 0, 14), "+01:00".into());
+    [
+        Request::execute(Path::Resource(3, 0, 4), ""),
+        Request::write(value.path, [value.clone()]),
+        Request::create(3, [value]),
+        Request::delete(Path::Instance(3, 0)),
+    ]
+}
+
+/// The device registers anew, such as as the Execute had it restart, or is another client, or it has
+/// moved.
 #[test]
-fn what_a_device_was_to_do_is_not_sent_again_to_another_at_its_address() {
-    let mut server = server();
-    let mut device = Device::new(1);
-    let id = device.register(&mut server, "ep=dev&lt=300&lwm2m=1.1", "</3/0>");
-    let reboot = Request::execute(Path::Resource(3, 0, 4), "");
-    server.send(&id, &reboot, START).unwrap();
-    assert!(server.poll_transmit(START).is_some());
-    device.register(&mut server, "ep=other&lt=0&lwm2m=1.1", "</3/0>");
-    while let Some(at) = server.poll_timeout() {
-        server.handle_timeout(at);
-        assert_eq!(server.poll_transmit(at), None);
+fn what_changes_something_is_sent_again_to_no_registration_but_its_own() {
+    for how in ["restarts", "is another", "deregisters", "moves"] {
+        for (index, request) in changes().iter().enumerate() {
+            for is_acknowledged in [false, true] {
+                let case = format!("{how}, {index}, {is_acknowledged}");
+                let mut server = server();
+                let mut device = Device::new(1);
+                let query = "ep=dev&lt=3000&lwm2m=1.1";
+                let id = device.register(&mut server, query, "</3/0>");
+                let sent = server.send(&id, request, START).unwrap();
+                let (_, first) = server.poll_transmit(START).unwrap();
+                events(&mut server);
+
+                let location = format!("/rd/{}", id.as_str());
+                let id = match how {
+                    "restarts" => device.register(&mut server, query, "</3/0>"),
+                    "is another" => {
+                        device.register(&mut server, "ep=other&lt=3000&lwm2m=1.1", "</3/0>")
+                    }
+                    "deregisters" => {
+                        device.ask(&mut server, RequestType::Delete, &location, "", START);
+                        device.register(&mut server, query, "</3/0>")
+                    }
+                    _ => {
+                        device.address = 2;
+                        device.ask(&mut server, RequestType::Post, &location, "", START);
+                        id
+                    }
+                };
+                // The application is told at once.
+                let is_told = |event: &Event<_>| matches!(event, Event::Answered { id, result: Err(_), .. } if *id == sent);
+                assert!(events(&mut server).iter().any(is_told), "{case}");
+
+                if is_acknowledged {
+                    acknowledge(&mut server, &first, START);
+                }
+                server.send(&id, &Request::read(TIME), START).unwrap();
+                let mut now = START;
+                let next = loop {
+                    if let Some((_, datagram)) = server.poll_transmit(now) {
+                        break datagram;
+                    }
+                    now = server.poll_timeout().expect("the next has its turn");
+                    server.handle_timeout(now);
+                };
+                assert_ne!(next, first, "{case}");
+                let is_free = is_acknowledged || how == "moves";
+                let waited = if is_free { 0 } else { 247 };
+                assert_eq!(now, START + seconds(waited), "{case}");
+                // Nor after the next.
+                acknowledge(&mut server, &next, now);
+                while let Some(at) = server.poll_timeout().filter(|at| *at < now + seconds(100)) {
+                    server.handle_timeout(at);
+                    let again = server.poll_transmit(at).map(|(_, datagram)| datagram);
+                    assert_ne!(again, Some(first.clone()), "{case}");
+                }
+            }
+        }
     }
 }
 
@@ -332,5 +392,5 @@ fn nothing_waits_for_long_over_a_link_that_loses_nothing() {
         ended += sim.ended_with_registration;
     }
     assert!(answered > 2000 && ended > 500, "{answered}, {ended}");
-    assert!(waited < 10, "{waited}");
+    assert_eq!(waited, 0);
 }
