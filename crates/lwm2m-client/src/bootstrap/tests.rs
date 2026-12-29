@@ -911,8 +911,13 @@ fn a_request_that_fails_is_tried_again_as_often_as_the_configuration_says() {
     assert_eq!(setup.event(), retry(Failure::TimedOut, None));
     assert!(!setup.bootstrap.is_active());
 
-    // The device has not given up for ever.
+    // The device has not given up for ever. The last request is outstanding until then (RFC 7252,
+    // section 4.7).
     setup.start().unwrap();
+    assert_eq!(setup.bootstrap.poll_transmit(setup.now), None);
+    let free = retry_at + Duration::from_secs(247);
+    assert_eq!(setup.bootstrap.poll_timeout(), Some(free));
+    setup.at(free);
     let request = setup.sent();
     let mut reset = Packet::new();
     reset.header.set_type(MessageType::Reset);
@@ -958,7 +963,9 @@ fn a_request_that_comes_too_fast_is_no_failed_attempt() {
         if let Some(event) = setup.bootstrap.poll_event() {
             break event;
         }
-        setup.sent();
+        let request = setup.sent();
+        setup.receive(&reply(&request, ResponseType::NotFound));
+        setup.event();
     };
     let Event::Failed {
         failure: Failure::NotSent(SendError::TooFast),

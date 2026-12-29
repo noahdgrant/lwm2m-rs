@@ -226,7 +226,9 @@ pub struct Config {
     /// What was deleted and written before that may stay so, as after a refusal
     /// ([`Provider::answered`]).
     pub max_rounds: usize,
-    /// How long a client may take for each request before the session fails.
+    /// How long a client may take for each request before the session fails. The time that the first
+    /// waits for one of a session before, which the client did not acknowledge, does not count
+    /// ([`nstart`](lwm2m_core::exchange::Params::nstart)).
     pub request_timeout: Duration,
     /// Has a client show that a Bootstrap-Request is no older than this. The default is `None`: one
     /// counts whenever it arrives.
@@ -933,7 +935,9 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         packet.set_token(token.to_vec());
         match peer.transfers.send(packet) {
             Ok(message_id) => {
-                let expires = now.saturating_add(self.config.request_timeout);
+                // It may wait for one of the session before that the client did not acknowledge.
+                let sent_at = peer.transfers.room_at(false).map_or(now, |at| at.max(now));
+                let expires = sent_at.saturating_add(self.config.request_timeout);
                 let sent = Sent {
                     step,
                     message_id,

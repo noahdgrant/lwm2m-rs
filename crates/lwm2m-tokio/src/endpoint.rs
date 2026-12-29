@@ -325,8 +325,12 @@ impl<O: Objects> Endpoint<O> {
     /// Ends all registrations and what else is under way, and waits until that is done. It does
     /// nothing more until [`start`](Self::start).
     ///
-    /// When a server does not answer that takes at most 93 seconds by default. It is an error when
-    /// it failed with one of them.
+    /// When a server does not answer that takes at most 93 seconds by default. When it has not
+    /// acknowledged a request before either, the De-register only goes out once that does not count any
+    /// more, at most 247 seconds after it was first sent, and the 93 seconds begin then
+    /// ([`lwm2m_client::Client::deregister`]). For a shutdown that cannot take so long, stop waiting,
+    /// such as with [`tokio::time::timeout`], and end the driver: a server that has not answered then
+    /// has the registration until its lifetime ends. It is an error when it failed with one of them.
     pub async fn deregister(&self) -> Result<(), ClientError> {
         ask(&self.commands, Command::Deregister).await?
     }
@@ -469,10 +473,12 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                             ..
                         }) => {
                             // A datagram that is not sent is one that is lost.
-                            let _ = connection.send(&datagram).await;
+                            if connection.send(&datagram).await.is_err() {
+                                self.endpoint.not_sent(peer, &datagram);
+                            }
                         }
                         // What matters is sent again once there is a connection.
-                        Some(_) => {}
+                        Some(_) => self.endpoint.not_sent(peer, &datagram),
                         None => self.connect(peer),
                     },
                     other => debug_assert!(false, "{other:?} is not known here"),
@@ -591,6 +597,10 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                     self.connect(peer);
                     if self.links.contains_key(&peer) {
                         return;
+                    }
+                    if self.endpoint.is_spare(peer) {
+                        // Nothing can acknowledge its requests now, and it needs no other.
+                        return (self.endpoint).connected(peer, &mut self.objects, now);
                     }
                 }
                 // Such as after a second move. The endpoint may still take it that there is the

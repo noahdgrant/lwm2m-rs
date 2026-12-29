@@ -1,12 +1,12 @@
 use alloc::vec::Vec;
-use core::{fmt, task::Poll, time::Duration};
+use core::{fmt, mem, task::Poll, time::Duration};
 
 use embassy_futures::{
     poll_once,
     select::{select, select3},
 };
 use embassy_net::{
-    IpEndpoint, Stack,
+    IpAddress, IpEndpoint, Stack,
     udp::{PacketMetadata, UdpSocket},
 };
 use embassy_time::{Instant, Timer};
@@ -18,7 +18,9 @@ use lwm2m_client::{
 use lwm2m_core::{bootstrap::BootstrapRequest, random::Random, registration::ParameterError};
 
 use crate::{
-    client::{Buffers, DATAGRAMS, default_client_config, own_address, until, until_changed},
+    client::{
+        Buffers, DATAGRAMS, default_client_config, is_sent, own_address, until, until_changed,
+    },
     time::{instant, now},
 };
 
@@ -251,6 +253,11 @@ pub struct Bootstrapped {
 /// ```
 pub struct Bootstrap<R> {
     machine: bootstrap::Bootstrap<R>,
+    /// The server of the last run, and the device's address then.
+    last: Option<(IpEndpoint, IpAddress)>,
+    /// Whether the server has begun to configure the device in the last run, so that the next has to
+    /// begin anew, on its new socket.
+    has_begun: bool,
 }
 
 impl<R: Random> Bootstrap<R> {
@@ -268,14 +275,20 @@ impl<R: Random> Bootstrap<R> {
         let machine = bootstrap::Bootstrap::new(parameters, config, random)?;
         // The application has the objects back by the time that is over.
         let machine = machine.store_first().leave_account();
-        Ok(Self { machine })
+        Ok(Self {
+            machine,
+            last: None,
+            has_begun: false,
+        })
     }
 
     /// Makes one attempt to bootstrap with the server at this address, over CoAP without security,
     /// and says how it ended.
     ///
     /// Run it again after [`BootstrapError::Failed`] or [`BootstrapError::NotStored`], with the same
-    /// objects. It waits until the time that said, and tries again with a new socket. In between the application can do something
+    /// objects. It waits until the time that said, and tries again with a new socket. When the server
+    /// acknowledged nothing it waits for 247 seconds from the first message, if that is longer
+    /// ([`nstart`](lwm2m_core::exchange::Params::nstart)). In between the application can do something
     /// else, or ask for the address of the server again. That wait counts on when the future is
     /// dropped, so that a device does not ask too often. After any other end, or when the last
     /// attempt has failed, the next run starts over. To start over before that, make a new `Bootstrap`.
@@ -316,18 +329,28 @@ impl<R: Random> Bootstrap<R> {
         objects: &mut O,
         store: impl AsyncFnOnce(&Bootstrapped, &O) -> Result<(), E>,
     ) -> Result<Bootstrapped, BootstrapError<E>> {
-        let machine = &mut self.machine;
+        let server = server.into();
+        let Self {
+            machine,
+            last,
+            has_begun,
+        } = self;
         // What is left of a run that was dropped. If the server had begun, that attempt failed, also
         // when it was being stored.
         machine.not_stored(now());
-        machine.reconnected(now());
+        // The next attempt asks the same server from the same address, so it waits for the last request
+        // as if there had been no new socket.
+        let begins_anew = mem::take(has_begun) || !machine.has_outstanding(now());
+        *last = last.filter(|(asked, _)| *asked == server && !begins_anew);
+        if last.is_none() {
+            machine.reconnected(now());
+        }
         while machine.poll_event().is_some() {}
         if !machine.is_active() {
             let started = machine.start(objects, now());
             started.map_err(|_| BootstrapError::NoAccount)?;
         }
 
-        let server = server.into();
         let Buffers {
             received,
             sent,
@@ -346,7 +369,6 @@ impl<R: Random> Bootstrap<R> {
         debug_assert!(bound.is_ok(), "a new socket can be bound to a free port");
 
         let mut address = None;
-        let mut last_address = None;
         // Whether the server configures the device.
         let mut configuring = false;
         let mut inconsistency = None;
@@ -354,11 +376,12 @@ impl<R: Random> Bootstrap<R> {
             let own = own_address(&stack, &server);
             if own != address {
                 address = own;
-                if own.is_some() {
-                    if last_address.is_some() && (!configuring || own != last_address) {
+                if let Some(own) = own {
+                    let goes_on = configuring || machine.has_outstanding(now());
+                    if last.is_some_and(|(_, last)| own != last || !goes_on) {
                         machine.reconnected(now());
                     }
-                    last_address = own;
+                    *last = Some((server, own));
                 }
             }
             if address.is_none() && !configuring {
@@ -373,7 +396,10 @@ impl<R: Random> Bootstrap<R> {
             }
             while let Some(event) = machine.poll_event() {
                 match event {
-                    Event::Started => configuring = true,
+                    Event::Started => {
+                        configuring = true;
+                        *has_begun = true;
+                    }
                     Event::Inconsistent(what) => inconsistency = Some(what),
                     Event::Finished {
                         changes,
@@ -471,9 +497,13 @@ fn transmit<R: Random>(
     server: &IpEndpoint,
     is_up: bool,
 ) {
-    while let Some(datagram) = machine.poll_transmit(now()) {
-        if is_up {
-            let _ = poll_once(socket.send_to(&datagram, *server));
+    loop {
+        let now = now();
+        let Some(datagram) = machine.poll_transmit(now) else {
+            break;
+        };
+        if !is_up || !is_sent(socket, &datagram, *server) {
+            machine.not_sent(&datagram);
         }
     }
 }

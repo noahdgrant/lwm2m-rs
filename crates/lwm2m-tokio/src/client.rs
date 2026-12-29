@@ -268,6 +268,7 @@ impl<O: Objects> Client<O> {
             objects,
             connector: Arc::new(connector),
             link: Link::Down,
+            has_moved: false,
             disabled: false,
             commands: received,
             events,
@@ -359,7 +360,8 @@ impl<O: Objects> Client<O> {
 
     /// Sends values that the server did not ask for, and waits until it has taken them
     /// ([`lwm2m_client::Client::send_values`]). When the server does not answer that is an error
-    /// in the end, and it is [`Failure::GivenUp`] when an Update could not wait for that.
+    /// in the end. With [`free_slot_early`](lwm2m_core::exchange::Params::free_slot_early) it is
+    /// [`Failure::GivenUp`] when an Update could not wait for that.
     ///
     /// It fails at once with [`SendValuesError::NotRegistered`] until there is an
     /// [`Event::Registered`], which [`register`](Self::register) does not wait for. So a device that
@@ -417,8 +419,12 @@ impl<O: Objects> Client<O> {
     }
 
     /// Ends the registration, and waits until that is done. When the server does not answer that
-    /// takes as long as all transmissions, at most 93 seconds by default. Without this the server
-    /// keeps it until its lifetime ends, also when the driver has ended.
+    /// takes as long as all transmissions, at most 93 seconds by default. When it has not
+    /// acknowledged a request before this one either, the De-register only goes out once that does not
+    /// count any more, at most 247 seconds after it was first sent, and the 93 seconds begin then
+    /// ([`lwm2m_client::Client::deregister`]). For a shutdown that cannot take so long, stop waiting,
+    /// such as with [`tokio::time::timeout`], and end the driver: the server then has the registration
+    /// until its lifetime ends, as it does without this.
     pub async fn deregister(&self) -> Result<(), ClientError> {
         ask(&self.commands, Command::Deregister).await?
     }
@@ -539,6 +545,9 @@ pub struct ClientDriver<C: Connector, O> {
     objects: O,
     connector: Arc<C>,
     link: Link<C::Connection>,
+    /// Whether the device has another address since it last sent something, so that no answer comes to
+    /// that.
+    has_moved: bool,
     /// Whether the server disabled itself, and the connection is to be closed.
     disabled: bool,
     commands: mpsc::Receiver<Command<O>>,
@@ -566,18 +575,27 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
         let mut buffer = vec![0; MAX_DATAGRAM];
         loop {
             self.publish();
-            while let Some(datagram) = self.client.poll_transmit(self.clock.now()) {
+            loop {
+                let now = self.clock.now();
+                let Some(datagram) = self.client.poll_transmit(now) else {
+                    break;
+                };
                 match &mut self.link {
-                    // A datagram that is not sent is one that is lost.
-                    Link::Up(connection) => drop(connection.send(&datagram).await),
+                    Link::Up(connection) => {
+                        // A datagram that is not sent is one that is lost.
+                        if connection.send(&datagram).await.is_ok() {
+                            continue;
+                        }
+                    }
                     // Once there is a connection, the client sends what matters again. Until then
                     // it sends less and less often, which spaces out the attempts to connect.
                     Link::Down => self.link.connect(&self.connector),
                     Link::Connecting(_) => {}
                 }
+                self.client.not_sent(&datagram);
             }
             if mem::take(&mut self.disabled) {
-                self.link = Link::Down;
+                self.leave();
             }
 
             let may_sleep_at = self.let_sleep();
@@ -599,8 +617,14 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                     let now = self.clock.now();
                     match incoming {
                         Incoming::Connected(connection) => {
+                            let is_new = mem::take(&mut self.has_moved);
                             self.link = Link::Up(connection);
-                            self.client.reconnected(now);
+                            // With more than one at a time, a request that the server did not
+                            // acknowledge on the last connection still counts. The next is then sent
+                            // again when it is due.
+                            if is_new || !self.client.has_outstanding(now) {
+                                self.client.reconnected(now);
+                            }
                         }
                         Incoming::Datagram(length) => {
                             let datagram = buffer.get(..length).unwrap_or_default();
@@ -619,6 +643,7 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                             // registered. One that is registering and could not connect goes on:
                             // its retransmissions try again, until they end.
                             if has_moved {
+                                self.has_moved = true;
                                 self.link.connect(&self.connector);
                             } else if ended || self.client.is_registered() {
                                 self.client.disconnected(now);
@@ -636,15 +661,28 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
         }
     }
 
+    /// Closes the connection there is. The next does not wait for a request that never left the device,
+    /// nor for one of a session.
+    fn leave(&mut self) {
+        let mut is_over = self.has_moved;
+        if let Link::Up(connection) = &self.link {
+            is_over |= connection.is_session();
+            self.link = Link::Down;
+        }
+        let now = self.clock.now();
+        if is_over || !self.client.has_outstanding(now) {
+            self.client.reconnected(now);
+        }
+    }
+
     fn publish(&mut self) {
         while let Some(event) = self.client.poll_event() {
             match &event {
                 // The server may have another address by now.
                 Event::RegisterFailed { failure, .. } | Event::RegistrationLost(failure)
-                    if matches!(failure, Failure::TimedOut | Failure::Expired)
-                        && matches!(self.link, Link::Up(_)) =>
+                    if matches!(failure, Failure::TimedOut | Failure::Expired) =>
                 {
-                    self.link = Link::Down;
+                    self.leave();
                 }
                 Event::Disabled { .. } => self.disabled = true,
                 Event::Deregistered => self.deregistered(Ok(())),
@@ -725,7 +763,11 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
                 let _ = reply.send(self.client.is_registered());
             }
             Command::MaySleep(reply) => self.sleepers.push(reply),
-            Command::Reconnect => self.link.connect(&self.connector),
+            Command::Reconnect => {
+                // The application says so.
+                self.has_moved = true;
+                self.link.connect(&self.connector);
+            }
         }
     }
 }

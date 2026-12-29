@@ -7,6 +7,7 @@ use lwm2m_client::{
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{
+    bootstrap::BootstrapRequest,
     coap::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
     },
@@ -16,8 +17,8 @@ use lwm2m_core::{
 };
 use lwm2m_server::{AnyNameFromAnywhere, Config, Event};
 use lwm2m_tokio::{
-    AccessNotChosen, Client, ClientError, ClientEvent, Connection, Connector, Endpoint, Server,
-    ServerTransport,
+    AccessNotChosen, Bootstrap, Client, ClientError, ClientEvent, Connection, Connector, Endpoint,
+    EndpointEvent, Server, ServerTransport,
 };
 use tokio::{
     sync::{broadcast, mpsc},
@@ -28,6 +29,13 @@ use tokio::{
 struct Pipe {
     sent: mpsc::UnboundedSender<Vec<u8>>,
     received: mpsc::UnboundedReceiver<Vec<u8>>,
+    /// Nothing can be sent before.
+    works_from: Instant,
+    /// It takes until then to connect.
+    opens_at: Instant,
+    /// What it fails with once the other end is gone.
+    fails_with: io::ErrorKind,
+    is_session: bool,
 }
 
 struct ServerEnd {
@@ -42,20 +50,35 @@ fn pipe() -> (Pipe, ServerEnd) {
         sent: from_client,
         received: to_client,
     };
-    (Pipe { sent, received }, end)
+    let pipe = Pipe {
+        sent,
+        received,
+        works_from: Instant::now(),
+        opens_at: Instant::now(),
+        fails_with: io::ErrorKind::ConnectionAborted,
+        is_session: false,
+    };
+    (pipe, end)
 }
 
 impl Connection for Pipe {
     async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let datagram = self.received.recv().await;
-        let datagram = datagram.ok_or(io::ErrorKind::ConnectionAborted)?;
+        let datagram = datagram.ok_or(self.fails_with)?;
         buffer[..datagram.len()].copy_from_slice(&datagram);
         Ok(datagram.len())
     }
 
     async fn send(&mut self, datagram: &[u8]) -> io::Result<()> {
+        if Instant::now() < self.works_from {
+            return Err(io::ErrorKind::NetworkUnreachable.into());
+        }
         let sent = self.sent.send(datagram.to_vec());
-        sent.map_err(|_| io::ErrorKind::ConnectionAborted.into())
+        sent.map_err(|_| self.fails_with.into())
+    }
+
+    fn is_session(&self) -> bool {
+        self.is_session
     }
 }
 
@@ -76,6 +99,17 @@ impl ServerEnd {
         created.add_option(CoapOption::LocationPath, b"rd".to_vec());
         self.received.send(created.to_bytes().unwrap()).unwrap();
     }
+
+    /// Executes Disable of the only server.
+    fn disable(&self) {
+        let mut disable = Packet::new();
+        disable.header.set_type(MessageType::Confirmable);
+        disable.header.code = MessageClass::Request(RequestType::Post);
+        for segment in ["1", "0", "4"] {
+            disable.add_option(CoapOption::UriPath, segment.into());
+        }
+        self.received.send(disable.to_bytes().unwrap()).unwrap();
+    }
 }
 
 /// Makes these connections, and fails when there is none left.
@@ -86,7 +120,9 @@ impl Connector for Script {
 
     async fn connect(&self) -> io::Result<Pipe> {
         let next = self.0.lock().unwrap().pop_front().flatten();
-        next.ok_or(io::ErrorKind::HostUnreachable.into())
+        let next = next.ok_or(io::ErrorKind::HostUnreachable)?;
+        tokio::time::sleep_until(next.opens_at).await;
+        Ok(next)
     }
 }
 
@@ -166,6 +202,134 @@ async fn a_register_goes_on_when_it_could_not_connect_at_first() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_register_that_never_left_does_not_hold_up_the_next() {
+    let ((mut first, _first_server), (second, mut server)) = (pipe(), pipe());
+    let start_time = Instant::now();
+    first.works_from = start_time + Duration::from_secs(1000);
+    let (_client, mut events) = start([Some(first), Some(second)]).await;
+    server.accept().await;
+    wait_for(&mut events, is_registered).await;
+    // It gave up on the first after 93 seconds at most, and then waited for the retry timer.
+    assert!(start_time.elapsed() < Duration::from_secs(93 + 61));
+}
+
+/// Has a device bootstrap over these connections.
+fn bootstrap(connections: impl IntoIterator<Item = Option<Pipe>>) {
+    let script = Script(Mutex::new(connections.into_iter().collect()));
+    let bootstrap = Bootstrap::new(script, BootstrapRequest::new("device")).unwrap();
+    tokio::spawn(async move {
+        let account = SecurityAccount::bootstrap("coap://192.0.2.1", Credentials::None);
+        let mut objects = (
+            Security::new(account),
+            ServerObject::default(),
+            Device::default(),
+        );
+        bootstrap.run(&mut objects).await.map(drop)
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_that_moves_does_not_wait_for_a_request_from_its_last_address() {
+    for is_bootstrap in [false, true] {
+        // At first it cannot connect from the new address, until that attempt has failed.
+        for failures in [0, 5] {
+            let ((mut first, mut server), (second, mut next_server)) = (pipe(), pipe());
+            first.fails_with = io::ErrorKind::AddrNotAvailable;
+            let connections = [Some(first)].into_iter();
+            let connections = connections.chain((0..failures).map(|_| None));
+            let connections = connections.chain([Some(second)]);
+            let client = match is_bootstrap {
+                false => Some(start(connections).await),
+                true => {
+                    bootstrap(connections);
+                    None
+                }
+            };
+            server.sent.recv().await.unwrap();
+            let moved_at = Instant::now();
+            drop(server);
+            next_server.sent.recv().await.unwrap();
+            let took = moved_at.elapsed().as_secs();
+            let expected = if failures == 0 { 0..1 } else { 62..93 + 61 };
+            assert!(
+                expected.contains(&took),
+                "{is_bootstrap} {failures}: {took}"
+            );
+            drop(client);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bootstrap_that_fails_after_a_move_and_before_there_is_a_connection_does_not_wait() {
+    let ((mut first, mut server), (mut second, _second_server)) = (pipe(), pipe());
+    let (third, mut next_server) = pipe();
+    first.fails_with = io::ErrorKind::AddrNotAvailable;
+    second.opens_at = Instant::now() + Duration::from_secs(1000);
+    bootstrap([Some(first), Some(second), Some(third)]);
+    // All transmissions of the Bootstrap-Request.
+    for _ in 0..5 {
+        server.sent.recv().await.unwrap();
+    }
+    let moved_at = Instant::now();
+    drop(server);
+    next_server.sent.recv().await.unwrap();
+    assert!(moved_at.elapsed() < Duration::from_secs(93 + 61));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_is_told_to_reconnect_sends_its_register_again_at_once() {
+    let ((first, mut server), (second, mut next_server)) = (pipe(), pipe());
+    let (client, _events) = start([Some(first), Some(second)]).await;
+    server.sent.recv().await.unwrap();
+    let told_at = Instant::now();
+    client.reconnect().await.unwrap();
+    next_server.accept().await;
+    assert!(told_at.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bootstrap_request_waits_only_for_one_that_can_still_be_acknowledged() {
+    let took = async |never_leaves: bool, is_session: bool| {
+        let ((mut first, _first_server), (second, mut server)) = (pipe(), pipe());
+        let start_time = Instant::now();
+        if never_leaves {
+            first.works_from = start_time + Duration::from_secs(1000);
+        }
+        first.is_session = is_session;
+        bootstrap([Some(first), Some(second)]);
+        server.sent.recv().await.unwrap();
+        start_time.elapsed().as_secs()
+    };
+    assert!(took(true, false).await < 93 + 61);
+    assert!(took(false, true).await < 93 + 61);
+    assert!(took(false, false).await >= 247);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_does_not_wait_in_a_session_for_a_request_of_the_last() {
+    let took = async |is_session: bool| {
+        let ((mut first, mut server), (mut second, mut next_server)) = (pipe(), pipe());
+        first.is_session = is_session;
+        second.is_session = is_session;
+        let (client, mut events) = start([Some(first), Some(second)]).await;
+        let set = |(server, _): &mut Objects| {
+            server.accounts.get_mut(&0).unwrap().disable_timeout = Some(1);
+        };
+        client.with_objects(set).await.unwrap();
+        server.accept().await;
+        wait_for(&mut events, is_registered).await;
+        let disabled_at = Instant::now();
+        // It gets no answer to the De-register.
+        server.disable();
+        next_server.accept().await;
+        disabled_at.elapsed().as_secs()
+    };
+    assert!(took(true).await < 96);
+    assert!(took(false).await >= 247);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_registered_client_that_cannot_reconnect_registers_again() {
     let ((first, mut server), (second, mut next_server)) = (pipe(), pipe());
     let (client, mut events) = start([Some(first), None, Some(second)]).await;
@@ -212,7 +376,7 @@ impl ServerEnd {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_send_that_was_lost_is_given_up_for_an_update() {
+async fn an_update_that_is_due_waits_for_a_send_that_was_lost() {
     let nodes = || vec![Node::new(Path::Resource(1, 0, 1), 300.into())];
     let registered = Instant::now();
     // The Update is due 93 seconds before the lifetime ends.
@@ -231,8 +395,8 @@ async fn a_send_that_was_lost_is_given_up_for_an_update() {
         client.send_values(nodes(), DataFormat::SenmlCbor),
         server.answer_from(registered + back)
     );
-    assert_eq!(sent, Err(ClientError::Send(Failure::GivenUp)));
-    assert_eq!(answered, b"rd");
+    assert_eq!(sent, Ok(()));
+    assert_eq!(answered, b"dp");
 }
 
 /// The server serves all but Sends, and the application sends again whenever it can.
@@ -274,8 +438,10 @@ async fn a_server_that_never_answers_a_send_costs_one_update_and_no_connection()
     assert_eq!(served.await.unwrap(), 1);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_send_of_an_endpoint_that_was_lost_is_given_up_for_an_update() {
+type ManyObjects = (Security, ServerObject, Device);
+
+/// One with one server, which makes these connections to it.
+fn endpoint<const N: usize>(connections: [Pipe; N]) -> Endpoint<ManyObjects> {
     let mut objects = (
         Security::default(),
         ServerObject::new(1, 300),
@@ -284,16 +450,78 @@ async fn a_send_of_an_endpoint_that_was_lost_is_given_up_for_an_update() {
     let account = SecurityAccount::server(1, "coap://192.0.2.1", Credentials::None);
     objects.0.accounts.insert(0, account);
     objects.1.accounts.get_mut(&0).unwrap().mute_send = Some(false);
-    let (first, mut server) = pipe();
-    let pipes = Mutex::new(VecDeque::from([Some(first)]));
-    let connect = move |_: &(Security, ServerObject, Device), _| {
-        let pipes = std::mem::take(&mut *pipes.lock().unwrap());
-        io::Result::Ok(Script(Mutex::new(pipes)))
+    let pipes = Mutex::new(VecDeque::from(connections));
+    let connect = move |_: &ManyObjects, _| {
+        let next = VecDeque::from([pipes.lock().unwrap().pop_front()]);
+        io::Result::Ok(Script(Mutex::new(next)))
     };
     let parameters = Register::new("device", 300);
     let config = lwm2m_client::endpoint::Config::default();
     let (endpoint, driver) = Endpoint::new(connect, parameters, objects, config).unwrap();
     tokio::spawn(driver.run());
+    endpoint
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_register_of_an_endpoint_that_never_left_does_not_hold_up_the_next() {
+    let ((mut first, _first_server), (second, mut server)) = (pipe(), pipe());
+    let start_time = Instant::now();
+    first.works_from = start_time + Duration::from_secs(1000);
+    let endpoint = endpoint([first, second]);
+    endpoint.start().await.unwrap();
+    server.accept().await;
+    assert!(start_time.elapsed() < Duration::from_secs(93 + 61));
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_an_endpoint_could_not_send_while_it_connected_does_not_hold_up_the_next() {
+    let ((mut first, mut server), (mut second, _second_server)) = (pipe(), pipe());
+    let (third, mut next_server) = pipe();
+    first.fails_with = io::ErrorKind::AddrNotAvailable;
+    second.opens_at = Instant::now() + Duration::from_secs(1000);
+    let endpoint = endpoint([first, second, third]);
+    let mut events = endpoint.events().unwrap();
+    endpoint.start().await.unwrap();
+    server.accept().await;
+    while !endpoint.is_registered(1).await.unwrap() {
+        tokio::task::yield_now().await;
+    }
+    drop(server);
+    while !matches!(
+        events.recv().await.unwrap(),
+        EndpointEvent::Disconnected { .. }
+    ) {}
+    endpoint.deregister().await.unwrap_err();
+    let failed_at = Instant::now();
+    endpoint.start().await.unwrap();
+    next_server.accept().await;
+    assert!(failed_at.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_endpoint_that_moves_does_not_wait_for_a_request_from_before_its_start() {
+    let ((mut first, mut server), (second, mut next_server)) = (pipe(), pipe());
+    // As a UDP socket does when the device has another address.
+    first.fails_with = io::ErrorKind::AddrNotAvailable;
+    let endpoint = endpoint([first, second]);
+    endpoint.start().await.unwrap();
+    server.accept().await;
+    while !endpoint.is_registered(1).await.unwrap() {
+        tokio::task::yield_now().await;
+    }
+    endpoint.update().await.unwrap();
+    server.sent.recv().await.unwrap();
+    endpoint.start().await.unwrap();
+    let moved_at = Instant::now();
+    drop(server);
+    next_server.accept().await;
+    assert!(moved_at.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_of_an_endpoint_waits_for_a_send_that_was_lost() {
+    let (first, mut server) = pipe();
+    let endpoint = endpoint([first]);
     let registered = Instant::now();
     endpoint.start().await.unwrap();
     server.accept().await;
@@ -303,8 +531,8 @@ async fn a_send_of_an_endpoint_that_was_lost_is_given_up_for_an_update() {
         endpoint.send_values(1, nodes, DataFormat::SenmlCbor),
         server.answer_from(registered + Duration::from_secs(214))
     );
-    assert_eq!(sent, Err(ClientError::Send(Failure::GivenUp)));
-    assert_eq!(answered, b"rd");
+    assert_eq!(sent, Ok(()));
+    assert_eq!(answered, b"dp");
 }
 
 /// Accepts each Register, and then ends the connection.
@@ -414,13 +642,7 @@ async fn a_server_that_disables_itself_is_left_without_a_connection() {
     server.accept().await;
     wait_for(&mut events, is_registered).await;
 
-    let mut disable = Packet::new();
-    disable.header.set_type(MessageType::Confirmable);
-    disable.header.code = MessageClass::Request(RequestType::Post);
-    for segment in ["1", "0", "4"] {
-        disable.add_option(CoapOption::UriPath, segment.into());
-    }
-    server.received.send(disable.to_bytes().unwrap()).unwrap();
+    server.disable();
     let executed = Packet::from_bytes(&server.sent.recv().await.unwrap()).unwrap();
     let changed = MessageClass::Response(ResponseType::Changed);
     assert_eq!(executed.header.code, changed);

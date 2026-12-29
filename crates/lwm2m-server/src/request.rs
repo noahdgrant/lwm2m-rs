@@ -202,8 +202,9 @@ impl Request {
 
     /// How long until it ends with [`RequestError::TimedOut`] if there is no answer, in place of
     /// [`Config::request_timeout`](crate::Config::request_timeout). It counts from when the
-    /// request is given to the server, so it has the time the request waits for others in it, and
-    /// for a device that sleeps. If the device sleeps all that time, the end is
+    /// request is given to the server, so it has the time the request waits for others in it, also
+    /// for one that the device never acknowledged ([`Config::request_timeout`](crate::Config::request_timeout)
+    /// leaves that out), and for a device that sleeps. If the device sleeps all that time, the end is
     /// [`RequestError::Asleep`]. For a device that wakes once a day, give more than a day or leave
     /// it out: see [Queue Mode](crate::Server#queue-mode).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -521,14 +522,15 @@ pub enum Content {
 #[non_exhaustive]
 pub enum RequestError {
     /// There is no such registration, or it has ended. If it ended after the request was sent,
-    /// the device may have acted on it.
+    /// the device may have acted on it, or may still, as it can be on its way.
     NotRegistered,
     /// Another client has registered, or sent an Update or a De-register, from the device's address
     /// since the device did, and may still be there. A request could reach that one. It stays so
-    /// when that client has no registration, until the device is heard again.
+    /// when that client has no registration, until the device is heard again. If the request was sent
+    /// before, the device may have acted on it, or may still.
     AddressTaken,
     /// The device has another address since the request was sent. An answer from it would not
-    /// count, and the device may have acted on the request.
+    /// count, and the device may have acted on the request, or may still.
     Moved,
     /// [`Config::max_requests`](crate::Config::max_requests) of the device are under way.
     TooManyRequests,
@@ -557,7 +559,8 @@ pub enum RequestError {
     Attributes(AttributeError),
     /// The message cannot be sent.
     NotSent(SendError),
-    /// There was no answer in time. The device may have acted on the request, or may still.
+    /// There was no answer in time. The device may have acted on the request, or may still. It may also
+    /// not have been sent, as it waited for others all the time.
     TimedOut,
     /// The device is in Queue Mode and slept until the time of the request was over. It was not
     /// sent.

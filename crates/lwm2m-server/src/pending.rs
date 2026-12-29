@@ -18,6 +18,8 @@ pub(crate) struct Pending {
     pub device: RegistrationId,
     /// When to give up on it. `None` while it waits for a device that sleeps with no limit.
     pub expires: Option<Duration>,
+    /// The same, had it not waited for a request that nobody acknowledged.
+    pub allowed_until: Option<Duration>,
     /// Whether it has a limit also while the device sleeps.
     pub limited: bool,
     pub token: Vec<u8>,
@@ -132,7 +134,45 @@ impl Requests {
             }
             self.by_expiry.extend(expires.map(|at| (at, *id)));
             pending.expires = expires;
+            pending.allowed_until = expires;
         }
+    }
+
+    /// Gives those of a device that wait for a request that nobody acknowledged as much time from when
+    /// that does not count any more, but no more than `longest` past the time they had.
+    pub fn wait_for_room(
+        &mut self,
+        device: &RegistrationId,
+        room_at: Duration,
+        timeout: Duration,
+        longest: Duration,
+    ) {
+        for id in self.by_device.get(device).into_iter().flatten() {
+            let Some(pending) = self.all.get_mut(id) else {
+                continue;
+            };
+            let waits = matches!(pending.stage, Stage::Waiting(_));
+            let (Some(at), Some(allowed), true) = (
+                pending.expires.filter(|_| !pending.limited),
+                pending.allowed_until,
+                waits,
+            ) else {
+                continue;
+            };
+            let wanted = room_at.saturating_add(timeout);
+            let expires = wanted.min(allowed.saturating_add(longest));
+            if expires > at {
+                self.by_expiry.remove(&(at, *id));
+                self.by_expiry.insert((expires, *id));
+                pending.expires = Some(expires);
+            }
+        }
+    }
+
+    /// Whether one of a device waits to be sent.
+    pub fn has_waiting(&self, device: &RegistrationId) -> bool {
+        let mut requests = self.of(device);
+        requests.any(|(_, pending)| matches!(pending.stage, Stage::Waiting(_)))
     }
 
     /// Gives those of a device that wait, and make no observation, to its next registration.

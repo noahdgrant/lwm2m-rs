@@ -188,6 +188,10 @@ impl Connection for DtlsConnection {
         self.flush().await;
         Ok(())
     }
+
+    fn is_session(&self) -> bool {
+        true
+    }
 }
 
 impl Drop for DtlsConnection {

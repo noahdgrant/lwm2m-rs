@@ -1020,6 +1020,31 @@ impl<R: Random> Bootstrap<R> {
         self.events.pop_front()
     }
 
+    /// Whether a Bootstrap-Request is outstanding that has left the device
+    /// ([`Client::has_outstanding`](crate::Client::has_outstanding)).
+    pub fn has_outstanding(&self, now: Duration) -> bool {
+        self.transfers.has_outstanding(now)
+    }
+
+    /// Tells it that a datagram that [`poll_transmit`](Self::poll_transmit) has just given could not be
+    /// sent ([`Client::not_sent`](crate::Client::not_sent)).
+    pub fn not_sent(&mut self, datagram: &[u8]) {
+        self.transfers.not_sent(datagram);
+    }
+
+    pub(crate) fn transfers(&self) -> &Transfers {
+        &self.transfers
+    }
+
+    pub(crate) fn transfers_mut(&mut self) -> &mut Transfers {
+        &mut self.transfers
+    }
+
+    /// Its messages, when there is nothing else to do any more.
+    pub(crate) fn into_transfers(self) -> Transfers {
+        self.transfers
+    }
+
     /// Forgets the messages of the connection there was.
     fn drop_connection(&mut self) {
         self.first_change = None;
@@ -1096,7 +1121,7 @@ impl<R: Random> Bootstrap<R> {
 
     fn forget_request(&mut self) {
         if let State::Requesting(pending) = &self.state {
-            self.transfers.forget(&pending.token);
+            self.transfers.let_go(&pending.token);
         }
     }
 
@@ -1373,6 +1398,16 @@ pub(crate) fn first_account(objects: &mut dyn Objects) -> Option<u16> {
         changes: &Changes::default(),
     };
     view.bootstrap_accounts().first().copied()
+}
+
+/// Where that server is.
+pub(crate) fn first_uri(objects: &mut dyn Objects) -> Option<String> {
+    let account = first_account(objects)?;
+    let mut view = View {
+        objects,
+        changes: &Changes::default(),
+    };
+    Some(view.uri(account).unwrap_or_default())
 }
 
 /// Has the errors noted that requests get, whether they come from here or from `transfers`.

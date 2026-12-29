@@ -15,7 +15,7 @@ use crate::{
     Target,
     case::{Case, memory},
     data::hex,
-    link::{self, Link, Quality, any_request, params, transfers_limit},
+    link::{self, Link, Outstanding, Quality, any_request, params, transfers_limit},
     rng::Rng,
 };
 
@@ -40,6 +40,8 @@ pub const TARGET: Target = Target {
         "notifications fetched",
         "observations cancelled",
         "observations resumed",
+        "as many outstanding as may be",
+        "not sent",
     ],
 };
 
@@ -84,6 +86,8 @@ struct Open {
 
 struct Sim {
     ends: [Transfers; 2],
+    /// The requests that each sent.
+    outstanding: [Outstanding; 2],
     params: [Params; 2],
     link: Link,
     now: Duration,
@@ -97,6 +101,8 @@ struct Sim {
     received: Option<HashMap<(usize, u16), Duration>>,
     /// When what is observed with a token got each of its values.
     changed: HashMap<Vec<u8>, Vec<Duration>>,
+    /// Out of a hundred datagrams, how many cannot be sent.
+    unsent: usize,
     started: usize,
 }
 
@@ -120,6 +126,7 @@ fn run(case: &mut Case) {
         received: remembers.then(HashMap::new),
         ends: params.map(|params| Transfers::new(params, rng.next() as u32)),
         params,
+        outstanding: Default::default(),
         link: Link::new(quality),
         now: link::start(rng),
         tokens: 0,
@@ -128,6 +135,7 @@ fn run(case: &mut Case) {
         observing: BTreeMap::new(),
         watched: Vec::new(),
         changed: HashMap::new(),
+        unsent: rng.pick(&[0, 10, 50]),
     };
     case.note(|| format!("{quality:?} {params:?}"));
     for _ in 0..steps {
@@ -411,6 +419,7 @@ impl Sim {
         if let Some((to, datagram)) = self.link.arrive(&mut case.rng) {
             case.note(|| format!("{to} receives {} at {:?}", hex(&datagram), self.now));
             let limit = link::receive_limit(&self.params[to], datagram.len());
+            self.outstanding[to].received(&datagram);
             let (end, now) = (&mut self.ends[to], self.now);
             case.within("memory to receive", limit, || end.receive(&datagram, now));
         }
@@ -437,6 +446,9 @@ impl Sim {
         let now = self.now;
         for end in 0..2 {
             let link = &mut self.link;
+            let outstanding = &mut self.outstanding[end];
+            let nstart = self.params[end].exchange.nstart;
+            let unsent = self.unsent;
             link::settle(
                 case,
                 &mut self.ends[end],
@@ -445,6 +457,12 @@ impl Sim {
                 |transfers| transfers.handle_timeout(now),
                 |case, transfers| {
                     while let Some(datagram) = transfers.poll_transmit(now) {
+                        if case.rng.percent(unsent) {
+                            case.count("not sent");
+                            transfers.not_sent(&datagram);
+                            continue;
+                        }
+                        outstanding.sent(case, &datagram, nstart, now);
                         link.send(&mut case.rng, 1 - end, datagram);
                     }
                 },
@@ -594,6 +612,7 @@ impl Sim {
     fn finish(&mut self, case: &mut Case) {
         case.note(|| "the network works from now on".to_owned());
         self.link.heal();
+        self.unsent = 0;
         self.asked.clear();
         self.watched.clear();
         let tokens = self.open.keys().chain(self.observing.keys());

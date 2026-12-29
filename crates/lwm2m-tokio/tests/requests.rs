@@ -95,6 +95,15 @@ impl Devices {
         self.received.send((from, answer)).unwrap();
     }
 
+    /// Says that the device has a request, and that the answer is still to come.
+    fn acknowledge(&self, from: u8, request: &Packet) {
+        let mut answer = Packet::new();
+        answer.header.set_type(MessageType::Acknowledgement);
+        answer.header.code = MessageClass::Empty;
+        answer.header.message_id = request.header.message_id;
+        self.received.send((from, answer)).unwrap();
+    }
+
     /// Sends a battery level to who observes it, and waits until it is acknowledged.
     async fn notify(&mut self, from: u8, request: &Packet, level: u8) {
         self.message_id += 1;
@@ -268,12 +277,11 @@ async fn a_dropped_future_forgets_its_request() {
     first.abort();
     assert!(second.await.unwrap_err().is_cancelled());
 
-    // The device did not acknowledge the first, yet the third is sent at once, and the second
-    // never.
+    // The third is sent once the device has the first, and the second never.
+    devices.answer(1, &asked, ResponseType::Content, "late");
     let (_, next) = devices.asked().await;
     assert_eq!(uri(&next), "3");
     assert!(started.elapsed() < Duration::from_secs(1));
-    devices.answer(1, &asked, ResponseType::Content, "late");
     devices.answer(1, &next, ResponseType::Content, "");
     assert_eq!(third.await.unwrap(), Ok(vec![]));
 }
@@ -413,7 +421,8 @@ async fn who_waits_for_the_first_values_gets_them_from_the_next_registration() {
         let server = server.clone();
         async move { server.observe("device-1", BATTERY).await }
     });
-    devices.asked().await;
+    let (_, asked) = devices.asked().await;
+    devices.acknowledge(1, &asked);
     devices.register(1).await;
     let (_, asked) = devices.asked().await;
     devices.answer_observed(&asked);
@@ -423,6 +432,7 @@ async fn who_waits_for_the_first_values_gets_them_from_the_next_registration() {
     // One that is dropped while the device registers again ends.
     devices.register(1).await;
     let (_, asked) = devices.asked().await;
+    devices.acknowledge(1, &asked);
     drop(notifications);
     devices.stopped(&asked).await;
 }
@@ -461,6 +471,7 @@ async fn dropping_the_notifications_stops_the_device() {
         async move { server.observe("device-1", BATTERY).await }
     });
     let (_, asked) = devices.asked().await;
+    devices.acknowledge(1, &asked);
 
     // Neither does one whose first values nobody waits for go on.
     again.abort();

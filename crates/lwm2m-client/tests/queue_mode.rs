@@ -233,11 +233,11 @@ fn it_may_sleep_some_time_after_the_last_message_until_the_next_update() {
 
     for _ in 0..3 {
         peer.sleep_through();
-        let woke = peer.now;
         peer.now += seconds(1);
         peer.update();
+        // From when the Update was sent.
         let from = peer.now + AWAKE;
-        assert_eq!(peer.sleep(), Some((from, Some(woke + UPDATE))));
+        assert_eq!(peer.sleep(), Some((from, Some(peer.now + UPDATE))));
     }
 }
 

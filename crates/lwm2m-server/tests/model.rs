@@ -155,20 +155,34 @@ struct World {
     last_asked: BTreeMap<Number, Duration>,
     /// The messages that told a device to stop, by their token.
     cancels: BTreeMap<Vec<u8>, BTreeSet<u16>>,
-    /// The most there were with one token.
-    most_cancels: usize,
+    /// The requests that the server knows no answer of, by where they went.
+    outstanding: BTreeMap<Address, Vec<Outstanding>>,
+    /// How many were for as long as they count.
+    unheard: usize,
     /// What the server sent before the answer that was awaited.
     undelivered: VecDeque<(Address, Vec<u8>)>,
     sequence: u32,
     message_id: u16,
 }
 
+/// A request that nothing says the device has.
+struct Outstanding {
+    message_id: u16,
+    token: Vec<u8>,
+    first_sent: Duration,
+    /// Whether it ends an observation, so that a notification does not answer it.
+    stops: bool,
+}
+
+/// How long one counts, whatever became of it (EXCHANGE_LIFETIME: RFC 7252, sections 4.7 and 4.8.2).
+const COUNTS: Duration = Duration::from_secs(247);
+
 impl World {
-    fn new() -> Self {
+    fn new(max_unregistered_addresses: usize) -> Self {
         let mut config = Config::default();
         config.max_requests = MAX_REQUESTS;
         config.max_observations = MAX_OBSERVATIONS;
-        config.max_unregistered_addresses = 2;
+        config.max_unregistered_addresses = max_unregistered_addresses;
         Self {
             server: server_with(config.clone()),
             config,
@@ -188,7 +202,8 @@ impl World {
             sent: BTreeMap::new(),
             last_asked: BTreeMap::new(),
             cancels: BTreeMap::new(),
-            most_cancels: 0,
+            outstanding: BTreeMap::new(),
+            unheard: 0,
             undelivered: VecDeque::new(),
             sequence: 0,
             message_id: 0,
@@ -619,6 +634,7 @@ impl World {
             }
         }
         let before = (self.notified, self.lost);
+        self.note_answer(from, &packet);
         self.server
             .receive(from, &packet.to_bytes().unwrap(), self.now);
         if let Some(own) = own {
@@ -664,6 +680,43 @@ impl World {
         }
     }
 
+    /// Checks that there is no other request that an address may still acknowledge.
+    fn check_outstanding(&mut self, to: Address, request: &Packet) {
+        let now = self.now;
+        let outstanding = self.outstanding.entry(to).or_default();
+        let before = outstanding.len();
+        outstanding.retain(|one| one.first_sent + COUNTS > now);
+        self.unheard += before - outstanding.len();
+        let message_id = request.header.message_id;
+        if outstanding.iter().any(|one| one.message_id == message_id) {
+            return;
+        }
+        outstanding.push(Outstanding {
+            message_id,
+            token: request.get_token().to_vec(),
+            first_sent: now,
+            stops: observe::action(request) == Some(Action::Deregister),
+        });
+        // An address that the server had to forget is a new one.
+        let is_known = self.config.max_unregistered_addresses > 2;
+        assert!(!is_known || outstanding.len() == 1, "more than NSTART");
+    }
+
+    /// Notes what the server gets from an address.
+    fn note_answer(&mut self, from: Address, answer: &Packet) {
+        let id = answer.header.message_id;
+        let ends = matches!(
+            answer.header.get_type(),
+            MessageType::Acknowledgement | MessageType::Reset
+        );
+        let is_notification = observe::sequence(answer).is_some();
+        let outstanding = self.outstanding.entry(from).or_default();
+        outstanding.retain(|one| match ends {
+            true => one.message_id != id,
+            false => one.token != answer.get_token() || one.stops && is_notification,
+        });
+    }
+
     /// Checks that a request the server sends does not reach another device.
     /// Gives whether it was not sent before.
     fn check_receiver(&mut self, to: Address, request: &Packet) -> bool {
@@ -683,6 +736,14 @@ impl World {
         let Some(receiver) = self.places.get(&to).filter(|device| **device != meant) else {
             return is_new;
         };
+        // What is only sent again does no harm if it is a read.
+        let is_read = matches!(
+            request.header.code,
+            MessageClass::Request(RequestType::Get | RequestType::Fetch)
+        ) && observe::action(request) != Some(Action::Register);
+        if !is_new && is_read {
+            return is_new;
+        }
         assert!(
             self.misplaced.contains(&meant) || self.misplaced.contains(receiver),
             "device {receiver} got a request for device {meant}"
@@ -700,6 +761,7 @@ impl World {
             if !matches!(packet.header.code, MessageClass::Request(_)) {
                 continue;
             }
+            self.check_outstanding(to, &packet);
             let is_new = self.check_receiver(to, &packet);
             let asked = self.asked(to, &packet);
             let [high, low] = packet.header.message_id.to_be_bytes();
@@ -738,8 +800,7 @@ impl World {
             if observe::action(&packet) == Some(Action::Deregister) {
                 let sent = self.cancels.entry(packet.get_token().to_vec()).or_default();
                 sent.insert(packet.header.message_id);
-                assert!(sent.len() <= 4, "it is told to stop for ever");
-                self.most_cancels = self.most_cancels.max(sent.len());
+                assert_eq!(sent.len(), 1, "it is told to stop once more");
                 if self.places.get(&to) == Some(&STUBBORN) {
                     self.message_id += 1;
                     self.sequence += 1;
@@ -763,6 +824,7 @@ impl World {
                 5 => (to + 100, answer),
                 _ => continue,
             };
+            self.note_answer(from, &Packet::from_bytes(&answer).unwrap());
             self.server.receive(from, &answer, self.now);
             if let Some(asked) = asked.filter(|_| from == to) {
                 let message = (packet.get_token().to_vec(), packet.header.message_id);
@@ -948,11 +1010,11 @@ fn the_server_agrees_with_a_simple_model() {
     let mut notified = 0;
     let mut put_together = 0;
     let mut lost = 0;
-    let mut most_cancels = 0;
+    let mut unheard = 0;
     let mut restarted = 0;
-    for seed in 1..=60 {
+    for seed in 1..=80 {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
-        let mut world = World::new();
+        let mut world = World::new(if seed % 4 == 0 { 2 } else { 1000 });
         let mut ids = Vec::new();
         for _ in 0..800 {
             let address = rng.below(5) as Address;
@@ -1018,7 +1080,7 @@ fn the_server_agrees_with_a_simple_model() {
         notified += world.notified;
         put_together += world.put_together;
         lost += world.lost;
-        most_cancels = most_cancels.max(world.most_cancels);
+        unheard += world.unheard;
         restarted += world.restarted;
 
         // Once all have gone, nothing is left to do.
@@ -1034,7 +1096,7 @@ fn the_server_agrees_with_a_simple_model() {
     }
     // The case that the docs have does happen here.
     assert!(astray > 0);
-    assert_eq!(most_cancels, 4);
+    assert!(unheard > 20, "{unheard}");
     assert!(notified > 50, "{notified}");
     assert!(put_together > 5, "{put_together}");
     assert!(lost > 10, "{lost}");

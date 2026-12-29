@@ -27,7 +27,9 @@ use crate::{
     case::{Case, memory},
     data::hex,
     generate::{FORMATS, value_type},
-    link::{self, Link, Quality, any_request, fresh_within, params, set, transfers_limit},
+    link::{
+        self, Link, Outstanding, Quality, any_request, fresh_within, params, set, transfers_limit,
+    },
     rng::{Random, Rng},
     text::{
         LINK_WORDS, argument_text, attribute_changes, discovered, object_links, register, update,
@@ -68,12 +70,17 @@ pub const TARGET: Target = Target {
         "observations stopped",
         "values sent",
         "asked to show that it is new",
+        "as many outstanding as may be",
+        "another registration at an address",
         "timeouts",
     ],
 };
 
 /// How many devices there are.
 const DEVICES: usize = 6;
+/// So many addresses that the server never has to forget one, as fewer than that send it something
+/// then.
+const REMEMBERED: usize = 500;
 /// What stands for the server where a device has its address.
 const SERVER: usize = usize::MAX;
 
@@ -99,6 +106,10 @@ struct Sim {
     config: Config,
     devices: Vec<Device>,
     link: Link,
+    /// The requests that the server sent, by where.
+    outstanding: [Outstanding; DEVICES],
+    /// The registration that each address has.
+    current: [Option<RegistrationId>; DEVICES],
     now: Duration,
     tokens: u64,
     /// The requests of the server that have not ended, and the endpoint each is for. It keeps them
@@ -119,7 +130,7 @@ fn run(case: &mut Case) {
     let mut config = Config::default();
     config.transfers = params(rng);
     config.max_registrations = 1 + rng.below(8);
-    config.max_unregistered_addresses = rng.below(8);
+    config.max_unregistered_addresses = rng.pick(&[0, 1, 2, 5, REMEMBERED]);
     config.max_values = rng.pick(&[20, 100]);
     config.max_objects_size = rng.pick(&[100, 2048]);
     config.max_requests = 1 + rng.below(6);
@@ -144,6 +155,8 @@ fn run(case: &mut Case) {
             .map(|_| Device::new(params(rng), rng))
             .collect(),
         link: Link::new(quality),
+        outstanding: Default::default(),
+        current: Default::default(),
         now: link::start(rng),
         tokens: 0,
         open: BTreeMap::new(),
@@ -190,7 +203,11 @@ impl Sim {
             11 if rng.percent(20) => {
                 // From somewhere else, by chance a flood of addresses that are made up.
                 for _ in 0..rng.pick(&[1, 1, 1, 1, 300]) {
-                    let from = 100 + case.rng.below(10_000);
+                    let others = match self.config.max_unregistered_addresses {
+                        REMEMBERED => 400,
+                        _ => 10_000,
+                    };
+                    let from = 100 + case.rng.below(others);
                     let mut request = any_request(&mut case.rng);
                     if case.rng.percent(50) {
                         // The first block of many.
@@ -285,12 +302,18 @@ impl Sim {
             )
         });
         if to == SERVER {
+            if let Some(outstanding) = self.outstanding.get_mut(from) {
+                outstanding.received(datagram);
+            }
             let limit = link::receive_limit(&self.config.transfers, datagram.len())
-                + 2 * self.config.max_values * size_of::<ObjectLink>();
+                + 2 * self.config.max_values * size_of::<ObjectLink>()
+                // The list of the addresses grows.
+                + 32 * self.config.max_unregistered_addresses.min(REMEMBERED);
             let (server, now) = (&mut self.server, self.now);
             case.within("memory to receive", limit, || {
                 server.receive(from, datagram, now);
             });
+            note_registrations(case, server, &mut self.outstanding, &mut self.current);
         } else {
             self.devices[to].transfers.receive(datagram, self.now);
         }
@@ -573,6 +596,10 @@ impl Sim {
     fn settle(&mut self, case: &mut Case) {
         let now = self.now;
         let link = &mut self.link;
+        let (outstanding, current) = (&mut self.outstanding, &mut self.current);
+        let nstart = self.config.transfers.exchange.nstart;
+        // An address that the server had to forget is a new one.
+        let remembers = self.config.max_unregistered_addresses == REMEMBERED;
         for (at, device) in self.devices.iter_mut().enumerate() {
             while let Some(event) = device.transfers.poll_event() {
                 match event {
@@ -616,9 +643,12 @@ impl Sim {
             Server::poll_timeout,
             |server| server.handle_timeout(now),
             |case, server| {
+                note_registrations(case, server, outstanding, current);
                 while let Some((to, datagram)) = server.poll_transmit(now) {
                     link::count_challenge(case, &datagram);
                     if to < DEVICES {
+                        let nstart = if remembers { nstart } else { usize::MAX };
+                        outstanding[to].sent(case, &datagram, nstart, now);
                         link.send(&mut case.rng, to * 2, datagram);
                     }
                 }
@@ -747,6 +777,8 @@ impl Sim {
         for device in &mut self.devices {
             *device = Device::new(self.config.transfers, &mut case.rng);
         }
+        // One that waited for its turn until now is of a device that is gone.
+        self.link.heal();
         let held = memory().saturating_sub(self.started);
         case.check_memory("memory left", held, LEFT);
 
@@ -834,6 +866,25 @@ impl Sim {
             }
         }
         panic!("the messages do not end");
+    }
+}
+
+/// Sees which registration each address has now. What the server sent to the last is over.
+fn note_registrations(
+    case: &mut Case,
+    server: &Server<usize, Random, AnyNameFromAnywhere>,
+    outstanding: &mut [Outstanding],
+    current: &mut [Option<RegistrationId>],
+) {
+    for (at, (outstanding, current)) in outstanding.iter_mut().zip(current).enumerate() {
+        let id = server.by_address(&at).map(|registration| &registration.id);
+        if current.as_ref() != id {
+            if current.is_some() && id.is_some() {
+                case.count("another registration at an address");
+            }
+            *current = id.cloned();
+            outstanding.end_registration();
+        }
     }
 }
 

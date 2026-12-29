@@ -33,8 +33,8 @@ use lwm2m_core::{
 use crate::{
     bootstrap::default_bootstrap_config,
     client::{
-        DATAGRAMS, Waiting, Waits, default_client_config, own_address, until, until_network,
-        until_sleep,
+        DATAGRAMS, Waiting, Waits, default_client_config, is_sent, own_address, until,
+        until_network, until_sleep,
     },
     time::now,
 };
@@ -222,7 +222,7 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
             line.last_address = address;
             if is_same && self.is_settled(peer) {
                 is_back = true;
-            } else {
+            } else if !is_same || !self.endpoint.has_outstanding(peer, now()) {
                 // This sends again what was on its way.
                 (self.endpoint).connected(peer, &mut self.objects, now());
             }
@@ -259,13 +259,17 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
         lines: &mut [Line<'_>],
         address: &mut impl FnMut(&O, u16) -> Option<IpEndpoint>,
     ) {
-        while let Some(transmit) = self.endpoint.poll_transmit(now()) {
+        loop {
+            let now = now();
+            let Some(transmit) = self.endpoint.poll_transmit(now) else {
+                break;
+            };
             match transmit {
                 Transmit::Close(peer) => {
                     // What it has left to send is still sent.
                     for line in lines.iter_mut().filter(|line| line.peer == Some(peer)) {
                         line.peer = None;
-                        line.given_up_at = Some(now());
+                        line.given_up_at = Some(now);
                     }
                 }
                 Transmit::Connect(peer) => {
@@ -274,11 +278,14 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
                     }
                 }
                 Transmit::Datagram(peer, datagram) => {
-                    match lines.iter().find(|line| line.peer == Some(peer)) {
-                        Some(line) if line.address.is_some() => {
-                            let _ = poll_once(line.socket.send_to(&datagram, line.server));
+                    match lines.iter_mut().find(|line| line.peer == Some(peer)) {
+                        Some(line) => {
+                            let has_left = line.address.is_some()
+                                && is_sent(&line.socket, &datagram, line.server);
+                            if !has_left {
+                                self.endpoint.not_sent(peer, &datagram);
+                            }
                         }
-                        Some(_) => {}
                         None => self.connect(peer, stack, lines, address),
                     }
                 }
@@ -311,7 +318,10 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
         line.address = own_address(stack, &server);
         line.last_address = line.address;
         line.given_up_at = None;
-        (self.endpoint).connected(peer, &mut self.objects, now());
+        // Without an address nothing can leave. `network` says when there is one.
+        if line.address.is_some() {
+            (self.endpoint).connected(peer, &mut self.objects, now());
+        }
     }
 
     /// A socket that nobody needs any more. There are enough for all servers and the bootstrap
@@ -328,8 +338,9 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
         let mut found = None;
         for line in lines {
             let Some(peer) = line.peer else { continue };
+            let is_known = self.endpoint.security_instance(peer).is_some();
             let leaves =
-                peer.short_server_id().is_some() && self.endpoint.security_instance(peer).is_none();
+                self.endpoint.is_spare(peer) || peer.short_server_id().is_some() && !is_known;
             if !leaves {
                 continue;
             }
@@ -732,7 +743,11 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
     /// Ends all registrations, and does nothing more until [`start`](Self::start) is called.
     /// [`is_active`](Self::is_active) says whether that is done, which each event may change. When a
     /// server does not answer that takes as long as all transmissions, at most 93 seconds by default.
-    /// Go on with [`run`](Self::run) until then.
+    /// When it has not acknowledged a request before either, the De-register only goes out once that
+    /// does not count any more, at most 247 seconds after it was first sent, and the 93 seconds begin
+    /// then ([`lwm2m_client::Client::deregister`]). Go on with [`run`](Self::run) until then, or for as
+    /// long as the device can: a server that has not got the De-register by then has the registration
+    /// until its lifetime ends.
     pub fn deregister(&self) {
         self.tell(|endpoint, objects, now| endpoint.deregister(objects, now));
     }

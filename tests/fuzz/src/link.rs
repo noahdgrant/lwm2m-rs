@@ -7,6 +7,7 @@ use lwm2m_core::{
     coap::{
         CoapOption, ContentFormat, MessageClass, MessageType, Packet, RequestType, ResponseType,
     },
+    observe::{self, Action},
 };
 
 use crate::{case::Case, rng::Rng};
@@ -252,6 +253,123 @@ pub fn params(rng: &mut Rng) -> Params {
 pub fn fresh_within(rng: &mut Rng) -> Option<Duration> {
     rng.pick(&[None, Some(10), Some(1000)])
         .map(Duration::from_secs)
+}
+
+/// How long a request counts that nobody acknowledges (EXCHANGE_LIFETIME: RFC 7252, sections 4.7 and
+/// 4.8.2).
+pub const COUNTS: Duration = Duration::from_secs(247);
+
+/// The confirmable requests that one side sent the other, by what went over the network alone.
+#[derive(Default)]
+pub struct Outstanding(Vec<Asked>);
+
+struct Asked {
+    message_id: u16,
+    token: Vec<u8>,
+    first_sent: Duration,
+    /// Whether it ends an observation, so that a notification does not answer it.
+    stops: bool,
+    is_heard: bool,
+    /// Whether it changes something, or begins an observation.
+    changes: bool,
+    /// Whether the registration it was for has ended, or has another address.
+    is_over: bool,
+}
+
+impl Outstanding {
+    /// How many there are at this time.
+    pub fn count(&self, now: Duration) -> usize {
+        let counts = |asked: &&Asked| !asked.is_heard && asked.first_sent + COUNTS > now;
+        self.0.iter().filter(counts).count()
+    }
+
+    /// Notes a datagram that leaves, and checks that no more are outstanding than may be.
+    pub fn sent(&mut self, case: &mut Case, datagram: &[u8], nstart: usize, now: Duration) {
+        self.sent_with(case, datagram, nstart, 0, now);
+    }
+
+    /// The same when there are others outstanding on other connections to the same peer.
+    pub fn sent_with(
+        &mut self,
+        case: &mut Case,
+        datagram: &[u8],
+        nstart: usize,
+        others: usize,
+        now: Duration,
+    ) {
+        let packet = Packet::from_bytes(datagram).expect("a message");
+        self.0.retain(|asked| asked.first_sent + COUNTS > now);
+        let MessageClass::Request(method) = packet.header.code else {
+            return;
+        };
+        if packet.header.get_type() != MessageType::Confirmable {
+            return;
+        }
+        let (message_id, token) = (packet.header.message_id, packet.get_token());
+        let is_it = |asked: &Asked| asked.message_id == message_id && asked.token == token;
+        if let Some(at) = self.0.iter().position(is_it) {
+            let asked = &self.0[at];
+            assert!(
+                !asked.changes || !asked.is_over,
+                "{message_id} is sent again after its registration"
+            );
+            assert!(
+                nstart > 1 || at + 1 == self.0.len(),
+                "{message_id} is sent again after a newer one"
+            );
+            return;
+        }
+        let action = observe::action(&packet);
+        let is_read = matches!(method, RequestType::Get | RequestType::Fetch);
+        self.0.push(Asked {
+            message_id,
+            token: packet.get_token().to_vec(),
+            first_sent: now,
+            stops: action == Some(Action::Deregister),
+            is_heard: false,
+            changes: !is_read || action == Some(Action::Register),
+            is_over: false,
+        });
+        let count = self.count(now) + others;
+        assert!(count <= nstart, "{count} are outstanding at {now:?}");
+        if count == nstart {
+            case.count("as many outstanding as may be");
+        }
+    }
+
+    /// Notes a datagram that arrives. It may answer less than this takes it to, but not more.
+    pub fn received(&mut self, datagram: &[u8]) {
+        let Ok(packet) = Packet::from_bytes(datagram) else {
+            return;
+        };
+        let ends = matches!(
+            packet.header.get_type(),
+            MessageType::Acknowledgement | MessageType::Reset
+        );
+        // Also a code that has no name (RFC 7252, section 12.1). An option that is too long is none
+        // (section 5.4.3).
+        let answers = matches!(u8::from(packet.header.code), 64..192);
+        let observe = packet.get_first_option(CoapOption::Observe);
+        let is_notification = observe.is_some_and(|value| value.len() <= 3);
+        for asked in &mut self.0 {
+            asked.is_heard |= ends && asked.message_id == packet.header.message_id
+                || answers
+                    && asked.token == packet.get_token()
+                    && !(asked.stops && is_notification);
+        }
+    }
+
+    /// The registration that all of them were for has ended, or has another address.
+    pub fn end_registration(&mut self) {
+        for asked in &mut self.0 {
+            asked.is_over = true;
+        }
+    }
+
+    /// There is a new connection.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
 }
 
 /// Notes a datagram that refuses a request until it is shown to be new.

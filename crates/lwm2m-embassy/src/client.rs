@@ -18,7 +18,8 @@ use embassy_net::{
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::{Instant, Timer};
 use lwm2m_client::{
-    Answer, Config, Error, Event, Objects, RegistrationError, SendValuesError, Sleep, Ticket,
+    Answer, Config, Error, Event, Failure, Objects, RegistrationError, SendValuesError, Sleep,
+    Ticket,
 };
 use lwm2m_core::{
     data::{DataFormat, Node},
@@ -209,7 +210,7 @@ impl<O, R: Random> State<O, R> {
         if address == self.last_address && self.client.is_registered() {
             // The server may have given up on a request to the device in the meantime.
             self.client.update(now);
-        } else {
+        } else if address != self.last_address || !self.client.has_outstanding(now) {
             // Without a registration this sends again what was on its way.
             self.client.reconnected(now);
         }
@@ -226,6 +227,13 @@ impl<O, R: Random> State<O, R> {
             let retries =
                 matches!(&event, Event::RegisterFailed { retry_at, .. } if retry_at.is_some());
             self.failed_offline = retries && self.address.is_none();
+            if let Event::RegisterFailed { failure, .. } | Event::RegistrationLost(failure) = &event
+                && matches!(failure, Failure::TimedOut | Failure::Expired)
+                && !self.client.has_outstanding(now())
+            {
+                // The next attempt does not wait for what never left the device.
+                self.client.reconnected(now());
+            }
             self.waiting.push(event);
         }
         self.waiting.end_turn();
@@ -299,10 +307,10 @@ impl<O: Objects, R: Random> Client<O, R> {
     /// The network may come and go. When the device has another address the client registers again,
     /// and when it is back with the same one it sends an Update. While an earlier Update waits for
     /// its answer there is no new one: that one is sent again when it is due, or given up, at most
-    /// 93 seconds after it was first sent by default. Any other message that waits for the server
-    /// holds the Update up in the same way, but a [`send_values`](Self::send_values) only until the
-    /// lifetime makes an Update due: then the client gives up on it
-    /// ([`lwm2m_client::Client::send_values`]). Without a network the client goes on as if its
+    /// 93 seconds after it was first sent by default. Any other request that the server has not
+    /// acknowledged holds the Update up, for 247 seconds from when it was first sent, also once it was
+    /// given up ([`nstart`](lwm2m_core::exchange::Params::nstart)). One that never left the device does
+    /// not. Without a network the client goes on as if its
     /// datagrams were lost. An attempt to register that fails meanwhile is made again once there is
     /// one.
     ///
@@ -380,11 +388,17 @@ impl<O: Objects, R: Random> Client<O, R> {
         if state.client.poll_timeout().is_some_and(|at| at <= now()) {
             state.client.handle_timeout(&mut state.objects, now());
         }
-        while let Some(datagram) = state.client.poll_transmit(now()) {
-            if address.is_some() {
-                // One that there is no room for is lost, as it may be on its way. Waiting for room
-                // would let the server make the client hold more and more answers.
-                let _ = poll_once(socket.send_to(&datagram, *server));
+        // It may have the client send something.
+        state.collect();
+        loop {
+            let now = now();
+            let Some(datagram) = state.client.poll_transmit(now) else {
+                break;
+            };
+            // One that there is no room for is lost, as it may be on its way. Waiting for room would
+            // let the server make the client hold more and more answers.
+            if address.is_none() || !is_sent(socket, &datagram, *server) {
+                state.client.not_sent(&datagram);
             }
         }
         state.collect();
@@ -496,7 +510,11 @@ impl<O: Objects, R: Random> Client<O, R> {
 
     /// Ends the registration. [`Event::Deregistered`] or [`Event::DeregisterFailed`] says when that
     /// is done, also when there was none. When the server does not answer that takes as long as all
-    /// transmissions, at most 93 seconds by default. Go on with [`run`](Self::run) until then.
+    /// transmissions, at most 93 seconds by default. When it has not acknowledged a request before this
+    /// one either, the De-register only goes out once that does not count any more, at most 247 seconds
+    /// after it was first sent, and the 93 seconds begin then ([`lwm2m_client::Client::deregister`]). Go
+    /// on with [`run`](Self::run) until then, or for as long as the device can: if the De-register has
+    /// not gone out by then, the server has the registration until its lifetime ends.
     ///
     /// # Panics
     ///
@@ -619,6 +637,11 @@ pub(crate) async fn until(time: Option<Duration>) {
         Some(time) => Timer::at(instant(time)).await,
         None => pending().await,
     }
+}
+
+/// Gives a datagram to the network stack. Gives whether it has taken it: it does not wait for room.
+pub(crate) fn is_sent(socket: &UdpSocket<'_>, datagram: &[u8], to: IpEndpoint) -> bool {
+    matches!(poll_once(socket.send_to(datagram, to)), Poll::Ready(Ok(())))
 }
 
 /// The address the device reaches the server from, if the network is up.

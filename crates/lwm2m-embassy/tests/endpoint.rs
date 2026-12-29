@@ -771,7 +771,7 @@ fn a_device_that_is_back_tells_its_servers() {
 }
 
 #[test]
-fn a_send_that_was_lost_with_the_link_is_given_up_for_an_update() {
+fn an_update_that_is_due_waits_for_a_send_that_was_lost() {
     let (mut world, endpoint, events, _second) = registered();
     endpoint.with_objects(|objects| {
         objects.1.accounts.get_mut(&1).unwrap().mute_send = Some(false);
@@ -798,9 +798,8 @@ fn a_send_that_was_lost_with_the_link_is_given_up_for_an_update() {
         });
         said.collect::<Vec<_>>()
     };
-    world.until(24, |_| said().len() == 2);
-    let given_up = ClientSaid::SendFailed(ClientFailure::GivenUp);
-    assert_eq!(said(), [given_up, ClientSaid::Updated]);
+    world.until(42, |_| said().len() == 2);
+    assert_eq!(said(), [ClientSaid::Sent, ClientSaid::Updated]);
 }
 
 #[test]
@@ -822,6 +821,26 @@ fn a_server_whose_address_is_not_known_yet_is_asked_for_again() {
     assert!(!endpoint.is_registered(1));
     known.set(true);
     world.until(3, |_| endpoint.is_registered(1));
+}
+
+#[test]
+fn a_register_that_never_left_does_not_hold_up_the_next() {
+    let mut world = world();
+    let endpoint = endpoint(with_accounts(objects(), &[(1, PORT)]));
+    let (device, stack) = (Rc::clone(&endpoint), world.device);
+    let began = Instant::now();
+    world.spawn(async move {
+        let mut buffers = EndpointBuffers::<SOCKETS>::new();
+        let store = |_: &_, _: &_, _| ready(Ok::<_, ()>(()));
+        // Nothing can be sent to port 0.
+        let mut ports = [0, PORT].into_iter();
+        let address = |_: &Objects, _| Some(IpEndpoint::from((SERVER, ports.next().unwrap())));
+        device.run(stack, &mut buffers, address, store).await
+    });
+    endpoint.start().unwrap();
+    // It gives up after 93 seconds at most, and waits for the retry timer.
+    world.until(93 + 61, |_| endpoint.is_registered(1));
+    assert!(Instant::now() - began >= Duration::from_secs(62));
 }
 
 #[test]
@@ -873,7 +892,10 @@ fn a_server_that_does_not_answer_has_the_device_go_on_with_the_others() {
     };
     assert!(events.borrow().iter().any(failed), "{events:?}");
     world.deaf.set(false);
-    world.until(120, |_| endpoint.is_registered(1));
+    // The first Register counts for 247 seconds.
+    world.pass(247 - 102);
+    assert!(!endpoint.is_registered(1));
+    world.until(5, |_| endpoint.is_registered(1));
 }
 
 #[test]
