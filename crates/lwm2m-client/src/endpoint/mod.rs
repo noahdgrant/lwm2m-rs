@@ -218,7 +218,7 @@ use crate::{
         self, Bootstrap, Changes, NoAccount, ServerAccount, Starts, StoredError,
         view::{ACCOUNT_TIMEOUT, SECURITY, SERVER, View},
     },
-    client::{missing_object, no_object},
+    client::{is_register, missing_object, no_object},
     needs_credentials,
     objects::Device,
 };
@@ -713,6 +713,17 @@ struct Server<R> {
     close: bool,
     /// When it last sent a request, as [`Endpoint::requests`] counts.
     asked: u64,
+    last_register: Option<LastRegister>,
+    /// Whether another account of the same server has sent a Register since that one.
+    has_older_register: bool,
+}
+
+/// The last Register of a client that has left the device.
+struct LastRegister {
+    /// Its message ID and its token. After a new connection the ID may be the same.
+    id: (u16, Vec<u8>),
+    /// Whether it has left only once.
+    is_first: bool,
 }
 
 /// A connection that the device is done with, but for a request that the server has not acknowledged.
@@ -911,7 +922,9 @@ impl<R: Random + Clone> Endpoint<R> {
     /// when there are none. From then on it goes on by itself.
     ///
     /// Whatever was under way ends. The servers are not told that a registration ends, as a new one
-    /// takes its place: call [`deregister`](Self::deregister) before when that is not so.
+    /// takes its place: call [`deregister`](Self::deregister) before when that is not so. A Register
+    /// that a server has not acknowledged is not sent again when the device has no account of that
+    /// server any more. One that did arrive has it hold a registration until the lifetime ends.
     ///
     /// The first bootstrap does not wait. Those after it do as if this had not been called, but for
     /// servers that the application has given another number, address or instance.
@@ -946,6 +959,8 @@ impl<R: Random + Clone> Endpoint<R> {
         for server in before.into_iter().chain(mem::take(&mut self.leaving)) {
             self.discard(server, objects, now);
         }
+        // Also when there is nothing to start.
+        self.give_up_registers(now);
         if self.servers.is_empty() {
             self.start_bootstrap(objects, now)?;
             // It goes on by itself with this one if it fails.
@@ -1168,6 +1183,15 @@ impl<R: Random + Clone> Endpoint<R> {
         if let Some((_, _, transfers)) = all.find(|(of, ..)| *of == peer) {
             transfers.not_sent(datagram);
         }
+        drop(all);
+        // When nothing of it has left the device, the next transmission is the first.
+        if let Ok(packet) = Packet::from_bytes(datagram)
+            && let Some(server) = self.server(peer)
+        {
+            let (id, token) = (packet.header.message_id, packet.get_token());
+            let is_it = |last: &LastRegister| last.id.0 == id && last.id.1 == token;
+            (server.last_register).take_if(|last| last.is_first && is_it(last));
+        }
     }
 
     /// All the messages there are: with whom, the URI of the server, and the messages.
@@ -1222,9 +1246,17 @@ impl<R: Random + Clone> Endpoint<R> {
     }
 
     /// Tells it that there is a new connection to this peer. When there is one already, that is over,
-    /// and the device has another address: no request from the one before is outstanding any more. So
-    /// do not call it then for a socket that has the same address
-    /// ([`has_outstanding`](Self::has_outstanding)).
+    /// and the device has another address: no request over the one before to this peer is outstanding any
+    /// more, nor over those to its server that have ended. So do not call it then for a socket that has
+    /// the same address ([`has_outstanding`](Self::has_outstanding)).
+    ///
+    /// When a device has another address, call this for each of its [`peers`](Self::peers), also for the
+    /// [spare](Self::is_spare) ones, which get no other connection by that. The first connection to a
+    /// new peer, such as after a [`start`](Self::start), does not say that the device has moved. So a
+    /// request over a spare one to the same server goes on counting, up to 247 seconds after it was
+    /// first sent, until this is called for that one too: from the same address the server can still
+    /// acknowledge it, and only [`nstart`](lwm2m_core::exchange::Params::nstart) may be outstanding (RFC
+    /// 7252, sections 4.4 and 4.7).
     pub fn connected(&mut self, peer: Peer, objects: &mut dyn Objects, now: Duration) {
         let mut all = self.all_transfers();
         let place = all.find_map(|(of, uri, _)| place(uri).filter(|_| of == peer));
@@ -1252,11 +1284,26 @@ impl<R: Random + Clone> Endpoint<R> {
             // Nothing can acknowledge its requests now.
             self.unheard.retain(|it| it.peer != peer);
             self.closing.push_back(peer);
+        } else if self.security_instance(peer).is_some() {
+            // That was the one before.
+            self.closing.retain(|it| *it != peer);
         }
         if was_connected {
             (self.outstanding).retain(|(at, _)| Some(at) != place.as_ref());
         }
         self.process(objects, now);
+    }
+
+    /// Tells it that the device has another address, such as when the application says so. No request
+    /// over a connection that is closed by now is outstanding any more, as nothing can acknowledge it
+    /// (RFC 7252, section 4.4).
+    ///
+    /// Then call [`connected`](Self::connected) for each of its [`peers`](Self::peers), once there is a
+    /// new connection. That alone does this only for the server of that peer, and there is no peer to
+    /// call it for while the device waits for its next attempt.
+    pub fn moved(&mut self, now: Duration) {
+        self.outstanding.clear();
+        self.share(now);
     }
 
     /// Tells it that the connection to this peer has ended, or that one could not be made
@@ -1443,6 +1490,7 @@ impl<R: Random + Clone> Endpoint<R> {
 
     /// What to do next with a connection.
     pub fn poll_transmit(&mut self, now: Duration) -> Option<Transmit> {
+        self.close_heard(now);
         if let Some(peer) = self.closing.pop_front() {
             return Some(Transmit::Close(peer));
         }
@@ -1507,6 +1555,20 @@ impl<R: Random + Clone> Endpoint<R> {
             } else if is_request(&datagram) {
                 self.requests += 1;
                 server.asked = self.requests;
+                let peer = server.peer;
+                if let Ok(packet) = Packet::from_bytes(&datagram)
+                    && is_register(&packet)
+                {
+                    let id = (packet.header.message_id, packet.get_token().to_vec());
+                    let last = server.last_register.as_ref();
+                    let is_first = last.is_none_or(|last| last.id != id);
+                    server.last_register = Some(LastRegister { id, is_first });
+                    if is_first {
+                        let uri = server.account.uri.clone();
+                        self.note_register(peer, &uri);
+                    }
+                }
+                return Some(Transmit::Datagram(peer, datagram));
             }
             return Some(Transmit::Datagram(server.peer, datagram));
         }
@@ -1825,6 +1887,8 @@ impl<R: Random + Clone> Endpoint<R> {
             close: false,
             // Behind those that wait already.
             asked: self.requests,
+            last_register: None,
+            has_older_register: false,
         });
         self.sort();
     }
@@ -1900,6 +1964,45 @@ impl<R: Random + Clone> Endpoint<R> {
         }
     }
 
+    /// Has no Register go out again to a server that the device is done with. It would have the server
+    /// hold a registration that nothing ends before its lifetime does. A server that the device goes on
+    /// with has the next Register take its place (LwM2M Core 1.1, section 6.2.1).
+    fn give_up_registers(&mut self, now: Duration) {
+        if self.unheard.is_empty() {
+            return;
+        }
+        // One that closes has deregistered, or has given up on it.
+        let leaving = self.leaving.iter().filter(|server| !server.close);
+        let servers = self.servers.iter().chain(leaving);
+        let places: Vec<_> = servers.map(|it| place(&it.account.uri)).collect();
+        for unheard in &mut self.unheard {
+            if !places.iter().flatten().any(|place| *place == unheard.place) {
+                unheard.transfers.give_up_requests(is_register);
+            }
+        }
+        self.close_heard(now);
+    }
+
+    /// Notes that a new Register goes to this server. Those before it do not go out again from a client
+    /// that is gone, now or later: they would take the place of the newer one there (LwM2M Core 1.1,
+    /// section 6.2.1). Each account of a server that the device goes on with registers for itself.
+    fn note_register(&mut self, newer: Peer, uri: &str) {
+        let here = server_at(uri);
+        // There is none of a DTLS session.
+        for unheard in &mut self.unheard {
+            if !here.0 && here.1 == unheard.place {
+                unheard.transfers.give_up_requests(is_register);
+            }
+        }
+        for server in self.servers.iter_mut().chain(&mut self.leaving) {
+            if server.peer == newer {
+                server.has_older_register = false;
+            } else if server_at(&server.account.uri) == here {
+                server.has_older_register = true;
+            }
+        }
+    }
+
     /// Closes the connections on which nothing is outstanding any more.
     fn close_heard(&mut self, now: Duration) {
         let closing = &mut self.closing;
@@ -1920,7 +2023,10 @@ impl<R: Random + Clone> Endpoint<R> {
         while let Some(event) = server.client.poll_event() {
             self.events.extend(server.peer.event(event));
         }
-        let transfers = server.client.into_transfers();
+        let mut transfers = server.client.into_transfers();
+        if server.has_older_register {
+            transfers.give_up_requests(is_register);
+        }
         if !self.stays_open(server.peer, &server.account.uri, transfers) {
             self.closing.push_back(server.peer);
         }
@@ -1962,7 +2068,7 @@ impl<R: Random + Clone> Endpoint<R> {
 
     fn new_bootstrap(&mut self, objects: &mut dyn Objects) -> Result<Configuring<R>, NoAccount> {
         let uri = bootstrap::first_uri(objects).ok_or(NoAccount)?;
-        let is_secure = is_secure(&uri);
+        let (is_secure, _) = server_at(&uri);
         let bootstrap = Bootstrap::new(
             self.bootstrap_request(),
             self.config.bootstrap.clone(),
@@ -2200,6 +2306,7 @@ impl<R: Random + Clone> Endpoint<R> {
         for server in &mut self.servers {
             server.client.hold_rights(until);
         }
+        self.give_up_registers(now);
         self.share(now);
     }
 
@@ -2511,7 +2618,9 @@ impl<R: Random + Clone> Endpoint<R> {
         self.sort();
         for server in before {
             // A new registration with the same server takes the place of this one.
-            if (accounts.iter()).any(|account| account.uri == server.account.uri) {
+            if (accounts.iter())
+                .any(|account| server_at(&account.uri) == server_at(&server.account.uri))
+            {
                 self.discard(server, objects, now);
             } else {
                 self.leave(server, objects, now);
@@ -2563,14 +2672,14 @@ fn note(outstanding: &mut VecDeque<(String, Duration)>, place: &str, transfers: 
     }
 }
 
-/// Where the server is, for all that has to be the same for two connections to be to the same one: the
-/// host and the port. `None` over DTLS, where each connection is a session of its own (RFC 7252, section
-/// 9.1.1).
-fn place(uri: &str) -> Option<String> {
-    if is_secure(uri) {
-        return None;
-    }
-    let (_, rest) = uri.split_once("://").unwrap_or(("coap", uri));
+/// The server that a URI is of, also when it is written in another way: whether it is over DTLS, and
+/// the host and the port. The Registers of all accounts with the same one go to one server.
+fn server_at(uri: &str) -> (bool, String) {
+    let (scheme, rest) = uri.split_once("://").unwrap_or(("coap", uri));
+    let is_secure = scheme
+        .get(..5)
+        .is_some_and(|it| it.eq_ignore_ascii_case("coaps"));
+    let default_port = if is_secure { "5684" } else { "5683" };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let mut place = authority.to_ascii_lowercase();
     // The colons of an IPv6 address are in brackets.
@@ -2578,19 +2687,21 @@ fn place(uri: &str) -> Option<String> {
         .rsplit_once(':')
         .filter(|(_, port)| !port.contains(']'));
     match port.map(|(_, port)| port.is_empty()) {
-        None => place.push_str(":5683"),
-        Some(true) => place.push_str("5683"),
+        None => {
+            place.push(':');
+            place.push_str(default_port);
+        }
+        Some(true) => place.push_str(default_port),
         Some(false) => {}
     }
-    Some(place)
+    (is_secure, place)
 }
 
-/// Whether the server is reached over DTLS.
-fn is_secure(uri: &str) -> bool {
-    let scheme = uri
-        .split_once("://")
-        .and_then(|(scheme, _)| scheme.get(..5));
-    scheme.is_some_and(|it| it.eq_ignore_ascii_case("coaps"))
+/// Where the server is, for all that has to be the same for two connections to have one limit of
+/// requests. `None` over DTLS, where each connection is a session of its own (RFC 7252, section 9.1.1).
+fn place(uri: &str) -> Option<String> {
+    let (is_secure, place) = server_at(uri);
+    (!is_secure).then_some(place)
 }
 
 /// Whether the server does not want the device, and does not only say that it cannot do it now, as

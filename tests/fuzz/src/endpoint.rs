@@ -112,7 +112,13 @@ fn alert(rng: &mut Rng) -> u8 {
 
 /// All clients of an endpoint draw from the same source.
 #[derive(Clone)]
-struct Shared(Rc<RefCell<Rng>>);
+pub struct Shared(Rc<RefCell<Rng>>);
+
+impl Shared {
+    pub fn new(rng: &mut Rng) -> Self {
+        Self(Rc::new(RefCell::new(Rng::new(rng.next()))))
+    }
+}
 
 impl Random for Shared {
     fn fill(&mut self, bytes: &mut [u8]) {
@@ -285,6 +291,10 @@ struct Sim {
     untold: BTreeSet<Peer>,
     /// The ID of the last new request to each peer.
     last_ids: BTreeMap<Peer, u16>,
+    /// The place of the last request to each peer among all requests, also of one that was sent again.
+    last_turns: BTreeMap<Peer, usize>,
+    /// How many requests there were.
+    turns: usize,
     /// The server that much is sent to, one value after another, and how many are left.
     sends: (u16, usize),
     /// Those that have an Update to send, and how many requests others have sent since to the same
@@ -366,10 +376,13 @@ fn uri(id: u16) -> String {
     }
 }
 
-/// The server that a URI of [`uri`] is of.
+/// The server that a URI of [`uri`] is of, also when the network has changed that.
 fn host(uri: &str) -> String {
-    let host = uri.trim_start_matches("coap://").to_lowercase();
-    host.trim_end_matches([':', '/', '5', '6', '8', '3']).into()
+    let rest = uri.split_once("://").map_or(uri, |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.to_ascii_lowercase();
+    let without_port = host.strip_suffix(":5683").or(host.strip_suffix(':'));
+    without_port.unwrap_or(&host).into()
 }
 
 fn security_nodes(instance: u16, id: u16) -> Vec<Node> {
@@ -561,7 +574,7 @@ fn run(case: &mut Case) {
         }
         objects.1.accounts.insert(id, instance);
     }
-    let random = Shared(Rc::new(RefCell::new(Rng::new(rng.next()))));
+    let random = Shared::new(rng);
     let endpoint = Endpoint::new(parameters, config.clone(), random).expect("valid parameters");
     let quality = match style {
         Some(_) => Quality::Good,
@@ -589,6 +602,8 @@ fn run(case: &mut Case) {
         },
         untold: BTreeSet::new(),
         last_ids: BTreeMap::new(),
+        last_turns: BTreeMap::new(),
+        turns: 0,
         sends: (0, 0),
         waiting: BTreeMap::new(),
         requested_at: None,
@@ -682,21 +697,26 @@ impl Sim {
             3 if !self.connected.is_empty() => {
                 let peers: Vec<_> = self.connected.iter().copied().collect();
                 let peer = rng.pick(&peers);
-                let ends = rng.percent(50);
-                self.forget_outstanding(peer, ends);
-                let End { endpoint, objects } = &mut self.device;
-                if ends {
+                // Each notes it with the call that tells the device. A request that the device goes on
+                // with is the same message, and counts from when it was first sent.
+                if rng.percent(50) {
                     self.connected.remove(&peer);
+                    let End { endpoint, objects } = &mut self.device;
                     if rng.percent(50) {
                         endpoint.alert_received(peer, alert(rng), objects, self.now);
                     }
                     if rng.percent(50) {
                         endpoint.alert_noted(peer, alert(rng), objects, self.now);
                     }
+                    self.forget_outstanding(peer, true);
+                    let End { endpoint, objects } = &mut self.device;
                     endpoint.disconnected(peer, objects, self.now);
                 } else if rng.percent(50) {
+                    let End { endpoint, objects } = &mut self.device;
                     endpoint.alert_noted(peer, alert(rng), objects, self.now);
                 } else {
+                    self.forget_outstanding(peer, false);
+                    let End { endpoint, objects } = &mut self.device;
                     endpoint.connected(peer, objects, self.now);
                 }
             }
@@ -774,8 +794,17 @@ impl Sim {
         }
     }
 
-    /// Checks that none waits for more requests to its server than one of each other connection.
+    /// How many requests may be outstanding: the smaller limit goes for all.
+    fn nstart(&self) -> usize {
+        let nstart = |params: &Params| params.exchange.nstart;
+        nstart(&self.config.client.transfers).min(nstart(&self.config.bootstrap.transfers))
+    }
+
+    /// Checks that none waits for more requests to its server than one of each other connection, and
+    /// that the one goes first whose last request is the longest ago.
     fn take_turns(&mut self, case: &mut Case, peer: Peer, message_id: u16) {
+        self.turns += 1;
+        let last_turn = self.last_turns.insert(peer, self.turns);
         let last = self.last_ids.insert(peer, message_id);
         if last.is_some_and(|last| !(1..0x8000).contains(&message_id.wrapping_sub(last))) {
             self.last_ids.extend(last.map(|last| (peer, last)));
@@ -784,7 +813,10 @@ impl Sim {
             return;
         }
         self.waiting.remove(&peer);
-        self.untold.remove(&peer);
+        // With more than one at a time, the one that could not be sent may still be there.
+        if self.nstart() == 1 {
+            self.untold.remove(&peer);
+        }
         let End { endpoint, .. } = &self.device;
         let is_registered = |peer: &Peer| {
             let client = peer.short_server_id().and_then(|id| endpoint.client(id));
@@ -795,8 +827,14 @@ impl Sim {
         (self.waiting).retain(|peer, _| connected.contains(peer) && is_registered(peer));
         let host = &links[&peer].0;
         let others = links.values().filter(|link| link.0 == *host).count() - 1;
+        // The first over a connection may be one that is sent again, as nothing was sent without it.
+        let last_turn = last.and(last_turn);
         for (peer, since) in &mut self.waiting {
             if links[peer].0 == *host {
+                assert!(
+                    last_turn.is_none_or(|turn| turn < self.last_turns[peer]),
+                    "{peer:?} waited longer than the one that goes first"
+                );
                 *since += 1;
                 case.count("waited for others of the same server");
                 assert!(*since <= others, "{peer:?} waited for {since} others");
@@ -1167,12 +1205,13 @@ impl Sim {
             Answers::Nothing => return,
             Answers::HangUp => {
                 self.connected.remove(&peer);
-                self.forget_outstanding(peer, true);
                 let End { endpoint, objects } = &mut self.device;
                 if case.rng.percent(50) {
                     case.count("ended with an alert");
                     endpoint.alert_received(peer, alert(&mut case.rng), objects, self.now);
                 }
+                self.forget_outstanding(peer, true);
+                let End { endpoint, objects } = &mut self.device;
                 return endpoint.disconnected(peer, objects, self.now);
             }
             Answers::Accept => match method {
@@ -1456,10 +1495,7 @@ impl Sim {
         }
         self.check_register(case, peer, &datagram);
         if self.connected.contains(&peer) {
-            // The smaller limit goes for all.
-            let nstart = |params: &Params| params.exchange.nstart;
-            let nstart =
-                nstart(&self.config.client.transfers).min(nstart(&self.config.bootstrap.transfers));
+            let nstart = self.nstart();
             let at = self.links[&peer].clone();
             if let Some(id) = request_id {
                 self.take_turns(case, peer, id);
@@ -1515,6 +1551,19 @@ impl Sim {
         let is_register = packet.header.code == MessageClass::Request(RequestType::Post)
             && path.is_some_and(|path| path.iter().eq([b"rd"]))
             && peer.short_server_id().is_some();
+        let endpoint = &self.device.endpoint;
+        if is_register && endpoint.is_spare(peer) {
+            // The server would hold a registration that nothing ends.
+            let server = &self.links[&peer].0;
+            let mut servers = endpoint.servers();
+            let mut leaving = endpoint.peers().filter(|peer| !endpoint.is_spare(*peer));
+            assert!(
+                servers.any(|account| host(&account.uri) == *server)
+                    || leaving.any(|peer| self.links[&peer].0 == *server),
+                "a Register is sent again to a server that is gone"
+            );
+            case.count("registers sent again over a spare connection");
+        }
         // One that the device is about to deregister from may send again a Register that was on its
         // way, while there is another account with its ID.
         let is_leaving = self.device.endpoint.security_instance(peer).is_none();
@@ -1585,6 +1634,8 @@ impl Sim {
         self.unsent = 0;
         self.is_sensible = true;
         self.store(case);
+        // When it fails, the pause before the next bootstrap begins now.
+        self.settle(case);
         for answers in self.answers.values_mut() {
             *answers = Answers::Accept;
         }

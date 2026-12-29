@@ -375,6 +375,8 @@ struct InFlight {
     timeout: Duration,
     deadline: Duration,
     retransmits: u32,
+    /// Whether it is to be sent again now.
+    is_due: bool,
 }
 
 /// A message received, remembered to recognise a repeated one (RFC 7252, section 4.5).
@@ -395,8 +397,8 @@ pub struct Exchanges {
     next_id: u16,
     reuse: Reuse,
     random: u32,
-    /// Sent whatever is in flight: acknowledgements, resets, non-confirmable messages and
-    /// retransmissions.
+    /// Sent whatever is in flight: acknowledgements, resets and non-confirmable messages. No
+    /// confirmable one, so that none goes out that is not counted.
     ready: VecDeque<Vec<u8>>,
     /// Confirmable messages that wait for one in flight to end.
     waiting: VecDeque<Outgoing>,
@@ -638,9 +640,21 @@ impl Exchanges {
             let observes = (message.request.as_ref()).is_some_and(|asked| asked.registers);
             matches!(message.datagram.get(1), Some(1 | 5)) && !observes
         };
-        let is_it = |sent: &mut InFlight| sent.message.is_let_go && !is_read(&sent.message);
-        let given_up: Vec<_> = self.in_flight.extract_if(.., is_it).collect();
-        for sent in given_up {
+        self.give_up_where(|message| message.is_let_go && !is_read(message));
+    }
+
+    /// Does not send again the requests that were sent and that this is so of. They stay outstanding.
+    #[doc(hidden)]
+    pub fn give_up_requests(&mut self, is_it: impl Fn(&Packet) -> bool) {
+        self.give_up_where(|message| {
+            message.request.is_some()
+                && Packet::from_bytes(&message.datagram).is_ok_and(|packet| is_it(&packet))
+        });
+    }
+
+    fn give_up_where(&mut self, is_it: impl Fn(&Outgoing) -> bool) {
+        let given_up = (self.in_flight).extract_if(.., |sent| is_it(&sent.message));
+        for sent in given_up.collect::<Vec<_>>() {
             self.give_up(sent);
         }
     }
@@ -660,13 +674,7 @@ impl Exchanges {
             }
             return;
         }
-        let given_up = self
-            .in_flight
-            .extract_if(.., |sent| is_it(&sent.message))
-            .collect::<Vec<_>>();
-        for sent in given_up {
-            self.give_up(sent);
-        }
+        self.give_up_where(is_it);
         if self.params.free_slot_early {
             (self.acknowledged).retain(|open| !open.is(|_, asked| asked.token == token));
         }
@@ -692,8 +700,6 @@ impl Exchanges {
 
     /// Notes that a message is not sent again, though nothing says that the peer has it.
     fn give_up(&mut self, sent: InFlight) {
-        self.ready
-            .retain(|datagram| *datagram != sent.message.datagram);
         if let Some(until) = self.counts_until(&sent)
             && let Some(asked) = sent.message.request
         {
@@ -837,8 +843,8 @@ impl Exchanges {
             sent.timeout = sent.timeout.saturating_mul(2);
             sent.deadline =
                 (self.params).deadline(sent.first_sent, now, sent.timeout, sent.retransmits);
-            if elapsed <= self.params.max_transmit_span() {
-                self.ready.push_back(sent.message.datagram.clone());
+            sent.is_due = elapsed <= self.params.max_transmit_span();
+            if sent.is_due {
                 sent.last_sent = now;
             }
         }
@@ -990,14 +996,7 @@ impl Exchanges {
         self.note_time(now);
         let lifetime = self.params.exchange_lifetime();
         if let Some(datagram) = self.ready.pop_front() {
-            if let Some(sent) = self.transmitted(&datagram) {
-                if sent.left == 0 {
-                    sent.left_at = now;
-                }
-                sent.left = sent.left.saturating_add(1);
-            }
-            // The IDs of acknowledgements and resets are the peer's, and a confirmable message here
-            // is one sent again.
+            // The IDs of acknowledgements and resets are the peer's.
             if let Some(&[first, _, high, low]) = datagram.first_chunk()
                 && (first >> 4) & 0b11 == 1
             {
@@ -1005,6 +1004,20 @@ impl Exchanges {
                     .note_sent(u16::from_be_bytes([high, low]), lifetime);
             }
             return Some(datagram);
+        }
+        let span = self.params.max_transmit_span();
+        for sent in &mut self.in_flight {
+            // This can be long after `handle_timeout`, and none may leave then (RFC 7252, section 4.2).
+            // Others do not count one for long that has never left.
+            sent.is_due &= now <= sent.first_sent.saturating_add(span);
+        }
+        if let Some(sent) = self.in_flight.iter_mut().find(|sent| sent.is_due) {
+            sent.is_due = false;
+            if sent.left == 0 {
+                sent.left_at = now;
+            }
+            sent.left = sent.left.saturating_add(1);
+            return Some(sent.message.datagram.clone());
         }
         if self.outstanding() >= self.params.nstart.max(1) {
             return None;
@@ -1030,6 +1043,7 @@ impl Exchanges {
             timeout,
             deadline: self.params.deadline(now, now, timeout, 0),
             retransmits: 0,
+            is_due: false,
         });
         Some(datagram)
     }
@@ -1560,6 +1574,38 @@ mod tests {
         let later = START + Duration::from_secs(3);
         exchanges.handle_timeout(later);
         assert_eq!(tokens(&sent(&mut exchanges, later)), [b"a"]);
+    }
+
+    #[test]
+    fn nothing_that_waits_to_be_sent_again_outlives_its_request() {
+        let params = Params {
+            nstart: 2,
+            ..Params::default()
+        };
+        let mut exchanges = Exchanges::new(params, 0);
+        exchanges.send(request(b"a")).unwrap();
+        exchanges.send(request(b"b")).unwrap();
+        let datagrams = sent(&mut exchanges, START);
+        exchanges.not_sent(&datagrams[1]);
+        // Both are due, and then the client ends.
+        let later = START + Duration::from_secs(3);
+        exchanges.handle_timeout(later);
+        let mut exchanges = exchanges.into_unheard();
+        assert_eq!(exchanges.outstanding_until().count(), 1);
+        assert_eq!(tokens(&sent(&mut exchanges, later)), [b"a"]);
+    }
+
+    #[test]
+    fn a_request_that_was_acknowledged_is_not_sent_again_even_if_that_was_due() {
+        let mut exchanges = exchanges();
+        let id = exchanges.send(request(b"a")).unwrap();
+        sent(&mut exchanges, START);
+        let again = exchanges.poll_timeout().unwrap();
+        exchanges.handle_timeout(again);
+        let mut acknowledgement = message(MessageType::Acknowledgement, MessageClass::Empty, b"");
+        acknowledgement.header.message_id = id;
+        assert!(exchanges.receive(&bytes(&acknowledgement), again));
+        assert!(sent(&mut exchanges, again).is_empty());
     }
 
     #[test]
@@ -2502,6 +2548,20 @@ mod tests {
             assert!(sent(&mut exchanges, deadline).is_empty());
         }
         assert_eq!(events(&mut exchanges), [Event::TimedOut(id)]);
+    }
+
+    #[test]
+    fn a_retransmission_that_was_due_does_not_leave_once_the_time_for_it_is_over() {
+        for (seconds, leaves) in [(45, true), (46, false), (98, false)] {
+            let mut exchanges = exchanges();
+            exchanges.send(request(b"a")).unwrap();
+            let datagrams = sent(&mut exchanges, START);
+            exchanges.not_sent(&datagrams[0]);
+            exchanges.handle_timeout(START + Duration::from_secs(3));
+            // The caller had no time for it, or no network.
+            let now = START + Duration::from_secs(seconds);
+            assert_eq!(!sent(&mut exchanges, now).is_empty(), leaves, "{seconds}");
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     error, fmt,
     future::{Future, pending, poll_fn, ready},
     io,
@@ -366,7 +366,9 @@ impl<O: Objects> Endpoint<O> {
     }
 
     /// Makes a new connection in place of each there is, such as when the device has moved to
-    /// another network. It registers again with the servers that it was registered with.
+    /// another network. It registers again with the servers that it was registered with. Without a
+    /// connection, such as between two attempts to register, the next does not wait any more for a
+    /// request that a server has not acknowledged.
     ///
     /// It does so by itself with each server that the device has another address for
     /// ([`UdpConnector`](crate::UdpConnector) says how it notices).
@@ -535,7 +537,11 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                         }
                         // What matters is sent again once there is a connection.
                         Some(_) => self.endpoint.not_sent(peer, &datagram),
-                        None => self.connect(peer),
+                        None => {
+                            // The endpoint may take it that there is one: see `take`.
+                            self.endpoint.not_sent(peer, &datagram);
+                            self.connect(peer);
+                        }
                     },
                     other => debug_assert!(false, "{other:?} is not known here"),
                 }
@@ -756,15 +762,8 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                     short_server_id: peer.short_server_id(),
                     error: Arc::new(error),
                 });
-                if has_moved {
-                    self.connect(peer);
-                    if self.links.contains_key(&peer) {
-                        return;
-                    }
-                    if self.endpoint.is_spare(peer) {
-                        // Nothing can acknowledge its requests now, and it needs no other.
-                        return (self.endpoint).connected(peer, &mut self.objects, now);
-                    }
+                if has_moved && self.has_moved(peer, now) {
+                    return;
                 }
                 // Such as after a second move. The endpoint may still take it that there is the
                 // connection before, and what waits for an answer would fail. As for a client, its
@@ -775,6 +774,19 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                 (self.endpoint).disconnected(peer, &mut self.objects, now);
             }
         }
+    }
+
+    /// Makes a new connection to this peer, as the device has another address. Gives whether there is
+    /// nothing more to do.
+    fn has_moved(&mut self, peer: Peer, now: Duration) -> bool {
+        self.connect(peer);
+        let is_spare = self.endpoint.is_spare(peer);
+        if is_spare || self.is_under_way(peer) {
+            // Nothing can acknowledge its requests now (RFC 7252, section 4.4), so the next need not
+            // wait for them, also when no connection can be made for long. A spare one needs no other.
+            (self.endpoint).connected(peer, &mut self.objects, now);
+        }
+        is_spare || self.links.contains_key(&peer)
     }
 
     /// Whether a Register or a De-register with this server waits for its answer, or for its time.
@@ -898,11 +910,16 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
             }
             Command::MaySleep(reply) => self.sleepers.push(reply),
             Command::Reconnect => {
-                let peers: Vec<_> = self.links.keys().copied().collect();
-                for peer in peers {
-                    self.connect(peer);
-                }
+                // Also of the connections that are closed, such as between two attempts to register.
+                self.endpoint.moved(now);
+                // First, as the bootstrap server makes that connection again and not the device.
                 self.hang_up();
+                // The endpoint may take it that there is one: see `take`.
+                let peers = self.endpoint.peers();
+                let peers: BTreeSet<_> = self.links.keys().copied().chain(peers).collect();
+                for peer in peers {
+                    self.has_moved(peer, now);
+                }
             }
         }
     }

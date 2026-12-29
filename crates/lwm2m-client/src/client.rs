@@ -1917,6 +1917,15 @@ impl<R: Random> Client<R> {
             pending.is_unsent = false;
             pending.sent = now;
         }
+        if matches!(self.state, State::Registering { .. })
+            && let Ok(sent) = Packet::from_bytes(&datagram)
+            && is_register(&sent)
+        {
+            // One from before would take its place (LwM2M Core 1.1, section 6.2.1).
+            let id = sent.header.message_id;
+            let is_older = |it: &Packet| is_register(it) && it.header.message_id != id;
+            self.transfers.give_up_requests(is_older);
+        }
         Some(datagram)
     }
 
@@ -2809,6 +2818,13 @@ fn location(created: &Packet) -> Result<Vec<Vec<u8>>, Failure> {
     Ok(segments.iter().cloned().collect())
 }
 
+/// Whether it is a Register, and not an Update, which has the path of the registration.
+pub(crate) fn is_register(packet: &Packet) -> bool {
+    let path = packet.get_option(CoapOption::UriPath);
+    packet.header.code == MessageClass::Request(RequestType::Post)
+        && path.is_some_and(|path| path.iter().eq([REGISTER_PATH.as_bytes()]))
+}
+
 /// A confirmable request, as all of this interface are (LwM2M Transport 1.1, section 6.4).
 fn request(method: RequestType, path: &[Vec<u8>]) -> Packet {
     let mut request = Packet::new();
@@ -3004,6 +3020,32 @@ mod tests {
             join(CoapOption::UriQuery, "&"),
             core::str::from_utf8(&request.payload).unwrap()
         )
+    }
+
+    #[test]
+    fn no_register_is_sent_again_after_a_newer_one() {
+        for nstart in 1..4 {
+            let mut config = Config::default();
+            config.transfers.exchange.nstart = nstart;
+            let mut client = client_with(Register::new("dev", 300), config);
+            let mut ids = Vec::new();
+            for after in 0..3 {
+                let now = START + seconds(after);
+                client.register(now);
+                while let Some(datagram) = client.poll_transmit(now) {
+                    ids.push(datagram[2..4].to_vec());
+                }
+            }
+            while let Some(at) = client.poll_timeout().filter(|at| *at < START + seconds(60)) {
+                client.handle_timeout(at);
+                while let Some(datagram) = client.poll_transmit(at) {
+                    ids.push(datagram[2..4].to_vec());
+                }
+            }
+            assert!(ids.is_sorted(), "{nstart}: {ids:?}");
+            ids.dedup();
+            assert_eq!(ids.len(), nstart);
+        }
     }
 
     fn registered(lifetime: u32) -> TestClient {

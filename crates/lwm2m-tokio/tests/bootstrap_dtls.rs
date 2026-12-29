@@ -1493,6 +1493,25 @@ async fn a_session_ends_when_the_endpoint_starts_or_stops_or_connects_again() {
     }
 }
 
+#[tokio::test]
+async fn a_device_that_connects_again_leaves_the_connection_to_the_bootstrap_server_to_that() {
+    let mut servers = Servers::new().await;
+    // What the device would connect to.
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let key = credentials(BOOTSTRAP, "device");
+    let (endpoint, device) = waiting(silent.local_addr().unwrap(), key, true).await;
+    let called = DtlsDevice::with_pre_shared_key(device, "device");
+    let peer = servers.dtls.connect(called.clone()).await.unwrap();
+    servers.start(&peer).await;
+    servers.lifetime().await;
+    endpoint.reconnect().await.unwrap();
+    let peer = servers.dtls.connect(called).await.unwrap();
+    servers.start(&peer).await;
+    servers.lifetime().await;
+    let sent = silent.try_recv(&mut [0; 2048]).unwrap_err();
+    assert_eq!(sent.kind(), io::ErrorKind::WouldBlock);
+}
+
 /// Has these configure the device, and then make another session in which nothing is sent yet.
 async fn silent_session(servers: &mut Servers, device: SocketAddr) -> DtlsPeer {
     let called = DtlsDevice::with_pre_shared_key(device, "device");
