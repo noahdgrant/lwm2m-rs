@@ -1005,6 +1005,12 @@ impl Exchanges {
             }
             return Some(datagram);
         }
+        let span = self.params.max_transmit_span();
+        for sent in &mut self.in_flight {
+            // This can be long after `handle_timeout`, and none may leave then (RFC 7252, section 4.2).
+            // Others do not count one for long that has never left.
+            sent.is_due &= now <= sent.first_sent.saturating_add(span);
+        }
         if let Some(sent) = self.in_flight.iter_mut().find(|sent| sent.is_due) {
             sent.is_due = false;
             if sent.left == 0 {
@@ -2542,6 +2548,20 @@ mod tests {
             assert!(sent(&mut exchanges, deadline).is_empty());
         }
         assert_eq!(events(&mut exchanges), [Event::TimedOut(id)]);
+    }
+
+    #[test]
+    fn a_retransmission_that_was_due_does_not_leave_once_the_time_for_it_is_over() {
+        for (seconds, leaves) in [(45, true), (46, false), (98, false)] {
+            let mut exchanges = exchanges();
+            exchanges.send(request(b"a")).unwrap();
+            let datagrams = sent(&mut exchanges, START);
+            exchanges.not_sent(&datagrams[0]);
+            exchanges.handle_timeout(START + Duration::from_secs(3));
+            // The caller had no time for it, or no network.
+            let now = START + Duration::from_secs(seconds);
+            assert_eq!(!sent(&mut exchanges, now).is_empty(), leaves, "{seconds}");
+        }
     }
 
     #[test]

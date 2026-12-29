@@ -2959,6 +2959,39 @@ fn of_the_registers_of_two_accounts_of_a_server_only_the_last_goes_on_after_a_st
     assert!(world.registers.iter().all(|peer| *peer == last));
 }
 
+/// How many Registers leave, with what else there is to do now.
+fn registers_that_leave(world: &mut World) -> usize {
+    let transmits = core::iter::from_fn(|| world.endpoint.poll_transmit(world.now));
+    let is_one = |transmit: &Transmit| match transmit {
+        Transmit::Datagram(_, datagram) => is_register(&Packet::from_bytes(datagram).unwrap()),
+        _ => false,
+    };
+    transmits.filter(is_one).count()
+}
+
+#[test]
+fn no_more_leave_than_may_when_nobody_asked_for_them_for_long() {
+    let mut world = World::new().server(1, Nothing, any).server(2, Nothing, any);
+    world.objects.0.accounts.get_mut(&2).unwrap().uri = uri(1);
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    for id in [1, 2] {
+        let servers = &world.endpoint.servers;
+        let is_it = |it: &&Server<_>| it.account.short_server_id == id;
+        let peer = servers.iter().find(is_it).unwrap().peer;
+        (world.endpoint).connected(peer, &mut world.objects, world.now);
+    }
+    // There is no network.
+    while let Some(transmit) = world.endpoint.poll_transmit(world.now) {
+        if let Transmit::Datagram(peer, datagram) = transmit {
+            world.endpoint.not_sent(peer, &datagram);
+        }
+    }
+    world.now = Duration::from_secs(3);
+    (world.endpoint).handle_timeout(&mut world.objects, world.now);
+    world.now = Duration::from_secs(98);
+    assert!(registers_that_leave(&mut world) <= 1);
+}
+
 #[test]
 fn a_register_that_is_not_sent_again_still_counts() {
     let mut world = World::new().server(1, Nothing, any).start();
