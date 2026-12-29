@@ -167,6 +167,7 @@ struct State<O, R> {
     version: ProtocolVersion,
     objects: O,
     waiting: Waiting<Event>,
+    known: Known<IpAddress>,
     /// Whether the bootstrap server configures the device.
     is_configuring: bool,
     /// The end of a bootstrap, or of the bootstrap server's account, that is not stored yet.
@@ -281,6 +282,10 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
 
     /// Takes note of the device's addresses, or that it has none now.
     fn network(&mut self, stack: &Stack<'_>, lines: &mut [Line<'_>], buffer: &mut [u8]) {
+        if self.known.has_moved(own_addresses(stack)) {
+            // Also when there is no line, such as between two attempts to register.
+            self.endpoint.moved(now());
+        }
         let mut is_back = false;
         for line in lines {
             let Some(peer) = line.peer else { continue };
@@ -587,6 +592,7 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
                 version,
                 objects,
                 waiting: Waiting::new(),
+                known: Known(Vec::new()),
                 is_configuring: false,
                 finished: None,
                 is_connecting: false,
@@ -639,7 +645,9 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
     ///
     /// The network may come and go. Without one nothing goes on, so that an outage is no failure of
     /// a server. Time does go on, and what was due meanwhile is done when it is back. With another
-    /// address the endpoint registers again, and with the same one it sends an Update. A bootstrap
+    /// address the endpoint registers again, and with the same one it sends an Update. Between two
+    /// attempts to register the next then does not wait for the last, which nobody can acknowledge any
+    /// more. A device with IPv4 and IPv6 needs another address of both for that. A bootstrap
     /// goes on with the same address, and fails with another. If the address changes while `store`
     /// works, the device still takes what is stored, but the bootstrap server gets no answer and
     /// takes it as failed: the answer belongs to the address that asked. As for
@@ -970,6 +978,40 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
     }
 }
 
+/// The addresses that the device has had since it moved last, each with its protocol.
+struct Known<A>(Vec<(usize, A)>);
+
+impl<A: PartialEq> Known<A> {
+    /// More than a device has within the 247 seconds that a request counts. Past it the oldest is
+    /// forgotten.
+    const MOST: usize = 8;
+
+    /// Takes the addresses that there are now, one of each protocol. Returns whether no server can
+    /// acknowledge any more what it got before: the device has none of the addresses that it had. One of
+    /// a protocol that has none now may come back.
+    fn has_moved(&mut self, addresses: [Option<A>; 2]) -> bool {
+        let is_gone = |(protocol, known): &(usize, A)| {
+            let address = addresses.get(*protocol).and_then(Option::as_ref);
+            address.is_some_and(|address| address != known)
+        };
+        let has_moved = !self.0.is_empty() && self.0.iter().all(is_gone);
+        if has_moved {
+            self.0.clear();
+        }
+        for (protocol, address) in addresses.into_iter().enumerate() {
+            let known = address.map(|address| (protocol, address));
+            let Some(known) = known.filter(|known| !self.0.contains(known)) else {
+                continue;
+            };
+            if self.0.len() >= Self::MOST {
+                self.0.remove(0);
+            }
+            self.0.push(known);
+        }
+        has_moved
+    }
+}
+
 /// The device's address of each protocol, if the network is up.
 fn own_addresses(stack: &Stack<'_>) -> [Option<IpAddress>; 2] {
     [
@@ -1011,4 +1053,48 @@ fn has_account(objects: &mut dyn Objects, instance: u16) -> bool {
         index += 1;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether the device has moved with each of these.
+    fn moves<const N: usize>(addresses: [[Option<u32>; 2]; N]) -> [bool; N] {
+        let mut known = Known(Vec::new());
+        addresses.map(|now| known.has_moved(now))
+    }
+
+    #[test]
+    fn a_device_has_moved_when_it_has_another_address() {
+        let addresses = [[None, None], [Some(1), None], [None, None], [Some(1), None]];
+        assert_eq!(moves(addresses), [false; 4]);
+        let addresses = [
+            [Some(1), None],
+            [Some(2), None],
+            [None, None],
+            [Some(3), None],
+        ];
+        assert_eq!(moves(addresses), [false, true, false, true]);
+    }
+
+    #[test]
+    fn a_device_with_two_protocols_has_moved_when_it_has_none_of_its_addresses_any_more() {
+        // Something may have been sent from the second address, which it still has.
+        let addresses = [[Some(1), Some(6)], [Some(2), None], [Some(2), Some(7)]];
+        assert_eq!(moves(addresses), [false, false, false]);
+        let addresses = [[Some(1), Some(6)], [None, None], [Some(2), Some(7)]];
+        assert_eq!(moves(addresses), [false, false, true]);
+        let addresses = [[Some(1), Some(6)], [Some(2), Some(6)], [Some(3), Some(7)]];
+        assert_eq!(moves(addresses), [false, false, true]);
+    }
+
+    #[test]
+    fn the_addresses_that_a_device_had_do_not_take_more_and_more_memory() {
+        let mut known = Known(Vec::new());
+        for address in 0..100 {
+            assert!(!known.has_moved([Some(address), Some(6)]) || address > 7);
+            assert!(known.0.len() <= 8);
+        }
+    }
 }

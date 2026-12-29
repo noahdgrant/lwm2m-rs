@@ -4,7 +4,7 @@ mod common;
 
 use std::{
     cell::{Cell, RefCell},
-    future::ready,
+    future::{pending, ready},
     rc::Rc,
     task::Poll,
 };
@@ -1155,4 +1155,42 @@ fn a_first_change_that_waits_goes_on_when_the_device_is_back_at_the_same_address
         let events = provisioning.events.borrow();
         events.iter().filter(|event| finished(event)).count() == 2
     });
+}
+
+#[test]
+fn a_device_that_moves_between_two_attempts_registers_when_the_next_is_due() {
+    // The endpoint may also be run again only after the move.
+    for is_running in [false, true] {
+        let mut world = world();
+        world.deaf.set(true);
+        let endpoint = endpoint(with_accounts(objects(), &[(1, PORT)]));
+        let stop = Rc::new(Signal::<NoopRawMutex, ()>::new());
+        let (device, stack, stopped) = (Rc::clone(&endpoint), world.device, Rc::clone(&stop));
+        world.spawn(async move {
+            let mut buffers = EndpointBuffers::<SOCKETS>::new();
+            let store = |_: &_, _: &_, _| ready(Ok::<_, ()>(()));
+            let run = device.run(stack, &mut buffers, server_address, store);
+            select(run, stopped.wait()).await;
+            pending().await
+        });
+        let events = listen(&mut world, &endpoint);
+        let began = Instant::now();
+        endpoint.start().unwrap();
+        world.until(94, |_| !events.borrow().is_empty());
+        if !is_running {
+            stop.signal(());
+            world.pass(1);
+        }
+        world.deaf.set(false);
+        let other = Ipv4Address::new(10, 0, 0, 77);
+        world.device.set_config_v4(ConfigV4::Static(address(other)));
+        world.pass(1);
+        if !is_running {
+            run_unheard(&mut world, &endpoint);
+        }
+        world.until(61, |_| endpoint.is_registered(1));
+        let registration = world.registration().unwrap();
+        assert_eq!(registration.address.addr, other.into());
+        assert!(Instant::now() - began < Duration::from_secs(93 + 62));
+    }
 }

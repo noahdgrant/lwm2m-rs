@@ -95,6 +95,9 @@
 //!   last request is the longest ago. It does not see that two names are of one address. Over DTLS
 //!   each connection is a session of its own, where nothing can acknowledge a request of another
 //!   (section 9.1.1), so none waits for another.
+//! - Without DTLS at most 64 messages are outstanding to all servers together. With more servers than
+//!   that which do not answer, the next request waits until one is acknowledged or does not count any
+//!   more. The one goes first then too whose last request is the longest ago.
 //! - While a bootstrap goes on that the bootstrap server has started, the requests of the other
 //!   servers are dropped, as the specification has it (LwM2M 1.0.2, sections 5.4 and 5.5). They get
 //!   answers again once it has ended, which is after 8 minutes at the latest, and after 4 when
@@ -244,8 +247,13 @@ const LINGER: Duration = Duration::from_secs(5);
 /// processor and the battery.
 const LEAST_PAUSE: Duration = Duration::from_secs(1);
 
-/// How many requests that nobody acknowledged are remembered of connections that are closed.
-const MAX_OUTSTANDING: usize = 16;
+/// How many messages may be outstanding to all servers together that are not over DTLS, unless NSTART
+/// is more. None is forgotten that still counts. Past it a new one waits until the first of them ends,
+/// which is at most 247 seconds after that was sent.
+const MAX_OUTSTANDING: usize = 64;
+
+/// How many connections stay open only because a request may still be acknowledged there.
+const MAX_SPARE: usize = 16;
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -857,10 +865,10 @@ pub struct Endpoint<R> {
     /// The requests that nobody acknowledged on connections that are closed: the [`place`] of the
     /// server, and until when they count. Others to the same server wait for that (RFC 7252, section
     /// 4.7).
-    outstanding: VecDeque<(String, Duration)>,
-    /// The connections on which one may still be acknowledged. At most [`MAX_OUTSTANDING`].
+    outstanding: Vec<(String, Duration)>,
+    /// The connections on which one may still be acknowledged. At most [`MAX_SPARE`].
     unheard: Vec<Unheard>,
-    /// How many requests the clients and the bootstrap have sent.
+    /// How many requests the clients and the bootstrap have sent, or could not.
     requests: u64,
     /// The connections to close now.
     closing: VecDeque<Peer>,
@@ -896,7 +904,7 @@ impl<R: Random + Clone> Endpoint<R> {
             past: Vec::new(),
             is_started: false,
             next_peer: 0,
-            outstanding: VecDeque::new(),
+            outstanding: Vec::new(),
             unheard: Vec::new(),
             requests: 0,
             closing: VecDeque::new(),
@@ -1172,7 +1180,14 @@ impl<R: Random + Clone> Endpoint<R> {
     /// ([`Client::has_outstanding`]), also on another connection.
     pub fn has_outstanding(&self, peer: Peer, now: Duration) -> bool {
         let mut all = self.all_transfers();
-        all.any(|(of, _, transfers)| of == peer && transfers.has_outstanding(now))
+        let Some((_, uri, transfers)) = all.find(|(of, ..)| *of == peer) else {
+            return false;
+        };
+        let here = place(uri);
+        let everywhere = self.everywhere();
+        let mut others = (everywhere.iter()).filter(|(of, ..)| *of != Some(peer));
+        transfers.requests_until().any(|until| until > now)
+            || others.any(|(_, at, until)| Some(at) == here.as_ref() && *until > now)
     }
 
     /// Tells it that a datagram that [`poll_transmit`](Self::poll_transmit) has just given for this peer
@@ -1217,10 +1232,9 @@ impl<R: Random + Clone> Endpoint<R> {
         servers.chain(bootstrap).chain(unheard)
     }
 
-    /// Tells each client what is outstanding on the other connections to its server, for all of which
-    /// there is one limit (RFC 7252, section 4.7).
-    fn share(&mut self, now: Duration) {
-        (self.outstanding).retain(|(_, until)| *until > now);
+    /// All that is outstanding, but over DTLS: with whom unless that connection is closed, the
+    /// [`place`] of the server, and until when it counts.
+    fn everywhere(&self) -> Vec<(Option<Peer>, String, Duration)> {
         let closed = self.outstanding.iter();
         let mut all: Vec<_> = closed
             .map(|(place, until)| (None, place.clone(), *until))
@@ -1233,12 +1247,24 @@ impl<R: Random + Clone> Endpoint<R> {
                 all.extend(until.map(|until| (Some(peer), place.clone(), until)));
             }
         }
+        all
+    }
+
+    /// Tells each client what is outstanding on the other connections to its server, for all of which
+    /// there is one limit (RFC 7252, section 4.7). When there is no room for more in all, that is what
+    /// is outstanding to any server, so that a new message waits for the first that ends.
+    fn share(&mut self, now: Duration) {
+        (self.outstanding).retain(|(_, until)| *until > now);
+        let all = self.everywhere();
+        let nstart = self.config.client.transfers.exchange.nstart;
+        let is_full = all.len() >= nstart.max(MAX_OUTSTANDING);
         for (peer, uri, transfers) in self.all_transfers_mut() {
             let mut elsewhere = Vec::new();
             if !all.is_empty()
                 && let Some(here) = place(uri)
             {
-                let others = (all.iter()).filter(|(of, at, _)| *of != Some(peer) && *at == here);
+                let others = (all.iter())
+                    .filter(|(of, at, _)| *of != Some(peer) && (is_full || *at == here));
                 elsewhere.extend(others.map(|(.., until)| *until));
             }
             transfers.set_elsewhere(elsewhere);
@@ -1516,15 +1542,18 @@ impl<R: Random + Clone> Endpoint<R> {
 
     /// The clients, and the bootstrap as the last, in the order in which they may send. Of those that
     /// share a server, the one goes first that has waited the longest since its last request, which may
-    /// be one that it has sent again.
+    /// be one that it has sent again. So it is of all when they can have more outstanding than there is
+    /// room for ([`MAX_OUTSTANDING`]).
     fn turns(&self) -> Vec<usize> {
         let servers = self.servers.iter().chain(&self.leaving);
         let servers = servers.map(|server| (server.asked, server.account.uri.as_str()));
         let bootstrap = self.bootstrap.iter().map(|it| (it.asked, it.uri.as_str()));
         let all = servers.chain(bootstrap);
         let all: Vec<_> = all.map(|(asked, uri)| (asked, place(uri))).collect();
+        let nstart = self.config.client.transfers.exchange.nstart.max(1);
+        let are_many = all.len() > MAX_OUTSTANDING.div_ceil(nstart);
         let is_shared = |here: &Option<String>| {
-            here.is_some() && all.iter().filter(|(_, at)| at == here).count() > 1
+            here.is_some() && (are_many || all.iter().filter(|(_, at)| at == here).count() > 1)
         };
         let mut turns: Vec<_> = (0..all.len()).collect();
         turns.sort_by_key(|index| {
@@ -1941,7 +1970,7 @@ impl<R: Random + Clone> Endpoint<R> {
         if transfers.requests_until().next().is_none() {
             return false;
         }
-        if self.unheard.len() >= MAX_OUTSTANDING {
+        if self.unheard.len() >= MAX_SPARE {
             note(&mut self.outstanding, &place, &transfers);
             return false;
         }
@@ -2434,6 +2463,10 @@ impl<R: Random + Clone> Endpoint<R> {
                 if mem::take(&mut server.connected) {
                     // The server may have another address by now.
                     self.closing.push_back(peer);
+                } else {
+                    // Nothing has left, but it had its turn.
+                    self.requests += 1;
+                    server.asked = self.requests;
                 }
                 // The next one waits for what this one sent, unless it is a session.
                 if let Some(place) = place(&server.account.uri) {
@@ -2663,13 +2696,9 @@ impl<R> Server<R> {
 }
 
 /// Remembers the requests of a connection that is closed.
-fn note(outstanding: &mut VecDeque<(String, Duration)>, place: &str, transfers: &Transfers) {
-    for until in transfers.requests_until() {
-        if outstanding.len() >= MAX_OUTSTANDING {
-            outstanding.pop_front();
-        }
-        outstanding.push_back((place.into(), until));
-    }
+/// They count among [`MAX_OUTSTANDING`] already.
+fn note(outstanding: &mut Vec<(String, Duration)>, place: &str, transfers: &Transfers) {
+    outstanding.extend((transfers.requests_until()).map(|until| (place.into(), until)));
 }
 
 /// The server that a URI is of, also when it is written in another way: whether it is over DTLS, and
