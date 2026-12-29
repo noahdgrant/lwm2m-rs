@@ -100,8 +100,8 @@
 )]
 //!   Nothing finds out whether an authority has revoked one, so an application that has to know
 //!   compares with a list of its own, or gives its devices certificates that end soon.
-//! - The protocol is that of the crate `dimpl`, with the cryptography of the RustCrypto crates. No
-//!   independent audit of `dimpl` is known.
+//! - The protocol is that of the crate `dtls-rs`, with the cryptography of the RustCrypto crates. Nobody
+//!   has audited `dtls-rs`.
 //! - An [`Alert`] of the server ends a handshake of a client of LwM2M 1.1, if it is one of those
 //!   after which that has to consider the handshake failed (LwM2M Transport 1.1, section 5.2.9).
 //!   Before a handshake is done anyone can forge one, so **anyone who can send datagrams to the
@@ -129,7 +129,7 @@
 //!   over, whatever came of it. So a server that observes it is not notified of each that somebody
 //!   forges. In a session one that is not encrypted is ignored.
 //! - The pre-shared keys and the private keys that this crate holds are wiped from memory when it is
-//!   done with them, and so is a private key that `dimpl` has for a session. Its copies of a
+//!   done with them, and so is a private key that `dtls-rs` has for a session. Its copies of a
 //!   pre-shared key may not be, and the keys in the Security object are not.
 //!
 //! # Limits

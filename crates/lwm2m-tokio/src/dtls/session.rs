@@ -6,9 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dimpl::{
-    CertificateError, Config, ConfigBuilder, Credentials, Dtls, Error, PeerRejected, PeerVerifier,
-    PskResolver, ReceivedAlert, SecurityError, VerifiedClientHello,
+use dtls::{
+    CertificateError, Config, ConfigBuilder, Credentials, Dtls, DtlsCertificate, Error,
+    PeerRejected, PeerVerifier, PskResolver, ReceivedAlert, SecurityError, VerifiedClientHello,
     crypto::{Dtls12CipherSuite, rust_crypto::default_provider},
 };
 
@@ -152,7 +152,10 @@ pub struct Own {
 impl Setup {
     /// `config` has the pre-shared keys, if there are any.
     pub fn new(config: ConfigBuilder, own: Option<(Own, Arc<dyn PeerVerifier>)>) -> Self {
+        let certificate = own.as_ref().and_then(|(own, _)| own.certificate.as_ref());
+        let authorities = certificate.into_iter().flat_map(|own| own.authorities());
         let config = config
+            .intermediates(authorities)
             // It is so by default. A server must not take a client that shows no key.
             .require_client_certificate(true)
             .build();
@@ -235,8 +238,11 @@ impl Setup {
             credentials = credentials.with_raw_public_key(public_key, keys.private_key().to_vec());
         }
         if let Some(keys) = &own.certificate {
-            let private_key = keys.private_key().to_vec();
-            credentials = credentials.with_certificate_chain(keys.chain(), private_key);
+            // Those of the authorities are in the configuration.
+            credentials = credentials.with_certificate(DtlsCertificate {
+                certificate: keys.certificate().as_der().to_vec(),
+                private_key: keys.private_key().to_vec(),
+            });
         }
         if let Some(name) = &self.server_name {
             credentials = credentials.with_server_name(name.clone());
@@ -401,19 +407,19 @@ impl Session {
         let mut buffer = vec![0; 2048];
         loop {
             match self.dtls.poll_output(&mut buffer) {
-                dimpl::Output::Packet(datagram) => output.send.push(datagram.to_vec()),
-                dimpl::Output::ApplicationData(data) => output.received.push(data.to_vec()),
-                dimpl::Output::Connected => output.connected = true,
-                dimpl::Output::PeerRawPublicKey(key) => {
+                dtls::Output::Packet(datagram) => output.send.push(datagram.to_vec()),
+                dtls::Output::ApplicationData(data) => output.received.push(data.to_vec()),
+                dtls::Output::Connected => output.connected = true,
+                dtls::Output::PeerRawPublicKey(key) => {
                     self.shown = Some(Identity::RawPublicKey(key.into()));
                 }
-                dimpl::Output::PeerCert(der) => {
+                dtls::Output::PeerCert(der) => {
                     let certificate = Certificate::new(der).ok();
                     self.shown = certificate.map(|it| Identity::Certificate(it.into()));
                 }
-                dimpl::Output::CloseNotify => output.closed = true,
-                dimpl::Output::BufferTooSmall { needed } => buffer.resize(needed, 0),
-                dimpl::Output::Timeout(at) => {
+                dtls::Output::CloseNotify => output.closed = true,
+                dtls::Output::BufferTooSmall { needed } => buffer.resize(needed, 0),
+                dtls::Output::Timeout(at) => {
                     self.timeout = at.into();
                     while let Some(alert) = self.dtls.poll_alert() {
                         match alert.is_protected() {

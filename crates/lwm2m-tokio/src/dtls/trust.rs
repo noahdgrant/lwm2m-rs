@@ -7,7 +7,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use dimpl::{PeerRejected, PeerVerifier};
+use dtls::{PeerRejected, PeerVerifier};
 use lwm2m_core::{
     bootstrap::{CertificateUsage, Matching},
     registration::ProtocolVersion,

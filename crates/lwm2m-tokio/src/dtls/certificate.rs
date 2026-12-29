@@ -122,7 +122,7 @@ impl CertificateKeyPair {
     ///
     /// All of them are sent in each handshake. They should have 4,000 bytes at most, and be no more
     /// than three, as many peers take no more. Ours take [`Certificate`]s of authorities of P-256 and
-    /// P-384 only.
+    /// P-384 only. With more than 31 no session can be made, whatever the other side has.
     pub fn with_authorities(self, authorities: impl IntoIterator<Item = Certificate>) -> Self {
         Self {
             authorities: authorities.into_iter().collect(),
@@ -139,6 +139,11 @@ impl CertificateKeyPair {
     pub(super) fn chain(&self) -> Vec<Vec<u8>> {
         let shown = std::iter::once(&self.certificate).chain(&self.authorities);
         shown.map(|shown| shown.as_der().to_vec()).collect()
+    }
+
+    /// What is shown after the certificate, in DER.
+    pub(super) fn authorities(&self) -> impl Iterator<Item = Vec<u8>> {
+        (self.authorities.iter()).map(|authority| authority.as_der().to_vec())
     }
 
     pub(super) fn private_key(&self) -> &[u8] {

@@ -205,8 +205,11 @@ fn what_is_no_certificate_is_refused() {
     let whole = Template::new("my device", &DEVICE).self_signed(&DEVICE);
     let truncated = whole[..whole.len() - 1].to_vec();
     for shown in [DEVICE.public(), truncated] {
-        let show = |credentials: dimpl::Credentials| {
-            credentials.with_certificate_chain(vec![shown], DEVICE.private())
+        let show = |credentials: dtls::Credentials| {
+            credentials.with_certificate(dtls::DtlsCertificate {
+                certificate: shown,
+                private_key: DEVICE.private(),
+            })
         };
         let mut server = server_of_certificates(now);
         let mut device = careless(show, now);

@@ -347,9 +347,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "dimpl"
-version = "0.10.0"
-source = "git+https://github.com/noahdgrant/dimpl?rev=4af465e58e26d5a9716f70b3a8a3c3599c914a5e#4af465e58e26d5a9716f70b3a8a3c3599c914a5e"
+name = "document-features"
+version = "0.2.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4b8a88685455ed29a21542a33abd9cb6510b6b129abadabdcef0f4c55bc8f61"
+dependencies = [
+ "litrs",
+]
+
+[[package]]
+name = "dtls-rs"
+version = "0.1.0"
+source = "git+https://github.com/noahdgrant/dtls-rs?rev=5d7cc51ea20afb16c67f4a4996558cf69ecd18c8#5d7cc51ea20afb16c67f4a4996558cf69ecd18c8"
 dependencies = [
  "arrayvec",
  "log",
@@ -358,15 +367,6 @@ dependencies = [
  "rand",
  "subtle",
  "zeroize",
-]
-
-[[package]]
-name = "document-features"
-version = "0.2.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4b8a88685455ed29a21542a33abd9cb6510b6b129abadabdcef0f4c55bc8f61"
-dependencies = [
- "litrs",
 ]
 
 [[package]]
@@ -914,7 +914,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "ccm",
- "dimpl",
+ "dtls-rs",
  "embassy-futures",
  "embassy-net",
  "embassy-sync 0.7.2",

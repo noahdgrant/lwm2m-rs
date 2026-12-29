@@ -6,7 +6,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use dimpl::{PeerRejected, PeerVerifier};
+use dtls::{PeerRejected, PeerVerifier};
 use lwm2m_core::bootstrap::{CertificateUsage, Matching};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 

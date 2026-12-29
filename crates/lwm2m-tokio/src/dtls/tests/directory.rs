@@ -1,7 +1,7 @@
 //! Authorities that may only sign for some directory names.
 
 use PeerRejected::{BadCertificate, CertificateUnknown};
-use dimpl::{PeerRejected, PeerVerifier};
+use dtls::{PeerRejected, PeerVerifier};
 use lwm2m_core::{
     bootstrap::{CertificateUsage, Matching},
     registration::ProtocolVersion,

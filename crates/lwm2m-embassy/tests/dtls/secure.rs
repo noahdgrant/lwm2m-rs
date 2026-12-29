@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use dimpl::{Config, Dtls, Output, PskResolver, crypto::Dtls12CipherSuite};
+use dtls::{Config, Dtls, Output, PskResolver, crypto::Dtls12CipherSuite};
 use embassy_futures::select::{Either3, select3};
 use embassy_net::{
     IpEndpoint,
@@ -380,6 +380,6 @@ fn random_of_new(datagram: &[u8]) -> Option<&[u8]> {
     datagram.get(27..59).filter(|_| is_new)
 }
 
-fn at_now() -> dimpl::Instant {
-    dimpl::Instant::from_nanos(now().as_nanos().try_into().unwrap())
+fn at_now() -> dtls::Instant {
+    dtls::Instant::from_nanos(now().as_nanos().try_into().unwrap())
 }

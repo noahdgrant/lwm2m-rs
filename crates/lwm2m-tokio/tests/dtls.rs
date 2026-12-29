@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dimpl::{Dtls, Output, PskResolver};
+use dtls::{Dtls, Output, PskResolver};
 use lwm2m_client::{
     Event as Said, Failure,
     endpoint::{Config as EndpointConfig, Event as EndpointSaid},
@@ -875,7 +875,7 @@ impl PskResolver for Known {
 
 impl Warner {
     async fn bind() -> Self {
-        let config = dimpl::Config::builder()
+        let config = dtls::Config::builder()
             .with_crypto_provider(warnings::provider())
             .with_psk_server(None, Arc::new(Known));
         let config = Arc::new(config.build().unwrap());

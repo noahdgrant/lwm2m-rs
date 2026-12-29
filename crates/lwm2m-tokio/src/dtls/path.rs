@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use dimpl::{
+use dtls::{
     PeerRejected,
     crypto::{HashAlgorithm, SignatureAlgorithm, rust_crypto::default_provider},
 };

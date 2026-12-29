@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, vec, vec::Vec};
 use core::time::Duration;
 
-use dimpl::{Arc, Config, Instant, Output, PskClient, PskResolver, crypto::Dtls12CipherSuite};
+use dtls::{Arc, Config, Instant, Output, PskClient, PskResolver, crypto::Dtls12CipherSuite};
 use lwm2m_core::{
     dtls::{FATAL, fails_handshake},
     registration::ProtocolVersion,

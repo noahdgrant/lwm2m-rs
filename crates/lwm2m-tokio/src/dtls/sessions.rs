@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dimpl::{
+use dtls::{
     HelloVerdict, NamedGroup, PeerVerifier, VerifiedClientHello,
     crypto::{Dtls12CipherSuite, rust_crypto::default_provider},
     verify_client_hello,

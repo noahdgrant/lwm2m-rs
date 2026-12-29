@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use dimpl::VerifiedClientHello;
+use dtls::VerifiedClientHello;
 use tokio::{
     net::ToSocketAddrs,
     time::{Instant, sleep_until},

@@ -2,7 +2,7 @@
 
 use std::io;
 
-use dimpl::{Credentials, Dtls, PeerRejected, PeerVerifier, SecurityError};
+use dtls::{Credentials, Dtls, DtlsCertificate, PeerRejected, PeerVerifier, SecurityError};
 
 use super::{super::session::io_error, *};
 
@@ -50,7 +50,7 @@ fn server_of_raw(now: Instant) -> Sessions {
 /// The alert that ended this device's handshake, if one did.
 pub fn alert(device: &Device) -> Option<u8> {
     match device.failed {
-        Some(dimpl::Error::SecurityError(SecurityError::FatalAlert { description })) => {
+        Some(dtls::Error::SecurityError(SecurityError::FatalAlert { description })) => {
             Some(description)
         }
         _ => None,
@@ -207,7 +207,10 @@ fn a_client_with_a_certificate_is_refused() {
     let now = Instant::now();
     // Nobody looks at what is in it: a server that does not take any refuses first.
     let show = |credentials: Credentials| {
-        credentials.with_certificate_chain(vec![DEVICE.public()], DEVICE.private())
+        credentials.with_certificate(DtlsCertificate {
+            certificate: DEVICE.public(),
+            private_key: DEVICE.private(),
+        })
     };
     let mut device = careless(show, now);
     let mut server = server_of_both(DtlsConfig::default(), now);

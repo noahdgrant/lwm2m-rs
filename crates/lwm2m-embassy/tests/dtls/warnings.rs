@@ -1,6 +1,6 @@
 //! Warnings that are protected by a session, which the DTLS library does not send by itself.
 
-use dimpl::{
+use dtls::{
     Config, CryptoError,
     crypto::{
         Aad, Buf, Cipher, CryptoProvider, Dtls12CipherSuite, HashAlgorithm, Nonce,

@@ -1,4 +1,4 @@
-//! The cryptography of TLS_PSK_WITH_AES_128_CCM_8, and nothing else: that of `dimpl` has all that
+//! The cryptography of TLS_PSK_WITH_AES_128_CCM_8, and nothing else: that of `dtls-rs` has all that
 //! it can do, which takes much more of the flash.
 
 use alloc::boxed::Box;
@@ -8,7 +8,7 @@ use ccm::{
     aead::AeadInOut,
     consts::{U8, U12},
 };
-use dimpl::{
+use dtls::{
     CryptoError, CryptoOperation,
     crypto::{
         Aad, Buf, Cipher, CryptoProvider, Dtls12CipherSuite, HashAlgorithm, HashContext,

@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, fmt, io, time::Duration};
 
-use dimpl::{Error, ReceivedAlert, crypto::Dtls12CipherSuite};
+use dtls::{Error, ReceivedAlert, crypto::Dtls12CipherSuite};
 use lwm2m_core::{
     dtls::{FATAL, fails_handshake, name_to_ask_for},
     registration::ProtocolVersion,

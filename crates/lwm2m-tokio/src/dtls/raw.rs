@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use dimpl::crypto::{Buf, SignatureAlgorithm, rust_crypto::default_provider};
+use dtls::crypto::{Buf, SignatureAlgorithm, rust_crypto::default_provider};
 use zeroize::Zeroizing;
 
 use super::DtlsError;

@@ -6,7 +6,7 @@ mod session;
 use alloc::{string::String, vec::Vec};
 use core::fmt;
 
-use dimpl::{Error, SecurityError};
+use dtls::{Error, SecurityError};
 use lwm2m_core::dtls::name_to_ask_for;
 
 pub(crate) use session::{Said, Session, Setup, configure};

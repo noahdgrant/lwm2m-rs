@@ -26,7 +26,7 @@ use crate::{ServerTransport, UdpPeer, UdpServer, runtime::COMMAND_CAPACITY, udp:
 /// authority of the curve P-256 costs a fraction of that. Where that matters, limit the datagrams of
 /// an address in front of it.
 ///
-/// The sizes are what the fork of the crate `dimpl` that is used here was measured to take under
+/// The sizes are what the crate `dtls-rs` was measured to take under
 /// the worst attacks that were found, with room to spare. They are no guarantee.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]

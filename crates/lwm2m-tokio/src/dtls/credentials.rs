@@ -2,7 +2,7 @@
 
 use std::{fmt, panic::AssertUnwindSafe, sync::Arc};
 
-use dimpl::{PeerRejected, PeerVerifier, PskResolver, crypto::Dtls12CipherSuite};
+use dtls::{PeerRejected, PeerVerifier, PskResolver, crypto::Dtls12CipherSuite};
 
 use super::{
     Certificate, CertificateChecks, CertificateKeyPair, MAX_IDENTITY, PreSharedKey, RawKeyPair,
@@ -198,10 +198,10 @@ impl DtlsCredentials {
     ///
     /// **They are weaker than the others, so turn them off unless you have devices that need
     /// them.** With such a suite, how long a server takes to refuse a forged record can give away
-    /// what is in the records of others (RFC 7457, section 2.4). `dimpl` is written so that it does
+    /// what is in the records of others (RFC 7457, section 2.4). `dtls-rs` is written so that it does
     /// not, but cannot promise it: for one, nothing in Rust makes sure that a compiler keeps such
-    /// code as it was written. The documentation of `ConfigBuilder::dtls12_cipher_suites` in [our
-    /// fork of it](https://github.com/noahdgrant/dimpl) says all that is not promised.
+    /// code as it was written. The documentation of `ConfigBuilder::dtls12_cipher_suites` in
+    /// [that crate](https://github.com/noahdgrant/dtls-rs) says all that is not promised.
     ///
     /// Only the clients that have nothing better are at risk. One that has any of the other suites
     /// gets that, in whatever order it says them, and nobody on the way can change that: a
@@ -317,7 +317,7 @@ impl Claim {
     }
 }
 
-/// Answers `dimpl` for a server.
+/// Answers `dtls-rs` for a server.
 pub struct Clients {
     pre_shared_keys: AssertUnwindSafe<Option<Box<FindKey>>>,
     endpoints: AssertUnwindSafe<Option<Box<FindEndpoint>>>,
@@ -368,7 +368,7 @@ impl Owners {
 }
 
 impl PskResolver for Clients {
-    /// For an identity with no key `dimpl` goes on with a random one. The handshake then fails with the
+    /// For an identity with no key `dtls-rs` goes on with a random one. The handshake then fails with the
     /// same alert as with a wrong key. Its time does not show how long this took, if that was less than
     /// 100 milliseconds.
     fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>> {

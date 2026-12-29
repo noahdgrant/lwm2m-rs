@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dimpl::{NamedGroup, crypto::Dtls12CipherSuite};
+use dtls::{NamedGroup, crypto::Dtls12CipherSuite};
 use lwm2m_core::dtls::{FATAL, HANDSHAKE, records};
 
 use super::{
@@ -101,7 +101,7 @@ struct Device {
     received: Vec<Vec<u8>>,
     connected: bool,
     closed: bool,
-    failed: Option<dimpl::Error>,
+    failed: Option<dtls::Error>,
 }
 
 impl Device {
@@ -147,7 +147,7 @@ impl Device {
         let fatal = (output.plain_alerts.iter()).find(|alert| alert.level() == FATAL);
         if let Some(alert) = fatal.filter(|_| !self.connected) {
             let description = alert.description();
-            let error = dimpl::SecurityError::FatalAlert { description };
+            let error = dtls::SecurityError::FatalAlert { description };
             self.failed.get_or_insert(error.into());
         }
     }
@@ -1575,8 +1575,8 @@ fn keys_and_identities_have_a_size() {
 
 #[test]
 fn an_alert_is_found_in_the_error_of_a_session() {
-    let error = dimpl::SecurityError::FatalAlert { description: 49 };
-    let error = io_error(dimpl::Error::SecurityError(error));
+    let error = dtls::SecurityError::FatalAlert { description: 49 };
+    let error = io_error(dtls::Error::SecurityError(error));
     assert_eq!(Alert::of(&error), Some(Alert(49)));
     assert_eq!(Alert::last_before(&error), Some(Alert(49)));
     assert_eq!(Alert::of(&std::io::ErrorKind::TimedOut.into()), None);

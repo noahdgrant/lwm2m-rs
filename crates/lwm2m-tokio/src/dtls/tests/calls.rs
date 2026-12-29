@@ -2,7 +2,7 @@
 
 use std::io;
 
-use dimpl::crypto::Dtls12CipherSuite;
+use dtls::crypto::Dtls12CipherSuite;
 use lwm2m_core::bootstrap::{CertificateUsage, Matching};
 
 use super::{

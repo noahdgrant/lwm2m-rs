@@ -26,7 +26,7 @@ proto-ipv6 = ["embassy-net/proto-ipv6"]
 dtls = [
   "dep:aes",
   "dep:ccm",
-  "dep:dimpl",
+  "dep:dtls-rs",
   "dep:hmac",
   "dep:sha2",
   "lwm2m-client/certificates",
@@ -35,7 +35,7 @@ dtls = [
 [dependencies]
 aes = { version = "0.9", default-features = false, optional = true }
 ccm = { version = "0.6", default-features = false, optional = true }
-dimpl = { workspace = true, optional = true }
+dtls-rs = { workspace = true, optional = true }
 embassy-futures = "0.1.2"
 # 0.9 needs a newer Rust than the workspace's rust-version.
 embassy-net = { version = "0.8.0", features = ["udp"] }
@@ -51,7 +51,7 @@ sha2 = { version = "0.11", default-features = false, optional = true }
 critical-section = { version = "1.2.0", features = ["std"] }
 embassy-boot = "0.6.1"
 # For the server of the tests, with cryptography that is not that of the client.
-dimpl = { workspace = true, features = ["rust-crypto"] }
+dtls-rs = { workspace = true, features = ["rust-crypto"] }
 embassy-net-driver-channel = "0.4.0"
 embassy-time = { version = "0.5.0", features = ["generic-queue-64", "mock-driver"] }
 embedded-storage-async = "0.4.1"
