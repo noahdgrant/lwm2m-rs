@@ -562,6 +562,37 @@ async fn a_device_that_moved_and_cannot_connect_for_long_does_not_wait_for_its_l
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_move_that_the_application_tells_of_between_two_attempts_counts() {
+    for (says_so, expected) in [(true, 93 + 60), (false, 247)] {
+        let fates = [
+            Fate::Silent,
+            // It says when the next Register was sent.
+            Fate::Ends(io::ErrorKind::ConnectionAborted),
+        ];
+        let started = tokio::time::Instant::now();
+        let (endpoint, mut events, _) = scripted_endpoint(&fates).await;
+        while !matches!(
+            events.recv().await.unwrap(),
+            EndpointEvent::Endpoint(EndpointSaid::Server {
+                event: Said::RegisterFailed { .. },
+                ..
+            })
+        ) {}
+        if says_so {
+            endpoint.reconnect().await.unwrap();
+        }
+        until_ended(&mut events, io::ErrorKind::ConnectionAborted).await;
+        let after = started.elapsed().as_secs();
+        // The first attempt takes at most 93 seconds.
+        let is_right = match says_so {
+            true => after <= expected,
+            false => after == expected,
+        };
+        assert!(is_right, "{after}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_connection_that_cannot_be_made_is_tried_again_with_pauses_whatever_the_error() {
     // The Register, and its four retransmissions.
     assert_eq!(connections_of_a_client(&[Fate::None]).await, 5);

@@ -1218,6 +1218,18 @@ impl<R: Random + Clone> Endpoint<R> {
         self.process(objects, now);
     }
 
+    /// Tells it that the device has another address, such as when the application says so. No request
+    /// over a connection that is closed by now is outstanding any more, as nothing can acknowledge it
+    /// (RFC 7252, section 4.4).
+    ///
+    /// Then call [`connected`](Self::connected) for each of its [`peers`](Self::peers), once there is a
+    /// new connection. That alone does this only for the server of that peer, and there is no peer to
+    /// call it for while the device waits for its next attempt.
+    pub fn moved(&mut self, now: Duration) {
+        self.outstanding.clear();
+        self.share(now);
+    }
+
     /// Tells it that the connection to this peer has ended, or that one could not be made
     /// ([`Client::disconnected`]).
     ///

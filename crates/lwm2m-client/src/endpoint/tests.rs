@@ -2945,6 +2945,24 @@ fn a_request_counts_from_when_its_message_was_first_sent() {
 }
 
 #[test]
+fn a_request_over_a_closed_connection_does_not_count_once_the_device_has_moved() {
+    for (moves, expected) in [(false, 247), (true, 160)] {
+        let mut world = World::new().server(1, Nothing, any).start();
+        world.log();
+        // The first attempt has failed by then, and the next is not due yet.
+        world.run_until(Duration::from_secs(100));
+        assert!(world.connected.is_empty());
+        if moves {
+            world.endpoint.moved(world.now);
+        }
+        world.run(3);
+        let log = world.log();
+        let at: u64 = log[0].split(' ').next().unwrap().parse().unwrap();
+        assert!(at <= expected && (moves || at == expected), "{log:?}");
+    }
+}
+
+#[test]
 fn of_the_registers_of_two_accounts_of_a_server_only_the_last_goes_on_after_a_start() {
     let mut world = World::with(with_nstart(2))
         .server(1, Nothing, any)
