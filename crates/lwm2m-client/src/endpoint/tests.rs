@@ -257,6 +257,8 @@ struct World {
     /// What the servers got, with when in seconds. No message is there twice.
     log: Vec<(u64, String)>,
     seen: BTreeSet<(Peer, u16)>,
+    /// Over which connection each Register came, also one that was sent again.
+    registers: Vec<Peer>,
     connected: BTreeMap<Peer, Option<u16>>,
     /// What the servers got that is no request, by their IDs.
     answered: Vec<(u16, Packet)>,
@@ -315,6 +317,7 @@ impl World {
             other_configuration: Vec::new(),
             log: Vec::new(),
             seen: BTreeSet::new(),
+            registers: Vec::new(),
             connected: BTreeMap::new(),
             answered: Vec::new(),
             next_id: Cell::new(1000),
@@ -524,6 +527,9 @@ impl World {
             (RequestType::Delete, ["rd", _]) => (format!("deregister {id}"), ResponseType::Deleted),
             other => panic!("{other:?}"),
         };
+        if path == ["rd"] {
+            self.registers.push(peer);
+        }
         if self.seen.insert((peer, packet.header.message_id)) {
             self.log.push((self.now.as_secs(), what));
         }
@@ -590,7 +596,10 @@ impl World {
 
     /// Goes on for so many minutes.
     fn run(&mut self, minutes: u64) {
-        let end = self.now + Duration::from_secs(minutes * MINUTE);
+        self.run_until(self.now + Duration::from_secs(minutes * MINUTE));
+    }
+
+    fn run_until(&mut self, end: Duration) {
         while let Some(at) = self.endpoint.poll_timeout().filter(|at| *at <= end) {
             assert!(at >= self.now, "it goes back in time");
             self.now = at;
@@ -2856,6 +2865,31 @@ fn an_unanswered_register_is_sent_again_only_to_a_server_that_the_device_still_h
                 .peers()
                 .any(|peer| world.endpoint.is_spare(peer))
         );
+    }
+}
+
+#[test]
+fn a_request_counts_from_when_its_message_was_first_sent() {
+    // The same one that is sent again is no other message. One over a new connection is.
+    for (moves, expected) in [(false, 247), (true, 10 + 247)] {
+        let mut world = World::new().server(1, Nothing, any).start();
+        world.run_until(Duration::from_secs(10));
+        assert!(world.registers.len() > 1);
+        let old = world.peer(1);
+        if moves {
+            (world.endpoint).connected(old, &mut world.objects, world.now);
+            world.connects(old, Some(1));
+            world.settle();
+        }
+        world.run_until(Duration::from_secs(20));
+        world.log();
+        (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+        // The last one can be acknowledged no more, but still counts.
+        world.connected.remove(&old);
+        (world.endpoint).disconnected(old, &mut world.objects, world.now);
+        world.answers.insert(1, Accept);
+        world.run(5);
+        assert_eq!(world.log(), [format!("{expected} register 1")]);
     }
 }
 

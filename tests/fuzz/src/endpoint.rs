@@ -691,16 +691,19 @@ impl Sim {
             3 if !self.connected.is_empty() => {
                 let peers: Vec<_> = self.connected.iter().copied().collect();
                 let peer = rng.pick(&peers);
-                let ends = rng.percent(50);
-                self.forget_outstanding(peer, ends);
-                let End { endpoint, objects } = &mut self.device;
-                if ends {
+                // Each notes it with the call that tells the device. A request that the device goes on
+                // with is the same message, and counts from when it was first sent.
+                if rng.percent(50) {
                     self.connected.remove(&peer);
+                    self.forget_outstanding(peer, true);
+                    let End { endpoint, objects } = &mut self.device;
                     if rng.percent(50) {
                         endpoint.alert_received(peer, alert(rng), objects, self.now);
                     }
                     endpoint.disconnected(peer, objects, self.now);
                 } else {
+                    self.forget_outstanding(peer, false);
+                    let End { endpoint, objects } = &mut self.device;
                     endpoint.connected(peer, objects, self.now);
                 }
             }
