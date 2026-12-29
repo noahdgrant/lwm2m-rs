@@ -787,6 +787,12 @@ impl Sim {
         }
     }
 
+    /// How many requests may be outstanding: the smaller limit goes for all.
+    fn nstart(&self) -> usize {
+        let nstart = |params: &Params| params.exchange.nstart;
+        nstart(&self.config.client.transfers).min(nstart(&self.config.bootstrap.transfers))
+    }
+
     /// Checks that none waits for more requests to its server than one of each other connection, and
     /// that the one goes first whose last request is the longest ago.
     fn take_turns(&mut self, case: &mut Case, peer: Peer, message_id: u16) {
@@ -800,7 +806,10 @@ impl Sim {
             return;
         }
         self.waiting.remove(&peer);
-        self.untold.remove(&peer);
+        // With more than one at a time, the one that could not be sent may still be there.
+        if self.nstart() == 1 {
+            self.untold.remove(&peer);
+        }
         let End { endpoint, .. } = &self.device;
         let is_registered = |peer: &Peer| {
             let client = peer.short_server_id().and_then(|id| endpoint.client(id));
@@ -1478,10 +1487,7 @@ impl Sim {
         }
         self.check_register(case, peer, &datagram);
         if self.connected.contains(&peer) {
-            // The smaller limit goes for all.
-            let nstart = |params: &Params| params.exchange.nstart;
-            let nstart =
-                nstart(&self.config.client.transfers).min(nstart(&self.config.bootstrap.transfers));
+            let nstart = self.nstart();
             let at = self.links[&peer].clone();
             if let Some(id) = request_id {
                 self.take_turns(case, peer, id);
