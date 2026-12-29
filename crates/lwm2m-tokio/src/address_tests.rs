@@ -458,8 +458,14 @@ impl Connection for ScriptedConnection {
     }
 }
 
-/// How many connections there were when a Register has failed for the first time.
-async fn connections_of_an_endpoint(fates: &[Fate]) -> u32 {
+/// An endpoint with one server that has started, and how many connections there were.
+async fn scripted_endpoint(
+    fates: &[Fate],
+) -> (
+    Endpoint<(Security, ServerObject, Device)>,
+    Receiver<EndpointEvent>,
+    Arc<AtomicU32>,
+) {
     let account = SecurityAccount::server(1, "coap://192.0.2.1", Credentials::None);
     let mut objects = (
         Security::default(),
@@ -478,9 +484,15 @@ async fn connections_of_an_endpoint(fates: &[Fate]) -> u32 {
     let parameters = Register::new("device", 300);
     let config = EndpointConfig::default();
     let (endpoint, driver) = Endpoint::new(connect, parameters, objects, config).unwrap();
-    let mut events = endpoint.events().unwrap();
+    let events = endpoint.events().unwrap();
     tokio::spawn(driver.run());
     endpoint.start().await.unwrap();
+    (endpoint, events, connected)
+}
+
+/// How many connections there were when a Register has failed for the first time.
+async fn connections_of_an_endpoint(fates: &[Fate]) -> u32 {
+    let (_endpoint, mut events, connected) = scripted_endpoint(fates).await;
     while !matches!(
         events.recv().await.unwrap(),
         EndpointEvent::Endpoint(EndpointSaid::Server {
@@ -523,6 +535,30 @@ async fn a_move_is_no_failed_attempt_to_register() {
     let ends = [Fate::Ends(io::ErrorKind::ConnectionAborted), Fate::Silent];
     assert_eq!(connections_of_a_client(&ends).await, 1);
     assert_eq!(connections_of_an_endpoint(&ends).await, 1);
+}
+
+/// How long it takes from the start until a connection ends with this error.
+async fn until_ended(events: &mut Receiver<EndpointEvent>, kind: io::ErrorKind) -> Duration {
+    let started = tokio::time::Instant::now();
+    loop {
+        let event = events.recv().await.unwrap();
+        if matches!(event, EndpointEvent::Disconnected { error, .. } if error.kind() == kind) {
+            return started.elapsed();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_that_moved_and_cannot_connect_for_long_does_not_wait_for_its_last_request() {
+    // The last says when a Register was sent over it.
+    let mut fates = vec![Fate::Ends(NEW_ADDRESS)];
+    fates.extend([Fate::None; 5]);
+    fates.push(Fate::Ends(io::ErrorKind::ConnectionAborted));
+    let (_endpoint, mut events, connected) = scripted_endpoint(&fates).await;
+    let after = until_ended(&mut events, io::ErrorKind::ConnectionAborted).await;
+    assert_eq!(connected.load(Ordering::Relaxed), 7);
+    // The attempt fails after at most 93 seconds, and the next is a minute later.
+    assert!(after < Duration::from_secs(93 + 61), "{after:?}");
 }
 
 #[tokio::test(start_paused = true)]

@@ -286,7 +286,11 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
                                 self.endpoint.not_sent(peer, &datagram);
                             }
                         }
-                        None => self.connect(peer, stack, lines, address),
+                        None => {
+                            // After a `restart` the endpoint takes it that there is one.
+                            self.endpoint.not_sent(peer, &datagram);
+                            self.connect(peer, stack, lines, address);
+                        }
                     }
                 }
                 _ => debug_assert!(false, "the endpoint wants what is not known here"),

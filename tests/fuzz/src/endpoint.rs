@@ -1528,6 +1528,19 @@ impl Sim {
         let is_register = packet.header.code == MessageClass::Request(RequestType::Post)
             && path.is_some_and(|path| path.iter().eq([b"rd"]))
             && peer.short_server_id().is_some();
+        let endpoint = &self.device.endpoint;
+        if is_register && endpoint.is_spare(peer) {
+            // The server would hold a registration that nothing ends.
+            let server = &self.links[&peer].0;
+            let mut servers = endpoint.servers();
+            let mut leaving = endpoint.peers().filter(|peer| !endpoint.is_spare(*peer));
+            assert!(
+                servers.any(|account| host(&account.uri) == *server)
+                    || leaving.any(|peer| self.links[&peer].0 == *server),
+                "a Register is sent again to a server that is gone"
+            );
+            case.count("registers sent again over a spare connection");
+        }
         // One that the device is about to deregister from may send again a Register that was on its
         // way, while there is another account with its ID.
         let is_leaving = self.device.endpoint.security_instance(peer).is_none();

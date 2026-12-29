@@ -629,6 +629,36 @@ fn a_run_after_one_that_was_dropped_registers_again() {
 }
 
 #[test]
+fn a_register_of_a_later_run_that_never_left_does_not_hold_up_the_next() {
+    let mut world = world();
+    let endpoint = endpoint(with_accounts(objects(), &[(1, PORT)]));
+    let stop = Rc::new(Signal::<NoopRawMutex, ()>::new());
+    let is_known = Rc::new(Cell::new(true));
+    let (device, stack) = (Rc::clone(&endpoint), world.device);
+    let (stopped, known) = (Rc::clone(&stop), Rc::clone(&is_known));
+    world.spawn(async move {
+        let mut buffers = EndpointBuffers::<SOCKETS>::new();
+        loop {
+            let store = |_: &_, _: &_, _| ready(Ok::<_, ()>(()));
+            let address = |objects: &Objects, instance| {
+                known.get().then(|| server_address(objects, instance))?
+            };
+            let run = device.run(stack, &mut buffers, address, store);
+            select(run, stopped.wait()).await;
+        }
+    });
+    endpoint.start().unwrap();
+    world.until(1, |_| endpoint.is_registered(1));
+    is_known.set(false);
+    stop.signal(());
+    // It gives up after 93 seconds at most, and waits for the retry timer.
+    world.pass(94);
+    assert!(!endpoint.is_registered(1));
+    is_known.set(true);
+    world.until(61, |_| endpoint.is_registered(1));
+}
+
+#[test]
 fn a_device_with_accounts_of_more_servers_than_sockets_does_not_start() {
     let endpoint = endpoint(with_accounts(
         objects(),
