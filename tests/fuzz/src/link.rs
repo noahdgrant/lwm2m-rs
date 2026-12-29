@@ -348,7 +348,9 @@ impl Outstanding {
         );
         // Also a code that has no name (RFC 7252, section 12.1). An option that is too long is none
         // (section 5.4.3).
-        let answers = matches!(u8::from(packet.header.code), 64..192);
+        // One in an acknowledgement answers only the message with its ID (section 5.3.2): the blocks of a
+        // large request can have the same token.
+        let answers = !ends && matches!(u8::from(packet.header.code), 64..192);
         let observe = packet.get_first_option(CoapOption::Observe);
         let is_notification = observe.is_some_and(|value| value.len() <= 3);
         for asked in &mut self.0 {
