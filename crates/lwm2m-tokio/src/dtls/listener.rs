@@ -188,8 +188,8 @@ impl DtlsListener {
         (self.account.as_ref()).is_some_and(|known| known.is_same(account))
     }
 
-    /// Sends in the session that a datagram came from last, and gives whether there still is one. If it
-    /// fails the datagram is lost.
+    /// Sends in the session that a datagram came from last, and gives whether it was sent. If not, the
+    /// datagram is lost.
     pub(crate) async fn send(&mut self, datagram: &[u8]) -> bool {
         let Some(session) = &self.session else {
             return false;

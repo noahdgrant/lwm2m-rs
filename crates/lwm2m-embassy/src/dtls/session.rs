@@ -1,16 +1,15 @@
 use alloc::{boxed::Box, vec, vec::Vec};
 use core::time::Duration;
 
-use dtls::{Arc, Config, Instant, Output, PskClient, PskResolver, crypto::Dtls12CipherSuite};
+use dtls::{
+    Arc, Config, Error, Instant, Output, PskClient, PskResolver, crypto::Dtls12CipherSuite,
+};
 use lwm2m_core::{
     dtls::{FATAL, fails_handshake},
     registration::ProtocolVersion,
 };
 
 use super::{DtlsFailure, PreSharedKey, crypto};
-
-/// The most a record can carry (RFC 6347, section 4.1.1).
-const MAX_PLAINTEXT: usize = 1 << 14;
 
 /// How long a handshake may take, from the first message.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -168,8 +167,8 @@ impl Session {
         self.poll(buffer, said)
     }
 
-    /// Encrypts what is to be sent to the server, once connected. What is too long for that is
-    /// lost.
+    /// Encrypts what is to be sent to the server, once connected. What is too long for a record is not
+    /// sent, so nothing is said then, and the session goes on.
     pub fn send(
         &mut self,
         data: &[u8],
@@ -177,11 +176,12 @@ impl Session {
         now: Duration,
         said: impl FnMut(Said<'_>),
     ) -> Result<(), DtlsFailure> {
-        if data.len() > MAX_PLAINTEXT {
-            return Ok(());
-        }
         self.advance(now)?;
-        self.dtls.send_application_data(data)?;
+        match self.dtls.send_application_data(data) {
+            Err(Error::RecordTooLarge) => return Ok(()),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
         self.poll(buffer, said)
     }
 
@@ -246,6 +246,79 @@ impl Session {
                     return Ok(());
                 }
                 _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dtls::{Dtls, crypto::rust_crypto::default_provider};
+
+    use super::*;
+
+    /// Gives the datagrams that the server sends, and the data that it has got.
+    fn poll(server: &mut Dtls) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let (mut sent, mut received) = (Vec::new(), Vec::new());
+        let mut buffer = vec![0; 20_000];
+        loop {
+            match server.poll_output(&mut buffer) {
+                Output::Packet(datagram) => sent.push(datagram.to_vec()),
+                Output::ApplicationData(data) => received.push(data.to_vec()),
+                Output::Timeout(_) => return (sent, received),
+                _ => {}
+            }
+        }
+    }
+
+    /// Keeps it if it is a datagram to send.
+    fn note(sent: &mut Vec<Vec<u8>>, said: Said<'_>) {
+        if let Said::Send(datagram) = said {
+            sent.push(datagram.to_vec());
+        }
+    }
+
+    #[test]
+    fn what_is_too_long_for_a_record_is_not_sent_and_the_session_goes_on() {
+        let now = Duration::from_secs(1);
+        let key = PreSharedKey::new("device", [7; 16]).unwrap();
+        let setup = configure(key, ProtocolVersion::V1_1).unwrap();
+        let mut device = Session::new(setup, |seed| seed.fill(1), now);
+        let config = Config::builder()
+            .with_crypto_provider(default_provider())
+            .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
+            .with_psk_server(None, Arc::new(Key(vec![7; 16])))
+            .build();
+        let mut server = Dtls::new_12_psk(Arc::new(config.unwrap()), instant(now));
+        server.handle_timeout(instant(now)).unwrap();
+
+        let mut buffer = vec![0; 20_000];
+        let mut sent = Vec::new();
+        let result = device.handle_timeout(&mut buffer, now, |said| note(&mut sent, said));
+        result.unwrap();
+        while !device.is_connected {
+            assert!(!sent.is_empty(), "the handshake has stopped");
+            for datagram in core::mem::take(&mut sent) {
+                server.handle_packet(&datagram).unwrap();
+            }
+            for datagram in poll(&mut server).0 {
+                buffer[..datagram.len()].copy_from_slice(&datagram);
+                let said = |said: Said<'_>| note(&mut sent, said);
+                (device.receive(datagram.len(), &mut buffer, now, said)).unwrap();
+            }
+        }
+
+        // The most is 2^14 bytes (RFC 5246, section 6.2.1).
+        for (length, is_sent) in [(1 << 14, true), ((1 << 14) + 1, false), (5, true)] {
+            let data = vec![3; length];
+            let mut datagrams = Vec::new();
+            let said = |said: Said<'_>| note(&mut datagrams, said);
+            let result = device.send(&data, &mut buffer, now, said);
+            assert_eq!(result, Ok(()));
+            assert_eq!(datagrams.len(), usize::from(is_sent), "{length}");
+            for datagram in datagrams {
+                server.handle_packet(&datagram).unwrap();
+                assert_eq!(poll(&mut server).1, core::slice::from_ref(&data));
             }
         }
     }

@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    io,
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -1462,7 +1463,15 @@ fn a_message_is_as_large_as_a_record_can_be() {
     );
     assert_eq!(device.received, [largest]);
     let larger = vec![1; MAX_PLAINTEXT + 1];
-    assert!(server.send(&peer, &larger, now).is_err());
+    // Whoever sends it is told, and the session goes on.
+    let of_server = server.send(&peer, &larger, now).unwrap_err();
+    let Err(of_device) = device.session.send(&larger, now) else {
+        panic!("it was sent");
+    };
+    for error in [of_server, of_device] {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+    assert!(take_sent(&mut server).is_empty());
     assert!(works(&mut server, &mut device, &peer, now));
 }
 

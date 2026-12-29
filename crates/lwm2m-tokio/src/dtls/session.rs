@@ -372,12 +372,9 @@ impl Session {
         self.after(result)
     }
 
-    /// Encrypts what is to be sent to the peer, once connected.
+    /// Encrypts what is to be sent to the peer, once connected. What is too long for a record is an
+    /// error, and the session goes on.
     pub fn send(&mut self, data: &[u8], now: Instant) -> io::Result<Output> {
-        if data.len() > MAX_PLAINTEXT {
-            let error = "larger than a DTLS record can be";
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
-        }
         self.dtls.handle_timeout(now).map_err(io_error)?;
         self.dtls.send_application_data(data).map_err(io_error)?;
         Ok(self.output())
@@ -442,6 +439,10 @@ pub fn io_error(error: Error) -> io::Error {
         Error::Timeout(_) => io::Error::new(
             io::ErrorKind::TimedOut,
             "the DTLS handshake was not completed in time",
+        ),
+        Error::RecordTooLarge => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "larger than a DTLS record can be",
         ),
         Error::SecurityError(SecurityError::FatalAlert { description }) => {
             io::Error::new(io::ErrorKind::ConnectionAborted, Alert(description))
