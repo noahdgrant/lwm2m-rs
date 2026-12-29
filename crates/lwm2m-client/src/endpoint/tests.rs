@@ -2969,6 +2969,36 @@ fn registers_that_leave(world: &mut World) -> usize {
     transmits.filter(is_one).count()
 }
 
+/// One whose Register was not acknowledged, and is just due to be sent again.
+fn with_a_register_that_is_due() -> World {
+    let mut world = World::new()
+        .without_bootstrap_server()
+        .server(1, Nothing, any)
+        .start();
+    world.now = world.endpoint.poll_timeout().unwrap();
+    (world.endpoint).handle_timeout(&mut world.objects, world.now);
+    world
+}
+
+#[test]
+fn a_register_that_was_due_does_not_go_to_a_server_that_the_device_has_no_more() {
+    let mut world = with_a_register_that_is_due();
+    world.objects.0.accounts.clear();
+    world.objects.1.accounts.clear();
+    assert!((world.endpoint.start(&mut world.objects, world.now)).is_err());
+    assert_eq!(registers_that_leave(&mut world), 0);
+
+    // The De-register from that server ends at that moment.
+    let mut world = with_a_register_that_is_due();
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    let new = world.endpoint.servers[0].peer;
+    (world.endpoint).connected(new, &mut world.objects, world.now);
+    world.endpoint.deregister(&mut world.objects, world.now);
+    assert_eq!(world.endpoint.leaving.len(), 1);
+    (world.endpoint).disconnected(new, &mut world.objects, world.now);
+    assert_eq!(registers_that_leave(&mut world), 0);
+}
+
 #[test]
 fn no_more_leave_than_may_when_nobody_asked_for_them_for_long() {
     let mut world = World::new().server(1, Nothing, any).server(2, Nothing, any);
@@ -2990,6 +3020,17 @@ fn no_more_leave_than_may_when_nobody_asked_for_them_for_long() {
     (world.endpoint).handle_timeout(&mut world.objects, world.now);
     world.now = Duration::from_secs(98);
     assert!(registers_that_leave(&mut world) <= 1);
+}
+
+#[test]
+fn a_spare_connection_closes_also_when_its_request_expires_as_something_is_sent() {
+    let mut world = World::new().server(1, Nothing, any).start();
+    let old = world.peer(1);
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    world.settle();
+    world.now = Duration::from_secs(300);
+    let transmit = world.endpoint.poll_transmit(world.now);
+    assert!(matches!(transmit, Some(Transmit::Close(peer)) if peer == old));
 }
 
 #[test]

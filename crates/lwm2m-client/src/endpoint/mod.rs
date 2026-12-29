@@ -899,6 +899,8 @@ impl<R: Random + Clone> Endpoint<R> {
         for server in before.into_iter().chain(mem::take(&mut self.leaving)) {
             self.discard(server, objects, now);
         }
+        // Also when there is nothing to start.
+        self.give_up_registers(now);
         if self.servers.is_empty() {
             self.start_bootstrap(objects, now)?;
             // It goes on by itself with this one if it fails.
@@ -1357,6 +1359,7 @@ impl<R: Random + Clone> Endpoint<R> {
 
     /// What to do next with a connection.
     pub fn poll_transmit(&mut self, now: Duration) -> Option<Transmit> {
+        self.close_heard(now);
         if let Some(peer) = self.closing.pop_front() {
             return Some(Transmit::Close(peer));
         }
@@ -1841,7 +1844,9 @@ impl<R: Random + Clone> Endpoint<R> {
         if self.unheard.is_empty() {
             return;
         }
-        let servers = self.servers.iter().chain(&self.leaving);
+        // One that closes has deregistered, or has given up on it.
+        let leaving = self.leaving.iter().filter(|server| !server.close);
+        let servers = self.servers.iter().chain(leaving);
         let places: Vec<_> = servers.map(|it| place(&it.account.uri)).collect();
         for unheard in &mut self.unheard {
             if !places.iter().flatten().any(|place| *place == unheard.place) {
