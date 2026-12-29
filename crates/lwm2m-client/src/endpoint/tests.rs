@@ -257,6 +257,8 @@ struct World {
     /// What the servers got, with when in seconds. No message is there twice.
     log: Vec<(u64, String)>,
     seen: BTreeSet<(Peer, u16)>,
+    /// Over which connection each Register came, also one that was sent again.
+    registers: Vec<Peer>,
     connected: BTreeMap<Peer, Option<u16>>,
     /// What the servers got that is no request, by their IDs.
     answered: Vec<(u16, Packet)>,
@@ -315,6 +317,7 @@ impl World {
             other_configuration: Vec::new(),
             log: Vec::new(),
             seen: BTreeSet::new(),
+            registers: Vec::new(),
             connected: BTreeMap::new(),
             answered: Vec::new(),
             next_id: Cell::new(1000),
@@ -524,6 +527,9 @@ impl World {
             (RequestType::Delete, ["rd", _]) => (format!("deregister {id}"), ResponseType::Deleted),
             other => panic!("{other:?}"),
         };
+        if path == ["rd"] {
+            self.registers.push(peer);
+        }
         if self.seen.insert((peer, packet.header.message_id)) {
             self.log.push((self.now.as_secs(), what));
         }
@@ -590,7 +596,10 @@ impl World {
 
     /// Goes on for so many minutes.
     fn run(&mut self, minutes: u64) {
-        let end = self.now + Duration::from_secs(minutes * MINUTE);
+        self.run_until(self.now + Duration::from_secs(minutes * MINUTE));
+    }
+
+    fn run_until(&mut self, end: Duration) {
         while let Some(at) = self.endpoint.poll_timeout().filter(|at| *at <= end) {
             assert!(at >= self.now, "it goes back in time");
             self.now = at;
@@ -2857,6 +2866,279 @@ fn an_unanswered_register_is_sent_again_only_to_a_server_that_the_device_still_h
                 .any(|peer| world.endpoint.is_spare(peer))
         );
     }
+}
+
+/// Has this many requests outstanding at a time.
+fn with_nstart(nstart: usize) -> Config {
+    let mut config = Config::default();
+    config.client.transfers.exchange.nstart = nstart;
+    config.bootstrap.transfers.exchange.nstart = nstart;
+    config
+}
+
+#[test]
+fn no_register_is_sent_again_after_a_newer_one_to_the_same_server() {
+    for nstart in 1..4 {
+        let mut world = World::with(with_nstart(nstart)).server(1, Nothing, any);
+        for at in 0..3 {
+            world.run_until(Duration::from_secs(at));
+            (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+            world.settle();
+        }
+        world.run(1);
+        // Each connection has a number that is one more.
+        let mut registers = mem::take(&mut world.registers);
+        assert!(registers.is_sorted(), "{nstart}: {registers:?}");
+        assert!(registers.len() > nstart, "{registers:?}");
+        registers.dedup();
+        assert_eq!(registers.len(), nstart);
+    }
+}
+
+#[test]
+fn a_server_whose_account_a_bootstrap_replaces_gets_no_register_of_the_old_one_after_the_new() {
+    let mut world = World::with(with_nstart(2)).server(1, Nothing, any).start();
+    world.configure(&[(2, &[])]);
+    // It is the same server with another number, and written in another way.
+    for (_, _, nodes) in &mut world.configuration {
+        for node in nodes.iter_mut().filter(|it| it.value == uri(2).into()) {
+            node.value = format!("{}:5683/", uri(1)).into();
+        }
+    }
+    world.delete("/0/1");
+    world.delete("/1/1");
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    let first = world.registers[0];
+    assert!(world.is_registered(2));
+    assert!(world.endpoint.is_spare(first));
+    world.run(1);
+    assert_eq!(world.registers.len(), 2);
+    assert_ne!(world.registers[1], first);
+}
+
+#[test]
+fn a_request_counts_from_when_its_message_was_first_sent() {
+    // The same one that is sent again is no other message. One over a new connection is.
+    for (moves, expected) in [(false, 247), (true, 10 + 247)] {
+        let mut world = World::new().server(1, Nothing, any).start();
+        world.run_until(Duration::from_secs(10));
+        assert!(world.registers.len() > 1);
+        let old = world.peer(1);
+        if moves {
+            (world.endpoint).connected(old, &mut world.objects, world.now);
+            world.connects(old, Some(1));
+            world.settle();
+        }
+        world.run_until(Duration::from_secs(20));
+        world.log();
+        (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+        // The last one can be acknowledged no more, but still counts.
+        world.connected.remove(&old);
+        (world.endpoint).disconnected(old, &mut world.objects, world.now);
+        world.answers.insert(1, Accept);
+        world.run(5);
+        assert_eq!(world.log(), [format!("{expected} register 1")]);
+    }
+}
+
+#[test]
+fn a_request_over_a_closed_connection_does_not_count_once_the_device_has_moved() {
+    for (moves, expected) in [(false, 247), (true, 160)] {
+        let mut world = World::new().server(1, Nothing, any).start();
+        world.log();
+        // The first attempt has failed by then, and the next is not due yet.
+        world.run_until(Duration::from_secs(100));
+        assert!(world.connected.is_empty());
+        if moves {
+            world.endpoint.moved(world.now);
+        }
+        world.run(3);
+        let log = world.log();
+        let at: u64 = log[0].split(' ').next().unwrap().parse().unwrap();
+        assert!(at <= expected && (moves || at == expected), "{log:?}");
+    }
+}
+
+#[test]
+fn an_account_over_dtls_that_is_written_in_another_way_gets_no_old_register_after_the_new() {
+    let mut world = World::new().server(1, Nothing, any);
+    world.objects.0.accounts.get_mut(&1).unwrap().uri = "coaps://a.example.com".into();
+    let mut world = world.start();
+    world.configure(&[(2, &[])]);
+    for (_, _, nodes) in &mut world.configuration {
+        for node in nodes.iter_mut().filter(|it| it.value == uri(2).into()) {
+            node.value = "coaps://A.example.com:5684/".into();
+        }
+    }
+    world.delete("/0/1");
+    world.delete("/1/1");
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    world.answers.insert(1, Accept);
+    world.run(1);
+    let expected = ["0 register 1", "0 bootstrap", "0 register 2"];
+    assert_eq!(world.log(), expected);
+    assert_eq!(world.registers.len(), 2);
+}
+
+#[test]
+fn two_uris_are_of_one_server_when_the_scheme_the_host_and_the_port_are_the_same() {
+    for (one, other, is_same) in [
+        ("coaps://a", "COAPS://A:5684/", true),
+        ("coaps://a", "coaps://a:", true),
+        ("coap://a", "coap://a:5683", true),
+        ("coaps://[::1]", "coaps://[::1]:5684", true),
+        ("coaps://a", "coaps://a:5683", false),
+        ("coaps://a", "coaps://b", false),
+        ("coaps://a:5683", "coap://a", false),
+    ] {
+        assert_eq!(server_at(one) == server_at(other), is_same, "{one} {other}");
+    }
+}
+
+#[test]
+fn a_register_that_could_not_be_sent_is_newer_than_one_that_left_before_it() {
+    let mut world = World::with(with_nstart(2))
+        .server(1, Nothing, any)
+        .server(2, Nothing, any);
+    world.objects.0.accounts.get_mut(&2).unwrap().uri = uri(1);
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    let peers: Vec<_> = world.endpoint.servers.iter().map(|it| it.peer).collect();
+    for (peer, id) in peers.iter().zip([1, 2]) {
+        world.connects(*peer, Some(id));
+        (world.endpoint).connected(*peer, &mut world.objects, world.now);
+    }
+    let Some(Transmit::Datagram(first, datagram)) = world.endpoint.poll_transmit(world.now) else {
+        panic!("there is no Register");
+    };
+    world.endpoint.not_sent(first, &datagram);
+    // That of the other leaves now, and the first when it is due.
+    world.settle();
+    assert!(!world.registers.contains(&first));
+    while !world.registers.contains(&first) {
+        world.now = world.endpoint.poll_timeout().unwrap();
+        (world.endpoint).handle_timeout(&mut world.objects, world.now);
+        world.settle();
+    }
+    world.registers.clear();
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    world.run(1);
+    assert!(world.registers.contains(&first));
+    let other = peers.into_iter().find(|peer| *peer != first).unwrap();
+    assert!(!world.registers.contains(&other));
+}
+
+#[test]
+fn of_the_registers_of_two_accounts_of_a_server_only_the_last_goes_on_after_a_start() {
+    let mut world = World::with(with_nstart(2))
+        .server(1, Nothing, any)
+        .server(2, Nothing, any);
+    world.objects.0.accounts.get_mut(&2).unwrap().uri = uri(1);
+    let mut world = world.start();
+    let last = *world.registers.last().unwrap();
+    assert_eq!(mem::take(&mut world.registers).len(), 2);
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    world.run_until(Duration::from_secs(10));
+    assert!(!world.registers.is_empty());
+    assert!(world.registers.iter().all(|peer| *peer == last));
+}
+
+#[test]
+fn a_new_connection_is_not_closed_in_place_of_the_last() {
+    let mut world = World::new().server(1, Nothing, any).start();
+    let peer = world.peer(1);
+    while !(world.endpoint.closing).contains(&peer) {
+        assert!(sends_only(&mut world));
+        world.now = world.endpoint.poll_timeout().unwrap();
+        (world.endpoint).handle_timeout(&mut world.objects, world.now);
+    }
+    (world.endpoint).connected(peer, &mut world.objects, world.now);
+    assert!(sends_only(&mut world));
+}
+
+/// Sends what is due. Returns whether that was all there was to do with a connection.
+fn sends_only(world: &mut World) -> bool {
+    let mut transmits = core::iter::from_fn(|| world.endpoint.poll_transmit(world.now));
+    transmits.all(|it| matches!(it, Transmit::Datagram(..)))
+}
+
+/// How many Registers leave, with what else there is to do now.
+fn registers_that_leave(world: &mut World) -> usize {
+    let transmits = core::iter::from_fn(|| world.endpoint.poll_transmit(world.now));
+    let is_one = |transmit: &Transmit| match transmit {
+        Transmit::Datagram(_, datagram) => is_register(&Packet::from_bytes(datagram).unwrap()),
+        _ => false,
+    };
+    transmits.filter(is_one).count()
+}
+
+/// One whose Register was not acknowledged, and is just due to be sent again.
+fn with_a_register_that_is_due() -> World {
+    let mut world = World::new()
+        .without_bootstrap_server()
+        .server(1, Nothing, any)
+        .start();
+    world.now = world.endpoint.poll_timeout().unwrap();
+    (world.endpoint).handle_timeout(&mut world.objects, world.now);
+    world
+}
+
+#[test]
+fn a_register_that_was_due_does_not_go_to_a_server_that_the_device_has_no_more() {
+    let mut world = with_a_register_that_is_due();
+    world.objects.0.accounts.clear();
+    world.objects.1.accounts.clear();
+    assert!((world.endpoint.start(&mut world.objects, world.now)).is_err());
+    assert_eq!(registers_that_leave(&mut world), 0);
+
+    // The De-register from that server ends at that moment.
+    let mut world = with_a_register_that_is_due();
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    let new = world.endpoint.servers[0].peer;
+    (world.endpoint).connected(new, &mut world.objects, world.now);
+    world.endpoint.deregister(&mut world.objects, world.now);
+    assert_eq!(world.endpoint.leaving.len(), 1);
+    (world.endpoint).disconnected(new, &mut world.objects, world.now);
+    assert_eq!(registers_that_leave(&mut world), 0);
+}
+
+#[test]
+fn no_more_leave_than_may_when_nobody_asked_for_them_for_long() {
+    let mut world = World::new().server(1, Nothing, any).server(2, Nothing, any);
+    world.objects.0.accounts.get_mut(&2).unwrap().uri = uri(1);
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    for id in [1, 2] {
+        let servers = &world.endpoint.servers;
+        let is_it = |it: &&Server<_>| it.account.short_server_id == id;
+        let peer = servers.iter().find(is_it).unwrap().peer;
+        (world.endpoint).connected(peer, &mut world.objects, world.now);
+    }
+    // There is no network.
+    while let Some(transmit) = world.endpoint.poll_transmit(world.now) {
+        if let Transmit::Datagram(peer, datagram) = transmit {
+            world.endpoint.not_sent(peer, &datagram);
+        }
+    }
+    world.now = Duration::from_secs(3);
+    (world.endpoint).handle_timeout(&mut world.objects, world.now);
+    world.now = Duration::from_secs(98);
+    assert!(registers_that_leave(&mut world) <= 1);
+}
+
+#[test]
+fn a_spare_connection_closes_also_when_its_request_expires_as_something_is_sent() {
+    let mut world = World::new().server(1, Nothing, any).start();
+    let old = world.peer(1);
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    world.settle();
+    world.now = Duration::from_secs(300);
+    let transmit = world.endpoint.poll_transmit(world.now);
+    assert!(matches!(transmit, Some(Transmit::Close(peer)) if peer == old));
 }
 
 #[test]

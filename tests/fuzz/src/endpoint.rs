@@ -112,7 +112,13 @@ fn alert(rng: &mut Rng) -> u8 {
 
 /// All clients of an endpoint draw from the same source.
 #[derive(Clone)]
-struct Shared(Rc<RefCell<Rng>>);
+pub struct Shared(Rc<RefCell<Rng>>);
+
+impl Shared {
+    pub fn new(rng: &mut Rng) -> Self {
+        Self(Rc::new(RefCell::new(Rng::new(rng.next()))))
+    }
+}
 
 impl Random for Shared {
     fn fill(&mut self, bytes: &mut [u8]) {
@@ -568,7 +574,7 @@ fn run(case: &mut Case) {
         }
         objects.1.accounts.insert(id, instance);
     }
-    let random = Shared(Rc::new(RefCell::new(Rng::new(rng.next()))));
+    let random = Shared::new(rng);
     let endpoint = Endpoint::new(parameters, config.clone(), random).expect("valid parameters");
     let quality = match style {
         Some(_) => Quality::Good,
@@ -691,16 +697,19 @@ impl Sim {
             3 if !self.connected.is_empty() => {
                 let peers: Vec<_> = self.connected.iter().copied().collect();
                 let peer = rng.pick(&peers);
-                let ends = rng.percent(50);
-                self.forget_outstanding(peer, ends);
-                let End { endpoint, objects } = &mut self.device;
-                if ends {
+                // Each notes it with the call that tells the device. A request that the device goes on
+                // with is the same message, and counts from when it was first sent.
+                if rng.percent(50) {
                     self.connected.remove(&peer);
+                    self.forget_outstanding(peer, true);
+                    let End { endpoint, objects } = &mut self.device;
                     if rng.percent(50) {
                         endpoint.alert_received(peer, alert(rng), objects, self.now);
                     }
                     endpoint.disconnected(peer, objects, self.now);
                 } else {
+                    self.forget_outstanding(peer, false);
+                    let End { endpoint, objects } = &mut self.device;
                     endpoint.connected(peer, objects, self.now);
                 }
             }
@@ -778,6 +787,12 @@ impl Sim {
         }
     }
 
+    /// How many requests may be outstanding: the smaller limit goes for all.
+    fn nstart(&self) -> usize {
+        let nstart = |params: &Params| params.exchange.nstart;
+        nstart(&self.config.client.transfers).min(nstart(&self.config.bootstrap.transfers))
+    }
+
     /// Checks that none waits for more requests to its server than one of each other connection, and
     /// that the one goes first whose last request is the longest ago.
     fn take_turns(&mut self, case: &mut Case, peer: Peer, message_id: u16) {
@@ -791,7 +806,10 @@ impl Sim {
             return;
         }
         self.waiting.remove(&peer);
-        self.untold.remove(&peer);
+        // With more than one at a time, the one that could not be sent may still be there.
+        if self.nstart() == 1 {
+            self.untold.remove(&peer);
+        }
         let End { endpoint, .. } = &self.device;
         let is_registered = |peer: &Peer| {
             let client = peer.short_server_id().and_then(|id| endpoint.client(id));
@@ -1469,10 +1487,7 @@ impl Sim {
         }
         self.check_register(case, peer, &datagram);
         if self.connected.contains(&peer) {
-            // The smaller limit goes for all.
-            let nstart = |params: &Params| params.exchange.nstart;
-            let nstart =
-                nstart(&self.config.client.transfers).min(nstart(&self.config.bootstrap.transfers));
+            let nstart = self.nstart();
             let at = self.links[&peer].clone();
             if let Some(id) = request_id {
                 self.take_turns(case, peer, id);

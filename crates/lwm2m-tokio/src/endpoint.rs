@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     error, fmt,
     future::{Future, pending, poll_fn, ready},
     io,
@@ -357,7 +357,9 @@ impl<O: Objects> Endpoint<O> {
     }
 
     /// Makes a new connection in place of each there is, such as when the device has moved to
-    /// another network. It registers again with the servers that it was registered with.
+    /// another network. It registers again with the servers that it was registered with. Without a
+    /// connection, such as between two attempts to register, the next does not wait any more for a
+    /// request that a server has not acknowledged.
     ///
     /// It does so by itself with each server that the device has another address for
     /// ([`UdpConnector`](crate::UdpConnector) says how it notices).
@@ -733,7 +735,11 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
             }
             Command::MaySleep(reply) => self.sleepers.push(reply),
             Command::Reconnect => {
-                let peers: Vec<_> = self.links.keys().copied().collect();
+                // Also of the connections that are closed, such as between two attempts to register.
+                self.endpoint.moved(now);
+                // The endpoint may take it that there is one: see `take`.
+                let peers = self.endpoint.peers();
+                let peers: BTreeSet<_> = self.links.keys().copied().chain(peers).collect();
                 for peer in peers {
                     self.has_moved(peer, now);
                 }
