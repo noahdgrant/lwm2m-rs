@@ -1464,10 +1464,7 @@ impl<R: Random + Clone> Endpoint<R> {
         // It is only among those that leave when it is done.
         if let Some(index) = self.leaving.iter().position(|server| server.peer == peer) {
             let server = self.leaving.remove(index);
-            let mut transfers = server.client.into_transfers();
-            if server.has_older_register {
-                transfers.give_up_requests(is_register);
-            }
+            let transfers = server.client.into_transfers();
             if self.stays_open(peer, &server.account.uri, transfers) {
                 return self.poll_transmit(now);
             }
@@ -1875,16 +1872,17 @@ impl<R: Random + Clone> Endpoint<R> {
     /// that is gone, now or later: they would take the place of the newer one there (LwM2M Core 1.1,
     /// section 6.2.1). Each account of a server that the device goes on with registers for itself.
     fn note_register(&mut self, newer: Peer, uri: &str) {
-        let here = place(uri);
+        let here = server_at(uri);
+        // There is none of a DTLS session.
         for unheard in &mut self.unheard {
-            if here.as_ref() == Some(&unheard.place) {
+            if !here.0 && here.1 == unheard.place {
                 unheard.transfers.give_up_requests(is_register);
             }
         }
         for server in self.servers.iter_mut().chain(&mut self.leaving) {
             if server.peer == newer {
                 server.has_older_register = false;
-            } else if here.is_some() && place(&server.account.uri) == here {
+            } else if server_at(&server.account.uri) == here {
                 server.has_older_register = true;
             }
         }
@@ -2468,7 +2466,9 @@ impl<R: Random + Clone> Endpoint<R> {
         self.sort();
         for server in before {
             // A new registration with the same server takes the place of this one.
-            if (accounts.iter()).any(|account| is_same(&account.uri, &server.account.uri)) {
+            if (accounts.iter())
+                .any(|account| server_at(&account.uri) == server_at(&server.account.uri))
+            {
                 self.discard(server, objects, now);
             } else {
                 self.leave(server, objects, now);
@@ -2538,14 +2538,14 @@ fn note(outstanding: &mut VecDeque<(String, Duration)>, place: &str, transfers: 
     }
 }
 
-/// Where the server is, for all that has to be the same for two connections to be to the same one: the
-/// host and the port. `None` over DTLS, where each connection is a session of its own (RFC 7252, section
-/// 9.1.1).
-fn place(uri: &str) -> Option<String> {
+/// The server that a URI is of, also when it is written in another way: whether it is over DTLS, and
+/// the host and the port. The Registers of all accounts with the same one go to one server.
+fn server_at(uri: &str) -> (bool, String) {
     let (scheme, rest) = uri.split_once("://").unwrap_or(("coap", uri));
     let is_secure = scheme
         .get(..5)
         .is_some_and(|it| it.eq_ignore_ascii_case("coaps"));
+    let default_port = if is_secure { "5684" } else { "5683" };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let mut place = authority.to_ascii_lowercase();
     // The colons of an IPv6 address are in brackets.
@@ -2553,16 +2553,21 @@ fn place(uri: &str) -> Option<String> {
         .rsplit_once(':')
         .filter(|(_, port)| !port.contains(']'));
     match port.map(|(_, port)| port.is_empty()) {
-        None => place.push_str(":5683"),
-        Some(true) => place.push_str("5683"),
+        None => {
+            place.push(':');
+            place.push_str(default_port);
+        }
+        Some(true) => place.push_str(default_port),
         Some(false) => {}
     }
-    (!is_secure).then_some(place)
+    (is_secure, place)
 }
 
-/// Whether both are of one server, also when they are not written in the same way.
-fn is_same(uri: &str, other: &str) -> bool {
-    uri == other || place(uri).is_some_and(|here| place(other) == Some(here))
+/// Where the server is, for all that has to be the same for two connections to have one limit of
+/// requests. `None` over DTLS, where each connection is a session of its own (RFC 7252, section 9.1.1).
+fn place(uri: &str) -> Option<String> {
+    let (is_secure, place) = server_at(uri);
+    (!is_secure).then_some(place)
 }
 
 /// Whether the server does not want the device, and does not only say that it cannot do it now, as

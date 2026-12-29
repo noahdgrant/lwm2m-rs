@@ -2963,6 +2963,77 @@ fn a_request_over_a_closed_connection_does_not_count_once_the_device_has_moved()
 }
 
 #[test]
+fn an_account_over_dtls_that_is_written_in_another_way_gets_no_old_register_after_the_new() {
+    let mut world = World::new().server(1, Nothing, any);
+    world.objects.0.accounts.get_mut(&1).unwrap().uri = "coaps://a.example.com".into();
+    let mut world = world.start();
+    world.configure(&[(2, &[])]);
+    for (_, _, nodes) in &mut world.configuration {
+        for node in nodes.iter_mut().filter(|it| it.value == uri(2).into()) {
+            node.value = "coaps://A.example.com:5684/".into();
+        }
+    }
+    world.delete("/0/1");
+    world.delete("/1/1");
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    world.answers.insert(1, Accept);
+    world.run(1);
+    let expected = ["0 register 1", "0 bootstrap", "0 register 2"];
+    assert_eq!(world.log(), expected);
+    assert_eq!(world.registers.len(), 2);
+}
+
+#[test]
+fn two_uris_are_of_one_server_when_the_scheme_the_host_and_the_port_are_the_same() {
+    for (one, other, is_same) in [
+        ("coaps://a", "COAPS://A:5684/", true),
+        ("coaps://a", "coaps://a:", true),
+        ("coap://a", "coap://a:5683", true),
+        ("coaps://[::1]", "coaps://[::1]:5684", true),
+        ("coaps://a", "coaps://a:5683", false),
+        ("coaps://a", "coaps://b", false),
+        ("coaps://a:5683", "coap://a", false),
+    ] {
+        assert_eq!(server_at(one) == server_at(other), is_same, "{one} {other}");
+    }
+}
+
+#[test]
+fn a_register_that_could_not_be_sent_is_newer_than_one_that_left_before_it() {
+    let mut world = World::with(with_nstart(2))
+        .server(1, Nothing, any)
+        .server(2, Nothing, any);
+    world.objects.0.accounts.get_mut(&2).unwrap().uri = uri(1);
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    let peers: Vec<_> = world.endpoint.servers.iter().map(|it| it.peer).collect();
+    for (peer, id) in peers.iter().zip([1, 2]) {
+        world.connects(*peer, Some(id));
+        (world.endpoint).connected(*peer, &mut world.objects, world.now);
+    }
+    let Some(Transmit::Datagram(first, datagram)) = world.endpoint.poll_transmit(world.now) else {
+        panic!("there is no Register");
+    };
+    world.endpoint.not_sent(first, &datagram);
+    // That of the other leaves now, and the first when it is due.
+    world.settle();
+    assert!(!world.registers.contains(&first));
+    while !world.registers.contains(&first) {
+        world.now = world.endpoint.poll_timeout().unwrap();
+        (world.endpoint).handle_timeout(&mut world.objects, world.now);
+        world.settle();
+    }
+    world.registers.clear();
+    (world.endpoint.start(&mut world.objects, world.now)).unwrap();
+    world.run(1);
+    assert!(world.registers.contains(&first));
+    let other = peers.into_iter().find(|peer| *peer != first).unwrap();
+    assert!(!world.registers.contains(&other));
+}
+
+#[test]
 fn of_the_registers_of_two_accounts_of_a_server_only_the_last_goes_on_after_a_start() {
     let mut world = World::with(with_nstart(2))
         .server(1, Nothing, any)
