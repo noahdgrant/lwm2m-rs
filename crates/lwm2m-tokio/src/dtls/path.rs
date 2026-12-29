@@ -317,13 +317,16 @@ impl SignatureVerificationAlgorithm for Counted<'_> {
         #[cfg(test)]
         LOOKED_AT.set(LOOKED_AT.get() + 1);
         let public_key = whole(&self.scheme.public_key, public_key).ok_or(InvalidSignature)?;
-        let verification = default_provider().signature_verification;
+        let provider = default_provider();
+        let digest = provider
+            .digest(self.scheme.hash, message)
+            .map_err(|_| InvalidSignature)?;
+        let verification = provider.signature_verification;
         verification
             .verify_signature_with_public_key(
                 &public_key,
-                message,
+                &digest,
                 signature,
-                self.scheme.hash,
                 SignatureAlgorithm::ECDSA,
             )
             .map_err(|_| InvalidSignature)

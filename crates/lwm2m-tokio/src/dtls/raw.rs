@@ -64,16 +64,17 @@ impl RawKeyPair {
             .load_private_key(&private_key)
             .map_err(|_| DtlsError::PrivateKey)?;
         // Without this the other side finds out, which tells the application nothing.
-        let hash = key.hash_algorithm();
+        let digest = default_provider()
+            .digest(key.hash_algorithm(), &[])
+            .map_err(|_| DtlsError::PrivateKey)?;
         let mut signature = Buf::new();
-        key.sign(&[], hash, &mut signature)
+        key.sign_digest(&digest, &mut signature)
             .map_err(|_| DtlsError::PrivateKey)?;
         (default_provider().signature_verification)
             .verify_signature_with_public_key(
                 &public_key.0,
-                &[],
+                &digest,
                 &signature,
-                hash,
                 SignatureAlgorithm::ECDSA,
             )
             .map_err(|_| DtlsError::KeyPair)?;

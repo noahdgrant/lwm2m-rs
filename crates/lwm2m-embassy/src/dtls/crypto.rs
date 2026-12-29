@@ -53,9 +53,8 @@ impl SignatureVerifier for NoCertificates {
     fn verify_signature(
         &self,
         _: &[u8],
+        _: &dtls::crypto::Digest,
         _: &[u8],
-        _: &[u8],
-        _: HashAlgorithm,
         _: SignatureAlgorithm,
     ) -> Result<(), CryptoError> {
         Err(failed(CryptoOperation::VerifySignature))
@@ -90,8 +89,8 @@ impl HashContext for Hash {
 }
 
 impl HashProvider for Sha256Only {
-    fn create_hash(&self, _: HashAlgorithm) -> Box<dyn HashContext> {
-        Box::new(Hash(Sha256::new()))
+    fn create_hash(&self, algorithm: HashAlgorithm) -> Option<Box<dyn HashContext>> {
+        (algorithm == HashAlgorithm::SHA256).then(|| Box::new(Hash(Sha256::new())) as _)
     }
 }
 
