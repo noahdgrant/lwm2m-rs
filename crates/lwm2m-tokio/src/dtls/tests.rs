@@ -29,6 +29,7 @@ mod directory;
 mod names;
 mod raw_public_keys;
 mod server_name;
+mod without_alert;
 
 const KEY: [u8; 16] = [7; 16];
 
@@ -1296,17 +1297,31 @@ fn a_client_asks_for_no_srtp() {
     assert!(extensions.contains_key(&23) && !extensions.contains_key(&14));
 }
 
-/// The same ClientHello without its Supported Groups (RFC 8422, section 5.1.1).
-fn without_groups(hello: &[u8]) -> Vec<u8> {
+/// The numbers of extensions: Supported Groups (RFC 8422, section 5.1.1), and Extended Master Secret
+/// (RFC 7627, section 5.1).
+const SUPPORTED_GROUPS: usize = 10;
+const EXTENDED_MASTER_SECRET: usize = 23;
+
+/// The same datagram, which begins with a ClientHello or a ServerHello, without this extension in it.
+fn without_extension(hello: &[u8], extension: usize) -> Vec<u8> {
     let number = |at: usize| usize::from(u16::from_be_bytes([hello[at], hello[at + 1]]));
-    // The headers, the version, the random and an empty session ID, and then the cookie.
-    let mut at = 13 + 12 + 2 + 32 + 1;
+    // The headers, the version and the random, and then the session ID.
+    let mut at = 13 + 12 + 2 + 32;
     at += 1 + usize::from(hello[at]);
-    at += 2 + number(at);
-    at += 1 + usize::from(hello[at]);
+    match message(hello).0 {
+        // The cookie, the cipher suites and the compression methods.
+        1 => {
+            at += 1 + usize::from(hello[at]);
+            at += 2 + number(at);
+            at += 1 + usize::from(hello[at]);
+        }
+        // One cipher suite and one compression method.
+        2 => at += 3,
+        other => panic!("{other} is no hello"),
+    }
     let extensions = at;
     at += 2;
-    while number(at) != 10 {
+    while number(at) != extension {
         at += 4 + number(at + 2);
     }
     let length = 4 + number(at + 2);
@@ -1339,7 +1354,7 @@ fn a_client_that_does_not_say_its_curves_gets_the_one_that_all_have() {
             for hello in device.take_sent() {
                 let hello = match groups {
                     Some(_) => hello,
-                    None => without_groups(&hello),
+                    None => without_extension(&hello, SUPPORTED_GROUPS),
                 };
                 server.receive(device.address, &hello, now);
             }

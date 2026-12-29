@@ -978,3 +978,111 @@ fn a_client_offers_only_the_cipher_suites_that_it_is_told_to() {
     assert!(suite([0xC0, 0x2B]) && !suite([0xC0, 0xAE]) && !suite([0xC0, 0xA8]));
     connect(&mut sessions(checks(), now), &mut device, now);
 }
+
+/// A certificate with those of so many authorities above it, each signed by the next, and the last by the
+/// root. Also all that is to be shown, in its order.
+fn with_authorities(
+    leaf: &Template,
+    keys: &Keys,
+    count: usize,
+) -> (CertificateKeyPair, Vec<Vec<u8>>) {
+    let leaf = leaf.signed_by("0", &OTHER);
+    let above = (0..count).map(|number| {
+        let authority = Template::new(&number.to_string(), &OTHER).authority();
+        match number + 1 == count {
+            true => authority.signed_by("root", &P384),
+            false => authority.signed_by(&(number + 1).to_string(), &OTHER),
+        }
+    });
+    let above: Vec<_> = above.collect();
+    let own = CertificateKeyPair::new(certificate(leaf.clone()), keys.private()).unwrap();
+    let own = own.with_authorities(above.iter().cloned().map(certificate));
+    (own, [vec![leaf], above].concat())
+}
+
+/// The certificates in the Certificate message among these datagrams, which are in their order.
+fn shown(datagrams: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    const CERTIFICATE: u8 = 11;
+    let number = |bytes: &[u8]| {
+        let [high, middle, low] = *bytes.first_chunk().unwrap();
+        usize::from(high) << 16 | usize::from(middle) << 8 | usize::from(low)
+    };
+    let mut body = Vec::new();
+    let records = datagrams.iter().flat_map(|datagram| records(datagram));
+    for record in records.filter(|it| it.epoch == 0 && it.content_type == HANDSHAKE) {
+        let mut rest = record.fragment;
+        while !rest.is_empty() {
+            let (header, behind) = rest.split_at(12);
+            let (fragment, behind) = behind.split_at(number(&header[9..]));
+            if header[0] == CERTIFICATE {
+                assert_eq!(number(&header[6..]), body.len());
+                body.extend(fragment);
+            }
+            rest = behind;
+        }
+    }
+    let mut rest = &body[3..];
+    let mut certificates = Vec::new();
+    while !rest.is_empty() {
+        let (certificate, behind) = rest[3..].split_at(number(rest));
+        certificates.push(certificate.to_vec());
+        rest = behind;
+    }
+    certificates
+}
+
+/// Each certifies the one before it (RFC 5246, section 7.4.2).
+#[test]
+fn both_sides_show_the_certificates_of_several_authorities_in_their_order() {
+    let now = Instant::now();
+    let (own, of_server) = with_authorities(&server(), &SERVER, 3);
+    let credentials =
+        DtlsCredentials::new().with_certificate_authorities(own, checks(), |_| Some("d".into()));
+    let mut server = Sessions::new(DtlsConfig::default(), credentials, now);
+    let (own, of_device) = with_authorities(&device(), &DEVICE, 3);
+    let verifier = signed_by_root().verifier("example.com").unwrap();
+    let mut device = Device::start(HERE, &client(Proof::Certificate(own, verifier)), now);
+
+    let (mut up, mut down) = (Vec::new(), Vec::new());
+    while !device.sent.is_empty() {
+        for datagram in device.take_sent() {
+            server.receive(device.address, &datagram, now);
+            up.push(datagram);
+        }
+        for (_, datagram) in take_sent(&mut server) {
+            device.receive(&datagram, now);
+            down.push(datagram);
+        }
+    }
+    assert!(device.connected, "{:?}", device.failed);
+    assert_eq!(shown(&down), of_server);
+    assert_eq!(shown(&up), of_device);
+}
+
+#[tokio::test]
+async fn more_authorities_than_can_be_shown_are_refused_at_once() {
+    let bind = |own: CertificateKeyPair| {
+        let credentials =
+            pre_shared_keys().with_certificate_authorities(own, checks(), |_| Some("d".into()));
+        DtlsServer::bind_with_credentials("127.0.0.1:0", credentials, DtlsConfig::default())
+    };
+    let connector =
+        |own| DtlsConnector::with_certificate("example.com:5684", own, signed_by_root());
+    let start = |own| {
+        let verifier = signed_by_root().verifier("example.com").unwrap();
+        Session::client(&client(Proof::Certificate(own, verifier)), Instant::now())
+    };
+
+    let (most, _) = with_authorities(&device(), &DEVICE, MAX_AUTHORITIES);
+    assert!(connector(most.clone()).is_ok());
+    assert!(bind(most.clone()).await.is_ok());
+    // It is as many as the library takes.
+    assert!(start(most).is_ok());
+
+    let (more, _) = with_authorities(&device(), &DEVICE, MAX_AUTHORITIES + 1);
+    let error = connector(more.clone()).err().unwrap();
+    assert_eq!(error, DtlsError::TooManyAuthorities);
+    let error = bind(more.clone()).await.err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(start(more).is_err());
+}

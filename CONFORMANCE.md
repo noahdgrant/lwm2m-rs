@@ -290,7 +290,7 @@ The text of the specifications has more rules than appendix B. This is the MUST 
 
 | Section | The rule | What we do |
 |---|---|---|
-| RFC 5246, 7.2.2 (Transport 5.2 has DTLS 1.2) | Who meets a condition that is a fatal alert sends that alert before it ends the DTLS session | Ours does for credentials that it refuses, when there is no common cipher suite, and to a client without DTLS 1.2. In these cases a handshake of our client ends without one: the server chooses a cipher suite that was not offered, has no Extended Master Secret, sends a ServerKeyExchange that is not expected or no certificate, or its Finished is wrong. That is from reading the DTLS library, and not from a test |
+| RFC 5246, 7.2.2 (Transport 5.2 has DTLS 1.2) | Who meets a condition that is a fatal alert sends that alert before it ends the DTLS session | Ours does for credentials that it refuses, when there is no common cipher suite, and to a client without DTLS 1.2. In other cases a handshake ends without one. Of both sides that is so when the other has no Extended Master Secret (`a_handshake_without_the_extended_master_secret_ends_without_an_alert`) or its Finished is wrong (`a_handshake_with_a_wrong_finished_ends_without_an_alert`). From reading the DTLS library, and not from a test, it is also so of our client when the server chooses a cipher suite that was not offered, or sends a ServerKeyExchange that is not expected or no certificate, and of our server when the client does not offer to go without compression, or sends a ClientKeyExchange that is not expected |
 
 ### What the application can have otherwise
 

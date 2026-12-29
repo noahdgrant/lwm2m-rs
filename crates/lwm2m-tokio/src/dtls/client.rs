@@ -121,12 +121,15 @@ impl DtlsConnector {
     ///
     /// For a client of LwM2M 1.0 the certificate always has to have that name, also when it is
     /// known in full: see [`connect`](Connector::connect).
+    ///
+    /// It is [`DtlsError::TooManyAuthorities`] when `own` has more than can be sent.
     pub fn with_certificate(
         server: &str,
         own: CertificateKeyPair,
         server_certificate: impl Into<ServerCertificate>,
     ) -> Result<Self, DtlsError> {
         let udp = UdpConnector::new(server)?;
+        own.check()?;
         let host = server.rsplit_once(':').map_or(server, |(host, _)| host);
         let verifier = server_certificate.into().verifier(host)?;
         Ok(Self::with(udp, Proof::Certificate(own, verifier)))

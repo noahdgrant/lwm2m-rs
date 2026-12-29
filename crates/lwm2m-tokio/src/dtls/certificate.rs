@@ -7,7 +7,7 @@ use x509_cert::{
     der::{Decode, Encode, Error},
 };
 
-use super::{DtlsError, RawKeyPair, RawPublicKey, names};
+use super::{DtlsError, MAX_AUTHORITIES, RawKeyPair, RawPublicKey, names};
 
 /// A certificate of X.509, version 3, in DER, as `openssl x509 -outform DER` writes it and the
 /// Security object has it (LwM2M Transport 1.1, section 5.2.8.3).
@@ -122,12 +122,22 @@ impl CertificateKeyPair {
     ///
     /// All of them are sent in each handshake. They should have 4,000 bytes at most, and be no more
     /// than three, as many peers take no more. Ours take [`Certificate`]s of authorities of P-256 and
-    /// P-384 only. With more than 31 no session can be made, whatever the other side has.
+    /// P-384 only. No more than 31 can be sent: with more,
+    /// [`DtlsConnector::with_certificate`](crate::DtlsConnector::with_certificate) and
+    /// [`DtlsServer::bind_with_credentials`](crate::DtlsServer::bind_with_credentials) fail.
     pub fn with_authorities(self, authorities: impl IntoIterator<Item = Certificate>) -> Self {
         Self {
             authorities: authorities.into_iter().collect(),
             ..self
         }
+    }
+
+    /// Whether all of it can be sent.
+    pub(super) fn check(&self) -> Result<(), DtlsError> {
+        if self.authorities.len() > MAX_AUTHORITIES {
+            return Err(DtlsError::TooManyAuthorities);
+        }
+        Ok(())
     }
 
     /// What the other side is shown.

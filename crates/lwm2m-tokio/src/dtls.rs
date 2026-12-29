@@ -39,6 +39,9 @@ const MAX_KEY: usize = 256;
 /// Transport 1.1, section 5.2.8.1).
 const MAX_IDENTITY: usize = 1024;
 
+/// How many certificates of authorities a side can show after its own. The library takes no more.
+const MAX_AUTHORITIES: usize = 31;
+
 /// A key that a client and its server both have.
 ///
 /// Its `Debug` output does not have the key, which is wiped from memory when this is dropped.
@@ -93,6 +96,9 @@ pub enum DtlsError {
     /// The certificate usage needs an authority that is trusted in any case, and there is none:
     /// see [`CertificateChecks`].
     NoAuthorities,
+    /// There are more than 31 certificates of authorities to show: see
+    /// [`CertificateKeyPair::with_authorities`].
+    TooManyAuthorities,
     /// The hash of a certificate or a public key does not have the length of one.
     Hash,
     /// The name of the server is not a DNS name.
@@ -115,6 +121,10 @@ impl fmt::Display for DtlsError {
             Self::KeyPair => f.write_str("the private key is not that of the public key"),
             Self::Authority => f.write_str("not a certificate of an authority"),
             Self::NoAuthorities => f.write_str("there is no authority that is trusted in any case"),
+            Self::TooManyAuthorities => write!(
+                f,
+                "at most {MAX_AUTHORITIES} certificates of authorities can be shown"
+            ),
             Self::Hash => f.write_str("not as long as the hash of a certificate or public key"),
             Self::ServerName => f.write_str("the name of the server is not a DNS name"),
             Self::CipherSuites => f.write_str("none of the cipher suites is supported here"),

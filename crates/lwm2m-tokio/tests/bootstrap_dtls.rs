@@ -3,6 +3,7 @@
 #![cfg(feature = "dtls")]
 
 use std::{
+    collections::VecDeque,
     io,
     net::SocketAddr,
     sync::{
@@ -20,7 +21,7 @@ use lwm2m_client::{
 };
 use lwm2m_core::{
     bootstrap::BootstrapRequest,
-    data::Node,
+    data::{DataFormat, Node},
     path::Path,
     registration::{ProtocolVersion, Register},
     status::StatusCode,
@@ -37,7 +38,11 @@ use lwm2m_tokio::{
     Endpoint, EndpointEvent, EndpointIsIdentity, PreSharedKey, RawKeyPair, RawPublicKey, Server,
     default_bootstrap_config, default_client_config,
 };
-use tokio::{net::UdpSocket, sync::broadcast::Receiver, time::timeout};
+use tokio::{
+    net::UdpSocket,
+    sync::{broadcast::Receiver, mpsc},
+    time::timeout,
+};
 
 mod keys;
 
@@ -960,6 +965,110 @@ async fn a_client_that_has_given_up_goes_on_when_its_first_connection_with_a_new
     })
     .await;
     assert!(server.by_endpoint("device").await.unwrap().is_some());
+}
+
+/// Gives these connections, one after the other. `None` is one that cannot be made.
+struct Script(Mutex<VecDeque<Option<Line>>>);
+
+/// A session of which the test is the server.
+struct Line {
+    sent: mpsc::UnboundedSender<Vec<u8>>,
+    received: mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+impl Line {
+    /// Also gives what comes from the client, and what goes to it.
+    fn new() -> (
+        Self,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+        mpsc::UnboundedSender<Vec<u8>>,
+    ) {
+        let (sent, from_client) = mpsc::unbounded_channel();
+        let (to_client, received) = mpsc::unbounded_channel();
+        (Self { sent, received }, from_client, to_client)
+    }
+}
+
+impl Connection for Line {
+    async fn receive(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let datagram = self.received.recv().await;
+        let datagram = datagram.ok_or(io::ErrorKind::ConnectionAborted)?;
+        buffer[..datagram.len()].copy_from_slice(&datagram);
+        Ok(datagram.len())
+    }
+
+    async fn send(&mut self, datagram: &[u8]) -> io::Result<()> {
+        let sent = self.sent.send(datagram.to_vec());
+        sent.map_err(|_| io::ErrorKind::ConnectionAborted.into())
+    }
+
+    fn is_session(&self) -> bool {
+        true
+    }
+}
+
+impl Connector for Script {
+    type Connection = Line;
+
+    async fn connect(&self, _: ProtocolVersion) -> io::Result<Line> {
+        let next = self.0.lock().unwrap().pop_front().flatten();
+        next.ok_or(io::ErrorKind::HostUnreachable.into())
+    }
+}
+
+/// A request that nobody acknowledged counts for 247 seconds (RFC 7252, section 4.8.2), but only on its
+/// own connection (section 9.1). That is also so when the first try for the next one fails.
+#[tokio::test(start_paused = true)]
+async fn a_client_with_a_new_key_does_not_wait_for_a_request_of_its_last_connection() {
+    let (purpose, bootstrap_server, _server, _registered) = serve_with_changing_key().await;
+    let mut objects = objects(bootstrap_server, credentials(BOOTSTRAP, "device"));
+    let done = bootstrap(&mut objects, BootstrapRequest::new("device")).await;
+    let instance = done.unwrap().servers.swap_remove(0).server_instance;
+    (objects.1.accounts.get_mut(&instance).unwrap()).mute_send = Some(false);
+    let mut config = default_client_config();
+    config.server_instance = instance;
+    let (first, mut from_client, to_client) = Line::new();
+    let (next, mut from_client_next, _to_client) = Line::new();
+    let script = Script(Mutex::new([Some(first), None, Some(next)].into()));
+    let parameters = Register::new("device", 86_400);
+    let (client, driver) = Client::with_config(script, parameters, objects, config).unwrap();
+    let mut events = client.events().unwrap();
+    tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    let register = from_client.recv().await.unwrap();
+    // An acknowledgement with 2.01, the same message ID and token, and the location `rd`.
+    let token_length = register[0] & 15;
+    let mut created = vec![0x60 | token_length, 0x41];
+    created.extend(&register[2..4 + usize::from(token_length)]);
+    created.extend(b"\x82rd");
+    to_client.send(created).unwrap();
+    until(&mut events, |event| {
+        matches!(event, ClientEvent::Client(ClientSaid::Registered))
+    })
+    .await;
+
+    let nodes = vec![Node::new(Path::Resource(1, instance, 1), 300.into())];
+    let send = client.send_values(nodes, DataFormat::SenmlCbor);
+    let fails = until(&mut events, |event| {
+        matches!(event, ClientEvent::Client(ClientSaid::SendFailed(_)))
+    });
+    // Nobody answers any transmission of it.
+    let (sent, ()) = tokio::join!(send, fails);
+    assert!(sent.is_err());
+
+    purpose.store(3, Ordering::Relaxed);
+    let copy = client.with_objects(|objects| objects.clone()).await;
+    let done = bootstrap(&mut copy.unwrap(), BootstrapRequest::new("device")).await;
+    let changes = done.unwrap().changes;
+    let applied = changes.clone();
+    let applied = client.with_objects(move |objects| applied.apply(objects));
+    applied.await.unwrap().unwrap();
+    let state = client.bootstrapped(changes).await.unwrap();
+    assert_eq!(state, AccountState::Renewed);
+    client.reconnect().await.unwrap();
+    let register = timeout(Duration::from_secs(10), from_client_next.recv()).await;
+    let register = register.expect("a Register at once").unwrap();
+    assert!(register.windows(2).any(|option| option == b"rd"));
 }
 
 #[tokio::test]

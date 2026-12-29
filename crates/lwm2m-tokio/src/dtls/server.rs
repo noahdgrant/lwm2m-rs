@@ -237,6 +237,10 @@ impl DtlsServer {
 
     /// The same for clients with other credentials, or with several kinds of them on one port.
     ///
+    /// It is an error of the kind [`InvalidInput`](io::ErrorKind::InvalidInput) when the server's
+    /// certificate has more of authorities [with it](crate::CertificateKeyPair::with_authorities) than
+    /// can be sent.
+    ///
     /// # Panics
     ///
     /// When the operating system has no randomness.
@@ -245,6 +249,9 @@ impl DtlsServer {
         credentials: DtlsCredentials,
         config: DtlsConfig,
     ) -> io::Result<Self> {
+        if let Some(own) = &credentials.certificate {
+            (own.check()).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        }
         let udp = UdpServer::bind(address).await?;
         let sessions = Sessions::new(config, credentials, Instant::now().into_std());
         let buffer = vec![0; MAX_DATAGRAM];
