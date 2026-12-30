@@ -371,7 +371,8 @@ pub enum Event {
     /// The server observes this from now on. It may ask for that again, and then there is another.
     Observed(Path),
     /// The server does not observe this any more: it cancelled that, or rejected a notification,
-    /// or used the token for another path, or what it observed is gone.
+    /// or used the token for another path, or what it observed is gone, or it asked again with the
+    /// token and got an error.
     ///
     /// It may observe the path in several formats, each of which is an observation of its own. This
     /// does not say which one it was.
@@ -2308,11 +2309,13 @@ impl<R: Random> Client<R> {
 
     /// Returns the ID of the message with the response, if that has its own.
     fn respond(&mut self, request: &Packet, response: Packet) -> Result<Option<u16>, SendError> {
+        let mut is_notification = observe::sequence(&response).is_some();
         let mut sent = self.transfers.respond(request, response);
         let is_too_large = sent == Err(SendError::TooLarge);
         if is_too_large {
             let failed = dispatch::response(ResponseType::InternalServerError);
             sent = self.transfers.respond(request, failed);
+            is_notification = false;
         }
         match &sent {
             Ok(Some(id)) => self.observations.id_used(*id),
@@ -2326,6 +2329,17 @@ impl<R: Random> Client<R> {
             }
             // The others are a response that is not wanted any more.
             Ok(None) | Err(_) => {}
+        }
+        let observes = observe::action(request) == Some(Action::Register)
+            && matches!(
+                request.header.code,
+                MessageClass::Request(RequestType::Get | RequestType::Fetch)
+            );
+        if observes && sent.is_ok() && !is_notification {
+            // It tells the server that it is not on the list of observers, also when it was before (RFC
+            // 7641, sections 4.1 and 4.2).
+            let ended = self.observations.cancel(request.get_token());
+            self.events.extend(ended);
         }
         if is_too_large {
             return Err(SendError::TooLarge);

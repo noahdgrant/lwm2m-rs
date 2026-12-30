@@ -912,6 +912,32 @@ fn an_observation_takes_the_place_of_one_with_its_token_or_of_the_same() {
 }
 
 #[test]
+fn an_answer_without_a_number_ends_the_observation_with_its_token() {
+    let missing = "/3300/7/0";
+    for (uri, error, expected) in [
+        ("/3300/0/0", Some(Error::Unavailable), "5.03"),
+        ("/3300/0/0", Some(Error::Internal), "5.00"),
+        (missing, None, "4.04"),
+    ] {
+        let mut peer = Peer::new();
+        peer.observe("/3300/0/0", None, b"t");
+        peer.observe("/3300/0/1", None, b"u");
+        peer.objects.2.error = error;
+        let answer = peer.ask(observe_request(uri, None), b"t");
+        assert_eq!(code(&answer), expected);
+        assert_eq!(observe::sequence(&answer), None);
+        assert_eq!(peer.events(), [Event::ObservationEnded(VALUE)]);
+        peer.objects.2.error = None;
+        peer.set(21.0);
+        peer.quiet(seconds(100));
+        // The other goes on.
+        peer.meter().name = "b".into();
+        peer.changed(path("/3300/0/1"));
+        assert_eq!(peer.notified().get_token(), b"u");
+    }
+}
+
+#[test]
 fn an_observation_too_many_is_a_read() {
     let mut config = Config::default();
     config.max_observations = 1;
@@ -1810,6 +1836,71 @@ fn a_confirmation_waits_for_its_turn_and_is_not_stored() {
     assert_eq!(confirmation.get_token(), b"b");
     assert!(!text(&confirmation).contains("\"t\""));
     peer.quiet(seconds(1000));
+}
+
+#[test]
+fn only_a_confirmed_notification_begins_the_time_to_the_next_that_is_confirmable_again() {
+    fn again(peer: &mut Peer) {
+        peer.observe("/3300/0/0", None, b"t");
+    }
+    fn cancel(peer: &mut Peer) {
+        let mut cancel = request(RequestType::Get, "/3300/0/0");
+        observe::set_action(&mut cancel, Action::Deregister);
+        peer.ask(cancel, b"t");
+        peer.observe("/3300/0/0", None, b"t");
+    }
+    fn another_token(peer: &mut Peer) {
+        let token = peer.message_id.to_be_bytes();
+        peer.observe("/3300/0/0", None, &token);
+    }
+    fn another_path(peer: &mut Peer) {
+        peer.observe("/3300/0/1", None, b"t");
+        peer.observe("/3300/0/0", None, b"t");
+    }
+    for ask in [again, cancel, another_token, another_path] {
+        let mut config = Config::default();
+        config.confirm_every = seconds(70);
+        let mut peer = Peer::with(config);
+        ask(&mut peer);
+        let mut value = 0;
+        let mut next = |peer: &mut Peer| {
+            peer.pass(seconds(24));
+            value += 1;
+            peer.set(value.into());
+            let notification = peer.only();
+            if is_confirmable(&notification) {
+                peer.acknowledge(&notification);
+            }
+            peer.pass(seconds(4));
+            ask(peer);
+            is_confirmable(&notification)
+        };
+        for _ in 0..3 {
+            // More than 70 seconds have passed at the third.
+            assert_eq!([(); 3].map(|()| next(&mut peer)), [false, false, true]);
+        }
+    }
+}
+
+#[test]
+fn a_confirmed_notification_says_nothing_of_an_observation_that_is_over() {
+    let mut config = Config::default();
+    config.confirm_every = seconds(60);
+    let mut peer = Peer::with(config);
+    peer.observe("/3300/0/1", None, b"other");
+    peer.pass(seconds(10));
+    peer.observe("/3300/0/0", None, b"t");
+    peer.pass(seconds(51));
+    let mut cancel = request(RequestType::Get, "/3300/0/0");
+    observe::set_action(&mut cancel, Action::Deregister);
+    peer.ask(cancel, b"t");
+    peer.meter().name = "b".into();
+    peer.changed(path("/3300/0/1"));
+    assert_eq!(peer.notified().get_token(), b"other");
+    peer.observe("/3300/0/0", None, b"t");
+    peer.pass(seconds(10));
+    peer.set(1.0);
+    assert_eq!(peer.notified().get_token(), b"t");
 }
 
 #[test]
