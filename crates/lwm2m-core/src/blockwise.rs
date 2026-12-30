@@ -2770,6 +2770,7 @@ mod tests {
         client.send(put).unwrap();
         let first = only(&mut client);
         assert_eq!(size_option(&first, CoapOption::Size1), Some(300));
+        assert_eq!(first.get_option(CoapOption::Size1).unwrap().len(), 1);
         assert!(first.get_first_option(CoapOption::IfNoneMatch).is_some());
         answer(&mut client, &first, bare(ResponseType::Continue));
         let second = only(&mut client);
@@ -2783,6 +2784,7 @@ mod tests {
         server.respond(&get, content).unwrap();
         let first = only(&mut server);
         assert_eq!(size_option(&first, CoapOption::Size2), Some(300));
+        assert_eq!(first.get_option(CoapOption::Size2).unwrap().len(), 1);
     }
 
     #[test]
@@ -2790,8 +2792,10 @@ mod tests {
         let mut pair = Pair::new(params(BlockSize::B64), params(BlockSize::B64));
         let post = request(RequestType::Post, "a", body(64));
         pair.client.send(post).unwrap();
-        pair.run(|_| response(ResponseType::Changed, body(64)));
+        let happened = pair.run(|_| response(ResponseType::Changed, body(64)));
         assert_eq!(pair.log, ["Post", "2.04"]);
+        assert_eq!(pair.requests[0].payload, body(64));
+        assert!(matches!(&happened[..], [Event::Response(r)] if r.payload == body(64)));
     }
 
     #[test]
@@ -2936,6 +2940,151 @@ mod tests {
     }
 
     #[test]
+    fn the_more_bit_of_a_request_for_a_block_is_ignored() {
+        let mut server = transfers(BlockSize::B16);
+        let get = |num| {
+            let get = request(RequestType::Get, "a", vec![]);
+            with(get, CoapOption::Block2, num, true, 16)
+        };
+        receive(&mut server, &get(0));
+        let whole = asked(&mut server);
+        let content = response(ResponseType::Content, body(40));
+        server.respond(&whole, content).unwrap();
+        assert_eq!(show(&only(&mut server)), "2.05 2:0/1/16");
+        for (num, expected) in [(1, "2.05 2:1/1/16"), (2, "2.05 2:2/0/16")] {
+            let block = ask(&mut server, get(num), num as u16);
+            assert_eq!(show(&block), expected);
+            let start = num as usize * 16;
+            assert_eq!(block.payload, body(40)[start..40.min(start + 16)]);
+        }
+    }
+
+    #[test]
+    fn a_block_that_is_not_the_last_is_answered_with_continue_and_nothing_else() {
+        let mut server = transfers(BlockSize::B16);
+        let put = request(RequestType::Put, "a", body(16));
+        let put = with(put, CoapOption::Block1, 0, true, 16);
+        // Also when the peer says how it wants the blocks of the response.
+        let answer = ask(&mut server, with(put, CoapOption::Block2, 0, false, 16), 1);
+        assert_eq!(show(&answer), "2.31 1:0/1/16");
+        assert!(answer.payload.is_empty());
+        assert_eq!(answer.options().count(), 1);
+        // Nothing is done with it yet.
+        assert!(events(&mut server).is_empty());
+    }
+
+    #[test]
+    fn a_transfer_ends_with_its_last_block_whatever_its_size_was_said_to_be() {
+        for said in [1, 40, 1000] {
+            let mut server = transfers(BlockSize::B16);
+            let put = |num: usize| {
+                let end = 40.min(num * 16 + 16);
+                let put = request(RequestType::Put, "a", body(40)[num * 16..end].to_vec());
+                let mut put = with(put, CoapOption::Block1, num as u32, num < 2, 16);
+                set_size_option(&mut put, CoapOption::Size1, said);
+                put
+            };
+            for num in [0, 1] {
+                let next = ask(&mut server, put(num), num as u16 + 1);
+                assert_eq!(next.header.get_code(), "2.31", "{said}");
+            }
+            receive(&mut server, &put(2));
+            assert_eq!(asked(&mut server).payload, body(40));
+
+            let mut client = transfers(BlockSize::B16);
+            client.send(request(RequestType::Get, "a", vec![])).unwrap();
+            for num in 0..3 {
+                assert!(events(&mut client).is_empty());
+                let get = only(&mut client);
+                let end = 40.min(num * 16 + 16);
+                let content = body(40)[num * 16..end].to_vec();
+                let content = response(ResponseType::Content, content);
+                let mut content = with(content, CoapOption::Block2, num as u32, num < 2, 16);
+                set_size_option(&mut content, CoapOption::Size2, said);
+                answer(&mut client, &get, content);
+            }
+            assert_eq!(answered(&mut client).payload, body(40));
+        }
+    }
+
+    #[test]
+    fn the_rest_of_a_response_is_asked_for_with_the_options_of_the_request() {
+        let mut client = transfers(BlockSize::B16);
+        let mut post = request(RequestType::Post, "a", body(5));
+        post.add_option(CoapOption::UriQuery, b"b=1".to_vec());
+        post.add_option(CoapOption::ContentFormat, vec![42]);
+        post.add_option(CoapOption::Accept, vec![110]);
+        client.send(post.clone()).unwrap();
+        for num in 0..2 {
+            let asks = only(&mut client);
+            for option in [
+                CoapOption::UriPath,
+                CoapOption::UriQuery,
+                CoapOption::ContentFormat,
+                CoapOption::Accept,
+            ] {
+                assert_eq!(asks.get_option(option), post.get_option(option), "{num}");
+            }
+            let content = response(ResponseType::Changed, body(16));
+            let content = with(content, CoapOption::Block2, num, num == 0, 16);
+            answer(&mut client, &asks, content);
+        }
+        answered(&mut client);
+    }
+
+    #[test]
+    fn each_block_says_the_format_of_the_whole() {
+        let mut client = transfers(BlockSize::B16);
+        let mut server = transfers(BlockSize::B16);
+        let mut post = request(RequestType::Post, "a", body(40));
+        post.add_option(CoapOption::ContentFormat, vec![42]);
+        client.send(post).unwrap();
+        let format = |packet: &Packet| packet.get_first_option(CoapOption::ContentFormat).cloned();
+        let mut responses = 0;
+        while responses < 3 {
+            let block = only(&mut client);
+            assert_eq!(format(&block), Some(vec![42]));
+            receive(&mut server, &block);
+            for event in events(&mut server) {
+                if let Event::Request(whole) = event {
+                    let mut content = response(ResponseType::Changed, body(40));
+                    content.add_option(CoapOption::ContentFormat, vec![60]);
+                    server.respond(&whole, content).unwrap();
+                }
+            }
+            let answer = only(&mut server);
+            if answer.header.get_code() != "2.31" {
+                assert_eq!(format(&answer), Some(vec![60]));
+                responses += 1;
+            }
+            receive(&mut client, &answer);
+        }
+        assert_eq!(answered(&mut client).payload, body(40));
+    }
+
+    #[test]
+    fn the_blocks_of_several_transfers_are_not_outstanding_together() {
+        let mut client = transfers(BlockSize::B16);
+        for path in ["a", "b"] {
+            let put = request(RequestType::Put, path, body(40));
+            client.send(put).unwrap();
+        }
+        let mut blocks = 0;
+        // Each that is sent waits for the answer to the one before.
+        while let [block] = &sent(&mut client, START)[..] {
+            blocks += 1;
+            let code = match blocks {
+                5.. => ResponseType::Changed,
+                _ => ResponseType::Continue,
+            };
+            answer(&mut client, block, bare(code));
+        }
+        assert_eq!(blocks, 6);
+        assert_eq!(events(&mut client).len(), 2);
+        assert!(client.requests.is_empty());
+    }
+
+    #[test]
     fn blocks_with_another_content_format_are_not_joined() {
         let mut server = transfers(BlockSize::B16);
         let put = |num, more, format| {
@@ -2946,6 +3095,20 @@ mod tests {
         ask(&mut server, put(0, true, 42), 1);
         assert_eq!(show(&ask(&mut server, put(1, false, 43), 2)), "4.08");
         assert!(server.uploads.is_empty());
+    }
+
+    #[test]
+    fn a_block_that_does_not_say_its_format_is_of_the_one_before() {
+        let mut server = transfers(BlockSize::B16);
+        let mut first = request(RequestType::Put, "a", body(16));
+        first.add_option(CoapOption::ContentFormat, vec![42]);
+        ask(&mut server, with(first, CoapOption::Block1, 0, true, 16), 1);
+        let last = request(RequestType::Put, "a", body(16));
+        receive(&mut server, &with(last, CoapOption::Block1, 1, false, 16));
+        let whole = asked(&mut server);
+        assert_eq!(whole.payload, body(16).repeat(2));
+        let format = whole.get_first_option(CoapOption::ContentFormat);
+        assert_eq!(format, Some(&vec![42]));
     }
 
     #[test]

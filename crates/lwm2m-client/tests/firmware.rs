@@ -433,6 +433,29 @@ fn a_block_that_is_not_the_next_changes_nothing() {
 }
 
 #[test]
+fn a_piece_that_is_not_the_last_is_answered_with_continue_and_nothing_else() {
+    let mut objects = objects();
+    let mut peer = Peer::new(&mut objects);
+    let answer = peer.ask(block(&image(500), OPAQUE, 0), &mut objects);
+    assert_eq!(answer.header.get_code(), "2.31");
+    assert!(answer.payload.is_empty());
+    assert_eq!(answer.options().count(), 1);
+    assert!(answer.get_first_option(CoapOption::Block1).is_some());
+}
+
+#[test]
+fn a_piece_in_another_format_is_not_joined() {
+    let mut objects = objects();
+    let mut peer = Peer::new(&mut objects);
+    let image = image(500);
+    peer.code(block(&image, OPAQUE, 0), &mut objects);
+    let other = peer.code(block(&image, TEXT, 1), &mut objects);
+    assert_eq!(other, "4.08");
+    peer.push_from(1, &image, OPAQUE, &mut objects);
+    assert_eq!(objects.2.firmware.stored, image);
+}
+
+#[test]
 fn a_transfer_that_begins_again_is_stored_from_the_start() {
     let mut objects = objects();
     let mut peer = Peer::new(&mut objects);
@@ -489,6 +512,24 @@ fn a_transfer_ends_with_its_connection() {
         UpdateResult::Failed(Failure::ConnectionLost)
     );
     assert!(peer.client.poll_timeout().is_none_or(|at| at > NOW));
+}
+
+#[test]
+fn a_block_over_the_next_connection_is_not_joined() {
+    // The first is stored piece by piece, and the other is put together in memory.
+    for (uri, format) in [("/5/0/0", OPAQUE), ("/5/0/1", TEXT)] {
+        let mut objects = objects();
+        let mut peer = Peer::new(&mut objects);
+        let body = [b'a'; 100];
+        let first = block_to(uri, &body, format, 0);
+        assert_eq!(peer.code(first, &mut objects), "2.31");
+        peer.client.disconnected(NOW);
+        peer.client.handle_timeout(&mut objects, NOW);
+        peer.events();
+        peer.accept_registration(&mut objects);
+        let last = block_to(uri, &body, format, 1);
+        assert_eq!(peer.code(last, &mut objects), "4.08");
+    }
 }
 
 #[test]
