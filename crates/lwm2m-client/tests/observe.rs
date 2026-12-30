@@ -1272,6 +1272,22 @@ fn a_new_registration_ends_the_observations() {
     }
 }
 
+/// RFC 7641, section 7.
+#[test]
+fn a_notification_does_not_go_on_over_the_next_connection() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/0", None, b"t");
+    // What this one stores is kept for when the server observes again.
+    peer.observe("/3300/0/1", Some(JSON), b"u");
+    // One is on its way, and the other waits for its turn.
+    peer.set(21.0);
+    peer.meter().name = "b".into();
+    peer.changed(path("/3300/0/1"));
+    assert!(is_confirmable(&peer.only()));
+    peer.reconnect();
+    peer.quiet(seconds(1000));
+}
+
 /// The values and the times of a notification in SenML JSON, such as `21@-5 22`.
 fn history(packet: &Packet) -> String {
     let nodes =

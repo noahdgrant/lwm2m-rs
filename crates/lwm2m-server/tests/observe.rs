@@ -372,6 +372,46 @@ fn an_observation_goes_on_when_the_address_changes() {
     assert_eq!(observe::action(&cancel), Some(Action::Deregister));
 }
 
+/// RFC 7641, section 3.6.
+#[test]
+fn a_cancellation_has_the_options_of_the_request_that_observes() {
+    let one = Observe::new(BATTERY).with_format(DataFormat::SenmlJson);
+    let several = Observe::composite([BATTERY, Path::Object(5)]);
+    for what in [one, several] {
+        let (mut server, mut device, id) = registered(Config::default());
+        let observation = server.observe(&id, &what, START).unwrap();
+        let request = device.asked(&mut server, START);
+        let mut value = content(110, r#"[{"n":"/3/0/9","v":80}]"#);
+        observe::set_sequence(&mut value, 1);
+        device.respond(&mut server, &request, value, START);
+
+        server.stop_observing(observation);
+        let mut cancel = device.asked(&mut server, START);
+        assert_eq!(observe::action(&cancel), Some(Action::Deregister));
+        assert_eq!(cancel.get_token(), request.get_token());
+        assert_eq!(cancel.header.code, request.header.code);
+        assert_eq!(cancel.payload, request.payload);
+        assert!(cancel.get_option(CoapOption::Accept).is_some());
+        observe::set_action(&mut cancel, Action::Register);
+        assert!(cancel.options().eq(request.options()), "{cancel:?}");
+    }
+}
+
+/// A Reset may be lost (RFC 7641, section 3.6).
+#[test]
+fn each_notification_of_what_is_not_observed_any_more_is_rejected() {
+    let (mut server, mut device, _, observation, request) = observed();
+    server.stop_observing(observation);
+    let cancel = device.asked(&mut server, START);
+    device.respond(&mut server, &cancel, content(0, "80"), START);
+    for sequence in 2..6 {
+        let packet = level(sequence, "79");
+        let received = notify(&mut server, &mut device, &request, packet, START);
+        assert!(is_rejected(&received), "{received:?}");
+    }
+    assert_eq!(events(&mut server), []);
+}
+
 #[test]
 fn a_first_answer_that_is_late_is_given_up() {
     let (mut server, mut device, id) = registered(Config::default());
