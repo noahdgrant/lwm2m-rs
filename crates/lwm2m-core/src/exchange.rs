@@ -1827,6 +1827,21 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_acknowledgement_that_has_more_than_a_header_does_not_count() {
+        let mut exchanges = exchanges();
+        let id = exchanges.send(request(b"a")).unwrap();
+        sent(&mut exchanges, START);
+        // With a token, an option and a payload.
+        for (first, more) in [(0x61, &b"a"[..]), (0x60, &[0x00]), (0x60, &[0xFF, 1])] {
+            let datagram = [&[first, 0], &id.to_be_bytes()[..], more].concat();
+            assert!(!exchanges.receive(&datagram, START), "{datagram:?}");
+        }
+        assert!(events(&mut exchanges).is_empty());
+        assert!(sent(&mut exchanges, START).is_empty());
+        assert!(exchanges.receive(&header(ACK, id), START));
+    }
+
+    #[test]
     fn a_separate_response_stands_in_for_a_lost_acknowledgement() {
         let mut exchanges = exchanges();
         exchanges.send(request(b"a")).unwrap();
@@ -2048,6 +2063,9 @@ mod tests {
             (vec![0x49, 1, 0, 5, 1, 2, 3, 4, 5, 6, 7, 8, 9], true),
             (vec![0x40, 1, 0, 5, 0xB4, b'r'], true),
             (vec![0x40, 0x20, 0, 5], true),
+            // The reserved delta, and the reserved length of an option.
+            (vec![0x40, 1, 0, 5, 0xF1, b'r'], true),
+            (vec![0x40, 1, 0, 5, 0xBF, b'r'], true),
             // A payload marker with no payload, with and without an option before it.
             (vec![0x40, 1, 0, 5, 0xFF], true),
             (vec![0x40, 1, 0, 5, 0xB1, b'r', 0xFF], true),
@@ -2065,6 +2083,81 @@ mod tests {
             let expected = if reset { vec![header(RST, 5)] } else { vec![] };
             assert_eq!(sent(&mut exchanges, START), expected, "{datagram:02x?}");
             assert!(events(&mut exchanges).is_empty());
+        }
+    }
+
+    /// RFC 7252, section 4.2.
+    #[test]
+    fn nothing_is_sent_for_an_acknowledgement_or_a_reset() {
+        let mut exchanges = exchanges();
+        let id = exchanges.send(request(b"a")).unwrap();
+        sent(&mut exchanges, START);
+        let [high, low] = id.to_be_bytes();
+        for first in [ACK, RST] {
+            for (code, rest) in [
+                // A request, a reserved code, and a response, each with the token of the request and
+                // with none.
+                (1, &[][..]),
+                (0x20, &[]),
+                (0x45, &[]),
+                (1, b"a"),
+                (0x20, b"a"),
+                // Those that cannot be read: an option cut short, and a marker with no payload.
+                (0x45, &[0xB4, b'r']),
+                (0x45, &[0xFF]),
+            ] {
+                let length = if rest == b"a" { 1 } else { 0 };
+                let mut datagram = vec![first | length, code, high, low];
+                datagram.extend(rest);
+                exchanges.receive(&datagram, START);
+                assert!(sent(&mut exchanges, START).is_empty(), "{datagram:02x?}");
+                assert!(events(&mut exchanges).is_empty(), "{datagram:02x?}");
+            }
+            // One that is to nothing that was sent.
+            exchanges.receive(&header(first, id.wrapping_add(1)), START);
+            assert!(sent(&mut exchanges, START).is_empty());
+        }
+        // The request still waits.
+        exchanges.receive(&header(ACK, id), START);
+        assert_eq!(events(&mut exchanges), [Event::Acknowledged(id)]);
+    }
+
+    /// RFC 7252, section 4.2: that the peer has the response does not say that it has the
+    /// acknowledgement of its request.
+    #[test]
+    fn a_request_is_acknowledged_again_also_once_its_response_was() {
+        let mut exchanges = exchanges();
+        let request = request(b"a");
+        exchanges.receive(&bytes(&request), START);
+        exchanges.acknowledge(&request);
+        let answer = response(MessageType::Confirmable, 0, b"");
+        let id = exchanges.respond(&request, answer).unwrap().unwrap();
+        assert_eq!(sent(&mut exchanges, START).len(), 2);
+        exchanges.receive(&header(ACK, id), START);
+        exchanges.receive(&bytes(&request), START);
+        assert_eq!(sent(&mut exchanges, START), [header(ACK, 0)]);
+    }
+
+    /// RFC 7252, section 5.2.3.
+    #[test]
+    fn a_response_may_be_confirmable_or_not_whatever_the_request_was() {
+        let kinds = [MessageType::Confirmable, MessageType::NonConfirmable];
+        for of_request in kinds {
+            for of_response in kinds {
+                let mut exchanges = exchanges();
+                let mut request = request(b"a");
+                request.header.set_type(of_request);
+                exchanges.send(request).unwrap();
+                sent(&mut exchanges, START);
+                let answer = response(of_response, 9, b"a");
+                exchanges.receive(&bytes(&answer), START);
+                assert_eq!(events(&mut exchanges), [Event::Response(answer)]);
+                let expected = match of_response {
+                    MessageType::Confirmable => vec![header(ACK, 9)],
+                    _ => vec![],
+                };
+                assert_eq!(sent(&mut exchanges, START), expected);
+            }
         }
     }
 
@@ -2647,8 +2740,10 @@ mod tests {
         let mut exchanges = exchanges();
         let ack = response(MessageType::Acknowledgement, 0, b"");
         assert_eq!(exchanges.send(ack), Err(SendError::Kind));
-        let empty = message(MessageType::Confirmable, MessageClass::Empty, b"");
-        assert_eq!(exchanges.send(empty), Err(SendError::Kind));
+        for kind in [MessageType::Confirmable, MessageType::NonConfirmable] {
+            let empty = message(kind, MessageClass::Empty, b"");
+            assert_eq!(exchanges.send(empty), Err(SendError::Kind));
+        }
         let mut large = request(b"a");
         large.payload = vec![0; Packet::MAX_SIZE];
         assert_eq!(exchanges.send(large), Err(SendError::TooLarge));
@@ -2665,6 +2760,20 @@ mod tests {
         assert_eq!(exchanges.send(request(b"z")), Err(SendError::Full));
         let notification = response(MessageType::Confirmable, 0, b"n");
         assert_eq!(exchanges.send(notification), Err(SendError::Full));
+    }
+
+    #[test]
+    fn options_go_in_the_order_of_their_numbers() {
+        let mut exchanges = exchanges();
+        let mut packet = request(b"");
+        packet.add_option(coap_lite::CoapOption::Accept, vec![110]);
+        packet.add_option(coap_lite::CoapOption::UriPath, b"b".to_vec());
+        packet.add_option(coap_lite::CoapOption::Observe, vec![]);
+        packet.add_option(coap_lite::CoapOption::UriPath, b"a".to_vec());
+        exchanges.send(packet).unwrap();
+        // 6, and 5, 0 and 6 more, each with its length: 6, 11, 11 and 17.
+        let options = [0x60, 0x51, b'b', 0x01, b'a', 0x61, 110];
+        assert_eq!(sent(&mut exchanges, START)[0][4..], options);
     }
 
     #[test]

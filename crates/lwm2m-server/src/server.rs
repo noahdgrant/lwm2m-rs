@@ -2285,7 +2285,13 @@ mod tests {
         ] {
             let mut server = server();
             let request = request(CON, POST, uri, payload);
-            assert_eq!(code(&mut server, HOME, &request, START), expected, "{uri}");
+            let answer = exchange(&mut server, HOME, &request, START);
+            assert_eq!(answer.header.get_code(), expected, "{uri}");
+            // What it says of why is text (RFC 7252, section 5.5.2).
+            let why = core::str::from_utf8(&answer.payload).unwrap();
+            if payload.is_empty() {
+                assert_eq!(why, "the list of objects is missing");
+            }
             assert_eq!(server.registrations().len(), 0);
             assert_eq!(events(&mut server), []);
         }
@@ -2298,6 +2304,13 @@ mod tests {
         assert_eq!(code(&mut server, HOME, &get, START), "4.05");
         let get = request(CON, 1, "/rd/0123456789abcdef", "");
         assert_eq!(code(&mut server, HOME, &get, START), "4.05");
+
+        // A method that is not known (RFC 7252, section 5.8).
+        for path in ["/rd", "/dp", "/rd/0123456789abcdef"] {
+            let mut unknown = request(CON, 1, path, "");
+            unknown.header.code = MessageClass::from(31);
+            assert_eq!(code(&mut server, HOME, &unknown, START), "4.05");
+        }
 
         let mut json = register_request("dev", 60);
         json.clear_all_options();
