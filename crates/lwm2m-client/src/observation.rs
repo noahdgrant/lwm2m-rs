@@ -168,7 +168,7 @@ struct Link {
     /// The IDs of the last messages.
     recent: VecDeque<u16>,
     sent: Sent,
-    /// When the server last showed that it still observes.
+    /// When the server last confirmed a notification, or began to observe if it never has.
     confirmed_at: Duration,
     /// Whether the last notification was not confirmable, so that it may have been lost.
     unconfirmed: bool,
@@ -270,9 +270,19 @@ pub(crate) struct Observations {
     /// Of the last notification of any of them.
     sequence: u32,
     list: Vec<Observation>,
-    /// The messages still to be acknowledged whose observation is over, by ID, and when they were
-    /// sent. They take up turns until then.
+    over: Over,
+}
+
+/// What is left of the observations that are over.
+#[derive(Default)]
+struct Over {
+    /// The messages still to be acknowledged, by ID, and when they were sent. They take up turns
+    /// until then.
     adrift: Vec<(u16, Duration)>,
+    /// The earliest [`Link::confirmed_at`] of them. A new observation goes on from it, as a request
+    /// confirms nothing (RFC 7641, sections 4.5 and 7), until the server confirms a notification of
+    /// one that did.
+    confirmed_at: Option<Duration>,
 }
 
 impl Observations {
@@ -287,7 +297,7 @@ impl Observations {
             revision: 0,
             sequence: 0,
             list: Vec::new(),
-            adrift: Vec::new(),
+            over: Over::default(),
         }
     }
 
@@ -338,16 +348,16 @@ impl Observations {
         // 4.1 and 3.1).
         let with_token = |link: &Link| link.observer.token() == observer.token();
         let mut ended = None;
-        let adrift = &mut self.adrift;
+        let left = &mut self.over;
         self.list.retain_mut(|other| {
             let over = other.link.as_ref().is_some_and(with_token);
             if other.is_of(reading) {
                 // What it stores is for the one in its place.
-                adrift.extend(other.unlink());
+                other.unlink(left);
                 return true;
             }
             if over {
-                adrift.extend(other.unlink());
+                other.unlink(left);
                 ended = Some(other.scope.ended());
             }
             !over
@@ -410,7 +420,7 @@ impl Observations {
                 report: number,
                 ..sent
             },
-            confirmed_at: now,
+            confirmed_at: self.over.confirmed_at.unwrap_or(now),
             unconfirmed: false,
             unfetched: 0,
         };
@@ -484,7 +494,7 @@ impl Observations {
         let wanted = |observation: &Observation| observation.link.as_ref().is_some_and(&wanted);
         let index = self.list.iter().position(wanted)?;
         let mut observation = self.list.remove(index);
-        self.adrift.extend(observation.unlink());
+        observation.unlink(&mut self.over);
         Some(observation.scope.ended())
     }
 
@@ -500,6 +510,8 @@ impl Observations {
         };
         if let Some(link) = &mut observation.link {
             link.sent.id = None;
+            // This one has gone on from there. Another says nothing of those that are over.
+            (self.over.confirmed_at).take_if(|left| *left == link.confirmed_at);
             link.confirmed_at = now;
             if !link.sent.whole && link.unfetched >= MAX_UNFETCHED {
                 // These are the newest values alone, and it has left as many before. It is not
@@ -544,25 +556,29 @@ impl Observations {
     /// Takes that a message is not on its way any more. Returns whether it was one of an
     /// observation that is over.
     pub(crate) fn settled(&mut self, id: u16) -> bool {
-        let index = self.adrift.iter().position(|(adrift, _)| *adrift == id);
-        index.map(|index| self.adrift.remove(index)).is_some()
+        let index = self
+            .over
+            .adrift
+            .iter()
+            .position(|(adrift, _)| *adrift == id);
+        index.map(|index| self.over.adrift.remove(index)).is_some()
     }
 
     /// Notes that the messages before are of a connection that is no more.
     pub(crate) fn disconnected(&mut self) {
         for observation in &mut self.list {
-            observation.unlink();
+            observation.unlink(&mut self.over);
         }
-        self.adrift.clear();
+        self.over.adrift.clear();
     }
 
     /// Notes that the registration is over, and with it what the server observes. If it is to be
     /// told later, the observations go on without it.
     pub(crate) fn suspend(&mut self) {
         let store = self.defaults.store && self.limits.stored > 0;
-        let adrift = &mut self.adrift;
+        let left = &mut self.over;
         self.list.retain_mut(|observation| {
-            adrift.extend(observation.unlink());
+            observation.unlink(left);
             store && observation.has_times() && !observation.passed_over
         });
     }
@@ -699,7 +715,7 @@ impl Observations {
         let links = self.list.iter().filter_map(|other| other.link.as_ref());
         let mut releases: Vec<_> = links
             .map(|link| release(link).unwrap_or(Duration::MAX))
-            .chain(self.adrift.iter().map(|_| Duration::MAX))
+            .chain(self.over.adrift.iter().map(|_| Duration::MAX))
             .collect();
         releases.sort_unstable();
         // Once this one is over, few enough are left.
@@ -728,7 +744,7 @@ impl Observations {
             let fetching = !link.sent.whole && transfers.is_kept(&link.observer);
             (link.sent.id.is_some() || fetching).then_some(link.sent.at)
         });
-        let sent = sent.chain(self.adrift.iter().map(|(_, at)| *at));
+        let sent = sent.chain(self.over.adrift.iter().map(|(_, at)| *at));
         Some(sent.min()?.saturating_add(self.limits.grace))
     }
 
@@ -1034,14 +1050,14 @@ impl Observations {
     fn end(&mut self, index: usize, code: ResponseType, context: &mut Context<'_>) {
         let mut observation = self.list.remove(index);
         let observer = observation.link.as_ref().map(|link| link.observer.clone());
-        self.adrift.extend(observation.unlink());
+        observation.unlink(&mut self.over);
         if let Some(observer) = observer {
             // If it cannot be sent, the server gets no more notifications and that is all.
             let mut last = dispatch::response(code);
             last.header.set_type(MessageType::Confirmable);
             if let Ok(id) = context.transfers.notify(&observer, last) {
                 self.id_used(id);
-                self.adrift.push((id, context.now));
+                self.over.adrift.push((id, context.now));
             }
             context.events.push_back(observation.scope.ended());
         }
@@ -1154,11 +1170,15 @@ impl Observation {
         }
     }
 
-    /// Ends the server's side of it. Returns the message that is still to be acknowledged, and when
-    /// that was sent.
-    fn unlink(&mut self) -> Option<(u16, Duration)> {
-        let sent = self.link.take()?.sent;
-        sent.id.map(|id| (id, sent.at))
+    /// Ends the server's side of it, and notes what is left of that.
+    fn unlink(&mut self, left: &mut Over) {
+        if let Some(Link {
+            sent, confirmed_at, ..
+        }) = self.link.take()
+        {
+            left.adrift.extend(sent.id.map(|id| (id, sent.at)));
+            left.confirmed_at = earliest([left.confirmed_at, Some(confirmed_at)]);
+        }
     }
 
     /// Whether the format can say when a value was so. A value that cannot say it is old is no
