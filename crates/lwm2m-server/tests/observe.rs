@@ -17,7 +17,7 @@ use lwm2m_core::{
 };
 use lwm2m_server::{
     Access, Answer, Config, Content, Event, ObservationEnd, ObservationId, Observe, Refusal,
-    Registration, RegistrationId, RequestError, Server, Unreadable,
+    Registration, RegistrationId, Request, RequestError, Server, Unreadable,
 };
 
 const OBJECTS: &str = "</1/0>,</3/0>,</5/0>";
@@ -521,6 +521,27 @@ fn large_values_come_whole_or_are_said_to_be_lost() {
             }
         }
     }
+}
+
+/// RFC 7641, section 3.1. The last notification may differ from the value, as attributes hold
+/// notifications back.
+#[test]
+fn a_read_of_what_is_observed_goes_to_the_device() {
+    let (mut server, mut device, id, observation, observes) = observed();
+    let sent = server.send(&id, &Request::read(BATTERY), START).unwrap();
+    let request = device.asked(&mut server, START);
+    assert_eq!(request.header.code, MessageClass::Request(RequestType::Get));
+    assert_eq!(observe::action(&request), None);
+    let path = |request: &Packet| request.get_option(CoapOption::UriPath).cloned();
+    assert_eq!(path(&request), path(&observes));
+    device.respond(&mut server, &request, content(0, "79"), START);
+    let [Event::Answered { id: of, result, .. }] = &events(&mut server)[..] else {
+        panic!("it is not answered");
+    };
+    assert_eq!((*of, value(result)), (sent, Ok(79)));
+    // The observation goes on.
+    notify(&mut server, &mut device, &observes, level(2, "78"), START);
+    assert_eq!(levels(&mut server, observation), [Ok(78)]);
 }
 
 #[test]

@@ -40,6 +40,14 @@ functions='
       text = substr(text, RSTART + RLENGTH)
     }
     return found
+  }
+  # Only those that are tests, once `note_test` has had each line of the sources. The others are
+  # fields and functions.
+  function note_test() { if ($1 == "test") tests[$3] = tests[$2 "::" $3] = 1 }
+  function tests_in(text,   found, names, i, n) {
+    n = split(names_in(text), names, " ")
+    for (i = 1; i <= n; i++) if (names[i] in tests) found = found (found ? " " : "") names[i]
+    return found
   }'
 
 # What the sources have: whether it is a test, its crate and its name. The pages name fields and
@@ -108,18 +116,19 @@ resolve() {
 
 # The rows of the pages of the text are complete, and there is no rule twice.
 rules_are_whole() {
-  [ "${#pages[@]}" -gt 1 ] || return 0
-  awk -F ' *[|] *' "$functions"'
+  awk "$functions"'
     function wrong(what) { print FILENAME ":" FNR ": " what > "/dev/stderr"; status = 1 }
-    !/^[|]/ || /^[|]-/ || $2 == "Rule" { next }
+    NR == FNR { note_test(); next }
+    /^[ \t]+[|]/ { wrong("a row begins with a space"); next }
+    FILENAME !~ /^conformance/ || !/^[|]/ || /^[|]-/ || $2 == "Rule" { next }
     NF != 7 { wrong("a row has five cells"); next }
     $2 !~ /^[0-9A-Z][0-9A-Za-z.]*-[0-9]+$/ { wrong("not a section and a number: " $2) }
     seen[FILENAME, $2]++ { wrong("this rule is there twice: " $2) }
     $4 !~ /^(Client|Server|Bootstrap server|Both|All)$/ { wrong("nobody that a rule is for: " $4) }
     $5 !~ /^(Yes|Partly|No|Does not apply)$/ { wrong("not an answer: " $5) }
-    $5 ~ /^(Yes|Partly)$/ && !names_in($6) && $6 !~ /No test/ { wrong("no test, and no word of it") }
+    $5 ~ /^(Yes|Partly)$/ && !tests_in($6) && $6 !~ /No test/ { wrong("no test, and no word of it") }
     $5 !~ /^Yes$/ && $6 == "" { wrong("no reason") }
-    END { exit status }' "${pages[@]:1}"
+    END { exit status }' FS='\t' "$tmp/sources" FS=' *[|] *' "${pages[@]}"
 }
 
 # The table of totals that the rows of CONFORMANCE.md add up to. The headings say which items of
@@ -159,7 +168,7 @@ totals_of_items() {
 
 # The same for the rules of the text, from the pages in conformance/.
 totals_of_rules() {
-  awk -F '\t' '
+  awk -F '\t' "$functions"'
     function line(name, of,   i, text) {
       for (i = 1; i <= 4; i++) text = text " " count[of, state[i]] + 0 " |"
       print "| " name " | " count[of] " |" text " " untested[of] + 0 " |"
@@ -169,6 +178,7 @@ totals_of_rules() {
       print "| Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |"
       print "|---|---|---|---|---|---|---|"
     }
+    NR == FNR { note_test(); next }
     !/^conformance/ || !$4 { next }
     {
       page = $1
@@ -176,12 +186,15 @@ totals_of_rules() {
       if (!(page in count)) { order[++pages] = page; title[page] = $2 }
       count[page]++; count["All"]++
       count[page, $4]++; count["All", $4]++
-      if ($4 ~ /^(Yes|Partly)$/ && !$6) { untested[page]++; untested["All"]++ }
+      tested = 0
+      many = split($6, names, " ")
+      for (i = 1; i <= many; i++) if (names[i] in tests) tested = 1
+      if ($4 ~ /^(Yes|Partly)$/ && !tested) { untested[page]++; untested["All"]++ }
     }
     END {
       for (i = 1; i <= pages; i++) line("[" title[order[i]] "](" order[i] ")", order[i])
       if (pages > 1) line("All", "All")
-    }' "$tmp/rows"
+    }' "$tmp/sources" "$tmp/rows"
 }
 
 # Whether CONFORMANCE.md has this table.
@@ -215,12 +228,15 @@ select_rows() {
         document = substr(wanted, 1, at - 1)
         section = substr(wanted, at + 10)
       }
+      is_item = wanted ~ /^[A-Z]+-[0-9]+[a-z]?-(C|S|BS)-[MO]$/
     }
-    wanted == "" || index(" " $3 " ", " " wanted " ") { print; next }
-    $2 == document && (section == "" || $3 == section || index($3, section ".") == 1 ||
-      index($3, section "-") == 1)' "$tmp/rows" >"$tmp/selected"
+    wanted == "" { print; next }
+    # Only a page of a text has rules with a section. What is elsewhere has no name to ask for.
+    /^conformance/ && $2 == document && (!at || section != "" && ($3 == section ||
+      index($3, section ".") == 1 || index($3, section "-") == 1)) { print; next }
+    is_item && index(" " $3 " ", " " wanted " ")' "$tmp/rows" >"$tmp/selected"
   if [ ! -s "$tmp/selected" ]; then
-    echo "No page has a rule of this: $1" >&2
+    echo "No page has this document, section, rule or item: $1" >&2
     exit 2
   fi
   awk -F '\t' '
@@ -236,9 +252,10 @@ of_these() {
   ' "$tmp/wanted" -
 }
 
-# Notes the results in what the tests of a crate print, and shows why any failed.
+# Notes the results in what the tests of a crate print, and shows why any failed. The last argument is
+# the exit code.
 take_results() {
-  local crate=$1 log=$2
+  local crate=$1 log=$2 code=$3
   awk -v crate="$crate" '
     /^test .* \.\.\. (ok|FAILED|ignored)/ {
       name = $2
@@ -247,12 +264,17 @@ take_results() {
       print crate "\t" name "\t" substr($0, RSTART + 4, RLENGTH - 4)
     }' "$log" >>"$tmp/results"
   sed -n '/^failures:$/,$p' "$log" >&2
+  # The tests may all have passed, and something after them not.
+  if [ "$code" -ne 0 ] && ! grep -q '^test .* \.\.\. FAILED' "$log"; then
+    tail -n 20 "$log" >&2
+    echo "The tests of $crate ended with exit code $code, and none of them failed" >>"$tmp/broken"
+  fi
 }
 
 run_ours() {
-  local directory binary crate names
+  local directory binary crate names code
   # With all crates at once, so that they have the same features as in scripts/check.sh.
-  cargo test --workspace --tests --locked --no-run --message-format=json >"$tmp/build"
+  cargo test --workspace --tests --locked --no-run --message-format=json-render-diagnostics >"$tmp/build"
   sed -nE 's/.*"manifest_path":"([^"]*)\/Cargo\.toml".*"test":true[^}]*\}.*"executable":"([^"]+)".*/\1\t\2/p' \
     "$tmp/build" >"$tmp/binaries"
   while IFS=$'\t' read -r directory binary <&3; do
@@ -263,13 +285,14 @@ run_ours() {
     [ "${#names[@]}" -gt 0 ] || continue
     echo "==> tests of $crate: ${#names[@]}" >&2
     # What fails is in the results, and what crashed is not there.
-    (cd "$directory" && "$binary" --exact "${names[@]}") >"$tmp/log" 2>&1 || true
-    take_results "$crate" "$tmp/log"
+    code=0
+    (cd "$directory" && "$binary" --exact "${names[@]}") >"$tmp/log" 2>&1 || code=$?
+    take_results "$crate" "$tmp/log" "$code"
   done 3<"$tmp/binaries"
 }
 
 run_leshans() {
-  local names=()
+  local names=() code=0
   scripts/interop.sh -- --list >"$tmp/list"
   while IFS= read -r name; do names+=("$name"); done < <(of_these lwm2m-interop <"$tmp/list")
   if [ "${#names[@]}" -eq 0 ]; then
@@ -277,8 +300,8 @@ run_leshans() {
     return
   fi
   echo "==> tests against Leshan: ${#names[@]}" >&2
-  scripts/interop.sh -- --exact "${names[@]}" >"$tmp/log" 2>&1 || true
-  take_results lwm2m-interop "$tmp/log"
+  scripts/interop.sh -- --exact "${names[@]}" >"$tmp/log" 2>&1 || code=$?
+  take_results lwm2m-interop "$tmp/log" "$code"
 }
 
 report() {
@@ -353,6 +376,13 @@ fi
 resolve
 select_rows "$wanted"
 : >"$tmp/results"
+: >"$tmp/broken"
 if grep -qv $'\tlwm2m-interop\t' "$tmp/wanted"; then run_ours; fi
 if [ -n "$interop" ] && grep -q $'\tlwm2m-interop\t' "$tmp/wanted"; then run_leshans; fi
-report "$interop"
+status=0
+report "$interop" || status=1
+if [ -s "$tmp/broken" ]; then
+  cat "$tmp/broken"
+  status=1
+fi
+exit "$status"

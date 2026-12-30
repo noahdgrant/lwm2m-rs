@@ -993,6 +993,15 @@ fn a_deleted_instance_ends_its_observations() {
     let update = peer.only();
     peer.accept(&update, ResponseType::Changed);
     assert!(text(&peer.notified()).contains("4/0"));
+    // The value that was observed is not, also when it is there again.
+    peer.objects.2.meters.insert(0, Meter::default());
+    (peer.client).objects_changed(&mut peer.objects, peer.now);
+    let update = peer.only();
+    peer.accept(&update, ResponseType::Changed);
+    assert_eq!(peer.notified().get_token(), b"all");
+    peer.set(30.0);
+    assert_eq!(peer.notified().get_token(), b"all");
+    peer.quiet(seconds(1000));
 }
 
 #[test]
