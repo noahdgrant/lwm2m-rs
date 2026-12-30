@@ -3025,6 +3025,8 @@ mod tests {
             ] {
                 assert_eq!(asks.get_option(option), post.get_option(option), "{num}");
             }
+            // The body was sent with the first (RFC 7959, section 3.3).
+            assert_eq!(asks.payload.len(), if num == 0 { 5 } else { 0 });
             let content = response(ResponseType::Changed, body(16));
             let content = with(content, CoapOption::Block2, num, num == 0, 16);
             answer(&mut client, &asks, content);
@@ -3109,6 +3111,17 @@ mod tests {
         assert_eq!(whole.payload, body(16).repeat(2));
         let format = whole.get_first_option(CoapOption::ContentFormat);
         assert_eq!(format, Some(&vec![42]));
+
+        // When only a later one says it, the whole has none.
+        let first = request(RequestType::Put, "b", body(16));
+        ask(&mut server, with(first, CoapOption::Block1, 0, true, 16), 2);
+        let mut last = request(RequestType::Put, "b", body(16));
+        last.header.message_id = 3;
+        last.add_option(CoapOption::ContentFormat, vec![42]);
+        receive(&mut server, &with(last, CoapOption::Block1, 1, false, 16));
+        let whole = asked(&mut server);
+        assert_eq!(whole.payload, body(16).repeat(2));
+        assert_eq!(whole.get_first_option(CoapOption::ContentFormat), None);
     }
 
     #[test]
@@ -4064,6 +4077,17 @@ mod tests {
             let refused = ask_with(con, CoapOption::Block1, &[&[0x08]], payload);
             assert_eq!(refused, ["4.00"]);
         }
+        // The same of a later block.
+        for payload in [0, 15, 17] {
+            let mut server = transfers(BlockSize::B16);
+            let block = |num, length| {
+                let put = request(RequestType::Put, "a", body(length));
+                with(put, CoapOption::Block1, num, true, 16)
+            };
+            assert_eq!(show(&ask(&mut server, block(0, 16), 1)), "2.31 1:0/1/16");
+            assert_eq!(show(&ask(&mut server, block(1, payload), 2)), "4.00");
+            assert!(events(&mut server).is_empty());
+        }
         // The largest number there is.
         let last = ask_with(con, CoapOption::Block1, &[&[0xFF, 0xFF, 0xF6]], 16);
         assert_eq!(last, ["4.08"]);
@@ -4181,11 +4205,16 @@ mod tests {
             assert_eq!(events(&mut client), [Event::Failed(id, Failure::Invalid)]);
         }
 
-        // The first block again, or no block, instead of the second of the same response.
-        let mut content = response(ResponseType::Content, body(16));
-        content.add_option(CoapOption::ETag, vec![1]);
-        let first = with(content.clone(), CoapOption::Block2, 0, true, 16);
-        for second in [first.clone(), content] {
+        // The first block again, no block, or one that is not whole, instead of the second of the
+        // same response.
+        let tagged = |length| {
+            let mut content = response(ResponseType::Content, body(length));
+            content.add_option(CoapOption::ETag, vec![1]);
+            content
+        };
+        let first = with(tagged(16), CoapOption::Block2, 0, true, 16);
+        let short = with(tagged(15), CoapOption::Block2, 1, true, 16);
+        for second in [first.clone(), tagged(16), short] {
             let mut client = transfers(BlockSize::B16);
             let id = client.send(request(RequestType::Get, "a", vec![])).unwrap();
             let get = only(&mut client);

@@ -31,8 +31,8 @@ The text has many more rules than these lists. Each text gets a page with a row 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
 | [RFC 7641](conformance/rfc7641.md) | 43 | 30 | 8 | 0 | 5 | 1 |
-| [RFC 7959](conformance/rfc7959.md) | 43 | 31 | 7 | 0 | 5 | 0 |
-| All | 86 | 61 | 15 | 0 | 10 | 1 |
+| [RFC 7959](conformance/rfc7959.md) | 45 | 32 | 8 | 0 | 5 | 0 |
+| All | 88 | 62 | 16 | 0 | 10 | 1 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
