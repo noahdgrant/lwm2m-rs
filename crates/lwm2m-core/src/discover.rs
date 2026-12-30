@@ -333,6 +333,19 @@ mod tests {
         assert_eq!(encode(&[]), "");
     }
 
+    /// RFC 7641, section 6.
+    #[test]
+    fn an_obs_attribute_is_ignored_with_a_value_and_more_than_once_too() {
+        let without = "</3>;ver=1.1,</3/0>,</3/0/9>;pmin=5";
+        let expected = read(without).unwrap();
+        let objects = without.parse::<links::ObjectLinks>().unwrap();
+        for obs in [";obs", ";obs=1", ";obs=\"a,b;c\"", ";obs;obs", ";obs=0;obs"] {
+            let text = alloc::format!("</3>{obs};ver=1.1,</3/0>{obs},</3/0/9>{obs};pmin=5{obs}");
+            assert_eq!(read(&text).unwrap(), expected, "{text}");
+            assert_eq!(text.parse(), Ok(objects.clone()), "{text}");
+        }
+    }
+
     #[test]
     fn a_number_that_is_not_finite_is_not_written() {
         let mut link = Link::new(Path::Resource(3, 0, 9));
