@@ -260,6 +260,30 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_that_is_not_as_long_as_it_says_is_refused() {
+        let mut transfers = transfers(BlockSize::B32);
+        let mut id = 0;
+        for number in [0, 1] {
+            for length in [0, 31, 33] {
+                id += 1;
+                let datagram = block(id, number, true, BlockSize::B32);
+                let mut wrong = Packet::from_bytes(&datagram).unwrap();
+                wrong.payload.resize(length, 0);
+                receive(&mut transfers, &wrong.to_bytes().unwrap(), NOW);
+                assert_eq!(transfers.poll_event(), None);
+                assert_eq!(sent(&mut transfers).header.get_code(), "4.00");
+            }
+            // The right one is still taken.
+            id += 1;
+            let datagram = block(id, number, true, BlockSize::B32);
+            receive(&mut transfers, &datagram, NOW);
+            let (_, offset, request) = piece(&mut transfers);
+            assert_eq!(offset, usize::from(number) * 32);
+            respond(&mut transfers, &request, ResponseType::Continue);
+        }
+    }
+
+    #[test]
     fn a_block_that_is_ignored_can_come_again() {
         let mut transfers = transfers(BlockSize::B32);
         for number in [0, 1] {

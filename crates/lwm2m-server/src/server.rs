@@ -2838,6 +2838,23 @@ mod tests {
     }
 
     #[test]
+    fn blocks_from_two_addresses_are_not_joined() {
+        let mut server = server();
+        let objects = [b' '; 80];
+        let block = |number: usize| {
+            let mut block = register_request("dev", 60);
+            block.header.message_id = block.header.message_id.wrapping_add(number as u16);
+            block.payload = objects.chunks(64).nth(number).unwrap().to_vec();
+            block.add_option(CoapOption::Block1, vec![[0b1010, 0b1_0010][number]]);
+            block
+        };
+        assert_eq!(code(&mut server, HOME, &block(0), START), "2.31");
+        assert_eq!(code(&mut server, AWAY, &block(1), START), "4.08");
+        assert_eq!(server.registrations().len(), 0);
+        assert_ne!(code(&mut server, HOME, &block(1), START), "4.08");
+    }
+
+    #[test]
     fn an_address_that_a_client_leaves_is_of_the_one_before_it_again() {
         let mut server = server();
         let first = register(&mut server, HOME, "first", 60);

@@ -988,3 +988,55 @@ fn an_alert_is_found_in_the_error_of_a_session_and_in_a_datagram() {
         assert_eq!(take_plain_fatal_alert(&datagram), None, "{datagram:?}");
     }
 }
+
+#[test]
+fn a_message_in_the_clear_is_never_taken() {
+    let now = Instant::now();
+    // Without DTLS, as application data that is not encrypted, and as if it were.
+    let clear = [0x40, 1, 0, 9, 0x01, b'3'];
+    let record = |epoch: u8| {
+        let head = [
+            23,
+            254,
+            253,
+            0,
+            epoch,
+            0,
+            0,
+            0,
+            0,
+            0,
+            99,
+            0,
+            clear.len() as u8,
+        ];
+        [&head[..], &clear].concat()
+    };
+    let forged = [clear.to_vec(), record(0), record(1)];
+
+    let mut server = server(DtlsConfig::default(), now);
+    let mut device = Device::new("192.0.2.1:7", "device", now);
+    // Before the session, during the handshake, and after it.
+    let forge = |server: &mut Sessions, device: &mut Device| {
+        for datagram in &forged {
+            server.receive(device.address, datagram, now);
+            assert!(server.poll_received().is_none());
+            device.receive(datagram, now);
+            assert!(device.received.is_empty());
+        }
+    };
+    forge(&mut server, &mut device);
+    while !device.connected {
+        for datagram in device.take_sent() {
+            server.receive(device.address, &datagram, now);
+        }
+        forge(&mut server, &mut device);
+        for (_, datagram) in take_sent(&mut server) {
+            device.receive(&datagram, now);
+        }
+        forge(&mut server, &mut device);
+    }
+    let peer = connect(&mut server, &mut device, now);
+    forge(&mut server, &mut device);
+    assert!(works(&mut server, &mut device, &peer, now));
+}
