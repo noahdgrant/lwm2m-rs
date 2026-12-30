@@ -701,6 +701,11 @@ impl Outgoing {
         let whole_response = match self.response.take() {
             Some(mut first) => {
                 first.payload.append(&mut response.payload);
+                // Each block says anew how long the whole is fresh (RFC 7959, section 2.10).
+                first.clear_option(CoapOption::MaxAge);
+                if let Some(max_age) = response.get_option(CoapOption::MaxAge) {
+                    first.set_option(CoapOption::MaxAge, max_age.clone());
+                }
                 first
             }
             None => response,
@@ -3220,6 +3225,29 @@ mod tests {
             answer(&mut client, &get, content(1, false, tag, format));
             assert_eq!(events(&mut client), [Event::Failed(id, Failure::Changed)]);
             assert!(client.requests.is_empty());
+        }
+    }
+
+    /// RFC 7959, section 2.10.
+    #[test]
+    fn each_block_says_anew_how_long_the_response_is_fresh() {
+        for (last, expected) in [(Some(vec![20]), Some(vec![20])), (None, None)] {
+            let mut client = transfers(BlockSize::B16);
+            client.send(request(RequestType::Get, "a", vec![])).unwrap();
+            for (num, more, max_age) in [(0, true, Some(vec![60])), (1, false, last)] {
+                let get = only(&mut client);
+                let mut content = response(ResponseType::Content, body(16));
+                if let Some(max_age) = max_age {
+                    content.add_option(CoapOption::MaxAge, max_age);
+                }
+                let content = with(content, CoapOption::Block2, num, more, 16);
+                answer(&mut client, &get, content);
+            }
+            let [Event::Response(whole)] = &events(&mut client)[..] else {
+                panic!("it is not whole");
+            };
+            let max_age = whole.get_first_option(CoapOption::MaxAge);
+            assert_eq!(max_age, expected.as_ref());
         }
     }
 

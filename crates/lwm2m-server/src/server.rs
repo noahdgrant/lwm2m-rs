@@ -418,6 +418,9 @@ struct Move<A> {
 /// are now, and an [`Event::Notified`] follows each time the device sends new ones, until an
 /// [`Event::ObservationEnded`].
 ///
+/// [`Answer::fresh_until`] says until when the values may be taken for the actual state. There is
+/// no event when that is over.
+///
 /// It stays when the device sends an Update, also from another address. But a notification that
 /// comes from an address before the Update does is ignored: a response counts only from where the
 /// request went (RFC 7252, section 5.3.2). The device sends a confirmable one again.
@@ -983,7 +986,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                     continue;
                 }
                 blockwise::Event::Notification(notification) => {
-                    self.handle_notification(notification);
+                    self.handle_notification(notification, now);
                     continue;
                 }
                 blockwise::Event::NotificationLost {
@@ -1066,14 +1069,14 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         }
     }
 
-    fn handle_notification(&mut self, notification: Packet) {
+    fn handle_notification(&mut self, notification: Packet, now: Duration) {
         if let Some((id, _)) = self.observations.by_token(notification.get_token()) {
-            self.take_values(id, notification);
+            self.take_values(id, notification, now);
         }
     }
 
     /// Takes a notification, or the first answer after an observation was started again.
-    fn take_values(&mut self, id: ObservationId, notification: Packet) {
+    fn take_values(&mut self, id: ObservationId, notification: Packet, now: Duration) {
         let Some(observation) = self.observations.get(id) else {
             return;
         };
@@ -1084,7 +1087,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let options = self.config.decode_options(registration);
         let result = observation
             .expected
-            .read(notification, options, &self.model);
+            .read(notification, now, options, &self.model);
         let reason = if let Err(RequestError::Refused {
             code,
             diagnostic,
@@ -1161,12 +1164,12 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             let observes = pending.observes;
             if pending.again {
                 self.requests.remove(id);
-                self.take_values(ObservationId(id), response);
+                self.take_values(ObservationId(id), response, now);
                 return;
             }
             let goes_on = succeeded(&response) && observe::sequence(&response).is_some();
             let options = self.config.decode_options(registration);
-            let result = pending.expected.read(response, options, &self.model);
+            let result = (pending.expected).read(response, now, options, &self.model);
             if observes {
                 self.handle_observed(address, ObservationId(id), goes_on, result);
             } else {

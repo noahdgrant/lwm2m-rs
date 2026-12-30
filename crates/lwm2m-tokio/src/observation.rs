@@ -7,8 +7,9 @@ use tokio::sync::{
     broadcast::{self, error::RecvError},
     oneshot,
 };
+use tokio::time::Instant;
 
-use crate::server::nodes_of;
+use crate::{runtime::Clock, server::nodes_of};
 
 /// How many notifications of one observation are kept for a reader that is slow to take them.
 pub const NOTIFICATION_CAPACITY: usize = 16;
@@ -35,7 +36,8 @@ pub enum Notification {
 #[derive(Debug)]
 #[must_use = "dropping it ends the observation"]
 pub struct Notifications {
-    received: broadcast::Receiver<Notification>,
+    received: broadcast::Receiver<Next>,
+    fresh_until: Option<Instant>,
     ended: bool,
     abandoned: Arc<Notify>,
 }
@@ -49,13 +51,24 @@ impl Notifications {
         if self.ended {
             return None;
         }
-        let next = match self.received.recv().await {
-            Ok(notification) => Some(notification),
-            Err(RecvError::Lagged(missed)) => Some(Notification::Missed(missed)),
-            Err(RecvError::Closed) => None,
+        let (next, fresh_until) = match self.received.recv().await {
+            Ok((notification, fresh_until)) => (Some(notification), fresh_until),
+            Err(RecvError::Lagged(missed)) => (Some(Notification::Missed(missed)), None),
+            Err(RecvError::Closed) => (None, None),
         };
+        self.fresh_until = fresh_until;
         self.ended = matches!(next, None | Some(Notification::Ended(_)));
         next
+    }
+
+    /// Until when the values that came last may be taken for the actual state of the device: the
+    /// first ones, until [`next`](Self::next) has given others. After that they must not be (RFC
+    /// 7641, section 3.3.1), and nothing else says so. The device decides how long that is, as
+    /// [`Answer::fresh_until`] says.
+    ///
+    /// `None` when `next` gave anything else since: then nothing says that they still are.
+    pub fn fresh_until(&self) -> Option<Instant> {
+        self.fresh_until
     }
 }
 
@@ -69,6 +82,9 @@ impl Drop for Notifications {
     }
 }
 
+/// With until when it is fresh, if it has values.
+type Next = (Notification, Option<Instant>);
+
 /// The first values, and then the others.
 type First = Result<(Vec<Node>, Notifications), RequestError>;
 
@@ -77,19 +93,29 @@ pub(crate) type Observed = oneshot::Sender<First>;
 enum Observer {
     /// It waits for the first values.
     Waiting(Observed),
-    Reading(broadcast::Sender<Notification>),
+    Reading(broadcast::Sender<Next>),
 }
 
 /// Who gets what each observation gives.
 pub(crate) struct Observers {
     all: BTreeMap<ObservationId, Observer>,
     abandoned: Arc<Notify>,
+    clock: Clock,
 }
 
 impl Observers {
-    pub fn new(abandoned: Arc<Notify>) -> Self {
-        let all = BTreeMap::new();
-        Self { all, abandoned }
+    pub fn new(abandoned: Arc<Notify>, clock: Clock) -> Self {
+        Self {
+            all: BTreeMap::new(),
+            abandoned,
+            clock,
+        }
+    }
+
+    /// The values, and until when they are fresh.
+    fn values(&self, answer: Answer) -> Result<(Vec<Node>, Instant), RequestError> {
+        let fresh_until = self.clock.instant(answer.fresh_until);
+        Ok((nodes_of(answer)?, fresh_until))
     }
 
     pub fn add(&mut self, id: ObservationId, reply: Observed) {
@@ -100,11 +126,13 @@ impl Observers {
         let Some(Observer::Waiting(reply)) = self.all.remove(&id) else {
             return;
         };
-        let first = result.and_then(nodes_of).map(|nodes| {
+        let values = result.and_then(|answer| self.values(answer));
+        let first = values.map(|(nodes, fresh_until)| {
             let (sender, received) = broadcast::channel(NOTIFICATION_CAPACITY);
             self.all.insert(id, Observer::Reading(sender));
             let notifications = Notifications {
                 received,
+                fresh_until: Some(fresh_until),
                 ended: false,
                 abandoned: Arc::clone(&self.abandoned),
             };
@@ -116,8 +144,10 @@ impl Observers {
 
     pub fn next(&mut self, id: ObservationId, result: Result<Answer, RequestError>) {
         if let Some(Observer::Reading(sender)) = self.all.get(&id) {
-            let next = result.and_then(nodes_of);
-            let next = next.map_or_else(Notification::Failed, Notification::Values);
+            let next = match result.and_then(|answer| self.values(answer)) {
+                Ok((nodes, fresh_until)) => (Notification::Values(nodes), Some(fresh_until)),
+                Err(error) => (Notification::Failed(error), None),
+            };
             // It fails when nobody listens.
             let _ = sender.send(next);
         }
@@ -125,7 +155,7 @@ impl Observers {
 
     pub fn end(&mut self, id: ObservationId, reason: ObservationEnd) {
         if let Some(Observer::Reading(sender)) = self.all.remove(&id) {
-            let _ = sender.send(Notification::Ended(reason));
+            let _ = sender.send((Notification::Ended(reason), None));
         }
     }
 
