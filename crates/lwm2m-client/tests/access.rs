@@ -251,6 +251,10 @@ fn path(text: &str) -> Path {
 
 /// The paths and the numbers in an answer, as in `/3311/0/1=5`.
 fn values(answer: &Packet) -> Vec<String> {
+    // Without a value.
+    if answer.payload.is_empty() {
+        return Vec::new();
+    }
     let kind = |_, _| Some(ValueType::Integer);
     let format = DataFormat::SenmlJson;
     let nodes = format.decode(Path::Root, &answer.payload, DecodeOptions::default(), kind);

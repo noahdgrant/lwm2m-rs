@@ -198,7 +198,7 @@ pub enum EncodeError {
     /// The format cannot hold the value of this path: it is too long for TLV, not a finite number
     /// for text, SenML or [`DataFormat::Json`], not opaque for [`DataFormat::Opaque`], or
     /// [`Value::Empty`]. In no format can it be a [`Value::CoreLink`] that is no list of links. In
-    /// [`DataFormat::Json`] a request has at least one value.
+    /// SenML and [`DataFormat::Json`] a request has at least one value.
     ///
     /// The path is above those of the nodes when it is an instance or a multiple-instance resource
     /// that is too long for TLV as a whole.
@@ -302,10 +302,11 @@ impl DataFormat {
     /// that is, since what has no instances has no records, and refuse an object instance that is,
     /// whose ID would be lost. The instance that is `base` itself is no loss.
     ///
-    /// When there is nothing to write, TLV and [`Json`](Self::Json) are a payload of no bytes, and
-    /// SenML is an empty list. That is for the answer to a Read. In a request [`Json`](Self::Json)
-    /// has at least one value, and no times, which only a notification has (LwM2M 1.0.2, section
-    /// 6.4.4): this does not know which it is for, and does not check it.
+    /// When there is nothing to write, the payload has no bytes, in any format that can hold several
+    /// values. In SenML and [`Json`](Self::Json) that is for the answer to a Read (LwM2M Transport
+    /// 1.1, section 6.4.4). A request has at least one value in them (RFC 8428, section 3, and LwM2M
+    /// 1.0.2, section 6.4.4), and [`Json`](Self::Json) has times only in a notification. This does
+    /// not know which it is for, and does not check it.
     ///
     /// To leave the instance of a Create to the client, encode in TLV with any instance as `base`:
     /// the payload does not say which it was.
@@ -324,7 +325,10 @@ impl DataFormat {
             Self::SenmlJson => {
                 let entries = senml::entries(base, root, nodes)?;
                 check_finite(nodes)?;
-                json::write(&entries)
+                match entries.is_empty() {
+                    true => Ok(Vec::new()),
+                    false => json::write(&entries),
+                }
             }
             Self::Json => {
                 let entries = senml::entries(base, None, nodes)?;
@@ -334,7 +338,10 @@ impl DataFormat {
             Self::SenmlCbor => {
                 let entries = senml::entries(base, root, nodes)?;
                 check_finite(nodes)?;
-                Ok(cbor::write(&entries))
+                Ok(match entries.is_empty() {
+                    true => Vec::new(),
+                    false => cbor::write(&entries),
+                })
             }
             Self::Tlv => tlv::encode(base, nodes),
             Self::Text | Self::Opaque | Self::Cbor => {
