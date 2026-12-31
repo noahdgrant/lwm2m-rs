@@ -88,6 +88,9 @@ const CALM_QUIET: Duration = Duration::from_secs(100);
 /// 7641, section 4.5.1).
 const GOES_ON: Duration = Duration::from_secs(62);
 
+/// How long a notification counts that is not to be acknowledged (RFC 7641, section 4.5.1).
+const SPACING: Duration = Duration::from_secs(3);
+
 /// How long a request that is never acknowledged counts, whatever the client says of it:
 /// EXCHANGE_LIFETIME (RFC 7252, sections 4.7 and 4.8.2).
 const COUNTS: Duration = Duration::from_secs(247);
@@ -394,6 +397,8 @@ struct World {
     /// How many messages may be outstanding at a time, those that are, and those that were.
     nstart: usize,
     outstanding: Vec<Outstanding>,
+    /// Until when each notification counts that is not to be acknowledged.
+    spaced: Vec<Duration>,
     ended: BTreeSet<u16>,
     /// Until when the client takes nothing, as the server disabled itself.
     disabled_until: Duration,
@@ -530,6 +535,7 @@ impl World {
             past,
             nstart,
             outstanding: vec![],
+            spaced: vec![],
             ended: BTreeSet::new(),
             disabled_until: Duration::ZERO,
             sending: false,
@@ -713,6 +719,7 @@ impl World {
                 self.snapshots.clear();
                 self.taken.clear();
                 self.outstanding.clear();
+                self.spaced.clear();
                 self.ended.clear();
                 self.forget_observations();
             }
@@ -814,17 +821,19 @@ impl World {
 
     /// Takes what the client has to give.
     fn settle(&mut self) -> Result<(), Fault> {
-        let mut confirmable = vec![];
+        let mut counted = vec![];
         while let Some(datagram) = self.client.poll_transmit(self.now) {
             let packet = Packet::from_bytes(&datagram).unwrap();
             self.check_sent(&packet)?;
             self.transmit(Next::ToServer(datagram));
-            if packet.header.get_type() == MessageType::Confirmable {
-                confirmable.push(packet);
+            let kind = packet.header.get_type();
+            let notifies = observe::sequence(&packet).is_some();
+            if kind == MessageType::Confirmable || kind == MessageType::NonConfirmable && notifies {
+                counted.push(packet);
             }
         }
         self.take_events()?;
-        for packet in confirmable {
+        for packet in counted {
             self.check_outstanding(&packet)?;
         }
         self.expect_stored();
@@ -841,8 +850,8 @@ impl World {
         self.ended.extend(ended.map(|one| one.id));
     }
 
-    /// Checks that no more messages are outstanding than may be (RFC 7252, section 4.7), and that
-    /// one that has ended is not sent again.
+    /// Checks that no more messages are outstanding than may be (RFC 7252, section 4.7, and RFC 7641,
+    /// section 4.5.1), and that one that has ended is not sent again.
     fn check_outstanding(&mut self, packet: &Packet) -> Result<(), Fault> {
         let id = packet.header.message_id;
         if self.ended.contains(&id) {
@@ -858,7 +867,21 @@ impl World {
         self.end(|one| one.is_request && one.first_sent + COUNTS <= now);
         self.unheard += before - self.outstanding.len();
         self.end(|one| !one.is_request && one.first_sent + GOES_ON <= now);
+        self.spaced.retain(|until| *until > now);
         let path = packet.get_first_option(CoapOption::UriPath);
+        if path.is_none() {
+            let responses = self.outstanding.iter().filter(|one| !one.is_request);
+            let others = responses.count() + self.spaced.len();
+            if others >= self.nstart {
+                return Err(format!(
+                    "{id} is sent while {others} others are outstanding"
+                ));
+            }
+        }
+        if packet.header.get_type() == MessageType::NonConfirmable {
+            self.spaced.push(now + SPACING);
+            return Ok(());
+        }
         self.outstanding.push(Outstanding {
             id,
             token: packet.get_token().to_vec(),

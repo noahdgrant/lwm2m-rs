@@ -37,7 +37,7 @@ use coap_lite::{
 };
 
 use crate::{
-    exchange::{self, Exchanges, SendError},
+    exchange::{self, Exchanges, OpenResponse, SendError},
     observe::{self, Action, Order},
     options::{self, REQUEST_TAG},
 };
@@ -1283,6 +1283,30 @@ impl Transfers {
     #[doc(hidden)]
     pub fn set_elsewhere(&mut self, until: Vec<Duration>) {
         self.exchanges.set_elsewhere(until);
+    }
+
+    /// See [`Exchanges::open_responses`].
+    #[doc(hidden)]
+    pub fn open_responses(&self) -> impl Iterator<Item = OpenResponse> {
+        self.exchanges.open_responses()
+    }
+
+    /// See [`Exchanges::set_responses_elsewhere`].
+    #[doc(hidden)]
+    pub fn set_responses_elsewhere(&mut self, open: Vec<OpenResponse>) {
+        self.exchanges.set_responses_elsewhere(open);
+    }
+
+    /// See [`Exchanges::notify_at`].
+    #[doc(hidden)]
+    pub fn notify_at(&self, confirmable: bool) -> Option<Duration> {
+        self.exchanges.notify_at(confirmable)
+    }
+
+    /// See [`Exchanges::unacknowledged_since`].
+    #[doc(hidden)]
+    pub fn unacknowledged_since(&self) -> Option<Duration> {
+        self.exchanges.unacknowledged_since()
     }
 
     /// See [`Exchanges::free_by`].
@@ -3627,11 +3651,19 @@ mod tests {
         let mut server = transfers(BlockSize::B64);
         let get = request(RequestType::Get, "a", vec![]);
         let observer = observed(&mut server, &get);
+        let mut now = START;
+        let mut next = |server: &mut Transfers| {
+            // Two that are not confirmable are 3 seconds apart (RFC 7641, section 4.5.1).
+            now += exchange::SPACING;
+            let mut sent = sent(server, now);
+            assert_eq!(sent.len(), 1);
+            sent.remove(0)
+        };
         for (length, is_kept) in [(100, true), (150, true), (64, false)] {
             let mut large = to_send(length, 1);
             large.header.set_type(MessageType::NonConfirmable);
             server.notify(&observer, large).unwrap();
-            let sent = only(&mut server);
+            let sent = next(&mut server);
             assert_eq!(sent.header.get_type(), MessageType::NonConfirmable);
             assert_eq!(sent.get_first_option(CoapOption::ETag).is_some(), is_kept);
             assert_eq!(server.is_kept(&observer), is_kept, "{length}");
@@ -3639,7 +3671,7 @@ mod tests {
         }
         // A reset of one that is not confirmable is told too.
         let id = server.notify(&observer, to_send(1, 2)).unwrap();
-        only(&mut server);
+        next(&mut server);
         receive(&mut server, &empty(MessageType::Reset, id));
         assert_eq!(events(&mut server), [Event::Rejected(id)]);
     }

@@ -33,7 +33,7 @@ use lwm2m_core::{
     blockwise::{Observer, Transfers},
     coap::{CoapOption, MessageType, Packet, ResponseType, option_value},
     data::{DataFormat, Node, Value},
-    exchange::SendError,
+    exchange::{SPACING, SendError},
     observe,
     path::Path,
     registration::ProtocolVersion,
@@ -47,13 +47,10 @@ use crate::{
     object::{Contents, Error, Objects},
 };
 
-/// A notification that is mostly not confirmable is so at least this often (RFC 7641, section
-/// 4.5).
-const LONGEST_UNCONFIRMED: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// The time between two notifications that are not confirmable, when the round-trip time is not
-/// known (RFC 7641, section 4.5.1).
-const SPACING: Duration = Duration::from_secs(3);
+/// How long after the last confirmation a notification has to be confirmable. At least one is to be
+/// sent each 24 hours (RFC 7641, section 4.5). The hour before that is for its turn, for an object
+/// that takes its time, and for the acknowledgement that this counts from.
+const LONGEST_UNCONFIRMED: Duration = Duration::from_secs(23 * 60 * 60);
 
 /// How long to leave an object alone that could not say what it holds.
 const RETRY: Duration = Duration::from_secs(30);
@@ -80,6 +77,8 @@ pub(crate) struct Limits {
     pub(crate) grace: Duration,
     /// How long to wait for the server to fetch a large notification, or for an object.
     pub(crate) patience: Duration,
+    /// For how long after it was first sent a message may still arrive.
+    pub(crate) lifetime: Duration,
 }
 
 /// What the Server object says of notifications.
@@ -168,9 +167,12 @@ struct Link {
     /// The IDs of the last messages.
     recent: VecDeque<u16>,
     sent: Sent,
+    /// When the last message with its token was sent that was no acknowledgement, also for one that it
+    /// took the place of.
+    notified_at: Option<Duration>,
     /// When the server last confirmed a notification, or began to observe if it never has.
     confirmed_at: Duration,
-    /// Whether the last notification was not confirmable, so that it may have been lost.
+    /// Whether the last notification may have been lost, and nothing would tell.
     unconfirmed: bool,
     /// How many large ones it did not fetch, since the last that it has.
     unfetched: u8,
@@ -271,6 +273,8 @@ pub(crate) struct Observations {
     sequence: u32,
     list: Vec<Observation>,
     over: Over,
+    /// When it was last seen to what is due.
+    clock: Duration,
 }
 
 /// What is left of the observations that are over.
@@ -279,6 +283,9 @@ struct Over {
     /// The messages still to be acknowledged, by ID, and when they were sent. They take up turns
     /// until then.
     adrift: Vec<(u16, Duration)>,
+    /// The token of each, and [`Link::notified_at`], for as long as that message may still arrive. No
+    /// more than there may be observations.
+    notified: VecDeque<(Vec<u8>, Duration)>,
     /// The earliest [`Link::confirmed_at`] of them. A new observation goes on from it, as a request
     /// confirms nothing (RFC 7641, sections 4.5 and 7), until the server confirms a notification of
     /// one that did.
@@ -298,11 +305,18 @@ impl Observations {
             sequence: 0,
             list: Vec::new(),
             over: Over::default(),
+            clock: Duration::ZERO,
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+
+    /// When the last notification was sent.
+    pub(crate) fn notified_at(&self) -> Option<Duration> {
+        let links = self.list.iter().filter_map(|it| it.link.as_ref());
+        links.map(|link| link.sent.at).max()
     }
 
     /// Whether an object is still to say what it holds.
@@ -413,6 +427,22 @@ impl Observations {
         let before = self.list.iter().position(|other| other.is_of(&reading));
         let before = before.map(|before| self.list.remove(before));
         let number = before.as_ref().map_or(0, |before| before.last.number + 1);
+        // The server may have taken a notification from before for the answer to its request, and then
+        // does not ask again when it misses this one.
+        let lifetime = self.limits.lifetime;
+        let over = &mut self.over.notified;
+        over.retain(|(_, at)| now < at.saturating_add(lifetime));
+        let of_token = over.iter().filter(|(token, _)| token == observer.token());
+        let notified_at = of_token.map(|(_, at)| *at).max();
+        over.retain(|(token, _)| token != observer.token());
+        while over.len() > self.limits.observations {
+            over.pop_front();
+        }
+        let may_cross = notified_at.is_some();
+        let unconfirmed = match id {
+            Some(_) => sent.id.is_none(),
+            None => may_cross,
+        };
         let link = Link {
             observer,
             recent: id.into_iter().collect(),
@@ -421,7 +451,8 @@ impl Observations {
                 ..sent
             },
             confirmed_at: self.over.confirmed_at.unwrap_or(now),
-            unconfirmed: false,
+            notified_at: id.map(|_| now).or(notified_at),
+            unconfirmed,
             unfetched: 0,
         };
         let mut observation = Observation {
@@ -570,6 +601,7 @@ impl Observations {
             observation.unlink(&mut self.over);
         }
         self.over.adrift.clear();
+        self.over.notified.clear();
     }
 
     /// Notes that the registration is over, and with it what the server observes. If it is to be
@@ -605,6 +637,7 @@ impl Observations {
 
     /// Looks at what is due, and notifies the server if it is to know.
     pub(crate) fn report(&mut self, context: &mut Context<'_>) {
+        self.clock = context.now;
         // Each once: whatever is due again at once is so at the next call.
         let mut due: Vec<_> = (self.list.iter())
             .filter(|o| self.is_due(o, context))
@@ -692,16 +725,24 @@ impl Observations {
         registered: bool,
         transfers: &Transfers,
     ) -> Option<Duration> {
-        let ready = self.ready(observation, transfers);
-        let possible = earliest([ready, self.out_of_reach(observation, registered, transfers)]);
-        let report = observation.report_at().zip(possible);
-        let repeat = observation.repeat_at(&self.limits).zip(ready);
-        earliest([report, repeat].map(|both| both.map(|(due, can)| due.max(can))))
+        let out_of_reach = self.out_of_reach(observation, registered, transfers);
+        let report = observation.report_at().and_then(|due| {
+            let ready = self.ready(observation, transfers, due);
+            earliest([ready, out_of_reach]).map(|possible| due.max(possible))
+        });
+        let repeat = observation.repeat_at(&self.limits);
+        let repeat = repeat.and_then(|due| self.ready(observation, transfers, due));
+        earliest([report, repeat])
     }
 
-    /// From when on another notification can be sent (RFC 7641, section 4.5.1). `None` when that
+    /// When a notification that is due at `due` can be sent (RFC 7641, section 4.5.1). `None` when that
     /// is for the server to say.
-    fn ready(&self, observation: &Observation, transfers: &Transfers) -> Option<Duration> {
+    fn ready(
+        &self,
+        observation: &Observation,
+        transfers: &Transfers,
+        due: Duration,
+    ) -> Option<Duration> {
         let own = observation.link.as_ref()?;
         let release = |link: &Link| match &link.sent {
             sent if sent.id.is_some() => None,
@@ -722,6 +763,13 @@ impl Observations {
         let last = releases.len().checked_sub(self.limits.outstanding);
         let room = last.and_then(|last| releases.get(last)).copied();
         let ready = release(own)?.max(room.unwrap_or_default());
+        let ready = ready.max(due).max(self.clock);
+        // There are other messages than those of the observations there are.
+        let ready = ready.max(transfers.notify_at(false)?);
+        let ready = match observation.has_to_confirm(own, &self.limits, ready) {
+            true => ready.max(transfers.notify_at(true)?),
+            false => ready,
+        };
         (ready < Duration::MAX).then_some(ready)
     }
 
@@ -744,7 +792,9 @@ impl Observations {
             let fetching = !link.sent.whole && transfers.is_kept(&link.observer);
             (link.sent.id.is_some() || fetching).then_some(link.sent.at)
         });
-        let sent = sent.chain(self.over.adrift.iter().map(|(_, at)| *at));
+        let sent = sent
+            .chain(self.over.adrift.iter().map(|(_, at)| *at))
+            .chain(transfers.unacknowledged_since());
         Some(sent.min()?.saturating_add(self.limits.grace))
     }
 
@@ -757,7 +807,8 @@ impl Observations {
         let reached = |at: Option<Duration>| at.is_some_and(|at| at <= context.now);
         let report = reached(observation.report_at());
         let repeat = reached(observation.repeat_at(&self.limits));
-        if (report || repeat) && reached(self.ready(observation, context.transfers)) {
+        let ready = self.ready(observation, context.transfers, context.now);
+        if (report || repeat) && reached(ready) {
             Some(Way::Send)
         } else {
             let out_of_reach =
@@ -984,8 +1035,7 @@ impl Observations {
             // RFC 7641, section 4.2.
             return self.end(index, ResponseType::NotAcceptable, context);
         };
-        let owed = !observation.known || !observation.stored.is_empty();
-        let confirm = owed || link.confirm_at(&self.limits) <= now;
+        let confirm = observation.has_to_confirm(link, &self.limits, now);
         let observer = link.observer.clone();
         let max_period = observation.periods.max;
         message.header.set_type(if confirm {
@@ -1025,6 +1075,7 @@ impl Observations {
             }
             link.recent.push_back(id);
             link.unconfirmed = !confirm;
+            link.notified_at = Some(now);
             link.unfetched = unfetched;
             link.sent = Sent {
                 report: number,
@@ -1173,9 +1224,15 @@ impl Observation {
     /// Ends the server's side of it, and notes what is left of that.
     fn unlink(&mut self, left: &mut Over) {
         if let Some(Link {
-            sent, confirmed_at, ..
+            sent,
+            confirmed_at,
+            observer,
+            notified_at,
+            ..
         }) = self.link.take()
         {
+            let token = observer.token().to_vec();
+            (left.notified).extend(notified_at.map(|at| (token, at)));
             left.adrift.extend(sent.id.map(|id| (id, sent.at)));
             left.confirmed_at = earliest([left.confirmed_at, Some(confirmed_at)]);
         }
@@ -1213,8 +1270,19 @@ impl Observation {
             Some(allowed)
         } else {
             let confirm = link.unconfirmed.then(|| link.confirm_at(limits))?;
-            Some(allowed.max(confirm))
+            // Only a `pmin` that got longer since the last one can be in the way of the second.
+            let at = allowed.max(confirm).min(link.confirm_by());
+            // It does not follow the first answer at once either.
+            Some(at.max(link.sent.at.saturating_add(SPACING)))
         }
+    }
+
+    /// Whether a notification that is sent at this time has to be confirmable.
+    fn has_to_confirm(&self, link: &Link, limits: &Limits, at: Duration) -> bool {
+        let owed = !self.known || !self.stored.is_empty();
+        // The next can be sent only when `pmin` is over, which may be too late.
+        let next_at = at.saturating_add(self.periods.least_min.max(SPACING));
+        owed || link.confirm_at(limits) <= at || link.confirm_by() < next_at
     }
 
     /// When to look whether something has changed.
@@ -1301,10 +1369,16 @@ impl Observation {
 }
 
 impl Link {
-    /// When the next notification has to be confirmable (RFC 7641, section 4.5).
+    /// From when on the next notification is confirmable.
     fn confirm_at(&self, limits: &Limits) -> Duration {
-        let every = limits.confirm_every.min(LONGEST_UNCONFIRMED);
-        self.confirmed_at.saturating_add(every)
+        let at = self.confirmed_at.saturating_add(limits.confirm_every);
+        at.min(self.confirm_by())
+    }
+
+    /// When a confirmable one has to be sent, however often the application wants them (RFC 7641,
+    /// section 4.5).
+    fn confirm_by(&self) -> Duration {
+        self.confirmed_at.saturating_add(LONGEST_UNCONFIRMED)
     }
 }
 
@@ -1367,6 +1441,7 @@ mod tests {
             outstanding: 1,
             grace: Duration::ZERO,
             patience: Duration::ZERO,
+            lifetime: Duration::ZERO,
         };
         // The end of the 24 bits that are sent, and of the number that is kept.
         for before in [0xFF_FFFD, u32::MAX - 2] {

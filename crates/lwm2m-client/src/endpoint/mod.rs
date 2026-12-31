@@ -1170,12 +1170,22 @@ impl<R: Random + Clone> Endpoint<R> {
         let mut all: Vec<_> = closed
             .map(|(place, until)| (None, place.clone(), *until))
             .collect();
+        all.extend(self.on_all_connections(Transfers::outstanding_until));
+        all
+    }
+
+    /// Each of these, with whom it is, and the [`place`] of the server.
+    fn on_all_connections<'a, T: Iterator + 'a>(
+        &'a self,
+        which: impl Fn(&'a Transfers) -> T,
+    ) -> Vec<(Option<Peer>, String, T::Item)> {
+        let mut all = Vec::new();
         for (peer, uri, transfers) in self.all_transfers() {
-            let mut until = transfers.outstanding_until().peekable();
-            if until.peek().is_some()
+            let mut found = which(transfers).peekable();
+            if found.peek().is_some()
                 && let Some(place) = place(uri)
             {
-                all.extend(until.map(|until| (Some(peer), place.clone(), until)));
+                all.extend(found.map(|one| (Some(peer), place.clone(), one)));
             }
         }
         all
@@ -1189,6 +1199,8 @@ impl<R: Random + Clone> Endpoint<R> {
         let all = self.everywhere();
         let nstart = self.config.client.transfers.exchange.nstart;
         let is_full = all.len() >= nstart.max(MAX_OUTSTANDING);
+        // For notifications and responses there is a limit of their own (RFC 7641, section 4.5.1).
+        let responses = self.on_all_connections(Transfers::open_responses);
         for (peer, uri, transfers) in self.all_transfers_mut() {
             let mut elsewhere = Vec::new();
             if !all.is_empty()
@@ -1199,6 +1211,15 @@ impl<R: Random + Clone> Endpoint<R> {
                 elsewhere.extend(others.map(|(.., until)| *until));
             }
             transfers.set_elsewhere(elsewhere);
+            let mut elsewhere = Vec::new();
+            if !responses.is_empty()
+                && let Some(here) = place(uri)
+            {
+                let others = responses.iter();
+                let others = others.filter(|(of, at, _)| *of != Some(peer) && *at == here);
+                elsewhere.extend(others.map(|(.., open)| *open));
+            }
+            transfers.set_responses_elsewhere(elsewhere);
         }
     }
 
@@ -2181,6 +2202,8 @@ impl<R: Random + Clone> Endpoint<R> {
             let bootstraps = self.bootstrap_if_due(objects, now);
             self.listen(objects);
             let changed = self.change_if_free(objects, now);
+            self.notify_in_turn(objects, now);
+            let happened = happened || self.servers.iter().any(|it| it.client.has_events());
             if !happened && !configured && !advanced && !purged && !bootstraps && !changed {
                 break;
             }
@@ -2192,6 +2215,31 @@ impl<R: Random + Clone> Endpoint<R> {
         }
         self.give_up_registers(now);
         self.share(now);
+    }
+
+    /// Has the clients that share a server notify it one after another. Each is told what the others
+    /// have sent, or are about to, as the values of a notification are to be those of when it is sent.
+    fn notify_in_turn(&mut self, objects: &mut dyn Objects, now: Duration) {
+        let places: Vec<_> = (self.servers.iter())
+            .map(|server| place(&server.account.uri))
+            .collect();
+        let mut sharing = Vec::new();
+        for (index, (server, here)) in self.servers.iter_mut().zip(&places).enumerate() {
+            let same = places.iter().filter(|at| *at == here);
+            let is_shared = here.is_some() && same.count() > 1;
+            server.client.take_turns(is_shared);
+            if is_shared {
+                sharing.push((server.client.notified_at(), index));
+            }
+        }
+        // Who was notified least recently is first, so that each has a turn.
+        sharing.sort_unstable();
+        for (_, index) in sharing {
+            self.share(now);
+            if let Some(server) = self.servers.get_mut(index) {
+                server.client.notify(objects, now);
+            }
+        }
     }
 
     /// Tells the bootstrap what its first change has to wait for. Returns whether that is done now.

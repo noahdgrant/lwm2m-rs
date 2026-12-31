@@ -3243,6 +3243,74 @@ fn a_bootstrap_server_that_is_a_server_has_one_request_outstanding() {
     assert_eq!(world.log()[0], "2 bootstrap");
 }
 
+#[test]
+fn accounts_of_the_same_server_share_the_limit_to_notifications() {
+    // RFC 7641, section 4.5.1.
+    for is_same in [true, false] {
+        let mut config = Config::default();
+        config.client.confirm_every = Duration::from_secs(3600);
+        let mut world = World::with(config)
+            .server(1, Accept, any)
+            .server(2, Accept, any)
+            .server(3, Accept, any);
+        world.objects.4.values.insert(0, 0);
+        if is_same {
+            let accounts = &mut world.objects.0.accounts;
+            accounts.get_mut(&3).unwrap().uri = accounts[&1].uri.clone();
+        }
+        let mut world = world.start();
+        world.run(1);
+        for server in [1, 3] {
+            world.observe(server, "/10/0/0");
+        }
+        world.notifications([]);
+        let value = Node::new(Path::Resource(10, 0, 0), 7.into());
+        world.ask(world.peer(2), RequestType::Put, "/10/0/0", &[value]);
+        world.settle();
+        let told: usize = world.notifications([1, 3]).iter().sum();
+        assert_eq!(told, if is_same { 1 } else { 2 });
+        world.run_until(world.now + Duration::from_millis(2999));
+        assert_eq!(world.notifications([1, 3]), [0, 0]);
+        world.run_until(world.now + Duration::from_millis(1));
+        let told: usize = world.notifications([1, 3]).iter().sum();
+        assert_eq!(told, usize::from(is_same));
+    }
+}
+
+#[test]
+fn accounts_of_the_same_server_take_turns_to_notify_it_of_the_values_there_are() {
+    let mut world = sharing();
+    for server in [1, 3] {
+        world.observe(server, "/9/0/3");
+    }
+    let change = |world: &mut World| {
+        world.ask(world.peer(2), RequestType::Post, "/9/0/6", &[]);
+    };
+    world.now += Duration::from_millis(1);
+    let mut told = Vec::new();
+    change(&mut world);
+    for changes in 1..=6 {
+        let mut sent = Vec::new();
+        while let Some(transmit) = world.endpoint.poll_transmit(world.now) {
+            if let Transmit::Datagram(peer, datagram) = transmit
+                && peer != world.peer(2)
+            {
+                sent.push((peer, Packet::from_bytes(&datagram).unwrap()));
+            }
+        }
+        let [(peer, notification)] = &sent[..] else {
+            panic!("{sent:?}");
+        };
+        // Those that changed before it was sent are in it.
+        assert_eq!(notification.payload, changes.to_string().as_bytes());
+        told.push(world.connected[peer].unwrap());
+        world.now += Duration::from_millis(1);
+        change(&mut world);
+        world.serve(*peer, notification);
+    }
+    assert!(told.windows(2).all(|two| two[0] != two[1]), "{told:?}");
+}
+
 /// The accounts 1 and 3 have the same server.
 fn sharing() -> World {
     let mut world = World::new()
