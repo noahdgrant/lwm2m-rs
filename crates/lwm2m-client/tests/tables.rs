@@ -1,15 +1,18 @@
 //! The objects of this crate, compared with the tables of the specification.
 #![cfg(all(feature = "access-control", feature = "firmware-update"))]
 
+use std::collections::BTreeMap;
+
 use lwm2m_client::{
     Object, Operations, Piece, Resource,
+    bootstrap::Change,
     firmware::{Firmware, FirmwareUpdate, Progress, Work},
     objects::{
         AccessControl, ConnectivityMonitoring, ConnectivityStatistics, Device, Location,
         NetworkBearer, Security, Server,
     },
 };
-use lwm2m_core::links::Version;
+use lwm2m_core::{links::Version, registration::ProtocolVersion};
 
 struct Flash;
 
@@ -142,6 +145,61 @@ fn the_objects_are_those_of_the_tables() {
          6 E mandatory, 7 E mandatory, 8 RW Integer",
         "",
     );
+}
+
+/// LwM2M 1.0.2, appendices E.1, E.2, E.4 and E.5.
+#[test]
+fn the_objects_of_a_client_of_1_0_are_those_of_its_tables() {
+    let mut security = Security::default();
+    security.client_is(ProtocolVersion::V1_0, None);
+    compare(
+        &security,
+        Version(1, 0),
+        true,
+        "0 mandatory String, 1 mandatory Boolean, 2 mandatory Integer, 3 mandatory Opaque, \
+         4 mandatory Opaque, 5 mandatory Opaque, 6 Integer, 7 Opaque, 8 Opaque, 9 String, \
+         10 Integer, 11 Integer, 12 Integer",
+        "6 Integer, 7 Opaque, 8 Opaque, 9 String",
+    );
+    let mut server = Server::default();
+    server.client_is(ProtocolVersion::V1_0, None);
+    compare(
+        &server,
+        Version(1, 0),
+        true,
+        "0 R mandatory Integer, 1 RW mandatory Integer, 2 RW Integer, 3 RW Integer, 4 E, \
+         5 RW Integer, 6 RW mandatory Boolean, 7 RW mandatory String, 8 E mandatory",
+        "",
+    );
+    let mut device = Device::default();
+    device.clock = Some(|| 0);
+    device.set_clock = Some(|_| Ok(()));
+    device.client_is(ProtocolVersion::V1_0, None);
+    compare(
+        &device,
+        Version(1, 0),
+        false,
+        "0 R String, 1 R String, 2 R String, 3 R String, 4 E mandatory, 5 E, \
+         6 R multiple Integer, 7 R multiple Integer, 8 R multiple Integer, 9 R Integer, \
+         10 R Integer, 11 R multiple mandatory Integer, 12 E, 13 RW Time, 14 RW String, \
+         15 RW String, 16 R mandatory String, 17 R String, 18 R String, 19 R String, \
+         20 R Integer, 21 R Integer, 22 R multiple ObjectLink",
+        "22 R multiple ObjectLink",
+    );
+    let mut network = ConnectivityMonitoring::new(NetworkBearer::NbIot, -97);
+    network.client_is(ProtocolVersion::V1_0, None);
+    compare(
+        &network,
+        Version(1, 0),
+        false,
+        "0 R mandatory Integer, 1 R multiple mandatory Integer, 2 R mandatory Integer, \
+         3 R Integer, 4 R multiple mandatory String, 5 R multiple String, 6 R Integer, \
+         7 R multiple String, 8 R Integer, 9 R Integer, 10 R Integer",
+        "",
+    );
+    // Also after a bootstrap that writes it.
+    network.configure([(0, Change::Replace(BTreeMap::new()))].into());
+    assert_eq!(network.definition().version, Version(1, 0));
 }
 
 /// LwM2M Core 1.1, table E.5-2.

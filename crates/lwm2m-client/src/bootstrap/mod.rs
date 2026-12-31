@@ -86,7 +86,7 @@ use crate::{
     },
     client::{new_transfers, retry_when_too_fast, status},
     dispatch, host,
-    object::Objects,
+    object::{self, Objects},
 };
 
 const TOKEN_LENGTH: usize = 8;
@@ -796,6 +796,7 @@ impl<R: Random> Bootstrap<R> {
     /// The Bootstrap-Request is sent once the time is over that the account of the bootstrap server
     /// says to wait (Client Hold Off Time, resource 11 of the Security object).
     pub fn start(&mut self, objects: &mut dyn Objects, now: Duration) -> Result<(), NoAccount> {
+        self.tell(objects);
         self.set_account(first_account(objects).ok_or(NoAccount)?, objects);
         let mut view = View {
             objects,
@@ -838,6 +839,7 @@ impl<R: Random> Bootstrap<R> {
     /// [`Client`](crate::Client) for each does not give it their requests between
     /// [`Event::Started`] and the end of the bootstrap.
     pub fn listen(&mut self, objects: &mut dyn Objects) -> Result<(), NoAccount> {
+        self.tell(objects);
         let account = first_account(objects).ok_or(NoAccount)?;
         if !self.is_active() {
             self.set_account(account, objects);
@@ -854,6 +856,10 @@ impl<R: Random> Bootstrap<R> {
         };
         let uri = view.uri(account);
         self.host = uri.and_then(|uri| host::option_for(host::host_of(&uri)));
+    }
+
+    fn tell(&self, objects: &mut dyn Objects) {
+        object::tell(objects, self.config.version, None);
     }
 
     /// Whether the bootstrap server has started what is under way.

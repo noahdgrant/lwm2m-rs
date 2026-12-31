@@ -887,9 +887,9 @@ fn a_device_of_1_0_bootstraps_only_when_all_servers_fail() {
     };
     assert!(!of_1_0(any, Accept));
     assert!(of_1_0(any, BUSY));
-    // It does not have the resource, but the application may give it all the same.
+    // It does not have the resource, whatever the application sets.
     let eager = |server: &mut ServerInstance| server.bootstrap_on_failure = Some(true);
-    assert!(of_1_0(eager, Accept));
+    assert!(!of_1_0(eager, Accept));
 }
 
 #[test]
@@ -1212,6 +1212,29 @@ fn a_binding_gets_to_an_object_behind_a_pointer_and_only_where_there_is_none() {
         Object::default_binding(&mut boxed, 0, binding);
         drop(boxed);
         assert_eq!(server.accounts[&0].binding.as_deref(), Some("UQ"));
+    }
+}
+
+/// It is told before anything goes by the objects, also when there is no client yet.
+#[test]
+fn an_object_behind_a_pointer_is_told_what_the_client_is_before_a_bootstrap() {
+    for (version, expected) in [
+        (ProtocolVersion::V1_0, (1, 0)),
+        (ProtocolVersion::V1_1, (1, 1)),
+    ] {
+        let mut parameters = Register::new("dev", 300);
+        parameters.version = version;
+        let mut endpoint = Endpoint::new(parameters, Config::default(), count as fn(&mut [u8]));
+        let endpoint = endpoint.as_mut().unwrap();
+        let account = SecurityAccount::bootstrap("coap://192.0.2.1", Credentials::None);
+        let mut objects: Vec<Box<dyn Object>> = vec![
+            Box::new(Security::new(account)),
+            Box::new(ServerObject::default()),
+            Box::new(Box::new(Device::default())),
+        ];
+        endpoint.start(&mut objects, Duration::ZERO).unwrap();
+        let version = objects[2].definition().version;
+        assert_eq!((version.0, version.1), expected);
     }
 }
 

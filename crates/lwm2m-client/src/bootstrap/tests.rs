@@ -2671,6 +2671,49 @@ fn keys_are_not_in_any_debug_output() {
     );
 }
 
+/// LwM2M 1.0.2, appendix E.
+#[test]
+fn a_device_of_1_0_does_not_have_the_resources_of_1_1() {
+    let after = |version, path: &str, node: Node| {
+        let config = Config {
+            version,
+            ..Config::default()
+        };
+        let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+        let mut setup = Setup::with(config, account);
+        setup.more = ours();
+        let mut setup = setup.accepted();
+        setup.write_server(1, 101);
+        let Path::Resource(object, instance, id) = node.path else {
+            panic!("it is a resource");
+        };
+        let alone = setup.write_in(DataFormat::Tlv, path, slice::from_ref(&node));
+        let unknown = Node::new(Path::Resource(object, instance, 999), node.value.clone());
+        let at_unknown = unknown.path.to_string();
+        let missing = setup.write_in(DataFormat::Tlv, &at_unknown, &[unknown]);
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        let value = setup.call(|_, objects, _| {
+            let object = view::find(objects, object).unwrap();
+            object.has(instance, id)
+        });
+        (alone, missing, value)
+    };
+    for node in [
+        Node::new(Path::Resource(1, 1, 13), Value::Unsigned(1)),
+        Node::new(Path::Resource(1, 1, 23), true.into()),
+        of(4, 11, 3),
+        of(4, 12, 5),
+    ] {
+        let path = node.path.to_string();
+        let (alone, missing, is_there) = after(ProtocolVersion::V1_0, &path, node.clone());
+        assert_eq!(alone, missing, "{path}");
+        assert_ne!(alone, ResponseType::Changed, "{path}");
+        assert!(!is_there, "{path}");
+        let (alone, _, is_there) = after(ProtocolVersion::V1_1, &path, node);
+        assert_eq!((alone, is_there), (ResponseType::Changed, true), "{path}");
+    }
+}
+
 #[test]
 fn a_device_of_1_0_says_less() {
     let config = Config {
@@ -2684,10 +2727,7 @@ fn a_device_of_1_0_says_less() {
     assert_eq!(queries(&request), ["ep=dev"]);
     setup.receive(&reply(&request, ResponseType::Changed));
     setup.write_server(1, 101);
-    assert_eq!(
-        setup.discover("/0"),
-        "</>;lwm2m=1.0,</0>;ver=1.1,</0/0>,</0/1>;ssid=101"
-    );
+    assert_eq!(setup.discover("/0"), "</>;lwm2m=1.0,</0/0>,</0/1>;ssid=101");
     let lifetime = Node::new(Path::Resource(1, 0, 1), Value::Integer(60));
     let written = setup.write_in(DataFormat::Json, "/1/0", &[lifetime]);
     assert_eq!(written, ResponseType::Changed);

@@ -650,7 +650,7 @@ fn a_client_of_1_0_lists_its_json_and_answers_in_it() {
     let register = Packet::from_bytes(&client.poll_transmit(NOW).unwrap()).unwrap();
     assert_eq!(
         text(&register),
-        "</>;rt=\"oma.lwm2m\";ct=11543,</1>;ver=1.1,</1/0>,</3>;ver=1.1,</3/0>,</3311>;ver=2.1,</3311/0>,</3311/2>"
+        "</>;rt=\"oma.lwm2m\";ct=11543,</1/0>,</3/0>,</3311>;ver=2.1,</3311/0>,</3311/2>"
     );
 
     let mut peer = Peer::with(objects(), as_1_0(), Config::default());
@@ -678,6 +678,49 @@ fn a_client_of_1_0_lists_its_json_and_answers_in_it() {
         ("2.05".into(), Some(JSON_1_0))
     );
     assert_eq!(text(&empty), "");
+}
+
+/// LwM2M 1.0.2, appendix E.
+#[test]
+fn a_client_of_1_0_has_the_objects_of_1_0() {
+    let ask = |parameters| {
+        let mut server = Server::new(1, 300);
+        server.can_bootstrap = true;
+        let account = server.accounts.get_mut(&0).unwrap();
+        account.mute_send = Some(false);
+        account.disable_timeout = Some(60);
+        let mut network = ConnectivityMonitoring::new(NetworkBearer::NbIot, -97);
+        network.signal_snr = Some(3);
+        network.country_code = Some(1);
+        let objects = (server, network, Device::default());
+        let mut peer = Peer::with(objects, parameters, Config::default());
+        let later = [
+            code(&peer.get("/1/0/23")),
+            peer.put("/1/0/23", TEXT, "1"),
+            peer.post("/1/0/9", TEXT, ""),
+            code(&peer.get("/4/0/11")),
+        ];
+        // The last of 1.0 in each.
+        assert_eq!(text(&peer.get("/1/0/5")), "60");
+        assert_eq!(text(&peer.get("/4/0/10")), "1");
+        assert_eq!(peer.post("/1/0/8", TEXT, ""), "2.04");
+        let discover = |peer: &mut Peer<_>, uri| {
+            let mut discover = request(RequestType::Get, uri);
+            discover.add_option(CoapOption::Accept, number(40));
+            text(&peer.ask(discover)).to_owned()
+        };
+        let versions = ["/1", "/3", "/4"].map(|uri| {
+            let links = discover(&mut peer, uri);
+            links.split(',').next().unwrap().to_owned()
+        });
+        (later, versions)
+    };
+    let (later, versions) = ask(as_1_0());
+    assert_eq!(later, ["4.04"; 4]);
+    assert_eq!(versions, ["</1>", "</3>", "</4>"]);
+    let (later, versions) = ask(Register::new("dev", 300));
+    assert_eq!(later, ["2.05", "2.04", "2.04", "2.05"]);
+    assert_eq!(versions, ["</1>;ver=1.1", "</3>;ver=1.1", "</4>;ver=1.2"]);
 }
 
 #[test]

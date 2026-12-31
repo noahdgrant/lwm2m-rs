@@ -10,6 +10,7 @@ use lwm2m_core::{
     arguments::Arguments,
     data::{Value, ValueType},
     links::Version,
+    registration::ProtocolVersion,
 };
 
 use crate::{bootstrap::Change, later::Request};
@@ -529,6 +530,31 @@ pub trait Object {
     /// purpose, as the `b` of a Register has it. Only the Server object (1) is told, each time that
     /// its client looks at the objects.
     fn default_binding(&mut self, _instance: u16, _binding: &str) {}
+
+    /// Takes the version of LwM2M that the client speaks, and the Supported Binding and Modes (16) that
+    /// the Device object (3) is to show. That is as the `b` of a Register has it: with Queue Mode `UQ`
+    /// in LwM2M 1.0, and `U` in 1.1. It is `None` before a bootstrap.
+    ///
+    /// Each object is told, and by default does nothing. One that has other resources in LwM2M 1.0 can
+    /// have another [`definition`](Self::definition) from then on, as those of
+    /// [`objects`](crate::objects) do. Before the first time an object does not know, and those are
+    /// as in 1.1. One that has another object inside passes it on.
+    ///
+    /// A [`Client`](crate::Client) calls it when it is made, and each time that it looks at the objects:
+    /// after each datagram, when its time is up, and in
+    /// [`objects_changed`](crate::Client::objects_changed). So call that one after you put another object
+    /// in the place of one. A `Bootstrap` calls it when it starts or begins to listen, and an
+    /// [`Endpoint`](crate::endpoint::Endpoint) when it starts.
+    fn client_is(&mut self, _version: ProtocolVersion, _binding: Option<&str>) {}
+}
+
+/// Tells each object what the client is: see [`Object::client_is`].
+pub(crate) fn tell(objects: &mut dyn Objects, version: ProtocolVersion, binding: Option<&str>) {
+    let mut index = 0;
+    while let Some(object) = objects.get(index) {
+        object.client_is(version, binding);
+        index += 1;
+    }
 }
 
 /// What an object answers to [`Object::can_write`]. It can be made from a `Result`.
@@ -685,6 +711,14 @@ impl<'a> Definition<'a> {
     pub const fn multiple(mut self) -> Self {
         self.multiple = true;
         self
+    }
+
+    /// The one that a client of LwM2M 1.0 has: in version 1.0, with the resources up to this one.
+    pub(crate) fn of_1_0(mut self, last: u16) -> Self {
+        let mut resources = self.resources.iter();
+        let end = resources.position(|resource| resource.id > last);
+        self.resources = end.map_or(self.resources, |end| self.resources.split_at(end).0);
+        self.with_version(Version(1, 0))
     }
 
     /// The same, but that has [`Object::accepts`] and [`Object::configure`] for a bootstrap server.
@@ -1030,6 +1064,9 @@ macro_rules! object_behind {
             }
             fn default_binding(&mut self, instance: u16, binding: &str) {
                 (**self).default_binding(instance, binding);
+            }
+            fn client_is(&mut self, version: ProtocolVersion, binding: Option<&str>) {
+                (**self).client_is(version, binding);
             }
         }
     };

@@ -8,6 +8,7 @@ use lwm2m_core::{
     data::{Value, ValueType},
     links::Version,
     path::Path,
+    registration::ProtocolVersion,
 };
 
 use super::configure::{self, Configure, count, each, integer, number, text_of};
@@ -29,9 +30,9 @@ use crate::{
 /// Call [`values_changed`](crate::Client::values_changed) with [`PATH`](Self::PATH) after a change,
 /// and a server that observes it is told.
 ///
-/// It is version 1.2 of the object, that of LwM2M 1.1. LwM2M 1.0 has version 1.0, without
-/// [`signal_snr`](Self::signal_snr) and [`location_area`](Self::location_area) (LwM2M Core 1.0,
-/// appendix E.5): leave these out for a server that knows no more than that.
+/// It is version 1.2 of the object, that of LwM2M 1.1. With a client of LwM2M 1.0 it is version 1.0,
+/// and a server does not see [`signal_snr`](Self::signal_snr) and
+/// [`location_area`](Self::location_area) (LwM2M 1.0.2, appendix E.5).
 ///
 /// ```
 /// use lwm2m_client::objects::{ConnectivityMonitoring, NetworkBearer};
@@ -76,6 +77,8 @@ pub struct ConnectivityMonitoring {
     /// ([`objects_changed`](crate::Client::objects_changed)). With access rights no server gets to
     /// it while there are none about it.
     pub is_deleted: bool,
+    /// Whether the client speaks LwM2M 1.0.
+    is_1_0: bool,
 }
 
 /// A kind of network, by its number in LwM2M Core 1.1, appendix E.5.
@@ -155,6 +158,7 @@ impl ConnectivityMonitoring {
             signal_snr: None,
             location_area: None,
             is_deleted: false,
+            is_1_0: false,
         }
     }
 
@@ -230,6 +234,7 @@ impl Configure for ConnectivityMonitoring {
         *self = Self {
             available_bearers: mem::take(&mut self.available_bearers),
             ip_addresses: mem::take(&mut self.ip_addresses),
+            is_1_0: self.is_1_0,
             ..Self::new(self.bearer, self.signal_strength)
         };
     }
@@ -279,7 +284,14 @@ fn numbered(values: Vec<Value>) -> Contents {
 
 impl Object for ConnectivityMonitoring {
     fn definition(&self) -> Definition<'_> {
-        MONITORING
+        match self.is_1_0 {
+            true => MONITORING.of_1_0(10),
+            false => MONITORING,
+        }
+    }
+
+    fn client_is(&mut self, version: ProtocolVersion, _binding: Option<&str>) {
+        self.is_1_0 = version == ProtocolVersion::V1_0;
     }
 
     fn instances(&self) -> Vec<u16> {

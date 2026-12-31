@@ -27,7 +27,7 @@ use crate::{
     dispatch::{self, Asking, BINDING, Dispatcher, Later, Outcome, Reading, Reply, Then},
     host,
     later::{Answer, Answered, Request, Ticket, TicketId},
-    object::{Contents, Error, Objects},
+    object::{self, Contents, Error, Objects},
     observation::{Answers, Context, Defaults, Limits, Observations, Sent},
 };
 
@@ -1872,7 +1872,9 @@ impl<R: Random> Client<R> {
         }
         let given =
             (self.given.bindings).write(self.wanted.parameters.version, self.given.queue_mode);
-        if let (Ok(binding), Some(server)) = (given, view::find(objects, SERVER)) {
+        let given = given.ok();
+        object::tell(objects, self.wanted.parameters.version, given.as_deref());
+        if let (Some(binding), Some(server)) = (given, view::find(objects, SERVER)) {
             server.default_binding(self.server_instance, &binding);
         }
         // The Register has what the Binding says, in LwM2M 1.0 (LwM2M 1.0.2, section 5.3.1, table
