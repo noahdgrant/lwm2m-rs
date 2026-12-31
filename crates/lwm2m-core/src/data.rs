@@ -38,13 +38,18 @@ mod value;
 use alloc::{string::String, vec::Vec};
 use core::{fmt, time::Duration};
 
-use crate::{arguments::Arguments, limit, links::AlternatePath, path::Path};
+use crate::{
+    arguments::Arguments,
+    limit,
+    links::{self, AlternatePath},
+    path::Path,
+};
 use value::Scalar;
 pub use value::{Value, ValueType};
 
 /// A format of a payload that holds values.
 ///
-/// CoRE Link Format, which holds none, is in [`links`](crate::links).
+/// CoRE Link Format, which holds none, is in [`links`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DataFormat {
@@ -191,7 +196,8 @@ pub enum EncodeError {
     /// value of one resource and there is not exactly one.
     Path(Path),
     /// The format cannot hold the value of this path: it is too long for TLV, not a finite number
-    /// for text or a JSON format, not opaque for [`DataFormat::Opaque`], or [`Value::Empty`]. In
+    /// for text, SenML or [`DataFormat::Json`], not opaque for [`DataFormat::Opaque`], or
+    /// [`Value::Empty`]. In no format can it be a [`Value::CoreLink`] that is no list of links. In
     /// [`DataFormat::Json`] a request has at least one value.
     ///
     /// The path is above those of the nodes when it is an instance or a multiple-instance resource
@@ -313,6 +319,7 @@ impl DataFormat {
         if !base.is_valid() {
             return Err(EncodeError::Path(base));
         }
+        check_links(nodes)?;
         match self {
             Self::SenmlJson => {
                 let entries = senml::entries(base, root, nodes)?;
@@ -324,7 +331,11 @@ impl DataFormat {
                 check_finite(nodes)?;
                 json_1_0::write(entries)
             }
-            Self::SenmlCbor => Ok(cbor::write(&senml::entries(base, root, nodes)?)),
+            Self::SenmlCbor => {
+                let entries = senml::entries(base, root, nodes)?;
+                check_finite(nodes)?;
+                Ok(cbor::write(&entries))
+            }
             Self::Tlv => tlv::encode(base, nodes),
             Self::Text | Self::Opaque | Self::Cbor => {
                 let node = match nodes {
@@ -591,10 +602,22 @@ impl DataFormat {
     }
 }
 
-/// Refuses floats that JSON has no numbers for. They would be written as a null.
+/// Refuses floats that JSON has no numbers for, and SenML in CBOR neither, as it is equivalent to the
+/// one in JSON (RFC 8428, section 6).
 fn check_finite(nodes: &[Node]) -> Result<(), EncodeError> {
     for node in nodes {
         if matches!(node.value, Value::Float(float) if !float.is_finite()) {
+            return Err(EncodeError::Value(node.path));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a Corelnk that is no list of links (RFC 6690, section 2).
+fn check_links(nodes: &[Node]) -> Result<(), EncodeError> {
+    for node in nodes {
+        if matches!(&node.value, Value::CoreLink(text) if links::parse(text).any(|link| link.is_err()))
+        {
             return Err(EncodeError::Value(node.path));
         }
     }

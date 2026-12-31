@@ -8,9 +8,6 @@ use super::{
     value::{Number, Scalar, Value, parse_object_link},
 };
 
-/// How deep the value of an unknown field may nest.
-const MAX_DEPTH: u8 = 16;
-
 // The major types (RFC 8949, section 3.1).
 const UNSIGNED: u8 = 0;
 const NEGATIVE: u8 = 1;
@@ -308,11 +305,14 @@ impl<'a> Reader<'a> {
     /// Reads an exponent of 10 and a mantissa (RFC 8949, section 3.4.4). Leshan has times so.
     fn decimal_fraction(&mut self) -> Result<Number, DecodeError> {
         let mut items = self.open(ARRAY)?;
-        let mut integer = || match items.next(self)? {
-            true => self.integer(),
-            false => Err(DecodeError::Malformed),
-        };
-        let (exponent, mantissa) = (integer()?, integer()?);
+        if !items.next(self)? {
+            return Err(DecodeError::Malformed);
+        }
+        let exponent = self.integer()?;
+        if !items.next(self)? {
+            return Err(DecodeError::Malformed);
+        }
+        let mantissa = self.mantissa()?;
         if items.next(self)? {
             return Err(DecodeError::Malformed);
         }
@@ -323,6 +323,30 @@ impl<'a> Reader<'a> {
         let float = format!("{mantissa}e{exponent}").parse::<f64>().ok();
         let float = float.filter(|float| float.is_finite());
         float.map(Number::Float).ok_or(DecodeError::Malformed)
+    }
+
+    /// Reads an integer, or a bignum, which is one in bytes (RFC 8949, section 3.4.3).
+    fn mantissa(&mut self) -> Result<i128, DecodeError> {
+        let start = self.0;
+        let head = self.head()?;
+        let is_negative = match (head.major, head.argument) {
+            (TAG, Some(BIGNUM)) => false,
+            (TAG, Some(NEGATIVE_BIGNUM)) => true,
+            _ => {
+                self.0 = start;
+                return self.integer();
+            }
+        };
+        let head = self.head()?;
+        let bytes = match (head.major, head.argument) {
+            (BYTES, Some(length)) => self.take(length)?,
+            _ => return Err(DecodeError::Malformed),
+        };
+        let number = bytes.iter().try_fold(0_i128, |number, byte| {
+            number.checked_mul(256)?.checked_add(i128::from(*byte))
+        });
+        let number = number.ok_or(DecodeError::Malformed)?;
+        Ok(if is_negative { -1 - number } else { number })
     }
 
     fn record(&mut self) -> Result<Record<'a>, DecodeError> {
@@ -342,7 +366,7 @@ impl<'a> Reader<'a> {
                         }
                         unknown => {
                             check_unknown(unknown)?;
-                            self.skip(MAX_DEPTH)?;
+                            self.skip()?;
                         }
                     }
                     continue;
@@ -371,35 +395,85 @@ impl<'a> Reader<'a> {
                     }
                     set(&mut record.value, value)?;
                 }
-                _ => self.skip(MAX_DEPTH)?,
+                _ => self.skip()?,
             }
         }
         Ok(record)
     }
 
-    /// Passes over an item, and what is in it, down to a depth.
-    fn skip(&mut self, depth: u8) -> Result<(), DecodeError> {
-        let depth = depth.checked_sub(1).ok_or(DecodeError::Malformed)?;
-        let head = self.head()?;
-        match (head.major, head.argument) {
-            (UNSIGNED | NEGATIVE, Some(_)) => {}
-            (SIMPLE, Some(_)) => {}
-            (BYTES | TEXT, Some(length)) => {
-                self.take(length)?;
-            }
-            (TAG, Some(_)) => self.skip(depth)?,
-            (BYTES | TEXT | ARRAY | MAP, length) => {
-                let mut items = Items(length);
-                while items.next(self)? {
-                    self.skip(depth)?;
-                    if head.major == MAP {
-                        self.skip(depth)?;
-                    }
+    /// Passes over an item, and what is in it, however deep. It takes less memory than the item.
+    fn skip(&mut self) -> Result<(), DecodeError> {
+        // How many items are still to pass before the innermost list of indefinite length can end.
+        // Those of the lists that say their length are all in it.
+        let mut left = 1;
+        // How many items go together in that list, and 0 outside of any.
+        let mut together = 0;
+        let mut around = Around::default();
+        loop {
+            while left == 0 {
+                if together == 0 {
+                    return Ok(());
+                }
+                if Items(None).next(self)? {
+                    left = together;
+                } else {
+                    (left, together) = around.pop();
                 }
             }
-            _ => return Err(DecodeError::Malformed),
+            left -= 1;
+            let head = self.head()?;
+            let pair = if head.major == MAP { 2 } else { 1 };
+            match (head.major, head.argument) {
+                (UNSIGNED | NEGATIVE | SIMPLE, Some(_)) => {}
+                (BYTES | TEXT, Some(length)) => {
+                    self.take(length)?;
+                }
+                (TAG, Some(_)) => left += 1,
+                (ARRAY | MAP, Some(length)) => {
+                    let items = length
+                        .checked_mul(pair)
+                        .and_then(|new| new.checked_add(left));
+                    // Each has at least one byte.
+                    let items = items.filter(|items| *items <= self.0.len() as u64);
+                    left = items.ok_or(DecodeError::Malformed)?;
+                }
+                (BYTES | TEXT | ARRAY | MAP, None) => {
+                    around.push(left, together);
+                    (left, together) = (0, pair);
+                }
+                _ => return Err(DecodeError::Malformed),
+            }
         }
-        Ok(())
+    }
+}
+
+/// What is left to pass around each list of indefinite length that is open, and how many items go
+/// together there.
+///
+/// A list can take one byte, so each is in as few bytes as it fits: 7 bits in each, the lowest first,
+/// with the top bit on the first.
+#[derive(Default)]
+struct Around(Vec<u8>);
+
+impl Around {
+    fn push(&mut self, left: u64, together: u64) {
+        let mut rest = left << 2 | together;
+        self.0.push(rest as u8 | 0x80);
+        while rest > 0x7f {
+            rest >>= 7;
+            self.0.push(rest as u8 & 0x7f);
+        }
+    }
+
+    fn pop(&mut self) -> (u64, u64) {
+        let mut all = 0;
+        while let Some(byte) = self.0.pop() {
+            all = all << 7 | u64::from(byte & 0x7f);
+            if byte & 0x80 != 0 {
+                break;
+            }
+        }
+        (all >> 2, all & 3)
     }
 }
 

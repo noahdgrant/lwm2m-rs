@@ -2,7 +2,7 @@
 
 use lwm2m_core::{
     data::{DataFormat, DecodeError, DecodeOptions, Node, Value, ValueType},
-    links::AlternatePath,
+    links::{self, AlternatePath},
     path::Path,
 };
 
@@ -256,6 +256,16 @@ fn shows(node: &Node, base: Path, nodes: &[Node]) -> bool {
 fn can_hold(format: DataFormat, base: Path, nodes: &[Node]) -> bool {
     let finite = |node: &Node| !matches!(node.value, Value::Float(float) if !float.is_finite());
     let timeless = nodes.iter().all(|node| node.time.is_none());
+    let has_links = |node: &Node| match &node.value {
+        Value::CoreLink(text) => {
+            let all = DecodeOptions::default().with_max_values(usize::MAX);
+            links::linked_instances(text, all).all(|link| link.is_ok())
+        }
+        _ => true,
+    };
+    if !nodes.iter().all(has_links) {
+        return false;
+    }
     match format {
         DataFormat::Tlv => base != Path::Root && timeless,
         DataFormat::Json | DataFormat::SenmlJson | DataFormat::SenmlCbor => {
@@ -263,7 +273,7 @@ fn can_hold(format: DataFormat, base: Path, nodes: &[Node]) -> bool {
                 // What is empty is left out, with its time.
                 (node.time.is_none_or(f64::is_finite) || node.value == Value::Empty)
                     && (node.path == base || !matches!(node.path, Path::Instance(..)))
-                    && (finite(node) || format == DataFormat::SenmlCbor)
+                    && finite(node)
             })
         }
         _ => match nodes {

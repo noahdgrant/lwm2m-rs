@@ -3005,7 +3005,7 @@ fn the_last_value_with_an_id_is_the_one_of_a_resource() {
 }
 
 #[test]
-fn a_position_that_is_not_finite_cannot_be_read_in_json() {
+fn a_position_that_is_not_finite_cannot_be_read_in_senml() {
     let mut peer = Peer::new(everywhere());
     let mut observed = request(RequestType::Get, "/6/0");
     observe::set_action(&mut observed, Action::Register);
@@ -3014,9 +3014,9 @@ fn a_position_that_is_not_finite_cannot_be_read_in_json() {
     let position = peer.objects.2.position.as_mut().unwrap();
     position.altitude = Some(f64::NAN);
     assert_eq!(code(&peer.get_as("/6/0", JSON)), "4.06");
-    for format in [TLV, SENML_CBOR] {
-        assert_eq!(code(&peer.get_as("/6/0", format)), "2.05");
-    }
+    // SenML has the same in CBOR (RFC 8428, section 6).
+    assert_eq!(code(&peer.get_as("/6/0", SENML_CBOR)), "4.06");
+    assert_eq!(code(&peer.get_as("/6/0", TLV)), "2.05");
 
     (peer.client).values_changed(Location::PATH, &mut peer.objects, NOW);
     let last = peer.sent().expect("a notification");
@@ -3025,6 +3025,22 @@ fn a_position_that_is_not_finite_cannot_be_read_in_json() {
     peer.objects.2.position = Some(Position::new(1.5, 2.5, 60));
     (peer.client).values_changed(Location::PATH, &mut peer.objects, NOW);
     assert_eq!(peer.sent(), None);
+}
+
+/// RFC 6690, section 2.
+#[test]
+fn links_that_are_none_are_not_sent() {
+    let mut peer = Peer::new(objects());
+    let light = peer.objects.2.lights.get_mut(&0).unwrap();
+    light.links = BTreeMap::from([(1, "</3/0>,".into())]);
+    assert_eq!(code(&peer.get("/3311/0/9")), "5.00");
+    for format in [JSON, SENML_CBOR, TLV] {
+        assert_eq!(code(&peer.get_as("/3311/0", format)), "4.06");
+    }
+    // The others are not lost for it.
+    let response = peer.read_all(&["/3311/0/1", "/3311/0/9"]);
+    let paths: Vec<_> = values("/", &response).iter().map(|of| of.path).collect();
+    assert_eq!(paths, [path("/3311/0/1")]);
 }
 
 #[test]
@@ -3687,6 +3703,44 @@ fn a_composite_write_changes_what_it_has_and_nothing_else() {
     assert_eq!(peer.events(), written);
 }
 
+/// RFC 8428, sections 4.5.3 and 4.9.
+#[test]
+fn a_change_that_may_be_for_later_is_refused() {
+    for (time, is_refused) in [
+        (r#""t":0.5"#, true),
+        (r#""bt":-5,"t":6"#, true),
+        // Since the Unix epoch, whether it has passed or not: the client may have no clock.
+        (r#""t":268435456"#, true),
+        (r#""bt":4000000000"#, true),
+        (r#""t":0"#, false),
+        (r#""t":-5"#, false),
+        (r#""bt":5,"t":-5"#, false),
+    ] {
+        let mut peer = Peer::new(objects());
+        let before = peer.objects.2.lights.clone();
+        // Of the second alone, so that the first could be done.
+        let values = |instance: u16| {
+            format!(
+                r#"[{{"n":"/3311/{instance}/1","vb":false}},{{"n":"/3311/{instance}/2","v":4,{time}}}]"#
+            )
+        };
+        let results = [
+            peer.write_all(&values(0)),
+            peer.post("/3311/0", JSON, values(0)),
+            peer.put("/3311/0", JSON, values(0)),
+            peer.post("/3311", JSON, values(5)),
+        ];
+        if is_refused {
+            assert_eq!(results, ["4.00"; 4], "{time}");
+            assert_eq!(peer.objects.2.lights, before, "{time}");
+            assert_eq!(peer.events(), [], "{time}");
+        } else {
+            assert_eq!(results, ["2.04", "2.04", "2.04", "2.01"], "{time}");
+            assert_eq!(peer.objects.2.lights[&5].dimmer, Some(4), "{time}");
+        }
+    }
+}
+
 #[test]
 fn a_composite_write_that_cannot_be_done_whole_changes_nothing() {
     let mut peer = Peer::new(objects());
@@ -3885,7 +3939,7 @@ fn a_composite_read_leaves_out_what_the_format_cannot_have() {
     cbor.add_option(CoapOption::Accept, number(SENML_CBOR));
     let response = peer.ask(cbor);
     let paths: Vec<_> = values("/", &response).iter().map(|of| of.path).collect();
-    assert_eq!(paths, [path("/9/0/0"), path("/9/0/1")]);
+    assert_eq!(paths, [path("/9/0/1")]);
 }
 
 /// An object that says it is written, and does not have the resource then. It can tell beforehand
