@@ -1056,7 +1056,7 @@ fn a_first_answer_that_waits_has_the_value_of_when_it_leaves() {
 /// As a Read does. In Queue Mode the device would never sleep otherwise.
 #[test]
 fn a_first_answer_that_waits_is_an_error_when_its_object_cannot_say_the_value_for_too_long() {
-    for (is_silent, wait) in [(false, 93), (true, 3 + 93)] {
+    for (is_silent, wait) in [(false, 93), (true, 2 + 93)] {
         let mut config = Config::default();
         config.confirm_every = seconds(3600);
         config.awake_time = seconds(5);
@@ -1064,6 +1064,7 @@ fn a_first_answer_that_waits_is_an_error_when_its_object_cannot_say_the_value_fo
         parameters.queue_mode = true;
         let mut peer = Peer::registered(parameters, config);
         make_wait(&mut peer);
+        peer.pass(seconds(1));
         peer.give_unconfirmed(observe_request("/3300/0/0", None), b"a");
         // It says so at once, or never says anything.
         peer.objects.2.busy = is_silent;

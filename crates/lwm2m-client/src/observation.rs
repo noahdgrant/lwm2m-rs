@@ -334,8 +334,8 @@ impl Observations {
         self.list.is_empty()
     }
 
-    /// When the last notification was sent. One that is owed does not count: a server that asks again
-    /// and again would have the turn of others each time.
+    /// When the last message of any of them was sent, whatever is owed now: a server that asks again
+    /// and again would have the turn of others each time otherwise.
     pub(crate) fn notified_at(&self) -> Option<Duration> {
         self.sent_at
     }
