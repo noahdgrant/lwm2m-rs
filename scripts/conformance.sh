@@ -16,7 +16,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-pages=(CONFORMANCE.md conformance/*.md)
+# In the order of the bytes, also where the locale has another: the totals are in this order.
+mapfile -t pages < <(
+  LC_ALL=C
+  printf '%s\n' CONFORMANCE.md conformance/*.md
+)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 

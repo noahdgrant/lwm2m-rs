@@ -769,6 +769,43 @@ fn the_types_of_values_come_from_the_model() {
     assert_eq!(result, Ok(Content::Nodes(vec![text(MANUFACTURER, "x")])));
 }
 
+/// LwM2M Core 1.1, tables E.1-2 to E.8-2.
+#[test]
+fn the_values_of_each_object_of_the_specification_have_their_types() {
+    let cases: [(u16, u16, &str, Value); 14] = [
+        (1, 1, "300", Value::Integer(300)),
+        (1, 6, "1", Value::Boolean(true)),
+        (1, 11, "115", Value::Unsigned(115)),
+        (2, 0, "3311", Value::Integer(3311)),
+        (2, 3, "65535", Value::Integer(65535)),
+        (3, 9, "80", Value::Integer(80)),
+        (3, 13, "1800000000", Value::Time(1_800_000_000)),
+        (4, 2, "-97", Value::Integer(-97)),
+        (4, 8, "7", Value::Integer(7)),
+        (5, 5, "9", Value::Integer(9)),
+        (6, 0, "-43.5723", Value::Float(-43.5723)),
+        (6, 5, "60", Value::Time(60)),
+        (7, 2, "3", Value::Integer(3)),
+        (7, 8, "0", Value::Integer(0)),
+    ];
+    let mut world = registered(Config::default());
+    for (object, resource, payload, value) in cases {
+        let path = Path::Resource(object, 0, resource);
+        let (_, result) = run(&mut world, &Request::read(path), content(0, payload));
+        assert_eq!(
+            result,
+            Ok(Content::Nodes(vec![Node::new(path, value)])),
+            "{path}"
+        );
+    }
+    // One of the protocols of a device that nobody knows is no error, and the others are there.
+    let protocols = Path::Resource(5, 0, 8);
+    let json = r#"[{"bn":"/5/0/8/","n":"0","v":1},{"n":"1","v":200}]"#;
+    let (_, result) = run(&mut world, &Request::read(protocols), content(110, json));
+    let of = |id, number| Node::new(Path::ResourceInstance(5, 0, 8, id), Value::Integer(number));
+    assert_eq!(result, Ok(Content::Nodes(vec![of(0, 1), of(1, 200)])));
+}
+
 #[test]
 fn requests_to_a_device_go_in_order_and_do_not_hold_up_another() {
     let (mut server, mut device, id) = registered(Config::default());

@@ -1118,6 +1118,21 @@ fn a_delete_of_everything_takes_the_instances_of_all_our_objects_but_the_device(
     assert_eq!(setup.holds(7, 2), None);
 }
 
+/// LwM2M Core 1.1, appendix E.5.
+#[test]
+fn a_network_that_a_bootstrap_server_writes_keeps_its_number() {
+    for number in [0, 1, 2, 3, 4, 5, 6, 7, 21, 22, 23, 41, 42, 43] {
+        let mut setup = Setup::new();
+        setup.more = ours();
+        let mut setup = setup.accepted();
+        setup.write_server(1, 101);
+        let written = [of(4, 0, number)];
+        assert_eq!(setup.write("/4/0/0", &written), ResponseType::Changed);
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        assert_eq!(setup.holds(4, 0), Some(number.into()));
+    }
+}
+
 #[test]
 fn a_bootstrap_server_writes_what_the_others_can_only_read() {
     for format in [
@@ -2429,6 +2444,55 @@ fn a_configuration_that_is_not_consistent_can_be_corrected() {
     setup.write_server(1, 101);
     assert_eq!(setup.finish(), ResponseType::Changed);
     assert!(matches!(setup.event(), Event::Finished { .. }));
+}
+
+/// LwM2M Core 1.1, table E.1-2.
+#[test]
+fn the_security_object_takes_what_is_in_the_ranges_of_its_table() {
+    let uri = |length: usize| format!("coaps://{}", "a".repeat(length - 8));
+    let cases: [(u16, Value, Value); 5] = [
+        (0, uri(256).as_str().into(), uri(255).as_str().into()),
+        (2, 5.into(), 0.into()),
+        (10, 65535.into(), 65534.into()),
+        (11, (-1).into(), 0.into()),
+        (12, (-1).into(), 0.into()),
+    ];
+    let bootstrap_server = |resource, value: Value| {
+        let mut nodes = new_bootstrap_account(5);
+        nodes.retain(|node| node.path != Path::Resource(0, 5, resource));
+        nodes.push(Node::new(Path::Resource(0, 5, resource), value));
+        nodes
+    };
+    for (resource, wrong, right) in cases {
+        let mut setup = Setup::started();
+        setup.write_server(1, 65534);
+        for (value, is_right) in [(wrong, false), (right, true)] {
+            // The times are for the account of a bootstrap server.
+            let (path, nodes) = match resource {
+                11 | 12 => ("/0/5".into(), bootstrap_server(resource, value)),
+                _ => {
+                    let path = Path::Resource(0, 1, resource);
+                    (path.to_string(), vec![Node::new(path, value)])
+                }
+            };
+            assert_eq!(setup.write(&path, &nodes), ResponseType::Changed);
+            if is_right {
+                assert_eq!(setup.finish(), ResponseType::Changed, "{resource}");
+            } else {
+                setup.refused_as(match resource {
+                    10 => Inconsistency::ShortServerId(Path::Instance(0, 1)),
+                    _ => Inconsistency::Object(0),
+                });
+            }
+        }
+    }
+    // One of a server that has no Short Server ID.
+    let mut setup = Setup::started();
+    setup.write_server(1, 101);
+    let mut nodes = security(1, 101);
+    nodes.pop();
+    assert_eq!(setup.write("/0/1", &nodes), ResponseType::Changed);
+    setup.refused_as(Inconsistency::ShortServerId(Path::Instance(0, 1)));
 }
 
 #[test]

@@ -851,6 +851,37 @@ fn only_a_bootstrap_server_says_who_may_create() {
 }
 
 #[test]
+fn no_server_changes_the_rights_that_nobody_owns() {
+    // LwM2M Core 1.1, table E.3-2.
+    let about = Rights::new(2, 0, 9).grant(1, all_but(NONE));
+    let mut world = World::new([Rights::new(3311, 0, 65535).grant(1, all_but(NONE)), about]);
+    let before = world.things.access.clone();
+    assert_eq!(world.put(1, "/3311/0/1", LEVEL), "2.04");
+    assert_eq!(code(&world.get(1, "/2/0/3")), "2.05");
+    for server in 1..=3 {
+        for (uri, json) in [
+            ("/2/0/2", r#"[{"n":"/2/0/2/1","v":1}]"#),
+            ("/2/0/3", r#"[{"n":"/2/0/3","v":1}]"#),
+        ] {
+            assert_eq!(world.put(server, uri, json), "4.01", "{server} {uri}");
+        }
+    }
+    assert_eq!(world.things.access, before);
+}
+
+/// LwM2M Core 1.1, table E.3-2.
+#[test]
+fn each_right_has_its_bit() {
+    let rights = [READ, WRITE, EXECUTE, DELETE, CREATE];
+    assert_eq!(rights.map(AccessRights::bits), [1, 2, 4, 8, 16]);
+    // The others are for later, and give nothing.
+    let later = AccessRights::from_bits(!0b11111);
+    let mut world = World::new([shared(0, later)]);
+    assert_eq!(code(&world.get(2, "/3311/0/1")), "4.01");
+    assert_eq!(world.put(2, "/3311/0/1", LEVEL), "4.01");
+}
+
+#[test]
 fn rights_that_cannot_be_are_refused() {
     let mut world = World::new([Rights::new(3311, 0, 1)]);
     let before = world.things.access.clone();

@@ -752,15 +752,20 @@ fn a_piece_that_cannot_be_stored_ends_the_transfer_with_its_result() {
 
 #[test]
 fn what_is_wrong_with_a_whole_package_only_the_result_says() {
-    let mut objects = objects();
-    let mut peer = Peer::new(&mut objects);
-    let image = image(100);
-    peer.code(block(&image, OPAQUE, 0), &mut objects);
-    objects.2.firmware.next = Some(Progress::Failed(Failure::IntegrityCheckFailed));
-    assert_eq!(peer.code(block(&image, OPAQUE, 1), &mut objects), "2.04");
-    assert_eq!(peer.state(&mut objects), is("0", "5"));
-    assert_eq!(peer.update(&mut objects), "4.05");
-    assert_eq!(objects.2.firmware.installs, 0);
+    for (failure, result) in [
+        (Failure::IntegrityCheckFailed, "5"),
+        (Failure::UnsupportedPackage, "6"),
+    ] {
+        let mut objects = objects();
+        let mut peer = Peer::new(&mut objects);
+        let image = image(100);
+        peer.code(block(&image, OPAQUE, 0), &mut objects);
+        objects.2.firmware.next = Some(Progress::Failed(failure));
+        assert_eq!(peer.code(block(&image, OPAQUE, 1), &mut objects), "2.04");
+        assert_eq!(peer.state(&mut objects), is("0", result));
+        assert_eq!(peer.update(&mut objects), "4.05");
+        assert_eq!(objects.2.firmware.installs, 0);
+    }
 }
 
 #[test]
@@ -796,6 +801,20 @@ fn an_empty_package_or_uri_cancels() {
             peer.push(&body, OPAQUE, &mut objects);
             assert_eq!(objects.2.firmware.stored, body);
         }
+
+        // After a failure, whose result goes with it.
+        let mut objects = objects();
+        let mut peer = Peer::new(&mut objects);
+        objects.2.firmware.next = Some(Progress::Failed(Failure::NoSpace));
+        let first = block(&image(100), OPAQUE, 0);
+        assert_eq!(peer.code(first, &mut objects), "4.13");
+        assert_eq!(peer.state(&mut objects), is("0", "2"));
+        assert_eq!(
+            peer.code(cancel.clone(), &mut objects),
+            "2.04",
+            "{cancel:?}"
+        );
+        assert_eq!(peer.state(&mut objects), is("0", "0"));
     }
 }
 
