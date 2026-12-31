@@ -3243,9 +3243,256 @@ fn a_bootstrap_server_that_is_a_server_has_one_request_outstanding() {
     assert_eq!(world.log()[0], "2 bootstrap");
 }
 
+#[test]
+fn accounts_of_the_same_server_share_the_limit_to_notifications() {
+    // RFC 7641, section 4.5.1.
+    for is_same in [true, false] {
+        let mut config = Config::default();
+        config.client.confirm_every = Duration::from_secs(3600);
+        let mut world = World::with(config)
+            .server(1, Accept, any)
+            .server(2, Accept, any)
+            .server(3, Accept, any);
+        world.objects.4.values.insert(0, 0);
+        if is_same {
+            let accounts = &mut world.objects.0.accounts;
+            accounts.get_mut(&3).unwrap().uri = accounts[&1].uri.clone();
+        }
+        let mut world = world.start();
+        world.run(1);
+        for server in [1, 3] {
+            world.observe(server, "/10/0/0");
+        }
+        world.notifications([]);
+        let value = Node::new(Path::Resource(10, 0, 0), 7.into());
+        world.ask(world.peer(2), RequestType::Put, "/10/0/0", &[value]);
+        world.settle();
+        let told: usize = world.notifications([1, 3]).iter().sum();
+        assert_eq!(told, if is_same { 1 } else { 2 });
+        world.run_until(world.now + Duration::from_millis(2999));
+        assert_eq!(world.notifications([1, 3]), [0, 0]);
+        world.run_until(world.now + Duration::from_millis(1));
+        let told: usize = world.notifications([1, 3]).iter().sum();
+        assert_eq!(told, usize::from(is_same));
+    }
+}
+
+#[test]
+fn accounts_of_the_same_server_take_turns_to_notify_it_of_the_values_there_are() {
+    let mut world = sharing();
+    for server in [1, 3] {
+        world.observe(server, "/9/0/3");
+    }
+    let change = |world: &mut World| {
+        world.ask(world.peer(2), RequestType::Post, "/9/0/6", &[]);
+    };
+    world.now += Duration::from_millis(1);
+    let mut told = Vec::new();
+    change(&mut world);
+    for changes in 1..=6 {
+        let mut sent = Vec::new();
+        while let Some(transmit) = world.endpoint.poll_transmit(world.now) {
+            if let Transmit::Datagram(peer, datagram) = transmit
+                && peer != world.peer(2)
+            {
+                sent.push((peer, Packet::from_bytes(&datagram).unwrap()));
+            }
+        }
+        let [(peer, notification)] = &sent[..] else {
+            panic!("{sent:?}");
+        };
+        // Those that changed before it was sent are in it.
+        assert_eq!(notification.payload, changes.to_string().as_bytes());
+        told.push(world.connected[peer].unwrap());
+        world.now += Duration::from_millis(1);
+        change(&mut world);
+        world.serve(*peer, notification);
+    }
+    assert!(told.windows(2).all(|two| two[0] != two[1]), "{told:?}");
+}
+
+#[test]
+fn values_are_stored_while_another_account_of_the_server_has_a_request_in_the_way() {
+    let mut world = sharing();
+    let mut observe = world.request(RequestType::Get, "/9/0/3");
+    observe.add_option(CoapOption::Observe, Vec::new());
+    observe.add_option_as(CoapOption::Accept, OptionValueU16(110));
+    world.receive(world.peer(3), &observe);
+    world.settle();
+    world.answered.clear();
+    world.answers.insert(1, Nothing);
+    world.endpoint.servers[0].client.update(world.now);
+    world.settle();
+    for _ in 0..4 {
+        world.run_until(world.now + Duration::from_secs(5));
+        world.ask(world.peer(2), RequestType::Post, "/9/0/6", &[]);
+        world.settle();
+    }
+    assert_eq!(world.notifications([3]), [0]);
+    world.answers.insert(1, Accept);
+    world.run(1);
+    let mut told = String::new();
+    for (server, packet) in &world.answered {
+        if *server == 3 {
+            told += core::str::from_utf8(&packet.payload).unwrap();
+        }
+    }
+    let values = (1..=4).filter(|value| told.contains(&format!("\"v\":{value}")));
+    assert_eq!(values.count(), 4, "{told}");
+}
+
+#[test]
+fn an_account_whose_values_change_all_the_time_leaves_the_first_answer_of_another_its_turn() {
+    let mut world = sharing();
+    world.observe(1, "/9/0/3");
+    let change = |world: &mut World| {
+        world.ask(world.peer(2), RequestType::Post, "/9/0/6", &[]);
+    };
+    change(&mut world);
+    let mut told = Vec::new();
+    // The other also asks for more all the time.
+    let mut paths = ["/9/0/3", "/3/0", "/3/0/16", "/3/0/11", "/3"].iter();
+    for _ in 0..10 {
+        let mut sent = Vec::new();
+        while let Some(transmit) = world.endpoint.poll_transmit(world.now) {
+            if let Transmit::Datagram(peer, datagram) = transmit
+                && peer != world.peer(2)
+            {
+                told.push(world.connected[&peer].unwrap());
+                sent.push((peer, Packet::from_bytes(&datagram).unwrap()));
+            }
+        }
+        // While a notification of the first is not acknowledged.
+        if let Some(path) = paths.next() {
+            let mut observe = world.request(RequestType::Get, path);
+            observe.header.set_type(MessageType::NonConfirmable);
+            observe.add_option(CoapOption::Observe, Vec::new());
+            world.receive(world.peer(3), &observe);
+        }
+        world.now += Duration::from_millis(100);
+        change(&mut world);
+        for (peer, packet) in sent {
+            world.serve(peer, &packet);
+        }
+        world.endpoint.handle_timeout(&mut world.objects, world.now);
+    }
+    // The first may have one more, for what was due before the other asked.
+    assert!(told.iter().take(3).any(|id| *id == 3), "{told:?}");
+}
+
+#[test]
+fn an_observation_that_ends_in_its_turn_is_told_of_at_once() {
+    let mut world = sharing();
+    world.objects.4.values.insert(0, 0);
+    let changed = Path::Object(10);
+    world
+        .endpoint
+        .objects_changed(&mut world.objects, world.now);
+    world.settle();
+    world.observe(3, "/10/0/0");
+    while world.endpoint.poll_event().is_some() {}
+    world.objects.4.values.clear();
+    (world.endpoint).values_changed(changed, &mut world.objects, world.now);
+    let event = world.endpoint.poll_event();
+    let is_ended = |event: &Event| {
+        let ended = crate::Event::ObservationEnded(Path::Resource(10, 0, 0));
+        matches!(event, Event::Server { short_server_id: 3, event, .. } if *event == ended)
+    };
+    assert!(event.as_ref().is_some_and(is_ended), "{event:?}");
+}
+
+/// Has a server observe with requests that are not confirmable, and does not look at what comes.
+fn observe_unconfirmed(world: &mut World, server: u16, paths: &[&str]) {
+    for path in paths {
+        let mut observe = world.request(RequestType::Get, path);
+        observe.header.set_type(MessageType::NonConfirmable);
+        observe.add_option(CoapOption::Observe, Vec::new());
+        world.receive(world.peer(server), &observe);
+    }
+}
+
+#[test]
+fn an_account_with_many_answers_that_wait_leaves_another_its_turn() {
+    let mut world = sharing_rarely_confirmed();
+    world.observe(3, "/9/0/3");
+    world.run(1);
+    world.answered.clear();
+    let paths = [
+        "/3/0", "/3/0/0", "/3/0/11", "/3/0/16", "/3", "/1/1", "/1/1/0", "/1/1/1", "/1/1/6",
+    ];
+    observe_unconfirmed(&mut world, 1, &paths);
+    world.ask(world.peer(2), RequestType::Post, "/9/0/6", &[]);
+    world.settle();
+    world.run_until(world.now + Duration::from_secs(4));
+    assert_eq!(world.notifications([3]), [1]);
+}
+
+#[test]
+fn an_account_that_goes_leaves_nothing_in_the_way_of_another() {
+    for goes in ["disabled", "deregistered"] {
+        for answers in [Accept, Nothing] {
+            let mut world = sharing_rarely_confirmed();
+            world.observe(3, "/9/0/3");
+            world.run(1);
+            observe_unconfirmed(&mut world, 1, &["/3/0/0", "/3/0/16", "/3/0"]);
+            world.settle();
+            world.answered.clear();
+            world.answers.insert(1, answers);
+            match goes {
+                "disabled" => {
+                    let disable = world.request(RequestType::Post, "/1/1/4");
+                    world.receive(world.peer(1), &disable);
+                }
+                _ => {
+                    let server = &mut world.endpoint.servers[0];
+                    assert_eq!(server.account.short_server_id, 1);
+                    server.client.deregister(world.now);
+                    (world.endpoint).objects_changed(&mut world.objects, world.now);
+                }
+            }
+            world.settle();
+            for wait in [20, 1000] {
+                world.ask(world.peer(2), RequestType::Post, "/9/0/6", &[]);
+                world.settle();
+                world.run_until(world.now + Duration::from_secs(wait));
+            }
+            assert_eq!(world.notifications([1, 3]), [0, 2], "{goes}");
+        }
+    }
+}
+
+fn sharing_rarely_confirmed() -> World {
+    let mut config = Config::default();
+    config.client.confirm_every = Duration::from_secs(3600);
+    sharing_with(config)
+}
+
+#[test]
+fn an_account_that_asks_to_observe_all_the_time_leaves_turns_for_another_of_its_server() {
+    let mut world = sharing_rarely_confirmed();
+    world.observe(3, "/9/0/3");
+    world.notifications([]);
+    for changes in 1..=10 {
+        world.ask(world.peer(2), RequestType::Post, "/9/0/6", &[]);
+        for _ in 0..10 {
+            let mut observe = world.request(RequestType::Get, "/3/0/11");
+            observe.header.set_type(MessageType::NonConfirmable);
+            observe.add_option(CoapOption::Observe, Vec::new());
+            world.receive(world.peer(1), &observe);
+            world.settle();
+            world.run_until(world.now + Duration::from_secs(2));
+        }
+        assert_eq!(world.notifications([3]), [1], "{changes}");
+    }
+}
+
 /// The accounts 1 and 3 have the same server.
 fn sharing() -> World {
-    let mut world = World::new()
+    sharing_with(Config::default())
+}
+
+fn sharing_with(config: Config) -> World {
+    let mut world = World::with(config)
         .server(1, Accept, any)
         .server(2, Accept, any)
         .server(3, Accept, any);

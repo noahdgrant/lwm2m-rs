@@ -1387,6 +1387,7 @@ fn attributes_are_kept_where_they_are_written_and_discovered() {
         // Not a number.
         ("/3311/0/1?gt=1", "4.00"),
         ("/3311/0/2?lt=5&gt=5", "4.00"),
+        ("/3311/0/2?st=0", "4.00"),
         ("/3311/0/2?pmin=x", "4.00"),
         ("/3311/0/2?what=1", "4.00"),
     ] {
