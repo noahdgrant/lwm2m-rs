@@ -2030,7 +2030,8 @@ fn a_deleted_instance_ends_its_observations() {
             assert!(is_confirmable(&packet));
             assert_eq!(observe::sequence(&packet), None);
         } else if packet.get_token() == b"all" {
-            assert_eq!(text(&packet), "[]");
+            assert_eq!(code(&packet), "2.05");
+            assert_eq!(text(&packet), "");
         } else {
             // The Update that says that the instance is gone.
             assert_eq!(code(&packet), "0.02");

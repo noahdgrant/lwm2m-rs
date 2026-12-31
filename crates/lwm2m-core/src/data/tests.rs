@@ -529,19 +529,16 @@ fn all_but_tlv_leave_out_an_empty_resource_and_refuse_an_empty_instance() {
     // The request says which instance it is.
     for (format, payload) in [
         (Tlv, &b""[..]),
+        // A list has at least one value (RFC 8428, section 3, and LwM2M 1.0.2, section 6.4.4). One
+        // of nothing is read all the same.
         (SenmlJson, b"[]"),
         (SenmlCbor, b"\x80"),
-        // Its list has at least one value (LwM2M 1.0.2, section 6.4.4).
-        (Json, b""),
+        (Json, br#"{"e":[]}"#),
     ] {
         let nodes = [instance.clone()];
-        assert_eq!(encode(format, "/3442/5", &nodes), Ok(payload.to_vec()));
-        if format != Json {
-            assert_eq!(decode(format, "/3442/5", payload), Ok(vec![]));
-        }
+        assert_eq!(encode(format, "/3442/5", &nodes), Ok(vec![]));
+        assert_eq!(decode(format, "/3442/5", payload), Ok(vec![]));
     }
-    // A list of nothing is read all the same.
-    assert_eq!(decode(Json, "/3442/5", br#"{"e":[]}"#), Ok(vec![]));
 }
 
 #[test]

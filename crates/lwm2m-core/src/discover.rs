@@ -130,10 +130,11 @@ pub fn encode(links: &[Link]) -> String {
 ///
 /// The links are in the payload's order. Those that are not of something of LwM2M are left out. So
 /// are those with an `anchor`, or with a `rel` that does not have `hosts`, as they do not say that
-/// the client has it (RFC 6690, sections 2.1 to 2.3), and attributes with a name that is not known. An object with a version that cannot be
-/// read is there without it, with [`Link::has_unreadable_version`]. The memory used is limited by
-/// the payload's length and [`DecodeOptions::max_values`] together: a link can be of 5 bytes, and
-/// a [`Link`] is of 136 where a pointer has 64 bits.
+/// the client has it (RFC 6690, sections 2.1 to 2.3), and attributes with a name that is not known.
+/// An object with a version that cannot be read is there without it, with
+/// [`Link::has_unreadable_version`]. The memory used is limited by the payload's length and
+/// [`DecodeOptions::max_values`] together: a link can be of 5 bytes, and a [`Link`] is of 136 where a
+/// pointer has 64 bits.
 pub fn decode(text: &str, options: DecodeOptions<'_>) -> Result<Vec<Link>, ParseLinksError> {
     let root = options.root;
     let prefix = root.map_or("", AlternatePath::as_str);
