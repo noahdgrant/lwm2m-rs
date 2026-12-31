@@ -1109,6 +1109,14 @@ fn the_package_has_a_name_and_a_version_when_the_application_says_so() {
     objects.2.package_version = Some("1.2".into());
     assert_eq!(peer.read("/5/0/6", &mut objects), "main");
     assert_eq!(peer.read("/5/0/7", &mut objects), "1.2");
+    for (length, expected) in [(255, "2.05"), (256, "5.00")] {
+        objects.2.package_name = Some("n".repeat(length));
+        objects.2.package_version = Some("1".repeat(length));
+        for uri in ["/5/0/6", "/5/0/7"] {
+            let answer = peer.code(request(RequestType::Get, uri), &mut objects);
+            assert_eq!(answer, expected, "{uri}");
+        }
+    }
     peer.write_uri("", &mut objects);
     assert_eq!(objects.2.package_name, None);
     assert_eq!(objects.2.package_version, None);
@@ -1216,6 +1224,9 @@ impl Object for Two {
             &[
                 Resource::write(0, ValueType::Opaque),
                 Resource::write(1, ValueType::Opaque).in_pieces(),
+                Resource::write(2, ValueType::Opaque)
+                    .in_pieces()
+                    .within(0, 150),
             ],
         );
         TWO
@@ -1273,6 +1284,23 @@ fn only_a_resource_that_is_in_pieces_gets_them() {
     peer.code(block_to("/33000/0/1", &body, OPAQUE, 0), &mut objects);
     peer.code(block_to("/33000/0/1", &body, OPAQUE, 0), &mut objects);
     assert_eq!(objects.2.ended, [(0, 1, 1)]);
+}
+
+/// LwM2M Core 1.1.1, section 6.3.3.
+#[test]
+fn a_large_value_out_of_its_range_never_reaches_the_object() {
+    let mut objects = (Server::new(1, 300), Device::default(), Two::default());
+    let mut peer = Peer::with(&mut objects, Config::default());
+    for (length, answer) in [(151, "4.00"), (150, "2.04")] {
+        let body = image(length);
+        for (index, code) in [(0, "2.31"), (1, "2.31"), (2, answer)] {
+            let block = block_to("/33000/0/2", &body, OPAQUE, index);
+            assert_eq!(peer.code(block, &mut objects), code, "{length} {index}");
+        }
+        let taken = (answer == "2.04").then(|| (2, body.into()));
+        assert_eq!(objects.2.written, Vec::from_iter(taken));
+        assert_eq!(objects.2.pieces, []);
+    }
 }
 
 #[test]

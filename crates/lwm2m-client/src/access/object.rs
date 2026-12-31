@@ -284,7 +284,7 @@ impl AccessControlInstance {
             Contents::Single(Value::Integer(number)) => u16::try_from(number).ok(),
             _ => None,
         };
-        let object = number(0).filter(|object| (1..MAX_ID).contains(object))?;
+        let object = number(0)?;
         let mut new = Self::new(object, number(1)?, number(3)?);
         if let Some(rights) = values.remove(&2) {
             new.rights = read_rights(rights)?;
@@ -479,10 +479,18 @@ pub(super) fn path(id: u16) -> Path {
 const DEFINITION: Definition<'static> = Definition::new(
     ACCESS_CONTROL,
     &[
-        Resource::read(0, ValueType::Integer).mandatory(),
-        Resource::read(1, ValueType::Integer).mandatory(),
-        Resource::read_write(2, ValueType::Integer).multiple(),
-        Resource::read_write(3, ValueType::Integer).mandatory(),
+        Resource::read(0, ValueType::Integer)
+            .mandatory()
+            .within(1, 65534),
+        Resource::read(1, ValueType::Integer)
+            .mandatory()
+            .within(0, 65535),
+        Resource::read_write(2, ValueType::Integer)
+            .multiple()
+            .within(0, 65535),
+        Resource::read_write(3, ValueType::Integer)
+            .mandatory()
+            .within(0, 65535),
     ],
 )
 .multiple()

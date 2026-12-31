@@ -540,7 +540,9 @@ impl Dispatcher {
         // The right is checked with the first piece, to which there is an answer.
         let target = Target::find(objects, object, Some(instance), Need::Nothing).ok()?;
         let resource = target.resource(id).ok()?;
+        // One with a range comes whole, so that its length is checked before the object has any of it.
         let fits = resource.in_pieces
+            && resource.range.is_none()
             && resource.is_writable()
             && !resource.multiple
             && resource.value_type == Some(ValueType::Opaque)
@@ -2070,7 +2072,8 @@ pub(crate) fn instances(object: &dyn Object) -> Vec<u16> {
 }
 
 /// Puts the values of a payload together, by instance and resource, without those of resources
-/// the object does not have (LwM2M Core 1.1, section 6.3.3).
+/// the object does not have (LwM2M Core 1.1, section 6.3.3). One that is out
+/// of its range is refused.
 pub(crate) fn gather(
     nodes: Vec<Node>,
     resources: &[Resource],
@@ -2090,6 +2093,10 @@ pub(crate) fn gather(
         let Some(resource) = resources.iter().find(|resource| resource.id == id) else {
             continue;
         };
+        if !resource.allows(&node.value) {
+            let why = alloc::format!("a value of the resource {id} is out of its range");
+            return Err(wrong(why));
+        }
         let added = match (resource_instance, node.value) {
             // It may come beside values, which it takes nothing from.
             (None, Value::Empty) if resource.multiple => {

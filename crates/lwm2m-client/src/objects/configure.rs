@@ -2,7 +2,6 @@
 //! 6.1.7.5 and 6.1.7.6).
 
 use alloc::{collections::BTreeMap, string::String};
-use core::ops::RangeInclusive;
 
 use lwm2m_core::data::Value;
 
@@ -60,17 +59,16 @@ pub(super) fn configure(object: &mut dyn Configure, changes: &BTreeMap<u16, Chan
     Some(())
 }
 
-/// A number in this range.
-pub(super) fn number(contents: &Contents, allowed: RangeInclusive<i64>) -> Option<i64> {
+pub(super) fn number(contents: &Contents) -> Option<i64> {
     match contents {
-        Contents::Single(value) => integer(value).filter(|number| allowed.contains(number)),
+        Contents::Single(value) => integer(value),
         Contents::Multiple(_) => None,
     }
 }
 
 /// A number that is not negative.
 pub(super) fn count(contents: &Contents) -> Option<u32> {
-    number(contents, 0..=u32::MAX.into())?.try_into().ok()
+    number(contents)?.try_into().ok()
 }
 
 fn text(contents: &Contents, max: usize) -> Option<String> {
@@ -142,16 +140,12 @@ impl Configure for Device {
             let _ = self.set_time(Some(*time));
             return Some(());
         }
-        let small = |max| number(contents, 0..=max)?.try_into().ok();
+        let small = || number(contents)?.try_into().ok();
         match resource {
             6..=8 => {
                 let mut numbers = BTreeMap::new();
                 for (id, value) in each(contents)? {
-                    let number = integer(value)?;
-                    if resource == 6 && !(0..=7).contains(&number) {
-                        return None;
-                    }
-                    numbers.insert(*id, number);
+                    numbers.insert(*id, integer(value)?);
                 }
                 match resource {
                     6 => self.power_sources = numbers,
@@ -159,18 +153,15 @@ impl Configure for Device {
                     _ => self.power_source_currents = numbers,
                 }
             }
-            9 => self.battery_level = Some(small(100)?),
+            9 => self.battery_level = Some(small()?),
             10 => self.memory_free = Some(count(contents)?),
             11 => {
                 let mut errors = BTreeMap::new();
                 for (id, value) in each(contents)? {
-                    match integer(value)? {
-                        // It is no error.
-                        0 => {}
-                        error @ 1..=8 => {
-                            errors.insert(*id, error as u8);
-                        }
-                        _ => return None,
+                    let error = integer(value)?.try_into().ok()?;
+                    // 0 is no error.
+                    if error != 0 {
+                        errors.insert(*id, error);
                     }
                 }
                 self.errors = errors;
@@ -187,7 +178,7 @@ impl Configure for Device {
                 };
                 return fits.then_some(());
             }
-            20 => self.battery_status = Some(small(6)?),
+            20 => self.battery_status = Some(small()?),
             21 => self.memory_total = Some(count(contents)?),
             _ => return None,
         }

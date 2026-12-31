@@ -1363,7 +1363,6 @@ fn what_our_objects_cannot_hold_is_not_consistent_and_changes_nothing() {
     let long = "x".repeat(256);
     let cases = [
         (of(3, 0, long.as_str()), "them".into()),
-        (of(3, 9, 101), 100.into()),
         (of(3, 10, -1), Value::from(0)),
         (of(3, 14, "1:00"), "+01:00".into()),
         (of(3, 15, "Europe Paris"), "Europe/Paris".into()),
@@ -1371,7 +1370,6 @@ fn what_our_objects_cannot_hold_is_not_consistent_and_changes_nothing() {
         (of(3, 16, "S"), "U".into()),
         (of(4, 0, 8), 7.into()),
         (of(4, 2, i64::MAX), (-1).into()),
-        (of(4, 9, 1000), 999.into()),
         (of(6, 0, f64::INFINITY), 3.5.into()),
         (of(7, 0, -1), 1.into()),
         (of(7, 8, i64::MAX), 1.into()),
@@ -1412,6 +1410,46 @@ fn what_our_objects_cannot_hold_is_not_consistent_and_changes_nothing() {
     }
     assert_eq!(setup.finish(), ResponseType::Changed);
     assert_eq!(setup.instances(6), [0]);
+}
+
+/// LwM2M Core 1.1, sections 6.1.7.5 and 6.3.3, and the tables of appendix E.
+#[test]
+fn what_is_out_of_its_range_a_bootstrap_server_cannot_write() {
+    let several = |object, resource, value: i64| {
+        let path = Path::ResourceInstance(object, 0, resource, 7);
+        Node::new(path, value.into())
+    };
+    let cases = [
+        (several(3, 6, 8), several(3, 6, 7)),
+        (of(3, 9, 101), of(3, 9, 100)),
+        (of(3, 9, -1), of(3, 9, 0)),
+        (several(3, 11, 9), several(3, 11, 8)),
+        (of(3, 20, 7), of(3, 20, 6)),
+        (of(4, 0, 51), of(4, 0, 43)),
+        (several(4, 1, -1), several(4, 1, 0)),
+        (of(4, 6, 101), of(4, 6, 100)),
+        (of(4, 9, 1000), of(4, 9, 999)),
+        (of(4, 10, 1000), of(4, 10, 999)),
+    ];
+    for (wrong, right) in cases {
+        let (Path::Resource(object, _, resource) | Path::ResourceInstance(object, _, resource, _)) =
+            wrong.path
+        else {
+            panic!("it is a resource");
+        };
+        let mut setup = Setup::new();
+        setup.more = ours();
+        let mut setup = setup.accepted();
+        setup.write_server(1, 101);
+        let own = Path::Resource(object, 0, resource).to_string();
+        for path in [&own, &format!("/{object}/0")] {
+            let answer = setup.write_in(DataFormat::Tlv, path, slice::from_ref(&wrong));
+            assert_eq!(answer, ResponseType::BadRequest, "{wrong:?}");
+        }
+        let answer = setup.write_in(DataFormat::Tlv, &own, slice::from_ref(&right));
+        assert_eq!(answer, ResponseType::Changed, "{right:?}");
+        assert_eq!(setup.finish(), ResponseType::Changed, "{right:?}");
+    }
 }
 
 /// What a sensor measures, and where it is.
@@ -1662,18 +1700,23 @@ mod firmware {
         let mut request = Request::new(0, None);
         (installing.execute(0, 2, &arguments, &mut request)).unwrap();
         let pull = || FirmwareUpdate::new(Untouched).with_pull([Protocol::Https]);
-        let objects: [(Box<dyn Object>, Node); 3] = [
-            (Box::new(pull().without_push()), package.clone()),
-            (Box::new(pull()), uri(256)),
-            (Box::new(installing), package),
+        let (now, end) = (ResponseType::BadRequest, ResponseType::Changed);
+        let objects: [(Box<dyn Object>, Node, ResponseType); 3] = [
+            (Box::new(pull().without_push()), package.clone(), end),
+            // That is out of its range, and not taken at all.
+            (Box::new(pull()), uri(256), now),
+            (Box::new(installing), package, end),
         ];
-        for (object, node) in objects {
+        for (object, node, answer) in objects {
             let mut setup = Setup::new();
             setup.more = vec![object];
             let mut setup = setup.accepted();
             setup.write_server(1, 101);
-            assert_eq!(setup.write("/5/0", &[node]), ResponseType::Changed);
-            setup.refused_as(Inconsistency::Object(5));
+            assert_eq!(setup.write("/5/0", &[node]), answer);
+            match answer {
+                ResponseType::Changed => setup.refused_as(Inconsistency::Object(5)),
+                _ => assert_eq!(setup.finish(), ResponseType::Changed),
+            }
         }
     }
 
@@ -2595,9 +2638,11 @@ fn a_configuration_that_is_not_consistent_can_be_corrected() {
     setup.refused_as(Inconsistency::Unpaired(Path::Instance(1, 0)));
     assert_eq!(setup.write("/1/0", &server(0, 101)), ResponseType::Changed);
     setup.refused_as(Inconsistency::ShortServerId(Path::Instance(1, 1)));
+    // Nothing is written with one that is out of its range.
     for id in [0, 65535, -1] {
-        assert_eq!(setup.write("/1/0", &server(0, id)), ResponseType::Changed);
-        setup.refused_as(Inconsistency::ShortServerId(Path::Instance(1, 0)));
+        let written = setup.write("/1/0", &server(0, id));
+        assert_eq!(written, ResponseType::BadRequest);
+        setup.refused_as(Inconsistency::ShortServerId(Path::Instance(1, 1)));
     }
     assert_eq!(setup.delete("/1/0"), ResponseType::Deleted);
     assert_eq!(
@@ -2651,10 +2696,16 @@ fn the_security_object_takes_what_is_in_the_ranges_of_its_table() {
                     (path.to_string(), vec![Node::new(path, value)])
                 }
             };
-            assert_eq!(setup.write(&path, &nodes), ResponseType::Changed);
+            // The table has a range for the first two. That for the third is not in the definition.
+            let is_taken = is_right || resource > 2;
+            let answer = match is_taken {
+                true => ResponseType::Changed,
+                false => ResponseType::BadRequest,
+            };
+            assert_eq!(setup.write(&path, &nodes), answer, "{resource}");
             if is_right {
                 assert_eq!(setup.finish(), ResponseType::Changed, "{resource}");
-            } else {
+            } else if is_taken {
                 setup.refused_as(match resource {
                     10 => Inconsistency::ShortServerId(Path::Instance(0, 1)),
                     _ => Inconsistency::Object(0),

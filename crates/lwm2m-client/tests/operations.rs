@@ -924,6 +924,253 @@ fn a_value_that_is_not_of_its_type_is_an_error_of_the_client() {
     }
 }
 
+/// Has a resource of each type with a range, and takes what it gets.
+#[derive(Clone, Default)]
+struct Ranged(BTreeMap<u16, Values>);
+
+const RANGED: Definition<'static> = Definition::new(
+    9,
+    &[
+        Resource::read_write(0, ValueType::Integer).within(-5, 5),
+        Resource::read_write(1, ValueType::Unsigned).one_of(&[1, 4]),
+        Resource::read_write(2, ValueType::Float).within(-1, 1),
+        Resource::read_write(3, ValueType::Time).within(0, 1000),
+        Resource::read_write(4, ValueType::String).within(1, 3),
+        Resource::read_write(5, ValueType::Opaque).one_of(&[0, 2]),
+        Resource::read_write(6, ValueType::Integer)
+            .multiple()
+            .within(0, 7),
+        Resource::read_write(7, ValueType::Float).one_of(&[1, 2]),
+    ],
+)
+.multiple();
+
+impl Object for Ranged {
+    fn definition(&self) -> Definition<'_> {
+        RANGED
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        self.0.keys().copied().collect()
+    }
+
+    fn has(&self, instance: u16, resource: u16) -> bool {
+        self.0[&instance].contains_key(&resource)
+    }
+
+    fn read(
+        &mut self,
+        instance: u16,
+        resource: u16,
+        _request: &mut Request<Contents>,
+    ) -> Result<Contents, Error> {
+        let contents = self.0[&instance].get(&resource);
+        contents.cloned().ok_or(Error::NotFound)
+    }
+
+    fn write(
+        &mut self,
+        instance: u16,
+        values: Values,
+        _request: &mut Request,
+    ) -> Result<(), Error> {
+        self.0.entry(instance).or_default().extend(values);
+        Ok(())
+    }
+
+    fn can_write(&self, _changes: &BTreeMap<u16, Values>, _server: u16) -> CanWrite {
+        CanWrite::Yes
+    }
+
+    fn replace(
+        &mut self,
+        instance: u16,
+        values: Values,
+        _request: &mut Request,
+    ) -> Result<(), Error> {
+        self.0.insert(instance, values);
+        Ok(())
+    }
+
+    fn create(
+        &mut self,
+        changes: BTreeMap<u16, Values>,
+        _request: &mut Request,
+    ) -> Result<(), Error> {
+        self.0.extend(changes);
+        Ok(())
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
+}
+
+/// Values of the resources of [`Ranged`], and whether they are in the range.
+fn in_and_out_of_range() -> Vec<(u16, Value, bool)> {
+    let text = |text: &str| Value::from(text);
+    let bytes = |count: usize| Value::Opaque(vec![0; count]);
+    vec![
+        (0, (-6).into(), false),
+        (0, (-5).into(), true),
+        (0, 5.into(), true),
+        (0, 6.into(), false),
+        (1, Value::Unsigned(2), false),
+        (1, Value::Unsigned(u64::MAX), false),
+        (1, Value::Unsigned(4), true),
+        (2, (-1.5).into(), false),
+        (2, (-1.0).into(), true),
+        (2, 1.5.into(), false),
+        (3, Value::Time(-1), false),
+        (3, Value::Time(1000), true),
+        (4, text(""), false),
+        (4, text("four"), false),
+        // It is about bytes, and not about letters.
+        (4, text("\u{e9}\u{e9}"), false),
+        (4, text("abc"), true),
+        (5, bytes(1), false),
+        (5, bytes(0), true),
+        (5, bytes(2), true),
+        (6, 8.into(), false),
+        (6, 7.into(), true),
+        (7, 1.5.into(), false),
+        (7, 2.0.into(), true),
+    ]
+}
+
+/// LwM2M Core 1.1, section 6.3.3.
+#[test]
+fn a_value_out_of_the_range_of_its_resource_is_refused_before_the_object_sees_it() {
+    let there = Values::from([(0, 1.into())]);
+    let ranged = Ranged(BTreeMap::from([(0, there)]));
+    for (resource, value, is_right) in in_and_out_of_range() {
+        // Of a resource with instances the first is right, and the second is not.
+        let nodes = |instance: u16| match resource {
+            6 => vec![
+                Node::new(Path::ResourceInstance(9, instance, 6, 0), 0.into()),
+                Node::new(Path::ResourceInstance(9, instance, 6, 1), value.clone()),
+            ],
+            _ => vec![Node::new(
+                Path::Resource(9, instance, resource),
+                value.clone(),
+            )],
+        };
+        let senml = DataFormat::SenmlJson;
+        let own = Path::Resource(9, 0, resource);
+        let json = |path, instance| senml.encode(path, None, &nodes(instance)).unwrap();
+        let (instance, object) = (Path::Instance(9, 0), Path::Object(9));
+        for (at, (method, uri, format, payload, done)) in [
+            (
+                RequestType::Put,
+                own.to_string(),
+                JSON,
+                json(own, 0),
+                "2.04",
+            ),
+            (
+                RequestType::Put,
+                own.to_string(),
+                TLV,
+                tlv(&own.to_string(), &nodes(0)),
+                "2.04",
+            ),
+            (
+                RequestType::Put,
+                "/9/0".into(),
+                JSON,
+                json(instance, 0),
+                "2.04",
+            ),
+            (
+                RequestType::Post,
+                "/9/0".into(),
+                JSON,
+                json(instance, 0),
+                "2.04",
+            ),
+            (
+                RequestType::Post,
+                "/9".into(),
+                JSON,
+                json(object, 5),
+                "2.01",
+            ),
+            (
+                RequestType::IPatch,
+                "/".into(),
+                JSON,
+                json(Path::Root, 0),
+                "2.04",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut peer = Peer::new((ranged.clone(), Server::new(1, 300), Device::default()));
+            let mut asked = request(method, &uri);
+            asked.add_option(CoapOption::ContentFormat, number(format));
+            asked.payload = payload;
+            let answer = code(&peer.ask(asked));
+            let expected = if is_right { done } else { "4.00" };
+            assert_eq!(answer, expected, "{at} {resource} {value:?}");
+            if !is_right {
+                assert_eq!(peer.objects.0.0, ranged.0, "{at} {resource} {value:?}");
+                assert_eq!(peer.events(), []);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_value_that_the_application_has_out_of_its_range_is_an_error_of_the_client() {
+    for (resource, value, is_right) in in_and_out_of_range() {
+        let contents = match resource {
+            6 => [(0, 0.into()), (1, value.clone())].into_iter().collect(),
+            _ => Contents::Single(value.clone()),
+        };
+        let there = Values::from([(resource, contents)]);
+        let ranged = Ranged(BTreeMap::from([(0, there)]));
+        let mut peer = Peer::new((ranged, Server::new(1, 300), Device::default()));
+        for uri in [&format!("/9/0/{resource}"), "/9/0"] {
+            let expected = if is_right { "2.05" } else { "5.00" };
+            assert_eq!(code(&peer.get(uri)), expected, "{uri} {value:?}");
+        }
+    }
+}
+
+/// LwM2M Core 1.1, appendices E.4 and E.5.
+#[test]
+fn our_objects_say_nothing_that_is_out_of_the_ranges_of_their_tables() {
+    let mut device = Device::default();
+    device.power_sources = BTreeMap::from([(0, 8)]);
+    device.battery_level = Some(101);
+    device.errors = BTreeMap::from([(0, 9)]);
+    device.battery_status = Some(7);
+    let mut network = ConnectivityMonitoring::new(NetworkBearer::NbIot, -97);
+    network.link_utilization = Some(101);
+    network.network_code = Some(1000);
+    network.country_code = Some(1000);
+    let mut peer = Peer::new((network, Server::new(1, 300), device));
+    let all = [
+        "/3/0/6", "/3/0/9", "/3/0/11", "/3/0/20", "/4/0/6", "/4/0/9", "/4/0/10",
+    ];
+    for uri in all {
+        assert_eq!(code(&peer.get(uri)), "5.00", "{uri}");
+    }
+    let device = &mut peer.objects.2;
+    device.power_sources = BTreeMap::from([(0, 7)]);
+    device.battery_level = Some(100);
+    device.errors = BTreeMap::from([(0, 8)]);
+    device.battery_status = Some(6);
+    let network = &mut peer.objects.0;
+    network.link_utilization = Some(100);
+    network.network_code = Some(999);
+    network.country_code = Some(999);
+    for uri in all {
+        assert_eq!(code(&peer.get(uri)), "2.05", "{uri}");
+    }
+}
+
 #[test]
 fn a_resource_is_written_in_each_format() {
     let mut peer = Peer::new(objects());
