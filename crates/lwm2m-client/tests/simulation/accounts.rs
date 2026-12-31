@@ -30,8 +30,8 @@ use lwm2m_core::{
 };
 
 use super::{
-    ASK_AGAIN, COUNTS, Dice, Fault, GOES_ON, LEAVES, Meters, SPACING, accept, has_more,
-    is_register, seconds,
+    ACK_TIMEOUT, ASK_AGAIN, COUNTS, Dice, Fault, GOES_ON, LEAVES, Meters, SPACING, accept,
+    has_more, is_register, seconds,
 };
 
 /// What a server may lose the right to, which is all that is observed.
@@ -168,8 +168,24 @@ impl Watch {
 struct Outstanding {
     peer: Peer,
     id: u16,
+    token: Vec<u8>,
     first_sent: Duration,
     is_request: bool,
+    /// Until when at least the client waits for the acknowledgement of the last transmission, and how
+    /// long that is.
+    attempt_until: Duration,
+    timeout: Duration,
+    /// Whether its observation may have ended or begun again, so that it is not sent again (RFC 7641,
+    /// section 4.5.2).
+    may_be_over: bool,
+}
+
+impl Outstanding {
+    /// Whether it is certain to be outstanding still.
+    fn counts(&self, now: Duration) -> bool {
+        let limit = if self.is_request { COUNTS } else { GOES_ON };
+        now < self.first_sent + limit && !(self.may_be_over && self.attempt_until <= now)
+    }
 }
 
 struct World {
@@ -550,7 +566,7 @@ impl World {
 
     /// Whether the server has not acknowledged something for so long that values are to be stored.
     fn is_blocked(&self) -> bool {
-        let late = |one: &&Outstanding| one.first_sent + GRACE <= self.now;
+        let late = |one: &&Outstanding| one.first_sent + GRACE <= self.now && one.counts(self.now);
         let late: Vec<_> = self.outstanding.iter().filter(late).collect();
         // One that was given up may be forgotten with its connection.
         let recent = late.iter().all(|one| self.now < one.first_sent + GOES_ON);
@@ -566,6 +582,12 @@ impl World {
 
     fn settle(&mut self) -> Result<(), Fault> {
         self.take_events();
+        for account in ACCOUNTS {
+            let client = self.endpoint.client(account);
+            if !client.is_some_and(|client| client.is_registered()) {
+                self.note_over(account, None);
+            }
+        }
         while let Some(transmit) = self.endpoint.poll_transmit(self.now) {
             match transmit {
                 Transmit::Datagram(peer, datagram) if self.connected.contains(&peer) => {
@@ -599,6 +621,15 @@ impl World {
             self.note(|| format!("{event:?}"));
             if let Event::Server {
                 short_server_id,
+                event:
+                    lwm2m_client::Event::Observed(path) | lwm2m_client::Event::ObservationEnded(path),
+                ..
+            } = &event
+            {
+                self.note_over(*short_server_id, Some(*path));
+            }
+            if let Event::Server {
+                short_server_id,
                 event: lwm2m_client::Event::ObservationEnded(path),
                 ..
             } = event
@@ -615,6 +646,20 @@ impl World {
                     }
                 }
             }
+        }
+    }
+
+    /// Notes that the observation of this path has ended or begun again, or that all have ended.
+    fn note_over(&mut self, account: u16, path: Option<Path>) {
+        for one in self.outstanding.iter_mut().filter(|one| !one.is_request) {
+            let mut watches = self.watches.iter();
+            let is_it = |watch: &Watch| {
+                watch.token == one.token && path.is_none_or(|path| path == watch.leaf)
+            };
+            // One with a token that the server has given up on is not known any more.
+            let is_known = self.watches.iter().any(|watch| watch.token == one.token);
+            one.may_be_over |=
+                one.peer.short_server_id() == Some(account) && (!is_known || watches.any(is_it));
         }
     }
 
@@ -811,7 +856,17 @@ impl World {
         let id = packet.header.message_id;
         let kind = packet.header.get_type();
         let is_ack = kind == MessageType::Acknowledgement;
-        if packet.header.code == MessageClass::Empty || !self.seen.insert((peer, is_ack, id)) {
+        if packet.header.code == MessageClass::Empty {
+            return Ok(());
+        }
+        if !self.seen.insert((peer, is_ack, id)) {
+            let mut outstanding = self.outstanding.iter_mut();
+            if !is_ack && let Some(one) = outstanding.find(|one| (one.peer, one.id) == (peer, id)) {
+                one.timeout *= 2;
+                one.attempt_until = now + one.timeout;
+                // One that counted as ended has not, so nothing may have gone out in its place.
+                return self.check_count();
+            }
             return Ok(());
         }
         let is_request = matches!(packet.header.code, MessageClass::Request(_));
@@ -819,7 +874,8 @@ impl World {
             self.outstanding
                 .retain(|one| now < one.first_sent + if one.is_request { COUNTS } else { GOES_ON });
             self.spaced.retain(|(_, until)| *until > now);
-            let responses = self.outstanding.iter().filter(|one| !one.is_request);
+            let responses = self.outstanding.iter();
+            let responses = responses.filter(|one| !one.is_request && one.counts(now));
             let responses = responses.count() + self.spaced.len();
             let counts = kind == MessageType::Confirmable || observe::sequence(packet).is_some();
             if !is_request && counts && responses >= self.nstart {
@@ -834,12 +890,14 @@ impl World {
                 self.outstanding.push(Outstanding {
                     peer,
                     id,
+                    token: packet.get_token().to_vec(),
                     first_sent: now,
                     is_request,
+                    attempt_until: now + ACK_TIMEOUT,
+                    timeout: ACK_TIMEOUT,
+                    may_be_over: false,
                 });
-                if self.outstanding.len() > self.nstart {
-                    return Err(format!("{} are outstanding", self.outstanding.len()));
-                }
+                self.check_count()?;
             }
         }
         let account = peer.short_server_id();
@@ -882,6 +940,14 @@ impl World {
             watch.owed = None;
         }
         Ok(())
+    }
+
+    fn check_count(&self) -> Result<(), Fault> {
+        let counted = self.outstanding.iter().filter(|one| one.counts(self.now));
+        match counted.count() {
+            count if count > self.nstart => Err(format!("{count} are outstanding")),
+            _ => Ok(()),
+        }
     }
 
     /// Checks that each has its turn while nothing is lost.
