@@ -30,8 +30,8 @@ The text has many more rules than these lists. Each text gets a page with a row 
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
-| [Core 1.1.1](conformance/core.md) | 292 | 238 | 36 | 1 | 17 | 0 |
 | [Core 1.1.1, appendix E](conformance/core-objects.md) | 93 | 60 | 21 | 0 | 12 | 0 |
+| [Core 1.1.1](conformance/core.md) | 292 | 238 | 36 | 1 | 17 | 0 |
 | [RFC 7252](conformance/rfc7252.md) | 106 | 59 | 28 | 6 | 13 | 3 |
 | [RFC 7641](conformance/rfc7641.md) | 43 | 31 | 7 | 0 | 5 | 0 |
 | [RFC 7959](conformance/rfc7959.md) | 45 | 31 | 9 | 0 | 5 | 0 |
