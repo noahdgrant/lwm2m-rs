@@ -369,6 +369,13 @@ impl Peer {
         assert_eq!(self.sent(), []);
     }
 
+    /// What the server gets when it asks for the second block of what is at the path.
+    fn last_block(&mut self, uri: &str) -> Packet {
+        let mut get = request(RequestType::Get, uri);
+        get.add_option(CoapOption::Block2, vec![1 << 4 | 6]);
+        self.ask(get, b"rest")
+    }
+
     /// The notification that is sent now, which the server acknowledges.
     fn notified(&mut self) -> Packet {
         let notification = self.only();
@@ -1429,6 +1436,117 @@ fn a_late_answer_that_has_to_wait_is_confirmed_with_the_time_of_its_values() {
     peer.acknowledge(&first);
     assert_eq!(notified_at(&peer.events()), [read_at]);
     peer.quiet(seconds(1000));
+}
+
+/// Has the object give what it was asked for first.
+fn give_value(peer: &mut Peer, value: f64) {
+    let ticket = peer.objects.2.tickets.remove(0);
+    (peer.client).answer(ticket, Ok(value.into()), &mut peer.objects, peer.now);
+}
+
+#[test]
+fn a_late_value_that_waits_for_its_turn_is_confirmed_with_the_time_when_it_was_read() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/1", None, b"n");
+    peer.observe("/3300/0/0", None, b"t");
+    peer.meter().name = "b".into();
+    peer.changed(path("/3300/0/1"));
+    let first = peer.only();
+    peer.objects.2.busy = true;
+    peer.set(21.0);
+    // The turn comes, and the object takes its time. Another has the turn meanwhile.
+    peer.acknowledge(&first);
+    peer.objects.2.busy = false;
+    peer.meter().name = "c".into();
+    peer.changed(path("/3300/0/1"));
+    let second = peer.only();
+    peer.now += seconds(1);
+    give_value(&mut peer, 21.0);
+    assert_eq!(peer.sent(), []);
+    let read_at = peer.now;
+    // Nobody says that it has changed.
+    peer.now += seconds(1);
+    peer.meter().value = 22.0;
+    peer.acknowledge(&second);
+    peer.events();
+    assert_eq!(text(&peer.notified()), "21");
+    assert_eq!(notified_at(&peer.events()), [read_at]);
+}
+
+#[test]
+fn a_change_while_an_object_takes_its_time_for_a_first_answer_is_notified() {
+    let mut peer = Peer::new();
+    peer.objects.2.busy = true;
+    peer.give(observe_request("/3300/0/0", None), b"t");
+    peer.pass(seconds(5));
+    peer.sent();
+    peer.objects.2.busy = false;
+    peer.set(21.0);
+    // The object had read it before.
+    give_value(&mut peer, 20.0);
+    assert_eq!(text(&peer.notified()), "20");
+    peer.pass(seconds(3));
+    assert_eq!(text(&peer.notified()), "21");
+}
+
+#[test]
+fn of_values_that_come_one_after_the_other_the_first_says_when_they_were_read() {
+    for is_first in [true, false] {
+        let mut peer = with_two_observed(Config::default());
+        peer.objects.2.busy = true;
+        if is_first {
+            let request = composite(&["/3300/0/0", "/3300/1/0"], Action::Register);
+            peer.give(request, b"n");
+        } else {
+            peer.set(21.0);
+        }
+        peer.pass(seconds(5));
+        peer.sent();
+        let read_at = peer.now;
+        give_value(&mut peer, 21.0);
+        peer.pass(seconds(5));
+        assert_eq!(peer.sent(), []);
+        give_value(&mut peer, 31.0);
+        peer.events();
+        let sent = peer.notified();
+        let told = text(&sent);
+        assert!(told.contains(":21.0") && told.contains(":31.0"), "{told}");
+        let [Event::CompositeNotified { at, .. }] = peer.events()[..] else {
+            panic!("not told that the server has it");
+        };
+        assert_eq!(at, read_at);
+    }
+}
+
+#[test]
+fn a_server_that_still_fetches_the_notification_before_sees_that_there_is_another() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/1", None, b"t");
+    let size = BlockSize::B1024.bytes();
+    let mut notified = vec![];
+    for name in ["x", "y"] {
+        peer.meter().name = name.repeat(size + 10);
+        peer.changed(path("/3300/0/1"));
+        let first = peer.notified();
+        assert!(has_more(&first));
+        notified.push(first);
+        if name == "x" {
+            // It asks for the last block, which is lost.
+            let block = peer.last_block("/3300/0/1");
+            assert_eq!(text(&block), "x".repeat(10));
+            peer.events();
+        }
+    }
+    // It asks again, and nothing in the request says that it is for the one before.
+    let etag = |packet: &Packet| packet.get_first_option(CoapOption::ETag).cloned();
+    let block = peer.last_block("/3300/0/1");
+    assert_ne!(etag(&block), etag(&notified[0]));
+    assert_eq!(etag(&block), etag(&notified[1]));
+    assert_eq!(peer.events().len(), 1);
+    // So it gets the value anew.
+    let again = peer.last_block("/3300/0/1");
+    assert_eq!(text(&again), "y".repeat(10));
+    assert_eq!(peer.events(), []);
 }
 
 #[test]
@@ -2914,14 +3032,18 @@ fn what_is_stored_is_not_dropped_when_the_server_has_the_first_answer() {
     peer.reconnect();
     let first = peer.observe(METER, Some(JSON), b"new");
     peer.whole(METER, Some(JSON), &first);
-    // It has that, and not yet what was before.
-    assert_eq!(peer.events().len(), 1);
+    // It has that, and not yet what was before, so nothing says that it has all.
+    assert_eq!(peer.events(), []);
     peer.quiet(seconds(2));
     peer.pass(seconds(1));
     let first = peer.notified();
     let whole = peer.whole(METER, Some(JSON), &first);
     // The answer before was large too, and never fetched.
     assert_eq!(values(&whole), [20.0, 21.0, 22.0, 22.0]);
+    let [Event::Notified { at, .. }] = peer.events()[..] else {
+        panic!("not told that the server has all");
+    };
+    assert_eq!(at, peer.now);
 }
 
 #[test]

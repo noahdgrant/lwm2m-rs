@@ -392,16 +392,20 @@ pub enum Event {
     ObservationEnded(Path),
     /// The server has a notification: it acknowledged it, and of one that is larger than a block it
     /// has also asked for the last block. The answer that starts an observation counts as one when
-    /// it is confirmable or larger than a block.
+    /// it is confirmable or larger than a block, unless there are older values that the server does not
+    /// have. Those follow it, and the event with them.
     ///
     /// There is none for a notification that is not confirmable
     /// ([`Config::confirm_every`]). That the last block arrived nothing says: when the connection
-    /// ends just then, the server may miss it.
+    /// ends just then, the server may miss it. Nor does a request for that block say of which
+    /// notification it is: a server that still fetches the one before may get the block of this one, and
+    /// asks again when it sees another ETag (RFC 7959, section 2.4).
     #[non_exhaustive]
     Notified {
         /// What it observes.
         path: Path,
-        /// When the values that it has now were read. It has all that were stored before, too,
+        /// When the values that it has now were read, the first of them if an object gave some later than
+        /// others ([`Request::later`]). It has all that were stored before, too,
         /// except what was dropped: past [`Config::max_stored_notifications`], or because the
         /// server did not fetch it.
         at: Duration,
@@ -716,10 +720,18 @@ struct Waiting {
     expires: Duration,
     /// What the object said later of other parts of it.
     read: Answers,
-    /// Whether values may have changed since a part of it was read.
-    told: bool,
+    age: Age,
     /// What it waits for.
     later: Later,
+}
+
+/// How old the values of an answer are.
+#[derive(Clone, Copy, Default)]
+struct Age {
+    /// When the first of those came that an object said later. Without one they were read just now.
+    read_at: Option<Duration>,
+    /// Whether some may have changed since the request came.
+    told: bool,
 }
 
 /// Where a registration is: what the Location-Path and the Location-Query options of the server's answer
@@ -1337,7 +1349,7 @@ impl<R: Random> Client<R> {
         }
         self.observations.changed(access::reach(path));
         for waiting in &mut self.waiting {
-            waiting.told = true;
+            waiting.age.told = true;
         }
     }
 
@@ -1508,12 +1520,13 @@ impl<R: Random> Client<R> {
                     let Waiting {
                         request, expires, ..
                     } = waiting;
-                    let before = Some((waiting.read, waiting.told));
+                    waiting.age.read_at.get_or_insert(now);
+                    let before = Some((waiting.read, waiting.age));
                     self.ask(request, expires, before, objects, now);
                 }
                 (Then::Conclude(done), Answered::Done(Ok(()))) => {
                     if let Outcome::Answered(reply) = self.dispatcher.settle(*done, objects) {
-                        self.conclude(&waiting.request, reply, false, objects, now);
+                        self.conclude(&waiting.request, reply, Age::default(), objects, now);
                     }
                 }
                 (then, Answered::Done(Err(error)) | Answered::Read(Err(error))) => {
@@ -2271,13 +2284,13 @@ impl<R: Random> Client<R> {
     }
 
     /// Gives a request to the objects, and answers it if they can. It is refused when it `expires`.
-    /// `before` is what the objects said later of it, if it was given to them before, and whether
-    /// values may have changed since.
+    /// `before` is what the objects said later of it, if it was given to them before, and how old that
+    /// is.
     fn ask(
         &mut self,
         request: Packet,
         expires: Duration,
-        before: Option<(Answers, bool)>,
+        before: Option<(Answers, Age)>,
         objects: &mut dyn Objects,
         now: Duration,
     ) {
@@ -2289,7 +2302,7 @@ impl<R: Random> Client<R> {
         &mut self,
         mut request: Packet,
         expires: Duration,
-        before: Option<(Answers, bool)>,
+        before: Option<(Answers, Age)>,
         objects: &mut dyn Objects,
         now: Duration,
         question: impl FnOnce(
@@ -2300,7 +2313,7 @@ impl<R: Random> Client<R> {
         ) -> Outcome,
     ) {
         let acknowledged = before.is_some();
-        let (read, told) = before.unwrap_or_default();
+        let (read, age) = before.unwrap_or_default();
         let left = (self.held_until).filter(|until| *until > now);
         let left = left.map(|until| until.saturating_sub(now).min(LONGEST_WAIT));
         let held = left.map(|left| left.as_secs().max(1) as u32);
@@ -2321,7 +2334,7 @@ impl<R: Random> Client<R> {
             self.touched(path);
         }
         match outcome {
-            Outcome::Answered(reply) => self.conclude(&request, reply, told, objects, now),
+            Outcome::Answered(reply) => self.conclude(&request, reply, age, objects, now),
             Outcome::Later(later) => {
                 if !acknowledged {
                     self.transfers.acknowledge(&request);
@@ -2330,20 +2343,19 @@ impl<R: Random> Client<R> {
                     request,
                     expires,
                     read,
-                    told,
+                    age,
                     later,
                 });
             }
         }
     }
 
-    /// Answers a request, and acts on what it did. `told` is whether values may have changed since
-    /// it read them.
+    /// Answers a request, and acts on what it did.
     fn conclude(
         &mut self,
         request: &Packet,
         reply: Reply,
-        told: bool,
+        age: Age,
         objects: &mut dyn Objects,
         now: Duration,
     ) {
@@ -2354,7 +2366,7 @@ impl<R: Random> Client<R> {
         let observer = self.transfers.observer(request);
         match reading {
             Some(reading) => {
-                self.observe(request, reply.response, reading, told, objects, now);
+                self.observe(request, reply.response, reading, age, objects, now);
             }
             None => drop(self.respond(request, reply.response)),
         }
@@ -2404,7 +2416,7 @@ impl<R: Random> Client<R> {
         request: &Packet,
         mut response: Packet,
         reading: Reading,
-        told: bool,
+        age: Age,
         objects: &mut dyn Objects,
         now: Duration,
     ) {
@@ -2424,7 +2436,7 @@ impl<R: Random> Client<R> {
                 observer,
                 reading,
                 confirmable,
-                told,
+                age.told,
                 now,
                 &self.dispatcher,
             );
@@ -2436,11 +2448,12 @@ impl<R: Random> Client<R> {
         {
             let sent = Sent::new(
                 now,
+                age.read_at.unwrap_or(now),
                 id.map(|id| (id, confirmable)),
                 self.transfers.is_kept(&observer),
             );
             let observed = reading.scope.observed();
-            (self.observations).add(observer, reading, id, sent, told, &self.dispatcher);
+            (self.observations).add(observer, reading, id, sent, age.told, &self.dispatcher);
             self.events.push_back(observed);
         }
     }
