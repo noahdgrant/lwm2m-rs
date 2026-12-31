@@ -114,6 +114,8 @@ struct Look {
     ticket: TicketId,
     place: Place,
     read: Answers,
+    /// When the first of those came.
+    read_at: Option<Duration>,
     expires: Duration,
 }
 
@@ -130,6 +132,8 @@ struct Report {
 /// The last message to the server that has values.
 pub(crate) struct Sent {
     at: Duration,
+    /// When its values were read, the first of them.
+    read_at: Duration,
     /// The number of the last report in it.
     report: u64,
     /// Whether it has all that were owed before, too. The answer that starts an observation does
@@ -149,10 +153,16 @@ pub(crate) struct Sent {
 impl Sent {
     /// What was sent now, in the message with this ID, and whether that is confirmable. Without
     /// one it went in an acknowledgement. `large` is whether the server is to fetch the rest.
-    pub(crate) fn new(at: Duration, message: Option<(u16, bool)>, large: bool) -> Self {
+    pub(crate) fn new(
+        at: Duration,
+        read_at: Duration,
+        message: Option<(u16, bool)>,
+        large: bool,
+    ) -> Self {
         let spaced = message.is_some_and(|(_, confirmable)| !confirmable);
         Self {
             at,
+            read_at,
             report: 0,
             has_history: false,
             id: message.and_then(|(id, confirmable)| confirmable.then_some(id)),
@@ -228,8 +238,8 @@ struct Observation {
     /// Nothing is done before this, such as after an object could not say what it holds.
     not_before: Duration,
     look: Option<Look>,
-    /// What an object said later, when the turn to send it was over.
-    fresh: Option<Vec<Node>>,
+    /// What an object said later, when the turn to send it was over, and when that was read.
+    fresh: Option<(Duration, Vec<Node>)>,
     /// What has changed so that it is to be reported as soon as its `pmin` allows.
     change: Option<Path>,
     periods: Periods,
@@ -484,7 +494,7 @@ impl Observations {
             observer,
             reading,
             None,
-            Sent::new(now, None, false),
+            Sent::new(now, now, None, false),
             told,
             dispatcher,
         );
@@ -837,7 +847,7 @@ impl Observations {
         let can_act = can_act && self.way(observation, context).is_some();
         let fresh = self.list.get_mut(index).map(|o| &mut o.fresh);
         match fresh.filter(|_| can_act).and_then(Option::take) {
-            Some(nodes) => self.act(index, nodes, context),
+            Some((read_at, nodes)) => self.act(index, nodes, read_at, context),
             None => self.look(index, context),
         }
     }
@@ -855,6 +865,7 @@ impl Observations {
                 && look.ticket == ticket
             {
                 look.read.insert(look.place, result);
+                look.read_at.get_or_insert(context.now);
                 return self.look(index, context);
             }
         }
@@ -991,18 +1002,22 @@ impl Observations {
         };
         let is_composite = observation.scope.is_composite();
         let can_lack_some = observation.scope.can_lack_some();
-        let (read, expires) = match observation.look.take() {
+        let (read, read_at, expires) = match observation.look.take() {
             Some(mut look) if look.expires <= now && can_lack_some => {
                 // One that says nothing does not keep the others from the server.
                 look.read.insert(look.place, Err(Error::Unavailable));
-                (look.read, now.saturating_add(self.limits.patience))
+                (
+                    look.read,
+                    look.read_at,
+                    now.saturating_add(self.limits.patience),
+                )
             }
             Some(look) if look.expires <= now => return self.put_off(index, context),
-            Some(look) => (look.read, look.expires),
+            Some(look) => (look.read, look.read_at, look.expires),
             None => {
                 observation.told = false;
                 let expires = now.saturating_add(self.limits.patience);
-                (Answers::new(), expires)
+                (Answers::new(), None, expires)
             }
         };
         let waited = !read.is_empty();
@@ -1029,6 +1044,7 @@ impl Observations {
                     ticket,
                     place,
                     read,
+                    read_at,
                     expires,
                 });
                 return;
@@ -1046,6 +1062,7 @@ impl Observations {
             // The object does not know now, and may later.
             Err(_) => return self.put_off(index, context),
         };
+        let read_at = read_at.unwrap_or(now);
         observation.looked_at = now;
         if is_composite && !self.fits(index, &nodes) {
             // It has grown. The server is told that it gets no more.
@@ -1061,7 +1078,7 @@ impl Observations {
             return;
         };
         if self.way(observation, context).is_some() {
-            return self.act(index, nodes, context);
+            return self.act(index, nodes, read_at, context);
         }
         // Others had the turn while an object took its time. It would take it again at the next.
         let wanted = [observation.report_at(), observation.repeat_at(&self.limits)];
@@ -1069,7 +1086,7 @@ impl Observations {
             && earliest(wanted).is_some_and(|at| at <= now)
             && let Some(observation) = self.list.get_mut(index)
         {
-            observation.fresh = Some(nodes);
+            observation.fresh = Some((read_at, nodes));
         }
     }
 
@@ -1092,7 +1109,13 @@ impl Observations {
     }
 
     /// Sends or stores these values, as it is time.
-    fn act(&mut self, index: usize, mut nodes: Vec<Node>, context: &mut Context<'_>) {
+    fn act(
+        &mut self,
+        index: usize,
+        mut nodes: Vec<Node>,
+        read_at: Duration,
+        context: &mut Context<'_>,
+    ) {
         // They may have been read before the server lost the right to (LwM2M Core 1.1, section
         // 8.2.4).
         match self.list.get(index).map(|observation| &observation.scope) {
@@ -1108,7 +1131,7 @@ impl Observations {
         match way {
             // It stays due, and has the values of when it is sent.
             Some(Way::Send) if context.is_away => self.needs_update = true,
-            Some(Way::Send) => self.send(index, nodes, context),
+            Some(Way::Send) => self.send(index, nodes, read_at, context),
             Some(Way::Store) => drop(self.note(index, nodes, false, context)),
             None => {}
         }
@@ -1198,7 +1221,13 @@ impl Observations {
     }
 
     /// Notifies the server of these values, and of the reports that it is not known to have.
-    fn send(&mut self, index: usize, nodes: Vec<Node>, context: &mut Context<'_>) {
+    fn send(
+        &mut self,
+        index: usize,
+        nodes: Vec<Node>,
+        read_at: Duration,
+        context: &mut Context<'_>,
+    ) {
         let now = context.now;
         let dispatcher = context.dispatcher;
         let Some(observation) = self.list.get(index) else {
@@ -1289,7 +1318,7 @@ impl Observations {
             link.sent = Sent {
                 report: number,
                 has_history: !is_first,
-                ..Sent::new(now, Some((id, confirm)), large)
+                ..Sent::new(now, read_at, Some((id, confirm)), large)
             };
             if is_first && !observation.stored.is_empty() {
                 link.sent.until = now.saturating_add(SPACING);
@@ -1441,7 +1470,7 @@ impl Observation {
         }
         link.unfetched = 0;
         let Sent {
-            at,
+            read_at,
             report,
             has_history,
             ..
@@ -1449,9 +1478,10 @@ impl Observation {
         self.stored
             .retain(|stored| stored.number > report || !has_history);
         self.known |= self.last.number <= report;
+        let lacks_older = self.stored.iter().any(|stored| stored.number < report);
         // Once for each message.
-        if mem::take(&mut link.sent.is_awaited) {
-            events.push_back(self.scope.notified(at));
+        if mem::take(&mut link.sent.is_awaited) && !lacks_older {
+            events.push_back(self.scope.notified(read_at));
         }
     }
 
