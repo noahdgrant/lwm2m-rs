@@ -2519,17 +2519,17 @@ fn a_server_whose_account_is_gone_gets_to_nothing_any_more() {
         .bootstrap(&mut world.objects, world.now)
         .unwrap();
     world.settle();
-    world.ask(peer, RequestType::Get, "/3/0/16", &[]);
-    assert_eq!(world.answer(peer), ResponseType::NotFound);
-    assert!(world.is_registered(2));
-    assert_eq!(world.endpoint.security_instance(peer), None);
-    // What it has observed neither.
-    world.notifications([]);
+    // It is not told of what it has observed.
+    world.answered.clear();
     let write = write_many(&world, 1);
     world.receive(world.peer(2), &write);
     world.settle();
     assert_eq!(world.objects.4.values[&0], 1);
-    assert_eq!(world.notifications([1]), [0]);
+    assert!(world.answered.iter().all(|(id, _)| *id != 1));
+    world.ask(peer, RequestType::Get, "/3/0/16", &[]);
+    assert_eq!(world.answer(peer), ResponseType::NotFound);
+    assert!(world.is_registered(2));
+    assert_eq!(world.endpoint.security_instance(peer), None);
     // The De-register may be acknowledged for 247 seconds.
     world.run(5);
     assert!(!world.connected.contains_key(&peer));
