@@ -16,11 +16,11 @@ The specifications list what an implementation has to have in their appendix B, 
 | Client, LwM2M 1.0.2 | 28 | 2 | 0 | 26 | 2 | 10 |
 | Client, Core 1.1.1 | 35 | 2 | 0 | 34 | 1 | 8 |
 | Client, Transport 1.1.1 | 3 | 2 | 0 | 8 | 2 | 6 |
-| Server, LwM2M 1.0.2 | 34 | 4 | 2 | 5 | 0 | 1 |
-| Server, Core 1.1.1 | 45 | 1 | 0 | 11 | 0 | 2 |
+| Server, LwM2M 1.0.2 | 33 | 5 | 2 | 5 | 0 | 1 |
+| Server, Core 1.1.1 | 43 | 3 | 0 | 11 | 0 | 2 |
 | Server, Transport 1.1.1 | 1 | 2 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 147 | 13 | 4 | 84 | 5 | 27 |
+| All | 144 | 16 | 4 | 84 | 5 | 27 |
 
 An item that is in the lists of Core and of Transport counts in both. The headings below say where that is so, and an item without a word about it is in Core's. `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
@@ -218,14 +218,14 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 |---|---|---|---|---|
 | Register | CR-001-S-M | CR-001-S-M | Yes | `a_client_stays_registered_until_it_deregisters`, `leshans_client_registers_with_us_over_ipv4`, `a_wrong_register_is_refused` |
 | Endpoint Client Name | CR-002-S-M | CR-002-S-M | Yes | `what_leshan_registers_with_is_read`, `who_may_register_is_decided_by_the_access`, `a_client_registers_only_under_the_name_of_its_identity` |
-| Lifetime | CR-003-S-M | CR-003-S-M | Yes | `a_registration_ends_when_its_lifetime_and_the_grace_pass` |
+| Lifetime | CR-003-S-M | CR-003-S-M | Partly | `a_registration_ends_when_its_lifetime_and_the_grace_pass`. It is removed 93 seconds after its lifetime by default (`grace`), and not at its end |
 | LwM2M Version | CR-004-S-M | CR-004-S-M | Yes | `a_wrong_register_is_refused`, `a_version_1_0_client_registers_and_turns_queue_mode_off` |
 | Binding Mode | CR-005-S-M | CR-005-S-M | Yes | `each_version_has_its_bindings`, `an_update_can_turn_queue_mode_on_and_off` |
 | SMS Number | CR-006-S-M | CR-006-S-M | Yes | `a_register_is_written_as_each_version_has_it`, `an_update_changes_what_it_has_and_no_more`. The application gets it. There is no SMS binding. |
 | Objects and Object Instances | CR-007-S-M | CR-007-S-M | Yes | `what_leshan_sends_is_read_and_written_the_same`, `a_register_in_blocks_registers_with_all_objects`, `an_object_with_a_version_that_cannot_be_read_does_not_stop_a_register_or_an_update` |
 | Update | CR-008-S-M | CR-008-S-M | Yes | `an_update_changes_what_it_has_and_no_more`, `only_the_identity_that_registered_updates_and_deregisters` |
 | De-register | CR-009-S-M | CR-009-S-M | Yes | `a_client_stays_registered_until_it_deregisters` |
-| A client that sends no Update is removed, with its observations | – | CR-010-S-M | Yes | `a_registration_ends_when_its_lifetime_and_the_grace_pass`, `an_observation_ends_with_the_registration`, `leshans_client_expires_when_it_is_killed` |
+| A client that sends no Update is removed, with its observations | – | CR-010-S-M | Partly | `a_registration_ends_when_its_lifetime_and_the_grace_pass`, `an_observation_ends_with_the_registration`, `leshans_client_expires_when_it_is_killed`. Only after the `grace`, as with CR-003-S-M |
 | Registration control resources (`/1/x/13` to `/1/x/20`) | – | CR-011-S-O | Yes | `a_device_from_the_factory_is_bootstrapped_and_registers_with_its_servers_in_order`. The bootstrap server writes them as any other values. |
 
 ### Device management

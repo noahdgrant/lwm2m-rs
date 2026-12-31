@@ -756,6 +756,40 @@ fn a_step_counts_from_the_last_value_notified() {
     assert_eq!(peer.sent(), []);
 }
 
+/// LwM2M Core 1.1, table 5.1.2.-2, and draft-ietf-core-dynlink-07, section 4.7.
+#[test]
+fn each_notification_begins_all_conditions_again() {
+    let mut peer = Peer::new();
+    peer.write_attributes("/3300/0/0?st=5&pmax=60");
+    peer.observe("/3300/0/0", None, b"t");
+    peer.set(23.0);
+    peer.quiet(seconds(59));
+    peer.pass(seconds(1));
+    assert_eq!(peer.value(), "23");
+    // The step is from the value that `pmax` had notified.
+    peer.set(27.0);
+    assert_eq!(peer.sent(), []);
+    peer.set(28.0);
+    assert_eq!(peer.value(), "28");
+
+    let mut peer = Peer::new();
+    peer.write_attributes("/3300/0/0?gt=25&pmin=10");
+    peer.observe("/3300/0/0", None, b"t");
+    // It crosses the threshold, and is back before `pmin` is over. The notification is still due,
+    // and has the value of its own time.
+    peer.set(30.0);
+    peer.set(21.0);
+    peer.quiet(seconds(9));
+    peer.pass(seconds(1));
+    assert_eq!(peer.value(), "21");
+    // So the next crossing is another.
+    peer.pass(seconds(10));
+    peer.set(24.0);
+    assert_eq!(peer.sent(), []);
+    peer.set(26.0);
+    assert_eq!(peer.value(), "26");
+}
+
 #[test]
 fn the_evaluation_periods_say_when_to_look() {
     let mut peer = Peer::new();
