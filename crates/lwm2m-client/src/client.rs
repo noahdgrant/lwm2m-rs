@@ -1524,6 +1524,7 @@ impl<R: Random> Client<R> {
     pub fn deregister(&mut self, now: Duration) {
         self.observations.clear();
         self.transfers.note_time(now);
+        self.observations.stop(&mut self.transfers);
         let free_by = self.transfers.free_by().unwrap_or(now);
         let until = free_by.max(now).saturating_add(self.patience);
         match &mut self.state {
@@ -2134,10 +2135,19 @@ impl<R: Random> Client<R> {
                 self.observations.fetched(token, &mut self.events);
                 true
             }
+            blockwise::Event::Repeated(ref token) => {
+                self.observations.asked_again(token);
+                true
+            }
+            blockwise::Event::Refused(ref token) => {
+                self.end_observation(token);
+                true
+            }
             blockwise::Event::Rejected(id) => {
                 let ended = self.observations.rejected(id);
                 let is_one = ended.is_some();
                 self.events.extend(ended);
+                self.observations.stop(&mut self.transfers);
                 is_one
             }
             blockwise::Event::TimedOut(id) => {
@@ -2151,6 +2161,13 @@ impl<R: Random> Client<R> {
             }
             _ => false,
         }
+    }
+
+    /// Ends the observation that the server has made with this token, if there is one.
+    fn end_observation(&mut self, token: &[u8]) {
+        let ended = self.observations.cancel(token);
+        self.events.extend(ended);
+        self.observations.stop(&mut self.transfers);
     }
 
     /// Whether the server may ask something.
@@ -2168,8 +2185,7 @@ impl<R: Random> Client<R> {
             State::Registered(_) | State::Deregistering { .. } => {
                 if observe::action(&request) == Some(Action::Deregister) {
                     let token = request.get_token();
-                    let ended = self.observations.cancel(token);
-                    self.events.extend(ended);
+                    self.end_observation(token);
                     // Those that still wait for their first answer get it as a Read does.
                     for Waiting { request, .. } in &mut self.waiting {
                         if request.get_token() == token {
@@ -2336,6 +2352,7 @@ impl<R: Random> Client<R> {
         let observer = context.transfers.observer(request);
         let (accepted, ended) = observations.accept(&observer, &reading, dispatcher, &mut response);
         self.events.extend(ended);
+        self.observations.stop(&mut self.transfers);
         let leaves_at = self.transfers.respond_at(request);
         if accepted && leaves_at.is_none_or(|at| at > now) {
             self.transfers.respond_later(request);
@@ -2406,8 +2423,7 @@ impl<R: Random> Client<R> {
         if observes && sent.is_ok() && !is_notification {
             // It tells the server that it is not on the list of observers, also when it was before (RFC
             // 7641, sections 4.1 and 4.2).
-            let ended = self.observations.cancel(request.get_token());
-            self.events.extend(ended);
+            self.end_observation(request.get_token());
         }
         if is_too_large {
             return Err(SendError::TooLarge);
@@ -2595,6 +2611,7 @@ impl<R: Random> Client<R> {
         // Nothing is answered until the client is registered.
         self.forget_requests();
         self.observations.suspend();
+        self.observations.stop(&mut self.transfers);
         self.drop_sending(Failure::Unregistered);
         self.state = State::Registering { leaving };
         let sent = match self.wanted.register_request() {
@@ -2615,6 +2632,7 @@ impl<R: Random> Client<R> {
         now: Duration,
     ) {
         self.observations.suspend();
+        self.observations.stop(&mut self.transfers);
         self.drop_sending(Failure::Unregistered);
         let request = location.request(RequestType::Delete);
         self.state = State::Deregistering {

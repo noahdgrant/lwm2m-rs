@@ -31,7 +31,7 @@ use core::{mem, time::Duration};
 use lwm2m_core::{
     attributes::Attributes,
     blockwise::{Observer, Transfers},
-    coap::{CoapOption, MessageType, Packet, ResponseType, option_value},
+    coap::{MessageType, Packet, ResponseType},
     data::{DataFormat, Node, Value},
     exchange::{SPACING, SendError},
     observe,
@@ -178,6 +178,11 @@ struct Link {
     unconfirmed: bool,
     /// How many large ones it did not fetch, since the last that it has.
     unfetched: u8,
+    /// Whether it has confirmed any notification.
+    is_heard: bool,
+    /// Whether it has repeated its request and may have no response to it, so that another
+    /// notification is to be sent now.
+    asked_again: bool,
 }
 
 /// A first notification that could not leave when the server asked for it.
@@ -304,6 +309,8 @@ struct Over {
     /// The token of each, and [`Link::notified_at`], for as long as that message may still arrive. No
     /// more than there may be observations.
     notified: VecDeque<(Vec<u8>, Duration)>,
+    /// The last messages of those that ended since [`Observations::stop`].
+    ended: Vec<u16>,
     /// The earliest [`Link::confirmed_at`] of them. A new observation goes on from it, as a request
     /// confirms nothing (RFC 7641, sections 4.5 and 7), until the server confirms a notification of
     /// one that did.
@@ -525,6 +532,8 @@ impl Observations {
             notified_at: id.map(|_| now).or(notified_at),
             unconfirmed,
             unfetched: 0,
+            is_heard: false,
+            asked_again: false,
         };
         let mut observation = Observation {
             scope: reading.scope,
@@ -621,6 +630,7 @@ impl Observations {
             }
             link.confirmed_at = now;
             link.is_lossy = false;
+            link.is_heard = true;
             if !link.sent.whole && link.unfetched >= MAX_UNFETCHED {
                 // These are the newest values alone, and it has left as many before. It is not
                 // sent them again and again.
@@ -679,6 +689,27 @@ impl Observations {
         index.map(|index| self.over.adrift.remove(index)).is_some()
     }
 
+    /// Has no message of the observations that are over sent again, or for the first time, as what
+    /// comes next with their tokens is newer (RFC 7641, sections 4.4 and 4.5.2). One that was sent
+    /// takes up its turn until it is acknowledged, or the time for that is over.
+    pub(crate) fn stop(&mut self, transfers: &mut Transfers) {
+        for id in mem::take(&mut self.over.ended) {
+            if !transfers.supersede(id) {
+                self.settled(id);
+            }
+        }
+    }
+
+    /// The server has repeated the request that began the observation with this token, and got only an
+    /// acknowledgement. When it has not confirmed any notification, and none is on its way that it has
+    /// to, it may wait for its response still, so it is sent one more, once `pmin` is over.
+    pub(crate) fn asked_again(&mut self, token: &[u8]) {
+        let mut links = self.list.iter_mut().filter_map(|it| it.link.as_mut());
+        if let Some(link) = links.find(|link| link.observer.token() == token) {
+            link.asked_again = !link.is_heard && link.sent.id.is_none();
+        }
+    }
+
     /// Notes that the messages before are of a connection that is no more.
     pub(crate) fn disconnected(&mut self) {
         for observation in &mut self.list {
@@ -686,6 +717,7 @@ impl Observations {
         }
         self.over.adrift.clear();
         self.over.notified.clear();
+        self.over.ended.clear();
     }
 
     /// Notes that the registration is over, and with it what the server observes. If it is to be
@@ -956,7 +988,7 @@ impl Observations {
                 return;
             }
             // It is gone, or cannot be read any more.
-            Err(Refusal::Code(code)) if !dispatch::is_for_now(code) => {
+            Err(Refusal::Code(code) | Refusal::Because(code, _)) if !dispatch::is_for_now(code) => {
                 return self.end(index, code, context);
             }
             // The object does not know now, and may later.
@@ -1192,6 +1224,7 @@ impl Observations {
             link.unconfirmed = !confirm;
             link.is_lossy |= !confirm;
             link.notified_at = Some(now);
+            link.asked_again = false;
             link.unfetched = unfetched;
             link.sent = Sent {
                 report: number,
@@ -1211,9 +1244,7 @@ impl Observations {
         // It is good until the next, which without a `pmax` is when it changes (RFC 7641, section
         // 4.3.1).
         let max_age = max_period.and_then(|period| u32::try_from(period.as_secs()).ok());
-        let max_age = option_value::OptionValueU32(max_age.unwrap_or(u32::MAX));
-        response.clear_option(CoapOption::MaxAge);
-        response.add_option_as(CoapOption::MaxAge, max_age);
+        dispatch::set_max_age(response, max_age.unwrap_or(u32::MAX));
     }
 
     /// Ends an observation, and tells the server why (RFC 7641, section 4.2).
@@ -1221,6 +1252,7 @@ impl Observations {
         let mut observation = self.list.remove(index);
         let observer = observation.link.as_ref().map(|link| link.observer.clone());
         observation.unlink(&mut self.over);
+        self.stop(context.transfers);
         if let Some(observer) = observer {
             // If it cannot be sent, the server gets no more notifications and that is all.
             let mut last = dispatch::response(code);
@@ -1349,11 +1381,13 @@ impl Observation {
             is_lossy,
             observer,
             notified_at,
+            recent,
             ..
         }) = self.link.take()
         {
             let token = observer.token().to_vec();
             (left.notified).extend(notified_at.map(|at| (token, at)));
+            left.ended.extend(recent.back());
             left.adrift.extend(sent.id.map(|id| (id, sent.at)));
             left.confirmed_at = earliest([left.confirmed_at, Some(confirmed_at)]);
             left.is_lossy |= is_lossy;
@@ -1392,7 +1426,7 @@ impl Observation {
             true => link.confirm_by().max(spaced),
             false => Duration::MAX,
         };
-        if !self.known || !self.stored.is_empty() {
+        if link.asked_again || !self.known || !self.stored.is_empty() {
             Some(allowed.min(latest))
         } else {
             let confirm = link.unconfirmed.then(|| link.confirm_at(limits))?;
@@ -1411,7 +1445,7 @@ impl Observation {
         if let Some(owed) = self.owed {
             return owed.confirmable;
         }
-        let owed = !self.known || !self.stored.is_empty();
+        let owed = !self.known || !self.stored.is_empty() || link.asked_again;
         // The next can be sent only when `pmin` is over, which may be too late.
         let next_at = at.saturating_add(self.periods.least_min);
         owed || link.confirm_at(limits) <= at || link.confirm_by() < next_at

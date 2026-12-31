@@ -95,6 +95,10 @@ const CALM_QUIET: Duration = Duration::from_secs(100);
 /// 7641, section 4.5.1).
 const GOES_ON: Duration = Duration::from_secs(62);
 
+/// How long the client waits at least for an acknowledgement before it sends a message again, which
+/// doubles each time (RFC 7252, section 4.2).
+const ACK_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// How long a notification counts that is not to be acknowledged (RFC 7641, section 4.5.1).
 const SPACING: Duration = Duration::from_secs(3);
 
@@ -380,6 +384,24 @@ struct Outstanding {
     token: Vec<u8>,
     first_sent: Duration,
     is_request: bool,
+    is_notification: bool,
+    /// Until when at least the client waits for the acknowledgement of the last transmission, and how
+    /// long that is.
+    attempt_until: Duration,
+    timeout: Duration,
+    /// Whether its observation has ended or begun again, so that it is not sent again (RFC 7641,
+    /// section 4.5.2).
+    is_over: bool,
+    /// The same, or that of another observation of the path. The events do not say which.
+    may_be_over: bool,
+}
+
+impl Outstanding {
+    /// Whether it is certain to be outstanding still.
+    fn counts(&self, now: Duration) -> bool {
+        let limit = if self.is_request { COUNTS } else { GOES_ON };
+        now < self.first_sent + limit && !(self.may_be_over && self.attempt_until <= now)
+    }
 }
 
 /// A large notification that the server fetches.
@@ -1070,6 +1092,9 @@ impl World {
             }
         }
         self.take_events()?;
+        if !self.client.is_registered() {
+            self.note_over(None);
+        }
         for packet in counted {
             self.check_outstanding(&packet)?;
         }
@@ -1079,6 +1104,17 @@ impl World {
             self.after(wait, Next::Answer(ticket, contents));
         }
         Ok(())
+    }
+
+    /// Notes that the observation of this path has ended or begun again, or that all have ended.
+    fn note_over(&mut self, path: Option<Path>) {
+        for one in self.outstanding.iter_mut().filter(|it| it.is_notification) {
+            let watch = &self.watches[usize::from(one.token[2])];
+            let same = self.watches.iter().filter(|other| other.path == watch.path);
+            let is_it = path.is_none_or(|path| path == watch.path);
+            one.may_be_over |= is_it;
+            one.is_over |= is_it && (path.is_none() || same.count() == 1);
+        }
     }
 
     /// Notes that some messages do not wait for an acknowledgement any more.
@@ -1094,20 +1130,28 @@ impl World {
         if self.ended.contains(&id) {
             return Err(format!("{id} is sent after it has ended"));
         }
-        if self.outstanding.iter().any(|one| one.id == id) {
-            return Ok(());
+        let now = self.now;
+        if let Some(one) = self.outstanding.iter_mut().find(|one| one.id == id) {
+            if one.is_over {
+                return Err(format!("{id} is sent again after its observation"));
+            }
+            one.timeout *= 2;
+            one.attempt_until = now + one.timeout;
+            // One that counted as ended has not, so nothing may have gone out in its place.
+            return self.check_count();
         }
         // What the client says of a request does not matter, and nothing tells when it gives up on a
         // late answer.
-        let now = self.now;
         let before = self.outstanding.len();
         self.end(|one| one.is_request && one.first_sent + COUNTS <= now);
         self.unheard += before - self.outstanding.len();
         self.end(|one| !one.is_request && one.first_sent + GOES_ON <= now);
+        self.end(|one| one.is_over && one.attempt_until <= now);
         self.spaced.retain(|until| *until > now);
         let path = packet.get_first_option(CoapOption::UriPath);
         if path.is_none() {
             let responses = self.outstanding.iter().filter(|one| !one.is_request);
+            let responses = responses.filter(|one| one.counts(now));
             let others = responses.count() + self.spaced.len();
             if others >= self.nstart {
                 return Err(format!(
@@ -1124,8 +1168,18 @@ impl World {
             token: packet.get_token().to_vec(),
             first_sent: now,
             is_request: path.is_some(),
+            is_notification: observe::sequence(packet).is_some(),
+            attempt_until: now + ACK_TIMEOUT,
+            timeout: ACK_TIMEOUT,
+            is_over: false,
+            may_be_over: false,
         });
-        let ids: Vec<_> = self.outstanding.iter().map(|one| one.id).collect();
+        self.check_count()
+    }
+
+    fn check_count(&mut self) -> Result<(), Fault> {
+        let counted = self.outstanding.iter().filter(|one| one.counts(self.now));
+        let ids: Vec<_> = counted.map(|one| one.id).collect();
         self.note(|| format!("outstanding are {ids:?}"));
         if ids.len() > self.nstart {
             return Err(format!("{ids:?} are outstanding at a time"));
@@ -1151,6 +1205,9 @@ impl World {
                 _ => {}
             }
             self.leaving |= event == Event::Executed(Path::Resource(1, 0, 4));
+            if let Event::ObservationEnded(path) | Event::Observed(path) = event {
+                self.note_over(Some(path));
+            }
             if let Event::ObservationEnded(path) = event {
                 // The server rejected a message of it, such as the answer to a request to observe
                 // from before a new registration.

@@ -741,13 +741,14 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         let path = request.get_option(CoapOption::UriPath);
         let mut path = path.into_iter().flatten();
         let code = match (path.next(), path.next()) {
-            (Some(bs), None) if bs == BOOTSTRAP_PATH.as_bytes() => match request.header.code {
-                MessageClass::Request(RequestType::Post) => {
-                    self.handle_bootstrap(address, request, now);
-                    return;
-                }
-                _ => ResponseType::MethodNotAllowed,
-            },
+            // The only method that there is. It comes before the path (RFC 7252, section 5.8).
+            _ if request.header.code != MessageClass::Request(RequestType::Post) => {
+                ResponseType::MethodNotAllowed
+            }
+            (Some(bs), None) if bs == BOOTSTRAP_PATH.as_bytes() => {
+                self.handle_bootstrap(address, request, now);
+                return;
+            }
             _ => ResponseType::NotFound,
         };
         self.respond(address, request, response(code));

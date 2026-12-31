@@ -1203,7 +1203,7 @@ fn a_bootstrap_server_writes_what_the_others_can_only_read() {
             }
         }
         assert_eq!(setup.device.power_sources, BTreeMap::from([(1, 5)]));
-        assert_eq!(setup.device.errors, [2]);
+        assert_eq!(setup.device.errors, BTreeMap::from([(1, 2)]));
         let bearers = [(0, 6), (1, 21)].into_iter().collect();
         assert_eq!(setup.holds(4, 1), Some(bearers));
         // Optional ones that it left out are gone, unless only the device can know them.
@@ -1224,7 +1224,9 @@ fn what_our_objects_cannot_hold_is_not_consistent_and_changes_nothing() {
         (of(3, 0, long.as_str()), "them".into()),
         (of(3, 9, 101), 100.into()),
         (of(3, 10, -1), Value::from(0)),
-        (of(3, 14, "x".repeat(65)), "+01:00".into()),
+        (of(3, 14, "1:00"), "+01:00".into()),
+        (of(3, 15, "Europe Paris"), "Europe/Paris".into()),
+        (of(3, 15, "Europe/Pari"), "Europe/Paris".into()),
         (of(3, 16, "S"), "U".into()),
         (of(4, 0, 8), 7.into()),
         (of(4, 2, i64::MAX), (-1).into()),
@@ -1239,6 +1241,7 @@ fn what_our_objects_cannot_hold_is_not_consistent_and_changes_nothing() {
         };
         let mut setup = Setup::new();
         setup.more = ours();
+        setup.device.knows_timezone = Some(|name| name == "Europe/Paris");
         let mut setup = setup.accepted();
         setup.write_server(1, 101);
         let path = node.path.to_string();
@@ -1734,6 +1737,29 @@ fn a_write_that_cannot_be_done_is_refused_and_leaves_no_trace() {
     ] {
         let answer = refused(&mut setup, path, format, payload);
         assert_eq!(answer, ResponseType::BadRequest, "{path} {format}");
+    }
+    // It says why (RFC 7252, section 5.5.2).
+    for (path, format, payload, why) in [
+        (
+            "/1/0/1",
+            0,
+            "soon",
+            "the value of /1/0/1 is not of its type",
+        ),
+        ("/3/0/13", 0, "5", "the resource 13 cannot be written"),
+        (
+            "/77/0",
+            110,
+            "[]",
+            "the object is not there, or not to be configured",
+        ),
+    ] {
+        let mut request = request(RequestType::Put, path);
+        request.add_option_as(CoapOption::ContentFormat, OptionValueU16(format));
+        request.payload = payload.into();
+        let answer = setup.ask(request);
+        assert_eq!(str::from_utf8(&answer.payload), Ok(why), "{path}");
+        assert!(answer.get_option(CoapOption::ContentFormat).is_none());
     }
     let answer = refused(&mut setup, "/1/0", 11543, b"{}");
     assert_eq!(answer, ResponseType::UnsupportedContentFormat);

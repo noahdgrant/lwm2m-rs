@@ -847,7 +847,11 @@ impl Sim {
         }
         if rng.percent(40) {
             let path = Path::Resource(3, 0, 14);
-            nodes.push(Node::new(path, Value::String(rng.text(40))));
+            let offset = match rng.percent(50) {
+                true => "+01:00".into(),
+                false => rng.text(40),
+            };
+            nodes.push(Node::new(path, Value::String(offset)));
         }
         if rng.percent(10) {
             let path = self.path(rng);
