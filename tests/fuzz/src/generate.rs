@@ -200,9 +200,16 @@ impl Rng {
                     payload.extend(path.bytes());
                     payload.extend(b"\x02\x00\x61x");
                 }
-                // An array of one, or a tag.
-                payload.resize(payload.len() + depth, self.pick(&[0x81, 0xC1]));
+                // An array of one, a tag, or arrays and maps that end when they say so.
+                let start = self.pick(&[0x81, 0xC1, 0x9F, 0xBF]);
+                payload.resize(payload.len() + depth, start);
                 payload.push(0);
+                match start {
+                    0x9F => payload.resize(payload.len() + depth, 0xFF),
+                    // Each is the key of the one around it.
+                    0xBF => payload.extend([0, 0xFF].repeat(depth)),
+                    _ => {}
+                }
                 payload
             }
         }

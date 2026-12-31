@@ -293,6 +293,11 @@ pub trait Object {
     /// be of optional resources that [`has`](Self::has) says the instance does not have. Then it
     /// is to have them. If `has` still says no after this returned `Ok`, the server gets 5.00.
     ///
+    /// In SenML a value can have a time, which is when it is to change (RFC 8428, section 4.9). No
+    /// change waits here, so the server gets 4.00 when that is above 0, and nothing is written. That
+    /// is a time after now, and any time since the Unix epoch, also when it has passed: a client may
+    /// have no clock to tell the two apart.
+    ///
     /// A server may write to several instances with one request, all or none of them. For that each
     /// object is asked [`can_write`](Self::can_write) first. The server gets 4.05 for most such
     /// requests to an object that does not have it: see [`CanWrite::CannotTell`].

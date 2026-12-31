@@ -1349,7 +1349,8 @@ fn links_may_be_to_what_is_written_later_and_have_to_be_links() {
     let mut setup = setup.accepted();
     let links = |text: &str| of(3304, 5752, Value::CoreLink(text.into()));
     for text in ["not a link", "</1/1>,"] {
-        let answer = setup.write("/3304/0", &[links(text)]);
+        // As a string, as it cannot be written as links.
+        let answer = setup.write("/3304/0", &[of(3304, 5752, text)]);
         assert_eq!(answer, ResponseType::BadRequest, "{text}");
     }
     let to_the_server = [of(3304, 5751, Value::ObjectLink(1, 1)), links("</1/1>")];
@@ -1723,6 +1724,8 @@ fn a_write_that_cannot_be_done_is_refused_and_leaves_no_trace() {
         ("/1/0", 11542, &[0xff, 0xff, 0xff]),
         ("/1/0", 110, br#"[{"n":"/0/0/0","vs":"coap://evil"}]"#),
         ("/1", 0, b"1"),
+        // For later (RFC 8428, section 4.9).
+        ("/1/0/1", 110, br#"[{"n":"/1/0/1","v":60,"t":5}]"#),
     ] {
         let answer = refused(&mut setup, path, format, payload);
         assert_eq!(answer, ResponseType::BadRequest, "{path} {format}");

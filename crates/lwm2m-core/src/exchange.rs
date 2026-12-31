@@ -229,9 +229,10 @@ pub enum SendError {
     /// [`Exchanges::poll_timeout`]. See [`Exchanges::send`] for how many messages that allows, and
     /// [`Exchanges::respond`] for the responses that are refused earlier.
     TooFast,
-    /// Another large request to the same URI, whatever its method, is being sent in blocks, which
-    /// the peer may not tell from this one. Or both are FETCH requests, and the peer keeps only one
-    /// large response to them. Only [`Transfers`](crate::blockwise::Transfers) has it.
+    /// A large request to the same URI, whatever its method, is being sent in blocks, and this one
+    /// would end that (RFC 7959, section 2.5). A GET does not. Or both are FETCH requests, and the
+    /// peer keeps only one large response to them. Only
+    /// [`Transfers`](crate::blockwise::Transfers) has it.
     InProgress,
 }
 

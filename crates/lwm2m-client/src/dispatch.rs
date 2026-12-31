@@ -965,8 +965,8 @@ impl Dispatcher {
         }
         // What the format cannot have would cost the server the others.
         nodes.retain(|node| {
-            let is_finite = !matches!(node.value, Value::Float(number) if !number.is_finite());
-            node.path.is_valid() && (is_finite || format == DataFormat::SenmlCbor)
+            let alone = format.encode(node.path, None, core::slice::from_ref(node));
+            alone.is_ok()
         });
         nodes.shrink_to_fit();
         Ok(Found { nodes, lacks_some })
@@ -998,6 +998,7 @@ impl Dispatcher {
         if nodes.is_empty() {
             return Err(Code(ResponseType::BadRequest));
         }
+        check_times(&nodes).map_err(Code)?;
 
         let mut by_object = BTreeMap::<u16, Vec<Node>>::new();
         for node in nodes {
@@ -1577,10 +1578,24 @@ impl Dispatcher {
         } else {
             format.decode_unnumbered(base, payload, options, value_type)
         };
-        nodes.map_err(|error| match error {
+        let nodes = nodes.map_err(|error| match error {
             DecodeError::NoInstance => DecodeFailure::NoInstance,
             error => DecodeFailure::Refused(undecoded(error)),
-        })
+        })?;
+        check_times(&nodes).map_err(refuse)?;
+        Ok(nodes)
+    }
+}
+
+/// Refuses values that a request changes at a time that may be to come, as nothing here waits (RFC
+/// 8428, section 4.9).
+///
+/// A time above 0 is one after now, or one since the Unix epoch (section 4.5.3). The latter may have
+/// passed, but a client need not have a clock to tell.
+pub(crate) fn check_times(nodes: &[Node]) -> Result<(), ResponseType> {
+    match nodes.iter().any(|node| node.time > Some(0.0)) {
+        true => Err(ResponseType::BadRequest),
+        false => Ok(()),
     }
 }
 
