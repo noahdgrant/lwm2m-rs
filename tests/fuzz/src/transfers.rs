@@ -40,6 +40,7 @@ pub const TARGET: Target = Target {
         "notifications fetched",
         "observations cancelled",
         "observations resumed",
+        "requests to observe repeated late",
         "as many outstanding as may be",
         "not sent",
     ],
@@ -580,6 +581,17 @@ impl Sim {
             Event::Acknowledged(_) => return,
             Event::Fetched(_) => {
                 case.count("notifications fetched");
+                return;
+            }
+            Event::Repeated(_) => {
+                case.count("requests to observe repeated late");
+                return;
+            }
+            // The other end takes the observation for over.
+            Event::Refused(token) => {
+                case.count("requests to observe refused");
+                self.watched
+                    .retain(|watched| watched.end != end || watched.request.get_token() != token);
                 return;
             }
             Event::Rejected(id) => {

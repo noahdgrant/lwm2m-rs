@@ -1251,6 +1251,11 @@ fn what_cannot_be_asked_is_an_error() {
         let nodes = nodes.iter().cloned();
         encode(new().write(SERVER, nodes).with_format(DataFormat::Json))
     };
+    // RFC 8428, section 3.
+    assert!(encode(new().write(SERVER, []).with_format(DataFormat::Tlv)));
+    for format in [DataFormat::SenmlJson, DataFormat::SenmlCbor] {
+        assert!(!encode(new().write(SERVER, []).with_format(format)));
+    }
     assert!(written(core::slice::from_ref(&lifetime)));
     assert!(!written(&[lifetime.with_time(-5.0)]));
     assert!(!written(&[]));

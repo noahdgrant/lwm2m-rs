@@ -205,6 +205,12 @@ pub enum Event {
     /// The peer has asked for the last block of a large response or notification, with this token,
     /// and is sent it. Nothing tells whether that block arrives: a peer that misses it asks again.
     Fetched(Vec<u8>),
+    /// The peer has repeated a request that began an observation, after a newer message went out with
+    /// its token: see [`exchange::Event::Repeated`].
+    Repeated(Vec<u8>),
+    /// A request to observe with this token was answered with an error here, and is not told of
+    /// otherwise. The peer takes an observation that had the token for over (RFC 7641, section 4.1).
+    Refused(Vec<u8>),
     /// A block of a request that is not put together. Answer it with [`Transfers::respond`], with
     /// 2.31 (Continue) if there are more, as the peer sends the next one only then. An error ends
     /// the request.
@@ -414,6 +420,20 @@ fn differs(one: &Packet, other: &Packet, option: CoapOption) -> bool {
 
 fn is_fetch(request: &Packet) -> bool {
     request.header.code == MessageClass::Request(RequestType::Fetch)
+}
+
+/// Whether it is a request to observe. One for a later block is not (RFC 7959, section 2.6).
+fn registers(request: &Packet) -> bool {
+    let reads = [RequestType::Get, RequestType::Fetch].map(MessageClass::Request);
+    // The size may be the reserved one.
+    let block = options::first(request, CoapOption::Block2);
+    let is_later = block.is_some_and(|value| match value.split_last() {
+        Some((last, higher)) => last >> 4 > 0 || higher.iter().any(|byte| *byte > 0),
+        None => false,
+    });
+    observe::action(request) == Some(Action::Register)
+        && reads.contains(&request.header.code)
+        && !is_later
 }
 
 /// Whether the request takes the place of a body that is still being sent to the same resource, also
@@ -1360,6 +1380,12 @@ impl Transfers {
         self.exchanges.notify_at(confirmable, due)
     }
 
+    /// See [`Exchanges::supersede`].
+    #[doc(hidden)]
+    pub fn supersede(&mut self, id: u16) -> bool {
+        self.exchanges.supersede(id)
+    }
+
     /// See [`Exchanges::unacknowledged_since`].
     #[doc(hidden)]
     pub fn unacknowledged_since(&self) -> Option<Duration> {
@@ -1725,6 +1751,7 @@ impl Transfers {
                 exchange::Event::Acknowledged(id) => self.receive_acknowledgement(id, now),
                 exchange::Event::Rejected(id) => self.end(id, Event::Rejected),
                 exchange::Event::TimedOut(id) => self.end(id, Event::TimedOut),
+                exchange::Event::Repeated(token) => self.events.push_back(Event::Repeated(token)),
             }
         }
     }
@@ -2341,8 +2368,16 @@ impl Transfers {
     fn answer(&mut self, request: &Packet, response: Packet) {
         // It fails only when too much is outstanding. The peer then asks again.
         self.skip_ids();
-        if let Ok(Some(id)) = self.exchanges.respond(request, response) {
+        let is_refused = !succeeded(&response) && registers(request);
+        let Ok(id) = self.exchanges.respond(request, response) else {
+            return;
+        };
+        if let Some(id) = id {
             self.hide(id);
+        }
+        if is_refused {
+            let token = request.get_token().to_vec();
+            self.events.push_back(Event::Refused(token));
         }
     }
 }

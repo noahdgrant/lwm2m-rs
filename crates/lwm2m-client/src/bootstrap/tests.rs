@@ -294,7 +294,12 @@ impl Setup {
     }
 
     fn write(&mut self, path: &str, nodes: &[Node]) -> ResponseType {
-        self.write_in(DataFormat::SenmlCbor, path, nodes)
+        // Only TLV can write nothing.
+        let format = match nodes.iter().all(|node| node.value == Value::Empty) {
+            true => DataFormat::Tlv,
+            false => DataFormat::SenmlCbor,
+        };
+        self.write_in(format, path, nodes)
     }
 
     fn write_in(&mut self, format: DataFormat, path: &str, nodes: &[Node]) -> ResponseType {
@@ -1198,7 +1203,7 @@ fn a_bootstrap_server_writes_what_the_others_can_only_read() {
             }
         }
         assert_eq!(setup.device.power_sources, BTreeMap::from([(1, 5)]));
-        assert_eq!(setup.device.errors, [2]);
+        assert_eq!(setup.device.errors, BTreeMap::from([(1, 2)]));
         let bearers = [(0, 6), (1, 21)].into_iter().collect();
         assert_eq!(setup.holds(4, 1), Some(bearers));
         // Optional ones that it left out are gone, unless only the device can know them.
@@ -1219,7 +1224,9 @@ fn what_our_objects_cannot_hold_is_not_consistent_and_changes_nothing() {
         (of(3, 0, long.as_str()), "them".into()),
         (of(3, 9, 101), 100.into()),
         (of(3, 10, -1), Value::from(0)),
-        (of(3, 14, "x".repeat(65)), "+01:00".into()),
+        (of(3, 14, "1:00"), "+01:00".into()),
+        (of(3, 15, "Europe Paris"), "Europe/Paris".into()),
+        (of(3, 15, "Europe/Pari"), "Europe/Paris".into()),
         (of(3, 16, "S"), "U".into()),
         (of(4, 0, 8), 7.into()),
         (of(4, 2, i64::MAX), (-1).into()),
@@ -1234,6 +1241,7 @@ fn what_our_objects_cannot_hold_is_not_consistent_and_changes_nothing() {
         };
         let mut setup = Setup::new();
         setup.more = ours();
+        setup.device.knows_timezone = Some(|name| name == "Europe/Paris");
         let mut setup = setup.accepted();
         setup.write_server(1, 101);
         let path = node.path.to_string();
