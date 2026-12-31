@@ -2,9 +2,16 @@
 
 LwM2M 1.1.1, Core Specification, appendix E: the objects that it defines, and what their resources are for. The rest is on the [page of Core](core.md). [CONFORMANCE.md](../CONFORMANCE.md#rules-of-the-text) says how to read this, and has the totals. `scripts/conformance.sh "Core 1.1.1, appendix E"` runs the tests.
 
-The rules are in our own words. "1.0.2" is the section of LwM2M 1.0.2 with the same rule, or with one that differs only in what 1.1 added, and "–" is for a rule that is new in 1.1. Each object has a table of its resources. The first row about it is for that table: which resources there are, with their operations, their types, which are mandatory, and which can have several instances.
+The rules are in our own words. "1.0.2" is the section of LwM2M 1.0.2 with the same rule, or with one that differs only in what 1.1 added, and "–" is for a rule that is new in 1.1, or that 1.0.2 has in another way. What it says less of is in the last column. Each object has a table of its resources. The first row about it is for that table: which resources there are, with their operations, their types, which are mandatory, and which can have several instances.
 
 The objects are those of `lwm2m-client`, and hold what the application knows of the device. So a rule about the value of a resource is "partly" where only the application can follow it. An optional resource that is not there is no gap.
+
+## E Objects
+
+| Rule | 1.0.2 | What it says | For | Have | Shown by |
+|---|---|---|---|---|---|
+| E-1 | E | A server has the Security, Server and Device objects | Server | Yes | `the_account_of_a_server_is_written_whole_in_the_format_the_client_prefers`, `the_types_of_values_come_from_the_model`, `each_operation_is_sent_and_answered_as_the_specification_has_it`. The bootstrap server writes the first |
+| E-2 | – | Each object has the version in the table | Client | Yes | `the_objects_are_those_of_the_tables`. In 1.0.2 each is 1.0 |
 
 ## E.1 Security
 
@@ -32,14 +39,14 @@ The objects are those of `lwm2m-client`, and hold what the application knows of 
 |---|---|---|---|---|---|
 | E.2-1 | E.2 | The object is as in its table | Client | Yes | `the_objects_are_those_of_the_tables`. These are optional, and not there: 10, 12, 21 and 22 |
 | E.2-2 | E.2 | A bootstrap server has no instance | Client | Yes | `a_configuration_that_is_not_consistent_can_be_corrected`. An instance without the account of a server that is not one is refused |
-| E.2-3 | E.2 | The Short Server ID (0) is from 1 to 65534, and links the instance to that of the Security object | Client | Yes | `a_configuration_that_is_not_consistent_can_be_corrected` |
+| E.2-3 | E.2 | The Short Server ID (0) is from 1 to 65534, and links the instance to that of the Security object | Client | Yes | `a_configuration_that_is_not_consistent_can_be_corrected`. In 1.0.2 it can be 65535 here, and not in E.1 |
 | E.2-4 | E.2 | The Lifetime (1) is that of the registration | Client | Yes | `the_server_changes_the_lifetime`, `a_register_has_the_lifetime_and_the_versions_of_the_objects` |
 | E.2-5 | E.2 | Without the Default Minimum Period (2) it is 0 | Client | Yes | `a_change_is_notified_with_the_token_and_the_next_number`. With one, and with a Default Maximum Period (3): 5.1.2-17 and 5.1.2-19 of [Core](core.md) |
 | E.2-6 | E.2 | A client that gets a Disable (4) answers, deregisters, and ends the connection | Client | Yes | `a_server_that_disables_itself_is_left_alone_for_that_long`, `a_server_that_disables_itself_is_left_without_a_connection`, `what_a_server_does_to_the_account_of_another_the_other_client_does` |
 | E.2-7 | E.2 | From then on it sends the server nothing, and ignores what comes from it | Client | Yes | `a_server_that_disables_itself_is_left_alone_for_that_long` |
 | E.2-8 | E.2 | After the Disable Timeout (5) it registers again | Client | Yes | `a_server_that_disables_itself_is_left_alone_for_that_long`. An [option](../CONFORMANCE.md#protections-off-by-default) of the application can make that later |
 | E.2-9 | E.2 | Without that resource it is a day | Client | Yes | `a_disabled_server_gets_what_was_stored_once_it_observes_again` |
-| E.2-10 | E.2 | With Notification Storing (6), notifications are stored while the server is disabled or the client offline, and reported after that | Client | Partly | `a_disabled_server_gets_what_was_stored_once_it_observes_again`, `what_is_due_while_the_server_does_not_acknowledge_is_stored`, `what_is_stored_is_for_the_next_registration_too`, `nothing_is_stored_when_the_server_does_not_want_it_or_the_format_has_no_times`. Only for a server that observes in SenML. The other formats have no times, and the server gets the newest value only |
+| E.2-10 | E.2 | With Notification Storing (6), notifications are stored while the server is disabled or the client offline, and reported after that | Client | Partly | `a_disabled_server_gets_what_was_stored_once_it_observes_again`, `what_is_due_while_the_server_does_not_acknowledge_is_stored`, `what_is_stored_is_for_the_next_registration_too`, `nothing_is_stored_when_the_server_does_not_want_it_or_the_format_has_no_times`. Only for a server that observes in SenML. The other formats have no times, and an old value would look like the present one. So the server gets the newest only, [on purpose](../CONFORMANCE.md#where-we-differ-on-purpose) |
 | E.2-11 | E.2 | Without it they are not, and what is stored is dropped | Client | Yes | `nothing_is_stored_when_the_server_does_not_want_it_or_the_format_has_no_times`, `what_is_stored_is_dropped_when_the_server_turns_that_off` |
 | E.2-12 | E.2 | A client uses the transport in the Binding (7), if it has it | Client | Yes | `a_binding_of_1_1_is_a_list_that_does_not_change_the_registration`, `a_device_registers_over_udp_with_a_server_whose_binding_does_not_have_it`. It has UDP only |
 | E.2-13 | E.2 | It sends an Update when the Registration Update Trigger (8) is executed | Client | Yes | `the_server_triggers_an_update`, `each_trigger_has_its_update`. An [option](../CONFORMANCE.md#protections-off-by-default) of the application can limit that |
@@ -81,6 +88,7 @@ The objects are those of `lwm2m-client`, and hold what the application knows of 
 | E.4-9 | E.4 | The Current Time (13) should go on by itself | Client | Partly | `the_device_object_has_what_it_is_given`. It is read from the clock of the application each time |
 | E.4-10 | E.4 | A server can write it | Client | Partly | `a_server_sets_the_clock_when_the_application_takes_the_time`. Only when the application sets `set_clock`. Without that the server gets 4.05 |
 | E.4-11 | E.4 | The Supported Binding and Modes (16) are those that the client has | Client | Partly | `the_objects_are_those_of_the_tables`, `what_our_objects_cannot_hold_is_not_consistent_and_changes_nothing`. It is `U` unless the application gives another, which nothing compares with that. What a bootstrap server writes is checked |
+| E.4-12 | E.4 | The other values are what the table says, each in its unit | Client | Does not apply | The application gives them |
 
 ## E.5 Connectivity Monitoring
 
@@ -89,6 +97,7 @@ The objects are those of `lwm2m-client`, and hold what the application knows of 
 | E.5-1 | E.5 | The object is as in its table | Client | Yes | `the_objects_are_those_of_the_tables`, `a_server_sees_of_the_network_what_the_device_knows` |
 | E.5-2 | E.5 | A Network Bearer (0) and each that is available (1) is a number from the list | Client | Yes | `a_network_has_its_number_in_the_table`, `a_server_sees_of_the_network_what_the_device_knows`. A network that has only a range, and no number of its own, cannot be given |
 | E.5-3 | E.5 | The Link Utilization (6) is from 0 to 100, and the network and country codes (9 and 10) from 0 to 999 | Client | Partly | `what_our_objects_cannot_hold_is_not_consistent_and_changes_nothing`. What a bootstrap server writes is checked, and what the application sets is not |
+| E.5-4 | E.5 | The other values are what the table says for the kind of network, each in its unit | Client | Does not apply | The application gives them |
 
 ## E.6 Firmware Update
 
@@ -109,9 +118,10 @@ The objects are those of `lwm2m-client`, and hold what the application knows of 
 | E.6-13 | E.6 | It says how it went, with the number for that | Client | Yes | `a_package_is_stored_piece_by_piece_and_installed`, `an_install_that_fails_leaves_the_package_unless_it_is_broken`, `a_fetch_that_fails_says_why`, `leshan_gives_a_uri_and_our_client_says_how_it_went`. The application says what went wrong |
 | E.6-14 | E.6 | It is 9 for a URI with a protocol that the client does not have | Client | Yes | `a_uri_that_cannot_be_fetched_never_reaches_the_firmware` |
 | E.6-15 | E.6 | PkgName (6) and PkgVersion (7) have up to 255 bytes | Client | Partly | `the_package_has_a_name_and_a_version_when_the_application_says_so`. The application sets them, and nothing checks how long they are |
-| E.6-16 | E.6 | A server gives no URI with a protocol that the client does not have | Server | Does not apply | The application writes the URI, and can read in 8 what the client has. Nothing compares the two |
+| E.6-16 | E.6 | A server gives no URI with a protocol that the client does not have | Server | Does not apply | The application writes the URI, and can read in 8 what the client has. Without that resource it is CoAP. Nothing compares the two |
 | E.6-17 | E.6 | A server ignores a protocol in 8 that it does not know | Server | Yes | `the_values_of_each_object_of_the_specification_have_their_types`. The application gets its number with the others |
 | E.6-18 | E.6 | The Firmware Update Delivery Method (9) says whether the client takes a package, a URI or both | Client | Yes | `a_device_may_take_only_one_of_push_and_pull`, `a_package_is_fetched_from_a_uri` |
+| E.6-19 | E.6 | The State (3) is Downloading while the package comes | Client | Yes | `a_server_that_observes_the_state_is_told_of_each_change` |
 | E.6.1-1 | E.6.1 | What goes wrong in an update only the Update Result says | Client | Yes | `what_is_wrong_with_a_whole_package_only_the_result_says`, `a_uri_that_cannot_be_fetched_never_reaches_the_firmware`. What a Write itself is answered is a [question of reading](../CONFORMANCE.md#questions-of-reading) |
 | E.6.3-1 | E.6.3 | The instances of objects that the new firmware does not have are deleted | Client | Does not apply | The new firmware gives the client the objects that it has, and no others are there |
 
@@ -121,6 +131,7 @@ The objects are those of `lwm2m-client`, and hold what the application knows of 
 |---|---|---|---|---|---|
 | E.7-1 | E.7 | The object is as in its table | Client | Yes | `the_objects_are_those_of_the_tables`, `a_server_learns_of_the_location_when_the_device_knows_it`. Until the device knows where it is, there is no instance |
 | E.7-2 | E.7 | A server can read it, and not write it | Client | Yes | `a_server_reads_the_network_and_the_location_and_cannot_change_them` |
+| E.7-3 | E.7 | The values are what the table says, each in its unit and for WGS 84 | Client | Does not apply | The application gives them |
 
 ## E.8 Connectivity Statistics
 
