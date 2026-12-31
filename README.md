@@ -237,7 +237,7 @@ Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https:/
 | The Echo option (RFC 9175), so that a request which someone held back is not done later, nor one in blocks whose last was held back | Yes. It asks for it when the application says so, a bootstrap server too, and answers a server that asks | Yes. It asks for it when the application says so, and answers a client that asks |
 | Connectivity Monitoring, Location and Connectivity Statistics objects | Yes | As any other object |
 | Firmware Update object, by push and pull | Yes, with the feature `firmware-update` | As any other object |
-| UDP over IPv4 and IPv6 | Yes | Yes |
+| UDP over IPv4 and IPv6 | Yes | Yes. What was sent to a multicast or a broadcast address is dropped, on Linux and Android |
 | DTLS 1.2 with pre-shared keys | Yes | Yes |
 | Without DTLS, only names that may come from the client's address | | Yes. The application says which, or that it takes any name from anywhere: there is no default |
 | A bootstrap when a DTLS alert says that the credentials are wrong | Yes, on Tokio | |
