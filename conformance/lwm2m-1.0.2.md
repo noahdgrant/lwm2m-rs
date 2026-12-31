@@ -68,7 +68,7 @@ The rules are in our own words. A client goes by them when it registers as 1.0, 
 | Rule | What it says | For | Have | Shown by |
 |---|---|---|---|---|
 | 7.3-1 | The only server of a client has all rights to all of its objects and instances | Client | Yes | `the_only_server_has_all_rights_in_1_0`. Also [when there are instances](../CONFORMANCE.md#questions-of-reading) of the Access Control object |
-| 7.3-2 | With several servers there are instances of the Access Control object, and they say what each may do (also 7.3.1.3) | Client | Partly | `a_device_of_1_0_with_several_servers_and_no_rights_is_not_consistent`, `several_servers_of_1_0_create_nothing_while_there_are_no_rights`, `with_several_servers_and_no_rights_a_server_of_1_0_creates_nothing`, `leshan_has_to_give_our_client_of_1_0_rights_with_several_servers`. A bootstrap without them is refused. When the application gives the client several servers and no such instance, none of them can create anything, but each can do all else |
+| 7.3-2 | With several servers there are instances of the Access Control object, and they say what each may do (also 7.3.1.3) | Client | Partly | `a_device_of_1_0_with_several_servers_and_no_rights_is_not_consistent`, `several_servers_of_1_0_create_nothing_while_there_are_no_rights`, `with_several_servers_and_no_rights_a_server_of_1_0_creates_nothing`, `leshan_has_to_give_our_client_of_1_0_rights_with_several_servers`. A bootstrap without them is refused. When the application gives the client several servers and no such instance, none of them can create anything. But each can do all else, and that is what is missing: by 7.3.2.1 a server has no right to an instance when none can be found for it |
 
 ## 8 Transport Layer Binding and Encodings
 
