@@ -635,7 +635,11 @@ fn max_age_says_until_when_a_value_is_good() {
     assert_eq!(max_age(&first), Some(vec![0xff; 4]));
     peer.write_attributes("/3300?pmax=60");
     peer.set(1.0);
-    assert_eq!(max_age(&peer.notified()), Some(vec![60]));
+    // That is what it is without the option, which is not sent then (RFC 7252, section 5.4.4).
+    assert_eq!(max_age(&peer.notified()), None);
+    peer.write_attributes("/3300?pmax=61");
+    peer.set(2.0);
+    assert_eq!(max_age(&peer.notified()), Some(vec![61]));
 }
 
 #[test]
@@ -3102,6 +3106,174 @@ fn a_message_of_an_observation_that_was_replaced_still_takes_a_turn() {
     peer.acknowledge(&first);
     assert_eq!(peer.value(), "3");
     assert_eq!(peer.sent(), []);
+}
+
+#[test]
+fn a_notification_of_an_observation_that_is_over_is_not_sent_again() {
+    fn again(peer: &mut Peer) {
+        peer.observe("/3300/0/0", None, b"t");
+    }
+    fn cancel(peer: &mut Peer) {
+        let mut cancel = request(RequestType::Get, "/3300/0/0");
+        observe::set_action(&mut cancel, Action::Deregister);
+        peer.ask(cancel, b"t");
+    }
+    for end in [again, cancel] {
+        let mut peer = Peer::new();
+        peer.observe("/3300/0/0", None, b"t");
+        peer.set(1.0);
+        let old = peer.only();
+        end(&mut peer);
+        let mut sent = vec![];
+        for _ in 0..200 {
+            peer.pass(seconds(1));
+            for packet in peer.sent() {
+                peer.acknowledge(&packet);
+                sent.push(packet);
+            }
+        }
+        assert!(!sent.contains(&old), "{sent:?}");
+        assert!(peer.client.is_registered());
+    }
+}
+
+#[test]
+fn only_a_newer_notification_that_is_never_acknowledged_ends_the_registration() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/0", None, b"t");
+    peer.set(1.0);
+    let old = peer.only();
+    peer.observe("/3300/0/0", None, b"t");
+    peer.set(2.0);
+    assert_eq!(peer.sent(), []);
+    // The time for the acknowledgement of the old one is over after 2 to 3 seconds.
+    peer.pass(seconds(3));
+    let new = peer.only();
+    assert_eq!(text(&new), "2");
+    assert!(peer.client.is_registered());
+    let since = peer.now;
+    while peer.client.is_registered() {
+        let at = peer.client.poll_timeout().unwrap();
+        peer.pass(at - peer.now);
+        assert!(!peer.sent().contains(&old));
+    }
+    let after = peer.now - since;
+    assert!(seconds(59) <= after && after <= seconds(93), "{after:?}");
+    let events = peer.events();
+    assert!(events.contains(&Event::RegistrationLost(Failure::TimedOut)));
+}
+
+#[test]
+fn a_repeated_request_to_observe_gets_no_value_that_is_older_than_the_last() {
+    let mut peer = rarely_confirmed();
+    peer.write_attributes("/3300/0/0?pmin=10");
+    let get = || observe_request("/3300/0/0", None);
+    let repeat = |peer: &mut Peer| {
+        for _ in 0..100 {
+            peer.message_id -= 1;
+            peer.give(get(), b"t");
+        }
+    };
+    let first = peer.observe("/3300/0/0", None, b"t");
+    repeat(&mut peer);
+    assert_eq!(peer.sent(), vec![first; 100]);
+    peer.pass(seconds(10));
+    peer.set(1.0);
+    let newer = peer.only();
+    assert!(!is_confirmable(&newer));
+    repeat(&mut peer);
+    let sent = peer.sent();
+    assert_eq!(sent.len(), 100);
+    assert!(sent.iter().all(|it| it.header.code == MessageClass::Empty));
+    // The server may have got neither value, so there is one more message.
+    peer.quiet(Duration::from_millis(9999));
+    peer.pass(Duration::from_millis(1));
+    let last = peer.notified();
+    assert_eq!(text(&last), "1");
+    assert!(observe::sequence(&last) > observe::sequence(&newer));
+    repeat(&mut peer);
+    assert_eq!(peer.sent().len(), 100);
+    peer.quiet(seconds(1000));
+}
+
+#[test]
+fn a_repeated_request_to_observe_gets_nothing_more_when_a_notification_is_confirmed() {
+    for is_confirmed_before in [true, false] {
+        let mut peer = Peer::new();
+        peer.observe("/3300/0/0", None, b"t");
+        peer.set(1.0);
+        let notification = peer.only();
+        if is_confirmed_before {
+            peer.acknowledge(&notification);
+        }
+        peer.message_id -= 1;
+        peer.give(observe_request("/3300/0/0", None), b"t");
+        assert_eq!(peer.only().header.code, MessageClass::Empty);
+        peer.acknowledge(&notification);
+        peer.quiet(seconds(1000));
+    }
+}
+
+#[test]
+fn a_repeated_request_to_observe_does_not_begin_what_was_cancelled() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/0", None, b"t");
+    let id = peer.message_id;
+    peer.set(1.0);
+    peer.notified();
+    let mut cancel = request(RequestType::Get, "/3300/0/0");
+    observe::set_action(&mut cancel, Action::Deregister);
+    peer.ask(cancel, b"t");
+    peer.events();
+    peer.message_id = id - 1;
+    peer.give(observe_request("/3300/0/0", None), b"t");
+    assert_eq!(peer.only().header.code, MessageClass::Empty);
+    assert_eq!(peer.events(), []);
+    peer.set(2.0);
+    peer.quiet(seconds(1000));
+}
+
+#[test]
+fn a_request_that_is_refused_before_it_is_looked_at_ends_the_observation_with_its_token() {
+    // An option that has to be understood, the block size that is reserved, and a proxy.
+    for (option, value, expected) in [
+        (CoapOption::Unknown(2049), vec![1], "4.02"),
+        (CoapOption::Block2, vec![7], "4.00"),
+        (CoapOption::ProxyUri, b"coap://a".to_vec(), "5.05"),
+    ] {
+        let mut peer = Peer::new();
+        peer.observe("/3300/0/0", None, b"t");
+        peer.observe("/3300/0/1", None, b"u");
+        let mut refused = observe_request("/3300/0/0", None);
+        refused.add_option(option, value);
+        let answer = peer.ask(refused, b"t");
+        assert_eq!(code(&answer), expected);
+        assert_eq!(peer.events(), [Event::ObservationEnded(VALUE)]);
+        peer.set(21.0);
+        peer.quiet(seconds(100));
+        // The other goes on.
+        peer.meter().name = "b".into();
+        peer.changed(path("/3300/0/1"));
+        assert_eq!(peer.notified().get_token(), b"u");
+    }
+}
+
+#[test]
+fn a_refused_request_that_is_not_one_to_observe_ends_nothing() {
+    // The option counts neither in a request for a later block (RFC 7959, section 2.6) nor in a Write.
+    let mut later = observe_request("/3300/0/0", None);
+    later.add_option(CoapOption::Block2, vec![1 << 4]);
+    let mut write = observe_request("/3300/0/0", None);
+    write.header.code = MessageClass::Request(RequestType::Put);
+    for mut refused in [later, write] {
+        let mut peer = Peer::new();
+        peer.observe("/3300/0/0", None, b"t");
+        refused.add_option(CoapOption::Unknown(2049), vec![1]);
+        assert_eq!(code(&peer.ask(refused, b"t")), "4.02");
+        assert_eq!(peer.events(), []);
+        peer.set(21.0);
+        assert_eq!(peer.value(), "21");
+    }
 }
 
 #[test]

@@ -33,7 +33,7 @@ use lwm2m_core::{
 use crate::{
     bootstrap::default_bootstrap_config,
     client::{
-        DATAGRAMS, Waiting, Waits, default_client_config, is_sent, own_address, until,
+        DATAGRAMS, Waiting, Waits, default_client_config, is_from, is_sent, own_address, until,
         until_network, until_sleep,
     },
     time::now,
@@ -371,7 +371,7 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
                 continue;
             };
             if let Ok((length, from)) = received
-                && from.endpoint == line.server
+                && is_from(&from, &line.server, line.address)
             {
                 let datagram = buffer.get(..length).unwrap_or_default();
                 (self.endpoint).receive(peer, datagram, &mut self.objects, now());

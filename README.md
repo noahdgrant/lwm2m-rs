@@ -223,7 +223,7 @@ Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https:/
 | Queue Mode, which in LwM2M 1.0 the server can turn on and off | Yes | Yes |
 | Observe and Notify | Yes | Yes. It goes on when a device registers again, and says until when a value may be taken for the actual one |
 | Send | Yes | Yes |
-| When to try again after 5.03 (Service Unavailable) | It says so while a bootstrap changes something | The error of the request has it. The application sends it again |
+| When to try again after 5.03 (Service Unavailable) | It goes by it for its registration and its bootstrap, for a day at most. The failure of a Send has it, and the application sends it again. It says so itself while a bootstrap changes something | The error of the request has it. The application sends it again |
 | Bootstrap, over UDP and DTLS | Yes | Yes |
 | Bootstrap-Discover and Bootstrap-Read | Yes | Yes |
 | Bootstrap-Write and Bootstrap-Delete of any object | Yes, also of an object of your own | Yes |
@@ -233,10 +233,11 @@ Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https:/
 | Text, opaque, CBOR, TLV, SenML JSON and SenML CBOR | Yes | Yes |
 | The JSON of LwM2M 1.0 | Yes | Yes |
 | Block-wise transfers | Yes | Yes |
+| The name of the server in each request (Uri-Host), for one with several names at one address | Yes | It is taken, and makes no difference |
 | The Echo option (RFC 9175), so that a request which someone held back is not done later, nor one in blocks whose last was held back | Yes. It asks for it when the application says so, a bootstrap server too, and answers a server that asks | Yes. It asks for it when the application says so, and answers a client that asks |
 | Connectivity Monitoring, Location and Connectivity Statistics objects | Yes | As any other object |
 | Firmware Update object, by push and pull | Yes, with the feature `firmware-update` | As any other object |
-| UDP over IPv4 and IPv6 | Yes | Yes |
+| UDP over IPv4 and IPv6 | Yes | Yes. What was sent to a multicast or a broadcast address is dropped, on Linux and Android |
 | DTLS 1.2 with pre-shared keys | Yes | Yes |
 | Without DTLS, only names that may come from the client's address | | Yes. The application says which, or that it takes any name from anywhere: there is no default |
 | A bootstrap when a DTLS alert says that the credentials are wrong | Yes, on Tokio | |
@@ -248,7 +249,7 @@ A bootstrap server can write these objects, also what the other servers can only
 
 LwM2M 1.0 also lets a bootstrap server configure a device that did not ask. `BootstrapHandle::start` does that, with a device whose address the application knows. Our `Endpoint` takes it with `listen` in its configuration, which is off by default. It then keeps a connection to its bootstrap server, once it has tried the servers it knows. Nothing is sent over that while it is idle, so a NAT on the way, or a bootstrap server that restarts, can make the device deaf to it unnoticed, until the device bootstraps by itself. While such a bootstrap goes on, the other servers get no answers, for 8 minutes at most. Later versions of LwM2M do not have this: there a server that the device is registered with tells it to bootstrap.
 
-What each of several servers may do is up to the Access Control object, with the feature `access-control`. The client then checks each request, notification and Send against it. A bootstrap server writes the rights, or the application has them from the start, and the owner of an instance can change them. Without the object, or while it is empty, each server may do everything. In LwM2M 1.0 a device with several servers needs rights: a bootstrap that gives it several and no rights is refused, also without the feature, and with such a configuration from elsewhere no server can create an instance. The rights that a server has go when a bootstrap server deletes its account, and those to an instance when its owner deletes it. With the account goes also what only that server had access to. That can be an instance of the Access Control object itself, if no other server owns it: **then other servers lose the rights that it holds, and nobody is told.** **So the object can get empty again**, when the last ones go in this way, or when the bootstrap server deletes them. In no other way do the last ones go. `keep_last_rights` and `keep_rights` are against that. An application with an object 2 of its own has to say that it checks by itself (`Object::checks_access`) when this feature is on, or no server has any right.
+What each of several servers may do is up to the Access Control object, with the feature `access-control`. The client then checks each request, notification and Send against it. A bootstrap server writes the rights, or the application has them from the start, and the owner of an instance can change them. Without the object, or while it is empty, each server may do everything. In LwM2M 1.0 a device with several servers needs rights: a bootstrap that gives it several and no rights is refused, also without the feature, and with such a configuration from elsewhere no server can do more than a Discover. The rights that a server has go when a bootstrap server deletes its account, and those to an instance when its owner deletes it. With the account goes also what only that server had access to. That can be an instance of the Access Control object itself, if no other server owns it: **then other servers lose the rights that it holds, and nobody is told.** **So the object can get empty again**, when the last ones go in this way, or when the bootstrap server deletes them. In no other way do the last ones go. `keep_last_rights` and `keep_rights` are against that. An application with an object 2 of its own has to say that it checks by itself (`Object::checks_access`) when this feature is on, or no server has any right.
 
 ### Protections
 

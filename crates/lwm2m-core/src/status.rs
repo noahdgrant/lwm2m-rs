@@ -1,6 +1,11 @@
 //! What the answer to a request says of how it went.
 
-use core::fmt;
+use core::{fmt, time::Duration};
+
+use crate::coap::{CoapOption, MessageClass, Packet, ResponseType, option_value::OptionValueU32};
+
+/// How long a response is good without a Max-Age option (RFC 7252, section 5.10.5).
+const DEFAULT_MAX_AGE: Duration = Duration::from_secs(60);
 
 /// The code of an answer (RFC 7252, section 12.1.2), such as 4.04. LwM2M Transport 1.1, section
 /// 6.7, says what each means for an operation.
@@ -59,6 +64,53 @@ impl StatusCode {
     const fn new(class: u8, detail: u8) -> Self {
         Self(class << 5 | detail)
     }
+
+    /// Whether CoAP has this code, or an extension of it that this crate knows.
+    pub fn is_known(self) -> bool {
+        matches!(MessageClass::from(self.0), MessageClass::Response(_))
+    }
+
+    /// Whether this says as much as `expected` does. A code that is not
+    /// [known](Self::is_known) counts as the generic one of its class: 4.00 or 5.00. There is none
+    /// for success, so one of class 2 says that the request was successful, whichever `expected` is
+    /// of these, and nothing more (RFC 7252, section 5.2).
+    ///
+    /// ```
+    /// use lwm2m_core::status::StatusCode;
+    ///
+    /// let unknown = StatusCode::from(4 << 5 | 30);
+    /// assert!(unknown.counts_as(StatusCode::BAD_REQUEST));
+    /// assert!(!unknown.counts_as(StatusCode::NOT_FOUND));
+    /// assert!(StatusCode::from(2 << 5 | 30).counts_as(StatusCode::CHANGED));
+    /// assert!(!StatusCode::CONTENT.counts_as(StatusCode::CHANGED));
+    /// ```
+    pub fn counts_as(self, expected: Self) -> bool {
+        const SUCCESS: u8 = 2;
+        let class = self.0 >> 5;
+        self == expected
+            || !self.is_known()
+                && match class {
+                    SUCCESS => expected.0 >> 5 == SUCCESS,
+                    _ => expected == Self::new(class, 0),
+                }
+    }
+}
+
+/// How long a response is good (RFC 7252, section 5.10.5).
+#[doc(hidden)]
+pub fn max_age(response: &Packet) -> Duration {
+    let seconds = response.get_first_option_as::<OptionValueU32>(CoapOption::MaxAge);
+    let seconds = seconds.and_then(Result::ok);
+    seconds.map_or(DEFAULT_MAX_AGE, |seconds| {
+        Duration::from_secs(seconds.0.into())
+    })
+}
+
+/// How long to wait before the next attempt, if the response is 5.03 (RFC 7252, section 5.9.3.4).
+#[doc(hidden)]
+pub fn retry_after(response: &Packet) -> Option<Duration> {
+    let is_busy = response.header.code == MessageClass::Response(ResponseType::ServiceUnavailable);
+    is_busy.then(|| max_age(response))
 }
 
 impl From<u8> for StatusCode {

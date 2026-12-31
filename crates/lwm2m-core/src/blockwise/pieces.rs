@@ -5,7 +5,9 @@ use core::time::Duration;
 
 use coap_lite::{CoapOption, Packet, ResponseType};
 
-use super::{Block, Event, Key, Transfers, bare, differs, resource, size_option, whole, without};
+use super::{
+    Block, Event, Key, Transfers, bare, differs, resource, size_option, smaller, whole, without,
+};
 
 /// A request that is handed over block by block.
 pub(super) struct Stream {
@@ -13,6 +15,8 @@ pub(super) struct Stream {
     key: Key,
     /// The first block, without its payload.
     first: Packet,
+    /// What it says of the blocks of the response.
+    block2: Option<Block>,
     /// Where the next block starts.
     next: usize,
     /// The block that the caller has yet to answer.
@@ -83,7 +87,13 @@ impl Transfers {
 
     /// Hands over a block, if it is the next of its request. One that is not changes nothing, as it
     /// may be an old one that the network repeats.
-    pub(super) fn receive_piece(&mut self, packet: Packet, block: Block, now: Duration) {
+    pub(super) fn receive_piece(
+        &mut self,
+        packet: Packet,
+        block: Block,
+        block2: Option<Block>,
+        now: Duration,
+    ) {
         if block.more && packet.payload.len() != block.size.bytes() {
             return self.reply(&packet, bare(ResponseType::BadRequest));
         }
@@ -96,6 +106,7 @@ impl Transfers {
                 id: self.next_stream,
                 key: Key::of(&packet),
                 first: without(&packet, &[]),
+                block2: None,
                 next: 0,
                 asked: None,
                 expires: None,
@@ -119,8 +130,9 @@ impl Transfers {
             more: block.more,
         });
         stream.expires = Some(now.saturating_add(self.params.idle_timeout));
-        let transfer = stream.id;
-        self.remember_asked(&packet, key, Some(block), None);
+        stream.block2 = smaller(stream.block2, block2);
+        let (transfer, block2) = (stream.id, stream.block2);
+        self.remember_asked(&packet, key, Some(block), block2);
         let size = size_option(&packet, CoapOption::Size1);
         self.events.push_back(Event::Piece {
             transfer,
@@ -244,6 +256,41 @@ mod tests {
         assert!(!transfers.is_receiving(first));
         assert_eq!(transfers.poll_event(), None);
         assert_eq!(transfers.poll_timeout(), None);
+    }
+
+    #[test]
+    fn a_response_other_than_continue_is_the_final_one() {
+        let codes = [
+            (ResponseType::Continue, true),
+            (ResponseType::Changed, false),
+            (ResponseType::InternalServerError, false),
+        ];
+        for (code, more) in codes {
+            let mut transfers = transfers(BlockSize::B32);
+            receive(&mut transfers, &block(1, 0, true, BlockSize::B32), NOW);
+            let (_, _, request) = piece(&mut transfers);
+            let answer = respond(&mut transfers, &request, code);
+            let option = answer.get_first_option(CoapOption::Block1);
+            assert_eq!(option, Some(&vec![u8::from(more) << 3 | 1]));
+        }
+    }
+
+    #[test]
+    fn a_response_to_pieces_has_the_blocks_that_the_first_asked_for() {
+        let mut transfers = transfers(BlockSize::B32);
+        let first = block(1, 0, true, BlockSize::B32);
+        let mut first = Packet::from_bytes(&first).unwrap();
+        first.add_option(CoapOption::Block2, vec![]);
+        receive(&mut transfers, &first.to_bytes().unwrap(), NOW);
+        let (_, _, request) = piece(&mut transfers);
+        respond(&mut transfers, &request, ResponseType::Continue);
+        receive(&mut transfers, &block(2, 1, false, BlockSize::B32), NOW);
+        let (_, _, request) = piece(&mut transfers);
+        let mut response = Packet::new();
+        response.header.code = MessageClass::Response(ResponseType::Changed);
+        response.payload = vec![0; 20];
+        transfers.respond(&request, response).unwrap();
+        assert_eq!(sent(&mut transfers).payload.len(), 16);
     }
 
     #[test]

@@ -375,6 +375,9 @@ fn a_request_that_is_not_accepted_is_refused_with_its_code() {
     }
     for (method, path, code) in [
         (RequestType::Get, "bs", "4.05"),
+        // The method comes before the path (RFC 7252, section 5.8).
+        (RequestType::Get, "rd", "4.05"),
+        (RequestType::Delete, "", "4.05"),
         (RequestType::Post, "rd", "4.04"),
         (RequestType::Post, "", "4.04"),
     ] {
@@ -583,6 +586,20 @@ fn the_address_an_endpoint_leaves_is_forgotten_as_soon_as_any_other() {
     let lifetime = Params::default().exchange.exchange_lifetime();
     server.handle_timeout(START + lifetime);
     assert!(!server.peers.contains_key(&HOME));
+}
+
+/// RFC 7252, section 4.4.
+#[test]
+fn an_address_is_forgotten_only_when_the_last_message_id_is_free_again() {
+    let mut server = server();
+    let lifetime = Params::default().exchange.exchange_lifetime();
+    server.receive(HOME, &[0x40, 1, 0, 1], START);
+    let left_at = START + Duration::from_secs(10);
+    assert!(server.poll_transmit(left_at).is_some());
+    server.handle_timeout(left_at + lifetime - Duration::from_secs(1));
+    assert!(server.peers.contains_key(&HOME));
+    server.handle_timeout(left_at + lifetime);
+    assert!(server.peers.is_empty());
 }
 
 #[test]

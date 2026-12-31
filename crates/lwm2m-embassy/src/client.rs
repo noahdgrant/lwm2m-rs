@@ -13,7 +13,7 @@ use embassy_futures::{
 };
 use embassy_net::{
     IpAddress, IpEndpoint, Stack,
-    udp::{PacketMetadata, UdpSocket},
+    udp::{PacketMetadata, UdpMetadata, UdpSocket},
 };
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::{Instant, Timer};
@@ -289,6 +289,17 @@ impl<O: Objects, R: Random> Client<O, R> {
         })
     }
 
+    /// Says which host the URI of the server has, for a server with several names at one address: see
+    /// [`lwm2m_client::Client::set_server_host`]. [`coap_server`](crate::coap_server) gives that of an
+    /// account.
+    ///
+    /// # Panics
+    ///
+    /// In a method of an object of this client.
+    pub fn set_server_host(&self, host: &str) {
+        self.state().client.set_server_host(host);
+    }
+
     /// Runs the client with the server at this address, over CoAP without security.
     ///
     /// It never returns, and may be dropped at any time, which stops the client without telling
@@ -379,7 +390,7 @@ impl<O: Objects, R: Random> Client<O, R> {
         state.network(address, now());
         while let Poll::Ready(received) = poll_once(socket.recv_from(buffer)) {
             if let Ok((length, from)) = received
-                && from.endpoint == *server
+                && is_from(&from, server, address)
             {
                 let datagram = buffer.get(..length).unwrap_or_default();
                 state.client.receive(datagram, &mut state.objects, now());
@@ -642,6 +653,18 @@ pub(crate) async fn until(time: Option<Duration>) {
 /// Gives a datagram to the network stack. Gives whether it has taken it: it does not wait for room.
 pub(crate) fn is_sent(socket: &UdpSocket<'_>, datagram: &[u8], to: IpEndpoint) -> bool {
     matches!(poll_once(socket.send_to(datagram, to)), Poll::Ready(Ok(())))
+}
+
+/// Whether a datagram is from this server, and was sent to this address of the device. The stack also
+/// gives those that were sent to a multicast or a broadcast address, and no request has to be taken
+/// from one (RFC 7252, section 11.3).
+pub(crate) fn is_from(
+    datagram: &UdpMetadata,
+    server: &IpEndpoint,
+    address: Option<IpAddress>,
+) -> bool {
+    datagram.endpoint == *server
+        && (datagram.local_address).is_none_or(|sent_to| Some(sent_to) == address)
 }
 
 /// The address the device reaches the server from, if the network is up.
