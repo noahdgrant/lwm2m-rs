@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use lwm2m_client::{
     Event as ClientEvent,
-    objects::{Device, Server as ServerObject, ServerInstance},
+    objects::{AccessControl, Device, Server as ServerObject, ServerInstance},
 };
 use lwm2m_core::{
     data::{DataFormat, Node, Value, ValueType},
@@ -138,7 +138,7 @@ async fn our_client_of_1_0_takes_and_gives_what_leshan_asks_for() {
         CLOCK.store(time, Ordering::Relaxed);
         Ok(())
     });
-    let objects = (ServerObject::new(1, 300), device);
+    let objects = (ServerObject::new(1, 300), device, AccessControl::default());
     let connector = UdpConnector::new("127.0.0.1:5683").unwrap();
     let (client, driver) = Client::new(connector, parameters, objects).unwrap();
     let mut events = client.events().unwrap();
@@ -169,7 +169,7 @@ async fn our_client_of_1_0_takes_and_gives_what_leshan_asks_for() {
         let query = format!("{format}&replace=false");
         let written = ask("PUT", "/1/0", &query, Some(&update)).await;
         assert_eq!(written["status"], "CHANGED(204)", "{format}");
-        let account = client.with_objects(|(server, _)| server.accounts[&0].clone());
+        let account = client.with_objects(|(server, ..)| server.accounts[&0].clone());
         let mut expected = ServerInstance::new(1, lifetime);
         expected.store_notifications = true;
         expected.binding = Some("U".into());
@@ -185,6 +185,12 @@ async fn our_client_of_1_0_takes_and_gives_what_leshan_asks_for() {
         let manufacturer = single(0, "STRING", json!("h\u{e9}llo"));
         assert_eq!(read["content"], manufacturer, "{format}");
     }
+
+    // Without instances there is no value. That is an empty payload, which Leshan reads in TLV, and
+    // does not in its JSON.
+    let read = ask("GET", "/2", "format=TLV", None).await;
+    assert_eq!(read["status"], "CONTENT(205)", "{read}");
+    assert_eq!(read["content"]["instances"], json!([]), "{read}");
 
     // The clock is the application's, which here takes what it is given.
     let time = single(13, "TIME", json!(1_800_000_000_000_i64));

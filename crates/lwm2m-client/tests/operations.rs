@@ -668,8 +668,15 @@ fn a_client_of_1_0_lists_its_json_and_answers_in_it() {
         assert_eq!(format(&response), Some(JSON_1_0));
         assert_eq!(text(&response), expected);
     }
+    // Its list has at least one value, so without one there is no list (LwM2M 1.0.2, sections 6.4.4
+    // and 8.2.5).
     peer.objects.2.lights.clear();
-    assert_eq!(text(&peer.get_as("/3311", JSON_1_0)), r#"{"e":[]}"#);
+    let empty = peer.get_as("/3311", JSON_1_0);
+    assert_eq!(
+        (code(&empty), format(&empty)),
+        ("2.05".into(), Some(JSON_1_0))
+    );
+    assert_eq!(text(&empty), "");
 }
 
 #[test]
@@ -3782,6 +3789,31 @@ fn an_object_that_breaks_its_word_in_a_composite_write_is_an_error_of_the_client
     assert_eq!(peer.write_all(write), "5.00");
     // The application knows what was done.
     assert_eq!(peer.events(), [Event::Written(path("/3/0"))]);
+}
+
+/// RFC 8132, section 2.5.
+#[test]
+fn a_composite_read_may_come_in_blocks() {
+    let mut peer = Peer::new(objects());
+    let whole = fetch(&["/3/0/0", "/3311/0/2"]);
+    let blocks: Vec<_> = whole.payload.chunks(16).collect();
+    assert!(blocks.len() > 1);
+    let mut answer = None;
+    for (index, block) in blocks.iter().enumerate() {
+        let is_last = index + 1 == blocks.len();
+        let mut fetch = whole.clone();
+        let option = (index as u16) << 4 | u16::from(!is_last) << 3;
+        fetch.add_option(CoapOption::Block1, number(option));
+        fetch.payload = block.to_vec();
+        let part = peer.ask(fetch);
+        if !is_last {
+            assert_eq!(code(&part), "2.31");
+        }
+        answer = Some(part);
+    }
+    let expected = r#"[{"bn":"/","n":"3/0/0","vs":"Example"},{"n":"3311/0/2","v":30}]"#;
+    let answer = answer.unwrap();
+    assert_eq!((code(&answer), text(&answer)), ("2.05".into(), expected));
 }
 
 #[test]

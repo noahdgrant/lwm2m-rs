@@ -558,8 +558,11 @@ mod tests {
 
     #[test]
     fn an_attribute_nobody_knows_may_hold_any_token() {
-        let links: ObjectLinks = "</3>;x=a<b=c>d;ver=1.1".parse().unwrap();
-        assert_eq!(links.objects, [object(3, Some(Version(1, 1)))]);
+        // Of those with a meaning we do not use, a size may be of any length.
+        for text in ["</3>;x=a<b=c>d;ver=1.1", "</3>;sz=99999999999;ver=1.1"] {
+            let links: ObjectLinks = text.parse().unwrap();
+            assert_eq!(links.objects, [object(3, Some(Version(1, 1)))]);
+        }
     }
 
     #[test]
@@ -573,6 +576,9 @@ mod tests {
         let links: ObjectLinks = "</a/3/0>,</a>;rt=\"x oma.lwm2m\";ct=112".parse().unwrap();
         assert_eq!(links.objects, [instance(3, 0)]);
         assert_eq!(links.content_formats, [112]);
+        // They are compared as text.
+        let links: ObjectLinks = "</a/3/0>,</a>;rt=\"OMA.LWM2M\"".parse().unwrap();
+        assert_eq!((links.objects.len(), links.alternate_path()), (0, None));
     }
 
     #[test]
