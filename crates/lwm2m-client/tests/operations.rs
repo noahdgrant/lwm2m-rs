@@ -650,7 +650,7 @@ fn a_client_of_1_0_lists_its_json_and_answers_in_it() {
     let register = Packet::from_bytes(&client.poll_transmit(NOW).unwrap()).unwrap();
     assert_eq!(
         text(&register),
-        "</>;rt=\"oma.lwm2m\";ct=11543,</1>;ver=1.1,</1/0>,</3>;ver=1.1,</3/0>,</3311>;ver=2.1,</3311/0>,</3311/2>"
+        "</>;rt=\"oma.lwm2m\";ct=11543,</1/0>,</3/0>,</3311>;ver=2.1,</3311/0>,</3311/2>"
     );
 
     let mut peer = Peer::with(objects(), as_1_0(), Config::default());
@@ -678,6 +678,85 @@ fn a_client_of_1_0_lists_its_json_and_answers_in_it() {
         ("2.05".into(), Some(JSON_1_0))
     );
     assert_eq!(text(&empty), "");
+}
+
+/// LwM2M 1.0.2, appendix E.
+#[test]
+fn a_client_of_1_0_has_the_objects_of_1_0() {
+    let ask = |parameters| {
+        let mut server = Server::new(1, 300);
+        server.can_bootstrap = true;
+        let account = server.accounts.get_mut(&0).unwrap();
+        account.mute_send = Some(false);
+        account.disable_timeout = Some(60);
+        let mut network = ConnectivityMonitoring::new(NetworkBearer::NbIot, -97);
+        network.signal_snr = Some(3);
+        network.country_code = Some(1);
+        let objects = (server, network, Device::default());
+        let mut peer = Peer::with(objects, parameters, Config::default());
+        let later = [
+            code(&peer.get("/1/0/23")),
+            peer.put("/1/0/23", TEXT, "1"),
+            peer.post("/1/0/9", TEXT, ""),
+            code(&peer.get("/4/0/11")),
+        ];
+        // The last of 1.0 in each.
+        assert_eq!(text(&peer.get("/1/0/5")), "60");
+        assert_eq!(text(&peer.get("/4/0/10")), "1");
+        assert_eq!(peer.post("/1/0/8", TEXT, ""), "2.04");
+        let discover = |peer: &mut Peer<_>, uri| {
+            let mut discover = request(RequestType::Get, uri);
+            discover.add_option(CoapOption::Accept, number(40));
+            text(&peer.ask(discover)).to_owned()
+        };
+        let versions = ["/1", "/3", "/4"].map(|uri| {
+            let links = discover(&mut peer, uri);
+            links.split(',').next().unwrap().to_owned()
+        });
+        (later, versions)
+    };
+    let (later, versions) = ask(as_1_0());
+    assert_eq!(later, ["4.04"; 4]);
+    assert_eq!(versions, ["</1>", "</3>", "</4>"]);
+    let (later, versions) = ask(Register::new("dev", 300));
+    assert_eq!(later, ["2.05", "2.04", "2.04", "2.05"]);
+    assert_eq!(versions, ["</1>;ver=1.1", "</3>;ver=1.1", "</4>;ver=1.2"]);
+}
+
+/// LwM2M Core 1.1.1 and LwM2M 1.0.2, appendix E.4.
+#[test]
+fn the_device_object_shows_the_binding_of_the_client() {
+    for (version, queue_mode, expected) in [
+        (ProtocolVersion::V1_0, true, "UQ"),
+        (ProtocolVersion::V1_0, false, "U"),
+        // It says that in a parameter of its own.
+        (ProtocolVersion::V1_1, true, "U"),
+    ] {
+        let mut parameters = Register::new("dev", 300);
+        parameters.version = version;
+        parameters.queue_mode = queue_mode;
+        let mut peer = Peer::with(objects(), parameters, Config::default());
+        assert_eq!(text(&peer.get("/3/0/16")), expected, "{version}");
+    }
+
+    // Of this server it is in Queue Mode, and the application says later that it can be.
+    let mut server = Server::new(1, 300);
+    server.accounts.get_mut(&0).unwrap().binding = Some("UQ".into());
+    let objects = (server, Device::default());
+    let mut peer = Peer::with(objects, as_1_0(), Config::default());
+    let mut observed = request(RequestType::Get, "/3/0/16");
+    observe::set_action(&mut observed, Action::Register);
+    assert_eq!(text(&peer.ask(observed)), "U");
+    let mut change = Update::default();
+    change.queue_mode = Some(true);
+    peer.client.change(&change, NOW).unwrap();
+    peer.client.objects_changed(&mut peer.objects, NOW);
+    let mut told = Vec::new();
+    while let Some(packet) = peer.sent() {
+        told.push(text(&packet).to_owned());
+        peer.accept(&packet, ResponseType::Changed);
+    }
+    assert!(told.contains(&"UQ".into()), "{told:?}");
 }
 
 #[test]

@@ -30,9 +30,9 @@ The text has many more rules than these lists. Each text gets a page with a row 
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
-| [Core 1.1.1, appendix E](conformance/core-objects.md) | 96 | 62 | 22 | 0 | 12 | 0 |
-| [Core 1.1.1](conformance/core.md) | 292 | 241 | 33 | 1 | 17 | 0 |
-| [LwM2M 1.0.2](conformance/lwm2m-1.0.2.md) | 35 | 23 | 9 | 1 | 2 | 0 |
+| [Core 1.1.1, appendix E](conformance/core-objects.md) | 96 | 63 | 21 | 0 | 12 | 0 |
+| [Core 1.1.1](conformance/core.md) | 292 | 242 | 32 | 1 | 17 | 0 |
+| [LwM2M 1.0.2](conformance/lwm2m-1.0.2.md) | 35 | 25 | 7 | 1 | 2 | 0 |
 | [RFC 6690](conformance/rfc6690.md) | 20 | 11 | 2 | 1 | 6 | 0 |
 | [RFC 7252](conformance/rfc7252.md) | 106 | 76 | 16 | 2 | 12 | 2 |
 | [RFC 7641](conformance/rfc7641.md) | 43 | 35 | 3 | 0 | 5 | 0 |
@@ -40,7 +40,7 @@ The text has many more rules than these lists. Each text gets a page with a row 
 | [RFC 8132](conformance/rfc8132.md) | 19 | 10 | 2 | 2 | 5 | 0 |
 | [RFC 8428](conformance/rfc8428.md) | 36 | 22 | 5 | 2 | 7 | 2 |
 | [Transport 1.1.1](conformance/transport.md) | 112 | 61 | 26 | 3 | 22 | 0 |
-| All | 804 | 578 | 121 | 12 | 93 | 4 |
+| All | 804 | 582 | 117 | 12 | 93 | 4 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
@@ -90,7 +90,7 @@ The tables are about `lwm2m` with its default features, `client`, `server`, `tok
 | Bootstrap information of a server | BOOT-006-C-M | BOOT-006-C-M | Yes | `a_device_from_the_factory_gets_a_server_to_register_with`, `credentials_are_what_their_resources_say` |
 | Bootstrap information of a bootstrap server | BOOT-007-C-O | BOOT-007-C-O | Yes | `the_bootstrap_server_can_renew_its_own_account`, `a_new_bootstrap_account_takes_the_place_of_the_one_there_is` |
 | Taking the bootstrap information that is sent | BOOT-008-C-M | BOOT-008-C-M | Yes | `our_client_is_configured_by_leshan_in_each_format`, `a_resource_is_written_where_it_is_and_where_it_is_not`, `a_bootstrap_server_writes_what_the_others_can_only_read`. `an_object_of_the_application_is_written_made_and_deleted`, `a_bootstrap_can_begin_a_download_and_store_a_package`. What only the device can say [cannot be written](#where-we-differ-on-purpose). An object of the application that takes no writes [has the bootstrap refused](#where-we-differ-on-purpose), and so does not meet this. |
-| The bootstrap sequence, in 1.0.2 | BOOT-009-C-M | – | Yes | `a_device_without_servers_bootstraps_and_registers_in_the_order_it_is_given`, `the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts`, `a_bootstrap_waits_for_the_hold_off_time`, `a_device_of_1_0_bootstraps_only_when_all_servers_fail`. A device that registers as 1.0 goes by all its servers, unless it has the resource of 1.1 (`/1/x/16`) all the same. |
+| The bootstrap sequence, in 1.0.2 | BOOT-009-C-M | – | Yes | `a_device_without_servers_bootstraps_and_registers_in_the_order_it_is_given`, `the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts`, `a_bootstrap_waits_for_the_hold_off_time`, `a_device_of_1_0_bootstraps_only_when_all_servers_fail`. A device that registers as 1.0 goes by all its servers. |
 | The bootstrap sequence, in 1.1.1 | – | BOOT-009-C-M | Yes | `a_device_without_servers_bootstraps_and_registers_in_the_order_it_is_given`, `the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts`, `a_bootstrap_waits_for_the_hold_off_time`, `a_failure_makes_the_device_bootstrap_unless_the_server_says_not_to`. 6.1.4 has the same words as 1.0.2, with all servers. But 6.2.1.1 has a resource for each server (`/1/x/16`), which says whether to bootstrap when that one fails, and is true by default. We go by that. |
 | Bootstrap security | BOOT-010-C-M | BOOT-010-C-M | Partly | `our_client_is_configured_by_leshan_over_dtls_and_registers_with_the_key_it_got`, `a_server_with_a_key_is_not_reached_without_it`, `a_server_whose_key_a_bootstrap_changes_gets_a_new_connection`. DTLS with a pre-shared key on Tokio. None on Embassy. When a bootstrap writes the instance of the Security object of a server, the endpoint closes the connection to it, and registers over a new one, which on Tokio is a new DTLS session with the new key. An application that uses a `Client` without the endpoint has to do that itself. |
 | Bootstrap-Request | BOOT-014-C-O | BOOT-014-C-O | Yes | `the_parameters_are_written_as_each_version_has_them`, `a_request_that_fails_is_tried_again_as_often_as_the_configuration_says` |
@@ -108,7 +108,7 @@ The tables are about `lwm2m` with its default features, `client`, `server`, `tok
 | Lifetime | CR-003-C-M | CR-003-C-M | Yes | `a_register_has_the_lifetime_and_the_versions_of_the_objects`, `the_server_changes_the_lifetime` |
 | LwM2M Version | CR-004-C-M | CR-004-C-M | Yes | `a_register_is_written_as_each_version_has_it` |
 | Binding Mode, in 1.0.2 | CR-005-C-M | – | Yes | `each_version_has_its_bindings`, `a_client_registers_with_the_binding_of_the_server_object`, `a_server_of_1_0_turns_queue_mode_on_and_off`, `our_client_of_1_0_takes_and_gives_what_leshan_asks_for`. It is what `/1/x/7` has, without what the device does not support. When it supports nothing of that, which only the application or a bootstrap server can have put there, it is what the application gives. |
-| Binding Mode, in 1.1.1 | – | CR-005-C-M | Yes | `each_version_has_its_bindings`, `a_register_is_written_as_each_version_has_it`, `a_binding_of_1_1_is_a_list_that_does_not_change_the_registration`. It is what the device supports, which the application gives, here and for `/3/0/16`. |
+| Binding Mode, in 1.1.1 | – | CR-005-C-M | Yes | `each_version_has_its_bindings`, `a_register_is_written_as_each_version_has_it`, `a_binding_of_1_1_is_a_list_that_does_not_change_the_registration`. It is what the device supports, which the application gives, and `/3/0/16` is the same (`the_device_object_shows_the_binding_of_the_client`). |
 | SMS Number | CR-006-C-O | CR-006-C-O | Partly | `a_register_is_written_as_each_version_has_it`. The parameter, not the binding. The application gives the number, and its form is not checked (Transport 6.4.3-7). |
 | Objects and Object Instances | CR-007-C-M | CR-007-C-M | Yes | `a_register_has_the_lifetime_and_the_versions_of_the_objects`, `a_large_registration_is_sent_in_blocks`, `a_client_without_a_mandatory_object_is_an_error_that_names_it`, `lwm2m-client::a_device_without_a_mandatory_object_does_not_start`, `lwm2m-embassy::a_device_without_a_mandatory_object_does_not_start` |
 | Update | CR-008-C-M | CR-008-C-M | Yes | `an_update_has_only_what_changed`, `an_instance_is_created_and_the_server_told_of_it` |

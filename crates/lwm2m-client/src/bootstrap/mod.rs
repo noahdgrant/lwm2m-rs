@@ -86,7 +86,7 @@ use crate::{
     },
     client::{new_transfers, retry_when_too_fast, status},
     dispatch, host,
-    object::Objects,
+    object::{self, Objects},
 };
 
 const TOKEN_LENGTH: usize = 8;
@@ -116,6 +116,12 @@ pub struct Config {
     pub transfers: blockwise::Params,
     /// The version of LwM2M the device speaks. The default is 1.1.
     pub version: ProtocolVersion,
+    /// The Supported Binding and Modes (16) of the Device object (3), as the `b` of a Register has it:
+    /// `U`, and `UQ` for a device of LwM2M 1.0 with Queue Mode. A bootstrap server cannot write another.
+    ///
+    /// With `None`, the default, it can write any with a `U`, and the object still has the one of
+    /// its [`Client`](crate::Client). An [`Endpoint`](crate::endpoint::Endpoint) sets it.
+    pub binding: Option<String>,
     /// When to try again after a bootstrap fails, which the specification leaves open.
     pub retry: Retry,
     /// How much the bootstrap server may write in one session, in bytes: the payloads, and 64 for
@@ -235,6 +241,7 @@ impl Default for Config {
         Self {
             transfers: blockwise::Params::default(),
             version: ProtocolVersion::V1_1,
+            binding: None,
             retry: Retry::default(),
             max_configuration_size: 64 * 1024,
             max_values: 10_000,
@@ -796,6 +803,7 @@ impl<R: Random> Bootstrap<R> {
     /// The Bootstrap-Request is sent once the time is over that the account of the bootstrap server
     /// says to wait (Client Hold Off Time, resource 11 of the Security object).
     pub fn start(&mut self, objects: &mut dyn Objects, now: Duration) -> Result<(), NoAccount> {
+        self.tell(objects);
         self.set_account(first_account(objects).ok_or(NoAccount)?, objects);
         let mut view = View {
             objects,
@@ -838,6 +846,7 @@ impl<R: Random> Bootstrap<R> {
     /// [`Client`](crate::Client) for each does not give it their requests between
     /// [`Event::Started`] and the end of the bootstrap.
     pub fn listen(&mut self, objects: &mut dyn Objects) -> Result<(), NoAccount> {
+        self.tell(objects);
         let account = first_account(objects).ok_or(NoAccount)?;
         if !self.is_active() {
             self.set_account(account, objects);
@@ -854,6 +863,10 @@ impl<R: Random> Bootstrap<R> {
         };
         let uri = view.uri(account);
         self.host = uri.and_then(|uri| host::option_for(host::host_of(&uri)));
+    }
+
+    fn tell(&self, objects: &mut dyn Objects) {
+        object::tell(objects, self.config.version, self.config.binding.as_deref());
     }
 
     /// Whether the bootstrap server has started what is under way.
