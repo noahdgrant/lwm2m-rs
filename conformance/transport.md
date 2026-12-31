@@ -19,6 +19,7 @@ DTLS is in `lwm2m-tokio`, with pre-shared keys. `lwm2m-embassy` has none. The ro
 | 5.1-5 | – | A client can verify that certain requests are fresh | Client | Yes | `what_changes_something_is_done_only_with_an_echo_option_when_that_is_turned_on`. [Off by default](../CONFORMANCE.md#where-we-differ-on-purpose), see 5.7-1 |
 | 5.1-6 | – | A large message, such as a firmware package, goes in parts that are each verified | All | Partly | `a_block_fits_in_the_smallest_ipv6_packet`, `a_block_over_the_next_connection_is_not_joined`. Over DTLS, in blocks that are each a record of their own |
 | 5.1-7 | – | What is stored, such as keys and sensor data, is protected against others | All | Does not apply | The application stores it |
+| 5.1-8 | – | All of this also holds through nodes between them, whether these know of LwM2M or not | All | Does not apply | There is no OSCORE, which is there for that. DTLS ends where the session does, and none of the three is such a node |
 
 ## 5.2 TLS/DTLS-based Security
 
@@ -99,7 +100,7 @@ DTLS is in `lwm2m-tokio`, with pre-shared keys. `lwm2m-embassy` has none. The ro
 
 | Rule | 1.0.2 | What it says | For | Have | Shown by |
 |---|---|---|---|---|---|
-| 6.2-1 | 8.2.1 | What a firewall lets through, and for how long | All | Does not apply | Who runs the network sees to that |
+| 6.2-1 | 8.2.1 | What a firewall lets through, and for how long | All | Does not apply | Who runs the network sees to that. 1.0.2 only has that it should |
 
 ## 6.4 URI Identifier & Operation Mapping
 
@@ -137,7 +138,7 @@ DTLS is in `lwm2m-tokio`, with pre-shared keys. `lwm2m-embassy` has none. The ro
 | 6.4.4-13 | – | Attributes in one Write-Attributes that do not fit together get 4.00 | Client | Yes | `attributes_are_kept_where_they_are_written_and_discovered`, `what_does_not_fit_together_is_refused`. In 1.0.2 (8.2.5) they only should |
 | 6.4.4-14 | 8.2.5 | An attribute without a value is unset at that level, and the one of the next level counts again | Both | Yes | `attributes_are_kept_where_they_are_written_and_discovered`, `a_query_reads_back_as_it_is_written` |
 | 6.4.4-15 | – | When a value is notified in the examples | Client | Partly | `thresholds_and_steps_decide_what_is_a_change`. Also when it goes back over `gt` or `lt`, which two of the examples leave out, [as Core 5.1.2 and the examples of 1.0.2 (8.2.5) have it](../CONFORMANCE.md#where-we-differ-on-purpose) |
-| 6.4.4-16 | 8.2.5 | The answers have the codes of the table | Client | Yes | `what_is_not_there_or_cannot_be_read_says_so`, `a_write_that_is_wrong_changes_nothing`, `a_create_that_is_wrong_creates_nothing`, `an_instance_is_deleted_and_the_server_told_of_it`, `a_resource_is_executed_with_its_arguments`, `each_operation_on_an_instance_takes_its_right_and_no_other`. For other codes see 6.7-2 |
+| 6.4.4-16 | 8.2.5 | The answers have the codes of the table | Client | Yes | `what_is_not_there_or_cannot_be_read_says_so`, `a_write_that_is_wrong_changes_nothing`, `a_create_that_is_wrong_creates_nothing`, `an_instance_is_deleted_and_the_server_told_of_it`, `a_resource_is_executed_with_its_arguments`, `each_operation_on_an_instance_takes_its_right_and_no_other`. For a Write and a Create in a format that the client does not have, this table has 4.06, and the text above it and 6.7 have 4.15, which it gets. For other codes see 6.7-2 |
 | 6.4.5-1 | 8.2.6 | An Observe is a GET with the Observe option 0, and an Observe-Composite a FETCH with it | Both | Yes | `a_device_is_observed_until_the_application_stops`, `several_paths_are_observed_with_one_request_until_the_application_stops`, `leshan_observes_our_client_in_each_format`. 1.0.2 has no Observe-Composite |
 | 6.4.5-2 | 8.2.6 | A notification has the token of the request | Both | Yes | `a_change_is_notified_with_the_token_and_the_next_number`, `each_notification_of_what_is_not_observed_any_more_is_rejected` |
 | 6.4.5-3 | 8.2.6 | A Reset to a notification ends the observation, whether the notification was confirmable or not | Client | Yes | `a_reset_ends_an_observation`, `leshan_forgets_an_observation_and_rejects_the_next_notification` |
@@ -151,7 +152,7 @@ DTLS is in `lwm2m-tokio`, with pre-shared keys. `lwm2m-embassy` has none. The ro
 |---|---|---|---|---|---|
 | 6.5-1 | 8.3 | A server has Queue Mode: it sends a device that sleeps nothing until it hears from it | Server | Yes | `requests_wait_for_a_device_that_sleeps_and_go_in_order`, `requests_wait_for_leshans_client_in_queue_mode` |
 | 6.5-2 | 8.3 | A client says in its registration that it has it | Client | Yes | `leshan_waits_for_our_client_in_queue_mode`, `a_register_is_written_as_each_version_has_it`. In 1.0.2 with a `Q` in the binding |
-| 6.5-3 | 8.3 | It says that it is awake with an Update that is confirmable | Client | Yes | `it_may_sleep_some_time_after_the_last_message_until_the_next_update` |
+| 6.5-3 | 8.3 | It says that it is awake with an Update that is confirmable | Client | Partly | `it_may_sleep_some_time_after_the_last_message_until_the_next_update`, `it_wakes_to_notify`. When it wakes to notify, or to send values, it sends only that, and no Update before it. Our server takes any message of the device for a sign that it is awake |
 | 6.5-4 | 8.3 | A server that gets no answer sends a request again as CoAP has it, and then tells the application | Server | Yes | `a_device_that_does_not_acknowledge_is_asleep`, `requests_to_a_device_that_is_gone_all_end`. While the time of the request lasts, it waits for the device to wake again, and the application hears of it at the end |
 | 6.5-5 | 8.3 | The next request waits for the response to the one before | Server | Yes | `a_request_waits_for_the_answer_to_the_one_before_it`. How long when it never comes is a [question of reading](../CONFORMANCE.md#questions-of-reading) |
 | 6.5-6 | 8.3 | A device that wakes with another address makes a new handshake | Client | Yes | `a_device_with_a_new_address_registers_again_in_a_new_session` |
@@ -168,7 +169,7 @@ DTLS is in `lwm2m-tokio`, with pre-shared keys. `lwm2m-embassy` has none. The ro
 | Rule | 1.0.2 | What it says | For | Have | Shown by |
 |---|---|---|---|---|---|
 | 6.7-1 | 8.5 | Each operation has the codes of the tables, for the reasons that they give | All | Partly | `a_wrong_register_is_refused`, `a_request_that_is_not_accepted_is_refused_with_its_code`, `a_create_that_is_wrong_creates_nothing`, `a_write_that_is_wrong_changes_nothing`, `a_send_that_is_wrong_is_refused`, `what_is_not_there_or_cannot_be_read_says_so`. A Register with a parameter that the server does not know is not refused, [on purpose](../CONFORMANCE.md#where-we-differ-on-purpose) |
-| 6.7-2 | 8.5 | There are no others | All | Partly | The same tests. These are of CoAP, and in no table, or not for each operation that can get them: 4.02 for an option that has to be understood, 4.01 with an Echo option, 4.08 and 4.13 for blocks and sizes, and 5.03 for what cannot be done now (`an_option_that_has_to_be_understood_and_is_not_refuses_the_request`, `an_object_does_not_begin_what_the_client_cannot_wait_for`) |
+| 6.7-2 | 8.5 | There are no others | All | Partly | The same tests. These are of CoAP, and in no table, or not for each operation that can get them: 4.02 for an option that has to be understood, 4.01 with an Echo option, 4.08 and 4.13 for blocks and sizes, 4.15 for a Register, an Update or a Send in a format that is not for it, and 5.03 for what cannot be done now (`an_option_that_has_to_be_understood_and_is_not_refuses_the_request`, `an_object_does_not_begin_what_the_client_cannot_wait_for`) |
 | 6.7-3 | 8.5 | What a client cannot do, for a reason that has no code, gets 5.00 | Client | Yes | `a_value_that_is_not_of_its_type_is_an_error_of_the_client` |
 
 ## 6.8 CoAP Transport Bindings
