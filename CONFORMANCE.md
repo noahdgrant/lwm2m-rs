@@ -38,9 +38,9 @@ The text has many more rules than these lists. Each text gets a page with a row 
 | [RFC 7641](conformance/rfc7641.md) | 43 | 31 | 7 | 0 | 5 | 0 |
 | [RFC 7959](conformance/rfc7959.md) | 45 | 31 | 9 | 0 | 5 | 0 |
 | [RFC 8132](conformance/rfc8132.md) | 18 | 10 | 2 | 1 | 5 | 0 |
-| [RFC 8428](conformance/rfc8428.md) | 34 | 21 | 4 | 3 | 6 | 2 |
+| [RFC 8428](conformance/rfc8428.md) | 34 | 20 | 5 | 3 | 6 | 2 |
 | [Transport 1.1.1](conformance/transport.md) | 112 | 59 | 28 | 3 | 22 | 0 |
-| All | 800 | 532 | 159 | 17 | 92 | 5 |
+| All | 800 | 531 | 160 | 17 | 92 | 5 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
@@ -401,6 +401,7 @@ Where the text can be read in more than one way, and what we do:
 | Core 6.1.7.4 and Transport 6.4.2 | What can a Bootstrap-Read read? In Core it is the Server object (1) and the Access Control object (2). In Transport it is only the second, and anything else MUST be an error. The two contradict each other | Both objects, as Core has it (`only_the_server_and_the_access_control_objects_can_be_read`). That section is about what the operation is for: a bootstrap server looks at the accounts there are before it adds one. Transport is about how it is sent. In LwM2M 1.2.2 the same table of Transport has both objects |
 | Core E.6; 1.0.2, E.6 | An empty Package URI, or a Package of nothing, resets the state of a firmware update. Also while the package is being installed? | No, it gets 4.05 then (`an_update_that_is_being_installed_goes_on`). The figure in E.6.1 has this step only from the state Downloaded. The table of the resources has it without naming a state, and so we take it while Downloading too. An install that has begun cannot be taken back |
 | Core E.6; 1.0.2, E.6.1 | Errors of a firmware update MUST be reported only by the Update Result. But the example there has a Write return "a Success or Failure" | A Write that has done its part gets 2.04, whatever is wrong with the package or the URI (`what_is_wrong_with_a_whole_package_only_the_result_says`, `a_uri_that_cannot_be_fetched_never_reaches_the_firmware`). One whose package cannot be stored has failed, so it gets an error code, and the Update Result says why (`a_piece_that_cannot_be_stored_ends_the_transfer_with_its_result`). The server then does not send the rest |
+| RFC 8428, 4.2 and 4.5.4 | A record MUST have a value field, unless it has a sum (4.2). But a value that is not there counts as 0, says 4.5.4, and the base value is added to it. Is a record with a base value and no value right? | No. We go by 4.2, which has the MUST, so it is refused (`malformed_senml_json_is_refused`). With 4.5.4 alone every record after a base value would have a number, also one that has a text |
 
 ## Protections, off by default
 
