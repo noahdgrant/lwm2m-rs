@@ -532,6 +532,7 @@ fn large_values_come_whole_or_are_said_to_be_lost() {
     let large = |sequence: u32| {
         let mut packet = content(42, vec![sequence as u8; 3000]);
         observe::set_sequence(&mut packet, sequence);
+        packet.add_option(CoapOption::ETag, vec![sequence as u8]);
         packet
     };
     device.respond(&mut server, &request, large(1), START);
@@ -556,7 +557,9 @@ fn large_values_come_whole_or_are_said_to_be_lost() {
         let answer = if lost {
             response(ResponseType::NotFound)
         } else {
-            content(42, vec![sequence as u8; 3000])
+            let mut answer = content(42, vec![sequence as u8; 3000]);
+            answer.add_option(CoapOption::ETag, vec![sequence as u8]);
+            answer
         };
         device.respond(&mut server, rest, answer, START);
         let [Event::Notified { id, result, .. }] = &events(&mut server)[..] else {
@@ -711,7 +714,8 @@ fn first_block(mut packet: Packet) -> Packet {
 fn a_last_notification_that_is_large_ends_the_observation() {
     let mut error = response(ResponseType::NotFound);
     error.payload = vec![b'7'; 1500];
-    let value = content(42, vec![7; 1500]);
+    let mut value = content(42, vec![7; 1500]);
+    value.add_option(CoapOption::ETag, vec![1]);
     let changed = RequestError::Transfer(Failure::Changed);
     for (last, rest, expected) in [
         (&value, value.clone(), Ok(())),
