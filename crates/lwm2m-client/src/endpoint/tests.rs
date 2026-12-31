@@ -2505,7 +2505,10 @@ fn a_server_whose_key_a_bootstrap_changes_gets_a_new_connection() {
 
 #[test]
 fn a_server_whose_account_is_gone_gets_to_nothing_any_more() {
-    let mut world = World::new().server(1, Accept, any).start();
+    let mut world = World::new().server(1, Accept, any);
+    world.objects.4.values.insert(0, 0);
+    let mut world = world.start();
+    world.observe(1, "/10/0/0");
     let peer = world.peer(1);
     // It does not answer the De-register.
     world.answers.insert(1, Nothing);
@@ -2520,6 +2523,13 @@ fn a_server_whose_account_is_gone_gets_to_nothing_any_more() {
     assert_eq!(world.answer(peer), ResponseType::NotFound);
     assert!(world.is_registered(2));
     assert_eq!(world.endpoint.security_instance(peer), None);
+    // What it has observed neither.
+    world.notifications([]);
+    let write = write_many(&world, 1);
+    world.receive(world.peer(2), &write);
+    world.settle();
+    assert_eq!(world.objects.4.values[&0], 1);
+    assert_eq!(world.notifications([1]), [0]);
     // The De-register may be acknowledged for 247 seconds.
     world.run(5);
     assert!(!world.connected.contains_key(&peer));
