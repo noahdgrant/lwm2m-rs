@@ -68,8 +68,9 @@ pub struct Register {
     pub bindings: Bindings,
     /// Whether the client sleeps, and the server has to keep its requests until it is awake.
     pub queue_mode: bool,
-    /// Where the client can be reached over SMS: an MSISDN, with no `+` before it, or an
-    /// external identifier.
+    /// Where the client can be reached over SMS: an MSISDN, or from LwM2M 1.1 on an external
+    /// identifier. One with a `+` before the number cannot be sent (LwM2M Transport 1.1, section
+    /// 6.4.3). A server takes it as it comes: some clients send it so.
     pub sms_number: Option<String>,
 }
 
@@ -257,7 +258,7 @@ impl Register {
             add_queue_mode(request);
         }
         if let Some(number) = &self.sms_number {
-            add(request, SMS_NUMBER, number)?;
+            add_sms_number(request, number)?;
         }
         Ok(())
     }
@@ -356,7 +357,7 @@ impl Update {
             }
         }
         if let Some(number) = &self.sms_number {
-            add(request, SMS_NUMBER, number)?;
+            add_sms_number(request, number)?;
         }
         Ok(())
     }
@@ -396,6 +397,15 @@ pub(crate) fn add(
     }
     request.add_option(CoapOption::UriQuery, query.into_bytes());
     Ok(())
+}
+
+/// An MSISDN has no `+` before the country code (LwM2M Transport 1.1, section 6.4.3). An external
+/// identifier, which has an `@`, may begin with anything.
+fn add_sms_number(request: &mut Packet, number: &str) -> Result<(), ParameterError> {
+    if number.starts_with('+') && !number.contains('@') {
+        return Err(ParameterError::Invalid(SMS_NUMBER));
+    }
+    add(request, SMS_NUMBER, number)
 }
 
 fn add_queue_mode(request: &mut Packet) {
@@ -601,6 +611,35 @@ mod tests {
         };
         assert_eq!(without("lt"), Err(Missing("lt")));
         assert_eq!(without("lwm2m"), Err(Missing("lwm2m")));
+    }
+
+    #[test]
+    fn a_number_for_sms_is_sent_without_a_plus_and_received_as_it_comes() {
+        for (number, is_sent) in [
+            ("15550100", true),
+            ("+15550100", false),
+            ("+", false),
+            ("dev@example.com", true),
+            ("+dev@example.com", true),
+        ] {
+            let mut register = Register::new("dev", 300);
+            register.sms_number = Some(number.to_owned());
+            let update = Update {
+                sms_number: register.sms_number.clone(),
+                ..Update::default()
+            };
+            for version in [V1_0, V1_1] {
+                register.version = version;
+                let updated = update.write(&mut Packet::new(), version);
+                let expected = is_sent.then_some(()).ok_or(Invalid("sms"));
+                assert_eq!(written(&register).map(|_| ()), expected, "{number}");
+                assert_eq!(updated, expected, "{number}");
+                let query = format!("sms={number}");
+                let version = format!("lwm2m={version}");
+                let read = Register::read(&request(&["ep=dev", "lt=300", &version, &query]));
+                assert_eq!(read, Ok(register.clone()), "{number}");
+            }
+        }
     }
 
     #[test]

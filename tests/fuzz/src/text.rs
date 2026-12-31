@@ -358,6 +358,7 @@ const REGISTRATION_WORDS: &[&str] = &[
     "Q",
     "Q=",
     "sms=1",
+    "sms=+1",
     "pct=112",
     "pct=60",
     "x=y",
@@ -404,6 +405,13 @@ pub fn update(rng: &mut Rng) -> Update {
     update
 }
 
+/// A `+` before a number is read, and cannot be written.
+fn without_plus(number: &mut Option<String>) {
+    if let Some(number) = number {
+        *number = number.replace('+', "0");
+    }
+}
+
 fn registration(case: &mut Case) {
     let parameters = register(&mut case.rng);
     let mut request = Packet::new();
@@ -429,7 +437,8 @@ fn registration(case: &mut Case) {
         let (length, text) = queries(&request);
         case.note(|| text.clone());
         match read(case, length, || Register::read(&request)) {
-            Ok(parameters) => {
+            Ok(mut parameters) => {
+                without_plus(&mut parameters.sms_number);
                 let mut again = Packet::new();
                 parameters
                     .write(&mut again)
@@ -450,7 +459,8 @@ fn registration(case: &mut Case) {
         let request = mutate_query(&mut case.rng, &update_request, REGISTRATION_WORDS);
         let (length, text) = queries(&request);
         match read(case, length, || Update::read(&request, version)) {
-            Ok(update) => {
+            Ok(mut update) => {
+                without_plus(&mut update.sms_number);
                 let mut again = Packet::new();
                 let written = update.write(&mut again, version);
                 written.expect("what is read can be written");
