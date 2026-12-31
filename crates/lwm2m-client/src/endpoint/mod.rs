@@ -11,8 +11,10 @@
 //!   attempts has failed ([`Retry::count`]). With Registration Failure Block (15) it has to be
 //!   registered. The servers with no order do not wait for any other.
 //! - A server that has its turn is left alone for its Initial Registration Delay Timer (14) first,
-//!   until it was registered with once. That is so after each bootstrap, and after each
-//!   [`start`](Endpoint::start).
+//!   until it was registered with once since the last bootstrap that succeeded (LwM2M Core 1.1,
+//!   appendix E.2). The endpoint does not know that after a restart, so the application says it:
+//!   [`keep_registered`](Endpoint::keep_registered). If it does not, the accounts count as new, as
+//!   those from the factory are (section 6.1.3.1), and the timer counts again.
 //! - It bootstraps when all servers have failed, and when one has whose Bootstrap on Registration
 //!   Failure (16) is true. A server has failed when all attempts have ([`Retry::sequence_count`]).
 //!   Without that resource it is true from LwM2M 1.1 on. LwM2M 1.0 does not have it: a device that
@@ -187,7 +189,11 @@
 #[cfg(test)]
 mod tests;
 
-use alloc::{collections::VecDeque, string::String, vec::Vec};
+use alloc::{
+    collections::{BTreeSet, VecDeque},
+    string::String,
+    vec::Vec,
+};
 use core::{fmt, mem, time::Duration};
 
 use lwm2m_core::{
@@ -662,7 +668,7 @@ struct Server<R> {
     failures: u32,
     /// Whether all attempts have failed, and it was not registered with since.
     has_failed: bool,
-    /// Whether it was registered with since the endpoint has the account.
+    /// Whether it was registered with since this was made for its account.
     was_registered: bool,
     /// Whether it has failed or refused, and there was no bootstrap since that could have helped.
     needs_help: bool,
@@ -805,6 +811,9 @@ pub struct Endpoint<R> {
     listening: Listening,
     /// The account of the bootstrap server that has to go, and when.
     purge: Option<(Timed, Duration)>,
+    /// The servers that were registered with since the last bootstrap that succeeded, by their Short
+    /// Server IDs.
+    registered: BTreeSet<u16>,
     /// Whether the application wants one after that which the bootstrap server has started, unless
     /// that finishes.
     is_wanted: bool,
@@ -850,6 +859,7 @@ impl<R: Random + Clone> Endpoint<R> {
             bootstrap: None,
             listening: Listening::default(),
             purge: None,
+            registered: BTreeSet::new(),
             is_wanted: false,
             bootstraps: Limit::default(),
             is_wary_until: None,
@@ -1014,8 +1024,9 @@ impl<R: Random + Clone> Endpoint<R> {
                 .of(SECURITY)
                 .is_some_and(|instances| instances.contains_key(&account));
             self.listening.has_nobody = false;
-            // The time begins again.
+            // The time begins again, and so does the delay before the first Register.
             self.purge = None;
+            self.registered.clear();
             configuring.until = Some(now.saturating_add(LINGER));
             let is_by_server = mem::take(&mut configuring.is_by_server);
             configuring.is_own &= !is_by_server;
@@ -1611,6 +1622,23 @@ impl<R: Random + Clone> Endpoint<R> {
             (account, now.saturating_add(left.min(timeout)))
         });
         self.process(objects, now);
+    }
+
+    /// Says which servers the device has registered with since its last bootstrap, by their Short Server
+    /// IDs, for a device that has restarted since. Their Initial Registration Delay Timer (14) does not
+    /// count any more (LwM2M Core 1.1, appendix E.2). Call it before [`start`](Self::start). These take
+    /// the place of those that the endpoint knows itself.
+    ///
+    /// The application stores the ID of a server when an [`Event::Server`] of it has
+    /// [`Event::Registered`](crate::Event::Registered), unless it has done so already. It deletes all of
+    /// them together with storing what a bootstrap changes
+    /// ([`Event::Finished`](bootstrap::Event::Finished)). [`Event::AccountPurged`] changes nothing of
+    /// this.
+    ///
+    /// Without a restart the endpoint knows it, also when it is started again. When the application has
+    /// given the device other accounts by itself, say so with an empty list, and the timers count.
+    pub fn keep_registered(&mut self, short_server_ids: &[u16]) {
+        self.registered = short_server_ids.iter().copied().collect();
     }
 
     /// Tells it that the application has changed the instances of the objects, or a lifetime in the
@@ -2317,7 +2345,8 @@ impl<R: Random + Clone> Endpoint<R> {
                 server.stage = Stage::Waiting;
             }
             if server.stage == Stage::Waiting && !(is_ordered && is_blocked) {
-                let delay = match server.was_registered {
+                let id = server.account.short_server_id;
+                let delay = match self.registered.contains(&id) {
                     true => Duration::ZERO,
                     false => server.settings.delay,
                 };
@@ -2366,6 +2395,7 @@ impl<R: Random + Clone> Endpoint<R> {
                     server.failures = 0;
                     server.has_failed = false;
                     server.was_registered = true;
+                    self.registered.insert(server.account.short_server_id);
                     server.needs_help = false;
                     server.accepted_at.get_or_insert(now);
                     is_accepted = true;

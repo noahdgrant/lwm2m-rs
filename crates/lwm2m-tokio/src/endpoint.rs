@@ -316,6 +316,20 @@ impl<O: Objects> Endpoint<O> {
         tell(&self.commands, Command::Do(Box::new(keep))).await
     }
 
+    /// Says which servers the device has registered with since its last bootstrap, for a device that has
+    /// restarted since: their Initial Registration Delay Timer does not count any more. Call it before
+    /// [`start`](Self::start).
+    ///
+    /// The application stores the ID of each that it gets
+    /// [`Event::Registered`](lwm2m_client::Event::Registered) of, and deletes them all when it stores
+    /// what a bootstrap changes: [`lwm2m_client::endpoint::Endpoint::keep_registered`].
+    pub async fn keep_registered(&self, short_server_ids: Vec<u16>) -> Result<(), Closed> {
+        let keep = move |endpoint: &mut Machine, _: &mut O, _| {
+            endpoint.keep_registered(&short_server_ids);
+        };
+        tell(&self.commands, Command::Do(Box::new(keep))).await
+    }
+
     /// Sends an Update to each server it is registered with, even if nothing changed.
     pub async fn update(&self) -> Result<(), Closed> {
         let update = |endpoint: &mut Machine, objects: &mut O, now| endpoint.update(objects, now);
@@ -422,7 +436,9 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
     ///
     /// Store when that time is over as well, and tell the endpoint after a restart how much is left,
     /// with [`Endpoint::keep_account_for`]. Otherwise the whole time begins again then
-    /// ([`lwm2m_client::endpoint`]).
+    /// ([`lwm2m_client::endpoint`]). When a bootstrap changes something, but not when that time is over,
+    /// also delete which servers the device has registered with, if you store that
+    /// ([`Endpoint::keep_registered`]).
     ///
     /// The future it returns has to end, and should within 2 seconds: the servers get no answers
     /// meanwhile. It may be dropped half-way with that of [`run`](Self::run), so have it store all

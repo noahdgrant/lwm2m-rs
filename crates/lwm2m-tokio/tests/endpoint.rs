@@ -319,6 +319,24 @@ async fn after_a_restart_the_account_goes_when_the_application_says() {
 }
 
 #[tokio::test]
+async fn after_a_restart_the_initial_delay_is_over_when_the_application_says_so() {
+    let mut server = TestServer::new(true).await;
+    let mut objects = objects(server.address);
+    let uri = format!("coap://{}", server.address);
+    let account = SecurityAccount::server(1, uri, Credentials::None);
+    objects.0.accounts.insert(1, account);
+    objects.1.accounts = ServerObject::new(1, 300).accounts;
+    for account in objects.1.accounts.values_mut() {
+        account.registration_delay = Some(24 * 3600);
+    }
+    let (endpoint, driver) = endpoint(objects, Config::default());
+    tokio::spawn(driver.run());
+    endpoint.keep_registered(vec![1]).await.unwrap();
+    endpoint.start().await.unwrap();
+    server.registered().await;
+}
+
+#[tokio::test]
 async fn the_protections_of_a_configuration_count_and_are_off_by_default() {
     for (config, is_protected) in [
         (Config::default(), false),
