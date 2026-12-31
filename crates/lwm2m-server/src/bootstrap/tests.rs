@@ -86,6 +86,14 @@ fn provide(from: &Address, request: &BootstrapRequest) -> Result<Configuration, 
             .server(&account())),
         Some("cbor") => Ok(new().server(&account()).with_format(DataFormat::SenmlCbor)),
         Some("nothing") => Ok(new()),
+        Some("large") => {
+            let credentials = Credentials::PreSharedKey {
+                identity: vec![b'a'; 900],
+                key: b"SECRET".to_vec(),
+            };
+            let account = Account::new(7, "coaps://example.com", credentials);
+            Ok(new().server(&account))
+        }
         Some("only at home") if *from == HOME => Ok(new().delete(SERVER)),
         Some("bad" | "only at home") => Ok(new().delete(SERVER).delete(Path::Resource(1, 0, 0))),
         Some("asked" | "asked badly") => Ok(new().discover(Path::Root).read(SERVER)),
@@ -501,6 +509,57 @@ fn a_client_that_goes_silent_fails_and_can_start_again() {
     // And then nothing is left of it.
     while let Some(at) = server.poll_timeout() {
         server.handle_timeout(at);
+    }
+    assert!(server.peers.is_empty() && server.timers.is_empty());
+}
+
+#[test]
+fn a_client_that_acknowledges_and_does_not_respond_gets_a_byte_a_second() {
+    // RFC 7252, section 4.7, for one that asks for a bootstrap again every second.
+    let mut server = server();
+    let (hour, mut bytes) = (3600, 0);
+    for second in 0..hour {
+        let now = START + Duration::from_secs(second);
+        server.handle_timeout(now);
+        let mut ask = message(RequestType::Post, None, Path::Root);
+        ask.header.message_id = u16::try_from(second).unwrap();
+        ask.add_option(CoapOption::UriPath, "bs".into());
+        ask.add_option(CoapOption::UriQuery, "ep=dev".into());
+        ask.set_token(second.to_be_bytes().to_vec());
+        server.receive(HOME, &ask.to_bytes().unwrap(), now);
+        while let Some((_, datagram)) = server.poll_transmit(now) {
+            let packet = Packet::from_bytes(&datagram).unwrap();
+            if matches!(packet.header.code, MessageClass::Request(_)) {
+                bytes += datagram.len();
+                let [high, low] = packet.header.message_id.to_be_bytes();
+                server.receive(HOME, &[0x60, 0, high, low], now);
+            }
+        }
+        events(&mut server);
+    }
+    let limit = usize::try_from(hour).unwrap() + 247 + 50;
+    assert!(bytes <= limit, "{bytes}");
+    assert!(bytes > 50, "{bytes}");
+}
+
+#[test]
+fn a_client_that_does_not_respond_is_remembered_until_the_next_request_may_go() {
+    // RFC 7252, section 4.7.
+    let mut server = server();
+    let mut peer = Peer::new(HOME);
+    let (_, asked) = peer.bootstrap(&mut server, &["ep=large"], START);
+    peer.transfers.acknowledge(&asked.unwrap());
+    peer.exchange(&mut server, START);
+    let later = START + Duration::from_secs(600);
+    while let Some(at) = server.poll_timeout().filter(|at| *at <= later) {
+        server.handle_timeout(at);
+    }
+    let (code, asked) = peer.bootstrap(&mut server, &["ep=dev"], later);
+    assert_eq!((code.as_str(), asked), ("2.04", None));
+    // And then nothing is left of it.
+    while let Some(at) = server.poll_timeout() {
+        server.handle_timeout(at);
+        while server.poll_transmit(at).is_some() {}
     }
     assert!(server.peers.is_empty() && server.timers.is_empty());
 }

@@ -1080,7 +1080,10 @@ impl<R: Random> Bootstrap<R> {
     /// Forgets the messages of the connection there was.
     fn drop_connection(&mut self) {
         self.first_change = None;
+        // The server is still the one that does not respond.
+        let probing = self.transfers.probing();
         self.transfers = watched(new_transfers(self.config.transfers, &mut self.random));
+        self.transfers.set_probing(probing);
         self.fresh.forget();
     }
 

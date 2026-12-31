@@ -37,7 +37,7 @@ use coap_lite::{
 };
 
 use crate::{
-    exchange::{self, Exchanges, OpenMessage, SendError},
+    exchange::{self, Exchanges, OpenMessage, Probing, SendError},
     observe::{self, Action, Order},
     options::{self, REQUEST_TAG},
     status::StatusCode,
@@ -1390,6 +1390,18 @@ impl Transfers {
     #[doc(hidden)]
     pub fn unacknowledged_since(&self) -> Option<Duration> {
         self.exchanges.unacknowledged_since()
+    }
+
+    /// See [`Exchanges::probing`].
+    #[doc(hidden)]
+    pub fn probing(&self) -> Probing {
+        self.exchanges.probing()
+    }
+
+    /// See [`Exchanges::set_probing`].
+    #[doc(hidden)]
+    pub fn set_probing(&mut self, probing: Probing) {
+        self.exchanges.set_probing(probing);
     }
 
     /// See [`Exchanges::free_by`].
@@ -3272,6 +3284,34 @@ mod tests {
         assert_eq!(blocks, 6);
         assert_eq!(events(&mut client).len(), 2);
         assert!(client.requests.is_empty());
+    }
+
+    #[test]
+    fn blocks_to_a_peer_that_does_not_respond_wait_as_any_request() {
+        // RFC 7252, section 4.7. The peer responds to the first block, and then only acknowledges.
+        let mut client = transfers(BlockSize::B512);
+        for path in ["a", "b", "c", "d", "e", "f"] {
+            client
+                .send(request(RequestType::Put, path, body(4000)))
+                .unwrap();
+        }
+        let first = &sent(&mut client, START)[0];
+        answer(&mut client, first, bare(ResponseType::Continue));
+        let (mut now, mut bytes) = (START, 0);
+        while now <= START + Duration::from_secs(1500) {
+            for packet in sent(&mut client, now) {
+                bytes += packet.to_bytes().unwrap().len();
+                let mut acknowledgement = Packet::new();
+                let header = &mut acknowledgement.header;
+                header.set_type(MessageType::Acknowledgement);
+                header.code = MessageClass::Empty;
+                header.message_id = packet.header.message_id;
+                client.receive(&acknowledgement.to_bytes().unwrap(), now);
+            }
+            now += Duration::from_secs(1);
+            client.handle_timeout(now);
+        }
+        assert!((1000..1500 + 247 + 550).contains(&bytes), "{bytes}");
     }
 
     #[test]

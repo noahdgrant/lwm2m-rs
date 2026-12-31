@@ -195,7 +195,7 @@ use lwm2m_core::{
     bootstrap::BootstrapRequest,
     coap::Packet,
     data::{DataFormat, Node},
-    exchange::{OpenMessage, SendError},
+    exchange::{OpenMessage, Probing, SendError},
     path::Path,
     random::Random,
     registration::{ProtocolVersion, Register},
@@ -242,6 +242,10 @@ const MAX_OUTSTANDING: usize = 64;
 
 /// How many connections stay open only because a request may still be acknowledged there.
 const MAX_SPARE: usize = 16;
+
+/// Of how many servers it is remembered that they do not respond. Past it, the one is forgotten that
+/// another request may go to first.
+const MAX_PROBED: usize = 64;
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -813,10 +817,7 @@ pub struct Endpoint<R> {
     /// Whether to bootstrap when there is no server.
     is_started: bool,
     next_peer: u32,
-    /// The requests that nobody acknowledged on connections that are closed: the [`place`] of the
-    /// server, and until when they count. Others to the same server wait for that (RFC 7252, section
-    /// 4.7).
-    outstanding: Vec<(String, Duration)>,
+    closed: Closed,
     /// The connections on which one may still be acknowledged. At most [`MAX_SPARE`].
     unheard: Vec<Unheard>,
     /// How many requests the clients and the bootstrap have sent, or could not.
@@ -855,7 +856,7 @@ impl<R: Random + Clone> Endpoint<R> {
             past: Vec::new(),
             is_started: false,
             next_peer: 0,
-            outstanding: Vec::new(),
+            closed: Closed::default(),
             unheard: Vec::new(),
             requests: 0,
             closing: VecDeque::new(),
@@ -1184,7 +1185,7 @@ impl<R: Random + Clone> Endpoint<R> {
     /// and the [`place`] of the server.
     fn everywhere(&self) -> Vec<(Option<Peer>, String, OpenMessage)> {
         let params = &self.config.client.transfers.exchange;
-        let closed = self.outstanding.iter();
+        let closed = self.closed.outstanding.iter();
         let mut all: Vec<_> = closed
             .map(|(place, until)| (None, place.clone(), OpenMessage::request(*until, params)))
             .collect();
@@ -1204,7 +1205,8 @@ impl<R: Random + Clone> Endpoint<R> {
     /// more in all, that is what is outstanding to any server, so that a new message waits for the first
     /// that ends.
     fn share(&mut self, now: Duration) {
-        (self.outstanding).retain(|(_, until)| *until > now);
+        (self.closed.outstanding).retain(|(_, until)| *until > now);
+        self.share_probing(now);
         let all = self.everywhere();
         let nstart = self.config.client.transfers.exchange.nstart;
         let outstanding = all.iter().filter_map(|(.., open)| open.for_others());
@@ -1222,6 +1224,31 @@ impl<R: Random + Clone> Endpoint<R> {
             }
             transfers.set_elsewhere(elsewhere);
         }
+    }
+
+    /// Tells each client what the others know of whether its server responds. It is one server, also on
+    /// another connection or for another account (RFC 7252, section 4.7).
+    fn share_probing(&mut self, now: Duration) {
+        let mut closed = mem::take(&mut self.closed);
+        for (_, uri, transfers) in self.all_transfers() {
+            if transfers.probing() != Probing::default()
+                && let Some(place) = place(uri)
+            {
+                closed.note_probing(&place, transfers.probing());
+            }
+        }
+        if !closed.probing.is_empty() {
+            for (_, uri, transfers) in self.all_transfers_mut() {
+                let here = place(uri);
+                let known = (closed.probing.iter()).find(|(at, _)| Some(at) == here.as_ref());
+                if let Some((_, probing)) = known {
+                    transfers.set_probing(*probing);
+                }
+            }
+        }
+        // Only now, as one that has just responded has nothing that counts, which is new to the others.
+        (closed.probing).retain(|(_, probing)| !probing.is_over(now));
+        self.closed = closed;
     }
 
     /// Tells it that there is a new connection to this peer. When there is one already, that is over,
@@ -1261,7 +1288,7 @@ impl<R: Random + Clone> Endpoint<R> {
             self.closing.retain(|it| *it != peer);
         }
         if was_connected {
-            (self.outstanding).retain(|(at, _)| Some(at) != place.as_ref());
+            (self.closed.outstanding).retain(|(at, _)| Some(at) != place.as_ref());
         }
         self.process(objects, now);
     }
@@ -1274,7 +1301,7 @@ impl<R: Random + Clone> Endpoint<R> {
     /// new connection. That alone does this only for the server of that peer, and there is no peer to
     /// call it for while the device waits for its next attempt.
     pub fn moved(&mut self, now: Duration) {
-        self.outstanding.clear();
+        self.closed.outstanding.clear();
         self.share(now);
     }
 
@@ -1300,7 +1327,7 @@ impl<R: Random + Clone> Endpoint<R> {
         }
         if let Some(index) = self.unheard.iter().position(|it| it.peer == peer) {
             let unheard = self.unheard.remove(index);
-            note(&mut self.outstanding, &unheard.place, &unheard.transfers);
+            self.closed.note(&unheard.place, &unheard.transfers);
         }
         self.process(objects, now);
     }
@@ -1522,7 +1549,7 @@ impl<R: Random + Clone> Endpoint<R> {
         } else if let Some(server) = self.servers.iter_mut().find(|server| server.peer == peer) {
             // It may still have been sending with more than one at a time.
             if let Some(place) = place(&server.account.uri) {
-                note(&mut self.outstanding, &place, server.client.transfers());
+                self.closed.note(&place, server.client.transfers());
             }
             server.client.reconnected(now);
         }
@@ -1876,11 +1903,12 @@ impl<R: Random + Clone> Endpoint<R> {
             return false;
         };
         let transfers = transfers.into_unheard();
+        self.closed.note_probing(&place, transfers.probing());
         if transfers.requests_until().next().is_none() {
             return false;
         }
         if self.unheard.len() >= MAX_SPARE {
-            note(&mut self.outstanding, &place, &transfers);
+            self.closed.note(&place, &transfers);
             return false;
         }
         self.unheard.push(Unheard {
@@ -1943,11 +1971,12 @@ impl<R: Random + Clone> Endpoint<R> {
 
     /// Closes the connections on which nothing is outstanding any more.
     fn close_heard(&mut self, now: Duration) {
-        let closing = &mut self.closing;
+        let (closing, closed) = (&mut self.closing, &mut self.closed);
         self.unheard.retain_mut(|it| {
             while it.transfers.poll_event().is_some() {}
             let stays = it.transfers.requests_until().any(|until| until > now);
             if !stays {
+                closed.note_probing(&it.place, it.transfers.probing());
                 closing.push_back(it.peer);
             }
             stays
@@ -2371,7 +2400,7 @@ impl<R: Random + Clone> Endpoint<R> {
                 }
                 // The next one waits for what this one sent, unless it is a session.
                 if let Some(place) = place(&server.account.uri) {
-                    note(&mut self.outstanding, &place, server.client.transfers());
+                    self.closed.note(&place, server.client.transfers());
                 }
                 server.client.reconnected(now);
             }
@@ -2469,7 +2498,7 @@ impl<R: Random + Clone> Endpoint<R> {
                         // The next one waits for what this one sent, unless it is a session.
                         if let Some(place) = place(&configuring.uri) {
                             let transfers = configuring.bootstrap.transfers();
-                            note(&mut self.outstanding, &place, transfers);
+                            self.closed.note(&place, transfers);
                         }
                         configuring.bootstrap.reconnected(now);
                     }
@@ -2612,10 +2641,38 @@ impl<R> Server<R> {
     }
 }
 
-/// Remembers the requests of a connection that is closed.
-/// They count among [`MAX_OUTSTANDING`] already.
-fn note(outstanding: &mut Vec<(String, Duration)>, place: &str, transfers: &Transfers) {
-    outstanding.extend((transfers.requests_until()).map(|until| (place.into(), until)));
+/// What still counts of connections that are closed, by the [`place`] of the server.
+#[derive(Default)]
+struct Closed {
+    /// The requests that nobody acknowledged, and until when they count. Others to the same server wait
+    /// for that (RFC 7252, section 4.7).
+    outstanding: Vec<(String, Duration)>,
+    /// What each server was sent that has not responded since. Those with a connection are among them.
+    probing: Vec<(String, Probing)>,
+}
+
+impl Closed {
+    /// Remembers what was sent on a connection that is closed. The requests count among
+    /// [`MAX_OUTSTANDING`] already.
+    fn note(&mut self, place: &str, transfers: &Transfers) {
+        let until = transfers.requests_until();
+        (self.outstanding).extend(until.map(|until| (place.into(), until)));
+        self.note_probing(place, transfers.probing());
+    }
+
+    fn note_probing(&mut self, place: &str, probing: Probing) {
+        if let Some((_, known)) = self.probing.iter_mut().find(|(at, _)| at == place) {
+            *known = probing.max(*known);
+            return;
+        }
+        if self.probing.len() >= MAX_PROBED {
+            let ends = |index: &usize| self.probing.get(*index).map(|(_, it)| it.until());
+            if let Some(first) = (0..self.probing.len()).min_by_key(ends) {
+                self.probing.swap_remove(first);
+            }
+        }
+        self.probing.push((place.into(), probing));
+    }
 }
 
 /// The server that a URI is of, also when it is written in another way: whether it is over DTLS, and

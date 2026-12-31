@@ -1039,6 +1039,21 @@ fn a_request_that_comes_too_fast_is_no_failed_attempt() {
 }
 
 #[test]
+fn a_new_connection_does_not_make_a_bootstrap_server_one_that_responds() {
+    // RFC 7252, section 4.7.
+    let mut setup = Setup::new();
+    setup.start().unwrap();
+    let mut acknowledgement = reply(&setup.sent(), ResponseType::Changed);
+    acknowledgement.header.code = MessageClass::Empty;
+    acknowledgement.set_token(Vec::new());
+    setup.receive(&acknowledgement);
+    let before = setup.bootstrap.transfers.probing();
+    assert_ne!(before, Default::default());
+    setup.bootstrap.reconnected(START);
+    assert_eq!(setup.bootstrap.transfers.probing(), before);
+}
+
+#[test]
 fn a_new_connection_repeats_the_request_and_ends_a_session() {
     let mut setup = Setup::new();
     setup.start().unwrap();

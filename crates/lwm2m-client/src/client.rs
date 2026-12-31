@@ -1561,8 +1561,10 @@ impl<R: Random> Client<R> {
     /// When the server has not acknowledged a request before this one, the De-register waits until it
     /// does, or until that request does not count any more
     /// ([`nstart`](lwm2m_core::exchange::Params::nstart)), at most 247 seconds after it was first sent.
-    /// The 93 seconds begin then. A device that cannot stay for so long may stop at any time. The server
-    /// then has the registration until its lifetime is over, unless the De-register went out by then.
+    /// After one that the server did acknowledge and never responded to, it can wait a second for each
+    /// byte of that ([`probing_rate`](lwm2m_core::exchange::Params::probing_rate)). The 93 seconds begin
+    /// then. A device that cannot stay for so long may stop at any time. The server then has the
+    /// registration until its lifetime is over, unless the De-register went out by then.
     ///
     /// A [`register`](Self::register) meanwhile calls it off, and there is neither event.
     pub fn deregister(&mut self, now: Duration) {
@@ -2794,7 +2796,10 @@ impl<R: Random> Client<R> {
     fn drop_connection(&mut self) {
         self.forget_requests();
         self.fresh.forget();
+        // The server is still the one that does not respond.
+        let probing = self.transfers.probing();
         self.transfers = new_transfers(self.params, &mut self.random);
+        self.transfers.set_probing(probing);
         self.last.clear();
         self.observations.disconnected();
         self.pending = None;
@@ -3600,6 +3605,22 @@ mod tests {
         let request = sent(&mut client, START);
         answer(&mut client, &request, ResponseType::Forbidden, START);
         assert_eq!(client.poll_timeout(), Some(Duration::MAX));
+    }
+
+    #[test]
+    fn a_new_connection_does_not_make_a_server_one_that_responds() {
+        // RFC 7252, section 4.7.
+        let mut client = client(300);
+        let links: Vec<_> = (0..200).map(|id| format!("</3/{id}>")).collect();
+        client.set_objects(&links.join(","), START);
+        client.register(START);
+        let request = sent(&mut client, START);
+        client.receive(&header(EMPTY_ACK, &request), START);
+        client.reconnected(START);
+        assert_eq!(client.poll_transmit(START), None);
+        let later = START + seconds(3000);
+        client.handle_timeout(later);
+        assert!(client.poll_transmit(later).is_some());
     }
 
     #[test]

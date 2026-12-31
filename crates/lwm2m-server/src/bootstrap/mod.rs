@@ -228,8 +228,9 @@ pub struct Config {
     /// ([`Provider::answered`]).
     pub max_rounds: usize,
     /// How long a client may take for each request before the session fails. The time that the first
-    /// waits for one of a session before, which the client did not acknowledge, does not count
-    /// ([`nstart`](lwm2m_core::exchange::Params::nstart)).
+    /// waits for one of a session before, which the client did not acknowledge or respond to, does not
+    /// count ([`nstart`](lwm2m_core::exchange::Params::nstart),
+    /// [`probing_rate`](lwm2m_core::exchange::Params::probing_rate)).
     pub request_timeout: Duration,
     /// Has a client show that a Bootstrap-Request is no older than this. The default is `None`: one
     /// counts whenever it arrives.
@@ -595,6 +596,15 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             }
         }
         while let Some(address) = take_due(&mut self.idle, now) {
+            if let Some(peer) = self.peers.get_mut(&address) {
+                // The next bootstrap from there would ask more of a device that does not respond.
+                let until = peer.transfers.probing().until();
+                if until > now {
+                    peer.forget_at = Some(until);
+                    self.idle.insert((until, address));
+                    continue;
+                }
+            }
             self.forget(&address);
         }
     }

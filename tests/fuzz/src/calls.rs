@@ -52,6 +52,7 @@ pub const TARGET: Target = Target {
         "moved",
         "not sent",
         "acknowledged",
+        "much was acknowledged and not answered",
         "answered",
         "reset",
         "sent again over a spare connection",
@@ -111,6 +112,11 @@ struct Sim {
     connections: usize,
     /// What was sent over each connection that counts, and to which server.
     outstanding: BTreeMap<usize, (String, Outstanding)>,
+    /// How many bytes were sent of each message, by its connection and its ID.
+    sizes: BTreeMap<(usize, u16), u64>,
+    /// How many bytes of requests each server has acknowledged since it last responded. The next can
+    /// wait for that (PROBING_RATE; RFC 7252, section 4.7).
+    unanswered: BTreeMap<String, u64>,
     /// The last requests, which may still be answered.
     sent: VecDeque<Sent>,
     /// In the order in which they left for the first time.
@@ -139,6 +145,8 @@ fn run(case: &mut Case) {
         connected: BTreeMap::new(),
         connections: 0,
         outstanding: BTreeMap::new(),
+        sizes: BTreeMap::new(),
+        unanswered: BTreeMap::new(),
         sent: VecDeque::new(),
         registers: Vec::new(),
         leaving: BTreeSet::new(),
@@ -412,6 +420,8 @@ impl Sim {
         }
 
         let packet = Packet::from_bytes(datagram).expect("a message");
+        let id = (connection, packet.header.message_id);
+        *self.sizes.entry(id).or_default() += datagram.len() as u64;
         let path = packet.get_option(CoapOption::UriPath);
         let is_register = packet.header.code == MessageClass::Request(RequestType::Post)
             && path.is_some_and(|path| path.iter().eq([b"rd"]));
@@ -464,7 +474,8 @@ impl Sim {
         let mut empty = Packet::new();
         empty.header.code = MessageClass::Empty;
         empty.header.message_id = packet.header.message_id;
-        match case.rng.below(5) {
+        let kind = case.rng.below(5);
+        match kind {
             0 => {
                 case.count("acknowledged");
                 empty.header.set_type(MessageType::Acknowledgement);
@@ -492,7 +503,11 @@ impl Sim {
                 self.answer(peer, connection, &packet);
             }
         }
-        case.note(|| format!("{:?} answered {}", self.now, packet.header.message_id));
+        case.note(|| {
+            let what = ["acknowledged", "reset"].get(kind).unwrap_or(&"answered");
+            let id = packet.header.message_id;
+            format!("{:?} {what} {id:04x} of {peer:?}", self.now)
+        });
     }
 
     /// Has the server do what a request asks.
@@ -525,6 +540,17 @@ impl Sim {
         if let Some((_, outstanding)) = self.outstanding.get_mut(&connection) {
             outstanding.received(&datagram);
         }
+        // One that is to be closed is not heard any more.
+        let is_heard = self.endpoint.peers().any(|it| it == peer);
+        let unanswered = self.unanswered.entry(Self::host(peer)).or_default();
+        match (packet.header.code, packet.header.get_type()) {
+            (MessageClass::Response(_), _) if is_heard => *unanswered = 0,
+            (_, MessageType::Acknowledgement) => {
+                let id = (connection, packet.header.message_id);
+                *unanswered += self.sizes.remove(&id).unwrap_or(0);
+            }
+            _ => {}
+        }
         (self.endpoint).receive(peer, &datagram, &mut self.objects, self.now);
     }
 
@@ -538,6 +564,12 @@ impl Sim {
         if case.rng.percent(30) {
             self.move_away(case);
             within = MARGIN;
+        }
+        let unanswered = self.unanswered.values().copied().max();
+        let slowed_down = Duration::from_secs(unanswered.unwrap_or(0));
+        if slowed_down > COUNTS {
+            case.count("much was acknowledged and not answered");
+            within += slowed_down - COUNTS;
         }
         case.note(|| format!("{:?} the network works", self.now));
         let end = self.now + within;

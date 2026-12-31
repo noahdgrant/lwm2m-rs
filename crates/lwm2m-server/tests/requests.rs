@@ -7,7 +7,7 @@ use std::time::Duration;
 use common::{Address, Device, START, TestServer, content, events, response, seconds, server_with};
 use lwm2m_core::{
     attributes::{AttributeChanges, AttributeError, Change},
-    blockwise::{Event as Received, Failure},
+    blockwise::{Event as Received, Failure, Params, Transfers},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     links::ParseLinksError,
@@ -1177,6 +1177,79 @@ fn requests_to_a_device_that_is_gone_all_end() {
         .map(|id| (*id, RequestError::TimedOut))
         .collect();
     assert_eq!(errors(&events(&mut server)), expected);
+}
+
+#[test]
+fn a_device_that_acknowledges_and_does_not_respond_gets_a_byte_a_second() {
+    // RFC 7252, section 4.7, for one that registers again every few minutes.
+    for query in [V1_1, "ep=dev&lt=600&lwm2m=1.1&Q"] {
+        for size in [1, 200, 900] {
+            let (mut server, mut device, mut id) =
+                registered_with(Config::default(), query, OBJECTS);
+            let (hour, mut bytes) = (3600, 0);
+            for second in 0..hour {
+                let now = START + seconds(second);
+                server.handle_timeout(now);
+                events(&mut server);
+                if second % 300 == 299 {
+                    // It has restarted.
+                    let ids = u32::try_from(second).unwrap();
+                    device.transfers = Transfers::new(Params::default(), ids);
+                    device.send(RequestType::Post, &format!("/rd?{query}"), OBJECTS);
+                    let up = device.transfers.poll_transmit(now).unwrap();
+                    server.receive(device.address, &up, now);
+                    id = server.by_endpoint("dev").unwrap().id;
+                }
+                let value = text(MANUFACTURER, &"a".repeat(size));
+                let write = Request::write(MANUFACTURER, vec![value]);
+                // It is refused when enough of them wait.
+                let _ = server.send(&id, &write, now);
+                while let Some((_, datagram)) = server.poll_transmit(now) {
+                    let packet = Packet::from_bytes(&datagram).unwrap();
+                    if matches!(packet.header.code, MessageClass::Request(_)) {
+                        bytes += datagram.len();
+                        let [high, low] = packet.header.message_id.to_be_bytes();
+                        server.receive(device.address, &[0x60, 0, high, low], now);
+                    }
+                }
+            }
+            let limit = usize::try_from(hour).unwrap() + 247 + size + 50;
+            assert!(bytes <= limit, "{query}, {size}: {bytes}");
+            assert!(bytes > size, "{query}, {size}: {bytes}");
+        }
+    }
+}
+
+#[test]
+fn a_device_that_does_not_respond_is_not_taken_for_another_after_its_registration() {
+    // RFC 7252, section 4.7.
+    let query = "ep=dev&lt=60&lwm2m=1.1";
+    let (mut server, mut device, id) = registered_with(Config::default(), query, OBJECTS);
+    let large = Request::write(MANUFACTURER, vec![text(MANUFACTURER, &"a".repeat(900))]);
+    server.send(&id, &large, START).unwrap();
+    let asked = device.asked(&mut server, START);
+    device.transfers.acknowledge(&asked);
+    device.exchange(&mut server, START);
+    // The address had nothing to do for longer than a message ID counts.
+    let later = START + seconds(500);
+    while let Some(at) = server.poll_timeout().filter(|at| *at <= later) {
+        server.handle_timeout(at);
+    }
+    assert_eq!(server.by_id(&id), None);
+    device.ask(
+        &mut server,
+        RequestType::Post,
+        &format!("/rd?{query}"),
+        OBJECTS,
+        later,
+    );
+    let id = server.by_endpoint("dev").unwrap().id;
+    server.send(&id, &Request::read(DEVICE), later).unwrap();
+    assert_eq!(server.poll_transmit(later), None);
+    // And then it is forgotten.
+    while let Some(at) = server.poll_timeout() {
+        server.handle_timeout(at);
+    }
 }
 
 #[test]

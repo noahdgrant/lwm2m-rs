@@ -158,6 +158,8 @@ impl Sim {
             params.block_size = rng.pick(&SIZES);
             params.negotiate_early = rng.percent(30);
             params.exchange.max_remembered = link.remembered;
+            // An end that forgets what it was asked would hold up the rest.
+            params.exchange.probing_rate = 1000;
             Transfers::new(params, rng.below(1 << 32) as u32)
         });
         Self {
