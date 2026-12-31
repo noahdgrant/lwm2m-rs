@@ -471,6 +471,28 @@ fn a_transfer_that_begins_again_is_stored_from_the_start() {
 }
 
 #[test]
+fn a_package_without_blocks_takes_the_place_of_one_that_is_not_whole() {
+    let mut objects = objects();
+    let mut peer = Peer::new(&mut objects);
+    let old = [7; 500];
+    peer.code(block(&old, OPAQUE, 0), &mut objects);
+    // Its attributes are not the package.
+    let mut attributes = request(RequestType::Put, "/5/0/0");
+    attributes.add_option(CoapOption::UriQuery, b"pmin=1".to_vec());
+    peer.code(attributes, &mut objects);
+    assert_eq!(peer.code(block(&old, OPAQUE, 1), &mut objects), "2.31");
+    let image = image(20);
+    assert_eq!(
+        peer.code(put("/5/0/0", OPAQUE, &image), &mut objects),
+        "2.04"
+    );
+    assert_eq!(peer.code(block(&old, OPAQUE, 2), &mut objects), "4.08");
+    assert_eq!(objects.2.firmware.stored, image);
+    assert_eq!(objects.2.firmware.discards, 1);
+    assert_eq!(peer.state(&mut objects), is("2", "0"));
+}
+
+#[test]
 fn a_transfer_that_stops_is_a_lost_connection() {
     let mut objects = objects();
     let mut peer = Peer::new(&mut objects);
