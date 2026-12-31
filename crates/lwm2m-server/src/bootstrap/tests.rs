@@ -9,7 +9,7 @@ use lwm2m_client::{
 };
 use lwm2m_core::{
     blockwise::{ECHO, Event as Received, Failure, Params},
-    coap::option_value::OptionValueU16,
+    coap::{MessageType, option_value::OptionValueU16},
     data::{DataFormat, DecodeError, DecodeOptions, Node, ValueType},
     discover::Link,
     links::{ParseLinksError, Version},
@@ -286,10 +286,12 @@ fn a_client_is_configured_in_order_and_each_step_waits_for_the_one_before() {
             ("Put /1/7", ResponseType::Changed),
         ] {
             assert_eq!(shown(&asked), expected);
+            assert_eq!(asked.header.get_type(), MessageType::Confirmable);
             asked = peer.answer(&mut server, &asked, code, START).unwrap();
             assert_eq!(events(&mut server), []);
         }
         assert_eq!(shown(&asked), "Post /bs");
+        assert_eq!(asked.header.get_type(), MessageType::Confirmable);
         assert!(asked.payload.is_empty());
         let next = peer.answer(&mut server, &asked, ResponseType::Changed, START);
         assert_eq!(next, None);

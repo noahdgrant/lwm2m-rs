@@ -101,6 +101,8 @@ fn run(
 ) -> (Packet, Result<Content, RequestError>) {
     let sent = server.send(id, request, START).unwrap();
     let asked = device.asked(server, START);
+    // LwM2M Transport 1.1, section 6.4.
+    assert_eq!(asked.header.get_type(), MessageType::Confirmable);
     device.respond(server, &asked, answer, START);
     let (ended, result) = ended(server);
     assert_eq!(ended, sent);
@@ -272,8 +274,33 @@ fn the_alternate_path_is_before_every_path_and_not_in_the_answer() {
         assert_eq!(paths, [DEVICE, Path::Resource(3, 0, 1)]);
     }
 
+    let mut attributes = AttributeChanges::default();
+    attributes.min_period = Change::Set(1);
+    for (request, code, line) in [
+        (
+            Request::write_attributes(DEVICE, attributes),
+            ResponseType::Changed,
+            "Put /a/b/3/0?pmin=1",
+        ),
+        (
+            Request::execute(REBOOT, ""),
+            ResponseType::Changed,
+            "Post /a/b/3/0/4",
+        ),
+        (
+            Request::delete(Path::Instance(5, 2)),
+            ResponseType::Deleted,
+            "Delete /a/b/5/2",
+        ),
+    ] {
+        let (asked, result) = run(&mut world, &request, response(code));
+        assert_eq!(show(&asked), line);
+        assert_eq!(result, Ok(Content::Done));
+    }
+
     let request = Request::write(DEVICE, [text(MANUFACTURER, "Example")]);
     let (asked, _) = run(&mut world, &request, response(ResponseType::Changed));
+    assert_eq!(show(&asked), "Put /a/b/3/0 ct=110");
     let root = "/a/b".parse().unwrap();
     let options = DecodeOptions::default().with_root(Some(&root));
     let decoded = DataFormat::SenmlJson.decode(DEVICE, &asked.payload, options, |_, _| None);

@@ -13,20 +13,20 @@ The specifications list what an implementation has to have in their appendix B, 
 
 | | Mandatory: yes | partly | no | Optional: yes | partly | no |
 |---|---|---|---|---|---|---|
-| Client, LwM2M 1.0.2 | 26 | 4 | 0 | 26 | 2 | 10 |
-| Client, Core 1.1.1 | 33 | 4 | 0 | 33 | 2 | 8 |
+| Client, LwM2M 1.0.2 | 26 | 4 | 0 | 25 | 3 | 10 |
+| Client, Core 1.1.1 | 33 | 4 | 0 | 32 | 3 | 8 |
 | Client, Transport 1.1.1 | 1 | 4 | 0 | 8 | 2 | 6 |
-| Server, LwM2M 1.0.2 | 33 | 5 | 2 | 5 | 0 | 1 |
-| Server, Core 1.1.1 | 43 | 3 | 0 | 11 | 0 | 2 |
+| Server, LwM2M 1.0.2 | 32 | 6 | 2 | 5 | 0 | 1 |
+| Server, Core 1.1.1 | 42 | 4 | 0 | 11 | 0 | 2 |
 | Server, Transport 1.1.1 | 1 | 2 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 138 | 22 | 4 | 83 | 6 | 27 |
+| All | 136 | 24 | 4 | 81 | 8 | 27 |
 
 An item that is in the lists of Core and of Transport counts in both. The headings below say where that is so, and an item without a word about it is in Core's. `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
 ### Rules of the text
 
-The text has many more rules than these lists. Each text gets a page with a row for each of its rules, in the order of its sections. There are five so far, Core of LwM2M 1.1.1, the objects of its appendix E, RFC 7252 (CoAP), RFC 7641 (Observe) and RFC 7959 (Block-Wise), and the others follow: Transport, what only LwM2M 1.0.2 has, and what we use of RFC 6690, RFC 8132 and RFC 8428.
+The text has many more rules than these lists. Each text gets a page with a row for each of its rules, in the order of its sections. There are six so far, Core of LwM2M 1.1.1, the objects of its appendix E, Transport, RFC 7252 (CoAP), RFC 7641 (Observe) and RFC 7959 (Block-Wise), and the others follow: what only LwM2M 1.0.2 has, and what we use of RFC 6690, RFC 8132 and RFC 8428.
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
@@ -35,7 +35,8 @@ The text has many more rules than these lists. Each text gets a page with a row 
 | [RFC 7252](conformance/rfc7252.md) | 106 | 59 | 28 | 6 | 13 | 3 |
 | [RFC 7641](conformance/rfc7641.md) | 43 | 31 | 7 | 0 | 5 | 0 |
 | [RFC 7959](conformance/rfc7959.md) | 45 | 31 | 9 | 0 | 5 | 0 |
-| All | 582 | 418 | 105 | 7 | 52 | 3 |
+| [Transport 1.1.1](conformance/transport.md) | 112 | 59 | 28 | 3 | 22 | 0 |
+| All | 694 | 477 | 133 | 10 | 74 | 3 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
@@ -104,7 +105,7 @@ The tables are about `lwm2m` with its default features, `client`, `server`, `tok
 | LwM2M Version | CR-004-C-M | CR-004-C-M | Yes | `a_register_is_written_as_each_version_has_it` |
 | Binding Mode, in 1.0.2 | CR-005-C-M | – | Yes | `each_version_has_its_bindings`, `a_client_registers_with_the_binding_of_the_server_object`, `a_server_of_1_0_turns_queue_mode_on_and_off`, `our_client_of_1_0_takes_and_gives_what_leshan_asks_for`. It is what `/1/x/7` has, without what the device does not support. When it supports nothing of that, which only the application or a bootstrap server can have put there, it is what the application gives. |
 | Binding Mode, in 1.1.1 | – | CR-005-C-M | Yes | `each_version_has_its_bindings`, `a_register_is_written_as_each_version_has_it`, `a_binding_of_1_1_is_a_list_that_does_not_change_the_registration`. It is what the device supports, which the application gives, here and for `/3/0/16`. |
-| SMS Number | CR-006-C-O | CR-006-C-O | Yes | `a_register_is_written_as_each_version_has_it`. The parameter, not the binding. |
+| SMS Number | CR-006-C-O | CR-006-C-O | Partly | `a_register_is_written_as_each_version_has_it`. The parameter, not the binding. The application gives the number, and its form is not checked (Transport 6.4.3-7). |
 | Objects and Object Instances | CR-007-C-M | CR-007-C-M | Yes | `a_register_has_the_lifetime_and_the_versions_of_the_objects`, `a_large_registration_is_sent_in_blocks`, `a_client_without_a_mandatory_object_is_an_error_that_names_it`, `lwm2m-client::a_device_without_a_mandatory_object_does_not_start`, `lwm2m-embassy::a_device_without_a_mandatory_object_does_not_start` |
 | Update | CR-008-C-M | CR-008-C-M | Yes | `an_update_has_only_what_changed`, `an_instance_is_created_and_the_server_told_of_it` |
 | De-register | CR-009-C-O | CR-009-C-O | Yes | `lwm2m-client::it_deregisters`, `lwm2m-embassy::it_deregisters` |
@@ -222,7 +223,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 | Lifetime | CR-003-S-M | CR-003-S-M | Partly | `a_registration_ends_when_its_lifetime_and_the_grace_pass`. It is removed 93 seconds after its lifetime by default (`grace`), and not at its end |
 | LwM2M Version | CR-004-S-M | CR-004-S-M | Yes | `a_wrong_register_is_refused`, `a_version_1_0_client_registers_and_turns_queue_mode_off` |
 | Binding Mode | CR-005-S-M | CR-005-S-M | Yes | `each_version_has_its_bindings`, `an_update_can_turn_queue_mode_on_and_off` |
-| SMS Number | CR-006-S-M | CR-006-S-M | Yes | `a_register_is_written_as_each_version_has_it`, `an_update_changes_what_it_has_and_no_more`. The application gets it. There is no SMS binding. |
+| SMS Number | CR-006-S-M | CR-006-S-M | Partly | `a_register_is_written_as_each_version_has_it`, `an_update_changes_what_it_has_and_no_more`. The application gets it as the client sent it, and its form is not checked (Transport 6.4.3-7). There is no SMS binding. |
 | Objects and Object Instances | CR-007-S-M | CR-007-S-M | Yes | `what_leshan_sends_is_read_and_written_the_same`, `a_register_in_blocks_registers_with_all_objects`, `an_object_with_a_version_that_cannot_be_read_does_not_stop_a_register_or_an_update` |
 | Update | CR-008-S-M | CR-008-S-M | Yes | `an_update_changes_what_it_has_and_no_more`, `only_the_identity_that_registered_updates_and_deregisters` |
 | De-register | CR-009-S-M | CR-009-S-M | Yes | `a_client_stays_registered_until_it_deregisters` |
@@ -302,20 +303,12 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 
 ## Rules of the text that we do not meet
 
-The text of the specifications has more rules than appendix B. These are the MUSTs that apply to what we have, and that we know we do not meet, or not in full, and one that says "has to". There may be more. "Core" and "Transport" are of 1.1.1. Those of a text with [a page of its own](#rules-of-the-text) are there and not here.
+The text of the specifications has more rules than appendix B. These are the MUSTs that apply to what we have, and that we know we do not meet, or not in full. There may be more. "Core" and "Transport" are of 1.1.1. Those of a text with [a page of its own](#rules-of-the-text) are there and not here.
 
-### Client
-
-| Section | The rule | What we do |
-|---|---|---|
-| Transport 5.1; 1.0.2, 7.1.1 | A client authenticates its server, and encrypts what it sends | Only on Tokio, with DTLS. On Embassy all is sent in the clear, also the keys that a bootstrap server gives |
-
-### Server and bootstrap server
+### Bootstrap server
 
 | Section | The rule | What we do |
 |---|---|---|
-| Transport 5.2.8.1; 1.0.2, 7.1.7 | A server has the cipher suites TLS_PSK_WITH_AES_128_CCM_8 and TLS_PSK_WITH_AES_128_CBC_SHA256 | Only the first of the two, and TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256. A device that has only the one with CBC cannot connect. The specification itself tells clients not to use it |
-| Transport 5.2.4; 1.0.2, 7.1.4 | A bootstrap server takes pre-shared keys, raw public keys and certificates | Pre-shared keys only |
 | 1.0.2, 5.2.3.4 and 5.2.5 | A bootstrap server can start a bootstrap, over a secure session | Over DTLS only with a device that has a session with it (`a_server_cannot_start_with_a_device_that_has_no_session`) |
 
 ### Client and server
@@ -356,7 +349,7 @@ No item of the lists is about CoAP itself, which both MUST support (Transport 6.
 | Core 6.1.4 and 6.2.1.1 | A device bootstraps when its registration fails, and nothing says how soon after the last bootstrap | A bootstrap that the device starts by itself waits for 15 minutes after the last one, and that doubles up to a day while it does not help (`bootstrap_pause`). No MUST is broken. What a server triggers does not wait |
 | Core 6.1.3.3 and E.1; 1.0.2, 5.2.3.3 and 5.2.3.4 | A client purges the account of its bootstrap server after the time in `/0/x/12` | It does, also when the device has no other account (`the_account_of_the_bootstrap_server_goes_also_when_there_is_no_other`), and has the application store it (`lwm2m-tokio::the_account_of_the_bootstrap_server_goes_by_itself_and_that_is_stored`, `lwm2m-embassy::the_account_of_the_bootstrap_server_goes_by_itself_and_that_is_stored`). The state machine `Bootstrap` does by itself too (`a_bootstrap_by_itself_deletes_the_account_of_its_server_in_time`). The `Bootstrap` of Tokio and of Embassy is over before the time is, and gives the objects back: the application then has to call `purge_account`. How long a restart took only the application can know, so it says how much is left, with `keep_account_for` (`lwm2m-tokio::after_a_restart_the_account_goes_when_the_application_says`, `lwm2m-embassy::after_a_restart_the_account_goes_when_the_application_says`). If it does not, the whole time begins again once a server has accepted the device (`after_a_restart_the_time_begins_once_a_server_has_accepted_the_device`) |
 | Core 6.1.4 | A device bootstraps when it can register with none of its servers | It does so when one of them has failed. That is what `/1/x/16` says, which is for each server and true by default (6.2.1.1). Set to false for a server, that one is no reason to bootstrap. The two sections contradict each other, and we take the one that has a resource for it. A device of 1.0, which has no such resource, goes by all of them |
-| Transport 5.2.9 | After some DTLS alerts a client cannot recover by itself | It goes to its bootstrap server, where `/1/x/16` allows it, and goes on trying with the credentials that it has (`an_alert_about_the_credentials_never_ends_the_attempts`). Before a handshake is done anyone can forge an alert. So one that is not encrypted does not end the handshake, which goes on for its 60 seconds (`nobody_can_stop_a_handshake_with_a_forged_alert`), and alerts do not make bootstraps more frequent than their limits (`alerts_that_somebody_forges_change_neither_the_accounts_nor_the_attempts`). A forged one in an outage can still have the device bootstrap sooner, and a server whose account that writes again waits for its Initial Registration Delay (`a_bootstrap_after_a_forged_alert_costs_what_any_does`). No MUST is broken: the table recommends |
+| Transport 5.2.9 | After some DTLS alerts a client cannot recover by itself | It goes to its bootstrap server, where `/1/x/16` allows it, and goes on trying with the credentials that it has (`an_alert_about_the_credentials_never_ends_the_attempts`). Before a handshake is done anyone can forge an alert. So one that is not encrypted does not end the handshake, which goes on for its 60 seconds (`nobody_can_stop_a_handshake_with_a_forged_alert`), and alerts do not make bootstraps more frequent than their limits (`alerts_that_somebody_forges_change_neither_the_accounts_nor_the_attempts`). A forged one in an outage can still have the device bootstrap sooner, and a server whose account that writes again waits for its Initial Registration Delay (`a_bootstrap_after_a_forged_alert_costs_what_any_does`). The text has the client take the handshake for failed after such an alert. We do not do that for one that is not encrypted, so we do not meet that rule in full: see 5.2.9-1 of [Transport](conformance/transport.md#52-tlsdtls-based-security) |
 | 1.0.2, 5.2.3.4 | A bootstrap server may configure a device that did not ask | Our client takes that only when the application turns on `listen`, as someone who can forge a message could do it too. No MUST is broken: for a client this mode is optional (BOOT-005-C-O) |
 | Core 6.1.7.6; 1.0.2, 5.2.7.5 | A Delete of everything removes all instances but the Device object and the bootstrap server's own account | It does, and the objects of this project do that. An object of the application does it with its own `delete`, which each has to have (`a_delete_of_everything_takes_what_an_application_can_delete`). Nothing but the application can take the instance away. **One that refuses breaks the MUST.** The Bootstrap-Delete itself gets 2.02, as nothing is done before the end. Then the Bootstrap-Finish gets 4.06 when the instance is still there, whatever the object said, unless it was written again (`a_bootstrap_server_is_told_that_an_object_of_the_application_has_not_deleted_an_instance`, `an_instance_that_is_still_there_after_a_delete_is_not_consistent_whatever_the_object_says`). What other objects of the application have deleted before that stays deleted, and the accounts and rights are as they were (`what_other_objects_of_the_application_have_deleted_before_one_refuses_stays_deleted`). The documentation of `Object` says so to who writes one |
 | Core 6.1.7.5; 1.0.2, 5.2.7.4 | A client writes the value of a Bootstrap-Write whatever is there. Only optional resources that it does not support are ignored | What only the device can say cannot be written, such as what a sensor measures, the serial number of the hardware or the state of an update. The text has nothing for that. A write of such a resource gets 4.00, the only error that table 6.4.2 of Transport has for it, and so does one of an instance with it when it is mandatory. An optional one is left out, as one that the device does not support (`a_bootstrap_server_sets_the_clock_but_not_what_only_the_device_knows`). It is what an object marks as `fixed` and no server can write either, and in an object of the application that is not `configurable` what the servers can only read. **An object of the application takes a write with its own `write`, `replace` and `create`. One that has none, or refuses a value, breaks the MUST.** The bootstrap server is not told that it is written: the Bootstrap-Finish gets 4.06 (`what_an_object_of_the_application_does_not_take_is_not_consistent`, `a_bootstrap_server_is_told_that_an_object_of_the_application_has_not_taken_a_write`). It gets it too for a firmware package that the device cannot take (`a_package_that_the_device_cannot_take_is_not_consistent`). The time is what only the device can say when the device cannot set its clock (`a_time_that_the_device_cannot_set_is_refused_and_the_bootstrap_goes_on`). There is one case where nobody is told: the function of the application that sets the clock fails, after the bootstrap is accepted. An object of the application that has no `replace` keeps the values that a write of the instance leaves out (`a_write_that_leaves_a_value_out_is_done_also_when_the_object_cannot_clear_it`). One with accounts or rights (0, 1, 2 and 21) has to be `configurable`, or a write to it gets 4.00. The resources of Device and Connectivity Monitoring that a write of the instance leaves out stay as they were, as the device knows them itself |
@@ -403,6 +396,7 @@ Where the text can be read in more than one way, and what we do:
 | RFC 7641, 4.4 | A notification that is sent again MUST get the sequence number that is current at that time. Which one is that, when numbers are counted and not taken from a clock? | The highest that the observation has had. So a retransmission has its own number again, as no other notification of the observation is sent before it is acknowledged (`one_notification_is_outstanding_and_the_newest_value_wins`). The RFC says that a counter which goes up with each change of the resource needs no new number while the resource stays the same. Ours goes up with each notification. If the value has changed meanwhile, the old value goes out again with its old number, and the new value follows with a new one. In two cases a higher number has gone out before, and the text is not met: the answer to a request to observe that arrives twice is the same again, as RFC 7252, 4.2, has it, and a message of an observation goes on when the server has used its token for a new request. With a new number the server would take the old value for the newest |
 | RFC 7959, 2.3 | Blocks of a request with "mismatching Content-Format Options" MUST NOT be put together. Does one with no such option mismatch? | No, as there are no two options that differ. It is taken to be in the format of the first block (`a_block_that_does_not_say_its_format_is_of_the_one_before`). When the first has none and a later one has, the request has none |
 | Core 5.1.2 | A `pmax` that does not fit `pmin` is ignored. Does the default (`/1/x/3`), or one from a level above, count in its place? | No, there is no `pmax` then. The default is for when the parameter is absent, and it is there (`a_pmax_that_is_ignored_leaves_none`). The same goes for a `pmax` of 0 |
+| Core 6.1.7.4 and Transport 6.4.2 | What can a Bootstrap-Read read? In Core it is the Server object (1) and the Access Control object (2). In Transport it is only the second, and anything else MUST be an error. The two contradict each other | Both objects, as Core has it (`only_the_server_and_the_access_control_objects_can_be_read`). That section is about what the operation is for: a bootstrap server looks at the accounts there are before it adds one. Transport is about how it is sent. In LwM2M 1.2.2 the same table of Transport has both objects |
 | Core E.6; 1.0.2, E.6 | An empty Package URI, or a Package of nothing, resets the state of a firmware update. Also while the package is being installed? | No, it gets 4.05 then (`an_update_that_is_being_installed_goes_on`). The figure in E.6.1 has this step only from the state Downloaded. The table of the resources has it without naming a state, and so we take it while Downloading too. An install that has begun cannot be taken back |
 | Core E.6; 1.0.2, E.6.1 | Errors of a firmware update MUST be reported only by the Update Result. But the example there has a Write return "a Success or Failure" | A Write that has done its part gets 2.04, whatever is wrong with the package or the URI (`what_is_wrong_with_a_whole_package_only_the_result_says`, `a_uri_that_cannot_be_fetched_never_reaches_the_firmware`). One whose package cannot be stored has failed, so it gets an error code, and the Update Result says why (`a_piece_that_cannot_be_stored_ends_the_transfer_with_its_result`). The server then does not send the rest |
 

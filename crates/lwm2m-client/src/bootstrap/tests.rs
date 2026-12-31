@@ -434,6 +434,7 @@ fn a_device_from_the_factory_gets_a_server_to_register_with() {
     let mut setup = Setup::new();
     setup.start().unwrap();
     let request = setup.sent();
+    assert_eq!(request.header.get_type(), MessageType::Confirmable);
     assert_eq!(
         request.header.code,
         MessageClass::Request(RequestType::Post)
