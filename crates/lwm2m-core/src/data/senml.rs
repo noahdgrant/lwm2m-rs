@@ -164,6 +164,20 @@ impl<'a> Resolver<'a> {
         }
         self.base_time = record.base_time.or(self.base_time);
         self.base_value = record.base_value.or(self.base_value);
+        // CBOR has numbers that are not finite. SenML in it is equivalent to the one in JSON, which
+        // has none (RFC 8428, sections 5 and 6).
+        let value = match record.value {
+            Some(Scalar::Number(value)) => Some(value),
+            _ => None,
+        };
+        let numbers = [self.base_time, self.base_value, record.time, value];
+        if !numbers
+            .iter()
+            .flatten()
+            .all(|number| number.as_f64().is_finite())
+        {
+            return Err(DecodeError::Malformed);
+        }
 
         let value = match (record.value, self.base_value) {
             (Some(Scalar::Number(value)), Some(base)) => Some(Scalar::Number(
@@ -175,14 +189,9 @@ impl<'a> Resolver<'a> {
             (Some(base), Some(time)) => Some(add(base, time).ok_or(DecodeError::Malformed)?),
             (base, time) => base.or(time),
         };
-        let time = time.map(Number::as_f64);
-        // CBOR has numbers that are not finite.
-        if time.is_some_and(|time| !time.is_finite()) {
-            return Err(DecodeError::Malformed);
-        }
         Ok(Resolved {
             path: self.path(record.name.as_deref().unwrap_or_default())?,
-            time,
+            time: time.map(Number::as_f64),
             value,
         })
     }

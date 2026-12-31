@@ -1251,6 +1251,10 @@ fn what_cannot_be_asked_is_an_error() {
     assert!(written(core::slice::from_ref(&lifetime)));
     assert!(!written(&[lifetime.with_time(-5.0)]));
     assert!(!written(&[]));
+    // It is no list of links (RFC 6690, section 2).
+    let links = |text: &str| Node::new(resource, lwm2m_core::data::Value::CoreLink(text.into()));
+    assert!(encode(new().write(SERVER, [links("</3/0>")])));
+    assert!(!encode(new().write(SERVER, [links("/3/0")])));
 }
 
 #[test]

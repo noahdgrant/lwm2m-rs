@@ -852,13 +852,28 @@ fn a_number_must_be_of_the_type_and_fit() {
     };
     assert_eq!(integer("fb4059000000000000"), Ok(Value::Integer(100)));
     assert_eq!(integer("c4820102"), Ok(Value::Integer(20)));
+    // Bignums as mantissa (RFC 7049, section 2.4.3).
+    assert_eq!(integer("c48201c24102"), Ok(Value::Integer(20)));
+    assert_eq!(integer("c48200c240"), Ok(Value::Integer(0)));
+    assert_eq!(integer("c48201c34102"), Ok(Value::Integer(-30)));
+    assert_eq!(
+        integer("c48200c3487fffffffffffffff"),
+        Ok(Value::Integer(i64::MIN))
+    );
+    // One of more than 64 bits: 10^20, times 10^-20.
+    assert_eq!(
+        integer("c48233c249056bc75e2d63100000"),
+        Ok(Value::Integer(1))
+    );
     assert_eq!(integer("3b7fffffffffffffff"), Ok(Value::Integer(i64::MIN)));
     for payload in [
-        "f93e00",             // 1.5
-        "f97e00",             // not a number
-        "f97c00",             // infinity
-        "1b8000000000000000", // 2^63
-        "3b8000000000000000", // -2^63 - 1
+        "f93e00",                     // 1.5
+        "c48200c2488000000000000000", // 2^63 as a bignum
+        "c48200c3488000000000000000", // -2^63 - 1 as one
+        "f97e00",                     // not a number
+        "f97c00",                     // infinity
+        "1b8000000000000000",         // 2^63
+        "3b8000000000000000",         // -2^63 - 1
         "f5",
         "6131",
         "4101",
@@ -993,6 +1008,8 @@ fn what_a_format_cannot_hold_is_not_written_and_the_error_says_where() {
     let two = node("/3/0/10", Value::Integer(1));
     let instance = node("/3/0/9/0", Value::Integer(1));
     let nan = node("/3/0/9", Value::Float(f64::NAN));
+    // Nothing after the comma (RFC 6690, section 2).
+    let no_links = node("/3/0/9", Value::CoreLink("</3>,".into()));
     let late = timed("/3/0/9", 5.0, Value::Integer(1));
     let never = timed("/3/0/9", f64::INFINITY, Value::Integer(1));
     let object = node("/3/0", Value::Integer(1));
@@ -1009,10 +1026,17 @@ fn what_a_format_cannot_hold_is_not_written_and_the_error_says_where() {
         (Cbor, "/3/0", vec![&object], cannot_have("/3/0")),
         (Opaque, "/3/0/9", vec![&one], cannot_hold()),
         (Text, "/3/0/9", vec![&nan], cannot_hold()),
+        (Text, "/3/0/9", vec![&no_links], cannot_hold()),
+        (Cbor, "/3/0/9", vec![&no_links], cannot_hold()),
+        (Tlv, "/3", vec![&two, &no_links], cannot_hold()),
+        (SenmlJson, "/3", vec![&two, &no_links], cannot_hold()),
+        (SenmlCbor, "/3", vec![&two, &no_links], cannot_hold()),
+        (Json, "/3", vec![&two, &no_links], cannot_hold()),
         (Text, "/3/0/9", vec![&empty], cannot_hold()),
         (Cbor, "/3/0/9", vec![&empty], cannot_hold()),
         (Opaque, "/3/0/9", vec![&empty], cannot_hold()),
         (SenmlJson, "/3", vec![&two, &nan], cannot_hold()),
+        (SenmlCbor, "/3", vec![&two, &nan], cannot_hold()),
         (Json, "/3", vec![&two, &nan], cannot_hold()),
         (Json, "/3", vec![&two, &never], no_time()),
         (Tlv, "/3", vec![&two, &bytes], cannot_hold()),
@@ -1132,6 +1156,9 @@ fn malformed_cbor_is_refused() {
         "c483000000",         // of three numbers
         "c48200f90000",       // of a float
         "c4821a7fffffff01",   // too large
+        "c48200c200",         // a bignum of an integer
+        "c48200c25f4101ff",   // of indefinite length
+        "c48200c24201",       // past the end
     ] {
         let result = decode(Cbor, "/9/9/9", &hex(payload));
         assert_eq!(result, Err(DecodeError::Malformed), "{payload}");
@@ -1156,6 +1183,11 @@ fn malformed_senml_cbor_is_refused() {
         (0, ""),              // no value at all
         (1, "f500"),          // a label that is no integer nor text
         (2, "0201 22f97e00"), // a time that is not a number
+        (1, "02f97e00"),      // a value that is not a number
+        (1, "02f97c00"),      // one without an end
+        (1, "02faff800000"),  // the same, in four bytes
+        (2, "0201 24f97c00"), // a base value without an end
+        (2, "0301 24f97e00"), // one that is not a number, for text
         (2, "0201 22f5"),     // nor this
         (2, "0201 21612f"),   // the name twice
     ] {
@@ -1191,13 +1223,39 @@ fn unknown_fields_of_senml_are_ignored_unless_they_must_not_be() {
     assert_eq!(with(1, "20 0a"), nodes);
     assert_eq!(with(1, "20 0b"), Err(DecodeError::Unsupported));
     assert_eq!(with(1, "625f5f 00"), Err(DecodeError::Unsupported));
-    let nested = |depth| with(1, &format!("6178 {} 00", "81".repeat(depth)));
-    assert_eq!(nested(15), nodes);
-    assert_eq!(nested(16), Err(DecodeError::Malformed));
-    let deep = format!("6178 {} 00", "81".repeat(100_000));
-    assert_eq!(with(1, &deep), Err(DecodeError::Malformed));
-    let tags = format!("6178 {} 00", "c1".repeat(100_000));
-    assert_eq!(with(1, &tags), Err(DecodeError::Malformed));
+
+    // However deep: arrays and maps with and without a length, and tags.
+    for (start, end) in [
+        ("81", ""),
+        ("82", "01"),
+        ("9f", "ff"),
+        ("9f00", "00ff"),
+        ("829f", "ff9f 00ff"),
+        ("a100", ""),
+        ("bf00", "ff"),
+        ("bf", "00ff"),
+        ("9834 9f", &format!("ff{}", "00".repeat(51))),
+        ("c1", ""),
+    ] {
+        let deep = |depth| format!("6178 {} 00 {}", start.repeat(depth), end.repeat(depth));
+        assert_eq!(with(2, &(deep(20_000) + "20 0a")), nodes, "{start}");
+        // Without its last byte.
+        let whole = deep(20_000);
+        let (short, _) = whole.trim_end().split_at(whole.trim_end().len() - 2);
+        assert_eq!(with(1, short), Err(DecodeError::Malformed), "{start}");
+    }
+    for malformed in [
+        "81",                 // nothing in it
+        "bf00ff",             // half a pair
+        "ff",                 // the end of nothing
+        "81ff",               // of a list that has a length
+        "9bffffffffffffffff", // more than there is
+        "bbffffffffffffffff", // and more than can be counted
+        "829bffffffffffffffff",
+    ] {
+        let result = with(1, &format!("6178 {malformed}"));
+        assert_eq!(result, Err(DecodeError::Malformed), "{malformed}");
+    }
 
     let with = |extra: &str| {
         let payload = format!(r#"[{{"bn":"/3/0/9","v":1,{extra}}}]"#);

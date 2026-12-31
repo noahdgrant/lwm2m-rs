@@ -412,6 +412,7 @@ impl Session {
                 DecodeError::TooManyValues => ResponseType::RequestEntityTooLarge,
                 _ => BAD_REQUEST,
             })?;
+        dispatch::check_times(&nodes)?;
         let values_left = self.values_left.saturating_sub(nodes.len());
         if size_of_nodes(&nodes) > self.max_stored {
             return Err(ResponseType::RequestEntityTooLarge);

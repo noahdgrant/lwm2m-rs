@@ -687,6 +687,11 @@ fn what_cannot_be_sent_is_refused_at_once() {
             Request::write_composite([text(OFFSET, "x"), Node::new(REBOOT, Value::Empty)]),
             RequestError::Encode(EncodeError::Value(REBOOT)),
         ),
+        // It is no list of links (RFC 6690, section 2).
+        (
+            Request::write(OFFSET, [Node::new(OFFSET, Value::CoreLink("/3/0".into()))]),
+            RequestError::Encode(EncodeError::Value(OFFSET)),
+        ),
         // It would write nothing in place of the value.
         (
             Request::write_attributes(MANUFACTURER, AttributeChanges::default()),

@@ -284,6 +284,7 @@ let config = Config::default().protected();
 - The Echo option with Leshan 2.0.0-M18, which does not know it. Asking for it is off by default. Once your code turns it on, Leshan's servers cannot write to a client or bootstrap it, and Leshan's client cannot register or bootstrap with a server.
 - LwM2M 1.2. A client that registers as 1.2 is refused.
 - Getting a firmware package from the URI that a server gives. The application does that, and the Firmware Update object says how it went.
+- A change for later. A server can give a value that it writes in SenML a time, and that is when it is to change. Our client changes a value at once when the time is 0, or a relative one that has passed. It answers 4.00 to one after now, and to any time since the Unix epoch, also when it has passed, as a device may have no clock to tell.
 - More than one Observe-Composite of a device at a time in our server. One can have as many paths as you like. When its values take more than one block, the device has to send an ETag option with them, as our client does and Leshan's does not. Without it nobody can tell the values from those of a Read-Composite, so your code gets an error in their place.
 - DTLS with raw public keys or certificates.
 - DTLS Connection ID. A client whose address changes needs a new handshake. It does that by itself when the address is its own. One that a NAT gives it, it cannot see, and it finds out when its next Update gets no answer.
