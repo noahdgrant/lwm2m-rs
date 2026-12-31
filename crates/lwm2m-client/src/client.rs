@@ -52,8 +52,8 @@ const DEFAULT_DISABLE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 /// The longest location that is kept, in bytes. It goes in each Update.
 const MAX_LOCATION: usize = 512;
 
-/// The longest a Uri-Path option may be, which each segment of it goes in (RFC 7252, section
-/// 5.10).
+/// The longest a Uri-Path or a Uri-Query option may be, which each part of it goes in (RFC 7252,
+/// section 5.10).
 const MAX_SEGMENT: usize = 255;
 
 const TOKEN_LENGTH: usize = 8;
@@ -484,7 +484,8 @@ pub enum Failure {
     TimedOut,
     /// The server rejected the message with a reset.
     Reset,
-    /// The server accepted a Register, but gave no location for it, or too long a one.
+    /// The server accepted a Register, but gave no location for it, or one that cannot be used: it is
+    /// too long, or not as RFC 7252, section 5.10.7, has it.
     Location,
     /// The lifetime ended before an Update was sent.
     Expired,
@@ -671,7 +672,7 @@ enum State {
     /// A De-register is pending.
     Deregistering {
         /// Of the registration at this location.
-        location: Vec<Vec<u8>>,
+        location: Location,
         /// When to give up on it.
         until: Duration,
         /// For how long the server is left alone after it, if it disabled itself.
@@ -695,11 +696,18 @@ struct Waiting {
     later: Later,
 }
 
+/// Where a registration is: what the Location-Path and the Location-Query options of the server's answer
+/// say together (RFC 7252, section 5.10.7).
+#[derive(Default)]
+struct Location {
+    path: Vec<Vec<u8>>,
+    query: Vec<Vec<u8>>,
+}
+
 struct Registered {
     /// When the server accepted the Register.
     since: Duration,
-    /// The Location-Path options of the server's answer.
-    location: Vec<Vec<u8>>,
+    location: Location,
     /// What the server knows.
     known: Registration,
     /// When the next Update is due, and when the lifetime ends, if it does.
@@ -2360,7 +2368,7 @@ impl<R: Random> Client<R> {
         match &mut self.state {
             State::Registering { leaving } => {
                 let leaving = *leaving;
-                match expect(ResponseType::Created).and_then(location) {
+                match expect(ResponseType::Created).and_then(Location::of) {
                     Ok(location) => {
                         if let Some(until) = leaving {
                             return self.send_deregister(location, until, None, now);
@@ -2541,14 +2549,14 @@ impl<R: Random> Client<R> {
 
     fn send_deregister(
         &mut self,
-        location: Vec<Vec<u8>>,
+        location: Location,
         until: Duration,
         disable: Option<Duration>,
         now: Duration,
     ) {
         self.observations.suspend();
         self.drop_sending(Failure::Unregistered);
-        let request = request(RequestType::Delete, &location);
+        let request = location.request(RequestType::Delete);
         self.state = State::Deregistering {
             location,
             until,
@@ -2641,7 +2649,7 @@ impl Registration {
 impl Registered {
     /// The Update that turns what the server knows into `wanted`, if one can say it.
     fn update_request(&self, wanted: &Registration) -> Option<Packet> {
-        let mut request = request(RequestType::Post, &self.location);
+        let mut request = self.location.request(RequestType::Post);
         let update = self.known.parameters.update_to(&wanted.parameters)?;
         update.write(&mut request, wanted.parameters.version).ok()?;
         if wanted.objects != self.known.objects {
@@ -2688,17 +2696,40 @@ pub(crate) fn new_transfers(params: blockwise::Params, random: &mut impl Random)
     Transfers::new(params, u32::from_ne_bytes(seed))
 }
 
-/// The location a server gave in its answer to a Register.
-fn location(created: &Packet) -> Result<Vec<Vec<u8>>, Failure> {
-    let segments = created
-        .get_option(CoapOption::LocationPath)
-        .ok_or(Failure::Location)?;
-    let length: usize = segments.iter().map(Vec::len).sum();
-    let too_long = segments.iter().any(|segment| segment.len() > MAX_SEGMENT);
-    if too_long || length.saturating_add(segments.len()) > MAX_LOCATION {
-        return Err(Failure::Location);
+impl Location {
+    /// The one that a server gave in its answer to a Register.
+    fn of(created: &Packet) -> Result<Self, Failure> {
+        let get = |option| {
+            let values = created.get_option(option).into_iter().flatten();
+            values.cloned().collect::<Vec<_>>()
+        };
+        let path = get(CoapOption::LocationPath);
+        let query = get(CoapOption::LocationQuery);
+        let mut parts = path.iter().chain(&query);
+        let length = parts.clone().map(Vec::len).sum::<usize>() + path.len() + query.len();
+        // Neither may be there, and in a path that is sent back neither may be either (sections 5.10.1
+        // and 5.10.7).
+        let has_dots = path
+            .iter()
+            .any(|segment| matches!(&segment[..], b"." | b".."));
+        if path.is_empty()
+            || has_dots
+            || parts.any(|part| part.len() > MAX_SEGMENT)
+            || length > MAX_LOCATION
+        {
+            return Err(Failure::Location);
+        }
+        Ok(Self { path, query })
     }
-    Ok(segments.iter().cloned().collect())
+
+    /// A request to it.
+    fn request(&self, method: RequestType) -> Packet {
+        let mut request = request(method, &self.path);
+        for part in &self.query {
+            request.add_option(CoapOption::UriQuery, part.clone());
+        }
+        request
+    }
 }
 
 /// Whether it is a Register, and not an Update, which has the path of the registration.
@@ -3301,10 +3332,13 @@ mod tests {
         client.receive(&header(RESET, &request), START);
         assert_eq!(failure(&mut client), Failure::Reset);
 
-        for location in [
-            &[][..],
-            &[vec![b'a'; 256]],
-            &[vec![b'a'; 200], vec![b'a'; 200], vec![b'a'; 200]],
+        for (location, is_supported) in [
+            (&[][..], true),
+            (&[vec![b'a'; 256]], true),
+            (&[vec![b'a'; 200], vec![b'a'; 200], vec![b'a'; 200]], true),
+            (&[b"rd".to_vec(), b".".to_vec()], true),
+            (&[b"..".to_vec(), b"rd".to_vec()], true),
+            (&[b"rd".to_vec(), b"1".to_vec()], false),
         ] {
             client.register(START);
             let mut response = sent(&mut client, START);
@@ -3315,9 +3349,43 @@ mod tests {
             for segment in location {
                 response.add_option(CoapOption::LocationPath, segment.clone());
             }
+            let at = CoapOption::Unknown(if is_supported { 144 } else { 128 });
+            response.add_option(at, vec![1]);
             client.receive(&response.to_bytes().unwrap(), START);
             assert_eq!(failure(&mut client), Failure::Location);
         }
+    }
+
+    #[test]
+    fn a_location_has_its_query_in_each_request_there() {
+        let mut client = client(300);
+        client.register(START);
+        let register = sent(&mut client, START);
+        let created = |parts: &[(CoapOption, &[u8])]| {
+            let mut response = Packet::new();
+            response.header.set_type(MessageType::Acknowledgement);
+            response.header.message_id = register.header.message_id;
+            response.header.code = MessageClass::Response(ResponseType::Created);
+            response.set_token(register.get_token().to_vec());
+            for (option, value) in parts {
+                response.add_option(*option, value.to_vec());
+            }
+            response.to_bytes().unwrap()
+        };
+        let created = created(&[
+            (CoapOption::LocationPath, b"rd"),
+            (CoapOption::LocationPath, b"7"),
+            (CoapOption::LocationQuery, b"a=1"),
+            (CoapOption::LocationQuery, b"."),
+        ]);
+        client.receive(&created, START);
+        assert_eq!(events(&mut client), [Event::Registered]);
+        client.change(&update(Some(60), None), START).unwrap();
+        let update = sent(&mut client, START);
+        assert_eq!(text(&update), "POST /rd/7?a=1&.&lt=60");
+        answer(&mut client, &update, ResponseType::Changed, START);
+        client.deregister(START);
+        assert_eq!(text(&sent(&mut client, START)), "DELETE /rd/7?a=1&.");
     }
 
     #[test]
