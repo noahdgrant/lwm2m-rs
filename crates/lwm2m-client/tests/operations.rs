@@ -1236,7 +1236,7 @@ fn an_instance_is_created_and_the_server_told_of_it() {
     let json = r#"[{"n":"/3311/7/1","vb":true},{"n":"/3311/7/2","v":5}]"#;
     let created = peer.send(RequestType::Post, "/3311", JSON, json.as_bytes());
     assert_eq!(code(&created), "2.01");
-    assert!(created.get_option(CoapOption::LocationPath).is_none());
+    assert_eq!(options(&created, CoapOption::LocationPath), ["3311", "7"]);
     assert_eq!(peer.objects.2.lights[&7].dimmer, Some(5));
     assert!(text(&peer.sent().unwrap()).ends_with("</3311/7>"));
     // No more fit.
@@ -1278,10 +1278,11 @@ fn a_create_that_is_wrong_creates_nothing() {
     assert_eq!(peer.events(), []);
     assert!(peer.sent().is_none());
 
-    assert_eq!(
-        peer.post("/3311", JSON, two(r#"{"n":"/3311/8/2","v":1}"#)),
-        "2.01"
-    );
+    let two = two(r#"{"n":"/3311/8/2","v":1}"#);
+    let answer = peer.send(RequestType::Post, "/3311", JSON, two.as_bytes());
+    assert_eq!(code(&answer), "2.01");
+    // One location cannot be that of both.
+    assert!(answer.get_option(CoapOption::LocationPath).is_none());
     let created = ["/3311/7", "/3311/8"].map(|created| Event::Created(path(created)));
     assert_eq!(peer.events(), created);
 }
@@ -3243,12 +3244,105 @@ fn a_number_in_an_option_may_have_leading_zeros() {
 #[test]
 fn a_method_that_is_not_known_is_not_allowed_whatever_the_path() {
     let mut peer = Peer::new(objects());
-    for uri in ["/", "/3", "/3/0", "/3/0/0", "/3311/0/99", "/9", "/a"] {
-        for method in [8, 31] {
+    let mut config = Config::default();
+    config.alternate_path = Some("/lwm2m".parse().unwrap());
+    let mut elsewhere = Peer::with(objects(), Register::new("dev", 300), config);
+    for uri in [
+        "/",
+        "/3",
+        "/3/0",
+        "/3/0/0",
+        "/3311/0/99",
+        "/9",
+        "/a",
+        "/0/0/0",
+        "/21",
+    ] {
+        // The first is PATCH, which LwM2M does not have.
+        for method in [6, 8, 31] {
             let mut unknown = request(RequestType::Get, uri);
             unknown.header.code = MessageClass::from(method);
-            assert_eq!(code(&peer.ask(unknown)), "4.05", "{uri}");
+            for peer in [&mut peer, &mut elsewhere] {
+                assert_eq!(code(&peer.ask(unknown.clone())), "4.05", "{uri}");
+            }
         }
+    }
+}
+
+/// RFC 7252, sections 5.5.2 and 5.9.2.
+#[test]
+fn a_refusal_says_what_is_wrong() {
+    let mut peer = Peer::new(objects());
+    let twice = r#"[{"n":"/3311/7/1","vb":true},{"n":"/3311/7/1","vb":true}]"#;
+    for (method, uri, format, payload, expected) in [
+        (
+            RequestType::Put,
+            "/3311/0/2",
+            TEXT,
+            "bright",
+            "the value of /3311/0/2 is not of its type",
+        ),
+        (
+            RequestType::Put,
+            "/3311/0",
+            JSON,
+            "{",
+            "not of the data format",
+        ),
+        (
+            RequestType::Post,
+            "/3311",
+            JSON,
+            r#"[{"n":"/3311/7/2","v":5}]"#,
+            "the mandatory resource 1 is missing",
+        ),
+        (
+            RequestType::Post,
+            "/3311",
+            JSON,
+            r#"[{"n":"/3311/0/1","vb":true}]"#,
+            "the instance is there, or the object cannot have it",
+        ),
+        (
+            RequestType::Post,
+            "/3311",
+            JSON,
+            twice,
+            "the resource 1 is there twice, or not as it is defined",
+        ),
+        (RequestType::IPatch, "/", JSON, "[]", "there are no values"),
+        // Before the rights are looked at it does not say what the type is of.
+        (
+            RequestType::IPatch,
+            "/",
+            JSON,
+            r#"[{"n":"/3311/0/2","vs":"x"}]"#,
+            "a value cannot be read",
+        ),
+    ] {
+        let answer = peer.send(method, uri, format, payload.as_bytes());
+        assert_eq!(code(&answer), "4.00", "{payload}");
+        assert_eq!(text(&answer), expected, "{payload}");
+        assert!(answer.get_option(CoapOption::ContentFormat).is_none());
+    }
+    let mut put = request(RequestType::Put, "/3311/0/2");
+    put.payload = b"5".to_vec();
+    let expected = "a PUT has either a Content-Format or attributes";
+    assert_eq!(text(&peer.ask(put)), expected);
+    let mut attributes = request(RequestType::Put, "/3311/0/2");
+    attributes.add_option(CoapOption::UriQuery, b"pmin=x".to_vec());
+    let expected = "the attribute pmin is invalid";
+    assert_eq!(text(&peer.ask(attributes)), expected);
+}
+
+/// What a server has no right to, and whether it is there, is not for it to know.
+#[test]
+fn a_refusal_for_want_of_a_right_or_an_object_says_no_more() {
+    let mut peer = Peer::new(objects());
+    for (uri, expected) in [("/0/0/0", "4.01"), ("/9/0/0", "4.04")] {
+        let answer = peer.send(RequestType::Put, uri, TEXT, b"x");
+        assert_eq!(code(&answer), expected, "{uri}");
+        assert_eq!(text(&answer), "", "{uri}");
     }
 }
 

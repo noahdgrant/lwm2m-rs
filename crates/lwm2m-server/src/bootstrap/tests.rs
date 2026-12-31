@@ -375,6 +375,9 @@ fn a_request_that_is_not_accepted_is_refused_with_its_code() {
     }
     for (method, path, code) in [
         (RequestType::Get, "bs", "4.05"),
+        // The method comes before the path (RFC 7252, section 5.8).
+        (RequestType::Get, "rd", "4.05"),
+        (RequestType::Delete, "", "4.05"),
         (RequestType::Post, "rd", "4.04"),
         (RequestType::Post, "", "4.04"),
     ] {

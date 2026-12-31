@@ -635,7 +635,11 @@ fn max_age_says_until_when_a_value_is_good() {
     assert_eq!(max_age(&first), Some(vec![0xff; 4]));
     peer.write_attributes("/3300?pmax=60");
     peer.set(1.0);
-    assert_eq!(max_age(&peer.notified()), Some(vec![60]));
+    // That is what it is without the option, which is not sent then (RFC 7252, section 5.4.4).
+    assert_eq!(max_age(&peer.notified()), None);
+    peer.write_attributes("/3300?pmax=61");
+    peer.set(2.0);
+    assert_eq!(max_age(&peer.notified()), Some(vec![61]));
 }
 
 #[test]

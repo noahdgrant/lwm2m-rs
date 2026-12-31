@@ -1730,6 +1730,29 @@ fn a_write_that_cannot_be_done_is_refused_and_leaves_no_trace() {
         let answer = refused(&mut setup, path, format, payload);
         assert_eq!(answer, ResponseType::BadRequest, "{path} {format}");
     }
+    // It says why (RFC 7252, section 5.5.2).
+    for (path, format, payload, why) in [
+        (
+            "/1/0/1",
+            0,
+            "soon",
+            "the value of /1/0/1 is not of its type",
+        ),
+        ("/3/0/13", 0, "5", "the resource 13 cannot be written"),
+        (
+            "/77/0",
+            110,
+            "[]",
+            "the object is not there, or not to be configured",
+        ),
+    ] {
+        let mut request = request(RequestType::Put, path);
+        request.add_option_as(CoapOption::ContentFormat, OptionValueU16(format));
+        request.payload = payload.into();
+        let answer = setup.ask(request);
+        assert_eq!(str::from_utf8(&answer.payload), Ok(why), "{path}");
+        assert!(answer.get_option(CoapOption::ContentFormat).is_none());
+    }
     let answer = refused(&mut setup, "/1/0", 11543, b"{}");
     assert_eq!(answer, ResponseType::UnsupportedContentFormat);
     assert_eq!(
