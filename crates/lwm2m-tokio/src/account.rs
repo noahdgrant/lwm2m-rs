@@ -225,6 +225,7 @@ mod tests {
             "coap://localhost:0",
             "coap://localhost/rd",
             "coap://localhost?a",
+            "coap://localhost#a",
             "coap://me@localhost",
             "coap://::1",
             "coaps://localhost",
@@ -247,6 +248,14 @@ mod tests {
         ] {
             let supported = is_supported(uri, pre_shared_key(b"dev", 16));
             assert_eq!(supported, cfg!(feature = "dtls"), "{uri}");
+        }
+        // The port that it has with none in the URI (RFC 7252, section 6.2).
+        #[cfg(feature = "dtls")]
+        {
+            let credentials = pre_shared_key(b"dev", 16);
+            let account = SecurityAccount::server(1, "coaps://localhost", credentials);
+            let connector = AccountConnector::new(&account).unwrap();
+            assert!(format!("{connector:?}").contains("port: 5684"));
         }
         for (uri, credentials) in [
             ("coaps://localhost/rd", pre_shared_key(b"dev", 16)),

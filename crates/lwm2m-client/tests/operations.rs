@@ -1216,7 +1216,9 @@ fn an_instance_is_created_and_the_server_told_of_it() {
 
     // The server does.
     let json = r#"[{"n":"/3311/7/1","vb":true},{"n":"/3311/7/2","v":5}]"#;
-    assert_eq!(peer.post("/3311", JSON, json), "2.01");
+    let created = peer.send(RequestType::Post, "/3311", JSON, json.as_bytes());
+    assert_eq!(code(&created), "2.01");
+    assert!(created.get_option(CoapOption::LocationPath).is_none());
     assert_eq!(peer.objects.2.lights[&7].dimmer, Some(5));
     assert!(text(&peer.sent().unwrap()).ends_with("</3311/7>"));
     // No more fit.
@@ -3141,6 +3143,81 @@ fn a_register_with_many_objects_goes_in_blocks() {
     assert!(client.is_registered());
     assert!(body.len() > 2048);
     assert!(body.ends_with(b"</9/299>"));
+}
+
+/// RFC 7252, section 3.2.
+#[test]
+fn a_number_in_an_option_may_have_leading_zeros() {
+    let mut peer = Peer::new(objects());
+    let mut get = request(RequestType::Get, "/3311/0/2");
+    get.add_option(CoapOption::Accept, vec![0, 0]);
+    get.add_option(CoapOption::Block2, vec![0, 0, 0]);
+    let answer = peer.ask(get);
+    assert_eq!((code(&answer).as_str(), text(&answer)), ("2.05", "30"));
+    let mut put = request(RequestType::Put, "/3311/0/2");
+    put.add_option(CoapOption::ContentFormat, vec![0, 0]);
+    put.payload = b"40".to_vec();
+    assert_eq!(code(&peer.ask(put)), "2.04");
+    assert_eq!(text(&peer.get_as("/3311/0/2", TEXT)), "40");
+}
+
+/// RFC 7252, section 5.8. These go in the acknowledgement, as `ask` checks.
+#[test]
+fn a_method_that_is_not_known_is_not_allowed_whatever_the_path() {
+    let mut peer = Peer::new(objects());
+    for uri in ["/", "/3", "/3/0", "/3/0/0", "/3311/0/99", "/9", "/a"] {
+        for method in [8, 31] {
+            let mut unknown = request(RequestType::Get, uri);
+            unknown.header.code = MessageClass::from(method);
+            assert_eq!(code(&peer.ask(unknown)), "4.05", "{uri}");
+        }
+    }
+}
+
+/// RFC 7252, section 5.5.
+#[test]
+fn the_payload_of_a_request_that_has_none_is_ignored() {
+    let mut peer = Peer::new(objects());
+    let mut get = request(RequestType::Get, "/3311/0/2");
+    get.payload = b"40".to_vec();
+    assert_eq!(text(&peer.ask(get)), "30");
+    assert_eq!(text(&peer.get("/3311/0/2")), "30");
+    let mut delete = request(RequestType::Delete, "/3311/2");
+    delete.payload = b"40".to_vec();
+    assert_eq!(code(&peer.ask(delete)), "2.02");
+}
+
+/// RFC 7252, section 11.3.
+#[test]
+fn an_answer_is_in_blocks_of_the_size_that_was_chosen() {
+    let answer = |config| {
+        let mut peer = Peer::with(objects(), Register::new("dev", 300), config);
+        let answer = peer.get_as("/3311", JSON);
+        assert_eq!(code(&answer), "2.05");
+        answer.payload.len()
+    };
+    assert!(answer(Config::default()) > 128);
+    let mut config = Config::default();
+    config.transfers.block_size = blockwise::BlockSize::B128;
+    assert_eq!(answer(config), 128);
+}
+
+/// RFC 7252, section 5.1.
+#[test]
+fn a_write_and_a_delete_that_come_twice_leave_the_same() {
+    let mut peer = Peer::new(objects());
+    for _ in 0..2 {
+        assert_eq!(peer.put("/3311/0/2", TEXT, "40"), "2.04");
+        assert_eq!(text(&peer.get_as("/3311/0/2", TEXT)), "40");
+    }
+    for expected in ["2.02", "4.04"] {
+        assert_eq!(
+            code(&peer.ask(request(RequestType::Delete, "/3311/2"))),
+            expected
+        );
+        assert!(!peer.objects.2.lights.contains_key(&2));
+        assert!(peer.objects.2.lights.contains_key(&0));
+    }
 }
 
 #[test]
