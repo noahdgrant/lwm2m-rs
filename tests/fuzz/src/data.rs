@@ -200,8 +200,12 @@ fn there_and_back(
     }
     let payload = written.unwrap_or_else(|error| panic!("{format:?}: {error:?} of {nodes:?}"));
     case.note(|| format!("{format:?} wrote {}", hex(&payload)));
-    if format == DataFormat::Json && nodes.iter().all(|node| node.value == Value::Empty) {
-        // Its list has at least one value, so this is no list, and what is no list is not read.
+    let is_list = matches!(
+        format,
+        DataFormat::Json | DataFormat::SenmlJson | DataFormat::SenmlCbor
+    );
+    if is_list && nodes.iter().all(|node| node.value == Value::Empty) {
+        // A list has at least one value, so this is no list, and what is no list is not read.
         assert_eq!(payload, b"");
         return Some(payload);
     }

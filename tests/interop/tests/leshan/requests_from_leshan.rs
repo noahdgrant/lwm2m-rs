@@ -6,7 +6,7 @@ use lwm2m_client::{
     Config, Contents, Event, Values,
     objects::{Device as DeviceObject, Server as ServerObject},
 };
-use lwm2m_core::{data::Value, registration::Register};
+use lwm2m_core::{data::Value, path::Path, registration::Register};
 use lwm2m_interop::{LeshanServer, Network, soon};
 use lwm2m_tokio::{Client, ClientEvent, UdpConnector, default_client_config};
 use serde_json::{Value as Json, json};
@@ -479,5 +479,55 @@ async fn leshan_reads_and_writes_at_several_paths_in_one_request() {
         let status = device.status("PUT", "/composite", &formats, Some(&nodes));
         assert_eq!(status.await, "METHOD_NOT_ALLOWED(405)");
         assert_eq!(device.values(0).await.unwrap(), written);
+    }
+}
+
+/// Without a value the payload is empty, and says its format all the same (LwM2M Transport 1.1,
+/// section 6.4.4, and RFC 8428, section 3).
+#[tokio::test]
+async fn leshan_reads_an_answer_without_a_value() {
+    let mut device = Device::start().await;
+    let object = format!("/{}", test::ID);
+    let text = format!("{object}/0/{}", test::STRING);
+    let changed = text.parse::<Path>().unwrap();
+    let values = |text: Option<&str>| {
+        let text = text.map(|text| (test::STRING, Contents::from(Value::String(text.into()))));
+        Values::from_iter(text)
+    };
+    for format in ["SENML_JSON", "SENML_CBOR"] {
+        let nothing = json!({"id": test::ID, "kind": "obj", "instances": []});
+        assert_eq!(device.read(&object, format).await, nothing, "{format}");
+        let formats = format!("paths={text}&pathformat={format}&nodeformat={format}");
+        let answer = device.ask("GET", "/composite", &formats, None).await;
+        assert_eq!(answer["status"], "CONTENT(205)", "{format}");
+        assert_eq!(answer["content"], json!({}), "{format}");
+
+        for (path, query, nothing) in [
+            (object.as_str(), in_format(format), nothing),
+            ("/composite", formats, json!({})),
+        ] {
+            let observe = format!("{path}/observe");
+            let status = device.status("POST", &observe, &query, None).await;
+            assert_eq!(status, "CONTENT(205)", "{path} in {format}");
+            for value in [Some("a"), None, Some("b")] {
+                device.set_values(values(value)).await;
+                device.client.values_changed(changed).await.unwrap();
+                let what = format!("a notification of {path} in {format}");
+                let event = soon(&what, device.leshan.event("NOTIFICATION", NAME)).await;
+                match value {
+                    Some(value) => {
+                        let told = event["val"].to_string();
+                        assert!(
+                            told.contains(&format!("\"value\":\"{value}\"")),
+                            "{what}: {event}"
+                        );
+                    }
+                    None => assert_eq!(event["val"], nothing, "{what}: {event}"),
+                }
+            }
+            device.set_values(Values::new()).await;
+            let query = query + "&active";
+            device.status("DELETE", &observe, &query, None).await;
+        }
     }
 }

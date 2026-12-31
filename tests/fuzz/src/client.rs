@@ -845,7 +845,11 @@ impl Sim {
         }
         if rng.percent(40) {
             let path = Path::Resource(3, 0, 14);
-            nodes.push(Node::new(path, Value::String(rng.text(40))));
+            let offset = match rng.percent(50) {
+                true => "+01:00".into(),
+                false => rng.text(40),
+            };
+            nodes.push(Node::new(path, Value::String(offset)));
         }
         if rng.percent(10) {
             let path = self.path(rng);
@@ -1157,7 +1161,7 @@ impl Sim {
                 format.decode(path, &response.payload, options, types)
             };
             // Without a value it is no list, as that has at least one.
-            let has_none = format == DataFormat::Json && response.payload.is_empty();
+            let has_none = format != DataFormat::Text && response.payload.is_empty();
             assert!(
                 nodes.is_ok() || has_none,
                 "{nodes:?} of {path}: {}",
