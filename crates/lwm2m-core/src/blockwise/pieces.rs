@@ -5,7 +5,7 @@ use core::time::Duration;
 
 use coap_lite::{CoapOption, Packet, ResponseType};
 
-use super::{Block, Event, Key, Transfers, bare, differs, size_option, whole, without};
+use super::{Block, Event, Key, Transfers, bare, differs, resource, size_option, whole, without};
 
 /// A request that is handed over block by block.
 pub(super) struct Stream {
@@ -56,9 +56,13 @@ impl Transfers {
         self.streams.iter().any(|stream| stream.key == key)
     }
 
-    /// Ends the request in pieces to the same path, for one that takes its place.
-    pub(super) fn end_stream_like(&mut self, request: &Packet) {
-        self.end_streams(|stream| path(&stream.first).eq(path(request)));
+    /// Ends the request in pieces to the same resource, for one that takes its place. One in blocks
+    /// does so with any query, as there is only one in pieces to a path.
+    pub(super) fn end_stream_like(&mut self, request: &Packet, in_blocks: bool) {
+        self.end_streams(|stream| match in_blocks {
+            true => path(&stream.first).eq(path(request)),
+            false => resource(&stream.first) == resource(request),
+        });
     }
 
     /// Ends those that the peer did not go on with.
