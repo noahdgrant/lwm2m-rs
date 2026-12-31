@@ -65,7 +65,9 @@
 //! ```
 //!
 //! What each of several servers may do is up to the Access Control object, `objects::AccessControl`,
-//! with the feature `access-control`. Without it each may do everything.
+//! with the feature `access-control`. Without it each may do everything, but for this: **a device of
+//! LwM2M 1.0 with several servers has to have instances of an Access Control object** (LwM2M 1.0.2,
+//! section 7.3.1.3). While there are none no server may do more than a Discover.
 //!
 //! It does no I/O and needs only `alloc`, as [`lwm2m_core`] does.
 //! [`lwm2m-tokio`](https://docs.rs/lwm2m-tokio) runs it on Tokio, and
@@ -84,6 +86,7 @@ mod dispatch;
 pub mod endpoint;
 #[cfg(feature = "firmware-update")]
 pub mod firmware;
+mod host;
 mod later;
 mod object;
 pub mod objects;

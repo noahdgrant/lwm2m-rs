@@ -55,6 +55,12 @@ async fn our_client_registers_with_leshan_over_ipv6() {
     our_client_registers_with_leshan("[::1]", ProtocolVersion::V1_1).await;
 }
 
+/// Each request has the name in a Uri-Host option.
+#[tokio::test]
+async fn our_client_registers_with_leshan_by_its_name() {
+    our_client_registers_with_leshan("localhost", ProtocolVersion::V1_1).await;
+}
+
 #[tokio::test]
 async fn our_client_registers_with_leshan_as_1_0_over_ipv4() {
     our_client_registers_with_leshan("127.0.0.1", ProtocolVersion::V1_0).await;

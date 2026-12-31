@@ -1331,6 +1331,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let path = request.get_option(CoapOption::UriPath);
         let path: Vec<&[u8]> = path.into_iter().flatten().map(Vec::as_slice).collect();
         let result = match (path.as_slice(), request.header.code) {
+            // It comes before the path (RFC 7252, section 5.8).
+            (_, method) if !is_known(method) => Err(ResponseType::MethodNotAllowed.into()),
             ([rd], method) if *rd == REGISTER_PATH.as_bytes() => match method {
                 MessageClass::Request(RequestType::Post) => self.register(from, request, now),
                 _ => Err(ResponseType::MethodNotAllowed.into()),
@@ -1886,6 +1888,14 @@ fn not_observed<A>(id: ObservationId, again: bool, error: RequestError) -> Event
     Event::Observed { id, result }
 }
 
+/// Whether this is a method that something here has.
+fn is_known(method: MessageClass) -> bool {
+    matches!(
+        method,
+        MessageClass::Request(RequestType::Post | RequestType::Delete)
+    )
+}
+
 /// Whether a client lists what is at a path: the instance, or for an object that or any instance.
 fn lists(objects: &ObjectLinks, path: Path) -> bool {
     let is_there = |id| match path {
@@ -2317,10 +2327,20 @@ mod tests {
         }
 
         // A method that is not known (RFC 7252, section 5.8).
-        for path in ["/rd", "/dp", "/rd/0123456789abcdef"] {
-            let mut unknown = request(CON, 1, path, "");
-            unknown.header.code = MessageClass::from(31);
-            assert_eq!(code(&mut server, HOME, &unknown, START), "4.05");
+        for path in [
+            "/rd",
+            "/dp",
+            "/rd/0123456789abcdef",
+            "/",
+            "/other",
+            "/rd/a/b",
+        ] {
+            for method in [1, 3, 5, 6, 7, 8, 31] {
+                let mut unknown = request(CON, 1, path, "");
+                unknown.header.code = MessageClass::from(method);
+                let answer = code(&mut server, HOME, &unknown, START);
+                assert_eq!(answer, "4.05", "{method} {path}");
+            }
         }
 
         let mut json = register_request("dev", 60);
@@ -2365,6 +2385,7 @@ mod tests {
             // Critical.
             (CoapOption::UriPort, &[&[0x16, 0x33]], "2.01"),
             (CoapOption::UriPort, &[&[1], &[1]], "4.02"),
+            (CoapOption::UriHost, &[b"lwm2m.example.com"], "2.01"),
             (CoapOption::UriHost, &[&[]], "4.02"),
             (CoapOption::Accept, &[&[1, 2, 3]], "4.02"),
         ] {
@@ -2794,7 +2815,7 @@ mod tests {
         let id = register(&mut server, HOME, "dev", 600);
         for port in 0..1000 {
             let request = request(CON, 1, "/", "");
-            assert_eq!(code(&mut server, ("flood", port), &request, START), "4.04");
+            assert_eq!(code(&mut server, ("flood", port), &request, START), "4.05");
         }
         assert_eq!(server.peers.len(), 11);
         assert_eq!(server.by_address(&HOME).unwrap().id, id);

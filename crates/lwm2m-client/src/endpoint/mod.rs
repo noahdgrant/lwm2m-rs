@@ -100,7 +100,11 @@
 //!   first, and that doubles up to an hour until that server sends something.
 //! - A server that has failed is tried again after [`Config::last_resort`], a day, whether another
 //!   is registered with or not. So an outage does not lose a server for good. This goes beyond the
-//!   specification, by which the device gives up on it. With `None` it does.
+//!   specification, by which the device gives up on it. With `None` it does. It also does with a
+//!   server whose Communication Sequence Delay Timer (19) has its greatest value: that asks for no
+//!   other sequence (LwM2M Core 1.1, appendix E.2). Only a bootstrap that writes its account, or
+//!   [`start`](Endpoint::start), begins again with it. When it also blocks those after it in the
+//!   order (15), they wait until then too.
 //!
 //! It deletes the account of the bootstrap server when its time is over: the Bootstrap-Server Account
 //! Timeout (12) of the Security object, after a bootstrap that has succeeded (LwM2M Core 1.1, section
@@ -206,7 +210,7 @@ use crate::{
         view::{ACCOUNT_TIMEOUT, SECURITY, SERVER, View},
     },
     client::{is_register, missing_object, no_object},
-    needs_credentials,
+    host, needs_credentials,
     objects::Device,
 };
 
@@ -306,10 +310,10 @@ pub struct Config {
     /// changes its account. The default is a day, and less counts as one. No server is tried sooner
     /// than its Communication Sequence Delay Timer (19) says.
     ///
-    /// Only this has a server tried again whose resources say to give up, also where 19 has its
-    /// greatest value. With `None` the device does as they say. When it can register with no server,
-    /// and the bootstrap server does not help, it is then lost until the application calls
-    /// [`Endpoint::start`].
+    /// Only this has a server tried again whose attempts are over. With `None` it is not, and neither
+    /// is one where 19 has its greatest value, which asks for no other sequence (LwM2M Core 1.1,
+    /// appendix E.2). When the device can register with no server, and the bootstrap server does not
+    /// help, it is then lost until the application calls [`Endpoint::start`].
     ///
     /// A server that is still being tried has not failed. Each wait is twice as long as the one
     /// before ([`Retry::timer`]), so with a large [`Retry::count`] that can take years.
@@ -511,8 +515,9 @@ struct Settings {
     block: bool,
     bootstrap: bool,
     retry: Retry,
-    /// The least there has to be between two sequences, if the server says so.
-    sequence_delay: Duration,
+    /// The least there has to be between two sequences, if the server says so. `None` if there is to be
+    /// no other.
+    sequence_delay: Option<Duration>,
 }
 
 impl Settings {
@@ -536,16 +541,16 @@ impl Settings {
         retry.timer = number(RETRY_TIMER).map_or(retry.timer, seconds);
         retry.sequence_count = number(SEQUENCE_COUNT).unwrap_or(retry.sequence_count);
         let sequence_delay = match number(SEQUENCE_DELAY) {
-            // There is to be no other sequence.
+            // There is to be no other sequence (LwM2M Core 1.1, appendix E.2).
             Some(u32::MAX) => {
                 retry.sequence_count = 1;
-                Duration::ZERO
+                None
             }
             Some(delay) => {
                 retry.sequence_delay = seconds(delay);
-                retry.sequence_delay
+                Some(retry.sequence_delay)
             }
-            None => Duration::ZERO,
+            None => Some(Duration::ZERO),
         };
         Self {
             order: view.of_server(instance, PRIORITY_ORDER),
@@ -559,9 +564,9 @@ impl Settings {
 }
 
 impl Settings {
-    /// When to begin again with a server that has failed at this time.
+    /// When to begin again with a server that has failed at this time, if ever.
     fn again_at(&self, failed_at: Duration, last_resort: Option<Duration>) -> Option<Duration> {
-        let pause = last_resort?.max(DAY).max(self.sequence_delay);
+        let pause = last_resort?.max(DAY).max(self.sequence_delay?);
         Some(failed_at.saturating_add(pause))
     }
 }
@@ -1393,9 +1398,9 @@ impl<R: Random + Clone> Endpoint<R> {
 
     /// When to call [`handle_timeout`](Self::handle_timeout), if nothing happens before.
     ///
-    /// While it is active, `None` says that each server has failed, and has no
-    /// [last resort](Config::last_resort), or has a registration that does not end, and that no
-    /// bootstrap is to come.
+    /// While it is active, `None` says that each server has failed and is not tried again
+    /// ([`Config::last_resort`]), or has a registration that does not end, and that no bootstrap is to
+    /// come.
     pub fn poll_timeout(&self) -> Option<Duration> {
         let servers = self.servers.iter().filter(|server| !server.close);
         let clients = servers.chain(&self.leaving);
@@ -1788,7 +1793,8 @@ impl<R: Random + Clone> Endpoint<R> {
             self.random.clone(),
         );
         // `new` has checked the parameters.
-        let Ok(client) = client else { return };
+        let Ok(mut client) = client else { return };
+        client.set_server_host(host::host_of(&account.uri));
         let peer = self.new_peer(Some(account.short_server_id));
         self.servers.push(Server {
             peer,

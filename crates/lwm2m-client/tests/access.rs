@@ -1396,9 +1396,44 @@ fn the_only_server_has_all_rights_in_1_0() {
     assert_eq!(world.plain(1, RequestType::Get, "/3311/0/1"), "4.01");
 }
 
-/// LwM2M 1.0.2, section 7.3.1.2.1.
+/// LwM2M 1.0.2, sections 7.3.1.2.1, 7.3.1.2.2 and 7.3.2.1.
 #[test]
-fn several_servers_of_1_0_create_nothing_while_there_are_no_rights() {
+fn the_only_server_in_1_0_creates_and_changes_rights_only_as_the_instances_say() {
+    let new = r#"[{"n":"/3311/9/1","v":1}]"#;
+    let world = |rights: Vec<Rights>| {
+        let mut things = things(rights);
+        things.server.accounts.retain(|instance, _| *instance == 0);
+        World::with(things, ProtocolVersion::V1_0)
+    };
+    // Without any it does what it wants.
+    assert_eq!(world(vec![]).post(1, "/3311", new), "2.01");
+
+    let to_create = Rights::to_create(3311);
+    let others = Rights::new(3311, 0, 9);
+    let own = Rights::new(3311, 1, 1);
+    let mut world_with = world(vec![to_create.clone(), others.clone(), own]);
+    assert_eq!(world_with.post(1, "/3311", new), "4.01");
+    for (instance, expected) in [(0, "4.01"), (1, "4.01"), (2, "2.04")] {
+        let uri = format!("/2/{instance}/3");
+        let owner = format!(r#"[{{"n":"{uri}","v":7}}]"#);
+        assert_eq!(world_with.put(1, &uri, &owner), expected, "{uri}");
+    }
+    assert_eq!(world_with.access().instances[&0], to_create);
+    assert_eq!(world_with.access().instances[&1], others);
+    // All else it may do.
+    assert_eq!(world_with.plain(1, RequestType::Get, "/2/1/3"), "2.05");
+    assert_eq!(world_with.plain(1, RequestType::Get, "/3311/0/1"), "2.05");
+    assert_eq!(world_with.plain(1, RequestType::Post, "/3311/0/2"), "2.04");
+    assert_eq!(world_with.put(1, "/3311/0/1", LEVEL), "2.04");
+    assert_eq!(world_with.plain(1, RequestType::Delete, "/3311/0"), "2.02");
+
+    let mut may = world(vec![to_create.grant(1, CREATE)]);
+    assert_eq!(may.post(1, "/3311", new), "2.01");
+}
+
+/// LwM2M 1.0.2, sections 7.3.1.2.1 and 7.3.2.1.
+#[test]
+fn several_servers_of_1_0_have_no_right_while_there_are_no_instances() {
     let new = r#"[{"n":"/3311/9/1","v":1}]"#;
     for (version, expected) in [
         (ProtocolVersion::V1_0, "4.01"),
@@ -1406,7 +1441,10 @@ fn several_servers_of_1_0_create_nothing_while_there_are_no_rights() {
     ] {
         let mut world = World::with(things([]), version);
         assert_eq!(world.post(1, "/3311", new), expected);
-        assert_eq!(world.plain(1, RequestType::Get, "/3311/0/1"), "2.05");
+        let is_1_0 = version == ProtocolVersion::V1_0;
+        let or = |expected| if is_1_0 { "4.01" } else { expected };
+        assert_eq!(world.plain(1, RequestType::Get, "/3311/0/1"), or("2.05"));
+        assert_eq!(world.put(1, "/3311/0/1", LEVEL), or("2.04"));
     }
     let to_create = Rights::new(3311, 65535, 65535).grant(1, CREATE);
     let mut world = World::with(things([to_create]), ProtocolVersion::V1_0);

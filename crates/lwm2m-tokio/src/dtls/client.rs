@@ -98,6 +98,10 @@ impl Connector for DtlsConnector {
         connection.flush().await;
         Ok(connection)
     }
+
+    fn server_host(&self) -> Option<&str> {
+        self.udp.server_host()
+    }
 }
 
 /// A DTLS session with one server. Dropping it tells the server that it is over.

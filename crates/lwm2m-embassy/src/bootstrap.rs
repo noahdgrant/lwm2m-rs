@@ -19,7 +19,8 @@ use lwm2m_core::{bootstrap::BootstrapRequest, random::Random, registration::Para
 
 use crate::{
     client::{
-        Buffers, DATAGRAMS, default_client_config, is_sent, own_address, until, until_changed,
+        Buffers, DATAGRAMS, default_client_config, is_from, is_sent, own_address, until,
+        until_changed,
     },
     time::{instant, now},
 };
@@ -390,7 +391,7 @@ impl<R: Random> Bootstrap<R> {
                 continue;
             }
 
-            receive(machine, &socket, &server, datagram, objects);
+            receive(machine, &socket, (&server, address), datagram, objects);
             if machine.poll_timeout().is_some_and(|at| at <= now()) {
                 machine.handle_timeout(objects, now());
             }
@@ -462,8 +463,9 @@ impl<R: Random> Bootstrap<R> {
         let end = Instant::now() + LINGER;
         while Instant::now() < end {
             // The server has no more rights, so nothing gets to any object.
-            receive(machine, &socket, &server, datagram, objects);
-            let is_up = own_address(&stack, &server).is_some();
+            let own = own_address(&stack, &server);
+            receive(machine, &socket, (&server, own), datagram, objects);
+            let is_up = own.is_some();
             transmit(machine, &socket, &server, is_up);
             select(socket.wait_recv_ready(), Timer::at(end)).await;
         }
@@ -475,13 +477,13 @@ impl<R: Random> Bootstrap<R> {
 fn receive<R: Random>(
     machine: &mut bootstrap::Bootstrap<R>,
     socket: &UdpSocket<'_>,
-    server: &IpEndpoint,
+    (server, address): (&IpEndpoint, Option<IpAddress>),
     buffer: &mut [u8],
     objects: &mut dyn Objects,
 ) {
     while let Poll::Ready(received) = poll_once(socket.recv_from(buffer)) {
         if let Ok((length, from)) = received
-            && from.endpoint == *server
+            && is_from(&from, server, address)
         {
             let datagram = buffer.get(..length).unwrap_or_default();
             machine.receive(datagram, objects, now());

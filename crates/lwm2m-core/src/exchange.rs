@@ -26,12 +26,28 @@ use crate::{
 #[doc(hidden)]
 pub const SPACING: Duration = Duration::from_secs(3);
 
+/// The most bytes that a message has, which fits in an IP packet of 1280 bytes with the headers of UDP
+/// and DTLS (RFC 7252, section 4.6). A message that is received may be larger.
+pub const MAX_MESSAGE: usize = 1152;
+
 /// How messages are sent again and how much is remembered (RFC 7252, section 4.8).
+///
+/// The defaults are those of the RFC. **They are safe in the Internet, and other values may not be**:
+/// whoever sets them has to see to it that the device and its server do not overload the network
+/// between them (section 4.8.1). `ack_timeout` and `nstart` have a rule of their own there.
+///
+/// Set the same on both sides. LwM2M has no message that tells the other what they are, and it has
+/// to know them: each side remembers a message for as long as its own values say
+/// ([`exchange_lifetime`](Self::exchange_lifetime)), and gives up on the other by them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Params {
     /// The least time to wait for an acknowledgement before the first retransmission
     /// (ACK_TIMEOUT).
+    ///
+    /// **It may not be shorter than the default**, 2 seconds, unless something else sees to it that
+    /// the network is not overloaded, such as a measurement of how long a round trip takes (RFC 7252,
+    /// section 4.8.1). This crate has nothing of the kind. A longer one is always good.
     pub ack_timeout: Duration,
     /// How much longer than `ack_timeout` that first wait may be, picked at random, in
     /// percent of it. ACK_RANDOM_FACTOR is this over 100, plus 1.
@@ -44,6 +60,9 @@ pub struct Params {
     /// A non-confirmable response with an Observe option is different, as nobody asks for each: no more
     /// notifications and responses may be outstanding than this either, and such a one is for 3 seconds
     /// (RFC 7641, section 4.5.1). It waits for others, and other responses for it. Requests do not.
+    ///
+    /// **It may not be more than the default**, 1, without what is said at
+    /// [`ack_timeout`](Self::ack_timeout) (RFC 7252, section 4.8.1).
     ///
     /// A request that the peer has neither acknowledged nor answered is outstanding until
     /// [`exchange_lifetime`](Self::exchange_lifetime) after it was first sent, also once it was given
@@ -206,6 +225,11 @@ pub enum Event {
     /// The peer acknowledged no transmission of the message with this ID. A request gets no
     /// answer.
     TimedOut(u16),
+    /// The peer has repeated the request with this token that began an observation, after a newer
+    /// message went out with the token. It got an empty acknowledgement, as the first response must
+    /// not follow a newer one (RFC 7641, section 4.4), and may have got neither. This comes once for
+    /// each request at most.
+    Repeated(Vec<u8>),
 }
 
 /// A message that was not sent.
@@ -218,7 +242,7 @@ pub enum SendError {
     TokenInUse,
     /// Its token is longer than 8 bytes (RFC 7252, section 3).
     TokenLength,
-    /// It is larger than [`MAX_SIZE`](Packet::MAX_SIZE), 1280 bytes.
+    /// It is larger than [`MAX_MESSAGE`], 1152 bytes, and what is large in it cannot go in blocks.
     TooLarge,
     /// The request was already answered.
     Answered,
@@ -234,6 +258,11 @@ pub enum SendError {
     /// peer keeps only one large response to them. Only
     /// [`Transfers`](crate::blockwise::Transfers) has it.
     InProgress,
+}
+
+fn encode(packet: &Packet) -> Result<Vec<u8>, SendError> {
+    let datagram = packet.to_bytes_with_limit(MAX_MESSAGE);
+    datagram.map_err(|_| SendError::TooLarge)
 }
 
 impl fmt::Display for SendError {
@@ -472,6 +501,8 @@ struct InFlight {
     retransmits: u32,
     /// Whether it is to be sent again now.
     is_due: bool,
+    /// Whether it is not to be sent again: it only waits for the acknowledgement of what was sent.
+    is_last: bool,
 }
 
 /// A message received, remembered to recognise a repeated one (RFC 7252, section 4.5).
@@ -484,6 +515,20 @@ struct Received {
     reply: Option<Vec<u8>>,
     /// Whether it is a request that was answered, by `reply` or in a message of its own.
     answered: bool,
+    observed: Observed,
+}
+
+/// What `reply` is to a request to observe (RFC 7641, section 4.4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Observed {
+    /// Nothing with a sequence number.
+    No,
+    /// The first notification, which nothing newer with the token has followed.
+    Newest,
+    /// It was, and is an empty acknowledgement now.
+    Followed,
+    /// The same, and [`Event::Repeated`] has told of a repeated request.
+    Told,
 }
 
 /// The messages exchanged with one peer.
@@ -603,7 +648,7 @@ impl Exchanges {
 
         let id = self.free_id();
         packet.header.message_id = id;
-        let datagram = packet.to_bytes().map_err(|_| SendError::TooLarge)?;
+        let datagram = encode(&packet)?;
         if !self.reuse.allows(id) {
             return Err(SendError::TooFast);
         }
@@ -639,6 +684,9 @@ impl Exchanges {
             let index = other.unwrap_or(self.waiting.len());
             self.waiting.insert(index, message);
         } else {
+            if request.is_none() {
+                self.note_newer(packet.get_token());
+            }
             self.ready.push_back(datagram);
         }
         Ok(id)
@@ -673,8 +721,13 @@ impl Exchanges {
             Some(index) if confirmable && self.received[index].reply.is_none() => {
                 response.header.set_type(MessageType::Acknowledgement);
                 response.header.message_id = request.header.message_id;
-                let datagram = response.to_bytes().map_err(|_| SendError::TooLarge)?;
-                self.received[index].reply = Some(datagram.clone());
+                let datagram = encode(&response)?;
+                self.note_newer(request.get_token());
+                let received = &mut self.received[index];
+                received.reply = Some(datagram.clone());
+                if observe::sequence(&response).is_some() {
+                    received.observed = Observed::Newest;
+                }
                 self.ready.push_back(datagram);
                 None
             }
@@ -737,6 +790,42 @@ impl Exchanges {
             self.received[index].reply = Some(datagram.clone());
             self.ready.push_back(datagram);
         }
+    }
+
+    /// Notes that a response with this token goes out. An earlier one that has a sequence number must
+    /// not go out again after it (RFC 7641, section 4.4), so a repeated request is only acknowledged
+    /// from now on.
+    fn note_newer(&mut self, token: &[u8]) {
+        for received in &mut self.received {
+            if received.observed == Observed::Newest && received.token == token {
+                received.reply = Some(empty(MessageType::Acknowledgement, received.id));
+                received.observed = Observed::Followed;
+            }
+        }
+    }
+
+    /// Does not send the response with this ID again, as another is to take its place (RFC 7641,
+    /// section 4.5.2). Gives whether it is still outstanding, until the peer acknowledges it or the
+    /// time for that is over, which an event tells. One that never went out is dropped, without one.
+    #[doc(hidden)]
+    pub fn supersede(&mut self, id: u16) -> bool {
+        let is_it = |message: &Outgoing| message.id == id && message.request.is_none();
+        if let Some(index) = self.waiting.iter().position(is_it) {
+            self.waiting.remove(index);
+            self.unconfirmed.retain(|(of, _)| *of != id);
+            return false;
+        }
+        let mut in_flight = self.in_flight.iter_mut();
+        let Some(index) = in_flight.position(|sent| is_it(&sent.message)) else {
+            return false;
+        };
+        // When it is due again, the time of the last transmission is over.
+        if self.in_flight[index].is_due {
+            self.in_flight.remove(index);
+            return false;
+        }
+        self.in_flight[index].is_last = true;
+        true
     }
 
     /// Forgets that a request arrived, for one that is not answered now but may be when the peer
@@ -982,7 +1071,8 @@ impl Exchanges {
             }
             let elapsed = now.saturating_sub(sent.first_sent);
             let wait = self.params.max_transmit_wait();
-            if sent.retransmits >= self.params.max_retransmit || elapsed >= wait {
+            let is_last = sent.is_last || sent.retransmits >= self.params.max_retransmit;
+            if is_last || elapsed >= wait {
                 given_up.push(sent.message.id);
                 continue;
             }
@@ -1182,7 +1272,10 @@ impl Exchanges {
         let in_flight = self.in_flight.iter().map(move |sent| {
             let counts_until = self.counts_until(sent);
             // Also a request that has not left yet: it keeps its place, and may leave when it is due.
-            let last = sent.first_sent.saturating_add(wait);
+            let last = match sent.is_last {
+                true => sent.deadline,
+                false => sent.first_sent.saturating_add(wait),
+            };
             OpenMessage::Unacknowledged {
                 is_request: sent.message.request.is_some(),
                 since: sent.first_sent,
@@ -1303,6 +1396,10 @@ impl Exchanges {
             self.next_id = message.id.wrapping_add(1);
         }
         self.reuse.note_sent(message.id, lifetime);
+        if message.request.is_none() {
+            let token = token_of(&message.datagram);
+            self.note_newer(token);
+        }
         if !message.confirmable {
             self.spaced.push(now.saturating_add(SPACING));
             return Some(message.datagram);
@@ -1319,6 +1416,7 @@ impl Exchanges {
             deadline: self.params.deadline(now, now, timeout, 0),
             retransmits: 0,
             is_due: false,
+            is_last: false,
         });
         Some(datagram)
     }
@@ -1424,10 +1522,16 @@ impl Exchanges {
     fn receive_message(&mut self, mut packet: Packet, confirmable: bool, now: Duration) -> bool {
         let id = packet.header.message_id;
         self.received.retain(|received| received.expires > now);
-        if let Some(repeated) = self.received.iter().find(|received| received.id == id) {
+        let mut received = self.received.iter_mut();
+        if let Some(repeated) = received.find(|received| received.id == id) {
             // One with no reply yet gets it when the caller responds.
             if confirmable && let Some(reply) = &repeated.reply {
                 self.ready.push_back(reply.clone());
+                if repeated.observed == Observed::Followed {
+                    repeated.observed = Observed::Told;
+                    let token = repeated.token.clone();
+                    self.events.push_back(Event::Repeated(token));
+                }
             }
             return false;
         }
@@ -1512,6 +1616,7 @@ impl Exchanges {
             expires: now.saturating_add(lifetime),
             reply,
             answered: false,
+            observed: Observed::No,
         });
     }
 
@@ -1618,6 +1723,12 @@ fn extended(bits: u8, rest: &mut &[u8]) -> Option<u16> {
         }
         _ => None,
     }
+}
+
+/// The token of a message of ours.
+fn token_of(datagram: &[u8]) -> &[u8] {
+    let length = datagram.first().map_or(0, |first| usize::from(first & 0xF));
+    datagram.get(4..4 + length).unwrap_or_default()
 }
 
 /// An empty message: a header and nothing else.
@@ -1734,6 +1845,67 @@ mod tests {
         assert!(sent(&mut exchanges, START + LIFETIME - TICK).is_empty());
         exchanges.handle_timeout(START + LIFETIME);
         assert_eq!(tokens(&sent(&mut exchanges, START + LIFETIME)), [b"b"]);
+    }
+
+    fn first_answer(exchanges: &mut Exchanges, token: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let mut get = request(token);
+        get.header.message_id = 7;
+        observe::set_action(&mut get, observe::Action::Register);
+        exchanges.receive(&bytes(&get), START);
+        let mut answer = response(MessageType::Acknowledgement, 7, token);
+        observe::set_sequence(&mut answer, 1);
+        exchanges.respond(&get, answer).unwrap();
+        events(exchanges);
+        let answer = sent(exchanges, START).remove(0);
+        (bytes(&get), answer)
+    }
+
+    #[test]
+    fn a_first_answer_does_not_go_out_again_after_a_newer_message_with_its_token() {
+        for (token, follows) in [(b"t", true), (b"u", false)] {
+            for kind in [MessageType::Confirmable, MessageType::NonConfirmable] {
+                let mut exchanges = exchanges();
+                let (request, answer) = first_answer(&mut exchanges, b"t");
+                exchanges.receive(&request, START);
+                assert_eq!(sent(&mut exchanges, START), [&answer[..]]);
+                exchanges.send(response(kind, 0, token)).unwrap();
+                assert_eq!(sent(&mut exchanges, START).len(), 1);
+                for _ in 0..100 {
+                    exchanges.receive(&request, START);
+                }
+                let acknowledgement = header(ACK, 7);
+                let expected = if follows { acknowledgement } else { answer };
+                assert_eq!(sent(&mut exchanges, START), vec![expected; 100]);
+                // It is told of once, however many copies there are.
+                let told = follows.then(|| Event::Repeated(b"t".to_vec()));
+                assert_eq!(events(&mut exchanges), Vec::from_iter(told));
+            }
+        }
+    }
+
+    #[test]
+    fn a_response_that_another_takes_the_place_of_is_not_sent_again() {
+        let mut exchanges = exchanges();
+        let kind = MessageType::Confirmable;
+        let first = exchanges.send(response(kind, 0, b"a")).unwrap();
+        assert_eq!(sent(&mut exchanges, START).len(), 1);
+        let unsent = exchanges.send(response(kind, 0, b"b")).unwrap();
+        exchanges.send(response(kind, 0, b"c")).unwrap();
+        assert!(!exchanges.supersede(unsent));
+        assert!(exchanges.supersede(first));
+        // The next waits until the time for the acknowledgement is over.
+        assert_eq!(sent(&mut exchanges, START), [[0u8; 0]; 0]);
+        let end = exchanges.poll_timeout().unwrap();
+        assert!(end <= START + Duration::from_secs(3), "{end:?}");
+        let open: Vec<_> = exchanges.open_messages().map(|it| it.until()).collect();
+        assert_eq!(open, [Some(end), None]);
+        exchanges.handle_timeout(end);
+        assert_eq!(events(&mut exchanges), [Event::TimedOut(first)]);
+        assert_eq!(tokens(&sent(&mut exchanges, end)), [b"c"]);
+        // Nor is there anything to do for one that is not there, or is a request.
+        assert!(!exchanges.supersede(first));
+        let request = exchanges.send(request(b"r")).unwrap();
+        assert!(!exchanges.supersede(request));
     }
 
     #[test]
@@ -3309,8 +3481,12 @@ mod tests {
             assert_eq!(exchanges.send(empty), Err(SendError::Kind));
         }
         let mut large = request(b"a");
-        large.payload = vec![0; Packet::MAX_SIZE];
-        assert_eq!(exchanges.send(large), Err(SendError::TooLarge));
+        // It has 4 bytes of a header, and one before the payload.
+        let most = MAX_MESSAGE - 5 - large.get_token().len();
+        large.payload = vec![0; most + 1];
+        assert_eq!(exchanges.send(large.clone()), Err(SendError::TooLarge));
+        large.payload = vec![0; most];
+        assert!(super::tests::exchanges().send(large).is_ok());
 
         let long = request(b"123456789");
         assert_eq!(exchanges.send(long), Err(SendError::TokenLength));

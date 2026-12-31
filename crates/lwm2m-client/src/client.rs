@@ -1,7 +1,7 @@
 #[cfg(feature = "firmware-update")]
 mod uploads;
 
-use alloc::{borrow::ToOwned, collections::VecDeque, vec::Vec};
+use alloc::{borrow::ToOwned, collections::VecDeque, string::String, vec::Vec};
 use core::{fmt, mem, time::Duration};
 
 use lwm2m_core::{
@@ -25,6 +25,7 @@ use crate::{
     attempts::{Attempts, with_busy},
     bootstrap::view,
     dispatch::{self, Asking, BINDING, Dispatcher, Later, Outcome, Reading, Reply, Then},
+    host,
     later::{Answer, Answered, Request, Ticket, TicketId},
     object::{Contents, Error, Objects},
     observation::{Answers, Context, Defaults, Limits, Observations, Sent},
@@ -922,6 +923,8 @@ const MAX_TOUCHED: usize = 16;
 pub struct Client<R> {
     transfers: Transfers,
     params: blockwise::Params,
+    /// The Uri-Host option of each request.
+    host: Option<String>,
     random: R,
     retry: Retry,
     server_instance: u16,
@@ -998,6 +1001,16 @@ impl<R: Random> Client<R> {
         }
     }
 
+    /// Says which host the URI of the server has, such as `leshan.example.com`. When it is a name and not
+    /// an address, each request from then on carries it, so that a server with several names at one
+    /// address knows which one is meant (RFC 7252, section 6.4). Until it is called none does.
+    ///
+    /// It is as it stands in the URI, also with percent-encoding. What cannot be the host of a URI
+    /// counts as an address.
+    pub fn set_server_host(&mut self, host: &str) {
+        self.host = host::option_for(host);
+    }
+
     /// The same, whatever objects there are.
     pub(crate) fn with_any(
         parameters: Register,
@@ -1038,6 +1051,7 @@ impl<R: Random> Client<R> {
         let mut client = Self {
             transfers: new_transfers(config.transfers, &mut random),
             params: config.transfers,
+            host: None,
             random,
             retry: config.retry,
             server_instance: config.server_instance,
@@ -1410,6 +1424,7 @@ impl<R: Random> Client<R> {
         if !self.is_registered() {
             return Err(SendValuesError::NotRegistered);
         }
+        host::set(&mut request, self.host.as_deref());
         let token = self.new_token();
         request.set_token(token.clone());
         self.transfers.note_time(now);
@@ -1525,6 +1540,7 @@ impl<R: Random> Client<R> {
     pub fn deregister(&mut self, now: Duration) {
         self.observations.clear();
         self.transfers.note_time(now);
+        self.observations.stop(&mut self.transfers);
         let free_by = self.transfers.free_by().unwrap_or(now);
         let until = free_by.max(now).saturating_add(self.patience);
         match &mut self.state {
@@ -2135,10 +2151,19 @@ impl<R: Random> Client<R> {
                 self.observations.fetched(token, &mut self.events);
                 true
             }
+            blockwise::Event::Repeated(ref token) => {
+                self.observations.asked_again(token);
+                true
+            }
+            blockwise::Event::Refused(ref token) => {
+                self.end_observation(token);
+                true
+            }
             blockwise::Event::Rejected(id) => {
                 let ended = self.observations.rejected(id);
                 let is_one = ended.is_some();
                 self.events.extend(ended);
+                self.observations.stop(&mut self.transfers);
                 is_one
             }
             blockwise::Event::TimedOut(id) => {
@@ -2152,6 +2177,13 @@ impl<R: Random> Client<R> {
             }
             _ => false,
         }
+    }
+
+    /// Ends the observation that the server has made with this token, if there is one.
+    fn end_observation(&mut self, token: &[u8]) {
+        let ended = self.observations.cancel(token);
+        self.events.extend(ended);
+        self.observations.stop(&mut self.transfers);
     }
 
     /// Whether the server may ask something.
@@ -2169,8 +2201,7 @@ impl<R: Random> Client<R> {
             State::Registered(_) | State::Deregistering { .. } => {
                 if observe::action(&request) == Some(Action::Deregister) {
                     let token = request.get_token();
-                    let ended = self.observations.cancel(token);
-                    self.events.extend(ended);
+                    self.end_observation(token);
                     // Those that still wait for their first answer get it as a Read does.
                     for Waiting { request, .. } in &mut self.waiting {
                         if request.get_token() == token {
@@ -2337,6 +2368,7 @@ impl<R: Random> Client<R> {
         let observer = context.transfers.observer(request);
         let (accepted, ended) = observations.accept(&observer, &reading, dispatcher, &mut response);
         self.events.extend(ended);
+        self.observations.stop(&mut self.transfers);
         let leaves_at = self.transfers.respond_at(request);
         if accepted && leaves_at.is_none_or(|at| at > now) {
             self.transfers.respond_later(request);
@@ -2407,8 +2439,7 @@ impl<R: Random> Client<R> {
         if observes && sent.is_ok() && !is_notification {
             // It tells the server that it is not on the list of observers, also when it was before (RFC
             // 7641, sections 4.1 and 4.2).
-            let ended = self.observations.cancel(request.get_token());
-            self.events.extend(ended);
+            self.end_observation(request.get_token());
         }
         if is_too_large {
             return Err(SendError::TooLarge);
@@ -2527,6 +2558,7 @@ impl<R: Random> Client<R> {
     fn end_registration(&mut self) {
         self.forget_requests();
         self.observations.suspend();
+        self.observations.stop(&mut self.transfers);
         self.drop_sending(Failure::Unregistered);
     }
 
@@ -2641,6 +2673,7 @@ impl<R: Random> Client<R> {
         now: Duration,
     ) {
         self.observations.suspend();
+        self.observations.stop(&mut self.transfers);
         self.drop_sending(Failure::Unregistered);
         let request = location.request(RequestType::Delete);
         self.state = State::Deregistering {
@@ -2661,6 +2694,7 @@ impl<R: Random> Client<R> {
 
     /// Sends the request that is pending from then on.
     fn send(&mut self, mut request: Packet, now: Duration) -> Result<(), SendError> {
+        host::set(&mut request, self.host.as_deref());
         let token = self.new_token();
         request.set_token(token.clone());
         self.transfers.note_time(now);

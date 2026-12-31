@@ -177,6 +177,10 @@ impl Connector for UdpConnector {
         }
         result
     }
+
+    fn server_host(&self) -> Option<&str> {
+        Some(&self.host)
+    }
 }
 
 impl UdpConnector {
@@ -353,6 +357,10 @@ impl UdpServer {
     /// An answer has to come from the address its request was sent to (RFC 7252, section 5.3.2).
     /// With several addresses that holds on Linux and Android. Elsewhere the system picks the
     /// address an answer comes from: bind a single one if it picks another.
+    ///
+    /// On Linux and Android a datagram that was sent to a multicast or a broadcast address is dropped,
+    /// also when it is for DTLS (RFC 7252, sections 8.1 and 11.3). Elsewhere the socket does not say
+    /// where one was sent to: there a firewall has to keep them out.
     pub async fn bind(address: impl ToSocketAddrs) -> io::Result<Self> {
         let socket = UdpSocket::bind(address).await?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -489,14 +497,33 @@ mod local {
     pub fn enable(socket: &UdpSocket) -> io::Result<()> {
         match socket.local_addr()? {
             SocketAddr::V4(_) => setsockopt(socket, sockopt::Ipv4PacketInfo, &true)?,
-            // For the IPv4 datagrams of such a socket too, as mapped addresses.
-            SocketAddr::V6(_) => setsockopt(socket, sockopt::Ipv6RecvPacketInfo, &true)?,
+            SocketAddr::V6(_) => {
+                // For the IPv4 datagrams of such a socket too, as mapped addresses.
+                setsockopt(socket, sockopt::Ipv6RecvPacketInfo, &true)?;
+                // Only this tells the broadcast address of a network from others. All else goes on
+                // without it.
+                let _ = setsockopt(socket, sockopt::Ipv4PacketInfo, &true);
+            }
         }
         Ok(())
     }
 
+    /// The next datagram that was sent to an address of this machine, and to no other machine. No
+    /// request has to be taken that came by multicast (RFC 7252, section 11.3).
     pub async fn receive(socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<(usize, UdpPeer)> {
-        let mut control = cmsg_space!(libc::in6_pktinfo);
+        loop {
+            if let Some(received) = receive_any(socket, buffer).await? {
+                return Ok(received);
+            }
+        }
+    }
+
+    /// `None` for one that was sent to more than this machine.
+    async fn receive_any(
+        socket: &UdpSocket,
+        buffer: &mut [u8],
+    ) -> io::Result<Option<(usize, UdpPeer)>> {
+        let mut control = cmsg_space!(libc::in6_pktinfo, libc::in_pktinfo);
         let receive = || {
             let mut parts = [IoSliceMut::new(buffer)];
             let message = recvmsg::<SockaddrStorage>(
@@ -509,19 +536,27 @@ mod local {
                 .address
                 .and_then(|address| socket_address(&address))
                 .ok_or(io::ErrorKind::InvalidData)?;
-            let local = message.cmsgs()?.find_map(|control| match control {
-                ControlMessageOwned::Ipv4PacketInfo(info) => {
-                    let bits = u32::from_be(info.ipi_spec_dst.s_addr);
-                    Some(IpAddr::V4(Ipv4Addr::from_bits(bits)))
+            let mut local = None;
+            let mut is_shared = false;
+            for control in message.cmsgs()? {
+                match control {
+                    ControlMessageOwned::Ipv4PacketInfo(info) => {
+                        // The address of ours for it, which is another one than it was sent to when
+                        // that is a multicast or a broadcast one.
+                        is_shared |= info.ipi_addr.s_addr != info.ipi_spec_dst.s_addr;
+                        let bits = u32::from_be(info.ipi_spec_dst.s_addr);
+                        // An IPv6 socket needs the mapped one, which it has too.
+                        local.get_or_insert(IpAddr::V4(Ipv4Addr::from_bits(bits)));
+                    }
+                    ControlMessageOwned::Ipv6PacketInfo(info) => {
+                        let sent_to = IpAddr::V6(info.ipi6_addr.s6_addr.into());
+                        is_shared |= sent_to.to_canonical().is_multicast();
+                        local = Some(sent_to);
+                    }
+                    _ => {}
                 }
-                ControlMessageOwned::Ipv6PacketInfo(info) => {
-                    Some(IpAddr::V6(info.ipi6_addr.s6_addr.into()))
-                }
-                _ => None,
-            });
-            // Nothing can be sent from a multicast address.
-            let local = local.filter(|local| !local.to_canonical().is_multicast());
-            Ok((message.bytes, UdpPeer { address, local }))
+            }
+            Ok((!is_shared).then_some((message.bytes, UdpPeer { address, local })))
         };
         socket.async_io(Interest::READABLE, receive).await
     }
@@ -575,6 +610,7 @@ mod local {
 
 #[cfg(test)]
 mod tests {
+    use lwm2m_client::objects::{Credentials, SecurityAccount};
     use tokio::time::timeout;
 
     use super::*;
@@ -640,6 +676,45 @@ mod tests {
         });
         assert!(result.await.is_err());
         assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    // On the loopback device, which broadcasts to 127.255.255.255.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_datagram_that_was_sent_to_more_than_the_server_is_dropped() {
+        for bound in ["0.0.0.0:0", "[::]:0"] {
+            let mut server = UdpServer::bind(bound).await.unwrap();
+            let port = server.local_addr().unwrap().port();
+            let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            client.set_broadcast(true).unwrap();
+            for shared in ["127.255.255.255", "255.255.255.255", "224.0.0.1"] {
+                client.send_to(shared.as_bytes(), (shared, port)).unwrap();
+            }
+            for own in ["127.0.0.1", "127.0.0.2"] {
+                client.send_to(own.as_bytes(), (own, port)).unwrap();
+                let mut buffer = [0; 32];
+                let (length, peer) = server.receive(&mut buffer).await.unwrap();
+                let received = core::str::from_utf8(&buffer[..length]);
+                assert_eq!(received, Ok(own), "{bound}");
+                assert_eq!(peer.address(), client.local_addr().unwrap());
+                // It answers from there.
+                let local = peer.local.map(|local| local.to_canonical());
+                assert_eq!(local, Some(own.parse().unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_connector_says_which_host_it_is_for() {
+        for (server, host) in [("a.example:1", "a.example"), ("[::1]:1", "::1")] {
+            let connector = UdpConnector::new(server).unwrap();
+            assert_eq!(connector.server_host(), Some(host));
+        }
+        let account = |uri: &str| {
+            let account = SecurityAccount::server(1, uri, Credentials::None);
+            crate::AccountConnector::new(&account).unwrap()
+        };
+        assert_eq!(account("coap://a.example").server_host(), Some("a.example"));
     }
 
     #[test]
