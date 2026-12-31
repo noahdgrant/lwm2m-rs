@@ -8,7 +8,7 @@ use alloc::{
 use core::time::Duration;
 
 use lwm2m_core::{
-    blockwise::{self, Admission, Body, Transfers},
+    blockwise::{self, Body, Transfers},
     coap::{
         CoapOption, ContentFormat, MessageClass, Packet, RequestType, ResponseType,
         option_value::{OptionValueU16, OptionValueU32},
@@ -64,10 +64,11 @@ pub struct Config {
     /// are registered stay.
     pub max_registrations: usize,
     /// How many addresses with no registration are remembered, at least 1. When a new address
-    /// comes past it, the oldest is forgotten. Until then there may be more, since the address of
-    /// a registration that ends is one too. Each is forgotten anyway after
+    /// comes past it, the one that was sent nothing for longest is forgotten. Until then there may be
+    /// more, since the address of a registration that ends is one too. Each is forgotten anyway
+    /// when it was sent nothing for
     /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime): it is only
-    /// remembered to recognise a message that is repeated.
+    /// remembered to recognise a message that is repeated, and to use no Message ID twice.
     pub max_unregistered_addresses: usize,
     /// How large the list of objects of one registration may be, in bytes as it is sent. A larger
     /// one is answered 4.13. Each of the other parameters is at most 255 bytes.
@@ -747,12 +748,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         if let Some(peer) = self.peers.get_mut(&from) {
             let objects = self.config.max_objects_size;
             let (fresh, random) = (&mut peer.fresh, &mut self.random);
-            let mut challenged = false;
-            let admit = |request: &Packet| {
-                let admission = fresh.admit(request, random, now);
-                challenged |= matches!(admission, Admission::Echo(_));
-                admission
-            };
+            let admit = |request: &Packet| fresh.admit(request, random, now);
             let body = |request: &Packet| {
                 let path = request.get_first_option(CoapOption::UriPath);
                 Body::Whole(match path {
@@ -761,12 +757,6 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 })
             };
             let answers = peer.transfers.receive_as(datagram, now, admit, body);
-            // So that the client has as long to send it again as any other has to be heard.
-            if challenged && let Some(at) = &mut peer.forget_at {
-                self.forgetting.remove(&(*at, from.clone()));
-                *at = now.saturating_add(self.config.transfers.exchange.exchange_lifetime());
-                self.forgetting.insert((*at, from.clone()));
-            }
             // Before the message is handled, which can end the observation.
             let current = peer.current();
             // Nobody answers an acknowledgement, so the device counts from when it sent that. It
@@ -885,6 +875,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                     let transfers = &peer.transfers;
                     self.requests.note_sent(&device, &datagram, transfers, now);
                 }
+                self.keep(&address, now);
                 // Behind the others, so that none has to wait for all of another's.
                 self.schedule(&address);
                 return Some((address, datagram));
@@ -924,6 +915,20 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
 
     fn forget_at(&self, now: Duration) -> Duration {
         now.saturating_add(self.config.transfers.exchange.exchange_lifetime())
+    }
+
+    /// Remembers an address without a registration for as long as the ID of a message that goes there
+    /// now is not to be used again (RFC 7252, section 4.4).
+    fn keep(&mut self, address: &A, now: Duration) {
+        let until = self.forget_at(now);
+        if let Some(peer) = self.peers.get_mut(address)
+            && let Some(at) = &mut peer.forget_at
+            && *at != until
+        {
+            self.forgetting.remove(&(*at, address.clone()));
+            *at = until;
+            self.forgetting.insert((until, address.clone()));
+        }
     }
 
     /// Forgets an address, which is not in `forgetting` any more.
@@ -2825,6 +2830,37 @@ mod tests {
         server.handle_timeout(forgotten);
         assert_eq!(server.peers.len(), 2);
         assert_eq!(server.registrations().len(), 2);
+    }
+
+    /// RFC 7252, section 4.4.
+    #[test]
+    fn an_address_is_remembered_for_as_long_as_the_last_message_id_counts() {
+        let mut server = server();
+        let lifetime = Config::default().transfers.exchange.exchange_lifetime();
+        let ask = |server: &mut TestServer, at: Duration| {
+            let mut get = request(NON, 1, "/", "");
+            get.header.message_id = u16::try_from(at.as_secs()).unwrap();
+            exchange(server, HOME, &get, at).header.message_id
+        };
+        let first = ask(&mut server, START);
+        let second_at = START + lifetime - Duration::from_secs(1);
+        server.handle_timeout(second_at);
+        assert_eq!(ask(&mut server, second_at), first.wrapping_add(1));
+        // Of the second it is not over yet.
+        let third_at = second_at + lifetime - Duration::from_secs(1);
+        server.handle_timeout(third_at);
+        assert_eq!(ask(&mut server, third_at), first.wrapping_add(2));
+        server.handle_timeout(third_at + lifetime);
+        assert!(server.peers.is_empty() && server.forgetting.is_empty());
+
+        // It counts from when the message left.
+        server.receive(HOME, &[0x40, 1, 0, 1], START);
+        let left_at = START + Duration::from_secs(10);
+        assert!(server.poll_transmit(left_at).is_some());
+        server.handle_timeout(left_at + lifetime - Duration::from_secs(1));
+        assert!(server.peers.contains_key(&HOME));
+        server.handle_timeout(left_at + lifetime);
+        assert!(server.peers.is_empty());
     }
 
     #[test]

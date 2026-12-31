@@ -748,6 +748,42 @@ fn a_refusal_gives_its_code_and_what_it_says() {
     );
 }
 
+/// RFC 7252, section 5.5.1.
+#[test]
+fn the_payload_of_an_error_is_no_text_when_it_has_another_format() {
+    let mut world = registered(Config::default());
+    for (format, said) in [(0, ": 7"), (60, "")] {
+        let mut refusal = content(format, "7");
+        refusal.header.code = response(ResponseType::BadRequest).header.code;
+        let (_, result) = run(&mut world, &Request::read(DEVICE), refusal);
+        let error = result.unwrap_err();
+        let expected = format!("the device refused with 4.00{said}");
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
+/// RFC 7252, section 5.2.
+#[test]
+fn a_device_with_a_code_that_is_not_known_counts_by_its_class() {
+    let mut world = registered(Config::default());
+    let answer = |class: u8| {
+        let mut answer = response(ResponseType::Changed);
+        answer.header.code = MessageClass::from(class << 5 | 30);
+        answer
+    };
+    let (_, result) = run(&mut world, &Request::execute(REBOOT, ""), answer(2));
+    assert_eq!(result, Ok(Content::Done));
+    // There is no value to give.
+    let (_, result) = run(&mut world, &Request::read(DEVICE), answer(2));
+    let reason = Unreadable::Code;
+    assert!(
+        matches!(&result, Err(RequestError::Unreadable { reason: why, .. }) if *why == reason),
+        "{result:?}"
+    );
+    let (_, result) = run(&mut world, &Request::execute(REBOOT, ""), answer(4));
+    assert!(matches!(result, Err(RequestError::Refused { .. })));
+}
+
 #[test]
 fn a_device_that_cannot_do_it_now_says_when_to_try_again() {
     let unavailable = ResponseType::ServiceUnavailable;
