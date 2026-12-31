@@ -7,6 +7,7 @@ use std::{
 };
 
 use dimpl::{Config, crypto::Dtls12CipherSuite};
+use lwm2m_core::exchange::MAX_MESSAGE;
 
 use super::{
     record::{ClientHello, HANDSHAKE, records, take_plain_fatal_alert},
@@ -879,8 +880,8 @@ fn a_block_fits_in_the_smallest_ipv6_packet() {
     let mut server = server(DtlsConfig::default(), now);
     let mut device = Device::new("192.0.2.1:7", "device", now);
     connect(&mut server, &mut device, now);
-    // The largest block, and a generous CoAP header with a token and options.
-    device.send(&[0; 1024 + 100], now);
+    // The largest message.
+    device.send(&[0; MAX_MESSAGE], now);
     let datagram = device.take_sent().remove(0);
     assert!(datagram.len() <= 1280 - 40 - 8, "{}", datagram.len());
 }

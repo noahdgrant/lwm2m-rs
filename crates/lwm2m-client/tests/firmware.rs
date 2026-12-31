@@ -762,7 +762,11 @@ fn a_piece_that_cannot_be_stored_ends_the_transfer_with_its_result() {
                 assert_eq!(peer.later(&mut objects, NOW), code);
             } else {
                 objects.2.firmware.next = Some(Progress::Failed(failure));
-                assert_eq!(peer.code(block(&image, OPAQUE, 1), &mut objects), code);
+                let answer = peer.ask(block(&image, OPAQUE, 1), &mut objects);
+                assert_eq!(answer.header.get_code(), code);
+                // It is final, so nothing more is to come (RFC 7959, section 2.3).
+                let option = answer.get_first_option(CoapOption::Block1).unwrap();
+                assert_eq!(option, &number(1 << 4 | SIZE_EXPONENT));
             }
             assert_eq!(peer.state(&mut objects), is("0", result));
             assert_eq!(objects.2.firmware.discards, 1);

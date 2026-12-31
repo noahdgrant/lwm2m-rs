@@ -31,7 +31,7 @@ use core::{mem, time::Duration};
 use lwm2m_core::{
     attributes::Attributes,
     blockwise::{Observer, Transfers},
-    coap::{CoapOption, MessageType, Packet, ResponseType, option_value},
+    coap::{MessageType, Packet, ResponseType},
     data::{DataFormat, Node, Value},
     exchange::{SPACING, SendError},
     observe,
@@ -988,7 +988,7 @@ impl Observations {
                 return;
             }
             // It is gone, or cannot be read any more.
-            Err(Refusal::Code(code)) if !dispatch::is_for_now(code) => {
+            Err(Refusal::Code(code) | Refusal::Because(code, _)) if !dispatch::is_for_now(code) => {
                 return self.end(index, code, context);
             }
             // The object does not know now, and may later.
@@ -1244,9 +1244,7 @@ impl Observations {
         // It is good until the next, which without a `pmax` is when it changes (RFC 7641, section
         // 4.3.1).
         let max_age = max_period.and_then(|period| u32::try_from(period.as_secs()).ok());
-        let max_age = option_value::OptionValueU32(max_age.unwrap_or(u32::MAX));
-        response.clear_option(CoapOption::MaxAge);
-        response.add_option_as(CoapOption::MaxAge, max_age);
+        dispatch::set_max_age(response, max_age.unwrap_or(u32::MAX));
     }
 
     /// Ends an observation, and tells the server why (RFC 7641, section 4.2).
