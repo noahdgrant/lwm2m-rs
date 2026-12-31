@@ -2301,10 +2301,15 @@ mod tests {
     #[test]
     fn a_request_that_is_not_understood_is_refused() {
         let mut server = server();
-        let get = request(CON, 1, "/rd", "");
-        assert_eq!(code(&mut server, HOME, &get, START), "4.05");
-        let get = request(CON, 1, "/rd/0123456789abcdef", "");
-        assert_eq!(code(&mut server, HOME, &get, START), "4.05");
+        let id = register(&mut server, HOME, "dev", 60);
+        let known = server.by_id(&id).unwrap().clone();
+        // GET, PUT, FETCH, PATCH and iPATCH.
+        for method in [1, 3, 5, 6, 7] {
+            for path in ["/rd", &format!("/rd/{id}?lt=90"), "/rd/0123456789abcdef"] {
+                let wrong = request(CON, method, path, "");
+                assert_eq!(code(&mut server, HOME, &wrong, START), "4.05", "{method}");
+            }
+        }
 
         // A method that is not known (RFC 7252, section 5.8).
         for path in ["/rd", "/dp", "/rd/0123456789abcdef"] {
@@ -2338,7 +2343,7 @@ mod tests {
             assert_eq!(code(&mut server, HOME, &proxied, START), "5.05");
         }
 
-        assert_eq!(server.registrations().len(), 0);
+        assert!(server.registrations().eq([&known]));
     }
 
     #[test]

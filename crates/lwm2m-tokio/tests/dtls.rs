@@ -29,6 +29,8 @@ fn key(identity: &[u8]) -> Option<PreSharedKey> {
     let secret = match identity {
         b"device" => [1; 16],
         b"other" => [2; 16],
+        // As long as the first.
+        b"nobody" => [3; 16],
         _ => return None,
     };
     PreSharedKey::new(secret).ok()
@@ -424,6 +426,38 @@ fn level(request: &Packet, level: u8) -> Packet {
 
 fn levels(level: i64) -> Vec<Node> {
     vec![Node::new(BATTERY, Value::Integer(level))]
+}
+
+/// LwM2M Transport 1.1, section 5.2.6: a name is that of one identity, and so is its registration.
+#[tokio::test]
+async fn no_identity_updates_or_ends_the_registration_of_another() {
+    let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
+    let (server, _events, address) = serve(transport).await;
+    let mut owner = Peer::register(address, "device").await;
+    let before = device(&server, "device").await;
+    let of_the_owner = |method| {
+        let mut request = Packet::new();
+        request.header.code = MessageClass::Request(method);
+        request.add_option(CoapOption::UriPath, b"rd".to_vec());
+        request.add_option(CoapOption::UriPath, before.id.to_string().into_bytes());
+        request
+    };
+    let mut shorter = of_the_owner(RequestType::Post);
+    shorter.add_option(CoapOption::UriQuery, b"lt=60".to_vec());
+
+    for identity in ["other", "nobody"] {
+        let mut another = Peer::register(address, identity).await;
+        for request in [&shorter, &of_the_owner(RequestType::Delete)] {
+            let answer = another.confirm(request.clone()).await;
+            assert_eq!(answer.header.get_code(), "4.04", "{identity}");
+            assert_eq!(device(&server, "device").await, before);
+        }
+    }
+
+    assert_eq!(owner.confirm(shorter).await.header.get_code(), "2.04");
+    let ended = owner.confirm(of_the_owner(RequestType::Delete)).await;
+    assert_eq!(ended.header.get_code(), "2.02");
+    assert_eq!(server.by_endpoint("device").await.unwrap(), None);
 }
 
 #[tokio::test]

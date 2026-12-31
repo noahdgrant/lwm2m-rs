@@ -747,6 +747,43 @@ fn a_client_offers_secp256r1_and_no_small_curve() {
     assert!(groups.iter().copied().all(large), "{groups:?}");
 }
 
+/// LwM2M Transport 1.1, section 5.2.3.
+#[test]
+fn a_server_takes_no_client_that_has_only_small_curves() {
+    let now = Instant::now();
+    let suite = Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256;
+    for is_small in [false, true] {
+        let mut server = server(DtlsConfig::default(), now);
+        let mut device = Device::with("192.0.2.1:7", "device", &KEY, Some(suite), now);
+        let mut hello = device.take_sent().remove(0);
+        if is_small {
+            // supported_groups: its number, two lengths, and two bytes for each.
+            let (_, groups) = extensions().into_iter().find(|(id, _)| *id == 10).unwrap();
+            let there = [&[0, 10, 0, groups.len() as u8], &groups[..]].concat();
+            let mut places = hello.windows(there.len());
+            let at = places.position(|bytes| bytes == there).unwrap() + 6;
+            // From secp224r1 (21) down.
+            let places = hello[at..at + groups.len() - 2].chunks_mut(2);
+            for (group, number) in places.zip((15..=21).rev()) {
+                group.copy_from_slice(&[0, number]);
+            }
+        }
+        server.receive(device.address, &hello, now);
+        let verify = take_sent(&mut server).remove(0).1;
+        let cookie: [u8; 32] = verify[verify.len() - 32..].try_into().unwrap();
+        let first = records(&hello).next().unwrap();
+        let second = with_cookie(&ClientHello::read(&first).unwrap(), 1, &cookie);
+        server.receive(device.address, &second, now);
+        // A ServerHello (2) says that there is something in common.
+        let sent = take_sent(&mut server);
+        let mut sent = sent.iter().filter(|(_, datagram)| datagram[0] == HANDSHAKE);
+        assert_eq!(
+            sent.any(|(_, datagram)| message(datagram).0 == 2),
+            !is_small
+        );
+    }
+}
+
 #[test]
 fn an_empty_identity_is_not_looked_up() {
     let now = Instant::now();

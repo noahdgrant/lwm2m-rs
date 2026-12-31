@@ -600,9 +600,16 @@ fn an_instance_and_an_object_are_read_without_what_cannot_be_read() {
     }
     // An object with no instance is not an error (LwM2M Transport 1.1, section 6.4.4).
     peer.objects.2.lights.clear();
-    for accept in [JSON, SENML_CBOR, TLV] {
-        assert_eq!(values("/3311", &peer.get_as("/3311", accept)), []);
+    for (accept, payload) in [(JSON, &b"[]"[..]), (SENML_CBOR, &[0x80]), (TLV, &[])] {
+        let response = peer.get_as("/3311", accept);
+        assert_eq!(code(&response), "2.05");
+        assert_eq!(response.payload, payload, "{accept}");
+        assert_eq!(values("/3311", &response), []);
     }
+    let response = peer.get("/3311");
+    assert_eq!(code(&response), "2.05");
+    assert_eq!(format(&response), Some(SENML_CBOR));
+    assert_eq!(response.payload, [0x80]);
 }
 
 #[test]

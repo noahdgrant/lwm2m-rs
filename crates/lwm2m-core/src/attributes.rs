@@ -390,6 +390,26 @@ mod tests {
             ..Attributes::default()
         };
         assert_eq!(attributes, expected);
+
+        // To unset one leaves all others as they are.
+        let mut all = Attributes::default();
+        all.apply(&read("pmin=1&pmax=9&gt=5&lt=2&st=1&epmin=3&epmax=4").unwrap());
+        type Without = fn(&mut Attributes);
+        let unset: [(&str, Without); 7] = [
+            ("pmin", |it| it.min_period = None),
+            ("pmax", |it| it.max_period = None),
+            ("gt", |it| it.greater_than = None),
+            ("lt", |it| it.less_than = None),
+            ("st", |it| it.step = None),
+            ("epmin", |it| it.min_evaluation_period = None),
+            ("epmax", |it| it.max_evaluation_period = None),
+        ];
+        for (name, without) in unset {
+            let (mut attributes, mut expected) = (all, all);
+            attributes.apply(&read(name).unwrap());
+            without(&mut expected);
+            assert_eq!(attributes, expected, "{name}");
+        }
     }
 
     #[test]
