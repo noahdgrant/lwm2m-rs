@@ -1176,7 +1176,10 @@ impl World {
                 written.push(("pmax", self.dice.percent(60).then_some(max)));
             }
             1 => written.push(("pmin", number(&mut self.dice, 15))),
-            2 => written.push(("st", number(&mut self.dice, 20))),
+            2 => {
+                let step = number(&mut self.dice, 20);
+                written.push(("st", step.map(|step| step + 1.0)));
+            }
             3 => written.push((self.dice.pick(&["gt", "lt"]), number(&mut self.dice, 50))),
             _ => written.push(("epmin", number(&mut self.dice, 5))),
         }

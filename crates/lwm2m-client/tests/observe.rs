@@ -716,7 +716,7 @@ fn thresholds_and_steps_decide_what_is_a_change() {
         ("lt=20&gt=85&st=10", 50.0, 59.0, false),
         ("st=10", 50.0, 60.0, true),
         ("st=10", 50.0, 40.5, false),
-        ("st=0", 50.0, 50.5, true),
+        ("st=0.1", 50.0, 50.5, true),
         ("st=10", 50.0, f64::NAN, true),
         ("gt=-5", -6.0, -4.0, true),
         ("gt=-5", -6.0, -5.0, false),

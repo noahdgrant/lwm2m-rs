@@ -42,7 +42,7 @@ pub struct Attributes {
     pub greater_than: Option<f64>,
     /// A low threshold: crossing it, either way, is reported (`lt`).
     pub less_than: Option<f64>,
-    /// The change since the last notification from which on a value is reported (`st`).
+    /// The change since the last notification from which on a value is reported (`st`). It is above 0.
     pub step: Option<f64>,
     /// The least time between two looks at whether to report, in seconds (`epmin`), from LwM2M
     /// 1.1 on.
@@ -237,10 +237,11 @@ impl AttributeChanges {
     }
 
     /// The rules for the attributes of one Write-Attributes (LwM2M Core 1.1, section 5.1.2). A
-    /// `pmax` that is not greater than `pmin` is not against them.
+    /// `pmax` that is not greater than `pmin` is not against them. A step has to be above 0 by the draft
+    /// that the section refers to (draft-ietf-core-dynlink-07, section 4.3).
     fn check(&self) -> Result<(), AttributeError> {
         let step = self.step.set();
-        if step.is_some_and(|step| step < 0.0) {
+        if step.is_some_and(|step| step <= 0.0) {
             return Err(AttributeError::Invalid(STEP));
         }
         let evaluations = (
@@ -419,7 +420,7 @@ mod tests {
             attributes.apply(&read(query).unwrap());
             attributes
         };
-        let all = "pmin=1&pmax=2&gt=3&lt=1&st=0&epmin=5&epmax=6";
+        let all = "pmin=1&pmax=2&gt=3&lt=1&st=0.5&epmin=5&epmax=6";
         assert_eq!(Attributes::default().or(set(all)), set(all));
         assert_eq!(
             set(all).or(set("pmin=9&pmax=9&gt=9&lt=8&st=0.1&epmin=8&epmax=9")),
@@ -479,6 +480,9 @@ mod tests {
             ("gt=inf", Invalid("gt")),
             ("gt=NaN", Invalid("gt")),
             ("st=-1", Invalid("st")),
+            ("st=0", Invalid("st")),
+            ("st=-0.0", Invalid("st")),
+            ("gt=5&lt=1&st=0.0", Invalid("st")),
             ("pmin=1&pmin=1", Repeated("pmin")),
             ("lt&lt", Repeated("lt")),
             ("dim=1", Unknown),
@@ -507,5 +511,10 @@ mod tests {
             assert_eq!(changes.write(&mut request), error);
             assert_eq!(request.get_option(CoapOption::UriQuery), None);
         }
+        let changes = AttributeChanges {
+            step: Change::Set(0.0),
+            ..AttributeChanges::default()
+        };
+        assert_eq!(written(&changes), Err(AttributeError::Invalid("st")));
     }
 }
