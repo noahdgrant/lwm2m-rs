@@ -3467,6 +3467,25 @@ fn sharing_rarely_confirmed() -> World {
     sharing_with(config)
 }
 
+#[test]
+fn an_account_that_asks_to_observe_all_the_time_leaves_turns_for_another_of_its_server() {
+    let mut world = sharing_rarely_confirmed();
+    world.observe(3, "/9/0/3");
+    world.notifications([]);
+    for changes in 1..=10 {
+        world.ask(world.peer(2), RequestType::Post, "/9/0/6", &[]);
+        for _ in 0..10 {
+            let mut observe = world.request(RequestType::Get, "/3/0/11");
+            observe.header.set_type(MessageType::NonConfirmable);
+            observe.add_option(CoapOption::Observe, Vec::new());
+            world.receive(world.peer(1), &observe);
+            world.settle();
+            world.run_until(world.now + Duration::from_secs(2));
+        }
+        assert_eq!(world.notifications([3]), [1], "{changes}");
+    }
+}
+
 /// The accounts 1 and 3 have the same server.
 fn sharing() -> World {
     sharing_with(Config::default())

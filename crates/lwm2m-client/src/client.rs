@@ -117,7 +117,7 @@ pub struct Config {
     pub max_values: usize,
     /// How many observations the server may have. Of each the client keeps a copy of the values the
     /// server was told last. One observation more is answered as a Read, which tells the server that
-    /// there is none. The default is 32.
+    /// there is none. One whose first answer still waits counts too. The default is 32.
     pub max_observations: usize,
     /// How many bytes the observations of several paths in one request (Observe-Composite) may take
     /// together: for the paths, for the values that the server was told last, and for the

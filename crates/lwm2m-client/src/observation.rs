@@ -172,6 +172,8 @@ struct Link {
     notified_at: Option<Duration>,
     /// When the server last confirmed a notification, or began to observe if it never has.
     confirmed_at: Duration,
+    /// Whether one that is not confirmable was sent since then.
+    is_lossy: bool,
     /// Whether the last notification may have been lost, and nothing would tell.
     unconfirmed: bool,
     /// How many large ones it did not fetch, since the last that it has.
@@ -289,6 +291,8 @@ pub(crate) struct Observations {
     over: Over,
     /// When it was last seen to what is due.
     clock: Duration,
+    /// When the last message of any of them left, also of one that is over.
+    sent_at: Option<Duration>,
 }
 
 /// What is left of the observations that are over.
@@ -304,6 +308,8 @@ struct Over {
     /// confirms nothing (RFC 7641, sections 4.5 and 7), until the server confirms a notification of
     /// one that did.
     confirmed_at: Option<Duration>,
+    /// Whether one that is not confirmable was sent since then.
+    is_lossy: bool,
 }
 
 impl Observations {
@@ -320,6 +326,7 @@ impl Observations {
             list: Vec::new(),
             over: Over::default(),
             clock: Duration::ZERO,
+            sent_at: None,
         }
     }
 
@@ -327,10 +334,10 @@ impl Observations {
         self.list.is_empty()
     }
 
-    /// When the last notification was sent.
+    /// When the last notification was sent. One that is owed does not count: a server that asks again
+    /// and again would have the turn of others each time.
     pub(crate) fn notified_at(&self) -> Option<Duration> {
-        let list = self.list.iter().filter(|it| it.owed.is_none());
-        list.filter_map(|it| Some(it.link.as_ref()?.sent.at)).max()
+        self.sent_at
     }
 
     /// Whether an object is still to say what it holds, or the server is still to get a first answer.
@@ -441,7 +448,7 @@ impl Observations {
         let before = self.list.iter().find(|other| other.is_of(&reading));
         let before = before.and_then(|before| before.owed);
         let since = before.map_or(now, |before| before.since);
-        self.add(
+        self.insert(
             observer,
             reading,
             None,
@@ -465,6 +472,19 @@ impl Observations {
     /// Adds the observation whose answer was [`accept`](Self::accept)ed and sent, with this ID if that
     /// was a message of its own. `told` is whether the values may have changed since they were read.
     pub(crate) fn add(
+        &mut self,
+        observer: Observer,
+        reading: Reading,
+        id: Option<u16>,
+        sent: Sent,
+        told: bool,
+        dispatcher: &Dispatcher,
+    ) {
+        self.sent_at = Some(sent.at);
+        self.insert(observer, reading, id, sent, told, dispatcher);
+    }
+
+    fn insert(
         &mut self,
         observer: Observer,
         reading: Reading,
@@ -501,6 +521,7 @@ impl Observations {
                 ..sent
             },
             confirmed_at: self.over.confirmed_at.unwrap_or(now),
+            is_lossy: self.over.is_lossy || id.is_some() && sent.id.is_none(),
             notified_at: id.map(|_| now).or(notified_at),
             unconfirmed,
             unfetched: 0,
@@ -594,8 +615,12 @@ impl Observations {
         if let Some(link) = &mut observation.link {
             link.sent.id = None;
             // This one has gone on from there. Another says nothing of those that are over.
-            (self.over.confirmed_at).take_if(|left| *left == link.confirmed_at);
+            if self.over.confirmed_at == Some(link.confirmed_at) {
+                self.over.confirmed_at = None;
+                self.over.is_lossy = false;
+            }
             link.confirmed_at = now;
+            link.is_lossy = false;
             if !link.sent.whole && link.unfetched >= MAX_UNFETCHED {
                 // These are the newest values alone, and it has left as many before. It is not
                 // sent them again and again.
@@ -894,7 +919,7 @@ impl Observations {
                 look.read.insert(look.place, Err(Error::Unavailable));
                 (look.read, now.saturating_add(self.limits.patience))
             }
-            Some(look) if look.expires <= now => return observation.put_off(now),
+            Some(look) if look.expires <= now => return self.put_off(index, context),
             Some(look) => (look.read, look.expires),
             None => {
                 observation.told = false;
@@ -935,7 +960,7 @@ impl Observations {
                 return self.end(index, code, context);
             }
             // The object does not know now, and may later.
-            Err(_) => return observation.put_off(now),
+            Err(_) => return self.put_off(index, context),
         };
         observation.looked_at = now;
         if is_composite && !self.fits(index, &nodes) {
@@ -962,6 +987,24 @@ impl Observations {
         {
             observation.fresh = Some(nodes);
         }
+    }
+
+    /// Looks again in a while, as an object cannot say now what it holds. The answer to a request does
+    /// not wait for longer than that to a Read does: then it is a 5.03, and there is no observation.
+    fn put_off(&mut self, index: usize, context: &mut Context<'_>) {
+        let Some(observation) = self.list.get_mut(index) else {
+            return;
+        };
+        let mut again = context.now.saturating_add(RETRY);
+        if let Some(owed) = observation.owed {
+            let last = owed.since.saturating_add(self.limits.patience);
+            if last <= context.now {
+                return self.end(index, ResponseType::ServiceUnavailable, context);
+            }
+            again = again.min(last);
+        }
+        observation.told = true;
+        observation.not_before = again;
     }
 
     /// Sends or stores these values, as it is time.
@@ -1133,6 +1176,7 @@ impl Observations {
             observation.owed = None;
         }
         self.id_used(id);
+        self.sent_at = Some(now);
         let large = context.transfers.is_kept(&observer);
         #[cfg(feature = "access-control")]
         (context.kept).note(observer, origins, context.transfers);
@@ -1146,6 +1190,7 @@ impl Observations {
             }
             link.recent.push_back(id);
             link.unconfirmed = !confirm;
+            link.is_lossy |= !confirm;
             link.notified_at = Some(now);
             link.unfetched = unfetched;
             link.sent = Sent {
@@ -1182,6 +1227,7 @@ impl Observations {
             last.header.set_type(MessageType::Confirmable);
             if let Ok(id) = context.transfers.notify(&observer, last) {
                 self.id_used(id);
+                self.sent_at = Some(context.now);
                 self.over.adrift.push((id, context.now));
             }
             context.events.push_back(observation.scope.ended());
@@ -1300,6 +1346,7 @@ impl Observation {
         if let Some(Link {
             sent,
             confirmed_at,
+            is_lossy,
             observer,
             notified_at,
             ..
@@ -1309,6 +1356,7 @@ impl Observation {
             (left.notified).extend(notified_at.map(|at| (token, at)));
             left.adrift.extend(sent.id.map(|id| (id, sent.at)));
             left.confirmed_at = earliest([left.confirmed_at, Some(confirmed_at)]);
+            left.is_lossy |= is_lossy;
         }
     }
 
@@ -1319,12 +1367,6 @@ impl Observation {
             self.format,
             DataFormat::SenmlJson | DataFormat::SenmlCbor | DataFormat::Json
         )
-    }
-
-    /// Looks again in a while.
-    fn put_off(&mut self, now: Duration) {
-        self.told = true;
-        self.not_before = now.saturating_add(RETRY);
     }
 
     /// When the conditions for a notification are met (LwM2M Core 1.1, section 5.1.2).
@@ -1343,10 +1385,13 @@ impl Observation {
         }
         // This is a notification too (LwM2M Core 1.1, table 5.1.2.-2).
         let allowed = link.sent.at.saturating_add(self.periods.least_min);
-        // Not even a `pmin` that got longer puts off the confirmation of each day. But it does not follow
-        // the last message at once either.
+        // Not even a `pmin` that got longer puts off the confirmation of each day, which is for those
+        // that send some that are not confirmable. But it does not follow the last message at once either.
         let spaced = link.sent.at.saturating_add(SPACING);
-        let latest = link.confirm_by().max(spaced);
+        let latest = match link.is_lossy {
+            true => link.confirm_by().max(spaced),
+            false => Duration::MAX,
+        };
         if !self.known || !self.stored.is_empty() {
             Some(allowed.min(latest))
         } else {

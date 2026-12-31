@@ -619,9 +619,9 @@ impl Exchanges {
         }
         if waits {
             let mut waiting = self.waiting.iter();
-            // A notification has the values of now, so it goes before the answers.
-            let answer = waiting.position(|it| it.request.is_none() && it.since > Duration::ZERO);
-            let answer = answer.filter(|_| notifies);
+            // A notification has the values of now, so it goes before all else.
+            let other = waiting.position(|it| it.since > Duration::ZERO);
+            let other = other.filter(|_| notifies);
             let since = match notifies {
                 true => Duration::ZERO,
                 // Only a notification has zero.
@@ -635,7 +635,7 @@ impl Exchanges {
                 datagram,
                 is_let_go: false,
             };
-            let index = answer.unwrap_or(self.waiting.len());
+            let index = other.unwrap_or(self.waiting.len());
             self.waiting.insert(index, message);
         } else {
             self.ready.push_back(datagram);
@@ -1075,9 +1075,10 @@ impl Exchanges {
 
     /// From when on a notification goes out at once (RFC 7641, section 4.5.1) that was due at `due`, so
     /// that its values are to be taken no sooner. One that is confirmable needs the room of a request
-    /// too. `None` when that is for the peer to say, or when others are still to be sent. An answer
-    /// that waits, or a request elsewhere, only counts when it has done so for longer. A confirmable one
-    /// that has no room itself is not in the way of one that is not confirmable.
+    /// too. `None` when that is for the peer to say, or when others are still to be sent. An answer or a
+    /// request that waits only counts when it has done so for longer, so that one goes between two
+    /// blocks of a large request. A confirmable one that has no room itself is not in the way of one
+    /// that is not confirmable.
     #[doc(hidden)]
     pub fn notify_at(&self, confirmable: bool, due: Duration) -> Option<Duration> {
         let limit = self.params.nstart.max(1);
@@ -1088,8 +1089,7 @@ impl Exchanges {
             let at = last.map_or(Some(Duration::ZERO), |last| until.get(last).copied());
             at.filter(|at| *at < Duration::MAX)
         };
-        let ahead = |it: &&Outgoing| it.request.is_some() || it.since <= due;
-        let queued = self.waiting.iter().filter(ahead);
+        let queued = self.waiting.iter().filter(|it| it.since <= due);
         let has_room = self.outstanding() < limit;
         let responses = queued.clone().filter(|it| it.request.is_none());
         let responses = responses.filter(|it| has_room || !it.confirmable).count();
@@ -2011,8 +2011,10 @@ mod tests {
     #[test]
     fn a_confirmable_notification_has_no_turn_while_a_request_counts() {
         let (mut exchanges, id, now) = given_up();
-        // One request waits for it, and then goes first.
-        assert_eq!(exchanges.notify_at(true, START), None);
+        // One request waits for it. It goes before what is due since then, and not before the rest.
+        assert_eq!(exchanges.notify_at(true, now), None);
+        let over = Some(START + LIFETIME);
+        assert_eq!(exchanges.notify_at(true, START), over);
         exchanges.forget(b"b");
         assert_eq!(exchanges.notify_at(true, START), Some(START + LIFETIME));
         assert_eq!(exchanges.notify_at(false, START), Some(Duration::ZERO));
