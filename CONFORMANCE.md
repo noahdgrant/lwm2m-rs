@@ -26,7 +26,7 @@ An item that is in the lists of Core and of Transport counts in both. The headin
 
 ### Rules of the text
 
-The text has many more rules than these lists. Each text gets a page with a row for each of its rules, in the order of its sections. There are eight so far, Core of LwM2M 1.1.1, the objects of its appendix E, Transport, what only LwM2M 1.0.2 has, RFC 6690 (Link Format), RFC 7252 (CoAP), RFC 7641 (Observe) and RFC 7959 (Block-Wise), and the others follow: what we use of RFC 8132 and RFC 8428.
+The text has many more rules than these lists. Each text gets a page with a row for each of its rules, in the order of its sections. There are nine so far, Core of LwM2M 1.1.1, the objects of its appendix E, Transport, what only LwM2M 1.0.2 has, RFC 6690 (Link Format), RFC 7252 (CoAP), RFC 7641 (Observe), RFC 7959 (Block-Wise) and RFC 8132 (FETCH and iPATCH), and the last follows: what we use of RFC 8428.
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
@@ -37,8 +37,9 @@ The text has many more rules than these lists. Each text gets a page with a row 
 | [RFC 7252](conformance/rfc7252.md) | 106 | 59 | 28 | 6 | 13 | 3 |
 | [RFC 7641](conformance/rfc7641.md) | 43 | 31 | 7 | 0 | 5 | 0 |
 | [RFC 7959](conformance/rfc7959.md) | 45 | 31 | 9 | 0 | 5 | 0 |
+| [RFC 8132](conformance/rfc8132.md) | 18 | 10 | 2 | 1 | 5 | 0 |
 | [Transport 1.1.1](conformance/transport.md) | 112 | 59 | 28 | 3 | 22 | 0 |
-| All | 748 | 501 | 153 | 13 | 81 | 3 |
+| All | 766 | 511 | 155 | 14 | 86 | 3 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
