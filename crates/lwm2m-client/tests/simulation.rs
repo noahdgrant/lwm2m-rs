@@ -1,11 +1,15 @@
 //! A client that a server observes, over a network that delays and loses messages, for many random
 //! courses of events. A simple model of the attributes says what the server has to get, and when.
 //! In the runs with room for a long history it also says which values of before must not be missing.
-//! In some with loss the client also has to send Updates, and has values of its own to send.
+//! In some with loss the client also has to send Updates, and has values of its own to send. In some
+//! the server's requests to observe are not confirmable, and it asks again when no answer comes.
+//! In some an instance is gone for a while, or the server has no right to it.
+//! `accounts.rs` has two accounts of one server.
 //!
-//! It does not cover the default periods and resource 6 changing, instances that come and go, objects
-//! that fail, a limit of observations, which of the stored values the limit drops, or a server that
-//! never fetches a large notification.
+//! It does not cover the default periods and resource 6 changing, which of the stored values are there
+//! when an instance or a right to it was gone, objects that fail, a limit of observations or of answers
+//! that wait, which of the stored values the limit drops, or a server that never fetches a large
+//! notification.
 //!
 //! Each run is given by its number alone. `SIMULATION_RUNS=5000` has that many, and
 //! `SIMULATION_RUNS=17..18` only the one that failed.
@@ -17,8 +21,8 @@ use std::{
 };
 
 use lwm2m_client::{
-    Client, Config, Contents, Definition, Error, Event, Failure, Object, Request, Resource,
-    SendValuesError, Ticket,
+    Client, Config, Contents, Definition, Error, Event, Failure, Object, Objects, Request,
+    Resource, SendValuesError, Ticket,
     objects::{Device, Server},
 };
 use lwm2m_core::{
@@ -32,6 +36,9 @@ use lwm2m_core::{
     path::Path,
     registration::Register,
 };
+
+#[path = "simulation/accounts.rs"]
+mod accounts;
 
 const RUNS: u64 = 400;
 
@@ -87,6 +94,9 @@ const CALM_QUIET: Duration = Duration::from_secs(100);
 /// acknowledged: 31 times ACK_TIMEOUT (RFC 7252, section 4.2). Then it does not count any more (RFC
 /// 7641, section 4.5.1).
 const GOES_ON: Duration = Duration::from_secs(62);
+
+/// How long a notification counts that is not to be acknowledged (RFC 7641, section 4.5.1).
+const SPACING: Duration = Duration::from_secs(3);
 
 /// How long a request that is never acknowledged counts, whatever the client says of it:
 /// EXCHANGE_LIFETIME (RFC 7252, sections 4.7 and 4.8.2).
@@ -195,9 +205,56 @@ fn seconds(seconds: f64) -> Duration {
     Duration::from_secs_f64(seconds)
 }
 
+/// The instance that is gone at times, or that the server has no right to then.
+const LOSABLE: Path = Path::Instance(3300, 1);
+
+/// Why the server cannot have what is in that instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lost {
+    Instance,
+    Right,
+}
+
+struct Things {
+    server: Server,
+    meters: Meters,
+    device: Device,
+    /// Only in the runs where the server loses a right.
+    #[cfg(feature = "access-control")]
+    access: Option<lwm2m_client::objects::AccessControl>,
+}
+
+impl Objects for Things {
+    fn get(&mut self, index: usize) -> Option<&mut dyn Object> {
+        match index {
+            0 => Some(&mut self.server),
+            1 => Some(&mut self.meters),
+            2 => Some(&mut self.device),
+            #[cfg(feature = "access-control")]
+            3 => Some(self.access.as_mut()?),
+            _ => None,
+        }
+    }
+}
+
+impl Things {
+    /// Has the Access Control object say whose [`LOSABLE`] is. All else is the server's.
+    #[cfg(feature = "access-control")]
+    fn give_to(&mut self, owner: u16) {
+        use lwm2m_client::objects::AccessControlInstance as Rights;
+
+        let access = self.access.get_or_insert_default();
+        for (object, instance) in [(1, 0), (3, 0), (3300, 0)] {
+            access.put(Rights::new(object, instance, 1));
+        }
+        access.put(Rights::new(3300, 1, owner));
+    }
+}
+
 /// The device's values.
 struct Meters {
     values: Values,
+    is_gone: bool,
     /// The resources that say what they hold later.
     slow: BTreeSet<u16>,
     /// Those that were asked, and what they held then.
@@ -215,7 +272,10 @@ impl Object for Meters {
     }
 
     fn instances(&self) -> Vec<u16> {
-        vec![0, 1]
+        match self.is_gone {
+            true => vec![0],
+            false => vec![0, 1],
+        }
     }
 
     fn has(&self, instance: u16, resource: u16) -> bool {
@@ -228,6 +288,9 @@ impl Object for Meters {
         resource: u16,
         request: &mut Request<Contents>,
     ) -> Result<Contents, Error> {
+        if self.is_gone && instance == 1 {
+            return Err(Error::NotFound);
+        }
         let value = |leaf| Value::Float(self.values[&leaf]);
         let contents = match resource {
             2 => [0, 5]
@@ -271,6 +334,12 @@ enum Next {
     Send(u64),
     /// The device asks for an Update.
     Update,
+    /// The server cannot have an instance from now on, or can again.
+    Lose(Lost),
+    Regain,
+    /// The server has heard nothing of this observation for long, and asks again with another token if
+    /// this is still the one, and the client has ended it.
+    Refresh(usize, Vec<u8>),
     /// The server asks again if there is no answer to the request with this ID.
     Ask(u16),
 }
@@ -279,6 +348,8 @@ enum Next {
 struct Asked {
     packet: Packet,
     what: What,
+    /// Whether it was sent, and is not sent again as it is not confirmable.
+    is_done: bool,
 }
 
 #[derive(Clone)]
@@ -287,6 +358,14 @@ enum What {
     /// The next block of what this message starts.
     Fetch(usize, Message),
     Other,
+}
+
+/// What the values were when a notification was sent.
+struct Snapshot {
+    at: Duration,
+    values: Values,
+    /// What of them the server could not have then.
+    lost: Option<Lost>,
 }
 
 /// Where attributes are written, and which.
@@ -327,6 +406,8 @@ struct Watch {
     /// Whether the server wants it now, and how often it began to, which is part of the token.
     wanted: bool,
     times_wanted: u8,
+    /// Whether the client has ended it, which the server may not know.
+    is_over: bool,
     /// What the server has, from this registration.
     got: Option<Values>,
     order: Order,
@@ -353,8 +434,10 @@ type RandomSource = Box<dyn FnMut(&mut [u8])>;
 
 struct World {
     dice: Dice,
+    /// Looks at any time whether there is something to send that `poll_timeout` did not tell of.
+    looks: Option<Dice>,
     client: Client<RandomSource>,
-    objects: (Server, Meters, Device),
+    objects: Things,
     now: Duration,
     /// By when it comes, and then in order.
     next: BTreeMap<(Duration, u64), Next>,
@@ -381,12 +464,15 @@ struct World {
     leaving: bool,
     message_id: u16,
     asked: BTreeMap<u16, Asked>,
+    /// The IDs of the requests to observe that the client got, and the tokens of those that it has not
+    /// answered.
+    heard: BTreeSet<u16>,
+    to_answer: Vec<Vec<u8>>,
     /// The attributes that it writes, by the ID of the request, until the client has them.
     written: BTreeMap<u16, Written>,
     /// The messages of the client that were seen, and whether each is an acknowledgement.
     seen: BTreeSet<Message>,
-    /// When each notification was sent, and what the values were.
-    snapshots: BTreeMap<Message, (Duration, Values)>,
+    snapshots: BTreeMap<Message, Snapshot>,
     /// Those that the server has.
     taken: BTreeSet<Message>,
     /// What each value was, and since when.
@@ -394,6 +480,8 @@ struct World {
     /// How many messages may be outstanding at a time, those that are, and those that were.
     nstart: usize,
     outstanding: Vec<Outstanding>,
+    /// Until when each notification counts that is not to be acknowledged.
+    spaced: Vec<Duration>,
     ended: BTreeSet<u16>,
     /// Until when the client takes nothing, as the server disabled itself.
     disabled_until: Duration,
@@ -401,6 +489,12 @@ struct World {
     sending: bool,
     /// How many requests counted for as long as that.
     unheard: usize,
+    /// With numbers of its own too, and the chance that a request to observe is not confirmable.
+    wire: Dice,
+    unconfirmed: u64,
+    /// Whether an instance is lost at times, and whether it is now.
+    loses: bool,
+    lost: Option<Lost>,
     /// What happened, if it is to be told.
     course: Option<Vec<String>>,
 }
@@ -448,12 +542,19 @@ impl World {
         let past = past.collect();
         let meters = Meters {
             values,
+            is_gone: false,
             slow,
             asked: vec![],
         };
-        let mut objects = (Server::new(1, 0), meters, Device::default());
+        let mut objects = Things {
+            server: Server::new(1, 0),
+            meters,
+            device: Device::default(),
+            #[cfg(feature = "access-control")]
+            access: None,
+        };
         let stores = dice.percent(80);
-        let account = objects.0.accounts.get_mut(&0).unwrap();
+        let account = objects.server.accounts.get_mut(&0).unwrap();
         account.store_notifications = stores;
         account.disable_timeout = Some(20);
         // With numbers of its own, so that the rest of the run is as without it.
@@ -464,8 +565,13 @@ impl World {
             account.lifetime = own.pick(&[20, 60, 200]);
             account.mute_send = Some(false);
         }
-        let late = sends || !objects.1.slow.is_empty();
-        let complete = stores && max_stored == ROOM && !late;
+        let mut wire = Dice((run + 1).wrapping_mul(0xd134_2543_de82_ef95));
+        wire.next();
+        let mut fate = Dice((run + 1).wrapping_mul(0xa076_1d64_78bd_642f));
+        fate.next();
+        let loses = fate.percent(30);
+        let late = sends || !objects.meters.slow.is_empty();
+        let complete = stores && max_stored == ROOM && !late && !loses;
 
         let mut watches = vec![];
         for (path, format) in OBSERVED {
@@ -480,6 +586,7 @@ impl World {
                     format,
                     wanted: true,
                     times_wanted: 0,
+                    is_over: false,
                     got: None,
                     order: Order::default(),
                     newest: None,
@@ -499,9 +606,14 @@ impl World {
         // another where that may be.
         let mut random = Dice(run + 77);
         let random: RandomSource = Box::new(move |bytes| bytes.fill_with(|| random.next() as u8));
+        #[cfg(feature = "access-control")]
+        if loses {
+            objects.give_to(1);
+        }
         let client = Client::new(Register::new("dev", 0), &mut objects, config, random);
         let mut world = Self {
             loss: if calm { 0 } else { dice.pick(&[5, 20, 40]) },
+            looks: run.is_multiple_of(2).then(|| Dice(run * 7 + 12_345)),
             dice,
             client: client.unwrap(),
             objects,
@@ -523,6 +635,8 @@ impl World {
             leaving: false,
             message_id: 0,
             asked: BTreeMap::new(),
+            heard: BTreeSet::new(),
+            to_answer: vec![],
             written: BTreeMap::new(),
             seen: BTreeSet::new(),
             snapshots: BTreeMap::new(),
@@ -530,14 +644,22 @@ impl World {
             past,
             nstart,
             outstanding: vec![],
+            spaced: vec![],
             ended: BTreeSet::new(),
             disabled_until: Duration::ZERO,
             sending: false,
             unheard: 0,
+            unconfirmed: wire.pick(&[0, 0, 30, 100]),
+            wire,
+            loses,
+            lost: None,
             course: tell.then(Vec::new),
         };
         world.client.register(world.now);
         world.plan();
+        if loses {
+            world.plan_losses(&mut fate);
+        }
         if sends {
             for _ in 0..40 {
                 let at = own.up_to(seconds(120.0));
@@ -579,7 +701,7 @@ impl World {
             self.after(at, Next::ObserveAgain);
         }
         // The last changes come while the answers to these are awaited.
-        for _ in 0..self.objects.1.slow.len() {
+        for _ in 0..self.objects.meters.slow.len() {
             let at = length - self.dice.up_to(2 * LATER);
             self.after(at, Next::ObserveAgain);
         }
@@ -608,6 +730,28 @@ impl World {
                 let again = at + self.dice.up_to(seconds(20.0));
                 self.after(again, Next::Register);
             }
+        }
+    }
+
+    /// Some are over before an answer that waits has left, and some are not.
+    fn plan_losses(&mut self, fate: &mut Dice) {
+        let mut at = Duration::ZERO;
+        for _ in 0..1 + fate.below(8) {
+            at += fate.up_to(seconds(20.0));
+            let why = match cfg!(feature = "access-control") && fate.percent(50) {
+                true => Lost::Right,
+                false => Lost::Instance,
+            };
+            self.after(at, Next::Lose(why));
+            if fate.percent(70) {
+                // What the server asks for just before may have to wait.
+                let before = at.saturating_sub(fate.up_to(seconds(3.0)));
+                self.after(before, Next::ObserveAgain);
+                self.after(before, Next::ObserveAgain);
+            }
+            let most = seconds(fate.pick(&[2.0, 15.0]));
+            at += fate.up_to(most);
+            self.after(at, Next::Regain);
         }
     }
 
@@ -646,6 +790,7 @@ impl World {
                 return Err("poll_timeout does not move forward".into());
             }
             self.check_owed(at)?;
+            self.look_before(at)?;
             self.now = at.max(self.now);
             if self.now >= changes_end {
                 self.loss = 0;
@@ -661,6 +806,21 @@ impl World {
         self.check_end()
     }
 
+    /// Checks that there is nothing to send at some time before this one, which is the next that
+    /// something is to happen at.
+    fn look_before(&mut self, at: Duration) -> Result<(), Fault> {
+        let wait = at.saturating_sub(self.now).min(seconds(4.0));
+        let Some(looks) = self.looks.as_mut().filter(|_| wait > seconds(0.002)) else {
+            return Ok(());
+        };
+        self.now += looks.up_to(wait - seconds(0.001));
+        self.client.handle_timeout(&mut self.objects, self.now);
+        match self.client.poll_transmit(self.now) {
+            Some(it) => Err(format!("{it:?} is there before {at:?}")),
+            None => Ok(()),
+        }
+    }
+
     fn happen(&mut self, next: Next) -> Result<(), Fault> {
         let now = self.now;
         match next {
@@ -672,6 +832,11 @@ impl World {
                     MessageType::Acknowledgement | MessageType::Reset
                 );
                 let taken = self.disabled_until <= now;
+                let id = packet.header.message_id;
+                let observes = observe::action(&packet) == Some(Action::Register);
+                if observes && self.client.is_registered() && self.heard.insert(id) {
+                    self.to_answer.push(packet.get_token().to_vec());
+                }
                 self.end(|one| {
                     taken && ends && one.id == packet.header.message_id
                         || taken && answers && one.is_request && one.token == packet.get_token()
@@ -686,7 +851,7 @@ impl World {
                 let leaf = self.dice.pick(&LEAVES);
                 let value = self.dice.below(100) as f64 / 2.0;
                 self.note(|| format!("{leaf} is {value}"));
-                if self.objects.1.values.insert(leaf, value) != Some(value) {
+                if self.objects.meters.values.insert(leaf, value) != Some(value) {
                     self.past.get_mut(&leaf).unwrap().push((now, value));
                 }
                 self.look_for_owed();
@@ -713,6 +878,7 @@ impl World {
                 self.snapshots.clear();
                 self.taken.clear();
                 self.outstanding.clear();
+                self.spaced.clear();
                 self.ended.clear();
                 self.forget_observations();
             }
@@ -771,7 +937,7 @@ impl World {
             }
             Next::Send(times) => {
                 let node = |ago| {
-                    let values = self.objects.1.values.iter();
+                    let values = self.objects.meters.values.iter();
                     let ago = Duration::from_secs(ago);
                     values.map(move |(path, value)| Node::new(*path, (*value).into()).with_age(ago))
                 };
@@ -794,15 +960,93 @@ impl World {
                 self.note(|| "the device asks for an Update".into());
                 self.client.update(now);
             }
+            Next::Lose(why) => {
+                self.note(|| format!("{LOSABLE} is lost: {why:?}"));
+                self.lose(Some(why));
+            }
+            Next::Regain => {
+                self.note(|| format!("{LOSABLE} is there again"));
+                self.lose(None);
+                for index in 0..self.watches.len() {
+                    if self.watches[index].path == LOSABLE {
+                        self.after(DELAY, Next::Observe(index));
+                    }
+                }
+            }
+            Next::Refresh(index, token) => {
+                let watch = &mut self.watches[index];
+                let is_same = watch.wanted && token == watch.token(self.registration, index);
+                if is_same && watch.is_over && self.registered_by.is_some() {
+                    watch.times_wanted += 1;
+                    watch.forget();
+                    self.observe(index);
+                }
+            }
             Next::Ask(id) => {
-                if let Some(asked) = self.asked.get(&id) {
+                if self.asked.get(&id).is_some_and(|asked| asked.is_done) {
+                    self.give_up(id);
+                } else if let Some(asked) = self.asked.get_mut(&id) {
+                    let confirmable = asked.packet.header.get_type() == MessageType::Confirmable;
+                    asked.is_done = !confirmable;
                     let datagram = asked.packet.to_bytes().unwrap();
                     self.transmit(Next::ToClient(datagram));
-                    self.after(ASK_AGAIN, Next::Ask(id));
+                    let more = match confirmable {
+                        true => Duration::ZERO,
+                        false => self.wire.up_to(seconds(20.0)),
+                    };
+                    self.after(ASK_AGAIN + more, Next::Ask(id));
                 }
             }
         }
         Ok(())
+    }
+
+    /// Has the instance be lost, or there again.
+    fn lose(&mut self, lost: Option<Lost>) {
+        let before = std::mem::replace(&mut self.lost, lost);
+        let why = lost.or(before);
+        self.objects.meters.is_gone = lost == Some(Lost::Instance);
+        #[cfg(feature = "access-control")]
+        self.objects
+            .give_to(if lost == Some(Lost::Right) { 2 } else { 1 });
+        if lost == Some(Lost::Instance) {
+            // A new one has none of its attributes.
+            let of = |level: &str| level.starts_with("/3300/1");
+            self.attributes.0.retain(|(level, _), _| !of(level));
+        }
+        self.look_for_owed();
+        // Another server that takes a right away need not be known of at once.
+        if why == Some(Lost::Instance) || lost.is_none() || self.wire.percent(50) {
+            let now = self.now;
+            (self.client).values_changed(LOSABLE, &mut self.objects, now);
+            self.client.objects_changed(&mut self.objects, now);
+        }
+    }
+
+    /// The values that the server can have now.
+    fn values(&self, index: usize) -> Values {
+        let mut values = values_of(&self.watches[index].leaves, &self.objects.meters.values);
+        values.retain(|leaf, _| self.lost.is_none() || !LOSABLE.contains(leaf));
+        values
+    }
+
+    /// The server takes a request to observe for lost that is not confirmable, and makes another. Some
+    /// servers use a new token then.
+    fn give_up(&mut self, id: u16) {
+        if let Some(Asked {
+            what: What::Observe(index),
+            ..
+        }) = self.asked.remove(&id)
+            && self.watches[index].wanted
+        {
+            if self.wire.percent(50) {
+                self.note(|| format!("the server gives up on the token of {index}"));
+                let watch = &mut self.watches[index];
+                watch.times_wanted += 1;
+                watch.forget();
+            }
+            self.observe(index);
+        }
     }
 
     fn transmit(&mut self, datagram: Next) {
@@ -814,21 +1058,23 @@ impl World {
 
     /// Takes what the client has to give.
     fn settle(&mut self) -> Result<(), Fault> {
-        let mut confirmable = vec![];
+        let mut counted = vec![];
         while let Some(datagram) = self.client.poll_transmit(self.now) {
             let packet = Packet::from_bytes(&datagram).unwrap();
             self.check_sent(&packet)?;
             self.transmit(Next::ToServer(datagram));
-            if packet.header.get_type() == MessageType::Confirmable {
-                confirmable.push(packet);
+            let kind = packet.header.get_type();
+            let notifies = observe::sequence(&packet).is_some();
+            if kind == MessageType::Confirmable || kind == MessageType::NonConfirmable && notifies {
+                counted.push(packet);
             }
         }
         self.take_events()?;
-        for packet in confirmable {
+        for packet in counted {
             self.check_outstanding(&packet)?;
         }
         self.expect_stored();
-        for (ticket, contents) in std::mem::take(&mut self.objects.1.asked) {
+        for (ticket, contents) in std::mem::take(&mut self.objects.meters.asked) {
             let wait = self.dice.up_to(LATER);
             self.after(wait, Next::Answer(ticket, contents));
         }
@@ -841,8 +1087,8 @@ impl World {
         self.ended.extend(ended.map(|one| one.id));
     }
 
-    /// Checks that no more messages are outstanding than may be (RFC 7252, section 4.7), and that
-    /// one that has ended is not sent again.
+    /// Checks that no more messages are outstanding than may be (RFC 7252, section 4.7, and RFC 7641,
+    /// section 4.5.1), and that one that has ended is not sent again.
     fn check_outstanding(&mut self, packet: &Packet) -> Result<(), Fault> {
         let id = packet.header.message_id;
         if self.ended.contains(&id) {
@@ -858,7 +1104,21 @@ impl World {
         self.end(|one| one.is_request && one.first_sent + COUNTS <= now);
         self.unheard += before - self.outstanding.len();
         self.end(|one| !one.is_request && one.first_sent + GOES_ON <= now);
+        self.spaced.retain(|until| *until > now);
         let path = packet.get_first_option(CoapOption::UriPath);
+        if path.is_none() {
+            let responses = self.outstanding.iter().filter(|one| !one.is_request);
+            let others = responses.count() + self.spaced.len();
+            if others >= self.nstart {
+                return Err(format!(
+                    "{id} is sent while {others} others are outstanding"
+                ));
+            }
+        }
+        if packet.header.get_type() == MessageType::NonConfirmable {
+            self.spaced.push(now + SPACING);
+            return Ok(());
+        }
         self.outstanding.push(Outstanding {
             id,
             token: packet.get_token().to_vec(),
@@ -894,8 +1154,21 @@ impl World {
             if let Event::ObservationEnded(path) = event {
                 // The server rejected a message of it, such as the answer to a request to observe
                 // from before a new registration.
-                let ended = self.watches.iter_mut().filter(|watch| watch.path == path);
-                ended.for_each(Watch::drop_history);
+                for index in 0..self.watches.len() {
+                    let watch = &mut self.watches[index];
+                    if watch.path == path {
+                        watch.drop_history();
+                        watch.is_over = true;
+                        // The message that says so may get lost each time that it is sent.
+                        let token = watch.token(self.registration, index);
+                        if self.loses && path == LOSABLE {
+                            self.after(seconds(200.0), Next::Refresh(index, token));
+                        }
+                    }
+                }
+            } else if let Event::Observed(path) = event {
+                let begun = self.watches.iter_mut().filter(|watch| watch.path == path);
+                begun.for_each(|watch| watch.is_over = false);
             }
             if event == Event::Registered {
                 self.leaving = false;
@@ -1036,6 +1309,19 @@ impl World {
             if self.leaving {
                 return Ok(());
             }
+            let is_lost = matches!(code, ResponseType::NotFound | ResponseType::Unauthorized);
+            if self.loses && is_lost && self.watches[index].path == LOSABLE {
+                self.note(|| format!("{index} is over: {code:?}"));
+                let watch = &mut self.watches[index];
+                watch.wanted = false;
+                watch.forget();
+                watch.drop_history();
+                // An older request that is on its way still could take the place of the next.
+                if self.lost.is_none() {
+                    self.after(DELAY, Next::Observe(index));
+                }
+                return Ok(());
+            }
             return Err(format!("observation {index} is answered with {code:?}"));
         };
         let message = message(packet);
@@ -1048,7 +1334,7 @@ impl World {
             watch.fetching.push(Fetching {
                 message,
                 first: packet.clone(),
-                sent_at: self.snapshots[&message].0,
+                sent_at: self.snapshots[&message].at,
                 last_sent: false,
             });
             self.fetch(index, message);
@@ -1105,7 +1391,7 @@ impl World {
 
     /// The server has all of a notification.
     fn take_whole(&mut self, index: usize, message: Message, packet: &Packet) -> Result<(), Fault> {
-        let (sent_at, _) = self.snapshots[&message];
+        let sent_at = self.snapshots[&message].at;
         let (values, history) = self.check_content(index, message, packet)?;
         self.note(|| format!("{index} has {values:?} after {history:?}"));
         let watch = &mut self.watches[index];
@@ -1130,7 +1416,11 @@ impl World {
     fn ask(&mut self, what: What, method: RequestType, uri: &str, token: Vec<u8>) {
         self.message_id += 1;
         let mut packet = Packet::new();
-        packet.header.set_type(MessageType::Confirmable);
+        let unconfirmed = matches!(what, What::Observe(_)) && self.wire.percent(self.unconfirmed);
+        packet.header.set_type(match unconfirmed {
+            true => MessageType::NonConfirmable,
+            false => MessageType::Confirmable,
+        });
         packet.header.message_id = self.message_id;
         packet.header.code = MessageClass::Request(method);
         packet.set_token(token);
@@ -1147,7 +1437,12 @@ impl World {
                 accept(&mut packet, format);
             }
         }
-        self.asked.insert(self.message_id, Asked { packet, what });
+        let asked = Asked {
+            packet,
+            what,
+            is_done: false,
+        };
+        self.asked.insert(self.message_id, asked);
         self.after(Duration::ZERO, Next::Ask(self.message_id));
     }
 
@@ -1203,8 +1498,10 @@ impl World {
                 continue;
             };
             for leaf in &watch.leaves {
-                let value = self.objects.1.values[leaf];
-                if self.attributes.reports(*leaf, sent[leaf], value) {
+                let is_lost = self.lost.is_some() && LOSABLE.contains(leaf);
+                let value = self.objects.meters.values[leaf];
+                let is_owed = |sent: &f64| self.attributes.reports(*leaf, *sent, value);
+                if !is_lost && sent.get(leaf).is_none_or(is_owed) {
                     watch.owed.entry(*leaf).or_insert(self.now);
                 } else {
                     // It is told of this if it was held back, and need not be.
@@ -1217,13 +1514,17 @@ impl World {
 
     /// Checks that nothing should have been sent before this time.
     fn check_owed(&self, until: Duration) -> Result<(), Fault> {
-        if !self.calm || self.registered_by.is_none() {
+        if !self.calm || self.registered_by.is_none() || self.loses {
             return Ok(());
         }
         // Others may be ahead, and an answer that had to wait.
-        let turns = u32::try_from(self.watches.len()).unwrap() + 2;
+        let mut turns = u32::try_from(self.watches.len()).unwrap() + 2;
+        if self.unconfirmed > 0 {
+            // The server asks again for some before their turn.
+            turns *= 2;
+        }
         let mut patience = turns * self.turn;
-        if !self.objects.1.slow.is_empty() {
+        if !self.objects.meters.slow.is_empty() {
             // Several resources of one path are asked one after another.
             patience += 8 * LATER;
         }
@@ -1265,7 +1566,7 @@ impl World {
             let Some(reported) = watch.reported.as_mut().filter(|_| at_once) else {
                 continue;
             };
-            let values = &self.objects.1.values;
+            let values = &self.objects.meters.values;
             let is_reported =
                 |leaf: &Path| (self.attributes).reports(*leaf, reported[leaf], values[leaf]);
             if watch.leaves.iter().any(is_reported) {
@@ -1323,8 +1624,16 @@ impl World {
         if !current || observe::sequence(packet).is_none() {
             return Ok(());
         }
-        let mut values = values_of(&watch.leaves, &self.objects.1.values);
-        self.snapshots.insert(message, (self.now, values.clone()));
+        let mut values = self.values(index);
+        let awaited = self.to_answer.len();
+        self.to_answer.retain(|of| of != token);
+        let answers = acknowledges || self.to_answer.len() < awaited;
+        let snapshot = Snapshot {
+            at: self.now,
+            values: values.clone(),
+            lost: self.lost,
+        };
+        self.snapshots.insert(message, snapshot);
         let large = has_more(packet);
         if !large {
             let (held, history) = self.check_content(index, message, packet)?;
@@ -1335,7 +1644,7 @@ impl World {
         }
         let watch = &mut self.watches[index];
         if let Some((at, _)) = watch.sent
-            && !acknowledges
+            && !answers
             && !self.late
             && self.now < at + watch.min_period
         {
@@ -1366,9 +1675,20 @@ impl World {
         message: Message,
         packet: &Packet,
     ) -> Result<(Values, History), Fault> {
-        let (sent_at, newest) = &self.snapshots[&message];
+        let Snapshot {
+            at: sent_at,
+            values: newest,
+            lost,
+        } = &self.snapshots[&message];
         let (values, history) = self.watches[index].values(packet)?;
         let shown = || format!("{index} gets {values:?} after {history:?}");
+        let mut old = history.iter().map(|(_, leaf, _)| leaf);
+        let has_lost = values.keys().any(|leaf| !newest.contains_key(leaf));
+        // The values of an instance that is gone were for the server.
+        let has_lost = has_lost || old.any(|leaf| !newest.contains_key(leaf));
+        if has_lost && *lost == Some(Lost::Right) {
+            return Err(shown() + ", which it has no right to");
+        }
         if !self.late {
             if values != *newest {
                 return Err(shown() + ", which is not the newest");
@@ -1410,7 +1730,10 @@ impl World {
                 return Err(format!("observation {index} is not made in the end"));
             };
             for leaf in &watch.leaves {
-                let value = self.objects.1.values[leaf];
+                let value = self.objects.meters.values[leaf];
+                if !got.contains_key(leaf) {
+                    return Err(format!("observation {index} lacks {leaf} in the end"));
+                }
                 if self.attributes.reports(*leaf, got[leaf], value) {
                     return Err(format!(
                         "observation {index} has {} for {leaf} in the end, which is {value}",
@@ -1542,7 +1865,10 @@ impl Watch {
                 None => drop(values.insert(node.path, value)),
             }
         }
-        if !values.keys().eq(&self.leaves) {
+        let all = self.leaves.iter();
+        let can_lack = self.path == Path::Object(3300);
+        let mut all = all.filter(|leaf| !can_lack || values.contains_key(leaf));
+        if !values.keys().eq(all.by_ref()) {
             return Err(format!("a notification has {values:?}"));
         }
         Ok((values, history))
@@ -1560,25 +1886,20 @@ fn runs() -> Range<u64> {
     }
 }
 
-#[test]
-fn the_server_gets_what_it_has_to_whatever_happens() {
-    let mut faults = vec![];
-    let mut unheard = 0;
-    for run in runs() {
-        let mut world = World::new(run, false);
-        if let Err(fault) = world.run() {
-            faults.push((run, format!("run {run}, at {:?}: {fault}", world.now)));
-        }
-        unheard += world.unheard;
-    }
+/// What comes of a run, with when it went wrong, and what happened if that is to be told.
+type Outcome = (Result<(), (Duration, Fault)>, Vec<String>);
+
+/// Has each run done, and tells what happened in the first that fails.
+fn run_all(mut world: impl FnMut(u64, bool) -> Outcome) {
+    let faults = runs().filter_map(|run| {
+        let (at, fault) = world(run, false).0.err()?;
+        Some((run, format!("run {run}, at {at:?}: {fault}")))
+    });
+    let faults: Vec<_> = faults.collect();
     let Some((first, _)) = faults.first() else {
-        // Otherwise the runs do not show what happens then.
-        assert!(unheard > 0 || runs() != (0..RUNS));
         return;
     };
-    let mut world = World::new(*first, true);
-    let _ = world.run();
-    let course = world.course.unwrap();
+    let (_, course) = world(*first, true);
     // One run alone is told in full.
     let length = if runs().count() == 1 { usize::MAX } else { 60 };
     let faults: Vec<_> = faults.into_iter().map(|(_, fault)| fault).collect();
@@ -1588,4 +1909,18 @@ fn the_server_gets_what_it_has_to_whatever_happens() {
         faults.join("\n"),
         course[course.len().saturating_sub(length)..].join("\n")
     );
+}
+
+#[test]
+fn the_server_gets_what_it_has_to_whatever_happens() {
+    let mut unheard = 0;
+    run_all(|run, tell| {
+        let mut world = World::new(run, tell);
+        let result = world.run();
+        unheard += world.unheard;
+        let result = result.map_err(|fault| (world.now, fault));
+        (result, world.course.unwrap_or_default())
+    });
+    // Otherwise the runs do not show what happens then.
+    assert!(unheard > 0 || runs() != (0..RUNS));
 }

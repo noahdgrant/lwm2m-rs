@@ -117,7 +117,7 @@ pub struct Config {
     pub max_values: usize,
     /// How many observations the server may have. Of each the client keeps a copy of the values the
     /// server was told last. One observation more is answered as a Read, which tells the server that
-    /// there is none. The default is 32.
+    /// there is none. One whose first answer still waits counts too. The default is 32.
     pub max_observations: usize,
     /// How many bytes the observations of several paths in one request (Observe-Composite) may take
     /// together: for the paths, for the values that the server was told last, and for the
@@ -142,8 +142,9 @@ pub struct Config {
     ///
     /// With more, those in between are not confirmable. That saves the acknowledgements, for values
     /// that change all the time. When one of them was the last, the value is sent once more as soon
-    /// as this has passed since the last confirmation, as it may have been lost. More than 24 hours
-    /// counts as 24 hours (RFC 7641, section 4.5).
+    /// as this has passed since the last confirmation, as it may have been lost. More than 23 hours
+    /// counts as 23 hours, so that one is confirmable each 24 hours at least (RFC 7641, section 4.5).
+    /// When `pmin` would have the next one come later than that, one is confirmable before.
     pub confirm_every: Duration,
     /// Has the server show that a Write, an Execute, a Create or a Delete is no older than this. The
     /// default is `None`: a request counts whenever it arrives.
@@ -918,6 +919,8 @@ pub struct Client<R> {
     /// Until when the server may not change rights or instances: see [`Client::hold_rights`].
     held_until: Option<Duration>,
     observations: Observations,
+    /// Whether it only [`notifies`](Self::notify) in its turn, as another client has the same server.
+    takes_turns: bool,
     /// How long to wait for a response once the request is acknowledged, and how long before
     /// the lifetime ends an Update is sent.
     patience: Duration,
@@ -1014,6 +1017,7 @@ impl<R: Random> Client<R> {
                     / 100,
             ),
             patience,
+            lifetime: exchange.non_lifetime(),
         });
         let mut client = Self {
             transfers: new_transfers(config.transfers, &mut random),
@@ -1028,6 +1032,7 @@ impl<R: Random> Client<R> {
             max_waiting_requests: config.max_waiting_requests,
             fresh: Fresh::new(config.fresh_within),
             observations,
+            takes_turns: false,
             patience,
             awake_time: config.awake_time,
             active_at: Duration::ZERO,
@@ -1746,7 +1751,7 @@ impl<R: Random> Client<R> {
             }
             State::Registering { .. } | State::Deregistering { .. } => return None,
         };
-        if !is_done || !self.waiting.is_empty() || self.observations.is_looking() {
+        if !is_done || !self.waiting.is_empty() || self.observations.is_busy() {
             return None;
         }
         let from = self.active_at.saturating_add(stay);
@@ -1817,6 +1822,11 @@ impl<R: Random> Client<R> {
         self.transfers.poll_transmit(now)
     }
 
+    /// Whether there is an event.
+    pub(crate) fn has_events(&self) -> bool {
+        !self.events.is_empty()
+    }
+
     /// What happened next.
     pub fn poll_event(&mut self) -> Option<Event> {
         self.events.pop_front()
@@ -1852,8 +1862,26 @@ impl<R: Random> Client<R> {
         }
     }
 
-    /// Notifies the server of what it is to know now.
+    /// Notifies the server of what it is to know now, unless that has to wait for its turn.
     fn report(&mut self, objects: &mut dyn Objects, now: Duration) {
+        if !self.takes_turns {
+            self.notify(objects, now);
+        }
+    }
+
+    /// Says whether another client has the same server. Then this one is to be told when to
+    /// [`notify`](Self::notify), once it knows what is outstanding to that server.
+    pub(crate) fn take_turns(&mut self, takes_turns: bool) {
+        self.takes_turns = takes_turns;
+    }
+
+    /// When it last sent a notification.
+    pub(crate) fn notified_at(&self) -> Option<Duration> {
+        self.observations.notified_at()
+    }
+
+    /// Notifies the server of what it is to know now.
+    pub(crate) fn notify(&mut self, objects: &mut dyn Objects, now: Duration) {
         #[cfg(feature = "firmware-update")]
         self.end_lost_uploads(objects);
         #[cfg(feature = "access-control")]
@@ -2274,7 +2302,9 @@ impl<R: Random> Client<R> {
         }
     }
 
-    /// Answers a request that observes what it reads.
+    /// Answers a request that observes what it reads. An answer that cannot leave yet is only owed, and
+    /// made when it can: until then the server may lose a right, or what it asked for may be gone or have
+    /// changed.
     fn observe(
         &mut self,
         request: &Packet,
@@ -2284,16 +2314,31 @@ impl<R: Random> Client<R> {
         objects: &mut dyn Objects,
         now: Duration,
     ) {
+        let confirmable = request.header.get_type() == MessageType::Confirmable;
         // The attributes and defaults may be others than at the last look.
         let (observations, context) = self.observing(objects, now);
         let dispatcher = context.dispatcher;
         let observer = context.transfers.observer(request);
         let (accepted, ended) = observations.accept(&observer, &reading, dispatcher, &mut response);
         self.events.extend(ended);
+        let leaves_at = self.transfers.respond_at(request);
+        if accepted && leaves_at.is_none_or(|at| at > now) {
+            self.transfers.respond_later(request);
+            let observed = reading.scope.observed();
+            (self.observations).add_owed(
+                observer,
+                reading,
+                confirmable,
+                told,
+                now,
+                &self.dispatcher,
+            );
+            self.events.push_back(observed);
+            return;
+        }
         if let Ok(id) = self.respond(request, response)
             && accepted
         {
-            let confirmable = request.header.get_type() == MessageType::Confirmable;
             let sent = Sent::new(
                 now,
                 id.map(|id| (id, confirmable)),
@@ -2605,6 +2650,9 @@ impl<R: Random> Client<R> {
         #[cfg(feature = "firmware-update")]
         self.lose_uploads();
         self.waiting.clear();
+        for id in self.transfers.drop_responses() {
+            self.observations.dropped_before_sent(id);
+        }
     }
 
     /// Forgets the messages of the connection there was.
@@ -3181,7 +3229,12 @@ mod tests {
     fn an_update_that_waits_past_the_lifetime_is_a_register_instead() {
         // The De-register of a client before, or a Send, that nobody acknowledged.
         let mut client = registered(120);
-        client.transfers.set_elsewhere(vec![START + seconds(247)]);
+        client
+            .transfers
+            .set_elsewhere(vec![lwm2m_core::exchange::OpenMessage::request(
+                START + seconds(247),
+                &Default::default(),
+            )]);
         client.update(START);
         assert_eq!(client.poll_transmit(START), None);
         let (now, events) = run(&mut client, START);
@@ -3195,7 +3248,12 @@ mod tests {
     #[test]
     fn the_lifetime_counts_from_when_an_update_that_waited_is_sent() {
         let mut client = registered(1000);
-        client.transfers.set_elsewhere(vec![START + seconds(247)]);
+        client
+            .transfers
+            .set_elsewhere(vec![lwm2m_core::exchange::OpenMessage::request(
+                START + seconds(247),
+                &Default::default(),
+            )]);
         client.update(START);
         let sent_at = START + seconds(247);
         client.handle_timeout(sent_at);

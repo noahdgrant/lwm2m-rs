@@ -1024,6 +1024,65 @@ fn a_value_that_is_read_too_late_is_not_sent() {
     assert_eq!(sent, ["4.01"]);
 }
 
+#[test]
+fn a_first_answer_that_waits_has_nothing_that_the_server_lost_the_right_to() {
+    for uri in ["/3311/0/1", "/3311", "composite"] {
+        for is_told in [true, false] {
+            let mut world = World::new([shared(0, READ), shared(1, READ), Rights::new(3, 0, 2)]);
+            world.things.device.utc_offset = Some("+01:00".into());
+            let mut others = request(RequestType::Get, "/3/0/14");
+            let mut observe = match uri {
+                "composite" => {
+                    let paths = [path("/3311/0/1"), path("/3311/1/1")];
+                    let mut fetch = request(RequestType::Fetch, "/");
+                    fetch.add_option(CoapOption::ContentFormat, number(JSON));
+                    fetch.payload = DataFormat::SenmlJson.encode_paths(None, &paths).unwrap();
+                    fetch
+                }
+                uri => request(RequestType::Get, uri),
+            };
+            observe.add_option(CoapOption::Accept, number(JSON));
+            for (id, request) in [(1000, &mut others), (1001, &mut observe)] {
+                observe::set_action(request, Action::Register);
+                request.header.set_type(MessageType::NonConfirmable);
+                request.header.message_id = id;
+                request.set_token(id.to_be_bytes().to_vec());
+                world.receive(2, request);
+            }
+            // The other has to wait for 3 seconds.
+            assert_eq!(world.sent(2).len(), 1);
+            let rights = world.access().instances.get_mut(&0).unwrap();
+            rights.rights.insert(2, NONE);
+            let mut sent = Vec::new();
+            if is_told {
+                let client = &mut world.clients[1];
+                client.values_changed(path("/2"), &mut world.things, world.now);
+                sent.extend(world.sent(2));
+            }
+            world.now += Duration::from_secs(3);
+            world.clients[1].handle_timeout(&mut world.things, world.now);
+            sent.extend(world.sent(2));
+            // The one that came first may be said again.
+            sent.retain(|packet| packet.get_token() == 1001_u16.to_be_bytes());
+            let [answer] = &sent[..] else {
+                panic!("{sent:?}");
+            };
+            if uri == "/3311/0/1" {
+                assert_eq!(code(answer), "4.01");
+                let ended = Event::ObservationEnded(path(uri));
+                assert!(world.events(2).contains(&ended));
+            } else {
+                let values = values(answer);
+                assert!(values.contains(&"/3311/1/1=11".into()), "{values:?}");
+                assert!(
+                    !values.iter().any(|it| it.starts_with("/3311/0")),
+                    "{values:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Two observations are due, and only one message may be on its way. So what is read for the other
 /// waits for its turn, and is not read again.
 #[test]
