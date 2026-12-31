@@ -701,27 +701,50 @@ fn a_client_that_restarts_connects_again_from_the_same_address() {
     }
 }
 
-#[test]
-fn a_client_asks_for_no_srtp() {
+/// The extensions in the first ClientHello of a client: the number and the content of each.
+fn extensions() -> Vec<(u16, Vec<u8>)> {
     let hello = Device::new("192.0.2.1:7", "device", Instant::now()).take_sent();
     // The headers, the version, the random, an empty session ID and an empty cookie.
     let mut rest = &hello[0][13 + 12 + 2 + 32 + 2..];
     let mut take = |length: usize| rest.split_off(..length).unwrap();
-    let number = |bytes: &[u8]| usize::from(u16::from_be_bytes(bytes.try_into().unwrap()));
+    let number = |bytes: &[u8]| u16::from_be_bytes(bytes.try_into().unwrap());
     let suites = number(take(2));
-    take(suites);
+    take(suites.into());
     let compression = take(1)[0];
     take(compression.into());
-    let mut left = number(take(2));
+    let mut left = usize::from(number(take(2)));
     let mut extensions = Vec::new();
     while left > 0 {
-        extensions.push(number(take(2)));
-        let length = number(take(2));
-        take(length);
+        let id = number(take(2));
+        let length = usize::from(number(take(2)));
+        extensions.push((id, take(length).to_vec()));
         left -= 4 + length;
     }
+    extensions
+}
+
+#[test]
+fn a_client_asks_for_no_srtp() {
     // The Extended Master Secret is there (RFC 7627), and use_srtp is not (RFC 5764).
-    assert!(extensions.contains(&23) && !extensions.contains(&14));
+    let extensions = extensions();
+    let has = |id| extensions.iter().any(|(there, _)| *there == id);
+    assert!(has(23) && !has(14));
+}
+
+/// LwM2M Transport 1.1, section 5.2.3.
+#[test]
+fn a_client_offers_secp256r1_and_no_small_curve() {
+    let extensions = extensions();
+    // supported_groups (RFC 8422, section 5.1.1): the length of the list, and two bytes for each.
+    let (_, groups) = extensions.iter().find(|(id, _)| *id == 10).unwrap();
+    let groups: Vec<_> = groups[2..]
+        .chunks(2)
+        .map(|group| u16::from_be_bytes(group.try_into().unwrap()))
+        .collect();
+    assert!(groups.contains(&23), "{groups:?}");
+    // secp256r1, secp384r1, secp521r1, x25519 and x448. All others are smaller, or not known here.
+    let large = |group| matches!(group, 23..=25 | 29 | 30);
+    assert!(groups.iter().copied().all(large), "{groups:?}");
 }
 
 #[test]

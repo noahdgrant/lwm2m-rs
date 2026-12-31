@@ -101,6 +101,8 @@ fn run(
 ) -> (Packet, Result<Content, RequestError>) {
     let sent = server.send(id, request, START).unwrap();
     let asked = device.asked(server, START);
+    // LwM2M Transport 1.1, section 6.4.
+    assert_eq!(asked.header.get_type(), MessageType::Confirmable);
     device.respond(server, &asked, answer, START);
     let (ended, result) = ended(server);
     assert_eq!(ended, sent);
