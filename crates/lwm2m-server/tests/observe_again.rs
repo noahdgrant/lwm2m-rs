@@ -430,10 +430,8 @@ fn a_device_that_leaves_expires_or_is_removed_is_not_observed_again() {
             server.handle_timeout(end);
         },
     ];
-    let mut config = Config::default();
-    config.grace = Duration::ZERO;
     for end in ends {
-        let (mut server, mut device, id, observation, _) = observed_with(config.clone());
+        let (mut server, mut device, id, observation, _) = observed_with(Config::default());
         // While it starts again.
         let new = device.register(&mut server, "ep=dev&lt=5&lwm2m=1.1", OBJECTS);
         assert_ne!(new, id);

@@ -180,6 +180,8 @@ const COUNTS: Duration = Duration::from_secs(247);
 impl World {
     fn new(max_unregistered_addresses: usize) -> Self {
         let mut config = Config::default();
+        // An Update that is late is common here.
+        config.grace = config.transfers.exchange.max_transmit_wait();
         config.max_requests = MAX_REQUESTS;
         config.max_observations = MAX_OBSERVATIONS;
         config.max_unregistered_addresses = max_unregistered_addresses;

@@ -16,11 +16,11 @@ The specifications list what an implementation has to have in their appendix B, 
 | Client, LwM2M 1.0.2 | 26 | 4 | 0 | 25 | 3 | 10 |
 | Client, Core 1.1.1 | 33 | 4 | 0 | 32 | 3 | 8 |
 | Client, Transport 1.1.1 | 1 | 4 | 0 | 8 | 2 | 6 |
-| Server, LwM2M 1.0.2 | 32 | 6 | 2 | 5 | 0 | 1 |
-| Server, Core 1.1.1 | 42 | 4 | 0 | 11 | 0 | 2 |
+| Server, LwM2M 1.0.2 | 33 | 5 | 2 | 5 | 0 | 1 |
+| Server, Core 1.1.1 | 44 | 2 | 0 | 11 | 0 | 2 |
 | Server, Transport 1.1.1 | 1 | 2 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 136 | 24 | 4 | 81 | 8 | 27 |
+| All | 139 | 21 | 4 | 81 | 8 | 27 |
 
 An item that is in the lists of Core and of Transport counts in both. The headings below say where that is so, and an item without a word about it is in Core's. `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
@@ -31,7 +31,7 @@ The text has many more rules than these lists. Each text gets a page with a row 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
 | [Core 1.1.1, appendix E](conformance/core-objects.md) | 96 | 63 | 21 | 0 | 12 | 0 |
-| [Core 1.1.1](conformance/core.md) | 292 | 240 | 34 | 1 | 17 | 0 |
+| [Core 1.1.1](conformance/core.md) | 292 | 242 | 32 | 1 | 17 | 0 |
 | [LwM2M 1.0.2](conformance/lwm2m-1.0.2.md) | 35 | 25 | 7 | 1 | 2 | 0 |
 | [RFC 6690](conformance/rfc6690.md) | 20 | 11 | 2 | 1 | 6 | 0 |
 | [RFC 7252](conformance/rfc7252.md) | 106 | 76 | 16 | 2 | 12 | 2 |
@@ -40,7 +40,7 @@ The text has many more rules than these lists. Each text gets a page with a row 
 | [RFC 8132](conformance/rfc8132.md) | 19 | 10 | 2 | 2 | 5 | 0 |
 | [RFC 8428](conformance/rfc8428.md) | 36 | 22 | 5 | 2 | 7 | 2 |
 | [Transport 1.1.1](conformance/transport.md) | 112 | 61 | 26 | 3 | 22 | 0 |
-| All | 804 | 580 | 119 | 12 | 93 | 4 |
+| All | 804 | 582 | 117 | 12 | 93 | 4 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
@@ -225,14 +225,14 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 |---|---|---|---|---|
 | Register | CR-001-S-M | CR-001-S-M | Yes | `a_client_stays_registered_until_it_deregisters`, `leshans_client_registers_with_us_over_ipv4`, `a_wrong_register_is_refused` |
 | Endpoint Client Name | CR-002-S-M | CR-002-S-M | Yes | `what_leshan_registers_with_is_read`, `who_may_register_is_decided_by_the_access`, `a_client_registers_only_under_the_name_of_its_identity` |
-| Lifetime | CR-003-S-M | CR-003-S-M | Partly | `a_registration_ends_when_its_lifetime_and_the_grace_pass`. It is removed 93 seconds after its lifetime by default (`grace`), and not at its end |
+| Lifetime | CR-003-S-M | CR-003-S-M | Yes | `a_registration_ends_with_its_lifetime`, `an_update_of_our_client_that_is_lost_three_times_still_comes_before_the_lifetime_ends` |
 | LwM2M Version | CR-004-S-M | CR-004-S-M | Yes | `a_wrong_register_is_refused`, `a_version_1_0_client_registers_and_turns_queue_mode_off` |
 | Binding Mode | CR-005-S-M | CR-005-S-M | Yes | `each_version_has_its_bindings`, `an_update_can_turn_queue_mode_on_and_off` |
 | SMS Number | CR-006-S-M | CR-006-S-M | Partly | `a_register_is_written_as_each_version_has_it`, `an_update_changes_what_it_has_and_no_more`. The application gets it as the client sent it, and its form is not checked (Transport 6.4.3-7). There is no SMS binding. |
 | Objects and Object Instances | CR-007-S-M | CR-007-S-M | Yes | `what_leshan_sends_is_read_and_written_the_same`, `a_register_in_blocks_registers_with_all_objects`, `an_object_with_a_version_that_cannot_be_read_does_not_stop_a_register_or_an_update` |
 | Update | CR-008-S-M | CR-008-S-M | Yes | `an_update_changes_what_it_has_and_no_more`, `only_the_identity_that_registered_updates_and_deregisters` |
 | De-register | CR-009-S-M | CR-009-S-M | Yes | `a_client_stays_registered_until_it_deregisters` |
-| A client that sends no Update is removed, with its observations | – | CR-010-S-M | Partly | `a_registration_ends_when_its_lifetime_and_the_grace_pass`, `an_observation_ends_with_the_registration`, `leshans_client_expires_when_it_is_killed`. Only after the `grace`, as with CR-003-S-M |
+| A client that sends no Update is removed, with its observations | – | CR-010-S-M | Yes | `a_registration_ends_with_its_lifetime`, `an_observation_ends_with_the_registration`, `leshans_client_expires_when_it_is_killed` |
 | Registration control resources (`/1/x/13` to `/1/x/20`) | – | CR-011-S-O | Yes | `a_device_from_the_factory_is_bootstrapped_and_registers_with_its_servers_in_order`. The bootstrap server writes them as any other values. |
 
 ### Device management
@@ -424,11 +424,12 @@ By default we follow the text, also where that lets a server empty the battery o
 | `keep_last_rights` of a client | Core 8.1.2.2: when the server that owns an instance deletes it, the rights to it go | Also the last there are (`the_last_rights_go_too_with_what_they_are_about`). Then each server may do everything, so the owner of the last can bring that about for all. No other server can | The last instance of the Access Control object stays (`the_last_rights_stay_when_what_they_are_about_is_deleted`) |
 | `keep_rights` of a bootstrap | Transport 5.2.5, points 2 and 3, and Core 6.1.7.6: at a Bootstrap-Delete of the account of a server, the rights that it has go, and with them what it owns and nobody else can get to. A bootstrap server can delete any instance of the Access Control object | They go then, also when the account is written again (`the_rights_go_with_the_account_also_when_it_is_written_again`), with an instance of Firmware Update that it owns and nobody else has rights to (`what_only_a_deleted_server_could_get_to_goes_but_for_the_device_object`). An instance of the Access Control object that only it had access to, and that no other server owns, goes too, and other servers lose the rights in it (`the_rights_of_others_go_with_the_only_server_that_could_get_to_them_unless_they_are_kept`). When none are left after that, or after the bootstrap server has deleted each, each server may do everything (`the_last_rights_can_be_deleted_one_by_one_and_go_with_an_account`) | They go at the end, and only when the account is not there again then (`a_server_whose_account_is_written_again_keeps_its_rights`). Rights that were written for an account which was made and deleted in the same bootstrap stay. An object that can have no other instance keeps its one, without rights (`what_the_device_brings_stays_without_rights_when_its_server_goes`). The rights of other servers stay (`the_rights_of_others_go_with_the_only_server_that_could_get_to_them_unless_they_are_kept`). A bootstrap that would leave no rights is refused with 4.06 (`a_bootstrap_is_refused_that_would_take_all_rights_away_by_the_way`), unless the bootstrap server has deleted the whole object, with `/2` or `/`, and got no error that may be about rights after that (`only_an_error_that_may_be_about_rights_keeps_a_device_from_being_opened`) |
 
-One more setting breaks a rule. It protects nothing, so `Config::protected` leaves it off:
+Two more settings break a rule. They protect nothing, so `Config::protected` leaves them off:
 
 | Setting | The rule it breaks | By default | With the setting |
 |---|---|---|---|
 | `free_slot_early` in `transfers.exchange` of a client, a bootstrap and a server | RFC 7252, 4.7: a request that nobody acknowledged is outstanding until 247 seconds after it was first sent, and only one may be. Transport 6.5, for a server in Queue Mode | The next request waits for that long (`a_request_nobody_acknowledged_is_outstanding_for_the_whole_lifetime`) | It goes once the one before is given up, so a device or a server is back 1 to 3 minutes sooner after an outage, and a client gives up a Send for an Update that is due (`a_request_that_was_given_up_makes_room_at_once_when_that_is_asked_for`, `a_send_that_is_not_acknowledged_is_given_up_for_an_update_that_is_due`) |
+| `grace` of a server | Core 6.2: when the lifetime is over without an Update, the server removes the registration and its observations | It does (`a_registration_ends_with_its_lifetime`). An Update that comes later gets 4.04, and the device registers again | It waits for that much longer, for devices that send their Updates only just in time (`a_registration_ends_when_its_lifetime_and_the_grace_pass`) |
 
 The limits to sizes and counts are no such settings: they are always on, and [most can be set](#where-we-differ-on-purpose).
 
