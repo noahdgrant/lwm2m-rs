@@ -740,7 +740,7 @@ fn an_answer_that_cannot_be_read_says_why() {
         (&read_all, no_format, Unreadable::Format(None)),
         (&read_all, changed, Unreadable::Code),
         (&discover, content(40, "</3"), links.clone()),
-        (&discover, content(40, [0xFF]), links),
+        (&discover, content(40, b"</3/0>;x=\"\xff\""), links),
         (&discover, content(0, "</3>"), Unreadable::Format(Some(0))),
         (&execute, no_content, Unreadable::Code),
         // The last, as it acknowledges nothing (RFC 7252, section 4.2).

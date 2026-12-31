@@ -1202,8 +1202,41 @@ fn unknown_fields_of_senml_are_ignored_unless_they_must_not_be() {
     assert_eq!(with(r#""bver":10"#), nodes);
     assert_eq!(with(r#""bver":11"#), Err(DecodeError::Unsupported));
     assert_eq!(with(r#""x_":1"#), Err(DecodeError::Unsupported));
+    // The version of a record that is not the first counts too.
+    let second = |version: u8| format!(r#"[{{"bn":"/3/0/9","v":1}},{{"v":1,"bver":{version}}}]"#);
+    let twice = Ok(vec![node("/3/0/9", Value::Integer(1)); 2]);
+    assert_eq!(decode(SenmlJson, "/3/0/9", second(10).as_bytes()), twice);
+    let later = decode(SenmlJson, "/3/0/9", second(11).as_bytes());
+    assert_eq!(later, Err(DecodeError::Unsupported));
     let deep = format!(r#""x":{}"#, "[".repeat(100_000));
     assert_eq!(with(&deep), Err(DecodeError::Malformed));
+}
+
+/// RFC 8428, section 5.
+#[test]
+fn bytes_and_strings_in_senml_json_are_written_as_the_text_has_them() {
+    // The alphabet for URLs, and no padding, which two bytes would have.
+    let bytes = [node("/3442/0/150", Value::Opaque(vec![0xfb, 0xff]))];
+    let payload = br#"[{"bn":"/3442/0/150","vd":"-_8"}]"#;
+    assert_eq!(
+        encode(SenmlJson, "/3442/0/150", &bytes),
+        Ok(payload.to_vec())
+    );
+    let padded = br#"[{"bn":"/3442/0/150","vd":"-_8="}]"#;
+    for payload in [&payload[..], padded] {
+        assert_eq!(
+            decode(SenmlJson, "/3442/0/150", payload),
+            Ok(bytes.to_vec())
+        );
+    }
+
+    let text = [node("/3442/0/110", string("a \"b\" \\ c\n\u{1}"))];
+    let payload = br#"[{"bn":"/3442/0/110","vs":"a \"b\" \\ c\n\u0001"}]"#;
+    assert_eq!(
+        encode(SenmlJson, "/3442/0/110", &text),
+        Ok(payload.to_vec())
+    );
+    assert_eq!(decode(SenmlJson, "/3442/0/110", payload), Ok(text.to_vec()));
 }
 
 #[test]
