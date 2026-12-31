@@ -37,7 +37,7 @@ use coap_lite::{
 };
 
 use crate::{
-    exchange::{self, Exchanges, OpenResponse, SendError},
+    exchange::{self, Exchanges, OpenMessage, SendError},
     observe::{self, Action, Order},
     options::{self, REQUEST_TAG},
 };
@@ -1273,34 +1273,45 @@ impl Transfers {
         self.exchanges.requests_until()
     }
 
-    /// See [`Exchanges::outstanding_until`].
+    /// See [`Exchanges::open_messages`].
     #[doc(hidden)]
-    pub fn outstanding_until(&self) -> impl Iterator<Item = Duration> {
-        self.exchanges.outstanding_until()
+    pub fn open_messages(&self) -> impl Iterator<Item = OpenMessage> {
+        self.exchanges.open_messages()
     }
 
     /// See [`Exchanges::set_elsewhere`].
     #[doc(hidden)]
-    pub fn set_elsewhere(&mut self, until: Vec<Duration>) {
-        self.exchanges.set_elsewhere(until);
+    pub fn set_elsewhere(&mut self, open: Vec<OpenMessage>) {
+        self.exchanges.set_elsewhere(open);
     }
 
-    /// See [`Exchanges::open_responses`].
+    /// See [`Exchanges::respond_at`].
     #[doc(hidden)]
-    pub fn open_responses(&self) -> impl Iterator<Item = OpenResponse> {
-        self.exchanges.open_responses()
+    pub fn respond_at(&self, request: &Packet) -> Option<Duration> {
+        self.exchanges.respond_at(request)
     }
 
-    /// See [`Exchanges::set_responses_elsewhere`].
+    /// See [`Exchanges::respond_later`]. It is [notified](Self::notify) then, and what was kept of the
+    /// answer before is dropped now.
     #[doc(hidden)]
-    pub fn set_responses_elsewhere(&mut self, open: Vec<OpenResponse>) {
-        self.exchanges.set_responses_elsewhere(open);
+    pub fn respond_later(&mut self, request: &Packet) {
+        self.exchanges.respond_later(request);
+        let asked = self.asked(request);
+        let asked = asked.and_then(|index| self.asked.remove(index));
+        let key = asked.map_or_else(|| Key::of(request), |asked| asked.key);
+        self.keep(key, request.get_token(), None);
+    }
+
+    /// See [`Exchanges::drop_responses`].
+    #[doc(hidden)]
+    pub fn drop_responses(&mut self) -> Vec<u16> {
+        self.exchanges.drop_responses()
     }
 
     /// See [`Exchanges::notify_at`].
     #[doc(hidden)]
-    pub fn notify_at(&self, confirmable: bool) -> Option<Duration> {
-        self.exchanges.notify_at(confirmable)
+    pub fn notify_at(&self, confirmable: bool, due: Duration) -> Option<Duration> {
+        self.exchanges.notify_at(confirmable, due)
     }
 
     /// See [`Exchanges::unacknowledged_since`].

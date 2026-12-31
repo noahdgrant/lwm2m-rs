@@ -906,11 +906,7 @@ pub struct Client<R> {
     next_ticket: TicketId,
     /// The oldest first.
     waiting: Vec<Waiting>,
-    /// Requests to observe that are not confirmable, and whose answer has to wait for other messages.
-    deferred: VecDeque<Packet>,
     max_waiting_requests: usize,
-    /// How many of `deferred` there may be, and how many bytes of options and payload.
-    max_deferred: (usize, usize),
     fresh: Fresh,
     /// Until when the server may not change rights or instances: see [`Client::hold_rights`].
     held_until: Option<Duration>,
@@ -1025,11 +1021,6 @@ impl<R: Random> Client<R> {
             dispatcher,
             next_ticket,
             waiting: Vec::new(),
-            deferred: VecDeque::new(),
-            max_deferred: (
-                config.max_observations,
-                config.max_composite_observations_size,
-            ),
             max_waiting_requests: config.max_waiting_requests,
             fresh: Fresh::new(config.fresh_within),
             observations,
@@ -1619,7 +1610,6 @@ impl<R: Random> Client<R> {
         let body = |_: &Packet| blockwise::Body::Whole(usize::MAX);
         self.transfers.receive_as(datagram, now, admit, body);
         self.handle_transfers(objects, now);
-        self.answer_deferred(objects, now);
         self.look_at(objects);
         self.update_if_prompted(now);
         self.report(objects, now);
@@ -1645,7 +1635,6 @@ impl<R: Random> Client<R> {
         }
         self.transfers.handle_timeout(now);
         self.handle_transfers(objects, now);
-        self.answer_deferred(objects, now);
         let (expired, waiting) = mem::take(&mut self.waiting)
             .into_iter()
             .partition(|waiting: &Waiting| waiting.expires <= now);
@@ -1712,11 +1701,8 @@ impl<R: Random> Client<R> {
         let transfers = self.transfers.poll_timeout();
         let sending = self.sending.as_ref().and_then(|sending| sending.respond_by);
         let give_up = self.give_up_at();
-        let deferred = self.transfers.notify_at(false);
-        let deferred = deferred.filter(|_| !self.deferred.is_empty());
         let all = [
             own,
-            deferred,
             self.leave_by(),
             transfers,
             observations,
@@ -1757,8 +1743,7 @@ impl<R: Random> Client<R> {
             }
             State::Registering { .. } | State::Deregistering { .. } => return None,
         };
-        let waits = !self.waiting.is_empty() || !self.deferred.is_empty();
-        if !is_done || waits || self.observations.is_looking() {
+        if !is_done || !self.waiting.is_empty() || self.observations.is_busy() {
             return None;
         }
         let from = self.active_at.saturating_add(stay);
@@ -2163,15 +2148,11 @@ impl<R: Random> Client<R> {
                     let ended = self.observations.cancel(token);
                     self.events.extend(ended);
                     // Those that still wait for their first answer get it as a Read does.
-                    let waiting = self.waiting.iter_mut().map(|it| &mut it.request);
-                    for request in waiting.chain(&mut self.deferred) {
+                    for Waiting { request, .. } in &mut self.waiting {
                         if request.get_token() == token {
                             request.clear_option(CoapOption::Observe);
                         }
                     }
-                }
-                if self.has_to_wait(&request) {
-                    return self.defer(request);
                 }
                 self.ask(
                     request,
@@ -2184,36 +2165,6 @@ impl<R: Random> Client<R> {
             State::Idle | State::Retrying(_) | State::Disabled(_) | State::Registering { .. } => {
                 self.transfers.ignore(&request);
             }
-        }
-    }
-
-    /// Whether the first notification that answers a request has to wait for other messages (RFC 7641,
-    /// section 4.5.1). One in an acknowledgement does not.
-    fn has_to_wait(&self, request: &Packet) -> bool {
-        request.header.get_type() == MessageType::NonConfirmable
-            && observes(request)
-            && (!self.deferred.is_empty()
-                || self.transfers.notify_at(false) != Some(Duration::ZERO))
-    }
-
-    /// Keeps a request until its answer can go, so that this has the values of then. Without room it is
-    /// as if it were lost, and the server asks again.
-    fn defer(&mut self, request: Packet) {
-        let (count, size) = self.max_deferred;
-        let held = self.deferred.iter().chain([&request]).map(size_of);
-        if self.deferred.len() < count && held.sum::<usize>() <= size {
-            self.deferred.push_back(request);
-        }
-    }
-
-    /// Answers the requests that waited for others.
-    fn answer_deferred(&mut self, objects: &mut dyn Objects, now: Duration) {
-        self.transfers.note_time(now);
-        while self.transfers.notify_at(false) == Some(Duration::ZERO)
-            && let Some(request) = self.deferred.pop_front()
-        {
-            let expires = now.saturating_add(self.patience);
-            self.ask(request, expires, None, objects, now);
         }
     }
 
@@ -2343,7 +2294,9 @@ impl<R: Random> Client<R> {
         }
     }
 
-    /// Answers a request that observes what it reads.
+    /// Answers a request that observes what it reads. An answer that cannot leave yet is only owed, and
+    /// made when it can: until then the server may lose a right, or what it asked for may be gone or have
+    /// changed.
     fn observe(
         &mut self,
         request: &Packet,
@@ -2353,16 +2306,31 @@ impl<R: Random> Client<R> {
         objects: &mut dyn Objects,
         now: Duration,
     ) {
+        let confirmable = request.header.get_type() == MessageType::Confirmable;
         // The attributes and defaults may be others than at the last look.
         let (observations, context) = self.observing(objects, now);
         let dispatcher = context.dispatcher;
         let observer = context.transfers.observer(request);
         let (accepted, ended) = observations.accept(&observer, &reading, dispatcher, &mut response);
         self.events.extend(ended);
+        let leaves_at = self.transfers.respond_at(request);
+        if accepted && leaves_at.is_none_or(|at| at > now) {
+            self.transfers.respond_later(request);
+            let observed = reading.scope.observed();
+            (self.observations).add_owed(
+                observer,
+                reading,
+                confirmable,
+                told,
+                now,
+                &self.dispatcher,
+            );
+            self.events.push_back(observed);
+            return;
+        }
         if let Ok(id) = self.respond(request, response)
             && accepted
         {
-            let confirmable = request.header.get_type() == MessageType::Confirmable;
             let sent = Sent::new(
                 now,
                 id.map(|id| (id, confirmable)),
@@ -2407,7 +2375,12 @@ impl<R: Random> Client<R> {
             // The others are a response that is not wanted any more.
             Ok(None) | Err(_) => {}
         }
-        if observes(request) && sent.is_ok() && !is_notification {
+        let observes = observe::action(request) == Some(Action::Register)
+            && matches!(
+                request.header.code,
+                MessageClass::Request(RequestType::Get | RequestType::Fetch)
+            );
+        if observes && sent.is_ok() && !is_notification {
             // It tells the server that it is not on the list of observers, also when it was before (RFC
             // 7641, sections 4.1 and 4.2).
             let ended = self.observations.cancel(request.get_token());
@@ -2669,7 +2642,9 @@ impl<R: Random> Client<R> {
         #[cfg(feature = "firmware-update")]
         self.lose_uploads();
         self.waiting.clear();
-        self.deferred.clear();
+        for id in self.transfers.drop_responses() {
+            self.observations.dropped_before_sent(id);
+        }
     }
 
     /// Forgets the messages of the connection there was.
@@ -2772,21 +2747,6 @@ fn location(created: &Packet) -> Result<Vec<Vec<u8>>, Failure> {
         return Err(Failure::Location);
     }
     Ok(segments.iter().cloned().collect())
-}
-
-/// Whether a request is one to observe.
-fn observes(request: &Packet) -> bool {
-    observe::action(request) == Some(Action::Register)
-        && matches!(
-            request.header.code,
-            MessageClass::Request(RequestType::Get | RequestType::Fetch)
-        )
-}
-
-/// How many bytes the options and the payload have.
-fn size_of(packet: &Packet) -> usize {
-    let options = packet.options().flat_map(|(_, values)| values);
-    packet.payload.len() + options.map(Vec::len).sum::<usize>()
 }
 
 /// Whether it is a Register, and not an Update, which has the path of the registration.
@@ -3238,7 +3198,12 @@ mod tests {
     fn an_update_that_waits_past_the_lifetime_is_a_register_instead() {
         // The De-register of a client before, or a Send, that nobody acknowledged.
         let mut client = registered(120);
-        client.transfers.set_elsewhere(vec![START + seconds(247)]);
+        client
+            .transfers
+            .set_elsewhere(vec![lwm2m_core::exchange::OpenMessage::request(
+                START + seconds(247),
+                &Default::default(),
+            )]);
         client.update(START);
         assert_eq!(client.poll_transmit(START), None);
         let (now, events) = run(&mut client, START);
@@ -3252,7 +3217,12 @@ mod tests {
     #[test]
     fn the_lifetime_counts_from_when_an_update_that_waited_is_sent() {
         let mut client = registered(1000);
-        client.transfers.set_elsewhere(vec![START + seconds(247)]);
+        client
+            .transfers
+            .set_elsewhere(vec![lwm2m_core::exchange::OpenMessage::request(
+                START + seconds(247),
+                &Default::default(),
+            )]);
         client.update(START);
         let sent_at = START + seconds(247);
         client.handle_timeout(sent_at);

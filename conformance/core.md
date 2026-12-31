@@ -344,7 +344,7 @@ These rows are about a client with the feature `access-control`. One without it 
 | 8.2.3-6 | 7.3.2.4 | A Discover of an object takes no right | Client | Yes | `a_server_without_the_right_learns_whether_there_is_an_instance_and_no_more` |
 | 8.2.3-7 | 7.3.2.4 | A Read or an Observe of an object has the instances that the server may read, together | Client | Yes | `a_read_of_an_object_leaves_out_what_the_server_may_not_read` |
 | 8.2.3-8 | 7.3.2.4 | A Write-Attributes of an object is done | Client | Yes | `a_read_of_an_object_leaves_out_what_the_server_may_not_read` |
-| 8.2.4-1 | 7.3.2.5 | Before each notification the client sees whether the server may still read it, and does not send it if not | Client | Yes | `a_server_is_not_notified_of_what_it_may_not_read_any_more`, `a_value_that_waits_for_its_turn_is_not_sent_once_the_right_to_it_is_gone` |
+| 8.2.4-1 | 7.3.2.5 | Before each notification the client sees whether the server may still read it, and does not send it if not | Client | Yes | `a_server_is_not_notified_of_what_it_may_not_read_any_more`, `a_value_that_waits_for_its_turn_is_not_sent_once_the_right_to_it_is_gone`, `a_first_answer_that_waits_has_nothing_that_the_server_lost_the_right_to` |
 
 ## Appendix C Data Types
 

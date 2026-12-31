@@ -356,6 +356,9 @@ impl Asked {
 struct Outgoing {
     id: u16,
     confirmable: bool,
+    /// Since when it waits, but [`Duration::ZERO`] for a notification with values, also when it is the
+    /// answer to a request to observe: that is only made when it can go at once.
+    since: Duration,
     /// Set if it is a request.
     request: Option<Asked>,
     datagram: Vec<u8>,
@@ -377,20 +380,81 @@ impl Open {
     }
 }
 
-/// A notification or a response that is outstanding, or is to be sent (RFC 7641, section 4.5.1).
+/// A message on one connection that those on others to the same peer may have to wait for.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
-pub struct OpenResponse {
-    /// Since when the peer has not acknowledged it, if it is confirmable.
-    since: Option<Duration>,
-    /// Until when it counts at most. [`Duration::MAX`] for one that is still to be sent, which only
-    /// others that come after it wait for.
-    until: Duration,
+pub enum OpenMessage {
+    /// It is confirmable, was sent at `since`, and counts until `until` at most.
+    Unacknowledged {
+        is_request: bool,
+        since: Duration,
+        until: Duration,
+    },
+    /// A notification that is not confirmable, and counts until then (RFC 7641, section 4.5.1).
+    Spaced(Duration),
+    /// It is to be sent: see [`Outgoing::since`].
+    Waiting {
+        is_request: bool,
+        confirmable: bool,
+        since: Duration,
+    },
 }
 
-impl OpenResponse {
-    fn is_sent(&self) -> bool {
-        self.until < Duration::MAX
+impl OpenMessage {
+    /// A request that nobody has acknowledged, which counts until then.
+    pub fn request(until: Duration, params: &Params) -> Self {
+        Self::Unacknowledged {
+            is_request: true,
+            since: until.saturating_sub(params.exchange_lifetime()),
+            until,
+        }
+    }
+
+    /// What it is for messages to another peer, when there is no room for more to any: only those that
+    /// are confirmable and were sent count.
+    pub fn for_others(self) -> Option<Self> {
+        match self {
+            Self::Unacknowledged { since, until, .. } => Some(Self::Unacknowledged {
+                is_request: true,
+                since,
+                until,
+            }),
+            Self::Spaced(_) | Self::Waiting { .. } => None,
+        }
+    }
+
+    /// Until when it counts, if it was sent.
+    pub fn until(&self) -> Option<Duration> {
+        match *self {
+            Self::Unacknowledged { until, .. } | Self::Spaced(until) => Some(until),
+            Self::Waiting { .. } => None,
+        }
+    }
+
+    pub fn is_confirmable(&self) -> bool {
+        match *self {
+            Self::Unacknowledged { .. } => true,
+            Self::Spaced(_) => false,
+            Self::Waiting { confirmable, .. } => confirmable,
+        }
+    }
+
+    fn is_request(&self) -> bool {
+        match *self {
+            Self::Unacknowledged { is_request, .. } | Self::Waiting { is_request, .. } => {
+                is_request
+            }
+            Self::Spaced(_) => false,
+        }
+    }
+
+    /// Until when one that has waited since then has to wait for it at most. [`Duration::MAX`] when
+    /// that is for the peer to say, and `None` when it goes first.
+    fn holds_up(&self, waits_since: Duration) -> Option<Duration> {
+        match *self {
+            Self::Waiting { since, .. } => (since <= waits_since).then_some(Duration::MAX),
+            _ => self.until(),
+        }
     }
 }
 
@@ -426,6 +490,8 @@ pub struct Exchanges {
     params: Params,
     next_id: u16,
     reuse: Reuse,
+    /// The last time that it was told.
+    now: Duration,
     random: u32,
     /// Sent whatever is in flight: acknowledgements, resets and non-confirmable messages that are no
     /// notifications. No other, so that none goes out that is not counted.
@@ -439,13 +505,10 @@ pub struct Exchanges {
     /// Requests that were acknowledged, also those that were given up since. At most
     /// `max_outstanding`.
     acknowledged: Vec<Open>,
-    /// Until when at most each message counts that is outstanding on other connections to the same
-    /// peer, or was on earlier ones.
-    elsewhere: Vec<Duration>,
+    /// What is outstanding on other connections to the same peer, or was on earlier ones, or waits there.
+    elsewhere: Vec<OpenMessage>,
     /// Until when each notification counts that was sent and is not confirmable.
     spaced: Vec<Duration>,
-    /// The notifications and responses that are outstanding on other connections to the same peer.
-    responses_elsewhere: Vec<OpenResponse>,
     /// The last non-confirmable messages sent, as many as `max_remembered`, to know which one a
     /// reset is for: the ID, and the token of a request.
     unconfirmed: VecDeque<(u16, Option<Vec<u8>>)>,
@@ -480,7 +543,7 @@ impl Exchanges {
             acknowledged: Vec::new(),
             elsewhere: Vec::new(),
             spaced: Vec::new(),
-            responses_elsewhere: Vec::new(),
+            now: Duration::ZERO,
             unconfirmed: VecDeque::new(),
             unanswered: Vec::new(),
             expected: Vec::new(),
@@ -531,7 +594,8 @@ impl Exchanges {
             MessageType::NonConfirmable => false,
             MessageType::Acknowledgement | MessageType::Reset => return Err(SendError::Kind),
         };
-        let waits = confirmable || request.is_none() && observe::sequence(&packet).is_some();
+        let notifies = request.is_none() && observe::sequence(&packet).is_some();
+        let waits = confirmable || notifies;
         if waits && self.waiting.len() + self.in_flight.len() >= self.params.outstanding_limit() {
             return Err(SendError::Full);
         }
@@ -554,13 +618,25 @@ impl Exchanges {
             self.unconfirmed.push_back((id, token));
         }
         if waits {
-            self.waiting.push_back(Outgoing {
+            let mut waiting = self.waiting.iter();
+            // A notification has the values of now, so it goes before the answers.
+            let answer = waiting.position(|it| it.request.is_none() && it.since > Duration::ZERO);
+            let answer = answer.filter(|_| notifies);
+            let since = match notifies {
+                true => Duration::ZERO,
+                // Only a notification has zero.
+                false => self.now.max(Duration::from_nanos(1)),
+            };
+            let message = Outgoing {
                 id,
                 confirmable,
+                since,
                 request,
                 datagram,
                 is_let_go: false,
-            });
+            };
+            let index = answer.unwrap_or(self.waiting.len());
+            self.waiting.insert(index, message);
         } else {
             self.ready.push_back(datagram);
         }
@@ -617,6 +693,36 @@ impl Exchanges {
             self.received[index].answered = true;
         }
         Ok(id)
+    }
+
+    /// When the response to this request can leave, as [`notify_at`](Self::notify_at) says it of a
+    /// notification that is due now. One that goes in the acknowledgement always can.
+    #[doc(hidden)]
+    pub fn respond_at(&self, request: &Packet) -> Option<Duration> {
+        let confirmable = request.header.get_type() == MessageType::Confirmable;
+        let received = self.record(request).and_then(|at| self.received.get(at));
+        match confirmable && received.is_some_and(|it| it.reply.is_none()) {
+            true => Some(Duration::ZERO),
+            false => self.notify_at(confirmable, self.now),
+        }
+    }
+
+    /// Takes that a request will be answered with a notification, so that nothing else answers it.
+    #[doc(hidden)]
+    pub fn respond_later(&mut self, request: &Packet) {
+        let index = self.record(request);
+        if let Some(received) = index.and_then(|at| self.received.get_mut(at)) {
+            received.answered = true;
+        }
+    }
+
+    /// Drops the responses that wait to be sent, and gives their message IDs. No event comes of them.
+    #[doc(hidden)]
+    pub fn drop_responses(&mut self) -> Vec<u16> {
+        let dropped = self.waiting.iter().filter(|it| it.request.is_none());
+        let dropped = dropped.map(|it| it.id).collect();
+        self.waiting.retain(|it| it.request.is_some());
+        dropped
     }
 
     /// Tells the peer its request arrived, when the response will take a while, so that it
@@ -798,10 +904,10 @@ impl Exchanges {
     /// Tells the time, as each call that takes it does.
     pub fn note_time(&mut self, now: Duration) {
         self.reuse.note_time(now);
+        self.now = self.now.max(now);
         self.unheard.retain(|open| open.until > now);
-        self.elsewhere.retain(|until| *until > now);
+        (self.elsewhere).retain(|open| open.until().is_none_or(|until| until > now));
         self.spaced.retain(|until| *until > now);
-        self.responses_elsewhere.retain(|open| open.until > now);
         let mut acknowledged = core::mem::take(&mut self.acknowledged);
         acknowledged.retain(|open| open.until > now || self.is_waited_for(open));
         self.acknowledged = acknowledged;
@@ -924,7 +1030,9 @@ impl Exchanges {
     }
 
     fn outstanding(&self) -> usize {
-        self.in_flight.len() + self.unheard.len() + self.elsewhere.len()
+        let elsewhere = self.elsewhere.iter();
+        let elsewhere = elsewhere.filter(|open| open.is_confirmable() && open.until().is_some());
+        self.in_flight.len() + self.unheard.len() + elsewhere.count()
     }
 
     /// The confirmable notifications and responses that are not acknowledged.
@@ -932,23 +1040,46 @@ impl Exchanges {
         (self.in_flight.iter()).filter(|sent| sent.message.request.is_none())
     }
 
+    /// The same elsewhere, with those that are not confirmable and those that wait.
+    fn responses_elsewhere(&self) -> impl Iterator<Item = &OpenMessage> {
+        self.elsewhere.iter().filter(|open| !open.is_request())
+    }
+
     /// Which of those that wait is to be sent now.
     fn next_to_send(&self) -> Option<usize> {
         let limit = self.params.nstart.max(1);
         let has_room = self.outstanding() < limit;
-        let elsewhere = self.responses_elsewhere.iter();
-        let elsewhere = elsewhere.filter(|open| open.is_sent()).count();
+        let elsewhere = self.responses_elsewhere();
+        let elsewhere = elsewhere.filter(|open| open.until().is_some()).count();
         let responses = self.responses().count() + self.spaced.len() + elsewhere;
         self.waiting.iter().position(|message| {
-            (has_room || !message.confirmable) && (message.request.is_some() || responses < limit)
+            let is_request = message.request.is_some();
+            // A response that has waited for longer goes first on whatever connection it is, and a
+            // notification before a request, as it has the values of now.
+            let is_ahead = |other: &OpenMessage| match *other {
+                OpenMessage::Waiting {
+                    is_request: false,
+                    confirmable,
+                    since,
+                } => match is_request {
+                    true => confirmable && since == Duration::ZERO && responses < limit,
+                    false => since < message.since,
+                },
+                _ => false,
+            };
+            (has_room || !message.confirmable)
+                && (is_request || responses < limit)
+                && !self.elsewhere.iter().any(is_ahead)
         })
     }
 
-    /// From when on a notification goes out at once (RFC 7641, section 4.5.1), so that its values are to
-    /// be taken no sooner. One that is confirmable needs the room of a request too. `None` when that is
-    /// for the peer to say, or when others are still to be sent.
+    /// From when on a notification goes out at once (RFC 7641, section 4.5.1) that was due at `due`, so
+    /// that its values are to be taken no sooner. One that is confirmable needs the room of a request
+    /// too. `None` when that is for the peer to say, or when others are still to be sent. An answer
+    /// that waits, or a request elsewhere, only counts when it has done so for longer. A confirmable one
+    /// that has no room itself is not in the way of one that is not confirmable.
     #[doc(hidden)]
-    pub fn notify_at(&self, confirmable: bool) -> Option<Duration> {
+    pub fn notify_at(&self, confirmable: bool, due: Duration) -> Option<Duration> {
         let limit = self.params.nstart.max(1);
         let after = |until: &mut Vec<Duration>, unknown: usize| {
             // Once this one is over, few enough are left.
@@ -957,34 +1088,44 @@ impl Exchanges {
             let at = last.map_or(Some(Duration::ZERO), |last| until.get(last).copied());
             at.filter(|at| *at < Duration::MAX)
         };
-        let queued = self.waiting.iter().filter(|it| it.request.is_none());
-        let elsewhere = self.responses_elsewhere.iter().map(|open| open.until);
+        let ahead = |it: &&Outgoing| it.request.is_some() || it.since <= due;
+        let queued = self.waiting.iter().filter(ahead);
+        let has_room = self.outstanding() < limit;
+        let responses = queued.clone().filter(|it| it.request.is_none());
+        let responses = responses.filter(|it| has_room || !it.confirmable).count();
+        let elsewhere = self.responses_elsewhere();
+        let elsewhere =
+            elsewhere.filter(|it| has_room || !it.is_confirmable() || it.until().is_some());
+        let elsewhere = elsewhere.filter_map(|open| open.holds_up(due));
         let mut until: Vec<_> = self.spaced.iter().copied().chain(elsewhere).collect();
-        let responses = after(&mut until, self.responses().count() + queued.count())?;
+        let responses = after(&mut until, self.responses().count() + responses)?;
         if !confirmable {
             return Some(responses);
         }
+        let elsewhere = self.elsewhere.iter().filter(|open| open.is_confirmable());
+        let elsewhere = elsewhere.filter_map(|open| open.holds_up(due));
         let unheard = self.unheard.iter().map(|open| open.until);
-        let mut until: Vec<_> = unheard.chain(self.elsewhere.iter().copied()).collect();
-        let room = after(&mut until, self.in_flight.len() + self.waiting())?;
+        let mut until: Vec<_> = unheard.chain(elsewhere).collect();
+        let queued = queued.filter(|it| it.confirmable).count();
+        let room = after(&mut until, self.in_flight.len() + queued)?;
         Some(responses.max(room))
     }
 
     /// Since when the peer has not acknowledged a notification or a response, on whatever connection, or
-    /// the requests that leave no room for one.
+    /// what leaves no room for one.
     #[doc(hidden)]
     pub fn unacknowledged_since(&self) -> Option<Duration> {
-        let elsewhere = self.responses_elsewhere.iter();
-        let here = self.responses().map(|sent| sent.first_sent);
-        let responses = here.chain(elsewhere.filter_map(|open| open.since));
-        let lifetime = self.params.exchange_lifetime();
-        let in_flight = self.in_flight.iter();
-        let requests = in_flight.filter(|sent| sent.message.request.is_some());
-        let unheard = self.unheard.iter();
-        let requests = (requests.map(|sent| sent.first_sent))
-            .chain(unheard.map(|open| open.until.saturating_sub(lifetime)));
-        let is_full = requests.clone().count() >= self.params.nstart.max(1);
-        responses.chain(requests.filter(|_| is_full)).min()
+        let elsewhere = self.elsewhere.iter().copied();
+        let all = self.unacknowledged().chain(elsewhere).filter_map(|open| {
+            let since = match open {
+                OpenMessage::Unacknowledged { since, .. } => since,
+                _ => return None,
+            };
+            Some((since, open.is_request()))
+        });
+        let is_full = all.clone().count() >= self.params.nstart.max(1);
+        let all = all.filter(|(_, is_request)| is_full || !is_request);
+        all.map(|(since, _)| since).min()
     }
 
     /// When the first of the requests that were given up, or are outstanding elsewhere, does not count
@@ -995,7 +1136,7 @@ impl Exchanges {
         let acknowledged = acknowledged.filter(|open| in_queue_mode && !self.is_waited_for(open));
         let given_up = self.unheard.iter().chain(acknowledged);
         let given_up = given_up.map(|open| open.until);
-        given_up.chain(self.elsewhere.iter().copied()).min()
+        given_up.chain(self.confirmable_elsewhere()).min()
     }
 
     /// The same, when all there is to do is to wait for that before a message can be sent.
@@ -1015,7 +1156,7 @@ impl Exchanges {
     /// Whether a request is outstanding that has left the device, also if it was given up.
     #[doc(hidden)]
     pub fn has_outstanding(&self, now: Duration) -> bool {
-        let mut elsewhere = self.elsewhere.iter().copied();
+        let mut elsewhere = self.confirmable_elsewhere();
         self.requests_until().any(|until| until > now) || elsewhere.any(|until| until > now)
     }
 
@@ -1028,50 +1169,52 @@ impl Exchanges {
             .chain(self.unheard.iter().map(|open| open.until))
     }
 
-    /// The same for each message, for as long as this connection is there.
-    #[doc(hidden)]
-    pub fn outstanding_until(&self) -> impl Iterator<Item = Duration> {
-        // Also a request that has not left yet: it keeps its place, and may leave when it is due.
-        let others = self.in_flight.iter();
-        let others = others.filter(|sent| self.counts_until(sent).is_none());
-        let wait = self.params.max_transmit_wait();
-        (self.requests_until()).chain(others.map(move |sent| sent.first_sent.saturating_add(wait)))
+    /// Until when those count that are confirmable and outstanding elsewhere.
+    fn confirmable_elsewhere(&self) -> impl Iterator<Item = Duration> {
+        let elsewhere = self.elsewhere.iter().filter(|open| open.is_confirmable());
+        elsewhere.filter_map(OpenMessage::until)
     }
 
-    /// Takes that these are outstanding on other connections to the same peer, or were on earlier
-    /// ones, each until this time at most.
-    #[doc(hidden)]
-    pub fn set_elsewhere(&mut self, until: Vec<Duration>) {
-        self.elsewhere = until;
-    }
-
-    /// The notifications and responses that are outstanding here, or to be sent, for as long as this
-    /// connection is there.
-    #[doc(hidden)]
-    pub fn open_responses(&self) -> impl Iterator<Item = OpenResponse> {
+    /// The confirmable messages that are outstanding here, for as long as this connection is there.
+    fn unacknowledged(&self) -> impl Iterator<Item = OpenMessage> + Clone {
         let wait = self.params.max_transmit_wait();
-        let unacknowledged = self.responses().map(move |sent| OpenResponse {
-            since: Some(sent.first_sent),
-            until: sent.first_sent.saturating_add(wait),
+        let in_flight = self.in_flight.iter().map(move |sent| {
+            let counts_until = self.counts_until(sent);
+            // Also a request that has not left yet: it keeps its place, and may leave when it is due.
+            let last = sent.first_sent.saturating_add(wait);
+            OpenMessage::Unacknowledged {
+                is_request: sent.message.request.is_some(),
+                since: sent.first_sent,
+                until: counts_until.unwrap_or(last),
+            }
         });
-        let queued = self.waiting.iter().filter(|it| it.request.is_none());
-        let queued = queued.map(|_| Duration::MAX);
-        let others = self.spaced.iter().copied().chain(queued);
-        unacknowledged.chain(others.map(|until| OpenResponse { since: None, until }))
+        let unheard = self.unheard.iter();
+        in_flight.chain(unheard.map(|open| OpenMessage::request(open.until, &self.params)))
     }
 
-    /// Takes that these are outstanding on other connections to the same peer.
+    /// All that others to the same peer may have to wait for.
     #[doc(hidden)]
-    pub fn set_responses_elsewhere(&mut self, open: Vec<OpenResponse>) {
-        self.responses_elsewhere = open;
+    pub fn open_messages(&self) -> impl Iterator<Item = OpenMessage> {
+        let spaced = self.spaced.iter().copied().map(OpenMessage::Spaced);
+        let waiting = self.waiting.iter().map(|it| OpenMessage::Waiting {
+            is_request: it.request.is_some(),
+            confirmable: it.confirmable,
+            since: it.since,
+        });
+        self.unacknowledged().chain(spaced).chain(waiting)
+    }
+
+    /// Takes that these are there on other connections to the same peer, or were on earlier ones.
+    #[doc(hidden)]
+    pub fn set_elsewhere(&mut self, open: Vec<OpenMessage>) {
+        self.elsewhere = open;
     }
 
     /// Until when at most another message may have to wait for those that are outstanding.
     #[doc(hidden)]
     pub fn free_by(&self) -> Option<Duration> {
-        (self.outstanding_until())
-            .chain(self.elsewhere.iter().copied())
-            .max()
+        let here = self.unacknowledged().filter_map(|open| open.until());
+        here.chain(self.confirmable_elsewhere()).max()
     }
 
     /// Takes that a datagram that [`poll_transmit`](Self::poll_transmit) has just given could not be
@@ -1114,10 +1257,7 @@ impl Exchanges {
         let deadlines = self.in_flight.iter().map(|sent| sent.deadline);
         let room = self.room_at(false).filter(|_| self.waiting() > 0);
         let has_responses = self.waiting.iter().any(|it| it.request.is_none());
-        let elsewhere = self.responses_elsewhere.iter();
-        let elsewhere = elsewhere
-            .filter(|open| open.is_sent())
-            .map(|open| open.until);
+        let elsewhere = self.responses_elsewhere().filter_map(OpenMessage::until);
         let responses = self.spaced.iter().copied().chain(elsewhere);
         let responses = responses.filter(|_| has_responses);
         deadlines.chain(wait).chain(room).chain(responses).min()
@@ -1645,7 +1785,8 @@ mod tests {
     fn what_is_outstanding_elsewhere_holds_up_a_message() {
         let mut exchanges = exchanges();
         let until = START + TICK;
-        exchanges.set_elsewhere(vec![until]);
+        let elsewhere = OpenMessage::request(until, &Params::default());
+        exchanges.set_elsewhere(vec![elsewhere]);
         exchanges.send(request(b"a")).unwrap();
         assert!(sent(&mut exchanges, START).is_empty());
         assert_eq!(exchanges.poll_timeout(), Some(until));
@@ -1725,7 +1866,7 @@ mod tests {
         let later = START + Duration::from_secs(3);
         exchanges.handle_timeout(later);
         let mut exchanges = exchanges.into_unheard();
-        assert_eq!(exchanges.outstanding_until().count(), 1);
+        assert_eq!(exchanges.open_messages().count(), 1);
         assert_eq!(tokens(&sent(&mut exchanges, later)), [b"a"]);
     }
 
@@ -1835,7 +1976,7 @@ mod tests {
         exchanges.receive(&bytes(&empty), START);
         assert_eq!(tokens(&sent(&mut exchanges, START)), [b"b"]);
         assert_eq!(exchanges.unacknowledged_since(), None);
-        assert_eq!(exchanges.notify_at(false), Some(START + SPACING));
+        assert_eq!(exchanges.notify_at(false, START), Some(START + SPACING));
     }
 
     #[test]
@@ -1860,10 +2001,10 @@ mod tests {
     fn a_notification_has_no_turn_while_another_waits_to_be_sent() {
         for kind in [MessageType::Confirmable, MessageType::NonConfirmable] {
             let mut exchanges = exchanges();
-            assert_eq!(exchanges.notify_at(false), Some(Duration::ZERO));
+            assert_eq!(exchanges.notify_at(false, START), Some(Duration::ZERO));
             exchanges.send(notification(kind, b"n")).unwrap();
-            assert_eq!(exchanges.notify_at(false), None);
-            assert_eq!(exchanges.notify_at(true), None);
+            assert_eq!(exchanges.notify_at(false, START), None);
+            assert_eq!(exchanges.notify_at(true, START), None);
         }
     }
 
@@ -1871,15 +2012,15 @@ mod tests {
     fn a_confirmable_notification_has_no_turn_while_a_request_counts() {
         let (mut exchanges, id, now) = given_up();
         // One request waits for it, and then goes first.
-        assert_eq!(exchanges.notify_at(true), None);
+        assert_eq!(exchanges.notify_at(true, START), None);
         exchanges.forget(b"b");
-        assert_eq!(exchanges.notify_at(true), Some(START + LIFETIME));
-        assert_eq!(exchanges.notify_at(false), Some(Duration::ZERO));
+        assert_eq!(exchanges.notify_at(true, START), Some(START + LIFETIME));
+        assert_eq!(exchanges.notify_at(false, START), Some(Duration::ZERO));
         assert_eq!(exchanges.unacknowledged_since(), Some(START));
         let mut empty = message(MessageType::Acknowledgement, MessageClass::Empty, b"");
         empty.header.message_id = id;
         exchanges.receive(&bytes(&empty), now);
-        assert_eq!(exchanges.notify_at(true), Some(Duration::ZERO));
+        assert_eq!(exchanges.notify_at(true, START), Some(Duration::ZERO));
         assert_eq!(exchanges.unacknowledged_since(), None);
     }
 
@@ -1889,6 +2030,198 @@ mod tests {
         let next = || notification(MessageType::NonConfirmable, b"n");
         let sent = (0..1000).take_while(|_| exchanges.send(next()).is_ok());
         assert_eq!(sent.count(), Params::default().outstanding_limit());
+    }
+
+    /// Answers a request to observe that is not confirmable.
+    fn answer_first(exchanges: &mut Exchanges, id: u16, token: &[u8]) -> u16 {
+        let mut request = request(token);
+        request.header.message_id = id;
+        request.header.set_type(MessageType::NonConfirmable);
+        exchanges.receive(&bytes(&request), START);
+        let mut answer = notification(MessageType::NonConfirmable, token);
+        answer.payload = vec![1];
+        let id = exchanges.respond(&request, answer).unwrap();
+        id.expect("it has a message of its own")
+    }
+
+    /// Answers a request that was acknowledged before.
+    fn answer_late(exchanges: &mut Exchanges) {
+        let request = request(b"l");
+        exchanges.receive(&bytes(&request), START);
+        exchanges.acknowledge(&request);
+        let answer = response(MessageType::Confirmable, 0, b"l");
+        exchanges.respond(&request, answer).unwrap();
+        // What acknowledges the request.
+        exchanges.ready.clear();
+    }
+
+    fn empty_to(id: u16) -> Vec<u8> {
+        let mut empty = message(MessageType::Acknowledgement, MessageClass::Empty, b"");
+        empty.header.message_id = id;
+        bytes(&empty)
+    }
+
+    #[test]
+    fn a_notification_goes_before_the_answers_that_wait() {
+        let mut exchanges = exchanges();
+        answer_late(&mut exchanges);
+        exchanges
+            .send(notification(MessageType::NonConfirmable, b"n"))
+            .unwrap();
+        assert_eq!(tokens(&sent(&mut exchanges, START)), [b"n"]);
+    }
+
+    #[test]
+    fn the_responses_that_wait_are_dropped_and_the_requests_not() {
+        let mut exchanges = exchanges();
+        let id = answer_first(&mut exchanges, 1, b"a");
+        exchanges.send(request(b"r")).unwrap();
+        assert_eq!(exchanges.drop_responses(), [id]);
+        assert_eq!(tokens(&sent(&mut exchanges, START)), [b"r"]);
+    }
+
+    #[test]
+    fn a_response_can_leave_in_the_acknowledgement_or_when_a_notification_can() {
+        for (kind, is_acknowledged, expected) in [
+            (MessageType::Confirmable, false, Some(Duration::ZERO)),
+            (MessageType::Confirmable, true, Some(START + SPACING)),
+            (MessageType::NonConfirmable, false, Some(START + SPACING)),
+        ] {
+            let mut exchanges = exchanges();
+            answer_first(&mut exchanges, 1, b"a");
+            sent(&mut exchanges, START);
+            let mut request = request(b"b");
+            request.header.message_id = 2;
+            request.header.set_type(kind);
+            exchanges.receive(&bytes(&request), START);
+            if is_acknowledged {
+                exchanges.acknowledge(&request);
+            }
+            assert_eq!(exchanges.respond_at(&request), expected);
+            // Nothing else answers it then, and the same message is not another request.
+            exchanges.respond_later(&request);
+            let answer = notification(kind, b"b");
+            let again = exchanges.respond(&request, answer);
+            assert_eq!(again, Err(SendError::Answered));
+            while exchanges.poll_event().is_some() {}
+            exchanges.receive(&bytes(&request), START);
+            assert_eq!(exchanges.poll_event(), None);
+        }
+    }
+
+    #[test]
+    fn the_message_that_has_waited_for_longest_goes_first_on_whatever_connection() {
+        let waiting = |is_request, confirmable, since| OpenMessage::Waiting {
+            is_request,
+            confirmable,
+            since,
+        };
+        for (since, is_first) in [
+            (Duration::ZERO, false),
+            (START - TICK, false),
+            (START, true),
+            (START + TICK, true),
+        ] {
+            let mut exchanges = exchanges();
+            answer_late(&mut exchanges);
+            exchanges.set_elsewhere(vec![waiting(false, false, since)]);
+            assert_eq!(sent(&mut exchanges, START).len(), usize::from(is_first));
+        }
+        // A notification that was due before leaves behind an answer here too.
+        let mut after = exchanges();
+        after.note_time(START + TICK);
+        answer_late(&mut after);
+        assert_eq!(after.notify_at(false, START), Some(Duration::ZERO));
+        assert_eq!(after.notify_at(false, START + TICK), None);
+        // A request waits for a notification that needs the same room, as that has the values of now.
+        for (confirmable, is_first) in [(true, false), (false, true)] {
+            let mut exchanges = exchanges();
+            exchanges.send(request(b"r")).unwrap();
+            exchanges.set_elsewhere(vec![waiting(false, confirmable, Duration::ZERO)]);
+            assert_eq!(sent(&mut exchanges, START).len(), usize::from(is_first));
+        }
+        // A notification that was due before leaves the answers and requests elsewhere behind.
+        let mut exchanges = exchanges();
+        exchanges.set_elsewhere(vec![waiting(false, true, START)]);
+        assert_eq!(exchanges.notify_at(true, START), None);
+        assert_eq!(
+            exchanges.notify_at(true, START - TICK),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn a_response_that_has_no_room_is_not_in_the_way_of_one_that_is_not_confirmable() {
+        let elsewhere = OpenMessage::Waiting {
+            is_request: false,
+            confirmable: true,
+            since: START - TICK,
+        };
+        let params = Params::default();
+        let request_elsewhere = OpenMessage::request(START + LIFETIME, &params);
+        for has_room in [true, false] {
+            let mut open = vec![elsewhere];
+            open.extend((!has_room).then_some(request_elsewhere));
+            let mut exchanges = exchanges();
+            exchanges.set_elsewhere(open.clone());
+            let at = exchanges.notify_at(false, START);
+            assert_eq!(at, (!has_room).then_some(Duration::ZERO));
+
+            // The same for one here.
+            let mut exchanges = self::exchanges();
+            answer_late(&mut exchanges);
+            exchanges.set_elsewhere(open[1..].to_vec());
+            assert_eq!(exchanges.notify_at(false, START + TICK), at);
+        }
+    }
+
+    #[test]
+    fn an_answer_without_observe_that_is_not_confirmable_does_not_count() {
+        let mut exchanges = exchanges();
+        let plain = || {
+            let code = MessageClass::Response(ResponseType::Content);
+            message(MessageType::NonConfirmable, code, b"a")
+        };
+        for packet in [
+            plain(),
+            plain(),
+            notification(MessageType::NonConfirmable, b"n"),
+            plain(),
+        ] {
+            exchanges.send(packet).unwrap();
+            assert_eq!(sent(&mut exchanges, START).len(), 1);
+        }
+    }
+
+    #[test]
+    fn an_answer_that_waits_for_a_notification_elsewhere_says_until_when() {
+        let mut exchanges = exchanges();
+        let until = START + SPACING;
+        exchanges.set_elsewhere(vec![OpenMessage::Spaced(until)]);
+        answer_first(&mut exchanges, 1, b"a");
+        assert!(sent(&mut exchanges, START).is_empty());
+        assert_eq!(exchanges.poll_timeout(), Some(until));
+        exchanges.handle_timeout(until);
+        assert_eq!(tokens(&sent(&mut exchanges, until)), [b"a"]);
+    }
+
+    #[test]
+    fn requests_that_leave_no_room_together_are_in_the_way_of_a_notification() {
+        let params = Params {
+            nstart: 2,
+            ..Params::default()
+        };
+        let mut exchanges = Exchanges::new(params, 1);
+        let id = exchanges.send(request(b"r")).unwrap();
+        sent(&mut exchanges, START);
+        assert_eq!(exchanges.unacknowledged_since(), None);
+        let until = START - TICK + params.exchange_lifetime();
+        exchanges.set_elsewhere(vec![OpenMessage::request(until, &params)]);
+        assert_eq!(exchanges.unacknowledged_since(), Some(START - TICK));
+        assert_eq!(exchanges.notify_at(true, START), Some(until));
+        exchanges.receive(&empty_to(id), START);
+        assert_eq!(exchanges.unacknowledged_since(), None);
+        assert_eq!(exchanges.notify_at(true, START), Some(Duration::ZERO));
     }
 
     #[test]

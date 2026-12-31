@@ -407,6 +407,27 @@ fn it_registers_again_when_it_slept_for_longer_than_the_lifetime() {
 }
 
 #[test]
+fn it_stays_awake_while_a_first_notification_waits_for_another() {
+    let mut config = Config::default();
+    config.confirm_every = seconds(3600);
+    config.awake_time = Duration::ZERO;
+    let mut peer = Peer::with(true, 3600, config);
+    for path in ["3/0/9", "3/0/16"] {
+        peer.ask(RequestType::Get, path, |request| {
+            request.header.set_type(MessageType::NonConfirmable);
+            request.set_token(path.into());
+            observe::set_action(request, Action::Register);
+        });
+    }
+    assert_eq!(peer.only().get_token(), b"3/0/9");
+    assert_eq!(peer.sleep(), None);
+    peer.now += seconds(3);
+    (peer.client).handle_timeout(&mut peer.objects, peer.now);
+    assert_eq!(peer.only().get_token(), b"3/0/16");
+    assert!(peer.sleep().is_some());
+}
+
+#[test]
 fn it_may_sleep_at_once_when_the_server_expects_nothing() {
     // The server refuses it, and disables itself. Queue Mode does not matter.
     let mut peer = Peer::with(false, 3600, Config::default());

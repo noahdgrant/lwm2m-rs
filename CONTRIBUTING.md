@@ -22,7 +22,7 @@ scripts/fuzz.sh data client --minutes 30
 
 When it finds something it prints the command that does the same again, such as `scripts/fuzz.sh client --seed 583`, which also says all that happened. The seed holds only until [tests/fuzz](tests/fuzz) or its randomness changes, so write a test of what it found beside the code. The targets and what they check are described there.
 
-The client's notifications have a simulation, `crates/lwm2m-client/tests/simulation.rs`, which `scripts/check.sh` runs with 400 random courses. After a change to observations, or to how messages are sent, run it with 20,000, and with others than those. Each course is given by its number:
+The client's notifications have a simulation, `crates/lwm2m-client/tests/simulation.rs`, of one client and of two accounts of one server. `scripts/check.sh` runs 400 random courses of each. After a change to observations, or to how messages are sent, run it with 20,000, and with others than those. Each course is given by its number:
 
 ```sh
 SIMULATION_RUNS=20000 cargo test --release -p lwm2m-client --all-features --test simulation

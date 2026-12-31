@@ -191,7 +191,7 @@ use lwm2m_core::{
     bootstrap::BootstrapRequest,
     coap::Packet,
     data::{DataFormat, Node},
-    exchange::SendError,
+    exchange::{OpenMessage, SendError},
     path::Path,
     random::Random,
     registration::{ProtocolVersion, Register},
@@ -1118,7 +1118,10 @@ impl<R: Random + Clone> Endpoint<R> {
         let everywhere = self.everywhere();
         let mut others = (everywhere.iter()).filter(|(of, ..)| *of != Some(peer));
         transfers.requests_until().any(|until| until > now)
-            || others.any(|(_, at, until)| Some(at) == here.as_ref() && *until > now)
+            || others.any(|(_, at, open)| {
+                let until = open.for_others().and_then(|open| open.until());
+                Some(at) == here.as_ref() && until.is_some_and(|until| until > now)
+            })
     }
 
     /// Tells it that a datagram that [`poll_transmit`](Self::poll_transmit) has just given for this peer
@@ -1163,63 +1166,47 @@ impl<R: Random + Clone> Endpoint<R> {
         servers.chain(bootstrap).chain(unheard)
     }
 
-    /// All that is outstanding, but over DTLS: with whom unless that connection is closed, the
-    /// [`place`] of the server, and until when it counts.
-    fn everywhere(&self) -> Vec<(Option<Peer>, String, Duration)> {
+    /// All that others may have to wait for, but over DTLS: with whom unless that connection is closed,
+    /// and the [`place`] of the server.
+    fn everywhere(&self) -> Vec<(Option<Peer>, String, OpenMessage)> {
+        let params = &self.config.client.transfers.exchange;
         let closed = self.outstanding.iter();
         let mut all: Vec<_> = closed
-            .map(|(place, until)| (None, place.clone(), *until))
+            .map(|(place, until)| (None, place.clone(), OpenMessage::request(*until, params)))
             .collect();
-        all.extend(self.on_all_connections(Transfers::outstanding_until));
-        all
-    }
-
-    /// Each of these, with whom it is, and the [`place`] of the server.
-    fn on_all_connections<'a, T: Iterator + 'a>(
-        &'a self,
-        which: impl Fn(&'a Transfers) -> T,
-    ) -> Vec<(Option<Peer>, String, T::Item)> {
-        let mut all = Vec::new();
         for (peer, uri, transfers) in self.all_transfers() {
-            let mut found = which(transfers).peekable();
-            if found.peek().is_some()
+            let mut open = transfers.open_messages().peekable();
+            if open.peek().is_some()
                 && let Some(place) = place(uri)
             {
-                all.extend(found.map(|one| (Some(peer), place.clone(), one)));
+                all.extend(open.map(|one| (Some(peer), place.clone(), one)));
             }
         }
         all
     }
 
     /// Tells each client what is outstanding on the other connections to its server, for all of which
-    /// there is one limit (RFC 7252, section 4.7). When there is no room for more in all, that is what
-    /// is outstanding to any server, so that a new message waits for the first that ends.
+    /// there is one limit (RFC 7252, section 4.7, and RFC 7641, section 4.5.1). When there is no room for
+    /// more in all, that is what is outstanding to any server, so that a new message waits for the first
+    /// that ends.
     fn share(&mut self, now: Duration) {
         (self.outstanding).retain(|(_, until)| *until > now);
         let all = self.everywhere();
         let nstart = self.config.client.transfers.exchange.nstart;
-        let is_full = all.len() >= nstart.max(MAX_OUTSTANDING);
-        // For notifications and responses there is a limit of their own (RFC 7641, section 4.5.1).
-        let responses = self.on_all_connections(Transfers::open_responses);
+        let outstanding = all.iter().filter_map(|(.., open)| open.for_others());
+        let is_full = outstanding.count() >= nstart.max(MAX_OUTSTANDING);
         for (peer, uri, transfers) in self.all_transfers_mut() {
             let mut elsewhere = Vec::new();
             if !all.is_empty()
                 && let Some(here) = place(uri)
             {
-                let others = (all.iter())
-                    .filter(|(of, at, _)| *of != Some(peer) && (is_full || *at == here));
-                elsewhere.extend(others.map(|(.., until)| *until));
+                let others = all.iter().filter(|(of, ..)| *of != Some(peer));
+                elsewhere.extend(others.filter_map(|(_, at, open)| match *at == here {
+                    true => Some(*open),
+                    false => open.for_others().filter(|_| is_full),
+                }));
             }
             transfers.set_elsewhere(elsewhere);
-            let mut elsewhere = Vec::new();
-            if !responses.is_empty()
-                && let Some(here) = place(uri)
-            {
-                let others = responses.iter();
-                let others = others.filter(|(of, at, _)| *of != Some(peer) && *at == here);
-                elsewhere.extend(others.map(|(.., open)| *open));
-            }
-            transfers.set_responses_elsewhere(elsewhere);
         }
     }
 
@@ -1679,7 +1666,8 @@ impl<R: Random + Clone> Endpoint<R> {
             .chain(self.bootstrap_at())
             .chain(self.purge_at())
             .chain(self.unheard.iter().flat_map(|it| {
-                let until = it.transfers.outstanding_until().max();
+                let open = it.transfers.open_messages();
+                let until = open.filter_map(|open| open.until()).max();
                 it.transfers.poll_timeout().into_iter().chain(until)
             }))
             .min()
