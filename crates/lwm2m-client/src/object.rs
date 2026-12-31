@@ -673,7 +673,8 @@ pub struct Resource {
     pub fixed: bool,
     /// What its values can be, if the object says it: see [`within`](Self::within).
     pub range: Option<Range>,
-    /// Whether a large value of it comes with [`Object::write_piece`].
+    /// Whether a large value of it comes with [`Object::write_piece`]. With a [`range`](Self::range)
+    /// it comes whole all the same.
     #[cfg(feature = "firmware-update")]
     pub in_pieces: bool,
 }
@@ -833,6 +834,9 @@ impl Resource {
     /// The same, but a value that is larger than a message comes piece by piece, with
     /// [`Object::write_piece`], and is never in memory as a whole. It has to be a resource with one
     /// value of [`ValueType::Opaque`] that can be written.
+    ///
+    /// With a [`Range`] this changes nothing: the value comes whole, so that its length is checked
+    /// before the object has any of it.
     #[cfg(feature = "firmware-update")]
     pub const fn in_pieces(mut self) -> Self {
         self.in_pieces = true;

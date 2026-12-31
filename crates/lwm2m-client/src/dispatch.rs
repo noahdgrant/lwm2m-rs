@@ -540,7 +540,9 @@ impl Dispatcher {
         // The right is checked with the first piece, to which there is an answer.
         let target = Target::find(objects, object, Some(instance), Need::Nothing).ok()?;
         let resource = target.resource(id).ok()?;
+        // One with a range comes whole, so that its length is checked before the object has any of it.
         let fits = resource.in_pieces
+            && resource.range.is_none()
             && resource.is_writable()
             && !resource.multiple
             && resource.value_type == Some(ValueType::Opaque)
