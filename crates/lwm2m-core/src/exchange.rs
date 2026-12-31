@@ -26,12 +26,28 @@ use crate::{
 #[doc(hidden)]
 pub const SPACING: Duration = Duration::from_secs(3);
 
+/// The most bytes that a message has, which fits in an IP packet of 1280 bytes with the headers of UDP
+/// and DTLS (RFC 7252, section 4.6). A message that is received may be larger.
+pub const MAX_MESSAGE: usize = 1152;
+
 /// How messages are sent again and how much is remembered (RFC 7252, section 4.8).
+///
+/// The defaults are those of the RFC. **They are safe in the Internet, and other values may not be**:
+/// whoever sets them has to see to it that the device and its server do not overload the network
+/// between them (section 4.8.1). `ack_timeout` and `nstart` have a rule of their own there.
+///
+/// Set the same on both sides. LwM2M has no message that tells the other what they are, and it has
+/// to know them: each side remembers a message for as long as its own values say
+/// ([`exchange_lifetime`](Self::exchange_lifetime)), and gives up on the other by them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Params {
     /// The least time to wait for an acknowledgement before the first retransmission
     /// (ACK_TIMEOUT).
+    ///
+    /// **It may not be shorter than the default**, 2 seconds, unless something else sees to it that
+    /// the network is not overloaded, such as a measurement of how long a round trip takes (RFC 7252,
+    /// section 4.8.1). This crate has nothing of the kind. A longer one is always good.
     pub ack_timeout: Duration,
     /// How much longer than `ack_timeout` that first wait may be, picked at random, in
     /// percent of it. ACK_RANDOM_FACTOR is this over 100, plus 1.
@@ -44,6 +60,9 @@ pub struct Params {
     /// A non-confirmable response with an Observe option is different, as nobody asks for each: no more
     /// notifications and responses may be outstanding than this either, and such a one is for 3 seconds
     /// (RFC 7641, section 4.5.1). It waits for others, and other responses for it. Requests do not.
+    ///
+    /// **It may not be more than the default**, 1, without what is said at
+    /// [`ack_timeout`](Self::ack_timeout) (RFC 7252, section 4.8.1).
     ///
     /// A request that the peer has neither acknowledged nor answered is outstanding until
     /// [`exchange_lifetime`](Self::exchange_lifetime) after it was first sent, also once it was given
@@ -218,7 +237,7 @@ pub enum SendError {
     TokenInUse,
     /// Its token is longer than 8 bytes (RFC 7252, section 3).
     TokenLength,
-    /// It is larger than [`MAX_SIZE`](Packet::MAX_SIZE), 1280 bytes.
+    /// It is larger than [`MAX_MESSAGE`], 1152 bytes, and what is large in it cannot go in blocks.
     TooLarge,
     /// The request was already answered.
     Answered,
@@ -234,6 +253,11 @@ pub enum SendError {
     /// peer keeps only one large response to them. Only
     /// [`Transfers`](crate::blockwise::Transfers) has it.
     InProgress,
+}
+
+fn encode(packet: &Packet) -> Result<Vec<u8>, SendError> {
+    let datagram = packet.to_bytes_with_limit(MAX_MESSAGE);
+    datagram.map_err(|_| SendError::TooLarge)
 }
 
 impl fmt::Display for SendError {
@@ -603,7 +627,7 @@ impl Exchanges {
 
         let id = self.free_id();
         packet.header.message_id = id;
-        let datagram = packet.to_bytes().map_err(|_| SendError::TooLarge)?;
+        let datagram = encode(&packet)?;
         if !self.reuse.allows(id) {
             return Err(SendError::TooFast);
         }
@@ -673,7 +697,7 @@ impl Exchanges {
             Some(index) if confirmable && self.received[index].reply.is_none() => {
                 response.header.set_type(MessageType::Acknowledgement);
                 response.header.message_id = request.header.message_id;
-                let datagram = response.to_bytes().map_err(|_| SendError::TooLarge)?;
+                let datagram = encode(&response)?;
                 self.received[index].reply = Some(datagram.clone());
                 self.ready.push_back(datagram);
                 None
@@ -3309,8 +3333,12 @@ mod tests {
             assert_eq!(exchanges.send(empty), Err(SendError::Kind));
         }
         let mut large = request(b"a");
-        large.payload = vec![0; Packet::MAX_SIZE];
-        assert_eq!(exchanges.send(large), Err(SendError::TooLarge));
+        // It has 4 bytes of a header, and one before the payload.
+        let most = MAX_MESSAGE - 5 - large.get_token().len();
+        large.payload = vec![0; most + 1];
+        assert_eq!(exchanges.send(large.clone()), Err(SendError::TooLarge));
+        large.payload = vec![0; most];
+        assert!(super::tests::exchanges().send(large).is_ok());
 
         let long = request(b"123456789");
         assert_eq!(exchanges.send(long), Err(SendError::TokenLength));
