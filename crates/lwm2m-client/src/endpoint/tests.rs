@@ -3842,6 +3842,22 @@ fn the_bootstrap_server_can_start_only_when_the_application_lets_it() {
 }
 
 #[test]
+fn a_bootstrap_that_the_device_begins_has_a_connection_of_its_own() {
+    // The device has one to its bootstrap server already, so that this can start a bootstrap.
+    let mut world = World::listening().server(1, Accept, any).start();
+    assert_eq!(world.log(), ["0 register 1", "0 connect"]);
+    let before = world.bootstrap_peer().unwrap();
+    world.is_by_hand = true;
+    (world.endpoint)
+        .bootstrap(&mut world.objects, world.now)
+        .unwrap();
+    world.settle();
+    assert_eq!(world.log(), ["0 bootstrap"]);
+    assert_ne!(world.asked_by.unwrap(), before);
+    assert!(!world.connected.contains_key(&before));
+}
+
+#[test]
 fn the_bootstrap_server_cannot_start_before_the_device_has_tried_its_accounts() {
     // It has no connection to it until a server has accepted it,
     let mut world = World::listening().server(1, Accept, |server| {

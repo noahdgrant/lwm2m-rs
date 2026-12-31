@@ -1286,6 +1286,12 @@ fn the_json_of_1_0_is_as_in_its_examples() {
     let nodes = vec![node("/3/0/0", string("Open Mobile Alliance"))];
     assert_eq!(decode(Json, "/3/0/0", payload), Ok(nodes.clone()));
     assert_eq!(encode(Json, "/3/0/0", &nodes), Ok(payload.to_vec()));
+
+    // In no example: bytes are in Base64, and not in that for URLs as in SenML.
+    let payload = br#"{"bn":"/3442/0/150","e":[{"sv":"Afv/"}]}"#;
+    let nodes = vec![node("/3442/0/150", Value::Opaque(vec![1, 0xfb, 0xff]))];
+    assert_eq!(decode(Json, "/3442/0/150", payload), Ok(nodes.clone()));
+    assert_eq!(encode(Json, "/3442/0/150", &nodes), Ok(payload.to_vec()));
 }
 
 #[test]

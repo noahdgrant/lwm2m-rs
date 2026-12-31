@@ -1162,6 +1162,10 @@ fn an_execute_of_anything_but_a_resource_is_not_allowed() {
     for uri in ["/3311", "/3311/0"] {
         assert_eq!(peer.post(uri, TEXT, "1"), "4.05", "{uri}");
     }
+    // What would be a Create, if it said its format.
+    let new = r#"[{"n":"/3311/7/1","vb":true}]"#;
+    assert_eq!(peer.execute("/3311", new), "4.05");
+    assert_eq!(peer.objects.2.lights.len(), 2);
     assert!(peer.objects.2.calls.is_empty());
     assert_eq!(peer.events(), []);
 }
@@ -2696,9 +2700,11 @@ fn the_device_object_has_what_it_is_given() {
     let mut device = Device::default();
     device.power_sources = BTreeMap::from([(0, 1), (3, 5)]);
     device.battery_level = Some(80);
+    device.firmware_version = Some("1.2".into());
     device.errors = vec![2, 5];
     device.clock = Some(|| 1_800_000_000);
     let mut peer = Peer::new((Server::new(1, 300), device));
+    assert_eq!(text(&peer.get("/3/0/3")), "1.2");
     assert_eq!(text(&peer.get("/3/0/6/3")), "5");
     assert_eq!(text(&peer.get("/3/0/9")), "80");
     assert_eq!(text(&peer.get("/3/0/11/1")), "5");
