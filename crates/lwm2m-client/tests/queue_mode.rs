@@ -13,6 +13,7 @@ use lwm2m_core::{
     observe::{self, Action},
     path::Path,
     registration::{Register, Update},
+    status::StatusCode,
 };
 
 const START: Duration = Duration::from_secs(1000);
@@ -276,15 +277,124 @@ fn it_wakes_to_notify() {
     let pmin = START + seconds(200);
     assert_eq!(peer.sleep(), Some((START + AWAKE, Some(pmin))));
     peer.sleep_through();
+    // The notification has the value of when it is sent.
+    peer.set_battery(69);
+    peer.now += seconds(1);
+    peer.update();
     let notification = peer.only();
-    assert_eq!(notification.payload, b"70");
+    assert_eq!(notification.payload, b"69");
+    let pmin = peer.now;
     assert_eq!(peer.sleep(), None);
     peer.now += seconds(1);
     peer.acknowledge(&notification);
     let pmax = pmin + seconds(1000);
     assert_eq!(peer.sleep(), Some((peer.now + AWAKE, Some(pmax))));
 
+    peer.events();
     peer.sleep_through();
+    peer.update();
+    assert_eq!(peer.only().payload, b"69");
+}
+
+#[test]
+fn it_sends_an_update_before_its_first_notification_or_send_after_it_was_away() {
+    let mut peer = Peer::new();
+    peer.observe("pmin=0");
+    let values = [Node::new(BATTERY, 80.into())];
+    let send = |peer: &mut Peer| {
+        let (objects, now) = (&mut peer.objects, peer.now);
+        (peer.client).send_values(&values, DataFormat::SenmlCbor, objects, now)
+    };
+
+    // While it is awake there is only the notification, or the Send.
+    peer.now += AWAKE - seconds(1);
+    peer.set_battery(70);
+    let notification = peer.only();
+    assert_eq!(notification.payload, b"70");
+    peer.acknowledge(&notification);
+    peer.events();
+    peer.now += AWAKE - seconds(1);
+    assert_eq!(send(&mut peer), Ok(()));
+    let sent = peer.only();
+    assert_eq!(code(&sent), "0.02");
+    peer.answer(&sent, ResponseType::Changed);
+    assert_eq!(peer.events(), [Event::Sent]);
+
+    peer.now += AWAKE;
+    // What has not changed is not sent, and needs no Update.
+    peer.set_battery(70);
+    assert_eq!(peer.sent(), []);
+    peer.set_battery(60);
+    peer.update();
+    let notification = peer.only();
+    assert_eq!(notification.payload, b"60");
+    peer.acknowledge(&notification);
+    peer.events();
+
+    peer.now += AWAKE;
+    assert_eq!(send(&mut peer), Ok(()));
+    peer.update();
+    let sent = peer.only();
+    assert!(!sent.payload.is_empty());
+    peer.answer(&sent, ResponseType::Changed);
+    assert_eq!(peer.events(), [Event::Sent]);
+
+    // One that is due anyway, or that the application asks for, is the only one.
+    peer.now += UPDATE;
+    peer.set_battery(50);
+    peer.update();
+    peer.now += seconds(1);
+    let notification = peer.only();
+    assert_eq!(notification.payload, b"50");
+    peer.acknowledge(&notification);
+    peer.events();
+    peer.now += AWAKE;
+    peer.client.update(peer.now);
+    assert_eq!(send(&mut peer), Ok(()));
+    peer.update();
+    let sent = peer.only();
+    peer.answer(&sent, ResponseType::Changed);
+    assert_eq!(peer.events(), [Event::Sent]);
+    assert_eq!(peer.sent(), []);
+}
+
+#[test]
+fn it_registers_again_when_the_update_after_it_was_away_is_refused() {
+    let mut peer = Peer::new();
+    peer.observe("pmin=0");
+    peer.now += AWAKE;
+    peer.set_battery(70);
+    let update = peer.only();
+    peer.answer(&update, ResponseType::NotFound);
+    let lost = peer.events();
+    let [Event::RegistrationLost(Failure::Refused { code, .. })] = lost[..] else {
+        panic!("{lost:?}");
+    };
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    peer.register();
+    assert_eq!(peer.sent(), []);
+}
+
+#[test]
+fn an_observation_that_ends_after_it_was_away_ends_after_an_update() {
+    let mut peer = Peer::new();
+    peer.observe("pmin=0");
+    peer.now += AWAKE;
+    peer.objects.1.battery_level = None;
+    (peer.client).values_changed(BATTERY, &mut peer.objects, peer.now);
+    let update = peer.only();
+    assert_eq!(code(&update), "0.02");
+    peer.answer(&update, ResponseType::Changed);
+    let last = peer.only();
+    assert_eq!(code(&last), "4.04");
+}
+
+#[test]
+fn a_device_that_is_not_in_queue_mode_notifies_without_an_update() {
+    let mut peer = Peer::with(false, 3600, Config::default());
+    peer.observe("pmin=0");
+    peer.now += AWAKE;
+    peer.set_battery(70);
     assert_eq!(peer.only().payload, b"70");
 }
 

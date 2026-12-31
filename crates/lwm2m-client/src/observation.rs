@@ -94,6 +94,8 @@ pub(crate) struct Defaults {
 pub(crate) struct Context<'a> {
     pub(crate) now: Duration,
     pub(crate) registered: bool,
+    /// Whether an Update has to come before anything that is sent.
+    pub(crate) is_away: bool,
     pub(crate) server: u16,
     pub(crate) dispatcher: &'a Dispatcher,
     pub(crate) transfers: &'a mut Transfers,
@@ -306,6 +308,8 @@ pub(crate) struct Observations {
     clock: Duration,
     /// When the last message of any of them left, also of one that is over.
     sent_at: Option<Duration>,
+    /// Whether something waits for an Update, as the device was away.
+    needs_update: bool,
 }
 
 /// What is left of the observations that are over.
@@ -343,7 +347,18 @@ impl Observations {
             over: Over::default(),
             clock: Duration::ZERO,
             sent_at: None,
+            needs_update: false,
         }
+    }
+
+    /// Whether to send an Update now, as the device was away and has something for the server.
+    pub(crate) fn take_needs_update(&mut self) -> bool {
+        mem::take(&mut self.needs_update)
+    }
+
+    /// Whether the server is still to get a first answer.
+    pub(crate) fn owes(&self) -> bool {
+        self.list.iter().any(|it| it.owed.is_some())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -1020,6 +1035,12 @@ impl Observations {
             }
             // It is gone, or cannot be read any more.
             Err(Refusal::Code(code) | Refusal::Because(code, _)) if !dispatch::is_for_now(code) => {
+                if context.is_away {
+                    // It looks again after the Update.
+                    observation.told = true;
+                    self.needs_update = true;
+                    return;
+                }
                 return self.end(index, code, context);
             }
             // The object does not know now, and may later.
@@ -1085,6 +1106,8 @@ impl Observations {
         }
         let way = self.list.get(index).and_then(|o| self.way(o, context));
         match way {
+            // It stays due, and has the values of when it is sent.
+            Some(Way::Send) if context.is_away => self.needs_update = true,
             Some(Way::Send) => self.send(index, nodes, context),
             Some(Way::Store) => drop(self.note(index, nodes, false, context)),
             None => {}
