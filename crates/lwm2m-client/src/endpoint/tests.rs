@@ -36,13 +36,15 @@ enum Answers {
     Refuse(ResponseType),
     /// It answers nothing at all.
     Nothing,
+    /// It says that it has the request, and never answers it.
+    Acknowledge,
     /// It ends the connection.
     HangUp,
     /// It ends the connection with this DTLS alert.
     Alert(u8),
 }
 
-use Answers::{Accept, Alert, HangUp, Nothing, Refuse};
+use Answers::{Accept, Acknowledge, Alert, HangUp, Nothing, Refuse};
 
 /// One that fails at once, and not only once all transmissions are over.
 const BUSY: Answers = Refuse(ResponseType::ServiceUnavailable);
@@ -256,6 +258,8 @@ struct World {
     other_configuration: Vec<(RequestType, String, Vec<Node>)>,
     /// What the servers got, with when in seconds. No message is there twice.
     log: Vec<(u64, String)>,
+    /// How many bytes of requests they got.
+    bytes: usize,
     /// The Uri-Host option of each of those.
     hosts: Vec<Option<Vec<u8>>>,
     seen: BTreeSet<(Peer, u16)>,
@@ -318,6 +322,7 @@ impl World {
             configuration: Vec::new(),
             other_configuration: Vec::new(),
             log: Vec::new(),
+            bytes: 0,
             hosts: Vec::new(),
             seen: BTreeSet::new(),
             registers: Vec::new(),
@@ -503,21 +508,26 @@ impl World {
         self.connected.insert(peer, server);
     }
 
+    fn acknowledge(&mut self, peer: Peer, packet: &Packet) {
+        let mut acknowledgement = Packet::new();
+        let header = &mut acknowledgement.header;
+        header.set_type(MessageType::Acknowledgement);
+        header.code = MessageClass::Empty;
+        header.message_id = packet.header.message_id;
+        self.receive(peer, &acknowledgement);
+    }
+
     /// Does what a server does with a message.
     fn serve(&mut self, peer: Peer, packet: &Packet) {
         let id = self.connected[&peer].unwrap_or(0);
         let MessageClass::Request(method) = packet.header.code else {
             self.answered.push((id, packet.clone()));
             if packet.header.get_type() == MessageType::Confirmable {
-                let mut acknowledgement = Packet::new();
-                let header = &mut acknowledgement.header;
-                header.set_type(MessageType::Acknowledgement);
-                header.code = MessageClass::Empty;
-                header.message_id = packet.header.message_id;
-                self.receive(peer, &acknowledgement);
+                self.acknowledge(peer, packet);
             }
             return;
         };
+        self.bytes += packet.to_bytes().unwrap().len();
         let path = packet.get_option(CoapOption::UriPath).unwrap();
         let path: Vec<_> = path
             .iter()
@@ -542,6 +552,7 @@ impl World {
             Accept => code,
             Refuse(code) => code,
             Nothing => return,
+            Acknowledge => return self.acknowledge(peer, packet),
             HangUp => {
                 self.connected.remove(&peer);
                 return (self.endpoint).disconnected(peer, &mut self.objects, self.now);
@@ -3302,6 +3313,55 @@ fn accounts_of_the_same_server_have_one_request_outstanding_together() {
         world.run(1);
         assert!(world.is_registered(1) && world.is_registered(2), "{uri}");
     }
+}
+
+#[test]
+fn a_server_that_acknowledges_and_does_not_respond_gets_a_byte_a_second_of_all_accounts() {
+    // RFC 7252, section 4.7. The device registers and bootstraps again and again, each time over a new
+    // connection.
+    let hours = 5;
+    let mut world = World::new();
+    for id in 1..=3 {
+        world = world.server(id, Acknowledge, |it| {
+            it.retry_count = Some(1000);
+            it.retry_timer = Some(1);
+            it.sequence_delay = Some(1);
+        });
+    }
+    for account in world.objects.0.accounts.values_mut() {
+        account.uri = uri(1);
+    }
+    world.answers.insert(0, Acknowledge);
+    // So that a Register is large.
+    world.objects.4.values = (0..80).map(|id| (id, 0)).collect();
+    let mut world = world.start();
+    world.run(hours * 60);
+    let seconds = usize::try_from(hours * 3600).unwrap();
+    assert!(world.bytes > seconds / 10, "{}", world.bytes);
+    assert!(world.bytes < seconds + 247 + 1000, "{}", world.bytes);
+}
+
+#[test]
+fn a_response_to_one_account_of_a_server_is_one_for_all() {
+    let mut world = World::new()
+        .server(1, Acknowledge, any)
+        .server(2, Acknowledge, any);
+    let accounts = &mut world.objects.0.accounts;
+    accounts.get_mut(&2).unwrap().uri = uri(1);
+    world.objects.4.values = (0..80).map(|id| (id, 0)).collect();
+    let mut world = world.start();
+    // Each has a second for each of some 1000 bytes to wait, but for 247 that go at once.
+    assert_eq!(world.log(), ["0 register 1"]);
+    world.run(1);
+    assert_eq!(world.log(), [""; 0]);
+    let peer = world.peer(1);
+    let mut answer = Packet::new();
+    answer.header.set_type(MessageType::NonConfirmable);
+    answer.header.code = MessageClass::Response(ResponseType::Changed);
+    answer.set_token(vec![1]);
+    world.receive(peer, &answer);
+    world.settle();
+    assert_eq!(world.log(), ["60 register 2"]);
 }
 
 #[test]

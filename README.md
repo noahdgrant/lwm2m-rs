@@ -268,6 +268,8 @@ By default a device does what the specification says, to the letter. Some of tha
 
 `free_slot_early` breaks a rule too, but protects nothing: with it the next request does not wait for one that nobody acknowledged until 247 seconds after that was first sent (RFC 7252, section 4.7). So a device or a server is back 1 to 3 minutes sooner after an outage over plain UDP, and sends more into a network that may be overloaded.
 
+A device or a server that acknowledges requests and never answers them gets 1 byte a second on average (RFC 7252, section 4.7). So after a request of 1000 bytes the next can wait for some 12 minutes, until an answer to anything comes. `probing_rate` sets another rate for a network that can bear it.
+
 A server removes a registration when its lifetime is over. `grace` of its configuration has it wait longer for a late Update, which breaks a rule too (Core 6.2) and is 0 by default.
 
 This turns on all of the ones in the table, with 20 seconds as the shortest lifetime. The configurations of a client and of a bootstrap have it too:

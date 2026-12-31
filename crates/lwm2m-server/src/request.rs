@@ -200,7 +200,7 @@ impl Request {
     /// How long until it ends with [`RequestError::TimedOut`] if there is no answer, in place of
     /// [`Config::request_timeout`](crate::Config::request_timeout). It counts from when the
     /// request is given to the server, so it has the time the request waits for others in it, also
-    /// for one that the device never acknowledged ([`Config::request_timeout`](crate::Config::request_timeout)
+    /// for one that the device never acknowledged or responded to ([`Config::request_timeout`](crate::Config::request_timeout)
     /// leaves that out), and for a device that sleeps. If the device sleeps all that time, the end is
     /// [`RequestError::Asleep`]. For a device that wakes once a day, give more than a day or leave
     /// it out: see [Queue Mode](crate::Server#queue-mode).

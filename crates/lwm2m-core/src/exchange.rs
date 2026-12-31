@@ -86,6 +86,17 @@ pub struct Params {
     /// once. The next request to the device waits until 247 seconds after that one was first sent, unless
     /// this is on, or its acknowledgement was only late.
     pub free_slot_early: bool,
+    /// How many bytes a second go on average, at most, in requests to a peer that does not respond
+    /// (PROBING_RATE), at least 1. It is 1 by default, and may be set to what the network can bear (RFC
+    /// 7252, section 4.8).
+    ///
+    /// The bytes of each request that the peer has acknowledged count, from its last response on, until
+    /// it responds again to anything. The next request then waits until they are within this rate. The
+    /// time from [`exchange_lifetime`](Self::exchange_lifetime) before the first of them counts too, so
+    /// a few small ones go without a wait. One of 1000 bytes that is never answered holds up the next
+    /// for some 12 minutes, also when the peer has restarted. Responses and notifications do not wait
+    /// for this.
+    pub probing_rate: u32,
     /// The longest a datagram is expected to take to arrive (MAX_LATENCY).
     pub max_latency: Duration,
     /// How many messages may wait to be sent or acknowledged, and how many requests for a
@@ -117,6 +128,7 @@ impl Default for Params {
             max_retransmit: 4,
             nstart: 1,
             free_slot_early: false,
+            probing_rate: 1,
             max_latency: Duration::from_secs(100),
             max_outstanding: 64,
             max_remembered: 64,
@@ -178,6 +190,14 @@ impl Params {
             .saturating_add(self.ack_timeout)
             // Longer than the rest when the last wait is longer than MAX_LATENCY.
             .max(self.max_transmit_wait())
+    }
+
+    /// How long it takes until this many bytes are within [`probing_rate`](Self::probing_rate).
+    fn time_to_probe(&self, bytes: usize) -> Duration {
+        let micros = u64::try_from(bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(1_000_000);
+        Duration::from_micros(micros.div_ceil(self.probing_rate.max(1).into()))
     }
 
     fn outstanding_limit(&self) -> usize {
@@ -400,6 +420,8 @@ struct Outgoing {
 struct Open {
     id: u16,
     asked: Asked,
+    /// How many bytes were sent for it, with each transmission.
+    size: usize,
     /// Until when an acknowledgement may still come.
     until: Duration,
 }
@@ -407,6 +429,28 @@ struct Open {
 impl Open {
     fn is(&self, wanted: impl Fn(u16, &Asked) -> bool) -> bool {
         wanted(self.id, &self.asked)
+    }
+}
+
+/// What a peer was sent that has not responded since (RFC 7252, section 4.7). Of two that are of the same
+/// peer the greater one is newer, or knows more.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Probing {
+    /// How many responses have come.
+    heard: u64,
+    /// Until when what was sent since then counts, at [`Params::probing_rate`].
+    until: Duration,
+}
+
+impl Probing {
+    /// Whether it says nothing any more that one which begins anew does not.
+    pub fn is_over(&self, now: Duration) -> bool {
+        self.until <= now
+    }
+
+    pub fn until(&self) -> Duration {
+        self.until
     }
 }
 
@@ -505,6 +549,14 @@ struct InFlight {
     is_last: bool,
 }
 
+impl InFlight {
+    /// How many bytes were sent, with each transmission.
+    fn size(&self) -> usize {
+        let count = usize::try_from(self.left).unwrap_or(usize::MAX);
+        self.message.datagram.len().saturating_mul(count)
+    }
+}
+
 /// A message received, remembered to recognise a repeated one (RFC 7252, section 4.5).
 struct Received {
     id: u16,
@@ -553,6 +605,7 @@ pub struct Exchanges {
     acknowledged: Vec<Open>,
     /// What is outstanding on other connections to the same peer, or was on earlier ones, or waits there.
     elsewhere: Vec<OpenMessage>,
+    probing: Probing,
     /// Until when each notification counts that was sent and is not confirmable.
     spaced: Vec<Duration>,
     /// The last non-confirmable messages sent, as many as `max_remembered`, to know which one a
@@ -588,6 +641,7 @@ impl Exchanges {
             unheard: Vec::new(),
             acknowledged: Vec::new(),
             elsewhere: Vec::new(),
+            probing: Probing::default(),
             spaced: Vec::new(),
             now: Duration::ZERO,
             unconfirmed: VecDeque::new(),
@@ -641,7 +695,7 @@ impl Exchanges {
             MessageType::Acknowledgement | MessageType::Reset => return Err(SendError::Kind),
         };
         let notifies = request.is_none() && observe::sequence(&packet).is_some();
-        let waits = confirmable || notifies;
+        let waits = confirmable || notifies || request.is_some();
         if waits && self.waiting.len() + self.in_flight.len() >= self.params.outstanding_limit() {
             return Err(SendError::Full);
         }
@@ -926,6 +980,8 @@ impl Exchanges {
         Self {
             in_flight,
             unheard: self.unheard,
+            probing: self.probing,
+            now: self.now,
             ready: self.ready,
             received: self.received,
             ..Self::new(self.params, 0)
@@ -934,12 +990,14 @@ impl Exchanges {
 
     /// Notes that a message is not sent again, though nothing says that the peer has it.
     fn give_up(&mut self, sent: InFlight) {
+        let size = sent.size();
         if let Some(until) = self.counts_until(&sent)
             && let Some(asked) = sent.message.request
         {
             self.unheard.push(Open {
                 id: sent.message.id,
                 asked,
+                size,
                 until,
             });
         }
@@ -973,6 +1031,8 @@ impl Exchanges {
 
     /// Notes that a request was acknowledged, and that its response is still to come.
     fn note_acknowledged(&mut self, open: Open) {
+        let lifetime = self.params.exchange_lifetime();
+        self.note_probe(open.size, open.until.saturating_sub(lifetime));
         if self.acknowledged.len() >= self.params.outstanding_limit() {
             // There are fewer that somebody waits for, as this one is another.
             let mut acknowledged = self.acknowledged.iter();
@@ -980,6 +1040,21 @@ impl Exchanges {
             self.acknowledged.remove(oldest.unwrap_or(0));
         }
         self.acknowledged.push(open);
+    }
+
+    /// Notes that the peer had this much of a request that was sent first at this time, and has not
+    /// responded to it.
+    fn note_probe(&mut self, size: usize, sent_at: Duration) {
+        let from = self.probing.until.max(sent_at);
+        self.probing.until = from.saturating_add(self.params.time_to_probe(size));
+    }
+
+    /// From when on another request may go out after those that the peer has not responded to, if that is
+    /// not yet.
+    fn probes_at(&self) -> Option<Duration> {
+        let lifetime = self.params.exchange_lifetime();
+        let at = self.probing.until.checked_sub(lifetime);
+        at.filter(|at| *at > self.now)
     }
 
     fn is_unanswered(&self, token: &[u8]) -> bool {
@@ -1027,6 +1102,12 @@ impl Exchanges {
             }
             return false;
         };
+        if Kind::of(&packet) == Kind::Response {
+            // Whatever it answers, the peer responds. An acknowledgement alone, a reset or a request of
+            // the peer is no response.
+            self.probing.heard += 1;
+            self.probing.until = Duration::ZERO;
+        }
         match packet.header.get_type() {
             MessageType::Acknowledgement => self.receive_acknowledgement(packet),
             MessageType::Reset => {
@@ -1104,6 +1185,7 @@ impl Exchanges {
     /// others that are outstanding: see [`Params::nstart`].
     pub fn has_room(&self) -> bool {
         self.waiting() + self.outstanding() < self.params.nstart.max(1)
+            && self.probes_at().is_none()
     }
 
     /// The same for a server and a device in Queue Mode, where a request that was acknowledged is
@@ -1112,12 +1194,17 @@ impl Exchanges {
     /// sent.
     #[doc(hidden)]
     pub fn has_room_in_queue_mode(&self) -> bool {
-        self.waiting() + self.outstanding() + self.acknowledged.len() < self.params.nstart.max(1)
+        self.has_room()
+            && self.waiting() + self.outstanding() + self.acknowledged.len()
+                < self.params.nstart.max(1)
     }
 
-    /// How many confirmable messages wait.
+    /// How many messages wait that are confirmable or requests.
     fn waiting(&self) -> usize {
-        self.waiting.iter().filter(|it| it.confirmable).count()
+        let waiting = self.waiting.iter();
+        waiting
+            .filter(|it| it.confirmable || it.request.is_some())
+            .count()
     }
 
     fn outstanding(&self) -> usize {
@@ -1159,7 +1246,10 @@ impl Exchanges {
                 _ => false,
             };
             (has_room || !message.confirmable)
-                && (is_request || responses < limit)
+                && match is_request {
+                    true => self.probes_at().is_none(),
+                    false => responses < limit,
+                }
                 && !self.elsewhere.iter().any(is_ahead)
         })
     }
@@ -1180,7 +1270,10 @@ impl Exchanges {
             let at = last.map_or(Some(Duration::ZERO), |last| until.get(last).copied());
             at.filter(|at| *at < Duration::MAX)
         };
-        let queued = self.waiting.iter().filter(|it| it.since <= due);
+        // A request that waits because the peer does not respond leaves the turn to others.
+        let probes = self.probes_at().is_none();
+        let ahead = |it: &&Outgoing| it.since <= due && (probes || it.request.is_none());
+        let queued = self.waiting.iter().filter(ahead);
         let has_room = self.outstanding() < limit;
         let responses = queued.clone().filter(|it| it.request.is_none());
         let responses = responses.filter(|it| has_room || !it.confirmable).count();
@@ -1220,14 +1313,22 @@ impl Exchanges {
     }
 
     /// When the first of the requests that were given up, or are outstanding elsewhere, does not count
-    /// any more, if there is one.
+    /// any more, if there is one, and what the peer has not responded to is within
+    /// [`Params::probing_rate`].
     #[doc(hidden)]
     pub fn room_at(&self, in_queue_mode: bool) -> Option<Duration> {
         let acknowledged = self.acknowledged.iter();
         let acknowledged = acknowledged.filter(|open| in_queue_mode && !self.is_waited_for(open));
         let given_up = self.unheard.iter().chain(acknowledged);
         let given_up = given_up.map(|open| open.until);
-        given_up.chain(self.confirmable_elsewhere()).min()
+        let first = given_up.chain(self.confirmable_elsewhere()).min();
+        let acknowledged = self.acknowledged.len() * usize::from(in_queue_mode);
+        let is_full = self.outstanding() + acknowledged >= self.params.nstart.max(1);
+        let probes_at = self.probes_at();
+        // Both have to be over.
+        first
+            .filter(|_| is_full || probes_at.is_none())
+            .max(probes_at)
     }
 
     /// The same, when all there is to do is to wait for that before a message can be sent.
@@ -1290,7 +1391,10 @@ impl Exchanges {
     #[doc(hidden)]
     pub fn open_messages(&self) -> impl Iterator<Item = OpenMessage> {
         let spaced = self.spaced.iter().copied().map(OpenMessage::Spaced);
-        let waiting = self.waiting.iter().map(|it| OpenMessage::Waiting {
+        let probes = self.probes_at().is_none();
+        let waiting = self.waiting.iter();
+        let waiting = waiting.filter(move |it| probes || it.request.is_none());
+        let waiting = waiting.map(|it| OpenMessage::Waiting {
             is_request: it.request.is_some(),
             confirmable: it.confirmable,
             since: it.since,
@@ -1304,11 +1408,24 @@ impl Exchanges {
         self.elsewhere = open;
     }
 
-    /// Until when at most another message may have to wait for those that are outstanding.
+    /// What is known of whether the peer responds, for other connections to it.
+    #[doc(hidden)]
+    pub fn probing(&self) -> Probing {
+        self.probing
+    }
+
+    /// Takes that this is known of whether the peer responds, from this and other connections.
+    #[doc(hidden)]
+    pub fn set_probing(&mut self, probing: Probing) {
+        self.probing = probing;
+    }
+
+    /// Until when at most another request may have to wait for those before.
     #[doc(hidden)]
     pub fn free_by(&self) -> Option<Duration> {
         let here = self.unacknowledged().filter_map(|open| open.until());
-        here.chain(self.confirmable_elsewhere()).max()
+        let all = here.chain(self.confirmable_elsewhere());
+        all.chain(self.probes_at()).max()
     }
 
     /// Takes that a datagram that [`poll_transmit`](Self::poll_transmit) has just given could not be
@@ -1401,7 +1518,11 @@ impl Exchanges {
             self.note_newer(token);
         }
         if !message.confirmable {
-            self.spaced.push(now.saturating_add(SPACING));
+            match message.request {
+                // Nothing will say that it arrived.
+                Some(_) => self.note_probe(message.datagram.len(), now),
+                None => self.spaced.push(now.saturating_add(SPACING)),
+            }
             return Some(message.datagram);
         }
         let datagram = message.datagram.clone();
@@ -1444,10 +1565,12 @@ impl Exchanges {
             Kind::Empty => {
                 if let Some(sent) = self.take_in_flight(id) {
                     let is_request = sent.message.request.is_some();
+                    let size = sent.size();
                     if let Some(asked) = sent.message.request {
                         self.note_acknowledged(Open {
                             id,
                             asked,
+                            size,
                             until: (sent.left_at).saturating_add(self.params.exchange_lifetime()),
                         });
                     }
@@ -2464,6 +2587,175 @@ mod tests {
         exchanges.send(request(b"c")).unwrap();
         exchanges.forget(b"b");
         assert_eq!(tokens(&sent(&mut exchanges, now)), [b"c"]);
+    }
+
+    /// How many bytes go in this time to a peer that acknowledges each request and responds to none, when
+    /// there is always another to send.
+    fn probed(params: Params, kind: MessageType, size: usize, time: Duration) -> usize {
+        let mut exchanges = Exchanges::new(params, 1);
+        let (mut now, mut total) = (START, 0);
+        for token in 0_u16.. {
+            if now > START + time {
+                break;
+            }
+            let mut packet = request(&token.to_be_bytes());
+            packet.header.set_type(kind);
+            packet.payload = vec![0; size];
+            if exchanges.has_room() {
+                exchanges.send(packet).unwrap();
+            }
+            for datagram in sent(&mut exchanges, now) {
+                exchanges.forget(&token.to_be_bytes());
+                total += datagram.len();
+                let packet = Packet::from_bytes(&datagram).unwrap();
+                exchanges.receive(&header(ACK, packet.header.message_id), now);
+            }
+            events(&mut exchanges);
+            now = exchanges.room_at(false).unwrap_or(now + TICK);
+            exchanges.handle_timeout(now);
+        }
+        total
+    }
+
+    #[test]
+    fn a_peer_that_does_not_respond_gets_a_byte_a_second() {
+        let hour = Duration::from_secs(3600);
+        for kind in [MessageType::Confirmable, MessageType::NonConfirmable] {
+            for size in [1, 40, 1000] {
+                let bytes = probed(Params::default(), kind, size, hour);
+                // What comes first may be as much as in 247 seconds, and one more.
+                assert!(bytes <= 3600 + 247 + size + 20, "{size}: {bytes}");
+                assert!(bytes >= 3600 - size, "{size}: {bytes}");
+            }
+        }
+        // None at all would be no request ever again.
+        for (probing_rate, least, most) in [(0, 2600, 4900), (10, 35_000, 40_000)] {
+            let params = Params {
+                probing_rate,
+                ..Params::default()
+            };
+            let bytes = probed(params, MessageType::Confirmable, 1000, hour);
+            assert!((least..most).contains(&bytes), "{probing_rate}: {bytes}");
+        }
+    }
+
+    #[test]
+    fn the_greatest_rate_holds_up_a_request_for_no_longer_than_a_microsecond() {
+        let params = Params {
+            probing_rate: u32::MAX,
+            ..Params::default()
+        };
+        let mut exchanges = Exchanges::new(params, 1);
+        for step in 0..10_u8 {
+            let now = START + TICK * step.into();
+            exchanges.send(request(&[step])).unwrap();
+            let [datagram] = &sent(&mut exchanges, now)[..] else {
+                panic!("one request");
+            };
+            let id = Packet::from_bytes(datagram).unwrap().header.message_id;
+            exchanges.receive(&header(ACK, id), now);
+        }
+    }
+
+    /// With requests of 1000 bytes that the peer has and does not respond to, so that the next waits.
+    fn probing() -> Exchanges {
+        let mut exchanges = exchanges();
+        let mut large = request(b"a");
+        large.payload = vec![0; 1000];
+        let id = exchanges.send(large).unwrap();
+        sent(&mut exchanges, START);
+        exchanges.receive(&header(ACK, id), START);
+        events(&mut exchanges);
+        exchanges
+    }
+
+    #[test]
+    fn only_a_response_says_that_the_peer_responds() {
+        let get = MessageClass::Request(RequestType::Get);
+        let later = START + TICK;
+        let late = response(MessageType::Confirmable, 9, b"a");
+        let unknown = response(MessageType::NonConfirmable, 9, b"x");
+        for (message, responds) in [
+            (bytes(&late), true),
+            // The device may have forgotten its request.
+            (bytes(&unknown), true),
+            (bytes(&message(MessageType::Confirmable, get, b"r")), false),
+            (header(0x40, 9), false),
+            (header(RST, 9), false),
+            (header(ACK, 9), false),
+        ] {
+            let mut exchanges = probing();
+            assert!(!exchanges.has_room());
+            exchanges.send(request(b"b")).unwrap();
+            exchanges.receive(&message, later);
+            let went = sent(&mut exchanges, later);
+            let went = tokens(&went).contains(&b"b".to_vec());
+            assert_eq!(went, responds, "{message:x?}");
+            if !responds {
+                let at = exchanges.poll_timeout().unwrap();
+                // 1005 bytes, of which 247 count as sent before.
+                assert!(at > START + Duration::from_secs(750), "{at:?}");
+                assert!(at < START + Duration::from_secs(770), "{at:?}");
+                exchanges.handle_timeout(at);
+                assert_eq!(tokens(&sent(&mut exchanges, at)), [b"b"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_response_counts_also_when_nobody_waits_for_it_any_more() {
+        let mut exchanges = probing();
+        exchanges.forget(b"a");
+        exchanges.receive(&bytes(&response(MessageType::Confirmable, 9, b"a")), START);
+        assert!(exchanges.has_room());
+    }
+
+    #[test]
+    fn a_peer_that_does_not_respond_still_gets_responses_and_notifications() {
+        for kind in [MessageType::Confirmable, MessageType::NonConfirmable] {
+            let mut exchanges = probing();
+            exchanges.send(request(b"b")).unwrap();
+            assert_eq!(exchanges.notify_at(true, START), Some(Duration::ZERO));
+            exchanges.send(notification(kind, b"n")).unwrap();
+            assert_eq!(tokens(&sent(&mut exchanges, START)), [b"n"]);
+        }
+        let mut exchanges = probing();
+        let mut asked = request(b"r");
+        asked.header.message_id = 7;
+        exchanges.receive(&bytes(&asked), START);
+        let answer = response(MessageType::Acknowledgement, 7, b"r");
+        exchanges.respond(&asked, answer).unwrap();
+        assert_eq!(tokens(&sent(&mut exchanges, START)), [b"r"]);
+    }
+
+    #[test]
+    fn each_transmission_of_a_request_counts_for_a_peer_that_does_not_respond() {
+        let mut exchanges = exchanges();
+        let mut large = request(b"a");
+        large.payload = vec![0; 1000];
+        let id = exchanges.send(large).unwrap();
+        sent(&mut exchanges, START);
+        let again = exchanges.poll_timeout().unwrap();
+        exchanges.handle_timeout(again);
+        assert_eq!(sent(&mut exchanges, again).len(), 1);
+        exchanges.receive(&header(ACK, id), again);
+        let until = exchanges.room_at(false).unwrap();
+        assert!(until > START + Duration::from_secs(1750), "{until:?}");
+    }
+
+    #[test]
+    fn what_another_connection_knows_of_the_peer_is_taken() {
+        let known = probing();
+        let mut exchanges = exchanges();
+        exchanges.send(request(b"b")).unwrap();
+        exchanges.set_probing(known.probing());
+        assert!(sent(&mut exchanges, START).is_empty());
+        // The one that has heard more knows better, though that has ended sooner.
+        let mut heard = probing();
+        heard.receive(&bytes(&response(MessageType::Confirmable, 9, b"a")), START);
+        assert!(heard.probing() > known.probing());
+        exchanges.set_probing(heard.probing());
+        assert_eq!(tokens(&sent(&mut exchanges, START)), [b"b"]);
     }
 
     #[test]

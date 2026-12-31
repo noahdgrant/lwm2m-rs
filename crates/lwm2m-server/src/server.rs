@@ -81,8 +81,9 @@ pub struct Config {
     pub max_objects_size: usize,
     /// How long a request may take, unless [`Request::with_timeout`] says. The time that a device
     /// in Queue Mode sleeps does not count: see [Queue Mode](Server#queue-mode). Nor does the time
-    /// that it waits for one before it that the device did not acknowledge
-    /// ([`nstart`](lwm2m_core::exchange::Params::nstart)), up to
+    /// that it waits for those before it that the device did not acknowledge
+    /// ([`nstart`](lwm2m_core::exchange::Params::nstart)), or acknowledged and did not respond to
+    /// ([`probing_rate`](lwm2m_core::exchange::Params::probing_rate)), up to
     /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime). So with the defaults a
     /// device that is awake has 367 seconds at most.
     pub request_timeout: Duration,
@@ -849,6 +850,15 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             }
         }
         while let Some(address) = take_due(&mut self.forgetting, now) {
+            if let Some(peer) = self.peers.get_mut(&address) {
+                // The next registration from there would ask more of a device that does not respond.
+                let until = peer.transfers.probing().until();
+                if until > now {
+                    peer.forget_at = Some(until);
+                    self.forgetting.insert((until, address));
+                    continue;
+                }
+            }
             self.forget(&address);
         }
     }
