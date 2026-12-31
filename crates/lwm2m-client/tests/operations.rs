@@ -4029,11 +4029,10 @@ fn a_composite_read_that_would_be_one_too_many_to_wait_is_refused() {
     assert_eq!(code(&peer.read_all(&["/3311/0/2", "/3/0/0"])), "5.03");
 }
 
-/// LwM2M 1.0.2, section 7.3.1.2.1: with several servers and no instance of the Access Control object, no
-/// server may create one of any object. The text has no such rule for the other operations, and LwM2M
-/// 1.1 has all servers do everything then (section 8).
+/// LwM2M 1.0.2, sections 7.3.1.2.1 and 7.3.2.1: with several servers and no instance of the Access
+/// Control object, no server can get a right. LwM2M 1.1 has all servers do everything then (section 8).
 #[test]
-fn with_several_servers_and_no_rights_a_server_of_1_0_creates_nothing() {
+fn with_several_servers_and_no_rights_a_server_of_1_0_may_only_discover() {
     let new = tlv("/3311/0", &[node("/3311/0/1", true)]);
     for (register, servers, expected) in [
         (as_1_0(), 1, "2.01"),
@@ -4050,9 +4049,12 @@ fn with_several_servers_and_no_rights_a_server_of_1_0_creates_nothing() {
         assert_eq!(peer.objects.2.lights.contains_key(&1), expected == "2.01");
         peer.events();
         while peer.sent().is_some() {}
-        assert_eq!(code(&peer.get("/3311/0/2")), "2.05");
-        assert_eq!(peer.put("/3311/0/2", TEXT, "7"), "2.04");
-        assert_eq!(peer.execute("/3311/0/4", ""), "2.04");
-        assert_eq!(peer.delete("/3311/2"), "2.02");
+        let or = |done| if expected == "4.01" { "4.01" } else { done };
+        assert_eq!(code(&peer.get("/3311/0/2")), or("2.05"));
+        assert_eq!(peer.write_attributes("/3311/0/2?pmin=1"), or("2.04"));
+        assert_eq!(peer.put("/3311/0/2", TEXT, "7"), or("2.04"));
+        assert_eq!(peer.execute("/3311/0/4", ""), or("2.04"));
+        assert_eq!(peer.delete("/3311/2"), or("2.02"));
+        assert_eq!(code(&peer.get_as("/3311/0", LINK)), "2.05");
     }
 }

@@ -421,7 +421,9 @@ fn run(case: &mut Case) {
     parameters.apply(&update(rng));
     parameters.queue_mode |= rng.percent(40);
     let mut servers = Server::default();
-    for instance in 0..2 {
+    // With two and no Access Control object no server of a client of 1.0 has a right to anything.
+    let is_alone = parameters.version == ProtocolVersion::V1_0 && rng.percent(90);
+    for instance in 0..if is_alone { 1 } else { 2 } {
         let mut account = ServerInstance::new(101, 300);
         account.mute_send = rng.pick(&[None, Some(true), Some(false), Some(false), Some(false)]);
         servers.accounts.insert(instance, account);
@@ -1176,6 +1178,8 @@ impl Sim {
         case.note(|| "the network works from now on".to_owned());
         self.link.quality = Quality::Good;
         self.reconnect(1);
+        // The only server may read in each version.
+        (self.end.objects.0.accounts).retain(|instance, _| *instance == 0);
         let store = &mut self.end.objects.2;
         store.reads.clear();
         store.actions.clear();
