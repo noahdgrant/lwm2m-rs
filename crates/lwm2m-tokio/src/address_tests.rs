@@ -82,9 +82,17 @@ impl Network {
     async fn is_asked(&mut self, times: usize) {
         while self.asked.try_recv().is_ok() {}
         for _ in 0..times {
-            self.asked.recv().await.unwrap();
+            soon(self.asked.recv()).await.unwrap();
         }
     }
+}
+
+/// Waits for what comes at once when all is well, and fails when it does not come. It is not for a
+/// test that stops the time.
+async fn soon<T>(event: impl Future<Output = T>) -> T {
+    let minute = Duration::from_secs(60);
+    let event = tokio::time::timeout(minute, event).await;
+    event.expect("it did not come")
 }
 
 /// Has it check all the time, so that no test waits long.
@@ -108,13 +116,16 @@ impl<T: ServerTransport> TestServer<T> {
 
     /// Waits for the next Register, and gives the registration. Nothing else may come before.
     async fn registered(&mut self) -> Registration<T::Peer> {
-        let event = self.events.recv().await.unwrap();
+        let event = soon(self.events.recv()).await.unwrap();
         assert!(matches!(event, Event::Registered { .. }), "{event:?}");
         self.device().await
     }
 
     async fn device(&self) -> Registration<T::Peer> {
-        self.server.by_endpoint("device").await.unwrap().unwrap()
+        soon(self.server.by_endpoint("device"))
+            .await
+            .unwrap()
+            .unwrap()
     }
 }
 
@@ -142,7 +153,7 @@ async fn start(connector: impl Connector) -> (Client<Objects>, Receiver<ClientEv
 /// Waits for a request from the new address. It may be sent again from the first one meanwhile.
 async fn asked_from_away(server: &UdpSocket) {
     let mut buffer = [0; 1024];
-    while server.recv_from(&mut buffer).await.unwrap().1.ip() != AWAY {}
+    soon(async { while server.recv_from(&mut buffer).await.unwrap().1.ip() != AWAY {} }).await;
 }
 
 async fn bootstrap_failed(events: &mut Receiver<BootstrapEvent>) {
@@ -153,11 +164,11 @@ async fn bootstrap_failed(events: &mut Receiver<BootstrapEvent>) {
 }
 
 async fn until(events: &mut Receiver<ClientEvent>, wanted: Said) {
-    loop {
-        if matches!(events.recv().await.unwrap(), ClientEvent::Client(said) if said == wanted) {
-            return;
+    soon(async {
+        while !matches!(events.recv().await.unwrap(), ClientEvent::Client(said) if said == wanted) {
         }
-    }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -173,7 +184,7 @@ async fn a_device_with_a_new_address_registers_again() {
     let after = server.registered().await;
     assert_eq!(ip(&after), AWAY);
     assert_ne!(after.id, before.id);
-    let event = events.recv().await.unwrap();
+    let event = soon(events.recv()).await.unwrap();
     assert!(
         matches!(&event, ClientEvent::Disconnected(error) if error.kind() == NEW_ADDRESS),
         "{event:?}"
@@ -217,9 +228,9 @@ async fn a_device_that_loses_its_network_and_gets_the_same_address_goes_on() {
     network.is_asked(10).await;
     network.set(&[HOME]);
     network.is_asked(10).await;
-    client.update().await.unwrap();
+    soon(client.update()).await.unwrap();
     // The same registration, and nothing in between.
-    let event = events.recv().await.unwrap();
+    let event = soon(events.recv()).await.unwrap();
     assert!(
         matches!(event, ClientEvent::Client(Said::Updated)),
         "{event:?}"
@@ -229,7 +240,7 @@ async fn a_device_that_loses_its_network_and_gets_the_same_address_goes_on() {
     network.set(&[]);
     network.is_asked(10).await;
     network.set(&[AWAY]);
-    let event = server.events.recv().await.unwrap();
+    let event = soon(server.events.recv()).await.unwrap();
     assert!(matches!(event, Event::Updated(_)), "{event:?}");
     assert_eq!(ip(&server.registered().await), AWAY);
 }
@@ -247,7 +258,7 @@ async fn a_system_that_picks_one_of_several_addresses_each_time_has_no_new_one()
     picks.push(HOME);
     network.set(&picks);
     network.is_asked(500).await;
-    assert!(client.is_registered().await.unwrap());
+    assert!(soon(client.is_registered()).await.unwrap());
     assert!(events.try_recv().is_err());
     assert_eq!(server.device().await.id, before.id);
 }
@@ -268,7 +279,7 @@ async fn a_device_that_does_not_check_by_itself_finds_out_when_it_sends() {
     tokio::time::resume();
     network.set(&[AWAY]);
     assert!(events.try_recv().is_err());
-    client.update().await.unwrap();
+    soon(client.update()).await.unwrap();
     assert_eq!(ip(&server.registered().await), AWAY);
 }
 
@@ -279,7 +290,7 @@ async fn a_register_that_is_under_way_is_sent_again_from_the_new_address() {
     let mut buffer = [0; 1024];
     let connector = network.connector(server.local_addr().unwrap());
     let (_client, mut events) = start(connector).await;
-    let (_, from) = server.recv_from(&mut buffer).await.unwrap();
+    let (_, from) = soon(server.recv_from(&mut buffer)).await.unwrap();
     assert_eq!(from.ip(), HOME);
     network.set(&[AWAY]);
     let failed = async {
@@ -344,7 +355,7 @@ async fn a_bootstrap_that_is_under_way_asks_again_from_the_new_address() {
     let mut events = bootstrap.events();
     tokio::spawn(async move { bootstrap.run(&mut objects).await.map(drop) });
     let mut buffer = [0; 1024];
-    let (_, from) = server.recv_from(&mut buffer).await.unwrap();
+    let (_, from) = soon(server.recv_from(&mut buffer)).await.unwrap();
     assert_eq!(from.ip(), HOME);
     network.set(&[AWAY]);
     tokio::select! {

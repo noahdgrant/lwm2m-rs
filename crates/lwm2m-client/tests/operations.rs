@@ -3181,6 +3181,7 @@ fn the_payload_of_a_request_that_has_none_is_ignored() {
     let mut get = request(RequestType::Get, "/3311/0/2");
     get.payload = b"40".to_vec();
     assert_eq!(text(&peer.ask(get)), "30");
+    assert_eq!(text(&peer.get("/3311/0/2")), "30");
     let mut delete = request(RequestType::Delete, "/3311/2");
     delete.payload = b"40".to_vec();
     assert_eq!(code(&peer.ask(delete)), "2.02");

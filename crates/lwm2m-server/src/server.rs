@@ -2559,6 +2559,18 @@ mod tests {
         assert_eq!(code(&mut server, HOME, &deregister(&id), START), "4.04");
     }
 
+    /// RFC 7252, section 5.5.
+    #[test]
+    fn the_payload_of_a_deregister_is_ignored() {
+        let mut server = server();
+        let id = register(&mut server, HOME, "dev", 60);
+        events(&mut server);
+        let request = request(CON, DELETE, &format!("/rd/{id}"), "</9/0>");
+        assert_eq!(code(&mut server, HOME, &request, START), "2.02");
+        assert!(matches!(events(&mut server)[..], [Event::Deregistered(_)]));
+        assert_eq!(server.by_endpoint("dev"), None);
+    }
+
     #[test]
     fn a_client_whose_address_changed_stays_registered_at_the_new_one() {
         let mut server = server();
