@@ -231,6 +231,7 @@ async fn what_a_client_changes_reaches_the_server() {
     registered(&mut events).await;
     server_events.recv().await.unwrap();
 
+    let before = tokio::time::Instant::now();
     client
         .with_objects(|(server, _, slow)| {
             server.accounts.get_mut(&0).unwrap().lifetime = 60;
@@ -243,7 +244,9 @@ async fn what_a_client_changes_reaches_the_server() {
     let device = server.by_endpoint("device").await.unwrap().unwrap();
     assert_eq!(device.parameters.lifetime, 60);
     let expires = server.instant(device.expires_at.unwrap());
-    assert!(expires > tokio::time::Instant::now() + Duration::from_secs(60));
+    let lifetime = Duration::from_secs(60);
+    assert!(before + lifetime <= expires);
+    assert!(expires <= tokio::time::Instant::now() + lifetime);
 
     assert!(device.objects.to_string().ends_with(",</9/4>"));
 
