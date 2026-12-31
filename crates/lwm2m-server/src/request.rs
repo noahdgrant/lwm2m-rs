@@ -392,7 +392,7 @@ impl Request {
         let root = registration.objects.alternate_path();
         let mut first_error = EncodeError::Format;
         for (index, format) in formats.into_iter().enumerate() {
-            match format.encode(path, root, nodes) {
+            match encode_values(format, path, root, nodes) {
                 Ok(payload) => {
                     set_number(packet, CoapOption::ContentFormat, format.content_format());
                     packet.payload = payload;
@@ -404,6 +404,26 @@ impl Request {
         }
         Err(RequestError::Encode(first_error))
     }
+}
+
+/// Writes the values of a request. In the JSON of LwM2M 1.0 there is at least one, and there are times
+/// only in a notification (LwM2M 1.0.2, section 6.4.4).
+pub(crate) fn encode_values(
+    format: DataFormat,
+    path: Path,
+    root: Option<&AlternatePath>,
+    nodes: &[Node],
+) -> Result<Vec<u8>, EncodeError> {
+    let payload = format.encode(path, root, nodes)?;
+    if format == DataFormat::Json {
+        if let Some(node) = nodes.iter().find(|node| node.time.is_some()) {
+            return Err(EncodeError::Time(node.path));
+        }
+        if payload.is_empty() {
+            return Err(EncodeError::Value(path));
+        }
+    }
+    Ok(payload)
 }
 
 /// The formats to write in, the best first.
@@ -510,7 +530,9 @@ pub struct Answer {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Content {
-    /// The values a Read asked for. There are none when an object has no instance.
+    /// The values a Read asked for. There are none when an object has no instance. An answer without
+    /// a payload has none either, but when it says that it is in text or opaque: then it is one value
+    /// that is empty.
     ///
     /// A resource that the server's model does not have
     /// ([`Server::set_model`](crate::Server::set_model)) has what the format alone says, which in
@@ -776,11 +798,14 @@ impl Expected {
                     Some(number) => DataFormat::from_content_format(number),
                     None => asked,
                 };
-                // An object with no instances may have an empty answer (LwM2M Transport 1.1, section
-                // 6.4.4, and LwM2M 1.0.2, section 8.2.5), which is no JSON.
-                if packet.payload.is_empty()
-                    && (format.is_none() || known == Some(DataFormat::Json))
-                {
+                // The answer may be empty, such as that of an object with no instances (LwM2M
+                // Transport 1.1, section 6.4.4, and LwM2M 1.0.2, section 8.2.5), though these
+                // formats have a list also of nothing. In a format for one value it is that value.
+                let is_list = matches!(
+                    known,
+                    Some(DataFormat::SenmlJson | DataFormat::SenmlCbor | DataFormat::Json)
+                );
+                if packet.payload.is_empty() && (format.is_none() || is_list) {
                     return Ok((Content::Nodes(Vec::new()), known));
                 }
                 let format = known.ok_or(Unreadable::Format(format))?;

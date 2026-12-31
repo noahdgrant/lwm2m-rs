@@ -12,7 +12,7 @@ use lwm2m_core::{
 use super::{Encoded, Step};
 use crate::{
     Content, RequestError,
-    request::{LINK_FORMAT, message, set_number},
+    request::{LINK_FORMAT, encode_values, message, set_number},
 };
 
 const SECURITY: u16 = 0;
@@ -213,7 +213,7 @@ impl Part {
                 if matches!(path, Path::Root | Path::ResourceInstance(..)) {
                     return Err(RequestError::Path(*path));
                 }
-                let payload = format.encode(*path, None, nodes);
+                let payload = encode_values(format, *path, None, nodes);
                 let mut packet = message(RequestType::Put, None, *path);
                 set_number(
                     &mut packet,

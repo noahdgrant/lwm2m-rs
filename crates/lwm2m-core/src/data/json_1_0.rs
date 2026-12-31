@@ -18,8 +18,12 @@ use super::{
     value::{Scalar, Value, parse_object_link},
 };
 
-/// Writes values, whose floats must be finite.
+/// Writes values, whose floats must be finite. The resource array has one or more, so none are no
+/// payload at all, as the answer to a Read may have it (LwM2M 1.0.2, sections 6.4.4 and 8.2.5).
 pub(super) fn write(mut entries: Vec<Entry>) -> Result<Vec<u8>, EncodeError> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
     let base_name = entries.first_mut().and_then(|entry| entry.base_name.take());
     // It only fails for keys that are not strings, and there are none.
     serde_json::to_vec(&Root { base_name, entries }).map_err(|_| EncodeError::Format)

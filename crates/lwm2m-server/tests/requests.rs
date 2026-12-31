@@ -491,10 +491,69 @@ fn a_device_of_1_0_may_answer_in_its_json() {
         assert_eq!(result, Ok(Content::Nodes(nodes.clone())));
 
         let read = read.clone().with_format(DataFormat::Json);
-        let (asked, result) = run(&mut world, &read, content(11543, ""));
-        assert_eq!(show(&asked), format!("{line} accept=11543"));
-        assert_eq!(result, Ok(Content::Nodes(vec![])));
+        for nothing in ["", r#"{"e":[]}"#] {
+            let (asked, result) = run(&mut world, &read, content(11543, nothing));
+            assert_eq!(show(&asked), format!("{line} accept=11543"));
+            assert_eq!(result, Ok(Content::Nodes(vec![])));
+        }
     }
+}
+
+/// LwM2M Transport 1.1, section 6.4.4.
+#[test]
+fn an_answer_without_a_payload_has_no_values() {
+    let mut world = registered(Config::default());
+    for (number, format) in [
+        (110, DataFormat::SenmlJson),
+        (112, DataFormat::SenmlCbor),
+        (11542, DataFormat::Tlv),
+        (11543, DataFormat::Json),
+    ] {
+        for path in [Path::Object(2), DEVICE, Path::Resource(3, 0, 7)] {
+            let (_, result) = run(&mut world, &Request::read(path), content(number, ""));
+            assert_eq!(result, Ok(Content::Nodes(vec![])), "{format:?} {path}");
+        }
+        if matches!(number, 110 | 112) {
+            let request = Request::read_composite([MANUFACTURER, OFFSET]).with_format(format);
+            let (_, result) = run(&mut world, &request, content(number, ""));
+            assert_eq!(result, Ok(Content::Nodes(vec![])), "{format:?}");
+        }
+    }
+    // In a format for one value it is that value, when it can be empty.
+    let read = Request::read(MANUFACTURER);
+    let (_, result) = run(&mut world, &read, content(0, ""));
+    assert_eq!(result, Ok(Content::Nodes(vec![text(MANUFACTURER, "")])));
+    let (_, result) = run(&mut world, &read, content(60, ""));
+    let reason = result.err().map(unreadable);
+    assert_eq!(reason, Some(Some(Unreadable::Data(DecodeError::Malformed))));
+}
+
+/// LwM2M 1.0.2, section 6.4.4.
+#[test]
+fn a_request_in_the_json_of_1_0_has_a_value_and_no_time() {
+    let v1_0 = "ep=dev&lt=600&lwm2m=1.0";
+    let (mut server, mut device, id) = registered_with(Config::default(), v1_0, "</3/0>");
+    let levels = Path::Resource(3, 0, 7);
+    let timed = || [text(MANUFACTURER, "x"), text(OFFSET, "x").with_time(-5.0)];
+    for (request, error) in [
+        (Request::write(DEVICE, []), EncodeError::Value(DEVICE)),
+        (
+            Request::write(levels, [Node::new(levels, Value::Empty)]),
+            EncodeError::Value(levels),
+        ),
+        (Request::create(3, []), EncodeError::Value(Path::Object(3))),
+        (Request::write(DEVICE, timed()), EncodeError::Time(OFFSET)),
+        (
+            Request::partial_update(DEVICE, timed()),
+            EncodeError::Time(OFFSET),
+        ),
+        (Request::create(3, timed()), EncodeError::Time(OFFSET)),
+    ] {
+        let request = request.with_format(DataFormat::Json);
+        let result = server.send(&id, &request, START);
+        assert_eq!(result, Err(RequestError::Encode(error)));
+    }
+    assert!(device.exchange(&mut server, START).is_empty());
 }
 
 #[test]
