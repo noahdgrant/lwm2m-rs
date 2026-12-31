@@ -294,7 +294,12 @@ impl Setup {
     }
 
     fn write(&mut self, path: &str, nodes: &[Node]) -> ResponseType {
-        self.write_in(DataFormat::SenmlCbor, path, nodes)
+        // Only TLV can write nothing.
+        let format = match nodes.iter().all(|node| node.value == Value::Empty) {
+            true => DataFormat::Tlv,
+            false => DataFormat::SenmlCbor,
+        };
+        self.write_in(format, path, nodes)
     }
 
     fn write_in(&mut self, format: DataFormat, path: &str, nodes: &[Node]) -> ResponseType {

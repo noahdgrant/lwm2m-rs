@@ -598,18 +598,19 @@ fn an_instance_and_an_object_are_read_without_what_cannot_be_read() {
         let response = peer.get_as("/3311", accept);
         assert_eq!(values("/3311", &response), all);
     }
-    // An object with no instance is not an error (LwM2M Transport 1.1, section 6.4.4).
+    // An object with no instance is not an error, and the payload is empty (LwM2M Transport 1.1,
+    // section 6.4.4). In SenML a list has at least one value (RFC 8428, section 3).
     peer.objects.2.lights.clear();
-    for (accept, payload) in [(JSON, &b"[]"[..]), (SENML_CBOR, &[0x80]), (TLV, &[])] {
+    for accept in [JSON, SENML_CBOR, TLV] {
         let response = peer.get_as("/3311", accept);
         assert_eq!(code(&response), "2.05");
-        assert_eq!(response.payload, payload, "{accept}");
-        assert_eq!(values("/3311", &response), []);
+        assert_eq!(response.payload, b"", "{accept}");
+        assert_eq!(format(&response), Some(accept));
     }
     let response = peer.get("/3311");
     assert_eq!(code(&response), "2.05");
     assert_eq!(format(&response), Some(SENML_CBOR));
-    assert_eq!(response.payload, [0x80]);
+    assert_eq!(response.payload, b"");
 }
 
 #[test]
@@ -3641,7 +3642,7 @@ fn a_composite_read_leaves_out_what_there_is_no_value_of() {
         r#"[{"bn":"/","n":"3/0/0","vs":"Example"}]"#
     );
     let response = peer.read_all(&["/9"]);
-    assert_eq!((code(&response).as_str(), text(&response)), ("2.05", "[]"));
+    assert_eq!((code(&response).as_str(), text(&response)), ("2.05", ""));
 }
 
 #[test]
@@ -4113,7 +4114,7 @@ fn a_composite_read_goes_by_the_right_to_each_instance() {
     // There is a right to the Device object, though no value.
     for path in ["/3/0/1", "/3/0/4"] {
         let response = peer.read_all(&["/0", path]);
-        assert_eq!((code(&response).as_str(), text(&response)), ("2.05", "[]"));
+        assert_eq!((code(&response).as_str(), text(&response)), ("2.05", ""));
     }
 }
 

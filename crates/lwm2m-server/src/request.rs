@@ -189,8 +189,8 @@ impl Request {
     /// Without it, what is written is in a format every client of the device's LwM2M version has:
     /// TLV for 1.0, and from 1.1 on plain text or opaque for a single value. For more than that
     /// 1.1 guarantees none, so it is one the device lists: SenML CBOR, SenML JSON or TLV, the
-    /// first of them that can hold the values. A device that lists none of them is sent SenML
-    /// CBOR.
+    /// first of them that can hold the values. Only TLV can hold none, as
+    /// in a Write that empties an instance. A device that lists none of them is sent SenML CBOR.
     ///
     /// The composite operations are only in SenML CBOR and SenML JSON, and both what is sent and
     /// the answer are in the same. Without a format it is SenML CBOR, or SenML JSON for a device
@@ -406,8 +406,8 @@ impl Request {
     }
 }
 
-/// Writes the values of a request. In the JSON of LwM2M 1.0 there is at least one, and there are times
-/// only in a notification (LwM2M 1.0.2, section 6.4.4).
+/// Writes the values of a request. Only TLV can have none (RFC 8428, section 3, and LwM2M 1.0.2,
+/// section 6.4.4). In the JSON of LwM2M 1.0 there are times only in a notification.
 pub(crate) fn encode_values(
     format: DataFormat,
     path: Path,
@@ -415,13 +415,16 @@ pub(crate) fn encode_values(
     nodes: &[Node],
 ) -> Result<Vec<u8>, EncodeError> {
     let payload = format.encode(path, root, nodes)?;
-    if format == DataFormat::Json {
-        if let Some(node) = nodes.iter().find(|node| node.time.is_some()) {
-            return Err(EncodeError::Time(node.path));
-        }
-        if payload.is_empty() {
-            return Err(EncodeError::Value(path));
-        }
+    let timed = nodes.iter().find(|node| node.time.is_some());
+    if let Some(node) = timed.filter(|_| format == DataFormat::Json) {
+        return Err(EncodeError::Time(node.path));
+    }
+    let is_list = matches!(
+        format,
+        DataFormat::SenmlJson | DataFormat::SenmlCbor | DataFormat::Json
+    );
+    if is_list && payload.is_empty() {
+        return Err(EncodeError::Value(path));
     }
     Ok(payload)
 }
