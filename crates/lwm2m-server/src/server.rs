@@ -2380,6 +2380,7 @@ mod tests {
             // Critical.
             (CoapOption::UriPort, &[&[0x16, 0x33]], "2.01"),
             (CoapOption::UriPort, &[&[1], &[1]], "4.02"),
+            (CoapOption::UriHost, &[b"lwm2m.example.com"], "2.01"),
             (CoapOption::UriHost, &[&[]], "4.02"),
             (CoapOption::Accept, &[&[1, 2, 3]], "4.02"),
         ] {

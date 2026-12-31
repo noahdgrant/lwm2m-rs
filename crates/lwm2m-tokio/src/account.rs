@@ -92,6 +92,14 @@ impl Connector for AccountConnector {
             Kind::Dtls(connector) => Carrier::Dtls(Box::new(connector.connect().await?)),
         }))
     }
+
+    fn server_host(&self) -> Option<&str> {
+        match &self.0 {
+            Kind::Udp(connector) => connector.server_host(),
+            #[cfg(feature = "dtls")]
+            Kind::Dtls(connector) => connector.server_host(),
+        }
+    }
 }
 
 /// What an [`AccountConnector`] makes.

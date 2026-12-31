@@ -43,7 +43,10 @@ use lwm2m_core::{data::Node, path::Path, registration::ProtocolVersion};
 
 use crate::{
     Event,
-    bootstrap::view::{self, View},
+    bootstrap::{
+        Changes,
+        view::{self, View},
+    },
     object::Objects,
 };
 
@@ -66,10 +69,6 @@ pub(crate) enum Right {
 
 /// What a server has to have to get to an object.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(
-    not(feature = "access-control"),
-    expect(dead_code, reason = "nothing is checked")
-)]
 pub(crate) enum Need {
     /// Nothing, as for a Discover.
     Nothing,
@@ -78,70 +77,93 @@ pub(crate) enum Need {
     Right(Right, u16, ProtocolVersion),
 }
 
-/// The instances of an object that a server may do something to. Without the feature it takes no
-/// memory, and what looks at it is not compiled in.
+/// The instances of an object that a server may do something to.
 pub(crate) struct Permitted {
     /// `None` is all, also those that are not there yet, and so the answer when it may create one.
     #[cfg(feature = "access-control")]
     only: Option<Vec<u16>>,
+    /// Without the feature it is all or nothing.
+    #[cfg(not(feature = "access-control"))]
+    is_none: bool,
 }
 
 impl Permitted {
     pub(crate) const ALL: Self = Self {
         #[cfg(feature = "access-control")]
         only: None,
+        #[cfg(not(feature = "access-control"))]
+        is_none: false,
+    };
+
+    const NONE: Self = Self {
+        #[cfg(feature = "access-control")]
+        only: Some(Vec::new()),
+        #[cfg(not(feature = "access-control"))]
+        is_none: true,
     };
 
     pub(crate) fn is_all(&self) -> bool {
         #[cfg(feature = "access-control")]
         return self.only.is_none();
         #[cfg(not(feature = "access-control"))]
-        true
+        !self.is_none
     }
 
     #[cfg_attr(
         not(feature = "access-control"),
-        expect(unused_variables, reason = "nothing is checked")
+        expect(unused_variables, reason = "it is all or nothing")
     )]
     pub(crate) fn has(&self, instance: u16) -> bool {
         #[cfg(feature = "access-control")]
         return (self.only.as_ref()).is_none_or(|only| only.contains(&instance));
         #[cfg(not(feature = "access-control"))]
-        true
+        !self.is_none
     }
 }
 
 /// The instances of an object that a server may do this to.
-#[cfg(feature = "access-control")]
+#[cfg_attr(
+    not(feature = "access-control"),
+    expect(unused_variables, reason = "only the version and the servers count")
+)]
 pub(crate) fn permitted(objects: &mut dyn Objects, object: u16, need: Need) -> Permitted {
-    use crate::bootstrap::{Changes, view::SERVER};
-
     let Need::Right(right, server, version) = need else {
         return Permitted::ALL;
     };
-    if !is_on(objects) {
-        return Permitted::ALL;
-    }
     let changes = Changes::default();
     let mut view = View {
-        objects,
+        objects: &mut *objects,
         changes: &changes,
     };
-    // The only server there is has all rights there (LwM2M 1.0.2, sections 7.3 and 7.3.2.1). From
-    // 1.1 on what the object says goes for it too.
-    if version == ProtocolVersion::V1_0 && view.instances(SERVER).len() == 1 {
-        return Permitted::ALL;
-    }
-    let server = view.short_server_id(SERVER, server);
-    let only = match (server, control(objects)) {
-        (Some(server), Some(control)) => control.permitted(object, right, server),
-        _ => Some(Vec::new()),
+    let servers = match version {
+        ProtocolVersion::V1_0 => view.instances(view::SERVER).len(),
+        // It makes no difference.
+        _ => 0,
     };
-    Permitted { only }
-}
-
-#[cfg(not(feature = "access-control"))]
-pub(crate) fn permitted(_: &mut dyn Objects, _: u16, _: Need) -> Permitted {
+    if lacks_rights(version, servers, &mut view) {
+        return Permitted::NONE;
+    }
+    #[cfg(feature = "access-control")]
+    if is_on(objects) {
+        // The only server of a device of LwM2M 1.0 has all rights (LwM2M 1.0.2, sections 7.3 and
+        // 7.3.2.1). But once there are instances a Create takes its right also then (sections
+        // 7.3.1.2.1 and 7.3.2.1), and only the owner manages an instance (section 7.3.1.2.2). From
+        // 1.1 on all that the object says goes for it too.
+        let is_managed = object == view::ACCESS_CONTROL && right != Right::Read;
+        if servers == 1 && right != Right::Create && !is_managed {
+            return Permitted::ALL;
+        }
+        let mut view = View {
+            objects: &mut *objects,
+            changes: &changes,
+        };
+        let server = view.short_server_id(view::SERVER, server);
+        let only = match (server, control(objects)) {
+            (Some(server), Some(control)) => control.permitted(object, right, server),
+            _ => Some(Vec::new()),
+        };
+        return Permitted { only };
+    }
     Permitted::ALL
 }
 
@@ -174,7 +196,7 @@ fn control(objects: &mut dyn Objects) -> Option<&mut AccessControl> {
 /// server has not asked for that and no sentence of the specification has it so. An object that checks by itself has its own way, and one that
 /// is not configurable stays as it is.
 #[cfg(feature = "access-control")]
-pub(crate) fn would_open(changes: &crate::bootstrap::Changes, objects: &mut dyn Objects) -> bool {
+pub(crate) fn would_open(changes: &Changes, objects: &mut dyn Objects) -> bool {
     use crate::bootstrap::view::{ACCESS_CONTROL, find};
 
     let object = find(objects, ACCESS_CONTROL)
@@ -253,8 +275,8 @@ impl Refused {
 }
 
 /// Whether a device with this many servers has no instance of an Access Control object, and is of LwM2M
-/// 1.0, where it MUST have one then (LwM2M 1.0.2, section 7.3.1.3). No server may create an instance of
-/// anything without one that says so (section 7.3.1.2.1). From 1.1 on each server may do everything
+/// 1.0, where it MUST have one then (LwM2M 1.0.2, section 7.3.1.3). No server has a right to anything
+/// without one that gives it (sections 7.3.1.2.1 and 7.3.2.1). From 1.1 on each server may do everything
 /// then (LwM2M Core 1.1, section 8).
 pub(crate) fn lacks_rights(version: ProtocolVersion, servers: usize, view: &mut View<'_>) -> bool {
     version == ProtocolVersion::V1_0
@@ -284,7 +306,7 @@ pub(crate) fn follow(
     keep_last: bool,
     objects: &mut dyn Objects,
 ) -> Vec<Event> {
-    use crate::bootstrap::{Changes, view::SERVER};
+    use crate::bootstrap::view::SERVER;
 
     let mut followed = Vec::new();
     for event in events {

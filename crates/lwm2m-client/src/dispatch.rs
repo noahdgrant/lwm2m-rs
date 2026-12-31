@@ -30,10 +30,7 @@ use crate::object::Piece;
 use crate::{
     Config, Event,
     access::{self, Need, Origins, Permitted, Right},
-    bootstrap::{
-        Changes,
-        view::{ACCESS_CONTROL, View},
-    },
+    bootstrap::view::ACCESS_CONTROL,
     later::{Request, TicketId},
     object::{CanWrite, Contents, Error, Object, Objects, Operations, Resource, Values},
 };
@@ -1429,16 +1426,7 @@ impl Dispatcher {
         objects: &mut dyn Objects,
     ) -> Answer {
         let need = self.need(Right::Create, asking);
-        let mut view = View {
-            objects: &mut *objects,
-            changes: &Changes::default(),
-        };
-        let servers = view.instances(SERVER).len();
-        let lacks_rights = access::lacks_rights(self.version, servers, &mut view);
         let target = Target::find(objects, object, None, need)?;
-        if lacks_rights {
-            return Err(Code(ResponseType::Unauthorized));
-        }
         let there = instances(target.object);
         let taken = |id: u16| {
             there.binary_search(&id).is_ok() || (asking.reserved)(Path::Instance(object, id))
