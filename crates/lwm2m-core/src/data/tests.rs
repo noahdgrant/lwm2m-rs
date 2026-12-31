@@ -1045,6 +1045,19 @@ fn what_a_format_cannot_hold_is_not_written_and_the_error_says_where() {
     }
 }
 
+/// LwM2M Core 1.1, table 7.4.4.-1, and LwM2M 1.0.2, section 6.4.3.
+#[test]
+fn the_low_bits_of_a_type_with_a_length_field_do_not_count() {
+    let expected = decode(Tlv, "/3/0", &hex("c8000161c8010162")).unwrap();
+    for payload in [
+        "cf000161c9010162",
+        "d700000161ca010162",
+        "df0000000161cc010162",
+    ] {
+        assert_eq!(decode(Tlv, "/3/0", &hex(payload)).unwrap(), expected);
+    }
+}
+
 #[test]
 fn malformed_tlv_is_refused() {
     let malformed = || DecodeError::Malformed;

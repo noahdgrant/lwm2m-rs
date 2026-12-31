@@ -26,17 +26,19 @@ An item that is in the lists of Core and of Transport counts in both. The headin
 
 ### Rules of the text
 
-The text has many more rules than these lists. Each text gets a page with a row for each of its rules, in the order of its sections. There are three so far, RFC 7252 (CoAP), RFC 7641 (Observe) and RFC 7959 (Block-Wise), and the others follow: Core, Transport and LwM2M 1.0.2, and what we use of RFC 6690, RFC 8132 and RFC 8428.
+The text has many more rules than these lists. Each text gets a page with a row for each of its rules, in the order of its sections. There are four so far, Core of LwM2M 1.1.1, RFC 7252 (CoAP), RFC 7641 (Observe) and RFC 7959 (Block-Wise), and the others follow: the objects of Core's appendix E, Transport, what only LwM2M 1.0.2 has, and what we use of RFC 6690, RFC 8132 and RFC 8428.
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
+| [Core 1.1.1](conformance/core.md) | 277 | 228 | 32 | 1 | 16 | 0 |
 | [RFC 7252](conformance/rfc7252.md) | 106 | 59 | 28 | 6 | 13 | 3 |
 | [RFC 7641](conformance/rfc7641.md) | 43 | 31 | 7 | 0 | 5 | 0 |
 | [RFC 7959](conformance/rfc7959.md) | 45 | 31 | 9 | 0 | 5 | 0 |
-| All | 194 | 121 | 44 | 6 | 23 | 3 |
+| All | 471 | 349 | 76 | 7 | 39 | 3 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
+- The page of Core has the section of LwM2M 1.0.2 with the same rule beside it. `scripts/conformance.sh "LwM2M 1.0.2, section 5.3"` runs the tests of these.
 - "For" is who has to follow it. **Does not apply**: it is about something that we do not do, and need not. The last column says what.
 
 ### Which build this is about

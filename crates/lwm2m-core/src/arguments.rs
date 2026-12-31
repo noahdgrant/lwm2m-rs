@@ -171,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn anything_else_is_refused() {
+    fn anything_but_arguments_is_refused() {
         for text in [
             "a", "10", "1,", ",1", "1,,2", "1=", "1=2", "1='", "1='a", "1='a'b", "1,1", " ", "é",
             "1='a',1",

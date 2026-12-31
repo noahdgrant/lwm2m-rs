@@ -1380,6 +1380,19 @@ fn attributes_are_kept_where_they_are_written_and_discovered() {
     assert_eq!(code(&peer.ask(both)), "4.00");
 }
 
+/// The table of LwM2M Core 1.1, section 5.1.2, has `dim` end at 255.
+/// The answer goes in blocks, and this looks at the first.
+#[test]
+fn a_discover_says_of_a_resource_with_more_than_255_instances_how_many_it_has() {
+    let mut peer = Peer::new(objects());
+    for count in [255, 256] {
+        let light = peer.objects.2.lights.get_mut(&0).unwrap();
+        light.colors = (0..count).map(|id| (id, String::new())).collect();
+        let links = peer.discover("/3311/0/3");
+        assert!(links.starts_with(&format!("</3311/0/3>;dim={count},")));
+    }
+}
+
 #[test]
 fn attributes_are_kept_at_so_many_paths() {
     let mut config = Config::default();
@@ -2313,6 +2326,8 @@ fn a_binding_that_is_there_can_be_written_back() {
 #[test]
 fn a_binding_of_1_1_is_a_list_that_does_not_change_the_registration() {
     let mut peer = Peer::new(objects());
+    // What the device supports is what it has registered with (LwM2M Core 1.1, section 6.2.1).
+    assert_eq!(text(&peer.get("/3/0/16")), "U");
     assert_eq!(peer.put("/1/0/7", TEXT, "UT"), "2.04");
     assert_eq!(text(&peer.get("/1/0/7")), "UT");
     // UDP counts as supported when it is not in it.
@@ -3405,8 +3420,19 @@ impl Object for Untold {
     }
 
     fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
-        Err(Error::NotAllowed)
+        match self.1 {
+            3 => Ok(()),
+            _ => Err(Error::NotAllowed),
+        }
     }
+}
+
+/// LwM2M Core 1.1, section 6.3.7.
+#[test]
+fn a_device_object_stays_even_when_the_application_would_delete_it() {
+    let mut peer = Peer::new((Untold(3, 3), Untold(9, 3), Server::new(1, 300)));
+    assert_eq!(peer.delete("/3/0"), "4.05");
+    assert_eq!(peer.delete("/9/0"), "2.02");
 }
 
 #[test]

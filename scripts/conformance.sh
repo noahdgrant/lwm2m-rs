@@ -6,6 +6,7 @@
 #   scripts/conformance.sh "RFC 7641"                 those of a document
 #   scripts/conformance.sh "RFC 7641, section 4.5"    those of a section, with the ones below it
 #   scripts/conformance.sh "RFC 7641, section 4.5-3"  those of one rule
+#   scripts/conformance.sh "LwM2M 1.0.2, section 5"  those of Core and Transport that 1.0.2 has there
 #   scripts/conformance.sh CR-001-C-M                 those of an item of appendix B
 #
 # The tests against Leshan run only with --interop, which needs what scripts/interop.sh does.
@@ -41,6 +42,15 @@ functions='
     }
     return found
   }
+  # In a table with a column for the sections of LwM2M 1.0.2, takes that out of a row, and returns it.
+  function older_section(   older) {
+    if (!/^[|]/) has_older = 0
+    if ($2 == "Rule") has_older = $3 == "1.0.2"
+    if (!has_older || NF != 8 || /^[|]-/) return ""
+    older = $3
+    $0 = "| " $2 " | " $4 " | " $5 " | " $6 " | " $7 " |"
+    return older == "–" ? "" : older
+  }
   # Only those that are tests, once `note_test` has had each line of the sources. The others are
   # fields and functions.
   function note_test() { if ($1 == "test") tests[$3] = tests[$2 "::" $3] = 1 }
@@ -71,14 +81,16 @@ sources() {
 }
 
 # Each rule of the pages, and each other line that names a test: where it is, the document, the rule
-# or the items, whether we have it, what it says, and the names.
+# or the items, whether we have it, what it says, the names, and the sections of LwM2M 1.0.2 with the
+# same rule. The pages with rules of LwM2M 1.1.1 have these in a second column, which is taken out.
 rows() {
   awk -F ' *[|] *' "$functions"'
     function row(document, rule, have, text) {
-      print FILENAME ":" FNR "\t" document "\t" rule "\t" have "\t" text "\t" names_in($0)
+      print FILENAME ":" FNR "\t" document "\t" rule "\t" have "\t" text "\t" names_in($0) "\t" older
     }
     FNR == 1 { document = substr($0, 3) }
     /^#/ { heading = $0; sub(/^#+ /, "", heading) }
+    { older = older_section() }
     $5 ~ /^(Yes|Partly|No|Does not apply)$/ {
       if (FILENAME ~ /^conformance/) { row(document, $2, $5, $3); next }
       items = items_in($3 " " $4)
@@ -120,8 +132,10 @@ rules_are_whole() {
     function wrong(what) { print FILENAME ":" FNR ": " what > "/dev/stderr"; status = 1 }
     NR == FNR { note_test(); next }
     /^[ \t]+[|]/ { wrong("a row begins with a space"); next }
+    FILENAME ~ /^conformance/ { newer = $3; older_section() }
     FILENAME !~ /^conformance/ || !/^[|]/ || /^[|]-/ || $2 == "Rule" { next }
-    NF != 7 { wrong("a row has five cells"); next }
+    NF != 7 || has_older && newer == $3 { wrong("not as many cells as the table has"); next }
+    has_older && newer !~ /^(–|[0-9A-Z][0-9.]*(, [0-9A-Z][0-9.]*)*)$/ { wrong("not a section of 1.0.2: " newer) }
     $2 !~ /^[0-9A-Z][0-9A-Za-z.]*-[0-9]+$/ { wrong("not a section and a number: " $2) }
     seen[FILENAME, $2]++ { wrong("this rule is there twice: " $2) }
     $4 !~ /^(Client|Server|Bootstrap server|Both|All)$/ { wrong("nobody that a rule is for: " $4) }
@@ -234,6 +248,12 @@ select_rows() {
     # Only a page of a text has rules with a section. What is elsewhere has no name to ask for.
     /^conformance/ && $2 == document && (!at || section != "" && ($3 == section ||
       index($3, section ".") == 1 || index($3, section "-") == 1)) { print; next }
+    # A rule of LwM2M 1.0.2 that is one of 1.1.1 too has its row there.
+    /^conformance/ && document == "LwM2M 1.0.2" && $7 != "" {
+      many = split($7, older, ", ")
+      for (i = 1; i <= many; i++) if (!at || section != "" && (older[i] == section ||
+        index(older[i], section ".") == 1)) { print; next }
+    }
     is_item && index(" " $3 " ", " " wanted " ")' "$tmp/rows" >"$tmp/selected"
   if [ ! -s "$tmp/selected" ]; then
     echo "No page has this document, section, rule or item: $1" >&2

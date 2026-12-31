@@ -468,9 +468,14 @@ fn what_cannot_be_read_cannot_be_observed() {
         ("/3300/0/3", "4.05"),
         ("/3300/0/4", "4.05"),
         ("/3300/0/2", "4.04"),
+        // Not a resource of several instances (LwM2M Core 1.1, section 6.4.1).
+        ("/3300/0/0/0", "4.05"),
         ("/3300/7", "4.04"),
         ("/9", "4.04"),
         ("/0", "4.01"),
+        ("/0/0/0", "4.01"),
+        ("/21", "4.01"),
+        ("/21/0/0", "4.01"),
         ("/", "4.05"),
     ] {
         let answer = peer.ask(observe_request(uri, None), b"t");
@@ -649,6 +654,25 @@ fn the_nearest_level_sets_an_attribute_and_the_server_object_the_rest() {
         peer.quiet(seconds(expected - 1));
         peer.pass(seconds(1));
         assert_eq!(peer.value(), "1", "{attributes}");
+    }
+}
+
+/// LwM2M Core 1.1, section 5.1.1.
+#[test]
+fn an_attribute_of_a_resource_instance_prevails_over_that_of_its_resource() {
+    let mut peer = Peer::new();
+    peer.meter().levels = BTreeMap::from([(4, 7)]);
+    peer.observe("/3300/0/2/4", None, b"t");
+    for (attributes, expected) in [
+        ("/3300/0/2?pmax=80", 80),
+        ("/3300/0/2/4?pmax=60", 60),
+        ("/3300/0/2/4?pmax=90", 90),
+        ("/3300/0/2/4?pmax", 80),
+    ] {
+        peer.write_attributes(attributes);
+        peer.quiet(seconds(expected - 1));
+        peer.pass(seconds(1));
+        assert_eq!(peer.value(), "7", "{attributes}");
     }
 }
 

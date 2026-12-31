@@ -885,13 +885,15 @@ fn a_client_is_asked_what_it_has_before_it_is_configured() {
     let value = |instance, value: i64| Node::new(Path::Resource(1, instance, 0), value.into());
     let tlv = |nodes: &[Node]| DataFormat::Tlv.encode(SERVER, None, nodes).unwrap();
     assert!(server.provider.heard.is_empty());
-    let answer = content(11542, &tlv(&[value(0, 5)]));
+    // A resource that the server does not know is no error (LwM2M Core 1.1, section 6.1.7.4).
+    let unknown = Node::new(Path::Resource(1, 0, 99), vec![9].into());
+    let answer = content(11542, &tlv(&[value(0, 5), unknown.clone()]));
     let mut asked = peer.reply(&mut server, &asked, answer, START).unwrap();
     let first = &server.provider.heard[0];
     let before = [Path::Root, Path::Instance(0, 0), Path::Instance(1, 0)];
     assert_eq!(paths(&first.links), before);
     assert_eq!(first.links[2].short_server_id, Some(5));
-    assert_eq!(first.nodes, [value(0, 5)]);
+    assert_eq!(first.nodes, [value(0, 5), unknown]);
 
     for path in ["Put /0/7", "Put /1/7"] {
         assert_eq!(shown(&asked), path);
