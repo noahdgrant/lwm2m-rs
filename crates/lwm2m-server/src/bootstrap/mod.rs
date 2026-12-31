@@ -15,13 +15,14 @@ use core::{fmt, time::Duration};
 use lwm2m_core::bootstrap::BOOTSTRAP_PATH;
 pub use lwm2m_core::bootstrap::BootstrapRequest;
 use lwm2m_core::{
-    blockwise::{self, Admission, Body, Transfers},
+    blockwise::{self, Body, Transfers},
     coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
     data::DecodeOptions,
     fresh::Fresh,
     path::Path,
     random::Random,
     registration::ParameterError,
+    status::StatusCode,
 };
 
 pub use configuration::{Account, Answers, Configuration, Credentials};
@@ -571,19 +572,9 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         }
         if let Some(peer) = self.peers.get_mut(&from) {
             let (fresh, random) = (&mut peer.fresh, &mut self.random);
-            let mut challenged = false;
-            let admit = |request: &Packet| {
-                let admission = fresh.admit(request, random, now);
-                challenged |= matches!(admission, Admission::Echo(_));
-                admission
-            };
+            let admit = |request: &Packet| fresh.admit(request, random, now);
             let body = |_: &Packet| Body::Whole(usize::MAX);
             peer.transfers.receive_as(datagram, now, admit, body);
-            // It is kept from now on, so that the client has as long to send it again as any other
-            // has to be heard.
-            if challenged && let Some(at) = peer.forget_at.take() {
-                self.idle.remove(&(at, from.clone()));
-            }
         }
         self.handle_transfers(&from, now);
     }
@@ -626,7 +617,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             peer.ready = false;
             if let Some(datagram) = peer.transfers.poll_transmit(now) {
                 // Behind the others, so that none has to wait for all of another's.
-                self.schedule(&address);
+                self.settle(&address, now);
                 return Some((address, datagram));
             }
         }
@@ -664,12 +655,12 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             }
             return;
         }
-        if peer.forget_at.is_some() {
-            return;
-        }
+        // No Message ID may be used again there in that time (RFC 7252, section 4.4).
         let lifetime = self.config.transfers.exchange.exchange_lifetime();
         let at = now.saturating_add(lifetime);
-        peer.forget_at = Some(at);
+        if let Some(before) = peer.forget_at.replace(at) {
+            self.idle.remove(&(before, address.clone()));
+        }
         while self.idle.len() >= self.config.max_unregistered_addresses.max(1) {
             let Some((_, oldest)) = self.idle.pop_first() else {
                 break;
@@ -985,17 +976,17 @@ fn read_answer(
     now: Duration,
     options: DecodeOptions<'_>,
 ) -> Result<Content, RequestError> {
-    let is = |code| response.header.code == MessageClass::Response(code);
+    let code = StatusCode::from(u8::from(response.header.code));
     let (is_missing, expected) = match step {
         // Every client has something.
         Step::Discover(Path::Root) => (false, Expected::Links),
-        Step::Discover(_) => (is(ResponseType::NotFound), Expected::Links),
-        Step::Read(path) => (is(ResponseType::NotFound), Expected::Nodes(path, None)),
+        Step::Discover(_) => (code == StatusCode::NOT_FOUND, Expected::Links),
+        Step::Read(path) => (code == StatusCode::NOT_FOUND, Expected::Nodes(path, None)),
         // Clients answer 4.00 when there is nothing to delete, the only code there is for a
         // failure of it (LwM2M Transport 1.1, table 6.4.2.-1). What it leaves shows at the
         // Bootstrap-Finish.
         Step::Delete(_) => (
-            is(ResponseType::BadRequest) || is(ResponseType::NotFound),
+            code.counts_as(StatusCode::BAD_REQUEST) || code == StatusCode::NOT_FOUND,
             Expected::Nothing(ResponseType::Deleted),
         ),
         Step::Write(_) | Step::Finish => (false, Expected::Nothing(ResponseType::Changed)),

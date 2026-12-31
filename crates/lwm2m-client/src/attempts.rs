@@ -34,3 +34,13 @@ impl Attempts {
         }
     }
 }
+
+/// How long the device waits at most because a server says so. It could send the device away for 136
+/// years otherwise.
+const LONGEST_BUSY: Duration = Duration::from_secs(86_400);
+
+/// How long to wait when the device would wait for `delay` by itself, and a server that is busy says
+/// for how long to leave it alone (RFC 7252, section 5.9.3.4). The later counts.
+pub(crate) fn with_busy(delay: Duration, retry_after: Option<Duration>) -> Duration {
+    delay.max(retry_after.unwrap_or_default().min(LONGEST_BUSY))
+}

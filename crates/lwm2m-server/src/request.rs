@@ -6,7 +6,7 @@ use lwm2m_core::{
     blockwise::Failure,
     coap::{
         CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType,
-        option_value::{OptionValueU16, OptionValueU32},
+        option_value::OptionValueU16,
     },
     data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     discover::{self, Link},
@@ -14,16 +14,13 @@ use lwm2m_core::{
     links::{AlternatePath, ParseLinksError},
     path::Path,
     registration::ProtocolVersion,
-    status::StatusCode,
+    status::{StatusCode, max_age, retry_after},
 };
 
 use crate::{ObservationId, Registration};
 
 /// The CoAP Content-Format number of CoRE Link Format.
 pub(crate) const LINK_FORMAT: u16 = 40;
-
-/// The Max-Age of a response that does not say it (RFC 7252, section 5.10.5).
-const DEFAULT_MAX_AGE: u32 = 60;
 
 /// What a device is asked to do (LwM2M Core 1.1, section 6.3).
 ///
@@ -726,20 +723,17 @@ pub(crate) fn succeeded(response: &Packet) -> bool {
     u8::from(response.header.code) >> 5 == 2
 }
 
-/// How long to wait before the next attempt, if the response is 5.03.
-fn retry_after(response: &Packet) -> Option<Duration> {
-    if response.header.code != MessageClass::Response(ResponseType::ServiceUnavailable) {
-        return None;
+/// What an error says to a person. With a Content-Format its payload is something else (RFC 7252,
+/// section 5.5.1), unless that says that it is text too, as in the refusals of Leshan.
+pub(crate) fn diagnostic(response: &Packet) -> String {
+    const TEXT: u16 = 0;
+    let format = response.get_first_option_as::<OptionValueU16>(CoapOption::ContentFormat);
+    match format {
+        None | Some(Ok(OptionValueU16(TEXT))) => {
+            String::from_utf8_lossy(&response.payload).into_owned()
+        }
+        Some(_) => String::new(),
     }
-    Some(max_age(response))
-}
-
-/// How long the response is fresh (RFC 7252, section 5.10.5).
-fn max_age(response: &Packet) -> Duration {
-    let seconds = response.get_first_option_as::<OptionValueU32>(CoapOption::MaxAge);
-    let seconds = seconds.and_then(Result::ok);
-    let seconds = seconds.map_or(DEFAULT_MAX_AGE, |seconds| seconds.0);
-    Duration::from_secs(seconds.into())
 }
 
 /// What the answer to a request is when it succeeds.
@@ -765,7 +759,7 @@ impl Expected {
         if !succeeded(&packet) {
             return Err(RequestError::Refused {
                 code: u8::from(packet.header.code).into(),
-                diagnostic: String::from_utf8_lossy(&packet.payload).into_owned(),
+                diagnostic: diagnostic(&packet),
                 retry_after: retry_after(&packet),
             });
         }
@@ -790,8 +784,18 @@ impl Expected {
             Self::Created(_) => ResponseType::Created,
             Self::Nothing(code) => code,
         };
-        if packet.header.code != MessageClass::Response(code) {
+        let expected = StatusCode::from(u8::from(MessageClass::Response(code)));
+        let code = StatusCode::from(u8::from(packet.header.code));
+        if !code.counts_as(expected) {
             return Err(Unreadable::Code);
+        }
+        if !code.is_known() {
+            // It says that it is done, and no more.
+            return match self {
+                Self::Nodes(..) | Self::Links => Err(Unreadable::Code),
+                Self::Created(_) => Ok((Content::Created(None), None)),
+                Self::Nothing(_) => Ok((Content::Done, None)),
+            };
         }
         let format = packet.get_first_option_as::<OptionValueU16>(CoapOption::ContentFormat);
         let format = format.and_then(Result::ok).map(|format| format.0);

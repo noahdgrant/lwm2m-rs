@@ -23,7 +23,8 @@ use std::{
 };
 
 use lwm2m_client::{
-    Contents, Definition, Error, Event as ClientEvent, Object, Piece, Request, Resource, Values,
+    Contents, Definition, Error, Event as ClientEvent, Failure, Object, Piece, Request, Resource,
+    Values,
     bootstrap::{self, Change, Inconsistency, StoredError},
     endpoint::{Config, Endpoint, Event, Peer, Transmit},
     objects::{Credentials, Device, Security, SecurityAccount, Server, ServerInstance},
@@ -315,6 +316,9 @@ struct Sim {
     /// Before when there may be no Register, after one that failed, and whether that was the last.
     /// By short server ID, as a bootstrap that does not change the account changes nothing here.
     not_before: BTreeMap<u16, (Duration, bool)>,
+    /// Those that were too busy for an Update. The Register that follows waits for what they say, and
+    /// is the first.
+    were_busy: BTreeSet<u16>,
     style: Option<Style>,
     /// When the last bootstrap has ended, and the last that each server had triggered.
     ended: Option<Duration>,
@@ -614,6 +618,7 @@ fn run(case: &mut Case) {
         answers: (0..5).map(|id| (id, answers(&mut case.rng))).collect(),
         next_id: 0,
         not_before: BTreeMap::new(),
+        were_busy: BTreeSet::new(),
         style,
         ended: None,
         triggered_ended: BTreeMap::new(),
@@ -1401,7 +1406,10 @@ impl Sim {
             }
             ClientEvent::RegisterFailed { retry_at, .. } => {
                 case.count("refused or failed");
-                let least = self.pause(id, retry_at.is_none());
+                let least = match self.were_busy.remove(&id) {
+                    true => Duration::ZERO,
+                    false => self.pause(id, retry_at.is_none()),
+                };
                 if let Some(at) = retry_at {
                     assert!(*at >= self.now + least, "it tries again too soon");
                 } else {
@@ -1409,6 +1417,13 @@ impl Sim {
                 }
                 let until = retry_at.unwrap_or(self.now + least);
                 self.not_before.insert(id, (until, retry_at.is_none()));
+            }
+            ClientEvent::RegistrationLost(Failure::Refused {
+                retry_after: Some(wait),
+                ..
+            }) if !wait.is_zero() => {
+                case.count("too busy for an Update");
+                self.were_busy.insert(id);
             }
             ClientEvent::Disabled { .. } => case.count("disabled"),
             ClientEvent::Executed(Path::Resource(1, _, 9)) => {

@@ -17,12 +17,12 @@ use lwm2m_core::{
     path::Path,
     random::Random,
     registration::{Bindings, ParameterError, ProtocolVersion, REGISTER_PATH, Register, Update},
-    status::StatusCode,
+    status::{StatusCode, retry_after},
 };
 
 use crate::{
     access,
-    attempts::Attempts,
+    attempts::{Attempts, with_busy},
     bootstrap::view,
     dispatch::{self, Asking, BINDING, Dispatcher, Later, Outcome, Reading, Reply, Then},
     later::{Answer, Answered, Request, Ticket, TicketId},
@@ -339,7 +339,8 @@ pub enum Event {
     },
     /// An Update failed, or was too late. The client is registering again. What the server
     /// observed, it no longer does. When an [`Event::RegisterFailed`] follows at once, that says
-    /// when it registers again: [`Client::disconnected`] has the reason.
+    /// when it registers again: [`Client::disconnected`] has the reason, or the server was busy, and
+    /// said for how long.
     RegistrationLost(Failure),
     /// The client is not registered any more, as [`Client::deregister`] asked.
     Deregistered,
@@ -480,6 +481,13 @@ pub enum Failure {
     Refused {
         /// What it answered with, such as 4.04.
         code: StatusCode,
+        /// With 5.03 (Service Unavailable), for how long the server wants to be left alone. It says
+        /// so in the Max-Age option, and it is 60 seconds without that (RFC 7252, sections 5.9.3.4
+        /// and 5.10.5). With any other code it is `None`.
+        ///
+        /// The client goes by it itself for its registration, for up to a day. When it was a Send, it is
+        /// for the application to do so.
+        retry_after: Option<Duration>,
     },
     /// The server did not answer.
     TimedOut,
@@ -510,8 +518,16 @@ pub(crate) fn status(code: MessageClass) -> StatusCode {
     u8::from(code).into()
 }
 
-fn refused(code: MessageClass) -> Failure {
-    Failure::Refused { code: status(code) }
+fn refused(response: &Packet) -> Failure {
+    Failure::Refused {
+        code: status(response.header.code),
+        retry_after: retry_after(response),
+    }
+}
+
+/// Whether the response says as much as this code does.
+fn says(response: &Packet, code: ResponseType) -> bool {
+    status(response.header.code).counts_as(status(MessageClass::Response(code)))
 }
 
 /// The registration cannot be sent.
@@ -2013,9 +2029,9 @@ impl<R: Random> Client<R> {
         };
         let result = match event {
             blockwise::Event::Response(response) if response.get_token() == sending.token => {
-                match response.header.code {
-                    MessageClass::Response(ResponseType::Changed) => Ok(()),
-                    code => Err(refused(code)),
+                match says(response, ResponseType::Changed) {
+                    true => Ok(()),
+                    false => Err(refused(response)),
                 }
             }
             blockwise::Event::Acknowledged(id) if *id == sending.message_id => {
@@ -2040,8 +2056,8 @@ impl<R: Random> Client<R> {
         // It does not know the client, or not the object (LwM2M Transport 1.1, section 6.4.5). An
         // Update finds out which, and ends no observations if it is the object. Leshan says 4.00 when
         // it does not know the client, as after it has restarted.
-        if let Err(Failure::Refused { code }) = result
-            && [StatusCode::NOT_FOUND, StatusCode::BAD_REQUEST].contains(&code)
+        if let Err(Failure::Refused { code, .. }) = result
+            && (code == StatusCode::NOT_FOUND || code.counts_as(StatusCode::BAD_REQUEST))
             && let State::Registered(registered) = &mut self.state
         {
             registered.refresh = true;
@@ -2404,10 +2420,7 @@ impl<R: Random> Client<R> {
     fn finish(&mut self, pending: Pending, result: Result<&Packet, Failure>, now: Duration) {
         let expect = |expected| {
             result.and_then(|response| {
-                let code = response.header.code;
-                (code == MessageClass::Response(expected))
-                    .then_some(response)
-                    .ok_or(refused(code))
+                (says(response, expected).then_some(response)).ok_or_else(|| refused(response))
             })
         };
         match &mut self.state {
@@ -2453,6 +2466,7 @@ impl<R: Random> Client<R> {
                     Ok(_)
                     | Err(Failure::Refused {
                         code: StatusCode::NOT_FOUND,
+                        ..
                     }) => Event::Deregistered,
                     Err(failure) => Event::DeregisterFailed(failure),
                 });
@@ -2489,8 +2503,31 @@ impl<R: Random> Client<R> {
     }
 
     fn registration_lost(&mut self, failure: Failure, now: Duration) {
-        self.events.push_back(Event::RegistrationLost(failure));
-        self.register(now);
+        let busy = match failure {
+            Failure::Refused { retry_after, .. } => with_busy(Duration::ZERO, retry_after),
+            _ => Duration::ZERO,
+        };
+        self.events
+            .push_back(Event::RegistrationLost(failure.clone()));
+        if busy.is_zero() {
+            return self.register(now);
+        }
+        self.drop_pending();
+        self.attempts = Attempts::first();
+        self.was_brief = false;
+        self.end_registration();
+        let at = now.saturating_add(busy);
+        self.state = State::Retrying(at);
+        let retry_at = Some(at);
+        self.events
+            .push_back(Event::RegisterFailed { failure, retry_at });
+    }
+
+    /// Ends what is of the registration that there was.
+    fn end_registration(&mut self) {
+        self.forget_requests();
+        self.observations.suspend();
+        self.drop_sending(Failure::Unregistered);
     }
 
     fn register_failed(&mut self, failure: Failure, leaving: bool, now: Duration) {
@@ -2498,7 +2535,9 @@ impl<R: Random> Client<R> {
             self.state = State::Idle;
             self.events.push_back(match failure {
                 // With an error code, of class 4 or 5, there is no registration to end.
-                Failure::Refused { code } if code >= StatusCode::BAD_REQUEST => Event::Deregistered,
+                Failure::Refused { code, .. } if code >= StatusCode::BAD_REQUEST => {
+                    Event::Deregistered
+                }
                 _ => Event::DeregisterFailed(failure),
             });
             return;
@@ -2507,8 +2546,12 @@ impl<R: Random> Client<R> {
             // It was not tried, and says nothing of the server.
             Some(retry_when_too_fast(&self.transfers, now))
         } else {
+            let busy = match failure {
+                Failure::Refused { retry_after, .. } => retry_after,
+                _ => None,
+            };
             let delay = self.attempts.failed(&self.retry);
-            delay.map(|delay| now.saturating_add(delay))
+            delay.map(|delay| now.saturating_add(with_busy(delay, busy)))
         };
         self.state = retry_at.map_or(State::Idle, State::Retrying);
         let failed = Event::RegisterFailed { failure, retry_at };
@@ -2578,9 +2621,7 @@ impl<R: Random> Client<R> {
 
     fn send_register(&mut self, leaving: Option<Duration>, now: Duration) {
         // Nothing is answered until the client is registered.
-        self.forget_requests();
-        self.observations.suspend();
-        self.drop_sending(Failure::Unregistered);
+        self.end_registration();
         self.state = State::Registering { leaving };
         let sent = match self.wanted.register_request() {
             Ok(request) => self.send(request, now),
@@ -2747,6 +2788,10 @@ pub(crate) fn new_transfers(params: blockwise::Params, random: &mut impl Random)
 impl Location {
     /// The one that a server gave in its answer to a Register.
     fn of(created: &Packet) -> Result<Self, Failure> {
+        // A code that is not known says that it is registered, and no more (RFC 7252, section 5.2).
+        if !status(created.header.code).is_known() {
+            return Err(Failure::Location);
+        }
         let get = |option| {
             let values = created.get_option(option).into_iter().flatten();
             values.cloned().collect::<Vec<_>>()
@@ -2819,7 +2864,9 @@ mod tests {
         cell::Cell,
         ops::{Deref, DerefMut},
     };
-    use lwm2m_core::{links::ObjectId, registration::ProtocolVersion};
+    use lwm2m_core::{
+        coap::option_value::OptionValueU32, links::ObjectId, registration::ProtocolVersion,
+    };
 
     const START: Duration = Duration::from_secs(1000);
     const OBJECTS: &str = "</1/0>,</3/0>";
@@ -2936,8 +2983,21 @@ mod tests {
         core::iter::from_fn(|| client.poll_event()).collect()
     }
 
+    /// A 5.03 with this Max-Age.
+    fn answer_busy(client: &mut TestClient, request: &Packet, max_age: Option<u32>) {
+        let mut response = answer_to(request, ResponseType::ServiceUnavailable);
+        if let Some(seconds) = max_age {
+            response.add_option_as(CoapOption::MaxAge, OptionValueU32(seconds));
+        }
+        client.receive(&response.to_bytes().unwrap(), START);
+    }
+
     /// Answers `request` in its acknowledgement.
     fn answer(client: &mut TestClient, request: &Packet, code: ResponseType, now: Duration) {
+        client.receive(&answer_to(request, code).to_bytes().unwrap(), now);
+    }
+
+    fn answer_to(request: &Packet, code: ResponseType) -> Packet {
         let mut response = Packet::new();
         response.header.set_type(MessageType::Acknowledgement);
         response.header.message_id = request.header.message_id;
@@ -2948,7 +3008,7 @@ mod tests {
                 response.add_option(CoapOption::LocationPath, segment.into());
             }
         }
-        client.receive(&response.to_bytes().unwrap(), now);
+        response
     }
 
     fn header(kind: u8, request: &Packet) -> [u8; 4] {
@@ -3190,7 +3250,10 @@ mod tests {
         client.update(START);
         let request = sent(&mut client, START);
         answer(&mut client, &request, ResponseType::NotFound, START);
-        let lost = Event::RegistrationLost(refused(not_found));
+        let lost = Event::RegistrationLost(Failure::Refused {
+            code: status(not_found),
+            retry_after: None,
+        });
         assert_eq!(events(&mut client), [lost]);
         assert!(!client.is_registered());
         let request = sent(&mut client, START);
@@ -3273,10 +3336,98 @@ mod tests {
         assert!(text(&sent(&mut client, now)).starts_with("POST /rd?ep=dev"));
     }
 
+    /// RFC 7252, section 5.9.3.4.
+    #[test]
+    fn a_server_that_is_busy_is_left_alone_for_as_long_as_it_says() {
+        // By itself the client tries again after a minute. The later counts, up to a day.
+        for (max_age, wait) in [
+            (None, 60),
+            (Some(1), 60),
+            (Some(61), 61),
+            (Some(3600), 3600),
+            (Some(u32::MAX), 86_400),
+        ] {
+            let mut client = client(300);
+            client.register(START);
+            let request = sent(&mut client, START);
+            answer_busy(&mut client, &request, max_age);
+            let failed = events(&mut client);
+            let [Event::RegisterFailed { failure, retry_at }] = &failed[..] else {
+                panic!("{failed:?}");
+            };
+            let at = START + seconds(wait);
+            assert_eq!(*retry_at, Some(at), "{max_age:?}");
+            let retry_after = Some(seconds(max_age.unwrap_or(60).into()));
+            let code = StatusCode::SERVICE_UNAVAILABLE;
+            assert_eq!(*failure, Failure::Refused { code, retry_after });
+            assert_eq!(client.poll_timeout(), Some(at));
+            client.handle_timeout(at);
+            assert!(text(&sent(&mut client, at)).starts_with("POST /rd?ep=dev"));
+        }
+    }
+
+    #[test]
+    fn a_server_that_is_too_busy_for_an_update_gets_a_register_when_it_says() {
+        let mut client = registered(300);
+        client.update(START);
+        let update = sent(&mut client, START);
+        answer_busy(&mut client, &update, Some(1000));
+        let at = START + seconds(1000);
+        assert!(matches!(
+            events(&mut client)[..],
+            [Event::RegistrationLost(_), Event::RegisterFailed { retry_at, .. }]
+                if retry_at == Some(at)
+        ));
+        assert!(!client.is_registered());
+        assert_eq!(client.poll_transmit(START), None);
+        assert_eq!(client.poll_timeout(), Some(at));
+        client.handle_timeout(at);
+        assert!(text(&sent(&mut client, at)).starts_with("POST /rd?ep=dev"));
+
+        // With nothing to wait for it registers at once.
+        let mut client = registered(300);
+        client.update(START);
+        let update = sent(&mut client, START);
+        answer_busy(&mut client, &update, Some(0));
+        assert_eq!(events(&mut client).len(), 1);
+        assert!(text(&sent(&mut client, START)).starts_with("POST /rd?ep=dev"));
+    }
+
+    /// RFC 7252, section 5.2.
+    #[test]
+    fn a_success_that_is_not_known_says_that_it_is_done_and_no_more() {
+        let give = |client: &mut TestClient, request: &Packet| {
+            let mut response = answer_to(request, ResponseType::Created);
+            response.header.code = MessageClass::from(2 << 5 | 30);
+            client.receive(&response.to_bytes().unwrap(), START);
+        };
+        let mut client = registered(300);
+        client.update(START);
+        let update = sent(&mut client, START);
+        give(&mut client, &update);
+        assert_eq!(events(&mut client), [Event::Updated]);
+        client.deregister(START);
+        let deregister = sent(&mut client, START);
+        give(&mut client, &deregister);
+        assert_eq!(events(&mut client), [Event::Deregistered]);
+        // It does not say where the registration is.
+        client.register(START);
+        let register = sent(&mut client, START);
+        give(&mut client, &register);
+        assert!(matches!(
+            events(&mut client)[..],
+            [Event::RegisterFailed {
+                failure: Failure::Location,
+                ..
+            }]
+        ));
+    }
+
     #[test]
     fn a_failed_register_is_tried_again_ever_later_and_then_given_up() {
         let forbidden = Failure::Refused {
             code: StatusCode::FORBIDDEN,
+            retry_after: None,
         };
         let config = Config {
             retry: Retry {
@@ -3455,6 +3606,7 @@ mod tests {
                 ResponseType::BadRequest,
                 Event::DeregisterFailed(Failure::Refused {
                     code: StatusCode::BAD_REQUEST,
+                    retry_after: None,
                 }),
             ),
         ] {
@@ -3867,7 +4019,10 @@ mod tests {
         client.deregister(START);
         answer(&mut client, &request, ResponseType::Content, START);
         let code = MessageClass::Response(ResponseType::Content);
-        let failed = Event::DeregisterFailed(refused(code));
+        let failed = Event::DeregisterFailed(Failure::Refused {
+            code: status(code),
+            retry_after: None,
+        });
         assert_eq!(events(&mut client), [failed]);
     }
 }

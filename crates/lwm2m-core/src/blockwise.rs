@@ -40,6 +40,7 @@ use crate::{
     exchange::{self, Exchanges, OpenMessage, SendError},
     observe::{self, Action, Order},
     options::{self, REQUEST_TAG},
+    status::StatusCode,
 };
 
 #[doc(hidden)]
@@ -661,14 +662,13 @@ impl Outgoing {
             // One block with a tag and one without are of two versions too (RFC 7959, section 2.4).
             let other_tag = tag != response.get_first_option(CoapOption::ETag);
             let same_tag = tag.is_some() && !other_tag;
-            let gone = [
-                ResponseType::BadRequest,
-                ResponseType::RequestEntityIncomplete,
-            ];
+            let says = StatusCode::from(u8::from(code));
+            let is_gone = says.counts_as(StatusCode::BAD_REQUEST)
+                || says == StatusCode::REQUEST_ENTITY_INCOMPLETE;
             if !succeeded(&response) && (code != first.header.code || block.is_none()) {
                 // The request was good before, so with these it is the block that cannot be had.
                 // A later block is of a response that took the place of the first.
-                if gone.map(MessageClass::Response).contains(&code) || !first_block {
+                if is_gone || !first_block {
                     return Next::Fail(Failure::Changed);
                 }
                 // An answer of its own, not a part of the first.

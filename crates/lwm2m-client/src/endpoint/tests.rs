@@ -556,6 +556,10 @@ impl World {
             answer.add_option(CoapOption::LocationPath, "rd".into());
             answer.add_option(CoapOption::LocationPath, "1".into());
         }
+        if code == ResponseType::ServiceUnavailable {
+            // So the times of the device count.
+            answer.add_option(CoapOption::MaxAge, Vec::new());
+        }
         self.receive(peer, &answer);
         if path == ["bs"] && self.is_by_hand {
             self.asked_by = Some(peer);

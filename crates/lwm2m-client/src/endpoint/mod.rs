@@ -2582,7 +2582,7 @@ impl<R> Server<R> {
         {
             self.stage = Stage::Settled;
         }
-        let is_refused = matches!(failure, Failure::Refused { code } if is_rejection(*code));
+        let is_refused = matches!(failure, Failure::Refused { code, .. } if is_rejection(*code));
         self.needs_help |= is_last || is_refused && self.settings.bootstrap;
     }
 

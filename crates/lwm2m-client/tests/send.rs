@@ -379,6 +379,26 @@ fn there_is_one_at_a_time_until_the_server_answers() {
     assert_eq!(peer.send(&[celsius(2.0)], SenmlJson), Ok(()));
 }
 
+/// RFC 7252, section 5.2.
+#[test]
+fn an_answer_whose_code_is_not_known_counts_by_its_class() {
+    let give = |peer: &mut Peer, code: u8| {
+        peer.send(&[celsius(1.0)], SenmlJson).unwrap();
+        let request = peer.only();
+        let mut answer = response(&request, ResponseType::Changed);
+        answer.header.code = MessageClass::from(code);
+        peer.receive(&answer);
+    };
+    let mut peer = Peer::new();
+    give(&mut peer, 2 << 5 | 30);
+    assert_eq!(peer.events(), [Event::Sent]);
+    assert_eq!(peer.sent(), []);
+    // As with 4.00 the server may not know the client, and an Update finds out.
+    give(&mut peer, 4 << 5 | 30);
+    assert_eq!(refusal(&mut peer), StatusCode::from(4 << 5 | 30));
+    assert_eq!(code(&peer.only()), "0.02");
+}
+
 /// The code the server refused the values with, which is the only event.
 fn refusal(peer: &mut Peer) -> StatusCode {
     match peer.events()[..] {

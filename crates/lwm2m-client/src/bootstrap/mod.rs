@@ -70,7 +70,7 @@ use lwm2m_core::{
     path::Path,
     random::Random,
     registration::{ParameterError, ProtocolVersion},
-    status::StatusCode,
+    status::{StatusCode, retry_after},
 };
 
 pub use changes::{Change, Changes};
@@ -79,7 +79,7 @@ pub use changes::{Change, Changes};
 use crate::access::Refused;
 use crate::{
     Retry,
-    attempts::Attempts,
+    attempts::{Attempts, with_busy},
     bootstrap::{
         session::{Answer, Limits, Session},
         view::{HOLD_OFF, OSCORE, SECURITY, View},
@@ -328,6 +328,12 @@ pub enum Failure {
         /// What it answered with. 4.00 is for a name it does not know (LwM2M Transport 1.1, section
         /// 6.7).
         code: StatusCode,
+        /// With 5.03 (Service Unavailable), for how long the server wants to be left alone. It says
+        /// so in the Max-Age option, and it is 60 seconds without that (RFC 7252, sections 5.9.3.4
+        /// and 5.10.5). With any other code it is `None`.
+        ///
+        /// The client goes by it itself, for up to a day.
+        retry_after: Option<Duration>,
     },
     /// The bootstrap server did not answer the Bootstrap-Request.
     TimedOut,
@@ -1136,7 +1142,11 @@ impl<R: Random> Bootstrap<R> {
             }
             Origin::Device => {
                 let delay = self.attempts.failed(&self.config.retry);
-                delay.map(|delay| now.saturating_add(delay))
+                let busy = match failure {
+                    Failure::Refused { retry_after, .. } => retry_after,
+                    _ => None,
+                };
+                delay.map(|delay| now.saturating_add(with_busy(delay, busy)))
             }
             Origin::Server { waited_until } => {
                 self.starts.ended(true, self.began_at, now);
@@ -1176,7 +1186,7 @@ impl<R: Random> Bootstrap<R> {
                     pending.respond_by = Some(now.saturating_add(patience));
                 }
                 blockwise::Event::Response(response) if response.get_token() == pending.token => {
-                    self.handle_response(response.header.code, now);
+                    self.handle_response(&response, now);
                 }
                 blockwise::Event::Rejected(id) if id == pending.message_id => {
                     self.failed(Failure::Reset, now);
@@ -1192,15 +1202,17 @@ impl<R: Random> Bootstrap<R> {
         }
     }
 
-    fn handle_response(&mut self, code: MessageClass, now: Duration) {
-        if code == MessageClass::Response(ResponseType::Changed) {
+    fn handle_response(&mut self, response: &Packet, now: Duration) {
+        let code = status(response.header.code);
+        if code.counts_as(StatusCode::CHANGED) {
             self.begin(self.session(), Origin::Device, now);
             return;
         }
-        if code == MessageClass::Response(ResponseType::UnsupportedContentFormat) {
+        if code == StatusCode::UNSUPPORTED_CONTENT_FORMAT {
             self.parameters.preferred_format = None;
         }
-        self.failed(Failure::Refused { code: status(code) }, now);
+        let retry_after = retry_after(response);
+        self.failed(Failure::Refused { code, retry_after }, now);
     }
 
     fn session(&self) -> Session {

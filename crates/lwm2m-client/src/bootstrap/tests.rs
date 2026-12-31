@@ -902,6 +902,7 @@ fn a_request_that_fails_is_tried_again_as_often_as_the_configuration_says() {
     setup.receive(&reply(&request, refusal));
     let failure = Failure::Refused {
         code: StatusCode::UNSUPPORTED_CONTENT_FORMAT,
+        retry_after: None,
     };
     let retry_at = START + Duration::from_secs(60);
     let retry = |failure, retry_at| Event::Failed { failure, retry_at };
@@ -932,6 +933,46 @@ fn a_request_that_fails_is_tried_again_as_often_as_the_configuration_says() {
     setup.receive(&reset);
     let at = Some(setup.now + Duration::from_secs(60));
     assert_eq!(setup.event(), retry(Failure::Reset, at));
+}
+
+/// RFC 7252, sections 5.2 and 5.9.3.4.
+#[test]
+fn a_server_that_is_busy_says_when_to_ask_again() {
+    for (max_age, wait) in [
+        (Some(&[][..]), 60),
+        (None, 60),
+        (Some(&[2, 0]), 512),
+        (Some(&[0xff; 4]), 86_400),
+    ] {
+        let mut setup = Setup::new();
+        setup.start().unwrap();
+        let request = setup.sent();
+        let mut busy = reply(&request, ResponseType::ServiceUnavailable);
+        if let Some(max_age) = max_age {
+            busy.add_option(CoapOption::MaxAge, max_age.to_vec());
+        }
+        setup.receive(&busy);
+        let Event::Failed { retry_at, .. } = setup.event() else {
+            panic!("no failure");
+        };
+        let expected = START + Duration::from_secs(wait);
+        assert_eq!(retry_at, Some(expected), "{max_age:?}");
+        assert_eq!(setup.bootstrap.poll_timeout(), retry_at);
+    }
+}
+
+#[test]
+fn a_bootstrap_server_with_a_code_that_is_not_known_counts_by_its_class() {
+    for (code, is_success) in [(2 << 5 | 30, true), (4 << 5 | 30, false)] {
+        let mut setup = Setup::new();
+        setup.start().unwrap();
+        let request = setup.sent();
+        let mut answer = reply(&request, ResponseType::Changed);
+        answer.header.code = MessageClass::from(code);
+        setup.receive(&answer);
+        let event = setup.event();
+        assert_eq!(event == Event::Started, is_success, "{event:?}");
+    }
 }
 
 #[test]
@@ -990,6 +1031,7 @@ fn a_request_that_comes_too_fast_is_no_failed_attempt() {
     let refused = Event::Failed {
         failure: Failure::Refused {
             code: StatusCode::NOT_FOUND,
+            retry_after: None,
         },
         retry_at: None,
     };
