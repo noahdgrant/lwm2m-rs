@@ -2128,6 +2128,32 @@ fn with_a_very_short_lifetime_the_client_registers_each_10_seconds_and_no_reques
     assert!(options(&register, CoapOption::UriQuery).contains(&"lt=1".into()));
 }
 
+/// LwM2M Core 1.1, table E.2-2, which has no operation for these.
+#[test]
+fn no_server_gets_to_what_says_how_to_register() {
+    let mut objects = objects();
+    let account = objects.0.accounts.get_mut(&0).unwrap();
+    account.registration_order = Some(1);
+    account.registration_delay = Some(0);
+    account.block_on_failure = Some(false);
+    account.bootstrap_on_failure = Some(false);
+    account.retry_count = Some(3);
+    account.retry_timer = Some(60);
+    account.sequence_delay = Some(100);
+    account.sequence_count = Some(2);
+    let before = account.clone();
+    let mut peer = Peer::new(objects);
+    for resource in 13..=20 {
+        let uri = format!("/1/0/{resource}");
+        assert_eq!(code(&peer.get(&uri)), "4.05", "{uri}");
+        assert_eq!(peer.put(&uri, TEXT, "1"), "4.05", "{uri}");
+        assert!(!text(&peer.get_as("/1/0", JSON)).contains(&format!("\"{resource}\"")));
+    }
+    let after = &peer.objects.0.accounts[&0];
+    assert_eq!(after.registration_order, before.registration_order);
+    assert_eq!(after.retry_count, before.retry_count);
+}
+
 #[test]
 fn the_numbers_of_a_server_object_may_be_unsigned() {
     struct Unsigned {

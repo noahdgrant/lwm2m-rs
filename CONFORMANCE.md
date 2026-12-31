@@ -13,32 +13,33 @@ The specifications list what an implementation has to have in their appendix B, 
 
 | | Mandatory: yes | partly | no | Optional: yes | partly | no |
 |---|---|---|---|---|---|---|
-| Client, LwM2M 1.0.2 | 28 | 2 | 0 | 26 | 2 | 10 |
-| Client, Core 1.1.1 | 35 | 2 | 0 | 34 | 1 | 8 |
-| Client, Transport 1.1.1 | 3 | 2 | 0 | 8 | 2 | 6 |
+| Client, LwM2M 1.0.2 | 27 | 3 | 0 | 26 | 2 | 10 |
+| Client, Core 1.1.1 | 34 | 3 | 0 | 34 | 1 | 8 |
+| Client, Transport 1.1.1 | 2 | 3 | 0 | 8 | 2 | 6 |
 | Server, LwM2M 1.0.2 | 33 | 5 | 2 | 5 | 0 | 1 |
 | Server, Core 1.1.1 | 43 | 3 | 0 | 11 | 0 | 2 |
 | Server, Transport 1.1.1 | 1 | 2 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 144 | 16 | 4 | 84 | 5 | 27 |
+| All | 141 | 19 | 4 | 84 | 5 | 27 |
 
 An item that is in the lists of Core and of Transport counts in both. The headings below say where that is so, and an item without a word about it is in Core's. `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
 ### Rules of the text
 
-The text has many more rules than these lists. Each text gets a page with a row for each of its rules, in the order of its sections. There are four so far, Core of LwM2M 1.1.1, RFC 7252 (CoAP), RFC 7641 (Observe) and RFC 7959 (Block-Wise), and the others follow: the objects of Core's appendix E, Transport, what only LwM2M 1.0.2 has, and what we use of RFC 6690, RFC 8132 and RFC 8428.
+The text has many more rules than these lists. Each text gets a page with a row for each of its rules, in the order of its sections. There are five so far, Core of LwM2M 1.1.1, the objects of its appendix E, RFC 7252 (CoAP), RFC 7641 (Observe) and RFC 7959 (Block-Wise), and the others follow: Transport, what only LwM2M 1.0.2 has, and what we use of RFC 6690, RFC 8132 and RFC 8428.
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
 | [Core 1.1.1](conformance/core.md) | 292 | 238 | 36 | 1 | 17 | 0 |
+| [Core 1.1.1, appendix E](conformance/core-objects.md) | 87 | 57 | 21 | 0 | 9 | 0 |
 | [RFC 7252](conformance/rfc7252.md) | 106 | 59 | 28 | 6 | 13 | 3 |
 | [RFC 7641](conformance/rfc7641.md) | 43 | 31 | 7 | 0 | 5 | 0 |
 | [RFC 7959](conformance/rfc7959.md) | 45 | 31 | 9 | 0 | 5 | 0 |
-| All | 486 | 359 | 80 | 7 | 40 | 3 |
+| All | 573 | 416 | 101 | 7 | 49 | 3 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
-- The page of Core has the section of LwM2M 1.0.2 with the same rule beside it. `scripts/conformance.sh "LwM2M 1.0.2, section 5.3"` runs the tests of these.
+- The two pages of Core have the section of LwM2M 1.0.2 with the same rule beside it. `scripts/conformance.sh "LwM2M 1.0.2, section 5.3"` runs the tests of these.
 - "For" is who has to follow it. **Does not apply**: it is about something that we do not do, and need not. The last column says what.
 
 ### Which build this is about
@@ -182,9 +183,9 @@ The tables are about `lwm2m` with its default features, `client`, `server`, `tok
 |---|---|---|---|---|
 | Security | OBJ-001-C-M | OBJ-001-C-M | Yes | `credentials_are_what_their_resources_say`, `a_device_from_the_factory_gets_a_server_to_register_with`, `the_account_of_the_bootstrap_server_goes_when_its_time_is_over`, `the_time_goes_on_over_a_restart_when_the_application_says_how_much_is_left`. These are optional, and not there: those for SMS (6 to 9), which we do not have, and those of 1.1.1 for certificates and cipher suites (13 to 16), which are being worked on. The link to an OSCORE object (17) can only say that there is none. |
 | Server, in 1.0.2 | OBJ-002-C-M | – | Yes | `the_server_object_is_replaced_whole_or_not_at_all`, `the_server_changes_the_lifetime`, `a_server_that_disables_itself_is_left_alone_for_that_long`, `the_server_triggers_an_update`, `each_trigger_has_its_update`, `a_server_that_disables_itself_over_and_over_is_registered_with_after_each_timeout`, `a_server_can_write_any_lifetime`, `a_server_can_have_the_device_bootstrap_as_often_as_it_wants`, `the_server_object_has_the_last_alert_and_other_servers_are_told`, `a_binding_that_the_device_cannot_work_with_is_refused`. A server can write a Binding (`/1/x/7`) that the device supports, so `U` or `UQ` over UDP, and gets 4.00 for another. A bootstrap server gets 4.06 for one without `U` when it finishes (`a_bootstrap_takes_a_binding_without_udp_from_1_1_on`). Each trigger, Disable and Lifetime counts, unless the application turns on a [protection](#protections-off-by-default). |
-| Server, in 1.1.1 | – | OBJ-002-C-M | Partly | The same tests. A Binding (`/1/x/7`) can be any that 1.1.1 has, from a server and in a bootstrap, also without `U`: the client goes on over UDP (`a_binding_of_1_1_is_a_list_that_does_not_change_the_registration`, `a_bootstrap_takes_a_binding_without_udp_from_1_1_on`, `a_device_registers_over_udp_with_a_server_whose_binding_does_not_have_it`). One with the `Q` of 1.0.2 gets 4.00 from a server's Write. The TLS-DTLS Alert Code (11) has only an alert that [ended something](#rules-of-the-text-that-we-do-not-meet), and not each. These are optional, and not there: APN Link (10), as the device picks its network itself, Last Bootstrapped (12), Trigger (21), as there is no SMS, and Preferred Transport (22), as there is only UDP. |
+| Server, in 1.1.1 | – | OBJ-002-C-M | Partly | The same tests. A Binding (`/1/x/7`) can be any that 1.1.1 has, from a server and in a bootstrap, also without `U`: the client goes on over UDP (`a_binding_of_1_1_is_a_list_that_does_not_change_the_registration`, `a_bootstrap_takes_a_binding_without_udp_from_1_1_on`, `a_device_registers_over_udp_with_a_server_whose_binding_does_not_have_it`). One with the `Q` of 1.0.2 gets 4.00 from a server's Write. The TLS-DTLS Alert Code (11) has only an alert that [ended something](conformance/core-objects.md#e2-server), and not each. These are optional, and not there: APN Link (10), as the device picks its network itself, Last Bootstrapped (12), Trigger (21), as there is no SMS, and Preferred Transport (22), as there is only UDP. |
 | Access Control | OBJ-003-C-O | OBJ-003-C-O | Yes | `an_owner_manages_the_rights_to_what_it_owns`, `a_bootstrap_server_writes_and_reads_access_rights`, `rights_that_cannot_be_are_refused`. `the_last_rights_go_too_with_what_they_are_about`. With the feature `access-control`. With and without it, a device of 1.0 with several servers has to have instances (1.0.2, 5.2.6, 7.3.1.2.1 and 7.3.1.3): `a_device_of_1_0_with_several_servers_and_no_rights_is_not_consistent`, `with_several_servers_and_no_rights_a_server_of_1_0_creates_nothing`, `leshan_has_to_give_our_client_of_1_0_rights_with_several_servers`. |
-| Device | OBJ-004-C-M | OBJ-004-C-M | Yes | `the_device_object_has_what_it_is_given`, `a_server_sets_the_clock_when_the_application_takes_the_time`. The application sets its clock when a server writes the Current Time (`/3/0/13`), or does not let it, which is 4.05. ExtDevInfo (`/3/0/22`), which is optional, is not there: a device with other hardware to tell of has a Device object of its own. |
+| Device | OBJ-004-C-M | OBJ-004-C-M | Partly | `the_device_object_has_what_it_is_given`, `a_server_sets_the_clock_when_the_application_takes_the_time`. The application sets its clock when a server writes the Current Time (`/3/0/13`), or does not let it, which is 4.05. ExtDevInfo (`/3/0/22`), which is optional, is not there: a device with other hardware to tell of has a Device object of its own. The instances of the Error Code (`/3/0/11`) are numbered from 0 at each read, so when one error goes, those after it [move to other IDs](conformance/core-objects.md#e4-device). |
 | Connectivity Monitoring | OBJ-005-C-O | OBJ-005-C-O | Yes | `a_server_sees_of_the_network_what_the_device_knows`, `leshan_reads_and_observes_the_network_of_our_client`. The application gives the values. |
 | Firmware Update | OBJ-006-C-O | OBJ-006-C-O | Yes | `a_package_is_stored_piece_by_piece_and_installed`, `leshan_pushes_a_package_of_several_hundred_kib_and_has_it_installed`, `leshan_gives_a_uri_and_our_client_says_how_it_went`. With the feature `firmware-update`. The application stores, checks and installs the package, and fetches it when it gets a URI. It also sees to it that the Firmware Version of the Device object (`/3/0/3`), if it is there, is the new one after an update (1.0.2, E.6). |
 | Location | OBJ-007-C-O | OBJ-007-C-O | Yes | `a_server_learns_of_the_location_when_the_device_knows_it`, `leshan_learns_where_our_client_is`. The application gives the values. |
@@ -289,7 +290,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 | Security | OBJ-001-S-M | OBJ-001-S-M | Yes | `the_account_of_a_server_is_written_whole_in_the_format_the_client_prefers`. The bootstrap server writes it. |
 | Server | OBJ-002-S-M | OBJ-002-S-M | Yes | `the_account_of_a_server_is_written_whole_in_the_format_the_client_prefers`, `each_operation_is_sent_and_answered_as_the_specification_has_it` |
 | Device | OBJ-004-S-M | OBJ-004-S-M | Yes | `each_operation_is_sent_and_answered_as_the_specification_has_it`, `the_types_of_values_come_from_the_model` |
-| Access Control, Connectivity Monitoring, Location, Connectivity Statistics | OBJ-003-S-O, OBJ-005-S-O, OBJ-007-S-O, OBJ-008-S-O | OBJ-003-S-O, OBJ-005-S-O, OBJ-007-S-O, OBJ-008-S-O | Yes | No test. The server takes any object, and knows the types of the resources of these. No test shows it with them. |
+| Access Control, Connectivity Monitoring, Location, Connectivity Statistics | OBJ-003-S-O, OBJ-005-S-O, OBJ-007-S-O, OBJ-008-S-O | OBJ-003-S-O, OBJ-005-S-O, OBJ-007-S-O, OBJ-008-S-O | Yes | `the_values_of_each_object_of_the_specification_have_their_types`. The server takes any object, and knows the types of the resources of these. |
 | Firmware Update | OBJ-006-S-O | OBJ-006-S-O | Yes | `a_push_ends_when_a_bootstrap_takes_its_server_away_or_the_endpoint_ends`, `a_package_goes_to_the_bootloader_whatever_the_time_it_takes`. The application writes the Package URI (`/5/0/1`), so it is the one that must not send a URI with a protocol that the client does not have, which the client says in `/5/0/8` (Core E.6). |
 | OSCORE | – | OBJ-009-S-O | No | No OSCORE. |
 
@@ -308,7 +309,6 @@ The text of the specifications has more rules than appendix B. These are the MUS
 | Section | The rule | What we do |
 |---|---|---|
 | Transport 5.1; 1.0.2, 7.1.1 | A client authenticates its server, and encrypts what it sends | Only on Tokio, with DTLS. On Embassy all is sent in the clear, also the keys that a bootstrap server gives |
-| Core E.2 | The TLS-DTLS Alert Code (`/1/x/11`), when it is there, has the most recent alert that came from the server | It has the last that ended a session or a handshake. One that ends nothing, such as a warning, is not in it: `dimpl`, the DTLS library, does not say that it came. Nor is a forged one that comes before a handshake that succeeds |
 
 ### Server and bootstrap server
 
@@ -402,6 +402,7 @@ Where the text can be read in more than one way, and what we do:
 | RFC 7641, 4.4 | A notification that is sent again MUST get the sequence number that is current at that time. Which one is that, when numbers are counted and not taken from a clock? | The highest that the observation has had. So a retransmission has its own number again, as no other notification of the observation is sent before it is acknowledged (`one_notification_is_outstanding_and_the_newest_value_wins`). The RFC says that a counter which goes up with each change of the resource needs no new number while the resource stays the same. Ours goes up with each notification. If the value has changed meanwhile, the old value goes out again with its old number, and the new value follows with a new one. In two cases a higher number has gone out before, and the text is not met: the answer to a request to observe that arrives twice is the same again, as RFC 7252, 4.2, has it, and a message of an observation goes on when the server has used its token for a new request. With a new number the server would take the old value for the newest |
 | RFC 7959, 2.3 | Blocks of a request with "mismatching Content-Format Options" MUST NOT be put together. Does one with no such option mismatch? | No, as there are no two options that differ. It is taken to be in the format of the first block (`a_block_that_does_not_say_its_format_is_of_the_one_before`). When the first has none and a later one has, the request has none |
 | Core 5.1.2 | A `pmax` that does not fit `pmin` is ignored. Does the default (`/1/x/3`), or one from a level above, count in its place? | No, there is no `pmax` then. The default is for when the parameter is absent, and it is there (`a_pmax_that_is_ignored_leaves_none`). The same goes for a `pmax` of 0 |
+| Core E.6; 1.0.2, E.6 | An empty Package URI, or a Package of nothing, resets the state of a firmware update. Also while the package is being installed? | No, it gets 4.05 then (`an_update_that_is_being_installed_goes_on`). The figure in E.6.1 has this step only from the states Downloading and Downloaded, and an install that has begun cannot be taken back |
 | Core E.6; 1.0.2, E.6.1 | Errors of a firmware update MUST be reported only by the Update Result. But the example there has a Write return "a Success or Failure" | A Write that has done its part gets 2.04, whatever is wrong with the package or the URI (`what_is_wrong_with_a_whole_package_only_the_result_says`, `a_uri_that_cannot_be_fetched_never_reaches_the_firmware`). One whose package cannot be stored has failed, so it gets an error code, and the Update Result says why (`a_piece_that_cannot_be_stored_ends_the_transfer_with_its_result`). The server then does not send the rest |
 
 ## Protections, off by default

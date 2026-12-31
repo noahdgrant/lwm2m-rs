@@ -1,6 +1,6 @@
 # Core 1.1.1
 
-LwM2M 1.1.1, Core Specification, rule by rule: sections 5 to 8, and appendices C, D, G and H. The objects of appendix E get a page of their own. [CONFORMANCE.md](../CONFORMANCE.md#rules-of-the-text) says how to read this, and has the totals. `scripts/conformance.sh "Core 1.1.1"` runs the tests.
+LwM2M 1.1.1, Core Specification, rule by rule: sections 5 to 8, and appendices C, D, G and H. The objects of appendix E have [a page of their own](core-objects.md). [CONFORMANCE.md](../CONFORMANCE.md#rules-of-the-text) says how to read this, and has the totals. `scripts/conformance.sh "Core 1.1.1"` runs the tests.
 
 The rules are in our own words. "1.0.2" is the section of LwM2M 1.0.2 with the same rule, or with one that differs only in what 1.1 added, such as SenML beside TLV. `scripts/conformance.sh "LwM2M 1.0.2, section 5.3.1"` finds the rows by it. "–" is for a rule that is new in 1.1, or that 1.0.2 has in another way. What 1.0.2 has instead, or says less of, is in the last column, with its section where the second column does not have it. How a request or an answer looks in CoAP is in Transport, and not here.
 
