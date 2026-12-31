@@ -178,7 +178,7 @@ DTLS is in `lwm2m-tokio`, with pre-shared keys. `lwm2m-embassy` has none. The ro
 |---|---|---|---|---|---|
 | 6.8-1 | 8.6 | Client and server have the UDP binding | Both | Yes | `our_client_registers_with_leshan_over_ipv4`, `our_client_registers_with_leshan_over_ipv6`, `leshans_client_registers_with_us_over_ipv4`, `leshans_client_registers_with_us_over_ipv6` |
 | 6.8-2 | 8.6 | A server should have the SMS binding | Server | No | No SMS |
-| 6.8.1-1 | 8.6.1 | `coap` has the port 5683 when none is given, and `coaps` 5684 | Client | Yes | `the_port_of_a_uri_may_be_left_out`, and on Embassy `a_uri_says_where_a_server_is`. 1.0.2 has the first of the two |
+| 6.8.1-1 | 8.6.1 | `coap` has the port 5683 when none is given, and `coaps` 5684 | Client | Yes | `the_port_of_a_uri_may_be_left_out`, `an_account_with_a_key_is_supported_when_its_uri_is_secure`, and on Embassy `a_uri_says_where_a_server_is`. 1.0.2 has the first of the two |
 | 6.8.2-1 | – | What holds for TCP and TLS | All | Does not apply | It is optional, and not there |
 | 6.8.3-1 | 8.6.2 | What holds for SMS | All | Does not apply | No SMS |
 | 6.8.4-1 | – | What holds for LoRaWAN, with appendix C | All | Does not apply | It is optional, and not there |
