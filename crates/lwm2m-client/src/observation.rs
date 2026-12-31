@@ -26,7 +26,7 @@ use alloc::{
     collections::{BTreeMap, VecDeque},
     vec::Vec,
 };
-use core::{mem, time::Duration};
+use core::{cmp::Reverse, mem, time::Duration};
 
 use lwm2m_core::{
     attributes::Attributes,
@@ -178,8 +178,8 @@ struct Link {
     unconfirmed: bool,
     /// How many large ones it did not fetch, since the last that it has.
     unfetched: u8,
-    /// Whether it has confirmed any notification.
-    is_heard: bool,
+    /// When it confirmed a notification last.
+    heard_at: Option<Duration>,
     /// Whether it has repeated its request and may have no response to it, so that another
     /// notification is to be sent now.
     asked_again: bool,
@@ -197,7 +197,13 @@ struct Owed {
     report: u64,
 }
 
+/// An entry in the list of observers, which goes by its token (RFC 7641, section 4.1), or what is left
+/// of one, which goes by what it is of.
 struct Observation {
+    /// Tells it from the others here.
+    number: u64,
+    /// When the server was told its first values.
+    since: Duration,
     scope: Scope,
     format: DataFormat,
     last: Report,
@@ -292,6 +298,8 @@ pub(crate) struct Observations {
     revision: u32,
     /// Of the last notification of any of them.
     sequence: u32,
+    /// The [`Observation::number`] of the next.
+    next: u64,
     list: Vec<Observation>,
     over: Over,
     /// When it was last seen to what is due.
@@ -330,6 +338,7 @@ impl Observations {
             },
             revision: 0,
             sequence: 0,
+            next: 0,
             list: Vec::new(),
             over: Over::default(),
             clock: Duration::ZERO,
@@ -379,7 +388,7 @@ impl Observations {
 
     /// Makes the answer to a request to observe the first notification, if there is room for one
     /// more. Otherwise the answer is that to a Read (RFC 7641, section 4.1). Returns whether there
-    /// is, and the event of the observation that had the token or was of the same, and is over.
+    /// is, and the event of the observation that had the token and is over.
     pub(crate) fn accept(
         &mut self,
         observer: &Observer,
@@ -387,34 +396,34 @@ impl Observations {
         dispatcher: &Dispatcher,
         response: &mut Packet,
     ) -> (bool, Option<Event>) {
-        // The server has one for each token, and is not to have two of the same (RFC 7641, sections
-        // 4.1 and 3.1).
+        // The server has one for each token (RFC 7641, section 4.1).
         let with_token = |link: &Link| link.observer.token() == observer.token();
         let mut ended = None;
+        let mut before = None;
         let left = &mut self.over;
         self.list.retain_mut(|other| {
-            let over = other.link.as_ref().is_some_and(with_token);
-            if other.is_of(reading) {
-                // What it stores is for the one in its place.
-                other.unlink(left);
+            if !other.link.as_ref().is_some_and(with_token) {
                 return true;
             }
-            if over {
-                other.unlink(left);
-                ended = Some(other.scope.ended());
+            other.unlink(left);
+            if other.is_of(reading) {
+                // What it stores is for the one in its place.
+                before = Some(other.number);
+                return true;
             }
-            !over
+            ended = Some(other.scope.ended());
+            false
         });
         let own = size_of_values(&reading.scope, &reading.values.nodes);
         // Those that the server observes stay, and nothing makes room for one that does not fit
         // beside them.
         let stay = self.list.iter();
-        let stay = stay.filter(|other| other.link.is_some() && !other.is_of(reading));
+        let stay = stay.filter(|other| other.link.is_some());
         let size = (stay.clone()).fold(own, |size, other| size.saturating_add(other.last_size()));
         let can_fit =
             stay.count() < self.limits.observations && (own == 0 || size <= self.limits.composite);
         loop {
-            let others = self.list.iter().filter(|other| !other.is_of(reading));
+            let others = self.list.iter().filter(|other| !other.is_left_of(reading));
             let is_full = others.clone().count() >= self.limits.observations;
             // Without what they store, which makes room.
             let size = others.fold(own, |size, other| size.saturating_add(other.last_size()));
@@ -423,14 +432,15 @@ impl Observations {
             }
             let unused = |other: &Observation| {
                 let helps = is_full || other.scope.is_composite();
-                helps && other.link.is_none() && !other.is_of(reading)
+                helps && other.link.is_none() && !other.is_left_of(reading)
             };
             if can_fit && let Some(unused) = self.list.iter().position(unused) {
                 self.list.remove(unused);
                 continue;
             }
             // The server takes the one before for over, if there was one.
-            if let Some(same) = self.list.iter().position(|other| other.is_of(reading)) {
+            let is_before = |other: &Observation| Some(other.number) == before;
+            if let Some(same) = self.list.iter().position(is_before) {
                 ended = Some(self.list.remove(same).scope.ended());
             }
             return (false, ended);
@@ -452,7 +462,7 @@ impl Observations {
         now: Duration,
         dispatcher: &Dispatcher,
     ) {
-        let before = self.list.iter().find(|other| other.is_of(&reading));
+        let before = self.list.iter().find(|other| other.is_left_of(&reading));
         let before = before.and_then(|before| before.owed);
         let since = before.map_or(now, |before| before.since);
         self.insert(
@@ -501,7 +511,10 @@ impl Observations {
         dispatcher: &Dispatcher,
     ) {
         let now = sent.at;
-        let before = self.list.iter().position(|other| other.is_of(&reading));
+        let before = self
+            .list
+            .iter()
+            .position(|other| other.is_left_of(&reading));
         let before = before.map(|before| self.list.remove(before));
         let number = before.as_ref().map_or(0, |before| before.last.number + 1);
         // The server may have taken a notification from before for the answer to its request, and then
@@ -532,10 +545,13 @@ impl Observations {
             notified_at: id.map(|_| now).or(notified_at),
             unconfirmed,
             unfetched: 0,
-            is_heard: false,
+            heard_at: None,
             asked_again: false,
         };
+        self.next += 1;
         let mut observation = Observation {
+            number: self.next,
+            since: now,
             scope: reading.scope,
             format: reading.format,
             last: Report {
@@ -630,7 +646,7 @@ impl Observations {
             }
             link.confirmed_at = now;
             link.is_lossy = false;
-            link.is_heard = true;
+            link.heard_at = Some(now);
             if !link.sent.whole && link.unfetched >= MAX_UNFETCHED {
                 // These are the newest values alone, and it has left as many before. It is not
                 // sent them again and again.
@@ -706,7 +722,7 @@ impl Observations {
     pub(crate) fn asked_again(&mut self, token: &[u8]) {
         let mut links = self.list.iter_mut().filter_map(|it| it.link.as_mut());
         if let Some(link) = links.find(|link| link.observer.token() == token) {
-            link.asked_again = !link.is_heard && link.sent.id.is_none();
+            link.asked_again = link.heard_at.is_none() && link.sent.id.is_none();
         }
     }
 
@@ -724,12 +740,28 @@ impl Observations {
     /// told later, the observations go on without it.
     pub(crate) fn suspend(&mut self) {
         let store = self.defaults.store && self.limits.stored > 0;
+        // The one that the server has confirmed last is first of those of the same, and then the
+        // newest: it is not one of a late request.
+        let heard_at = |it: &Observation| it.link.as_ref().and_then(|link| link.heard_at);
+        (self.list).sort_by_key(|it| Reverse((heard_at(it), it.number)));
         let left = &mut self.over;
         self.list.retain_mut(|observation| {
             observation.unlink(left);
             observation.owed = None;
             store && observation.has_times() && !observation.passed_over
         });
+        let mut kept: Vec<Observation> = Vec::with_capacity(self.list.len());
+        for observation in mem::take(&mut self.list) {
+            let same = |other: &&mut Observation| {
+                (&other.scope, other.format) == (&observation.scope, observation.format)
+            };
+            match kept.iter_mut().find(same) {
+                Some(other) => other.take_older(observation),
+                None => kept.push(observation),
+            }
+        }
+        self.list = kept;
+        self.make_room();
     }
 
     /// Notes that there is a new registration.
@@ -760,14 +792,13 @@ impl Observations {
             .filter(|o| self.is_due(o, context))
             .map(|o| {
                 let sent_at = o.link.as_ref().map(|link| link.sent.at);
-                (sent_at, o.scope.clone(), o.format)
+                (sent_at, o.number)
             })
             .collect();
         // Who was sent least recently is first, so that each has a turn.
-        due.sort_by_key(|(sent_at, ..)| *sent_at);
-        for (_, scope, format) in due {
-            let mut list = self.list.iter();
-            let found = list.position(|o| (&o.scope, o.format) == (&scope, format));
+        due.sort_unstable();
+        for (_, number) in due {
+            let found = self.list.iter().position(|o| o.number == number);
             // One before it may have taken the turn of this one.
             if let Some(index) = found
                 && let Some(observation) = self.list.get(index)
@@ -1102,11 +1133,7 @@ impl Observations {
         if !kept {
             return;
         }
-        while self.list.iter().map(|o| o.stored.len()).sum::<usize>() >= self.limits.stored {
-            let with = self.list.iter_mut().filter(|o| !o.stored.is_empty());
-            let oldest = with.min_by_key(|o| o.stored.front().map(|report| report.at));
-            oldest.and_then(|observation| observation.stored.pop_front());
-        }
+        self.keep_newest(self.limits.stored.saturating_sub(1));
         if let Some(observation) = self.list.get_mut(index) {
             observation.stored.push_back(report);
         }
@@ -1122,9 +1149,19 @@ impl Observations {
         sizes.fold(0, usize::saturating_add) <= self.limits.composite
     }
 
-    /// Drops the oldest of what the composite observations store, until they take no more than they
-    /// may.
+    /// Drops the oldest of what is stored until there are no more than this.
+    fn keep_newest(&mut self, most: usize) {
+        while self.list.iter().map(|o| o.stored.len()).sum::<usize>() > most {
+            let with = self.list.iter_mut().filter(|o| !o.stored.is_empty());
+            let oldest = with.min_by_key(|o| o.stored.front().map(|report| report.at));
+            oldest.and_then(|observation| observation.stored.pop_front());
+        }
+    }
+
+    /// Drops the oldest of what is stored, until all have no more than they may, and the composite
+    /// observations take no more than they may.
     fn make_room(&mut self) {
+        self.keep_newest(self.limits.stored);
         while (self.list.iter().map(Observation::size)).fold(0, usize::saturating_add)
             > self.limits.composite
         {
@@ -1341,6 +1378,28 @@ impl Observation {
 
     fn is_of(&self, reading: &Reading) -> bool {
         (&self.scope, self.format) == (&reading.scope, reading.format)
+    }
+
+    /// The same, when it has no observer any more. The next one takes over what it stores.
+    fn is_left_of(&self, reading: &Reading) -> bool {
+        self.link.is_none() && self.is_of(reading)
+    }
+
+    /// Takes over what another of the same has not told the server from before this one began. What
+    /// came after that this one has told or stored itself.
+    fn take_older(&mut self, other: Self) {
+        let last = (!other.known && !other.last.repeats).then_some(other.last);
+        let mut older: VecDeque<_> = other.stored.into_iter().chain(last).collect();
+        older.retain(|report| report.at < self.since);
+        older.append(&mut self.stored);
+        older.make_contiguous().sort_by_key(|report| report.at);
+        self.stored = older;
+        self.since = self.since.min(other.since);
+        // Each has the numbers of its own, and they say which came first.
+        let all = self.stored.iter_mut().chain([&mut self.last]);
+        for (number, report) in (0..).zip(all) {
+            report.number = number;
+        }
     }
 
     fn waits_for(&self, id: u16) -> bool {

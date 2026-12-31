@@ -16,7 +16,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ops::Range,
     time::Duration,
 };
 
@@ -41,6 +40,10 @@ use lwm2m_core::{
 mod accounts;
 
 const RUNS: u64 = 400;
+
+/// Runs that have shown a fault which none of the first do: a request to observe whose values come late
+/// took the place of a newer one.
+const SHOWN: [u64; 2] = [705_906, 709_676];
 
 /// The number resources of two instances, and one with instances of its own.
 const LEAVES: [Path; 6] = [
@@ -1110,10 +1113,10 @@ impl World {
     fn note_over(&mut self, path: Option<Path>) {
         for one in self.outstanding.iter_mut().filter(|it| it.is_notification) {
             let watch = &self.watches[usize::from(one.token[2])];
-            let same = self.watches.iter().filter(|other| other.path == watch.path);
             let is_it = path.is_none_or(|path| path == watch.path);
             one.may_be_over |= is_it;
-            one.is_over |= is_it && (path.is_none() || same.count() == 1);
+            // A late request of the last registration may observe the path too.
+            one.is_over |= path.is_none();
         }
     }
 
@@ -1719,6 +1722,8 @@ impl World {
         watch.observed = true;
         watch.reported = watch.format.and(Some(values.clone()));
         watch.sent = Some((self.now, values));
+        // One that has ended was of another token then.
+        watch.is_over = false;
         watch.owed.clear();
         watch.min_period = Duration::MAX;
         self.look_for_owed();
@@ -1932,14 +1937,14 @@ impl Watch {
     }
 }
 
-fn runs() -> Range<u64> {
+fn runs() -> Vec<u64> {
     let Ok(runs) = std::env::var("SIMULATION_RUNS") else {
-        return 0..RUNS;
+        return (0..RUNS).chain(SHOWN).collect();
     };
     let number = |text: &str| text.parse().expect("SIMULATION_RUNS has a number");
     match runs.split_once("..") {
-        Some((start, end)) => number(start)..number(end),
-        None => 0..number(&runs),
+        Some((start, end)) => (number(start)..number(end)).collect(),
+        None => (0..number(&runs)).collect(),
     }
 }
 
@@ -1948,7 +1953,7 @@ type Outcome = (Result<(), (Duration, Fault)>, Vec<String>);
 
 /// Has each run done, and tells what happened in the first that fails.
 fn run_all(mut world: impl FnMut(u64, bool) -> Outcome) {
-    let faults = runs().filter_map(|run| {
+    let faults = runs().into_iter().filter_map(|run| {
         let (at, fault) = world(run, false).0.err()?;
         Some((run, format!("run {run}, at {at:?}: {fault}")))
     });
@@ -1958,7 +1963,7 @@ fn run_all(mut world: impl FnMut(u64, bool) -> Outcome) {
     };
     let (_, course) = world(*first, true);
     // One run alone is told in full.
-    let length = if runs().count() == 1 { usize::MAX } else { 60 };
+    let length = if runs().len() == 1 { usize::MAX } else { 60 };
     let faults: Vec<_> = faults.into_iter().map(|(_, fault)| fault).collect();
     panic!(
         "{} runs failed:\n{}\n\nThe first ended with:\n{}",
@@ -1979,5 +1984,5 @@ fn the_server_gets_what_it_has_to_whatever_happens() {
         (result, world.course.unwrap_or_default())
     });
     // Otherwise the runs do not show what happens then.
-    assert!(unheard > 0 || runs() != (0..RUNS));
+    assert!(unheard > 0 || std::env::var("SIMULATION_RUNS").is_ok());
 }
