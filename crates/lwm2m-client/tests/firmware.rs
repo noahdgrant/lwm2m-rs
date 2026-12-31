@@ -1461,6 +1461,19 @@ fn configure(object: &mut FirmwareUpdate<Flash>, change: Change) {
     object.configure(changes);
 }
 
+/// LwM2M Core 1.1.1, section 6.1.7.5.
+#[test]
+fn a_whole_bootstrap_write_forgets_the_package_and_not_how_the_device_can_fetch() {
+    let mut object = FirmwareUpdate::new(Flash::new())
+        .with_pull([Protocol::Coaps])
+        .with_package();
+    object.package_name = Some("app".into());
+    object.package_version = Some("2".into());
+    configure(&mut object, Change::Replace(Values::new()));
+    let held = [6, 7, 8].map(|resource| object.has(0, resource));
+    assert_eq!(held, [false, false, true]);
+}
+
 #[test]
 fn a_bootstrap_that_deletes_the_object_ends_what_is_under_way_but_an_install() {
     for change in [Change::Delete, Change::Replace(Values::new())] {

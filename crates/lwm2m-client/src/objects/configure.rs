@@ -20,7 +20,8 @@ pub(super) trait Configure {
     /// Whether the instance is deleted. `None` when it cannot be.
     fn is_deleted(&mut self) -> Option<&mut bool>;
 
-    /// Takes away the resources that a Bootstrap-Write of the instance leaves out.
+    /// Takes away what a server configures, for a Bootstrap-Write of the instance that leaves it out. What
+    /// the device says of itself stays.
     fn clear(&mut self);
 
     /// Has a resource hold this, unless it cannot. Whether it can does not depend on what the object

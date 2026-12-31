@@ -1,7 +1,7 @@
 //! What a device says of its network: Connectivity Monitoring and Connectivity Statistics.
 
 use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
-use core::{mem, ops::RangeInclusive};
+use core::ops::RangeInclusive;
 
 use lwm2m_core::{
     arguments::Arguments,
@@ -22,10 +22,10 @@ use crate::{
 /// receives it.
 ///
 /// A server can read it and nothing else. A bootstrap server can also write it, and delete the
-/// instance. When it writes the whole instance, the bearers, the signal strength and the IP
-/// addresses stay as they are if it leaves them out, also after a Delete, as the device has to have
-/// them. The fields are public, so that the application can change them at any time. Those that
-/// are `None` or empty the server does not see, but for the four that every device has to have.
+/// instance. When it writes the whole instance, what it leaves out stays as it is, also after a Delete:
+/// it is what the device says of its network, and no server could give it back. The fields are public,
+/// so that the application can change them at any time. Those that are `None` or empty the server does
+/// not see, but for the four that every device has to have.
 ///
 /// Call [`values_changed`](crate::Client::values_changed) with [`PATH`](Self::PATH) after a change,
 /// and a server that observes it is told.
@@ -230,13 +230,7 @@ impl Configure for ConnectivityMonitoring {
     }
 
     fn clear(&mut self) {
-        // The others are mandatory, and stay when there are no new ones.
-        *self = Self {
-            available_bearers: mem::take(&mut self.available_bearers),
-            ip_addresses: mem::take(&mut self.ip_addresses),
-            is_1_0: self.is_1_0,
-            ..Self::new(self.bearer, self.signal_strength)
-        };
+        // All of it is what the device says of its network, and nobody could give that back.
     }
 
     fn set(&mut self, resource: u16, contents: &Contents) -> Option<()> {
@@ -337,7 +331,8 @@ impl Object for ConnectivityMonitoring {
 /// counts then stay for the server to read. A start while it counts is a new one.
 ///
 /// A bootstrap server can write all of it, and delete the instance. A Bootstrap-Write of the whole
-/// instance leaves no counts but those that it has.
+/// instance leaves the counts that it does not have as they are, as the device counts them, but not
+/// the period.
 ///
 /// Call [`values_changed`](crate::Client::values_changed) with [`PATH`](Self::PATH) after a change,
 /// and a server that observes it is told.
@@ -427,7 +422,8 @@ impl Configure for ConnectivityStatistics {
     }
 
     fn clear(&mut self) {
-        *self = Self::default();
+        // The counts are the device's own.
+        self.collection_period = 0;
     }
 
     fn set(&mut self, resource: u16, contents: &Contents) -> Option<()> {
