@@ -119,9 +119,10 @@ pub struct Config {
     /// and some 500 when it is the only one of its object instance. For a heap of 64 KiB, 32 is a
     /// good limit: such a request then takes at most 17 KiB, besides its strings and bytes.
     pub max_values: usize,
-    /// How many observations the server may have. Of each the client keeps a copy of the values the
-    /// server was told last. One observation more is answered as a Read, which tells the server that
-    /// there is none. One whose first answer still waits counts too. The default is 32.
+    /// How many observations the server may have. Each token counts, also when several are of the same
+    /// path, and one whose first answer still waits counts too. Of each the client keeps a copy of the
+    /// values the server was told last. One observation more is answered as a Read, which tells the
+    /// server that there is none. The default is 32.
     pub max_observations: usize,
     /// How many bytes the observations of several paths in one request (Observe-Composite) may take
     /// together: for the paths, for the values that the server was told last, and for the
@@ -377,14 +378,15 @@ pub enum Event {
     Created(Path),
     /// The server deleted the instance.
     Deleted(Path),
-    /// The server observes this from now on. It may ask for that again, and then there is another.
+    /// The server observes this from now on. It may ask for that again, and then there is another. With
+    /// another token it has both, and is notified for each.
     Observed(Path),
     /// The server does not observe this any more: it cancelled that, or rejected a notification,
     /// or used the token for another path, or what it observed is gone, or it asked again with the
     /// token and got an error.
     ///
-    /// It may observe the path in several formats, each of which is an observation of its own. This
-    /// does not say which one it was.
+    /// It may observe the path in several formats and with several tokens, each of which is an
+    /// observation of its own. This does not say which one it was.
     ///
     /// There is none when the registration ends, which ends all observations.
     ObservationEnded(Path),
