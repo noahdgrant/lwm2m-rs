@@ -2278,6 +2278,7 @@ mod tests {
             ("/rd?ep=dev&lt=60", OBJECTS, "4.00"),
             ("/rd?ep=dev&lt=x&lwm2m=1.1", OBJECTS, "4.00"),
             ("/rd?ep=dev&lt=60&lwm2m=9.0", OBJECTS, "4.12"),
+            ("/rd?ep=dev&lt=60&lwm2m=1.2", OBJECTS, "4.12"),
             (&format!("/rd?{query}"), "", "4.00"),
             (&format!("/rd?{query}"), "</1/0", "4.00"),
             (&format!("/other?{query}"), OBJECTS, "4.04"),

@@ -468,9 +468,14 @@ fn what_cannot_be_read_cannot_be_observed() {
         ("/3300/0/3", "4.05"),
         ("/3300/0/4", "4.05"),
         ("/3300/0/2", "4.04"),
+        // Not a resource of several instances (LwM2M Core 1.1, section 6.4.1).
+        ("/3300/0/0/0", "4.05"),
         ("/3300/7", "4.04"),
         ("/9", "4.04"),
         ("/0", "4.01"),
+        ("/0/0/0", "4.01"),
+        ("/21", "4.01"),
+        ("/21/0/0", "4.01"),
         ("/", "4.05"),
     ] {
         let answer = peer.ask(observe_request(uri, None), b"t");
@@ -652,6 +657,25 @@ fn the_nearest_level_sets_an_attribute_and_the_server_object_the_rest() {
     }
 }
 
+/// LwM2M Core 1.1, section 5.1.1.
+#[test]
+fn an_attribute_of_a_resource_instance_prevails_over_that_of_its_resource() {
+    let mut peer = Peer::new();
+    peer.meter().levels = BTreeMap::from([(4, 7)]);
+    peer.observe("/3300/0/2/4", None, b"t");
+    for (attributes, expected) in [
+        ("/3300/0/2?pmax=80", 80),
+        ("/3300/0/2/4?pmax=60", 60),
+        ("/3300/0/2/4?pmax=90", 90),
+        ("/3300/0/2/4?pmax", 80),
+    ] {
+        peer.write_attributes(attributes);
+        peer.quiet(seconds(expected - 1));
+        peer.pass(seconds(1));
+        assert_eq!(peer.value(), "7", "{attributes}");
+    }
+}
+
 #[test]
 fn an_instance_is_notified_as_soon_as_one_of_its_resources_is_to_be() {
     let mut peer = Peer::new();
@@ -730,6 +754,40 @@ fn a_step_counts_from_the_last_value_notified() {
     assert_eq!(peer.value(), "25");
     peer.set(29.0);
     assert_eq!(peer.sent(), []);
+}
+
+/// LwM2M Core 1.1, table 5.1.2.-2, and draft-ietf-core-dynlink-07, section 4.7.
+#[test]
+fn each_notification_begins_all_conditions_again() {
+    let mut peer = Peer::new();
+    peer.write_attributes("/3300/0/0?st=5&pmax=60");
+    peer.observe("/3300/0/0", None, b"t");
+    peer.set(23.0);
+    peer.quiet(seconds(59));
+    peer.pass(seconds(1));
+    assert_eq!(peer.value(), "23");
+    // The step is from the value that `pmax` had notified.
+    peer.set(27.0);
+    assert_eq!(peer.sent(), []);
+    peer.set(28.0);
+    assert_eq!(peer.value(), "28");
+
+    let mut peer = Peer::new();
+    peer.write_attributes("/3300/0/0?gt=25&pmin=10");
+    peer.observe("/3300/0/0", None, b"t");
+    // It crosses the threshold, and is back before `pmin` is over. The notification is still due,
+    // and has the value of its own time.
+    peer.set(30.0);
+    peer.set(21.0);
+    peer.quiet(seconds(9));
+    peer.pass(seconds(1));
+    assert_eq!(peer.value(), "21");
+    // So the next crossing is another.
+    peer.pass(seconds(10));
+    peer.set(24.0);
+    assert_eq!(peer.sent(), []);
+    peer.set(26.0);
+    assert_eq!(peer.value(), "26");
 }
 
 #[test]

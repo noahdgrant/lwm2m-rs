@@ -16,27 +16,29 @@ The specifications list what an implementation has to have in their appendix B, 
 | Client, LwM2M 1.0.2 | 28 | 2 | 0 | 26 | 2 | 10 |
 | Client, Core 1.1.1 | 35 | 2 | 0 | 34 | 1 | 8 |
 | Client, Transport 1.1.1 | 3 | 2 | 0 | 8 | 2 | 6 |
-| Server, LwM2M 1.0.2 | 34 | 4 | 2 | 5 | 0 | 1 |
-| Server, Core 1.1.1 | 45 | 1 | 0 | 11 | 0 | 2 |
+| Server, LwM2M 1.0.2 | 33 | 5 | 2 | 5 | 0 | 1 |
+| Server, Core 1.1.1 | 43 | 3 | 0 | 11 | 0 | 2 |
 | Server, Transport 1.1.1 | 1 | 2 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 147 | 13 | 4 | 84 | 5 | 27 |
+| All | 144 | 16 | 4 | 84 | 5 | 27 |
 
 An item that is in the lists of Core and of Transport counts in both. The headings below say where that is so, and an item without a word about it is in Core's. `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
 ### Rules of the text
 
-The text has many more rules than these lists. Each text gets a page with a row for each of its rules, in the order of its sections. There are three so far, RFC 7252 (CoAP), RFC 7641 (Observe) and RFC 7959 (Block-Wise), and the others follow: Core, Transport and LwM2M 1.0.2, and what we use of RFC 6690, RFC 8132 and RFC 8428.
+The text has many more rules than these lists. Each text gets a page with a row for each of its rules, in the order of its sections. There are four so far, Core of LwM2M 1.1.1, RFC 7252 (CoAP), RFC 7641 (Observe) and RFC 7959 (Block-Wise), and the others follow: the objects of Core's appendix E, Transport, what only LwM2M 1.0.2 has, and what we use of RFC 6690, RFC 8132 and RFC 8428.
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
+| [Core 1.1.1](conformance/core.md) | 292 | 238 | 36 | 1 | 17 | 0 |
 | [RFC 7252](conformance/rfc7252.md) | 106 | 59 | 28 | 6 | 13 | 3 |
 | [RFC 7641](conformance/rfc7641.md) | 43 | 31 | 7 | 0 | 5 | 0 |
 | [RFC 7959](conformance/rfc7959.md) | 45 | 31 | 9 | 0 | 5 | 0 |
-| All | 194 | 121 | 44 | 6 | 23 | 3 |
+| All | 486 | 359 | 80 | 7 | 40 | 3 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
+- The page of Core has the section of LwM2M 1.0.2 with the same rule beside it. `scripts/conformance.sh "LwM2M 1.0.2, section 5.3"` runs the tests of these.
 - "For" is who has to follow it. **Does not apply**: it is about something that we do not do, and need not. The last column says what.
 
 ### Which build this is about
@@ -216,14 +218,14 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 |---|---|---|---|---|
 | Register | CR-001-S-M | CR-001-S-M | Yes | `a_client_stays_registered_until_it_deregisters`, `leshans_client_registers_with_us_over_ipv4`, `a_wrong_register_is_refused` |
 | Endpoint Client Name | CR-002-S-M | CR-002-S-M | Yes | `what_leshan_registers_with_is_read`, `who_may_register_is_decided_by_the_access`, `a_client_registers_only_under_the_name_of_its_identity` |
-| Lifetime | CR-003-S-M | CR-003-S-M | Yes | `a_registration_ends_when_its_lifetime_and_the_grace_pass` |
+| Lifetime | CR-003-S-M | CR-003-S-M | Partly | `a_registration_ends_when_its_lifetime_and_the_grace_pass`. It is removed 93 seconds after its lifetime by default (`grace`), and not at its end |
 | LwM2M Version | CR-004-S-M | CR-004-S-M | Yes | `a_wrong_register_is_refused`, `a_version_1_0_client_registers_and_turns_queue_mode_off` |
 | Binding Mode | CR-005-S-M | CR-005-S-M | Yes | `each_version_has_its_bindings`, `an_update_can_turn_queue_mode_on_and_off` |
 | SMS Number | CR-006-S-M | CR-006-S-M | Yes | `a_register_is_written_as_each_version_has_it`, `an_update_changes_what_it_has_and_no_more`. The application gets it. There is no SMS binding. |
 | Objects and Object Instances | CR-007-S-M | CR-007-S-M | Yes | `what_leshan_sends_is_read_and_written_the_same`, `a_register_in_blocks_registers_with_all_objects`, `an_object_with_a_version_that_cannot_be_read_does_not_stop_a_register_or_an_update` |
 | Update | CR-008-S-M | CR-008-S-M | Yes | `an_update_changes_what_it_has_and_no_more`, `only_the_identity_that_registered_updates_and_deregisters` |
 | De-register | CR-009-S-M | CR-009-S-M | Yes | `a_client_stays_registered_until_it_deregisters` |
-| A client that sends no Update is removed, with its observations | – | CR-010-S-M | Yes | `a_registration_ends_when_its_lifetime_and_the_grace_pass`, `an_observation_ends_with_the_registration`, `leshans_client_expires_when_it_is_killed` |
+| A client that sends no Update is removed, with its observations | – | CR-010-S-M | Partly | `a_registration_ends_when_its_lifetime_and_the_grace_pass`, `an_observation_ends_with_the_registration`, `leshans_client_expires_when_it_is_killed`. Only after the `grace`, as with CR-003-S-M |
 | Registration control resources (`/1/x/13` to `/1/x/20`) | – | CR-011-S-O | Yes | `a_device_from_the_factory_is_bootstrapped_and_registers_with_its_servers_in_order`. The bootstrap server writes them as any other values. |
 
 ### Device management
@@ -348,6 +350,7 @@ No item of the lists is about CoAP itself, which both MUST support (Transport 6.
 | Transport 6.4.4 | Two of its examples have no notification when a value goes back over a threshold: from 48 to 42 with `gt=45`, and from 17 to 24 with `lt=20` | Our client notifies the server when the value crosses `gt` or `lt` in either direction (`thresholds_and_steps_decide_what_is_a_change`). Core 5.1.2 has it so, "each time the Observed Resource value crosses this threshold", and so do the examples of 1.0.2 (8.2.5). No MUST is broken: the examples contradict the rule, and we take the rule |
 | Core, table C.-2 | A Time in CBOR and SenML CBOR is a date and time as a string | We write the seconds as a number, as the specification's own example of SenML CBOR does (Core 7.4.6), and read both. The table and the example contradict each other (`an_object_link_and_a_time_are_read_in_each_form_senml_has`) |
 | Core 6.4.2 and 8.2.2 | A notification is sent when its conditions are met, and one of an object or an instance has all its resources that can be read | When an object cannot say one of them now, the server is notified without it, rather than not at all: a value that is not there cannot be sent, and the notification has to be (`a_notification_of_an_instance_or_object_leaves_out_what_cannot_be_read_now`). The client asks for it again each half a minute, and notifies the server once it is there. A Read, and the request to observe, are refused, as the server sees that (`an_instance_is_not_observed_when_one_of_its_values_cannot_be_read`) |
+| Core 6.3.6 and 8.1.2.2 | When a server creates an instance and there are several servers, the client makes the rights to it, with that server as the owner | As 1.1, not while there are no rights at all (`a_device_without_rights_gives_each_server_all`). Section 8 allows that when each server has all rights. The first instance of the Access Control object would end that: for what has no such instance no server has a right then (8.2.1), and so one Create of one server would take from all what they had. As 1.0 a client with several servers has to get rights in the bootstrap (`a_device_of_1_0_with_several_servers_and_no_rights_is_not_consistent`), and without them no server can create an instance (`several_servers_of_1_0_create_nothing_while_there_are_no_rights`) |
 | Core 6.2.1.1 | A client gives up on a server when all its attempts have failed | It tries again after a day, so that an outage does not lose the server for good. `last_resort` in the configuration turns that off. No MUST is broken: the text does not say that a client may never try again |
 | Core 6.1.4 and 6.2.1.1 | A device bootstraps when its registration fails, and nothing says how soon after the last bootstrap | A bootstrap that the device starts by itself waits for 15 minutes after the last one, and that doubles up to a day while it does not help (`bootstrap_pause`). No MUST is broken. What a server triggers does not wait |
 | Core 6.1.3.3 and E.1; 1.0.2, 5.2.3.3 and 5.2.3.4 | A client purges the account of its bootstrap server after the time in `/0/x/12` | It does, also when the device has no other account (`the_account_of_the_bootstrap_server_goes_also_when_there_is_no_other`), and has the application store it (`lwm2m-tokio::the_account_of_the_bootstrap_server_goes_by_itself_and_that_is_stored`, `lwm2m-embassy::the_account_of_the_bootstrap_server_goes_by_itself_and_that_is_stored`). The state machine `Bootstrap` does by itself too (`a_bootstrap_by_itself_deletes_the_account_of_its_server_in_time`). The `Bootstrap` of Tokio and of Embassy is over before the time is, and gives the objects back: the application then has to call `purge_account`. How long a restart took only the application can know, so it says how much is left, with `keep_account_for` (`lwm2m-tokio::after_a_restart_the_account_goes_when_the_application_says`, `lwm2m-embassy::after_a_restart_the_account_goes_when_the_application_says`). If it does not, the whole time begins again once a server has accepted the device (`after_a_restart_the_time_begins_once_a_server_has_accepted_the_device`) |

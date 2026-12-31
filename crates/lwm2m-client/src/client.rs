@@ -3568,9 +3568,10 @@ mod tests {
         assert_eq!(client.poll_transmit(START), None);
 
         answer(&mut client, &register, ResponseType::Created, START);
+        assert_eq!(events(&mut client), [Event::Registered]);
+        assert_eq!(client.poll_transmit(START), None);
         // The server sends it again.
         client.receive(&datagram, START);
-        assert_eq!(events(&mut client), [Event::Registered]);
         let response = sent(&mut client, START);
         assert_eq!(response.header.message_id, 7);
         assert_eq!(response.get_token(), [1, 2]);

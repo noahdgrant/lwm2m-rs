@@ -960,6 +960,15 @@ fn a_client_sends_values_of_what_it_registered() {
         assert_eq!(sent(&events(&mut server)), (id, nodes.to_vec()));
     }
 
+    // A resource that the server does not know is no error (LwM2M Core 1.1, section 6.4.6).
+    let payload = br#"[{"n":"/3/0/99","vs":"x"},{"n":"/3/0/9","v":80}]"#;
+    assert_eq!(send(&mut server, &mut device, 110, payload), "2.04");
+    let nodes = [
+        Node::new(Path::Resource(3, 0, 99), Value::String("x".into())),
+        Node::new(BATTERY, Value::Integer(80)),
+    ];
+    assert_eq!(sent(&events(&mut server)), (id, nodes.to_vec()));
+
     // Larger than one message, with one value at many times.
     let many: Vec<_> = (0..200)
         .map(|index| format!(r#"{{"n":"/3/0/9","v":{index},"t":-{index}}}"#))
