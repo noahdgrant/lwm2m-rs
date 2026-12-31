@@ -190,6 +190,9 @@ pub struct Config {
     /// awake when it is not, and what it sends then is lost. So change both, and have this one longer
     /// than the server's by the time that a message takes to arrive: the server counts from when it
     /// got the last one.
+    ///
+    /// After this time without a message an Update comes before the next notification or Send
+    /// ([Queue Mode](Client#queue-mode)).
     pub awake_time: Duration,
     /// Limits the Updates that servers cause, such as with Registration Update Trigger (`/1/x/8`): 8 at
     /// once, and then one each 10 seconds, with the last of what they changed. The default is false:
@@ -904,9 +907,11 @@ const MAX_TOUCHED: usize = 16;
 ///
 /// When it wakes, call [`handle_timeout`](Self::handle_timeout). The time given has to have gone on
 /// by as much as the device slept. The client then sends what is due, such as an Update, and
-/// registers again if the lifetime is over. A device that wakes for something else, and wants what
-/// the server has kept for it, sends an [`update`](Self::update). A notification or a Send does as
-/// well.
+/// registers again if the lifetime is over. When it has a notification or a Send, it sends an Update
+/// first, and that once the server has acknowledged it: the Update is what tells a server that the
+/// device is awake. The client does not know whether the device did sleep. It takes it that it did
+/// when there was no message for [`Config::awake_time`], from when on it may. A device that wakes for
+/// something else, and wants what the server has kept for it, sends an [`update`](Self::update).
 ///
 /// The network may have given its address to another meanwhile. Over DTLS, or when the client has to
 /// register from the new address, that takes a new connection: see
@@ -1424,6 +1429,9 @@ impl<R: Random> Client<R> {
             request.add_option(CoapOption::ContentFormat, value.clone());
         }
         request.payload = content.payload;
+        if self.is_away(now) {
+            self.wake(now);
+        }
         self.renew_before_send(now);
         if !self.is_registered() {
             return Err(SendValuesError::NotRegistered);
@@ -1520,6 +1528,7 @@ impl<R: Random> Client<R> {
         } else if let Answered::Read(result) = T::answered(result) {
             let (observations, mut context) = self.observing(objects, now);
             observations.answer(ticket.id, result, &mut context);
+            self.update_if_away(now);
         }
         // An error ends the transfer of a value that comes in pieces.
         #[cfg(feature = "firmware-update")]
@@ -1929,6 +1938,34 @@ impl<R: Random> Client<R> {
         }
         let (observations, mut context) = self.observing(objects, now);
         observations.report(&mut context);
+        self.update_if_away(now);
+    }
+
+    /// Whether the device may have slept since its last message, so that its server may not know that
+    /// it is awake again.
+    fn is_away(&self, now: Duration) -> bool {
+        matches!(&self.state, State::Registered(registered) if registered.known.parameters.queue_mode)
+            && self.pending.is_none()
+            // It stays awake until it has sent what it owes.
+            && !self.observations.owes()
+            && self.active_at.saturating_add(self.awake_time) <= now
+    }
+
+    /// Sends the Update that says that the device is awake, if an observation needs one (LwM2M
+    /// Transport 1.1, section 6.5).
+    fn update_if_away(&mut self, now: Duration) {
+        if self.observations.take_needs_update() {
+            self.wake(now);
+        }
+    }
+
+    fn wake(&mut self, now: Duration) {
+        if let State::Registered(registered) = &mut self.state {
+            registered.refresh = true;
+            // Also if it cannot be sent: then what comes after it goes without.
+            self.active_at = now;
+            self.update_if_needed(now);
+        }
     }
 
     /// Drops what the server did not fetch yet of answers with something that it may not read any
@@ -1958,9 +1995,11 @@ impl<R: Random> Client<R> {
             store: store != Some(Value::Boolean(false)),
         };
         self.observations.adjust(defaults, &self.dispatcher);
+        let is_away = self.is_away(now);
         let context = Context {
             now,
             registered: matches!(self.state, State::Registered(_)),
+            is_away,
             server: self.server_instance,
             dispatcher: &self.dispatcher,
             transfers: &mut self.transfers,
