@@ -6,7 +6,8 @@
 #   scripts/conformance.sh "RFC 7641"                 those of a document
 #   scripts/conformance.sh "RFC 7641, section 4.5"    those of a section, with the ones below it
 #   scripts/conformance.sh "RFC 7641, section 4.5-3"  those of one rule
-#   scripts/conformance.sh "LwM2M 1.0.2, section 5"  those of Core and Transport that 1.0.2 has there
+#   scripts/conformance.sh "LwM2M 1.0.2, section 5"   those of LwM2M 1.1.1 that 1.0.2 has there. It has
+#                                                     no rows of its own, and so no single rule
 #   scripts/conformance.sh CR-001-C-M                 those of an item of appendix B
 #
 # The tests against Leshan run only with --interop, which needs what scripts/interop.sh does.
@@ -135,7 +136,7 @@ rules_are_whole() {
     FILENAME ~ /^conformance/ { newer = $3; older_section() }
     FILENAME !~ /^conformance/ || !/^[|]/ || /^[|]-/ || $2 == "Rule" { next }
     NF != 7 || has_older && newer == $3 { wrong("not as many cells as the table has"); next }
-    has_older && newer !~ /^(–|[0-9A-Z][0-9.]*(, [0-9A-Z][0-9.]*)*)$/ { wrong("not a section of 1.0.2: " newer) }
+    has_older && newer !~ /^(–|[0-9A-Z][0-9]*([.][0-9]+)*(, [0-9A-Z][0-9]*([.][0-9]+)*)*)$/ { wrong("not a section of 1.0.2: " newer) }
     $2 !~ /^[0-9A-Z][0-9A-Za-z.]*-[0-9]+$/ { wrong("not a section and a number: " $2) }
     seen[FILENAME, $2]++ { wrong("this rule is there twice: " $2) }
     $4 !~ /^(Client|Server|Bootstrap server|Both|All)$/ { wrong("nobody that a rule is for: " $4) }
