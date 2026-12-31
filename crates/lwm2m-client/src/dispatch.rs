@@ -857,7 +857,7 @@ impl Dispatcher {
         let format = composite_format(request)?;
         let paths = format.decode_paths(&request.payload, self.decode_options());
         let paths = paths.map_err(undecoded)?;
-        // A list in SenML has at least one record (RFC 8428, section 2).
+        // A list in SenML has at least one record (RFC 8428, section 3).
         if paths.is_empty() {
             return Err(Code(ResponseType::BadRequest));
         }
@@ -994,7 +994,7 @@ impl Dispatcher {
         let options = self.decode_options();
         let nodes = format.decode(Path::Root, &request.payload, options, value_type);
         let nodes = nodes.map_err(undecoded)?;
-        // A list in SenML has at least one record (RFC 8428, section 2).
+        // A list in SenML has at least one record (RFC 8428, section 3).
         if nodes.is_empty() {
             return Err(Code(ResponseType::BadRequest));
         }

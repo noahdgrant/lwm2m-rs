@@ -2328,6 +2328,11 @@ mod tests {
         json.set_content_format(ContentFormat::ApplicationJSON);
         assert_eq!(code(&mut server, HOME, &json, START), "4.15");
 
+        // The list of objects is in UTF-8 (RFC 6690, section 2).
+        let mut not_text = register_request("dev", 60);
+        not_text.payload = b"</3/0>;x=\"\xff\"".to_vec();
+        assert_eq!(code(&mut server, HOME, &not_text, START), "4.00");
+
         // One that is critical and not known.
         let mut unknown = register_request("dev", 60);
         unknown.add_option(CoapOption::IfNoneMatch, vec![]);
