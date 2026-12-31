@@ -1322,8 +1322,24 @@ impl Sim {
             let mut accounts = self.device.objects.0.accounts.values();
             let can_bootstrap = accounts.any(|account| account.is_bootstrap);
             assert!(!ids.is_empty() || !can_bootstrap, "it does not bootstrap");
+            // It has said that there is to be no other sequence, or waits for one that has, and that
+            // blocks those after it.
+            let accounts = &self.device.objects.1.accounts;
+            let is_over = |it: &&ServerInstance| {
+                it.sequence_delay == Some(u32::MAX) && !is_registered(&it.short_server_id)
+            };
+            let over = || accounts.values().filter(is_over);
+            let mut blocking = over().filter(|it| it.block_on_failure == Some(true));
+            let is_blocked = blocking.any(|it| it.registration_order.is_some());
+            let is_given_up = |id: &u16| {
+                let is_it = |it: &&ServerInstance| it.short_server_id == *id;
+                let mut own = accounts.values().filter(is_it);
+                over().any(|it| it.short_server_id == *id)
+                    || is_blocked && own.any(|it| it.registration_order.is_some())
+            };
             assert!(
-                ids.iter().all(is_registered) || self.config.last_resort.is_none(),
+                (ids.iter()).all(|id| is_registered(id) || is_given_up(id))
+                    || self.config.last_resort.is_none(),
                 "a server is lost, and nothing says so"
             );
         }
@@ -1434,8 +1450,10 @@ impl Sim {
         let timer = timer.map_or(retry.timer, seconds);
         let delay = account.and_then(|account| account.sequence_delay);
         if is_last {
-            // With none it is never. The greatest value says only that there is no other sequence.
-            let delay = delay.filter(|delay| *delay != u32::MAX);
+            // With none it is never, and with the greatest value neither.
+            if delay == Some(u32::MAX) {
+                return 1000 * DAY;
+            }
             let resort = (self.config.last_resort).map_or(1000 * DAY, |resort| resort.max(DAY));
             return delay.map_or(resort, |delay| seconds(delay).max(resort));
         }
@@ -1640,7 +1658,7 @@ impl Sim {
             let longest = u64::from(timer) << (count - 1).min(31);
             let delays = [
                 account.registration_delay,
-                account.sequence_delay.filter(|delay| *delay != u32::MAX),
+                account.sequence_delay,
                 account.disable_timeout,
             ];
             let delays = delays.into_iter().flatten().map(u64::from);

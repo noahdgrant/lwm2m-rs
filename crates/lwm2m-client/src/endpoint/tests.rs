@@ -1878,8 +1878,10 @@ fn a_server_that_has_failed_is_tried_again_only_as_the_last_resort() {
         (None, Some(u32::MAX), Some(9), &[0][..]),
         (None, Some(86_400), Some(2), &[0, 86_400][..]),
         (None, None, None, &[0][..]),
+        (day, Some(u32::MAX - 1), None, &[0][..]),
+        // It asks for no other sequence.
+        (day, Some(u32::MAX), Some(9), &[0][..]),
         // An outage does not lose it for good.
-        (day, Some(u32::MAX), Some(9), &[0, 86_400, 172_800][..]),
         (day, Some(100_000), None, &[0, 100_000, 200_000][..]),
         (day, None, None, &[0, 86_400, 172_800][..]),
     ] {
@@ -1963,10 +1965,17 @@ fn when_all_have_failed_it_begins_again_after_a_day_unless_the_application_wants
     world.log();
     world.run(7 * DAY - 1);
     let log = world.log();
-    assert_eq!(log[..2], ["86400 register 1", "86400 register 3"]);
-    assert_eq!(log.len(), 12);
+    assert_eq!(log[0], "86400 register 1");
+    assert_eq!(log.len(), 6);
     world.run(1);
     assert!(world.log().contains(&"604800 register 2".to_string()));
+
+    // The third has said that it is not to, until the application begins again.
+    world.run(8 * DAY);
+    assert!(!world.log().iter().any(|it| it.ends_with("register 3")));
+    world.endpoint.start(&mut world.objects, world.now).unwrap();
+    world.settle();
+    assert!(world.log().iter().any(|it| it.ends_with("register 3")));
 
     // It does so also while the bootstrap server is there but does not answer.
     let mut world = World::new().server(1, BUSY, once);
