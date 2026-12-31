@@ -1151,7 +1151,7 @@ fn a_delete_of_everything_takes_the_instances_of_all_our_objects_but_the_device(
     let mut setup = setup.accepted();
     assert_eq!(setup.delete("/4"), ResponseType::Deleted);
     assert_eq!(setup.delete("/4/0"), ResponseType::BadRequest);
-    // A write makes it again, with no more than it has.
+    // A write makes it again. What it leaves out is what the device says.
     let written = [of(4, 2, -80)];
     assert_eq!(setup.write("/4/0", &written), ResponseType::Changed);
     assert_eq!(
@@ -1161,9 +1161,9 @@ fn a_delete_of_everything_takes_the_instances_of_all_our_objects_but_the_device(
     assert_eq!(setup.finish(), ResponseType::Changed);
     assert_eq!(setup.holds(4, 2), Some((-80).into()));
     assert_eq!(setup.holds(4, 0), Some(7.into()));
-    assert_eq!(setup.holds(4, 8), None);
+    assert_eq!(setup.holds(4, 8), Some(7.into()));
     assert_eq!(setup.holds(7, 8), Some(60.into()));
-    assert_eq!(setup.holds(7, 2), None);
+    assert_eq!(setup.holds(7, 2), Some(5.into()));
 }
 
 /// LwM2M Core 1.1, appendix E.5.
@@ -1248,15 +1248,114 @@ fn a_bootstrap_server_writes_what_the_others_can_only_read() {
         assert_eq!(setup.device.errors, BTreeMap::from([(1, 2)]));
         let bearers = [(0, 6), (1, 21)].into_iter().collect();
         assert_eq!(setup.holds(4, 1), Some(bearers));
-        // Optional ones that it left out are gone, unless only the device can know them.
+        // Optional ones that it left out are gone, but for what the device says of itself.
         assert_eq!(setup.holds(3, 15), None);
         assert_eq!(setup.holds(3, 1), Some("one".into()));
-        assert_eq!(setup.holds(4, 8), None);
-        assert_eq!(setup.holds(7, 2), None);
+        assert_eq!(setup.holds(4, 8), Some(7.into()));
+        assert_eq!(setup.holds(7, 2), Some(5.into()));
         // What it has to have, it has.
         let addresses = [(0, "192.0.2.17")].into_iter().collect();
         assert_eq!(setup.holds(4, 4), Some(addresses));
     }
+}
+
+/// LwM2M Core 1.1.1, section 6.1.7.5.
+#[test]
+fn a_whole_write_takes_away_what_a_server_configures_and_not_what_the_device_says() {
+    let mut setup = Setup::new();
+    let position = Position {
+        altitude: Some(35.0),
+        speed: Some(1.0),
+        ..Position::new(1.5, 2.5, 1000)
+    };
+    let mut network = ConnectivityMonitoring::new(NetworkBearer::NbIot, -97);
+    network.link_quality = Some(-11);
+    network.router_ip_addresses = vec!["192.0.2.1".into()];
+    network.link_utilization = Some(12);
+    network.access_points = vec!["internet".into()];
+    network.cell_id = Some(7);
+    network.signal_snr = Some(3);
+    let statistics = ConnectivityStatistics {
+        data_sent: Some(5),
+        collection_period: 60,
+        ..ConnectivityStatistics::default()
+    };
+    setup.more = vec![
+        Box::new(network),
+        Box::new(Location {
+            position: Some(position),
+        }),
+        Box::new(statistics),
+    ];
+    let device = &mut setup.device;
+    device.serial_number = Some("SN-1".into());
+    device.model_number = Some("one".into());
+    device.battery_level = Some(80);
+    device.memory_total = Some(512);
+    device.errors = BTreeMap::from([(4, 2)]);
+    device.power_sources = BTreeMap::from([(0, 1)]);
+    device.utc_offset = Some("+01:00".into());
+    device.timezone = Some("Europe/Paris".into());
+    let mut account = ServerInstance::new(101, 300);
+    account.default_min_period = Some(5);
+    account.disable_timeout = Some(60);
+    account.retry_count = Some(2);
+    account.mute_send = Some(true);
+    setup.server.accounts.insert(0, account);
+    let mut account = SecurityAccount::server(101, "coap://192.0.2.9", Credentials::None);
+    account.hold_off = Some(4);
+    setup.security.accounts.insert(1, account);
+
+    let facts = [
+        (3, vec![1, 2, 6, 9, 11, 21]),
+        (4, vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 11]),
+        (7, vec![2]),
+    ];
+    let said = |setup: &mut Setup| -> Vec<_> {
+        let all = facts
+            .iter()
+            .flat_map(|(object, ids)| ids.iter().map(|id| (*object, *id)));
+        let all: Vec<_> = all.collect();
+        let held = all.into_iter().map(|(object, id)| setup.holds(object, id));
+        held.collect::<Option<_>>()
+            .expect("the device says all of them")
+    };
+    let before = said(&mut setup);
+
+    let mut setup = setup.accepted();
+    // These two hold only what a bootstrap server configures.
+    setup.write_server(1, 101);
+    assert_eq!(setup.write("/1/0", &server(0, 101)), ResponseType::Changed);
+    assert_eq!(setup.delete("/1/1"), ResponseType::Deleted);
+    for (path, nodes) in [
+        ("/3/0", vec![of(3, 0, "them")]),
+        ("/4/0", vec![of(4, 10, 208)]),
+        (
+            "/6/0",
+            vec![of(6, 0, 3.5), of(6, 1, 4.5), of(6, 5, Value::Time(2000))],
+        ),
+        ("/7/0", vec![of(7, 0, 9)]),
+    ] {
+        assert_eq!(setup.write(path, &nodes), ResponseType::Changed, "{path}");
+    }
+    assert_eq!(setup.finish(), ResponseType::Changed);
+
+    assert_eq!(said(&mut setup), before);
+    assert_eq!(setup.holds(3, 0), Some("them".into()));
+    assert_eq!(setup.holds(4, 10), Some(208.into()));
+    assert_eq!(setup.holds(7, 0), Some(9.into()));
+    for configured in [14, 15] {
+        assert_eq!(setup.holds(3, configured), None, "{configured}");
+    }
+    assert_eq!(setup.holds(7, 8), Some(0.into()));
+    // It is of another place and time.
+    for of_the_last in [2, 6] {
+        assert_eq!(setup.holds(6, of_the_last), None, "{of_the_last}");
+    }
+    for configured in [2, 5, 17, 23] {
+        assert_eq!(setup.holds(1, configured), None, "{configured}");
+    }
+    assert_eq!(setup.security.accounts[&1].hold_off, None);
 }
 
 #[test]
@@ -2942,6 +3041,19 @@ mod rights {
         let deleted = deleted.collect();
         let access = setup.more[0].access_control().unwrap();
         (access.instances.values().cloned().collect(), deleted)
+    }
+
+    /// LwM2M Core 1.1.1, section 6.1.7.5.
+    #[test]
+    fn an_instance_that_is_written_whole_has_no_rights_but_those_in_it() {
+        let mut access = AccessControl::default();
+        let rights = Rights::new(3311, 0, 101).grant(102, AccessRights::READ);
+        access.instances.insert(0, rights);
+        let whole = Values::from([(0, 3311.into()), (1, 0.into()), (3, 101.into())]);
+        let changes = BTreeMap::from([(0, Change::Replace(whole))]);
+        assert!(access.has(0, 2) && access.accepts(&changes));
+        access.configure(changes);
+        assert!(access.instances.contains_key(&0) && !access.has(0, 2));
     }
 
     #[test]
