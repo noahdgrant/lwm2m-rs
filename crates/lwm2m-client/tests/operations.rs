@@ -2710,7 +2710,7 @@ fn the_device_object_has_what_it_is_given() {
     device.power_sources = BTreeMap::from([(0, 1), (3, 5)]);
     device.battery_level = Some(80);
     device.firmware_version = Some("1.2".into());
-    device.errors = vec![2, 5];
+    device.errors = BTreeMap::from([(0, 2), (1, 5)]);
     device.clock = Some(|| 1_800_000_000);
     let mut peer = Peer::new((Server::new(1, 300), device));
     assert_eq!(text(&peer.get("/3/0/3")), "1.2");
@@ -2728,6 +2728,110 @@ fn the_device_object_has_what_it_is_given() {
     assert_eq!(peer.put("/3/0/15", TEXT, "Europe/Paris"), "2.04");
     assert_eq!(peer.objects.1.timezone.as_deref(), Some("Europe/Paris"));
     assert_eq!(peer.objects.1.utc_offset, None);
+}
+
+/// LwM2M Core 1.1.1, appendix E.4.
+#[test]
+fn an_error_of_the_device_keeps_its_instance_until_it_is_gone() {
+    let mut device = Device::default();
+    device.errors = BTreeMap::from([(0, 2), (1, 5), (4, 7)]);
+    let mut peer = Peer::new((Server::new(1, 300), device));
+    let mut observed = request(RequestType::Get, "/3/0/11");
+    observe::set_action(&mut observed, Action::Register);
+    observed.add_option(CoapOption::Accept, number(JSON));
+    assert_eq!(code(&peer.ask(observed)), "2.05");
+    let told = |peer: &mut Peer<(Server, Device)>| {
+        let errors = Path::Resource(3, 0, 11);
+        (peer.client).values_changed(errors, &mut peer.objects, NOW);
+        let told = peer.sent().expect("a notification");
+        peer.acknowledge(&told);
+        let values = values("/3/0/11", &told);
+        let of = |node: Node| match (node.path, node.value) {
+            (Path::ResourceInstance(.., id), Value::Integer(error)) => (id, error),
+            other => panic!("{other:?}"),
+        };
+        values.into_iter().map(of).collect::<Vec<_>>()
+    };
+    peer.objects.1.errors.remove(&0);
+    assert_eq!(told(&mut peer), [(1, 5), (4, 7)]);
+    assert_eq!(code(&peer.get("/3/0/11/0")), "4.04");
+    assert_eq!(text(&peer.get("/3/0/11/4")), "7");
+    // Without any there is one that is none.
+    peer.objects.1.errors.clear();
+    assert_eq!(told(&mut peer), [(0, 0)]);
+
+    // An observation of one instance is of one error.
+    let mut device = Device::default();
+    device.errors = BTreeMap::from([(0, 2), (1, 5)]);
+    let mut peer = Peer::new((Server::new(1, 300), device));
+    let mut observed = request(RequestType::Get, "/3/0/11/1");
+    observe::set_action(&mut observed, Action::Register);
+    assert_eq!(text(&peer.ask(observed)), "5");
+    for (gone, expected) in [(0, None), (1, Some("4.04"))] {
+        peer.objects.1.errors.remove(&gone);
+        let errors = Path::Resource(3, 0, 11);
+        (peer.client).values_changed(errors, &mut peer.objects, NOW);
+        let told = peer.sent().map(|told| code(&told));
+        assert_eq!(told.as_deref(), expected);
+    }
+}
+
+/// LwM2M Core 1.1.1, appendix E.4.
+#[test]
+fn a_utc_offset_and_a_time_zone_have_their_form() {
+    let mut peer = Peer::new((Server::new(1, 300), Device::default()));
+    for offset in ["Z", "+01", "-0330", "+05:45", "+00:00", "-23:59"] {
+        assert_eq!(peer.put("/3/0/14", TEXT, offset), "2.04", "{offset}");
+        assert_eq!(peer.objects.1.utc_offset.as_deref(), Some(offset));
+    }
+    let zones = ["UTC", "Europe/Paris", "America/Argentina/Buenos_Aires"];
+    for zone in zones
+        .into_iter()
+        .chain(["Etc/GMT+1", "America/Port-au-Prince"])
+    {
+        assert_eq!(peer.put("/3/0/15", TEXT, zone), "2.04", "{zone}");
+        assert_eq!(peer.objects.1.timezone.as_deref(), Some(zone));
+    }
+    let held = (Some("-23:59".into()), Some("America/Port-au-Prince".into()));
+    let long = "x".repeat(65);
+    let offsets = [
+        "", "z", "01:00", "+1", "+1:00", "+24:00", "+01:60", "+01-00", "+01:0", "+01:00 ",
+        "-00:00", "-00", "UTC+1", "+0a", "\u{e9}1",
+    ];
+    let zones = [
+        "",
+        "/",
+        "/UTC",
+        "UTC/",
+        "Europe//Paris",
+        "Europe Paris",
+        "../UTC",
+        "./UTC",
+        "-x",
+        "a/-x",
+        "Europe/Z\u{fc}rich",
+        long.as_str(),
+    ];
+    let offsets = offsets.map(|text| (14, text));
+    for (resource, text) in offsets.into_iter().chain(zones.map(|text| (15, text))) {
+        // By itself, in the instance, and beside another.
+        let node = format!(r#"[{{"n":"/3/0/{resource}","vs":"{text}"}}]"#);
+        assert_eq!(
+            peer.put(&format!("/3/0/{resource}"), JSON, &node),
+            "4.00",
+            "{text:?}"
+        );
+        assert_eq!(peer.post("/3/0", JSON, &node), "4.00", "{text:?}");
+        assert_eq!(peer.put("/3/0", JSON, &node), "4.00", "{text:?}");
+        assert_eq!(peer.write_all(&node), "4.00", "{text:?}");
+        let device = &peer.objects.1;
+        assert_eq!((device.utc_offset.clone(), device.timezone.clone()), held);
+    }
+
+    peer.objects.1.knows_timezone = Some(|name| name == "Europe/Rome");
+    assert_eq!(peer.put("/3/0/15", TEXT, "Europe/Rom"), "4.00");
+    assert_eq!(peer.put("/3/0/15", TEXT, "Europe/Rome"), "2.04");
+    assert_eq!(peer.objects.1.timezone.as_deref(), Some("Europe/Rome"));
 }
 
 #[test]
@@ -2792,17 +2896,12 @@ fn a_server_cannot_set_a_clock_that_the_application_keeps_for_itself() {
 }
 
 #[test]
-fn the_device_object_refuses_text_that_is_too_long_to_keep() {
+fn the_device_object_refuses_a_time_zone_that_is_too_long_to_keep() {
     let mut peer = Peer::new((Server::new(1, 300), Device::default()));
     let (longest, too_long) = ("x".repeat(64), "y".repeat(65));
-    for uri in ["/3/0/14", "/3/0/15"] {
-        assert_eq!(peer.put(uri, TEXT, &longest), "2.04", "{uri}");
-        assert_eq!(peer.put(uri, TEXT, &too_long), "4.00", "{uri}");
-        let values = format!(r#"[{{"n":"{uri}","vs":"{too_long}"}}]"#);
-        assert_eq!(peer.post("/3/0", JSON, &values), "4.00", "{uri}");
-        assert_eq!(peer.put("/3/0", JSON, &values), "4.00", "{uri}");
-        assert_eq!(text(&peer.get(uri)), longest, "{uri}");
-    }
+    assert_eq!(peer.put("/3/0/15", TEXT, &longest), "2.04");
+    assert_eq!(peer.put("/3/0/15", TEXT, &too_long), "4.00");
+    assert_eq!(text(&peer.get("/3/0/15")), longest);
 }
 
 /// A device that has all of the network and location objects.
@@ -3652,7 +3751,7 @@ fn a_composite_request_that_is_not_one_is_refused() {
     assert_eq!(ask(patch, "/", Some(TEXT), None, "1"), "4.15");
     assert_eq!(ask(patch, "/", Some(JSON), None, "[]"), "4.00");
     assert_eq!(ask(patch, "/3/0", Some(JSON), None, one), "4.05");
-    let three = r#"[{"n":"/3/0/14","vs":"a"},{"n":"/3/0/15","vs":"a"},{"n":"/1/0/2","v":1}]"#;
+    let three = r#"[{"n":"/3/0/14","vs":"+02:00"},{"n":"/3/0/15","vs":"a"},{"n":"/1/0/2","v":1}]"#;
     assert_eq!(ask(patch, "/", Some(JSON), None, three), "4.13");
 }
 
@@ -3682,7 +3781,7 @@ fn composite_operations_have_the_alternate_path_in_their_names() {
         let response = peer.send(RequestType::IPatch, uri, JSON, write);
         assert_eq!(code(&response), "2.04");
     }
-    assert_eq!(peer.write_all(r#"[{"n":"/3/0/14","vs":"x"}]"#), "4.00");
+    assert_eq!(peer.write_all(r#"[{"n":"/3/0/14","vs":"+02:00"}]"#), "4.00");
 }
 
 #[test]
@@ -3799,13 +3898,13 @@ fn one_object_of_a_composite_write_may_not_know_beforehand_whether_it_can() {
         Server::new(1, 300),
     ));
     for (value, expected) in [(9, "4.00"), (8, "5.03")] {
-        let write = format!(r#"[{{"n":"/3/0/14","vs":"x"}},{{"n":"/7/0/0","v":{value}}}]"#);
+        let write = format!(r#"[{{"n":"/3/0/14","vs":"+02:00"}},{{"n":"/7/0/0","v":{value}}}]"#);
         assert_eq!(peer.write_all(&write), expected);
         assert_eq!(peer.objects.0.utc_offset, None);
     }
-    let write = r#"[{"n":"/3/0/14","vs":"x"},{"n":"/7/0/0","v":3}]"#;
+    let write = r#"[{"n":"/3/0/14","vs":"+02:00"},{"n":"/7/0/0","v":3}]"#;
     assert_eq!(peer.write_all(write), "2.04");
-    assert_eq!(peer.objects.0.utc_offset.as_deref(), Some("x"));
+    assert_eq!(peer.objects.0.utc_offset.as_deref(), Some("+02:00"));
     assert_eq!(peer.objects.1.1, 3);
 
     // Of two, the second could refuse after the first is done.
@@ -3841,7 +3940,7 @@ fn an_object_that_breaks_its_word_in_a_composite_write_is_an_error_of_the_client
         }
     }
     let mut peer = Peer::new((Device::default(), Liar(Untold(7, 0)), Server::new(1, 300)));
-    let write = r#"[{"n":"/3/0/14","vs":"x"},{"n":"/7/0/0","v":9}]"#;
+    let write = r#"[{"n":"/3/0/14","vs":"+02:00"},{"n":"/7/0/0","v":9}]"#;
     assert_eq!(peer.write_all(write), "5.00");
     // The application knows what was done.
     assert_eq!(peer.events(), [Event::Written(path("/3/0"))]);
@@ -3977,14 +4076,14 @@ impl Object for Forgetful {
 
 #[test]
 fn a_composite_write_that_fails_at_the_end_tells_what_is_written() {
-    let write = r#"[{"n":"/3/0/14","vs":"x"},{"n":"/9/0/0","v":9}]"#;
+    let write = r#"[{"n":"/3/0/14","vs":"+02:00"},{"n":"/9/0/0","v":9}]"#;
     let mut peer = Peer::new((
         Device::default(),
         Forgetful(9, CanWrite::Yes),
         Server::new(1, 300),
     ));
     assert_eq!(peer.write_all(write), "5.00");
-    assert_eq!(peer.objects.0.utc_offset.as_deref(), Some("x"));
+    assert_eq!(peer.objects.0.utc_offset.as_deref(), Some("+02:00"));
     let written = ["/3/0", "/9/0"].map(|at| Event::Written(path(at)));
     assert_eq!(peer.events(), written);
 
@@ -4004,7 +4103,7 @@ fn an_object_that_forbids_a_composite_write_is_not_written() {
     // Only one that cannot tell is asked to write in spite of its answer.
     let no = CanWrite::No(Error::NotAllowed);
     let mut peer = Peer::new((Device::default(), Forgetful(9, no), Server::new(1, 300)));
-    let write = r#"[{"n":"/3/0/14","vs":"x"},{"n":"/9/0/0","v":9}]"#;
+    let write = r#"[{"n":"/3/0/14","vs":"+02:00"},{"n":"/9/0/0","v":9}]"#;
     assert_eq!(peer.write_all(write), "4.05");
     assert_eq!(peer.events(), []);
 }

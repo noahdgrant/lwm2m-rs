@@ -1,12 +1,12 @@
 //! What a bootstrap server does to our objects that have one instance (LwM2M Core 1.1, sections
 //! 6.1.7.5 and 6.1.7.6).
 
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String};
 use core::ops::RangeInclusive;
 
 use lwm2m_core::data::Value;
 
-use super::{Device, MAX_TEXT, UDP};
+use super::{Device, UDP};
 use crate::{bootstrap::Change, object::Contents};
 
 /// The longest text that a bootstrap server can write to a resource, in bytes.
@@ -118,19 +118,22 @@ impl Configure for Device {
             1 => Some(&mut self.model_number),
             2 => Some(&mut self.serial_number),
             3 => Some(&mut self.firmware_version),
-            14 => Some(&mut self.utc_offset),
-            15 => Some(&mut self.timezone),
             17 => Some(&mut self.device_type),
             18 => Some(&mut self.hardware_version),
             19 => Some(&mut self.software_version),
             _ => None,
         };
         if let Some(field) = of_text {
-            let max = match resource {
-                14 | 15 => MAX_TEXT,
-                _ => MAX_WRITTEN,
-            };
-            *field = Some(text(contents, max)?);
+            *field = Some(text(contents, MAX_WRITTEN)?);
+            return Some(());
+        }
+        if let 14 | 15 = resource {
+            let text = text(contents, MAX_WRITTEN)?;
+            let text = Some(text).filter(|text| self.takes(resource, text))?;
+            match resource {
+                14 => self.utc_offset = Some(text),
+                _ => self.timezone = Some(text),
+            }
             return Some(());
         }
         if let (13, Contents::Single(Value::Time(time))) = (resource, contents) {
@@ -158,12 +161,14 @@ impl Configure for Device {
             9 => self.battery_level = Some(small(100)?),
             10 => self.memory_free = Some(count(contents)?),
             11 => {
-                let mut errors = Vec::new();
-                for value in each(contents)?.values() {
+                let mut errors = BTreeMap::new();
+                for (id, value) in each(contents)? {
                     match integer(value)? {
                         // It is no error.
                         0 => {}
-                        error @ 1..=8 => errors.push(error as u8),
+                        error @ 1..=8 => {
+                            errors.insert(*id, error as u8);
+                        }
                         _ => return None,
                     }
                 }

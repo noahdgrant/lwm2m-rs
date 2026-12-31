@@ -783,9 +783,10 @@ pub struct Device {
     pub battery_level: Option<u8>,
     /// Memory Free (10), in kilobytes.
     pub memory_free: Option<u32>,
-    /// Error Code (11): what is wrong, each from 1 to 8. With none the server reads one 0, which
-    /// is no error.
-    pub errors: Vec<u8>,
+    /// Error Code (11): what is wrong, each from 1 to 8, by an ID of the application's. An error keeps
+    /// its ID until it is gone, and then only that ID goes, so that a server that knows of one can
+    /// tell which it was. With none the server reads one 0, with the ID 0, which is no error.
+    pub errors: BTreeMap<u16, u8>,
     /// Current Time (13): what gives the seconds since the Unix epoch.
     pub clock: Option<fn() -> i64>,
     /// Sets the [`clock`](Self::clock) to the seconds since the Unix epoch that a server writes. An
@@ -801,10 +802,21 @@ pub struct Device {
     /// server cannot set it: a write of the time gets 4.00, and in a write of the whole object the time
     /// is left out.
     pub set_clock: Option<fn(i64) -> Result<(), Error>>,
-    /// UTC Offset (14), such as `+01:00`. The server can write it, in at most 64 bytes.
+    /// UTC Offset (14), such as `+01:00`.
+    ///
+    /// A server can write it, in one of the forms of ISO 8601: `Z`, `+01`, `+0100` and `+01:00`, or
+    /// with a `-`. Anything else gets 4.00. What the application sets is not checked.
     pub utc_offset: Option<String>,
-    /// Timezone (15), such as `Europe/Paris`. The server can write it, in at most 64 bytes.
+    /// Timezone (15), such as `Europe/Paris`.
+    ///
+    /// A server can write it, in at most 64 bytes, when it has the form of a name in the IANA time zone
+    /// database. Anything else gets 4.00. Whether the database has the name is for
+    /// [`knows_timezone`](Self::knows_timezone) to say. What the application sets is not checked.
     pub timezone: Option<String>,
+    /// Whether the time zone database of the device has this name, for one that has a database. When
+    /// it does not, the server that writes it gets 4.00. Without this, each name that has the form of
+    /// one is taken.
+    pub knows_timezone: Option<fn(&str) -> bool>,
     /// Supported Binding and Modes (16), as in the `b` of a Register.
     pub binding: String,
     /// Device Type (17).
@@ -878,11 +890,12 @@ impl Default for Device {
             power_source_currents: BTreeMap::new(),
             battery_level: None,
             memory_free: None,
-            errors: Vec::new(),
+            errors: BTreeMap::new(),
             clock: None,
             set_clock: None,
             utc_offset: None,
             timezone: None,
+            knows_timezone: None,
             binding: UDP.to_owned(),
             device_type: None,
             hardware_version: None,
@@ -922,8 +935,8 @@ impl Device {
             10 => number(self.memory_free.map(i64::from)),
             11 if self.errors.is_empty() => Some([(0, 0i64)].into_iter().collect()),
             11 => {
-                let errors = self.errors.iter().map(|error| i64::from(*error));
-                Some((0..).zip(errors).collect())
+                let errors = self.errors.iter();
+                Some(errors.map(|(id, error)| (*id, i64::from(*error))).collect())
             }
             13 => self.clock.map(|clock| Value::Time(clock()).into()),
             14 => text(&self.utc_offset),
@@ -935,6 +948,14 @@ impl Device {
             20 => number(self.battery_status.map(i64::from)),
             21 => number(self.memory_total.map(i64::from)),
             _ => None,
+        }
+    }
+
+    /// Whether a server can write this UTC offset (14) or time zone (15).
+    fn takes(&self, resource: u16, text: &str) -> bool {
+        match resource {
+            14 => is_utc_offset(text),
+            _ => is_timezone(text) && self.knows_timezone.is_none_or(|knows| knows(text)),
         }
     }
 
@@ -952,9 +973,38 @@ impl Device {
     }
 }
 
-/// The longest text that a server can write to the Device object, in bytes. The device keeps it, and
-/// a copy for each observation of it. The longest name of a time zone has 32.
-const MAX_TEXT: usize = 64;
+/// The longest name of a time zone that a server can write, in bytes. The device keeps it, and a copy
+/// for each observation of it. The longest in the database has 32.
+const MAX_TIMEZONE: usize = 64;
+
+/// Whether this is an offset from UTC as ISO 8601 has it: `Z`, or a sign and the hours, with or
+/// without the minutes and a colon before them. There is no `-` for no offset.
+fn is_utc_offset(text: &str) -> bool {
+    if text == "Z" {
+        return true;
+    }
+    let below = |digits: &[u8], end: u8| match digits {
+        [tens @ b'0'..=b'9', ones @ b'0'..=b'9'] => (tens - b'0') * 10 + ones - b'0' < end,
+        _ => false,
+    };
+    let (sign, hours, minutes) = match *text.as_bytes() {
+        [sign, a, b] => (sign, [a, b], *b"00"),
+        [sign, a, b, c, d] | [sign, a, b, b':', c, d] => (sign, [a, b], [c, d]),
+        _ => return false,
+    };
+    let is_none = (hours, minutes) == (*b"00", *b"00");
+    (sign == b'+' || sign == b'-' && !is_none) && below(&hours, 24) && below(&minutes, 60)
+}
+
+/// Whether this has the form of a name in the IANA time zone database: parts of letters, digits and a
+/// few signs, with a slash between, none of which is `.` or `..`, or starts with a `-`.
+fn is_timezone(text: &str) -> bool {
+    let is_part = |part: &str| {
+        let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte);
+        !matches!(part, "" | "." | "..") && !part.starts_with('-') && part.bytes().all(allowed)
+    };
+    text.len() <= MAX_TIMEZONE && text.split('/').all(is_part)
+}
 
 /// What a server writes to the Device object.
 struct Written {
@@ -964,14 +1014,16 @@ struct Written {
 }
 
 impl Written {
-    fn read(mut values: Values) -> Result<Self, Error> {
+    fn read(mut values: Values, device: &Device) -> Result<Self, Error> {
         let time = match values.remove(&13) {
             Some(Contents::Single(Value::Time(time))) => Some(time),
             Some(_) => return Err(Error::BadRequest),
             None => None,
         };
         let mut text = |resource| match values.remove(&resource) {
-            Some(Contents::Single(Value::String(text))) if text.len() <= MAX_TEXT => Ok(Some(text)),
+            Some(Contents::Single(Value::String(text))) if device.takes(resource, &text) => {
+                Ok(Some(text))
+            }
             Some(_) => Err(Error::BadRequest),
             None => Ok(None),
         };
@@ -1016,7 +1068,7 @@ impl Object for Device {
         values: Values,
         _request: &mut Request,
     ) -> Result<(), Error> {
-        let written = Written::read(values)?;
+        let written = Written::read(values, self)?;
         self.set_time(written.time)?;
         self.utc_offset = written.utc_offset.or(self.utc_offset.take());
         self.timezone = written.timezone.or(self.timezone.take());
@@ -1026,7 +1078,7 @@ impl Object for Device {
     fn can_write(&self, changes: &BTreeMap<u16, Values>, _server: u16) -> CanWrite {
         let mut can_write = CanWrite::Yes;
         for values in changes.values() {
-            match Written::read(values.clone()) {
+            match Written::read(values.clone(), self) {
                 Err(error) => return CanWrite::No(error),
                 Ok(Written { time: None, .. }) => {}
                 // Only the application knows whether it takes the time.
@@ -1043,7 +1095,7 @@ impl Object for Device {
         values: Values,
         _request: &mut Request,
     ) -> Result<(), Error> {
-        let written = Written::read(values)?;
+        let written = Written::read(values, self)?;
         self.set_time(written.time)?;
         (self.utc_offset, self.timezone) = (written.utc_offset, written.timezone);
         Ok(())
@@ -1063,7 +1115,11 @@ impl Object for Device {
     }
 
     fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {
-        configure::configure(&mut Self::default(), changes).is_some()
+        let mut device = Self {
+            knows_timezone: self.knows_timezone,
+            ..Self::default()
+        };
+        configure::configure(&mut device, changes).is_some()
     }
 
     fn configure(&mut self, changes: BTreeMap<u16, Change>) {
