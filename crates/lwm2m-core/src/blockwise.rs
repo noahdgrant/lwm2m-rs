@@ -340,6 +340,12 @@ impl Key {
     }
 }
 
+/// The one of these Block2 options with the smaller size. Each block of a request may have one, and
+/// the response has to do for all (RFC 7959, section 2.4).
+fn smaller(one: Option<Block>, other: Option<Block>) -> Option<Block> {
+    one.into_iter().chain(other).min_by_key(|block| block.size)
+}
+
 /// The options of the URI.
 fn resource(request: &Packet) -> Options {
     pick(request, |option| {
@@ -753,6 +759,8 @@ struct Upload {
     key: Key,
     /// The first block, with all the blocks so far as its payload.
     request: Packet,
+    /// What it says of the blocks of the response.
+    block2: Option<Block>,
     /// `None` until the time is known.
     expires: Option<Duration>,
 }
@@ -1036,7 +1044,9 @@ impl Transfers {
             _ => 0,
         };
         let (response, mut message, more) = split(response, offset, size)?;
-        if let Some(block) = block1 {
+        if let Some(mut block) = block1 {
+            // With the bit, the response is not the final one (RFC 7959, section 2.3).
+            block.more &= message.header.code == MessageClass::Response(ResponseType::Continue);
             block.write(&mut message, CoapOption::Block1);
         }
         self.skip_ids();
@@ -1159,6 +1169,7 @@ impl Transfers {
             self.uploads.push(Upload {
                 key: asked.key,
                 request,
+                block2: asked.block2,
                 expires: None,
             });
         }
@@ -2071,7 +2082,8 @@ impl Transfers {
                 return self.reply(&packet, bare(ResponseType::ProxyingNotSupported));
             };
             let mut refusal = bare(ResponseType::BadOption);
-            refusal.payload = format!("option {option} is not understood").into_bytes();
+            // It fits in the smallest block, whatever size was asked for (RFC 7959, section 2.4).
+            refusal.payload = format!("option {option}").into_bytes();
             return match packet.header.get_type() {
                 MessageType::Confirmable => self.reply(&packet, refusal),
                 // One that is not confirmable is rejected, with no word (sections 4.3 and 5.4.1).
@@ -2102,24 +2114,27 @@ impl Transfers {
             self.end_uploads(&packet, block1.is_some());
         }
         let key = Key::of(&packet);
+        let mut block2 = block2;
         let mut packet = match (block1, later) {
             (None, None) => packet,
             (Some(_), Some(_)) => return self.reply(&packet, bare(ResponseType::BadRequest)),
             (Some(block), None) => {
                 #[cfg(feature = "pieces")]
                 if self.has_stream(&packet) {
-                    return self.receive_piece(packet, block, now);
+                    return self.receive_piece(packet, block, block2, now);
                 }
                 let body = body(&packet);
                 #[cfg(feature = "pieces")]
                 if body == Body::Pieces && (block.num > 0 || block.more) {
-                    return self.receive_piece(packet, block, now);
+                    return self.receive_piece(packet, block, block2, now);
                 }
                 let limit = body.limit().min(self.params.max_request_body);
-                match self.receive_upload(packet, block, limit, now) {
-                    Some(packet) => packet,
-                    None => return,
-                }
+                let Some((packet, asked)) = self.receive_upload(packet, block, block2, limit, now)
+                else {
+                    return;
+                };
+                block2 = asked;
+                packet
             }
             (None, Some(block)) => {
                 if let Some(message) = self.next_kept(&packet, block, now) {
@@ -2203,14 +2218,16 @@ impl Transfers {
         let _ = in_blocks;
     }
 
-    /// Takes a block of a request. Returns the request once it is whole.
+    /// Takes a block of a request, with its Block2 option. Returns the request once it is whole, and
+    /// what it says of the blocks of its response.
     fn receive_upload(
         &mut self,
         packet: Packet,
         block: Block,
+        block2: Option<Block>,
         limit: usize,
         now: Duration,
-    ) -> Option<Packet> {
+    ) -> Option<(Packet, Option<Block>)> {
         let key = Key::of(&packet);
         let index = self.uploads.iter().position(|upload| upload.key == key);
         // Put back when the block is one that goes on with it.
@@ -2251,6 +2268,7 @@ impl Transfers {
             self.reply(&packet, answer);
         }
         let mut last = packet;
+        let block2 = smaller(upload.as_ref().and_then(|upload| upload.block2), block2);
         let request = match upload {
             Some(mut upload) => {
                 upload.request.payload.append(&mut last.payload);
@@ -2262,11 +2280,12 @@ impl Transfers {
             None => last,
         };
         if !block.more {
-            return Some(request);
+            return Some((request, block2));
         }
         self.uploads.push(Upload {
             key,
             request,
+            block2,
             expires: Some(now.saturating_add(self.params.idle_timeout)),
         });
         None
@@ -2805,6 +2824,37 @@ mod tests {
         let last = ask(&mut server, next, 6);
         assert_eq!(show(&last), "2.04 2:3/0/64");
         assert_eq!(last.payload, body(250)[192..]);
+    }
+
+    #[test]
+    fn a_response_has_the_smallest_blocks_that_any_block_of_the_request_asked_for() {
+        for (asked_for, expected) in [
+            ([Some(32), None, None], 32),
+            ([None, Some(16), None], 16),
+            ([Some(16), None, Some(64)], 16),
+            ([Some(64), None, Some(32)], 32),
+            ([None, None, None], 128),
+        ] {
+            let mut server = transfers(BlockSize::B128);
+            for (num, size) in asked_for.into_iter().enumerate() {
+                let part = request(RequestType::Post, "a", body(16));
+                let mut part = with(part, CoapOption::Block1, num as u32, num < 2, 16);
+                if let Some(size) = size {
+                    part = with(part, CoapOption::Block2, 0, false, size);
+                }
+                part.header.message_id = num as u16;
+                receive(&mut server, &part);
+                if num < 2 {
+                    let next = format!("2.31 1:{num}/1/16");
+                    assert_eq!(show(&only(&mut server)), next);
+                }
+            }
+            let whole = asked(&mut server);
+            let changed = response(ResponseType::Changed, body(300));
+            server.respond(&whole, changed).unwrap();
+            let expected = format!("2.04 1:2/0/16 2:0/1/{expected}");
+            assert_eq!(show(&only(&mut server)), expected, "{asked_for:?}");
+        }
     }
 
     #[test]
@@ -4329,7 +4379,19 @@ mod tests {
         receive(&mut server, &with_critical(put.clone()));
         let refusal = only(&mut server);
         assert_eq!(show(&refusal), "4.02");
-        assert_eq!(refusal.payload, b"option 65001 is not understood");
+        assert_eq!(refusal.payload, b"option 65001");
+        // Also the longest is in one block of the smallest size.
+        let mut get = with(
+            request(RequestType::Get, "a", vec![]),
+            CoapOption::Block2,
+            0,
+            false,
+            16,
+        );
+        get.add_option(CoapOption::from(u16::MAX), vec![]);
+        let refusal = ask(&mut server, get, 9);
+        assert_eq!(show(&refusal), "4.02");
+        assert!(refusal.payload.len() <= 16);
         let mut quiet = with_critical(put.clone());
         quiet.header.set_type(MessageType::NonConfirmable);
         quiet.header.message_id = 1;
