@@ -1218,12 +1218,14 @@ fn a_binding_gets_to_an_object_behind_a_pointer_and_only_where_there_is_none() {
 /// It is told before anything goes by the objects, also when there is no client yet.
 #[test]
 fn an_object_behind_a_pointer_is_told_what_the_client_is_before_a_bootstrap() {
-    for (version, expected) in [
-        (ProtocolVersion::V1_0, (1, 0)),
-        (ProtocolVersion::V1_1, (1, 1)),
+    for (version, queue_mode, expected) in [
+        (ProtocolVersion::V1_0, true, ((1, 0), "UQ")),
+        (ProtocolVersion::V1_0, false, ((1, 0), "U")),
+        (ProtocolVersion::V1_1, true, ((1, 1), "U")),
     ] {
         let mut parameters = Register::new("dev", 300);
         parameters.version = version;
+        parameters.queue_mode = queue_mode;
         let mut endpoint = Endpoint::new(parameters, Config::default(), count as fn(&mut [u8]));
         let endpoint = endpoint.as_mut().unwrap();
         let account = SecurityAccount::bootstrap("coap://192.0.2.1", Credentials::None);
@@ -1233,8 +1235,12 @@ fn an_object_behind_a_pointer_is_told_what_the_client_is_before_a_bootstrap() {
             Box::new(Box::new(Device::default())),
         ];
         endpoint.start(&mut objects, Duration::ZERO).unwrap();
+        let held = objects[2].read(0, 16, &mut Request::new(1, None)).unwrap();
+        let Contents::Single(Value::String(binding)) = held else {
+            panic!("{held:?}");
+        };
         let version = objects[2].definition().version;
-        assert_eq!((version.0, version.1), expected);
+        assert_eq!(((version.0, version.1), &*binding), expected);
     }
 }
 

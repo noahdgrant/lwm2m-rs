@@ -176,10 +176,15 @@ impl Configure for Device {
             }
             16 => {
                 let binding = text(contents, MAX_WRITTEN)?;
-                self.binding = Some(binding).filter(|binding| {
+                // What it is only the client says, so there is nothing to keep.
+                let fits = match &self.binding {
+                    Some(own) => {
+                        own.len() == binding.len() && own.chars().all(|it| binding.contains(it))
+                    }
                     // The letters of LwM2M 1.0 and 1.1. This device needs the first.
-                    binding.contains(UDP) && binding.chars().all(|it| "UTSNQ".contains(it))
-                })?;
+                    None => binding.contains(UDP) && binding.chars().all(|it| "UTSNQ".contains(it)),
+                };
+                return fits.then_some(());
             }
             20 => self.battery_status = Some(small(6)?),
             21 => self.memory_total = Some(count(contents)?),

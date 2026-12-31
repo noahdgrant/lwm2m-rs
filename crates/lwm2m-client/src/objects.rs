@@ -789,7 +789,9 @@ impl Object for Server {
 /// [`REBOOT`](Self::REBOOT) and [`FACTORY_RESET`](Self::FACTORY_RESET), once all there is to send
 /// is sent, and with [`RESET_ERRORS`](Self::RESET_ERRORS) look again at what is wrong.
 ///
-/// With a client of LwM2M 1.0 the object is version 1.0, which has the same resources.
+/// Its Supported Binding and Modes (16) are those of the [`Client`](crate::Client), which tells the
+/// object ([`Object::client_is`]), and `U` before. A bootstrap server cannot write another. With a
+/// client of LwM2M 1.0 the object is version 1.0, which has the same resources.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Device {
@@ -847,8 +849,8 @@ pub struct Device {
     /// it does not, the server that writes it gets 4.00. Without this, each name that has the form of
     /// one is taken.
     pub knows_timezone: Option<fn(&str) -> bool>,
-    /// Supported Binding and Modes (16), as in the `b` of a Register.
-    pub binding: String,
+    /// Supported Binding and Modes (16), once the client has said it.
+    binding: Option<String>,
     /// Device Type (17).
     pub device_type: Option<String>,
     /// Hardware Version (18).
@@ -928,7 +930,7 @@ impl Default for Device {
             utc_offset: None,
             timezone: None,
             knows_timezone: None,
-            binding: UDP.to_owned(),
+            binding: None,
             device_type: None,
             hardware_version: None,
             software_version: None,
@@ -974,7 +976,7 @@ impl Device {
             13 => self.clock.map(|clock| Value::Time(clock()).into()),
             14 => text(&self.utc_offset),
             15 => text(&self.timezone),
-            16 => Some(self.binding.clone().into()),
+            16 => Some(self.binding.as_deref().unwrap_or(UDP).to_owned().into()),
             17 => text(&self.device_type),
             18 => text(&self.hardware_version),
             19 => text(&self.software_version),
@@ -1082,8 +1084,11 @@ impl Object for Device {
         }
     }
 
-    fn client_is(&mut self, version: ProtocolVersion, _binding: Option<&str>) {
+    fn client_is(&mut self, version: ProtocolVersion, binding: Option<&str>) {
         self.is_1_0 = version == ProtocolVersion::V1_0;
+        if let Some(binding) = binding {
+            self.binding = Some(binding.to_owned());
+        }
     }
 
     fn has(&self, _instance: u16, resource: u16) -> bool {
@@ -1158,6 +1163,7 @@ impl Object for Device {
     fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {
         let mut device = Self {
             knows_timezone: self.knows_timezone,
+            binding: self.binding.clone(),
             ..Self::default()
         };
         configure::configure(&mut device, changes).is_some()

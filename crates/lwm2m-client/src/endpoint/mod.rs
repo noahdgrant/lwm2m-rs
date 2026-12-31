@@ -865,7 +865,10 @@ impl<R: Random + Clone> Endpoint<R> {
         let bootstrap = &mut endpoint.config.bootstrap.transfers.exchange.nstart;
         *clients = (*clients).min(*bootstrap);
         *bootstrap = *clients;
-        endpoint.config.bootstrap.version = endpoint.parameters.version;
+        let (version, parameters) = (endpoint.parameters.version, &endpoint.parameters);
+        let binding = parameters.bindings.write(version, parameters.queue_mode);
+        endpoint.config.bootstrap.version = version;
+        endpoint.config.bootstrap.binding = binding.ok();
         endpoint.config.bootstrap.retry = with_pauses(endpoint.config.bootstrap.retry);
         (endpoint.bootstrap_request()).write(&mut Packet::new(), endpoint.parameters.version)?;
         Ok(endpoint)
@@ -928,7 +931,8 @@ impl<R: Random + Clone> Endpoint<R> {
     }
 
     fn tell(&self, objects: &mut dyn Objects) {
-        object::tell(objects, self.config.bootstrap.version, None);
+        let config = &self.config.bootstrap;
+        object::tell(objects, config.version, config.binding.as_deref());
     }
 
     /// Bootstraps now, while the registrations stay as they are, however short ago the last one was.

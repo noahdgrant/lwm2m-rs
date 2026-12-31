@@ -30,9 +30,9 @@ The text has many more rules than these lists. Each text gets a page with a row 
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
-| [Core 1.1.1, appendix E](conformance/core-objects.md) | 96 | 62 | 22 | 0 | 12 | 0 |
-| [Core 1.1.1](conformance/core.md) | 292 | 239 | 35 | 1 | 17 | 0 |
-| [LwM2M 1.0.2](conformance/lwm2m-1.0.2.md) | 35 | 24 | 8 | 1 | 2 | 0 |
+| [Core 1.1.1, appendix E](conformance/core-objects.md) | 96 | 63 | 21 | 0 | 12 | 0 |
+| [Core 1.1.1](conformance/core.md) | 292 | 240 | 34 | 1 | 17 | 0 |
+| [LwM2M 1.0.2](conformance/lwm2m-1.0.2.md) | 35 | 25 | 7 | 1 | 2 | 0 |
 | [RFC 6690](conformance/rfc6690.md) | 20 | 11 | 2 | 1 | 6 | 0 |
 | [RFC 7252](conformance/rfc7252.md) | 106 | 76 | 16 | 2 | 12 | 2 |
 | [RFC 7641](conformance/rfc7641.md) | 43 | 35 | 3 | 0 | 5 | 0 |
@@ -40,7 +40,7 @@ The text has many more rules than these lists. Each text gets a page with a row 
 | [RFC 8132](conformance/rfc8132.md) | 19 | 10 | 2 | 2 | 5 | 0 |
 | [RFC 8428](conformance/rfc8428.md) | 36 | 22 | 5 | 2 | 7 | 2 |
 | [Transport 1.1.1](conformance/transport.md) | 112 | 61 | 26 | 3 | 22 | 0 |
-| All | 804 | 577 | 122 | 12 | 93 | 4 |
+| All | 804 | 580 | 119 | 12 | 93 | 4 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
@@ -108,7 +108,7 @@ The tables are about `lwm2m` with its default features, `client`, `server`, `tok
 | Lifetime | CR-003-C-M | CR-003-C-M | Yes | `a_register_has_the_lifetime_and_the_versions_of_the_objects`, `the_server_changes_the_lifetime` |
 | LwM2M Version | CR-004-C-M | CR-004-C-M | Yes | `a_register_is_written_as_each_version_has_it` |
 | Binding Mode, in 1.0.2 | CR-005-C-M | – | Yes | `each_version_has_its_bindings`, `a_client_registers_with_the_binding_of_the_server_object`, `a_server_of_1_0_turns_queue_mode_on_and_off`, `our_client_of_1_0_takes_and_gives_what_leshan_asks_for`. It is what `/1/x/7` has, without what the device does not support. When it supports nothing of that, which only the application or a bootstrap server can have put there, it is what the application gives. |
-| Binding Mode, in 1.1.1 | – | CR-005-C-M | Yes | `each_version_has_its_bindings`, `a_register_is_written_as_each_version_has_it`, `a_binding_of_1_1_is_a_list_that_does_not_change_the_registration`. It is what the device supports, which the application gives, here and for `/3/0/16`. |
+| Binding Mode, in 1.1.1 | – | CR-005-C-M | Yes | `each_version_has_its_bindings`, `a_register_is_written_as_each_version_has_it`, `a_binding_of_1_1_is_a_list_that_does_not_change_the_registration`. It is what the device supports, which the application gives, and `/3/0/16` is the same (`the_device_object_shows_the_binding_of_the_client`). |
 | SMS Number | CR-006-C-O | CR-006-C-O | Partly | `a_register_is_written_as_each_version_has_it`. The parameter, not the binding. The application gives the number, and its form is not checked (Transport 6.4.3-7). |
 | Objects and Object Instances | CR-007-C-M | CR-007-C-M | Yes | `a_register_has_the_lifetime_and_the_versions_of_the_objects`, `a_large_registration_is_sent_in_blocks`, `a_client_without_a_mandatory_object_is_an_error_that_names_it`, `lwm2m-client::a_device_without_a_mandatory_object_does_not_start`, `lwm2m-embassy::a_device_without_a_mandatory_object_does_not_start` |
 | Update | CR-008-C-M | CR-008-C-M | Yes | `an_update_has_only_what_changed`, `an_instance_is_created_and_the_server_told_of_it` |

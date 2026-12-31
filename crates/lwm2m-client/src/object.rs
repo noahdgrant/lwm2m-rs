@@ -533,7 +533,8 @@ pub trait Object {
 
     /// Takes the version of LwM2M that the client speaks, and the Supported Binding and Modes (16) that
     /// the Device object (3) is to show. That is as the `b` of a Register has it: with Queue Mode `UQ`
-    /// in LwM2M 1.0, and `U` in 1.1. It is `None` before a bootstrap.
+    /// in LwM2M 1.0, and `U` in 1.1. It is `None` when a [`Bootstrap`](crate::bootstrap::Bootstrap) was
+    /// not told ([`Config::binding`](crate::bootstrap::Config::binding)).
     ///
     /// Each object is told, and by default does nothing. One that has other resources in LwM2M 1.0 can
     /// have another [`definition`](Self::definition) from then on, as those of

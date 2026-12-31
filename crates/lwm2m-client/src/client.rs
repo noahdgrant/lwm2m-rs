@@ -43,6 +43,9 @@ const UPDATE_TRIGGER: u16 = 8;
 const TLS_ALERT: u16 = 11;
 const MUTE_SEND: u16 = 23;
 
+/// The Supported Binding and Modes of the Device object.
+const SUPPORTED_BINDING: Path = Path::Resource(3, 0, 16);
+
 /// Where a server takes a Send (LwM2M Transport 1.1, section 6.4.5).
 const SEND_PATH: &[u8] = b"dp";
 
@@ -1217,6 +1220,7 @@ impl<R: Random> Client<R> {
         self.wanted = wanted;
         self.given = given;
         self.dispatcher.set_supported(given.bindings);
+        self.changed(SUPPORTED_BINDING);
         self.update_if_needed(now);
         Ok(())
     }

@@ -723,6 +723,42 @@ fn a_client_of_1_0_has_the_objects_of_1_0() {
     assert_eq!(versions, ["</1>;ver=1.1", "</3>;ver=1.1", "</4>;ver=1.2"]);
 }
 
+/// LwM2M Core 1.1.1 and LwM2M 1.0.2, appendix E.4.
+#[test]
+fn the_device_object_shows_the_binding_of_the_client() {
+    for (version, queue_mode, expected) in [
+        (ProtocolVersion::V1_0, true, "UQ"),
+        (ProtocolVersion::V1_0, false, "U"),
+        // It says that in a parameter of its own.
+        (ProtocolVersion::V1_1, true, "U"),
+    ] {
+        let mut parameters = Register::new("dev", 300);
+        parameters.version = version;
+        parameters.queue_mode = queue_mode;
+        let mut peer = Peer::with(objects(), parameters, Config::default());
+        assert_eq!(text(&peer.get("/3/0/16")), expected, "{version}");
+    }
+
+    // Of this server it is in Queue Mode, and the application says later that it can be.
+    let mut server = Server::new(1, 300);
+    server.accounts.get_mut(&0).unwrap().binding = Some("UQ".into());
+    let objects = (server, Device::default());
+    let mut peer = Peer::with(objects, as_1_0(), Config::default());
+    let mut observed = request(RequestType::Get, "/3/0/16");
+    observe::set_action(&mut observed, Action::Register);
+    assert_eq!(text(&peer.ask(observed)), "U");
+    let mut change = Update::default();
+    change.queue_mode = Some(true);
+    peer.client.change(&change, NOW).unwrap();
+    peer.client.objects_changed(&mut peer.objects, NOW);
+    let mut told = Vec::new();
+    while let Some(packet) = peer.sent() {
+        told.push(text(&packet).to_owned());
+        peer.accept(&packet, ResponseType::Changed);
+    }
+    assert!(told.contains(&"UQ".into()), "{told:?}");
+}
+
 #[test]
 fn a_client_of_1_0_takes_its_json() {
     let mut peer = Peer::with(objects(), as_1_0(), Config::default());

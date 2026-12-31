@@ -1204,7 +1204,7 @@ fn a_bootstrap_server_writes_what_the_others_can_only_read() {
                     each_of(3, 11, 0, 0),
                     each_of(3, 11, 1, 2),
                     of(3, 14, "+01:00"),
-                    of(3, 16, "UQ"),
+                    of(3, 16, "U"),
                 ],
             ),
             (
@@ -2711,6 +2711,46 @@ fn a_device_of_1_0_does_not_have_the_resources_of_1_1() {
         assert!(!is_there, "{path}");
         let (alone, _, is_there) = after(ProtocolVersion::V1_1, &path, node);
         assert_eq!((alone, is_there), (ResponseType::Changed, true), "{path}");
+    }
+}
+
+/// LwM2M Core 1.1.1 and LwM2M 1.0.2, appendix E.4.
+#[test]
+fn a_bootstrap_server_cannot_give_the_device_another_binding() {
+    let finish = |binding: Option<&str>, written: &str| {
+        let config = Config {
+            binding: binding.map(Into::into),
+            ..Config::default()
+        };
+        let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+        let mut setup = Setup::with(config, account).accepted();
+        setup.write_server(1, 101);
+        let answer = setup.write("/3/0/16", &[of(3, 16, written)]);
+        assert_eq!(answer, ResponseType::Changed);
+        let is_done = match setup.finish() {
+            ResponseType::Changed => true,
+            _ => {
+                setup.refused_as(Inconsistency::Object(3));
+                false
+            }
+        };
+        // It has its own all the same.
+        assert_eq!(setup.holds(3, 16), Some(binding.unwrap_or("U").into()));
+        is_done
+    };
+    for (own, written, expected) in [
+        (Some("U"), "U", true),
+        (Some("U"), "UQ", false),
+        (Some("U"), "UT", false),
+        (Some("U"), "S", false),
+        (Some("UQ"), "UQ", true),
+        (Some("UQ"), "U", false),
+        (Some("UT"), "TU", true),
+        // It does not know what the client has.
+        (None, "UQ", true),
+        (None, "S", false),
+    ] {
+        assert_eq!(finish(own, written), expected, "{own:?} {written}");
     }
 }
 
