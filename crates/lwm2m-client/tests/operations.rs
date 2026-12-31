@@ -3186,6 +3186,21 @@ fn the_payload_of_a_request_that_has_none_is_ignored() {
     assert_eq!(code(&peer.ask(delete)), "2.02");
 }
 
+/// RFC 7252, section 11.3.
+#[test]
+fn an_answer_is_in_blocks_of_the_size_that_was_chosen() {
+    let answer = |config| {
+        let mut peer = Peer::with(objects(), Register::new("dev", 300), config);
+        let answer = peer.get_as("/3311", JSON);
+        assert_eq!(code(&answer), "2.05");
+        answer.payload.len()
+    };
+    assert!(answer(Config::default()) > 128);
+    let mut config = Config::default();
+    config.transfers.block_size = blockwise::BlockSize::B128;
+    assert_eq!(answer(config), 128);
+}
+
 /// RFC 7252, section 5.1.
 #[test]
 fn a_write_and_a_delete_that_come_twice_leave_the_same() {
