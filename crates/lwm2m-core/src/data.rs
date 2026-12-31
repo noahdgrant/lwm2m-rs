@@ -191,12 +191,14 @@ pub enum EncodeError {
     /// value of one resource and there is not exactly one.
     Path(Path),
     /// The format cannot hold the value of this path: it is too long for TLV, not a finite number
-    /// for text or a JSON format, not opaque for [`DataFormat::Opaque`], or [`Value::Empty`].
+    /// for text or a JSON format, not opaque for [`DataFormat::Opaque`], or [`Value::Empty`]. In
+    /// [`DataFormat::Json`] a request has at least one value.
     ///
     /// The path is above those of the nodes when it is an instance or a multiple-instance resource
     /// that is too long for TLV as a whole.
     Value(Path),
-    /// The format has no times, or the time of this path is not a finite number.
+    /// The format has no times, or the time of this path is not a finite number. In
+    /// [`DataFormat::Json`] a request has none either.
     Time(Path),
     /// The format cannot hold paths without values.
     Format,
@@ -292,8 +294,12 @@ impl DataFormat {
     /// Only TLV can say that something is [`Value::Empty`]. The SenML formats and
     /// [`Json`](Self::Json) leave out a resource
     /// that is, since what has no instances has no records, and refuse an object instance that is,
-    /// whose ID would be lost. The instance that is `base` itself is no loss: it is an empty
-    /// payload in all of these.
+    /// whose ID would be lost. The instance that is `base` itself is no loss.
+    ///
+    /// When there is nothing to write, TLV and [`Json`](Self::Json) are a payload of no bytes, and
+    /// SenML is an empty list. That is for the answer to a Read. In a request [`Json`](Self::Json)
+    /// has at least one value, and no times, which only a notification has (LwM2M 1.0.2, section
+    /// 6.4.4): this does not know which it is for, and does not check it.
     ///
     /// To leave the instance of a Create to the client, encode in TLV with any instance as `base`:
     /// the payload does not say which it was.

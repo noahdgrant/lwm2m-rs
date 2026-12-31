@@ -1156,8 +1156,10 @@ impl Sim {
                 let options = DecodeOptions::default().with_root(self.root.as_ref());
                 format.decode(path, &response.payload, options, types)
             };
+            // Without a value it is no list, as that has at least one.
+            let has_none = format == DataFormat::Json && response.payload.is_empty();
             assert!(
-                nodes.is_ok(),
+                nodes.is_ok() || has_none,
                 "{nodes:?} of {path}: {}",
                 hex(&response.payload)
             );

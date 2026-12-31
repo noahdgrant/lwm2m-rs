@@ -668,8 +668,15 @@ fn a_client_of_1_0_lists_its_json_and_answers_in_it() {
         assert_eq!(format(&response), Some(JSON_1_0));
         assert_eq!(text(&response), expected);
     }
+    // Its list has at least one value, so without one there is no list (LwM2M 1.0.2, sections 6.4.4
+    // and 8.2.5).
     peer.objects.2.lights.clear();
-    assert_eq!(text(&peer.get_as("/3311", JSON_1_0)), r#"{"e":[]}"#);
+    let empty = peer.get_as("/3311", JSON_1_0);
+    assert_eq!(
+        (code(&empty), format(&empty)),
+        ("2.05".into(), Some(JSON_1_0))
+    );
+    assert_eq!(text(&empty), "");
 }
 
 #[test]

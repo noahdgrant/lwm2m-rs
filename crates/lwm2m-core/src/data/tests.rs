@@ -520,8 +520,8 @@ fn all_but_tlv_leave_out_an_empty_resource_and_refuse_an_empty_instance() {
         let payload = encode(format, "/3442", &both).unwrap();
         assert_eq!(decode(format, "/3442", &payload), Ok(vec![value.clone()]));
 
-        let alone = encode(format, "/3442/0/1110", &both[..1]).unwrap();
-        assert_eq!(decode(format, "/3442/0/1110", &alone), Ok(vec![]));
+        let alone = encode(format, "/3442/0/1110", &both[..1]);
+        assert_eq!(alone, encode(format, "/3442/0/1110", &[]));
 
         let lost = encode(format, "/3442", &[value.clone(), instance.clone()]);
         assert_eq!(lost, Err(EncodeError::Value(instance.path)));
@@ -531,12 +531,17 @@ fn all_but_tlv_leave_out_an_empty_resource_and_refuse_an_empty_instance() {
         (Tlv, &b""[..]),
         (SenmlJson, b"[]"),
         (SenmlCbor, b"\x80"),
-        (Json, br#"{"e":[]}"#),
+        // Its list has at least one value (LwM2M 1.0.2, section 6.4.4).
+        (Json, b""),
     ] {
         let nodes = [instance.clone()];
         assert_eq!(encode(format, "/3442/5", &nodes), Ok(payload.to_vec()));
-        assert_eq!(decode(format, "/3442/5", payload), Ok(vec![]));
+        if format != Json {
+            assert_eq!(decode(format, "/3442/5", payload), Ok(vec![]));
+        }
     }
+    // A list of nothing is read all the same.
+    assert_eq!(decode(Json, "/3442/5", br#"{"e":[]}"#), Ok(vec![]));
 }
 
 #[test]

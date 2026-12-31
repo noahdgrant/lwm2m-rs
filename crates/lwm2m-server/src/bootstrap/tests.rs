@@ -1241,6 +1241,16 @@ fn what_cannot_be_asked_is_an_error() {
     for format in [DataFormat::Opaque, DataFormat::Text, DataFormat::Json] {
         assert!(!encode(new().read(SERVER).with_format(format)));
     }
+    // LwM2M 1.0.2, section 6.4.4.
+    let resource = Path::Resource(1, 0, 1);
+    let lifetime = Node::new(resource, lwm2m_core::data::Value::Integer(60));
+    let written = |nodes: &[Node]| {
+        let nodes = nodes.iter().cloned();
+        encode(new().write(SERVER, nodes).with_format(DataFormat::Json))
+    };
+    assert!(written(core::slice::from_ref(&lifetime)));
+    assert!(!written(&[lifetime.with_time(-5.0)]));
+    assert!(!written(&[]));
 }
 
 #[test]

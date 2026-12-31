@@ -13,14 +13,14 @@ The specifications list what an implementation has to have in their appendix B, 
 
 | | Mandatory: yes | partly | no | Optional: yes | partly | no |
 |---|---|---|---|---|---|---|
-| Client, LwM2M 1.0.2 | 26 | 4 | 0 | 23 | 5 | 10 |
+| Client, LwM2M 1.0.2 | 26 | 4 | 0 | 24 | 4 | 10 |
 | Client, Core 1.1.1 | 33 | 4 | 0 | 32 | 3 | 8 |
 | Client, Transport 1.1.1 | 1 | 4 | 0 | 8 | 2 | 6 |
-| Server, LwM2M 1.0.2 | 31 | 7 | 2 | 5 | 0 | 1 |
-| Server, Core 1.1.1 | 41 | 5 | 0 | 11 | 0 | 2 |
+| Server, LwM2M 1.0.2 | 32 | 6 | 2 | 5 | 0 | 1 |
+| Server, Core 1.1.1 | 42 | 4 | 0 | 11 | 0 | 2 |
 | Server, Transport 1.1.1 | 1 | 2 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 134 | 26 | 4 | 79 | 10 | 27 |
+| All | 136 | 24 | 4 | 80 | 9 | 27 |
 
 An item that is in the lists of Core and of Transport counts in both. The headings below say where that is so, and an item without a word about it is in Core's. `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
@@ -32,15 +32,15 @@ The text has many more rules than these lists. Each text gets a page with a row 
 |---|---|---|---|---|---|---|
 | [Core 1.1.1, appendix E](conformance/core-objects.md) | 96 | 59 | 25 | 0 | 12 | 0 |
 | [Core 1.1.1](conformance/core.md) | 292 | 234 | 40 | 1 | 17 | 0 |
-| [LwM2M 1.0.2](conformance/lwm2m-1.0.2.md) | 35 | 19 | 13 | 1 | 2 | 0 |
+| [LwM2M 1.0.2](conformance/lwm2m-1.0.2.md) | 35 | 21 | 11 | 1 | 2 | 0 |
 | [RFC 6690](conformance/rfc6690.md) | 20 | 9 | 3 | 2 | 6 | 0 |
 | [RFC 7252](conformance/rfc7252.md) | 106 | 59 | 28 | 6 | 13 | 3 |
 | [RFC 7641](conformance/rfc7641.md) | 43 | 31 | 7 | 0 | 5 | 0 |
 | [RFC 7959](conformance/rfc7959.md) | 45 | 31 | 9 | 0 | 5 | 0 |
 | [RFC 8132](conformance/rfc8132.md) | 19 | 10 | 2 | 2 | 5 | 0 |
 | [RFC 8428](conformance/rfc8428.md) | 36 | 19 | 7 | 3 | 7 | 2 |
-| [Transport 1.1.1](conformance/transport.md) | 112 | 59 | 28 | 3 | 22 | 0 |
-| All | 804 | 530 | 162 | 18 | 94 | 5 |
+| [Transport 1.1.1](conformance/transport.md) | 112 | 60 | 27 | 3 | 22 | 0 |
+| All | 804 | 533 | 159 | 18 | 94 | 5 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
@@ -154,7 +154,7 @@ The tables are about `lwm2m` with its default features, `client`, `server`, `tok
 | Plain text | DF-001-C-O | IDT-001-C-O | Yes | `a_resource_is_read_in_the_format_that_is_asked_for`, `our_client_takes_and_gives_a_value_of_each_type_in_each_format` |
 | Opaque | DF-002-C-O | IDT-002-C-O | Yes | `our_client_takes_and_gives_a_value_of_each_type_in_each_format` |
 | TLV | DF-003-C-M | IDT-003-C-O | Yes | `the_specifications_device_is_the_same_in_every_format`, `our_client_takes_and_gives_an_instance_in_each_format` |
-| JSON of 1.0, in a client of 1.0 | DF-004-C-O | – | Partly | `a_client_of_1_0_lists_its_json_and_answers_in_it`, `a_client_of_1_0_takes_its_json`, `our_client_of_1_0_takes_and_gives_what_leshan_asks_for`. Without a value to give it answers with an empty list, and the text has at least one entry there (6.4.4). |
+| JSON of 1.0, in a client of 1.0 | DF-004-C-O | – | Yes | `a_client_of_1_0_lists_its_json_and_answers_in_it`, `a_client_of_1_0_takes_its_json`, `our_client_of_1_0_takes_and_gives_what_leshan_asks_for`. Without a value to give the payload is empty (6.4.4 and 8.2.5), which Leshan 2.0.0-M18 does not read in this format, and does in TLV. |
 | JSON of 1.0, in a client of 1.1 | – | IDT-004-C-O | No | `a_format_that_does_not_fit_is_not_acceptable`. On purpose: 7.4.5 of Core 1.1.1 forbids it to a client of 1.1, against its own list. |
 | CBOR | – | IDT-005-C-O | Yes | `a_resource_is_written_in_each_format`, `our_client_takes_and_gives_a_value_of_each_type_in_each_format` |
 | The data types of appendix C | – | IDT-006-C-M | Yes | `our_client_takes_and_gives_a_value_of_each_type_in_each_format`, `a_number_must_be_of_the_type_and_fit`, `an_object_link_is_to_what_is_there_or_to_nothing`, `a_corelnk_to_an_instance_is_to_one_that_is_there`. A link in a Corelnk is checked when it is plainly the path of an instance, as `</9/9>`, and not when it has a host, a query or percent-encoding. |
@@ -265,7 +265,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 | Plain text | DF-001-S-M | IDT-001-S-M | Yes | `leshan_takes_and_gives_a_value_of_each_type_in_each_format` |
 | Opaque | DF-002-S-M | IDT-002-S-M | Yes | `leshan_takes_and_gives_a_value_of_each_type_in_each_format` |
 | TLV | DF-003-S-M | IDT-003-S-M | Yes | `leshan_takes_and_gives_an_instance_in_each_format` |
-| JSON of 1.0 | DF-004-S-M | IDT-004-S-M | Partly | `leshan_takes_and_gives_the_json_of_1_0`, `a_device_of_1_0_may_answer_in_its_json`. It writes an empty list when the application gives it no values, and a time when it gives one. By the text (1.0.2, 6.4.4) the list has at least one entry, and times are only in a notification. |
+| JSON of 1.0 | DF-004-S-M | IDT-004-S-M | Yes | `leshan_takes_and_gives_the_json_of_1_0`, `a_device_of_1_0_may_answer_in_its_json`, `a_request_in_the_json_of_1_0_has_a_value_and_no_time`. |
 | CBOR | – | IDT-005-S-M | Yes | `leshan_takes_and_gives_a_value_of_each_type_in_each_format` |
 | The data types of appendix C | – | IDT-006-S-M | Yes | `leshan_takes_and_gives_a_value_of_each_type_in_each_format` |
 | A unique client identifier | – | IDT-007-S-M | Yes | `a_second_register_replaces_the_first_also_from_another_address`, `a_client_registers_only_under_the_name_of_its_identity` |
