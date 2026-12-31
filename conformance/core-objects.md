@@ -54,19 +54,20 @@ The objects are those of `lwm2m-client`, and hold what the application knows of 
 | E.2-15 | – | The TLS-DTLS Alert Code (11) has the most recent alert that came from the server | Client | Partly | `the_server_object_has_the_last_alert_and_other_servers_are_told`. It has the last that ended a session or a handshake. One that ends nothing, such as a warning, is not in it: `dimpl`, the DTLS library, does not say that it came. Nor is a forged one that comes before a handshake that succeeds |
 | E.2-16 | – | Only a bootstrap server gets to the resources that say how to register (13 to 20) | Client | Yes | `no_server_gets_to_what_says_how_to_register` |
 | E.2-17 | – | The servers are registered with in the order, after the delay and with the block that 13 to 15 say | Client | Yes | `servers_register_in_their_order_and_those_without_one_at_once`, `the_initial_delay_is_over_with_the_first_registration`, `a_server_that_blocks_holds_up_those_after_it_until_it_is_registered`, `a_server_that_does_not_block_holds_up_the_next_for_one_sequence` |
-| E.2-18 | – | The delay (14) counts only until the first registration after a bootstrap | Client | Yes | `the_initial_delay_is_over_with_the_first_registration` |
-| E.2-19 | – | With Bootstrap on Registration Failure (16) the client should bootstrap when a registration fails, and without it go on trying | Client | Yes | `a_failure_makes_the_device_bootstrap_unless_the_server_says_not_to` |
-| E.2-20 | – | A registration is tried as often, and with the times between, as 17 to 20 say | Client | Yes | `the_retry_resources_say_when_a_server_has_failed`. See 6.2.1.1-5 and 6.2.1.1-6 of [Core](core.md) |
-| E.2-21 | – | With the highest number in the Communication Sequence Delay Timer (19) there is no other sequence | Client | Yes | `the_retry_resources_say_when_a_server_has_failed` |
+| E.2-18 | – | The delay (14) counts only until the first registration after a bootstrap | Client | Partly | `the_initial_delay_is_over_with_the_first_registration`. But it counts again after each start of the client, also when there was no bootstrap |
+| E.2-19 | – | With Bootstrap on Registration Failure (16) the client should bootstrap when a registration fails, and without it go on trying | Client | Yes | `a_failure_makes_the_device_bootstrap_unless_the_server_says_not_to`, `a_refusal_makes_the_device_bootstrap_at_once_and_the_attempts_go_on`. When all servers have failed it bootstraps also with false, as 6.1.4-4 of [Core](core.md#61-bootstrap-interface) has it |
+| E.2-20 | – | A registration is tried as often, and with the times between, as 17 to 20 say | Client | Yes | `the_retry_resources_say_when_a_server_has_failed`, `a_server_that_does_not_block_holds_up_the_next_for_one_sequence`. A day after the last attempt it [begins again](../CONFORMANCE.md#where-we-differ-on-purpose), unless the application turns that off. See 6.2.1.1-5 and 6.2.1.1-6 of [Core](core.md) |
+| E.2-21 | – | With the highest number in the Communication Sequence Delay Timer (19) there is no other sequence | Client | Partly | `the_retry_resources_say_when_a_server_has_failed`. But by default the client [begins again](../CONFORMANCE.md#where-we-differ-on-purpose) after a day. It does not when the application sets `last_resort` to none |
 | E.2-22 | – | A client sends with Send only when Mute Send (23) is there and false | Client | Yes | `the_server_turns_it_on_and_off` |
-| E.2-23 | – | What the APN Link (10), Last Bootstrapped (12), the Trigger for SMS (21) and the Preferred Transport (22) are, and that the last names one transport only | Client | Does not apply | They are optional, and not there |
+| E.2-23 | E.2 | The default of Notification Storing (6) is true | Client | Yes | `a_disabled_server_gets_what_was_stored_once_it_observes_again` |
+| E.2-24 | – | What the APN Link (10), Last Bootstrapped (12), the Trigger for SMS (21) and the Preferred Transport (22) are, and that the last names one transport only | Client | Does not apply | They are optional, and not there |
 
 ## E.3 Access Control
 
 | Rule | 1.0.2 | What it says | For | Have | Shown by |
 |---|---|---|---|---|---|
 | E.3-1 | E.3 | The object is as in its table | Client | Yes | `the_objects_are_those_of_the_tables`. With the feature `access-control` |
-| E.3-2 | E.3 | The Object ID (0) and the Object Instance ID (1) say which instance the rights are about | Client | Yes | `rights_are_those_of_the_server_then_those_of_the_owner_then_the_default`, `rights_that_contradict_each_other_are_not_consistent` |
+| E.3-2 | E.3 | The Object ID (0) and the Object Instance ID (1) say which instance the rights are about | Client | Yes | `rights_are_those_of_the_server_then_those_of_the_owner_then_the_default`, `rights_that_contradict_each_other_are_not_consistent`, `a_bootstrap_server_writes_and_reads_access_rights` |
 | E.3-3 | E.3 | The ID of an instance of the ACL (2) is the Short Server ID of the server that has these rights | Client | Yes | `rights_are_those_of_the_server_then_those_of_the_owner_then_the_default`, `rights_that_cannot_be_are_refused` |
 | E.3-4 | E.3 | The one with the ID 0 has the rights by default | Client | Yes | `rights_are_those_of_the_server_then_those_of_the_owner_then_the_default` |
 | E.3-5 | E.3 | Each right has its bit, and the others are for later | Client | Yes | `each_right_has_its_bit`, `each_operation_on_an_instance_takes_its_right_and_no_other` |
@@ -88,14 +89,16 @@ The objects are those of `lwm2m-client`, and hold what the application knows of 
 | E.4-9 | E.4 | The Current Time (13) should go on by itself | Client | Partly | `the_device_object_has_what_it_is_given`. It is read from the clock of the application each time |
 | E.4-10 | E.4 | A server can write it | Client | Partly | `a_server_sets_the_clock_when_the_application_takes_the_time`. Only when the application sets `set_clock`. Without that the server gets 4.05 |
 | E.4-11 | E.4 | The Supported Binding and Modes (16) are those that the client has | Client | Partly | `the_objects_are_those_of_the_tables`, `what_our_objects_cannot_hold_is_not_consistent_and_changes_nothing`. It is `U` unless the application gives another, which nothing compares with that. What a bootstrap server writes is checked |
-| E.4-12 | E.4 | The other values are what the table says, each in its unit | Client | Does not apply | The application gives them |
+| E.4-12 | E.4 | The UTC Offset (14) is as in ISO 8601, and the Timezone (15) a name of the IANA database. A server can write both | Client | Partly | `the_device_object_has_what_it_is_given`, `what_our_objects_cannot_hold_is_not_consistent_and_changes_nothing`. The object takes any text of up to 64 bytes, and does not check that it is one of these |
+| E.4-13 | E.4 | The Battery Level (9) and the Battery Status (20) are only valid for an internal battery, which is a power source (6) of the kind 1 | Client | Partly | `the_device_object_has_what_it_is_given`. The application gives all three, and nothing compares them |
+| E.4-14 | E.4 | The other values are what the table says, each in its unit | Client | Does not apply | The application gives them |
 
 ## E.5 Connectivity Monitoring
 
 | Rule | 1.0.2 | What it says | For | Have | Shown by |
 |---|---|---|---|---|---|
 | E.5-1 | E.5 | The object is as in its table | Client | Yes | `the_objects_are_those_of_the_tables`, `a_server_sees_of_the_network_what_the_device_knows` |
-| E.5-2 | E.5 | A Network Bearer (0) and each that is available (1) is a number from the list | Client | Yes | `a_network_has_its_number_in_the_table`, `a_server_sees_of_the_network_what_the_device_knows`. A network that has only a range, and no number of its own, cannot be given |
+| E.5-2 | E.5 | A Network Bearer (0) and each that is available (1) is a number from the list | Client | Yes | `a_network_has_its_number_in_the_table`, `a_network_that_a_bootstrap_server_writes_keeps_its_number`, `a_server_sees_of_the_network_what_the_device_knows`. A network that has only a range, and no number of its own, cannot be given |
 | E.5-3 | E.5 | The Link Utilization (6) is from 0 to 100, and the network and country codes (9 and 10) from 0 to 999 | Client | Partly | `what_our_objects_cannot_hold_is_not_consistent_and_changes_nothing`. What a bootstrap server writes is checked, and what the application sets is not |
 | E.5-4 | E.5 | The other values are what the table says for the kind of network, each in its unit | Client | Does not apply | The application gives them |
 
@@ -114,13 +117,13 @@ The objects are those of `lwm2m-client`, and hold what the application knows of 
 | E.6-9 | E.6 | An empty Package URI, or a Package of nothing, sets the State to Idle and the Update Result (5) to 0 | Client | Yes | `an_empty_package_or_uri_cancels`. Not while a package is [being installed](../CONFORMANCE.md#questions-of-reading) |
 | E.6-10 | E.6 | Update sets the State to Updating, and then to Idle when it worked | Client | Yes | `a_package_is_stored_piece_by_piece_and_installed`, `an_update_that_is_being_installed_goes_on`, `an_update_goes_on_after_a_restart`. In 1.0.2 (E.6) the client then also changes the Firmware Version of the Device object, which the application does here |
 | E.6-11 | E.6 | When it failed, the State is Downloaded again | Client | Partly | `an_install_that_fails_leaves_the_package_unless_it_is_broken`. It is Idle when the application finds the package itself broken, as that one cannot be installed |
-| E.6-12 | E.6 | The Update Result is 0 again when a download or an update begins | Client | Yes | `an_update_that_is_tried_again_has_no_result_until_it_is_over`, `a_package_is_fetched_from_a_uri` |
-| E.6-13 | E.6 | It says how it went, with the number for that | Client | Yes | `a_package_is_stored_piece_by_piece_and_installed`, `an_install_that_fails_leaves_the_package_unless_it_is_broken`, `a_fetch_that_fails_says_why`, `leshan_gives_a_uri_and_our_client_says_how_it_went`. The application says what went wrong |
+| E.6-12 | E.6 | The Update Result is 0 again when a download or an update begins | Client | Yes | `an_update_that_is_tried_again_has_no_result_until_it_is_over`, `a_package_is_fetched_from_a_uri`, `each_server_is_told_whatever_one_of_them_does`, `a_transfer_that_begins_again_is_stored_from_the_start` |
+| E.6-13 | E.6 | It says how it went, with the number for that | Client | Yes | `a_package_is_stored_piece_by_piece_and_installed`, `an_install_that_fails_leaves_the_package_unless_it_is_broken`, `a_fetch_that_fails_says_why`, `a_transfer_ends_with_its_connection`, `leshan_gives_a_uri_and_our_client_says_how_it_went`. The application says what went wrong |
 | E.6-14 | E.6 | It is 9 for a URI with a protocol that the client does not have | Client | Yes | `a_uri_that_cannot_be_fetched_never_reaches_the_firmware` |
 | E.6-15 | E.6 | PkgName (6) and PkgVersion (7) have up to 255 bytes | Client | Partly | `the_package_has_a_name_and_a_version_when_the_application_says_so`. The application sets them, and nothing checks how long they are |
 | E.6-16 | E.6 | A server gives no URI with a protocol that the client does not have | Server | Does not apply | The application writes the URI, and can read in 8 what the client has. Without that resource it is CoAP. Nothing compares the two |
 | E.6-17 | E.6 | A server ignores a protocol in 8 that it does not know | Server | Yes | `the_values_of_each_object_of_the_specification_have_their_types`. The application gets its number with the others |
-| E.6-18 | E.6 | The Firmware Update Delivery Method (9) says whether the client takes a package, a URI or both | Client | Yes | `a_device_may_take_only_one_of_push_and_pull`, `a_package_is_fetched_from_a_uri` |
+| E.6-18 | E.6 | The Firmware Update Delivery Method (9) says whether the client takes a package, a URI or both | Client | Yes | `a_device_may_take_only_one_of_push_and_pull`, `a_package_is_fetched_from_a_uri`, `a_package_is_stored_piece_by_piece_and_installed` |
 | E.6-19 | E.6 | The State (3) is Downloading while the package comes | Client | Yes | `a_server_that_observes_the_state_is_told_of_each_change` |
 | E.6.1-1 | E.6.1 | What goes wrong in an update only the Update Result says | Client | Yes | `what_is_wrong_with_a_whole_package_only_the_result_says`, `a_uri_that_cannot_be_fetched_never_reaches_the_firmware`. What a Write itself is answered is a [question of reading](../CONFORMANCE.md#questions-of-reading) |
 | E.6.3-1 | E.6.3 | The instances of objects that the new firmware does not have are deleted | Client | Does not apply | The new firmware gives the client the objects that it has, and no others are there |
@@ -130,7 +133,7 @@ The objects are those of `lwm2m-client`, and hold what the application knows of 
 | Rule | 1.0.2 | What it says | For | Have | Shown by |
 |---|---|---|---|---|---|
 | E.7-1 | E.7 | The object is as in its table | Client | Yes | `the_objects_are_those_of_the_tables`, `a_server_learns_of_the_location_when_the_device_knows_it`. Until the device knows where it is, there is no instance |
-| E.7-2 | E.7 | A server can read it, and not write it | Client | Yes | `a_server_reads_the_network_and_the_location_and_cannot_change_them` |
+| E.7-2 | E.7 | A server can read it, and not write it | Client | Yes | `a_server_reads_the_network_and_the_location_and_cannot_change_them`, `the_objects_are_those_of_the_tables` |
 | E.7-3 | E.7 | The values are what the table says, each in its unit and for WGS 84 | Client | Does not apply | The application gives them |
 
 ## E.8 Connectivity Statistics

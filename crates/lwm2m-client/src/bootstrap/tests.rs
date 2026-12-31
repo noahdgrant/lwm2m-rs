@@ -1118,6 +1118,21 @@ fn a_delete_of_everything_takes_the_instances_of_all_our_objects_but_the_device(
     assert_eq!(setup.holds(7, 2), None);
 }
 
+/// LwM2M Core 1.1, appendix E.5.
+#[test]
+fn a_network_that_a_bootstrap_server_writes_keeps_its_number() {
+    for number in [0, 1, 2, 3, 4, 5, 6, 7, 21, 22, 23, 41, 42, 43] {
+        let mut setup = Setup::new();
+        setup.more = ours();
+        let mut setup = setup.accepted();
+        setup.write_server(1, 101);
+        let written = [of(4, 0, number)];
+        assert_eq!(setup.write("/4/0/0", &written), ResponseType::Changed);
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        assert_eq!(setup.holds(4, 0), Some(number.into()));
+    }
+}
+
 #[test]
 fn a_bootstrap_server_writes_what_the_others_can_only_read() {
     for format in [
