@@ -85,7 +85,7 @@ use crate::{
         view::{HOLD_OFF, OSCORE, SECURITY, View},
     },
     client::{new_transfers, retry_when_too_fast, status},
-    dispatch,
+    dispatch, host,
     object::Objects,
 };
 
@@ -652,6 +652,8 @@ pub struct Bootstrap<R> {
     attempts: Attempts,
     /// The instance of the Security object that is about the bootstrap server.
     account: u16,
+    /// The Uri-Host option for that server.
+    host: Option<String>,
     events: VecDeque<Event>,
     store_first: bool,
     /// Whether the bootstrap server may start.
@@ -692,6 +694,7 @@ impl<R: Random> Bootstrap<R> {
             state: State::Idle,
             attempts: Attempts::first(),
             account: 0,
+            host: None,
             events: VecDeque::new(),
             store_first: false,
             listens: false,
@@ -787,7 +790,7 @@ impl<R: Random> Bootstrap<R> {
     /// The Bootstrap-Request is sent once the time is over that the account of the bootstrap server
     /// says to wait (Client Hold Off Time, resource 11 of the Security object).
     pub fn start(&mut self, objects: &mut dyn Objects, now: Duration) -> Result<(), NoAccount> {
-        self.account = first_account(objects).ok_or(NoAccount)?;
+        self.set_account(first_account(objects).ok_or(NoAccount)?, objects);
         let mut view = View {
             objects,
             changes: &Changes::default(),
@@ -831,10 +834,20 @@ impl<R: Random> Bootstrap<R> {
     pub fn listen(&mut self, objects: &mut dyn Objects) -> Result<(), NoAccount> {
         let account = first_account(objects).ok_or(NoAccount)?;
         if !self.is_active() {
-            self.account = account;
+            self.set_account(account, objects);
         }
         self.listens = true;
         Ok(())
+    }
+
+    fn set_account(&mut self, account: u16, objects: &mut dyn Objects) {
+        self.account = account;
+        let mut view = View {
+            objects,
+            changes: &Changes::default(),
+        };
+        let uri = view.uri(account);
+        self.host = uri.and_then(|uri| host::option_for(host::host_of(&uri)));
     }
 
     /// Whether the bootstrap server has started what is under way.
@@ -1101,6 +1114,7 @@ impl<R: Random> Bootstrap<R> {
         request.header.set_type(MessageType::Confirmable);
         request.header.code = MessageClass::Request(RequestType::Post);
         request.add_option(CoapOption::UriPath, BOOTSTRAP_PATH.into());
+        host::set(&mut request, self.host.as_deref());
         // The parameters were checked.
         let _ = self.parameters.write(&mut request, self.config.version);
         let mut token = [0; TOKEN_LENGTH];

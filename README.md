@@ -233,6 +233,7 @@ Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https:/
 | Text, opaque, CBOR, TLV, SenML JSON and SenML CBOR | Yes | Yes |
 | The JSON of LwM2M 1.0 | Yes | Yes |
 | Block-wise transfers | Yes | Yes |
+| The name of the server in each request (Uri-Host), for one with several names at one address | Yes | It is taken, and makes no difference |
 | The Echo option (RFC 9175), so that a request which someone held back is not done later, nor one in blocks whose last was held back | Yes. It asks for it when the application says so, a bootstrap server too, and answers a server that asks | Yes. It asks for it when the application says so, and answers a client that asks |
 | Connectivity Monitoring, Location and Connectivity Statistics objects | Yes | As any other object |
 | Firmware Update object, by push and pull | Yes, with the feature `firmware-update` | As any other object |

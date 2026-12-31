@@ -256,6 +256,8 @@ struct World {
     other_configuration: Vec<(RequestType, String, Vec<Node>)>,
     /// What the servers got, with when in seconds. No message is there twice.
     log: Vec<(u64, String)>,
+    /// The Uri-Host option of each of those.
+    hosts: Vec<Option<Vec<u8>>>,
     seen: BTreeSet<(Peer, u16)>,
     /// Over which connection each Register came, also one that was sent again.
     registers: Vec<Peer>,
@@ -316,6 +318,7 @@ impl World {
             configuration: Vec::new(),
             other_configuration: Vec::new(),
             log: Vec::new(),
+            hosts: Vec::new(),
             seen: BTreeSet::new(),
             registers: Vec::new(),
             connected: BTreeMap::new(),
@@ -532,6 +535,8 @@ impl World {
         }
         if self.seen.insert((peer, packet.header.message_id)) {
             self.log.push((self.now.as_secs(), what));
+            let host = packet.get_first_option(CoapOption::UriHost);
+            self.hosts.push(host.cloned());
         }
         let code = match self.answers.get(&id).copied().unwrap_or(Accept) {
             Accept => code,
@@ -729,6 +734,42 @@ fn servers_register_in_their_order_and_those_without_one_at_once() {
     let servers = world.endpoint.servers();
     let servers: Vec<_> = servers.map(|server| server.short_server_id).collect();
     assert_eq!(servers, [2, 4, 3, 1, 5]);
+}
+
+#[test]
+fn each_request_names_the_host_of_its_server() {
+    let mut world = World::new();
+    world.configure(&[(1, &[]), (2, &[]), (3, &[])]);
+    for (id, host) in [(2, "SERVER-2.Example%2ecom:5683/"), (3, "192.0.2.3")] {
+        let mut nodes = world.configuration.iter_mut().flat_map(|(_, _, it)| it);
+        let node = nodes.find(|it| it.path == Path::Resource(0, id, 0));
+        node.unwrap().value = format!("coap://{host}").into();
+    }
+    let mut world = world.start();
+    world.run(1);
+    (world.endpoint).update(&mut world.objects, world.now);
+    world.settle();
+    (world.endpoint).deregister(&mut world.objects, world.now);
+    world.settle();
+    let log = world.log.iter().map(|(_, what)| what.as_str());
+    let all: BTreeSet<_> = log.zip(&world.hosts).collect();
+    let mut expected = vec![("bootstrap", Some("server-0.example.com"))];
+    for (id, host) in [
+        (1, Some("server-1.example.com")),
+        (2, Some("server-2.example.com")),
+        (3, None),
+    ] {
+        expected.extend(match id {
+            1 => ["register 1", "update 1", "deregister 1"].map(|what| (what, host)),
+            2 => ["register 2", "update 2", "deregister 2"].map(|what| (what, host)),
+            _ => ["register 3", "update 3", "deregister 3"].map(|what| (what, host)),
+        });
+    }
+    let expected: Vec<_> = (expected.into_iter())
+        .map(|(what, host)| (what, host.map(|host| host.as_bytes().to_vec())))
+        .collect();
+    let expected: BTreeSet<_> = expected.iter().map(|(what, host)| (*what, host)).collect();
+    assert_eq!(all, expected);
 }
 
 #[test]

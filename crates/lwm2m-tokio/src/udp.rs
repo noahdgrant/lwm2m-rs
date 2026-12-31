@@ -177,6 +177,10 @@ impl Connector for UdpConnector {
         }
         result
     }
+
+    fn server_host(&self) -> Option<&str> {
+        Some(&self.host)
+    }
 }
 
 impl UdpConnector {
@@ -575,6 +579,7 @@ mod local {
 
 #[cfg(test)]
 mod tests {
+    use lwm2m_client::objects::{Credentials, SecurityAccount};
     use tokio::time::timeout;
 
     use super::*;
@@ -640,6 +645,19 @@ mod tests {
         });
         assert!(result.await.is_err());
         assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_connector_says_which_host_it_is_for() {
+        for (server, host) in [("a.example:1", "a.example"), ("[::1]:1", "::1")] {
+            let connector = UdpConnector::new(server).unwrap();
+            assert_eq!(connector.server_host(), Some(host));
+        }
+        let account = |uri: &str| {
+            let account = SecurityAccount::server(1, uri, Credentials::None);
+            crate::AccountConnector::new(&account).unwrap()
+        };
+        assert_eq!(account("coap://a.example").server_host(), Some("a.example"));
     }
 
     #[test]

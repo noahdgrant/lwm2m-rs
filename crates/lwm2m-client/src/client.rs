@@ -1,7 +1,7 @@
 #[cfg(feature = "firmware-update")]
 mod uploads;
 
-use alloc::{borrow::ToOwned, collections::VecDeque, vec::Vec};
+use alloc::{borrow::ToOwned, collections::VecDeque, string::String, vec::Vec};
 use core::{fmt, mem, time::Duration};
 
 use lwm2m_core::{
@@ -25,6 +25,7 @@ use crate::{
     attempts::Attempts,
     bootstrap::view,
     dispatch::{self, Asking, BINDING, Dispatcher, Later, Outcome, Reading, Reply, Then},
+    host,
     later::{Answer, Answered, Request, Ticket, TicketId},
     object::{Contents, Error, Objects},
     observation::{Answers, Context, Defaults, Limits, Observations, Sent},
@@ -906,6 +907,8 @@ const MAX_TOUCHED: usize = 16;
 pub struct Client<R> {
     transfers: Transfers,
     params: blockwise::Params,
+    /// The Uri-Host option of each request.
+    host: Option<String>,
     random: R,
     retry: Retry,
     server_instance: u16,
@@ -982,6 +985,16 @@ impl<R: Random> Client<R> {
         }
     }
 
+    /// Says which host the URI of the server has, such as `leshan.example.com`. When it is a name and not
+    /// an address, each request from then on carries it, so that a server with several names at one
+    /// address knows which one is meant (RFC 7252, section 6.4). Until it is called none does.
+    ///
+    /// It is as it stands in the URI, also with percent-encoding. What cannot be the host of a URI
+    /// counts as an address.
+    pub fn set_server_host(&mut self, host: &str) {
+        self.host = host::option_for(host);
+    }
+
     /// The same, whatever objects there are.
     pub(crate) fn with_any(
         parameters: Register,
@@ -1022,6 +1035,7 @@ impl<R: Random> Client<R> {
         let mut client = Self {
             transfers: new_transfers(config.transfers, &mut random),
             params: config.transfers,
+            host: None,
             random,
             retry: config.retry,
             server_instance: config.server_instance,
@@ -1394,6 +1408,7 @@ impl<R: Random> Client<R> {
         if !self.is_registered() {
             return Err(SendValuesError::NotRegistered);
         }
+        host::set(&mut request, self.host.as_deref());
         let token = self.new_token();
         request.set_token(token.clone());
         self.transfers.note_time(now);
@@ -2620,6 +2635,7 @@ impl<R: Random> Client<R> {
 
     /// Sends the request that is pending from then on.
     fn send(&mut self, mut request: Packet, now: Duration) -> Result<(), SendError> {
+        host::set(&mut request, self.host.as_deref());
         let token = self.new_token();
         request.set_token(token.clone());
         self.transfers.note_time(now);

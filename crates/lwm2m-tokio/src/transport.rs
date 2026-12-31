@@ -52,6 +52,16 @@ pub trait Connector: Send + Sync + 'static {
     /// came. The client then tries again when it next has something to send, which its
     /// retransmissions and [`Retry`](lwm2m_client::Retry) space out.
     fn connect(&self) -> impl Future<Output = io::Result<Self::Connection>> + Send;
+
+    /// The host of the server's URI. When it is a name, each request of a [`Client`](crate::Client)
+    /// carries it (RFC 7252, section 6.4), so that a server with several names at one address knows which
+    /// one is meant. By default nothing says it.
+    ///
+    /// A connector that wraps another has to pass this on. An [`Endpoint`](crate::Endpoint) and a
+    /// [`Bootstrap`](crate::Bootstrap) do not ask: they go by the URI of the account.
+    fn server_host(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// A client's connection to its server. Dropping it closes it.

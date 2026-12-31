@@ -206,7 +206,7 @@ use crate::{
         view::{ACCOUNT_TIMEOUT, SECURITY, SERVER, View},
     },
     client::{is_register, missing_object, no_object},
-    needs_credentials,
+    host, needs_credentials,
     objects::Device,
 };
 
@@ -1788,7 +1788,8 @@ impl<R: Random + Clone> Endpoint<R> {
             self.random.clone(),
         );
         // `new` has checked the parameters.
-        let Ok(client) = client else { return };
+        let Ok(mut client) = client else { return };
+        client.set_server_host(host::host_of(&account.uri));
         let peer = self.new_peer(Some(account.short_server_id));
         self.servers.push(Server {
             peer,
