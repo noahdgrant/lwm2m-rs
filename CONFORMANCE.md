@@ -33,14 +33,14 @@ The text has many more rules than these lists. Each text gets a page with a row 
 | [Core 1.1.1, appendix E](conformance/core-objects.md) | 96 | 59 | 25 | 0 | 12 | 0 |
 | [Core 1.1.1](conformance/core.md) | 292 | 235 | 39 | 1 | 17 | 0 |
 | [LwM2M 1.0.2](conformance/lwm2m-1.0.2.md) | 35 | 21 | 11 | 1 | 2 | 0 |
-| [RFC 6690](conformance/rfc6690.md) | 20 | 9 | 3 | 2 | 6 | 0 |
+| [RFC 6690](conformance/rfc6690.md) | 20 | 11 | 2 | 1 | 6 | 0 |
 | [RFC 7252](conformance/rfc7252.md) | 106 | 62 | 26 | 5 | 13 | 2 |
 | [RFC 7641](conformance/rfc7641.md) | 43 | 33 | 5 | 0 | 5 | 0 |
 | [RFC 7959](conformance/rfc7959.md) | 45 | 35 | 5 | 0 | 5 | 0 |
 | [RFC 8132](conformance/rfc8132.md) | 19 | 10 | 2 | 2 | 5 | 0 |
 | [RFC 8428](conformance/rfc8428.md) | 36 | 21 | 6 | 2 | 7 | 2 |
 | [Transport 1.1.1](conformance/transport.md) | 112 | 61 | 26 | 3 | 22 | 0 |
-| All | 804 | 546 | 148 | 16 | 94 | 4 |
+| All | 804 | 548 | 147 | 15 | 94 | 4 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.

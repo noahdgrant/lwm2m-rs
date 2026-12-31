@@ -128,8 +128,9 @@ pub fn encode(links: &[Link]) -> String {
 /// Reads the payload. When the client has an alternate path, links are read with it in front, and
 /// without.
 ///
-/// The links are in the payload's order. Those that are not of something of LwM2M are left out,
-/// and so are attributes with a name that is not known. An object with a version that cannot be
+/// The links are in the payload's order. Those that are not of something of LwM2M are left out. So
+/// are those with an `anchor`, or with a `rel` that does not have `hosts`, as they do not say that
+/// the client has it (RFC 6690, sections 2.1 to 2.3), and attributes with a name that is not known. An object with a version that cannot be
 /// read is there without it, with [`Link::has_unreadable_version`]. The memory used is limited by
 /// the payload's length and [`DecodeOptions::max_values`] together: a link can be of 5 bytes, and
 /// a [`Link`] is of 136 where a pointer has 64 bits.
@@ -139,6 +140,9 @@ pub fn decode(text: &str, options: DecodeOptions<'_>) -> Result<Vec<Link>, Parse
     let mut found = Vec::new();
     for link in links::parse(text) {
         let link = link?;
+        if !link.is_hosted() {
+            continue;
+        }
         let path = link.target.strip_prefix(prefix).unwrap_or(link.target);
         // Some of the specification's own examples end in a slash.
         let path = match path {
@@ -331,6 +335,16 @@ mod tests {
         assert_eq!(links[0].attributes.min_period, Some(5));
         assert_eq!(read(""), Ok(Vec::new()));
         assert_eq!(encode(&[]), "");
+    }
+
+    /// RFC 6690, sections 2.1 to 2.3.
+    #[test]
+    fn links_with_another_context_or_relation_are_left_out() {
+        let text =
+            "</3>;rel=alternate,</3/0>;rel=\"next hosts\",</3/0/1>;anchor=\"/4\";pmin=x,</3/0/2>";
+        let links = read(text).unwrap();
+        let expected = [Path::Instance(3, 0), Path::Resource(3, 0, 2)];
+        assert_eq!(paths(&links), expected);
     }
 
     /// RFC 7641, section 6.
