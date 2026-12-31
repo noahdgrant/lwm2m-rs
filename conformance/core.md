@@ -47,7 +47,7 @@ The rules are in our own words. "1.0.2" is the section of LwM2M 1.0.2 with the s
 | Rule | 1.0.2 | What it says | For | Have | Shown by |
 |---|---|---|---|---|---|
 | 5.2.1-1 | – | A server takes clients of its own version | Server | Yes | `what_leshan_registers_with_is_read`, `leshans_client_registers_with_us_over_ipv4` |
-| 5.2.1-2 | – | It should take those of all versions with the same major number | Server | Partly | `a_version_1_0_client_registers_and_turns_queue_mode_off`, `a_wrong_register_is_refused`. It takes 1.0 and 1.1. One that says 1.2 gets 4.12 |
+| 5.2.1-2 | – | It should take those of all versions with the same major number | Server | Yes | `a_version_1_0_client_registers_and_turns_queue_mode_off`, `a_client_of_a_later_1_x_registers`, `a_client_of_a_later_1_x_is_read_as_one_of_1_1`. One of a later 1.x is spoken to as 1.1. One of another major version gets 4.12 (`a_wrong_register_is_refused`) |
 | 5.2.2-1 | – | What is about an object that is not supported is silently ignored, when possible | Both | Partly | `what_is_not_there_or_cannot_be_read_says_so`, `a_send_loses_only_the_values_of_objects_with_versions_that_cannot_be_read`. Our client answers 4.04, [on purpose](../CONFORMANCE.md#where-we-differ-on-purpose) |
 | 5.2.3-1 | – | What is about an optional resource that is not supported is silently ignored, when possible | Both | Partly | `an_instance_is_replaced_or_updated`, `what_is_not_there_or_cannot_be_read_says_so`. It is, beside others in a payload. A request for only such a resource gets 4.04, on purpose too |
 
@@ -113,7 +113,7 @@ The rules are in our own words. "1.0.2" is the section of LwM2M 1.0.2 with the s
 |---|---|---|---|---|---|
 | 6.2-1 | 5.3 | A server has Register, Update and De-register | Server | Yes | `a_client_stays_registered_until_it_deregisters`, `an_update_changes_what_it_has_and_no_more` |
 | 6.2-2 | 5.3 | A client has Register and Update | Client | Yes | `it_registers_and_updates_at_the_location_it_is_given` |
-| 6.2-3 | 5.3 | When the lifetime is over without an Update, the server removes the registration, and its observations | Server | Partly | `a_registration_ends_when_its_lifetime_and_the_grace_pass`, `an_observation_ends_with_the_registration`, `a_device_that_leaves_expires_or_is_removed_is_not_observed_again`. It is removed 93 seconds after its lifetime by default (`grace`), as an Update may be on its way until then. 1.0.2 says it of the registration only |
+| 6.2-3 | 5.3 | When the lifetime is over without an Update, the server removes the registration, and its observations | Server | Yes | `a_registration_ends_with_its_lifetime`, `an_observation_ends_with_the_registration`, `a_device_that_leaves_expires_or_is_removed_is_not_observed_again`. 1.0.2 says it of the registration only. `grace` gives a late Update more time, and is [off by default](../CONFORMANCE.md#protections-off-by-default) |
 | 6.2-4 | – | An Update after that gets an error | Server | Yes | `an_update_after_the_end_is_too_late_even_before_the_timeout_is_handled` |
 | 6.2-5 | 5.3 | The client then registers again before it does anything else. An Update is not enough | Client | Yes | `an_update_that_fails_registers_again`, `it_ends_with_the_registration` |
 | 6.2-6 | 5.3 | A Lifetime that the server or the client writes is the new one of the registration | Client | Yes | `the_server_changes_the_lifetime`, `a_server_can_write_any_lifetime`. The application can have one refused that is shorter than it wants (`shortest_lifetime`) |

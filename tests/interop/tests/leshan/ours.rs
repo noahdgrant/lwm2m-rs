@@ -23,7 +23,6 @@ pub async fn our_server_that_waits(
     awake_time: Duration,
 ) -> (Server, Receiver<Event<UdpPeer>>) {
     let mut config = Config::default();
-    config.grace = Duration::ZERO;
     config.awake_time = awake_time;
     our_server_with(host, config).await
 }

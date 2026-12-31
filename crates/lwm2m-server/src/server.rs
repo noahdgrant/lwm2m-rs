@@ -59,6 +59,12 @@ pub struct Config {
     /// [`max_observations`](Self::max_observations) together, which is 8 MiB by default.
     pub transfers: blockwise::Params,
     /// How long after its lifetime a registration ends, for an Update that is late.
+    ///
+    /// The default is 0: it ends with its lifetime, as the specification has it (LwM2M Core 1.1,
+    /// section 6.2), and an Update that comes later is answered 4.04. A device then registers again.
+    /// Devices that send their Updates only just in time can do that often. For those set it to
+    /// [`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait), which is how long the
+    /// transmissions of an Update can take. The client of this project leaves that time by itself.
     pub grace: Duration,
     /// How many clients can be registered. Past it a new one is answered 5.03, and those that
     /// are registered stay.
@@ -152,15 +158,15 @@ impl Default for Config {
     /// received in blocks from each address, answers of 64 KiB, 64 requests to a device, and 2
     /// minutes for each, 64 observations of a device, 100,000 of all, and 10,000 values in an
     /// answer, which holds 1,000 object instances with 10 resources each. Observations start again
-    /// when a device registers. The grace is 93 seconds, which is how long the transmissions of an
-    /// Update can take, and so is the time a device in Queue Mode is awake
+    /// when a device registers. A registration ends with its lifetime. A device in Queue Mode is
+    /// awake for 93 seconds
     /// ([`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait)).
     fn default() -> Self {
         let mut transfers = blockwise::Params::default();
         transfers.max_request_body = 16 * 1024;
         Self {
             transfers,
-            grace: transfers.exchange.max_transmit_wait(),
+            grace: Duration::ZERO,
             max_registrations: 10_000,
             max_unregistered_addresses: 1_000,
             max_objects_size: 4096,
@@ -2146,7 +2152,7 @@ mod tests {
                 (vec![ClientEvent::Updated], vec![Event::Updated(id)])
             );
         }
-        assert!(now > START + seconds(300) + Config::default().grace);
+        assert!(now > START + seconds(300));
 
         let account = objects::ServerInstance::new(2, 300);
         objects.0.accounts.insert(1, account);
@@ -2278,7 +2284,7 @@ mod tests {
             ("/rd?ep=dev&lt=60", OBJECTS, "4.00"),
             ("/rd?ep=dev&lt=x&lwm2m=1.1", OBJECTS, "4.00"),
             ("/rd?ep=dev&lt=60&lwm2m=9.0", OBJECTS, "4.12"),
-            ("/rd?ep=dev&lt=60&lwm2m=1.2", OBJECTS, "4.12"),
+            ("/rd?ep=dev&lt=60&lwm2m=2.0", OBJECTS, "4.12"),
             (&format!("/rd?{query}"), "", "4.00"),
             (&format!("/rd?{query}"), "</1/0", "4.00"),
             (&format!("/other?{query}"), OBJECTS, "4.04"),
@@ -2457,7 +2463,7 @@ mod tests {
         expected.parameters.lifetime = 100;
         expected.parameters.sms_number = Some("15550100".to_owned());
         expected.objects = "</1/0>".parse().unwrap();
-        expected.expires_at = Some(now + seconds(100) + Config::default().grace);
+        expected.expires_at = Some(now + seconds(100));
         assert_eq!(server.by_id(&id), Some(&expected));
 
         // One that is wrong changes nothing, not even when the registration ends.
@@ -2503,14 +2509,76 @@ mod tests {
     }
 
     #[test]
-    fn a_registration_ends_when_its_lifetime_and_the_grace_pass() {
+    fn a_registration_ends_with_its_lifetime() {
         let mut server = server();
+        let id = register(&mut server, HOME, "dev", 60);
+        events(&mut server);
+        let end = START + seconds(60);
+        assert_eq!(server.poll_timeout(), Some(end));
+        server.handle_timeout(end - Duration::from_nanos(1));
+        assert_eq!(events(&mut server), []);
+        server.handle_timeout(end);
+        assert!(matches!(events(&mut server)[..], [Event::Expired(_)]));
+        let request = update(&id, "", "");
+        assert_eq!(code(&mut server, HOME, &request, end), "4.04");
+    }
+
+    #[test]
+    fn an_update_of_our_client_that_is_lost_three_times_still_comes_before_the_lifetime_ends() {
+        let mut server = server();
+        let mut objects = (objects::Server::new(1, 60), objects::Device::default());
+        let config = lwm2m_client::Config::default();
+        let register = Register::new("dev", 60);
+        let mut client = Client::new(register, &mut objects, config, count).unwrap();
+        let mut now = START;
+        client.register(now);
+        let mut lost = 0;
+        loop {
+            while let Some(datagram) = client.poll_transmit(now) {
+                if now > START && lost < 3 {
+                    lost += 1;
+                } else {
+                    server.receive(HOME, &datagram, now);
+                }
+            }
+            for (_, datagram) in sent(&mut server, now) {
+                client.receive(&datagram, &mut objects, now);
+            }
+            let mut happened = core::iter::from_fn(|| client.poll_event());
+            if happened.any(|event| event == ClientEvent::Updated) {
+                break;
+            }
+            now = client.poll_timeout().unwrap();
+            client.handle_timeout(&mut objects, now);
+            server.handle_timeout(now);
+            assert_eq!(server.registrations().len(), 1);
+        }
+        assert_eq!(lost, 3);
+        assert!(now < START + seconds(60));
+    }
+
+    #[test]
+    fn a_client_of_a_later_1_x_registers() {
+        let mut server = server();
+        let uri = "/rd?ep=dev&lt=60&lwm2m=1.2&b=UM";
+        let request = request(CON, POST, uri, OBJECTS);
+        assert_eq!(code(&mut server, HOME, &request, START), "2.01");
+        let parameters = &server.by_endpoint("dev").unwrap().parameters;
+        assert_eq!(parameters, &Register::new("dev", 60));
+    }
+
+    #[test]
+    fn a_registration_ends_when_its_lifetime_and_the_grace_pass() {
+        let grace = seconds(93);
+        let mut server = server_with(Config {
+            grace,
+            ..Config::default()
+        });
         let id = register(&mut server, HOME, "dev", 60);
         let longer = register(&mut server, AWAY, "other", 600);
         events(&mut server);
 
         // An Update in the grace is in time.
-        let grace = Config::default().grace;
         let updated = START + seconds(60) + grace - seconds(1);
         server.handle_timeout(updated);
         let request = update(&id, "", "");
@@ -2585,7 +2653,7 @@ mod tests {
     #[test]
     fn a_client_whose_address_changed_stays_registered_at_the_new_one() {
         let mut server = server();
-        let id = register(&mut server, HOME, "dev", 60);
+        let id = register(&mut server, HOME, "dev", 600);
         let request = update(&id, "", "");
         assert_eq!(code(&mut server, AWAY, &request, START), "2.04");
         let registration = server.by_endpoint("dev").unwrap();

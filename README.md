@@ -215,7 +215,7 @@ Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https:/
 
 | | Client | Server |
 |---|---|---|
-| Registration as LwM2M 1.0 and as 1.1 | Yes | Yes |
+| Registration as LwM2M 1.0 and as 1.1 | Yes | Yes. It speaks 1.1 with a client of a later 1.x |
 | Register, Update, Deregister | Yes | Yes |
 | Registering again when the device gets another IP address | Yes | |
 | Read, Write, Execute, Create, Delete, Discover, Write-Attributes | Yes | Yes |
@@ -266,6 +266,8 @@ By default a device does what the specification says, to the letter. Some of tha
 | `keep_rights` | A bootstrap opens the device to all servers only when it deletes all rights at once, servers whose accounts it deletes and writes again keep their rights, and no server loses rights because the account of another is deleted | The rights that a server has go when its account is deleted, with each instance that only it can access (Transport 5.2.5), and each by itself can be deleted (Core 6.1.7.6) |
 
 `free_slot_early` breaks a rule too, but protects nothing: with it the next request does not wait for one that nobody acknowledged until 247 seconds after that was first sent (RFC 7252, section 4.7). So a device or a server is back 1 to 3 minutes sooner after an outage over plain UDP, and sends more into a network that may be overloaded.
+
+A server removes a registration when its lifetime is over. `grace` of its configuration has it wait longer for a late Update, which breaks a rule too (Core 6.2) and is 0 by default.
 
 This turns on all of the ones in the table, with 20 seconds as the shortest lifetime. The configurations of a client and of a bootstrap have it too:
 
