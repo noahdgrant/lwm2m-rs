@@ -210,28 +210,34 @@ const FIRMWARE_UPDATE: Definition<'static> = Definition::new(
             .fixed(),
         Resource::read_write(PACKAGE_URI, ValueType::String)
             .mandatory()
+            .within(0, 255)
             .fixed(),
         Resource::execute(UPDATE).mandatory(),
         Resource::read(STATE, ValueType::Integer)
             .mandatory()
+            .within(0, 3)
             .fixed(),
         Resource::read(UPDATE_RESULT, ValueType::Integer)
             .mandatory()
+            .within(0, 9)
             .fixed(),
-        Resource::read(NAME, ValueType::String).fixed(),
-        Resource::read(VERSION, ValueType::String).fixed(),
+        Resource::read(NAME, ValueType::String)
+            .within(0, 255)
+            .fixed(),
+        Resource::read(VERSION, ValueType::String)
+            .within(0, 255)
+            .fixed(),
         Resource::read(PROTOCOLS, ValueType::Integer)
             .multiple()
+            .within(0, 5)
             .fixed(),
         Resource::read(DELIVERY_METHOD, ValueType::Integer)
             .mandatory()
+            .within(0, 2)
             .fixed(),
     ],
 )
 .configurable();
-
-/// The longest a Package URI may be, in bytes.
-const MAX_URI: usize = 255;
 
 /// What the device does with its firmware. The [module](self) has an example.
 ///
@@ -725,9 +731,6 @@ impl<F: Firmware> FirmwareUpdate<F> {
     }
 
     fn pull(&mut self, uri: String) -> Result<(), Error> {
-        if uri.len() > MAX_URI {
-            return Err(Error::BadRequest);
-        }
         self.check_idle()?;
         self.forget_package();
         self.result = UpdateResult::Initial;
@@ -886,12 +889,12 @@ impl<F: Firmware> Object for FirmwareUpdate<F> {
                                 self.state != State::Updating
                                     && (*resource != PACKAGE || self.takes_push)
                             })
-                            && values.iter().all(|value| match value {
-                                (&PACKAGE, Contents::Single(Value::Opaque(_))) => true,
-                                (&PACKAGE_URI, Contents::Single(Value::String(uri))) => {
-                                    uri.len() <= MAX_URI
-                                }
-                                _ => false,
+                            && values.iter().all(|value| {
+                                matches!(
+                                    value,
+                                    (&PACKAGE, Contents::Single(Value::Opaque(_)))
+                                        | (&PACKAGE_URI, Contents::Single(Value::String(_)))
+                                )
                             })
                     }
                 }

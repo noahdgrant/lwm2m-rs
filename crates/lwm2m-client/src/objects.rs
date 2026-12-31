@@ -42,9 +42,6 @@ const MAX_ACCOUNTS: usize = 16;
 /// The IDs a server can have (LwM2M Core 1.1, table E.1-2).
 const SHORT_SERVER_IDS: RangeInclusive<u16> = 1..=65534;
 
-/// The longest a server's URI may be, in bytes (LwM2M Core 1.1, table E.1-2).
-const MAX_URI: usize = 255;
-
 /// The Security object (0): where the servers are, and the credentials for them.
 ///
 /// The application puts the account of the bootstrap server in it, and
@@ -118,7 +115,7 @@ impl SecurityAccount {
             _ => None,
         };
         let uri = match take(0)? {
-            Value::String(uri) if (1..=MAX_URI).contains(&uri.len()) => uri,
+            Value::String(uri) if !uri.is_empty() => uri,
             _ => return None,
         };
         let Value::Boolean(is_bootstrap) = take(1)? else {
@@ -195,12 +192,17 @@ impl SecurityAccount {
 const SECURITY: Definition<'static> = Definition::new(
     0,
     &[
-        Resource::bootstrap(0, ValueType::String).mandatory(),
+        Resource::bootstrap(0, ValueType::String)
+            .mandatory()
+            .within(0, 255),
         Resource::bootstrap(1, ValueType::Boolean).mandatory(),
-        Resource::bootstrap(2, ValueType::Integer).mandatory(),
+        Resource::bootstrap(2, ValueType::Integer)
+            .mandatory()
+            .within(0, 4),
         Resource::bootstrap(3, ValueType::Opaque).mandatory(),
         Resource::bootstrap(4, ValueType::Opaque).mandatory(),
         Resource::bootstrap(5, ValueType::Opaque).mandatory(),
+        // From 1 to 65534, but some send another for a bootstrap server, where it means nothing.
         Resource::bootstrap(10, ValueType::Integer),
         Resource::bootstrap(11, ValueType::Integer),
         Resource::bootstrap(12, ValueType::Integer),
@@ -475,12 +477,10 @@ impl ServerInstance {
         let Value::Integer(id) = take(0)? else {
             return None;
         };
-        let id = u16::try_from(id).ok();
-        let id = id.filter(|id| SHORT_SERVER_IDS.contains(id))?;
         let Value::Integer(lifetime) = take(1)? else {
             return None;
         };
-        let mut account = Self::new(id, lifetime.try_into().ok()?);
+        let mut account = Self::new(id.try_into().ok()?, lifetime.try_into().ok()?);
         for (resource, field) in [
             (15, &mut account.block_on_failure),
             (16, &mut account.bootstrap_on_failure),
@@ -593,7 +593,9 @@ fn unsigned(number: u64) -> Contents {
 const SERVER: Definition<'static> = Definition::new(
     1,
     &[
-        Resource::read(0, ValueType::Integer).mandatory(),
+        Resource::read(0, ValueType::Integer)
+            .mandatory()
+            .within(1, 65534),
         Resource::read_write(1, ValueType::Integer).mandatory(),
         Resource::read_write(2, ValueType::Integer),
         Resource::read_write(3, ValueType::Integer),
@@ -603,7 +605,7 @@ const SERVER: Definition<'static> = Definition::new(
         Resource::read_write(7, ValueType::String).mandatory(),
         Resource::execute(8).mandatory(),
         Resource::execute(9),
-        Resource::read(11, ValueType::Unsigned),
+        Resource::read(11, ValueType::Unsigned).within(0, 255),
         Resource::bootstrap(13, ValueType::Unsigned),
         Resource::bootstrap(14, ValueType::Unsigned),
         Resource::bootstrap(15, ValueType::Boolean),
@@ -782,7 +784,8 @@ impl Object for Server {
 /// offset and the time zone. No bootstrap deletes the instance (LwM2M Core 1.1, section 6.1.7.6).
 ///
 /// Set the fields that the device has something for, and the server sees those. They are public so
-/// that the application can change them at any time.
+/// that the application can change them at any time. One that is out of its range the server does not
+/// get, but a 5.00, also when it reads the whole object.
 ///
 /// The object only says that it will reboot, reset or clear its errors. The application has to
 /// do it when it gets [`Event::Executed`](crate::Event::Executed) with one of
@@ -874,14 +877,17 @@ const fn device(time: Resource) -> [Resource; 22] {
         Resource::read(3, ValueType::String),
         Resource::execute(4).mandatory(),
         Resource::execute(5),
-        Resource::read(6, ValueType::Integer).multiple(),
+        Resource::read(6, ValueType::Integer)
+            .multiple()
+            .within(0, 7),
         Resource::read(7, ValueType::Integer).multiple(),
         Resource::read(8, ValueType::Integer).multiple(),
-        Resource::read(9, ValueType::Integer),
+        Resource::read(9, ValueType::Integer).within(0, 100),
         Resource::read(10, ValueType::Integer),
         Resource::read(11, ValueType::Integer)
             .multiple()
-            .mandatory(),
+            .mandatory()
+            .within(0, 8),
         Resource::execute(12),
         time.fixed(),
         Resource::read_write(14, ValueType::String),
@@ -890,7 +896,7 @@ const fn device(time: Resource) -> [Resource; 22] {
         Resource::read(17, ValueType::String),
         Resource::read(18, ValueType::String),
         Resource::read(19, ValueType::String),
-        Resource::read(20, ValueType::Integer),
+        Resource::read(20, ValueType::Integer).within(0, 6),
         Resource::read(21, ValueType::Integer),
     ]
 }
