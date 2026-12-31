@@ -873,7 +873,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         answers.forget(step);
         let options =
             DecodeOptions::default().with_max_values(max_values.saturating_sub(answers.len()));
-        match read_answer(step, response, options) {
+        match read_answer(step, response, now, options) {
             Ok(content) => answers.add(step, content),
             Err(error) => return self.fail(address, error),
         }
@@ -982,6 +982,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
 fn read_answer(
     step: Step,
     mut response: Packet,
+    now: Duration,
     options: DecodeOptions<'_>,
 ) -> Result<Content, RequestError> {
     let is = |code| response.header.code == MessageClass::Response(code);
@@ -1008,6 +1009,6 @@ fn read_answer(
         response.payload.splice(..0, *b"</>;");
     }
     // The objects that can be read are among these.
-    let Answer { content, .. } = expected.read(response, options, well_known_type)?;
+    let Answer { content, .. } = expected.read(response, now, options, well_known_type)?;
     Ok(content)
 }

@@ -189,6 +189,56 @@ fn the_numbers_of_notifications_may_come_round() {
     assert_eq!(levels(&mut server, observation), [Ok(79), Ok(77), Ok(76)]);
 }
 
+/// RFC 7641, section 3.3.1, and RFC 7252, section 5.10.5.
+#[test]
+fn max_age_says_until_when_a_notified_value_is_fresh() {
+    let fresh_until = |server: &mut TestServer| match &events(server)[..] {
+        [Event::Observed { result, .. } | Event::Notified { result, .. }] => {
+            result.as_ref().unwrap().fresh_until
+        }
+        other => panic!("{other:?}"),
+    };
+    let (mut server, mut device, id) = registered(Config::default());
+    server.observe(&id, &BATTERY.into(), START).unwrap();
+    let request = device.asked(&mut server, START);
+    let mut first = level(1, "80");
+    first.add_option(CoapOption::MaxAge, vec![1, 0]);
+    let now = START + seconds(3);
+    device.respond(&mut server, &request, first, now);
+    assert_eq!(fresh_until(&mut server), now + seconds(256));
+
+    let longest = seconds(u32::MAX.into());
+    for (sequence, max_age, expected) in [
+        (2, None, seconds(60)),
+        (3, Some(vec![7]), seconds(7)),
+        (4, Some(vec![]), seconds(0)),
+        (5, Some(vec![0xff; 4]), longest),
+        // It is no Max-Age when it is too long, and is ignored (RFC 7252, section 5.4.3).
+        (6, Some(vec![1; 5]), seconds(60)),
+    ] {
+        let now = START + seconds(10 * u64::from(sequence));
+        let mut packet = level(sequence, "79");
+        if let Some(max_age) = &max_age {
+            packet.add_option(CoapOption::MaxAge, max_age.clone());
+        }
+        notify(&mut server, &mut device, &request, packet, now);
+        assert_eq!(fresh_until(&mut server), now + expected, "{max_age:?}");
+    }
+
+    // So does the answer when the device registered again, and was asked once more.
+    device.send(RequestType::Post, &format!("/rd?{V1_1}"), OBJECTS);
+    let request = device.asked(&mut server, START + seconds(70));
+    let mut again = level(1, "78");
+    again.add_option(CoapOption::MaxAge, vec![9]);
+    let now = START + seconds(71);
+    device.respond(&mut server, &request, again, now);
+    let mut events = events(&mut server);
+    let Some(Event::Notified { result, .. }) = events.pop() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(result.unwrap().fresh_until, now + seconds(9));
+}
+
 #[test]
 fn values_have_the_times_the_device_gives() {
     let (mut server, mut device, id) = registered(Config::default());

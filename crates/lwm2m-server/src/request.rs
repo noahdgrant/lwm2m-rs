@@ -497,6 +497,13 @@ pub struct Answer {
     pub content: Content,
     /// The format its values came in, if it has values.
     pub format: Option<DataFormat>,
+    /// Until when what it says may be taken for the actual state of the device, on the clock of the
+    /// caller. After that it must not be (RFC 7641, section 3.3.1): the device should have sent
+    /// something newer, and may be gone. When something newer comes before that, it counts no more.
+    ///
+    /// This is when the answer came, or its last block, and its Max-Age option. Without the option
+    /// that is 60 seconds (RFC 7252, section 5.10.5), also for a device that notifies less often.
+    pub fresh_until: Duration,
 }
 
 /// What is in an [`Answer`].
@@ -699,10 +706,15 @@ fn retry_after(response: &Packet) -> Option<Duration> {
     if response.header.code != MessageClass::Response(ResponseType::ServiceUnavailable) {
         return None;
     }
+    Some(max_age(response))
+}
+
+/// How long the response is fresh (RFC 7252, section 5.10.5).
+fn max_age(response: &Packet) -> Duration {
     let seconds = response.get_first_option_as::<OptionValueU32>(CoapOption::MaxAge);
     let seconds = seconds.and_then(Result::ok);
     let seconds = seconds.map_or(DEFAULT_MAX_AGE, |seconds| seconds.0);
-    Some(Duration::from_secs(seconds.into()))
+    Duration::from_secs(seconds.into())
 }
 
 /// What the answer to a request is when it succeeds.
@@ -717,9 +729,11 @@ pub(crate) enum Expected {
 }
 
 impl Expected {
+    /// `now` is when it came.
     pub fn read(
         self,
         packet: Packet,
+        now: Duration,
         options: DecodeOptions<'_>,
         value_type: impl Fn(u16, u16) -> Option<ValueType>,
     ) -> Result<Answer, RequestError> {
@@ -731,7 +745,11 @@ impl Expected {
             });
         }
         match self.content(&packet, options, value_type) {
-            Ok((content, format)) => Ok(Answer { content, format }),
+            Ok((content, format)) => Ok(Answer {
+                content,
+                format,
+                fresh_until: now.saturating_add(max_age(&packet)),
+            }),
             Err(reason) => Err(RequestError::Unreadable { reason }),
         }
     }

@@ -376,6 +376,36 @@ async fn a_slow_reader_loses_the_oldest_and_is_told() {
     assert_eq!(notifications.next().await, None);
 }
 
+/// RFC 7641, section 3.3.1.
+#[tokio::test(start_paused = true)]
+async fn the_reader_knows_until_when_the_values_are_fresh() {
+    let (server, mut devices) = start(1).await;
+    let (mut notifications, asked) = devices.observed(&server).await;
+    // The device does not say how long, so it is 60 seconds.
+    let first = Instant::now() + Duration::from_secs(60);
+    assert_eq!(notifications.fresh_until(), Some(first));
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    devices.notify(1, &asked, 99).await;
+    let second = Instant::now() + Duration::from_secs(60);
+    // It counts from when they came, and not from when they are taken.
+    tokio::time::advance(Duration::from_secs(20)).await;
+    assert_eq!(notifications.fresh_until(), Some(first));
+    let next = notifications.next().await;
+    assert_eq!(next, Some(Notification::Values(levels(99))));
+    assert_eq!(notifications.fresh_until(), Some(second));
+
+    // Values that cannot be read take the place of those before.
+    let mut unreadable = battery(&asked, 98);
+    unreadable.payload = b"full".to_vec();
+    unreadable.header.set_type(MessageType::NonConfirmable);
+    unreadable.header.message_id = 0x7777;
+    devices.received.send((1, unreadable)).unwrap();
+    let next = notifications.next().await;
+    assert!(matches!(next, Some(Notification::Failed(_))), "{next:?}");
+    assert_eq!(notifications.fresh_until(), None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_notifications_go_on_when_the_device_registers_again() {
     let (server, mut devices) = start(1).await;
