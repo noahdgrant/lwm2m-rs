@@ -593,6 +593,9 @@ fn a_write_is_in_a_format_the_device_has() {
         ),
         // SenML has no empty instance.
         (V1_1, "110 11542", Request::create(5, one_object), 11542),
+        // Nor a list of nothing (RFC 8428, section 3).
+        (V1_1, "112 110 11542", Request::create(5, []), 11542),
+        (V1_1, "112 110 11542", Request::write(DEVICE, []), 11542),
         (
             V1_1,
             "110",
@@ -691,6 +694,15 @@ fn what_cannot_be_sent_is_refused_at_once() {
         (
             Request::write(OFFSET, [Node::new(OFFSET, Value::CoreLink("/3/0".into()))]),
             RequestError::Encode(EncodeError::Value(OFFSET)),
+        ),
+        // Only TLV can write nothing (RFC 8428, section 3).
+        (
+            Request::write(DEVICE, []).with_format(DataFormat::SenmlCbor),
+            RequestError::Encode(EncodeError::Value(DEVICE)),
+        ),
+        (
+            Request::create(3, []).with_format(DataFormat::SenmlJson),
+            RequestError::Encode(EncodeError::Value(Path::Object(3))),
         ),
         // It would write nothing in place of the value.
         (
