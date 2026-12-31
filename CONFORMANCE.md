@@ -32,12 +32,12 @@ The text has many more rules than these lists. Each text gets a page with a row 
 |---|---|---|---|---|---|---|
 | [Core 1.1.1, appendix E](conformance/core-objects.md) | 96 | 59 | 25 | 0 | 12 | 0 |
 | [Core 1.1.1](conformance/core.md) | 292 | 238 | 36 | 1 | 17 | 0 |
-| [LwM2M 1.0.2](conformance/lwm2m-1.0.2.md) | 34 | 20 | 10 | 1 | 3 | 0 |
+| [LwM2M 1.0.2](conformance/lwm2m-1.0.2.md) | 34 | 19 | 12 | 1 | 2 | 0 |
 | [RFC 7252](conformance/rfc7252.md) | 106 | 59 | 28 | 6 | 13 | 3 |
 | [RFC 7641](conformance/rfc7641.md) | 43 | 31 | 7 | 0 | 5 | 0 |
 | [RFC 7959](conformance/rfc7959.md) | 45 | 31 | 9 | 0 | 5 | 0 |
 | [Transport 1.1.1](conformance/transport.md) | 112 | 59 | 28 | 3 | 22 | 0 |
-| All | 728 | 497 | 143 | 11 | 77 | 3 |
+| All | 728 | 496 | 145 | 11 | 76 | 3 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
@@ -374,6 +374,7 @@ Where the text can be read in more than one way, and what we do:
 | Section | The question | What we do, and why |
 |---|---|---|
 | Core 6.4.1; 1.0.2, 5.5.1 | A server MUST start its observations again whenever a client registers. Also after a De-register? | No. The same section has the server take the observations for gone when a client deregisters, so there are none to start again, and Core 6.2 has it remove them when the lifetime is over. The application is told, and can observe again (`an_observation_ends_with_the_registration`). When a client registers again without a De-register, all start again (`an_observation_goes_on_with_the_next_registration_and_takes_nothing_of_the_last`) |
+| 1.0.2, 5.2.7.3 | The answer to a Bootstrap-Discover is in the CoRE Link Format, and has the version of LwM2M. In the examples that is `lwm2m="1.0"` before the first link. But in that format an attribute belongs to a link. How does a client write it? | As 1.1 has it, with the link `</>` in front: `</>;lwm2m=1.0` (`a_device_of_1_0_says_less`). The text asks for the format, and an example is no rule. A bootstrap server of ours reads both (`the_version_of_lwm2m_is_read_as_the_examples_of_1_0_have_it`) |
 | 1.0.2, 7.3 | A client with one server gives it all rights, says 7.3, and also that the rules of 7.3.1 go for a client with one server that has instances of the Access Control object. Do these limit that server? | No. Point 1 of 7.3.2.1, which says how to get the rights, has all of them for the only server, before it comes to the instances (`the_only_server_has_all_rights_in_1_0`). How the instances are made and who changes them is as 7.3.1 has it. 1.1 has it otherwise, and there they count (Core 8.2.1) |
 | RFC 7252, 4.7 | When a client stops to expect the response to a request that was acknowledged, or that is not confirmable, is its own choice. But it MUST choose so that it sends no more than 1 byte a second (PROBING_RATE) on average to a peer that does not respond. Does that go for a request that nobody acknowledged too? | No, the same section has a time of its own for that one, 247 seconds, and 4.2 says how often it is sent. So with 1024 bytes in each, a peer that is silent gets some 21 bytes a second. For one that acknowledges and does not respond we do not meet the rule: see 4.7-2 of [RFC 7252](conformance/rfc7252.md#47-congestion-control) |
 | RFC 7252, 5.4 | "Not all options are defined for use with all methods and Response Codes", and the possible ones are defined in 5.8 and 5.9. An option elsewhere is as one that is not understood. But those two sections are no full list: they do not even have the options of the URI. Accept is there for a GET only, while 5.10.4 has it for any request. Is a PUT, a POST or a DELETE with an Accept option refused? | No. We go by 5.10 and by the RFC that defines an option, and these tell requests from responses for each critical one that we understand: those of the URI and of a proxy, and Accept, are for any request (`a_critical_option_is_understood_only_where_it_is_defined`), and Block1 and Block2 are for both. For an elective one it makes no difference, as it is ignored where it has no meaning. We read Observe only in a GET or a FETCH and what answers it, and a location only in a 2.01 |

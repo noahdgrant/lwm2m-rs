@@ -2696,9 +2696,11 @@ fn the_device_object_has_what_it_is_given() {
     let mut device = Device::default();
     device.power_sources = BTreeMap::from([(0, 1), (3, 5)]);
     device.battery_level = Some(80);
+    device.firmware_version = Some("1.2".into());
     device.errors = vec![2, 5];
     device.clock = Some(|| 1_800_000_000);
     let mut peer = Peer::new((Server::new(1, 300), device));
+    assert_eq!(text(&peer.get("/3/0/3")), "1.2");
     assert_eq!(text(&peer.get("/3/0/6/3")), "5");
     assert_eq!(text(&peer.get("/3/0/9")), "80");
     assert_eq!(text(&peer.get("/3/0/11/1")), "5");
