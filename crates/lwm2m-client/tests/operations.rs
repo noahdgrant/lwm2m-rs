@@ -1162,6 +1162,10 @@ fn an_execute_of_anything_but_a_resource_is_not_allowed() {
     for uri in ["/3311", "/3311/0"] {
         assert_eq!(peer.post(uri, TEXT, "1"), "4.05", "{uri}");
     }
+    // What would be a Create, if it said its format.
+    let new = r#"[{"n":"/3311/7/1","vb":true}]"#;
+    assert_eq!(peer.execute("/3311", new), "4.05");
+    assert_eq!(peer.objects.2.lights.len(), 2);
     assert!(peer.objects.2.calls.is_empty());
     assert_eq!(peer.events(), []);
 }

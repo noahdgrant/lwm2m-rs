@@ -81,6 +81,9 @@
 //! With neither the object begins as the specification has it: idle, with no result. That is also
 //! right after a restart in the middle of a download, as what was stored is then of no use.
 //!
+//! After an update the application also has to give the Device object the new version, as its
+//! [`firmware_version`](crate::objects::Device::firmware_version): this object does not.
+//!
 //! # Bootstrap
 //!
 //! A bootstrap server can delete the instance, as it does with a Delete of everything, and make it

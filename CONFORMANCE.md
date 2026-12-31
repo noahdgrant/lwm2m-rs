@@ -13,14 +13,14 @@ The specifications list what an implementation has to have in their appendix B, 
 
 | | Mandatory: yes | partly | no | Optional: yes | partly | no |
 |---|---|---|---|---|---|---|
-| Client, LwM2M 1.0.2 | 26 | 4 | 0 | 25 | 3 | 10 |
+| Client, LwM2M 1.0.2 | 26 | 4 | 0 | 23 | 5 | 10 |
 | Client, Core 1.1.1 | 33 | 4 | 0 | 32 | 3 | 8 |
 | Client, Transport 1.1.1 | 1 | 4 | 0 | 8 | 2 | 6 |
-| Server, LwM2M 1.0.2 | 32 | 6 | 2 | 5 | 0 | 1 |
-| Server, Core 1.1.1 | 42 | 4 | 0 | 11 | 0 | 2 |
+| Server, LwM2M 1.0.2 | 31 | 7 | 2 | 5 | 0 | 1 |
+| Server, Core 1.1.1 | 41 | 5 | 0 | 11 | 0 | 2 |
 | Server, Transport 1.1.1 | 1 | 2 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 136 | 24 | 4 | 81 | 8 | 27 |
+| All | 134 | 26 | 4 | 79 | 10 | 27 |
 
 An item that is in the lists of Core and of Transport counts in both. The headings below say where that is so, and an item without a word about it is in Core's. `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
@@ -31,13 +31,13 @@ The text has many more rules than these lists. Each text gets a page with a row 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
 | [Core 1.1.1, appendix E](conformance/core-objects.md) | 96 | 59 | 25 | 0 | 12 | 0 |
-| [Core 1.1.1](conformance/core.md) | 292 | 238 | 36 | 1 | 17 | 0 |
-| [LwM2M 1.0.2](conformance/lwm2m-1.0.2.md) | 34 | 19 | 12 | 1 | 2 | 0 |
+| [Core 1.1.1](conformance/core.md) | 292 | 234 | 40 | 1 | 17 | 0 |
+| [LwM2M 1.0.2](conformance/lwm2m-1.0.2.md) | 35 | 19 | 13 | 1 | 2 | 0 |
 | [RFC 7252](conformance/rfc7252.md) | 106 | 59 | 28 | 6 | 13 | 3 |
 | [RFC 7641](conformance/rfc7641.md) | 43 | 31 | 7 | 0 | 5 | 0 |
 | [RFC 7959](conformance/rfc7959.md) | 45 | 31 | 9 | 0 | 5 | 0 |
 | [Transport 1.1.1](conformance/transport.md) | 112 | 59 | 28 | 3 | 22 | 0 |
-| All | 728 | 496 | 145 | 11 | 76 | 3 |
+| All | 729 | 492 | 150 | 11 | 76 | 3 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
@@ -151,7 +151,7 @@ The tables are about `lwm2m` with its default features, `client`, `server`, `tok
 | Plain text | DF-001-C-O | IDT-001-C-O | Yes | `a_resource_is_read_in_the_format_that_is_asked_for`, `our_client_takes_and_gives_a_value_of_each_type_in_each_format` |
 | Opaque | DF-002-C-O | IDT-002-C-O | Yes | `our_client_takes_and_gives_a_value_of_each_type_in_each_format` |
 | TLV | DF-003-C-M | IDT-003-C-O | Yes | `the_specifications_device_is_the_same_in_every_format`, `our_client_takes_and_gives_an_instance_in_each_format` |
-| JSON of 1.0, in a client of 1.0 | DF-004-C-O | – | Yes | `a_client_of_1_0_lists_its_json_and_answers_in_it`, `a_client_of_1_0_takes_its_json`, `our_client_of_1_0_takes_and_gives_what_leshan_asks_for` |
+| JSON of 1.0, in a client of 1.0 | DF-004-C-O | – | Partly | `a_client_of_1_0_lists_its_json_and_answers_in_it`, `a_client_of_1_0_takes_its_json`, `our_client_of_1_0_takes_and_gives_what_leshan_asks_for`. Without a value to give it answers with an empty list, and the text has at least one entry there (6.4.4). |
 | JSON of 1.0, in a client of 1.1 | – | IDT-004-C-O | No | `a_format_that_does_not_fit_is_not_acceptable`. On purpose: 7.4.5 of Core 1.1.1 forbids it to a client of 1.1, against its own list. |
 | CBOR | – | IDT-005-C-O | Yes | `a_resource_is_written_in_each_format`, `our_client_takes_and_gives_a_value_of_each_type_in_each_format` |
 | The data types of appendix C | – | IDT-006-C-M | Yes | `our_client_takes_and_gives_a_value_of_each_type_in_each_format`, `a_number_must_be_of_the_type_and_fit`, `an_object_link_is_to_what_is_there_or_to_nothing`, `a_corelnk_to_an_instance_is_to_one_that_is_there`. A link in a Corelnk is checked when it is plainly the path of an instance, as `</9/9>`, and not when it has a host, a query or percent-encoding. |
@@ -169,7 +169,8 @@ The tables are about `lwm2m` with its default features, `client`, `server`, `tok
 | NoSec | SEC-005-C-O | SEC-005-C-O | Yes | `a_client_registers_and_deregisters_over_ipv4`, `it_registers_and_its_objects_answer_the_server` |
 | UDP channel security | SEC-006-C-O | SEC-006-C-O | Partly | `our_client_talks_with_leshan_over_dtls_and_ipv4`. DTLS 1.2 with pre-shared keys, on Tokio. |
 | Smartcard secure channel | SEC-007-C-O, SEC-009-C-O | SEC-007-C-O, SEC-009-C-O | No | No smartcard. |
-| Access control | SEC-008-C-O | SEC-008-C-O | Yes | `each_operation_on_an_instance_takes_its_right_and_no_other`, `no_request_gets_to_an_object_without_a_right`, `no_server_gets_a_right_that_nobody_gave_it`, `a_server_is_not_notified_of_what_it_may_not_read_any_more`. With the feature `access-control`. |
+| Access control, in 1.0.2 | SEC-008-C-O | – | Partly | `the_only_server_has_all_rights_in_1_0`, `each_operation_on_an_instance_takes_its_right_and_no_other`, `no_request_gets_to_an_object_without_a_right`, `no_server_gets_a_right_that_nobody_gave_it`, `a_server_is_not_notified_of_what_it_may_not_read_any_more`. With the feature `access-control`. The only server of a client can create, and change rights that it does not own, [whatever the instances say](#questions-of-reading). |
+| Access control, in 1.1.1 | – | SEC-008-C-O | Yes | `each_operation_on_an_instance_takes_its_right_and_no_other`, `no_request_gets_to_an_object_without_a_right`, `no_server_gets_a_right_that_nobody_gave_it`, `a_server_is_not_notified_of_what_it_may_not_read_any_more`. With the feature `access-control`. |
 
 ### Mechanisms (1.1.1: in Core and in Transport)
 
@@ -261,7 +262,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 | Plain text | DF-001-S-M | IDT-001-S-M | Yes | `leshan_takes_and_gives_a_value_of_each_type_in_each_format` |
 | Opaque | DF-002-S-M | IDT-002-S-M | Yes | `leshan_takes_and_gives_a_value_of_each_type_in_each_format` |
 | TLV | DF-003-S-M | IDT-003-S-M | Yes | `leshan_takes_and_gives_an_instance_in_each_format` |
-| JSON of 1.0 | DF-004-S-M | IDT-004-S-M | Yes | `leshan_takes_and_gives_the_json_of_1_0`, `a_device_of_1_0_may_answer_in_its_json` |
+| JSON of 1.0 | DF-004-S-M | IDT-004-S-M | Partly | `leshan_takes_and_gives_the_json_of_1_0`, `a_device_of_1_0_may_answer_in_its_json`. It writes an empty list when the application gives it no values, and a time when it gives one. By the text (1.0.2, 6.4.4) the list has at least one entry, and times are only in a notification. |
 | CBOR | – | IDT-005-S-M | Yes | `leshan_takes_and_gives_a_value_of_each_type_in_each_format` |
 | The data types of appendix C | – | IDT-006-S-M | Yes | `leshan_takes_and_gives_a_value_of_each_type_in_each_format` |
 | A unique client identifier | – | IDT-007-S-M | Yes | `a_second_register_replaces_the_first_also_from_another_address`, `a_client_registers_only_under_the_name_of_its_identity` |
@@ -375,7 +376,8 @@ Where the text can be read in more than one way, and what we do:
 |---|---|---|
 | Core 6.4.1; 1.0.2, 5.5.1 | A server MUST start its observations again whenever a client registers. Also after a De-register? | No. The same section has the server take the observations for gone when a client deregisters, so there are none to start again, and Core 6.2 has it remove them when the lifetime is over. The application is told, and can observe again (`an_observation_ends_with_the_registration`). When a client registers again without a De-register, all start again (`an_observation_goes_on_with_the_next_registration_and_takes_nothing_of_the_last`) |
 | 1.0.2, 5.2.7.3 | The answer to a Bootstrap-Discover is in the CoRE Link Format, and has the version of LwM2M. In the examples that is `lwm2m="1.0"` before the first link. But in that format an attribute belongs to a link. How does a client write it? | As 1.1 has it, with the link `</>` in front: `</>;lwm2m=1.0` (`a_device_of_1_0_says_less`). The text asks for the format, and an example is no rule. A bootstrap server of ours reads both (`the_version_of_lwm2m_is_read_as_the_examples_of_1_0_have_it`) |
-| 1.0.2, 7.3 | A client with one server gives it all rights, says 7.3, and also that the rules of 7.3.1 go for a client with one server that has instances of the Access Control object. Do these limit that server? | No. Point 1 of 7.3.2.1, which says how to get the rights, has all of them for the only server, before it comes to the instances (`the_only_server_has_all_rights_in_1_0`). How the instances are made and who changes them is as 7.3.1 has it. 1.1 has it otherwise, and there they count (Core 8.2.1) |
+| 1.0.2, 7.3 | The only server of a client has all rights to all objects, says 7.3, and also that the rules of 7.3.1 go for such a client too when it has instances of the Access Control object. Do these limit that server? | Not for most operations: point 1 of 7.3.2.1, which says how to get the rights for all but a Create, gives all of them to the only server before it comes to the instances (`the_only_server_has_all_rights_in_1_0`). But a Create takes a right of its own (7.3.1.2.1 and 7.3.2.1), and only its owner changes an instance of the Access Control object (7.3.1.2.2). For these two the sentence about a client that has instances is the more exact one, and goes before the general one. **We do not do that yet**: as 1.0 our client lets the only server do both. As 1.1 the instances count for it (Core 8.2.1) |
+| Transport 6.4.4, 6.7 and Core 8.2.3; 1.0.2, 8.2.5, 8.5 and 7.3.2.4 | A Create MUST say its format, and one that does not gets 4.00. An Execute need not say one, and one to an object MUST get 4.05. Both are a POST. Which of them is a POST to an object that says no format? | An Execute, so our client answers 4.05, and does nothing (`an_execute_of_anything_but_a_resource_is_not_allowed`). Nothing in such a request says which was meant, and only the Execute may leave the format out. Our server always says the format of a Create |
 | RFC 7252, 4.7 | When a client stops to expect the response to a request that was acknowledged, or that is not confirmable, is its own choice. But it MUST choose so that it sends no more than 1 byte a second (PROBING_RATE) on average to a peer that does not respond. Does that go for a request that nobody acknowledged too? | No, the same section has a time of its own for that one, 247 seconds, and 4.2 says how often it is sent. So with 1024 bytes in each, a peer that is silent gets some 21 bytes a second. For one that acknowledges and does not respond we do not meet the rule: see 4.7-2 of [RFC 7252](conformance/rfc7252.md#47-congestion-control) |
 | RFC 7252, 5.4 | "Not all options are defined for use with all methods and Response Codes", and the possible ones are defined in 5.8 and 5.9. An option elsewhere is as one that is not understood. But those two sections are no full list: they do not even have the options of the URI. Accept is there for a GET only, while 5.10.4 has it for any request. Is a PUT, a POST or a DELETE with an Accept option refused? | No. We go by 5.10 and by the RFC that defines an option, and these tell requests from responses for each critical one that we understand: those of the URI and of a proxy, and Accept, are for any request (`a_critical_option_is_understood_only_where_it_is_defined`), and Block1 and Block2 are for both. For an elective one it makes no difference, as it is ignored where it has no meaning. We read Observe only in a GET or a FETCH and what answers it, and a location only in a 2.01 |
 | Transport 6.5; 1.0.2, 8.3 | In Queue Mode a server "has to wait for a response to a request before sending out the next request from the queue". What when the response never comes? | The next goes out once the one before has ended for the application, and no sooner than 247 seconds after it was first sent, when a client may stop to expect a response to a request that nobody acknowledged (RFC 7252, 4.7). A device that sleeps by then gets it when it wakes again (`a_request_waits_for_the_answer_to_the_one_before_it`). What the server fetches of a notification that comes in blocks is not from the queue, and does not wait for a response |
