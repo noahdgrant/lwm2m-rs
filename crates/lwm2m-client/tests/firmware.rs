@@ -1109,6 +1109,14 @@ fn the_package_has_a_name_and_a_version_when_the_application_says_so() {
     objects.2.package_version = Some("1.2".into());
     assert_eq!(peer.read("/5/0/6", &mut objects), "main");
     assert_eq!(peer.read("/5/0/7", &mut objects), "1.2");
+    for (length, expected) in [(255, "2.05"), (256, "5.00")] {
+        objects.2.package_name = Some("n".repeat(length));
+        objects.2.package_version = Some("1".repeat(length));
+        for uri in ["/5/0/6", "/5/0/7"] {
+            let answer = peer.code(request(RequestType::Get, uri), &mut objects);
+            assert_eq!(answer, expected, "{uri}");
+        }
+    }
     peer.write_uri("", &mut objects);
     assert_eq!(objects.2.package_name, None);
     assert_eq!(objects.2.package_version, None);

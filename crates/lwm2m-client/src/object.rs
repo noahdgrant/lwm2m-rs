@@ -18,8 +18,9 @@ use crate::{bootstrap::Change, later::Request};
 /// An object of the device: its instances, and what their resources do.
 ///
 /// The client asks the object only for what its [`definition`](Self::definition) allows, and
-/// answers the server itself for the rest: it checks paths, operations and the types of values,
-/// reads and writes the data formats, and answers a Discover. So an object with one sensor is
+/// answers the server itself for the rest: it checks paths, operations, and the types and
+/// [ranges](Resource::within) of values, reads and writes the data formats, and answers a Discover.
+/// So an object with one sensor is
 ///
 /// ```
 /// use lwm2m_client::{Contents, Definition, Error, Object, Request, Resource};
@@ -499,10 +500,11 @@ pub trait Object {
     /// [`configurable`](Definition::configurable). When it says no, nothing of the whole
     /// configuration is done, and the bootstrap server is told that it is not consistent.
     ///
-    /// The values have the types that the definition says. Nothing else about them is checked: they
-    /// may be of any resource that has values, also of one that a server can only read, and mandatory
-    /// ones may be missing. There are none of a resource that is [`fixed`](Resource::fixed), unless a
-    /// server can write it. Limit how many instances there can be.
+    /// The values have the types and ranges that the definition says. Nothing else about them is
+    /// checked: they may be of any resource that has values, also of one that a server can only
+    /// read, and mandatory ones may be missing. There are none of a resource that is
+    /// [`fixed`](Resource::fixed), unless a server can write it. Limit how many instances there
+    /// can be.
     ///
     /// Say no to the [`Change::Delete`] of an instance that cannot go: it may not be there after
     /// `configure`.
@@ -669,9 +671,25 @@ pub struct Resource {
     /// Whether its values are for the device to say, and not for a bootstrap server: see
     /// [`fixed`](Self::fixed).
     pub fixed: bool,
+    /// What its values can be, if the object says it: see [`within`](Self::within).
+    pub range: Option<Range>,
     /// Whether a large value of it comes with [`Object::write_piece`].
     #[cfg(feature = "firmware-update")]
     pub in_pieces: bool,
+}
+
+/// What the values of a [`Resource`] can be: Range or Enumeration in the table of an object (LwM2M
+/// Core 1.1, appendix D).
+///
+/// Of a number or a time this is about the number, and of a text or bytes about how many bytes there
+/// are. It says nothing of a boolean or a link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Range {
+    /// From the first to the second, with both.
+    Within(i64, i64),
+    /// One of these.
+    OneOf(&'static [i64]),
 }
 
 /// What a server can do with a [`Resource`].
@@ -782,6 +800,36 @@ impl Resource {
         self
     }
 
+    /// The same, but with a [`Range`]: each value is from `min` to `max`, or that many bytes long.
+    ///
+    /// A server that writes another gets 4.00, before the object is asked, and nothing of what it
+    /// wrote is taken (LwM2M Core 1.1, section 6.3.3). That holds for each write, a Create and a
+    /// Bootstrap-Write too. When the object itself gives another, that is an error of the client, as
+    /// one of a wrong type is: a server that reads it gets 5.00.
+    ///
+    /// ```
+    /// use lwm2m_client::Resource;
+    /// use lwm2m_core::data::ValueType;
+    ///
+    /// // In percent.
+    /// const DIMMER: Resource = Resource::read_write(5851, ValueType::Integer).within(0, 100);
+    /// // Up to 32 bytes.
+    /// const NAME: Resource = Resource::read_write(5750, ValueType::String).within(0, 32);
+    /// // A key of 128 or 256 bits.
+    /// const KEY: Resource = Resource::write(26241, ValueType::Opaque).one_of(&[16, 32]);
+    /// ```
+    pub const fn within(mut self, min: i64, max: i64) -> Self {
+        self.range = Some(Range::Within(min, max));
+        self
+    }
+
+    /// The same, but each value is one of these, or as many bytes long. See
+    /// [`within`](Self::within).
+    pub const fn one_of(mut self, allowed: &'static [i64]) -> Self {
+        self.range = Some(Range::OneOf(allowed));
+        self
+    }
+
     /// The same, but a value that is larger than a message comes piece by piece, with
     /// [`Object::write_piece`], and is never in memory as a whole. It has to be a resource with one
     /// value of [`ValueType::Opaque`] that can be written.
@@ -799,6 +847,7 @@ impl Resource {
             multiple: false,
             mandatory: false,
             fixed: false,
+            range: None,
             #[cfg(feature = "firmware-update")]
             in_pieces: false,
         }
@@ -812,16 +861,39 @@ impl Resource {
         matches!(self.operations, Operations::Write | Operations::ReadWrite)
     }
 
+    /// Whether the value is in the range, if there is one.
+    pub(crate) fn allows(&self, value: &Value) -> bool {
+        let Some(range) = self.range else {
+            return true;
+        };
+        let number = match value {
+            Value::Integer(number) | Value::Time(number) => i128::from(*number),
+            Value::Unsigned(number) => i128::from(*number),
+            Value::Float(number) => {
+                return match range {
+                    Range::Within(min, max) => (min as f64..=max as f64).contains(number),
+                    Range::OneOf(allowed) => allowed.iter().any(|it| *it as f64 == *number),
+                };
+            }
+            Value::String(text) => text.len() as i128,
+            Value::Opaque(bytes) => bytes.len() as i128,
+            _ => return true,
+        };
+        match range {
+            Range::Within(min, max) => (min.into()..=max.into()).contains(&number),
+            Range::OneOf(allowed) => allowed.iter().any(|it| i128::from(*it) == number),
+        }
+    }
+
     /// What the resource holds, in its type, unless it cannot hold this.
     pub(crate) fn fit(&self, contents: Contents) -> Option<Contents> {
         let value_type = self.value_type?;
+        let fit = |value| convert(value, value_type).filter(|value| self.allows(value));
         match contents {
-            Contents::Single(value) if !self.multiple => {
-                convert(value, value_type).map(Contents::Single)
-            }
+            Contents::Single(value) if !self.multiple => fit(value).map(Contents::Single),
             Contents::Multiple(values) if self.multiple => {
                 let values = values.into_iter();
-                let values = values.map(|(id, value)| Some((id, convert(value, value_type)?)));
+                let values = values.map(|(id, value)| Some((id, fit(value)?)));
                 values.collect::<Option<_>>().map(Contents::Multiple)
             }
             _ => None,

@@ -100,7 +100,7 @@ pub use later::{Answer, Request, Ticket};
 #[cfg(feature = "firmware-update")]
 pub use object::Piece;
 pub use object::{
-    CanWrite, Contents, Definition, Error, Object, Objects, Operations, Resource, Values,
+    CanWrite, Contents, Definition, Error, Object, Objects, Operations, Range, Resource, Values,
 };
 
 /// Compiles and runs the example in the README.

@@ -1,7 +1,6 @@
 //! What a device says of its network: Connectivity Monitoring and Connectivity Statistics.
 
 use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
-use core::ops::RangeInclusive;
 
 use lwm2m_core::{
     arguments::Arguments,
@@ -25,7 +24,8 @@ use crate::{
 /// instance. When it writes the whole instance, what it leaves out stays as it is, also after a Delete:
 /// it is what the device says of its network, and no server could give it back. The fields are public,
 /// so that the application can change them at any time. Those that are `None` or empty the server does
-/// not see, but for the four that every device has to have.
+/// not see, but for the four that every device has to have. One that is out of its range it does not get,
+/// but a 5.00, also when it reads the whole object.
 ///
 /// Call [`values_changed`](crate::Client::values_changed) with [`PATH`](Self::PATH) after a change,
 /// and a server that observes it is told.
@@ -119,17 +119,22 @@ pub enum NetworkBearer {
 const MONITORING: Definition<'static> = Definition::new(
     4,
     &[
-        Resource::read(0, ValueType::Integer).mandatory(),
-        Resource::read(1, ValueType::Integer).multiple().mandatory(),
+        Resource::read(0, ValueType::Integer)
+            .mandatory()
+            .within(0, 50),
+        Resource::read(1, ValueType::Integer)
+            .multiple()
+            .mandatory()
+            .within(0, 50),
         Resource::read(2, ValueType::Integer).mandatory(),
         Resource::read(3, ValueType::Integer),
         Resource::read(4, ValueType::String).multiple().mandatory(),
         Resource::read(5, ValueType::String).multiple(),
-        Resource::read(6, ValueType::Integer),
+        Resource::read(6, ValueType::Integer).within(0, 100),
         Resource::read(7, ValueType::String).multiple(),
         Resource::read(8, ValueType::Integer),
-        Resource::read(9, ValueType::Integer),
-        Resource::read(10, ValueType::Integer),
+        Resource::read(9, ValueType::Integer).within(0, 999),
+        Resource::read(10, ValueType::Integer).within(0, 999),
         Resource::read(11, ValueType::Integer),
         Resource::read(12, ValueType::Integer),
     ],
@@ -234,11 +239,10 @@ impl Configure for ConnectivityMonitoring {
     }
 
     fn set(&mut self, resource: u16, contents: &Contents) -> Option<()> {
-        const NUMBER: RangeInclusive<i64> = i32::MIN as i64..=i32::MAX as i64;
-        let signed = || number(contents, NUMBER)?.try_into().ok();
-        let code = || number(contents, 0..=999)?.try_into().ok();
+        let signed = || number(contents)?.try_into().ok();
+        let code = || number(contents)?.try_into().ok();
         match resource {
-            0 => self.bearer = NetworkBearer::with_number(number(contents, NUMBER)?)?,
+            0 => self.bearer = NetworkBearer::with_number(number(contents)?)?,
             1 => {
                 let mut bearers = Vec::new();
                 for value in each(contents)?.values() {
@@ -259,7 +263,7 @@ impl Configure for ConnectivityMonitoring {
                     _ => self.access_points = texts,
                 }
             }
-            6 => self.link_utilization = Some(number(contents, 0..=100)?.try_into().ok()?),
+            6 => self.link_utilization = Some(number(contents)?.try_into().ok()?),
             8 => self.cell_id = Some(count(contents)?),
             9 => self.network_code = Some(code()?),
             10 => self.country_code = Some(code()?),
