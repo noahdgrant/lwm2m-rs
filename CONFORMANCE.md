@@ -13,14 +13,14 @@ The specifications list what an implementation has to have in their appendix B, 
 
 | | Mandatory: yes | partly | no | Optional: yes | partly | no |
 |---|---|---|---|---|---|---|
-| Client, LwM2M 1.0.2 | 26 | 4 | 0 | 26 | 2 | 10 |
-| Client, Core 1.1.1 | 33 | 4 | 0 | 33 | 2 | 8 |
+| Client, LwM2M 1.0.2 | 26 | 4 | 0 | 25 | 3 | 10 |
+| Client, Core 1.1.1 | 33 | 4 | 0 | 32 | 3 | 8 |
 | Client, Transport 1.1.1 | 1 | 4 | 0 | 8 | 2 | 6 |
-| Server, LwM2M 1.0.2 | 33 | 5 | 2 | 5 | 0 | 1 |
-| Server, Core 1.1.1 | 43 | 3 | 0 | 11 | 0 | 2 |
+| Server, LwM2M 1.0.2 | 32 | 6 | 2 | 5 | 0 | 1 |
+| Server, Core 1.1.1 | 42 | 4 | 0 | 11 | 0 | 2 |
 | Server, Transport 1.1.1 | 1 | 2 | 2 | 0 | 0 | 0 |
 | Bootstrap server, Core 1.1.1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| All | 138 | 22 | 4 | 83 | 6 | 27 |
+| All | 136 | 24 | 4 | 81 | 8 | 27 |
 
 An item that is in the lists of Core and of Transport counts in both. The headings below say where that is so, and an item without a word about it is in Core's. `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
@@ -35,8 +35,8 @@ The text has many more rules than these lists. Each text gets a page with a row 
 | [RFC 7252](conformance/rfc7252.md) | 106 | 59 | 28 | 6 | 13 | 3 |
 | [RFC 7641](conformance/rfc7641.md) | 43 | 31 | 7 | 0 | 5 | 0 |
 | [RFC 7959](conformance/rfc7959.md) | 45 | 31 | 9 | 0 | 5 | 0 |
-| [Transport 1.1.1](conformance/transport.md) | 111 | 62 | 23 | 3 | 23 | 0 |
-| All | 693 | 480 | 128 | 10 | 75 | 3 |
+| [Transport 1.1.1](conformance/transport.md) | 112 | 60 | 27 | 3 | 22 | 0 |
+| All | 694 | 478 | 132 | 10 | 74 | 3 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
@@ -105,7 +105,7 @@ The tables are about `lwm2m` with its default features, `client`, `server`, `tok
 | LwM2M Version | CR-004-C-M | CR-004-C-M | Yes | `a_register_is_written_as_each_version_has_it` |
 | Binding Mode, in 1.0.2 | CR-005-C-M | – | Yes | `each_version_has_its_bindings`, `a_client_registers_with_the_binding_of_the_server_object`, `a_server_of_1_0_turns_queue_mode_on_and_off`, `our_client_of_1_0_takes_and_gives_what_leshan_asks_for`. It is what `/1/x/7` has, without what the device does not support. When it supports nothing of that, which only the application or a bootstrap server can have put there, it is what the application gives. |
 | Binding Mode, in 1.1.1 | – | CR-005-C-M | Yes | `each_version_has_its_bindings`, `a_register_is_written_as_each_version_has_it`, `a_binding_of_1_1_is_a_list_that_does_not_change_the_registration`. It is what the device supports, which the application gives, here and for `/3/0/16`. |
-| SMS Number | CR-006-C-O | CR-006-C-O | Yes | `a_register_is_written_as_each_version_has_it`. The parameter, not the binding. |
+| SMS Number | CR-006-C-O | CR-006-C-O | Partly | `a_register_is_written_as_each_version_has_it`. The parameter, not the binding. The application gives the number, and its form is not checked (Transport 6.4.3-7). |
 | Objects and Object Instances | CR-007-C-M | CR-007-C-M | Yes | `a_register_has_the_lifetime_and_the_versions_of_the_objects`, `a_large_registration_is_sent_in_blocks`, `a_client_without_a_mandatory_object_is_an_error_that_names_it`, `lwm2m-client::a_device_without_a_mandatory_object_does_not_start`, `lwm2m-embassy::a_device_without_a_mandatory_object_does_not_start` |
 | Update | CR-008-C-M | CR-008-C-M | Yes | `an_update_has_only_what_changed`, `an_instance_is_created_and_the_server_told_of_it` |
 | De-register | CR-009-C-O | CR-009-C-O | Yes | `lwm2m-client::it_deregisters`, `lwm2m-embassy::it_deregisters` |
@@ -223,7 +223,7 @@ LwM2M 1.0.2 has no list of its own for a bootstrap server. Its two bootstrap ite
 | Lifetime | CR-003-S-M | CR-003-S-M | Partly | `a_registration_ends_when_its_lifetime_and_the_grace_pass`. It is removed 93 seconds after its lifetime by default (`grace`), and not at its end |
 | LwM2M Version | CR-004-S-M | CR-004-S-M | Yes | `a_wrong_register_is_refused`, `a_version_1_0_client_registers_and_turns_queue_mode_off` |
 | Binding Mode | CR-005-S-M | CR-005-S-M | Yes | `each_version_has_its_bindings`, `an_update_can_turn_queue_mode_on_and_off` |
-| SMS Number | CR-006-S-M | CR-006-S-M | Yes | `a_register_is_written_as_each_version_has_it`, `an_update_changes_what_it_has_and_no_more`. The application gets it. There is no SMS binding. |
+| SMS Number | CR-006-S-M | CR-006-S-M | Partly | `a_register_is_written_as_each_version_has_it`, `an_update_changes_what_it_has_and_no_more`. The application gets it as the client sent it, and its form is not checked (Transport 6.4.3-7). There is no SMS binding. |
 | Objects and Object Instances | CR-007-S-M | CR-007-S-M | Yes | `what_leshan_sends_is_read_and_written_the_same`, `a_register_in_blocks_registers_with_all_objects`, `an_object_with_a_version_that_cannot_be_read_does_not_stop_a_register_or_an_update` |
 | Update | CR-008-S-M | CR-008-S-M | Yes | `an_update_changes_what_it_has_and_no_more`, `only_the_identity_that_registered_updates_and_deregisters` |
 | De-register | CR-009-S-M | CR-009-S-M | Yes | `a_client_stays_registered_until_it_deregisters` |
@@ -396,6 +396,7 @@ Where the text can be read in more than one way, and what we do:
 | RFC 7641, 4.4 | A notification that is sent again MUST get the sequence number that is current at that time. Which one is that, when numbers are counted and not taken from a clock? | The highest that the observation has had. So a retransmission has its own number again, as no other notification of the observation is sent before it is acknowledged (`one_notification_is_outstanding_and_the_newest_value_wins`). The RFC says that a counter which goes up with each change of the resource needs no new number while the resource stays the same. Ours goes up with each notification. If the value has changed meanwhile, the old value goes out again with its old number, and the new value follows with a new one. In two cases a higher number has gone out before, and the text is not met: the answer to a request to observe that arrives twice is the same again, as RFC 7252, 4.2, has it, and a message of an observation goes on when the server has used its token for a new request. With a new number the server would take the old value for the newest |
 | RFC 7959, 2.3 | Blocks of a request with "mismatching Content-Format Options" MUST NOT be put together. Does one with no such option mismatch? | No, as there are no two options that differ. It is taken to be in the format of the first block (`a_block_that_does_not_say_its_format_is_of_the_one_before`). When the first has none and a later one has, the request has none |
 | Core 5.1.2 | A `pmax` that does not fit `pmin` is ignored. Does the default (`/1/x/3`), or one from a level above, count in its place? | No, there is no `pmax` then. The default is for when the parameter is absent, and it is there (`a_pmax_that_is_ignored_leaves_none`). The same goes for a `pmax` of 0 |
+| Core 6.1.7.4 and Transport 6.4.2 | What can a Bootstrap-Read read? In Core it is the Server object (1) and the Access Control object (2). In Transport it is only the second, and anything else MUST be an error. The two contradict each other | Both objects, as Core has it (`only_the_server_and_the_access_control_objects_can_be_read`). That section is about what the operation is for: a bootstrap server looks at the accounts there are before it adds one. Transport is about how it is sent. In LwM2M 1.2.2 the same table of Transport has both objects |
 | Core E.6; 1.0.2, E.6 | An empty Package URI, or a Package of nothing, resets the state of a firmware update. Also while the package is being installed? | No, it gets 4.05 then (`an_update_that_is_being_installed_goes_on`). The figure in E.6.1 has this step only from the state Downloaded. The table of the resources has it without naming a state, and so we take it while Downloading too. An install that has begun cannot be taken back |
 | Core E.6; 1.0.2, E.6.1 | Errors of a firmware update MUST be reported only by the Update Result. But the example there has a Write return "a Success or Failure" | A Write that has done its part gets 2.04, whatever is wrong with the package or the URI (`what_is_wrong_with_a_whole_package_only_the_result_says`, `a_uri_that_cannot_be_fetched_never_reaches_the_firmware`). One whose package cannot be stored has failed, so it gets an error code, and the Update Result says why (`a_piece_that_cannot_be_stored_ends_the_transfer_with_its_result`). The server then does not send the rest |
 
