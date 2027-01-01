@@ -66,6 +66,31 @@ fn a_server_has_a_certificate_with_its_name() {
     }
 }
 
+/// RFC 7925, section 4.4.1, and RFC 7252, section 9.1.3.3.
+#[test]
+fn a_certificate_with_a_wildcard_in_any_name_is_of_no_server() {
+    let is_of = |common_name: &str, names: Names<'_>| {
+        let certificate = certificate(common_name, names).read().unwrap();
+        ServerName::new("example.com").is_in(&certificate, Forms::ALL)
+    };
+    let right = (DNS_NAME, &b"example.com"[..]);
+    for other in [
+        (DNS_NAME, &b"*.example.com"[..]),
+        (DNS_NAME, b"*"),
+        (DNS_NAME, b"a*.example.org"),
+        (URI, b"coaps://*.example.com"),
+    ] {
+        assert!(!is_of("", &[right, other]), "{other:?}");
+        assert!(!is_of("", &[other, right]), "{other:?}");
+    }
+    assert!(!is_of("*.example.com", &[right]));
+    // What is no DNS name has no wildcard.
+    for common_name in ["example.com", "Server * of ours", ""] {
+        assert!(is_of(common_name, &[right]), "{common_name}");
+    }
+    assert!(is_of("", &[right, (URI, b"coaps://example.com/*")]));
+}
+
 #[test]
 fn a_server_without_a_name_has_a_certificate_with_its_address() {
     let is_of = |host: &str, common_name: &str, names: Names<'_>| {

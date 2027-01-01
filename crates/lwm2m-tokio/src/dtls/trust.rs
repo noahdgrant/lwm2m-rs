@@ -383,6 +383,9 @@ impl ServerCertificate {
     /// is the host that the client connects to. It is for a server that is found by its IP address,
     /// or behind another name.
     ///
+    /// A certificate that has to have the name may have others, but none with a wildcard: with one it is
+    /// refused (RFC 7925, section 4.4.1).
+    ///
     /// The certificate is checked in the same way when the bootstrap server connects to the device.
     /// It then has to have this name too, or the host of the bootstrap server's account. Only one
     /// that is known in full, or by its hash, does without it then, also for a device of LwM2M 1.0:

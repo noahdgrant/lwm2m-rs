@@ -50,11 +50,14 @@ impl ServerName {
     }
 
     /// Whether the certificate is of this server, by a name that counts (RFC 7252, section
-    /// 9.1.3.3). A wildcard is of no server (RFC 7925, section 4.4.1).
+    /// 9.1.3.3). One with a wildcard in any name is of no server (RFC 7925, section 4.4.1).
     pub fn is_in(&self, certificate: &Certificate, forms: Forms) -> bool {
         let Ok(names) = names(certificate) else {
             return false;
         };
+        if has_wildcard(certificate, &names) {
+            return false;
+        }
         let mut names = names.iter().filter(|name| forms.count(name));
         names.any(|name| match name {
             Name::Dns(name) | Name::Common(name) => self.is(name),
@@ -117,6 +120,20 @@ fn names(certificate: &Certificate) -> Result<Vec<Name>, Error> {
         _ => None,
     });
     Ok(names.collect())
+}
+
+/// Whether there is a wildcard in a DNS name of the certificate, which these are the names of. The
+/// Common Name can be one too, also where it does not count, and it can be any other text.
+fn has_wildcard(certificate: &Certificate, names: &[Name]) -> bool {
+    let is_dns_name = |name: &str| matches!(name_to_ask_for(&name.replace('*', "a")), Ok(Some(_)));
+    let in_common_name =
+        common_name(certificate).is_some_and(|name| name.contains('*') && is_dns_name(&name));
+    in_common_name
+        || names.iter().any(|name| match name {
+            Name::Dns(name) => name.contains('*'),
+            Name::Uri(uri) => host(uri).is_some_and(|host| host.contains('*')),
+            Name::Ip(_) | Name::Common(_) => false,
+        })
 }
 
 /// Which forms of names count in a certificate.

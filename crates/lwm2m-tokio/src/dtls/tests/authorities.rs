@@ -804,6 +804,32 @@ fn only_a_certificate_that_is_not_known_in_full_needs_the_name() {
     }
 }
 
+/// RFC 7925, section 4.4.1, where LwM2M has the name compared (LwM2M Transport 1.1, section 5.2.8.3).
+#[test]
+fn a_server_with_a_wildcard_is_refused_unless_its_certificate_is_known_in_full() {
+    use CertificateUsage::*;
+
+    let refused = Err(PeerRejected::CertificateUnknown);
+    let names = [
+        (DNS_NAME, &b"example.com"[..]),
+        (DNS_NAME, b"*.example.com"),
+    ];
+    let shown = chain(&Template::new("", &SERVER).names(&names), &middle());
+    let key = SERVER.public();
+    for (usage, stored, expected) in [
+        (CaConstraint, &shown[1], refused),
+        (TrustAnchorAssertion, &shown[1], refused),
+        (ServiceCertificateConstraint, &key, refused),
+        (DomainIssuedCertificate, &key, refused),
+        (ServiceCertificateConstraint, &shown[0], Ok(())),
+        (DomainIssuedCertificate, &shown[0], Ok(())),
+    ] {
+        let expect = ServerCertificate::new(usage, Matching::Exact, &stored[..]).unwrap();
+        let says = client_says(expect.with_checks(checks()), &shown);
+        assert_eq!(says, expected, "{usage:?}");
+    }
+}
+
 #[test]
 fn a_certificate_that_is_known_by_its_key_alone_needs_the_name() {
     use CertificateUsage::*;
