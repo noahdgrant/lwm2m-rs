@@ -10,10 +10,15 @@ use lwm2m_client::{
         AccessControl, AccessControlInstance, AccessRights, Credentials, Security, SecurityAccount,
     },
 };
-use lwm2m_core::{data::Node, links::Version, path::Path, status::StatusCode};
+use lwm2m_core::{
+    data::{DataFormat, Node},
+    links::Version,
+    path::Path,
+    status::StatusCode,
+};
 use lwm2m_interop::{LeshanClient, Network, soon};
 use lwm2m_server::{
-    AnyNameFromAnywhere, Config, Event as ServerEvent, Refusal, RequestError,
+    AnyNameFromAnywhere, Config, Content, Event as ServerEvent, Refusal, Request, RequestError,
     bootstrap::{
         Account, Answers, BootstrapRequest, Config as BootstrapConfig, Configuration, Event,
         Provider,
@@ -113,6 +118,15 @@ impl<A: Clone + std::fmt::Debug + Ord + Send + Sync + 'static> Servers<A> {
 
     async fn answered(&mut self) -> Answers {
         soon("the answers", self.answers.recv()).await.unwrap()
+    }
+
+    async fn read_the_device(&self, manufacturer: &str) {
+        let read = Request::read(Path::Instance(3, 0)).with_format(DataFormat::Tlv);
+        let answer = soon("the answer", self.server.send(NAME, read)).await;
+        let Content::Nodes(nodes) = answer.unwrap().content else {
+            panic!("no values");
+        };
+        assert!(nodes.contains(&node("/3/0/0", manufacturer)), "{nodes:?}");
     }
 
     /// Waits for the client to register, and returns its lifetime.
@@ -234,6 +248,7 @@ async fn bootstraps_over_dtls(before: Credentials, given: Credentials, args: &[&
     has_the_account(&servers.answered().await, 0, 1);
     servers.finished().await;
     assert_eq!(servers.registered().await, 86400);
+    servers.read_the_device("Example").await;
     endpoint.deregister().await.unwrap();
 
     let args = [&["-b"], args].concat();
@@ -242,18 +257,19 @@ async fn bootstraps_over_dtls(before: Credentials, given: Credentials, args: &[&
     has_the_account(&servers.answered().await, 1, 0);
     servers.finished().await;
     assert_eq!(servers.registered().await, 86400);
+    servers.read_the_device("Leshan Demo Device").await;
 }
 
 const PRE_SHARED_KEY: [&str; 4] = ["-i", NAME, "-p", "abababababababababababababababab"];
 
-/// Cases 1 and 401, whose Register the last step is.
+/// Case 1, and 401 after it.
 #[tokio::test]
 async fn we_bootstrap_our_client_and_leshans_with_keys_as_in_oma_case_1() {
     let (before, given) = (pre_shared_key(BOOTSTRAP_KEY), pre_shared_key(KEY));
     bootstraps_over_dtls(before, given, &PRE_SHARED_KEY).await;
 }
 
-/// Case 2.
+/// Case 2, and 402 after it.
 #[tokio::test]
 async fn we_bootstrap_our_client_and_leshans_with_certificates_as_in_oma_case_2() {
     let before = pre_shared_key(BOOTSTRAP_KEY);

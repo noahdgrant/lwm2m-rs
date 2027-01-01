@@ -10,6 +10,7 @@ mod firmware;
 mod management;
 mod network;
 mod reporting;
+mod security;
 mod servers;
 mod table;
 mod with_leshans_client;

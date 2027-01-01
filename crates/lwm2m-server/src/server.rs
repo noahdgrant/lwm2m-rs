@@ -2617,6 +2617,18 @@ mod tests {
     }
 
     #[test]
+    fn an_update_begins_the_lifetime_anew() {
+        let mut server = server();
+        let id = register(&mut server, HOME, "dev", 20);
+        let updated = START + seconds(15);
+        let request = update(&id, "", "");
+        assert_eq!(code(&mut server, HOME, &request, updated), "2.04");
+        server.handle_timeout(START + seconds(21));
+        assert_eq!(server.registrations().len(), 1);
+        assert_eq!(server.poll_timeout(), Some(updated + seconds(20)));
+    }
+
+    #[test]
     fn an_update_of_our_client_that_is_lost_three_times_still_comes_before_the_lifetime_ends() {
         let mut server = server();
         let mut objects = (objects::Server::new(1, 60), objects::Device::default());

@@ -2339,6 +2339,18 @@ fn a_post_without_a_format_is_an_execute() {
     }
 }
 
+/// A Write is a PUT or a POST, also of a resource and of one of its instances (LwM2M Transport 1.1.1,
+/// table 6.4.4.-1).
+#[test]
+fn a_post_of_a_value_with_its_format_is_a_write() {
+    let mut peer = Peer::new(objects());
+    assert_eq!(peer.post("/1/0/1", TEXT, "240"), "2.04");
+    assert_eq!(text(&peer.get("/1/0/1")), "240");
+    assert_eq!(peer.post("/3311/0/3/4", TEXT, "green"), "2.04");
+    assert_eq!(text(&peer.get("/3311/0/3/4")), "green");
+    assert_eq!(text(&peer.get("/3311/0/3/0")), "red");
+}
+
 #[test]
 fn an_object_knows_which_server_asks() {
     let read = |request: &mut Request<Contents>| match request.server() {

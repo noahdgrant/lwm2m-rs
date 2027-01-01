@@ -198,7 +198,7 @@ async fn installs_packages(mut device: Updated) {
 }
 
 /// Cases 773 to 778. The results have the numbers of the specification (LwM2M Core 1.1.1, table
-/// E.6-1).
+/// E.6-2).
 async fn says_why_there_is_no_package(mut device: Updated) {
     for (failure, result) in [
         (Failure::NoSpace, 2),
