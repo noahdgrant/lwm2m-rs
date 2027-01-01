@@ -203,12 +203,20 @@ struct State<O, R> {
     ending: Ending,
     #[cfg(feature = "dtls")]
     dtls_failure: Option<DtlsFailure>,
+    /// The last session with the server.
+    #[cfg(feature = "dtls")]
+    last_session: Option<dtls::Session>,
 }
 
 impl<O: Objects, R: Random> Machine for State<O, R> {
     #[cfg(feature = "dtls")]
     fn random(&mut self, bytes: &mut [u8]) {
         self.client.fill_random(bytes);
+    }
+
+    #[cfg(feature = "dtls")]
+    fn last_session(&mut self) -> &mut Option<dtls::Session> {
+        &mut self.last_session
     }
 
     fn arrived(&mut self, arrived: Arrived<'_>) {
@@ -358,6 +366,8 @@ impl<O: Objects, R: Random> Client<O, R> {
                 ending: Ending::default(),
                 #[cfg(feature = "dtls")]
                 dtls_failure: None,
+                #[cfg(feature = "dtls")]
+                last_session: None,
             }),
             changed: Signal::new(),
         })

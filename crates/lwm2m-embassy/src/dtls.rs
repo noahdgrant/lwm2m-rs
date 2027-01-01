@@ -267,7 +267,7 @@ mod tests {
             let key = PreSharedKey::new("dev", "SECRET").unwrap();
             let config = configure(key, ProtocolVersion::V1_1).unwrap();
             let start = Duration::from_secs(5);
-            let mut session = Session::new(config, |seed| seed.fill(number), start);
+            let mut session = Session::new(config, |seed| seed.fill(number), None, start);
             let mut now = start;
             let failure = loop {
                 if let Err(failure) = session.handle_timeout(&mut [0; 1280], now, |_| ()) {
@@ -285,8 +285,12 @@ mod tests {
     fn first_datagram(source: [u8; 32]) -> Vec<u8> {
         let key = PreSharedKey::new("dev", "SECRET").unwrap();
         let config = configure(key, ProtocolVersion::V1_1).unwrap();
-        let mut session =
-            Session::new(config, |seed| seed.copy_from_slice(&source), Duration::ZERO);
+        let mut session = Session::new(
+            config,
+            |seed| seed.copy_from_slice(&source),
+            None,
+            Duration::ZERO,
+        );
         let mut sent = Vec::new();
         let said = |said: Said<'_>| {
             if let Said::Send(datagram) = said {
@@ -312,7 +316,7 @@ mod tests {
     /// The name in the first datagram that is sent with this key.
     fn asked(key: PreSharedKey) -> Result<Option<String>, DtlsFailure> {
         let config = configure(key, ProtocolVersion::V1_1)?;
-        let mut session = Session::new(config, |seed| seed.fill(7), Duration::ZERO);
+        let mut session = Session::new(config, |seed| seed.fill(7), None, Duration::ZERO);
         let mut sent = Vec::new();
         let said = |said: Said<'_>| {
             if let Said::Send(datagram) = said {

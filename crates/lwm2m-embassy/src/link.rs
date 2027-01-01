@@ -95,6 +95,11 @@ pub(crate) trait Machine {
     #[cfg(feature = "dtls")]
     fn random(&mut self, bytes: &mut [u8]);
 
+    /// The last session with this server, which the next handshake goes on with. There is none after
+    /// a handshake that failed.
+    #[cfg(feature = "dtls")]
+    fn last_session(&mut self) -> &mut Option<dtls::Session>;
+
     fn arrived(&mut self, arrived: Arrived<'_>);
 }
 
@@ -132,6 +137,7 @@ fn step(
         return false;
     };
     let mut has_left = false;
+    let was_connecting = !session.is_connected;
     let has_failed = &mut secure.has_failed;
     let result = action(session, &mut |said| match said {
         Said::Send(datagram) => has_left |= transmit(socket, to, datagram),
@@ -142,8 +148,14 @@ fn step(
         Said::Received(data) => machine.arrived(Arrived::Datagram(data)),
         Said::Alert(alert) => machine.arrived(Arrived::Alert(alert)),
     });
+    if was_connecting && session.is_connected {
+        *machine.last_session() = session.kept();
+    }
     if let Err(failure) = result {
         let was_connected = session.is_connected;
+        if !was_connected {
+            *machine.last_session() = None;
+        }
         let alert = session.alert.filter(|_| failure.alert() != session.alert);
         secure.session = None;
         secure.has_failed = true;
@@ -320,7 +332,8 @@ impl Link<'_> {
                     return;
                 }
             };
-            let session = Session::new(config, |seed| machine.random(seed), now());
+            let last = machine.last_session().clone();
+            let session = Session::new(config, |seed| machine.random(seed), last.as_ref(), now());
             secure.session = Some(session);
             if core::mem::take(&mut secure.needs_port) {
                 self.bind();

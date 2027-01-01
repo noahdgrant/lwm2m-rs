@@ -57,6 +57,7 @@ pub(crate) fn configure(key: PreSharedKey, version: ProtocolVersion) -> Result<S
         .max_queue_rx(MAX_QUEUED)
         .max_queue_rx_bytes(MAX_QUEUED_BYTES)
         .max_queue_tx(MAX_QUEUED)
+        .keep_session(true)
         // The session decides which of them end a handshake.
         .ignore_unprotected_alerts(true)
         .with_psk_client(identity, key);
@@ -121,11 +122,24 @@ fn instant(now: Duration) -> Instant {
 impl Session {
     /// It starts with the first [`Self::handle_timeout`], which is due. `fill` fills a slice from
     /// the application's source of randomness, and all that is random in the session comes from that.
-    pub fn new(setup: Setup, fill: impl FnOnce(&mut [u8]), now: Duration) -> Box<Self> {
+    ///
+    /// The server is asked to go on with the `last` session (RFC 5246, section 7.3), if that is with
+    /// the same key and name and not older than a day.
+    pub fn new(
+        setup: Setup,
+        fill: impl FnOnce(&mut [u8]),
+        last: Option<&dtls::Session>,
+        now: Duration,
+    ) -> Box<Self> {
         let mut seed = [0; 32];
         fill(&mut seed);
+        let mut dtls = PskClient::with_random_seed(setup.config, seed, instant(now));
+        if let Some(last) = last {
+            // Otherwise it is a full handshake.
+            dtls.resume(last);
+        }
         Box::new(Self {
-            dtls: PskClient::with_random_seed(setup.config, seed, instant(now)),
+            dtls,
             is_connected: false,
             is_worn: false,
             alert: None,
@@ -133,6 +147,11 @@ impl Session {
             outlasts_alerts: setup.outlasts_alerts,
             timeout: now,
         })
+    }
+
+    /// What the next one can go on with, once connected.
+    pub fn kept(&self) -> Option<dtls::Session> {
+        self.dtls.session()
     }
 
     /// Takes a datagram from the server, which is at the start of the buffer and has this length.
@@ -313,7 +332,7 @@ mod tests {
         let now = Duration::from_secs(1);
         let key = PreSharedKey::new("device", [7; 16]).unwrap();
         let setup = configure(key, ProtocolVersion::V1_1).unwrap();
-        let mut device = Session::new(setup, |seed| seed.fill(1), now);
+        let mut device = Session::new(setup, |seed| seed.fill(1), None, now);
         let config = Config::builder()
             .with_crypto_provider(default_provider())
             .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])

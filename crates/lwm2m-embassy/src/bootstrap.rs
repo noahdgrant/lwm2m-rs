@@ -273,6 +273,9 @@ pub struct Bootstrap<R> {
     begins_anew: bool,
     #[cfg(feature = "dtls")]
     dtls_failure: Option<DtlsFailure>,
+    /// The last session with the server.
+    #[cfg(feature = "dtls")]
+    last_session: Option<dtls::Session>,
 }
 
 /// A run, and the objects that it is for.
@@ -285,6 +288,11 @@ impl<O: Objects, R: Random> Machine for Running<'_, O, R> {
     #[cfg(feature = "dtls")]
     fn random(&mut self, bytes: &mut [u8]) {
         self.bootstrap.machine.fill_random(bytes);
+    }
+
+    #[cfg(feature = "dtls")]
+    fn last_session(&mut self) -> &mut Option<dtls::Session> {
+        &mut self.bootstrap.last_session
     }
 
     fn arrived(&mut self, arrived: Arrived<'_>) {
@@ -348,6 +356,8 @@ impl<R: Random> Bootstrap<R> {
             begins_anew: false,
             #[cfg(feature = "dtls")]
             dtls_failure: None,
+            #[cfg(feature = "dtls")]
+            last_session: None,
         })
     }
 

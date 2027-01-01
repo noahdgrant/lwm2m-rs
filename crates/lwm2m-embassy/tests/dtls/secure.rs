@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use dtls::{Config, Dtls, Output, PskResolver, crypto::Dtls12CipherSuite};
+use dtls::{Config, Dtls, Output, PskResolver, Session, SessionStore, crypto::Dtls12CipherSuite};
 use embassy_futures::select::{Either3, select3};
 use embassy_net::{
     IpAddress, IpEndpoint,
@@ -156,6 +156,25 @@ impl PskResolver for Keys {
     }
 }
 
+/// The sessions that a client can go on with, by their IDs.
+#[derive(Default)]
+struct Kept(Mutex<HashMap<Vec<u8>, Session>>);
+
+impl SessionStore for Kept {
+    fn insert(&self, session: Session) {
+        let mut sessions = self.0.lock().unwrap();
+        sessions.insert(session.id().to_vec(), session);
+    }
+
+    fn get(&self, id: &[u8]) -> Option<Session> {
+        self.0.lock().unwrap().get(id).cloned()
+    }
+
+    fn remove(&self, id: &[u8]) {
+        self.0.lock().unwrap().remove(id);
+    }
+}
+
 /// Which orders the test gives.
 pub enum Order {
     /// It forgets all sessions, as when it starts again.
@@ -206,6 +225,8 @@ pub struct Front {
     pub order: Rc<Signal<NoopRawMutex, Order>>,
     /// The handshakes that were completed, and from where.
     pub connected: Rc<RefCell<Vec<IpEndpoint>>>,
+    /// Which of them went on with an earlier session.
+    pub resumed: Rc<RefCell<Vec<bool>>>,
     /// The name that the device asked for in each of them.
     pub names: Rc<RefCell<Vec<Option<String>>>>,
     /// The sessions that the device has ended.
@@ -230,6 +251,7 @@ impl Front {
             to_device: Rc::default(),
             order: Rc::new(Signal::new()),
             connected: Rc::default(),
+            resumed: Rc::default(),
             names: Rc::default(),
             closed: Rc::default(),
             keys: Arc::new(keys),
@@ -249,7 +271,9 @@ impl Front {
         let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 8], [PacketMetadata::EMPTY; 8]);
         let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
         socket.bind(port).unwrap();
+        let kept = Arc::<Kept>::default();
         let config = Config::builder()
+            .session_store(Arc::clone(&kept) as Arc<dyn SessionStore>)
             .with_crypto_provider(warnings::provider())
             .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
             .with_psk_server(None, Arc::clone(&self.keys) as Arc<dyn PskResolver>)
@@ -332,7 +356,10 @@ impl Front {
                         }
                     }
                 }
-                Either3::Third(Order::Forget) => sessions.clear(),
+                Either3::Third(Order::Forget) => {
+                    sessions.clear();
+                    kept.0.lock().unwrap().clear();
+                }
                 Either3::Third(Order::Close) => {
                     for session in sessions.values_mut() {
                         session.close().unwrap();
@@ -374,6 +401,7 @@ impl Front {
                 Output::ApplicationData(data) => received.push((peer, data.to_vec())),
                 Output::Connected => {
                     self.connected.borrow_mut().push(peer);
+                    self.resumed.borrow_mut().push(session.is_resumed());
                     let name = session.server_name().map(str::to_owned);
                     self.names.borrow_mut().push(name);
                 }

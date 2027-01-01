@@ -177,6 +177,10 @@ struct State<O, R> {
     /// Of those that the device has now, by their Short Server ID.
     #[cfg(feature = "dtls")]
     dtls_failures: Vec<(Option<u16>, DtlsFailure)>,
+    /// The last session with each server. An account whose security changes has another peer, so
+    /// what was with the earlier keys goes with that (LwM2M Transport 1.1, section 5.2.1).
+    #[cfg(feature = "dtls")]
+    last_sessions: Vec<(Peer, Option<dtls::Session>)>,
 }
 
 /// What the link of a peer talks to.
@@ -189,6 +193,17 @@ impl<O: Objects, R: Random + Clone> Machine for Side<'_, O, R> {
     #[cfg(feature = "dtls")]
     fn random(&mut self, bytes: &mut [u8]) {
         self.state.endpoint.fill_random(bytes);
+    }
+
+    #[cfg(feature = "dtls")]
+    fn last_session(&mut self) -> &mut Option<dtls::Session> {
+        let sessions = &mut self.state.last_sessions;
+        let known = sessions.iter().position(|(peer, _)| *peer == self.peer);
+        let index = known.unwrap_or_else(|| {
+            sessions.push((self.peer, None));
+            sessions.len() - 1
+        });
+        &mut sessions[index].1
     }
 
     fn arrived(&mut self, arrived: Arrived<'_>) {
@@ -258,6 +273,9 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
             self.waiting.push(event);
         }
         self.waiting.end_turn();
+        #[cfg(feature = "dtls")]
+        self.last_sessions
+            .retain(|(peer, _)| self.endpoint.security_instance(*peer).is_some());
     }
 
     /// Begins with new sockets. Those of a run that was dropped are gone.
@@ -618,6 +636,8 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
                 is_connecting: false,
                 #[cfg(feature = "dtls")]
                 dtls_failures: Vec::new(),
+                #[cfg(feature = "dtls")]
+                last_sessions: Vec::new(),
             }),
             changed: Signal::new(),
         })

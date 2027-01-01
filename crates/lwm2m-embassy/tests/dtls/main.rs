@@ -340,6 +340,8 @@ fn a_session_that_the_server_has_lost_is_noticed_and_there_is_another() {
     assert_eq!(world.until_event(5), Event::Registered);
     assert_ne!(world.registration().unwrap().id, before);
     assert_works(&mut world, &front);
+    // It asks for the earlier session, which the server does not have (RFC 5246, section 7.3).
+    assert_eq!(*front.resumed.borrow(), [false, false]);
 }
 
 /// The server may just not have got it. A new session would cost a handshake and a Register, and the
@@ -728,6 +730,43 @@ fn it_registers_again_when_the_server_ends_the_session() {
     assert_eq!(noted_alert(&world), Some(0));
     assert_eq!(world.until_event(5), Event::Registered);
     assert_works(&mut world, &front);
+    assert_eq!(*front.resumed.borrow(), [false, true]);
+}
+
+/// RFC 5246, section 7.3, and RFC 7925, section 7.
+#[test]
+fn it_goes_on_with_its_session_whichever_datagram_is_lost_repeated_or_late() {
+    for (to_server, index, fate) in faults() {
+        let (mut world, front) = registered();
+        front.order.signal(Order::Close);
+        let lost = Event::RegistrationLost(Failure::Disconnected);
+        assert_eq!(world.until_event(1), lost);
+        let way = match to_server {
+            true => &front.to_server,
+            false => &front.to_device,
+        };
+        let fault = (to_server, way.count.get() + index, fate);
+        set_fault(&front, fault);
+        world.until(60, |world| world.client.is_registered());
+        assert_works(&mut world, &front);
+        assert_eq!(*front.resumed.borrow(), [false, true], "{fault:?}");
+    }
+}
+
+/// What made it fail may be the session, so the next one does without (RFC 5246, section 7.2.2).
+#[test]
+fn after_a_handshake_that_failed_the_next_one_is_a_full_one() {
+    let (mut world, front) = registered();
+    front.to_device.set(|_| Fate::Lost);
+    let other = Ipv4Address::new(10, 0, 0, 77);
+    world.device.set_config_v4(ConfigV4::Static(address(other)));
+    world.pass(1);
+    front.order.signal(Order::Forge(wrong_hello()));
+    world.settle();
+    assert_eq!(world.client.dtls_failure(), Some(DtlsFailure::Refused));
+    front.to_device.set(|_| Fate::Arrives);
+    world.until(100, |world| world.client.is_registered());
+    assert_eq!(*front.resumed.borrow(), [false, false]);
 }
 
 /// RFC 9325, section 4.4, and LwM2M Transport 1.1, section 6.4.3.
@@ -756,6 +795,8 @@ fn a_session_that_has_sent_as_much_as_its_key_is_good_for_is_replaced_once_nothi
     let connected = front.connected.borrow()[0];
     assert_eq!(*front.closed.borrow(), [connected]);
     assert_works(&mut world, &front);
+    // That has keys of its own, which is what the limit is for, but no key exchange.
+    assert_eq!(*front.resumed.borrow(), [false, true]);
 }
 
 #[test]
@@ -774,6 +815,7 @@ fn a_new_address_has_a_new_session_and_the_same_one_does_not() {
     assert_eq!(registration.address.addr, other.into());
     assert_eq!(front.connected.borrow().last(), Some(&registration.address));
     assert_works(&mut world, &front);
+    assert_eq!(*front.resumed.borrow(), [false, true]);
 }
 
 #[test]
@@ -1220,7 +1262,7 @@ fn a_bootstrap_over_dtls_does_not_wait_for_a_request_of_the_run_before() {
     front.to_server.with(<[u8]>::to_vec);
     world.until(100, |_| finished.get());
     assert!(Instant::now() - began < embassy_time::Duration::from_secs(200));
-    assert_eq!(front.connected.borrow().len(), 2);
+    assert_eq!(*front.resumed.borrow(), [false, true]);
 }
 
 /// A bootstrap server that says what it has seen.
@@ -1457,8 +1499,23 @@ fn an_endpoint_goes_on_with_the_others_when_one_session_ends() {
     it.first.order.signal(Order::Forget);
     it.world.pass(u64::from(LIFETIME) + 100);
     it.until_registered(5);
-    assert_eq!(it.first.connected.borrow().len(), 2);
-    assert_eq!(it.second.connected.borrow().len(), 2);
+    assert_eq!(*it.first.resumed.borrow(), [false, false]);
+    assert_eq!(*it.second.resumed.borrow(), [false, true]);
+}
+
+/// What was with the earlier keys goes with them (LwM2M Transport 1.1, section 5.2.1).
+#[test]
+fn an_endpoint_begins_anew_with_a_server_whose_account_a_bootstrap_has_written() {
+    let mut it = Several::new();
+    it.until_registered(5);
+    it.world.pass(10);
+    it.endpoint.bootstrap().unwrap();
+    let first = Rc::clone(&it.first.connected);
+    it.world.until(30, |_| first.borrow().len() == 2);
+    it.until_registered(5);
+    for front in [&it.provisioning, &it.first, &it.second] {
+        assert_eq!(*front.resumed.borrow(), [false, false]);
+    }
 }
 
 #[test]
@@ -1480,7 +1537,7 @@ fn an_endpoint_replaces_a_session_that_has_sent_as_much_as_its_key_is_good_for()
     }
     it.until_registered(5);
     it.world.settle();
-    assert_eq!(it.first.connected.borrow().len(), 2);
+    assert_eq!(*it.first.resumed.borrow(), [false, true]);
     let connected = it.first.connected.borrow()[0];
     assert_eq!(*it.first.closed.borrow(), [connected]);
     assert_eq!(it.second.connected.borrow().len(), 1);
@@ -1647,7 +1704,7 @@ fn an_endpoint_with_a_new_address_has_new_sessions() {
     let registration = it.world.registration().unwrap();
     assert_eq!(registration.address.addr, other.into());
     for front in [&it.first, &it.second] {
-        assert_eq!(front.connected.borrow().len(), 2);
+        assert_eq!(*front.resumed.borrow(), [false, true]);
     }
     assert_eq!(it.provisioning.connected.borrow().len(), 1);
 }
