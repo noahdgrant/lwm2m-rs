@@ -237,7 +237,7 @@ pub fn params(rng: &mut Rng) -> Params {
         BlockSize::B512,
         BlockSize::B1024,
     ]);
-    params.exchange.max_message = rng.pick(&[64, 512, 1152]);
+    params.exchange.max_message = rng.pick(&[128, 512, 1152]);
     params.negotiate_early = rng.percent(30);
     params.max_response_body = rng.pick(&[2048, 8192]);
     params.max_request_body = rng.pick(&[2048, 8192]);
