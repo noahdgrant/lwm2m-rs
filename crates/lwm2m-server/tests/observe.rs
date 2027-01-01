@@ -783,15 +783,11 @@ fn a_last_notification_that_is_large_ends_the_observation() {
 
 #[test]
 fn a_last_notification_whose_first_block_is_no_use_ends_the_observation() {
-    let mut too_large = first_block(content(42, ""));
-    // 70,000 bytes.
-    too_large.add_option(CoapOption::Size2, vec![1, 0x11, 0x70]);
-    let mut invalid = first_block(response(ResponseType::NotFound));
-    invalid.payload.truncate(100);
-    for (last, failure) in [(too_large, Failure::TooLarge), (invalid, Failure::Invalid)] {
+    for last in [content(42, ""), response(ResponseType::NotFound)] {
         let (mut server, _, id, _, request) = package_observed();
-        // As it is, with the options that say how large it is.
-        let mut last = last;
+        // It is shorter than it says.
+        let mut last = first_block(last);
+        last.payload.truncate(100);
         last.set_token(request.get_token().to_vec());
         last.header.set_type(MessageType::NonConfirmable);
         last.header.message_id = 0x3333;
@@ -804,7 +800,7 @@ fn a_last_notification_whose_first_block_is_no_use_ends_the_observation() {
         else {
             panic!("{events:?}");
         };
-        assert_eq!(*result, Err(RequestError::Transfer(failure)));
+        assert_eq!(*result, Err(RequestError::Transfer(Failure::Invalid)));
         assert_eq!(*reason, ObservationEnd::Stopped);
         server.observe(&id, &PACKAGE.into(), START).unwrap();
     }

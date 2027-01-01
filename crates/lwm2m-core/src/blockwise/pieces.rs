@@ -99,7 +99,7 @@ impl Transfers {
         }
         if block.num == 0 {
             if self.uploads.len() + self.streams.len() >= self.params.max_transfers {
-                return self.reply(&packet, bare(ResponseType::RequestEntityTooLarge));
+                return self.reply(&packet, self.in_one_block());
             }
             self.next_stream = self.next_stream.wrapping_add(1);
             self.streams.push(Stream {

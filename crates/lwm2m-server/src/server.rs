@@ -3080,26 +3080,35 @@ mod tests {
     fn a_client_sends_bodies_in_blocks_up_to_a_limit() {
         let mut server = server();
         let register = |endpoint| register_request(endpoint, 60);
-        let send = || request(CON, POST, "/dp", "x");
-        // Of the last, the server has one body more than it takes at a time.
-        for (mut block, size, expected, max) in [
-            (register("a"), 4097, "4.13", Some(4096)),
-            (register("b"), 4096, "2.31", None),
-            (send(), 16 * 1024 + 1, "4.13", Some(16 * 1024)),
-            (send(), 16 * 1024, "2.31", None),
-            (register("c"), 100, "2.31", None),
-            (register("d"), 100, "2.31", None),
-            (register("e"), 100, "4.13", None),
-        ] {
-            block.payload = vec![b' '; 64];
-            // The first of 64 bytes, and more follow.
-            block.add_option(CoapOption::Block1, vec![0b1010]);
-            let size = u32::try_from(size).unwrap().to_be_bytes().to_vec();
-            block.add_option(CoapOption::Size1, size);
+        let mut ask = |mut block: Packet, number: u16| {
+            block.payload = vec![b' '; 1024];
+            // More follow.
+            let option = (number << 4 | 0b1110).to_be_bytes().to_vec();
+            block.add_option(CoapOption::Block1, option);
+            // It says how much it has in all, which is no matter (RFC 7959, section 4).
+            block.add_option(CoapOption::Size1, vec![1, 0, 0]);
             let answer = exchange(&mut server, HOME, &block, START);
-            assert_eq!(answer.header.get_code(), expected);
-            assert_eq!(max_size(&answer), max);
+            (answer.header.get_code(), max_size(&answer))
+        };
+        let goes_on = ("2.31".to_owned(), None);
+        for (path, max) in [("/rd", 4), ("/dp", 16)] {
+            for number in 0..=max {
+                let block = match path {
+                    "/rd" => register("a"),
+                    _ => request(CON, POST, path, "x"),
+                };
+                let expected = match number < max {
+                    true => goes_on.clone(),
+                    false => ("4.13".to_owned(), Some(usize::from(max) * 1024)),
+                };
+                assert_eq!(ask(block, number), expected, "{path} {number}");
+            }
         }
+        // One body more than it takes at a time. One that needs no blocks is taken.
+        for endpoint in ["a", "b", "c", "d"] {
+            assert_eq!(ask(register(endpoint), 0), goes_on);
+        }
+        assert_eq!(ask(register("e"), 0), ("4.13".to_owned(), Some(1024)));
     }
 
     #[test]

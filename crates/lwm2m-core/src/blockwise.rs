@@ -773,10 +773,8 @@ impl Outgoing {
             return Next::Fail(Failure::Invalid);
         }
         let size = received.saturating_add(response.payload.len());
-        let announced = size_option(&response, CoapOption::Size2).unwrap_or(0);
-        if (block.more || received > 0) && size > params.max_response_body
-            || block.more && announced > params.max_response_body
-        {
+        // Not the size that it says, which changes nothing (RFC 7959, section 4).
+        if (block.more || received > 0) && size > params.max_response_body {
             return Next::Fail(Failure::TooLarge);
         }
         let tag = response.get_first_option(CoapOption::ETag);
@@ -2325,6 +2323,19 @@ impl Transfers {
         let _ = in_blocks;
     }
 
+    /// The refusal of a request in blocks while there are too many others. One that fits in a message is
+    /// still taken (RFC 7252, section 5.9.2.9).
+    fn in_one_block(&self) -> Packet {
+        let mut refusal = bare(ResponseType::RequestEntityTooLarge);
+        let limit = self.params.block_size.bytes();
+        set_size_option(
+            &mut refusal,
+            CoapOption::Size1,
+            limit.min(self.params.max_request_body),
+        );
+        refusal
+    }
+
     /// Takes a block of a request, with its Block2 option. Returns the request once it is whole, and
     /// what it says of the blocks of its response.
     fn receive_upload(
@@ -2354,8 +2365,8 @@ impl Transfers {
             return None;
         }
         let size = received.saturating_add(packet.payload.len());
-        let announced = size_option(&packet, CoapOption::Size1).unwrap_or(0);
-        if size.max(announced) > limit {
+        // Not the size that it says, which changes nothing (RFC 7959, section 4).
+        if size > limit {
             let mut refusal = bare(ResponseType::RequestEntityTooLarge);
             set_size_option(&mut refusal, CoapOption::Size1, limit);
             self.reply(&packet, refusal);
@@ -2365,8 +2376,7 @@ impl Transfers {
         #[cfg(feature = "pieces")]
         let held = held + self.streams.len();
         if block.more && held >= self.params.max_transfers {
-            // No Size1 option: it is not the size that is too large.
-            self.reply(&packet, bare(ResponseType::RequestEntityTooLarge));
+            self.reply(&packet, self.in_one_block());
             return None;
         }
         if block.more {
@@ -4171,16 +4181,14 @@ mod tests {
             let put = request(RequestType::Put, "a", body(16));
             with(put, CoapOption::Block1, num, true, 16)
         };
-        // As soon as the peer says so.
+        // Once it is, and not when the peer says so (RFC 7959, section 4).
         let mut first = put(0);
         set_size_option(&mut first, CoapOption::Size1, 41);
-        let refusal = ask(&mut server, first, 1);
+        assert_eq!(show(&ask(&mut server, first, 2)), "2.31 1:0/1/16");
+        assert_eq!(show(&ask(&mut server, put(1), 3)), "2.31 1:1/1/16");
+        let refusal = ask(&mut server, put(2), 4);
         assert_eq!(show(&refusal), "4.13");
         assert_eq!(size_option(&refusal, CoapOption::Size1), Some(40));
-        // Or once it is.
-        assert_eq!(show(&ask(&mut server, put(0), 2)), "2.31 1:0/1/16");
-        assert_eq!(show(&ask(&mut server, put(1), 3)), "2.31 1:1/1/16");
-        assert_eq!(show(&ask(&mut server, put(2), 4)), "4.13");
         assert!(server.uploads.is_empty());
     }
 
@@ -4190,7 +4198,7 @@ mod tests {
             max_response_body: 40,
             ..params(BlockSize::B16)
         };
-        for (announced, blocks) in [(Some(41), 1), (None, 3)] {
+        for (announced, blocks) in [(Some(41), 3), (None, 3)] {
             let mut client = Transfers::new(limited, 1);
             let id = client.send(request(RequestType::Get, "a", vec![])).unwrap();
             for num in 0..blocks {
@@ -4223,7 +4231,7 @@ mod tests {
         }
         let refusal = ask(&mut server, put(4), 4);
         assert_eq!(show(&refusal), "4.13");
-        assert_eq!(size_option(&refusal, CoapOption::Size1), None);
+        assert_eq!(size_option(&refusal, CoapOption::Size1), Some(16));
         // One of those open can start again.
         assert_eq!(show(&ask(&mut server, put(0), 5)), "2.31 1:0/1/16");
 
@@ -5275,9 +5283,8 @@ mod tests {
 
     #[test]
     fn a_first_block_that_is_no_use_ends_the_observation_only_when_it_is_the_last() {
-        // Its size is over the limit, or it is shorter than its option says.
-        let mut too_large = first_block(2, 1, 2);
-        set_size_option(&mut too_large, CoapOption::Size2, 70_000);
+        // It is over the limit, or it is shorter than its option says.
+        let too_large = first_block(2, 1, 2);
         let mut invalid = first_block(2, 1, 2);
         invalid.payload.truncate(10);
         for (block, failure) in [(too_large, Failure::TooLarge), (invalid, Failure::Invalid)] {
@@ -5287,6 +5294,7 @@ mod tests {
             error.header.code = MessageClass::Response(ResponseType::NotFound);
             for (notification, last) in [(block, false), (value, true), (error, true)] {
                 let mut client = observes();
+                client.params.max_response_body = 15;
                 receive(&mut client, &notification);
                 let lost = Event::NotificationLost {
                     token: b"status".to_vec(),
