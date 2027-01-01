@@ -30,7 +30,7 @@ The text has many more rules than these lists. Each text gets a page with a row 
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
-| [Core 1.1.1, appendix E](conformance/core-objects.md) | 96 | 66 | 18 | 0 | 12 | 0 |
+| [Core 1.1.1, appendix E](conformance/core-objects.md) | 96 | 67 | 17 | 0 | 12 | 0 |
 | [Core 1.1.1](conformance/core.md) | 292 | 243 | 31 | 1 | 17 | 0 |
 | [LwM2M 1.0.2](conformance/lwm2m-1.0.2.md) | 35 | 25 | 7 | 1 | 2 | 0 |
 | [RFC 6690](conformance/rfc6690.md) | 20 | 11 | 2 | 1 | 6 | 0 |
@@ -40,7 +40,7 @@ The text has many more rules than these lists. Each text gets a page with a row 
 | [RFC 8132](conformance/rfc8132.md) | 19 | 10 | 2 | 2 | 5 | 0 |
 | [RFC 8428](conformance/rfc8428.md) | 36 | 22 | 5 | 2 | 7 | 2 |
 | [Transport 1.1.1](conformance/transport.md) | 112 | 62 | 25 | 3 | 22 | 0 |
-| All | 804 | 589 | 110 | 12 | 93 | 3 |
+| All | 804 | 590 | 109 | 12 | 93 | 3 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
@@ -116,7 +116,7 @@ The tables are about `lwm2m` with its default features, `client`, `server`, `tok
 | Bootstrap information of the smartcard at Register and Update | CR-010-C-O | CR-010-C-O | No | No smartcard. |
 | No Security object, and no OSCORE object, in the list | CR-0011-C-M | CR-0011-C-M | Yes | `security_objects_are_not_listed` |
 | Object versions in the list | CR-0012-C-M | CR-0012-C-M, CR-014-C-M | Yes | `a_register_has_the_lifetime_and_the_versions_of_the_objects` |
-| Registration control resources (`/1/x/13` to `/1/x/20`) | – | CR-013-C-O | Partly | `servers_register_in_their_order_and_those_without_one_at_once`, `the_retry_resources_say_when_a_server_has_failed`, `a_failure_makes_the_device_bootstrap_unless_the_server_says_not_to`. After the last attempt it tries again a day later, unless the application turns that off, also when `/1/x/19` says that there is no other sequence (Core E.2). And the delay in `/1/x/14` counts again after each start, not only until the first registration after a bootstrap. |
+| Registration control resources (`/1/x/13` to `/1/x/20`) | – | CR-013-C-O | Partly | `servers_register_in_their_order_and_those_without_one_at_once`, `the_retry_resources_say_when_a_server_has_failed`, `a_failure_makes_the_device_bootstrap_unless_the_server_says_not_to`. After the last attempt it tries again a day later, unless the application turns that off, also when `/1/x/19` says that there is no other sequence (Core E.2). |
 
 ### Device management
 
