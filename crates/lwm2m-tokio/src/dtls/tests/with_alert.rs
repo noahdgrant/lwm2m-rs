@@ -45,6 +45,27 @@ fn a_handshake_without_the_extended_master_secret_ends_with_an_alert() {
     assert_eq!(fatal(&device.take_sent().concat()), HANDSHAKE_FAILURE);
 }
 
+/// Nobody can then tell the client whether its handshake is the first of the session for the server
+/// (RFC 5746, section 1), which a client may end the handshake for (section 3.4).
+#[test]
+fn a_client_does_not_connect_to_a_server_without_renegotiation_info() {
+    let now = Instant::now();
+    let mut server = server(DtlsConfig::default(), now);
+    let mut device = Device::new(HERE, "device", now);
+    for _ in 0..2 {
+        server.receive(device.address, &device.take_sent().remove(0), now);
+        let answer = take_sent(&mut server).remove(0).1;
+        // A HelloVerifyRequest comes first.
+        let answer = match message(&answer).0 {
+            2 => without_extension(&answer, RENEGOTIATION_INFO),
+            _ => answer,
+        };
+        device.receive(&answer, now);
+    }
+    assert!(device.failed.is_some());
+    assert_eq!(fatal(&device.take_sent().concat()), HANDSHAKE_FAILURE);
+}
+
 /// Computes what is in the Finished of one side wrong.
 #[derive(Debug)]
 struct Miscounts {

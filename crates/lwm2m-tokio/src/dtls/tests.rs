@@ -1280,10 +1280,11 @@ fn a_client_asks_for_no_srtp() {
     assert!(extensions.contains_key(&23) && !extensions.contains_key(&14));
 }
 
-/// The numbers of extensions: Supported Groups (RFC 8422, section 5.1.1), and Extended Master Secret
-/// (RFC 7627, section 5.1).
+/// The numbers of extensions: Supported Groups (RFC 8422, section 5.1.1), Extended Master Secret
+/// (RFC 7627, section 5.1), and Renegotiation Information (RFC 5746, section 3.2).
 const SUPPORTED_GROUPS: usize = 10;
 const EXTENDED_MASTER_SECRET: usize = 23;
+const RENEGOTIATION_INFO: usize = 0xFF01;
 
 /// The same datagram, which begins with a ClientHello or a ServerHello, without this extension in it.
 fn without_extension(hello: &[u8], extension: usize) -> Vec<u8> {
