@@ -24,9 +24,9 @@ use lwm2m_core::{
 use lwm2m_server::{Config, Event, Registration};
 use lwm2m_tokio::{
     AccountConnector, Alert, Certificate, CertificateChecks, CertificateKeyPair, Client,
-    ClientEvent, Connection, Connector, DtlsConfig, DtlsConnector, DtlsCredentials, DtlsIdentity,
-    DtlsPeer, DtlsServer, Endpoint, EndpointEvent, Notification, PreSharedKey, RawKeyPair,
-    RawPublicKey, Server, ServerCertificate, ServerTransport,
+    ClientEvent, Connection, Connector, DtlsConfig, DtlsConnector, DtlsCredentials, DtlsError,
+    DtlsIdentity, DtlsPeer, DtlsServer, Endpoint, EndpointEvent, Notification, PreSharedKey,
+    RawKeyPair, RawPublicKey, Server, ServerCertificate, ServerTransport,
 };
 use tokio::{net::UdpSocket, sync::broadcast::Receiver as Events, time::timeout};
 
@@ -476,6 +476,93 @@ async fn a_client_finds_out_at_once_that_the_server_has_stopped() {
     let lost = Said::RegistrationLost(Failure::Disconnected);
     wait_for(&mut events, |event| *event == lost).await;
     registered(&mut events).await;
+}
+
+/// Reads from the device until it has registered anew, in another session.
+async fn read_until_registered_anew(
+    server: &Server<DtlsPeer>,
+    events: &mut Events<Event<DtlsPeer>>,
+) {
+    let before = device(server, "device").await.address;
+    while events.try_recv().is_ok() {}
+    let reads = async {
+        loop {
+            // One may be on its way when the device ends the session.
+            let _ = server.read("device", Path::Resource(3, 0, 0)).await;
+        }
+    };
+    let registers = async {
+        loop {
+            if let Event::Registered { .. } = events.recv().await.unwrap() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        registered = timeout(SOON, registers) => registered.unwrap(),
+        () = reads => {}
+    }
+    assert_ne!(device(server, "device").await.address, before);
+    let name = server.read("device", Path::Resource(3, 0, 0)).await;
+    assert_eq!(name.unwrap()[0].value, "ACME".into());
+}
+
+/// RFC 9325, section 4.4, and LwM2M Transport 1.1, section 6.4.3.
+#[tokio::test]
+async fn a_client_replaces_a_session_that_has_sent_as_much_as_its_key_is_good_for() {
+    let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
+    let (server, mut at_server, address) = serve(transport).await;
+    let connector = connector(address, "device").worn_after(20);
+    let (_client, mut events) = start_with(connector, Register::new("device", 300)).await;
+    registered(&mut events).await;
+    read_until_registered_anew(&server, &mut at_server).await;
+    // It is no failure.
+    registered(&mut events).await;
+    while let Ok(event) = events.try_recv() {
+        let is_fine = matches!(event, ClientEvent::Client(Said::Registered));
+        assert!(is_fine, "{event:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_endpoint_replaces_a_session_that_has_sent_as_much_as_its_key_is_good_for() {
+    let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
+    let (server, mut at_server, address) = serve(transport).await;
+    let credentials = Credentials::PreSharedKey {
+        identity: "device".into(),
+        key: vec![1; 16],
+    };
+    let account = SecurityAccount::server(1, format!("coaps://{address}"), credentials);
+    let mut device = Device::default();
+    device.manufacturer = Some("ACME".into());
+    let (endpoint, driver) = Endpoint::new(
+        move |_: &(Security, ServerObject, Device), _| {
+            Ok::<_, DtlsError>(connector(address, "device").worn_after(20))
+        },
+        Register::new("device", 300),
+        (Security::new(account), ServerObject::new(1, 300), device),
+        EndpointConfig::default(),
+    )
+    .unwrap();
+    let mut events = endpoint.events().unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    let mut count = 0;
+    let mut is_registered = |event: EndpointEvent| {
+        let EndpointEvent::Endpoint(EndpointSaid::Server { event, .. }) = &event else {
+            panic!("{event:?}");
+        };
+        assert!(matches!(event, Said::Registered), "{event:?}");
+        count += 1;
+    };
+    is_registered(timeout(SOON, events.recv()).await.unwrap().unwrap());
+    read_until_registered_anew(&server, &mut at_server).await;
+    // It is no failure.
+    is_registered(timeout(SOON, events.recv()).await.unwrap().unwrap());
+    while let Ok(event) = events.try_recv() {
+        is_registered(event);
+    }
+    assert!(count >= 2);
 }
 
 #[tokio::test]

@@ -46,6 +46,7 @@ pub struct DtlsConnector {
     /// What it asks for, but with a certificate, whose [`Verifier`](super::trust::Verifier) has it.
     server_name: Option<String>,
     outlasts_alerts: bool,
+    worn_after: Option<u64>,
 }
 
 impl fmt::Debug for DtlsConnector {
@@ -105,6 +106,17 @@ impl DtlsConnector {
             suites: None,
             server_name: None,
             outlasts_alerts: false,
+            worn_after: None,
+        }
+    }
+
+    /// Has each session be replaced after this many records, and not after the 2^23 that are the
+    /// default. It is for tests.
+    #[doc(hidden)]
+    pub fn worn_after(self, records: u64) -> Self {
+        Self {
+            worn_after: Some(records),
+            ..self
         }
     }
 
@@ -180,7 +192,7 @@ impl DtlsConnector {
             Proof::Certificate(own, server) => Proof::Certificate(own, server.of_version(version)),
             proof => proof,
         };
-        Setup::client(proof, suites, name)
+        Setup::client(proof, suites, name, self.worn_after)
     }
 
     /// The same with the roles of DTLS the other way round: what this side takes when that server
@@ -415,6 +427,10 @@ impl Connection for DtlsConnection {
 
     fn is_session(&self) -> bool {
         true
+    }
+
+    fn is_worn(&self) -> bool {
+        self.session.is_worn
     }
 }
 

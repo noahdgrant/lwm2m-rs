@@ -321,6 +321,14 @@ impl Connection for AccountConnection {
             Carrier::Dtls(connection) => connection.is_session(),
         }
     }
+
+    fn is_worn(&self) -> bool {
+        match &self.0 {
+            Carrier::Udp(connection) => connection.is_worn(),
+            #[cfg(feature = "dtls")]
+            Carrier::Dtls(connection) => connection.is_worn(),
+        }
+    }
 }
 
 /// The server of an account cannot be reached here: its URI is malformed or of another scheme, the

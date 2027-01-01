@@ -45,6 +45,7 @@ pub(crate) fn configure(key: PreSharedKey, version: ProtocolVersion) -> Result<S
         key,
         server_name,
         outlasts_alerts,
+        worn_after,
     } = key;
     // Where there are no atomics, this Arc cannot take a `dyn` in another way.
     let key = Arc::from(Box::new(Key(key)) as Box<dyn PskResolver>);
@@ -61,6 +62,9 @@ pub(crate) fn configure(key: PreSharedKey, version: ProtocolVersion) -> Result<S
         .with_psk_client(identity, key);
     if let Some(name) = server_name {
         config = config.with_server_name(name);
+    }
+    if let Some(records) = worn_after {
+        config = config.aead_encryption_limit(records);
     }
     let config = config.build();
     let config = config.map(Arc::new).map_err(|_| DtlsFailure::Unusable)?;
@@ -96,6 +100,9 @@ pub(crate) enum Said<'a> {
 pub(crate) struct Session {
     dtls: PskClient,
     pub is_connected: bool,
+    /// Whether there should be a new session, as this one has protected as many records as its key
+    /// is good for (RFC 9325, section 4.4). The library says so once.
+    pub is_worn: bool,
     /// The last alert that nobody was told of. During the handshake it is mostly not encrypted, so
     /// that it may be forged.
     pub alert: Option<u8>,
@@ -120,6 +127,7 @@ impl Session {
         Box::new(Self {
             dtls: PskClient::with_random_seed(setup.config, seed, instant(now)),
             is_connected: false,
+            is_worn: false,
             alert: None,
             reason: None,
             outlasts_alerts: setup.outlasts_alerts,
@@ -253,6 +261,7 @@ impl Session {
                     said(Said::Connected);
                 }
                 Output::CloseNotify => is_closed = true,
+                Output::NewHandshakeDue => self.is_worn = true,
                 Output::BufferTooSmall { needed } => longer = vec![0; needed],
                 Output::Timeout(at) => {
                     self.timeout = Duration::from_nanos(at.as_nanos());

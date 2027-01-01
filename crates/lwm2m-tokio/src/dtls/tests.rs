@@ -80,7 +80,7 @@ fn server_of_both(limits: DtlsConfig, now: Instant) -> Sessions {
 
 /// A client with a raw public key that expects that of the server.
 fn client(proof: Proof) -> Setup {
-    Setup::client(proof, None, None)
+    Setup::client(proof, None, None, None)
 }
 
 fn raw(keys: &Keys) -> Setup {

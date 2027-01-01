@@ -730,6 +730,34 @@ fn it_registers_again_when_the_server_ends_the_session() {
     assert_works(&mut world, &front);
 }
 
+/// RFC 9325, section 4.4, and LwM2M Transport 1.1, section 6.4.3.
+#[test]
+fn a_session_that_has_sent_as_much_as_its_key_is_good_for_is_replaced_once_nothing_is_under_way() {
+    let key = PreSharedKey::new(IDENTITY, KEY).unwrap().worn_after(10);
+    let (mut world, front) = with(key);
+    world.client.register();
+    assert_eq!(world.until_event(1), Event::Registered);
+    for _ in 0..10 {
+        // All that the device sends is a Send that waits for its answer.
+        front.to_device.set(|_| Fate::Lost);
+        send(&world);
+        world.settle();
+        assert_eq!(front.connected.borrow().len(), 1);
+        front.to_device.set(|_| Fate::Arrives);
+        assert_eq!(world.until_event(10), Event::Sent);
+        world.settle();
+        if front.connected.borrow().len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(front.connected.borrow().len(), 2, "there is no new session");
+    // Nothing was lost, and the server was told of the end of the last one.
+    assert_eq!(world.events(), [Event::Registered]);
+    let connected = front.connected.borrow()[0];
+    assert_eq!(*front.closed.borrow(), [connected]);
+    assert_works(&mut world, &front);
+}
+
 #[test]
 fn a_new_address_has_a_new_session_and_the_same_one_does_not() {
     let (mut world, front) = registered();
@@ -954,6 +982,12 @@ fn remote(account: &SecurityAccount) -> Option<Remote> {
 fn remote_that_outlasts_alerts(account: &SecurityAccount) -> Option<Remote> {
     let (_, port, key) = coaps_server(account)?;
     Some(Remote::secure((SERVER, port), key.outlast_alerts()))
+}
+
+/// The same, with sessions that are to be replaced soon.
+fn remote_that_wears(account: &SecurityAccount) -> Option<Remote> {
+    let (_, port, key) = coaps_server(account)?;
+    Some(Remote::secure((SERVER, port), key.worn_after(10)))
 }
 
 fn account(id: u16, port: u16, key: &[u8]) -> Account {
@@ -1425,6 +1459,43 @@ fn an_endpoint_goes_on_with_the_others_when_one_session_ends() {
     it.until_registered(5);
     assert_eq!(it.first.connected.borrow().len(), 2);
     assert_eq!(it.second.connected.borrow().len(), 2);
+}
+
+#[test]
+fn an_endpoint_replaces_a_session_that_has_sent_as_much_as_its_key_is_good_for() {
+    let parameters = Register::new("device", LIFETIME);
+    let mut it = Several::connected_by(remote_that_wears, parameters, default_endpoint_config());
+    it.until_registered(5);
+    it.world.pass(10);
+    it.events.take();
+    let on = Request::read(Path::Object(3));
+    for _ in 0..10 {
+        if it.first.connected.borrow().len() == 2 {
+            break;
+        }
+        it.world.send(&on);
+        it.first.order.signal(Order::Go);
+        it.world.until(5, |world| world.answer().is_some());
+        it.world.settle();
+    }
+    it.until_registered(5);
+    it.world.settle();
+    assert_eq!(it.first.connected.borrow().len(), 2);
+    let connected = it.first.connected.borrow()[0];
+    assert_eq!(*it.first.closed.borrow(), [connected]);
+    assert_eq!(it.second.connected.borrow().len(), 1);
+    let events = it.events.take();
+    assert!(
+        matches!(
+            &events[..],
+            [EndpointEvent::Server {
+                short_server_id: 1,
+                event: Event::Registered,
+                ..
+            }]
+        ),
+        "{events:?}"
+    );
 }
 
 #[test]

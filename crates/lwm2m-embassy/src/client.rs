@@ -481,6 +481,12 @@ impl<O: Objects, R: Random> Client<O, R> {
             state.client.reconnected(now());
             state.transmit(link, buffer);
         }
+        if link.is_worn() && state.client.is_quiet() {
+            link.close(buffer);
+            // It registers, which begins the next session (LwM2M Transport 1.1, section 6.4.3).
+            state.client.reconnected(now());
+            state.transmit(link, buffer);
+        }
         state.is_connecting = link.is_connecting();
         state.collect();
         let timeout = state.client.poll_timeout();

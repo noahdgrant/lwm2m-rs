@@ -562,6 +562,7 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
                     other => debug_assert!(false, "{other:?} is not known here"),
                 }
             }
+            self.replace_worn();
             if !self.endpoint.is_active() {
                 for reply in self.deregistering.drain(..) {
                     let _ = reply.send(self.deregistered.clone());
@@ -805,14 +806,30 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
         is_spare || self.links.contains_key(&peer)
     }
 
+    /// Makes a new connection to each server whose last one is to be replaced, once nothing is under way
+    /// there. The device registers when it is there (LwM2M Transport 1.1, section 6.4.3).
+    fn replace_worn(&mut self) {
+        let is_worn =
+            |(peer, line): (&Peer, &Line<C::Connection>)| line.link.is_worn().then_some(*peer);
+        let worn: Vec<_> = self.links.iter().filter_map(is_worn).collect();
+        for peer in worn {
+            if self.storing.is_none() && self.client(peer).is_some_and(|client| client.is_quiet()) {
+                self.connect(peer);
+            }
+        }
+    }
+
+    /// That of this peer, if it is a server that the device goes on with.
+    fn client(&self, peer: Peer) -> Option<&lwm2m_client::Client<OsRandom>> {
+        // One that leaves can have the number of another.
+        self.endpoint.security_instance(peer)?;
+        self.endpoint.client(peer.short_server_id()?)
+    }
+
     /// Whether a Register or a De-register with this server waits for its answer, or for its time.
     fn is_under_way(&self, peer: Peer) -> bool {
-        // One that leaves can have the number of another.
-        let is_there = self.endpoint.security_instance(peer).is_some();
-        let client = peer
-            .short_server_id()
-            .and_then(|id| self.endpoint.client(id));
-        is_there && client.is_some_and(|client| !client.is_registered())
+        self.client(peer)
+            .is_some_and(|client| !client.is_registered())
     }
 
     fn publish(&mut self) {

@@ -135,7 +135,7 @@ impl Sessions {
                 let claim = Claim::with_pre_shared_key(identity);
                 let name = claim.endpoint.as_deref().and_then(name);
                 let proof = Proof::PreSharedKey(identity.clone(), key);
-                let setup = Setup::client(proof, suites, name);
+                let setup = Setup::client(proof, suites, name, None);
                 return Ok((setup, Some(claim)));
             }
             Who::RawPublicKey(endpoint) => {

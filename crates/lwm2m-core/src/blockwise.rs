@@ -1527,6 +1527,20 @@ impl Transfers {
         self.exchanges.is_idle()
     }
 
+    /// Whether the same goes for the rest of each large body, and for the responses to all requests. So
+    /// nothing is lost when the connection ends now.
+    #[doc(hidden)]
+    pub fn is_settled(&self) -> bool {
+        #[cfg(feature = "pieces")]
+        if !self.streams.is_empty() {
+            return false;
+        }
+        self.is_idle()
+            && self.requests.is_empty()
+            && self.uploads.is_empty()
+            && self.kept.is_empty()
+    }
+
     /// When to call [`handle_timeout`](Self::handle_timeout), if nothing happens before.
     pub fn poll_timeout(&self) -> Option<Duration> {
         let uploads = self.uploads.iter().filter_map(|upload| upload.expires);

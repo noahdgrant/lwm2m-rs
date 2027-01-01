@@ -199,7 +199,7 @@ fn the_library_takes_the_names_that_are_asked_for_and_no_others() {
 #[test]
 fn a_name_that_only_the_library_refuses_is_an_error_and_no_panic() {
     let proof = Proof::PreSharedKey(b"device".to_vec(), key(&KEY));
-    let setup = Setup::client(proof, None, Some("192.0.2.1".into()));
+    let setup = Setup::client(proof, None, Some("192.0.2.1".into()), None);
     assert!(Session::client(&setup, Instant::now()).is_err());
 }
 

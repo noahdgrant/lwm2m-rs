@@ -269,7 +269,7 @@ mod tests {
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             socket.connect(address).await.unwrap();
             let key = PreSharedKey::new([1; 16]).unwrap();
-            let setup = Setup::client(Proof::PreSharedKey(b"device".into(), key), None, None);
+            let setup = Setup::client(Proof::PreSharedKey(b"device".into(), key), None, None, None);
             let now = Instant::now().into_std();
             let (mut session, output) = Session::client(&setup, now).unwrap();
             socket.send(&output.send[0]).await.unwrap();

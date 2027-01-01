@@ -176,8 +176,12 @@ impl Setup {
         proof: Proof,
         suites: Option<&[Dtls12CipherSuite]>,
         server_name: Option<String>,
+        worn_after: Option<u64>,
     ) -> Self {
         let mut config = configure();
+        if let Some(records) = worn_after {
+            config = config.aead_encryption_limit(records);
+        }
         if let Some(suites) = suites {
             config = config.dtls12_cipher_suites(suites);
         }
@@ -301,6 +305,9 @@ pub struct Session {
     dtls: Dtls,
     /// What the peer has shown, if that was not a pre-shared key.
     shown: Option<Identity>,
+    /// Whether there should be a new session, as this one has protected as many records as its key
+    /// is good for. The library says so once.
+    pub is_worn: bool,
     /// When to call [`Self::handle_timeout`].
     pub timeout: Instant,
 }
@@ -310,6 +317,7 @@ impl Session {
         Self {
             dtls,
             shown: None,
+            is_worn: false,
             timeout: now,
         }
     }
@@ -418,6 +426,7 @@ impl Session {
                     self.shown = certificate.map(|it| Identity::Certificate(it.into()));
                 }
                 dtls::Output::CloseNotify => output.closed = true,
+                dtls::Output::NewHandshakeDue => self.is_worn = true,
                 dtls::Output::BufferTooSmall { needed } => buffer.resize(needed, 0),
                 dtls::Output::Timeout(at) => {
                     self.timeout = at.into();

@@ -550,6 +550,11 @@ impl<C: Connection> Link<C> {
         matches!(self, Self::Up(_)) && error.kind() == NEW_ADDRESS
     }
 
+    /// Whether the connection there is should be replaced.
+    pub fn is_worn(&self) -> bool {
+        matches!(self, Self::Up(connection) if connection.is_worn())
+    }
+
     /// Starts to make a new one, in place of what there is.
     pub fn connect<T: Connector<Connection = C>>(
         &mut self,
@@ -634,6 +639,10 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
             }
             if mem::take(&mut self.disabled) {
                 self.leave();
+            }
+            if self.link.is_worn() && self.client.is_quiet() {
+                // It registers once it has the new session (LwM2M Transport 1.1, section 6.4.3).
+                self.link.connect(&self.connector, self.version);
             }
 
             let may_sleep_at = self.let_sleep();

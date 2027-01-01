@@ -1952,6 +1952,17 @@ impl<R: Random> Client<R> {
         (until.is_none_or(|until| from < until)).then_some(Sleep { from, until })
     }
 
+    /// Whether the client is registered and nothing is under way, with it or with an object. So nothing is
+    /// lost when the connection is replaced now, and the client is told so with
+    /// [`reconnected`](Self::reconnected). Whoever runs it asks this when a security context has
+    /// protected as much as its keys are good for (RFC 9325, section 4.4).
+    pub fn is_quiet(&self) -> bool {
+        matches!(self.state, State::Registered(_))
+            && self.waiting.is_empty()
+            && !self.observations.is_busy()
+            && self.transfers.is_settled()
+    }
+
     /// Whether a request is outstanding that has left the device: the server has neither acknowledged
     /// nor answered it, and that still counts, also when the client has given up on it
     /// ([`nstart`](lwm2m_core::exchange::Params::nstart)).

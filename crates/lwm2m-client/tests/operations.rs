@@ -1782,6 +1782,39 @@ fn a_request_with_too_many_values_is_refused() {
     }
 }
 
+/// So that a new DTLS session loses nothing (RFC 9325, section 4.4).
+#[test]
+fn a_client_is_quiet_when_it_is_registered_and_nothing_is_under_way() {
+    let mut peer = Peer::new(objects());
+    assert!(peer.client.is_quiet());
+    peer.objects.2.busy = true;
+    let read = peer.begin(request(RequestType::Get, "/3311/0/2"));
+    assert!(!peer.client.is_quiet(), "an object has to answer");
+    let ticket = peer.objects.2.reads.remove(0);
+    peer.answer(ticket, Ok(55.into()));
+    assert!(!peer.client.is_quiet(), "the answer has to be sent");
+    peer.later(&read);
+    assert!(peer.client.is_quiet());
+    for is_register in [false, true] {
+        match is_register {
+            true => peer.client.register(NOW),
+            false => peer.client.update(NOW),
+        }
+        let sent = peer.sent().unwrap();
+        assert!(!peer.client.is_quiet());
+        let code = match is_register {
+            true => ResponseType::Created,
+            false => ResponseType::Changed,
+        };
+        peer.accept(&sent, code);
+        assert!(peer.client.is_quiet());
+    }
+    peer.client.deregister(NOW);
+    let deregister = peer.sent().unwrap();
+    peer.accept(&deregister, ResponseType::Deleted);
+    assert!(!peer.client.is_quiet(), "it is not registered");
+}
+
 #[test]
 fn an_answer_that_comes_later_does_not_hold_up_others() {
     let mut peer = Peer::new(objects());
@@ -3564,7 +3597,10 @@ fn large_bodies_go_both_ways() {
                 vec![(num << 4) as u8 | u8::from(more) << 3 | 6],
             );
             put.payload = block.to_vec();
-            code(&peer.ask(put))
+            let code = code(&peer.ask(put));
+            // A new connection would lose the blocks so far.
+            assert_eq!(peer.client.is_quiet(), !more);
+            code
         });
         blocks.collect()
     };
@@ -3589,6 +3625,7 @@ fn large_bodies_go_both_ways() {
         let mut get = request(RequestType::Get, "/9/0/0");
         get.add_option(CoapOption::Block2, vec![num << 4 | 6]);
         read.extend(peer.ask(get).payload);
+        assert_eq!(peer.client.is_quiet(), num == 2);
     }
     assert_eq!(read, file);
 }

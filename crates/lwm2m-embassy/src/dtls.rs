@@ -29,6 +29,7 @@ pub struct PreSharedKey {
     key: Vec<u8>,
     server_name: Option<String>,
     outlasts_alerts: bool,
+    worn_after: Option<u64>,
 }
 
 impl PreSharedKey {
@@ -56,7 +57,18 @@ impl PreSharedKey {
             key,
             server_name: None,
             outlasts_alerts: false,
+            worn_after: None,
         })
+    }
+
+    /// Has each session be replaced after this many records, and not after the 2^23 that the cipher
+    /// suite allows. It is for tests.
+    #[doc(hidden)]
+    pub fn worn_after(self, records: u64) -> Self {
+        Self {
+            worn_after: Some(records),
+            ..self
+        }
     }
 
     /// Asks the server for this name at the start of the handshake (Server Name Indication, RFC 6066,

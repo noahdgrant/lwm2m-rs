@@ -392,6 +392,11 @@ impl Link<'_> {
         }
     }
 
+    /// Whether the session should be replaced.
+    pub fn is_worn(&self) -> bool {
+        self.session().is_some_and(|session| session.is_worn)
+    }
+
     /// Ends the session, but not a handshake, which is new anyway.
     pub fn renew(&mut self, buffer: &mut [u8]) {
         if self.is_connected() {
@@ -428,6 +433,10 @@ impl Link<'_> {
     pub fn network_is_back(&mut self, _is_same_address: bool, _machine: &mut impl Machine) {}
 
     pub fn close(&mut self, _buffer: &mut [u8]) {}
+
+    pub fn is_worn(&self) -> bool {
+        false
+    }
 
     pub fn renew(&mut self, _buffer: &mut [u8]) {}
 

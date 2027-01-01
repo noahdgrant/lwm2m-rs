@@ -180,6 +180,17 @@ pub trait Connection: Send + 'static {
     fn is_session(&self) -> bool {
         false
     }
+
+    /// Whether it is a security context that should be replaced, as its keys have protected about as
+    /// much as they are good for (RFC 9325, section 4.4). Once this is so it stays so. By default it never
+    /// is.
+    ///
+    /// The client then makes a new connection as soon as nothing is under way, and registers again. The
+    /// one before is dropped for that, which has to tell the server. A transport that wraps another has
+    /// to pass this on.
+    fn is_worn(&self) -> bool {
+        false
+    }
 }
 
 /// Carries a server's datagrams, from and to all its clients.

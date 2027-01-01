@@ -458,6 +458,26 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
         false
     }
 
+    /// Ends each session that is to be replaced, once nothing is under way there, and has the device
+    /// register again, which begins the next one (LwM2M Transport 1.1, section 6.4.3). Gives whether
+    /// there was one.
+    fn replace_worn(&mut self, lines: &mut [Line<'_>], buffer: &mut [u8]) -> bool {
+        let mut has_ended = false;
+        for line in lines.iter_mut().filter(|line| line.link.is_worn()) {
+            let Some(peer) = line.peer else { continue };
+            // One that leaves can have the number of another.
+            let is_there = self.endpoint.security_instance(peer).is_some();
+            let client = peer.short_server_id().filter(|_| is_there);
+            let client = client.and_then(|id| self.endpoint.client(id));
+            if self.finished.is_none() && client.is_some_and(|client| client.is_quiet()) {
+                line.link.close(buffer);
+                (self.endpoint).connected(peer, &mut self.objects, now());
+                has_ended = true;
+            }
+        }
+        has_ended
+    }
+
     /// Does what is due in the sessions.
     fn handle_link_timeouts(&mut self, lines: &mut [Line<'_>], buffer: &mut [u8]) {
         for line in lines {
@@ -763,6 +783,9 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
             if !may_receive || state.finished.is_some() || !state.receive(lines, buffer) {
                 break;
             }
+        }
+        if state.replace_worn(lines, buffer) {
+            state.transmit(stack, lines, address, buffer);
         }
         state.is_connecting = lines.iter().any(|line| line.link.is_connecting());
         state.collect();
