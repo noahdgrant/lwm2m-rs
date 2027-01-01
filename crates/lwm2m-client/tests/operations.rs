@@ -1589,9 +1589,11 @@ fn a_create_that_is_wrong_creates_nothing() {
         ("/3311", TLV, "1".into(), "4.00"),
         ("/3311", JSON_1_0, "{}".into(), "4.15"),
         ("/3311", JSON, two(r#"{"n":"/3311/8/2","v":101}"#), "4.00"),
-        ("/3", JSON, "[]".into(), "4.00"),
-        ("/3", JSON, r#"[{"n":"/3/1/14","vs":""}]"#.into(), "4.00"),
+        ("/3", JSON, r#"[{"n":"/3/0/14","vs":""}]"#.into(), "4.00"),
         ("/1", JSON, "[]".into(), "4.00"),
+        // An object that has its only instance (LwM2M Transport 1.1.1, table 6.7.-3).
+        ("/3", JSON, "[]".into(), "4.05"),
+        ("/3", JSON, r#"[{"n":"/3/1/14","vs":""}]"#.into(), "4.05"),
         ("/9", JSON, "[]".into(), "4.04"),
         ("/", JSON, "[]".into(), "4.05"),
     ] {

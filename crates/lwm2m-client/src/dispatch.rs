@@ -1454,6 +1454,12 @@ impl Dispatcher {
             new.entry(free).or_default();
         }
         for (instance, values) in &mut new {
+            // The one that it can have is there, so it is no target for a Create (LwM2M Transport
+            // 1.1.1, table 6.7.-3). An ID that is there is a bad request (LwM2M Core 1.1.1, section
+            // 8.2.3).
+            if !multiple && !there.is_empty() && !taken(*instance) {
+                return Err(Code(ResponseType::MethodNotAllowed));
+            }
             if taken(*instance) || !(multiple || *instance == 0) {
                 return Err(wrong("the instance is there, or the object cannot have it"));
             }
