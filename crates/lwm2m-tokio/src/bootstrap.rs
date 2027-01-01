@@ -309,6 +309,8 @@ impl<C: Connector> Bootstrap<C> {
                 }
             }
 
+            let forget_at = self.connector.forget_old().map(|at| clock.time(at));
+            let timeout = machine.poll_timeout().into_iter().chain(forget_at).min();
             tokio::select! {
                 incoming = link.next(&mut buffer) => {
                     let now = clock.now();
@@ -343,7 +345,7 @@ impl<C: Connector> Bootstrap<C> {
                         }
                     }
                 }
-                () = clock.wait_until(machine.poll_timeout()) => {}
+                () = clock.wait_until(timeout) => {}
             }
             let now = clock.now();
             if machine.poll_timeout().is_some_and(|at| at <= now) {

@@ -14,6 +14,7 @@ use lwm2m_client::{
     objects::{Credentials, Device, Security, SecurityAccount, Server as ServerObject},
 };
 use lwm2m_core::{
+    bootstrap::BootstrapRequest,
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{Node, Value},
     observe,
@@ -23,13 +24,18 @@ use lwm2m_core::{
 };
 use lwm2m_server::{Config, Event, Registration, RequestError};
 use lwm2m_tokio::{
-    AccountConnector, Alert, Certificate, CertificateChecks, CertificateKeyPair, Client,
-    ClientEvent, Connection, Connector, DtlsConfig, DtlsConnector, DtlsCredentials, DtlsError,
-    DtlsIdentity, DtlsPeer, DtlsServer, DtlsSession, DtlsSessionStore, Endpoint, EndpointEvent,
-    MaxFragmentLength, Notification, PreSharedKey, RawKeyPair, RawPublicKey, Server,
-    ServerCertificate, ServerError, ServerTransport, default_client_config,
+    AccountConnection, AccountConnector, Alert, Bootstrap, Certificate, CertificateChecks,
+    CertificateKeyPair, Client, ClientEvent, Connection, Connector, DtlsConfig, DtlsConnector,
+    DtlsCredentials, DtlsError, DtlsIdentity, DtlsPeer, DtlsServer, DtlsSession, DtlsSessionStore,
+    Endpoint, EndpointEvent, MaxFragmentLength, Notification, PreSharedKey, RawKeyPair,
+    RawPublicKey, Server, ServerCertificate, ServerError, ServerTransport,
+    default_bootstrap_config, default_client_config,
 };
-use tokio::{net::UdpSocket, sync::broadcast::Receiver as Events, time::timeout};
+use tokio::{
+    net::UdpSocket,
+    sync::{broadcast::Receiver as Events, mpsc},
+    time::timeout,
+};
 
 mod keys;
 mod warnings;
@@ -113,6 +119,12 @@ impl DtlsSessionStore for Kept {
 
     fn remove(&self, _: &[u8]) {
         panic!("no session fails here");
+    }
+
+    fn remove_over(&self, now: Instant) -> Option<Instant> {
+        let mut sessions = self.0.lock().unwrap();
+        sessions.retain(|session| now < session.ends_at());
+        sessions.iter().map(DtlsSession::ends_at).min()
     }
 }
 
@@ -691,6 +703,127 @@ async fn a_connector_takes_over_the_session_of_an_earlier_one_for_the_same_serve
         connect(&next).await;
         assert_eq!(kept.full_handshakes(), full_handshakes, "{address}");
     }
+}
+
+/// What a connector was asked to forget: when, and when there is something to forget next.
+type Forgotten = (tokio::time::Instant, Option<tokio::time::Instant>);
+
+/// A connector that tells what it was asked to forget.
+struct Told(AccountConnector, mpsc::UnboundedSender<Forgotten>);
+
+impl Connector for Told {
+    type Connection = AccountConnection;
+
+    async fn connect(&self, version: ProtocolVersion) -> std::io::Result<AccountConnection> {
+        self.0.connect(version).await
+    }
+
+    fn forget_old(&self) -> Option<tokio::time::Instant> {
+        let next = self.0.forget_old();
+        let _ = self.1.send((tokio::time::Instant::now(), next));
+        next
+    }
+}
+
+fn account(server: SocketAddr) -> SecurityAccount {
+    SecurityAccount::server(1, format!("coaps://{server}"), credentials())
+}
+
+fn credentials() -> Credentials {
+    Credentials::PreSharedKey {
+        identity: "device".into(),
+        key: vec![1; 16],
+    }
+}
+
+/// Lets a day go by, in which nothing else is due, and waits until the session was forgotten at its end.
+async fn is_forgotten_after_a_day(mut told: mpsc::UnboundedReceiver<Forgotten>) {
+    let start = tokio::time::Instant::now();
+    tokio::time::pause();
+    let mut end = None;
+    loop {
+        let (at, next) = told.recv().await.unwrap();
+        match (next, end) {
+            (Some(_), _) => end = next,
+            (None, None) => {}
+            (None, Some(end)) => {
+                let hour = Duration::from_secs(60 * 60);
+                assert!(at >= end && at < end + Duration::from_secs(1));
+                assert!(end > start + 23 * hour && end <= start + 24 * hour);
+                return;
+            }
+        }
+    }
+}
+
+/// RFC 5246, appendix F.1.4. The client does nothing else any more.
+#[tokio::test]
+async fn a_client_forgets_its_last_session_after_a_day() {
+    let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
+    let (_server, _events, address) = serve(transport).await;
+    let (sender, told) = mpsc::unbounded_channel();
+    let connector = Told(AccountConnector::new(&account(address)).unwrap(), sender);
+    let objects = (ServerObject::new(1, 300), Device::default());
+    let (client, driver) = Client::new(connector, Register::new("device", 300), objects).unwrap();
+    tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    client.deregister().await.unwrap();
+    is_forgotten_after_a_day(told).await;
+}
+
+/// RFC 5246, appendix F.1.4. The endpoint is registered, and its next Update is only due later.
+#[tokio::test]
+async fn an_endpoint_forgets_its_last_session_after_a_day() {
+    let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
+    let (_server, mut events, address) = serve(transport).await;
+    let (sender, told) = mpsc::unbounded_channel();
+    let (endpoint, driver) = Endpoint::new(
+        move |objects: &(Security, ServerObject, Device), instance| {
+            let account = &objects.0.accounts[&instance];
+            AccountConnector::new(account).map(|connector| Told(connector, sender.clone()))
+        },
+        Register::new("device", 3 * 86_400),
+        (
+            Security::new(account(address)),
+            ServerObject::new(1, 3 * 86_400),
+            Device::default(),
+        ),
+        EndpointConfig::default(),
+    )
+    .unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    let event = timeout(SOON, events.recv()).await.unwrap().unwrap();
+    assert!(matches!(event, Event::Registered { .. }), "{event:?}");
+    is_forgotten_after_a_day(told).await;
+}
+
+/// RFC 5246, appendix F.1.4. The bootstrap server does not answer, and the next attempt is two days later.
+#[tokio::test]
+async fn a_bootstrap_forgets_its_last_session_after_a_day() {
+    let mut server = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
+    let address = server.local_addr().unwrap();
+    let (sender, told) = mpsc::unbounded_channel();
+    let account = SecurityAccount::bootstrap(format!("coaps://{address}"), credentials());
+    let connector = Told(AccountConnector::new(&account).unwrap(), sender);
+    let mut config = default_bootstrap_config();
+    config.retry.count = 1;
+    config.retry.sequence_count = 2;
+    config.retry.sequence_delay = Duration::from_secs(48 * 60 * 60);
+    let request = BootstrapRequest::new("device");
+    let bootstrap = Bootstrap::with_config(connector, request, config).unwrap();
+    let mut objects = (
+        Security::new(account),
+        ServerObject::default(),
+        Device::default(),
+    );
+    tokio::spawn(async move {
+        let _ = bootstrap.run(&mut objects).await;
+    });
+    let mut buffer = [0; 1000];
+    let request = timeout(SOON, server.receive(&mut buffer));
+    request.await.unwrap().unwrap();
+    is_forgotten_after_a_day(told).await;
 }
 
 /// RFC 5246, section 7.2.2, has it so after a fatal alert. Here it is so whatever the reason, as the

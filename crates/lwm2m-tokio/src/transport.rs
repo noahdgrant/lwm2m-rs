@@ -13,6 +13,7 @@ use lwm2m_core::{
     registration::{ProtocolVersion, Register},
 };
 use lwm2m_server::{Access, Refusal, Registration, bootstrap};
+use tokio::time::Instant;
 
 /// The kind of the error with which a connection ends because the device has another address.
 pub(crate) const NEW_ADDRESS: io::ErrorKind = io::ErrorKind::AddrNotAvailable;
@@ -131,6 +132,17 @@ pub trait Connector: Send + Sync + 'static {
         Self: Sized,
     {
         let _ = earlier;
+    }
+
+    /// Forgets what there is for the next connection and is too old for that by now, such as a DTLS session
+    /// after 24 hours (RFC 5246, appendix F.1.4). Gives when there is something to forget next. By default
+    /// there never is.
+    ///
+    /// A [`Client`](crate::Client), an [`Endpoint`](crate::Endpoint) and a [`Bootstrap`](crate::Bootstrap)
+    /// call it then, while they run. A connector that wraps another has to pass this on, and who uses a
+    /// connector without these has to call it, or drop the connector.
+    fn forget_old(&self) -> Option<Instant> {
+        None
     }
 }
 

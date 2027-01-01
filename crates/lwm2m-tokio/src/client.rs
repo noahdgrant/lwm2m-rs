@@ -646,11 +646,13 @@ impl<C: Connector, O: Objects> ClientDriver<C, O> {
             }
 
             let may_sleep_at = self.let_sleep();
+            let forget_at = self.connector.forget_old().map(|at| self.clock.time(at));
             let timeout = self
                 .client
                 .poll_timeout()
                 .into_iter()
                 .chain(may_sleep_at)
+                .chain(forget_at)
                 .min();
             tokio::select! {
                 command = self.commands.recv() => match command {

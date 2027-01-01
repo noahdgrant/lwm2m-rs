@@ -1442,6 +1442,7 @@ fn a_session_with_nothing_from_the_client_ends() {
     let now = Instant::now();
     let limits = DtlsConfig {
         idle_timeout: Duration::from_secs(100),
+        max_kept_sessions: 0,
         ..DtlsConfig::default()
     };
     let mut server = server(limits, now);
@@ -1469,14 +1470,19 @@ fn a_session_with_nothing_from_the_client_ends() {
     };
     let mut server = self::server(limits, now);
     let mut device = Device::new("192.0.2.1:7", "device", now);
-    connect(&mut server, &mut device, now);
-    assert_eq!(server.poll_timeout(), None);
+    let peer = connect(&mut server, &mut device, now);
+    server.handle_timeout(now + Duration::from_secs(365 * 24 * 60 * 60));
+    assert_eq!(server.current(&peer), Some(peer));
 }
 
 #[test]
 fn each_side_tells_the_other_that_it_is_over() {
     let now = Instant::now();
-    let mut server = server(DtlsConfig::default(), now);
+    let limits = DtlsConfig {
+        max_kept_sessions: 0,
+        ..DtlsConfig::default()
+    };
+    let mut server = server(limits, now);
     let mut device = Device::new("192.0.2.1:7", "device", now);
     let peer = connect(&mut server, &mut device, now);
     for datagram in device.session.close() {

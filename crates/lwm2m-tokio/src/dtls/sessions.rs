@@ -10,7 +10,7 @@ use std::{
 };
 
 use dtls::{
-    HelloVerdict, MemorySessionStore, NamedGroup, PeerVerifier, SessionStore, SessionTicketKey,
+    HelloVerdict, MemorySessionStore, NamedGroup, PeerVerifier, SessionTicketKey,
     VerifiedClientHello,
     crypto::{Dtls12CipherSuite, rust_crypto::default_provider},
     verify_client_hello,
@@ -25,6 +25,7 @@ use super::{
         MAX_DATAGRAM, Output, Own, SERVER_HANDSHAKE_TIMEOUT, Session, Setup, configure,
         suites_with_cbc,
     },
+    store::Keep,
 };
 use crate::UdpPeer;
 
@@ -52,6 +53,12 @@ const GROUPS: [NamedGroup; 3] = [
 /// (RFC 9325, section 3.4).
 const TICKET_KEY_TIME: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// For how long a client can go on with a session (RFC 5246, appendix F.1.4).
+const KEPT_TIME: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long it is at least until something is looked at again, whoever says when.
+const LEAST_PAUSE: Duration = Duration::from_secs(1);
+
 /// A session is found by the address its datagrams come from. With Connection IDs (RFC 9146) it
 /// will be found by those as well, and move: only this type would change.
 pub struct Sessions {
@@ -71,6 +78,9 @@ pub struct Sessions {
     pub(super) calls: BTreeMap<UdpPeer, Call>,
     /// What came of them.
     pub(super) called: VecDeque<(u64, io::Result<DtlsPeer>)>,
+    /// When to look for sessions in the store that are over. It is in [`Self::timers`]. `None` when there is
+    /// nothing in the store.
+    forget_kept_at: Option<Instant>,
     /// The handshakes of each network, from the oldest.
     by_network: BTreeMap<Ipv6Addr, BTreeSet<(u64, UdpPeer)>>,
     sessions: BTreeMap<u64, Established>,
@@ -94,7 +104,7 @@ pub struct Trust {
     pub suites: Option<Vec<Dtls12CipherSuite>>,
     has_pre_shared_keys: bool,
     /// The sessions that clients can go on with.
-    store: Option<Arc<dyn SessionStore>>,
+    store: Option<Arc<dyn Keep>>,
 }
 
 impl Trust {
@@ -143,7 +153,7 @@ impl Trust {
         own: Own,
         suites: Option<Vec<Dtls12CipherSuite>>,
         has_pre_shared_keys: bool,
-        store: Option<Arc<dyn SessionStore>>,
+        store: Option<Arc<dyn Keep>>,
         ticket_keys: &[SessionTicketKey],
     ) -> Self {
         let mut config = configure()
@@ -207,6 +217,8 @@ struct Established {
     has_sent: bool,
     /// When it ends unless the client sends something. It is in [`Sessions::timers`].
     ends_at: Option<Instant>,
+    /// When the library has something to do, or before that. It is in [`Sessions::timers`].
+    library_at: Instant,
 }
 
 /// A handshake that is done.
@@ -224,6 +236,10 @@ pub enum Timer {
     Farewell(UdpPeer),
     /// It is time for another key for tickets.
     TicketKey,
+    /// The library has something to do for a session.
+    Library(u64),
+    /// A session that is kept for its client is over.
+    KeptSessions,
 }
 
 impl Sessions {
@@ -244,6 +260,7 @@ impl Sessions {
             handshakes: BTreeMap::new(),
             calls: BTreeMap::new(),
             called: VecDeque::new(),
+            forget_kept_at: None,
             by_network: BTreeMap::new(),
             sessions: BTreeMap::new(),
             by_address: BTreeMap::new(),
@@ -257,7 +274,39 @@ impl Sessions {
         if has_tickets {
             sessions.renew_ticket_key(now);
         }
+        // A store of the application can have some already.
+        sessions.forget_kept(now);
         sessions
+    }
+
+    /// Has the store forget the sessions that are over, so that no secret stays for longer than it is good for
+    /// (RFC 5246, appendix F.1.4).
+    fn forget_kept(&mut self, now: Instant) {
+        let store = self.trust.as_ref().and_then(|trust| trust.store.as_ref());
+        let next = store.and_then(|store| store.remove_over(now));
+        self.forget_kept_at = next.map(|at| not_before(at, now));
+        (self.timers).extend(self.forget_kept_at.map(|at| (at, Timer::KeptSessions)));
+    }
+
+    /// A session has come to the store, if there is one.
+    fn has_kept(&mut self, now: Instant) {
+        let has_store = (self.trust.as_ref()).is_some_and(|trust| trust.store.is_some());
+        if has_store && self.forget_kept_at.is_none() {
+            self.forget_kept_at = now.checked_add(KEPT_TIME);
+            (self.timers).extend(self.forget_kept_at.map(|at| (at, Timer::KeptSessions)));
+        }
+    }
+
+    /// Lets the library do what is due in a session, such as to forget its secret.
+    fn library_timeout(&mut self, number: u64, now: Instant) {
+        let Some(established) = self.sessions.get_mut(&number) else {
+            return;
+        };
+        let output = established.session.handle_timeout(now);
+        established.library_at = not_before(established.session.timeout, now);
+        let timer = (established.library_at, Timer::Library(number));
+        self.timers.insert(timer);
+        self.go_on(number, output, now);
     }
 
     /// Makes a new key for session tickets, and drops the one before the last, which wipes it.
@@ -278,6 +327,19 @@ impl Sessions {
     #[cfg(test)]
     pub fn ticket_keys(&self) -> usize {
         self.ticket_keys.len()
+    }
+
+    /// Whether a session of this ID is kept for its client.
+    #[cfg(test)]
+    pub fn has_kept_session(&self, id: &[u8]) -> bool {
+        let store = self.trust.as_ref().and_then(|trust| trust.store.as_ref());
+        store.is_some_and(|store| store.get(id).is_some())
+    }
+
+    /// When the library has something to do in this session.
+    #[cfg(test)]
+    pub fn library_at(&self, peer: &DtlsPeer) -> Instant {
+        self.sessions[&peer.session].session.timeout
     }
 
     /// Of a device that lets its bootstrap server connect. It has at most one session, the last that
@@ -375,6 +437,8 @@ impl Sessions {
                 Timer::Farewell(address) => self.remind(address, now),
                 Timer::Call(address) => self.call_again(address, now),
                 Timer::TicketKey => self.renew_ticket_key(now),
+                Timer::Library(number) => self.library_timeout(number, now),
+                Timer::KeptSessions => self.forget_kept(now),
                 Timer::Handshake(address) => {
                     if let Some(handshake) = self.handshakes.get_mut(&address) {
                         let output = handshake.session.handle_timeout(now);
@@ -617,6 +681,7 @@ impl Sessions {
             return;
         }
         if output.connected {
+            self.has_kept(now);
             if let Some(mut handshake) = self.drop_handshake(&from)
                 && let Some(claim) = handshake.session.take_peer()
             {
@@ -723,12 +788,15 @@ impl Sessions {
         self.by_identity.insert(identity, number);
         self.timers
             .extend(ends_at.map(|at| (at, Timer::Session(number))));
+        let library_at = not_before(session.timeout, now);
+        self.timers.insert((library_at, Timer::Library(number)));
         let established = Established {
             peer: peer.clone(),
             session,
             heard: false,
             has_sent: false,
             ends_at,
+            library_at,
         };
         self.sessions.insert(number, established);
         self.take(number, output.received, now);
@@ -769,11 +837,19 @@ impl Sessions {
         }
         // Nothing that is not encrypted with the session's key is an error.
         let output = established.session.receive(datagram, now);
+        self.go_on(number, output, now);
+    }
+
+    /// Does what there is to do after something was done to a session.
+    fn go_on(&mut self, number: u64, output: Output, now: Instant) {
         if output.failed.is_some() {
             return self.end(number, false);
         }
-        self.send
-            .extend(output.send.into_iter().map(|sent| (from, sent)));
+        if let Some(established) = self.sessions.get(&number) {
+            let to = established.peer.address;
+            self.send
+                .extend(output.send.into_iter().map(|sent| (to, sent)));
+        }
         self.take(number, output.received, now);
         if output.closed {
             self.end(number, false);
@@ -822,8 +898,15 @@ impl Sessions {
         if let Some(at) = established.ends_at {
             self.timers.remove(&(at, Timer::Session(number)));
         }
+        self.timers
+            .remove(&(established.library_at, Timer::Library(number)));
         Some(established)
     }
+}
+
+/// This time, or a little after now if that is later.
+fn not_before(at: Instant, now: Instant) -> Instant {
+    (now.checked_add(LEAST_PAUSE)).map_or(at, |least| at.max(least))
 }
 
 /// What one host has to itself: an IPv4 address, or an IPv6 prefix of 64 bits.

@@ -703,6 +703,12 @@ impl DtlsSessionStore for Kept {
     fn remove(&self, id: &[u8]) {
         self.0.lock().unwrap().retain(|session| session.id() != id);
     }
+
+    fn remove_over(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let mut sessions = self.0.lock().unwrap();
+        sessions.retain(|session| now < session.ends_at());
+        sessions.iter().map(DtlsSession::ends_at).min()
+    }
 }
 
 #[tokio::test]

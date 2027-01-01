@@ -130,9 +130,15 @@ impl DtlsConnector {
 
     /// Has each connection start with a full handshake.
     ///
-    /// Without this the connector has the secret of the last session in memory, for the next connection,
-    /// until it is dropped. A server takes the session for 24 hours at most (RFC 5246, appendix F.1.4).
-    /// Nothing stores it. Whoever got to know it could read all that is sent in these connections, also
+    /// Without this the connector has the secret of the last session in memory, for the next connection. It is
+    /// there for 24 hours at most, as long as a server takes the session (RFC 5246, appendix F.1.4), and nothing
+    /// stores it. A [`Client`](crate::Client), an [`Endpoint`](crate::Endpoint) and a
+    /// [`Bootstrap`](crate::Bootstrap) see to that while they run. **Where none of them runs the secret stays**
+    /// until the next connection, [`forget_old`](Connector::forget_old) or the drop: with a connector that is used
+    /// alone, and once [`Bootstrap::run`](crate::Bootstrap::run) has returned. An open connection forgets it
+    /// too, while something waits for its datagrams.
+    ///
+    /// Whoever got to know it could read all that is sent in these connections, also
     /// where the cipher suite has forward secrecy, which only begins again with a full handshake. Such a
     /// handshake follows by itself when one that goes on with a session has failed, or when the
     /// credentials are others.
@@ -328,6 +334,7 @@ impl Connector for DtlsConnector {
     type Connection = DtlsConnection;
 
     async fn connect(&self, version: ProtocolVersion) -> io::Result<DtlsConnection> {
+        self.forget_old();
         let udp = self.udp.connect(version).await?;
         let connected = self.handshake(udp, version).await;
         // After one that failed the next is a full one. What is dropped half way has not failed.
@@ -341,6 +348,14 @@ impl Connector for DtlsConnector {
 
     fn go_on_from(&mut self, earlier: &Self) {
         Self::go_on_from(self, earlier);
+    }
+
+    fn forget_old(&self) -> Option<Instant> {
+        let now = Instant::now().into_std();
+        let mut last = self.last();
+        last.take_if(|session| now >= session.ends_at().into());
+        let next = last.as_ref().map(|session| session.ends_at());
+        next.map(|at| std::time::Instant::from(at).into())
     }
 }
 

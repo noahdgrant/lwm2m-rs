@@ -64,7 +64,8 @@ pub struct DtlsConfig {
     ///
     /// Only a client that has proved who it is has one, and it has one only, the newest. It is kept
     /// for 24 hours from its full handshake at most (RFC 5246, appendix F.1.4), also when the client is
-    /// gone, and only in memory. So whoever got to read the memory of the server could read what was sent
+    /// gone, and only in memory. The server wipes it then, as long as something waits for its
+    /// datagrams. So whoever got to read the memory of the server could read what was sent
     /// in these sessions, also where the cipher suite has forward secrecy.
     ///
     /// Each takes less than 1 kB, and what the client shows: its raw public key, or its certificate with

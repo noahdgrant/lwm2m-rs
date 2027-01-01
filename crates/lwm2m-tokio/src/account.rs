@@ -303,6 +303,14 @@ impl Connector for AccountConnector {
             connector.go_on_from(earlier);
         }
     }
+
+    #[cfg(feature = "dtls")]
+    fn forget_old(&self) -> Option<tokio::time::Instant> {
+        match &self.0 {
+            Kind::Udp(connector) => connector.forget_old(),
+            Kind::Dtls(connector) => connector.forget_old(),
+        }
+    }
 }
 
 /// What an [`AccountConnector`] makes.

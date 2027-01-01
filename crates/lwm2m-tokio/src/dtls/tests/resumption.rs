@@ -362,6 +362,12 @@ impl DtlsSessionStore for Arc<OwnStore> {
         self.asked.lock().unwrap().insert("remove");
         self.sessions.lock().unwrap().remove(id);
     }
+
+    fn remove_over(&self, now: Instant) -> Option<Instant> {
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|_, session| now < session.ends_at());
+        sessions.values().map(DtlsSession::ends_at).min()
+    }
 }
 
 /// Two servers with one store are one to a client.
@@ -399,6 +405,138 @@ fn an_application_can_have_a_store_of_its_own() {
     let asked = store.asked.lock().unwrap().clone();
     assert_eq!(asked, BTreeSet::from(["get", "insert", "remove"]));
     assert_eq!(store.sessions.lock().unwrap().len(), 1);
+}
+
+/// Does what is due until then, each thing when it is.
+fn pass(server: &mut Sessions, end: Instant) {
+    while let Some(at) = server.poll_timeout().filter(|at| *at <= end) {
+        server.handle_timeout(at);
+    }
+}
+
+/// RFC 5246, appendix F.1.4. No client comes back, and the session itself is still open.
+#[test]
+fn a_server_forgets_a_session_after_a_day_though_nobody_asks_for_it() {
+    let start = Instant::now();
+    let end = start + DAY;
+    let own = Arc::new(OwnStore::default());
+    let with_own = pre_shared_keys().with_session_store(Arc::clone(&own));
+    for credentials in [pre_shared_keys(), with_own] {
+        let limits = DtlsConfig {
+            idle_timeout: 10 * DAY,
+            ..DtlsConfig::default()
+        };
+        let mut server = Sessions::new(limits, credentials, start);
+        let setup = keeping(&Proof::PreSharedKey(b"device".into(), key(&KEY)));
+        let mut device = Device::start(HERE, &setup, start);
+        let peer = connect(&mut server, &mut device, start);
+        let id = device.session.kept().unwrap().id().to_vec();
+        pass(&mut server, end - Duration::from_millis(1));
+        assert!(server.has_kept_session(&id));
+        // The library has the secret too, and wants to be called to forget it.
+        assert_eq!(server.library_at(&peer), end);
+        pass(&mut server, end);
+        assert!(!server.has_kept_session(&id));
+        assert!(server.library_at(&peer) > end);
+        device.session.handle_timeout(end);
+        assert!(device.session.kept().is_none());
+        assert!(works(&mut server, &mut device, &peer, end));
+    }
+    assert!(own.sessions.lock().unwrap().is_empty());
+}
+
+/// Each session goes at its own time, and one that is made when the store is empty again does too.
+#[test]
+fn a_server_forgets_one_session_after_the_other() {
+    let start = Instant::now();
+    let hour = Duration::from_secs(60 * 60);
+    let mut server = server(DtlsConfig::default(), start);
+    let mut kept = Vec::new();
+    for (at, identity) in [(0, "one"), (5, "two"), (60, "three")] {
+        let at = start + at * hour;
+        pass(&mut server, at);
+        let proof = Proof::PreSharedKey(identity.into(), key(&KEY));
+        let mut device = Device::start(HERE, &keeping(&proof), at);
+        connect(&mut server, &mut device, at);
+        kept.push((at, device.session.kept().unwrap().id().to_vec()));
+    }
+    // The first two are gone, each after its day, as what follows shows for the third.
+    assert!(!server.has_kept_session(&kept[0].1) && !server.has_kept_session(&kept[1].1));
+    let (at, id) = &kept[2];
+    pass(&mut server, *at + DAY - Duration::from_millis(1));
+    assert!(server.has_kept_session(id));
+    pass(&mut server, *at + DAY);
+    assert!(!server.has_kept_session(id));
+}
+
+/// What a store of the application has from before, such as of an earlier server.
+#[test]
+fn a_server_has_a_store_forget_what_is_too_old_when_it_begins() {
+    let start = Instant::now();
+    let store = Arc::new(OwnStore::default());
+    let make = |now| {
+        let credentials = pre_shared_keys().with_session_store(Arc::clone(&store));
+        Sessions::new(DtlsConfig::default(), credentials, now)
+    };
+    let mut first = make(start);
+    let setup = keeping(&Proof::PreSharedKey(b"device".into(), key(&KEY)));
+    connect(&mut first, &mut Device::start(HERE, &setup, start), start);
+    drop(first);
+    let hour = Duration::from_secs(60 * 60);
+    let mut second = make(start + hour);
+    assert_eq!(store.sessions.lock().unwrap().len(), 1);
+    pass(&mut second, start + DAY);
+    assert!(store.sessions.lock().unwrap().is_empty());
+}
+
+/// A store that always gives the same time does not take all of the processor.
+#[test]
+fn a_server_asks_a_store_once_a_second_at_most() {
+    struct Past(Arc<Mutex<u32>>);
+    impl DtlsSessionStore for Past {
+        fn insert(&self, _: DtlsSession) {}
+
+        fn get(&self, _: &[u8]) -> Option<DtlsSession> {
+            None
+        }
+
+        fn remove(&self, _: &[u8]) {}
+
+        fn remove_over(&self, now: Instant) -> Option<Instant> {
+            *self.0.lock().unwrap() += 1;
+            Some(now)
+        }
+    }
+    let start = Instant::now();
+    let asked = Arc::new(Mutex::new(0));
+    let credentials = pre_shared_keys().with_session_store(Past(Arc::clone(&asked)));
+    let mut server = Sessions::new(DtlsConfig::default(), credentials, start);
+    pass(&mut server, start + Duration::from_secs(10));
+    assert_eq!(*asked.lock().unwrap(), 11);
+}
+
+/// The store stays when the key of the tickets is another one.
+#[test]
+fn a_server_goes_on_with_a_kept_session_after_the_key_of_its_tickets_has_changed() {
+    let start = Instant::now();
+    let limits = DtlsConfig {
+        session_tickets: true,
+        ..DtlsConfig::default()
+    };
+    let mut server = server(limits, start);
+    // A ticket with this identity would be too long, so the server keeps the session.
+    let identity = vec![b'x'; MAX_IDENTITY];
+    let setup = keeping(&Proof::PreSharedKey(identity, key(&KEY)));
+    let before = start + DAY - Duration::from_secs(60);
+    pass(&mut server, before);
+    let mut first = Device::start(HERE, &setup, before);
+    connect(&mut server, &mut first, before);
+    assert!(server.has_kept_session(first.session.kept().unwrap().id()));
+    pass(&mut server, start + DAY);
+    assert_eq!(server.ticket_keys(), 2);
+    let mut second = again(HERE, &setup, &first, start + DAY);
+    connect(&mut server, &mut second, start + DAY);
+    assert!(second.session.is_resumed());
 }
 
 /// A server without the session, such as one that was started again.

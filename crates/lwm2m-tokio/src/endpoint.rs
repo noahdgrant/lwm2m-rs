@@ -576,7 +576,13 @@ impl<C: Connector, O: Objects> EndpointDriver<C, O> {
 
             let may_sleep_at = self.let_sleep();
             let timeout = self.endpoint.poll_timeout();
-            let timeout = timeout.into_iter().chain(may_sleep_at).min();
+            let forget_at = self.connectors.values().filter_map(|it| it.forget_old());
+            let forget_at = forget_at.min().map(|at| self.clock.time(at));
+            let timeout = timeout
+                .into_iter()
+                .chain(may_sleep_at)
+                .chain(forget_at)
+                .min();
             self.turn = self.turn.wrapping_add(1);
             let is_open = self.endpoint.listening().is_some();
             tokio::select! {
