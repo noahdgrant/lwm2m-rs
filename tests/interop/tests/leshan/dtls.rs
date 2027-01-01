@@ -1,4 +1,7 @@
-use std::io::ErrorKind;
+use std::{
+    io::ErrorKind,
+    sync::{Arc, Mutex},
+};
 
 use lwm2m_client::{
     Event as Said, Failure,
@@ -15,8 +18,9 @@ use lwm2m_interop::{ClientCredentials, LeshanClient, LeshanServer, Network, file
 use lwm2m_server::{Config, Event};
 use lwm2m_tokio::{
     Alert, Certificate, CertificateChecks, CertificateKeyPair, Client, ClientEvent, Connector,
-    DtlsConfig, DtlsConnector, DtlsCredentials, DtlsIdentity, DtlsPeer, DtlsServer, PreSharedKey,
-    RawKeyPair, RawPublicKey, Server, ServerCertificate,
+    DtlsConfig, DtlsConnector, DtlsCredentials, DtlsIdentity, DtlsPeer, DtlsServer, DtlsSession,
+    DtlsSessionStore, MaxFragmentLength, PreSharedKey, RawKeyPair, RawPublicKey, Server,
+    ServerCertificate, default_client_config,
 };
 use tokio::{
     net::UdpSocket,
@@ -636,4 +640,128 @@ async fn nobody_on_the_way_can_make_leshans_clients_use_cbc_with_us() {
         assert!(events.try_recv().is_err());
         assert!(server.registrations().await.unwrap().is_empty());
     }
+}
+
+/// RFC 5246, section 7.3: a client that comes back needs no full handshake, whatever it has shown in the
+/// first.
+#[tokio::test]
+async fn leshan_goes_on_with_the_sessions_of_our_client() {
+    let network = Network::new();
+    let mut leshan = LeshanServer::start(&network).await;
+    let server = "127.0.0.1:5684";
+    let key = PreSharedKey::new(KEY).unwrap();
+    let public = DEVICE.public();
+    let leshans_key = RawPublicKey::new(leshan.public_key().await).unwrap();
+    let leshans = Certificate::new(leshan.certificate().await).unwrap();
+    let own = certified(NAME, &DEVICE);
+    let kinds = [
+        (
+            ClientCredentials::PreSharedKey(&KEY),
+            DtlsConnector::new(server, NAME, key),
+        ),
+        (
+            ClientCredentials::RawPublicKey(&public),
+            DtlsConnector::with_raw_public_key(server, pair(&DEVICE), leshans_key),
+        ),
+        (
+            ClientCredentials::Certificate,
+            DtlsConnector::with_certificate(server, own, leshans),
+        ),
+    ];
+    for (credentials, connector) in kinds {
+        leshan.set_credentials(NAME, &credentials).await;
+        let connector = connector.unwrap();
+        for is_resumed in [false, true, true] {
+            let connecting = connector.connect(ProtocolVersion::V1_1);
+            let connection = soon("the handshake", connecting).await.unwrap();
+            assert_eq!(connection.is_resumed(), is_resumed);
+        }
+        // And what it is for.
+        let (client, mut events) = client_with(connector);
+        client.register().await.unwrap();
+        registered(&mut events).await;
+        leshan.event("REGISTRATION", NAME).await;
+        client.deregister().await.unwrap();
+        leshan.event("DEREGISTRATION", NAME).await;
+    }
+}
+
+/// The sessions of a server. Each full handshake makes one, and no other does.
+#[derive(Clone, Default)]
+struct Kept(Arc<Mutex<Vec<DtlsSession>>>);
+
+impl DtlsSessionStore for Kept {
+    fn insert(&self, session: DtlsSession) {
+        self.0.lock().unwrap().push(session);
+    }
+
+    fn get(&self, id: &[u8]) -> Option<DtlsSession> {
+        let sessions = self.0.lock().unwrap();
+        sessions.iter().find(|session| session.id() == id).cloned()
+    }
+
+    fn remove(&self, id: &[u8]) {
+        self.0.lock().unwrap().retain(|session| session.id() != id);
+    }
+}
+
+#[tokio::test]
+async fn we_go_on_with_the_sessions_of_leshans_clients() {
+    let network = Network::new();
+    let kept = Kept::default();
+    let credentials = credentials_of_every_kind().with_session_store(kept.clone());
+    let (server, mut events) = serve_every_kind(credentials).await;
+    for (full_handshakes, (name, args)) in (1..).zip(devices_of_every_kind()) {
+        // It does a new handshake before each Update, and asks to go on with the session it had.
+        let mut leshan = start_device(&network, name, &args, &["-r"]);
+        let Event::Registered { id, .. } = next(&mut events).await else {
+            panic!("{name} is not registered");
+        };
+        let before = server.by_id(id).await.unwrap().unwrap().address;
+        // It ignores the command before that.
+        leshan.wait_for_log("Registered with location").await;
+        leshan.command("update").await;
+        assert_eq!(next(&mut events).await, Event::Updated(id));
+        let after = server.by_id(id).await.unwrap().unwrap().address;
+        assert_ne!(before, after);
+        assert_eq!(before.identity(), after.identity());
+        assert_eq!(kept.0.lock().unwrap().len(), full_handshakes, "{name}");
+        read_manufacturer(&server, name).await;
+        leshan.kill().await;
+    }
+}
+
+/// RFC 7925, section 15.
+#[tokio::test]
+async fn leshan_reads_a_long_value_of_our_client_with_small_records() {
+    let network = Network::new();
+    let mut leshan = LeshanServer::start(&network).await;
+    let credentials = ClientCredentials::PreSharedKey(&KEY);
+    leshan.set_credentials(NAME, &credentials).await;
+    let size = MaxFragmentLength::Bytes512;
+    let key = PreSharedKey::new(KEY).unwrap();
+    let connector = DtlsConnector::new("127.0.0.1:5684", NAME, key).unwrap();
+    let connector = connector.with_max_fragment_length(size);
+    let connecting = connector.connect(ProtocolVersion::V1_1);
+    let connection = soon("the handshake", connecting).await.unwrap();
+    assert_eq!(connection.max_fragment_length(), Some(size));
+    drop(connection);
+
+    let long = "ACME ".repeat(300);
+    let mut device = Device::default();
+    device.manufacturer = Some(long.clone());
+    let objects = (ServerObject::new(1, 300), device);
+    let mut config = default_client_config();
+    config.transfers.block_size = size.block_size();
+    let parameters = Register::new(NAME, 300);
+    let (client, driver) = Client::with_config(connector, parameters, objects, config).unwrap();
+    let mut events = client.events().unwrap();
+    tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    registered(&mut events).await;
+    leshan.event("REGISTRATION", NAME).await;
+    let path = format!("/api/clients/{NAME}/3/0/0");
+    let (status, read) = leshan.request("GET", &path, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(read["content"]["value"], long);
 }
