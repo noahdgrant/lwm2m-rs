@@ -250,6 +250,44 @@ fn a_server_takes_a_client_whose_certificate_is_signed_with_sha_512() {
     assert_eq!(peer.endpoint(), Some("device"));
 }
 
+/// RFC 5246, sections 7.4.2 and 7.4.6: a side shows only what the other has said that it takes, which is nothing
+/// below SHA-256. So it is also when the other has the certificate in full, and compares it alone.
+#[test]
+fn a_certificate_that_is_signed_with_sha_1_is_not_shown() {
+    let now = Instant::now();
+    let any_signature = |_: &[u8]| vec![0x30, 6, 2, 1, 1, 2, 1, 1];
+    let with = |template: &Template, keys: &Keys, is_weak: bool| {
+        let der = match is_weak {
+            true => template.finished("root", &ECDSA_SHA1, any_signature),
+            false => template.signed_by("root", &P384),
+        };
+        CertificateKeyPair::new(certificate(der), keys.private()).unwrap()
+    };
+    for (of_server, of_device) in [(false, false), (true, false), (false, true)] {
+        let of_server = with(&server(), &SERVER, of_server);
+        let of_device = with(&device(), &DEVICE, of_device);
+        let expected = ServerCertificate::exactly(of_server.certificate().clone());
+        let known = of_device.certificate().clone();
+        let credentials = DtlsCredentials::new()
+            .with_certificates(of_server.clone(), move |shown| {
+                (*shown == known).then(|| "device".to_owned())
+            });
+        let is_strong = [&of_server, &of_device].iter().all(|own| {
+            !own.certificate()
+                .as_der()
+                .windows(7)
+                .any(|part| part == ECDSA_SHA1)
+        });
+        let mut server = Sessions::new(DtlsConfig::default(), credentials, now);
+        let proof = Proof::Certificate(of_device, expected.verifier("example.com").unwrap());
+        let mut device = Device::start(HERE, &client(proof), now);
+        exchange(&mut server, &mut device, now);
+        assert_eq!(device.connected, is_strong);
+        // handshake_failure
+        assert_eq!(alert(&device), (!is_strong).then_some(40));
+    }
+}
+
 /// Chains that neither a client nor a server takes, whatever the certificate is for, and why.
 fn wrong(leaf: &Template) -> Vec<(&'static str, Vec<Vec<u8>>, PeerRejected)> {
     use PeerRejected::*;

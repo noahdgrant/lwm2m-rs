@@ -106,7 +106,7 @@
 )]
 #![cfg_attr(
     not(feature = "dtls"),
-    doc = "  Nothing asks an authority whether it has revoked one. The application gives those that are."
+    doc = "  Nothing asks an authority whether it has revoked one. The application can\n  say which are, and that list is part of the feature `dtls`."
 )]
 //! - Name constraints on directory names, such as `O=Factory`, are not in the library that follows
 //!   certificates to an authority, `rustls-webpki`. It refuses every certificate below an authority with

@@ -102,6 +102,11 @@ impl fmt::Debug for Certificate {
 /// A certificate, and the private key that belongs to it. It can have the certificates of the
 /// authorities that the other side needs to follow it.
 ///
+/// Each should be signed with ECDSA, and SHA-256 or SHA-384. The other side lists the signatures that it takes in
+/// certificates, and one with another is not shown to it: the handshake ends with a handshake_failure (RFC 5246,
+/// sections 7.4.2 and 7.4.6). That is so too when the other side knows the certificate itself and only
+/// compares it. Of ours a client lists SHA-256, SHA-384 and SHA-512, and a server the first two.
+///
 /// Its `Debug` output does not have the private key, which is wiped from memory when this is
 /// dropped.
 #[derive(Clone)]
