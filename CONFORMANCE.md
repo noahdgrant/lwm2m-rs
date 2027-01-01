@@ -42,9 +42,9 @@ One page more, [OMA test cases](conformance/oma-tests.md), has no rules of a tex
 | [RFC 7925](conformance/rfc7925.md) | 56 | 36 | 9 | 4 | 7 | 4 |
 | [RFC 7959](conformance/rfc7959.md) | 45 | 38 | 2 | 0 | 5 | 0 |
 | [RFC 8132](conformance/rfc8132.md) | 19 | 10 | 2 | 2 | 5 | 0 |
-| [RFC 8428](conformance/rfc8428.md) | 36 | 22 | 5 | 2 | 7 | 2 |
+| [RFC 8428](conformance/rfc8428.md) | 36 | 23 | 4 | 2 | 7 | 2 |
 | [Transport 1.1.1](conformance/transport.md) | 112 | 79 | 15 | 2 | 16 | 0 |
-| All | 1004 | 749 | 118 | 12 | 125 | 7 |
+| All | 1004 | 750 | 117 | 12 | 125 | 7 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". On the page of RFC 7925 each has one. What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.

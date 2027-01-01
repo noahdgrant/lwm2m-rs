@@ -98,6 +98,10 @@ pub struct Node {
     pub value: Value,
 }
 
+/// From here up a time in SenML is since the Unix epoch, and not relative to now (RFC 8428, section
+/// 4.5.3). It is 2^28.
+const FIRST_ABSOLUTE: f64 = 268_435_456.0;
+
 impl Node {
     /// A value with no time.
     pub fn new(path: Path, value: Value) -> Self {
@@ -128,6 +132,19 @@ impl Node {
     pub fn with_age(self, age: Duration) -> Self {
         let ticks = age.as_nanos() * 256 / 1_000_000_000;
         self.with_time(0.0 - ticks as f64 / 256.0)
+    }
+
+    /// When the value was so, in seconds since the Unix epoch, for one that came at `now`. A
+    /// [`time`](Self::time) that is relative counts from then, and so does one that is missing (RFC
+    /// 8428, section 4.5.3).
+    ///
+    /// In [`DataFormat::Json`] a time from 1 to 2^28 is since the epoch already, so do not ask for
+    /// what came in that.
+    pub fn unix_time(&self, now: f64) -> f64 {
+        match self.time.unwrap_or(0.0) {
+            relative if relative < FIRST_ABSOLUTE => now + relative,
+            absolute => absolute,
+        }
     }
 
     /// Checks that a payload for `base` may have it.

@@ -1725,3 +1725,21 @@ fn an_age_is_a_time_in_whole_256ths() {
     assert!(now == 0.0 && now.is_sign_positive());
     assert!(time(Duration::MAX).is_some_and(f64::is_finite));
 }
+
+/// RFC 8428, section 4.5.3.
+#[test]
+fn a_time_is_relative_to_now_below_2_to_the_28() {
+    const NOW: f64 = 1_700_000_000.0;
+    let value = Node::new(Path::Resource(3300, 0, 5700), 1.0.into());
+    assert_eq!(value.unix_time(NOW), NOW);
+    for (time, expected) in [
+        (0.0, NOW),
+        (-2.5, NOW - 2.5),
+        (268_435_455.0, NOW + 268_435_455.0),
+        (268_435_456.0, 268_435_456.0),
+        (1_600_000_000.0, 1_600_000_000.0),
+    ] {
+        let value = value.clone().with_time(time);
+        assert_eq!(value.unix_time(NOW), expected, "{time}");
+    }
+}
