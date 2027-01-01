@@ -35,8 +35,8 @@ use lwm2m_tokio::{
     BootstrapServer, BootstrapStartError, Bootstrapped, Certificate, CertificateChecks,
     CertificateKeyPair, CertificateUsage, Client, ClientEvent, Connection, Connector, DtlsConfig,
     DtlsCredentials, DtlsDevice, DtlsHandle, DtlsIdentity, DtlsListener, DtlsPeer, DtlsServer,
-    Endpoint, EndpointEvent, EndpointIsIdentity, PreSharedKey, RawKeyPair, RawPublicKey, Server,
-    default_bootstrap_config, default_client_config,
+    Endpoint, EndpointEvent, EndpointIsIdentity, MaxFragmentLength, PreSharedKey, RawKeyPair,
+    RawPublicKey, Server, default_bootstrap_config, default_client_config,
 };
 use tokio::{
     net::UdpSocket,
@@ -172,6 +172,37 @@ async fn a_device_registers_with_the_key_it_is_given() {
     let event = timeout(SOON, registered.recv()).await.unwrap().unwrap();
     assert!(matches!(event, ServerEvent::Registered { .. }), "{event:?}");
     assert!(server.by_endpoint("device").await.unwrap().is_some());
+}
+
+/// RFC 7925, section 15. What the bootstrap server writes fits into the records that the device has asked
+/// for, or it would be lost.
+#[tokio::test]
+async fn a_device_gets_a_large_configuration_with_small_records() {
+    let (transport, address) = bind(BOOTSTRAP).await;
+    let given = certified_credentials(&DEVICE, &SERVER);
+    let expected = given.clone();
+    let provider = move |_: &DtlsPeer, _: &BootstrapRequest| {
+        let account = Account::new(7, format!("coaps://{}", anywhere()), given.clone());
+        Ok(Configuration::new().delete(Path::Root).server(&account))
+    };
+    let config = Config::default();
+    let server = BootstrapServer::with_access(transport, config, provider, EndpointIsIdentity);
+    tokio::spawn(server.run());
+
+    let mut objects = objects(address, credentials(BOOTSTRAP, "device"));
+    let size = MaxFragmentLength::Bytes512;
+    let connector = AccountConnector::new(&objects.0.accounts[&0]).unwrap();
+    let connector = connector.with_max_fragment_length(size);
+    let mut config = default_bootstrap_config();
+    config.retry.count = 1;
+    config.retry.sequence_count = 1;
+    config.transfers.block_size = size.block_size();
+    let parameters = BootstrapRequest::new("device");
+    let bootstrap = Bootstrap::with_config(connector, parameters, config).unwrap();
+    let done = timeout(SOON, bootstrap.run(&mut objects)).await.unwrap();
+    let account = &done.unwrap().servers[0];
+    let security = &objects.0.accounts[&account.security_instance];
+    assert_eq!(security.credentials, expected);
 }
 
 /// What a device has of its own keys, and of its server's.

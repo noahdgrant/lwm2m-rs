@@ -7,12 +7,27 @@ use alloc::{
 };
 use core::time::Duration;
 
-use lwm2m_core::{blockwise::Transfers, exchange::Probing};
+use lwm2m_core::{
+    blockwise::{self, BlockSize, Transfers},
+    exchange::Probing,
+};
 
 use crate::server::take_due;
 
 /// Gives who the peer at an address has proved to be, if it has.
 pub(crate) type FindIdentity<A> = Box<dyn Fn(&A) -> Option<Vec<u8>> + Send + Sync>;
+
+/// Gives the largest blocks that the peer at an address can take, if that is known.
+pub(crate) type FindBlockSize<A> = Box<dyn Fn(&A) -> Option<BlockSize> + Send + Sync>;
+
+/// The same with blocks that are no larger than this.
+pub(crate) fn with_blocks(
+    mut params: blockwise::Params,
+    largest: Option<BlockSize>,
+) -> blockwise::Params {
+    params.block_size = largest.map_or(params.block_size, |size| size.min(params.block_size));
+    params
+}
 
 /// How much each peer was sent that it has not responded to, by what it has proved to be, so that it
 /// counts on in the next session of the same peer. PROBING_RATE is for the peer (RFC 7252, section

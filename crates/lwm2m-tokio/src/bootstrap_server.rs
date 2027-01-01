@@ -201,6 +201,7 @@ impl<T: ServerTransport, P: Provider<T::Peer>, C: Access<T::Peer>> BootstrapServ
             config, OsRandom, provider, access,
         );
         server.set_identity(T::identity);
+        server.set_block_size(T::block_size);
         let (sender, commands) = mpsc::channel(COMMAND_CAPACITY);
         Self {
             server,

@@ -21,13 +21,13 @@ use lwm2m_core::{
     registration::{ProtocolVersion, Register},
     status::StatusCode,
 };
-use lwm2m_server::{Config, Event, Registration};
+use lwm2m_server::{Config, Event, Registration, RequestError};
 use lwm2m_tokio::{
     AccountConnector, Alert, Certificate, CertificateChecks, CertificateKeyPair, Client,
     ClientEvent, Connection, Connector, DtlsConfig, DtlsConnector, DtlsCredentials, DtlsError,
     DtlsIdentity, DtlsPeer, DtlsServer, DtlsSession, DtlsSessionStore, Endpoint, EndpointEvent,
-    Notification, PreSharedKey, RawKeyPair, RawPublicKey, Server, ServerCertificate,
-    ServerTransport,
+    MaxFragmentLength, Notification, PreSharedKey, RawKeyPair, RawPublicKey, Server,
+    ServerCertificate, ServerError, ServerTransport, default_client_config,
 };
 use tokio::{net::UdpSocket, sync::broadcast::Receiver as Events, time::timeout};
 
@@ -603,6 +603,42 @@ async fn an_endpoint_replaces_a_session_that_has_sent_as_much_as_its_key_is_good
     assert_eq!(kept.full_handshakes(), 1);
 }
 
+/// RFC 7925, section 15. Both ends send only what fits into the records that the client has asked for, or a
+/// message with a block would be lost.
+#[tokio::test]
+async fn large_values_come_through_with_small_records_both_ways() {
+    for size in [MaxFragmentLength::Bytes512, MaxFragmentLength::Bytes1024] {
+        let transport = DtlsServer::bind("127.0.0.1:0", key).await.unwrap();
+        let (server, _events, address) = serve(transport).await;
+        let connector = connector(address, "device").with_max_fragment_length(size);
+        let long = "ACME ".repeat(600);
+        let mut device = Device::default();
+        device.manufacturer = Some(long.clone());
+        let objects = (ServerObject::new(1, 300), device);
+        let mut config = default_client_config();
+        config.transfers.block_size = size.block_size();
+        let parameters = Register::new("device", 300);
+        let (client, driver) = Client::with_config(connector, parameters, objects, config).unwrap();
+        let mut events = client.events().unwrap();
+        tokio::spawn(driver.run());
+        client.register().await.unwrap();
+        registered(&mut events).await;
+        let read = server.read("device", Path::Resource(3, 0, 0));
+        let read = timeout(SOON, read).await.unwrap().unwrap();
+        assert_eq!(read[0].value, Value::String(long.clone()));
+        // The device says that it cannot be written, once it has all of it.
+        let node = Node::new(Path::Resource(3, 0, 0), Value::String(long));
+        let write = server.write("device", Path::Resource(3, 0, 0), vec![node]);
+        let written = timeout(SOON, write).await.unwrap();
+        let refused = matches!(
+            &written,
+            Err(ServerError::Request(RequestError::Refused { code, .. }))
+                if *code == StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert!(refused, "{written:?}");
+    }
+}
+
 /// RFC 7925, section 7.
 #[tokio::test]
 async fn a_connector_goes_on_with_the_session_of_its_last_connection() {
@@ -626,6 +662,35 @@ async fn a_connector_goes_on_with_the_session_of_its_last_connection() {
     let (_server, _events, elsewhere) = serve(other.bind().await).await;
     let connector = self::connector(elsewhere, "device");
     assert!(!connect(&connector).await.unwrap().is_resumed());
+}
+
+/// An endpoint has a connector made for each connection. The two servers have the same store and the same
+/// key, so only the connector sees to it that neither session gets to the other server.
+#[tokio::test]
+async fn a_connector_takes_over_the_session_of_an_earlier_one_for_the_same_server_only() {
+    let kept = Kept::default();
+    let (_server, _events, here) = serve(kept.bind().await).await;
+    let (_other, _events, there) = serve(kept.bind().await).await;
+    let account = |address: SocketAddr| {
+        let credentials = Credentials::PreSharedKey {
+            identity: "device".into(),
+            key: vec![1; 16],
+        };
+        let account = SecurityAccount::server(1, format!("coaps://{address}"), credentials);
+        AccountConnector::new(&account).unwrap()
+    };
+    let connect = async |connector: &AccountConnector| {
+        let connecting = connector.connect(ProtocolVersion::V1_1);
+        timeout(SOON, connecting).await.unwrap().unwrap()
+    };
+    let first = account(here);
+    connect(&first).await;
+    for (address, full_handshakes) in [(here, 1), (there, 2), (here, 2)] {
+        let mut next = account(address);
+        next.go_on_from(&first);
+        connect(&next).await;
+        assert_eq!(kept.full_handshakes(), full_handshakes, "{address}");
+    }
 }
 
 /// RFC 5246, section 7.2.2, has it so after a fatal alert. Here it is so whatever the reason, as the

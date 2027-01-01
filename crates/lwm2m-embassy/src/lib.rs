@@ -210,6 +210,8 @@ pub use client::{Buffers, Client, default_client_config};
 pub use dtls::{DtlsFailure, InvalidPreSharedKey, PreSharedKey};
 pub use endpoint::{Endpoint, EndpointBuffers, StartError, default_endpoint_config};
 pub use link::Remote;
+#[cfg(feature = "dtls")]
+pub use lwm2m_core::dtls::MaxFragmentLength;
 pub use time::instant;
 
 /// Compiles the example in the README.

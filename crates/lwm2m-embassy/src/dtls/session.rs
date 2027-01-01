@@ -5,7 +5,7 @@ use dtls::{
     Arc, Config, Error, Instant, Output, PskClient, PskResolver, crypto::Dtls12CipherSuite,
 };
 use lwm2m_core::{
-    dtls::{FATAL, fails_handshake},
+    dtls::{FATAL, MaxFragmentLength, fails_handshake},
     registration::ProtocolVersion,
 };
 
@@ -46,6 +46,7 @@ pub(crate) fn configure(key: PreSharedKey, version: ProtocolVersion) -> Result<S
         server_name,
         outlasts_alerts,
         worn_after,
+        max_fragment_length,
     } = key;
     // Where there are no atomics, this Arc cannot take a `dyn` in another way.
     let key = Arc::from(Box::new(Key(key)) as Box<dyn PskResolver>);
@@ -66,6 +67,14 @@ pub(crate) fn configure(key: PreSharedKey, version: ProtocolVersion) -> Result<S
     }
     if let Some(records) = worn_after {
         config = config.aead_encryption_limit(records);
+    }
+    if let Some(size) = max_fragment_length {
+        config = config.max_fragment_length(match size {
+            MaxFragmentLength::Bytes512 => dtls::MaxFragmentLength::Bytes512,
+            MaxFragmentLength::Bytes1024 => dtls::MaxFragmentLength::Bytes1024,
+            MaxFragmentLength::Bytes2048 => dtls::MaxFragmentLength::Bytes2048,
+            MaxFragmentLength::Bytes4096 => dtls::MaxFragmentLength::Bytes4096,
+        });
     }
     let config = config.build();
     let config = config.map(Arc::new).map_err(|_| DtlsFailure::Unusable)?;

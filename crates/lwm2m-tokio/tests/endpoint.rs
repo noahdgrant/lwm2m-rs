@@ -1,7 +1,7 @@
 //! Devices that register with all of their servers in the order that the specification sets, and
 //! bootstrap when they have to, over real sockets on this machine.
 
-use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
+use std::{collections::BTreeMap, io, net::SocketAddr, sync::Mutex, time::Duration};
 
 use lwm2m_client::{
     Contents, Definition, Error, Event as Said, Object, Piece, Request, Resource, SendValuesError,
@@ -21,7 +21,7 @@ use lwm2m_core::{
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{DataFormat, Node, Value, ValueType},
     path::Path,
-    registration::Register,
+    registration::{ProtocolVersion, Register},
     status::StatusCode,
 };
 use lwm2m_server::{
@@ -30,13 +30,13 @@ use lwm2m_server::{
     bootstrap::{Account, Config as BootstrapConfig, Configuration, Event as BootstrapEvent},
 };
 use lwm2m_tokio::{
-    AccountConnector, BootstrapHandle, BootstrapServer, Client, ClientError, Endpoint,
-    EndpointDriver, EndpointEvent, Notification, Server, ServerError, UdpConnector, UdpPeer,
-    UdpServer,
+    AccountConnector, BootstrapHandle, BootstrapServer, Client, ClientError, Connector, Endpoint,
+    EndpointDriver, EndpointEvent, Notification, Server, ServerError, UdpConnection, UdpConnector,
+    UdpPeer, UdpServer,
 };
 use tokio::{
     net::UdpSocket,
-    sync::{broadcast::Receiver, mpsc, watch},
+    sync::{broadcast::Receiver, mpsc, oneshot, watch},
 };
 
 type Objects = (Security, ServerObject, Device);
@@ -562,6 +562,58 @@ async fn an_account_that_the_application_has_deleted_is_not_connected_to() {
         }
     );
     assert!(is_expected, "{event:?}");
+}
+
+/// Makes connections over UDP. The other end hears when it is dropped.
+struct Watched {
+    udp: UdpConnector,
+    _dropped: Option<oneshot::Sender<()>>,
+}
+
+impl Connector for Watched {
+    type Connection = UdpConnection;
+
+    async fn connect(&self, version: ProtocolVersion) -> io::Result<UdpConnection> {
+        self.udp.connect(version).await
+    }
+}
+
+/// What a connector has for the next connection, such as a DTLS session, goes with the account (LwM2M
+/// Transport 1.1, section 5.2.1).
+#[tokio::test]
+async fn nothing_is_kept_for_a_server_whose_account_is_gone() {
+    let mut server = TestServer::new(true).await;
+    let uri = format!("coap://{}", server.address);
+    let account = SecurityAccount::server(1, uri, Credentials::None);
+    let (dropped, is_dropped) = oneshot::channel();
+    let dropped = Mutex::new(Some(dropped));
+    let address = server.address.to_string();
+    let connect = move |_: &Objects, _| {
+        UdpConnector::new(&address).map(|udp| Watched {
+            udp,
+            _dropped: dropped.lock().unwrap().take(),
+        })
+    };
+    let objects = (
+        Security::new(account),
+        ServerObject::new(1, 300),
+        Device::default(),
+    );
+    let parameters = Register::new("device", 300);
+    let (endpoint, driver) =
+        Endpoint::new(connect, parameters, objects, Config::default()).unwrap();
+    tokio::spawn(driver.run());
+    endpoint.start().await.unwrap();
+    server.registered().await;
+    let delete = endpoint.with_objects(|objects| {
+        objects.0.accounts.clear();
+        objects.1.accounts.clear();
+    });
+    delete.await.unwrap();
+    // It says that there is no account, and the device lets go of the one that it had.
+    let _ = endpoint.start().await;
+    let gone = tokio::time::timeout(Duration::from_secs(20), is_dropped);
+    assert!(gone.await.expect("it is still there").is_err());
 }
 
 #[tokio::test]

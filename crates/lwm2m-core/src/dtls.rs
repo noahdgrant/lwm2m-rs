@@ -3,6 +3,8 @@
 
 use core::{fmt, net::IpAddr};
 
+use crate::blockwise::BlockSize;
+
 /// The content type of handshake messages (RFC 5246, section 6.2.1).
 pub const HANDSHAKE: u8 = 22;
 const WARNING: u8 = 1;
@@ -70,6 +72,40 @@ impl fmt::Display for NoServerName {
 
 impl core::error::Error for NoServerName {}
 
+/// The most that a record can carry, which a client with little memory asks its server for
+/// (max_fragment_length, RFC 6066, section 4, and RFC 7925, section 15). Without it that is 16,384 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MaxFragmentLength {
+    /// 512 bytes.
+    Bytes512,
+    /// 1,024 bytes.
+    Bytes1024,
+    /// 2,048 bytes.
+    Bytes2048,
+    /// 4,096 bytes.
+    Bytes4096,
+}
+
+impl MaxFragmentLength {
+    /// The size in bytes.
+    pub const fn bytes(self) -> usize {
+        512 << self as usize
+    }
+
+    /// The largest blocks whose messages fit. A CoAP message is in one record, and is not split over
+    /// several (RFC 7252, section 9.1), so the options beside the block need room too.
+    ///
+    /// Both ends should have no larger one, as
+    /// [`block_size`](crate::blockwise::Params::block_size): a message that does not fit is not sent.
+    pub const fn block_size(self) -> BlockSize {
+        match self {
+            Self::Bytes512 => BlockSize::B256,
+            Self::Bytes1024 => BlockSize::B512,
+            Self::Bytes2048 | Self::Bytes4096 => BlockSize::B1024,
+        }
+    }
+}
+
 /// Whether a client of LwM2M 1.1 has to consider the handshake failed after an alert of this level
 /// and description: those that the table in LwM2M Transport 1.1, section 5.2.9, has as "Fail" or
 /// "Retry".
@@ -118,6 +154,7 @@ fn take_array<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
 
 #[cfg(test)]
 mod tests {
+    use crate::exchange::MAX_MESSAGE;
     use alloc::{format, string::String};
 
     use super::*;
@@ -200,5 +237,24 @@ mod tests {
         ] {
             assert_eq!(name_to_ask_for(malformed), Err(NoServerName), "{malformed}");
         }
+    }
+
+    /// RFC 6066, section 4, and RFC 7252, section 4.6: a message with the options that the client and the
+    /// server send has room beside the largest block.
+    #[test]
+    fn a_message_with_a_block_fits_into_a_small_record() {
+        let all = [
+            (MaxFragmentLength::Bytes512, 512),
+            (MaxFragmentLength::Bytes1024, 1024),
+            (MaxFragmentLength::Bytes2048, 2048),
+            (MaxFragmentLength::Bytes4096, 4096),
+        ];
+        for (size, bytes) in all {
+            assert_eq!(size.bytes(), bytes);
+            let message = size.block_size().bytes() * MAX_MESSAGE / BlockSize::B1024.bytes();
+            assert!(message <= bytes);
+        }
+        assert_eq!(all[0].0.block_size(), BlockSize::B256);
+        assert_eq!(all[1].0.block_size(), BlockSize::B512);
     }
 }

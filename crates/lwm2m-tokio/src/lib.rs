@@ -192,7 +192,10 @@ pub use dtls::{
 };
 pub use endpoint::{Endpoint, EndpointDriver, EndpointEvent};
 #[cfg(feature = "dtls")]
-pub use lwm2m_core::bootstrap::{CertificateUsage, Matching};
+pub use lwm2m_core::{
+    bootstrap::{CertificateUsage, Matching},
+    dtls::MaxFragmentLength,
+};
 pub use observation::{NOTIFICATION_CAPACITY, Notification, Notifications};
 pub use runtime::{Closed, EVENT_CAPACITY};
 pub use server::{DeviceId, Server, ServerDriver, ServerError};

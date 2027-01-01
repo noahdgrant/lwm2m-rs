@@ -407,6 +407,19 @@ impl Verifier {
         }
     }
 
+    /// The certificate that the server shows, if it is known in full.
+    pub fn certificate(&self) -> Option<&Certificate> {
+        let is_of_server = matches!(
+            self.expected.usage,
+            CertificateUsage::ServiceCertificateConstraint
+                | CertificateUsage::DomainIssuedCertificate
+        );
+        match &self.expected.stored {
+            Stored::Certificate(certificate) if is_of_server => Some(certificate),
+            _ => None,
+        }
+    }
+
     /// The name to ask the server for (RFC 6066, section 3).
     pub fn name_to_ask_for(&self) -> Option<&str> {
         self.name.to_ask_for()

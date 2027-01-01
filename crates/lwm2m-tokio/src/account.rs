@@ -6,8 +6,8 @@ use lwm2m_core::registration::ProtocolVersion;
 #[cfg(feature = "dtls")]
 use crate::{
     Certificate, CertificateChecks, CertificateKeyPair, CertificateUsage, DtlsConnection,
-    DtlsConnector, DtlsError, PreSharedKey, RawKeyPair, RawPublicKey, ServerCertificate,
-    dtls::Stored,
+    DtlsConnector, DtlsError, MaxFragmentLength, PreSharedKey, RawKeyPair, RawPublicKey,
+    ServerCertificate, dtls::Stored,
 };
 use crate::{Connection, Connector, Received, UdpConnection, UdpConnector};
 
@@ -209,6 +209,16 @@ impl AccountConnector {
         Self(match self.0 {
             Kind::Udp(connector) => Kind::Udp(connector),
             Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.outlast_alerts())),
+        })
+    }
+
+    /// Asks the server for small records: see [`DtlsConnector::with_max_fragment_length`], also for what
+    /// else has to be set then. Without DTLS it changes nothing.
+    #[cfg(feature = "dtls")]
+    pub fn with_max_fragment_length(self, size: MaxFragmentLength) -> Self {
+        Self(match self.0 {
+            Kind::Udp(connector) => Kind::Udp(connector),
+            Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.with_max_fragment_length(size))),
         })
     }
 

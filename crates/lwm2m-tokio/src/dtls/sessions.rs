@@ -715,6 +715,7 @@ impl Sessions {
             address: from,
             identity: identity.clone(),
             endpoint,
+            max_fragment_length: session.max_fragment_length(),
         };
         // Not at all when that is too far away for the clock.
         let ends_at = now.checked_add(self.limits.idle_timeout);

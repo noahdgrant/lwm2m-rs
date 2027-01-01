@@ -9,7 +9,10 @@ use std::{
     time::Duration,
 };
 
-use dtls::{Config, Dtls, Output, PskResolver, Session, SessionStore, crypto::Dtls12CipherSuite};
+use dtls::{
+    Config, Dtls, MaxFragmentLength, Output, PskResolver, Session, SessionStore,
+    crypto::Dtls12CipherSuite,
+};
 use embassy_futures::select::{Either3, select3};
 use embassy_net::{
     IpAddress, IpEndpoint,
@@ -227,6 +230,8 @@ pub struct Front {
     pub connected: Rc<RefCell<Vec<IpEndpoint>>>,
     /// Which of them went on with an earlier session.
     pub resumed: Rc<RefCell<Vec<bool>>>,
+    /// How much a record may carry in each of them, if the device has asked for less than is usual.
+    pub records: Rc<RefCell<Vec<Option<MaxFragmentLength>>>>,
     /// The name that the device asked for in each of them.
     pub names: Rc<RefCell<Vec<Option<String>>>>,
     /// The sessions that the device has ended.
@@ -252,6 +257,7 @@ impl Front {
             order: Rc::new(Signal::new()),
             connected: Rc::default(),
             resumed: Rc::default(),
+            records: Rc::default(),
             names: Rc::default(),
             closed: Rc::default(),
             keys: Arc::new(keys),
@@ -402,6 +408,8 @@ impl Front {
                 Output::Connected => {
                     self.connected.borrow_mut().push(peer);
                     self.resumed.borrow_mut().push(session.is_resumed());
+                    let records = session.max_fragment_length();
+                    self.records.borrow_mut().push(records);
                     let name = session.server_name().map(str::to_owned);
                     self.names.borrow_mut().push(name);
                 }

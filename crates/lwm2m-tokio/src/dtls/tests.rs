@@ -31,6 +31,7 @@ mod calls;
 mod cbc;
 mod certificates;
 mod directory;
+mod little_memory;
 mod names;
 mod raw_public_keys;
 mod resumption;

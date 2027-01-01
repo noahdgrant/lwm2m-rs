@@ -8,6 +8,7 @@ use std::{
 };
 
 use lwm2m_core::{
+    blockwise::BlockSize,
     bootstrap::BootstrapRequest,
     registration::{ProtocolVersion, Register},
 };
@@ -269,6 +270,14 @@ pub trait ServerTransport: Send + 'static {
     /// client: see [`lwm2m_server::Server::set_identity`]. By default no client has proved anything,
     /// as is right without security.
     fn identity(peer: &Self::Peer) -> Option<Vec<u8>> {
+        let _ = peer;
+        None
+    }
+
+    /// The largest blocks that the client can take in this session, if that is known: see
+    /// [`lwm2m_server::Server::set_block_size`]. By default it is not, and the server has those of its
+    /// configuration.
+    fn block_size(peer: &Self::Peer) -> Option<BlockSize> {
         let _ = peer;
         None
     }

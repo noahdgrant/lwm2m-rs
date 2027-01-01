@@ -7,7 +7,7 @@ use alloc::{string::String, vec::Vec};
 use core::fmt;
 
 use dtls::{Error, SecurityError};
-use lwm2m_core::dtls::name_to_ask_for;
+use lwm2m_core::dtls::{MaxFragmentLength, name_to_ask_for};
 
 pub(crate) use session::{Said, Session, Setup, configure};
 
@@ -30,6 +30,7 @@ pub struct PreSharedKey {
     server_name: Option<String>,
     outlasts_alerts: bool,
     worn_after: Option<u64>,
+    max_fragment_length: Option<MaxFragmentLength>,
 }
 
 impl PreSharedKey {
@@ -58,6 +59,7 @@ impl PreSharedKey {
             server_name: None,
             outlasts_alerts: false,
             worn_after: None,
+            max_fragment_length: None,
         })
     }
 
@@ -90,6 +92,21 @@ impl PreSharedKey {
             server_name: name.map(String::from),
             ..self
         })
+    }
+
+    /// Asks the server for records that carry no more than this (max_fragment_length, RFC 6066, section 4),
+    /// so that [`Buffers`](crate::Buffers) can be smaller (RFC 7925, section 15). They need 29 bytes more
+    /// than a record carries. A server that does not have the extension goes on with larger ones, and what
+    /// is too long for the buffers is lost.
+    ///
+    /// The messages of the client have to fit too: **set
+    /// [`block_size`](lwm2m_core::blockwise::Params::block_size) of its `transfers` to
+    /// [`MaxFragmentLength::block_size`]**, where that is smaller. A message that does not fit is not sent.
+    pub fn with_max_fragment_length(self, size: MaxFragmentLength) -> Self {
+        Self {
+            max_fragment_length: Some(size),
+            ..self
+        }
     }
 
     /// Has a handshake go on after an alert that ends it and is not encrypted, as all are until the

@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, fmt, io, net::SocketAddr, sync::Arc, time::Duration};
 
+use lwm2m_core::{blockwise::BlockSize, dtls::MaxFragmentLength};
 use sha2::{Digest, Sha256};
 use tokio::{
     net::ToSocketAddrs,
@@ -356,6 +357,8 @@ pub struct DtlsPeer {
     pub(super) address: UdpPeer,
     pub(super) identity: Identity,
     pub(super) endpoint: Option<Arc<str>>,
+    /// What the client has asked for, if it has.
+    pub(super) max_fragment_length: Option<MaxFragmentLength>,
 }
 
 impl DtlsPeer {
@@ -375,6 +378,12 @@ impl DtlsPeer {
     /// handshake: see [`DtlsCredentials`].
     pub fn endpoint(&self) -> Option<&str> {
         self.endpoint.as_deref()
+    }
+
+    /// The most that a record of this session carries, if the client has asked for less than is usual
+    /// (RFC 6066, section 4). A server then sends no larger blocks than fit.
+    pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+        self.max_fragment_length
     }
 }
 
@@ -417,6 +426,11 @@ impl ServerTransport for DtlsServer {
         // A certificate is long, and is kept for each client that does not respond.
         let hash = Sha256::new().chain_update([kind]).chain_update(bytes);
         Some(hash.finalize().to_vec())
+    }
+
+    fn block_size(peer: &DtlsPeer) -> Option<BlockSize> {
+        peer.max_fragment_length()
+            .map(MaxFragmentLength::block_size)
     }
 
     fn is_unused(&self, peer: &DtlsPeer) -> bool {

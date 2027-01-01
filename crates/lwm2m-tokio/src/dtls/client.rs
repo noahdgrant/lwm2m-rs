@@ -7,7 +7,7 @@ use std::{
 
 use dtls::{Error, ReceivedAlert, crypto::Dtls12CipherSuite};
 use lwm2m_core::{
-    dtls::{FATAL, fails_handshake, name_to_ask_for},
+    dtls::{FATAL, MaxFragmentLength, fails_handshake, name_to_ask_for},
     registration::ProtocolVersion,
 };
 use tokio::time::{Instant, sleep_until};
@@ -55,6 +55,7 @@ pub struct DtlsConnector {
     server_name: Option<String>,
     outlasts_alerts: bool,
     worn_after: Option<u64>,
+    max_fragment_length: Option<MaxFragmentLength>,
     resumes: bool,
     /// The last session with the server.
     last: LastSession,
@@ -121,6 +122,7 @@ impl DtlsConnector {
             server_name: None,
             outlasts_alerts: false,
             worn_after: None,
+            max_fragment_length: None,
             resumes: true,
             last: LastSession::default(),
         }
@@ -232,6 +234,21 @@ impl DtlsConnector {
         Ok(Self { suites, ..self })
     }
 
+    /// Asks the server for records that carry no more than this (max_fragment_length, RFC 6066, section 4),
+    /// for a client with little memory (RFC 7925, section 15). A server that does not have the extension
+    /// goes on with records of up to 16 KiB.
+    ///
+    /// The messages of the client have to fit too: **set
+    /// [`block_size`](lwm2m_core::blockwise::Params::block_size) of its `transfers` to
+    /// [`MaxFragmentLength::block_size`]**, where that is smaller. A message that does not fit is an error of
+    /// [`send`](Connection::send), and is lost. Our own servers then send blocks that fit by themselves.
+    pub fn with_max_fragment_length(self, size: MaxFragmentLength) -> Self {
+        Self {
+            max_fragment_length: Some(size),
+            ..self
+        }
+    }
+
     /// What its sessions are made with, for a client of this version.
     pub(super) fn setup(&self, version: ProtocolVersion) -> Setup {
         let proof = match self.proof.clone() {
@@ -242,6 +259,7 @@ impl DtlsConnector {
             suites: self.suites.as_deref(),
             server_name: self.server_name.clone(),
             worn_after: self.worn_after,
+            max_fragment_length: self.max_fragment_length,
             keeps_session: self.resumes,
         };
         Setup::client(proof, options)
@@ -269,6 +287,7 @@ impl DtlsConnector {
             && self.proof.is_same(&other.proof)
             && self.suites == other.suites
             && self.server_name == other.server_name
+            && self.max_fragment_length == other.max_fragment_length
     }
 
     /// How often a connection checks whether the device has another address: see
@@ -393,6 +412,12 @@ impl DtlsConnection {
     /// Whether it goes on with the session of an earlier connection, and did no full handshake.
     pub fn is_resumed(&self) -> bool {
         self.session.is_resumed()
+    }
+
+    /// The most that a record carries, if the client has asked for that
+    /// ([`DtlsConnector::with_max_fragment_length`]) and the server has agreed.
+    pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+        self.session.max_fragment_length()
     }
 
     /// The error of a handshake, with the alerts that came during it. A fatal one is why nothing else

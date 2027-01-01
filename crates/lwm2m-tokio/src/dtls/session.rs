@@ -7,10 +7,13 @@ use std::{
 };
 
 use dtls::{
-    CertificateError, Config, ConfigBuilder, Credentials, Dtls, DtlsCertificate, Error,
-    PeerRejected, PeerVerifier, PskResolver, ReceivedAlert, SecurityError, VerifiedClientHello,
+    CachedCertificate, CertificateError, Config, ConfigBuilder, Credentials, Dtls, DtlsCertificate,
+    Error, PeerRejected, PeerVerifier, PskResolver, ReceivedAlert, SecurityError,
+    VerifiedClientHello,
     crypto::{Dtls12CipherSuite, rust_crypto::default_provider},
 };
+
+use lwm2m_core::dtls::MaxFragmentLength;
 
 use super::{
     Certificate, CertificateKeyPair, PreSharedKey, RawKeyPair,
@@ -161,6 +164,8 @@ pub struct ClientOptions<'a> {
     /// certificate it is that of the [`Verifier`].
     pub server_name: Option<String>,
     pub worn_after: Option<u64>,
+    /// The most that a record is to carry, which the server is asked for.
+    pub max_fragment_length: Option<MaxFragmentLength>,
     /// Whether the next client can go on with its session.
     pub keeps_session: bool,
 }
@@ -188,6 +193,7 @@ impl Setup {
             suites,
             server_name,
             worn_after,
+            max_fragment_length,
             keeps_session,
         } = options;
         let mut config = configure().keep_session(keeps_session);
@@ -196,6 +202,14 @@ impl Setup {
         }
         if let Some(suites) = suites {
             config = config.dtls12_cipher_suites(suites);
+        }
+        if let Some(size) = max_fragment_length {
+            config = config.max_fragment_length(match size {
+                MaxFragmentLength::Bytes512 => dtls::MaxFragmentLength::Bytes512,
+                MaxFragmentLength::Bytes1024 => dtls::MaxFragmentLength::Bytes1024,
+                MaxFragmentLength::Bytes2048 => dtls::MaxFragmentLength::Bytes2048,
+                MaxFragmentLength::Bytes4096 => dtls::MaxFragmentLength::Bytes4096,
+            });
         }
         match proof {
             Proof::PreSharedKey(identity, key) => {
@@ -220,6 +234,12 @@ impl Setup {
                     certificate: Some(own),
                 };
                 let server_name = server.name_to_ask_for().map(str::to_owned);
+                // So that the server need not send what the client has. A raw public key is so short
+                // that the two hellos with its hash would be longer than what that saves.
+                if let Some(certificate) = server.certificate() {
+                    let cached = CachedCertificate::x509(&[certificate.as_der()]);
+                    config = config.cached_certificates(&[cached]);
+                }
                 Self {
                     server_name,
                     ..Self::new(config, Some((own, Arc::new(server))))
@@ -383,6 +403,16 @@ impl Session {
     /// What the next client can go on with, if the server lets it.
     pub fn kept(&self) -> Option<dtls::Session> {
         self.dtls.session()
+    }
+
+    /// The most that a record carries, if the two have agreed on that.
+    pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+        Some(match self.dtls.max_fragment_length()? {
+            dtls::MaxFragmentLength::Bytes512 => MaxFragmentLength::Bytes512,
+            dtls::MaxFragmentLength::Bytes1024 => MaxFragmentLength::Bytes1024,
+            dtls::MaxFragmentLength::Bytes2048 => MaxFragmentLength::Bytes2048,
+            dtls::MaxFragmentLength::Bytes4096 => MaxFragmentLength::Bytes4096,
+        })
     }
 
     /// Whether it goes on with an earlier one.

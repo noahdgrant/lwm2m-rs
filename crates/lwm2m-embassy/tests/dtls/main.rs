@@ -35,11 +35,11 @@ use lwm2m_core::{
 };
 use lwm2m_embassy::{
     Bootstrap, BootstrapError, Bootstrapped, Buffers, Client, DtlsFailure, Endpoint,
-    EndpointBuffers, PreSharedKey, Remote, coaps_server, default_bootstrap_config,
-    default_client_config, default_endpoint_config,
+    EndpointBuffers, MaxFragmentLength, PreSharedKey, Remote, coaps_server,
+    default_bootstrap_config, default_client_config, default_endpoint_config,
 };
 use lwm2m_server::{
-    AnyNameFromAnywhere, Content, Request,
+    AnyNameFromAnywhere, Content, Request, RequestError,
     bootstrap::{self, Account, BootstrapServer, Configuration},
 };
 use secure::{Fate, Front, Heard, Order};
@@ -211,6 +211,65 @@ fn the_server_is_asked_for_the_name_that_goes_with_the_key() {
         }
         assert!(first < second && second < 500, "{first} {second}");
     }
+}
+
+/// RFC 7925, section 15. Nothing is longer than a socket needs that has room for these records only, in the
+/// handshake or after it, and large values still come through.
+#[test]
+fn a_device_with_small_records_gets_and_sends_no_long_datagram() {
+    /// What DTLS adds to a datagram: see [`Buffers`].
+    const OVERHEAD: usize = 29;
+    let size = MaxFragmentLength::Bytes512;
+    let mut config = default_client_config();
+    config.transfers.block_size = size.block_size();
+    let key = PreSharedKey::new(IDENTITY, KEY).unwrap();
+    let key = key.with_max_fragment_length(size);
+    let (mut world, front) = goes_with(World::with_config(config), key);
+    // As our server does by itself, which knows what the session has.
+    (world.server.borrow_mut()).set_block_size(move |_| Some(size.block_size()));
+    let longest = Rc::new(Cell::new(0));
+    for way in [&front.to_server, &front.to_device] {
+        let longest = Rc::clone(&longest);
+        way.with(move |datagram| {
+            longest.set(longest.get().max(datagram.len()));
+            datagram.to_vec()
+        });
+    }
+    let long = "ACME ".repeat(180);
+    // The server of these tests does not know that it is text.
+    let manufacturer = Node::new(
+        Path::Resource(3, 0, 0),
+        Value::Opaque(long.clone().into_bytes()),
+    );
+    world.client.with_objects(|(_, _, device)| {
+        device.manufacturer = Some(long);
+    });
+    world.client.register();
+    assert_eq!(world.until_event(1), Event::Registered);
+    let read = Request::read(manufacturer.path);
+    let write = Request::write(manufacturer.path, vec![manufacturer.clone()]);
+    for (request, is_read) in [(read, true), (write, false)] {
+        world.send(&request);
+        front.order.signal(Order::Go);
+        let mut answer = None;
+        world.until(30, |world| {
+            answer = world.result();
+            answer.is_some()
+        });
+        match answer.unwrap() {
+            Ok(answer) => assert_eq!(answer.content, Content::Nodes(vec![manufacturer.clone()])),
+            // It cannot be written, which the device says once it has all of it.
+            Err(error) => assert!(!is_read && matches!(error, RequestError::Refused { .. })),
+        }
+    }
+    let asked_for = Some(dtls::MaxFragmentLength::Bytes512);
+    assert_eq!(*front.records.borrow(), [asked_for]);
+    let longest = longest.get();
+    assert!(
+        (300..=size.bytes() + OVERHEAD).contains(&longest),
+        "{longest}"
+    );
+    assert_works(&mut world, &front);
 }
 
 /// What happens to one datagram of a handshake or shortly after, and which way it goes.
