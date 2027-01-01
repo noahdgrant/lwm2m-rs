@@ -8,7 +8,7 @@ use alloc::{
 use core::time::Duration;
 
 use lwm2m_core::{
-    blockwise::{self, Admission, Body, Transfers},
+    blockwise::{self, Body, Transfers},
     coap::{
         CoapOption, ContentFormat, MessageClass, Packet, RequestType, ResponseType,
         option_value::{OptionValueU16, OptionValueU32},
@@ -59,23 +59,31 @@ pub struct Config {
     /// [`max_observations`](Self::max_observations) together, which is 8 MiB by default.
     pub transfers: blockwise::Params,
     /// How long after its lifetime a registration ends, for an Update that is late.
+    ///
+    /// The default is 0: it ends with its lifetime, as the specification has it (LwM2M Core 1.1,
+    /// section 6.2), and an Update that comes later is answered 4.04. A device then registers again.
+    /// Devices that send their Updates only just in time can do that often. For those set it to
+    /// [`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait), which is how long the
+    /// transmissions of an Update can take. The client of this project leaves that time by itself.
     pub grace: Duration,
     /// How many clients can be registered. Past it a new one is answered 5.03, and those that
     /// are registered stay.
     pub max_registrations: usize,
     /// How many addresses with no registration are remembered, at least 1. When a new address
-    /// comes past it, the oldest is forgotten. Until then there may be more, since the address of
-    /// a registration that ends is one too. Each is forgotten anyway after
+    /// comes past it, the one that was sent nothing for longest is forgotten. Until then there may be
+    /// more, since the address of a registration that ends is one too. Each is forgotten anyway
+    /// when it was sent nothing for
     /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime): it is only
-    /// remembered to recognise a message that is repeated.
+    /// remembered to recognise a message that is repeated, and to use no Message ID twice.
     pub max_unregistered_addresses: usize,
     /// How large the list of objects of one registration may be, in bytes as it is sent. A larger
     /// one is answered 4.13. Each of the other parameters is at most 255 bytes.
     pub max_objects_size: usize,
     /// How long a request may take, unless [`Request::with_timeout`] says. The time that a device
     /// in Queue Mode sleeps does not count: see [Queue Mode](Server#queue-mode). Nor does the time
-    /// that it waits for one before it that the device did not acknowledge
-    /// ([`nstart`](lwm2m_core::exchange::Params::nstart)), up to
+    /// that it waits for those before it that the device did not acknowledge
+    /// ([`nstart`](lwm2m_core::exchange::Params::nstart)), or acknowledged and did not respond to
+    /// ([`probing_rate`](lwm2m_core::exchange::Params::probing_rate)), up to
     /// [`exchange_lifetime`](lwm2m_core::exchange::Params::exchange_lifetime). So with the defaults a
     /// device that is awake has 367 seconds at most.
     pub request_timeout: Duration,
@@ -152,15 +160,15 @@ impl Default for Config {
     /// received in blocks from each address, answers of 64 KiB, 64 requests to a device, and 2
     /// minutes for each, 64 observations of a device, 100,000 of all, and 10,000 values in an
     /// answer, which holds 1,000 object instances with 10 resources each. Observations start again
-    /// when a device registers. The grace is 93 seconds, which is how long the transmissions of an
-    /// Update can take, and so is the time a device in Queue Mode is awake
+    /// when a device registers. A registration ends with its lifetime. A device in Queue Mode is
+    /// awake for 93 seconds
     /// ([`max_transmit_wait`](lwm2m_core::exchange::Params::max_transmit_wait)).
     fn default() -> Self {
         let mut transfers = blockwise::Params::default();
         transfers.max_request_body = 16 * 1024;
         Self {
             transfers,
-            grace: transfers.exchange.max_transmit_wait(),
+            grace: Duration::ZERO,
             max_registrations: 10_000,
             max_unregistered_addresses: 1_000,
             max_objects_size: 4096,
@@ -417,6 +425,9 @@ struct Move<A> {
 /// [`observe`](Self::observe) takes what to observe. An [`Event::Observed`] has the values there
 /// are now, and an [`Event::Notified`] follows each time the device sends new ones, until an
 /// [`Event::ObservationEnded`].
+///
+/// [`Answer::fresh_until`] says until when the values may be taken for the actual state. There is
+/// no event when that is over.
 ///
 /// It stays when the device sends an Update, also from another address. But a notification that
 /// comes from an address before the Update does is ignored: a response counts only from where the
@@ -744,12 +755,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         if let Some(peer) = self.peers.get_mut(&from) {
             let objects = self.config.max_objects_size;
             let (fresh, random) = (&mut peer.fresh, &mut self.random);
-            let mut challenged = false;
-            let admit = |request: &Packet| {
-                let admission = fresh.admit(request, random, now);
-                challenged |= matches!(admission, Admission::Echo(_));
-                admission
-            };
+            let admit = |request: &Packet| fresh.admit(request, random, now);
             let body = |request: &Packet| {
                 let path = request.get_first_option(CoapOption::UriPath);
                 Body::Whole(match path {
@@ -758,12 +764,6 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                 })
             };
             let answers = peer.transfers.receive_as(datagram, now, admit, body);
-            // So that the client has as long to send it again as any other has to be heard.
-            if challenged && let Some(at) = &mut peer.forget_at {
-                self.forgetting.remove(&(*at, from.clone()));
-                *at = now.saturating_add(self.config.transfers.exchange.exchange_lifetime());
-                self.forgetting.insert((*at, from.clone()));
-            }
             // Before the message is handled, which can end the observation.
             let current = peer.current();
             // Nobody answers an acknowledgement, so the device counts from when it sent that. It
@@ -850,6 +850,15 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             }
         }
         while let Some(address) = take_due(&mut self.forgetting, now) {
+            if let Some(peer) = self.peers.get_mut(&address) {
+                // The next registration from there would ask more of a device that does not respond.
+                let until = peer.transfers.probing().until();
+                if until > now {
+                    peer.forget_at = Some(until);
+                    self.forgetting.insert((until, address));
+                    continue;
+                }
+            }
             self.forget(&address);
         }
     }
@@ -882,6 +891,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                     let transfers = &peer.transfers;
                     self.requests.note_sent(&device, &datagram, transfers, now);
                 }
+                self.keep(&address, now);
                 // Behind the others, so that none has to wait for all of another's.
                 self.schedule(&address);
                 return Some((address, datagram));
@@ -921,6 +931,20 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
 
     fn forget_at(&self, now: Duration) -> Duration {
         now.saturating_add(self.config.transfers.exchange.exchange_lifetime())
+    }
+
+    /// Remembers an address without a registration for as long as the ID of a message that goes there
+    /// now is not to be used again (RFC 7252, section 4.4).
+    fn keep(&mut self, address: &A, now: Duration) {
+        let until = self.forget_at(now);
+        if let Some(peer) = self.peers.get_mut(address)
+            && let Some(at) = &mut peer.forget_at
+            && *at != until
+        {
+            self.forgetting.remove(&(*at, address.clone()));
+            *at = until;
+            self.forgetting.insert((until, address.clone()));
+        }
     }
 
     /// Forgets an address, which is not in `forgetting` any more.
@@ -983,7 +1007,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
                     continue;
                 }
                 blockwise::Event::Notification(notification) => {
-                    self.handle_notification(notification);
+                    self.handle_notification(notification, now);
                     continue;
                 }
                 blockwise::Event::NotificationLost {
@@ -1066,14 +1090,14 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         }
     }
 
-    fn handle_notification(&mut self, notification: Packet) {
+    fn handle_notification(&mut self, notification: Packet, now: Duration) {
         if let Some((id, _)) = self.observations.by_token(notification.get_token()) {
-            self.take_values(id, notification);
+            self.take_values(id, notification, now);
         }
     }
 
     /// Takes a notification, or the first answer after an observation was started again.
-    fn take_values(&mut self, id: ObservationId, notification: Packet) {
+    fn take_values(&mut self, id: ObservationId, notification: Packet, now: Duration) {
         let Some(observation) = self.observations.get(id) else {
             return;
         };
@@ -1084,7 +1108,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let options = self.config.decode_options(registration);
         let result = observation
             .expected
-            .read(notification, options, &self.model);
+            .read(notification, now, options, &self.model);
         let reason = if let Err(RequestError::Refused {
             code,
             diagnostic,
@@ -1161,12 +1185,12 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             let observes = pending.observes;
             if pending.again {
                 self.requests.remove(id);
-                self.take_values(ObservationId(id), response);
+                self.take_values(ObservationId(id), response, now);
                 return;
             }
             let goes_on = succeeded(&response) && observe::sequence(&response).is_some();
             let options = self.config.decode_options(registration);
-            let result = pending.expected.read(response, options, &self.model);
+            let result = (pending.expected).read(response, now, options, &self.model);
             if observes {
                 self.handle_observed(address, ObservationId(id), goes_on, result);
             } else {
@@ -1323,6 +1347,8 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         let path = request.get_option(CoapOption::UriPath);
         let path: Vec<&[u8]> = path.into_iter().flatten().map(Vec::as_slice).collect();
         let result = match (path.as_slice(), request.header.code) {
+            // It comes before the path (RFC 7252, section 5.8).
+            (_, method) if !is_known(method) => Err(ResponseType::MethodNotAllowed.into()),
             ([rd], method) if *rd == REGISTER_PATH.as_bytes() => match method {
                 MessageClass::Request(RequestType::Post) => self.register(from, request, now),
                 _ => Err(ResponseType::MethodNotAllowed.into()),
@@ -1878,6 +1904,14 @@ fn not_observed<A>(id: ObservationId, again: bool, error: RequestError) -> Event
     Event::Observed { id, result }
 }
 
+/// Whether this is a method that something here has.
+fn is_known(method: MessageClass) -> bool {
+    matches!(
+        method,
+        MessageClass::Request(RequestType::Post | RequestType::Delete)
+    )
+}
+
 /// Whether a client lists what is at a path: the instance, or for an object that or any instance.
 fn lists(objects: &ObjectLinks, path: Path) -> bool {
     let is_there = |id| match path {
@@ -2143,7 +2177,7 @@ mod tests {
                 (vec![ClientEvent::Updated], vec![Event::Updated(id)])
             );
         }
-        assert!(now > START + seconds(300) + Config::default().grace);
+        assert!(now > START + seconds(300));
 
         let account = objects::ServerInstance::new(2, 300);
         objects.0.accounts.insert(1, account);
@@ -2275,6 +2309,7 @@ mod tests {
             ("/rd?ep=dev&lt=60", OBJECTS, "4.00"),
             ("/rd?ep=dev&lt=x&lwm2m=1.1", OBJECTS, "4.00"),
             ("/rd?ep=dev&lt=60&lwm2m=9.0", OBJECTS, "4.12"),
+            ("/rd?ep=dev&lt=60&lwm2m=2.0", OBJECTS, "4.12"),
             (&format!("/rd?{query}"), "", "4.00"),
             (&format!("/rd?{query}"), "</1/0", "4.00"),
             (&format!("/other?{query}"), OBJECTS, "4.04"),
@@ -2282,7 +2317,13 @@ mod tests {
         ] {
             let mut server = server();
             let request = request(CON, POST, uri, payload);
-            assert_eq!(code(&mut server, HOME, &request, START), expected, "{uri}");
+            let answer = exchange(&mut server, HOME, &request, START);
+            assert_eq!(answer.header.get_code(), expected, "{uri}");
+            // What it says of why is text (RFC 7252, section 5.5.2).
+            let why = core::str::from_utf8(&answer.payload).unwrap();
+            if payload.is_empty() {
+                assert_eq!(why, "the list of objects is missing");
+            }
             assert_eq!(server.registrations().len(), 0);
             assert_eq!(events(&mut server), []);
         }
@@ -2291,10 +2332,32 @@ mod tests {
     #[test]
     fn a_request_that_is_not_understood_is_refused() {
         let mut server = server();
-        let get = request(CON, 1, "/rd", "");
-        assert_eq!(code(&mut server, HOME, &get, START), "4.05");
-        let get = request(CON, 1, "/rd/0123456789abcdef", "");
-        assert_eq!(code(&mut server, HOME, &get, START), "4.05");
+        let id = register(&mut server, HOME, "dev", 60);
+        let known = server.by_id(&id).unwrap().clone();
+        // GET, PUT, FETCH, PATCH and iPATCH.
+        for method in [1, 3, 5, 6, 7] {
+            for path in ["/rd", &format!("/rd/{id}?lt=90"), "/rd/0123456789abcdef"] {
+                let wrong = request(CON, method, path, "");
+                assert_eq!(code(&mut server, HOME, &wrong, START), "4.05", "{method}");
+            }
+        }
+
+        // A method that is not known (RFC 7252, section 5.8).
+        for path in [
+            "/rd",
+            "/dp",
+            "/rd/0123456789abcdef",
+            "/",
+            "/other",
+            "/rd/a/b",
+        ] {
+            for method in [1, 3, 5, 6, 7, 8, 31] {
+                let mut unknown = request(CON, 1, path, "");
+                unknown.header.code = MessageClass::from(method);
+                let answer = code(&mut server, HOME, &unknown, START);
+                assert_eq!(answer, "4.05", "{method} {path}");
+            }
+        }
 
         let mut json = register_request("dev", 60);
         json.clear_all_options();
@@ -2305,6 +2368,11 @@ mod tests {
         }
         json.set_content_format(ContentFormat::ApplicationJSON);
         assert_eq!(code(&mut server, HOME, &json, START), "4.15");
+
+        // The list of objects is in UTF-8 (RFC 6690, section 2).
+        let mut not_text = register_request("dev", 60);
+        not_text.payload = b"</3/0>;x=\"\xff\"".to_vec();
+        assert_eq!(code(&mut server, HOME, &not_text, START), "4.00");
 
         // One that is critical and not known.
         let mut unknown = register_request("dev", 60);
@@ -2321,7 +2389,7 @@ mod tests {
             assert_eq!(code(&mut server, HOME, &proxied, START), "5.05");
         }
 
-        assert_eq!(server.registrations().len(), 0);
+        assert!(server.registrations().eq([&known]));
     }
 
     #[test]
@@ -2333,6 +2401,7 @@ mod tests {
             // Critical.
             (CoapOption::UriPort, &[&[0x16, 0x33]], "2.01"),
             (CoapOption::UriPort, &[&[1], &[1]], "4.02"),
+            (CoapOption::UriHost, &[b"lwm2m.example.com"], "2.01"),
             (CoapOption::UriHost, &[&[]], "4.02"),
             (CoapOption::Accept, &[&[1, 2, 3]], "4.02"),
         ] {
@@ -2430,7 +2499,7 @@ mod tests {
         expected.parameters.lifetime = 100;
         expected.parameters.sms_number = Some("15550100".to_owned());
         expected.objects = "</1/0>".parse().unwrap();
-        expected.expires_at = Some(now + seconds(100) + Config::default().grace);
+        expected.expires_at = Some(now + seconds(100));
         assert_eq!(server.by_id(&id), Some(&expected));
 
         // One that is wrong changes nothing, not even when the registration ends.
@@ -2476,14 +2545,76 @@ mod tests {
     }
 
     #[test]
-    fn a_registration_ends_when_its_lifetime_and_the_grace_pass() {
+    fn a_registration_ends_with_its_lifetime() {
         let mut server = server();
+        let id = register(&mut server, HOME, "dev", 60);
+        events(&mut server);
+        let end = START + seconds(60);
+        assert_eq!(server.poll_timeout(), Some(end));
+        server.handle_timeout(end - Duration::from_nanos(1));
+        assert_eq!(events(&mut server), []);
+        server.handle_timeout(end);
+        assert!(matches!(events(&mut server)[..], [Event::Expired(_)]));
+        let request = update(&id, "", "");
+        assert_eq!(code(&mut server, HOME, &request, end), "4.04");
+    }
+
+    #[test]
+    fn an_update_of_our_client_that_is_lost_three_times_still_comes_before_the_lifetime_ends() {
+        let mut server = server();
+        let mut objects = (objects::Server::new(1, 60), objects::Device::default());
+        let config = lwm2m_client::Config::default();
+        let register = Register::new("dev", 60);
+        let mut client = Client::new(register, &mut objects, config, count).unwrap();
+        let mut now = START;
+        client.register(now);
+        let mut lost = 0;
+        loop {
+            while let Some(datagram) = client.poll_transmit(now) {
+                if now > START && lost < 3 {
+                    lost += 1;
+                } else {
+                    server.receive(HOME, &datagram, now);
+                }
+            }
+            for (_, datagram) in sent(&mut server, now) {
+                client.receive(&datagram, &mut objects, now);
+            }
+            let mut happened = core::iter::from_fn(|| client.poll_event());
+            if happened.any(|event| event == ClientEvent::Updated) {
+                break;
+            }
+            now = client.poll_timeout().unwrap();
+            client.handle_timeout(&mut objects, now);
+            server.handle_timeout(now);
+            assert_eq!(server.registrations().len(), 1);
+        }
+        assert_eq!(lost, 3);
+        assert!(now < START + seconds(60));
+    }
+
+    #[test]
+    fn a_client_of_a_later_1_x_registers() {
+        let mut server = server();
+        let uri = "/rd?ep=dev&lt=60&lwm2m=1.2&b=UM";
+        let request = request(CON, POST, uri, OBJECTS);
+        assert_eq!(code(&mut server, HOME, &request, START), "2.01");
+        let parameters = &server.by_endpoint("dev").unwrap().parameters;
+        assert_eq!(parameters, &Register::new("dev", 60));
+    }
+
+    #[test]
+    fn a_registration_ends_when_its_lifetime_and_the_grace_pass() {
+        let grace = seconds(93);
+        let mut server = server_with(Config {
+            grace,
+            ..Config::default()
+        });
         let id = register(&mut server, HOME, "dev", 60);
         let longer = register(&mut server, AWAY, "other", 600);
         events(&mut server);
 
         // An Update in the grace is in time.
-        let grace = Config::default().grace;
         let updated = START + seconds(60) + grace - seconds(1);
         server.handle_timeout(updated);
         let request = update(&id, "", "");
@@ -2543,10 +2674,22 @@ mod tests {
         assert_eq!(code(&mut server, HOME, &deregister(&id), START), "4.04");
     }
 
+    /// RFC 7252, section 5.5.
+    #[test]
+    fn the_payload_of_a_deregister_is_ignored() {
+        let mut server = server();
+        let id = register(&mut server, HOME, "dev", 60);
+        events(&mut server);
+        let request = request(CON, DELETE, &format!("/rd/{id}"), "</9/0>");
+        assert_eq!(code(&mut server, HOME, &request, START), "2.02");
+        assert!(matches!(events(&mut server)[..], [Event::Deregistered(_)]));
+        assert_eq!(server.by_endpoint("dev"), None);
+    }
+
     #[test]
     fn a_client_whose_address_changed_stays_registered_at_the_new_one() {
         let mut server = server();
-        let id = register(&mut server, HOME, "dev", 60);
+        let id = register(&mut server, HOME, "dev", 600);
         let request = update(&id, "", "");
         assert_eq!(code(&mut server, AWAY, &request, START), "2.04");
         let registration = server.by_endpoint("dev").unwrap();
@@ -2750,7 +2893,7 @@ mod tests {
         let id = register(&mut server, HOME, "dev", 600);
         for port in 0..1000 {
             let request = request(CON, 1, "/", "");
-            assert_eq!(code(&mut server, ("flood", port), &request, START), "4.04");
+            assert_eq!(code(&mut server, ("flood", port), &request, START), "4.05");
         }
         assert_eq!(server.peers.len(), 11);
         assert_eq!(server.by_address(&HOME).unwrap().id, id);
@@ -2765,6 +2908,37 @@ mod tests {
         server.handle_timeout(forgotten);
         assert_eq!(server.peers.len(), 2);
         assert_eq!(server.registrations().len(), 2);
+    }
+
+    /// RFC 7252, section 4.4.
+    #[test]
+    fn an_address_is_remembered_for_as_long_as_the_last_message_id_counts() {
+        let mut server = server();
+        let lifetime = Config::default().transfers.exchange.exchange_lifetime();
+        let ask = |server: &mut TestServer, at: Duration| {
+            let mut get = request(NON, 1, "/", "");
+            get.header.message_id = u16::try_from(at.as_secs()).unwrap();
+            exchange(server, HOME, &get, at).header.message_id
+        };
+        let first = ask(&mut server, START);
+        let second_at = START + lifetime - Duration::from_secs(1);
+        server.handle_timeout(second_at);
+        assert_eq!(ask(&mut server, second_at), first.wrapping_add(1));
+        // Of the second it is not over yet.
+        let third_at = second_at + lifetime - Duration::from_secs(1);
+        server.handle_timeout(third_at);
+        assert_eq!(ask(&mut server, third_at), first.wrapping_add(2));
+        server.handle_timeout(third_at + lifetime);
+        assert!(server.peers.is_empty() && server.forgetting.is_empty());
+
+        // It counts from when the message left.
+        server.receive(HOME, &[0x40, 1, 0, 1], START);
+        let left_at = START + Duration::from_secs(10);
+        assert!(server.poll_transmit(left_at).is_some());
+        server.handle_timeout(left_at + lifetime - Duration::from_secs(1));
+        assert!(server.peers.contains_key(&HOME));
+        server.handle_timeout(left_at + lifetime);
+        assert!(server.peers.is_empty());
     }
 
     #[test]
@@ -2835,6 +3009,23 @@ mod tests {
         }
         let device = server.by_endpoint("dev").unwrap();
         assert_eq!(device.objects.to_string(), objects);
+    }
+
+    #[test]
+    fn blocks_from_two_addresses_are_not_joined() {
+        let mut server = server();
+        let objects = [b' '; 80];
+        let block = |number: usize| {
+            let mut block = register_request("dev", 60);
+            block.header.message_id = block.header.message_id.wrapping_add(number as u16);
+            block.payload = objects.chunks(64).nth(number).unwrap().to_vec();
+            block.add_option(CoapOption::Block1, vec![[0b1010, 0b1_0010][number]]);
+            block
+        };
+        assert_eq!(code(&mut server, HOME, &block(0), START), "2.31");
+        assert_eq!(code(&mut server, AWAY, &block(1), START), "4.08");
+        assert_eq!(server.registrations().len(), 0);
+        assert_ne!(code(&mut server, HOME, &block(1), START), "4.08");
     }
 
     #[test]

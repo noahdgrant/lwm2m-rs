@@ -30,7 +30,7 @@ use lwm2m_client::{
     objects::{Credentials, Device as DeviceObject, Server},
 };
 use lwm2m_core::{
-    bootstrap::BootstrapRequest, data::ValueType, path::Path, registration::Register,
+    bootstrap::BootstrapRequest, coap::Packet, data::ValueType, path::Path, registration::Register,
 };
 use lwm2m_embassy::{Buffers, Client, Remote, default_client_config, instant};
 use lwm2m_server::{
@@ -461,6 +461,21 @@ impl World {
             answer.is_some()
         });
         answer.unwrap()
+    }
+
+    /// Sends a datagram that the server knows nothing of, from its address and port.
+    pub fn send_as_the_server(&mut self, message: Packet, to: impl Into<IpEndpoint>) {
+        let (stack, to) = (self.server_stack, to.into());
+        self.spawn(async move {
+            let (mut rx, mut tx) = ([0; 256], [0; 256]);
+            let (mut rx_meta, mut tx_meta) =
+                ([PacketMetadata::EMPTY; 1], [PacketMetadata::EMPTY; 1]);
+            let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
+            socket.bind(PORT).unwrap();
+            let datagram = message.to_bytes().unwrap();
+            socket.send_to(&datagram, to).await.unwrap();
+            socket.flush().await;
+        });
     }
 
     pub fn send(&mut self, request: &lwm2m_server::Request) {

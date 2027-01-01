@@ -236,7 +236,7 @@ impl<A: Clone + Ord> Server<A> {
             commands: received,
             events,
             waiting: BTreeMap::new(),
-            observers: Observers::new(Arc::clone(&abandoned)),
+            observers: Observers::new(Arc::clone(&abandoned), clock),
             abandoned,
             clock,
         };
@@ -353,6 +353,9 @@ impl<A: Clone + Ord> Server<A> {
     /// [`ObservationEnd::NotRestarted`](lwm2m_server::ObservationEnd::NotRestarted) too: the device
     /// registered but did not answer, and no such event follows. [Observations](lwm2m_server::Server#observations) says more, also
     /// when it ends and how to turn this off, and that attributes are not written again.
+    ///
+    /// Values may not be taken for the actual state for ever: [`Notifications::fresh_until`] says
+    /// until when, for the first ones too.
     ///
     /// Dropping the future or the [`Notifications`] ends the observation, and the device is told.
     pub async fn observe(
@@ -483,7 +486,8 @@ impl<A: Clone + Ord> Server<A> {
         Ok(())
     }
 
-    /// When a time in what this server gives is, such as [`Registration::expires_at`].
+    /// When a time in what this server gives is, such as [`Registration::expires_at`] or
+    /// [`Answer::fresh_until`].
     pub fn instant(&self, time: Duration) -> Instant {
         self.clock.instant(time)
     }

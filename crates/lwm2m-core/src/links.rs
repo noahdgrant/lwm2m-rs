@@ -132,6 +132,9 @@ impl ObjectLinks {
         let (mut unsupported, mut left_out) = (Vec::new(), Vec::new());
         for link in parse(text) {
             let link = link?;
+            if !link.is_hosted() {
+                continue;
+            }
             let path = link.target.strip_prefix(prefix).map(str::parse);
             let id = match path {
                 Some(Ok(Path::Object(object))) => ObjectId::Object(object),
@@ -241,7 +244,9 @@ impl FromStr for ObjectLinks {
     type Err = ParseLinksError;
 
     /// Links that are not to an object or an instance are left out: a client may list
-    /// resources of its own that are not LwM2M's.
+    /// resources of its own that are not LwM2M's. So are those with an `anchor`, or with a `rel`
+    /// that does not have `hosts`, as they do not say that the client has it (RFC 6690, sections 2.1
+    /// to 2.3).
     ///
     /// So is an object whose version cannot be read, with its instances, as one that is not
     /// supported: it does not stop the registration (LwM2M Core 1.1, section 6.2.1).
@@ -367,6 +372,15 @@ impl<'a> Link<'a> {
             }
         }
         None
+    }
+
+    /// Whether it says that who lists it has the target: it has no other context, and the relation
+    /// is `hosts`, as it is without one (RFC 6690, sections 2.1 to 2.3).
+    pub(crate) fn is_hosted(&self) -> bool {
+        self.attribute("anchor").is_none()
+            && self
+                .attribute("rel")
+                .is_none_or(|relations| relations.split(' ').any(|name| name == "hosts"))
     }
 }
 
@@ -558,8 +572,11 @@ mod tests {
 
     #[test]
     fn an_attribute_nobody_knows_may_hold_any_token() {
-        let links: ObjectLinks = "</3>;x=a<b=c>d;ver=1.1".parse().unwrap();
-        assert_eq!(links.objects, [object(3, Some(Version(1, 1)))]);
+        // Of those with a meaning we do not use, a size may be of any length.
+        for text in ["</3>;x=a<b=c>d;ver=1.1", "</3>;sz=99999999999;ver=1.1"] {
+            let links: ObjectLinks = text.parse().unwrap();
+            assert_eq!(links.objects, [object(3, Some(Version(1, 1)))]);
+        }
     }
 
     #[test]
@@ -573,12 +590,43 @@ mod tests {
         let links: ObjectLinks = "</a/3/0>,</a>;rt=\"x oma.lwm2m\";ct=112".parse().unwrap();
         assert_eq!(links.objects, [instance(3, 0)]);
         assert_eq!(links.content_formats, [112]);
+        // They are compared as text.
+        let links: ObjectLinks = "</a/3/0>,</a>;rt=\"OMA.LWM2M\"".parse().unwrap();
+        assert_eq!((links.objects.len(), links.alternate_path()), (0, None));
     }
 
     #[test]
     fn links_to_anything_but_objects_are_left_out() {
         let text = "</sensors/temp>;obs;title=\"a, \\\"b\\\"; <c>\",</3/0/1>,</3/0>,<coap://x/3/0>";
         let links: ObjectLinks = text.parse().unwrap();
+        assert_eq!(links.objects, [instance(3, 0)]);
+    }
+
+    /// RFC 6690, sections 2.1 to 2.3.
+    #[test]
+    fn links_of_another_context_or_relation_are_left_out() {
+        for (attributes, is_hosted) in [
+            ("rel=hosts", true),
+            ("rel=\"next hosts\"", true),
+            ("rel=alternate", false),
+            ("rel=\"next hostsx\"", false),
+            ("rel=\"\"", false),
+            ("anchor=\"/3/1\"", false),
+            ("rel=hosts;anchor=\"coap://x\"", false),
+        ] {
+            // Also when the version cannot be read.
+            for version in ["ver=1.0", "ver=x"] {
+                let text = alloc::format!("</1/0>,</3>;{version};{attributes},</4/0>");
+                let (links, left_out) = ObjectLinks::read(&text).unwrap();
+                let is_there = links.objects.len() == 3 || !left_out.is_empty();
+                assert_eq!(is_there, is_hosted, "{text}");
+                assert!(links.objects.contains(&instance(4, 0)), "{text}");
+            }
+        }
+        // The root is found by its type all the same.
+        let text = "</lwm2m>;rt=\"oma.lwm2m\";rel=start,</lwm2m/3/0>";
+        let links: ObjectLinks = text.parse().unwrap();
+        assert_eq!(links.alternate_path().unwrap().as_str(), "/lwm2m");
         assert_eq!(links.objects, [instance(3, 0)]);
     }
 

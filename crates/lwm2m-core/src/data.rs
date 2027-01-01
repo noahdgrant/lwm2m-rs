@@ -38,13 +38,18 @@ mod value;
 use alloc::{string::String, vec::Vec};
 use core::{fmt, time::Duration};
 
-use crate::{arguments::Arguments, limit, links::AlternatePath, path::Path};
+use crate::{
+    arguments::Arguments,
+    limit,
+    links::{self, AlternatePath},
+    path::Path,
+};
 use value::Scalar;
 pub use value::{Value, ValueType};
 
 /// A format of a payload that holds values.
 ///
-/// CoRE Link Format, which holds none, is in [`links`](crate::links).
+/// CoRE Link Format, which holds none, is in [`links`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DataFormat {
@@ -191,12 +196,15 @@ pub enum EncodeError {
     /// value of one resource and there is not exactly one.
     Path(Path),
     /// The format cannot hold the value of this path: it is too long for TLV, not a finite number
-    /// for text or a JSON format, not opaque for [`DataFormat::Opaque`], or [`Value::Empty`].
+    /// for text, SenML or [`DataFormat::Json`], not opaque for [`DataFormat::Opaque`], or
+    /// [`Value::Empty`]. In no format can it be a [`Value::CoreLink`] that is no list of links. In
+    /// SenML and [`DataFormat::Json`] a request has at least one value.
     ///
     /// The path is above those of the nodes when it is an instance or a multiple-instance resource
     /// that is too long for TLV as a whole.
     Value(Path),
-    /// The format has no times, or the time of this path is not a finite number.
+    /// The format has no times, or the time of this path is not a finite number. In
+    /// [`DataFormat::Json`] a request has none either.
     Time(Path),
     /// The format cannot hold paths without values.
     Format,
@@ -292,8 +300,13 @@ impl DataFormat {
     /// Only TLV can say that something is [`Value::Empty`]. The SenML formats and
     /// [`Json`](Self::Json) leave out a resource
     /// that is, since what has no instances has no records, and refuse an object instance that is,
-    /// whose ID would be lost. The instance that is `base` itself is no loss: it is an empty
-    /// payload in all of these.
+    /// whose ID would be lost. The instance that is `base` itself is no loss.
+    ///
+    /// When there is nothing to write, the payload has no bytes, in any format that can hold several
+    /// values. In SenML and [`Json`](Self::Json) that is for the answer to a Read (LwM2M Transport
+    /// 1.1, section 6.4.4). A request has at least one value in them (RFC 8428, section 3, and LwM2M
+    /// 1.0.2, section 6.4.4), and [`Json`](Self::Json) has times only in a notification. This does
+    /// not know which it is for, and does not check it.
     ///
     /// To leave the instance of a Create to the client, encode in TLV with any instance as `base`:
     /// the payload does not say which it was.
@@ -307,18 +320,29 @@ impl DataFormat {
         if !base.is_valid() {
             return Err(EncodeError::Path(base));
         }
+        check_links(nodes)?;
         match self {
             Self::SenmlJson => {
                 let entries = senml::entries(base, root, nodes)?;
                 check_finite(nodes)?;
-                json::write(&entries)
+                match entries.is_empty() {
+                    true => Ok(Vec::new()),
+                    false => json::write(&entries),
+                }
             }
             Self::Json => {
                 let entries = senml::entries(base, None, nodes)?;
                 check_finite(nodes)?;
                 json_1_0::write(entries)
             }
-            Self::SenmlCbor => Ok(cbor::write(&senml::entries(base, root, nodes)?)),
+            Self::SenmlCbor => {
+                let entries = senml::entries(base, root, nodes)?;
+                check_finite(nodes)?;
+                Ok(match entries.is_empty() {
+                    true => Vec::new(),
+                    false => cbor::write(&entries),
+                })
+            }
             Self::Tlv => tlv::encode(base, nodes),
             Self::Text | Self::Opaque | Self::Cbor => {
                 let node = match nodes {
@@ -585,10 +609,22 @@ impl DataFormat {
     }
 }
 
-/// Refuses floats that JSON has no numbers for. They would be written as a null.
+/// Refuses floats that JSON has no numbers for, and SenML in CBOR neither, as it is equivalent to the
+/// one in JSON (RFC 8428, section 6).
 fn check_finite(nodes: &[Node]) -> Result<(), EncodeError> {
     for node in nodes {
         if matches!(node.value, Value::Float(float) if !float.is_finite()) {
+            return Err(EncodeError::Value(node.path));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a Corelnk that is no list of links (RFC 6690, section 2).
+fn check_links(nodes: &[Node]) -> Result<(), EncodeError> {
+    for node in nodes {
+        if matches!(&node.value, Value::CoreLink(text) if links::parse(text).any(|link| link.is_err()))
+        {
             return Err(EncodeError::Value(node.path));
         }
     }

@@ -23,7 +23,8 @@ use std::{
 };
 
 use lwm2m_client::{
-    Contents, Definition, Error, Event as ClientEvent, Object, Piece, Request, Resource, Values,
+    Contents, Definition, Error, Event as ClientEvent, Failure, Object, Piece, Request, Resource,
+    Values,
     bootstrap::{self, Change, Inconsistency, StoredError},
     endpoint::{Config, Endpoint, Event, Peer, Transmit},
     objects::{Credentials, Device, Security, SecurityAccount, Server, ServerInstance},
@@ -315,6 +316,9 @@ struct Sim {
     /// Before when there may be no Register, after one that failed, and whether that was the last.
     /// By short server ID, as a bootstrap that does not change the account changes nothing here.
     not_before: BTreeMap<u16, (Duration, bool)>,
+    /// Those that were too busy for an Update. The Register that follows waits for what they say, and
+    /// is the first.
+    were_busy: BTreeSet<u16>,
     style: Option<Style>,
     /// When the last bootstrap has ended, and the last that each server had triggered.
     ended: Option<Duration>,
@@ -614,6 +618,7 @@ fn run(case: &mut Case) {
         answers: (0..5).map(|id| (id, answers(&mut case.rng))).collect(),
         next_id: 0,
         not_before: BTreeMap::new(),
+        were_busy: BTreeSet::new(),
         style,
         ended: None,
         triggered_ended: BTreeMap::new(),
@@ -1330,8 +1335,24 @@ impl Sim {
             let mut accounts = self.device.objects.0.accounts.values();
             let can_bootstrap = accounts.any(|account| account.is_bootstrap);
             assert!(!ids.is_empty() || !can_bootstrap, "it does not bootstrap");
+            // It has said that there is to be no other sequence, or waits for one that has, and that
+            // blocks those after it.
+            let accounts = &self.device.objects.1.accounts;
+            let is_over = |it: &&ServerInstance| {
+                it.sequence_delay == Some(u32::MAX) && !is_registered(&it.short_server_id)
+            };
+            let over = || accounts.values().filter(is_over);
+            let mut blocking = over().filter(|it| it.block_on_failure == Some(true));
+            let is_blocked = blocking.any(|it| it.registration_order.is_some());
+            let is_given_up = |id: &u16| {
+                let is_it = |it: &&ServerInstance| it.short_server_id == *id;
+                let mut own = accounts.values().filter(is_it);
+                over().any(|it| it.short_server_id == *id)
+                    || is_blocked && own.any(|it| it.registration_order.is_some())
+            };
             assert!(
-                ids.iter().all(is_registered) || self.config.last_resort.is_none(),
+                (ids.iter()).all(|id| is_registered(id) || is_given_up(id))
+                    || self.config.last_resort.is_none(),
                 "a server is lost, and nothing says so"
             );
         }
@@ -1409,7 +1430,10 @@ impl Sim {
             }
             ClientEvent::RegisterFailed { retry_at, .. } => {
                 case.count("refused or failed");
-                let least = self.pause(id, retry_at.is_none());
+                let least = match self.were_busy.remove(&id) {
+                    true => Duration::ZERO,
+                    false => self.pause(id, retry_at.is_none()),
+                };
                 if let Some(at) = retry_at {
                     assert!(*at >= self.now + least, "it tries again too soon");
                 } else {
@@ -1417,6 +1441,13 @@ impl Sim {
                 }
                 let until = retry_at.unwrap_or(self.now + least);
                 self.not_before.insert(id, (until, retry_at.is_none()));
+            }
+            ClientEvent::RegistrationLost(Failure::Refused {
+                retry_after: Some(wait),
+                ..
+            }) if !wait.is_zero() => {
+                case.count("too busy for an Update");
+                self.were_busy.insert(id);
             }
             ClientEvent::Disabled { .. } => case.count("disabled"),
             ClientEvent::Executed(Path::Resource(1, _, 9)) => {
@@ -1442,8 +1473,10 @@ impl Sim {
         let timer = timer.map_or(retry.timer, seconds);
         let delay = account.and_then(|account| account.sequence_delay);
         if is_last {
-            // With none it is never. The greatest value says only that there is no other sequence.
-            let delay = delay.filter(|delay| *delay != u32::MAX);
+            // With none it is never, and with the greatest value neither.
+            if delay == Some(u32::MAX) {
+                return 1000 * DAY;
+            }
             let resort = (self.config.last_resort).map_or(1000 * DAY, |resort| resort.max(DAY));
             return delay.map_or(resort, |delay| seconds(delay).max(resort));
         }
@@ -1648,7 +1681,7 @@ impl Sim {
             let longest = u64::from(timer) << (count - 1).min(31);
             let delays = [
                 account.registration_delay,
-                account.sequence_delay.filter(|delay| *delay != u32::MAX),
+                account.sequence_delay,
                 account.disable_timeout,
             ];
             let delays = delays.into_iter().flatten().map(u64::from);

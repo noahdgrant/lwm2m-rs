@@ -5,7 +5,7 @@
 //! A known one that is repeated or malformed is an error.
 
 use alloc::{
-    borrow::ToOwned,
+    borrow::{Cow, ToOwned},
     format,
     string::{String, ToString},
 };
@@ -62,14 +62,15 @@ pub struct Register {
     /// For how many seconds the registration lasts without an Update. With 0 it does not end:
     /// LwM2M 1.2 says so, and the versions before it do not say what 0 means.
     pub lifetime: u32,
-    /// The version of LwM2M the client speaks.
+    /// The version of LwM2M the client speaks. One that says a later 1.x is read as LwM2M 1.1.
     pub version: ProtocolVersion,
     /// The transports the client can be reached over.
     pub bindings: Bindings,
     /// Whether the client sleeps, and the server has to keep its requests until it is awake.
     pub queue_mode: bool,
-    /// Where the client can be reached over SMS: an MSISDN, with no `+` before it, or an
-    /// external identifier.
+    /// Where the client can be reached over SMS: an MSISDN, or from LwM2M 1.1 on an external
+    /// identifier. One with a `+` before the number cannot be sent (LwM2M Transport 1.1, section
+    /// 6.4.3). A server takes it as it comes: some clients send it so.
     pub sms_number: Option<String>,
 }
 
@@ -101,7 +102,7 @@ pub enum ParameterError {
     /// Its value is malformed, too long, or not one the LwM2M version has. A server answers
     /// with 4.00.
     Invalid(&'static str),
-    /// The client's LwM2M version is not a [`ProtocolVersion`]. A server answers with 4.12.
+    /// The client's LwM2M version is not 1.0, 1.1 or a later 1.x. A server answers with 4.12.
     UnsupportedVersion,
     /// The format a client prefers to be bootstrapped in is not one that it may be. A server
     /// answers with 4.15.
@@ -134,10 +135,14 @@ impl fmt::Display for ProtocolVersion {
 impl FromStr for ProtocolVersion {
     type Err = ParameterError;
 
+    /// A later 1.x is LwM2M 1.1 here. Those with the same major number work together (LwM2M Core 1.1,
+    /// section 5.2.1), so that is what to speak with such a client.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "1.0" => Ok(Self::V1_0),
-            "1.1" => Ok(Self::V1_1),
+        let minor = text.strip_prefix("1.").unwrap_or_default();
+        let is_number = !minor.is_empty() && minor.bytes().all(|byte| byte.is_ascii_digit());
+        match minor {
+            "0" => Ok(Self::V1_0),
+            _ if is_number && !minor.starts_with('0') => Ok(Self::V1_1),
             _ => Err(ParameterError::UnsupportedVersion),
         }
     }
@@ -257,7 +262,7 @@ impl Register {
             add_queue_mode(request);
         }
         if let Some(number) = &self.sms_number {
-            add(request, SMS_NUMBER, number)?;
+            add_sms_number(request, number)?;
         }
         Ok(())
     }
@@ -356,7 +361,7 @@ impl Update {
             }
         }
         if let Some(number) = &self.sms_number {
-            add(request, SMS_NUMBER, number)?;
+            add_sms_number(request, number)?;
         }
         Ok(())
     }
@@ -371,7 +376,15 @@ impl Update {
             update.lifetime = Some(lifetime.ok_or(ParameterError::Invalid(LIFETIME))?);
         }
         if let Some(text) = find(request, BINDINGS)? {
-            let (bindings, queue_mode) = Bindings::read(text, version)?;
+            let mut text = Cow::Borrowed(text);
+            // MQTT and HTTP, which a client of LwM2M 1.2 may have next to those that are known here.
+            if version != ProtocolVersion::V1_0 && text.contains(['M', 'H']) {
+                text = text.replace(['M', 'H'], "").into();
+                if text.is_empty() {
+                    return Err(ParameterError::Invalid(BINDINGS));
+                }
+            }
+            let (bindings, queue_mode) = Bindings::read(&text, version)?;
             update.bindings = Some(bindings);
             if version == ProtocolVersion::V1_0 {
                 update.queue_mode = Some(queue_mode);
@@ -396,6 +409,15 @@ pub(crate) fn add(
     }
     request.add_option(CoapOption::UriQuery, query.into_bytes());
     Ok(())
+}
+
+/// An MSISDN has no `+` before the country code (LwM2M Transport 1.1, section 6.4.3). An external
+/// identifier, which has an `@`, may begin with anything.
+fn add_sms_number(request: &mut Packet, number: &str) -> Result<(), ParameterError> {
+    if number.starts_with('+') && !number.contains('@') {
+        return Err(ParameterError::Invalid(SMS_NUMBER));
+    }
+    add(request, SMS_NUMBER, number)
 }
 
 fn add_queue_mode(request: &mut Packet) {
@@ -567,6 +589,23 @@ mod tests {
     }
 
     #[test]
+    fn a_client_of_a_later_1_x_is_read_as_one_of_1_1() {
+        for version in ["1.2", "1.3", "1.10", "1.99999999999999999999"] {
+            let version = format!("lwm2m={version}");
+            let read = Register::read(&request(&["ep=a", "lt=1", &version, "b=UMH", "Q", "pid=1"]));
+            let mut expected = Register::new("a", 1);
+            expected.queue_mode = true;
+            assert_eq!(read, Ok(expected), "{version}");
+        }
+        let update = Update::read(&request(&["b=HT"]), V1_1).unwrap();
+        assert_eq!(update.bindings, Some(bindings("T")));
+        // With none that is known here it cannot be reached.
+        let read = Update::read(&request(&["b=M"]), V1_1);
+        assert_eq!(read, Err(Invalid("b")));
+        assert_eq!(Update::read(&request(&["b=UM"]), V1_0), Err(Invalid("b")));
+    }
+
+    #[test]
     fn a_wrong_parameter_is_an_error() {
         const REQUIRED: [&str; 3] = ["ep=a", "lt=1", "lwm2m=1.1"];
         for (query, error) in [
@@ -588,7 +627,9 @@ mod tests {
             let read = Register::read(&request(&["ep=a", "lwm2m=1.1", &lifetime]));
             assert_eq!(read, Err(Invalid("lt")), "{lifetime}");
         }
-        for version in ["1", "1.2", "2.0", "1.1 "] {
+        for version in [
+            "1", "1.", "1.x", "1.-2", "1.02", "1.00", "1.2.3", "2.0", "0.9", "1.1 ",
+        ] {
             let version = format!("lwm2m={version}");
             // The version is told before what depends on it.
             let read = Register::read(&request(&["b=X", &version]));
@@ -601,6 +642,35 @@ mod tests {
         };
         assert_eq!(without("lt"), Err(Missing("lt")));
         assert_eq!(without("lwm2m"), Err(Missing("lwm2m")));
+    }
+
+    #[test]
+    fn a_number_for_sms_is_sent_without_a_plus_and_received_as_it_comes() {
+        for (number, is_sent) in [
+            ("15550100", true),
+            ("+15550100", false),
+            ("+", false),
+            ("dev@example.com", true),
+            ("+dev@example.com", true),
+        ] {
+            let mut register = Register::new("dev", 300);
+            register.sms_number = Some(number.to_owned());
+            let update = Update {
+                sms_number: register.sms_number.clone(),
+                ..Update::default()
+            };
+            for version in [V1_0, V1_1] {
+                register.version = version;
+                let updated = update.write(&mut Packet::new(), version);
+                let expected = is_sent.then_some(()).ok_or(Invalid("sms"));
+                assert_eq!(written(&register).map(|_| ()), expected, "{number}");
+                assert_eq!(updated, expected, "{number}");
+                let query = format!("sms={number}");
+                let version = format!("lwm2m={version}");
+                let read = Register::read(&request(&["ep=dev", "lt=300", &version, &query]));
+                assert_eq!(read, Ok(register.clone()), "{number}");
+            }
+        }
     }
 
     #[test]

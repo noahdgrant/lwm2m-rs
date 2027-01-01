@@ -2,8 +2,10 @@
 //! Transport 1.1, section 6.4.4).
 
 use alloc::{
+    borrow::Cow,
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
+    string::ToString,
     vec::Vec,
 };
 use core::time::Duration;
@@ -13,7 +15,7 @@ use lwm2m_core::{
     attributes::{AttributeChanges, Attributes},
     coap::{
         CoapOption, MessageClass, Packet, RequestType, ResponseType,
-        option_value::{self, OptionValueU16},
+        option_value::{OptionValueU16, OptionValueU32},
     },
     data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     discover::{self, Link},
@@ -28,10 +30,7 @@ use crate::object::Piece;
 use crate::{
     Config, Event,
     access::{self, Need, Origins, Permitted, Right},
-    bootstrap::{
-        Changes,
-        view::{ACCESS_CONTROL, View},
-    },
+    bootstrap::view::ACCESS_CONTROL,
     later::{Request, TicketId},
     object::{CanWrite, Contents, Error, Object, Objects, Operations, Resource, Values},
 };
@@ -88,8 +87,12 @@ pub(crate) struct Reply {
 
 impl Reply {
     fn code(code: ResponseType) -> Self {
+        Self::new(response(code))
+    }
+
+    fn new(response: Packet) -> Self {
         Self {
-            response: response(code),
+            response,
             events: Vec::new(),
             reading: None,
             origins: Origins::default(),
@@ -326,9 +329,23 @@ pub(crate) enum Refusal {
     /// A bootstrap is under way, and the server may try again after so many seconds.
     Held(u32),
     Code(ResponseType),
+    /// What is wrong, for the person who reads it (RFC 7252, section 5.5.2). It is of the request
+    /// alone, or of what the server has the right to: another server may read it, too.
+    Because(ResponseType, Cow<'static, str>),
 }
 
 use Refusal::Code;
+
+/// Refuses a request that is wrong.
+pub(crate) fn wrong(why: impl Into<Cow<'static, str>>) -> Refusal {
+    Refusal::Because(ResponseType::BadRequest, why.into())
+}
+
+impl From<ResponseType> for Refusal {
+    fn from(code: ResponseType) -> Self {
+        Code(code)
+    }
+}
 
 impl From<Error> for Refusal {
     fn from(error: Error) -> Self {
@@ -498,11 +515,10 @@ impl Dispatcher {
             Err(Refusal::Held(seconds)) => {
                 // RFC 7252, section 5.9.3.4.
                 let mut reply = Reply::code(ResponseType::ServiceUnavailable);
-                let seconds = option_value::OptionValueU32(seconds);
-                (reply.response).add_option_as(CoapOption::MaxAge, seconds);
+                set_max_age(&mut reply.response, seconds);
                 Outcome::Answered(reply)
             }
-            Err(Code(code)) => Outcome::Answered(Reply::code(code)),
+            Err(refusal) => Outcome::Answered(Reply::new(Self::refuse(refusal))),
         }
     }
 
@@ -524,7 +540,9 @@ impl Dispatcher {
         // The right is checked with the first piece, to which there is an answer.
         let target = Target::find(objects, object, Some(instance), Need::Nothing).ok()?;
         let resource = target.resource(id).ok()?;
+        // One with a range comes whole, so that its length is checked before the object has any of it.
         let fits = resource.in_pieces
+            && resource.range.is_none()
             && resource.is_writable()
             && !resource.multiple
             && resource.value_type == Some(ValueType::Opaque)
@@ -609,6 +627,11 @@ impl Dispatcher {
     pub(crate) fn refuse(refusal: impl Into<Refusal>) -> Packet {
         response(match refusal.into() {
             Code(code) => code,
+            Refusal::Because(code, why) => {
+                let mut refused = response(code);
+                refused.payload = why.into_owned().into_bytes();
+                return refused;
+            }
             Refusal::Held(_) => ResponseType::ServiceUnavailable,
             Refusal::Later(_) => ResponseType::InternalServerError,
         })
@@ -620,14 +643,22 @@ impl Dispatcher {
         asking: &mut Asking<'_>,
         objects: &mut dyn Objects,
     ) -> Answer {
+        // It comes before the path, whatever that is (RFC 7252, section 5.8).
+        let MessageClass::Request(method) = request.header.code else {
+            return Err(Code(ResponseType::MethodNotAllowed));
+        };
+        let is_known = match method {
+            RequestType::Get | RequestType::Put | RequestType::Post | RequestType::Delete => true,
+            RequestType::Fetch | RequestType::IPatch => self.version != ProtocolVersion::V1_0,
+            RequestType::Patch | RequestType::UnKnown => false,
+        };
+        if !is_known {
+            return Err(Code(ResponseType::MethodNotAllowed));
+        }
         if self.version != ProtocolVersion::V1_0 && self.is_of_all(request) {
-            match request.header.code {
-                MessageClass::Request(RequestType::Fetch) => {
-                    return self.read_composite(request, asking, objects);
-                }
-                MessageClass::Request(RequestType::IPatch) => {
-                    return self.write_composite(request, asking, objects);
-                }
+            match method {
+                RequestType::Fetch => return self.read_composite(request, asking, objects),
+                RequestType::IPatch => return self.write_composite(request, asking, objects),
                 _ => {}
             }
         }
@@ -637,9 +668,6 @@ impl Dispatcher {
         {
             return Err(Code(ResponseType::Unauthorized));
         }
-        let MessageClass::Request(method) = request.header.code else {
-            return Err(Code(ResponseType::MethodNotAllowed));
-        };
         match method {
             RequestType::Get => match number(request, CoapOption::Accept) {
                 Some(LINK_FORMAT) => self.discover(path, asking, objects),
@@ -652,7 +680,7 @@ impl Dispatcher {
                     (true, false) => self.write(path, Mode::Replace, request, asking, objects),
                     (false, true) => self.write_attributes(path, request, asking, objects),
                     // Neither, or no telling which.
-                    _ => Err(Code(ResponseType::BadRequest)),
+                    _ => Err(wrong("a PUT has either a Content-Format or attributes")),
                 }
             }
             RequestType::Post => self.post(path, request, asking, objects),
@@ -734,7 +762,7 @@ impl Dispatcher {
             }
             _ => None,
         };
-        arguments.ok_or(Code(ResponseType::BadRequest))
+        arguments.ok_or(wrong("not arguments of an Execute"))
     }
 
     /// What it takes for the server that asks to do this.
@@ -856,10 +884,10 @@ impl Dispatcher {
     ) -> Answer {
         let format = composite_format(request)?;
         let paths = format.decode_paths(&request.payload, self.decode_options());
-        let paths = paths.map_err(undecoded)?;
+        let paths = paths.map_err(undecoded_composite)?;
         // A list in SenML has at least one record (RFC 8428, section 2).
         if paths.is_empty() {
-            return Err(Code(ResponseType::BadRequest));
+            return Err(wrong("there are no paths"));
         }
         let paths: BTreeSet<_> = paths.into_iter().collect();
         let accept = number(request, CoapOption::Accept);
@@ -939,7 +967,7 @@ impl Dispatcher {
                             return Err(refusal);
                         }
                         Err(Code(ResponseType::Unauthorized)) => is_denied = true,
-                        Err(Code(code)) => {
+                        Err(Code(code) | Refusal::Because(code, _)) => {
                             // The server could not tell from no value that too many wait.
                             if asking.next.is_none() && code == ResponseType::ServiceUnavailable {
                                 return Err(Code(code));
@@ -965,8 +993,8 @@ impl Dispatcher {
         }
         // What the format cannot have would cost the server the others.
         nodes.retain(|node| {
-            let is_finite = !matches!(node.value, Value::Float(number) if !number.is_finite());
-            node.path.is_valid() && (is_finite || format == DataFormat::SenmlCbor)
+            let alone = format.encode(node.path, None, core::slice::from_ref(node));
+            alone.is_ok()
         });
         nodes.shrink_to_fit();
         Ok(Found { nodes, lacks_some })
@@ -993,15 +1021,16 @@ impl Dispatcher {
         let value_type = |object, id| types.get(&(object, id)).copied().flatten();
         let options = self.decode_options();
         let nodes = format.decode(Path::Root, &request.payload, options, value_type);
-        let nodes = nodes.map_err(undecoded)?;
+        let nodes = nodes.map_err(undecoded_composite)?;
         // A list in SenML has at least one record (RFC 8428, section 2).
         if nodes.is_empty() {
-            return Err(Code(ResponseType::BadRequest));
+            return Err(wrong("there are no values"));
         }
+        check_times(&nodes)?;
 
         let mut by_object = BTreeMap::<u16, Vec<Node>>::new();
         for node in nodes {
-            let object = object_id(&node.path).ok_or(Code(ResponseType::BadRequest))?;
+            let object = object_id(&node.path).ok_or(wrong(NOT_OF_A_RESOURCE))?;
             by_object.entry(object).or_default().push(node);
         }
         if HIDDEN_OBJECTS.iter().any(|id| by_object.contains_key(id)) {
@@ -1016,7 +1045,7 @@ impl Dispatcher {
                 let (Path::Resource(_, instance, id) | Path::ResourceInstance(_, instance, id, _)) =
                     node.path
                 else {
-                    return Err(Code(ResponseType::BadRequest));
+                    return Err(wrong(NOT_OF_A_RESOURCE));
                 };
                 if there.binary_search(&instance).is_err() {
                     return Err(Code(ResponseType::NotFound));
@@ -1284,11 +1313,13 @@ impl Dispatcher {
                 Some(ValueType::Integer | ValueType::Unsigned | ValueType::Float | ValueType::Time)
             );
         }
-        let changes = AttributeChanges::read(request).ok();
+        let changes = AttributeChanges::read(request);
+        let changes = changes.map_err(|error| wrong(error.to_string()))?;
         // The thresholds are for numbers, and what is not one is as an object is here.
         let level = if numeric { path } else { Path::Object(object) };
-        let changes = changes.filter(|changes| changes.allowed_at(&level));
-        let changes = changes.ok_or(Code(ResponseType::BadRequest))?;
+        if !changes.allowed_at(&level) {
+            return Err(wrong("the path cannot have one of the attributes"));
+        }
 
         self.revision = self.revision.wrapping_add(1);
         let mut attributes = self.attributes_of(&path);
@@ -1300,7 +1331,8 @@ impl Dispatcher {
         {
             self.attributes.insert(path, attributes);
         } else {
-            return Err(Code(ResponseType::InternalServerError));
+            let why = "too many paths have attributes".into();
+            return Err(Refusal::Because(ResponseType::InternalServerError, why));
         }
         Ok(Done::new(
             response(ResponseType::Changed),
@@ -1343,7 +1375,7 @@ impl Dispatcher {
             // An empty payload is a resource with no instances, or else not a value.
             let multiple = target.resource(id)?.multiple && matches!(path, Path::Resource(..));
             if !multiple {
-                return Err(Code(ResponseType::BadRequest));
+                return Err(wrong("there is no value"));
             }
             values.insert(id, Contents::Multiple(BTreeMap::new()));
         }
@@ -1395,25 +1427,15 @@ impl Dispatcher {
         asking: &mut Asking<'_>,
         objects: &mut dyn Objects,
     ) -> Answer {
-        const BAD_REQUEST: Refusal = Code(ResponseType::BadRequest);
         let need = self.need(Right::Create, asking);
-        let mut view = View {
-            objects: &mut *objects,
-            changes: &Changes::default(),
-        };
-        let servers = view.instances(SERVER).len();
-        let lacks_rights = access::lacks_rights(self.version, servers, &mut view);
         let target = Target::find(objects, object, None, need)?;
-        if lacks_rights {
-            return Err(Code(ResponseType::Unauthorized));
-        }
         let there = instances(target.object);
         let taken = |id: u16| {
             there.binary_search(&id).is_ok() || (asking.reserved)(Path::Instance(object, id))
         };
         let multiple = target.object.definition().multiple;
         let free = (0..RESERVED_ID).find(|id| !taken(*id));
-        let free = free.ok_or(BAD_REQUEST)?;
+        let free = free.ok_or(wrong("there is no ID for another instance"))?;
 
         let path = Path::Object(object);
         let decoded = self.decode(path, true, request, &target.resources);
@@ -1433,15 +1455,16 @@ impl Dispatcher {
         }
         for (instance, values) in &mut new {
             if taken(*instance) || !(multiple || *instance == 0) {
-                return Err(BAD_REQUEST);
+                return Err(wrong("the instance is there, or the object cannot have it"));
             }
             let writable = |id| target.resource(id).is_ok_and(|found| found.is_writable());
             values.retain(|id, _| writable(*id));
-            let missing = target.resources.iter().any(|resource| {
+            let missing = target.resources.iter().find(|resource| {
                 resource.mandatory && resource.is_writable() && !values.contains_key(&resource.id)
             });
-            if missing {
-                return Err(BAD_REQUEST);
+            if let Some(Resource { id, .. }) = missing {
+                let why = alloc::format!("the mandatory resource {id} is missing");
+                return Err(wrong(why));
             }
         }
         for values in new.values() {
@@ -1452,10 +1475,11 @@ impl Dispatcher {
         }
 
         let mut created = response(ResponseType::Created);
-        if assigned {
+        // Where it is (RFC 7252, section 5.8.2). There is no way to say that of several.
+        if let [instance] = *new.keys().copied().collect::<Vec<_>>() {
             let root = self.root.as_ref().map_or("", AlternatePath::as_str);
             let root = root.split('/').skip(1).map(Into::into);
-            let ids = [object, free].map(|id| alloc::format!("{id}"));
+            let ids = [object, instance].map(|id| alloc::format!("{id}"));
             for segment in root.chain(ids) {
                 created.add_option(CoapOption::LocationPath, segment.into_bytes());
             }
@@ -1498,7 +1522,7 @@ impl Dispatcher {
         let mut request = Request::new(server, None);
         match target.object.read(instance, BINDING, &mut request) {
             Ok(Contents::Single(Value::String(held))) if held == *text => Ok(()),
-            _ => Err(Code(ResponseType::BadRequest)),
+            _ => Err(wrong("the device cannot have this binding")),
         }
     }
 
@@ -1521,7 +1545,7 @@ impl Dispatcher {
         let mut request = Request::new(server, None);
         match target.object.read(instance, LIFETIME, &mut request) {
             Ok(Contents::Single(Value::Integer(held))) if held == *seconds => Ok(()),
-            _ => Err(Code(ResponseType::BadRequest)),
+            _ => Err(wrong("the lifetime is shorter than the device takes")),
         }
     }
 
@@ -1543,7 +1567,7 @@ impl Dispatcher {
                 Value::ObjectLink(object, instance) => check_link((*object, *instance), objects)?,
                 Value::CoreLink(text) => {
                     for link in links::linked_instances(text, self.decode_options()) {
-                        check_link(link.map_err(|error| Code(not_links(error)))?, objects)?;
+                        check_link(link.map_err(not_links)?, objects)?;
                     }
                 }
                 _ => {}
@@ -1561,11 +1585,10 @@ impl Dispatcher {
         request: &Packet,
         resources: &[Resource],
     ) -> Result<Vec<Node>, DecodeFailure> {
-        let refuse = |code| DecodeFailure::Refused(Code(code));
-        let format = number(request, CoapOption::ContentFormat);
-        let format = format.ok_or(refuse(ResponseType::BadRequest))?;
-        let format = known_format(format, self.version)
-            .ok_or(refuse(ResponseType::UnsupportedContentFormat))?;
+        let format = content_format(request).map_err(DecodeFailure::Refused)?;
+        let unsupported = Code(ResponseType::UnsupportedContentFormat);
+        let format = known_format(format, self.version);
+        let format = format.ok_or(DecodeFailure::Refused(unsupported))?;
         let value_type = |_, id| {
             let resource = resources.iter().find(|resource| resource.id == id)?;
             resource.value_type
@@ -1577,27 +1600,55 @@ impl Dispatcher {
         } else {
             format.decode_unnumbered(base, payload, options, value_type)
         };
-        nodes.map_err(|error| match error {
+        let nodes = nodes.map_err(|error| match error {
             DecodeError::NoInstance => DecodeFailure::NoInstance,
             error => DecodeFailure::Refused(undecoded(error)),
-        })
+        })?;
+        check_times(&nodes).map_err(DecodeFailure::Refused)?;
+        Ok(nodes)
     }
 }
 
-fn undecoded(error: DecodeError) -> Refusal {
-    Code(match error {
+/// Refuses values that a request changes at a time that may be to come, as nothing here waits (RFC
+/// 8428, section 4.9).
+///
+/// A time above 0 is one after now, or one since the Unix epoch (section 4.5.3). The latter may have
+/// passed, but a client need not have a clock to tell.
+pub(crate) fn check_times(nodes: &[Node]) -> Result<(), Refusal> {
+    match nodes.iter().any(|node| node.time > Some(0.0)) {
+        true => Err(wrong("a value is for a time to come")),
+        false => Ok(()),
+    }
+}
+
+/// Why a value or a path is not one that a composite operation can have.
+const NOT_OF_A_RESOURCE: &str = "a value is not of a resource or its instance";
+
+/// The answer to a payload that cannot be read.
+pub(crate) fn undecoded(error: DecodeError) -> Refusal {
+    let code = match error {
         // RFC 7252, section 5.9.2.9. The size it may have is not one in bytes.
         DecodeError::TooManyValues => ResponseType::RequestEntityTooLarge,
         _ => ResponseType::BadRequest,
-    })
+    };
+    Refusal::Because(code, error.to_string().into())
+}
+
+/// The same before the rights are looked at. It does not say what type a resource has.
+fn undecoded_composite(error: DecodeError) -> Refusal {
+    match error {
+        DecodeError::Value(_) => wrong("a value cannot be read"),
+        error => undecoded(error),
+    }
 }
 
 /// The answer to a Corelnk that cannot be read.
-pub(crate) fn not_links(error: ParseLinksError) -> ResponseType {
-    match error {
+pub(crate) fn not_links(error: ParseLinksError) -> Refusal {
+    let code = match error {
         ParseLinksError::TooManyLinks => ResponseType::RequestEntityTooLarge,
         _ => ResponseType::BadRequest,
-    }
+    };
+    Refusal::Because(code, error.to_string().into())
 }
 
 /// Checks that a link to an instance is to one that is there, to an object that is, or to nothing.
@@ -1609,15 +1660,19 @@ fn check_link(link: (u16, u16), objects: &mut dyn Objects) -> Result<(), Refusal
     };
     Target::find(objects, object, instance, Need::Nothing)
         .map(|_| ())
-        .map_err(|_| Code(ResponseType::BadRequest))
+        .map_err(|_| wrong("an object link cannot be used"))
+}
+
+/// The number of the format of the payload, which has to be there.
+pub(crate) fn content_format(request: &Packet) -> Result<u16, Refusal> {
+    let format = number(request, CoapOption::ContentFormat);
+    format.ok_or(wrong("there is no Content-Format"))
 }
 
 /// The format of the payload of a composite operation (LwM2M Transport 1.1, tables 6.4.4.-1 and
 /// 6.4.5.-1).
 fn composite_format(request: &Packet) -> Result<DataFormat, Refusal> {
-    let format = number(request, CoapOption::ContentFormat);
-    let format = format.ok_or(Code(ResponseType::BadRequest))?;
-    senml(format).ok_or(Code(ResponseType::UnsupportedContentFormat))
+    senml(content_format(request)?).ok_or(Code(ResponseType::UnsupportedContentFormat))
 }
 
 /// The format with this number, if composite operations have it.
@@ -1635,7 +1690,7 @@ enum DecodeFailure {
 impl From<DecodeFailure> for Refusal {
     fn from(failure: DecodeFailure) -> Self {
         match failure {
-            DecodeFailure::NoInstance => Code(ResponseType::BadRequest),
+            DecodeFailure::NoInstance => undecoded(DecodeError::NoInstance),
             DecodeFailure::Refused(refusal) => refusal,
         }
     }
@@ -2017,7 +2072,8 @@ pub(crate) fn instances(object: &dyn Object) -> Vec<u16> {
 }
 
 /// Puts the values of a payload together, by instance and resource, without those of resources
-/// the object does not have (LwM2M Core 1.1, section 6.3.3).
+/// the object does not have (LwM2M Core 1.1, section 6.3.3). One that is out
+/// of its range is refused.
 pub(crate) fn gather(
     nodes: Vec<Node>,
     resources: &[Resource],
@@ -2031,12 +2087,16 @@ pub(crate) fn gather(
             }
             Path::Resource(_, instance, id) => (instance, id, None),
             Path::ResourceInstance(_, instance, id, of) => (instance, id, Some(of)),
-            Path::Root | Path::Object(_) => return Err(Code(ResponseType::BadRequest)),
+            Path::Root | Path::Object(_) => return Err(wrong(NOT_OF_A_RESOURCE)),
         };
         let values = instances.entry(instance).or_default();
         let Some(resource) = resources.iter().find(|resource| resource.id == id) else {
             continue;
         };
+        if !resource.allows(&node.value) {
+            let why = alloc::format!("a value of the resource {id} is out of its range");
+            return Err(wrong(why));
+        }
         let added = match (resource_instance, node.value) {
             // It may come beside values, which it takes nothing from.
             (None, Value::Empty) if resource.multiple => {
@@ -2057,7 +2117,8 @@ pub(crate) fn gather(
         };
         // It is there twice, or is multiple and should not be, or the other way round.
         if !added {
-            return Err(Code(ResponseType::BadRequest));
+            let why = alloc::format!("the resource {id} is there twice, or not as it is defined");
+            return Err(wrong(why));
         }
     }
     Ok(instances)
@@ -2090,6 +2151,16 @@ pub(crate) fn response(code: ResponseType) -> Packet {
     let mut response = Packet::new();
     response.header.code = MessageClass::Response(code);
     response
+}
+
+/// Says for how many seconds a response is good, unless that is what it is good for without the
+/// option (RFC 7252, sections 5.4.4 and 5.10.5).
+pub(crate) fn set_max_age(response: &mut Packet, seconds: u32) {
+    const DEFAULT: u32 = 60;
+    response.clear_option(CoapOption::MaxAge);
+    if seconds != DEFAULT {
+        response.add_option_as(CoapOption::MaxAge, OptionValueU32(seconds));
+    }
 }
 
 pub(crate) fn content(format: u16, payload: Vec<u8>) -> Packet {

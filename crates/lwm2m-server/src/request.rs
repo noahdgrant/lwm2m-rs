@@ -6,7 +6,7 @@ use lwm2m_core::{
     blockwise::Failure,
     coap::{
         CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType,
-        option_value::{OptionValueU16, OptionValueU32},
+        option_value::OptionValueU16,
     },
     data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     discover::{self, Link},
@@ -14,16 +14,13 @@ use lwm2m_core::{
     links::{AlternatePath, ParseLinksError},
     path::Path,
     registration::ProtocolVersion,
-    status::StatusCode,
+    status::{StatusCode, max_age, retry_after},
 };
 
 use crate::{ObservationId, Registration};
 
 /// The CoAP Content-Format number of CoRE Link Format.
 pub(crate) const LINK_FORMAT: u16 = 40;
-
-/// The Max-Age of a response that does not say it (RFC 7252, section 5.10.5).
-const DEFAULT_MAX_AGE: u32 = 60;
 
 /// What a device is asked to do (LwM2M Core 1.1, section 6.3).
 ///
@@ -189,8 +186,8 @@ impl Request {
     /// Without it, what is written is in a format every client of the device's LwM2M version has:
     /// TLV for 1.0, and from 1.1 on plain text or opaque for a single value. For more than that
     /// 1.1 guarantees none, so it is one the device lists: SenML CBOR, SenML JSON or TLV, the
-    /// first of them that can hold the values. A device that lists none of them is sent SenML
-    /// CBOR.
+    /// first of them that can hold the values. Only TLV can hold none, as
+    /// in a Write that empties an instance. A device that lists none of them is sent SenML CBOR.
     ///
     /// The composite operations are only in SenML CBOR and SenML JSON, and both what is sent and
     /// the answer are in the same. Without a format it is SenML CBOR, or SenML JSON for a device
@@ -203,7 +200,7 @@ impl Request {
     /// How long until it ends with [`RequestError::TimedOut`] if there is no answer, in place of
     /// [`Config::request_timeout`](crate::Config::request_timeout). It counts from when the
     /// request is given to the server, so it has the time the request waits for others in it, also
-    /// for one that the device never acknowledged ([`Config::request_timeout`](crate::Config::request_timeout)
+    /// for one that the device never acknowledged or responded to ([`Config::request_timeout`](crate::Config::request_timeout)
     /// leaves that out), and for a device that sleeps. If the device sleeps all that time, the end is
     /// [`RequestError::Asleep`]. For a device that wakes once a day, give more than a day or leave
     /// it out: see [Queue Mode](crate::Server#queue-mode).
@@ -392,7 +389,7 @@ impl Request {
         let root = registration.objects.alternate_path();
         let mut first_error = EncodeError::Format;
         for (index, format) in formats.into_iter().enumerate() {
-            match format.encode(path, root, nodes) {
+            match encode_values(format, path, root, nodes) {
                 Ok(payload) => {
                     set_number(packet, CoapOption::ContentFormat, format.content_format());
                     packet.payload = payload;
@@ -404,6 +401,29 @@ impl Request {
         }
         Err(RequestError::Encode(first_error))
     }
+}
+
+/// Writes the values of a request. Only TLV can have none (RFC 8428, section 3, and LwM2M 1.0.2,
+/// section 6.4.4). In the JSON of LwM2M 1.0 there are times only in a notification.
+pub(crate) fn encode_values(
+    format: DataFormat,
+    path: Path,
+    root: Option<&AlternatePath>,
+    nodes: &[Node],
+) -> Result<Vec<u8>, EncodeError> {
+    let payload = format.encode(path, root, nodes)?;
+    let timed = nodes.iter().find(|node| node.time.is_some());
+    if let Some(node) = timed.filter(|_| format == DataFormat::Json) {
+        return Err(EncodeError::Time(node.path));
+    }
+    let is_list = matches!(
+        format,
+        DataFormat::SenmlJson | DataFormat::SenmlCbor | DataFormat::Json
+    );
+    if is_list && payload.is_empty() {
+        return Err(EncodeError::Value(path));
+    }
+    Ok(payload)
 }
 
 /// The formats to write in, the best first.
@@ -497,13 +517,22 @@ pub struct Answer {
     pub content: Content,
     /// The format its values came in, if it has values.
     pub format: Option<DataFormat>,
+    /// Until when what it says may be taken for the actual state of the device, on the clock of the
+    /// caller. After that it must not be (RFC 7641, section 3.3.1): the device should have sent
+    /// something newer, and may be gone. When something newer comes before that, it counts no more.
+    ///
+    /// This is when the answer came, or its last block, and its Max-Age option. Without the option
+    /// that is 60 seconds (RFC 7252, section 5.10.5), also for a device that notifies less often.
+    pub fresh_until: Duration,
 }
 
 /// What is in an [`Answer`].
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Content {
-    /// The values a Read asked for. There are none when an object has no instance.
+    /// The values a Read asked for. There are none when an object has no instance. An answer without
+    /// a payload has none either, but when it says that it is in text or opaque: then it is one value
+    /// that is empty.
     ///
     /// A resource that the server's model does not have
     /// ([`Server::set_model`](crate::Server::set_model)) has what the format alone says, which in
@@ -694,15 +723,17 @@ pub(crate) fn succeeded(response: &Packet) -> bool {
     u8::from(response.header.code) >> 5 == 2
 }
 
-/// How long to wait before the next attempt, if the response is 5.03.
-fn retry_after(response: &Packet) -> Option<Duration> {
-    if response.header.code != MessageClass::Response(ResponseType::ServiceUnavailable) {
-        return None;
+/// What an error says to a person. With a Content-Format its payload is something else (RFC 7252,
+/// section 5.5.1), unless that says that it is text too, as in the refusals of Leshan.
+pub(crate) fn diagnostic(response: &Packet) -> String {
+    const TEXT: u16 = 0;
+    let format = response.get_first_option_as::<OptionValueU16>(CoapOption::ContentFormat);
+    match format {
+        None | Some(Ok(OptionValueU16(TEXT))) => {
+            String::from_utf8_lossy(&response.payload).into_owned()
+        }
+        Some(_) => String::new(),
     }
-    let seconds = response.get_first_option_as::<OptionValueU32>(CoapOption::MaxAge);
-    let seconds = seconds.and_then(Result::ok);
-    let seconds = seconds.map_or(DEFAULT_MAX_AGE, |seconds| seconds.0);
-    Some(Duration::from_secs(seconds.into()))
 }
 
 /// What the answer to a request is when it succeeds.
@@ -717,21 +748,27 @@ pub(crate) enum Expected {
 }
 
 impl Expected {
+    /// `now` is when it came.
     pub fn read(
         self,
         packet: Packet,
+        now: Duration,
         options: DecodeOptions<'_>,
         value_type: impl Fn(u16, u16) -> Option<ValueType>,
     ) -> Result<Answer, RequestError> {
         if !succeeded(&packet) {
             return Err(RequestError::Refused {
                 code: u8::from(packet.header.code).into(),
-                diagnostic: String::from_utf8_lossy(&packet.payload).into_owned(),
+                diagnostic: diagnostic(&packet),
                 retry_after: retry_after(&packet),
             });
         }
         match self.content(&packet, options, value_type) {
-            Ok((content, format)) => Ok(Answer { content, format }),
+            Ok((content, format)) => Ok(Answer {
+                content,
+                format,
+                fresh_until: now.saturating_add(max_age(&packet)),
+            }),
             Err(reason) => Err(RequestError::Unreadable { reason }),
         }
     }
@@ -747,8 +784,18 @@ impl Expected {
             Self::Created(_) => ResponseType::Created,
             Self::Nothing(code) => code,
         };
-        if packet.header.code != MessageClass::Response(code) {
+        let expected = StatusCode::from(u8::from(MessageClass::Response(code)));
+        let code = StatusCode::from(u8::from(packet.header.code));
+        if !code.counts_as(expected) {
             return Err(Unreadable::Code);
+        }
+        if !code.is_known() {
+            // It says that it is done, and no more.
+            return match self {
+                Self::Nodes(..) | Self::Links => Err(Unreadable::Code),
+                Self::Created(_) => Ok((Content::Created(None), None)),
+                Self::Nothing(_) => Ok((Content::Done, None)),
+            };
         }
         let format = packet.get_first_option_as::<OptionValueU16>(CoapOption::ContentFormat);
         let format = format.and_then(Result::ok).map(|format| format.0);
@@ -758,11 +805,14 @@ impl Expected {
                     Some(number) => DataFormat::from_content_format(number),
                     None => asked,
                 };
-                // An object with no instances may have an empty answer (LwM2M Transport 1.1, section
-                // 6.4.4, and LwM2M 1.0.2, section 8.2.5), which is no JSON.
-                if packet.payload.is_empty()
-                    && (format.is_none() || known == Some(DataFormat::Json))
-                {
+                // The answer may be empty, such as that of an object with no instances (LwM2M
+                // Transport 1.1, section 6.4.4, and LwM2M 1.0.2, section 8.2.5), though these
+                // formats have a list also of nothing. In a format for one value it is that value.
+                let is_list = matches!(
+                    known,
+                    Some(DataFormat::SenmlJson | DataFormat::SenmlCbor | DataFormat::Json)
+                );
+                if packet.payload.is_empty() && (format.is_none() || is_list) {
                     return Ok((Content::Nodes(Vec::new()), known));
                 }
                 let format = known.ok_or(Unreadable::Format(format))?;

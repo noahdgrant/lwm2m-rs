@@ -272,13 +272,24 @@ impl Peer {
         if code == ResponseType::Created {
             response.add_option(CoapOption::LocationPath, b"rd".to_vec());
         }
+        if let Some(block) = request.get_first_option(CoapOption::Block1) {
+            response.add_option(CoapOption::Block1, block.clone());
+        }
         self.receive(&response);
     }
 
-    fn give(&mut self, mut request: Packet, token: &[u8]) {
+    fn give(&mut self, request: Packet, token: &[u8]) {
+        self.give_as(MessageType::Confirmable, request, token);
+    }
+
+    fn give_unconfirmed(&mut self, request: Packet, token: &[u8]) {
+        self.give_as(MessageType::NonConfirmable, request, token);
+    }
+
+    fn give_as(&mut self, kind: MessageType, mut request: Packet, token: &[u8]) {
         self.message_id += 1;
         request.header.message_id = self.message_id;
-        request.header.set_type(MessageType::Confirmable);
+        request.header.set_type(kind);
         request.set_token(token.to_vec());
         self.receive(&request);
     }
@@ -290,6 +301,13 @@ impl Peer {
         assert_eq!(answer.header.get_type(), MessageType::Acknowledgement);
         assert_eq!(answer.get_token(), token);
         answer
+    }
+
+    /// The same, while the client also sends a message again that nobody has acknowledged.
+    fn ask_among(&mut self, request: Packet, token: &[u8]) -> Packet {
+        self.give(request, token);
+        let mut sent = self.sent().into_iter();
+        (sent.find(|it| it.get_token() == token)).expect("an answer")
     }
 
     /// Observes a path, which works. Returns the first values.
@@ -349,6 +367,13 @@ impl Peer {
     fn quiet(&mut self, time: Duration) {
         self.pass(time);
         assert_eq!(self.sent(), []);
+    }
+
+    /// What the server gets when it asks for the second block of what is at the path.
+    fn last_block(&mut self, uri: &str) -> Packet {
+        let mut get = request(RequestType::Get, uri);
+        get.add_option(CoapOption::Block2, vec![1 << 4 | 6]);
+        self.ask(get, b"rest")
     }
 
     /// The notification that is sent now, which the server acknowledges.
@@ -468,9 +493,14 @@ fn what_cannot_be_read_cannot_be_observed() {
         ("/3300/0/3", "4.05"),
         ("/3300/0/4", "4.05"),
         ("/3300/0/2", "4.04"),
+        // Not a resource of several instances (LwM2M Core 1.1, section 6.4.1).
+        ("/3300/0/0/0", "4.05"),
         ("/3300/7", "4.04"),
         ("/9", "4.04"),
         ("/0", "4.01"),
+        ("/0/0/0", "4.01"),
+        ("/21", "4.01"),
+        ("/21/0/0", "4.01"),
         ("/", "4.05"),
     ] {
         let answer = peer.ask(observe_request(uri, None), b"t");
@@ -619,7 +649,11 @@ fn max_age_says_until_when_a_value_is_good() {
     assert_eq!(max_age(&first), Some(vec![0xff; 4]));
     peer.write_attributes("/3300?pmax=60");
     peer.set(1.0);
-    assert_eq!(max_age(&peer.notified()), Some(vec![60]));
+    // That is what it is without the option, which is not sent then (RFC 7252, section 5.4.4).
+    assert_eq!(max_age(&peer.notified()), None);
+    peer.write_attributes("/3300?pmax=61");
+    peer.set(2.0);
+    assert_eq!(max_age(&peer.notified()), Some(vec![61]));
 }
 
 #[test]
@@ -649,6 +683,25 @@ fn the_nearest_level_sets_an_attribute_and_the_server_object_the_rest() {
         peer.quiet(seconds(expected - 1));
         peer.pass(seconds(1));
         assert_eq!(peer.value(), "1", "{attributes}");
+    }
+}
+
+/// LwM2M Core 1.1, section 5.1.1.
+#[test]
+fn an_attribute_of_a_resource_instance_prevails_over_that_of_its_resource() {
+    let mut peer = Peer::new();
+    peer.meter().levels = BTreeMap::from([(4, 7)]);
+    peer.observe("/3300/0/2/4", None, b"t");
+    for (attributes, expected) in [
+        ("/3300/0/2?pmax=80", 80),
+        ("/3300/0/2/4?pmax=60", 60),
+        ("/3300/0/2/4?pmax=90", 90),
+        ("/3300/0/2/4?pmax", 80),
+    ] {
+        peer.write_attributes(attributes);
+        peer.quiet(seconds(expected - 1));
+        peer.pass(seconds(1));
+        assert_eq!(peer.value(), "7", "{attributes}");
     }
 }
 
@@ -692,7 +745,7 @@ fn thresholds_and_steps_decide_what_is_a_change() {
         ("lt=20&gt=85&st=10", 50.0, 59.0, false),
         ("st=10", 50.0, 60.0, true),
         ("st=10", 50.0, 40.5, false),
-        ("st=0", 50.0, 50.5, true),
+        ("st=0.1", 50.0, 50.5, true),
         ("st=10", 50.0, f64::NAN, true),
         ("gt=-5", -6.0, -4.0, true),
         ("gt=-5", -6.0, -5.0, false),
@@ -730,6 +783,40 @@ fn a_step_counts_from_the_last_value_notified() {
     assert_eq!(peer.value(), "25");
     peer.set(29.0);
     assert_eq!(peer.sent(), []);
+}
+
+/// LwM2M Core 1.1, table 5.1.2.-2, and draft-ietf-core-dynlink-07, section 4.7.
+#[test]
+fn each_notification_begins_all_conditions_again() {
+    let mut peer = Peer::new();
+    peer.write_attributes("/3300/0/0?st=5&pmax=60");
+    peer.observe("/3300/0/0", None, b"t");
+    peer.set(23.0);
+    peer.quiet(seconds(59));
+    peer.pass(seconds(1));
+    assert_eq!(peer.value(), "23");
+    // The step is from the value that `pmax` had notified.
+    peer.set(27.0);
+    assert_eq!(peer.sent(), []);
+    peer.set(28.0);
+    assert_eq!(peer.value(), "28");
+
+    let mut peer = Peer::new();
+    peer.write_attributes("/3300/0/0?gt=25&pmin=10");
+    peer.observe("/3300/0/0", None, b"t");
+    // It crosses the threshold, and is back before `pmin` is over. The notification is still due,
+    // and has the value of its own time.
+    peer.set(30.0);
+    peer.set(21.0);
+    peer.quiet(seconds(9));
+    peer.pass(seconds(1));
+    assert_eq!(peer.value(), "21");
+    // So the next crossing is another.
+    peer.pass(seconds(10));
+    peer.set(24.0);
+    assert_eq!(peer.sent(), []);
+    peer.set(26.0);
+    assert_eq!(peer.value(), "26");
 }
 
 #[test]
@@ -824,7 +911,1107 @@ fn a_notification_is_confirmable_once_a_day_at_least() {
             peer.acknowledge(&notification);
         }
     }
-    assert_eq!(confirmable, [24, 48]);
+    assert_eq!(confirmable, [23, 46]);
+}
+
+#[test]
+fn a_long_pmin_leaves_no_day_without_a_confirmable_notification() {
+    for (pmin, expected) in [(1, [23, 46, 69]), (10, [20, 40, 60]), (20, [20, 40, 60])] {
+        let mut config = Config::default();
+        config.confirm_every = Duration::MAX;
+        let mut peer = Peer::with(config);
+        peer.write_attributes(&format!("/3300/0/0?pmin={}", pmin * 3600));
+        peer.observe("/3300/0/0", None, b"t");
+        let mut confirmable = vec![];
+        for hour in 1..=70 {
+            peer.pass(seconds(3600));
+            peer.set(hour.into());
+            for notification in peer.sent() {
+                if is_confirmable(&notification) {
+                    confirmable.push(hour);
+                    peer.acknowledge(&notification);
+                }
+            }
+        }
+        assert_eq!(confirmable, expected, "{pmin}");
+    }
+}
+
+#[test]
+fn a_pmin_that_got_longer_does_not_put_off_the_daily_confirmation() {
+    for asks_again in [false, true] {
+        let mut config = Config::default();
+        config.confirm_every = Duration::MAX;
+        let mut peer = Peer::with(config);
+        peer.observe("/3300/0/0", None, b"t");
+        peer.pass(seconds(3600));
+        peer.set(1.0);
+        assert!(!is_confirmable(&peer.only()));
+        peer.write_attributes("/3300/0/0?pmin=172800");
+        if asks_again {
+            // The day goes on in the observation that takes its place.
+            peer.observe("/3300/0/0", None, b"t");
+        }
+        peer.set(2.0);
+        peer.quiet(seconds(22 * 3600 - 1));
+        peer.pass(seconds(1));
+        assert_eq!(peer.value(), "2");
+        // From then on `pmin` counts.
+        peer.set(3.0);
+        peer.quiet(seconds(172_799));
+        peer.pass(seconds(1));
+        assert_eq!(peer.value(), "3");
+        peer.quiet(seconds(1_000_000));
+    }
+}
+
+#[test]
+fn a_long_pmin_is_kept_when_every_notification_is_confirmed() {
+    for was_lossy in [false, true] {
+        let mut config = Config::default();
+        config.confirm_every = seconds(if was_lossy { 3600 } else { 0 });
+        let mut peer = Peer::with(config);
+        peer.observe("/3300/0/0", None, b"t");
+        if was_lossy {
+            peer.set(0.5);
+            assert!(!is_confirmable(&peer.only()));
+            peer.pass(seconds(3600));
+            assert_eq!(peer.value(), "0.5");
+        }
+        peer.write_attributes("/3300/0/0?pmin=86400");
+        // The answer to the same request is a notification too.
+        peer.quiet(seconds(60));
+        peer.observe("/3300/0/0", None, b"t");
+        peer.set(2.0);
+        peer.quiet(seconds(86_399));
+        peer.pass(seconds(1));
+        assert_eq!(peer.value(), "2");
+    }
+}
+
+/// One whose notifications are mostly not confirmable.
+fn rarely_confirmed() -> Peer {
+    let mut config = Config::default();
+    config.confirm_every = seconds(3600);
+    Peer::with(config)
+}
+
+#[test]
+fn the_3_seconds_after_a_notification_outlast_its_observation() {
+    fn cancel(peer: &mut Peer) {
+        let mut cancel = request(RequestType::Get, "/3300/0/0");
+        observe::set_action(&mut cancel, Action::Deregister);
+        peer.ask(cancel, b"t");
+    }
+    let again: fn(&mut Peer) = |_| {};
+    for (end, token) in [
+        (cancel as fn(&mut Peer), b"t"),
+        (again, b"t"),
+        (again, b"u"),
+    ] {
+        let mut peer = rarely_confirmed();
+        peer.observe("/3300/0/0", None, b"t");
+        peer.set(1.0);
+        assert!(!is_confirmable(&peer.only()));
+        end(&mut peer);
+        peer.observe("/3300/0/0", None, token);
+        peer.set(2.0);
+        peer.quiet(Duration::from_millis(2999));
+        // It has the value of when it is sent.
+        peer.meter().value = 3.0;
+        peer.pass(Duration::from_millis(1));
+        assert_eq!(text(&peer.only()), "3");
+    }
+}
+
+#[test]
+fn first_answers_that_are_not_confirmable_wait_for_each_other() {
+    let mut peer = rarely_confirmed();
+    let tokens = [b"a", b"b", b"c"];
+    for (uri, token) in ["/3300/0/0", "/3300/0/1", "/3300/0"].iter().zip(tokens) {
+        peer.give_unconfirmed(observe_request(uri, Some(JSON)), token);
+    }
+    for token in tokens {
+        let first = peer.only();
+        assert_eq!(first.get_token(), token);
+        assert!(!is_confirmable(&first));
+        peer.quiet(Duration::from_millis(2999));
+        peer.pass(Duration::from_millis(1));
+    }
+}
+
+/// Has it send a notification that is not confirmable, so that the next one has to wait.
+fn make_wait(peer: &mut Peer) {
+    peer.observe("/3300/0/1", None, b"n");
+    peer.meter().name = "b".into();
+    peer.changed(path("/3300/0/1"));
+    assert!(!is_confirmable(&peer.only()));
+}
+
+#[test]
+fn a_first_answer_that_waits_has_the_value_of_when_it_leaves() {
+    let mut peer = rarely_confirmed();
+    make_wait(&mut peer);
+    peer.give_unconfirmed(observe_request("/3300/0/0", None), b"a");
+    peer.give_unconfirmed(observe_request("/3300/0", Some(JSON)), b"b");
+    peer.set(1.0);
+    peer.quiet(Duration::from_millis(2999));
+    // Nobody said that it has changed since.
+    peer.meter().value = 2.0;
+    peer.pass(Duration::from_millis(1));
+    let first = peer.only();
+    assert_eq!((first.get_token(), text(&first)), (&b"a"[..], "2"));
+
+    // The server does not want the other any more, and gets no answer to what it asked before.
+    let mut cancel = request(RequestType::Get, "/3300/0");
+    observe::set_action(&mut cancel, Action::Deregister);
+    peer.events();
+    assert_eq!(observe::sequence(&peer.ask(cancel, b"b")), None);
+    assert_eq!(peer.events(), [Event::ObservationEnded(path("/3300/0"))]);
+    peer.quiet(seconds(1000));
+}
+
+/// As a Read does. In Queue Mode the device would never sleep otherwise.
+#[test]
+fn a_first_answer_that_waits_is_an_error_when_its_object_cannot_say_the_value_for_too_long() {
+    for (is_silent, wait) in [(false, 93), (true, 2 + 93)] {
+        let mut config = Config::default();
+        config.confirm_every = seconds(3600);
+        config.awake_time = seconds(5);
+        let mut parameters = Register::new("dev", 0);
+        parameters.queue_mode = true;
+        let mut peer = Peer::registered(parameters, config);
+        make_wait(&mut peer);
+        peer.pass(seconds(1));
+        peer.give_unconfirmed(observe_request("/3300/0/0", None), b"a");
+        // It says so at once, or never says anything.
+        peer.objects.2.busy = is_silent;
+        peer.objects.2.error = Some(Error::Unavailable);
+        peer.quiet(seconds(wait) - Duration::from_millis(1));
+        assert_eq!(peer.client.may_sleep(), None);
+        peer.pass(Duration::from_millis(1));
+        let first = peer.only();
+        assert_eq!(
+            (first.get_token(), code(&first).as_str()),
+            (&b"a"[..], "5.03")
+        );
+        assert_eq!(observe::sequence(&first), None);
+        peer.acknowledge(&first);
+        assert!(peer.client.may_sleep().is_some());
+
+        peer.objects.2.busy = false;
+        peer.objects.2.error = None;
+        peer.set(2.0);
+        peer.quiet(seconds(1000));
+    }
+}
+
+#[test]
+fn a_first_answer_that_waits_is_sent_when_its_object_can_say_the_value_again() {
+    let mut peer = rarely_confirmed();
+    make_wait(&mut peer);
+    peer.give_unconfirmed(observe_request("/3300/0/0", None), b"a");
+    peer.objects.2.error = Some(Error::Unavailable);
+    peer.quiet(seconds(32));
+    peer.objects.2.error = None;
+    peer.meter().value = 2.0;
+    peer.pass(seconds(1));
+    let first = peer.only();
+    assert_eq!((first.get_token(), text(&first)), (&b"a"[..], "2"));
+}
+
+/// The server could get the rest of the old answer with the first block of the new one.
+#[test]
+fn nothing_of_the_answer_before_is_left_while_a_first_answer_waits() {
+    let mut config = Config::default();
+    config.confirm_every = seconds(3600);
+    config.transfers.block_size = BlockSize::B256;
+    let mut peer = Peer::with(config);
+    peer.observe("/3300/0/0", None, b"n");
+    peer.set(1.0);
+    assert!(!is_confirmable(&peer.only()));
+    peer.meter().name = "x".repeat(300);
+    peer.give(observe_request("/3300/0/1", None), b"t");
+    assert!(has_more(&peer.only()));
+    peer.give_unconfirmed(observe_request("/3300/0/1", None), b"t");
+    assert_eq!(peer.sent(), []);
+
+    peer.meter().name = "y".repeat(300);
+    let mut get = request(RequestType::Get, "/3300/0/1");
+    get.add_option(CoapOption::Block2, vec![1 << 4 | 4]);
+    peer.give(get, b"rest");
+    assert_eq!(text(&peer.only()), "y".repeat(44));
+}
+
+#[test]
+fn a_notification_goes_before_an_answer_that_waits_for_less_time() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/1", None, b"n");
+    peer.observe("/3300/0/0", None, b"t");
+    peer.objects.2.busy = true;
+    peer.give(request(RequestType::Get, "/3300/0/0"), b"r");
+    peer.pass(seconds(5));
+    peer.sent();
+    peer.objects.2.busy = false;
+    peer.meter().name = "b".into();
+    peer.changed(path("/3300/0/1"));
+    let before = peer.only();
+    peer.set(1.0);
+    peer.pass(seconds(1));
+    let ticket = peer.objects.2.tickets.remove(0);
+    (peer.client).answer(ticket, Ok(1.0.into()), &mut peer.objects, peer.now);
+    assert_eq!(peer.sent(), []);
+    peer.acknowledge(&before);
+    let notified = peer.only();
+    assert_eq!(notified.get_token(), b"t");
+    peer.acknowledge(&notified);
+    assert_eq!(peer.only().get_token(), b"r");
+}
+
+#[test]
+fn a_notification_goes_between_two_blocks_of_a_large_send() {
+    let mut config = Config::default();
+    config.transfers.block_size = BlockSize::B256;
+    let mut peer = Peer::with(config);
+    let account = peer.objects.0.accounts.get_mut(&0).unwrap();
+    account.mute_send = Some(false);
+    peer.observe("/3300/0/0", None, b"t");
+    let nodes = (0..100).map(|value| Node::new(VALUE, f64::from(value).into()));
+    let nodes: Vec<_> = nodes.collect();
+    (peer.client)
+        .send_values(&nodes, DataFormat::SenmlJson, &mut peer.objects, peer.now)
+        .unwrap();
+    let block = peer.only();
+    peer.set(1.0);
+    assert_eq!(peer.sent(), []);
+    peer.pass(seconds(1));
+    peer.accept(&block, ResponseType::Continue);
+    let notified = peer.only();
+    assert_eq!(notified.get_token(), b"t");
+    peer.acknowledge(&notified);
+    // It goes on then.
+    let next = peer.only();
+    assert_eq!(next.get_token(), block.get_token());
+}
+
+#[test]
+fn a_newer_request_is_not_undone_by_one_whose_answer_waits() {
+    // Another token for the same values. The server has given up on the first, and rejects it.
+    let mut peer = rarely_confirmed();
+    make_wait(&mut peer);
+    peer.give_unconfirmed(observe_request("/3300/0/0", None), b"a");
+    peer.observe("/3300/0/0", None, b"b");
+    peer.pass(seconds(3));
+    let first = peer.only();
+    assert_eq!(first.get_token(), b"a");
+    peer.empty(MessageType::Reset, &first);
+    peer.quiet(seconds(10));
+    peer.set(1.0);
+    let notification = peer.only();
+    assert_eq!(notification.get_token(), b"b");
+    assert_eq!(text(&notification), "1");
+
+    // The same token for others.
+    let mut peer = rarely_confirmed();
+    make_wait(&mut peer);
+    peer.give_unconfirmed(observe_request("/3300/0/0", None), b"a");
+    peer.observe("/3300/0", Some(JSON), b"a");
+    peer.quiet(seconds(10));
+    peer.set(1.0);
+    let notification = peer.only();
+    assert_eq!(notification.get_token(), b"a");
+    assert!(text(&notification).contains("/3300/0/"), "{notification:?}");
+}
+
+#[test]
+fn a_server_that_asks_again_gets_the_first_answer_no_later() {
+    let mut peer = rarely_confirmed();
+    make_wait(&mut peer);
+    peer.give_unconfirmed(observe_request("/3300/0/0", None), b"a");
+    peer.quiet(seconds(1));
+    peer.give_unconfirmed(observe_request("/3300/0", Some(JSON)), b"b");
+    peer.quiet(seconds(1));
+    peer.give_unconfirmed(observe_request("/3300/0/0", None), b"a");
+    for token in [b"a", b"b"] {
+        peer.quiet(Duration::from_millis(999));
+        peer.pass(Duration::from_millis(1));
+        assert_eq!(peer.only().get_token(), token);
+        peer.quiet(seconds(2));
+    }
+}
+
+#[test]
+fn a_first_answer_waits_also_when_no_paths_can_be_observed_together() {
+    let mut config = Config::default();
+    config.confirm_every = seconds(3600);
+    config.max_composite_observations_size = 0;
+    let mut peer = Peer::with(config);
+    make_wait(&mut peer);
+    peer.give_unconfirmed(observe_request("/3300/0/0", None), b"a");
+    peer.pass(seconds(3));
+    assert_eq!(text(&peer.only()), "20");
+}
+
+#[test]
+fn no_more_first_answers_wait_than_there_may_be_observations() {
+    let mut config = Config::default();
+    config.confirm_every = seconds(3600);
+    config.max_observations = 3;
+    let mut peer = Peer::with(config);
+    make_wait(&mut peer);
+    peer.events();
+    let ask = |peer: &mut Peer, uri: &str, token: u8| {
+        peer.give_unconfirmed(observe_request(uri, Some(JSON)), &[token]);
+        peer.events()
+    };
+    let observed = |it: &str| [Event::Observed(path(it))];
+    assert_eq!(ask(&mut peer, "/3300/0/0", 0), observed("/3300/0/0"));
+    assert_eq!(ask(&mut peer, "/3300/0", 1), observed("/3300/0"));
+    // One more is a Read, and is answered at once, also when it is of the same.
+    assert_eq!(ask(&mut peer, "/3300/0", 2), []);
+    let read = peer.only();
+    assert_eq!(
+        (code(&read), observe::sequence(&read)),
+        ("2.05".into(), None)
+    );
+    // Those that ask again take no more room, and have one answer.
+    for number in 0..100 {
+        let token = number % 2;
+        let uri = ["/3300/0/0", "/3300/0"][usize::from(token)];
+        assert_eq!(ask(&mut peer, uri, token), observed(uri));
+        assert_eq!(peer.sent(), []);
+    }
+    for token in [0, 1] {
+        peer.pass(seconds(3));
+        assert_eq!(peer.only().get_token(), [token]);
+    }
+    peer.quiet(seconds(1000));
+}
+
+#[test]
+fn the_same_message_again_while_its_answer_waits_is_no_other_request() {
+    let mut peer = rarely_confirmed();
+    make_wait(&mut peer);
+    peer.events();
+    for _ in 0..3 {
+        peer.message_id = 700;
+        peer.give_unconfirmed(observe_request("/3300/0/0", None), b"a");
+        assert_eq!(peer.sent(), []);
+    }
+    assert_eq!(peer.events(), [Event::Observed(VALUE)]);
+    peer.pass(seconds(3));
+    assert_eq!(peer.only().get_token(), b"a");
+    peer.quiet(seconds(1000));
+}
+
+#[test]
+fn what_cannot_be_observed_is_refused_at_once_whatever_waits() {
+    let mut peer = rarely_confirmed();
+    make_wait(&mut peer);
+    peer.give_unconfirmed(observe_request("/3300/0/0", None), b"a");
+    peer.events();
+    for (uri, accept, expected) in [
+        ("/3300/7", None, "4.04"),
+        ("/0", None, "4.01"),
+        ("/3300/0/1", Some(42), "4.06"),
+    ] {
+        peer.give_unconfirmed(observe_request(uri, accept), b"b");
+        let refused = peer.only();
+        assert_eq!(
+            (code(&refused).as_str(), refused.get_token()),
+            (expected, &b"b"[..])
+        );
+    }
+    assert_eq!(peer.events(), []);
+}
+
+#[test]
+fn what_cannot_be_had_any_more_when_the_first_answer_leaves_ends_the_observation() {
+    const OTHER: Path = Path::Resource(3300, 1, 0);
+    let vanish = |peer: &mut Peer| drop(peer.objects.2.meters.remove(&1));
+    let break_format =
+        |peer: &mut Peer| peer.objects.2.meters.get_mut(&1).unwrap().value = f64::NAN;
+    let refuse = |peer: &mut Peer| peer.objects.2.fails = Some((OTHER, Error::Unauthorized));
+    for (change, expected) in [
+        (vanish as fn(&mut Peer), "4.04"),
+        (break_format, "4.06"),
+        (refuse, "4.01"),
+    ] {
+        for is_told in [true, false] {
+            let mut peer = rarely_confirmed();
+            peer.objects.2.meters.insert(1, Meter::default());
+            (peer.client).objects_changed(&mut peer.objects, peer.now);
+            let update = peer.only();
+            peer.accept(&update, ResponseType::Changed);
+            make_wait(&mut peer);
+            peer.events();
+            peer.give_unconfirmed(observe_request("/3300/1/0", Some(JSON)), b"a");
+            assert_eq!(peer.events(), [Event::Observed(OTHER)]);
+            change(&mut peer);
+            if is_told {
+                peer.changed(OTHER);
+            }
+            // It is known by then, or when the answer is made.
+            peer.pass(seconds(3));
+            let mut ended = peer.events();
+            let mut last = peer.only();
+            if matches!(last.header.code, MessageClass::Request(_)) {
+                // An Update, as an instance is gone.
+                peer.accept(&last, ResponseType::Changed);
+                assert_eq!(peer.events().pop(), Some(Event::Updated));
+                last = peer.only();
+            }
+            assert!(is_confirmable(&last));
+            peer.acknowledge(&last);
+            assert_eq!(
+                (code(&last).as_str(), last.get_token()),
+                (expected, &b"a"[..])
+            );
+            assert_eq!(observe::sequence(&last), None);
+            ended.extend(peer.events());
+            assert_eq!(ended, [Event::ObservationEnded(OTHER)]);
+            peer.pass(seconds(1000));
+            let is_request = |it: &Packet| matches!(it.header.code, MessageClass::Request(_));
+            assert!(peer.sent().iter().all(is_request));
+        }
+    }
+}
+
+#[test]
+fn a_first_answer_that_waited_has_what_the_request_asked_for() {
+    let mut peer = rarely_confirmed();
+    make_wait(&mut peer);
+    let mut composite = request(RequestType::Fetch, "/");
+    let paths = [path("/3300/0/0"), path("/3/0/16")];
+    composite.payload = DataFormat::SenmlJson.encode_paths(None, &paths).unwrap();
+    composite.add_option(CoapOption::ContentFormat, vec![JSON]);
+    observe::set_action(&mut composite, Action::Register);
+    peer.give_unconfirmed(composite, b"a");
+    peer.pass(seconds(1));
+    let mut large = observe_request("/3300/0", Some(JSON));
+    // Blocks of 64 bytes.
+    large.add_option(CoapOption::Block2, vec![2]);
+    peer.give_unconfirmed(large, b"b");
+
+    peer.pass(seconds(2));
+    let first = peer.only();
+    assert_eq!(first.get_token(), b"a");
+    let mut expected = ["/3/0/16", "/3300/0/0"].map(String::from).to_vec();
+    let mut found = names(&first);
+    found.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(found, expected);
+    peer.meter().name = "y".repeat(150);
+    peer.pass(seconds(3));
+    let second = peer.only();
+    assert_eq!((second.get_token(), second.payload.len()), (&b"b"[..], 64));
+    assert_eq!(
+        second.get_first_option(CoapOption::Block2),
+        Some(&vec![8 | 2])
+    );
+}
+
+#[test]
+fn a_late_answer_that_has_to_wait_is_confirmed_with_the_time_of_its_values() {
+    let mut peer = Peer::new();
+    peer.objects.2.busy = true;
+    peer.give(observe_request("/3300/0/0", None), b"a");
+    peer.pass(seconds(5));
+    assert_eq!(code(&peer.only()), "0.00");
+    peer.objects.2.busy = false;
+    peer.client.update(peer.now);
+    let update = peer.only();
+    let ticket = peer.objects.2.tickets.remove(0);
+    (peer.client).answer(ticket, Ok(20.0.into()), &mut peer.objects, peer.now);
+    assert_eq!(peer.sent(), []);
+    peer.now += seconds(1);
+    peer.meter().value = 21.0;
+    peer.accept(&update, ResponseType::Changed);
+    let read_at = peer.now;
+    peer.events();
+    let first = peer.only();
+    assert!(is_confirmable(&first));
+    assert_eq!(text(&first), "21");
+    peer.now += seconds(1);
+    peer.acknowledge(&first);
+    assert_eq!(notified_at(&peer.events()), [read_at]);
+    peer.quiet(seconds(1000));
+}
+
+/// Has the object give what it was asked for first.
+fn give_value(peer: &mut Peer, value: f64) {
+    let ticket = peer.objects.2.tickets.remove(0);
+    (peer.client).answer(ticket, Ok(value.into()), &mut peer.objects, peer.now);
+}
+
+#[test]
+fn a_late_value_that_waits_for_its_turn_is_confirmed_with_the_time_when_it_was_read() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/1", None, b"n");
+    peer.observe("/3300/0/0", None, b"t");
+    peer.meter().name = "b".into();
+    peer.changed(path("/3300/0/1"));
+    let first = peer.only();
+    peer.objects.2.busy = true;
+    peer.set(21.0);
+    // The turn comes, and the object takes its time. Another has the turn meanwhile.
+    peer.acknowledge(&first);
+    peer.objects.2.busy = false;
+    peer.meter().name = "c".into();
+    peer.changed(path("/3300/0/1"));
+    let second = peer.only();
+    peer.now += seconds(1);
+    give_value(&mut peer, 21.0);
+    assert_eq!(peer.sent(), []);
+    let read_at = peer.now;
+    // Nobody says that it has changed.
+    peer.now += seconds(1);
+    peer.meter().value = 22.0;
+    peer.acknowledge(&second);
+    peer.events();
+    assert_eq!(text(&peer.notified()), "21");
+    assert_eq!(notified_at(&peer.events()), [read_at]);
+}
+
+#[test]
+fn a_change_while_an_object_takes_its_time_for_a_first_answer_is_notified() {
+    let mut peer = Peer::new();
+    peer.objects.2.busy = true;
+    peer.give(observe_request("/3300/0/0", None), b"t");
+    peer.pass(seconds(5));
+    peer.sent();
+    peer.objects.2.busy = false;
+    peer.set(21.0);
+    // The object had read it before.
+    give_value(&mut peer, 20.0);
+    assert_eq!(text(&peer.notified()), "20");
+    peer.pass(seconds(3));
+    assert_eq!(text(&peer.notified()), "21");
+}
+
+#[test]
+fn of_values_that_come_one_after_the_other_the_first_says_when_they_were_read() {
+    for is_first in [true, false] {
+        let mut peer = with_two_observed(Config::default());
+        peer.objects.2.busy = true;
+        if is_first {
+            let request = composite(&["/3300/0/0", "/3300/1/0"], Action::Register);
+            peer.give(request, b"n");
+        } else {
+            peer.set(21.0);
+        }
+        peer.pass(seconds(5));
+        peer.sent();
+        let read_at = peer.now;
+        give_value(&mut peer, 21.0);
+        peer.pass(seconds(5));
+        assert_eq!(peer.sent(), []);
+        give_value(&mut peer, 31.0);
+        peer.events();
+        let sent = peer.notified();
+        let told = text(&sent);
+        assert!(told.contains(":21.0") && told.contains(":31.0"), "{told}");
+        let [Event::CompositeNotified { at, .. }] = peer.events()[..] else {
+            panic!("not told that the server has it");
+        };
+        assert_eq!(at, read_at);
+    }
+}
+
+#[test]
+fn a_server_that_still_fetches_the_notification_before_sees_that_there_is_another() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/1", None, b"t");
+    let size = BlockSize::B1024.bytes();
+    let mut notified = vec![];
+    for name in ["x", "y"] {
+        peer.meter().name = name.repeat(size + 10);
+        peer.changed(path("/3300/0/1"));
+        let first = peer.notified();
+        assert!(has_more(&first));
+        notified.push(first);
+        if name == "x" {
+            // It asks for the last block, which is lost.
+            let block = peer.last_block("/3300/0/1");
+            assert_eq!(text(&block), "x".repeat(10));
+            peer.events();
+        }
+    }
+    // It asks again, and nothing in the request says that it is for the one before.
+    let etag = |packet: &Packet| packet.get_first_option(CoapOption::ETag).cloned();
+    let block = peer.last_block("/3300/0/1");
+    assert_ne!(etag(&block), etag(&notified[0]));
+    assert_eq!(etag(&block), etag(&notified[1]));
+    assert_eq!(peer.events().len(), 1);
+    // So it gets the value anew.
+    let again = peer.last_block("/3300/0/1");
+    assert_eq!(text(&again), "y".repeat(10));
+    assert_eq!(peer.events(), []);
+}
+
+#[test]
+fn answers_that_wait_leave_a_notification_its_turn() {
+    for gap in [500, 1000, 2000, 2900] {
+        let mut peer = rarely_confirmed();
+        make_wait(&mut peer);
+        let next_at = peer.now + seconds(3);
+        peer.meter().name = "c".into();
+        peer.changed(path("/3300/0/1"));
+        let uris = ["/3300/0/0", "/3300/0", "/3300", "/3/0"];
+        let mut told_at = None;
+        for (uri, token) in uris.iter().cycle().zip(1..=7_u8) {
+            peer.give_unconfirmed(observe_request(uri, Some(JSON)), &[token]);
+            let end = peer.now + Duration::from_millis(gap);
+            while let Some(at) = peer.client.poll_timeout().filter(|at| *at <= end) {
+                peer.now = at;
+                (peer.client).handle_timeout(&mut peer.objects, peer.now);
+                for packet in peer.sent() {
+                    if packet.get_token() == b"n" {
+                        told_at.get_or_insert(peer.now);
+                    }
+                }
+            }
+            peer.now = end;
+        }
+        assert_eq!(told_at, Some(next_at), "{gap}");
+    }
+}
+
+#[test]
+fn a_late_answer_ends_with_the_registration() {
+    let mut peer = Peer::new();
+    let accounts = peer.objects.0.accounts.values_mut();
+    accounts.for_each(|it| it.disable_timeout = Some(1000));
+    peer.objects.2.busy = true;
+    peer.give(request(RequestType::Get, "/3300/0/1"), b"l");
+    peer.pass(seconds(5));
+    peer.sent();
+    peer.give(request(RequestType::Post, "/1/0/4"), b"d");
+    // Nobody answers the De-register, which the answer has to wait for.
+    assert!(peer.sent().iter().any(|it| code(it) == "0.04"));
+    let ticket = peer.objects.2.tickets.remove(0);
+    let name = Ok(Value::String("a".into()).into());
+    (peer.client).answer(ticket, name, &mut peer.objects, peer.now);
+    let mut is_registered = false;
+    for _ in 0..1500 {
+        for packet in peer.sent() {
+            assert_ne!(packet.get_token(), b"l");
+            if code(&packet) == "0.02" {
+                is_registered = true;
+                peer.accept(&packet, ResponseType::Created);
+            }
+        }
+        peer.pass(seconds(1));
+    }
+    assert!(is_registered);
+}
+
+#[test]
+fn a_long_pmin_does_not_put_off_the_confirmation_of_each_day_when_values_are_stored() {
+    let mut config = Config::default();
+    config.confirm_every = Duration::MAX;
+    let mut peer = Peer::with(config);
+    peer.observe("/3300/0/0", Some(JSON), b"t");
+    peer.client.disconnected(peer.now);
+    peer.set(1.0);
+    peer.pass(seconds(10));
+    peer.set(2.0);
+    peer.client.reconnected(peer.now);
+    peer.events();
+    peer.register();
+    let two_days = 48 * 60 * 60;
+    peer.write_attributes(&format!("/3300/0/0?pmin={two_days}"));
+    peer.give_unconfirmed(observe_request("/3300/0/0", Some(JSON)), b"u");
+    assert!(!is_confirmable(&peer.only()));
+    let mut waited = Duration::ZERO;
+    let next = loop {
+        waited += seconds(60);
+        assert!(waited < seconds(24 * 60 * 60));
+        peer.pass(seconds(60));
+        let sent = peer.sent().into_iter();
+        let mut sent = sent.filter(|it| it.get_token() == b"u");
+        if let Some(next) = sent.next() {
+            break next;
+        }
+    };
+    assert!(is_confirmable(&next));
+    assert!(waited > seconds(22 * 60 * 60));
+}
+
+#[test]
+fn a_last_notification_that_never_left_is_not_in_the_way_on_the_next_registration() {
+    let mut peer = Peer::new();
+    peer.objects.0.accounts.get_mut(&0).unwrap().lifetime = 60;
+    (peer.client).objects_changed(&mut peer.objects, peer.now);
+    let update = peer.only();
+    peer.accept(&update, ResponseType::Changed);
+    peer.observe("/3300/0/0", None, b"a");
+    // Nobody answers this until the registration is over.
+    peer.client.update(peer.now);
+    assert_eq!(peer.sent().len(), 1);
+    peer.objects.2.fails = Some((VALUE, Error::Unauthorized));
+    peer.set(1.0);
+    assert_eq!(peer.events().last(), Some(&Event::ObservationEnded(VALUE)));
+    let register = loop {
+        peer.pass(seconds(1));
+        let sent = peer.sent();
+        assert!(sent.iter().all(|it| code(it) != "4.01"));
+        if let Some(register) = sent.into_iter().find(|it| {
+            let query = it.get_option(CoapOption::UriQuery);
+            query.is_some_and(|query| query.contains(&b"ep=dev".to_vec()))
+        }) {
+            break register;
+        }
+    };
+    peer.accept(&register, ResponseType::Created);
+    peer.objects.2.fails = None;
+    peer.observe("/3300/0/0", None, b"b");
+    peer.set(2.0);
+    assert_eq!(peer.value(), "2");
+}
+
+#[test]
+fn no_first_answer_that_waits_outlives_its_registration() {
+    let mut peer = rarely_confirmed();
+    make_wait(&mut peer);
+    peer.give_unconfirmed(observe_request("/3300/0/0", None), b"a");
+    peer.reconnect();
+    peer.quiet(seconds(100));
+}
+
+#[test]
+fn a_first_answer_that_never_left_is_stored_as_any_value_that_the_server_does_not_have() {
+    // Also when the value is the same by then.
+    for (value, expected) in [(1.0, "20@-13 1"), (20.0, "20@-13 20")] {
+        let mut peer = rarely_confirmed();
+        make_wait(&mut peer);
+        peer.give_unconfirmed(observe_request("/3300/0/0", Some(JSON)), b"a");
+        peer.reconnect();
+        peer.meter().value = value;
+        peer.now += seconds(10);
+        let first = peer.observe("/3300/0/0", Some(JSON), b"a");
+        assert_eq!(history(&first), value.to_string());
+        peer.pass(seconds(3));
+        assert_eq!(history(&peer.notified()), expected);
+    }
+}
+
+#[test]
+fn pmin_counts_from_when_the_first_answer_left() {
+    for attributes in ["/3300/0/0?pmin=10", "/3300/0/0?pmin=10&pmax=11"] {
+        let mut peer = rarely_confirmed();
+        peer.write_attributes(attributes);
+        make_wait(&mut peer);
+        peer.give_unconfirmed(observe_request("/3300/0/0", None), b"a");
+        peer.pass(seconds(3));
+        assert_eq!(text(&peer.only()), "20");
+        peer.set(1.0);
+        peer.quiet(Duration::from_millis(9999));
+        peer.pass(Duration::from_millis(1));
+        assert_eq!(text(&peer.only()), "1", "{attributes}");
+    }
+}
+
+#[test]
+fn a_server_that_asks_again_before_it_has_an_answer_gets_the_same_values_once() {
+    let mut peer = rarely_confirmed();
+    make_wait(&mut peer);
+    for value in [20.0, 21.0] {
+        peer.meter().value = value;
+        peer.give_unconfirmed(observe_request("/3300/0/0", Some(JSON)), b"a");
+        peer.pass(seconds(1));
+    }
+    peer.pass(seconds(1));
+    assert_eq!(history(&peer.only()), "21");
+    peer.quiet(seconds(1000));
+}
+
+#[test]
+fn what_was_stored_follows_a_first_answer_that_waited_and_the_newest_value_is_last() {
+    let mut peer = rarely_confirmed();
+    peer.observe("/3300/0/0", Some(JSON), b"a");
+    // Nobody confirms this for a while, and what comes after it is stored.
+    peer.give(observe_request("/3300/0/1", None), b"n");
+    peer.sent();
+    peer.pass(seconds(3700));
+    peer.set(21.0);
+    let lost = peer.only();
+    assert!(is_confirmable(&lost));
+    for value in [22.0, 23.0] {
+        peer.pass(seconds(10));
+        peer.set(value);
+        peer.sent();
+    }
+    // The server asks again, and the answer has to wait for that.
+    peer.give_unconfirmed(observe_request("/3300/0/0", Some(JSON)), b"a");
+    assert_eq!(peer.sent(), []);
+    peer.pass(seconds(1));
+    peer.meter().value = 24.0;
+    peer.acknowledge(&lost);
+    let first = peer.only();
+    assert_eq!(
+        (is_confirmable(&first), history(&first)),
+        (false, "24".into())
+    );
+    peer.quiet(Duration::from_millis(2999));
+    peer.pass(Duration::from_millis(1));
+    let second = history(&peer.notified());
+    assert!(second.ends_with(" 24"), "{second}");
+    assert!(second.contains("22@") && second.contains("23@"), "{second}");
+    peer.quiet(seconds(1000));
+}
+
+/// Has a confirmable request of the server get its first answer in a message of its own, which had to
+/// wait. Returns that.
+fn late_first_answer(peer: &mut Peer, in_the_way: &Packet, token: &[u8]) -> Packet {
+    peer.objects.2.busy = true;
+    peer.give(observe_request("/3300/0/0", Some(JSON)), token);
+    peer.pass(seconds(2));
+    peer.sent();
+    peer.objects.2.busy = false;
+    let ticket = peer.objects.2.tickets.remove(0);
+    let value = Ok(peer.meter().value.into());
+    (peer.client).answer(ticket, value, &mut peer.objects, peer.now);
+    assert_eq!(peer.sent(), []);
+    if matches!(in_the_way.header.code, MessageClass::Request(_)) {
+        peer.accept(in_the_way, ResponseType::Changed);
+    } else {
+        peer.acknowledge(in_the_way);
+    }
+    let first = peer.only();
+    assert!(is_confirmable(&first));
+    assert_eq!(first.get_token(), token);
+    first
+}
+
+#[test]
+fn what_was_stored_follows_a_late_first_answer_after_3_seconds_also_when_that_is_confirmed_before()
+{
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/0", Some(JSON), b"a");
+    peer.set(21.0);
+    let lost = peer.only();
+    for value in [22.0, 23.0] {
+        peer.pass(seconds(10));
+        peer.set(value);
+        peer.sent();
+    }
+    let first = late_first_answer(&mut peer, &lost, b"a");
+    assert_eq!(history(&first), "23");
+    peer.acknowledge(&first);
+    peer.quiet(Duration::from_millis(2999));
+    peer.pass(Duration::from_millis(1));
+    let second = history(&peer.notified());
+    assert!(
+        second.contains("22@") && second.ends_with(" 23"),
+        "{second}"
+    );
+    peer.quiet(seconds(1000));
+}
+
+#[test]
+fn a_late_first_answer_that_nobody_confirmed_is_stored() {
+    let mut peer = Peer::new();
+    peer.client.update(peer.now);
+    let update = peer.only();
+    late_first_answer(&mut peer, &update, b"a");
+    peer.reconnect();
+    peer.meter().value = 1.0;
+    peer.now += seconds(10);
+    assert_eq!(history(&peer.observe("/3300/0/0", Some(JSON), b"a")), "1");
+    peer.pass(seconds(3));
+    assert_eq!(history(&peer.notified()), "20@-13 1");
+}
+
+#[test]
+fn a_notification_that_never_left_is_not_in_the_way_on_the_next_registration() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/0", None, b"a");
+    // This is made, but nobody asks for it.
+    peer.set(1.0);
+    peer.client.register(peer.now);
+    peer.events();
+    peer.register();
+    peer.observe("/3300/0/0", None, b"b");
+    peer.set(2.0);
+    assert_eq!(peer.value(), "2");
+}
+
+#[test]
+fn a_notification_that_waits_for_a_request_has_the_value_of_when_it_is_sent() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/0", None, b"t");
+    peer.client.update(peer.now);
+    let update = peer.only();
+    peer.set(1.0);
+    assert_eq!(peer.sent(), []);
+    peer.pass(seconds(1));
+    peer.set(2.0);
+    assert_eq!(peer.sent(), []);
+    peer.accept(&update, ResponseType::Changed);
+    assert_eq!(peer.value(), "2");
+    peer.quiet(seconds(1000));
+}
+
+#[test]
+fn what_is_due_while_a_request_is_in_the_way_is_stored() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/0", Some(JSON), b"t");
+    peer.client.update(peer.now);
+    let update = peer.only();
+    peer.pass(seconds(5));
+    peer.set(1.0);
+    peer.pass(seconds(5));
+    peer.set(2.0);
+    peer.sent();
+    peer.accept(&update, ResponseType::Changed);
+    assert_eq!(history(&peer.notified()), "1@-5 2@-0.00390625 2");
+}
+
+#[test]
+fn a_value_that_came_late_waits_when_it_has_to_be_confirmed_by_then() {
+    let mut config = Config::default();
+    config.confirm_every = seconds(10);
+    let mut peer = Peer::with(config);
+    peer.observe("/3300/0/0", None, b"t");
+    peer.pass(seconds(5));
+    peer.client.update(peer.now);
+    let update = peer.only();
+    peer.pass(seconds(4));
+    peer.objects.2.busy = true;
+    peer.set(1.0);
+    peer.pass(seconds(3));
+    peer.sent();
+    // It was due when it could still go without a confirmation, which the Update does not hold up.
+    peer.objects.2.busy = false;
+    let ticket = peer.objects.2.tickets.remove(0);
+    let contents = Ok(Value::Float(1.0).into());
+    (peer.client).answer(ticket, contents, &mut peer.objects, peer.now);
+    assert_eq!(peer.sent(), []);
+    // Nothing is due until the Update is acknowledged or sent again.
+    peer.pass(seconds(1));
+    peer.sent();
+    peer.accept(&update, ResponseType::Changed);
+    assert_eq!(peer.value(), "1");
+}
+
+#[test]
+fn an_answer_that_an_older_notification_may_be_taken_for_is_said_again() {
+    fn again(_: &mut Peer) {}
+    fn cancel(peer: &mut Peer) {
+        let mut cancel = request(RequestType::Get, "/3300/0/0");
+        observe::set_action(&mut cancel, Action::Deregister);
+        peer.ask(cancel, b"t");
+    }
+    for end in [again, cancel] {
+        let mut peer = Peer::new();
+        peer.observe("/3300/0/0", None, b"t");
+        peer.set(1.0);
+        let old = peer.only();
+        peer.meter().value = 2.0;
+        end(&mut peer);
+        // The server gets the old one after it has asked, and never this answer.
+        let lost = peer.observe("/3300/0/0", None, b"t");
+        assert_eq!(text(&lost), "2");
+        peer.acknowledge(&old);
+        peer.quiet(Duration::from_millis(2999));
+        peer.pass(Duration::from_millis(1));
+        assert_eq!(peer.value(), "2");
+        peer.quiet(seconds(1000));
+
+        // Nothing from before can arrive any more.
+        peer.observe("/3300/0/0", None, b"t");
+        peer.quiet(seconds(1000));
+
+        // A notification may arrive for 145 seconds (RFC 7252, section 4.8.2).
+        for (after, is_said_again) in [(144, true), (145, false)] {
+            peer.set(peer.objects.2.meters[&0].value + 1.0);
+            peer.notified();
+            peer.quiet(seconds(after));
+            end(&mut peer);
+            peer.observe("/3300/0/0", None, b"t");
+            peer.pass(seconds(3));
+            let again = peer.sent();
+            assert_eq!(!again.is_empty(), is_said_again, "{after}");
+            again.iter().for_each(|again| peer.acknowledge(again));
+            peer.quiet(seconds(1000));
+        }
+    }
+}
+
+#[test]
+fn an_answer_is_said_again_also_when_the_server_has_asked_twice_since_the_notification() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/0", None, b"t");
+    peer.set(1.0);
+    peer.notified();
+    for _ in 0..2 {
+        peer.observe("/3300/0/0", None, b"t");
+    }
+    peer.pass(seconds(3));
+    assert_eq!(peer.value(), "1");
+    peer.quiet(seconds(1000));
+}
+
+#[test]
+fn no_answer_is_taken_for_a_notification_of_another_connection() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/0", None, b"t");
+    peer.set(1.0);
+    peer.notified();
+    peer.reconnect();
+    peer.observe("/3300/0/0", None, b"t");
+    peer.quiet(seconds(1000));
+}
+
+#[test]
+fn a_first_answer_that_may_be_lost_is_said_again() {
+    let mut config = Config::default();
+    config.confirm_every = seconds(60);
+    let mut peer = Peer::with(config);
+    peer.give_unconfirmed(observe_request("/3300/0/0", None), b"t");
+    assert!(!is_confirmable(&peer.only()));
+    peer.quiet(seconds(59));
+    peer.pass(seconds(1));
+    assert_eq!(peer.value(), "20");
+    peer.quiet(seconds(100_000));
+}
+
+#[test]
+fn a_notification_and_a_late_answer_are_not_outstanding_together() {
+    let late_answer = |peer: &mut Peer| {
+        peer.objects.2.busy = true;
+        peer.give(request(RequestType::Get, "/3300/0/1"), b"late");
+        peer.pass(seconds(5));
+        assert_eq!(peer.only().header.code, MessageClass::Empty);
+        peer.objects.2.busy = false;
+    };
+    let answer = |peer: &mut Peer| {
+        let ticket = peer.objects.2.tickets.remove(0);
+        let contents = Ok(Value::String("a".into()).into());
+        (peer.client).answer(ticket, contents, &mut peer.objects, peer.now);
+    };
+    let mut peer = rarely_confirmed();
+    peer.observe("/3300/0/0", None, b"t");
+    late_answer(&mut peer);
+    answer(&mut peer);
+    let unacknowledged = peer.only();
+    assert!(is_confirmable(&unacknowledged));
+    peer.set(1.0);
+    peer.quiet(seconds(1));
+    peer.acknowledge(&unacknowledged);
+    assert_eq!(text(&peer.only()), "1");
+
+    // The other way round.
+    peer.pass(seconds(5));
+    late_answer(&mut peer);
+    peer.set(2.0);
+    assert_eq!(text(&peer.only()), "2");
+    answer(&mut peer);
+    // The answer has no Observe option, but is a response like others.
+    peer.quiet(Duration::from_millis(2999));
+    peer.pass(Duration::from_millis(1));
+    assert_eq!(peer.notified().get_token(), b"late");
 }
 
 #[test]
@@ -887,14 +2074,13 @@ fn a_get_with_the_token_cancels() {
 }
 
 #[test]
-fn an_observation_takes_the_place_of_one_with_its_token_or_of_the_same() {
+fn an_observation_takes_the_place_of_the_one_with_its_token() {
     let mut peer = Peer::new();
     let first = peer.observe("/3300/0/0", None, b"t");
     let again = peer.observe("/3300/0/0", None, b"t");
     assert!(observe::sequence(&again) > observe::sequence(&first));
-    peer.observe("/3300/0/0", None, b"u");
     peer.set(1.0);
-    assert_eq!(peer.notified().get_token(), b"u");
+    assert_eq!(peer.notified().get_token(), b"t");
     assert_eq!(peer.sent(), []);
 
     // In another format it is another.
@@ -902,13 +2088,259 @@ fn an_observation_takes_the_place_of_one_with_its_token_or_of_the_same() {
     peer.set(2.0);
     let mut tokens = [peer.notified(), peer.notified()].map(|n| n.get_token().to_vec());
     tokens.sort();
-    assert_eq!(tokens, [b"j", b"u"]);
+    assert_eq!(tokens, [b"j", b"t"]);
 
     // The token is now for this.
-    peer.observe("/3300/0/1", None, b"u");
+    peer.observe("/3300/0/1", None, b"t");
     peer.set(3.0);
     assert_eq!(peer.notified().get_token(), b"j");
     assert_eq!(peer.sent(), []);
+}
+
+/// The tokens of the notifications that are sent now, which the server acknowledges.
+fn told(peer: &mut Peer) -> Vec<Vec<u8>> {
+    let mut tokens = vec![];
+    while let [notification] = &peer.sent()[..] {
+        peer.acknowledge(notification);
+        tokens.push(notification.get_token().to_vec());
+    }
+    tokens.sort();
+    tokens
+}
+
+#[test]
+fn the_same_is_observed_with_two_tokens_and_each_ends_alone() {
+    fn reset(peer: &mut Peer) {
+        peer.set(100.0);
+        // The least recent is first, which is the one before.
+        let first = peer.only();
+        assert_eq!(first.get_token(), b"a");
+        peer.empty(MessageType::Reset, &first);
+        assert_eq!(peer.value(), "100");
+    }
+    fn cancel(peer: &mut Peer, uri: &str) {
+        let mut cancel = request(RequestType::Get, uri);
+        observe::set_action(&mut cancel, Action::Deregister);
+        peer.ask(cancel, b"a");
+    }
+    let ends: [fn(&mut Peer); 5] = [
+        reset,
+        |peer| cancel(peer, "/3300/0/0"),
+        // It goes by the token, whatever it is of (RFC 7641, section 4.1).
+        |peer| cancel(peer, "/3300/0/1"),
+        |peer| {
+            assert_eq!(
+                code(&peer.ask(observe_request("/3300/7/0", None), b"a")),
+                "4.04"
+            )
+        },
+        |peer| drop(peer.ask(observe_request("/3300/0/1", None), b"a")),
+    ];
+    for end in ends {
+        let mut peer = Peer::new();
+        peer.observe("/3300/0/0", None, b"a");
+        peer.pass(seconds(1));
+        peer.observe("/3300/0/0", None, b"b");
+        peer.set(1.0);
+        assert_eq!(told(&mut peer), [b"a", b"b"]);
+        peer.pass(seconds(10));
+        peer.events();
+        end(&mut peer);
+        assert!(peer.events().contains(&Event::ObservationEnded(VALUE)));
+        peer.set(2.0);
+        assert_eq!(told(&mut peer), [b"b"]);
+    }
+}
+
+#[test]
+fn a_late_request_of_the_last_registration_does_not_end_the_observation() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/0", None, b"new");
+    peer.pass(seconds(1));
+    peer.observe("/3300/0/0", None, b"old");
+    peer.set(1.0);
+    for _ in 0..2 {
+        let notification = peer.only();
+        // The server does not know that token any more.
+        match notification.get_token() {
+            b"old" => peer.empty(MessageType::Reset, &notification),
+            _ => peer.acknowledge(&notification),
+        }
+    }
+    peer.set(2.0);
+    assert_eq!(told(&mut peer), [b"new"]);
+}
+
+#[test]
+fn a_request_whose_value_comes_after_that_of_a_newer_one_does_not_end_it() {
+    let mut peer = Peer::new();
+    peer.objects.2.busy = true;
+    // The server gives up on the first, and asks again with another token.
+    for token in [b"a", b"b"] {
+        peer.give(observe_request("/3300/0/0", None), token);
+        peer.pass(seconds(2));
+        peer.sent();
+    }
+    peer.objects.2.busy = false;
+    for (index, token) in [(1, b"b"), (0, b"a")] {
+        let ticket = peer.objects.2.tickets.remove(index);
+        (peer.client).answer(ticket, Ok(20.0.into()), &mut peer.objects, peer.now);
+        let answer = peer.only();
+        assert_eq!(answer.get_token(), token);
+        match token {
+            b"b" => peer.acknowledge(&answer),
+            _ => peer.empty(MessageType::Reset, &answer),
+        }
+    }
+    peer.pass(seconds(10));
+    peer.set(21.0);
+    assert_eq!(peer.notified().get_token(), b"b");
+}
+
+#[test]
+fn new_tokens_for_the_same_have_a_limit_and_end_no_other() {
+    let mut peer = Peer::new();
+    let limit = Config::default().max_observations;
+    for token in 0..100u8 {
+        let answer = peer.ask(observe_request("/3300/0/0", None), &[token]);
+        assert_eq!(code(&answer), "2.05");
+        let is_observed = observe::sequence(&answer).is_some();
+        assert_eq!(is_observed, usize::from(token) < limit);
+    }
+    peer.set(1.0);
+    let expected: Vec<_> = (0..limit as u8).map(|token| vec![token]).collect();
+    assert_eq!(told(&mut peer), expected);
+}
+
+#[test]
+fn a_notification_that_is_not_acknowledged_says_nothing_of_the_same_with_another_token() {
+    let mut config = Config::default();
+    config.transfers.exchange.nstart = 2;
+    let mut peer = Peer::with(config);
+    peer.observe("/3300/0/0", None, b"a");
+    peer.observe("/3300/0/0", None, b"b");
+    peer.set(1.0);
+    let mut value = 1.0;
+    while peer.client.is_registered() {
+        for notification in peer.sent() {
+            if notification.get_token() == b"b" {
+                peer.acknowledge(&notification);
+                assert_eq!(text(&notification), value.to_string());
+            }
+        }
+        let at = peer.client.poll_timeout().unwrap();
+        peer.pass(at - peer.now);
+        if peer.client.is_registered() {
+            value += 1.0;
+            peer.set(value);
+        }
+    }
+    // After the last time-out the server counts as gone, and with it the registration.
+    assert!(value > 4.0, "{value}");
+    let ended = Event::ObservationEnded(VALUE);
+    assert!(!peer.events().contains(&ended));
+}
+
+#[test]
+fn what_was_stored_is_told_once_after_the_same_was_observed_with_two_tokens() {
+    for is_confirmed in [true, false] {
+        let mut config = Config::default();
+        config.transfers.exchange.nstart = 2;
+        let mut peer = Peer::with(config);
+        peer.observe("/3300/0/0", Some(JSON), b"a");
+        peer.client.disconnected(peer.now);
+        for value in [1.0, 2.0] {
+            peer.now += seconds(10);
+            peer.set(value);
+        }
+        peer.reconnect();
+        // The first of the two takes over what is stored, and the server never gets that.
+        peer.observe("/3300/0/0", Some(JSON), b"b");
+        peer.pass(seconds(1));
+        peer.observe("/3300/0/0", Some(JSON), b"c");
+        peer.pass(seconds(9));
+        peer.set(3.0);
+        for notification in peer.sent() {
+            if notification.get_token() == b"c" && is_confirmed {
+                peer.acknowledge(&notification);
+            }
+        }
+        peer.reconnect();
+        peer.pass(seconds(10));
+        peer.observe("/3300/0/0", Some(JSON), b"d");
+        peer.pass(seconds(3));
+        let told = history(&peer.notified());
+        let expected = match is_confirmed {
+            true => "1@-33 2@-23 3",
+            false => "1@-33 2@-23 3@-13 3",
+        };
+        assert_eq!(told, expected);
+        peer.quiet(seconds(1000));
+    }
+}
+
+#[test]
+fn what_several_of_the_same_have_stored_is_told_in_order_and_once() {
+    let mut config = Config::default();
+    config.max_stored_notifications = 100;
+    let mut peer = Peer::with(config);
+    let mut value = 0;
+    let mut change = |peer: &mut Peer| {
+        for _ in 0..6 {
+            peer.pass(seconds(1));
+            value += 1;
+            peer.set(value.into());
+        }
+    };
+    peer.observe("/3300/0/0", Some(JSON), b"a");
+    // Nobody acknowledges it for 2 seconds, and from then on what changes is stored.
+    peer.client.update(peer.now);
+    peer.only();
+    for token in [b"b", b"c"] {
+        change(&mut peer);
+        let answer = peer.ask_among(observe_request("/3300/0/0", Some(JSON)), token);
+        assert!(observe::sequence(&answer).is_some());
+    }
+    peer.pass(seconds(1));
+    peer.set(13.0);
+    peer.pass(seconds(5));
+    peer.reconnect();
+    peer.observe("/3300/0/0", Some(JSON), b"d");
+    peer.pass(seconds(3));
+    let told = history(&peer.notified());
+    // The answers to the second and the third had 6 and 12.
+    let values = told.split(' ').map(|one| one.split('@').next().unwrap());
+    assert_eq!(
+        values.collect::<Vec<_>>(),
+        ["2", "3", "4", "5", "7", "8", "9", "10", "11", "13", "13"]
+    );
+    peer.quiet(seconds(1000));
+}
+
+#[test]
+fn an_answer_without_a_number_ends_the_observation_with_its_token() {
+    let missing = "/3300/7/0";
+    for (uri, error, expected) in [
+        ("/3300/0/0", Some(Error::Unavailable), "5.03"),
+        ("/3300/0/0", Some(Error::Internal), "5.00"),
+        (missing, None, "4.04"),
+    ] {
+        let mut peer = Peer::new();
+        peer.observe("/3300/0/0", None, b"t");
+        peer.observe("/3300/0/1", None, b"u");
+        peer.objects.2.error = error;
+        let answer = peer.ask(observe_request(uri, None), b"t");
+        assert_eq!(code(&answer), expected);
+        assert_eq!(observe::sequence(&answer), None);
+        assert_eq!(peer.events(), [Event::ObservationEnded(VALUE)]);
+        peer.objects.2.error = None;
+        peer.set(21.0);
+        peer.quiet(seconds(100));
+        // The other goes on.
+        peer.meter().name = "b".into();
+        peer.changed(path("/3300/0/1"));
+        assert_eq!(peer.notified().get_token(), b"u");
+    }
 }
 
 #[test]
@@ -921,8 +2353,11 @@ fn an_observation_too_many_is_a_read() {
     assert_eq!(text(&answer), "a");
     assert_eq!(observe::sequence(&answer), None);
     assert_eq!(peer.events(), []);
-    // The same one again is not one more.
-    peer.observe("/3300/0/0", None, b"v");
+    // One of the same with another token is one more, and one with the same token is not.
+    let answer = peer.ask(observe_request("/3300/0/0", None), b"v");
+    assert_eq!(observe::sequence(&answer), None);
+    assert_eq!(peer.events(), []);
+    peer.observe("/3300/0/0", None, b"t");
     peer.meter().name = "b".into();
     peer.meter().value = 1.0;
     peer.changed(Path::Root);
@@ -948,7 +2383,8 @@ fn a_deleted_instance_ends_its_observations() {
             assert!(is_confirmable(&packet));
             assert_eq!(observe::sequence(&packet), None);
         } else if packet.get_token() == b"all" {
-            assert_eq!(text(&packet), "[]");
+            assert_eq!(code(&packet), "2.05");
+            assert_eq!(text(&packet), "");
         } else {
             // The Update that says that the instance is gone.
             assert_eq!(code(&packet), "0.02");
@@ -967,6 +2403,15 @@ fn a_deleted_instance_ends_its_observations() {
     let update = peer.only();
     peer.accept(&update, ResponseType::Changed);
     assert!(text(&peer.notified()).contains("4/0"));
+    // The value that was observed is not, also when it is there again.
+    peer.objects.2.meters.insert(0, Meter::default());
+    (peer.client).objects_changed(&mut peer.objects, peer.now);
+    let update = peer.only();
+    peer.accept(&update, ResponseType::Changed);
+    assert_eq!(peer.notified().get_token(), b"all");
+    peer.set(30.0);
+    assert_eq!(peer.notified().get_token(), b"all");
+    peer.quiet(seconds(1000));
 }
 
 #[test]
@@ -1246,6 +2691,22 @@ fn a_new_registration_ends_the_observations() {
     }
 }
 
+/// RFC 7641, section 7.
+#[test]
+fn a_notification_does_not_go_on_over_the_next_connection() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/0", None, b"t");
+    // What this one stores is kept for when the server observes again.
+    peer.observe("/3300/0/1", Some(JSON), b"u");
+    // One is on its way, and the other waits for its turn.
+    peer.set(21.0);
+    peer.meter().name = "b".into();
+    peer.changed(path("/3300/0/1"));
+    assert!(is_confirmable(&peer.only()));
+    peer.reconnect();
+    peer.quiet(seconds(1000));
+}
+
 /// The values and the times of a notification in SenML JSON, such as `21@-5 22`.
 fn history(packet: &Packet) -> String {
     let nodes =
@@ -1286,6 +2747,28 @@ fn what_is_due_while_the_server_does_not_acknowledge_is_stored() {
     peer.quiet(seconds(1000));
     peer.set(25.0);
     assert_eq!(history(&peer.notified()), "25");
+}
+
+#[test]
+fn what_is_due_while_a_late_answer_is_not_acknowledged_is_stored() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/0", Some(JSON), b"t");
+    peer.objects.2.busy = true;
+    peer.give(request(RequestType::Get, "/3300/0/1"), b"late");
+    peer.pass(seconds(5));
+    peer.sent();
+    peer.objects.2.busy = false;
+    let ticket = peer.objects.2.tickets.remove(0);
+    let contents = Ok(Value::String("a".into()).into());
+    (peer.client).answer(ticket, contents, &mut peer.objects, peer.now);
+    let lost = peer.only();
+    peer.set(21.0);
+    peer.pass(seconds(10));
+    peer.set(22.0);
+    peer.pass(seconds(5));
+    peer.sent();
+    peer.acknowledge(&lost);
+    assert_eq!(history(&peer.notified()), "21@-12 22@-5 22");
 }
 
 #[test]
@@ -1549,14 +3032,18 @@ fn what_is_stored_is_not_dropped_when_the_server_has_the_first_answer() {
     peer.reconnect();
     let first = peer.observe(METER, Some(JSON), b"new");
     peer.whole(METER, Some(JSON), &first);
-    // It has that, and not yet what was before.
-    assert_eq!(peer.events().len(), 1);
+    // It has that, and not yet what was before, so nothing says that it has all.
+    assert_eq!(peer.events(), []);
     peer.quiet(seconds(2));
     peer.pass(seconds(1));
     let first = peer.notified();
     let whole = peer.whole(METER, Some(JSON), &first);
     // The answer before was large too, and never fetched.
     assert_eq!(values(&whole), [20.0, 21.0, 22.0, 22.0]);
+    let [Event::Notified { at, .. }] = peer.events()[..] else {
+        panic!("not told that the server has all");
+    };
+    assert_eq!(at, peer.now);
 }
 
 #[test]
@@ -1813,6 +3300,83 @@ fn a_confirmation_waits_for_its_turn_and_is_not_stored() {
 }
 
 #[test]
+fn only_a_confirmed_notification_begins_the_time_to_the_next_that_is_confirmable_again() {
+    fn again(peer: &mut Peer) {
+        peer.observe("/3300/0/0", None, b"t");
+    }
+    fn cancel(peer: &mut Peer) {
+        let mut cancel = request(RequestType::Get, "/3300/0/0");
+        observe::set_action(&mut cancel, Action::Deregister);
+        peer.ask(cancel, b"t");
+        peer.observe("/3300/0/0", None, b"t");
+    }
+    fn another_token(peer: &mut Peer) {
+        // One of the two in turn.
+        let mut cancel = request(RequestType::Get, "/3300/0/0");
+        observe::set_action(&mut cancel, Action::Deregister);
+        for token in [b"u", b"v"] {
+            peer.ask(cancel.clone(), token);
+        }
+        let token = [b'u' + (peer.message_id % 2) as u8];
+        peer.observe("/3300/0/0", None, &token);
+    }
+    fn another_path(peer: &mut Peer) {
+        peer.observe("/3300/0/1", None, b"t");
+        peer.observe("/3300/0/0", None, b"t");
+    }
+    for ask in [again, cancel, another_token, another_path] {
+        let mut config = Config::default();
+        config.confirm_every = seconds(77);
+        let mut peer = Peer::with(config);
+        ask(&mut peer);
+        let mut value = 0;
+        let mut next = |peer: &mut Peer| {
+            peer.pass(seconds(24));
+            // The answer to the same request again may have been lost, so that is said again.
+            let mut sent = peer.sent();
+            let mut confirmable = sent.pop_if(|first| is_confirmable(first));
+            assert_eq!(sent, []);
+            confirmable.iter().for_each(|first| peer.acknowledge(first));
+            value += 1;
+            peer.set(value.into());
+            let notification = peer.only();
+            if is_confirmable(&notification) {
+                peer.acknowledge(&notification);
+                confirmable = Some(notification);
+            }
+            peer.pass(seconds(4));
+            ask(peer);
+            confirmable.is_some()
+        };
+        for _ in 0..3 {
+            // More than 77 seconds have passed at the third.
+            assert_eq!([(); 3].map(|()| next(&mut peer)), [false, false, true]);
+        }
+    }
+}
+
+#[test]
+fn a_confirmed_notification_says_nothing_of_an_observation_that_is_over() {
+    let mut config = Config::default();
+    config.confirm_every = seconds(60);
+    let mut peer = Peer::with(config);
+    peer.observe("/3300/0/1", None, b"other");
+    peer.pass(seconds(10));
+    peer.observe("/3300/0/0", None, b"t");
+    peer.pass(seconds(51));
+    let mut cancel = request(RequestType::Get, "/3300/0/0");
+    observe::set_action(&mut cancel, Action::Deregister);
+    peer.ask(cancel, b"t");
+    peer.meter().name = "b".into();
+    peer.changed(path("/3300/0/1"));
+    assert_eq!(peer.notified().get_token(), b"other");
+    peer.observe("/3300/0/0", None, b"t");
+    peer.pass(seconds(10));
+    peer.set(1.0);
+    assert_eq!(peer.notified().get_token(), b"t");
+}
+
+#[test]
 fn a_confirmation_waits_until_pmin_is_over() {
     let mut config = Config::default();
     config.confirm_every = seconds(12);
@@ -1901,6 +3465,174 @@ fn a_message_of_an_observation_that_was_replaced_still_takes_a_turn() {
     peer.acknowledge(&first);
     assert_eq!(peer.value(), "3");
     assert_eq!(peer.sent(), []);
+}
+
+#[test]
+fn a_notification_of_an_observation_that_is_over_is_not_sent_again() {
+    fn again(peer: &mut Peer) {
+        peer.observe("/3300/0/0", None, b"t");
+    }
+    fn cancel(peer: &mut Peer) {
+        let mut cancel = request(RequestType::Get, "/3300/0/0");
+        observe::set_action(&mut cancel, Action::Deregister);
+        peer.ask(cancel, b"t");
+    }
+    for end in [again, cancel] {
+        let mut peer = Peer::new();
+        peer.observe("/3300/0/0", None, b"t");
+        peer.set(1.0);
+        let old = peer.only();
+        end(&mut peer);
+        let mut sent = vec![];
+        for _ in 0..200 {
+            peer.pass(seconds(1));
+            for packet in peer.sent() {
+                peer.acknowledge(&packet);
+                sent.push(packet);
+            }
+        }
+        assert!(!sent.contains(&old), "{sent:?}");
+        assert!(peer.client.is_registered());
+    }
+}
+
+#[test]
+fn only_a_newer_notification_that_is_never_acknowledged_ends_the_registration() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/0", None, b"t");
+    peer.set(1.0);
+    let old = peer.only();
+    peer.observe("/3300/0/0", None, b"t");
+    peer.set(2.0);
+    assert_eq!(peer.sent(), []);
+    // The time for the acknowledgement of the old one is over after 2 to 3 seconds.
+    peer.pass(seconds(3));
+    let new = peer.only();
+    assert_eq!(text(&new), "2");
+    assert!(peer.client.is_registered());
+    let since = peer.now;
+    while peer.client.is_registered() {
+        let at = peer.client.poll_timeout().unwrap();
+        peer.pass(at - peer.now);
+        assert!(!peer.sent().contains(&old));
+    }
+    let after = peer.now - since;
+    assert!(seconds(59) <= after && after <= seconds(93), "{after:?}");
+    let events = peer.events();
+    assert!(events.contains(&Event::RegistrationLost(Failure::TimedOut)));
+}
+
+#[test]
+fn a_repeated_request_to_observe_gets_no_value_that_is_older_than_the_last() {
+    let mut peer = rarely_confirmed();
+    peer.write_attributes("/3300/0/0?pmin=10");
+    let get = || observe_request("/3300/0/0", None);
+    let repeat = |peer: &mut Peer| {
+        for _ in 0..100 {
+            peer.message_id -= 1;
+            peer.give(get(), b"t");
+        }
+    };
+    let first = peer.observe("/3300/0/0", None, b"t");
+    repeat(&mut peer);
+    assert_eq!(peer.sent(), vec![first; 100]);
+    peer.pass(seconds(10));
+    peer.set(1.0);
+    let newer = peer.only();
+    assert!(!is_confirmable(&newer));
+    repeat(&mut peer);
+    let sent = peer.sent();
+    assert_eq!(sent.len(), 100);
+    assert!(sent.iter().all(|it| it.header.code == MessageClass::Empty));
+    // The server may have got neither value, so there is one more message.
+    peer.quiet(Duration::from_millis(9999));
+    peer.pass(Duration::from_millis(1));
+    let last = peer.notified();
+    assert_eq!(text(&last), "1");
+    assert!(observe::sequence(&last) > observe::sequence(&newer));
+    repeat(&mut peer);
+    assert_eq!(peer.sent().len(), 100);
+    peer.quiet(seconds(1000));
+}
+
+#[test]
+fn a_repeated_request_to_observe_gets_nothing_more_when_a_notification_is_confirmed() {
+    for is_confirmed_before in [true, false] {
+        let mut peer = Peer::new();
+        peer.observe("/3300/0/0", None, b"t");
+        peer.set(1.0);
+        let notification = peer.only();
+        if is_confirmed_before {
+            peer.acknowledge(&notification);
+        }
+        peer.message_id -= 1;
+        peer.give(observe_request("/3300/0/0", None), b"t");
+        assert_eq!(peer.only().header.code, MessageClass::Empty);
+        peer.acknowledge(&notification);
+        peer.quiet(seconds(1000));
+    }
+}
+
+#[test]
+fn a_repeated_request_to_observe_does_not_begin_what_was_cancelled() {
+    let mut peer = Peer::new();
+    peer.observe("/3300/0/0", None, b"t");
+    let id = peer.message_id;
+    peer.set(1.0);
+    peer.notified();
+    let mut cancel = request(RequestType::Get, "/3300/0/0");
+    observe::set_action(&mut cancel, Action::Deregister);
+    peer.ask(cancel, b"t");
+    peer.events();
+    peer.message_id = id - 1;
+    peer.give(observe_request("/3300/0/0", None), b"t");
+    assert_eq!(peer.only().header.code, MessageClass::Empty);
+    assert_eq!(peer.events(), []);
+    peer.set(2.0);
+    peer.quiet(seconds(1000));
+}
+
+#[test]
+fn a_request_that_is_refused_before_it_is_looked_at_ends_the_observation_with_its_token() {
+    // An option that has to be understood, the block size that is reserved, and a proxy.
+    for (option, value, expected) in [
+        (CoapOption::Unknown(2049), vec![1], "4.02"),
+        (CoapOption::Block2, vec![7], "4.00"),
+        (CoapOption::ProxyUri, b"coap://a".to_vec(), "5.05"),
+    ] {
+        let mut peer = Peer::new();
+        peer.observe("/3300/0/0", None, b"t");
+        peer.observe("/3300/0/1", None, b"u");
+        let mut refused = observe_request("/3300/0/0", None);
+        refused.add_option(option, value);
+        let answer = peer.ask(refused, b"t");
+        assert_eq!(code(&answer), expected);
+        assert_eq!(peer.events(), [Event::ObservationEnded(VALUE)]);
+        peer.set(21.0);
+        peer.quiet(seconds(100));
+        // The other goes on.
+        peer.meter().name = "b".into();
+        peer.changed(path("/3300/0/1"));
+        assert_eq!(peer.notified().get_token(), b"u");
+    }
+}
+
+#[test]
+fn a_refused_request_that_is_not_one_to_observe_ends_nothing() {
+    // The option counts neither in a request for a later block (RFC 7959, section 2.6) nor in a Write.
+    let mut later = observe_request("/3300/0/0", None);
+    later.add_option(CoapOption::Block2, vec![1 << 4]);
+    let mut write = observe_request("/3300/0/0", None);
+    write.header.code = MessageClass::Request(RequestType::Put);
+    for mut refused in [later, write] {
+        let mut peer = Peer::new();
+        peer.observe("/3300/0/0", None, b"t");
+        refused.add_option(CoapOption::Unknown(2049), vec![1]);
+        assert_eq!(code(&peer.ask(refused, b"t")), "4.02");
+        assert_eq!(peer.events(), []);
+        peer.set(21.0);
+        assert_eq!(peer.value(), "21");
+    }
 }
 
 #[test]
@@ -2093,7 +3825,7 @@ fn a_composite_goes_on_without_what_is_deleted() {
 fn composites_of_other_paths_are_other_observations() {
     let mut peer = with_two_observed(Config::default());
     let one = composite(&["/3300/0/0"], Action::Register);
-    peer.ask(one.clone(), b"u");
+    peer.ask(one.clone(), b"v");
     // The same again takes the place of the one before.
     peer.ask(one, b"v");
     peer.events();
@@ -2310,6 +4042,25 @@ fn a_new_composite_takes_the_room_of_what_others_store_and_then_of_others() {
     assert_eq!(first(2600), (false, all));
 }
 
+#[test]
+fn a_composite_that_does_not_fit_beside_the_same_with_another_token_takes_nothing_from_others() {
+    let stored = |tokens: &[&[u8]]| {
+        let mut peer = with_one_that_stores(5000);
+        peer.meter().name = "x".repeat(2500);
+        let ask = |token: &&[u8]| {
+            let answer = peer.ask(composite(&["/3300/0/1"], Action::Register), token);
+            observe::sequence(&answer).is_some()
+        };
+        let observed: Vec<_> = tokens.iter().map(ask).collect();
+        // Nothing large is in the way of what is stored then.
+        peer.ask(composite(&["/3300/0/1"], Action::Deregister), b"n");
+        (observed, stored_of_the_first(&mut peer))
+    };
+    let (observed, some) = stored(&[b"n"]);
+    assert!(observed == [true] && some > 1, "{observed:?} {some}");
+    assert_eq!(stored(&[b"n", b"m"]), (vec![true, false], some));
+}
+
 /// RFC 7641, section 4.1.
 #[test]
 fn a_composite_that_is_observed_again_and_does_not_fit_any_more_ends() {
@@ -2318,7 +4069,11 @@ fn a_composite_that_is_observed_again_and_does_not_fit_any_more_ends() {
     peer.ask(request.clone(), b"t");
     peer.events();
     peer.meter().name = "x".repeat(2000);
-    let answer = peer.ask(request, b"u");
+    // The one that was there stays when the server asks with another token.
+    let answer = peer.ask(request.clone(), b"u");
+    assert_eq!(observe::sequence(&answer), None);
+    assert_eq!(peer.events(), []);
+    let answer = peer.ask(request, b"t");
     assert_eq!(observe::sequence(&answer), None);
     assert!(matches!(
         &peer.events()[..],

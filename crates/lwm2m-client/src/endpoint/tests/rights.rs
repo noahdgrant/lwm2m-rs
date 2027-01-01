@@ -5,8 +5,6 @@ extern crate std;
 
 use core::slice;
 
-use lwm2m_core::coap::option_value;
-
 use super::*;
 use crate::{
     bootstrap::{Change, Inconsistency},
@@ -399,9 +397,8 @@ fn servers_wait_with_rights_and_instances_while_a_bootstrap_changes_something() 
         for request in held_requests(&world) {
             let (code, answer) = world.answer_to(peer, &request).unwrap();
             assert_eq!(code, ResponseType::ServiceUnavailable, "{request:?}");
-            let wait =
-                answer.get_first_option_as::<option_value::OptionValueU32>(CoapOption::MaxAge);
-            assert_eq!(wait.unwrap().unwrap().0, 60);
+            // For a minute, which is what it means without a Max-Age (RFC 7252, section 5.10.5).
+            assert_eq!(answer.get_option(CoapOption::MaxAge), None);
         }
         assert_eq!(world.objects.5.instances, before);
         assert!(world.objects.6.instances.contains(&0));

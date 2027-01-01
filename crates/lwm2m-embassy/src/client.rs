@@ -251,7 +251,7 @@ impl<O, R: Random> State<O, R> {
     where
         O: Objects,
     {
-        link.is_up = address.is_some();
+        link.address = address;
         if address == self.address {
             return;
         }
@@ -361,6 +361,17 @@ impl<O: Objects, R: Random> Client<O, R> {
             }),
             changed: Signal::new(),
         })
+    }
+
+    /// Says which host the URI of the server has, for a server with several names at one address: see
+    /// [`lwm2m_client::Client::set_server_host`]. [`coap_server`](crate::coap_server) gives that of an
+    /// account.
+    ///
+    /// # Panics
+    ///
+    /// In a method of an object of this client.
+    pub fn set_server_host(&self, host: &str) {
+        self.state().client.set_server_host(host);
     }
 
     /// Runs the client with the server at this address, over CoAP without security, or with a key

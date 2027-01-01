@@ -433,6 +433,29 @@ fn a_block_that_is_not_the_next_changes_nothing() {
 }
 
 #[test]
+fn a_piece_that_is_not_the_last_is_answered_with_continue_and_nothing_else() {
+    let mut objects = objects();
+    let mut peer = Peer::new(&mut objects);
+    let answer = peer.ask(block(&image(500), OPAQUE, 0), &mut objects);
+    assert_eq!(answer.header.get_code(), "2.31");
+    assert!(answer.payload.is_empty());
+    assert_eq!(answer.options().count(), 1);
+    assert!(answer.get_first_option(CoapOption::Block1).is_some());
+}
+
+#[test]
+fn a_piece_in_another_format_is_not_joined() {
+    let mut objects = objects();
+    let mut peer = Peer::new(&mut objects);
+    let image = image(500);
+    peer.code(block(&image, OPAQUE, 0), &mut objects);
+    let other = peer.code(block(&image, TEXT, 1), &mut objects);
+    assert_eq!(other, "4.08");
+    peer.push_from(1, &image, OPAQUE, &mut objects);
+    assert_eq!(objects.2.firmware.stored, image);
+}
+
+#[test]
 fn a_transfer_that_begins_again_is_stored_from_the_start() {
     let mut objects = objects();
     let mut peer = Peer::new(&mut objects);
@@ -442,6 +465,28 @@ fn a_transfer_that_begins_again_is_stored_from_the_start() {
     }
     let image = image(300);
     peer.push(&image, OPAQUE, &mut objects);
+    assert_eq!(objects.2.firmware.stored, image);
+    assert_eq!(objects.2.firmware.discards, 1);
+    assert_eq!(peer.state(&mut objects), is("2", "0"));
+}
+
+#[test]
+fn a_package_without_blocks_takes_the_place_of_one_that_is_not_whole() {
+    let mut objects = objects();
+    let mut peer = Peer::new(&mut objects);
+    let old = [7; 500];
+    peer.code(block(&old, OPAQUE, 0), &mut objects);
+    // Its attributes are not the package.
+    let mut attributes = request(RequestType::Put, "/5/0/0");
+    attributes.add_option(CoapOption::UriQuery, b"pmin=1".to_vec());
+    peer.code(attributes, &mut objects);
+    assert_eq!(peer.code(block(&old, OPAQUE, 1), &mut objects), "2.31");
+    let image = image(20);
+    assert_eq!(
+        peer.code(put("/5/0/0", OPAQUE, &image), &mut objects),
+        "2.04"
+    );
+    assert_eq!(peer.code(block(&old, OPAQUE, 2), &mut objects), "4.08");
     assert_eq!(objects.2.firmware.stored, image);
     assert_eq!(objects.2.firmware.discards, 1);
     assert_eq!(peer.state(&mut objects), is("2", "0"));
@@ -489,6 +534,24 @@ fn a_transfer_ends_with_its_connection() {
         UpdateResult::Failed(Failure::ConnectionLost)
     );
     assert!(peer.client.poll_timeout().is_none_or(|at| at > NOW));
+}
+
+#[test]
+fn a_block_over_the_next_connection_is_not_joined() {
+    // The first is stored piece by piece, and the other is put together in memory.
+    for (uri, format) in [("/5/0/0", OPAQUE), ("/5/0/1", TEXT)] {
+        let mut objects = objects();
+        let mut peer = Peer::new(&mut objects);
+        let body = [b'a'; 100];
+        let first = block_to(uri, &body, format, 0);
+        assert_eq!(peer.code(first, &mut objects), "2.31");
+        peer.client.disconnected(NOW);
+        peer.client.handle_timeout(&mut objects, NOW);
+        peer.events();
+        peer.accept_registration(&mut objects);
+        let last = block_to(uri, &body, format, 1);
+        assert_eq!(peer.code(last, &mut objects), "4.08");
+    }
 }
 
 #[test]
@@ -699,7 +762,11 @@ fn a_piece_that_cannot_be_stored_ends_the_transfer_with_its_result() {
                 assert_eq!(peer.later(&mut objects, NOW), code);
             } else {
                 objects.2.firmware.next = Some(Progress::Failed(failure));
-                assert_eq!(peer.code(block(&image, OPAQUE, 1), &mut objects), code);
+                let answer = peer.ask(block(&image, OPAQUE, 1), &mut objects);
+                assert_eq!(answer.header.get_code(), code);
+                // It is final, so nothing more is to come (RFC 7959, section 2.3).
+                let option = answer.get_first_option(CoapOption::Block1).unwrap();
+                assert_eq!(option, &number(1 << 4 | SIZE_EXPONENT));
             }
             assert_eq!(peer.state(&mut objects), is("0", result));
             assert_eq!(objects.2.firmware.discards, 1);
@@ -711,15 +778,20 @@ fn a_piece_that_cannot_be_stored_ends_the_transfer_with_its_result() {
 
 #[test]
 fn what_is_wrong_with_a_whole_package_only_the_result_says() {
-    let mut objects = objects();
-    let mut peer = Peer::new(&mut objects);
-    let image = image(100);
-    peer.code(block(&image, OPAQUE, 0), &mut objects);
-    objects.2.firmware.next = Some(Progress::Failed(Failure::IntegrityCheckFailed));
-    assert_eq!(peer.code(block(&image, OPAQUE, 1), &mut objects), "2.04");
-    assert_eq!(peer.state(&mut objects), is("0", "5"));
-    assert_eq!(peer.update(&mut objects), "4.05");
-    assert_eq!(objects.2.firmware.installs, 0);
+    for (failure, result) in [
+        (Failure::IntegrityCheckFailed, "5"),
+        (Failure::UnsupportedPackage, "6"),
+    ] {
+        let mut objects = objects();
+        let mut peer = Peer::new(&mut objects);
+        let image = image(100);
+        peer.code(block(&image, OPAQUE, 0), &mut objects);
+        objects.2.firmware.next = Some(Progress::Failed(failure));
+        assert_eq!(peer.code(block(&image, OPAQUE, 1), &mut objects), "2.04");
+        assert_eq!(peer.state(&mut objects), is("0", result));
+        assert_eq!(peer.update(&mut objects), "4.05");
+        assert_eq!(objects.2.firmware.installs, 0);
+    }
 }
 
 #[test]
@@ -755,6 +827,20 @@ fn an_empty_package_or_uri_cancels() {
             peer.push(&body, OPAQUE, &mut objects);
             assert_eq!(objects.2.firmware.stored, body);
         }
+
+        // After a failure, whose result goes with it.
+        let mut objects = objects();
+        let mut peer = Peer::new(&mut objects);
+        objects.2.firmware.next = Some(Progress::Failed(Failure::NoSpace));
+        let first = block(&image(100), OPAQUE, 0);
+        assert_eq!(peer.code(first, &mut objects), "4.13");
+        assert_eq!(peer.state(&mut objects), is("0", "2"));
+        assert_eq!(
+            peer.code(cancel.clone(), &mut objects),
+            "2.04",
+            "{cancel:?}"
+        );
+        assert_eq!(peer.state(&mut objects), is("0", "0"));
     }
 }
 
@@ -1023,6 +1109,14 @@ fn the_package_has_a_name_and_a_version_when_the_application_says_so() {
     objects.2.package_version = Some("1.2".into());
     assert_eq!(peer.read("/5/0/6", &mut objects), "main");
     assert_eq!(peer.read("/5/0/7", &mut objects), "1.2");
+    for (length, expected) in [(255, "2.05"), (256, "5.00")] {
+        objects.2.package_name = Some("n".repeat(length));
+        objects.2.package_version = Some("1".repeat(length));
+        for uri in ["/5/0/6", "/5/0/7"] {
+            let answer = peer.code(request(RequestType::Get, uri), &mut objects);
+            assert_eq!(answer, expected, "{uri}");
+        }
+    }
     peer.write_uri("", &mut objects);
     assert_eq!(objects.2.package_name, None);
     assert_eq!(objects.2.package_version, None);
@@ -1130,6 +1224,9 @@ impl Object for Two {
             &[
                 Resource::write(0, ValueType::Opaque),
                 Resource::write(1, ValueType::Opaque).in_pieces(),
+                Resource::write(2, ValueType::Opaque)
+                    .in_pieces()
+                    .within(0, 150),
             ],
         );
         TWO
@@ -1187,6 +1284,23 @@ fn only_a_resource_that_is_in_pieces_gets_them() {
     peer.code(block_to("/33000/0/1", &body, OPAQUE, 0), &mut objects);
     peer.code(block_to("/33000/0/1", &body, OPAQUE, 0), &mut objects);
     assert_eq!(objects.2.ended, [(0, 1, 1)]);
+}
+
+/// LwM2M Core 1.1.1, section 6.3.3.
+#[test]
+fn a_large_value_out_of_its_range_never_reaches_the_object() {
+    let mut objects = (Server::new(1, 300), Device::default(), Two::default());
+    let mut peer = Peer::with(&mut objects, Config::default());
+    for (length, answer) in [(151, "4.00"), (150, "2.04")] {
+        let body = image(length);
+        for (index, code) in [(0, "2.31"), (1, "2.31"), (2, answer)] {
+            let block = block_to("/33000/0/2", &body, OPAQUE, index);
+            assert_eq!(peer.code(block, &mut objects), code, "{length} {index}");
+        }
+        let taken = (answer == "2.04").then(|| (2, body.into()));
+        assert_eq!(objects.2.written, Vec::from_iter(taken));
+        assert_eq!(objects.2.pieces, []);
+    }
 }
 
 #[test]
@@ -1373,6 +1487,19 @@ fn configure(object: &mut FirmwareUpdate<Flash>, change: Change) {
     let changes = BTreeMap::from([(0, change)]);
     assert!(object.accepts(&changes));
     object.configure(changes);
+}
+
+/// LwM2M Core 1.1.1, section 6.1.7.5.
+#[test]
+fn a_whole_bootstrap_write_forgets_the_package_and_not_how_the_device_can_fetch() {
+    let mut object = FirmwareUpdate::new(Flash::new())
+        .with_pull([Protocol::Coaps])
+        .with_package();
+    object.package_name = Some("app".into());
+    object.package_version = Some("2".into());
+    configure(&mut object, Change::Replace(Values::new()));
+    let held = [6, 7, 8].map(|resource| object.has(0, resource));
+    assert_eq!(held, [false, false, true]);
 }
 
 #[test]

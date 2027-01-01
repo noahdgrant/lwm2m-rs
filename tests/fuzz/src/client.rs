@@ -421,7 +421,9 @@ fn run(case: &mut Case) {
     parameters.apply(&update(rng));
     parameters.queue_mode |= rng.percent(40);
     let mut servers = Server::default();
-    for instance in 0..2 {
+    // With two and no Access Control object no server of a client of 1.0 has a right to anything.
+    let is_alone = parameters.version == ProtocolVersion::V1_0 && rng.percent(90);
+    for instance in 0..if is_alone { 1 } else { 2 } {
         let mut account = ServerInstance::new(101, 300);
         account.mute_send = rng.pick(&[None, Some(true), Some(false), Some(false), Some(false)]);
         servers.accounts.insert(instance, account);
@@ -845,7 +847,11 @@ impl Sim {
         }
         if rng.percent(40) {
             let path = Path::Resource(3, 0, 14);
-            nodes.push(Node::new(path, Value::String(rng.text(40))));
+            let offset = match rng.percent(50) {
+                true => "+01:00".into(),
+                false => rng.text(40),
+            };
+            nodes.push(Node::new(path, Value::String(offset)));
         }
         if rng.percent(10) {
             let path = self.path(rng);
@@ -1156,8 +1162,10 @@ impl Sim {
                 let options = DecodeOptions::default().with_root(self.root.as_ref());
                 format.decode(path, &response.payload, options, types)
             };
+            // Without a value it is no list, as that has at least one.
+            let has_none = format != DataFormat::Text && response.payload.is_empty();
             assert!(
-                nodes.is_ok(),
+                nodes.is_ok() || has_none,
                 "{nodes:?} of {path}: {}",
                 hex(&response.payload)
             );
@@ -1174,6 +1182,8 @@ impl Sim {
         case.note(|| "the network works from now on".to_owned());
         self.link.quality = Quality::Good;
         self.reconnect(1);
+        // The only server may read in each version.
+        (self.end.objects.0.accounts).retain(|instance, _| *instance == 0);
         let store = &mut self.end.objects.2;
         store.reads.clear();
         store.actions.clear();

@@ -211,19 +211,19 @@ For a microcontroller there are examples for a [DWM3001CDK](https://github.com/n
 
 ## What is supported
 
-Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https://github.com/noahdgrant/lwm2m-rs/blob/main/CONFORMANCE.md) goes through the lists of the specifications item by item, with the tests that show it or a note that none does, and says what is mandatory and missing. That is our own claim. A certificate only comes from OMA SpecWorks, and there is none.
+Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https://github.com/noahdgrant/lwm2m-rs/blob/main/CONFORMANCE.md) goes through the lists of the specifications item by item, with the tests that show it or a note that none does, and says what is mandatory and missing. It does the same for each rule in the text of LwM2M, RFC 6690 (Link Format), RFC 7252 (CoAP), RFC 7641 (Observe), RFC 7959 (Block-Wise), RFC 8132 (FETCH and iPATCH) and RFC 8428 (SenML). `scripts/conformance.sh` runs these tests, and says how it went for each item and rule. That is our own claim. A certificate only comes from OMA SpecWorks, and there is none.
 
 | | Client | Server |
 |---|---|---|
-| Registration as LwM2M 1.0 and as 1.1 | Yes | Yes |
+| Registration as LwM2M 1.0 and as 1.1 | Yes | Yes. It speaks 1.1 with a client of a later 1.x |
 | Register, Update, Deregister | Yes | Yes |
 | Registering again when the device gets another IP address | Yes | |
 | Read, Write, Execute, Create, Delete, Discover, Write-Attributes | Yes | Yes |
 | Read-Composite, Write-Composite and Observe-Composite | Yes | Yes |
 | Queue Mode, which in LwM2M 1.0 the server can turn on and off | Yes | Yes |
-| Observe and Notify | Yes | Yes. It goes on when a device registers again |
+| Observe and Notify | Yes | Yes. It goes on when a device registers again, and says until when a value may be taken for the actual one |
 | Send | Yes | Yes |
-| When to try again after 5.03 (Service Unavailable) | It says so while a bootstrap changes something | The error of the request has it. The application sends it again |
+| When to try again after 5.03 (Service Unavailable) | It goes by it for its registration and its bootstrap, for a day at most. The failure of a Send has it, and the application sends it again. It says so itself while a bootstrap changes something | The error of the request has it. The application sends it again |
 | Bootstrap, over UDP and DTLS | Yes | Yes |
 | Bootstrap-Discover and Bootstrap-Read | Yes | Yes |
 | Bootstrap-Write and Bootstrap-Delete of any object | Yes, also of an object of your own | Yes |
@@ -233,10 +233,11 @@ Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https:/
 | Text, opaque, CBOR, TLV, SenML JSON and SenML CBOR | Yes | Yes |
 | The JSON of LwM2M 1.0 | Yes | Yes |
 | Block-wise transfers | Yes | Yes |
+| The name of the server in each request (Uri-Host), for one with several names at one address | Yes | It is taken, and makes no difference |
 | The Echo option (RFC 9175), so that a request which someone held back is not done later, nor one in blocks whose last was held back | Yes. It asks for it when the application says so, a bootstrap server too, and answers a server that asks | Yes. It asks for it when the application says so, and answers a client that asks |
 | Connectivity Monitoring, Location and Connectivity Statistics objects | Yes | As any other object |
 | Firmware Update object, by push and pull | Yes, with the feature `firmware-update` | As any other object |
-| UDP over IPv4 and IPv6 | Yes | Yes |
+| UDP over IPv4 and IPv6 | Yes | Yes. What was sent to a multicast or a broadcast address is dropped, on Linux and Android |
 | DTLS 1.2 with pre-shared keys | Yes | Yes |
 | DTLS 1.2 with raw public keys | Yes, on Tokio | Yes, also on one port with the others |
 | DTLS 1.2 with certificates, known to the other side or signed by an authority | Yes, on Tokio | Yes, also on one port with the others |
@@ -251,7 +252,7 @@ A bootstrap server can write these objects, also what the other servers can only
 
 LwM2M 1.0 also lets a bootstrap server configure a device that did not ask. `BootstrapHandle::start` does that, with a device whose address the application knows. Our `Endpoint` takes it with `listen` in its configuration, which is off by default. It then keeps a connection to its bootstrap server, once it has tried the servers it knows. Over DTLS each bootstrap has a session of its own: our server refuses to start one in a session that something was sent in, and our `Endpoint` makes a new one some seconds after each. When a start fails our server ends the session, and tells the device again until it has another, so that one which heard nothing does not wait in it for a day. Nothing is sent over the connection while it is idle, so a NAT on the way, or a bootstrap server that restarts, can make the device deaf to it unnoticed, until the device bootstraps by itself. On Tokio the bootstrap server can make the DTLS connection instead, which is off until you give the device a port for it, with `EndpointDriver::with_dtls_listener`. Our bootstrap server does so with `DtlsHandle::connect`. Only the key in the device's bootstrap account opens that port, and there are limits to what anyone else can cost the device: the documentation of [`DtlsListener`](https://docs.rs/lwm2m-tokio/latest/lwm2m_tokio/struct.DtlsListener.html) has them. While such a bootstrap goes on, the other servers get no answers, for 8 minutes at most. Later versions of LwM2M do not have this: there a server that the device is registered with tells it to bootstrap.
 
-What each of several servers may do is up to the Access Control object, with the feature `access-control`. The client then checks each request, notification and Send against it. A bootstrap server writes the rights, or the application has them from the start, and the owner of an instance can change them. Without the object, or while it is empty, each server may do everything. In LwM2M 1.0 a device with several servers needs rights: a bootstrap that gives it several and no rights is refused, also without the feature, and with such a configuration from elsewhere no server can create an instance. The rights that a server has go when a bootstrap server deletes its account, and those to an instance when its owner deletes it. With the account goes also what only that server had access to. That can be an instance of the Access Control object itself, if no other server owns it: **then other servers lose the rights that it holds, and nobody is told.** **So the object can get empty again**, when the last ones go in this way, or when the bootstrap server deletes them. In no other way do the last ones go. `keep_last_rights` and `keep_rights` are against that. An application with an object 2 of its own has to say that it checks by itself (`Object::checks_access`) when this feature is on, or no server has any right.
+What each of several servers may do is up to the Access Control object, with the feature `access-control`. The client then checks each request, notification and Send against it. A bootstrap server writes the rights, or the application has them from the start, and the owner of an instance can change them. Without the object, or while it is empty, each server may do everything. In LwM2M 1.0 a device with several servers needs rights: a bootstrap that gives it several and no rights is refused, also without the feature, and with such a configuration from elsewhere no server can do more than a Discover. The rights that a server has go when a bootstrap server deletes its account, and those to an instance when its owner deletes it. With the account goes also what only that server had access to. That can be an instance of the Access Control object itself, if no other server owns it: **then other servers lose the rights that it holds, and nobody is told.** **So the object can get empty again**, when the last ones go in this way, or when the bootstrap server deletes them. In no other way do the last ones go. `keep_last_rights` and `keep_rights` are against that. An application with an object 2 of its own has to say that it checks by itself (`Object::checks_access`) when this feature is on, or no server has any right.
 
 ### Protections
 
@@ -269,6 +270,10 @@ By default a device does what the specification says, to the letter. Some of tha
 | `keep_rights` | A bootstrap opens the device to all servers only when it deletes all rights at once, servers whose accounts it deletes and writes again keep their rights, and no server loses rights because the account of another is deleted | The rights that a server has go when its account is deleted, with each instance that only it can access (Transport 5.2.5), and each by itself can be deleted (Core 6.1.7.6) |
 
 `free_slot_early` breaks a rule too, but protects nothing: with it the next request does not wait for one that nobody acknowledged until 247 seconds after that was first sent (RFC 7252, section 4.7). So a device or a server is back 1 to 3 minutes sooner after an outage over plain UDP, and sends more into a network that may be overloaded.
+
+A device or a server that acknowledges requests and never answers them gets 1 byte a second on average (RFC 7252, section 4.7). So after a request of 1000 bytes the next can wait for some 12 minutes, until an answer to anything comes. `probing_rate` sets another rate for a network that can bear it.
+
+A server removes a registration when its lifetime is over. `grace` of its configuration has it wait longer for a late Update, which breaks a rule too (Core 6.2) and is 0 by default.
 
 This turns on all of the ones in the table, with 20 seconds as the shortest lifetime. The configurations of a client and of a bootstrap have it too:
 
@@ -290,6 +295,7 @@ Where to protect more would break a MUST of LwM2M, the default is what the text 
 - The Echo option with Leshan 2.0.0-M18, which does not know it. Asking for it is off by default. Once your code turns it on, Leshan's servers cannot write to a client or bootstrap it, and Leshan's client cannot register or bootstrap with a server.
 - LwM2M 1.2. A client that registers as 1.2 is refused.
 - Getting a firmware package from the URI that a server gives. The application does that, and the Firmware Update object says how it went.
+- A change for later. A server can give a value that it writes in SenML a time, and that is when it is to change. Our client changes a value at once when the time is 0, or a relative one that has passed. It answers 4.00 to one after now, and to any time since the Unix epoch, also when it has passed, as a device may have no clock to tell.
 - More than one Observe-Composite of a device at a time in our server. One can have as many paths as you like. When its values take more than one block, the device has to send an ETag option with them, as our client does and Leshan's does not. Without it nobody can tell the values from those of a Read-Composite, so your code gets an error in their place.
 - To find out whether a certificate has been revoked, and enrollment of certificates (EST). An application can refuse a client whose certificate has been revoked.
 - Another certificate for each name that clients ask a server for. A server has one.

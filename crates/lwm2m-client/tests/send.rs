@@ -229,6 +229,46 @@ fn values_are_sent_and_the_server_takes_them() {
     }
 }
 
+/// The Uri-Host option.
+fn host(request: &Packet) -> Option<&[u8]> {
+    request
+        .get_first_option(CoapOption::UriHost)
+        .map(|it| &it[..])
+}
+
+#[test]
+fn each_request_names_the_host_that_the_client_is_told() {
+    for (name, expected) in [
+        ("LwM2M.example.com", Some(&b"lwm2m.example.com"[..])),
+        ("192.0.2.1", None),
+    ] {
+        let mut peer = Peer::new();
+        // Until then it knows of none.
+        peer.client.set_server_host("old.example.com");
+        peer.client.set_server_host(name);
+        peer.client.update(peer.now);
+        let update = peer.only();
+        assert_eq!(host(&update), expected);
+        peer.answer(&update, ResponseType::Changed);
+
+        // Also each block of a large one.
+        let long = Node::new(Path::Resource(3300, 0, 1), "a".repeat(1500).into());
+        peer.send(&[long], SenmlCbor).unwrap();
+        let block = peer.only();
+        assert_eq!(host(&block), expected);
+        let mut more = response(&block, ResponseType::Continue);
+        let block1 = block.get_first_option(CoapOption::Block1).unwrap();
+        more.add_option(CoapOption::Block1, block1.clone());
+        peer.receive(&more);
+        let last = peer.only();
+        assert_eq!(host(&last), expected);
+        peer.answer(&last, ResponseType::Changed);
+
+        peer.client.deregister(peer.now);
+        assert_eq!(host(&peer.only()), expected);
+    }
+}
+
 #[test]
 fn a_whole_number_is_sent_in_the_type_of_the_resource() {
     let mut peer = Peer::new();
@@ -377,6 +417,26 @@ fn there_is_one_at_a_time_until_the_server_answers() {
     assert_eq!(peer.events(), [Event::Sent]);
     assert_eq!(peer.only().header.get_type(), MessageType::Acknowledgement);
     assert_eq!(peer.send(&[celsius(2.0)], SenmlJson), Ok(()));
+}
+
+/// RFC 7252, section 5.2.
+#[test]
+fn an_answer_whose_code_is_not_known_counts_by_its_class() {
+    let give = |peer: &mut Peer, code: u8| {
+        peer.send(&[celsius(1.0)], SenmlJson).unwrap();
+        let request = peer.only();
+        let mut answer = response(&request, ResponseType::Changed);
+        answer.header.code = MessageClass::from(code);
+        peer.receive(&answer);
+    };
+    let mut peer = Peer::new();
+    give(&mut peer, 2 << 5 | 30);
+    assert_eq!(peer.events(), [Event::Sent]);
+    assert_eq!(peer.sent(), []);
+    // As with 4.00 the server may not know the client, and an Update finds out.
+    give(&mut peer, 4 << 5 | 30);
+    assert_eq!(refusal(&mut peer), StatusCode::from(4 << 5 | 30));
+    assert_eq!(code(&peer.only()), "0.02");
 }
 
 /// The code the server refused the values with, which is the only event.

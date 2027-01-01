@@ -22,7 +22,8 @@ pub enum Value {
     Time(i64),
     /// The object and the instance linked to. Both are 65535 when it links to nothing.
     ObjectLink(u16, u16),
-    /// Links to resources, in CoRE Link Format (RFC 6690).
+    /// Links to resources, in CoRE Link Format (RFC 6690). A text that is no list of links is not
+    /// written in any format.
     ///
     /// A client of this project refuses to have one written that has a link to an object instance
     /// that is not there. It recognises such a link when it is plainly the path, as `</9/9>`, and

@@ -251,6 +251,10 @@ fn path(text: &str) -> Path {
 
 /// The paths and the numbers in an answer, as in `/3311/0/1=5`.
 fn values(answer: &Packet) -> Vec<String> {
+    // Without a value.
+    if answer.payload.is_empty() {
+        return Vec::new();
+    }
     let kind = |_, _| Some(ValueType::Integer);
     let format = DataFormat::SenmlJson;
     let nodes = format.decode(Path::Root, &answer.payload, DecodeOptions::default(), kind);
@@ -851,6 +855,37 @@ fn only_a_bootstrap_server_says_who_may_create() {
 }
 
 #[test]
+fn no_server_changes_the_rights_that_nobody_owns() {
+    // LwM2M Core 1.1, table E.3-2.
+    let about = Rights::new(2, 0, 9).grant(1, all_but(NONE));
+    let mut world = World::new([Rights::new(3311, 0, 65535).grant(1, all_but(NONE)), about]);
+    let before = world.things.access.clone();
+    assert_eq!(world.put(1, "/3311/0/1", LEVEL), "2.04");
+    assert_eq!(code(&world.get(1, "/2/0/3")), "2.05");
+    for server in 1..=3 {
+        for (uri, json) in [
+            ("/2/0/2", r#"[{"n":"/2/0/2/1","v":1}]"#),
+            ("/2/0/3", r#"[{"n":"/2/0/3","v":1}]"#),
+        ] {
+            assert_eq!(world.put(server, uri, json), "4.01", "{server} {uri}");
+        }
+    }
+    assert_eq!(world.things.access, before);
+}
+
+/// LwM2M Core 1.1, table E.3-2.
+#[test]
+fn each_right_has_its_bit() {
+    let rights = [READ, WRITE, EXECUTE, DELETE, CREATE];
+    assert_eq!(rights.map(AccessRights::bits), [1, 2, 4, 8, 16]);
+    // The others are for later, and give nothing.
+    let later = AccessRights::from_bits(!0b11111);
+    let mut world = World::new([shared(0, later)]);
+    assert_eq!(code(&world.get(2, "/3311/0/1")), "4.01");
+    assert_eq!(world.put(2, "/3311/0/1", LEVEL), "4.01");
+}
+
+#[test]
 fn rights_that_cannot_be_are_refused() {
     let mut world = World::new([Rights::new(3311, 0, 1)]);
     let before = world.things.access.clone();
@@ -991,6 +1026,65 @@ fn a_value_that_is_read_too_late_is_not_sent() {
     world.clients[1].answer(ticket, Ok(20.into()), &mut world.things, world.now);
     let sent: Vec<_> = world.sent(2).iter().map(code).collect();
     assert_eq!(sent, ["4.01"]);
+}
+
+#[test]
+fn a_first_answer_that_waits_has_nothing_that_the_server_lost_the_right_to() {
+    for uri in ["/3311/0/1", "/3311", "composite"] {
+        for is_told in [true, false] {
+            let mut world = World::new([shared(0, READ), shared(1, READ), Rights::new(3, 0, 2)]);
+            world.things.device.utc_offset = Some("+01:00".into());
+            let mut others = request(RequestType::Get, "/3/0/14");
+            let mut observe = match uri {
+                "composite" => {
+                    let paths = [path("/3311/0/1"), path("/3311/1/1")];
+                    let mut fetch = request(RequestType::Fetch, "/");
+                    fetch.add_option(CoapOption::ContentFormat, number(JSON));
+                    fetch.payload = DataFormat::SenmlJson.encode_paths(None, &paths).unwrap();
+                    fetch
+                }
+                uri => request(RequestType::Get, uri),
+            };
+            observe.add_option(CoapOption::Accept, number(JSON));
+            for (id, request) in [(1000, &mut others), (1001, &mut observe)] {
+                observe::set_action(request, Action::Register);
+                request.header.set_type(MessageType::NonConfirmable);
+                request.header.message_id = id;
+                request.set_token(id.to_be_bytes().to_vec());
+                world.receive(2, request);
+            }
+            // The other has to wait for 3 seconds.
+            assert_eq!(world.sent(2).len(), 1);
+            let rights = world.access().instances.get_mut(&0).unwrap();
+            rights.rights.insert(2, NONE);
+            let mut sent = Vec::new();
+            if is_told {
+                let client = &mut world.clients[1];
+                client.values_changed(path("/2"), &mut world.things, world.now);
+                sent.extend(world.sent(2));
+            }
+            world.now += Duration::from_secs(3);
+            world.clients[1].handle_timeout(&mut world.things, world.now);
+            sent.extend(world.sent(2));
+            // The one that came first may be said again.
+            sent.retain(|packet| packet.get_token() == 1001_u16.to_be_bytes());
+            let [answer] = &sent[..] else {
+                panic!("{sent:?}");
+            };
+            if uri == "/3311/0/1" {
+                assert_eq!(code(answer), "4.01");
+                let ended = Event::ObservationEnded(path(uri));
+                assert!(world.events(2).contains(&ended));
+            } else {
+                let values = values(answer);
+                assert!(values.contains(&"/3311/1/1=11".into()), "{values:?}");
+                assert!(
+                    !values.iter().any(|it| it.starts_with("/3311/0")),
+                    "{values:?}"
+                );
+            }
+        }
+    }
 }
 
 /// Two observations are due, and only one message may be on its way. So what is read for the other
@@ -1302,9 +1396,44 @@ fn the_only_server_has_all_rights_in_1_0() {
     assert_eq!(world.plain(1, RequestType::Get, "/3311/0/1"), "4.01");
 }
 
-/// LwM2M 1.0.2, section 7.3.1.2.1.
+/// LwM2M 1.0.2, sections 7.3.1.2.1, 7.3.1.2.2 and 7.3.2.1.
 #[test]
-fn several_servers_of_1_0_create_nothing_while_there_are_no_rights() {
+fn the_only_server_in_1_0_creates_and_changes_rights_only_as_the_instances_say() {
+    let new = r#"[{"n":"/3311/9/1","v":1}]"#;
+    let world = |rights: Vec<Rights>| {
+        let mut things = things(rights);
+        things.server.accounts.retain(|instance, _| *instance == 0);
+        World::with(things, ProtocolVersion::V1_0)
+    };
+    // Without any it does what it wants.
+    assert_eq!(world(vec![]).post(1, "/3311", new), "2.01");
+
+    let to_create = Rights::to_create(3311);
+    let others = Rights::new(3311, 0, 9);
+    let own = Rights::new(3311, 1, 1);
+    let mut world_with = world(vec![to_create.clone(), others.clone(), own]);
+    assert_eq!(world_with.post(1, "/3311", new), "4.01");
+    for (instance, expected) in [(0, "4.01"), (1, "4.01"), (2, "2.04")] {
+        let uri = format!("/2/{instance}/3");
+        let owner = format!(r#"[{{"n":"{uri}","v":7}}]"#);
+        assert_eq!(world_with.put(1, &uri, &owner), expected, "{uri}");
+    }
+    assert_eq!(world_with.access().instances[&0], to_create);
+    assert_eq!(world_with.access().instances[&1], others);
+    // All else it may do.
+    assert_eq!(world_with.plain(1, RequestType::Get, "/2/1/3"), "2.05");
+    assert_eq!(world_with.plain(1, RequestType::Get, "/3311/0/1"), "2.05");
+    assert_eq!(world_with.plain(1, RequestType::Post, "/3311/0/2"), "2.04");
+    assert_eq!(world_with.put(1, "/3311/0/1", LEVEL), "2.04");
+    assert_eq!(world_with.plain(1, RequestType::Delete, "/3311/0"), "2.02");
+
+    let mut may = world(vec![to_create.grant(1, CREATE)]);
+    assert_eq!(may.post(1, "/3311", new), "2.01");
+}
+
+/// LwM2M 1.0.2, sections 7.3.1.2.1 and 7.3.2.1.
+#[test]
+fn several_servers_of_1_0_have_no_right_while_there_are_no_instances() {
     let new = r#"[{"n":"/3311/9/1","v":1}]"#;
     for (version, expected) in [
         (ProtocolVersion::V1_0, "4.01"),
@@ -1312,7 +1441,10 @@ fn several_servers_of_1_0_create_nothing_while_there_are_no_rights() {
     ] {
         let mut world = World::with(things([]), version);
         assert_eq!(world.post(1, "/3311", new), expected);
-        assert_eq!(world.plain(1, RequestType::Get, "/3311/0/1"), "2.05");
+        let is_1_0 = version == ProtocolVersion::V1_0;
+        let or = |expected| if is_1_0 { "4.01" } else { expected };
+        assert_eq!(world.plain(1, RequestType::Get, "/3311/0/1"), or("2.05"));
+        assert_eq!(world.put(1, "/3311/0/1", LEVEL), or("2.04"));
     }
     let to_create = Rights::new(3311, 65535, 65535).grant(1, CREATE);
     let mut world = World::with(things([to_create]), ProtocolVersion::V1_0);

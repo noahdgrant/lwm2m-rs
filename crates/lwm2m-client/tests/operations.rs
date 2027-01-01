@@ -598,11 +598,19 @@ fn an_instance_and_an_object_are_read_without_what_cannot_be_read() {
         let response = peer.get_as("/3311", accept);
         assert_eq!(values("/3311", &response), all);
     }
-    // An object with no instance is not an error (LwM2M Transport 1.1, section 6.4.4).
+    // An object with no instance is not an error, and the payload is empty (LwM2M Transport 1.1,
+    // section 6.4.4). In SenML a list has at least one value (RFC 8428, section 3).
     peer.objects.2.lights.clear();
     for accept in [JSON, SENML_CBOR, TLV] {
-        assert_eq!(values("/3311", &peer.get_as("/3311", accept)), []);
+        let response = peer.get_as("/3311", accept);
+        assert_eq!(code(&response), "2.05");
+        assert_eq!(response.payload, b"", "{accept}");
+        assert_eq!(format(&response), Some(accept));
     }
+    let response = peer.get("/3311");
+    assert_eq!(code(&response), "2.05");
+    assert_eq!(format(&response), Some(SENML_CBOR));
+    assert_eq!(response.payload, b"");
 }
 
 #[test]
@@ -642,7 +650,7 @@ fn a_client_of_1_0_lists_its_json_and_answers_in_it() {
     let register = Packet::from_bytes(&client.poll_transmit(NOW).unwrap()).unwrap();
     assert_eq!(
         text(&register),
-        "</>;rt=\"oma.lwm2m\";ct=11543,</1>;ver=1.1,</1/0>,</3>;ver=1.1,</3/0>,</3311>;ver=2.1,</3311/0>,</3311/2>"
+        "</>;rt=\"oma.lwm2m\";ct=11543,</1/0>,</3/0>,</3311>;ver=2.1,</3311/0>,</3311/2>"
     );
 
     let mut peer = Peer::with(objects(), as_1_0(), Config::default());
@@ -661,8 +669,94 @@ fn a_client_of_1_0_lists_its_json_and_answers_in_it() {
         assert_eq!(format(&response), Some(JSON_1_0));
         assert_eq!(text(&response), expected);
     }
+    // Its list has at least one value, so without one there is no list (LwM2M 1.0.2, sections 6.4.4
+    // and 8.2.5).
     peer.objects.2.lights.clear();
-    assert_eq!(text(&peer.get_as("/3311", JSON_1_0)), r#"{"e":[]}"#);
+    let empty = peer.get_as("/3311", JSON_1_0);
+    assert_eq!(
+        (code(&empty), format(&empty)),
+        ("2.05".into(), Some(JSON_1_0))
+    );
+    assert_eq!(text(&empty), "");
+}
+
+/// LwM2M 1.0.2, appendix E.
+#[test]
+fn a_client_of_1_0_has_the_objects_of_1_0() {
+    let ask = |parameters| {
+        let mut server = Server::new(1, 300);
+        server.can_bootstrap = true;
+        let account = server.accounts.get_mut(&0).unwrap();
+        account.mute_send = Some(false);
+        account.disable_timeout = Some(60);
+        let mut network = ConnectivityMonitoring::new(NetworkBearer::NbIot, -97);
+        network.signal_snr = Some(3);
+        network.country_code = Some(1);
+        let objects = (server, network, Device::default());
+        let mut peer = Peer::with(objects, parameters, Config::default());
+        let later = [
+            code(&peer.get("/1/0/23")),
+            peer.put("/1/0/23", TEXT, "1"),
+            peer.post("/1/0/9", TEXT, ""),
+            code(&peer.get("/4/0/11")),
+        ];
+        // The last of 1.0 in each.
+        assert_eq!(text(&peer.get("/1/0/5")), "60");
+        assert_eq!(text(&peer.get("/4/0/10")), "1");
+        assert_eq!(peer.post("/1/0/8", TEXT, ""), "2.04");
+        let discover = |peer: &mut Peer<_>, uri| {
+            let mut discover = request(RequestType::Get, uri);
+            discover.add_option(CoapOption::Accept, number(40));
+            text(&peer.ask(discover)).to_owned()
+        };
+        let versions = ["/1", "/3", "/4"].map(|uri| {
+            let links = discover(&mut peer, uri);
+            links.split(',').next().unwrap().to_owned()
+        });
+        (later, versions)
+    };
+    let (later, versions) = ask(as_1_0());
+    assert_eq!(later, ["4.04"; 4]);
+    assert_eq!(versions, ["</1>", "</3>", "</4>"]);
+    let (later, versions) = ask(Register::new("dev", 300));
+    assert_eq!(later, ["2.05", "2.04", "2.04", "2.05"]);
+    assert_eq!(versions, ["</1>;ver=1.1", "</3>;ver=1.1", "</4>;ver=1.2"]);
+}
+
+/// LwM2M Core 1.1.1 and LwM2M 1.0.2, appendix E.4.
+#[test]
+fn the_device_object_shows_the_binding_of_the_client() {
+    for (version, queue_mode, expected) in [
+        (ProtocolVersion::V1_0, true, "UQ"),
+        (ProtocolVersion::V1_0, false, "U"),
+        // It says that in a parameter of its own.
+        (ProtocolVersion::V1_1, true, "U"),
+    ] {
+        let mut parameters = Register::new("dev", 300);
+        parameters.version = version;
+        parameters.queue_mode = queue_mode;
+        let mut peer = Peer::with(objects(), parameters, Config::default());
+        assert_eq!(text(&peer.get("/3/0/16")), expected, "{version}");
+    }
+
+    // Of this server it is in Queue Mode, and the application says later that it can be.
+    let mut server = Server::new(1, 300);
+    server.accounts.get_mut(&0).unwrap().binding = Some("UQ".into());
+    let objects = (server, Device::default());
+    let mut peer = Peer::with(objects, as_1_0(), Config::default());
+    let mut observed = request(RequestType::Get, "/3/0/16");
+    observe::set_action(&mut observed, Action::Register);
+    assert_eq!(text(&peer.ask(observed)), "U");
+    let mut change = Update::default();
+    change.queue_mode = Some(true);
+    peer.client.change(&change, NOW).unwrap();
+    peer.client.objects_changed(&mut peer.objects, NOW);
+    let mut told = Vec::new();
+    while let Some(packet) = peer.sent() {
+        told.push(text(&packet).to_owned());
+        peer.accept(&packet, ResponseType::Changed);
+    }
+    assert!(told.contains(&"UQ".into()), "{told:?}");
 }
 
 #[test]
@@ -827,6 +921,253 @@ fn a_value_that_is_not_of_its_type_is_an_error_of_the_client() {
     let mut peer = Peer::new((Wrong, Server::new(1, 300), Device::default()));
     for uri in ["/9/0/0", "/9/0/1", "/9/0/2", "/9/0/3", "/9"] {
         assert_eq!(code(&peer.get(uri)), "5.00", "{uri}");
+    }
+}
+
+/// Has a resource of each type with a range, and takes what it gets.
+#[derive(Clone, Default)]
+struct Ranged(BTreeMap<u16, Values>);
+
+const RANGED: Definition<'static> = Definition::new(
+    9,
+    &[
+        Resource::read_write(0, ValueType::Integer).within(-5, 5),
+        Resource::read_write(1, ValueType::Unsigned).one_of(&[1, 4]),
+        Resource::read_write(2, ValueType::Float).within(-1, 1),
+        Resource::read_write(3, ValueType::Time).within(0, 1000),
+        Resource::read_write(4, ValueType::String).within(1, 3),
+        Resource::read_write(5, ValueType::Opaque).one_of(&[0, 2]),
+        Resource::read_write(6, ValueType::Integer)
+            .multiple()
+            .within(0, 7),
+        Resource::read_write(7, ValueType::Float).one_of(&[1, 2]),
+    ],
+)
+.multiple();
+
+impl Object for Ranged {
+    fn definition(&self) -> Definition<'_> {
+        RANGED
+    }
+
+    fn instances(&self) -> Vec<u16> {
+        self.0.keys().copied().collect()
+    }
+
+    fn has(&self, instance: u16, resource: u16) -> bool {
+        self.0[&instance].contains_key(&resource)
+    }
+
+    fn read(
+        &mut self,
+        instance: u16,
+        resource: u16,
+        _request: &mut Request<Contents>,
+    ) -> Result<Contents, Error> {
+        let contents = self.0[&instance].get(&resource);
+        contents.cloned().ok_or(Error::NotFound)
+    }
+
+    fn write(
+        &mut self,
+        instance: u16,
+        values: Values,
+        _request: &mut Request,
+    ) -> Result<(), Error> {
+        self.0.entry(instance).or_default().extend(values);
+        Ok(())
+    }
+
+    fn can_write(&self, _changes: &BTreeMap<u16, Values>, _server: u16) -> CanWrite {
+        CanWrite::Yes
+    }
+
+    fn replace(
+        &mut self,
+        instance: u16,
+        values: Values,
+        _request: &mut Request,
+    ) -> Result<(), Error> {
+        self.0.insert(instance, values);
+        Ok(())
+    }
+
+    fn create(
+        &mut self,
+        changes: BTreeMap<u16, Values>,
+        _request: &mut Request,
+    ) -> Result<(), Error> {
+        self.0.extend(changes);
+        Ok(())
+    }
+
+    fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
+}
+
+/// Values of the resources of [`Ranged`], and whether they are in the range.
+fn in_and_out_of_range() -> Vec<(u16, Value, bool)> {
+    let text = |text: &str| Value::from(text);
+    let bytes = |count: usize| Value::Opaque(vec![0; count]);
+    vec![
+        (0, (-6).into(), false),
+        (0, (-5).into(), true),
+        (0, 5.into(), true),
+        (0, 6.into(), false),
+        (1, Value::Unsigned(2), false),
+        (1, Value::Unsigned(u64::MAX), false),
+        (1, Value::Unsigned(4), true),
+        (2, (-1.5).into(), false),
+        (2, (-1.0).into(), true),
+        (2, 1.5.into(), false),
+        (3, Value::Time(-1), false),
+        (3, Value::Time(1000), true),
+        (4, text(""), false),
+        (4, text("four"), false),
+        // It is about bytes, and not about letters.
+        (4, text("\u{e9}\u{e9}"), false),
+        (4, text("abc"), true),
+        (5, bytes(1), false),
+        (5, bytes(0), true),
+        (5, bytes(2), true),
+        (6, 8.into(), false),
+        (6, 7.into(), true),
+        (7, 1.5.into(), false),
+        (7, 2.0.into(), true),
+    ]
+}
+
+/// LwM2M Core 1.1, section 6.3.3.
+#[test]
+fn a_value_out_of_the_range_of_its_resource_is_refused_before_the_object_sees_it() {
+    let there = Values::from([(0, 1.into())]);
+    let ranged = Ranged(BTreeMap::from([(0, there)]));
+    for (resource, value, is_right) in in_and_out_of_range() {
+        // Of a resource with instances the first is right, and the second is not.
+        let nodes = |instance: u16| match resource {
+            6 => vec![
+                Node::new(Path::ResourceInstance(9, instance, 6, 0), 0.into()),
+                Node::new(Path::ResourceInstance(9, instance, 6, 1), value.clone()),
+            ],
+            _ => vec![Node::new(
+                Path::Resource(9, instance, resource),
+                value.clone(),
+            )],
+        };
+        let senml = DataFormat::SenmlJson;
+        let own = Path::Resource(9, 0, resource);
+        let json = |path, instance| senml.encode(path, None, &nodes(instance)).unwrap();
+        let (instance, object) = (Path::Instance(9, 0), Path::Object(9));
+        for (at, (method, uri, format, payload, done)) in [
+            (
+                RequestType::Put,
+                own.to_string(),
+                JSON,
+                json(own, 0),
+                "2.04",
+            ),
+            (
+                RequestType::Put,
+                own.to_string(),
+                TLV,
+                tlv(&own.to_string(), &nodes(0)),
+                "2.04",
+            ),
+            (
+                RequestType::Put,
+                "/9/0".into(),
+                JSON,
+                json(instance, 0),
+                "2.04",
+            ),
+            (
+                RequestType::Post,
+                "/9/0".into(),
+                JSON,
+                json(instance, 0),
+                "2.04",
+            ),
+            (
+                RequestType::Post,
+                "/9".into(),
+                JSON,
+                json(object, 5),
+                "2.01",
+            ),
+            (
+                RequestType::IPatch,
+                "/".into(),
+                JSON,
+                json(Path::Root, 0),
+                "2.04",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut peer = Peer::new((ranged.clone(), Server::new(1, 300), Device::default()));
+            let mut asked = request(method, &uri);
+            asked.add_option(CoapOption::ContentFormat, number(format));
+            asked.payload = payload;
+            let answer = code(&peer.ask(asked));
+            let expected = if is_right { done } else { "4.00" };
+            assert_eq!(answer, expected, "{at} {resource} {value:?}");
+            if !is_right {
+                assert_eq!(peer.objects.0.0, ranged.0, "{at} {resource} {value:?}");
+                assert_eq!(peer.events(), []);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_value_that_the_application_has_out_of_its_range_is_an_error_of_the_client() {
+    for (resource, value, is_right) in in_and_out_of_range() {
+        let contents = match resource {
+            6 => [(0, 0.into()), (1, value.clone())].into_iter().collect(),
+            _ => Contents::Single(value.clone()),
+        };
+        let there = Values::from([(resource, contents)]);
+        let ranged = Ranged(BTreeMap::from([(0, there)]));
+        let mut peer = Peer::new((ranged, Server::new(1, 300), Device::default()));
+        for uri in [&format!("/9/0/{resource}"), "/9/0"] {
+            let expected = if is_right { "2.05" } else { "5.00" };
+            assert_eq!(code(&peer.get(uri)), expected, "{uri} {value:?}");
+        }
+    }
+}
+
+/// LwM2M Core 1.1, appendices E.4 and E.5.
+#[test]
+fn our_objects_say_nothing_that_is_out_of_the_ranges_of_their_tables() {
+    let mut device = Device::default();
+    device.power_sources = BTreeMap::from([(0, 8)]);
+    device.battery_level = Some(101);
+    device.errors = BTreeMap::from([(0, 9)]);
+    device.battery_status = Some(7);
+    let mut network = ConnectivityMonitoring::new(NetworkBearer::NbIot, -97);
+    network.link_utilization = Some(101);
+    network.network_code = Some(1000);
+    network.country_code = Some(1000);
+    let mut peer = Peer::new((network, Server::new(1, 300), device));
+    let all = [
+        "/3/0/6", "/3/0/9", "/3/0/11", "/3/0/20", "/4/0/6", "/4/0/9", "/4/0/10",
+    ];
+    for uri in all {
+        assert_eq!(code(&peer.get(uri)), "5.00", "{uri}");
+    }
+    let device = &mut peer.objects.2;
+    device.power_sources = BTreeMap::from([(0, 7)]);
+    device.battery_level = Some(100);
+    device.errors = BTreeMap::from([(0, 8)]);
+    device.battery_status = Some(6);
+    let network = &mut peer.objects.0;
+    network.link_utilization = Some(100);
+    network.network_code = Some(999);
+    network.country_code = Some(999);
+    for uri in all {
+        assert_eq!(code(&peer.get(uri)), "2.05", "{uri}");
     }
 }
 
@@ -1155,6 +1496,10 @@ fn an_execute_of_anything_but_a_resource_is_not_allowed() {
     for uri in ["/3311", "/3311/0"] {
         assert_eq!(peer.post(uri, TEXT, "1"), "4.05", "{uri}");
     }
+    // What would be a Create, if it said its format.
+    let new = r#"[{"n":"/3311/7/1","vb":true}]"#;
+    assert_eq!(peer.execute("/3311", new), "4.05");
+    assert_eq!(peer.objects.2.lights.len(), 2);
     assert!(peer.objects.2.calls.is_empty());
     assert_eq!(peer.events(), []);
 }
@@ -1216,7 +1561,9 @@ fn an_instance_is_created_and_the_server_told_of_it() {
 
     // The server does.
     let json = r#"[{"n":"/3311/7/1","vb":true},{"n":"/3311/7/2","v":5}]"#;
-    assert_eq!(peer.post("/3311", JSON, json), "2.01");
+    let created = peer.send(RequestType::Post, "/3311", JSON, json.as_bytes());
+    assert_eq!(code(&created), "2.01");
+    assert_eq!(options(&created, CoapOption::LocationPath), ["3311", "7"]);
     assert_eq!(peer.objects.2.lights[&7].dimmer, Some(5));
     assert!(text(&peer.sent().unwrap()).ends_with("</3311/7>"));
     // No more fit.
@@ -1258,10 +1605,11 @@ fn a_create_that_is_wrong_creates_nothing() {
     assert_eq!(peer.events(), []);
     assert!(peer.sent().is_none());
 
-    assert_eq!(
-        peer.post("/3311", JSON, two(r#"{"n":"/3311/8/2","v":1}"#)),
-        "2.01"
-    );
+    let two = two(r#"{"n":"/3311/8/2","v":1}"#);
+    let answer = peer.send(RequestType::Post, "/3311", JSON, two.as_bytes());
+    assert_eq!(code(&answer), "2.01");
+    // One location cannot be that of both.
+    assert!(answer.get_option(CoapOption::LocationPath).is_none());
     let created = ["/3311/7", "/3311/8"].map(|created| Event::Created(path(created)));
     assert_eq!(peer.events(), created);
 }
@@ -1367,6 +1715,7 @@ fn attributes_are_kept_where_they_are_written_and_discovered() {
         // Not a number.
         ("/3311/0/1?gt=1", "4.00"),
         ("/3311/0/2?lt=5&gt=5", "4.00"),
+        ("/3311/0/2?st=0", "4.00"),
         ("/3311/0/2?pmin=x", "4.00"),
         ("/3311/0/2?what=1", "4.00"),
     ] {
@@ -1376,6 +1725,19 @@ fn attributes_are_kept_where_they_are_written_and_discovered() {
     both.add_option(CoapOption::ContentFormat, Vec::new());
     both.payload = b"1".to_vec();
     assert_eq!(code(&peer.ask(both)), "4.00");
+}
+
+/// The table of LwM2M Core 1.1, section 5.1.2, has `dim` end at 255.
+/// The answer goes in blocks, and this looks at the first.
+#[test]
+fn a_discover_says_of_a_resource_with_more_than_255_instances_how_many_it_has() {
+    let mut peer = Peer::new(objects());
+    for count in [255, 256] {
+        let light = peer.objects.2.lights.get_mut(&0).unwrap();
+        light.colors = (0..count).map(|id| (id, String::new())).collect();
+        let links = peer.discover("/3311/0/3");
+        assert!(links.starts_with(&format!("</3311/0/3>;dim={count},")));
+    }
 }
 
 #[test]
@@ -2113,6 +2475,32 @@ fn with_a_very_short_lifetime_the_client_registers_each_10_seconds_and_no_reques
     assert!(options(&register, CoapOption::UriQuery).contains(&"lt=1".into()));
 }
 
+/// LwM2M Core 1.1, table E.2-2, which has no operation for these.
+#[test]
+fn no_server_gets_to_what_says_how_to_register() {
+    let mut objects = objects();
+    let account = objects.0.accounts.get_mut(&0).unwrap();
+    account.registration_order = Some(1);
+    account.registration_delay = Some(0);
+    account.block_on_failure = Some(false);
+    account.bootstrap_on_failure = Some(false);
+    account.retry_count = Some(3);
+    account.retry_timer = Some(60);
+    account.sequence_delay = Some(100);
+    account.sequence_count = Some(2);
+    let before = account.clone();
+    let mut peer = Peer::new(objects);
+    for resource in 13..=20 {
+        let uri = format!("/1/0/{resource}");
+        assert_eq!(code(&peer.get(&uri)), "4.05", "{uri}");
+        assert_eq!(peer.put(&uri, TEXT, "1"), "4.05", "{uri}");
+        assert!(!text(&peer.get_as("/1/0", JSON)).contains(&format!("\"{resource}\"")));
+    }
+    let after = &peer.objects.0.accounts[&0];
+    assert_eq!(after.registration_order, before.registration_order);
+    assert_eq!(after.retry_count, before.retry_count);
+}
+
 #[test]
 fn the_numbers_of_a_server_object_may_be_unsigned() {
     struct Unsigned {
@@ -2311,6 +2699,8 @@ fn a_binding_that_is_there_can_be_written_back() {
 #[test]
 fn a_binding_of_1_1_is_a_list_that_does_not_change_the_registration() {
     let mut peer = Peer::new(objects());
+    // What the device supports is what it has registered with (LwM2M Core 1.1, section 6.2.1).
+    assert_eq!(text(&peer.get("/3/0/16")), "U");
     assert_eq!(peer.put("/1/0/7", TEXT, "UT"), "2.04");
     assert_eq!(text(&peer.get("/1/0/7")), "UT");
     // UDP counts as supported when it is not in it.
@@ -2646,9 +3036,11 @@ fn the_device_object_has_what_it_is_given() {
     let mut device = Device::default();
     device.power_sources = BTreeMap::from([(0, 1), (3, 5)]);
     device.battery_level = Some(80);
-    device.errors = vec![2, 5];
+    device.firmware_version = Some("1.2".into());
+    device.errors = BTreeMap::from([(0, 2), (1, 5)]);
     device.clock = Some(|| 1_800_000_000);
     let mut peer = Peer::new((Server::new(1, 300), device));
+    assert_eq!(text(&peer.get("/3/0/3")), "1.2");
     assert_eq!(text(&peer.get("/3/0/6/3")), "5");
     assert_eq!(text(&peer.get("/3/0/9")), "80");
     assert_eq!(text(&peer.get("/3/0/11/1")), "5");
@@ -2663,6 +3055,110 @@ fn the_device_object_has_what_it_is_given() {
     assert_eq!(peer.put("/3/0/15", TEXT, "Europe/Paris"), "2.04");
     assert_eq!(peer.objects.1.timezone.as_deref(), Some("Europe/Paris"));
     assert_eq!(peer.objects.1.utc_offset, None);
+}
+
+/// LwM2M Core 1.1.1, appendix E.4.
+#[test]
+fn an_error_of_the_device_keeps_its_instance_until_it_is_gone() {
+    let mut device = Device::default();
+    device.errors = BTreeMap::from([(0, 2), (1, 5), (4, 7)]);
+    let mut peer = Peer::new((Server::new(1, 300), device));
+    let mut observed = request(RequestType::Get, "/3/0/11");
+    observe::set_action(&mut observed, Action::Register);
+    observed.add_option(CoapOption::Accept, number(JSON));
+    assert_eq!(code(&peer.ask(observed)), "2.05");
+    let told = |peer: &mut Peer<(Server, Device)>| {
+        let errors = Path::Resource(3, 0, 11);
+        (peer.client).values_changed(errors, &mut peer.objects, NOW);
+        let told = peer.sent().expect("a notification");
+        peer.acknowledge(&told);
+        let values = values("/3/0/11", &told);
+        let of = |node: Node| match (node.path, node.value) {
+            (Path::ResourceInstance(.., id), Value::Integer(error)) => (id, error),
+            other => panic!("{other:?}"),
+        };
+        values.into_iter().map(of).collect::<Vec<_>>()
+    };
+    peer.objects.1.errors.remove(&0);
+    assert_eq!(told(&mut peer), [(1, 5), (4, 7)]);
+    assert_eq!(code(&peer.get("/3/0/11/0")), "4.04");
+    assert_eq!(text(&peer.get("/3/0/11/4")), "7");
+    // Without any there is one that is none.
+    peer.objects.1.errors.clear();
+    assert_eq!(told(&mut peer), [(0, 0)]);
+
+    // An observation of one instance is of one error.
+    let mut device = Device::default();
+    device.errors = BTreeMap::from([(0, 2), (1, 5)]);
+    let mut peer = Peer::new((Server::new(1, 300), device));
+    let mut observed = request(RequestType::Get, "/3/0/11/1");
+    observe::set_action(&mut observed, Action::Register);
+    assert_eq!(text(&peer.ask(observed)), "5");
+    for (gone, expected) in [(0, None), (1, Some("4.04"))] {
+        peer.objects.1.errors.remove(&gone);
+        let errors = Path::Resource(3, 0, 11);
+        (peer.client).values_changed(errors, &mut peer.objects, NOW);
+        let told = peer.sent().map(|told| code(&told));
+        assert_eq!(told.as_deref(), expected);
+    }
+}
+
+/// LwM2M Core 1.1.1, appendix E.4.
+#[test]
+fn a_utc_offset_and_a_time_zone_have_their_form() {
+    let mut peer = Peer::new((Server::new(1, 300), Device::default()));
+    for offset in ["Z", "+01", "-0330", "+05:45", "+00:00", "-23:59"] {
+        assert_eq!(peer.put("/3/0/14", TEXT, offset), "2.04", "{offset}");
+        assert_eq!(peer.objects.1.utc_offset.as_deref(), Some(offset));
+    }
+    let zones = ["UTC", "Europe/Paris", "America/Argentina/Buenos_Aires"];
+    for zone in zones
+        .into_iter()
+        .chain(["Etc/GMT+1", "America/Port-au-Prince"])
+    {
+        assert_eq!(peer.put("/3/0/15", TEXT, zone), "2.04", "{zone}");
+        assert_eq!(peer.objects.1.timezone.as_deref(), Some(zone));
+    }
+    let held = (Some("-23:59".into()), Some("America/Port-au-Prince".into()));
+    let long = "x".repeat(65);
+    let offsets = [
+        "", "z", "01:00", "+1", "+1:00", "+24:00", "+01:60", "+01-00", "+01:0", "+01:00 ",
+        "-00:00", "-00", "UTC+1", "+0a", "\u{e9}1",
+    ];
+    let zones = [
+        "",
+        "/",
+        "/UTC",
+        "UTC/",
+        "Europe//Paris",
+        "Europe Paris",
+        "../UTC",
+        "./UTC",
+        "-x",
+        "a/-x",
+        "Europe/Z\u{fc}rich",
+        long.as_str(),
+    ];
+    let offsets = offsets.map(|text| (14, text));
+    for (resource, text) in offsets.into_iter().chain(zones.map(|text| (15, text))) {
+        // By itself, in the instance, and beside another.
+        let node = format!(r#"[{{"n":"/3/0/{resource}","vs":"{text}"}}]"#);
+        assert_eq!(
+            peer.put(&format!("/3/0/{resource}"), JSON, &node),
+            "4.00",
+            "{text:?}"
+        );
+        assert_eq!(peer.post("/3/0", JSON, &node), "4.00", "{text:?}");
+        assert_eq!(peer.put("/3/0", JSON, &node), "4.00", "{text:?}");
+        assert_eq!(peer.write_all(&node), "4.00", "{text:?}");
+        let device = &peer.objects.1;
+        assert_eq!((device.utc_offset.clone(), device.timezone.clone()), held);
+    }
+
+    peer.objects.1.knows_timezone = Some(|name| name == "Europe/Rome");
+    assert_eq!(peer.put("/3/0/15", TEXT, "Europe/Rom"), "4.00");
+    assert_eq!(peer.put("/3/0/15", TEXT, "Europe/Rome"), "2.04");
+    assert_eq!(peer.objects.1.timezone.as_deref(), Some("Europe/Rome"));
 }
 
 #[test]
@@ -2727,17 +3223,12 @@ fn a_server_cannot_set_a_clock_that_the_application_keeps_for_itself() {
 }
 
 #[test]
-fn the_device_object_refuses_text_that_is_too_long_to_keep() {
+fn the_device_object_refuses_a_time_zone_that_is_too_long_to_keep() {
     let mut peer = Peer::new((Server::new(1, 300), Device::default()));
     let (longest, too_long) = ("x".repeat(64), "y".repeat(65));
-    for uri in ["/3/0/14", "/3/0/15"] {
-        assert_eq!(peer.put(uri, TEXT, &longest), "2.04", "{uri}");
-        assert_eq!(peer.put(uri, TEXT, &too_long), "4.00", "{uri}");
-        let values = format!(r#"[{{"n":"{uri}","vs":"{too_long}"}}]"#);
-        assert_eq!(peer.post("/3/0", JSON, &values), "4.00", "{uri}");
-        assert_eq!(peer.put("/3/0", JSON, &values), "4.00", "{uri}");
-        assert_eq!(text(&peer.get(uri)), longest, "{uri}");
-    }
+    assert_eq!(peer.put("/3/0/15", TEXT, &longest), "2.04");
+    assert_eq!(peer.put("/3/0/15", TEXT, &too_long), "4.00");
+    assert_eq!(text(&peer.get("/3/0/15")), longest);
 }
 
 /// A device that has all of the network and location objects.
@@ -2942,7 +3433,7 @@ fn the_last_value_with_an_id_is_the_one_of_a_resource() {
 }
 
 #[test]
-fn a_position_that_is_not_finite_cannot_be_read_in_json() {
+fn a_position_that_is_not_finite_cannot_be_read_in_senml() {
     let mut peer = Peer::new(everywhere());
     let mut observed = request(RequestType::Get, "/6/0");
     observe::set_action(&mut observed, Action::Register);
@@ -2951,9 +3442,9 @@ fn a_position_that_is_not_finite_cannot_be_read_in_json() {
     let position = peer.objects.2.position.as_mut().unwrap();
     position.altitude = Some(f64::NAN);
     assert_eq!(code(&peer.get_as("/6/0", JSON)), "4.06");
-    for format in [TLV, SENML_CBOR] {
-        assert_eq!(code(&peer.get_as("/6/0", format)), "2.05");
-    }
+    // SenML has the same in CBOR (RFC 8428, section 6).
+    assert_eq!(code(&peer.get_as("/6/0", SENML_CBOR)), "4.06");
+    assert_eq!(code(&peer.get_as("/6/0", TLV)), "2.05");
 
     (peer.client).values_changed(Location::PATH, &mut peer.objects, NOW);
     let last = peer.sent().expect("a notification");
@@ -2962,6 +3453,22 @@ fn a_position_that_is_not_finite_cannot_be_read_in_json() {
     peer.objects.2.position = Some(Position::new(1.5, 2.5, 60));
     (peer.client).values_changed(Location::PATH, &mut peer.objects, NOW);
     assert_eq!(peer.sent(), None);
+}
+
+/// RFC 6690, section 2.
+#[test]
+fn links_that_are_none_are_not_sent() {
+    let mut peer = Peer::new(objects());
+    let light = peer.objects.2.lights.get_mut(&0).unwrap();
+    light.links = BTreeMap::from([(1, "</3/0>,".into())]);
+    assert_eq!(code(&peer.get("/3311/0/9")), "5.00");
+    for format in [JSON, SENML_CBOR, TLV] {
+        assert_eq!(code(&peer.get_as("/3311/0", format)), "4.06");
+    }
+    // The others are not lost for it.
+    let response = peer.read_all(&["/3311/0/1", "/3311/0/9"]);
+    let paths: Vec<_> = values("/", &response).iter().map(|of| of.path).collect();
+    assert_eq!(paths, [path("/3311/0/1")]);
 }
 
 #[test]
@@ -3141,6 +3648,174 @@ fn a_register_with_many_objects_goes_in_blocks() {
     assert!(client.is_registered());
     assert!(body.len() > 2048);
     assert!(body.ends_with(b"</9/299>"));
+}
+
+/// RFC 7252, section 3.2.
+#[test]
+fn a_number_in_an_option_may_have_leading_zeros() {
+    let mut peer = Peer::new(objects());
+    let mut get = request(RequestType::Get, "/3311/0/2");
+    get.add_option(CoapOption::Accept, vec![0, 0]);
+    get.add_option(CoapOption::Block2, vec![0, 0, 0]);
+    let answer = peer.ask(get);
+    assert_eq!((code(&answer).as_str(), text(&answer)), ("2.05", "30"));
+    let mut put = request(RequestType::Put, "/3311/0/2");
+    put.add_option(CoapOption::ContentFormat, vec![0, 0]);
+    put.payload = b"40".to_vec();
+    assert_eq!(code(&peer.ask(put)), "2.04");
+    assert_eq!(text(&peer.get_as("/3311/0/2", TEXT)), "40");
+}
+
+/// RFC 7252, section 5.8. These go in the acknowledgement, as `ask` checks.
+#[test]
+fn a_method_that_is_not_known_is_not_allowed_whatever_the_path() {
+    let mut peer = Peer::new(objects());
+    let mut config = Config::default();
+    config.alternate_path = Some("/lwm2m".parse().unwrap());
+    let mut elsewhere = Peer::with(objects(), Register::new("dev", 300), config);
+    for uri in [
+        "/",
+        "/3",
+        "/3/0",
+        "/3/0/0",
+        "/3311/0/99",
+        "/9",
+        "/a",
+        "/0/0/0",
+        "/21",
+    ] {
+        // The first is PATCH, which LwM2M does not have.
+        for method in [6, 8, 31] {
+            let mut unknown = request(RequestType::Get, uri);
+            unknown.header.code = MessageClass::from(method);
+            for peer in [&mut peer, &mut elsewhere] {
+                assert_eq!(code(&peer.ask(unknown.clone())), "4.05", "{uri}");
+            }
+        }
+    }
+}
+
+/// RFC 7252, sections 5.5.2 and 5.9.2.
+#[test]
+fn a_refusal_says_what_is_wrong() {
+    let mut peer = Peer::new(objects());
+    let twice = r#"[{"n":"/3311/7/1","vb":true},{"n":"/3311/7/1","vb":true}]"#;
+    for (method, uri, format, payload, expected) in [
+        (
+            RequestType::Put,
+            "/3311/0/2",
+            TEXT,
+            "bright",
+            "the value of /3311/0/2 is not of its type",
+        ),
+        (
+            RequestType::Put,
+            "/3311/0",
+            JSON,
+            "{",
+            "not of the data format",
+        ),
+        (
+            RequestType::Post,
+            "/3311",
+            JSON,
+            r#"[{"n":"/3311/7/2","v":5}]"#,
+            "the mandatory resource 1 is missing",
+        ),
+        (
+            RequestType::Post,
+            "/3311",
+            JSON,
+            r#"[{"n":"/3311/0/1","vb":true}]"#,
+            "the instance is there, or the object cannot have it",
+        ),
+        (
+            RequestType::Post,
+            "/3311",
+            JSON,
+            twice,
+            "the resource 1 is there twice, or not as it is defined",
+        ),
+        (RequestType::IPatch, "/", JSON, "[]", "there are no values"),
+        // Before the rights are looked at it does not say what the type is of.
+        (
+            RequestType::IPatch,
+            "/",
+            JSON,
+            r#"[{"n":"/3311/0/2","vs":"x"}]"#,
+            "a value cannot be read",
+        ),
+    ] {
+        let answer = peer.send(method, uri, format, payload.as_bytes());
+        assert_eq!(code(&answer), "4.00", "{payload}");
+        assert_eq!(text(&answer), expected, "{payload}");
+        assert!(answer.get_option(CoapOption::ContentFormat).is_none());
+    }
+    let mut put = request(RequestType::Put, "/3311/0/2");
+    put.payload = b"5".to_vec();
+    let expected = "a PUT has either a Content-Format or attributes";
+    assert_eq!(text(&peer.ask(put)), expected);
+    let mut attributes = request(RequestType::Put, "/3311/0/2");
+    attributes.add_option(CoapOption::UriQuery, b"pmin=x".to_vec());
+    let expected = "the attribute pmin is invalid";
+    assert_eq!(text(&peer.ask(attributes)), expected);
+}
+
+/// What a server has no right to, and whether it is there, is not for it to know.
+#[test]
+fn a_refusal_for_want_of_a_right_or_an_object_says_no_more() {
+    let mut peer = Peer::new(objects());
+    for (uri, expected) in [("/0/0/0", "4.01"), ("/9/0/0", "4.04")] {
+        let answer = peer.send(RequestType::Put, uri, TEXT, b"x");
+        assert_eq!(code(&answer), expected, "{uri}");
+        assert_eq!(text(&answer), "", "{uri}");
+    }
+}
+
+/// RFC 7252, section 5.5.
+#[test]
+fn the_payload_of_a_request_that_has_none_is_ignored() {
+    let mut peer = Peer::new(objects());
+    let mut get = request(RequestType::Get, "/3311/0/2");
+    get.payload = b"40".to_vec();
+    assert_eq!(text(&peer.ask(get)), "30");
+    assert_eq!(text(&peer.get("/3311/0/2")), "30");
+    let mut delete = request(RequestType::Delete, "/3311/2");
+    delete.payload = b"40".to_vec();
+    assert_eq!(code(&peer.ask(delete)), "2.02");
+}
+
+/// RFC 7252, section 11.3.
+#[test]
+fn an_answer_is_in_blocks_of_the_size_that_was_chosen() {
+    let answer = |config| {
+        let mut peer = Peer::with(objects(), Register::new("dev", 300), config);
+        let answer = peer.get_as("/3311", JSON);
+        assert_eq!(code(&answer), "2.05");
+        answer.payload.len()
+    };
+    assert!(answer(Config::default()) > 128);
+    let mut config = Config::default();
+    config.transfers.block_size = blockwise::BlockSize::B128;
+    assert_eq!(answer(config), 128);
+}
+
+/// RFC 7252, section 5.1.
+#[test]
+fn a_write_and_a_delete_that_come_twice_leave_the_same() {
+    let mut peer = Peer::new(objects());
+    for _ in 0..2 {
+        assert_eq!(peer.put("/3311/0/2", TEXT, "40"), "2.04");
+        assert_eq!(text(&peer.get_as("/3311/0/2", TEXT)), "40");
+    }
+    for expected in ["2.02", "4.04"] {
+        assert_eq!(
+            code(&peer.ask(request(RequestType::Delete, "/3311/2"))),
+            expected
+        );
+        assert!(!peer.objects.2.lights.contains_key(&2));
+        assert!(peer.objects.2.lights.contains_key(&0));
+    }
 }
 
 #[test]
@@ -3328,8 +4003,19 @@ impl Object for Untold {
     }
 
     fn delete(&mut self, _instance: u16, _request: &mut Request) -> Result<(), Error> {
-        Err(Error::NotAllowed)
+        match self.1 {
+            3 => Ok(()),
+            _ => Err(Error::NotAllowed),
+        }
     }
+}
+
+/// LwM2M Core 1.1, section 6.3.7.
+#[test]
+fn a_device_object_stays_even_when_the_application_would_delete_it() {
+    let mut peer = Peer::new((Untold(3, 3), Untold(9, 3), Server::new(1, 300)));
+    assert_eq!(peer.delete("/3/0"), "4.05");
+    assert_eq!(peer.delete("/9/0"), "2.02");
 }
 
 #[test]
@@ -3376,7 +4062,7 @@ fn a_composite_read_leaves_out_what_there_is_no_value_of() {
         r#"[{"bn":"/","n":"3/0/0","vs":"Example"}]"#
     );
     let response = peer.read_all(&["/9"]);
-    assert_eq!((code(&response).as_str(), text(&response)), ("2.05", "[]"));
+    assert_eq!((code(&response).as_str(), text(&response)), ("2.05", ""));
 }
 
 #[test]
@@ -3485,7 +4171,7 @@ fn a_composite_request_that_is_not_one_is_refused() {
     assert_eq!(ask(patch, "/", Some(TEXT), None, "1"), "4.15");
     assert_eq!(ask(patch, "/", Some(JSON), None, "[]"), "4.00");
     assert_eq!(ask(patch, "/3/0", Some(JSON), None, one), "4.05");
-    let three = r#"[{"n":"/3/0/14","vs":"a"},{"n":"/3/0/15","vs":"a"},{"n":"/1/0/2","v":1}]"#;
+    let three = r#"[{"n":"/3/0/14","vs":"+02:00"},{"n":"/3/0/15","vs":"a"},{"n":"/1/0/2","v":1}]"#;
     assert_eq!(ask(patch, "/", Some(JSON), None, three), "4.13");
 }
 
@@ -3515,7 +4201,7 @@ fn composite_operations_have_the_alternate_path_in_their_names() {
         let response = peer.send(RequestType::IPatch, uri, JSON, write);
         assert_eq!(code(&response), "2.04");
     }
-    assert_eq!(peer.write_all(r#"[{"n":"/3/0/14","vs":"x"}]"#), "4.00");
+    assert_eq!(peer.write_all(r#"[{"n":"/3/0/14","vs":"+02:00"}]"#), "4.00");
 }
 
 #[test]
@@ -3536,6 +4222,44 @@ fn a_composite_write_changes_what_it_has_and_nothing_else() {
     assert_eq!(light.lights[&2].dimmer, Some(8));
     let written = ["/1/0", "/3/0", "/3311/0", "/3311/2"].map(|at| Event::Written(path(at)));
     assert_eq!(peer.events(), written);
+}
+
+/// RFC 8428, sections 4.5.3 and 4.9.
+#[test]
+fn a_change_that_may_be_for_later_is_refused() {
+    for (time, is_refused) in [
+        (r#""t":0.5"#, true),
+        (r#""bt":-5,"t":6"#, true),
+        // Since the Unix epoch, whether it has passed or not: the client may have no clock.
+        (r#""t":268435456"#, true),
+        (r#""bt":4000000000"#, true),
+        (r#""t":0"#, false),
+        (r#""t":-5"#, false),
+        (r#""bt":5,"t":-5"#, false),
+    ] {
+        let mut peer = Peer::new(objects());
+        let before = peer.objects.2.lights.clone();
+        // Of the second alone, so that the first could be done.
+        let values = |instance: u16| {
+            format!(
+                r#"[{{"n":"/3311/{instance}/1","vb":false}},{{"n":"/3311/{instance}/2","v":4,{time}}}]"#
+            )
+        };
+        let results = [
+            peer.write_all(&values(0)),
+            peer.post("/3311/0", JSON, values(0)),
+            peer.put("/3311/0", JSON, values(0)),
+            peer.post("/3311", JSON, values(5)),
+        ];
+        if is_refused {
+            assert_eq!(results, ["4.00"; 4], "{time}");
+            assert_eq!(peer.objects.2.lights, before, "{time}");
+            assert_eq!(peer.events(), [], "{time}");
+        } else {
+            assert_eq!(results, ["2.04", "2.04", "2.04", "2.01"], "{time}");
+            assert_eq!(peer.objects.2.lights[&5].dimmer, Some(4), "{time}");
+        }
+    }
 }
 
 #[test]
@@ -3594,13 +4318,13 @@ fn one_object_of_a_composite_write_may_not_know_beforehand_whether_it_can() {
         Server::new(1, 300),
     ));
     for (value, expected) in [(9, "4.00"), (8, "5.03")] {
-        let write = format!(r#"[{{"n":"/3/0/14","vs":"x"}},{{"n":"/7/0/0","v":{value}}}]"#);
+        let write = format!(r#"[{{"n":"/3/0/14","vs":"+02:00"}},{{"n":"/7/0/0","v":{value}}}]"#);
         assert_eq!(peer.write_all(&write), expected);
         assert_eq!(peer.objects.0.utc_offset, None);
     }
-    let write = r#"[{"n":"/3/0/14","vs":"x"},{"n":"/7/0/0","v":3}]"#;
+    let write = r#"[{"n":"/3/0/14","vs":"+02:00"},{"n":"/7/0/0","v":3}]"#;
     assert_eq!(peer.write_all(write), "2.04");
-    assert_eq!(peer.objects.0.utc_offset.as_deref(), Some("x"));
+    assert_eq!(peer.objects.0.utc_offset.as_deref(), Some("+02:00"));
     assert_eq!(peer.objects.1.1, 3);
 
     // Of two, the second could refuse after the first is done.
@@ -3636,10 +4360,35 @@ fn an_object_that_breaks_its_word_in_a_composite_write_is_an_error_of_the_client
         }
     }
     let mut peer = Peer::new((Device::default(), Liar(Untold(7, 0)), Server::new(1, 300)));
-    let write = r#"[{"n":"/3/0/14","vs":"x"},{"n":"/7/0/0","v":9}]"#;
+    let write = r#"[{"n":"/3/0/14","vs":"+02:00"},{"n":"/7/0/0","v":9}]"#;
     assert_eq!(peer.write_all(write), "5.00");
     // The application knows what was done.
     assert_eq!(peer.events(), [Event::Written(path("/3/0"))]);
+}
+
+/// RFC 8132, section 2.5.
+#[test]
+fn a_composite_read_may_come_in_blocks() {
+    let mut peer = Peer::new(objects());
+    let whole = fetch(&["/3/0/0", "/3311/0/2"]);
+    let blocks: Vec<_> = whole.payload.chunks(16).collect();
+    assert!(blocks.len() > 1);
+    let mut answer = None;
+    for (index, block) in blocks.iter().enumerate() {
+        let is_last = index + 1 == blocks.len();
+        let mut fetch = whole.clone();
+        let option = (index as u16) << 4 | u16::from(!is_last) << 3;
+        fetch.add_option(CoapOption::Block1, number(option));
+        fetch.payload = block.to_vec();
+        let part = peer.ask(fetch);
+        if !is_last {
+            assert_eq!(code(&part), "2.31");
+        }
+        answer = Some(part);
+    }
+    let expected = r#"[{"bn":"/","n":"3/0/0","vs":"Example"},{"n":"3311/0/2","v":30}]"#;
+    let answer = answer.unwrap();
+    assert_eq!((code(&answer), text(&answer)), ("2.05".into(), expected));
 }
 
 #[test]
@@ -3711,7 +4460,7 @@ fn a_composite_read_leaves_out_what_the_format_cannot_have() {
     cbor.add_option(CoapOption::Accept, number(SENML_CBOR));
     let response = peer.ask(cbor);
     let paths: Vec<_> = values("/", &response).iter().map(|of| of.path).collect();
-    assert_eq!(paths, [path("/9/0/0"), path("/9/0/1")]);
+    assert_eq!(paths, [path("/9/0/1")]);
 }
 
 /// An object that says it is written, and does not have the resource then. It can tell beforehand
@@ -3747,14 +4496,14 @@ impl Object for Forgetful {
 
 #[test]
 fn a_composite_write_that_fails_at_the_end_tells_what_is_written() {
-    let write = r#"[{"n":"/3/0/14","vs":"x"},{"n":"/9/0/0","v":9}]"#;
+    let write = r#"[{"n":"/3/0/14","vs":"+02:00"},{"n":"/9/0/0","v":9}]"#;
     let mut peer = Peer::new((
         Device::default(),
         Forgetful(9, CanWrite::Yes),
         Server::new(1, 300),
     ));
     assert_eq!(peer.write_all(write), "5.00");
-    assert_eq!(peer.objects.0.utc_offset.as_deref(), Some("x"));
+    assert_eq!(peer.objects.0.utc_offset.as_deref(), Some("+02:00"));
     let written = ["/3/0", "/9/0"].map(|at| Event::Written(path(at)));
     assert_eq!(peer.events(), written);
 
@@ -3774,7 +4523,7 @@ fn an_object_that_forbids_a_composite_write_is_not_written() {
     // Only one that cannot tell is asked to write in spite of its answer.
     let no = CanWrite::No(Error::NotAllowed);
     let mut peer = Peer::new((Device::default(), Forgetful(9, no), Server::new(1, 300)));
-    let write = r#"[{"n":"/3/0/14","vs":"x"},{"n":"/9/0/0","v":9}]"#;
+    let write = r#"[{"n":"/3/0/14","vs":"+02:00"},{"n":"/9/0/0","v":9}]"#;
     assert_eq!(peer.write_all(write), "4.05");
     assert_eq!(peer.events(), []);
 }
@@ -3785,7 +4534,7 @@ fn a_composite_read_goes_by_the_right_to_each_instance() {
     // There is a right to the Device object, though no value.
     for path in ["/3/0/1", "/3/0/4"] {
         let response = peer.read_all(&["/0", path]);
-        assert_eq!((code(&response).as_str(), text(&response)), ("2.05", "[]"));
+        assert_eq!((code(&response).as_str(), text(&response)), ("2.05", ""));
     }
 }
 
@@ -3799,11 +4548,10 @@ fn a_composite_read_that_would_be_one_too_many_to_wait_is_refused() {
     assert_eq!(code(&peer.read_all(&["/3311/0/2", "/3/0/0"])), "5.03");
 }
 
-/// LwM2M 1.0.2, section 7.3.1.2.1: with several servers and no instance of the Access Control object, no
-/// server may create one of any object. The text has no such rule for the other operations, and LwM2M
-/// 1.1 has all servers do everything then (section 8).
+/// LwM2M 1.0.2, sections 7.3.1.2.1 and 7.3.2.1: with several servers and no instance of the Access
+/// Control object, no server can get a right. LwM2M 1.1 has all servers do everything then (section 8).
 #[test]
-fn with_several_servers_and_no_rights_a_server_of_1_0_creates_nothing() {
+fn with_several_servers_and_no_rights_a_server_of_1_0_may_only_discover() {
     let new = tlv("/3311/0", &[node("/3311/0/1", true)]);
     for (register, servers, expected) in [
         (as_1_0(), 1, "2.01"),
@@ -3820,9 +4568,12 @@ fn with_several_servers_and_no_rights_a_server_of_1_0_creates_nothing() {
         assert_eq!(peer.objects.2.lights.contains_key(&1), expected == "2.01");
         peer.events();
         while peer.sent().is_some() {}
-        assert_eq!(code(&peer.get("/3311/0/2")), "2.05");
-        assert_eq!(peer.put("/3311/0/2", TEXT, "7"), "2.04");
-        assert_eq!(peer.execute("/3311/0/4", ""), "2.04");
-        assert_eq!(peer.delete("/3311/2"), "2.02");
+        let or = |done| if expected == "4.01" { "4.01" } else { done };
+        assert_eq!(code(&peer.get("/3311/0/2")), or("2.05"));
+        assert_eq!(peer.write_attributes("/3311/0/2?pmin=1"), or("2.04"));
+        assert_eq!(peer.put("/3311/0/2", TEXT, "7"), or("2.04"));
+        assert_eq!(peer.execute("/3311/0/4", ""), or("2.04"));
+        assert_eq!(peer.delete("/3311/2"), or("2.02"));
+        assert_eq!(code(&peer.get_as("/3311/0", LINK)), "2.05");
     }
 }

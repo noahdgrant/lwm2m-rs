@@ -9,7 +9,10 @@ use core::{
 };
 
 use embassy_futures::poll_once;
-use embassy_net::{IpAddress, IpEndpoint, Stack, udp::PacketMetadata, udp::UdpSocket};
+use embassy_net::{
+    IpAddress, IpEndpoint, Stack,
+    udp::{PacketMetadata, UdpMetadata, UdpSocket},
+};
 use lwm2m_client::Event;
 use lwm2m_core::registration::ProtocolVersion;
 
@@ -110,8 +113,8 @@ struct Secure {
 pub(crate) struct Link<'a> {
     socket: UdpSocket<'a>,
     pub server: IpEndpoint,
-    /// Whether there is a network. What is sent without one is lost.
-    pub is_up: bool,
+    /// That of the device, while there is a network. What is sent without one is lost.
+    pub address: Option<IpAddress>,
     #[cfg(feature = "dtls")]
     secure: Option<Secure>,
 }
@@ -156,6 +159,14 @@ fn step(
     has_left
 }
 
+/// Whether a datagram is from this server, and was sent to this address of the device. The stack also
+/// gives those that were sent to a multicast or a broadcast address, and no request has to be taken
+/// from one (RFC 7252, section 11.3). Over DTLS there is no multicast at all (section 8.1).
+fn is_from(datagram: &UdpMetadata, server: &IpEndpoint, address: Option<IpAddress>) -> bool {
+    datagram.endpoint == *server
+        && (datagram.local_address).is_none_or(|sent_to| Some(sent_to) == address)
+}
+
 /// Sends a datagram, if there is a network, and gives whether the network stack has taken it. One that
 /// there is no room for is lost, as it may be on its way. Waiting for room would let the server make the
 /// device hold more and more answers.
@@ -175,7 +186,7 @@ impl<'a> Link<'a> {
         Self {
             socket: UdpSocket::new(stack, received_metadata, received, sent_metadata, sent),
             server: NOWHERE,
-            is_up: false,
+            address: None,
             #[cfg(feature = "dtls")]
             secure: None,
         }
@@ -207,7 +218,7 @@ impl<'a> Link<'a> {
 
     /// Where to send to, while there is a network.
     fn to(&self) -> Option<IpEndpoint> {
-        self.is_up.then_some(self.server)
+        self.address.map(|_| self.server)
     }
 
     pub fn poll_receive_ready(&self, cx: &mut Context<'_>) -> Poll<()> {
@@ -236,7 +247,7 @@ impl<'a> Link<'a> {
         let Ok((length, from)) = received else {
             return true;
         };
-        if from.endpoint != self.server {
+        if !is_from(&from, &self.server, self.address) {
             return true;
         }
         #[cfg(feature = "dtls")]

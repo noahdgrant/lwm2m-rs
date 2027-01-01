@@ -294,7 +294,12 @@ impl Setup {
     }
 
     fn write(&mut self, path: &str, nodes: &[Node]) -> ResponseType {
-        self.write_in(DataFormat::SenmlCbor, path, nodes)
+        // Only TLV can write nothing.
+        let format = match nodes.iter().all(|node| node.value == Value::Empty) {
+            true => DataFormat::Tlv,
+            false => DataFormat::SenmlCbor,
+        };
+        self.write_in(format, path, nodes)
     }
 
     fn write_in(&mut self, format: DataFormat, path: &str, nodes: &[Node]) -> ResponseType {
@@ -434,6 +439,7 @@ fn a_device_from_the_factory_gets_a_server_to_register_with() {
     let mut setup = Setup::new();
     setup.start().unwrap();
     let request = setup.sent();
+    assert_eq!(request.header.get_type(), MessageType::Confirmable);
     assert_eq!(
         request.header.code,
         MessageClass::Request(RequestType::Post)
@@ -896,6 +902,7 @@ fn a_request_that_fails_is_tried_again_as_often_as_the_configuration_says() {
     setup.receive(&reply(&request, refusal));
     let failure = Failure::Refused {
         code: StatusCode::UNSUPPORTED_CONTENT_FORMAT,
+        retry_after: None,
     };
     let retry_at = START + Duration::from_secs(60);
     let retry = |failure, retry_at| Event::Failed { failure, retry_at };
@@ -926,6 +933,46 @@ fn a_request_that_fails_is_tried_again_as_often_as_the_configuration_says() {
     setup.receive(&reset);
     let at = Some(setup.now + Duration::from_secs(60));
     assert_eq!(setup.event(), retry(Failure::Reset, at));
+}
+
+/// RFC 7252, sections 5.2 and 5.9.3.4.
+#[test]
+fn a_server_that_is_busy_says_when_to_ask_again() {
+    for (max_age, wait) in [
+        (Some(&[][..]), 60),
+        (None, 60),
+        (Some(&[2, 0]), 512),
+        (Some(&[0xff; 4]), 86_400),
+    ] {
+        let mut setup = Setup::new();
+        setup.start().unwrap();
+        let request = setup.sent();
+        let mut busy = reply(&request, ResponseType::ServiceUnavailable);
+        if let Some(max_age) = max_age {
+            busy.add_option(CoapOption::MaxAge, max_age.to_vec());
+        }
+        setup.receive(&busy);
+        let Event::Failed { retry_at, .. } = setup.event() else {
+            panic!("no failure");
+        };
+        let expected = START + Duration::from_secs(wait);
+        assert_eq!(retry_at, Some(expected), "{max_age:?}");
+        assert_eq!(setup.bootstrap.poll_timeout(), retry_at);
+    }
+}
+
+#[test]
+fn a_bootstrap_server_with_a_code_that_is_not_known_counts_by_its_class() {
+    for (code, is_success) in [(2 << 5 | 30, true), (4 << 5 | 30, false)] {
+        let mut setup = Setup::new();
+        setup.start().unwrap();
+        let request = setup.sent();
+        let mut answer = reply(&request, ResponseType::Changed);
+        answer.header.code = MessageClass::from(code);
+        setup.receive(&answer);
+        let event = setup.event();
+        assert_eq!(event == Event::Started, is_success, "{event:?}");
+    }
 }
 
 #[test]
@@ -984,10 +1031,26 @@ fn a_request_that_comes_too_fast_is_no_failed_attempt() {
     let refused = Event::Failed {
         failure: Failure::Refused {
             code: StatusCode::NOT_FOUND,
+            retry_after: None,
         },
         retry_at: None,
     };
     assert_eq!(setup.event(), refused);
+}
+
+#[test]
+fn a_new_connection_does_not_make_a_bootstrap_server_one_that_responds() {
+    // RFC 7252, section 4.7.
+    let mut setup = Setup::new();
+    setup.start().unwrap();
+    let mut acknowledgement = reply(&setup.sent(), ResponseType::Changed);
+    acknowledgement.header.code = MessageClass::Empty;
+    acknowledgement.set_token(Vec::new());
+    setup.receive(&acknowledgement);
+    let before = setup.bootstrap.transfers.probing();
+    assert_ne!(before, Default::default());
+    setup.bootstrap.reconnected(START);
+    assert_eq!(setup.bootstrap.transfers.probing(), before);
 }
 
 #[test]
@@ -1103,7 +1166,7 @@ fn a_delete_of_everything_takes_the_instances_of_all_our_objects_but_the_device(
     let mut setup = setup.accepted();
     assert_eq!(setup.delete("/4"), ResponseType::Deleted);
     assert_eq!(setup.delete("/4/0"), ResponseType::BadRequest);
-    // A write makes it again, with no more than it has.
+    // A write makes it again. What it leaves out is what the device says.
     let written = [of(4, 2, -80)];
     assert_eq!(setup.write("/4/0", &written), ResponseType::Changed);
     assert_eq!(
@@ -1113,9 +1176,24 @@ fn a_delete_of_everything_takes_the_instances_of_all_our_objects_but_the_device(
     assert_eq!(setup.finish(), ResponseType::Changed);
     assert_eq!(setup.holds(4, 2), Some((-80).into()));
     assert_eq!(setup.holds(4, 0), Some(7.into()));
-    assert_eq!(setup.holds(4, 8), None);
+    assert_eq!(setup.holds(4, 8), Some(7.into()));
     assert_eq!(setup.holds(7, 8), Some(60.into()));
-    assert_eq!(setup.holds(7, 2), None);
+    assert_eq!(setup.holds(7, 2), Some(5.into()));
+}
+
+/// LwM2M Core 1.1, appendix E.5.
+#[test]
+fn a_network_that_a_bootstrap_server_writes_keeps_its_number() {
+    for number in [0, 1, 2, 3, 4, 5, 6, 7, 21, 22, 23, 41, 42, 43] {
+        let mut setup = Setup::new();
+        setup.more = ours();
+        let mut setup = setup.accepted();
+        setup.write_server(1, 101);
+        let written = [of(4, 0, number)];
+        assert_eq!(setup.write("/4/0/0", &written), ResponseType::Changed);
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        assert_eq!(setup.holds(4, 0), Some(number.into()));
+    }
 }
 
 #[test]
@@ -1141,7 +1219,7 @@ fn a_bootstrap_server_writes_what_the_others_can_only_read() {
                     each_of(3, 11, 0, 0),
                     each_of(3, 11, 1, 2),
                     of(3, 14, "+01:00"),
-                    of(3, 16, "UQ"),
+                    of(3, 16, "U"),
                 ],
             ),
             (
@@ -1182,18 +1260,117 @@ fn a_bootstrap_server_writes_what_the_others_can_only_read() {
             }
         }
         assert_eq!(setup.device.power_sources, BTreeMap::from([(1, 5)]));
-        assert_eq!(setup.device.errors, [2]);
+        assert_eq!(setup.device.errors, BTreeMap::from([(1, 2)]));
         let bearers = [(0, 6), (1, 21)].into_iter().collect();
         assert_eq!(setup.holds(4, 1), Some(bearers));
-        // Optional ones that it left out are gone, unless only the device can know them.
+        // Optional ones that it left out are gone, but for what the device says of itself.
         assert_eq!(setup.holds(3, 15), None);
         assert_eq!(setup.holds(3, 1), Some("one".into()));
-        assert_eq!(setup.holds(4, 8), None);
-        assert_eq!(setup.holds(7, 2), None);
+        assert_eq!(setup.holds(4, 8), Some(7.into()));
+        assert_eq!(setup.holds(7, 2), Some(5.into()));
         // What it has to have, it has.
         let addresses = [(0, "192.0.2.17")].into_iter().collect();
         assert_eq!(setup.holds(4, 4), Some(addresses));
     }
+}
+
+/// LwM2M Core 1.1.1, section 6.1.7.5.
+#[test]
+fn a_whole_write_takes_away_what_a_server_configures_and_not_what_the_device_says() {
+    let mut setup = Setup::new();
+    let position = Position {
+        altitude: Some(35.0),
+        speed: Some(1.0),
+        ..Position::new(1.5, 2.5, 1000)
+    };
+    let mut network = ConnectivityMonitoring::new(NetworkBearer::NbIot, -97);
+    network.link_quality = Some(-11);
+    network.router_ip_addresses = vec!["192.0.2.1".into()];
+    network.link_utilization = Some(12);
+    network.access_points = vec!["internet".into()];
+    network.cell_id = Some(7);
+    network.signal_snr = Some(3);
+    let statistics = ConnectivityStatistics {
+        data_sent: Some(5),
+        collection_period: 60,
+        ..ConnectivityStatistics::default()
+    };
+    setup.more = vec![
+        Box::new(network),
+        Box::new(Location {
+            position: Some(position),
+        }),
+        Box::new(statistics),
+    ];
+    let device = &mut setup.device;
+    device.serial_number = Some("SN-1".into());
+    device.model_number = Some("one".into());
+    device.battery_level = Some(80);
+    device.memory_total = Some(512);
+    device.errors = BTreeMap::from([(4, 2)]);
+    device.power_sources = BTreeMap::from([(0, 1)]);
+    device.utc_offset = Some("+01:00".into());
+    device.timezone = Some("Europe/Paris".into());
+    let mut account = ServerInstance::new(101, 300);
+    account.default_min_period = Some(5);
+    account.disable_timeout = Some(60);
+    account.retry_count = Some(2);
+    account.mute_send = Some(true);
+    setup.server.accounts.insert(0, account);
+    let mut account = SecurityAccount::server(101, "coap://192.0.2.9", Credentials::None);
+    account.hold_off = Some(4);
+    setup.security.accounts.insert(1, account);
+
+    let facts = [
+        (3, vec![1, 2, 6, 9, 11, 21]),
+        (4, vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 11]),
+        (7, vec![2]),
+    ];
+    let said = |setup: &mut Setup| -> Vec<_> {
+        let all = facts
+            .iter()
+            .flat_map(|(object, ids)| ids.iter().map(|id| (*object, *id)));
+        let all: Vec<_> = all.collect();
+        let held = all.into_iter().map(|(object, id)| setup.holds(object, id));
+        held.collect::<Option<_>>()
+            .expect("the device says all of them")
+    };
+    let before = said(&mut setup);
+
+    let mut setup = setup.accepted();
+    // These two hold only what a bootstrap server configures.
+    setup.write_server(1, 101);
+    assert_eq!(setup.write("/1/0", &server(0, 101)), ResponseType::Changed);
+    assert_eq!(setup.delete("/1/1"), ResponseType::Deleted);
+    for (path, nodes) in [
+        ("/3/0", vec![of(3, 0, "them")]),
+        ("/4/0", vec![of(4, 10, 208)]),
+        (
+            "/6/0",
+            vec![of(6, 0, 3.5), of(6, 1, 4.5), of(6, 5, Value::Time(2000))],
+        ),
+        ("/7/0", vec![of(7, 0, 9)]),
+    ] {
+        assert_eq!(setup.write(path, &nodes), ResponseType::Changed, "{path}");
+    }
+    assert_eq!(setup.finish(), ResponseType::Changed);
+
+    assert_eq!(said(&mut setup), before);
+    assert_eq!(setup.holds(3, 0), Some("them".into()));
+    assert_eq!(setup.holds(4, 10), Some(208.into()));
+    assert_eq!(setup.holds(7, 0), Some(9.into()));
+    for configured in [14, 15] {
+        assert_eq!(setup.holds(3, configured), None, "{configured}");
+    }
+    assert_eq!(setup.holds(7, 8), Some(0.into()));
+    // It is of another place and time.
+    for of_the_last in [2, 6] {
+        assert_eq!(setup.holds(6, of_the_last), None, "{of_the_last}");
+    }
+    for configured in [2, 5, 17, 23] {
+        assert_eq!(setup.holds(1, configured), None, "{configured}");
+    }
+    assert_eq!(setup.security.accounts[&1].hold_off, None);
 }
 
 #[test]
@@ -1201,13 +1378,13 @@ fn what_our_objects_cannot_hold_is_not_consistent_and_changes_nothing() {
     let long = "x".repeat(256);
     let cases = [
         (of(3, 0, long.as_str()), "them".into()),
-        (of(3, 9, 101), 100.into()),
         (of(3, 10, -1), Value::from(0)),
-        (of(3, 14, "x".repeat(65)), "+01:00".into()),
+        (of(3, 14, "1:00"), "+01:00".into()),
+        (of(3, 15, "Europe Paris"), "Europe/Paris".into()),
+        (of(3, 15, "Europe/Pari"), "Europe/Paris".into()),
         (of(3, 16, "S"), "U".into()),
         (of(4, 0, 8), 7.into()),
         (of(4, 2, i64::MAX), (-1).into()),
-        (of(4, 9, 1000), 999.into()),
         (of(6, 0, f64::INFINITY), 3.5.into()),
         (of(7, 0, -1), 1.into()),
         (of(7, 8, i64::MAX), 1.into()),
@@ -1218,6 +1395,7 @@ fn what_our_objects_cannot_hold_is_not_consistent_and_changes_nothing() {
         };
         let mut setup = Setup::new();
         setup.more = ours();
+        setup.device.knows_timezone = Some(|name| name == "Europe/Paris");
         let mut setup = setup.accepted();
         setup.write_server(1, 101);
         let path = node.path.to_string();
@@ -1247,6 +1425,46 @@ fn what_our_objects_cannot_hold_is_not_consistent_and_changes_nothing() {
     }
     assert_eq!(setup.finish(), ResponseType::Changed);
     assert_eq!(setup.instances(6), [0]);
+}
+
+/// LwM2M Core 1.1, sections 6.1.7.5 and 6.3.3, and the tables of appendix E.
+#[test]
+fn what_is_out_of_its_range_a_bootstrap_server_cannot_write() {
+    let several = |object, resource, value: i64| {
+        let path = Path::ResourceInstance(object, 0, resource, 7);
+        Node::new(path, value.into())
+    };
+    let cases = [
+        (several(3, 6, 8), several(3, 6, 7)),
+        (of(3, 9, 101), of(3, 9, 100)),
+        (of(3, 9, -1), of(3, 9, 0)),
+        (several(3, 11, 9), several(3, 11, 8)),
+        (of(3, 20, 7), of(3, 20, 6)),
+        (of(4, 0, 51), of(4, 0, 43)),
+        (several(4, 1, -1), several(4, 1, 0)),
+        (of(4, 6, 101), of(4, 6, 100)),
+        (of(4, 9, 1000), of(4, 9, 999)),
+        (of(4, 10, 1000), of(4, 10, 999)),
+    ];
+    for (wrong, right) in cases {
+        let (Path::Resource(object, _, resource) | Path::ResourceInstance(object, _, resource, _)) =
+            wrong.path
+        else {
+            panic!("it is a resource");
+        };
+        let mut setup = Setup::new();
+        setup.more = ours();
+        let mut setup = setup.accepted();
+        setup.write_server(1, 101);
+        let own = Path::Resource(object, 0, resource).to_string();
+        for path in [&own, &format!("/{object}/0")] {
+            let answer = setup.write_in(DataFormat::Tlv, path, slice::from_ref(&wrong));
+            assert_eq!(answer, ResponseType::BadRequest, "{wrong:?}");
+        }
+        let answer = setup.write_in(DataFormat::Tlv, &own, slice::from_ref(&right));
+        assert_eq!(answer, ResponseType::Changed, "{right:?}");
+        assert_eq!(setup.finish(), ResponseType::Changed, "{right:?}");
+    }
 }
 
 /// What a sensor measures, and where it is.
@@ -1333,7 +1551,8 @@ fn links_may_be_to_what_is_written_later_and_have_to_be_links() {
     let mut setup = setup.accepted();
     let links = |text: &str| of(3304, 5752, Value::CoreLink(text.into()));
     for text in ["not a link", "</1/1>,"] {
-        let answer = setup.write("/3304/0", &[links(text)]);
+        // As a string, as it cannot be written as links.
+        let answer = setup.write("/3304/0", &[of(3304, 5752, text)]);
         assert_eq!(answer, ResponseType::BadRequest, "{text}");
     }
     let to_the_server = [of(3304, 5751, Value::ObjectLink(1, 1)), links("</1/1>")];
@@ -1496,18 +1715,23 @@ mod firmware {
         let mut request = Request::new(0, None);
         (installing.execute(0, 2, &arguments, &mut request)).unwrap();
         let pull = || FirmwareUpdate::new(Untouched).with_pull([Protocol::Https]);
-        let objects: [(Box<dyn Object>, Node); 3] = [
-            (Box::new(pull().without_push()), package.clone()),
-            (Box::new(pull()), uri(256)),
-            (Box::new(installing), package),
+        let (now, end) = (ResponseType::BadRequest, ResponseType::Changed);
+        let objects: [(Box<dyn Object>, Node, ResponseType); 3] = [
+            (Box::new(pull().without_push()), package.clone(), end),
+            // That is out of its range, and not taken at all.
+            (Box::new(pull()), uri(256), now),
+            (Box::new(installing), package, end),
         ];
-        for (object, node) in objects {
+        for (object, node, answer) in objects {
             let mut setup = Setup::new();
             setup.more = vec![object];
             let mut setup = setup.accepted();
             setup.write_server(1, 101);
-            assert_eq!(setup.write("/5/0", &[node]), ResponseType::Changed);
-            setup.refused_as(Inconsistency::Object(5));
+            assert_eq!(setup.write("/5/0", &[node]), answer);
+            match answer {
+                ResponseType::Changed => setup.refused_as(Inconsistency::Object(5)),
+                _ => assert_eq!(setup.finish(), ResponseType::Changed),
+            }
         }
     }
 
@@ -1707,9 +1931,34 @@ fn a_write_that_cannot_be_done_is_refused_and_leaves_no_trace() {
         ("/1/0", 11542, &[0xff, 0xff, 0xff]),
         ("/1/0", 110, br#"[{"n":"/0/0/0","vs":"coap://evil"}]"#),
         ("/1", 0, b"1"),
+        // For later (RFC 8428, section 4.9).
+        ("/1/0/1", 110, br#"[{"n":"/1/0/1","v":60,"t":5}]"#),
     ] {
         let answer = refused(&mut setup, path, format, payload);
         assert_eq!(answer, ResponseType::BadRequest, "{path} {format}");
+    }
+    // It says why (RFC 7252, section 5.5.2).
+    for (path, format, payload, why) in [
+        (
+            "/1/0/1",
+            0,
+            "soon",
+            "the value of /1/0/1 is not of its type",
+        ),
+        ("/3/0/13", 0, "5", "the resource 13 cannot be written"),
+        (
+            "/77/0",
+            110,
+            "[]",
+            "the object is not there, or not to be configured",
+        ),
+    ] {
+        let mut request = request(RequestType::Put, path);
+        request.add_option_as(CoapOption::ContentFormat, OptionValueU16(format));
+        request.payload = payload.into();
+        let answer = setup.ask(request);
+        assert_eq!(str::from_utf8(&answer.payload), Ok(why), "{path}");
+        assert!(answer.get_option(CoapOption::ContentFormat).is_none());
     }
     let answer = refused(&mut setup, "/1/0", 11543, b"{}");
     assert_eq!(answer, ResponseType::UnsupportedContentFormat);
@@ -2455,9 +2704,11 @@ fn a_configuration_that_is_not_consistent_can_be_corrected() {
     setup.refused_as(Inconsistency::Unpaired(Path::Instance(1, 0)));
     assert_eq!(setup.write("/1/0", &server(0, 101)), ResponseType::Changed);
     setup.refused_as(Inconsistency::ShortServerId(Path::Instance(1, 1)));
+    // Nothing is written with one that is out of its range.
     for id in [0, 65535, -1] {
-        assert_eq!(setup.write("/1/0", &server(0, id)), ResponseType::Changed);
-        setup.refused_as(Inconsistency::ShortServerId(Path::Instance(1, 0)));
+        let written = setup.write("/1/0", &server(0, id));
+        assert_eq!(written, ResponseType::BadRequest);
+        setup.refused_as(Inconsistency::ShortServerId(Path::Instance(1, 1)));
     }
     assert_eq!(setup.delete("/1/0"), ResponseType::Deleted);
     assert_eq!(
@@ -2480,6 +2731,61 @@ fn a_configuration_that_is_not_consistent_can_be_corrected() {
     setup.write_server(1, 101);
     assert_eq!(setup.finish(), ResponseType::Changed);
     assert!(matches!(setup.event(), Event::Finished { .. }));
+}
+
+/// LwM2M Core 1.1, table E.1-2.
+#[test]
+fn the_security_object_takes_what_is_in_the_ranges_of_its_table() {
+    let uri = |length: usize| format!("coaps://{}", "a".repeat(length - 8));
+    let cases: [(u16, Value, Value); 5] = [
+        (0, uri(256).as_str().into(), uri(255).as_str().into()),
+        (2, 5.into(), 0.into()),
+        (10, 65535.into(), 65534.into()),
+        (11, (-1).into(), 0.into()),
+        (12, (-1).into(), 0.into()),
+    ];
+    let bootstrap_server = |resource, value: Value| {
+        let mut nodes = new_bootstrap_account(5);
+        nodes.retain(|node| node.path != Path::Resource(0, 5, resource));
+        nodes.push(Node::new(Path::Resource(0, 5, resource), value));
+        nodes
+    };
+    for (resource, wrong, right) in cases {
+        let mut setup = Setup::started();
+        setup.write_server(1, 65534);
+        for (value, is_right) in [(wrong, false), (right, true)] {
+            // The times are for the account of a bootstrap server.
+            let (path, nodes) = match resource {
+                11 | 12 => ("/0/5".into(), bootstrap_server(resource, value)),
+                _ => {
+                    let path = Path::Resource(0, 1, resource);
+                    (path.to_string(), vec![Node::new(path, value)])
+                }
+            };
+            // The table has a range for the first two. That for the third is not in the definition.
+            let is_taken = is_right || resource > 2;
+            let answer = match is_taken {
+                true => ResponseType::Changed,
+                false => ResponseType::BadRequest,
+            };
+            assert_eq!(setup.write(&path, &nodes), answer, "{resource}");
+            if is_right {
+                assert_eq!(setup.finish(), ResponseType::Changed, "{resource}");
+            } else if is_taken {
+                setup.refused_as(match resource {
+                    10 => Inconsistency::ShortServerId(Path::Instance(0, 1)),
+                    _ => Inconsistency::Object(0),
+                });
+            }
+        }
+    }
+    // One of a server that has no Short Server ID.
+    let mut setup = Setup::started();
+    setup.write_server(1, 101);
+    let mut nodes = security(1, 101);
+    nodes.pop();
+    assert_eq!(setup.write("/0/1", &nodes), ResponseType::Changed);
+    setup.refused_as(Inconsistency::ShortServerId(Path::Instance(0, 1)));
 }
 
 #[test]
@@ -2581,6 +2887,89 @@ fn keys_are_not_in_any_debug_output() {
     );
 }
 
+/// LwM2M 1.0.2, appendix E.
+#[test]
+fn a_device_of_1_0_does_not_have_the_resources_of_1_1() {
+    let after = |version, path: &str, node: Node| {
+        let config = Config {
+            version,
+            ..Config::default()
+        };
+        let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+        let mut setup = Setup::with(config, account);
+        setup.more = ours();
+        let mut setup = setup.accepted();
+        setup.write_server(1, 101);
+        let Path::Resource(object, instance, id) = node.path else {
+            panic!("it is a resource");
+        };
+        let alone = setup.write_in(DataFormat::Tlv, path, slice::from_ref(&node));
+        let unknown = Node::new(Path::Resource(object, instance, 999), node.value.clone());
+        let at_unknown = unknown.path.to_string();
+        let missing = setup.write_in(DataFormat::Tlv, &at_unknown, &[unknown]);
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        let value = setup.call(|_, objects, _| {
+            let object = view::find(objects, object).unwrap();
+            object.has(instance, id)
+        });
+        (alone, missing, value)
+    };
+    for node in [
+        Node::new(Path::Resource(1, 1, 13), Value::Unsigned(1)),
+        Node::new(Path::Resource(1, 1, 23), true.into()),
+        of(4, 11, 3),
+        of(4, 12, 5),
+    ] {
+        let path = node.path.to_string();
+        let (alone, missing, is_there) = after(ProtocolVersion::V1_0, &path, node.clone());
+        assert_eq!(alone, missing, "{path}");
+        assert_ne!(alone, ResponseType::Changed, "{path}");
+        assert!(!is_there, "{path}");
+        let (alone, _, is_there) = after(ProtocolVersion::V1_1, &path, node);
+        assert_eq!((alone, is_there), (ResponseType::Changed, true), "{path}");
+    }
+}
+
+/// LwM2M Core 1.1.1 and LwM2M 1.0.2, appendix E.4.
+#[test]
+fn a_bootstrap_server_cannot_give_the_device_another_binding() {
+    let finish = |binding: Option<&str>, written: &str| {
+        let config = Config {
+            binding: binding.map(Into::into),
+            ..Config::default()
+        };
+        let account = SecurityAccount::bootstrap(BOOTSTRAP_URI, Credentials::None);
+        let mut setup = Setup::with(config, account).accepted();
+        setup.write_server(1, 101);
+        let answer = setup.write("/3/0/16", &[of(3, 16, written)]);
+        assert_eq!(answer, ResponseType::Changed);
+        let is_done = match setup.finish() {
+            ResponseType::Changed => true,
+            _ => {
+                setup.refused_as(Inconsistency::Object(3));
+                false
+            }
+        };
+        // It has its own all the same.
+        assert_eq!(setup.holds(3, 16), Some(binding.unwrap_or("U").into()));
+        is_done
+    };
+    for (own, written, expected) in [
+        (Some("U"), "U", true),
+        (Some("U"), "UQ", false),
+        (Some("U"), "UT", false),
+        (Some("U"), "S", false),
+        (Some("UQ"), "UQ", true),
+        (Some("UQ"), "U", false),
+        (Some("UT"), "TU", true),
+        // It does not know what the client has.
+        (None, "UQ", true),
+        (None, "S", false),
+    ] {
+        assert_eq!(finish(own, written), expected, "{own:?} {written}");
+    }
+}
+
 #[test]
 fn a_device_of_1_0_says_less() {
     let config = Config {
@@ -2594,10 +2983,7 @@ fn a_device_of_1_0_says_less() {
     assert_eq!(queries(&request), ["ep=dev"]);
     setup.receive(&reply(&request, ResponseType::Changed));
     setup.write_server(1, 101);
-    assert_eq!(
-        setup.discover("/0"),
-        "</>;lwm2m=1.0,</0>;ver=1.1,</0/0>,</0/1>;ssid=101"
-    );
+    assert_eq!(setup.discover("/0"), "</>;lwm2m=1.0,</0/0>,</0/1>;ssid=101");
     let lifetime = Node::new(Path::Resource(1, 0, 1), Value::Integer(60));
     let written = setup.write_in(DataFormat::Json, "/1/0", &[lifetime]);
     assert_eq!(written, ResponseType::Changed);
@@ -2772,6 +3158,19 @@ mod rights {
         let deleted = deleted.collect();
         let access = setup.more[0].access_control().unwrap();
         (access.instances.values().cloned().collect(), deleted)
+    }
+
+    /// LwM2M Core 1.1.1, section 6.1.7.5.
+    #[test]
+    fn an_instance_that_is_written_whole_has_no_rights_but_those_in_it() {
+        let mut access = AccessControl::default();
+        let rights = Rights::new(3311, 0, 101).grant(102, AccessRights::READ);
+        access.instances.insert(0, rights);
+        let whole = Values::from([(0, 3311.into()), (1, 0.into()), (3, 101.into())]);
+        let changes = BTreeMap::from([(0, Change::Replace(whole))]);
+        assert!(access.has(0, 2) && access.accepts(&changes));
+        access.configure(changes);
+        assert!(access.instances.contains_key(&0) && !access.has(0, 2));
     }
 
     #[test]

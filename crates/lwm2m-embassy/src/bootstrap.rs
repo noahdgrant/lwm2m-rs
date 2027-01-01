@@ -473,7 +473,7 @@ impl<O: Objects, R: Random> Running<'_, O, R> {
             let own = own_address(&stack, &link.server);
             if own != address {
                 address = own;
-                link.is_up = own.is_some();
+                link.address = own;
                 if let Some(own) = own {
                     let last = self.bootstrap.last.map(|(_, last)| last);
                     link.network_is_back(last == Some(own), &mut self);
@@ -554,7 +554,7 @@ impl<O: Objects, R: Random> Running<'_, O, R> {
         if let Err(StoredError::NotTaken(what)) = machine.stored(&done.changes, self.objects, now())
         {
             // An object is not what it was, though nobody else has it.
-            link.is_up = own_address(&stack, &link.server).is_some();
+            link.address = own_address(&stack, &link.server);
             self.transmit(link, buffer);
             let retry_at = match self.bootstrap.machine.poll_event() {
                 Some(Event::Failed { retry_at, .. }) => retry_at.map(instant),
@@ -569,12 +569,12 @@ impl<O: Objects, R: Random> Running<'_, O, R> {
         let end = Instant::now() + LINGER;
         while Instant::now() < end {
             // The server has no more rights, so nothing gets to any object.
+            link.address = own_address(&stack, &link.server);
             while link.receive(buffer, &mut self) {}
             if link.take_failed() {
                 // The server has ended the session, so it does not ask again.
                 break;
             }
-            link.is_up = own_address(&stack, &link.server).is_some();
             self.transmit(link, buffer);
             select(link.wait_receive_ready(), Timer::at(end)).await;
         }

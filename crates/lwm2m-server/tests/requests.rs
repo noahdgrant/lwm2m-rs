@@ -7,7 +7,7 @@ use std::time::Duration;
 use common::{Address, Device, START, TestServer, content, events, response, seconds, server_with};
 use lwm2m_core::{
     attributes::{AttributeChanges, AttributeError, Change},
-    blockwise::{Event as Received, Failure},
+    blockwise::{Event as Received, Failure, Params, Transfers},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
     data::{DataFormat, DecodeError, DecodeOptions, EncodeError, Node, Value, ValueType},
     links::ParseLinksError,
@@ -101,6 +101,8 @@ fn run(
 ) -> (Packet, Result<Content, RequestError>) {
     let sent = server.send(id, request, START).unwrap();
     let asked = device.asked(server, START);
+    // LwM2M Transport 1.1, section 6.4.
+    assert_eq!(asked.header.get_type(), MessageType::Confirmable);
     device.respond(server, &asked, answer, START);
     let (ended, result) = ended(server);
     assert_eq!(ended, sent);
@@ -272,8 +274,33 @@ fn the_alternate_path_is_before_every_path_and_not_in_the_answer() {
         assert_eq!(paths, [DEVICE, Path::Resource(3, 0, 1)]);
     }
 
+    let mut attributes = AttributeChanges::default();
+    attributes.min_period = Change::Set(1);
+    for (request, code, line) in [
+        (
+            Request::write_attributes(DEVICE, attributes),
+            ResponseType::Changed,
+            "Put /a/b/3/0?pmin=1",
+        ),
+        (
+            Request::execute(REBOOT, ""),
+            ResponseType::Changed,
+            "Post /a/b/3/0/4",
+        ),
+        (
+            Request::delete(Path::Instance(5, 2)),
+            ResponseType::Deleted,
+            "Delete /a/b/5/2",
+        ),
+    ] {
+        let (asked, result) = run(&mut world, &request, response(code));
+        assert_eq!(show(&asked), line);
+        assert_eq!(result, Ok(Content::Done));
+    }
+
     let request = Request::write(DEVICE, [text(MANUFACTURER, "Example")]);
     let (asked, _) = run(&mut world, &request, response(ResponseType::Changed));
+    assert_eq!(show(&asked), "Put /a/b/3/0 ct=110");
     let root = "/a/b".parse().unwrap();
     let options = DecodeOptions::default().with_root(Some(&root));
     let decoded = DataFormat::SenmlJson.decode(DEVICE, &asked.payload, options, |_, _| None);
@@ -464,10 +491,69 @@ fn a_device_of_1_0_may_answer_in_its_json() {
         assert_eq!(result, Ok(Content::Nodes(nodes.clone())));
 
         let read = read.clone().with_format(DataFormat::Json);
-        let (asked, result) = run(&mut world, &read, content(11543, ""));
-        assert_eq!(show(&asked), format!("{line} accept=11543"));
-        assert_eq!(result, Ok(Content::Nodes(vec![])));
+        for nothing in ["", r#"{"e":[]}"#] {
+            let (asked, result) = run(&mut world, &read, content(11543, nothing));
+            assert_eq!(show(&asked), format!("{line} accept=11543"));
+            assert_eq!(result, Ok(Content::Nodes(vec![])));
+        }
     }
+}
+
+/// LwM2M Transport 1.1, section 6.4.4.
+#[test]
+fn an_answer_without_a_payload_has_no_values() {
+    let mut world = registered(Config::default());
+    for (number, format) in [
+        (110, DataFormat::SenmlJson),
+        (112, DataFormat::SenmlCbor),
+        (11542, DataFormat::Tlv),
+        (11543, DataFormat::Json),
+    ] {
+        for path in [Path::Object(2), DEVICE, Path::Resource(3, 0, 7)] {
+            let (_, result) = run(&mut world, &Request::read(path), content(number, ""));
+            assert_eq!(result, Ok(Content::Nodes(vec![])), "{format:?} {path}");
+        }
+        if matches!(number, 110 | 112) {
+            let request = Request::read_composite([MANUFACTURER, OFFSET]).with_format(format);
+            let (_, result) = run(&mut world, &request, content(number, ""));
+            assert_eq!(result, Ok(Content::Nodes(vec![])), "{format:?}");
+        }
+    }
+    // In a format for one value it is that value, when it can be empty.
+    let read = Request::read(MANUFACTURER);
+    let (_, result) = run(&mut world, &read, content(0, ""));
+    assert_eq!(result, Ok(Content::Nodes(vec![text(MANUFACTURER, "")])));
+    let (_, result) = run(&mut world, &read, content(60, ""));
+    let reason = result.err().map(unreadable);
+    assert_eq!(reason, Some(Some(Unreadable::Data(DecodeError::Malformed))));
+}
+
+/// LwM2M 1.0.2, section 6.4.4.
+#[test]
+fn a_request_in_the_json_of_1_0_has_a_value_and_no_time() {
+    let v1_0 = "ep=dev&lt=600&lwm2m=1.0";
+    let (mut server, mut device, id) = registered_with(Config::default(), v1_0, "</3/0>");
+    let levels = Path::Resource(3, 0, 7);
+    let timed = || [text(MANUFACTURER, "x"), text(OFFSET, "x").with_time(-5.0)];
+    for (request, error) in [
+        (Request::write(DEVICE, []), EncodeError::Value(DEVICE)),
+        (
+            Request::write(levels, [Node::new(levels, Value::Empty)]),
+            EncodeError::Value(levels),
+        ),
+        (Request::create(3, []), EncodeError::Value(Path::Object(3))),
+        (Request::write(DEVICE, timed()), EncodeError::Time(OFFSET)),
+        (
+            Request::partial_update(DEVICE, timed()),
+            EncodeError::Time(OFFSET),
+        ),
+        (Request::create(3, timed()), EncodeError::Time(OFFSET)),
+    ] {
+        let request = request.with_format(DataFormat::Json);
+        let result = server.send(&id, &request, START);
+        assert_eq!(result, Err(RequestError::Encode(error)));
+    }
+    assert!(device.exchange(&mut server, START).is_empty());
 }
 
 #[test]
@@ -507,6 +593,9 @@ fn a_write_is_in_a_format_the_device_has() {
         ),
         // SenML has no empty instance.
         (V1_1, "110 11542", Request::create(5, one_object), 11542),
+        // Nor a list of nothing (RFC 8428, section 3).
+        (V1_1, "112 110 11542", Request::create(5, []), 11542),
+        (V1_1, "112 110 11542", Request::write(DEVICE, []), 11542),
         (
             V1_1,
             "110",
@@ -601,6 +690,20 @@ fn what_cannot_be_sent_is_refused_at_once() {
             Request::write_composite([text(OFFSET, "x"), Node::new(REBOOT, Value::Empty)]),
             RequestError::Encode(EncodeError::Value(REBOOT)),
         ),
+        // It is no list of links (RFC 6690, section 2).
+        (
+            Request::write(OFFSET, [Node::new(OFFSET, Value::CoreLink("/3/0".into()))]),
+            RequestError::Encode(EncodeError::Value(OFFSET)),
+        ),
+        // Only TLV can write nothing (RFC 8428, section 3).
+        (
+            Request::write(DEVICE, []).with_format(DataFormat::SenmlCbor),
+            RequestError::Encode(EncodeError::Value(DEVICE)),
+        ),
+        (
+            Request::create(3, []).with_format(DataFormat::SenmlJson),
+            RequestError::Encode(EncodeError::Value(Path::Object(3))),
+        ),
         // It would write nothing in place of the value.
         (
             Request::write_attributes(MANUFACTURER, AttributeChanges::default()),
@@ -643,6 +746,42 @@ fn a_refusal_gives_its_code_and_what_it_says() {
         error.to_string(),
         "the device refused with 4.04: no such thing"
     );
+}
+
+/// RFC 7252, section 5.5.1.
+#[test]
+fn the_payload_of_an_error_is_no_text_when_it_has_another_format() {
+    let mut world = registered(Config::default());
+    for (format, said) in [(0, ": 7"), (60, "")] {
+        let mut refusal = content(format, "7");
+        refusal.header.code = response(ResponseType::BadRequest).header.code;
+        let (_, result) = run(&mut world, &Request::read(DEVICE), refusal);
+        let error = result.unwrap_err();
+        let expected = format!("the device refused with 4.00{said}");
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
+/// RFC 7252, section 5.2.
+#[test]
+fn a_device_with_a_code_that_is_not_known_counts_by_its_class() {
+    let mut world = registered(Config::default());
+    let answer = |class: u8| {
+        let mut answer = response(ResponseType::Changed);
+        answer.header.code = MessageClass::from(class << 5 | 30);
+        answer
+    };
+    let (_, result) = run(&mut world, &Request::execute(REBOOT, ""), answer(2));
+    assert_eq!(result, Ok(Content::Done));
+    // There is no value to give.
+    let (_, result) = run(&mut world, &Request::read(DEVICE), answer(2));
+    let reason = Unreadable::Code;
+    assert!(
+        matches!(&result, Err(RequestError::Unreadable { reason: why, .. }) if *why == reason),
+        "{result:?}"
+    );
+    let (_, result) = run(&mut world, &Request::execute(REBOOT, ""), answer(4));
+    assert!(matches!(result, Err(RequestError::Refused { .. })));
 }
 
 #[test]
@@ -713,7 +852,7 @@ fn an_answer_that_cannot_be_read_says_why() {
         (&read_all, no_format, Unreadable::Format(None)),
         (&read_all, changed, Unreadable::Code),
         (&discover, content(40, "</3"), links.clone()),
-        (&discover, content(40, [0xFF]), links),
+        (&discover, content(40, b"</3/0>;x=\"\xff\""), links),
         (&discover, content(0, "</3>"), Unreadable::Format(Some(0))),
         (&execute, no_content, Unreadable::Code),
         // The last, as it acknowledges nothing (RFC 7252, section 4.2).
@@ -767,6 +906,43 @@ fn the_types_of_values_come_from_the_model() {
     assert_eq!(result, Ok(Content::Nodes(vec![typed])));
     let (_, result) = run(&mut world, &Request::read(MANUFACTURER), content(0, "x"));
     assert_eq!(result, Ok(Content::Nodes(vec![text(MANUFACTURER, "x")])));
+}
+
+/// LwM2M Core 1.1, tables E.1-2 to E.8-2.
+#[test]
+fn the_values_of_each_object_of_the_specification_have_their_types() {
+    let cases: [(u16, u16, &str, Value); 14] = [
+        (1, 1, "300", Value::Integer(300)),
+        (1, 6, "1", Value::Boolean(true)),
+        (1, 11, "115", Value::Unsigned(115)),
+        (2, 0, "3311", Value::Integer(3311)),
+        (2, 3, "65535", Value::Integer(65535)),
+        (3, 9, "80", Value::Integer(80)),
+        (3, 13, "1800000000", Value::Time(1_800_000_000)),
+        (4, 2, "-97", Value::Integer(-97)),
+        (4, 8, "7", Value::Integer(7)),
+        (5, 5, "9", Value::Integer(9)),
+        (6, 0, "-43.5723", Value::Float(-43.5723)),
+        (6, 5, "60", Value::Time(60)),
+        (7, 2, "3", Value::Integer(3)),
+        (7, 8, "0", Value::Integer(0)),
+    ];
+    let mut world = registered(Config::default());
+    for (object, resource, payload, value) in cases {
+        let path = Path::Resource(object, 0, resource);
+        let (_, result) = run(&mut world, &Request::read(path), content(0, payload));
+        assert_eq!(
+            result,
+            Ok(Content::Nodes(vec![Node::new(path, value)])),
+            "{path}"
+        );
+    }
+    // One of the protocols of a device that nobody knows is no error, and the others are there.
+    let protocols = Path::Resource(5, 0, 8);
+    let json = r#"[{"bn":"/5/0/8/","n":"0","v":1},{"n":"1","v":200}]"#;
+    let (_, result) = run(&mut world, &Request::read(protocols), content(110, json));
+    let of = |id, number| Node::new(Path::ResourceInstance(5, 0, 8, id), Value::Integer(number));
+    assert_eq!(result, Ok(Content::Nodes(vec![of(0, 1), of(1, 200)])));
 }
 
 #[test]
@@ -1001,6 +1177,79 @@ fn requests_to_a_device_that_is_gone_all_end() {
         .map(|id| (*id, RequestError::TimedOut))
         .collect();
     assert_eq!(errors(&events(&mut server)), expected);
+}
+
+#[test]
+fn a_device_that_acknowledges_and_does_not_respond_gets_a_byte_a_second() {
+    // RFC 7252, section 4.7, for one that registers again every few minutes.
+    for query in [V1_1, "ep=dev&lt=600&lwm2m=1.1&Q"] {
+        for size in [1, 200, 900] {
+            let (mut server, mut device, mut id) =
+                registered_with(Config::default(), query, OBJECTS);
+            let (hour, mut bytes) = (3600, 0);
+            for second in 0..hour {
+                let now = START + seconds(second);
+                server.handle_timeout(now);
+                events(&mut server);
+                if second % 300 == 299 {
+                    // It has restarted.
+                    let ids = u32::try_from(second).unwrap();
+                    device.transfers = Transfers::new(Params::default(), ids);
+                    device.send(RequestType::Post, &format!("/rd?{query}"), OBJECTS);
+                    let up = device.transfers.poll_transmit(now).unwrap();
+                    server.receive(device.address, &up, now);
+                    id = server.by_endpoint("dev").unwrap().id;
+                }
+                let value = text(MANUFACTURER, &"a".repeat(size));
+                let write = Request::write(MANUFACTURER, vec![value]);
+                // It is refused when enough of them wait.
+                let _ = server.send(&id, &write, now);
+                while let Some((_, datagram)) = server.poll_transmit(now) {
+                    let packet = Packet::from_bytes(&datagram).unwrap();
+                    if matches!(packet.header.code, MessageClass::Request(_)) {
+                        bytes += datagram.len();
+                        let [high, low] = packet.header.message_id.to_be_bytes();
+                        server.receive(device.address, &[0x60, 0, high, low], now);
+                    }
+                }
+            }
+            let limit = usize::try_from(hour).unwrap() + 247 + size + 50;
+            assert!(bytes <= limit, "{query}, {size}: {bytes}");
+            assert!(bytes > size, "{query}, {size}: {bytes}");
+        }
+    }
+}
+
+#[test]
+fn a_device_that_does_not_respond_is_not_taken_for_another_after_its_registration() {
+    // RFC 7252, section 4.7.
+    let query = "ep=dev&lt=60&lwm2m=1.1";
+    let (mut server, mut device, id) = registered_with(Config::default(), query, OBJECTS);
+    let large = Request::write(MANUFACTURER, vec![text(MANUFACTURER, &"a".repeat(900))]);
+    server.send(&id, &large, START).unwrap();
+    let asked = device.asked(&mut server, START);
+    device.transfers.acknowledge(&asked);
+    device.exchange(&mut server, START);
+    // The address had nothing to do for longer than a message ID counts.
+    let later = START + seconds(500);
+    while let Some(at) = server.poll_timeout().filter(|at| *at <= later) {
+        server.handle_timeout(at);
+    }
+    assert_eq!(server.by_id(&id), None);
+    device.ask(
+        &mut server,
+        RequestType::Post,
+        &format!("/rd?{query}"),
+        OBJECTS,
+        later,
+    );
+    let id = server.by_endpoint("dev").unwrap().id;
+    server.send(&id, &Request::read(DEVICE), later).unwrap();
+    assert_eq!(server.poll_transmit(later), None);
+    // And then it is forgotten.
+    while let Some(at) = server.poll_timeout() {
+        server.handle_timeout(at);
+    }
 }
 
 #[test]

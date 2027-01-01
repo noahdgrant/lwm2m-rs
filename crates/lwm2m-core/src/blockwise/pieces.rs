@@ -5,7 +5,9 @@ use core::time::Duration;
 
 use coap_lite::{CoapOption, Packet, ResponseType};
 
-use super::{Block, Event, Key, Transfers, bare, differs, size_option, whole, without};
+use super::{
+    Block, Event, Key, Transfers, bare, differs, resource, size_option, smaller, whole, without,
+};
 
 /// A request that is handed over block by block.
 pub(super) struct Stream {
@@ -13,6 +15,8 @@ pub(super) struct Stream {
     key: Key,
     /// The first block, without its payload.
     first: Packet,
+    /// What it says of the blocks of the response.
+    block2: Option<Block>,
     /// Where the next block starts.
     next: usize,
     /// The block that the caller has yet to answer.
@@ -56,9 +60,13 @@ impl Transfers {
         self.streams.iter().any(|stream| stream.key == key)
     }
 
-    /// Ends the request in pieces to the same path, for one that takes its place.
-    pub(super) fn end_stream_like(&mut self, request: &Packet) {
-        self.end_streams(|stream| path(&stream.first).eq(path(request)));
+    /// Ends the request in pieces to the same resource, for one that takes its place. One in blocks
+    /// does so with any query, as there is only one in pieces to a path.
+    pub(super) fn end_stream_like(&mut self, request: &Packet, in_blocks: bool) {
+        self.end_streams(|stream| match in_blocks {
+            true => path(&stream.first).eq(path(request)),
+            false => resource(&stream.first) == resource(request),
+        });
     }
 
     /// Ends those that the peer did not go on with.
@@ -79,7 +87,13 @@ impl Transfers {
 
     /// Hands over a block, if it is the next of its request. One that is not changes nothing, as it
     /// may be an old one that the network repeats.
-    pub(super) fn receive_piece(&mut self, packet: Packet, block: Block, now: Duration) {
+    pub(super) fn receive_piece(
+        &mut self,
+        packet: Packet,
+        block: Block,
+        block2: Option<Block>,
+        now: Duration,
+    ) {
         if block.more && packet.payload.len() != block.size.bytes() {
             return self.reply(&packet, bare(ResponseType::BadRequest));
         }
@@ -92,6 +106,7 @@ impl Transfers {
                 id: self.next_stream,
                 key: Key::of(&packet),
                 first: without(&packet, &[]),
+                block2: None,
                 next: 0,
                 asked: None,
                 expires: None,
@@ -115,8 +130,9 @@ impl Transfers {
             more: block.more,
         });
         stream.expires = Some(now.saturating_add(self.params.idle_timeout));
-        let transfer = stream.id;
-        self.remember_asked(&packet, key, Some(block), None);
+        stream.block2 = smaller(stream.block2, block2);
+        let (transfer, block2) = (stream.id, stream.block2);
+        self.remember_asked(&packet, key, Some(block), block2);
         let size = size_option(&packet, CoapOption::Size1);
         self.events.push_back(Event::Piece {
             transfer,
@@ -243,6 +259,41 @@ mod tests {
     }
 
     #[test]
+    fn a_response_other_than_continue_is_the_final_one() {
+        let codes = [
+            (ResponseType::Continue, true),
+            (ResponseType::Changed, false),
+            (ResponseType::InternalServerError, false),
+        ];
+        for (code, more) in codes {
+            let mut transfers = transfers(BlockSize::B32);
+            receive(&mut transfers, &block(1, 0, true, BlockSize::B32), NOW);
+            let (_, _, request) = piece(&mut transfers);
+            let answer = respond(&mut transfers, &request, code);
+            let option = answer.get_first_option(CoapOption::Block1);
+            assert_eq!(option, Some(&vec![u8::from(more) << 3 | 1]));
+        }
+    }
+
+    #[test]
+    fn a_response_to_pieces_has_the_blocks_that_the_first_asked_for() {
+        let mut transfers = transfers(BlockSize::B32);
+        let first = block(1, 0, true, BlockSize::B32);
+        let mut first = Packet::from_bytes(&first).unwrap();
+        first.add_option(CoapOption::Block2, vec![]);
+        receive(&mut transfers, &first.to_bytes().unwrap(), NOW);
+        let (_, _, request) = piece(&mut transfers);
+        respond(&mut transfers, &request, ResponseType::Continue);
+        receive(&mut transfers, &block(2, 1, false, BlockSize::B32), NOW);
+        let (_, _, request) = piece(&mut transfers);
+        let mut response = Packet::new();
+        response.header.code = MessageClass::Response(ResponseType::Changed);
+        response.payload = vec![0; 20];
+        transfers.respond(&request, response).unwrap();
+        assert_eq!(sent(&mut transfers).payload.len(), 16);
+    }
+
+    #[test]
     fn a_block_is_handed_over_once_while_it_is_not_answered() {
         let mut transfers = transfers(BlockSize::B32);
         let datagram = block(1, 0, true, BlockSize::B32);
@@ -257,6 +308,30 @@ mod tests {
         respond(&mut transfers, &request, ResponseType::Continue);
         receive(&mut transfers, &block(3, 1, true, BlockSize::B32), NOW);
         assert_eq!(piece(&mut transfers).1, 32);
+    }
+
+    #[test]
+    fn a_piece_that_is_not_as_long_as_it_says_is_refused() {
+        let mut transfers = transfers(BlockSize::B32);
+        let mut id = 0;
+        for number in [0, 1] {
+            for length in [0, 31, 33] {
+                id += 1;
+                let datagram = block(id, number, true, BlockSize::B32);
+                let mut wrong = Packet::from_bytes(&datagram).unwrap();
+                wrong.payload.resize(length, 0);
+                receive(&mut transfers, &wrong.to_bytes().unwrap(), NOW);
+                assert_eq!(transfers.poll_event(), None);
+                assert_eq!(sent(&mut transfers).header.get_code(), "4.00");
+            }
+            // The right one is still taken.
+            id += 1;
+            let datagram = block(id, number, true, BlockSize::B32);
+            receive(&mut transfers, &datagram, NOW);
+            let (_, offset, request) = piece(&mut transfers);
+            assert_eq!(offset, usize::from(number) * 32);
+            respond(&mut transfers, &request, ResponseType::Continue);
+        }
     }
 
     #[test]

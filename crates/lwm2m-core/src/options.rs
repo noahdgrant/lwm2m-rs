@@ -54,6 +54,19 @@ fn rule(number: u16, in_request: bool) -> Option<Rule> {
     Some(Rule { length, repeatable })
 }
 
+/// The options that say where something is, but for Location-Path and Location-Query. They are reserved,
+/// and nothing says yet what they mean (RFC 7252, section 5.10.7).
+const RESERVED_LOCATION: [u16; 4] = [128, 132, 136, 140];
+
+/// One of those that is there with a location, which then cannot be told.
+fn not_supported(packet: &Packet) -> Option<u16> {
+    let has = |number: &u16| packet.get_option(CoapOption::from(*number)).is_some();
+    let mut location = [CoapOption::LocationPath, CoapOption::LocationQuery].map(u16::from);
+    let has_location = location.iter_mut().any(|number| has(number));
+    let mut reserved = RESERVED_LOCATION.into_iter();
+    reserved.find(|number| has_location && has(number))
+}
+
 /// Whether an option has to be understood (RFC 7252, section 5.4.6).
 fn is_critical(number: u16) -> bool {
     number % 2 == 1
@@ -71,9 +84,16 @@ fn is_request(packet: &Packet) -> bool {
 /// Fails with the number of the first critical option that is not understood. The elective ones that
 /// are wrong are taken out, so that whoever reads the message need not look. Those with an unknown
 /// number stay: they may tell one request in blocks from another.
+///
+/// A request with a location that has a part which is not supported fails too, though that option is
+/// elective (section 5.10.7). Nobody answers a response, so one is as if it had no location.
 pub(crate) fn check(packet: &mut Packet) -> Result<(), u16> {
     let in_request = is_request(packet);
-    let mut is_clean = true;
+    let not_supported = not_supported(packet);
+    if in_request && let Some(number) = not_supported {
+        return Err(number);
+    }
+    let mut is_clean = not_supported.is_none();
     for (&number, values) in packet.options() {
         let is_right = match rule(number, in_request) {
             Some(rule) => {
@@ -97,6 +117,12 @@ pub(crate) fn check(packet: &mut Packet) -> Result<(), u16> {
         clean.set_token(packet.get_token().to_vec());
         clean.payload = core::mem::take(&mut packet.payload);
         for (&number, values) in packet.options() {
+            let option = CoapOption::from(number);
+            if not_supported.is_some()
+                && matches!(option, CoapOption::LocationPath | CoapOption::LocationQuery)
+            {
+                continue;
+            }
             let rule = rule(number, in_request);
             let most = match &rule {
                 Some(rule) if !rule.repeatable => 1,
@@ -223,6 +249,40 @@ mod tests {
         }
         // No-Response, which is elective.
         assert_eq!(left(GET, 258, &[1, 1]), Ok(vec![0, 1]));
+    }
+
+    #[test]
+    fn a_location_with_a_part_that_is_not_supported_is_none() {
+        for number in [128, 132, 136, 140] {
+            for location in [CoapOption::LocationPath, CoapOption::LocationQuery] {
+                let with = |code| {
+                    let mut packet = Packet::new();
+                    packet.header.code = code;
+                    packet.add_option(location, b"rd".to_vec());
+                    packet.add_option(CoapOption::Unknown(number), vec![1]);
+                    packet.payload = vec![8; 5];
+                    let checked = check(&mut packet);
+                    (packet, checked)
+                };
+                assert_eq!(with(GET).1, Err(number));
+                let (response, checked) = with(CONTENT);
+                assert_eq!(checked, Ok(()));
+                assert!(response.get_option(location).is_none());
+                assert_eq!(response.payload, [8; 5]);
+            }
+            // Without a location, and next to another number, it is any other option.
+            for code in [GET, CONTENT] {
+                assert_eq!(left(code, number, &[1]), Ok(vec![0]));
+            }
+        }
+        for code in [GET, CONTENT] {
+            let mut packet = Packet::new();
+            packet.header.code = code;
+            packet.add_option(CoapOption::LocationPath, b"rd".to_vec());
+            packet.add_option(CoapOption::Unknown(144), vec![1]);
+            assert_eq!(check(&mut packet), Ok(()));
+            assert!(packet.get_option(CoapOption::LocationPath).is_some());
+        }
     }
 
     #[test]

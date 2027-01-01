@@ -100,7 +100,8 @@ struct Entry {
     about: About,
     acl: BTreeMap<u16, u16>,
     owner: u16,
-    /// Whether the owner is a number that no server can have. It is nobody then, until it is corrected.
+    /// Whether it has no owner, as the bootstrap server has left it out. It is nobody then, until it is
+    /// corrected.
     is_bad: bool,
     /// The resources that the bootstrap server has written, but for an owner that T4 has changed since.
     written: BTreeSet<u16>,
@@ -623,7 +624,7 @@ impl Run {
         if entries.is_empty() {
             return;
         }
-        // Also what they say, but for an owner that cannot be.
+        // Also what they say.
         let format = DataFormat::SenmlCbor;
         let answer = self.setup.get("/2", format.content_format());
         let kind = |_, _| Some(ValueType::Integer);
@@ -632,17 +633,18 @@ impl Run {
         let read: BTreeSet<_> = read.unwrap().into_iter().map(|it| numbers(&it)).collect();
         let mut expected = BTreeSet::new();
         for (id, entry) in &self.model.state.entries {
-            let owner = if entry.is_bad {
-                70_000
-            } else {
-                entry.owner.into()
-            };
-            let of = [
+            let mut of = vec![
                 (0, entry.about.0.into()),
                 (1, entry.about.1.into()),
-                (3, owner),
+                (3, entry.owner.into()),
             ];
-            expected.extend(of.map(|(it, value)| (Path::Resource(2, *id, it), value)));
+            if entry.is_bad {
+                of.pop();
+            }
+            expected.extend(
+                of.into_iter()
+                    .map(|(it, value)| (Path::Resource(2, *id, it), value)),
+            );
             let acl = entry.acl.iter();
             expected.extend(acl.map(|(server, bits)| {
                 (Path::ResourceInstance(2, *id, 2, *server), i64::from(*bits))
@@ -765,6 +767,10 @@ impl Run {
 
     fn write_entry(&mut self) {
         let mut entry = self.dice.entry();
+        entry.is_bad = self.dice.percent(10);
+        if entry.is_bad {
+            entry.owner = NOBODY;
+        }
         entry.write(0..4);
         // In the place of what there is, or where none ever was.
         let entries = &self.model.state.entries;
@@ -781,6 +787,9 @@ impl Run {
             number(1, entry.about.1),
             number(3, entry.owner),
         ];
+        if entry.is_bad {
+            nodes.pop();
+        }
         nodes.extend(acl_nodes(id, &entry.acl));
         let written = self.setup.write(&format!("/2/{id}"), &nodes);
         assert_eq!(written, ResponseType::Changed);
@@ -816,17 +825,9 @@ impl Run {
                 0
             }
             _ => {
-                entry.is_bad = self.dice.percent(15);
-                entry.owner = if entry.is_bad {
-                    NOBODY
-                } else {
-                    self.dice.server()
-                };
-                if entry.is_bad {
-                    70_000
-                } else {
-                    entry.owner.into()
-                }
+                entry.is_bad = false;
+                entry.owner = self.dice.server();
+                entry.owner.into()
             }
         };
         let nodes = match resource {
@@ -1670,26 +1671,29 @@ fn what_the_rights_are_about_can_be_changed_after_a_deleted_account_has_changed_
 }
 
 #[test]
-fn rights_with_a_value_that_cannot_be_can_be_corrected() {
+fn rights_without_an_owner_can_be_corrected() {
     for is_written_first in [false, true] {
         let [(mut setup, _, _), _] = both(&[(0, rights((LIGHT, 0), 102, &[101]))]);
-        let bad = [number(0, 3, 70_000)];
+        // Without an owner.
+        let right = Node::new(Path::ResourceInstance(2, 0, 2, 101), 1.into());
+        let bad = [number(0, 0, LIGHT.into()), number(0, 1, 0), right];
         if is_written_first {
-            assert_eq!(setup.write("/2/0/3", &bad), ResponseType::Changed);
+            assert_eq!(setup.write("/2/0", &bad), ResponseType::Changed);
         }
         assert_eq!(setup.delete("/0/1"), ResponseType::Deleted);
         setup.write_server(1, 101);
-        assert_eq!(setup.write("/2/0/3", &bad), ResponseType::Changed);
+        if !is_written_first {
+            let bad = &bad[..2];
+            assert_eq!(setup.write("/2/0", bad), ResponseType::Changed);
+        }
         assert_eq!(setup.finish(), ResponseType::NotAcceptable);
         let owner = [number(0, 3, 102)];
         assert_eq!(setup.write("/2/0/3", &owner), ResponseType::Changed);
         assert_eq!(setup.finish(), ResponseType::Changed);
-        // The right went with the account all the same.
-        assert!(
-            access(&mut setup)
-                .values()
-                .eq(&[rights((LIGHT, 0), 102, &[])])
-        );
+        // What the bootstrap server has written stays (W1), and what was there went with the account.
+        let own: &[u16] = if is_written_first { &[101] } else { &[] };
+        let there: Vec<_> = access(&mut setup).values().cloned().collect();
+        assert_eq!(there, [rights((LIGHT, 0), 102, own)]);
     }
 }
 

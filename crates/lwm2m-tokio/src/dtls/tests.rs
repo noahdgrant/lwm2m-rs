@@ -9,7 +9,10 @@ use std::{
 };
 
 use dtls::{NamedGroup, crypto::Dtls12CipherSuite};
-use lwm2m_core::dtls::{FATAL, HANDSHAKE, records};
+use lwm2m_core::{
+    dtls::{FATAL, HANDSHAKE, records},
+    exchange::MAX_MESSAGE,
+};
 
 use super::{
     session::{
@@ -1377,6 +1380,57 @@ fn a_client_that_does_not_say_its_curves_gets_the_one_that_all_have() {
     assert_eq!(curve(Some(&[x25519, p256])), p256.as_u16());
 }
 
+/// LwM2M Transport 1.1, section 5.2.3.
+#[test]
+fn a_client_offers_secp256r1_and_no_small_curve() {
+    let hello = Device::new("192.0.2.1:7", "device", Instant::now()).take_sent();
+    // The length of the list, and two bytes for each (RFC 8422, section 5.1.1).
+    let groups: Vec<_> = extensions(&hello[0])[&SUPPORTED_GROUPS][2..]
+        .chunks(2)
+        .map(|group| u16::from_be_bytes(group.try_into().unwrap()))
+        .collect();
+    assert!(groups.contains(&23), "{groups:?}");
+    // secp256r1, secp384r1, secp521r1, x25519 and x448. All others are smaller, or not known here.
+    let large = |group| matches!(group, 23..=25 | 29 | 30);
+    assert!(groups.iter().copied().all(large), "{groups:?}");
+}
+
+/// LwM2M Transport 1.1, section 5.2.3.
+#[test]
+fn a_server_takes_no_client_that_has_only_small_curves() {
+    let now = Instant::now();
+    let suite = Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256;
+    for is_small in [false, true] {
+        let mut server = server(DtlsConfig::default(), now);
+        let mut device = Device::with("192.0.2.1:7", "device", &KEY, Some(suite), now);
+        let mut hello = device.take_sent().remove(0);
+        if is_small {
+            // Its number, two lengths, and two bytes for each.
+            let groups = extensions(&hello).remove(&SUPPORTED_GROUPS).unwrap();
+            let there = [&[0, 10, 0, groups.len() as u8], &groups[..]].concat();
+            let mut places = hello.windows(there.len());
+            let at = places.position(|bytes| bytes == there).unwrap() + 6;
+            // From secp224r1 (21) down.
+            let places = hello[at..at + groups.len() - 2].chunks_mut(2);
+            for (group, number) in places.zip((15..=21).rev()) {
+                group.copy_from_slice(&[0, number]);
+            }
+        }
+        server.receive(device.address, &hello, now);
+        let verify = take_sent(&mut server).remove(0).1;
+        let cookie: [u8; 32] = verify[verify.len() - 32..].try_into().unwrap();
+        let second = with_cookie(&hello, 1, &cookie);
+        server.receive(device.address, &second, now);
+        // A ServerHello (2) says that there is something in common.
+        let sent = take_sent(&mut server);
+        let mut sent = sent.iter().filter(|(_, datagram)| datagram[0] == HANDSHAKE);
+        assert_eq!(
+            sent.any(|(_, datagram)| message(datagram).0 == 2),
+            !is_small
+        );
+    }
+}
+
 #[test]
 fn an_empty_identity_is_not_looked_up() {
     let now = Instant::now();
@@ -1481,8 +1535,8 @@ fn a_block_fits_in_the_smallest_ipv6_packet() {
     let mut server = server(DtlsConfig::default(), now);
     let mut device = Device::new("192.0.2.1:7", "device", now);
     connect(&mut server, &mut device, now);
-    // The largest block, and a generous CoAP header with a token and options.
-    device.send(&[0; 1024 + 100], now);
+    // The largest message.
+    device.send(&[0; MAX_MESSAGE], now);
     let datagram = device.take_sent().remove(0);
     assert!(datagram.len() <= 1280 - 40 - 8, "{}", datagram.len());
 }
@@ -1729,4 +1783,56 @@ fn the_server_remembers_as_many_sessions_that_were_given_up_as_it_may_have() {
     server.handle_timeout(later + Duration::from_secs(10));
     let told: Vec<_> = (take_sent(&mut server).iter()).map(|(to, _)| *to).collect();
     assert_eq!(told, [address("192.0.2.1:7"), address("192.0.2.3:7")]);
+}
+
+#[test]
+fn a_message_in_the_clear_is_never_taken() {
+    let now = Instant::now();
+    // Without DTLS, as application data that is not encrypted, and as if it were.
+    let clear = [0x40, 1, 0, 9, 0x01, b'3'];
+    let record = |epoch: u8| {
+        let head = [
+            23,
+            254,
+            253,
+            0,
+            epoch,
+            0,
+            0,
+            0,
+            0,
+            0,
+            99,
+            0,
+            clear.len() as u8,
+        ];
+        [&head[..], &clear].concat()
+    };
+    let forged = [clear.to_vec(), record(0), record(1)];
+
+    let mut server = server(DtlsConfig::default(), now);
+    let mut device = Device::new("192.0.2.1:7", "device", now);
+    // Before the session, during the handshake, and after it.
+    let forge = |server: &mut Sessions, device: &mut Device| {
+        for datagram in &forged {
+            server.receive(device.address, datagram, now);
+            assert!(server.poll_received().is_none());
+            device.receive(datagram, now);
+            assert!(device.received.is_empty());
+        }
+    };
+    forge(&mut server, &mut device);
+    while !device.connected {
+        for datagram in device.take_sent() {
+            server.receive(device.address, &datagram, now);
+        }
+        forge(&mut server, &mut device);
+        for (_, datagram) in take_sent(&mut server) {
+            device.receive(&datagram, now);
+        }
+        forge(&mut server, &mut device);
+    }
+    let peer = connect(&mut server, &mut device, now);
+    forge(&mut server, &mut device);
+    assert!(works(&mut server, &mut device, &peer, now));
 }

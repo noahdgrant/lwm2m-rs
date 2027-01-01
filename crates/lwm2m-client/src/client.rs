@@ -1,7 +1,7 @@
 #[cfg(feature = "firmware-update")]
 mod uploads;
 
-use alloc::{borrow::ToOwned, collections::VecDeque, vec::Vec};
+use alloc::{borrow::ToOwned, collections::VecDeque, string::String, vec::Vec};
 use core::{fmt, mem, time::Duration};
 
 use lwm2m_core::{
@@ -17,16 +17,17 @@ use lwm2m_core::{
     path::Path,
     random::Random,
     registration::{Bindings, ParameterError, ProtocolVersion, REGISTER_PATH, Register, Update},
-    status::StatusCode,
+    status::{StatusCode, retry_after},
 };
 
 use crate::{
     access,
-    attempts::Attempts,
+    attempts::{Attempts, with_busy},
     bootstrap::{self, Changes, view},
     dispatch::{self, Asking, BINDING, Dispatcher, Later, Outcome, Reading, Reply, Then},
+    host,
     later::{Answer, Answered, Request, Ticket, TicketId},
-    object::{Contents, Error, Objects},
+    object::{self, Contents, Error, Objects},
     observation::{Answers, Context, Defaults, Limits, Observations, Sent},
 };
 
@@ -42,6 +43,9 @@ const UPDATE_TRIGGER: u16 = 8;
 const TLS_ALERT: u16 = 11;
 const MUTE_SEND: u16 = 23;
 
+/// The Supported Binding and Modes of the Device object.
+const SUPPORTED_BINDING: Path = Path::Resource(3, 0, 16);
+
 /// Where a server takes a Send (LwM2M Transport 1.1, section 6.4.5).
 const SEND_PATH: &[u8] = b"dp";
 
@@ -52,8 +56,8 @@ const DEFAULT_DISABLE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 /// The longest location that is kept, in bytes. It goes in each Update.
 const MAX_LOCATION: usize = 512;
 
-/// The longest a Uri-Path option may be, which each segment of it goes in (RFC 7252, section
-/// 5.10).
+/// The longest a Uri-Path or a Uri-Query option may be, which each part of it goes in (RFC 7252,
+/// section 5.10).
 const MAX_SEGMENT: usize = 255;
 
 const TOKEN_LENGTH: usize = 8;
@@ -115,9 +119,10 @@ pub struct Config {
     /// and some 500 when it is the only one of its object instance. For a heap of 64 KiB, 32 is a
     /// good limit: such a request then takes at most 17 KiB, besides its strings and bytes.
     pub max_values: usize,
-    /// How many observations the server may have. Of each the client keeps a copy of the values the
-    /// server was told last. One observation more is answered as a Read, which tells the server that
-    /// there is none. The default is 32.
+    /// How many observations the server may have. Each token counts, also when several are of the same
+    /// path, and one whose first answer still waits counts too. Of each the client keeps a copy of the
+    /// values the server was told last. One observation more is answered as a Read, which tells the
+    /// server that there is none. The default is 32.
     pub max_observations: usize,
     /// How many bytes the observations of several paths in one request (Observe-Composite) may take
     /// together: for the paths, for the values that the server was told last, and for the
@@ -142,8 +147,9 @@ pub struct Config {
     ///
     /// With more, those in between are not confirmable. That saves the acknowledgements, for values
     /// that change all the time. When one of them was the last, the value is sent once more as soon
-    /// as this has passed since the last confirmation, as it may have been lost. More than 24 hours
-    /// counts as 24 hours (RFC 7641, section 4.5).
+    /// as this has passed since the last confirmation, as it may have been lost. More than 23 hours
+    /// counts as 23 hours, so that one is confirmable each 24 hours at least (RFC 7641, section 4.5).
+    /// When `pmin` would have the next one come later than that, one is confirmable before.
     pub confirm_every: Duration,
     /// Has the server show that a Write, an Execute, a Create or a Delete is no older than this. The
     /// default is `None`: a request counts whenever it arrives.
@@ -185,6 +191,9 @@ pub struct Config {
     /// awake when it is not, and what it sends then is lost. So change both, and have this one longer
     /// than the server's by the time that a message takes to arrive: the server counts from when it
     /// got the last one.
+    ///
+    /// After this time without a message an Update comes before the next notification or Send
+    /// ([Queue Mode](Client#queue-mode)).
     pub awake_time: Duration,
     /// Limits the Updates that servers cause, such as with Registration Update Trigger (`/1/x/8`): 8 at
     /// once, and then one each 10 seconds, with the last of what they changed. The default is false:
@@ -365,7 +374,8 @@ pub enum Event {
     },
     /// An Update failed, or was too late. The client is registering again. What the server
     /// observed, it no longer does. When an [`Event::RegisterFailed`] follows at once, that says
-    /// when it registers again: [`Client::disconnected`] has the reason.
+    /// when it registers again: [`Client::disconnected`] has the reason, or the server was busy, and
+    /// said for how long.
     RegistrationLost(Failure),
     /// The client is not registered any more, as [`Client::deregister`] asked.
     Deregistered,
@@ -395,28 +405,34 @@ pub enum Event {
     Created(Path),
     /// The server deleted the instance.
     Deleted(Path),
-    /// The server observes this from now on. It may ask for that again, and then there is another.
+    /// The server observes this from now on. It may ask for that again, and then there is another. With
+    /// another token it has both, and is notified for each.
     Observed(Path),
     /// The server does not observe this any more: it cancelled that, or rejected a notification,
-    /// or used the token for another path, or what it observed is gone.
+    /// or used the token for another path, or what it observed is gone, or it asked again with the
+    /// token and got an error.
     ///
-    /// It may observe the path in several formats, each of which is an observation of its own. This
-    /// does not say which one it was.
+    /// It may observe the path in several formats and with several tokens, each of which is an
+    /// observation of its own. This does not say which one it was.
     ///
     /// There is none when the registration ends, which ends all observations.
     ObservationEnded(Path),
     /// The server has a notification: it acknowledged it, and of one that is larger than a block it
     /// has also asked for the last block. The answer that starts an observation counts as one when
-    /// it is confirmable or larger than a block.
+    /// it is confirmable or larger than a block, unless there are older values that the server does not
+    /// have. Those follow it, and the event with them.
     ///
     /// There is none for a notification that is not confirmable
     /// ([`Config::confirm_every`]). That the last block arrived nothing says: when the connection
-    /// ends just then, the server may miss it.
+    /// ends just then, the server may miss it. Nor does a request for that block say of which
+    /// notification it is: a server that still fetches the one before may get the block of this one, and
+    /// asks again when it sees another ETag (RFC 7959, section 2.4).
     #[non_exhaustive]
     Notified {
         /// What it observes.
         path: Path,
-        /// When the values that it has now were read. It has all that were stored before, too,
+        /// When the values that it has now were read, the first of them if an object gave some later than
+        /// others ([`Request::later`]). It has all that were stored before, too,
         /// except what was dropped: past [`Config::max_stored_notifications`], or because the
         /// server did not fetch it.
         at: Duration,
@@ -505,12 +521,20 @@ pub enum Failure {
     Refused {
         /// What it answered with, such as 4.04.
         code: StatusCode,
+        /// With 5.03 (Service Unavailable), for how long the server wants to be left alone. It says
+        /// so in the Max-Age option, and it is 60 seconds without that (RFC 7252, sections 5.9.3.4
+        /// and 5.10.5). With any other code it is `None`.
+        ///
+        /// The client goes by it itself for its registration, for up to a day. When it was a Send, it is
+        /// for the application to do so.
+        retry_after: Option<Duration>,
     },
     /// The server did not answer.
     TimedOut,
     /// The server rejected the message with a reset.
     Reset,
-    /// The server accepted a Register, but gave no location for it, or too long a one.
+    /// The server accepted a Register, but gave no location for it, or one that cannot be used: it is
+    /// too long, or not as RFC 7252, section 5.10.7, has it.
     Location,
     /// The lifetime ended before an Update was sent.
     Expired,
@@ -534,8 +558,16 @@ pub(crate) fn status(code: MessageClass) -> StatusCode {
     u8::from(code).into()
 }
 
-fn refused(code: MessageClass) -> Failure {
-    Failure::Refused { code: status(code) }
+fn refused(response: &Packet) -> Failure {
+    Failure::Refused {
+        code: status(response.header.code),
+        retry_after: retry_after(response),
+    }
+}
+
+/// Whether the response says as much as this code does.
+fn says(response: &Packet, code: ResponseType) -> bool {
+    status(response.header.code).counts_as(status(MessageClass::Response(code)))
 }
 
 /// The registration cannot be sent.
@@ -697,7 +729,7 @@ enum State {
     /// A De-register is pending.
     Deregistering {
         /// Of the registration at this location.
-        location: Vec<Vec<u8>>,
+        location: Location,
         /// When to give up on it.
         until: Duration,
         /// For how long the server is left alone after it, if it disabled itself.
@@ -715,17 +747,32 @@ struct Waiting {
     expires: Duration,
     /// What the object said later of other parts of it.
     read: Answers,
-    /// Whether values may have changed since a part of it was read.
-    told: bool,
+    age: Age,
     /// What it waits for.
     later: Later,
+}
+
+/// How old the values of an answer are.
+#[derive(Clone, Copy, Default)]
+struct Age {
+    /// When the first of those came that an object said later. Without one they were read just now.
+    read_at: Option<Duration>,
+    /// Whether some may have changed since the request came.
+    told: bool,
+}
+
+/// Where a registration is: what the Location-Path and the Location-Query options of the server's answer
+/// say together (RFC 7252, section 5.10.7).
+#[derive(Default)]
+struct Location {
+    path: Vec<Vec<u8>>,
+    query: Vec<Vec<u8>>,
 }
 
 struct Registered {
     /// When the server accepted the Register.
     since: Duration,
-    /// The Location-Path options of the server's answer.
-    location: Vec<Vec<u8>>,
+    location: Location,
     /// What the server knows.
     known: Registration,
     /// When the next Update is due, and when the lifetime ends, if it does.
@@ -901,9 +948,11 @@ const MAX_TOUCHED: usize = 16;
 ///
 /// When it wakes, call [`handle_timeout`](Self::handle_timeout). The time given has to have gone on
 /// by as much as the device slept. The client then sends what is due, such as an Update, and
-/// registers again if the lifetime is over. A device that wakes for something else, and wants what
-/// the server has kept for it, sends an [`update`](Self::update). A notification or a Send does as
-/// well.
+/// registers again if the lifetime is over. When it has a notification or a Send, it sends an Update
+/// first, and that once the server has acknowledged it: the Update is what tells a server that the
+/// device is awake. The client does not know whether the device did sleep. It takes it that it did
+/// when there was no message for [`Config::awake_time`], from when on it may. A device that wakes for
+/// something else, and wants what the server has kept for it, sends an [`update`](Self::update).
 ///
 /// The network may have given its address to another meanwhile. Over DTLS, or when the client has to
 /// register from the new address, that takes a new connection: see
@@ -923,6 +972,8 @@ const MAX_TOUCHED: usize = 16;
 pub struct Client<R> {
     transfers: Transfers,
     params: blockwise::Params,
+    /// The Uri-Host option of each request.
+    host: Option<String>,
     random: R,
     retry: Retry,
     server_instance: u16,
@@ -944,6 +995,8 @@ pub struct Client<R> {
     /// Until when the server may not change rights or instances: see [`Client::hold_rights`].
     held_until: Option<Duration>,
     observations: Observations,
+    /// Whether it only [`notifies`](Self::notify) in its turn, as another client has the same server.
+    takes_turns: bool,
     /// How long to wait for a response once the request is acknowledged, and how long before
     /// the lifetime ends an Update is sent.
     patience: Duration,
@@ -1006,6 +1059,16 @@ impl<R: Random> Client<R> {
         }
     }
 
+    /// Says which host the URI of the server has, such as `leshan.example.com`. When it is a name and not
+    /// an address, each request from then on carries it, so that a server with several names at one
+    /// address knows which one is meant (RFC 7252, section 6.4). Until it is called none does.
+    ///
+    /// It is as it stands in the URI, also with percent-encoding. What cannot be the host of a URI
+    /// counts as an address.
+    pub fn set_server_host(&mut self, host: &str) {
+        self.host = host::option_for(host);
+    }
+
     /// The same, whatever objects there are.
     pub(crate) fn with_any(
         parameters: Register,
@@ -1041,10 +1104,12 @@ impl<R: Random> Client<R> {
                     / 100,
             ),
             patience,
+            lifetime: exchange.non_lifetime(),
         });
         let mut client = Self {
             transfers: new_transfers(config.transfers, &mut random),
             params: config.transfers,
+            host: None,
             random,
             retry: config.retry,
             server_instance: config.server_instance,
@@ -1058,6 +1123,7 @@ impl<R: Random> Client<R> {
             max_waiting_requests: config.max_waiting_requests,
             fresh: Fresh::new(config.fresh_within),
             observations,
+            takes_turns: false,
             patience,
             awake_time: config.awake_time,
             active_at: Duration::ZERO,
@@ -1227,6 +1293,7 @@ impl<R: Random> Client<R> {
         self.wanted = wanted;
         self.given = given;
         self.dispatcher.set_supported(given.bindings);
+        self.changed(SUPPORTED_BINDING);
         self.update_if_needed(now);
         Ok(())
     }
@@ -1403,7 +1470,7 @@ impl<R: Random> Client<R> {
         }
         self.observations.changed(access::reach(path));
         for waiting in &mut self.waiting {
-            waiting.told = true;
+            waiting.age.told = true;
         }
     }
 
@@ -1497,10 +1564,14 @@ impl<R: Random> Client<R> {
             request.add_option(CoapOption::ContentFormat, value.clone());
         }
         request.payload = content.payload;
+        if self.is_away(now) {
+            self.wake(now);
+        }
         self.renew_before_send(now);
         if !self.is_registered() {
             return Err(SendValuesError::NotRegistered);
         }
+        host::set(&mut request, self.host.as_deref());
         let token = self.new_token();
         request.set_token(token.clone());
         self.transfers.note_time(now);
@@ -1570,12 +1641,13 @@ impl<R: Random> Client<R> {
                     let Waiting {
                         request, expires, ..
                     } = waiting;
-                    let before = Some((waiting.read, waiting.told));
+                    waiting.age.read_at.get_or_insert(now);
+                    let before = Some((waiting.read, waiting.age));
                     self.ask(request, expires, before, objects, now);
                 }
                 (Then::Conclude(done), Answered::Done(Ok(()))) => {
                     if let Outcome::Answered(reply) = self.dispatcher.settle(*done, objects) {
-                        self.conclude(&waiting.request, reply, false, objects, now);
+                        self.conclude(&waiting.request, reply, Age::default(), objects, now);
                     }
                 }
                 (then, Answered::Done(Err(error)) | Answered::Read(Err(error))) => {
@@ -1592,6 +1664,7 @@ impl<R: Random> Client<R> {
         } else if let Answered::Read(result) = T::answered(result) {
             let (observations, mut context) = self.observing(objects, now);
             observations.answer(ticket.id, result, &mut context);
+            self.update_if_away(now);
         }
         // An error ends the transfer of a value that comes in pieces.
         #[cfg(feature = "firmware-update")]
@@ -1609,8 +1682,10 @@ impl<R: Random> Client<R> {
     /// When the server has not acknowledged a request before this one, the De-register waits until it
     /// does, or until that request does not count any more
     /// ([`nstart`](lwm2m_core::exchange::Params::nstart)), at most 247 seconds after it was first sent.
-    /// The 93 seconds begin then. A device that cannot stay for so long may stop at any time. The server
-    /// then has the registration until its lifetime is over, unless the De-register went out by then.
+    /// After one that the server did acknowledge and never responded to, it can wait a second for each
+    /// byte of that ([`probing_rate`](lwm2m_core::exchange::Params::probing_rate)). The 93 seconds begin
+    /// then. A device that cannot stay for so long may stop at any time. The server then has the
+    /// registration until its lifetime is over, unless the De-register went out by then.
     ///
     /// A [`register`](Self::register) meanwhile calls it off, and there is neither event.
     pub fn deregister(&mut self, now: Duration) {
@@ -1618,6 +1693,7 @@ impl<R: Random> Client<R> {
         self.starts_over = false;
         self.observations.clear();
         self.transfers.note_time(now);
+        self.observations.stop(&mut self.transfers);
         let free_by = self.transfers.free_by().unwrap_or(now);
         let until = free_by.max(now).saturating_add(self.patience);
         match &mut self.state {
@@ -1868,7 +1944,7 @@ impl<R: Random> Client<R> {
             }
             State::Registering { .. } | State::Deregistering { .. } => return None,
         };
-        if !is_done || !self.waiting.is_empty() || self.observations.is_looking() {
+        if !is_done || !self.waiting.is_empty() || self.observations.is_busy() {
             return None;
         }
         let from = self.active_at.saturating_add(stay);
@@ -1939,6 +2015,11 @@ impl<R: Random> Client<R> {
         self.transfers.poll_transmit(now)
     }
 
+    /// Whether there is an event.
+    pub(crate) fn has_events(&self) -> bool {
+        !self.events.is_empty()
+    }
+
     /// What happened next.
     pub fn poll_event(&mut self) -> Option<Event> {
         self.events.pop_front()
@@ -1952,7 +2033,9 @@ impl<R: Random> Client<R> {
         }
         let given =
             (self.given.bindings).write(self.wanted.parameters.version, self.given.queue_mode);
-        if let (Ok(binding), Some(server)) = (given, view::find(objects, SERVER)) {
+        let given = given.ok();
+        object::tell(objects, self.wanted.parameters.version, given.as_deref());
+        if let (Some(binding), Some(server)) = (given, view::find(objects, SERVER)) {
             server.default_binding(self.server_instance, &binding);
         }
         // The Register has what the Binding says, in LwM2M 1.0 (LwM2M 1.0.2, section 5.3.1, table
@@ -1974,8 +2057,26 @@ impl<R: Random> Client<R> {
         }
     }
 
-    /// Notifies the server of what it is to know now.
+    /// Notifies the server of what it is to know now, unless that has to wait for its turn.
     fn report(&mut self, objects: &mut dyn Objects, now: Duration) {
+        if !self.takes_turns {
+            self.notify(objects, now);
+        }
+    }
+
+    /// Says whether another client has the same server. Then this one is to be told when to
+    /// [`notify`](Self::notify), once it knows what is outstanding to that server.
+    pub(crate) fn take_turns(&mut self, takes_turns: bool) {
+        self.takes_turns = takes_turns;
+    }
+
+    /// When it last sent a notification.
+    pub(crate) fn notified_at(&self) -> Option<Duration> {
+        self.observations.notified_at()
+    }
+
+    /// Notifies the server of what it is to know now.
+    pub(crate) fn notify(&mut self, objects: &mut dyn Objects, now: Duration) {
         #[cfg(feature = "firmware-update")]
         self.end_lost_uploads(objects);
         #[cfg(feature = "access-control")]
@@ -1985,6 +2086,34 @@ impl<R: Random> Client<R> {
         }
         let (observations, mut context) = self.observing(objects, now);
         observations.report(&mut context);
+        self.update_if_away(now);
+    }
+
+    /// Whether the device may have slept since its last message, so that its server may not know that
+    /// it is awake again.
+    fn is_away(&self, now: Duration) -> bool {
+        matches!(&self.state, State::Registered(registered) if registered.known.parameters.queue_mode)
+            && self.pending.is_none()
+            // It stays awake until it has sent what it owes.
+            && !self.observations.owes()
+            && self.active_at.saturating_add(self.awake_time) <= now
+    }
+
+    /// Sends the Update that says that the device is awake, if an observation needs one (LwM2M
+    /// Transport 1.1, section 6.5).
+    fn update_if_away(&mut self, now: Duration) {
+        if self.observations.take_needs_update() {
+            self.wake(now);
+        }
+    }
+
+    fn wake(&mut self, now: Duration) {
+        if let State::Registered(registered) = &mut self.state {
+            registered.refresh = true;
+            // Also if it cannot be sent: then what comes after it goes without.
+            self.active_at = now;
+            self.update_if_needed(now);
+        }
     }
 
     /// Drops what the server did not fetch yet of answers with something that it may not read any
@@ -2014,9 +2143,11 @@ impl<R: Random> Client<R> {
             store: store != Some(Value::Boolean(false)),
         };
         self.observations.adjust(defaults, &self.dispatcher);
+        let is_away = self.is_away(now);
         let context = Context {
             now,
             registered: matches!(self.state, State::Registered(_)),
+            is_away,
             server: self.server_instance,
             dispatcher: &self.dispatcher,
             transfers: &mut self.transfers,
@@ -2107,9 +2238,9 @@ impl<R: Random> Client<R> {
         };
         let result = match event {
             blockwise::Event::Response(response) if response.get_token() == sending.token => {
-                match response.header.code {
-                    MessageClass::Response(ResponseType::Changed) => Ok(()),
-                    code => Err(refused(code)),
+                match says(response, ResponseType::Changed) {
+                    true => Ok(()),
+                    false => Err(refused(response)),
                 }
             }
             blockwise::Event::Acknowledged(id) if *id == sending.message_id => {
@@ -2134,8 +2265,8 @@ impl<R: Random> Client<R> {
         // It does not know the client, or not the object (LwM2M Transport 1.1, section 6.4.5). An
         // Update finds out which, and ends no observations if it is the object. Leshan says 4.00 when
         // it does not know the client, as after it has restarted.
-        if let Err(Failure::Refused { code }) = result
-            && [StatusCode::NOT_FOUND, StatusCode::BAD_REQUEST].contains(&code)
+        if let Err(Failure::Refused { code, .. }) = result
+            && (code == StatusCode::NOT_FOUND || code.counts_as(StatusCode::BAD_REQUEST))
             && let State::Registered(registered) = &mut self.state
         {
             registered.refresh = true;
@@ -2213,10 +2344,19 @@ impl<R: Random> Client<R> {
                 self.observations.fetched(token, &mut self.events);
                 true
             }
+            blockwise::Event::Repeated(ref token) => {
+                self.observations.asked_again(token);
+                true
+            }
+            blockwise::Event::Refused(ref token) => {
+                self.end_observation(token);
+                true
+            }
             blockwise::Event::Rejected(id) => {
                 let ended = self.observations.rejected(id);
                 let is_one = ended.is_some();
                 self.events.extend(ended);
+                self.observations.stop(&mut self.transfers);
                 is_one
             }
             blockwise::Event::TimedOut(id) => {
@@ -2230,6 +2370,13 @@ impl<R: Random> Client<R> {
             }
             _ => false,
         }
+    }
+
+    /// Ends the observation that the server has made with this token, if there is one.
+    fn end_observation(&mut self, token: &[u8]) {
+        let ended = self.observations.cancel(token);
+        self.events.extend(ended);
+        self.observations.stop(&mut self.transfers);
     }
 
     /// Whether the server may ask something.
@@ -2247,8 +2394,7 @@ impl<R: Random> Client<R> {
             State::Registered(_) | State::Deregistering { .. } => {
                 if observe::action(&request) == Some(Action::Deregister) {
                     let token = request.get_token();
-                    let ended = self.observations.cancel(token);
-                    self.events.extend(ended);
+                    self.end_observation(token);
                     // Those that still wait for their first answer get it as a Read does.
                     for Waiting { request, .. } in &mut self.waiting {
                         if request.get_token() == token {
@@ -2271,13 +2417,13 @@ impl<R: Random> Client<R> {
     }
 
     /// Gives a request to the objects, and answers it if they can. It is refused when it `expires`.
-    /// `before` is what the objects said later of it, if it was given to them before, and whether
-    /// values may have changed since.
+    /// `before` is what the objects said later of it, if it was given to them before, and how old that
+    /// is.
     fn ask(
         &mut self,
         request: Packet,
         expires: Duration,
-        before: Option<(Answers, bool)>,
+        before: Option<(Answers, Age)>,
         objects: &mut dyn Objects,
         now: Duration,
     ) {
@@ -2289,7 +2435,7 @@ impl<R: Random> Client<R> {
         &mut self,
         mut request: Packet,
         expires: Duration,
-        before: Option<(Answers, bool)>,
+        before: Option<(Answers, Age)>,
         objects: &mut dyn Objects,
         now: Duration,
         question: impl FnOnce(
@@ -2300,7 +2446,7 @@ impl<R: Random> Client<R> {
         ) -> Outcome,
     ) {
         let acknowledged = before.is_some();
-        let (read, told) = before.unwrap_or_default();
+        let (read, age) = before.unwrap_or_default();
         let left = (self.held_until).filter(|until| *until > now);
         let left = left.map(|until| until.saturating_sub(now).min(LONGEST_WAIT));
         let held = left.map(|left| left.as_secs().max(1) as u32);
@@ -2321,7 +2467,7 @@ impl<R: Random> Client<R> {
             self.touched(path);
         }
         match outcome {
-            Outcome::Answered(reply) => self.conclude(&request, reply, told, objects, now),
+            Outcome::Answered(reply) => self.conclude(&request, reply, age, objects, now),
             Outcome::Later(later) => {
                 if !acknowledged {
                     self.transfers.acknowledge(&request);
@@ -2330,20 +2476,19 @@ impl<R: Random> Client<R> {
                     request,
                     expires,
                     read,
-                    told,
+                    age,
                     later,
                 });
             }
         }
     }
 
-    /// Answers a request, and acts on what it did. `told` is whether values may have changed since
-    /// it read them.
+    /// Answers a request, and acts on what it did.
     fn conclude(
         &mut self,
         request: &Packet,
         reply: Reply,
-        told: bool,
+        age: Age,
         objects: &mut dyn Objects,
         now: Duration,
     ) {
@@ -2354,7 +2499,7 @@ impl<R: Random> Client<R> {
         let observer = self.transfers.observer(request);
         match reading {
             Some(reading) => {
-                self.observe(request, reply.response, reading, told, objects, now);
+                self.observe(request, reply.response, reading, age, objects, now);
             }
             None => drop(self.respond(request, reply.response)),
         }
@@ -2396,33 +2541,52 @@ impl<R: Random> Client<R> {
         }
     }
 
-    /// Answers a request that observes what it reads.
+    /// Answers a request that observes what it reads. An answer that cannot leave yet is only owed, and
+    /// made when it can: until then the server may lose a right, or what it asked for may be gone or have
+    /// changed.
     fn observe(
         &mut self,
         request: &Packet,
         mut response: Packet,
         reading: Reading,
-        told: bool,
+        age: Age,
         objects: &mut dyn Objects,
         now: Duration,
     ) {
+        let confirmable = request.header.get_type() == MessageType::Confirmable;
         // The attributes and defaults may be others than at the last look.
         let (observations, context) = self.observing(objects, now);
         let dispatcher = context.dispatcher;
         let observer = context.transfers.observer(request);
         let (accepted, ended) = observations.accept(&observer, &reading, dispatcher, &mut response);
         self.events.extend(ended);
+        self.observations.stop(&mut self.transfers);
+        let leaves_at = self.transfers.respond_at(request);
+        if accepted && leaves_at.is_none_or(|at| at > now) {
+            self.transfers.respond_later(request);
+            let observed = reading.scope.observed();
+            (self.observations).add_owed(
+                observer,
+                reading,
+                confirmable,
+                age.told,
+                now,
+                &self.dispatcher,
+            );
+            self.events.push_back(observed);
+            return;
+        }
         if let Ok(id) = self.respond(request, response)
             && accepted
         {
-            let confirmable = request.header.get_type() == MessageType::Confirmable;
             let sent = Sent::new(
                 now,
+                age.read_at.unwrap_or(now),
                 id.map(|id| (id, confirmable)),
                 self.transfers.is_kept(&observer),
             );
             let observed = reading.scope.observed();
-            (self.observations).add(observer, reading, id, sent, told, &self.dispatcher);
+            (self.observations).add(observer, reading, id, sent, age.told, &self.dispatcher);
             self.events.push_back(observed);
         }
     }
@@ -2439,11 +2603,13 @@ impl<R: Random> Client<R> {
 
     /// Returns the ID of the message with the response, if that has its own.
     fn respond(&mut self, request: &Packet, response: Packet) -> Result<Option<u16>, SendError> {
+        let mut is_notification = observe::sequence(&response).is_some();
         let mut sent = self.transfers.respond(request, response);
         let is_too_large = sent == Err(SendError::TooLarge);
         if is_too_large {
             let failed = dispatch::response(ResponseType::InternalServerError);
             sent = self.transfers.respond(request, failed);
+            is_notification = false;
         }
         match &sent {
             Ok(Some(id)) => self.observations.id_used(*id),
@@ -2458,6 +2624,16 @@ impl<R: Random> Client<R> {
             // The others are a response that is not wanted any more.
             Ok(None) | Err(_) => {}
         }
+        let observes = observe::action(request) == Some(Action::Register)
+            && matches!(
+                request.header.code,
+                MessageClass::Request(RequestType::Get | RequestType::Fetch)
+            );
+        if observes && sent.is_ok() && !is_notification {
+            // It tells the server that it is not on the list of observers, also when it was before (RFC
+            // 7641, sections 4.1 and 4.2).
+            self.end_observation(request.get_token());
+        }
         if is_too_large {
             return Err(SendError::TooLarge);
         }
@@ -2468,16 +2644,13 @@ impl<R: Random> Client<R> {
     fn finish(&mut self, pending: Pending, result: Result<&Packet, Failure>, now: Duration) {
         let expect = |expected| {
             result.and_then(|response| {
-                let code = response.header.code;
-                (code == MessageClass::Response(expected))
-                    .then_some(response)
-                    .ok_or(refused(code))
+                (says(response, expected).then_some(response)).ok_or_else(|| refused(response))
             })
         };
         match &mut self.state {
             State::Registering { leaving } => {
                 let leaving = *leaving;
-                match expect(ResponseType::Created).and_then(location) {
+                match expect(ResponseType::Created).and_then(Location::of) {
                     Ok(location) => {
                         if let Some(until) = leaving {
                             return self.send_deregister(location, until, None, now);
@@ -2517,6 +2690,7 @@ impl<R: Random> Client<R> {
                     Ok(_)
                     | Err(Failure::Refused {
                         code: StatusCode::NOT_FOUND,
+                        ..
                     }) => Event::Deregistered,
                     Err(failure) => Event::DeregisterFailed(failure),
                 });
@@ -2553,8 +2727,32 @@ impl<R: Random> Client<R> {
     }
 
     fn registration_lost(&mut self, failure: Failure, now: Duration) {
-        self.events.push_back(Event::RegistrationLost(failure));
-        self.register(now);
+        let busy = match failure {
+            Failure::Refused { retry_after, .. } => with_busy(Duration::ZERO, retry_after),
+            _ => Duration::ZERO,
+        };
+        self.events
+            .push_back(Event::RegistrationLost(failure.clone()));
+        if busy.is_zero() {
+            return self.register(now);
+        }
+        self.drop_pending();
+        self.attempts = Attempts::first();
+        self.was_brief = false;
+        self.end_registration();
+        let at = now.saturating_add(busy);
+        self.state = State::Retrying(at);
+        let retry_at = Some(at);
+        self.events
+            .push_back(Event::RegisterFailed { failure, retry_at });
+    }
+
+    /// Ends what is of the registration that there was.
+    fn end_registration(&mut self) {
+        self.forget_requests();
+        self.observations.suspend();
+        self.observations.stop(&mut self.transfers);
+        self.drop_sending(Failure::Unregistered);
     }
 
     fn register_failed(&mut self, failure: Failure, leaving: bool, now: Duration) {
@@ -2562,7 +2760,9 @@ impl<R: Random> Client<R> {
             self.state = State::Idle;
             self.events.push_back(match failure {
                 // With an error code, of class 4 or 5, there is no registration to end.
-                Failure::Refused { code } if code >= StatusCode::BAD_REQUEST => Event::Deregistered,
+                Failure::Refused { code, .. } if code >= StatusCode::BAD_REQUEST => {
+                    Event::Deregistered
+                }
                 _ => Event::DeregisterFailed(failure),
             });
             return;
@@ -2571,8 +2771,12 @@ impl<R: Random> Client<R> {
             // It was not tried, and says nothing of the server.
             Some(retry_when_too_fast(&self.transfers, now))
         } else {
+            let busy = match failure {
+                Failure::Refused { retry_after, .. } => retry_after,
+                _ => None,
+            };
             let delay = self.attempts.failed(&self.retry);
-            delay.map(|delay| now.saturating_add(delay))
+            delay.map(|delay| now.saturating_add(with_busy(delay, busy)))
         };
         self.state = retry_at.map_or(State::Idle, State::Retrying);
         let failed = Event::RegisterFailed { failure, retry_at };
@@ -2642,9 +2846,7 @@ impl<R: Random> Client<R> {
 
     fn send_register(&mut self, leaving: Option<Duration>, now: Duration) {
         // Nothing is answered until the client is registered.
-        self.forget_requests();
-        self.observations.suspend();
-        self.drop_sending(Failure::Unregistered);
+        self.end_registration();
         self.state = State::Registering { leaving };
         let sent = match self.wanted.register_request() {
             Ok(request) => self.send(request, now),
@@ -2658,14 +2860,15 @@ impl<R: Random> Client<R> {
 
     fn send_deregister(
         &mut self,
-        location: Vec<Vec<u8>>,
+        location: Location,
         until: Duration,
         disable: Option<Duration>,
         now: Duration,
     ) {
         self.observations.suspend();
+        self.observations.stop(&mut self.transfers);
         self.drop_sending(Failure::Unregistered);
-        let request = request(RequestType::Delete, &location);
+        let request = location.request(RequestType::Delete);
         self.state = State::Deregistering {
             location,
             until,
@@ -2684,6 +2887,7 @@ impl<R: Random> Client<R> {
 
     /// Sends the request that is pending from then on.
     fn send(&mut self, mut request: Packet, now: Duration) -> Result<(), SendError> {
+        host::set(&mut request, self.host.as_deref());
         let token = self.new_token();
         request.set_token(token.clone());
         self.transfers.note_time(now);
@@ -2714,13 +2918,19 @@ impl<R: Random> Client<R> {
         #[cfg(feature = "firmware-update")]
         self.lose_uploads();
         self.waiting.clear();
+        for id in self.transfers.drop_responses() {
+            self.observations.dropped_before_sent(id);
+        }
     }
 
     /// Forgets the messages of the connection there was.
     fn drop_connection(&mut self) {
         self.forget_requests();
         self.fresh.forget();
+        // The server is still the one that does not respond.
+        let probing = self.transfers.probing();
         self.transfers = new_transfers(self.params, &mut self.random);
+        self.transfers.set_probing(probing);
         self.last.clear();
         self.observations.disconnected();
         self.pending = None;
@@ -2758,7 +2968,7 @@ impl Registration {
 impl Registered {
     /// The Update that turns what the server knows into `wanted`, if one can say it.
     fn update_request(&self, wanted: &Registration) -> Option<Packet> {
-        let mut request = request(RequestType::Post, &self.location);
+        let mut request = self.location.request(RequestType::Post);
         let update = self.known.parameters.update_to(&wanted.parameters)?;
         update.write(&mut request, wanted.parameters.version).ok()?;
         if wanted.objects != self.known.objects {
@@ -2805,17 +3015,44 @@ pub(crate) fn new_transfers(params: blockwise::Params, random: &mut impl Random)
     Transfers::new(params, u32::from_ne_bytes(seed))
 }
 
-/// The location a server gave in its answer to a Register.
-fn location(created: &Packet) -> Result<Vec<Vec<u8>>, Failure> {
-    let segments = created
-        .get_option(CoapOption::LocationPath)
-        .ok_or(Failure::Location)?;
-    let length: usize = segments.iter().map(Vec::len).sum();
-    let too_long = segments.iter().any(|segment| segment.len() > MAX_SEGMENT);
-    if too_long || length.saturating_add(segments.len()) > MAX_LOCATION {
-        return Err(Failure::Location);
+impl Location {
+    /// The one that a server gave in its answer to a Register.
+    fn of(created: &Packet) -> Result<Self, Failure> {
+        // A code that is not known says that it is registered, and no more (RFC 7252, section 5.2).
+        if !status(created.header.code).is_known() {
+            return Err(Failure::Location);
+        }
+        let get = |option| {
+            let values = created.get_option(option).into_iter().flatten();
+            values.cloned().collect::<Vec<_>>()
+        };
+        let path = get(CoapOption::LocationPath);
+        let query = get(CoapOption::LocationQuery);
+        let mut parts = path.iter().chain(&query);
+        let length = parts.clone().map(Vec::len).sum::<usize>() + path.len() + query.len();
+        // Neither may be there, and in a path that is sent back neither may be either (sections 5.10.1
+        // and 5.10.7).
+        let has_dots = path
+            .iter()
+            .any(|segment| matches!(&segment[..], b"." | b".."));
+        if path.is_empty()
+            || has_dots
+            || parts.any(|part| part.len() > MAX_SEGMENT)
+            || length > MAX_LOCATION
+        {
+            return Err(Failure::Location);
+        }
+        Ok(Self { path, query })
     }
-    Ok(segments.iter().cloned().collect())
+
+    /// A request to it.
+    fn request(&self, method: RequestType) -> Packet {
+        let mut request = request(method, &self.path);
+        for part in &self.query {
+            request.add_option(CoapOption::UriQuery, part.clone());
+        }
+        request
+    }
 }
 
 /// Whether it is a Register, and not an Update, which has the path of the registration.
@@ -2857,7 +3094,9 @@ mod tests {
         cell::Cell,
         ops::{Deref, DerefMut},
     };
-    use lwm2m_core::{links::ObjectId, registration::ProtocolVersion};
+    use lwm2m_core::{
+        coap::option_value::OptionValueU32, links::ObjectId, registration::ProtocolVersion,
+    };
 
     const START: Duration = Duration::from_secs(1000);
     const OBJECTS: &str = "</1/0>,</3/0>";
@@ -2974,8 +3213,21 @@ mod tests {
         core::iter::from_fn(|| client.poll_event()).collect()
     }
 
+    /// A 5.03 with this Max-Age.
+    fn answer_busy(client: &mut TestClient, request: &Packet, max_age: Option<u32>) {
+        let mut response = answer_to(request, ResponseType::ServiceUnavailable);
+        if let Some(seconds) = max_age {
+            response.add_option_as(CoapOption::MaxAge, OptionValueU32(seconds));
+        }
+        client.receive(&response.to_bytes().unwrap(), START);
+    }
+
     /// Answers `request` in its acknowledgement.
     fn answer(client: &mut TestClient, request: &Packet, code: ResponseType, now: Duration) {
+        client.receive(&answer_to(request, code).to_bytes().unwrap(), now);
+    }
+
+    fn answer_to(request: &Packet, code: ResponseType) -> Packet {
         let mut response = Packet::new();
         response.header.set_type(MessageType::Acknowledgement);
         response.header.message_id = request.header.message_id;
@@ -2986,7 +3238,7 @@ mod tests {
                 response.add_option(CoapOption::LocationPath, segment.into());
             }
         }
-        client.receive(&response.to_bytes().unwrap(), now);
+        response
     }
 
     fn header(kind: u8, request: &Packet) -> [u8; 4] {
@@ -3228,7 +3480,10 @@ mod tests {
         client.update(START);
         let request = sent(&mut client, START);
         answer(&mut client, &request, ResponseType::NotFound, START);
-        let lost = Event::RegistrationLost(refused(not_found));
+        let lost = Event::RegistrationLost(Failure::Refused {
+            code: status(not_found),
+            retry_after: None,
+        });
         assert_eq!(events(&mut client), [lost]);
         assert!(!client.is_registered());
         let request = sent(&mut client, START);
@@ -3267,7 +3522,12 @@ mod tests {
     fn an_update_that_waits_past_the_lifetime_is_a_register_instead() {
         // The De-register of a client before, or a Send, that nobody acknowledged.
         let mut client = registered(120);
-        client.transfers.set_elsewhere(vec![START + seconds(247)]);
+        client
+            .transfers
+            .set_elsewhere(vec![lwm2m_core::exchange::OpenMessage::request(
+                START + seconds(247),
+                &Default::default(),
+            )]);
         client.update(START);
         assert_eq!(client.poll_transmit(START), None);
         let (now, events) = run(&mut client, START);
@@ -3281,7 +3541,12 @@ mod tests {
     #[test]
     fn the_lifetime_counts_from_when_an_update_that_waited_is_sent() {
         let mut client = registered(1000);
-        client.transfers.set_elsewhere(vec![START + seconds(247)]);
+        client
+            .transfers
+            .set_elsewhere(vec![lwm2m_core::exchange::OpenMessage::request(
+                START + seconds(247),
+                &Default::default(),
+            )]);
         client.update(START);
         let sent_at = START + seconds(247);
         client.handle_timeout(sent_at);
@@ -3301,10 +3566,98 @@ mod tests {
         assert!(text(&sent(&mut client, now)).starts_with("POST /rd?ep=dev"));
     }
 
+    /// RFC 7252, section 5.9.3.4.
+    #[test]
+    fn a_server_that_is_busy_is_left_alone_for_as_long_as_it_says() {
+        // By itself the client tries again after a minute. The later counts, up to a day.
+        for (max_age, wait) in [
+            (None, 60),
+            (Some(1), 60),
+            (Some(61), 61),
+            (Some(3600), 3600),
+            (Some(u32::MAX), 86_400),
+        ] {
+            let mut client = client(300);
+            client.register(START);
+            let request = sent(&mut client, START);
+            answer_busy(&mut client, &request, max_age);
+            let failed = events(&mut client);
+            let [Event::RegisterFailed { failure, retry_at }] = &failed[..] else {
+                panic!("{failed:?}");
+            };
+            let at = START + seconds(wait);
+            assert_eq!(*retry_at, Some(at), "{max_age:?}");
+            let retry_after = Some(seconds(max_age.unwrap_or(60).into()));
+            let code = StatusCode::SERVICE_UNAVAILABLE;
+            assert_eq!(*failure, Failure::Refused { code, retry_after });
+            assert_eq!(client.poll_timeout(), Some(at));
+            client.handle_timeout(at);
+            assert!(text(&sent(&mut client, at)).starts_with("POST /rd?ep=dev"));
+        }
+    }
+
+    #[test]
+    fn a_server_that_is_too_busy_for_an_update_gets_a_register_when_it_says() {
+        let mut client = registered(300);
+        client.update(START);
+        let update = sent(&mut client, START);
+        answer_busy(&mut client, &update, Some(1000));
+        let at = START + seconds(1000);
+        assert!(matches!(
+            events(&mut client)[..],
+            [Event::RegistrationLost(_), Event::RegisterFailed { retry_at, .. }]
+                if retry_at == Some(at)
+        ));
+        assert!(!client.is_registered());
+        assert_eq!(client.poll_transmit(START), None);
+        assert_eq!(client.poll_timeout(), Some(at));
+        client.handle_timeout(at);
+        assert!(text(&sent(&mut client, at)).starts_with("POST /rd?ep=dev"));
+
+        // With nothing to wait for it registers at once.
+        let mut client = registered(300);
+        client.update(START);
+        let update = sent(&mut client, START);
+        answer_busy(&mut client, &update, Some(0));
+        assert_eq!(events(&mut client).len(), 1);
+        assert!(text(&sent(&mut client, START)).starts_with("POST /rd?ep=dev"));
+    }
+
+    /// RFC 7252, section 5.2.
+    #[test]
+    fn a_success_that_is_not_known_says_that_it_is_done_and_no_more() {
+        let give = |client: &mut TestClient, request: &Packet| {
+            let mut response = answer_to(request, ResponseType::Created);
+            response.header.code = MessageClass::from(2 << 5 | 30);
+            client.receive(&response.to_bytes().unwrap(), START);
+        };
+        let mut client = registered(300);
+        client.update(START);
+        let update = sent(&mut client, START);
+        give(&mut client, &update);
+        assert_eq!(events(&mut client), [Event::Updated]);
+        client.deregister(START);
+        let deregister = sent(&mut client, START);
+        give(&mut client, &deregister);
+        assert_eq!(events(&mut client), [Event::Deregistered]);
+        // It does not say where the registration is.
+        client.register(START);
+        let register = sent(&mut client, START);
+        give(&mut client, &register);
+        assert!(matches!(
+            events(&mut client)[..],
+            [Event::RegisterFailed {
+                failure: Failure::Location,
+                ..
+            }]
+        ));
+    }
+
     #[test]
     fn a_failed_register_is_tried_again_ever_later_and_then_given_up() {
         let forbidden = Failure::Refused {
             code: StatusCode::FORBIDDEN,
+            retry_after: None,
         };
         let config = Config {
             retry: Retry {
@@ -3386,6 +3739,22 @@ mod tests {
     }
 
     #[test]
+    fn a_new_connection_does_not_make_a_server_one_that_responds() {
+        // RFC 7252, section 4.7.
+        let mut client = client(300);
+        let links: Vec<_> = (0..200).map(|id| format!("</3/{id}>")).collect();
+        client.set_objects(&links.join(","), START);
+        client.register(START);
+        let request = sent(&mut client, START);
+        client.receive(&header(EMPTY_ACK, &request), START);
+        client.reconnected(START);
+        assert_eq!(client.poll_transmit(START), None);
+        let later = START + seconds(3000);
+        client.handle_timeout(later);
+        assert!(client.poll_transmit(later).is_some());
+    }
+
+    #[test]
     fn an_acknowledged_request_waits_for_its_response_but_not_forever() {
         let mut client = client(300);
         client.register(START);
@@ -3418,10 +3787,13 @@ mod tests {
         client.receive(&header(RESET, &request), START);
         assert_eq!(failure(&mut client), Failure::Reset);
 
-        for location in [
-            &[][..],
-            &[vec![b'a'; 256]],
-            &[vec![b'a'; 200], vec![b'a'; 200], vec![b'a'; 200]],
+        for (location, is_supported) in [
+            (&[][..], true),
+            (&[vec![b'a'; 256]], true),
+            (&[vec![b'a'; 200], vec![b'a'; 200], vec![b'a'; 200]], true),
+            (&[b"rd".to_vec(), b".".to_vec()], true),
+            (&[b"..".to_vec(), b"rd".to_vec()], true),
+            (&[b"rd".to_vec(), b"1".to_vec()], false),
         ] {
             client.register(START);
             let mut response = sent(&mut client, START);
@@ -3432,9 +3804,43 @@ mod tests {
             for segment in location {
                 response.add_option(CoapOption::LocationPath, segment.clone());
             }
+            let at = CoapOption::Unknown(if is_supported { 144 } else { 128 });
+            response.add_option(at, vec![1]);
             client.receive(&response.to_bytes().unwrap(), START);
             assert_eq!(failure(&mut client), Failure::Location);
         }
+    }
+
+    #[test]
+    fn a_location_has_its_query_in_each_request_there() {
+        let mut client = client(300);
+        client.register(START);
+        let register = sent(&mut client, START);
+        let created = |parts: &[(CoapOption, &[u8])]| {
+            let mut response = Packet::new();
+            response.header.set_type(MessageType::Acknowledgement);
+            response.header.message_id = register.header.message_id;
+            response.header.code = MessageClass::Response(ResponseType::Created);
+            response.set_token(register.get_token().to_vec());
+            for (option, value) in parts {
+                response.add_option(*option, value.to_vec());
+            }
+            response.to_bytes().unwrap()
+        };
+        let created = created(&[
+            (CoapOption::LocationPath, b"rd"),
+            (CoapOption::LocationPath, b"7"),
+            (CoapOption::LocationQuery, b"a=1"),
+            (CoapOption::LocationQuery, b"."),
+        ]);
+        client.receive(&created, START);
+        assert_eq!(events(&mut client), [Event::Registered]);
+        client.change(&update(Some(60), None), START).unwrap();
+        let update = sent(&mut client, START);
+        assert_eq!(text(&update), "POST /rd/7?a=1&.&lt=60");
+        answer(&mut client, &update, ResponseType::Changed, START);
+        client.deregister(START);
+        assert_eq!(text(&sent(&mut client, START)), "DELETE /rd/7?a=1&.");
     }
 
     #[test]
@@ -3446,6 +3852,7 @@ mod tests {
                 ResponseType::BadRequest,
                 Event::DeregisterFailed(Failure::Refused {
                     code: StatusCode::BAD_REQUEST,
+                    retry_after: None,
                 }),
             ),
         ] {
@@ -3685,9 +4092,10 @@ mod tests {
         assert_eq!(client.poll_transmit(START), None);
 
         answer(&mut client, &register, ResponseType::Created, START);
+        assert_eq!(events(&mut client), [Event::Registered]);
+        assert_eq!(client.poll_transmit(START), None);
         // The server sends it again.
         client.receive(&datagram, START);
-        assert_eq!(events(&mut client), [Event::Registered]);
         let response = sent(&mut client, START);
         assert_eq!(response.header.message_id, 7);
         assert_eq!(response.get_token(), [1, 2]);
@@ -3857,7 +4265,10 @@ mod tests {
         client.deregister(START);
         answer(&mut client, &request, ResponseType::Content, START);
         let code = MessageClass::Response(ResponseType::Content);
-        let failed = Event::DeregisterFailed(refused(code));
+        let failed = Event::DeregisterFailed(Failure::Refused {
+            code: status(code),
+            retry_after: None,
+        });
         assert_eq!(events(&mut client), [failed]);
     }
 }

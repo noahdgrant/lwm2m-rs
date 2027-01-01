@@ -290,7 +290,7 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
         for line in lines {
             let Some(peer) = line.peer else { continue };
             let address = own_address(stack, &line.link.server);
-            line.link.is_up = address.is_some();
+            line.link.address = address;
             if address == line.address {
                 continue;
             }
@@ -404,7 +404,7 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
         line.link.open(server, self.version);
         line.peer = Some(peer);
         line.address = own_address(stack, &line.link.server);
-        line.link.is_up = line.address.is_some();
+        line.link.address = line.address;
         line.last_address = line.address;
         line.given_up_at = None;
         if !line.link.is_connected() {
@@ -892,6 +892,18 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
         let mut failures = state.dtls_failures.iter();
         let (_, failure) = failures.find(|(id, _)| *id == short_server_id)?;
         Some(*failure)
+    }
+
+    /// Says which servers the device has registered with since its last bootstrap, for a device that has
+    /// restarted since: their Initial Registration Delay Timer does not count any more. Call it before
+    /// [`start`](Self::start).
+    ///
+    /// The application stores the ID of each that it gets
+    /// [`Event::Registered`](lwm2m_client::Event::Registered) of, and deletes them all when the `store`
+    /// of [`run`](Self::run) gets what a bootstrap changes:
+    /// [`lwm2m_client::endpoint::Endpoint::keep_registered`].
+    pub fn keep_registered(&self, short_server_ids: &[u16]) {
+        self.tell(|endpoint, _, _| endpoint.keep_registered(short_server_ids));
     }
 
     /// Sends an Update to each server that it is registered with, even if nothing changed.

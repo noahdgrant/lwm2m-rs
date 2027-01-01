@@ -9,7 +9,7 @@ use lwm2m_client::{
 };
 use lwm2m_core::{
     blockwise::{ECHO, Event as Received, Failure, Params},
-    coap::option_value::OptionValueU16,
+    coap::{MessageType, option_value::OptionValueU16},
     data::{DataFormat, DecodeError, DecodeOptions, Node, ValueType},
     discover::Link,
     links::{ParseLinksError, Version},
@@ -105,6 +105,14 @@ fn provide(from: &Address, request: &BootstrapRequest) -> Result<Configuration, 
             .delete(SERVER)
             .server(&certified_account())),
         Some("nothing") => Ok(new()),
+        Some("large") => {
+            let credentials = Credentials::PreSharedKey {
+                identity: vec![b'a'; 900],
+                key: b"SECRET".to_vec(),
+            };
+            let account = Account::new(7, "coaps://example.com", credentials);
+            Ok(new().server(&account))
+        }
         Some("only at home") if *from == HOME => Ok(new().delete(SERVER)),
         Some("bad" | "only at home") => Ok(new().delete(SERVER).delete(Path::Resource(1, 0, 0))),
         Some("asked" | "asked badly") => Ok(new().discover(Path::Root).read(SERVER)),
@@ -305,10 +313,12 @@ fn a_client_is_configured_in_order_and_each_step_waits_for_the_one_before() {
             ("Put /1/7", ResponseType::Changed),
         ] {
             assert_eq!(shown(&asked), expected);
+            assert_eq!(asked.header.get_type(), MessageType::Confirmable);
             asked = peer.answer(&mut server, &asked, code, START).unwrap();
             assert_eq!(events(&mut server), []);
         }
         assert_eq!(shown(&asked), "Post /bs");
+        assert_eq!(asked.header.get_type(), MessageType::Confirmable);
         assert!(asked.payload.is_empty());
         let next = peer.answer(&mut server, &asked, ResponseType::Changed, START);
         assert_eq!(next, None);
@@ -392,6 +402,9 @@ fn a_request_that_is_not_accepted_is_refused_with_its_code() {
     }
     for (method, path, code) in [
         (RequestType::Get, "bs", "4.05"),
+        // The method comes before the path (RFC 7252, section 5.8).
+        (RequestType::Get, "rd", "4.05"),
+        (RequestType::Delete, "", "4.05"),
         (RequestType::Post, "rd", "4.04"),
         (RequestType::Post, "", "4.04"),
     ] {
@@ -520,6 +533,57 @@ fn a_client_that_goes_silent_fails_and_can_start_again() {
 }
 
 #[test]
+fn a_client_that_acknowledges_and_does_not_respond_gets_a_byte_a_second() {
+    // RFC 7252, section 4.7, for one that asks for a bootstrap again every second.
+    let mut server = server();
+    let (hour, mut bytes) = (3600, 0);
+    for second in 0..hour {
+        let now = START + Duration::from_secs(second);
+        server.handle_timeout(now);
+        let mut ask = message(RequestType::Post, None, Path::Root);
+        ask.header.message_id = u16::try_from(second).unwrap();
+        ask.add_option(CoapOption::UriPath, "bs".into());
+        ask.add_option(CoapOption::UriQuery, "ep=dev".into());
+        ask.set_token(second.to_be_bytes().to_vec());
+        server.receive(HOME, &ask.to_bytes().unwrap(), now);
+        while let Some((_, datagram)) = server.poll_transmit(now) {
+            let packet = Packet::from_bytes(&datagram).unwrap();
+            if matches!(packet.header.code, MessageClass::Request(_)) {
+                bytes += datagram.len();
+                let [high, low] = packet.header.message_id.to_be_bytes();
+                server.receive(HOME, &[0x60, 0, high, low], now);
+            }
+        }
+        events(&mut server);
+    }
+    let limit = usize::try_from(hour).unwrap() + 247 + 50;
+    assert!(bytes <= limit, "{bytes}");
+    assert!(bytes > 50, "{bytes}");
+}
+
+#[test]
+fn a_client_that_does_not_respond_is_remembered_until_the_next_request_may_go() {
+    // RFC 7252, section 4.7.
+    let mut server = server();
+    let mut peer = Peer::new(HOME);
+    let (_, asked) = peer.bootstrap(&mut server, &["ep=large"], START);
+    peer.transfers.acknowledge(&asked.unwrap());
+    peer.exchange(&mut server, START);
+    let later = START + Duration::from_secs(600);
+    while let Some(at) = server.poll_timeout().filter(|at| *at <= later) {
+        server.handle_timeout(at);
+    }
+    let (code, asked) = peer.bootstrap(&mut server, &["ep=dev"], later);
+    assert_eq!((code.as_str(), asked), ("2.04", None));
+    // And then nothing is left of it.
+    while let Some(at) = server.poll_timeout() {
+        server.handle_timeout(at);
+        while server.poll_transmit(at).is_some() {}
+    }
+    assert!(server.peers.is_empty() && server.timers.is_empty());
+}
+
+#[test]
 fn a_client_that_asks_again_starts_from_the_beginning() {
     let mut server = server();
     let mut peer = Peer::new(HOME);
@@ -600,6 +664,20 @@ fn the_address_an_endpoint_leaves_is_forgotten_as_soon_as_any_other() {
     let lifetime = Params::default().exchange.exchange_lifetime();
     server.handle_timeout(START + lifetime);
     assert!(!server.peers.contains_key(&HOME));
+}
+
+/// RFC 7252, section 4.4.
+#[test]
+fn an_address_is_forgotten_only_when_the_last_message_id_is_free_again() {
+    let mut server = server();
+    let lifetime = Params::default().exchange.exchange_lifetime();
+    server.receive(HOME, &[0x40, 1, 0, 1], START);
+    let left_at = START + Duration::from_secs(10);
+    assert!(server.poll_transmit(left_at).is_some());
+    server.handle_timeout(left_at + lifetime - Duration::from_secs(1));
+    assert!(server.peers.contains_key(&HOME));
+    server.handle_timeout(left_at + lifetime);
+    assert!(server.peers.is_empty());
 }
 
 #[test]
@@ -920,13 +998,15 @@ fn a_client_is_asked_what_it_has_before_it_is_configured() {
     let value = |instance, value: i64| Node::new(Path::Resource(1, instance, 0), value.into());
     let tlv = |nodes: &[Node]| DataFormat::Tlv.encode(SERVER, None, nodes).unwrap();
     assert!(server.provider.heard.is_empty());
-    let answer = content(11542, &tlv(&[value(0, 5)]));
+    // A resource that the server does not know is no error (LwM2M Core 1.1, section 6.1.7.4).
+    let unknown = Node::new(Path::Resource(1, 0, 99), vec![9].into());
+    let answer = content(11542, &tlv(&[value(0, 5), unknown.clone()]));
     let mut asked = peer.reply(&mut server, &asked, answer, START).unwrap();
     let first = &server.provider.heard[0];
     let before = [Path::Root, Path::Instance(0, 0), Path::Instance(1, 0)];
     assert_eq!(paths(&first.links), before);
     assert_eq!(first.links[2].short_server_id, Some(5));
-    assert_eq!(first.nodes, [value(0, 5)]);
+    assert_eq!(first.nodes, [value(0, 5), unknown]);
 
     for path in ["Put /0/7", "Put /1/7"] {
         assert_eq!(shown(&asked), path);
@@ -1272,6 +1352,25 @@ fn what_cannot_be_asked_is_an_error() {
     for format in [DataFormat::Opaque, DataFormat::Text, DataFormat::Json] {
         assert!(!encode(new().read(SERVER).with_format(format)));
     }
+    // LwM2M 1.0.2, section 6.4.4.
+    let resource = Path::Resource(1, 0, 1);
+    let lifetime = Node::new(resource, lwm2m_core::data::Value::Integer(60));
+    let written = |nodes: &[Node]| {
+        let nodes = nodes.iter().cloned();
+        encode(new().write(SERVER, nodes).with_format(DataFormat::Json))
+    };
+    // RFC 8428, section 3.
+    assert!(encode(new().write(SERVER, []).with_format(DataFormat::Tlv)));
+    for format in [DataFormat::SenmlJson, DataFormat::SenmlCbor] {
+        assert!(!encode(new().write(SERVER, []).with_format(format)));
+    }
+    assert!(written(core::slice::from_ref(&lifetime)));
+    assert!(!written(&[lifetime.with_time(-5.0)]));
+    assert!(!written(&[]));
+    // It is no list of links (RFC 6690, section 2).
+    let links = |text: &str| Node::new(resource, lwm2m_core::data::Value::CoreLink(text.into()));
+    assert!(encode(new().write(SERVER, [links("</3/0>")])));
+    assert!(!encode(new().write(SERVER, [links("/3/0")])));
 }
 
 #[test]

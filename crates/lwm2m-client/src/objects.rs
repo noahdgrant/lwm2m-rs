@@ -30,6 +30,7 @@ use lwm2m_core::{
     data::{Value, ValueType},
     links::Version,
     path::Path,
+    registration::ProtocolVersion,
 };
 
 use crate::{
@@ -46,9 +47,6 @@ const MAX_ACCOUNTS: usize = 16;
 
 /// The IDs a server can have (LwM2M Core 1.1, table E.1-2).
 const SHORT_SERVER_IDS: RangeInclusive<u16> = 1..=65534;
-
-/// The longest a server's URI may be, in bytes (LwM2M Core 1.1, table E.1-2).
-const MAX_URI: usize = 255;
 
 /// The longest that a DNS name can be, in text and with a dot at its end (RFC 1035, section 2.3.4).
 #[cfg(feature = "certificates")]
@@ -73,12 +71,16 @@ const MAX_CIPHER_SUITES: usize = 32;
 /// name nor an IP address has its Bootstrap-Finish refused with 4.06, and the device keeps the accounts
 /// that it has. Nobody could be asked for that name, so the account would be of no use.
 ///
+/// With a client of LwM2M 1.0 it is version 1.0 of the object, which knows nothing of OSCORE.
+///
 /// The `Debug` output does not have the secret keys.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Security {
     /// Each server, by its instance ID.
     pub accounts: BTreeMap<u16, SecurityAccount>,
+    /// Whether the client speaks LwM2M 1.0.
+    is_1_0: bool,
 }
 
 /// One server, as an instance of the [`Security`] object.
@@ -139,7 +141,7 @@ impl SecurityAccount {
             _ => None,
         };
         let uri = match take(0)? {
-            Value::String(uri) if (1..=MAX_URI).contains(&uri.len()) => uri,
+            Value::String(uri) if !uri.is_empty() => uri,
             _ => return None,
         };
         let Value::Boolean(is_bootstrap) = take(1)? else {
@@ -225,21 +227,26 @@ impl SecurityAccount {
 const SECURITY: Definition<'static> = Definition::new(
     0,
     &[
-        Resource::bootstrap(0, ValueType::String).mandatory(),
+        Resource::bootstrap(0, ValueType::String)
+            .mandatory()
+            .within(0, 255),
         Resource::bootstrap(1, ValueType::Boolean).mandatory(),
-        Resource::bootstrap(2, ValueType::Integer).mandatory(),
+        Resource::bootstrap(2, ValueType::Integer)
+            .mandatory()
+            .within(0, 4),
         Resource::bootstrap(3, ValueType::Opaque).mandatory(),
         Resource::bootstrap(4, ValueType::Opaque).mandatory(),
         Resource::bootstrap(5, ValueType::Opaque).mandatory(),
+        // From 1 to 65534, but some send another for a bootstrap server, where it means nothing.
         Resource::bootstrap(10, ValueType::Integer),
         Resource::bootstrap(11, ValueType::Integer),
         Resource::bootstrap(12, ValueType::Integer),
         #[cfg(feature = "certificates")]
-        Resource::bootstrap(13, ValueType::Unsigned),
+        Resource::bootstrap(13, ValueType::Unsigned).within(0, 3),
         #[cfg(feature = "certificates")]
         Resource::bootstrap(14, ValueType::String),
         #[cfg(feature = "certificates")]
-        Resource::bootstrap(15, ValueType::Unsigned),
+        Resource::bootstrap(15, ValueType::Unsigned).within(0, 3),
         #[cfg(feature = "certificates")]
         Resource::bootstrap(16, ValueType::Unsigned).multiple(),
         Resource::bootstrap(17, ValueType::ObjectLink),
@@ -282,6 +289,7 @@ impl Security {
     pub fn new(account: SecurityAccount) -> Self {
         Self {
             accounts: BTreeMap::from([(0, account)]),
+            is_1_0: false,
         }
     }
 
@@ -302,7 +310,14 @@ impl Security {
 
 impl Object for Security {
     fn definition(&self) -> Definition<'_> {
-        SECURITY
+        match self.is_1_0 {
+            true => SECURITY.of_1_0(12),
+            false => SECURITY,
+        }
+    }
+
+    fn client_is(&mut self, version: ProtocolVersion, _binding: Option<&str>) {
+        self.is_1_0 = version == ProtocolVersion::V1_0;
     }
 
     fn instances(&self) -> Vec<u16> {
@@ -385,6 +400,11 @@ impl Object for Security {
 /// [`update`](crate::Client::update) for the trigger, and for a Disable
 /// [`deregister`](crate::Client::deregister), and [`register`](crate::Client::register) when the
 /// time is over.
+///
+/// With a client of LwM2M 1.0 it is version 1.0 of the object, with the resources up to 8. The later
+/// ones are not there then, also not for the device itself: an
+/// [`Endpoint`](crate::endpoint::Endpoint) goes by its configuration, whatever a [`ServerInstance`]
+/// has for them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Server {
@@ -393,6 +413,8 @@ pub struct Server {
     /// Whether a server can have the device bootstrap (Bootstrap-Request Trigger, 9). The device
     /// needs the account of a bootstrap server for it.
     pub can_bootstrap: bool,
+    /// Whether the client speaks LwM2M 1.0.
+    is_1_0: bool,
 }
 
 /// One server, as an instance of the [`Server`] object.
@@ -501,12 +523,10 @@ impl ServerInstance {
         let Value::Integer(id) = take(0)? else {
             return None;
         };
-        let id = u16::try_from(id).ok();
-        let id = id.filter(|id| SHORT_SERVER_IDS.contains(id))?;
         let Value::Integer(lifetime) = take(1)? else {
             return None;
         };
-        let mut account = Self::new(id, lifetime.try_into().ok()?);
+        let mut account = Self::new(id.try_into().ok()?, lifetime.try_into().ok()?);
         for (resource, field) in [
             (15, &mut account.block_on_failure),
             (16, &mut account.bootstrap_on_failure),
@@ -619,7 +639,9 @@ fn unsigned(number: u64) -> Contents {
 const SERVER: Definition<'static> = Definition::new(
     1,
     &[
-        Resource::read(0, ValueType::Integer).mandatory(),
+        Resource::read(0, ValueType::Integer)
+            .mandatory()
+            .within(1, 65534),
         Resource::read_write(1, ValueType::Integer).mandatory(),
         Resource::read_write(2, ValueType::Integer),
         Resource::read_write(3, ValueType::Integer),
@@ -629,7 +651,7 @@ const SERVER: Definition<'static> = Definition::new(
         Resource::read_write(7, ValueType::String).mandatory(),
         Resource::execute(8).mandatory(),
         Resource::execute(9),
-        Resource::read(11, ValueType::Unsigned),
+        Resource::read(11, ValueType::Unsigned).within(0, 255),
         Resource::bootstrap(13, ValueType::Unsigned),
         Resource::bootstrap(14, ValueType::Unsigned),
         Resource::bootstrap(15, ValueType::Boolean),
@@ -652,6 +674,7 @@ impl Server {
         Self {
             accounts: BTreeMap::from([(0, account)]),
             can_bootstrap: false,
+            is_1_0: false,
         }
     }
 
@@ -672,7 +695,14 @@ impl Server {
 
 impl Object for Server {
     fn definition(&self) -> Definition<'_> {
-        SERVER
+        match self.is_1_0 {
+            true => SERVER.of_1_0(8),
+            false => SERVER,
+        }
+    }
+
+    fn client_is(&mut self, version: ProtocolVersion, _binding: Option<&str>) {
+        self.is_1_0 = version == ProtocolVersion::V1_0;
     }
 
     fn instances(&self) -> Vec<u16> {
@@ -800,12 +830,17 @@ impl Object for Server {
 /// offset and the time zone. No bootstrap deletes the instance (LwM2M Core 1.1, section 6.1.7.6).
 ///
 /// Set the fields that the device has something for, and the server sees those. They are public so
-/// that the application can change them at any time.
+/// that the application can change them at any time. One that is out of its range the server does not
+/// get, but a 5.00, also when it reads the whole object.
 ///
 /// The object only says that it will reboot, reset or clear its errors. The application has to
 /// do it when it gets [`Event::Executed`](crate::Event::Executed) with one of
 /// [`REBOOT`](Self::REBOOT) and [`FACTORY_RESET`](Self::FACTORY_RESET), once all there is to send
 /// is sent, and with [`RESET_ERRORS`](Self::RESET_ERRORS) look again at what is wrong.
+///
+/// Its Supported Binding and Modes (16) are those of the [`Client`](crate::Client), which tells the
+/// object ([`Object::client_is`]), and `U` before. A bootstrap server cannot write another. With a
+/// client of LwM2M 1.0 the object is version 1.0, which has the same resources.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Device {
@@ -829,9 +864,10 @@ pub struct Device {
     pub battery_level: Option<u8>,
     /// Memory Free (10), in kilobytes.
     pub memory_free: Option<u32>,
-    /// Error Code (11): what is wrong, each from 1 to 8. With none the server reads one 0, which
-    /// is no error.
-    pub errors: Vec<u8>,
+    /// Error Code (11): what is wrong, each from 1 to 8, by an ID of the application's. An error keeps
+    /// its ID until it is gone, and then only that ID goes, so that a server that knows of one can
+    /// tell which it was. With none the server reads one 0, with the ID 0, which is no error.
+    pub errors: BTreeMap<u16, u8>,
     /// Current Time (13): what gives the seconds since the Unix epoch.
     pub clock: Option<fn() -> i64>,
     /// Sets the [`clock`](Self::clock) to the seconds since the Unix epoch that a server writes. An
@@ -847,12 +883,23 @@ pub struct Device {
     /// server cannot set it: a write of the time gets 4.00, and in a write of the whole object the time
     /// is left out.
     pub set_clock: Option<fn(i64) -> Result<(), Error>>,
-    /// UTC Offset (14), such as `+01:00`. The server can write it, in at most 64 bytes.
+    /// UTC Offset (14), such as `+01:00`.
+    ///
+    /// A server can write it, in one of the forms of ISO 8601: `Z`, `+01`, `+0100` and `+01:00`, or
+    /// with a `-`. Anything else gets 4.00. What the application sets is not checked.
     pub utc_offset: Option<String>,
-    /// Timezone (15), such as `Europe/Paris`. The server can write it, in at most 64 bytes.
+    /// Timezone (15), such as `Europe/Paris`.
+    ///
+    /// A server can write it, in at most 64 bytes, when it has the form of a name in the IANA time zone
+    /// database. Anything else gets 4.00. Whether the database has the name is for
+    /// [`knows_timezone`](Self::knows_timezone) to say. What the application sets is not checked.
     pub timezone: Option<String>,
-    /// Supported Binding and Modes (16), as in the `b` of a Register.
-    pub binding: String,
+    /// Whether the time zone database of the device has this name, for one that has a database. When
+    /// it does not, the server that writes it gets 4.00. Without this, each name that has the form of
+    /// one is taken.
+    pub knows_timezone: Option<fn(&str) -> bool>,
+    /// Supported Binding and Modes (16), once the client has said it.
+    binding: Option<String>,
     /// Device Type (17).
     pub device_type: Option<String>,
     /// Hardware Version (18).
@@ -863,6 +910,8 @@ pub struct Device {
     pub battery_status: Option<u8>,
     /// Memory Total (21), in kilobytes.
     pub memory_total: Option<u32>,
+    /// Whether the client speaks LwM2M 1.0.
+    is_1_0: bool,
 }
 
 /// The resources of the Device object, with this one for the time.
@@ -874,14 +923,17 @@ const fn device(time: Resource) -> [Resource; 22] {
         Resource::read(3, ValueType::String),
         Resource::execute(4).mandatory(),
         Resource::execute(5),
-        Resource::read(6, ValueType::Integer).multiple(),
+        Resource::read(6, ValueType::Integer)
+            .multiple()
+            .within(0, 7),
         Resource::read(7, ValueType::Integer).multiple(),
         Resource::read(8, ValueType::Integer).multiple(),
-        Resource::read(9, ValueType::Integer),
+        Resource::read(9, ValueType::Integer).within(0, 100),
         Resource::read(10, ValueType::Integer),
         Resource::read(11, ValueType::Integer)
             .multiple()
-            .mandatory(),
+            .mandatory()
+            .within(0, 8),
         Resource::execute(12),
         time.fixed(),
         Resource::read_write(14, ValueType::String),
@@ -890,7 +942,7 @@ const fn device(time: Resource) -> [Resource; 22] {
         Resource::read(17, ValueType::String),
         Resource::read(18, ValueType::String),
         Resource::read(19, ValueType::String),
-        Resource::read(20, ValueType::Integer),
+        Resource::read(20, ValueType::Integer).within(0, 6),
         Resource::read(21, ValueType::Integer),
     ]
 }
@@ -924,17 +976,19 @@ impl Default for Device {
             power_source_currents: BTreeMap::new(),
             battery_level: None,
             memory_free: None,
-            errors: Vec::new(),
+            errors: BTreeMap::new(),
             clock: None,
             set_clock: None,
             utc_offset: None,
             timezone: None,
-            binding: UDP.to_owned(),
+            knows_timezone: None,
+            binding: None,
             device_type: None,
             hardware_version: None,
             software_version: None,
             battery_status: None,
             memory_total: None,
+            is_1_0: false,
         }
     }
 }
@@ -968,19 +1022,27 @@ impl Device {
             10 => number(self.memory_free.map(i64::from)),
             11 if self.errors.is_empty() => Some([(0, 0i64)].into_iter().collect()),
             11 => {
-                let errors = self.errors.iter().map(|error| i64::from(*error));
-                Some((0..).zip(errors).collect())
+                let errors = self.errors.iter();
+                Some(errors.map(|(id, error)| (*id, i64::from(*error))).collect())
             }
             13 => self.clock.map(|clock| Value::Time(clock()).into()),
             14 => text(&self.utc_offset),
             15 => text(&self.timezone),
-            16 => Some(self.binding.clone().into()),
+            16 => Some(self.binding.as_deref().unwrap_or(UDP).to_owned().into()),
             17 => text(&self.device_type),
             18 => text(&self.hardware_version),
             19 => text(&self.software_version),
             20 => number(self.battery_status.map(i64::from)),
             21 => number(self.memory_total.map(i64::from)),
             _ => None,
+        }
+    }
+
+    /// Whether a server can write this UTC offset (14) or time zone (15).
+    fn takes(&self, resource: u16, text: &str) -> bool {
+        match resource {
+            14 => is_utc_offset(text),
+            _ => is_timezone(text) && self.knows_timezone.is_none_or(|knows| knows(text)),
         }
     }
 
@@ -998,9 +1060,38 @@ impl Device {
     }
 }
 
-/// The longest text that a server can write to the Device object, in bytes. The device keeps it, and
-/// a copy for each observation of it. The longest name of a time zone has 32.
-const MAX_TEXT: usize = 64;
+/// The longest name of a time zone that a server can write, in bytes. The device keeps it, and a copy
+/// for each observation of it. The longest in the database has 32.
+const MAX_TIMEZONE: usize = 64;
+
+/// Whether this is an offset from UTC as ISO 8601 has it: `Z`, or a sign and the hours, with or
+/// without the minutes and a colon before them. There is no `-` for no offset.
+fn is_utc_offset(text: &str) -> bool {
+    if text == "Z" {
+        return true;
+    }
+    let below = |digits: &[u8], end: u8| match digits {
+        [tens @ b'0'..=b'9', ones @ b'0'..=b'9'] => (tens - b'0') * 10 + ones - b'0' < end,
+        _ => false,
+    };
+    let (sign, hours, minutes) = match *text.as_bytes() {
+        [sign, a, b] => (sign, [a, b], *b"00"),
+        [sign, a, b, c, d] | [sign, a, b, b':', c, d] => (sign, [a, b], [c, d]),
+        _ => return false,
+    };
+    let is_none = (hours, minutes) == (*b"00", *b"00");
+    (sign == b'+' || sign == b'-' && !is_none) && below(&hours, 24) && below(&minutes, 60)
+}
+
+/// Whether this has the form of a name in the IANA time zone database: parts of letters, digits and a
+/// few signs, with a slash between, none of which is `.` or `..`, or starts with a `-`.
+fn is_timezone(text: &str) -> bool {
+    let is_part = |part: &str| {
+        let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte);
+        !matches!(part, "" | "." | "..") && !part.starts_with('-') && part.bytes().all(allowed)
+    };
+    text.len() <= MAX_TIMEZONE && text.split('/').all(is_part)
+}
 
 /// What a server writes to the Device object.
 struct Written {
@@ -1010,14 +1101,16 @@ struct Written {
 }
 
 impl Written {
-    fn read(mut values: Values) -> Result<Self, Error> {
+    fn read(mut values: Values, device: &Device) -> Result<Self, Error> {
         let time = match values.remove(&13) {
             Some(Contents::Single(Value::Time(time))) => Some(time),
             Some(_) => return Err(Error::BadRequest),
             None => None,
         };
         let mut text = |resource| match values.remove(&resource) {
-            Some(Contents::Single(Value::String(text))) if text.len() <= MAX_TEXT => Ok(Some(text)),
+            Some(Contents::Single(Value::String(text))) if device.takes(resource, &text) => {
+                Ok(Some(text))
+            }
             Some(_) => Err(Error::BadRequest),
             None => Ok(None),
         };
@@ -1033,9 +1126,20 @@ impl Written {
 
 impl Object for Device {
     fn definition(&self) -> Definition<'_> {
-        match self.has_settable_clock() {
+        let definition = match self.has_settable_clock() {
             true => DEVICE,
             false => DEVICE_WITH_FIXED_TIME,
+        };
+        match self.is_1_0 {
+            true => definition.of_1_0(22),
+            false => definition,
+        }
+    }
+
+    fn client_is(&mut self, version: ProtocolVersion, binding: Option<&str>) {
+        self.is_1_0 = version == ProtocolVersion::V1_0;
+        if let Some(binding) = binding {
+            self.binding = Some(binding.to_owned());
         }
     }
 
@@ -1062,7 +1166,7 @@ impl Object for Device {
         values: Values,
         _request: &mut Request,
     ) -> Result<(), Error> {
-        let written = Written::read(values)?;
+        let written = Written::read(values, self)?;
         self.set_time(written.time)?;
         self.utc_offset = written.utc_offset.or(self.utc_offset.take());
         self.timezone = written.timezone.or(self.timezone.take());
@@ -1072,7 +1176,7 @@ impl Object for Device {
     fn can_write(&self, changes: &BTreeMap<u16, Values>, _server: u16) -> CanWrite {
         let mut can_write = CanWrite::Yes;
         for values in changes.values() {
-            match Written::read(values.clone()) {
+            match Written::read(values.clone(), self) {
                 Err(error) => return CanWrite::No(error),
                 Ok(Written { time: None, .. }) => {}
                 // Only the application knows whether it takes the time.
@@ -1089,7 +1193,7 @@ impl Object for Device {
         values: Values,
         _request: &mut Request,
     ) -> Result<(), Error> {
-        let written = Written::read(values)?;
+        let written = Written::read(values, self)?;
         self.set_time(written.time)?;
         (self.utc_offset, self.timezone) = (written.utc_offset, written.timezone);
         Ok(())
@@ -1109,7 +1213,12 @@ impl Object for Device {
     }
 
     fn accepts(&self, changes: &BTreeMap<u16, Change>) -> bool {
-        configure::configure(&mut Self::default(), changes).is_some()
+        let mut device = Self {
+            knows_timezone: self.knows_timezone,
+            binding: self.binding.clone(),
+            ..Self::default()
+        };
+        configure::configure(&mut device, changes).is_some()
     }
 
     fn configure(&mut self, changes: BTreeMap<u16, Change>) {

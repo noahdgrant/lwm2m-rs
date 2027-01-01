@@ -17,7 +17,7 @@ use lwm2m_core::{
 };
 use lwm2m_server::{
     Access, Answer, Config, Content, Event, ObservationEnd, ObservationId, Observe, Refusal,
-    Registration, RegistrationId, RequestError, Server, Unreadable,
+    Registration, RegistrationId, Request, RequestError, Server, Unreadable,
 };
 
 const OBJECTS: &str = "</1/0>,</3/0>,</5/0>";
@@ -187,6 +187,56 @@ fn the_numbers_of_notifications_may_come_round() {
     }
     // The one that was late is left out.
     assert_eq!(levels(&mut server, observation), [Ok(79), Ok(77), Ok(76)]);
+}
+
+/// RFC 7641, section 3.3.1, and RFC 7252, section 5.10.5.
+#[test]
+fn max_age_says_until_when_a_notified_value_is_fresh() {
+    let fresh_until = |server: &mut TestServer| match &events(server)[..] {
+        [Event::Observed { result, .. } | Event::Notified { result, .. }] => {
+            result.as_ref().unwrap().fresh_until
+        }
+        other => panic!("{other:?}"),
+    };
+    let (mut server, mut device, id) = registered(Config::default());
+    server.observe(&id, &BATTERY.into(), START).unwrap();
+    let request = device.asked(&mut server, START);
+    let mut first = level(1, "80");
+    first.add_option(CoapOption::MaxAge, vec![1, 0]);
+    let now = START + seconds(3);
+    device.respond(&mut server, &request, first, now);
+    assert_eq!(fresh_until(&mut server), now + seconds(256));
+
+    let longest = seconds(u32::MAX.into());
+    for (sequence, max_age, expected) in [
+        (2, None, seconds(60)),
+        (3, Some(vec![7]), seconds(7)),
+        (4, Some(vec![]), seconds(0)),
+        (5, Some(vec![0xff; 4]), longest),
+        // It is no Max-Age when it is too long, and is ignored (RFC 7252, section 5.4.3).
+        (6, Some(vec![1; 5]), seconds(60)),
+    ] {
+        let now = START + seconds(10 * u64::from(sequence));
+        let mut packet = level(sequence, "79");
+        if let Some(max_age) = &max_age {
+            packet.add_option(CoapOption::MaxAge, max_age.clone());
+        }
+        notify(&mut server, &mut device, &request, packet, now);
+        assert_eq!(fresh_until(&mut server), now + expected, "{max_age:?}");
+    }
+
+    // So does the answer when the device registered again, and was asked once more.
+    device.send(RequestType::Post, &format!("/rd?{V1_1}"), OBJECTS);
+    let request = device.asked(&mut server, START + seconds(70));
+    let mut again = level(1, "78");
+    again.add_option(CoapOption::MaxAge, vec![9]);
+    let now = START + seconds(71);
+    device.respond(&mut server, &request, again, now);
+    let mut events = events(&mut server);
+    let Some(Event::Notified { result, .. }) = events.pop() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(result.unwrap().fresh_until, now + seconds(9));
 }
 
 #[test]
@@ -372,6 +422,46 @@ fn an_observation_goes_on_when_the_address_changes() {
     assert_eq!(observe::action(&cancel), Some(Action::Deregister));
 }
 
+/// RFC 7641, section 3.6.
+#[test]
+fn a_cancellation_has_the_options_of_the_request_that_observes() {
+    let one = Observe::new(BATTERY).with_format(DataFormat::SenmlJson);
+    let several = Observe::composite([BATTERY, Path::Object(5)]);
+    for what in [one, several] {
+        let (mut server, mut device, id) = registered(Config::default());
+        let observation = server.observe(&id, &what, START).unwrap();
+        let request = device.asked(&mut server, START);
+        let mut value = content(110, r#"[{"n":"/3/0/9","v":80}]"#);
+        observe::set_sequence(&mut value, 1);
+        device.respond(&mut server, &request, value, START);
+
+        server.stop_observing(observation);
+        let mut cancel = device.asked(&mut server, START);
+        assert_eq!(observe::action(&cancel), Some(Action::Deregister));
+        assert_eq!(cancel.get_token(), request.get_token());
+        assert_eq!(cancel.header.code, request.header.code);
+        assert_eq!(cancel.payload, request.payload);
+        assert!(cancel.get_option(CoapOption::Accept).is_some());
+        observe::set_action(&mut cancel, Action::Register);
+        assert!(cancel.options().eq(request.options()), "{cancel:?}");
+    }
+}
+
+/// A Reset may be lost (RFC 7641, section 3.6).
+#[test]
+fn each_notification_of_what_is_not_observed_any_more_is_rejected() {
+    let (mut server, mut device, _, observation, request) = observed();
+    server.stop_observing(observation);
+    let cancel = device.asked(&mut server, START);
+    device.respond(&mut server, &cancel, content(0, "80"), START);
+    for sequence in 2..6 {
+        let packet = level(sequence, "79");
+        let received = notify(&mut server, &mut device, &request, packet, START);
+        assert!(is_rejected(&received), "{received:?}");
+    }
+    assert_eq!(events(&mut server), []);
+}
+
 #[test]
 fn a_first_answer_that_is_late_is_given_up() {
     let (mut server, mut device, id) = registered(Config::default());
@@ -442,6 +532,7 @@ fn large_values_come_whole_or_are_said_to_be_lost() {
     let large = |sequence: u32| {
         let mut packet = content(42, vec![sequence as u8; 3000]);
         observe::set_sequence(&mut packet, sequence);
+        packet.add_option(CoapOption::ETag, vec![sequence as u8]);
         packet
     };
     device.respond(&mut server, &request, large(1), START);
@@ -466,7 +557,9 @@ fn large_values_come_whole_or_are_said_to_be_lost() {
         let answer = if lost {
             response(ResponseType::NotFound)
         } else {
-            content(42, vec![sequence as u8; 3000])
+            let mut answer = content(42, vec![sequence as u8; 3000]);
+            answer.add_option(CoapOption::ETag, vec![sequence as u8]);
+            answer
         };
         device.respond(&mut server, rest, answer, START);
         let [Event::Notified { id, result, .. }] = &events(&mut server)[..] else {
@@ -481,6 +574,27 @@ fn large_values_come_whole_or_are_said_to_be_lost() {
             }
         }
     }
+}
+
+/// RFC 7641, section 3.1. The last notification may differ from the value, as attributes hold
+/// notifications back.
+#[test]
+fn a_read_of_what_is_observed_goes_to_the_device() {
+    let (mut server, mut device, id, observation, observes) = observed();
+    let sent = server.send(&id, &Request::read(BATTERY), START).unwrap();
+    let request = device.asked(&mut server, START);
+    assert_eq!(request.header.code, MessageClass::Request(RequestType::Get));
+    assert_eq!(observe::action(&request), None);
+    let path = |request: &Packet| request.get_option(CoapOption::UriPath).cloned();
+    assert_eq!(path(&request), path(&observes));
+    device.respond(&mut server, &request, content(0, "79"), START);
+    let [Event::Answered { id: of, result, .. }] = &events(&mut server)[..] else {
+        panic!("it is not answered");
+    };
+    assert_eq!((*of, value(result)), (sent, Ok(79)));
+    // The observation goes on.
+    notify(&mut server, &mut device, &observes, level(2, "78"), START);
+    assert_eq!(levels(&mut server, observation), [Ok(78)]);
 }
 
 #[test]
@@ -600,7 +714,8 @@ fn first_block(mut packet: Packet) -> Packet {
 fn a_last_notification_that_is_large_ends_the_observation() {
     let mut error = response(ResponseType::NotFound);
     error.payload = vec![b'7'; 1500];
-    let value = content(42, vec![7; 1500]);
+    let mut value = content(42, vec![7; 1500]);
+    value.add_option(CoapOption::ETag, vec![1]);
     let changed = RequestError::Transfer(Failure::Changed);
     for (last, rest, expected) in [
         (&value, value.clone(), Ok(())),
@@ -848,6 +963,15 @@ fn a_client_sends_values_of_what_it_registered() {
         assert_eq!(send(&mut server, &mut device, number, &payload), "2.04");
         assert_eq!(sent(&events(&mut server)), (id, nodes.to_vec()));
     }
+
+    // A resource that the server does not know is no error (LwM2M Core 1.1, section 6.4.6).
+    let payload = br#"[{"n":"/3/0/99","vs":"x"},{"n":"/3/0/9","v":80}]"#;
+    assert_eq!(send(&mut server, &mut device, 110, payload), "2.04");
+    let nodes = [
+        Node::new(Path::Resource(3, 0, 99), Value::String("x".into())),
+        Node::new(BATTERY, Value::Integer(80)),
+    ];
+    assert_eq!(sent(&events(&mut server)), (id, nodes.to_vec()));
 
     // Larger than one message, with one value at many times.
     let many: Vec<_> = (0..200)

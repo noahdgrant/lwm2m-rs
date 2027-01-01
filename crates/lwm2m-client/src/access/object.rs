@@ -47,8 +47,12 @@ fn is_too_many(new: &Contents, there: &BTreeMap<u16, AccessRights>) -> bool {
 ///
 /// **A device of LwM2M 1.0 needs instances once it has several servers** (LwM2M 1.0.2, section 7.3.1.3).
 /// A bootstrap that gives it several servers and no instances is
-/// [refused](crate::bootstrap::Inconsistency::AccessControl). When it has come to that in another way,
-/// no server can create an instance of any object (section 7.3.1.2.1). They can still do the rest.
+/// [refused](crate::bootstrap::Inconsistency::AccessControl). When the application sets the device up
+/// like that, no server has a right to anything (sections 7.3.1.2.1 and 7.3.2.1): each request but a
+/// Discover is refused with 4.01. So such an application gives the rights too, as below.
+///
+/// With one server a device of LwM2M 1.0 needs none. When there are instances all the same, a Create
+/// takes its right, and only the owner of an instance changes it. All else that server may do.
 ///
 /// # With instances
 ///
@@ -280,7 +284,7 @@ impl AccessControlInstance {
             Contents::Single(Value::Integer(number)) => u16::try_from(number).ok(),
             _ => None,
         };
-        let object = number(0).filter(|object| (1..MAX_ID).contains(object))?;
+        let object = number(0)?;
         let mut new = Self::new(object, number(1)?, number(3)?);
         if let Some(rights) = values.remove(&2) {
             new.rights = read_rights(rights)?;
@@ -475,10 +479,18 @@ pub(super) fn path(id: u16) -> Path {
 const DEFINITION: Definition<'static> = Definition::new(
     ACCESS_CONTROL,
     &[
-        Resource::read(0, ValueType::Integer).mandatory(),
-        Resource::read(1, ValueType::Integer).mandatory(),
-        Resource::read_write(2, ValueType::Integer).multiple(),
-        Resource::read_write(3, ValueType::Integer).mandatory(),
+        Resource::read(0, ValueType::Integer)
+            .mandatory()
+            .within(1, 65534),
+        Resource::read(1, ValueType::Integer)
+            .mandatory()
+            .within(0, 65535),
+        Resource::read_write(2, ValueType::Integer)
+            .multiple()
+            .within(0, 65535),
+        Resource::read_write(3, ValueType::Integer)
+            .mandatory()
+            .within(0, 65535),
     ],
 )
 .multiple()

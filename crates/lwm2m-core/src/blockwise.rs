@@ -37,9 +37,10 @@ use coap_lite::{
 };
 
 use crate::{
-    exchange::{self, Exchanges, SendError},
+    exchange::{self, Exchanges, OpenMessage, Probing, SendError},
     observe::{self, Action, Order},
     options::{self, REQUEST_TAG},
+    status::StatusCode,
 };
 
 #[doc(hidden)]
@@ -114,6 +115,11 @@ impl BlockSize {
     pub fn bytes(self) -> usize {
         16 << self as usize
     }
+
+    /// The next smaller one, if there is one.
+    fn smaller(self) -> Option<Self> {
+        Self::ALL.into_iter().rfind(|size| *size < self)
+    }
 }
 
 /// The limits and preferences of block-wise transfers with one peer.
@@ -123,7 +129,8 @@ pub struct Params {
     /// Those of the messages that carry the blocks.
     pub exchange: exchange::Params,
     /// The size of the blocks sent and asked for. A body no larger is sent whole. The peer may
-    /// make it smaller.
+    /// make it smaller, and so does a message with long options, which has to stay within
+    /// [`MAX_MESSAGE`](exchange::MAX_MESSAGE).
     pub block_size: BlockSize,
     /// Whether a request says that `block_size` is wanted before the response shows that it
     /// is large: a GET, a FETCH, and any request that is itself sent in blocks. Without it the
@@ -199,6 +206,12 @@ pub enum Event {
     /// The peer has asked for the last block of a large response or notification, with this token,
     /// and is sent it. Nothing tells whether that block arrives: a peer that misses it asks again.
     Fetched(Vec<u8>),
+    /// The peer has repeated a request that began an observation, after a newer message went out with
+    /// its token: see [`exchange::Event::Repeated`].
+    Repeated(Vec<u8>),
+    /// A request to observe with this token was answered with an error here, and is not told of
+    /// otherwise. The peer takes an observation that had the token for over (RFC 7641, section 4.1).
+    Refused(Vec<u8>),
     /// A block of a request that is not put together. Answer it with [`Transfers::respond`], with
     /// 2.31 (Continue) if there are more, as the peer sends the next one only then. An error ends
     /// the request.
@@ -340,6 +353,12 @@ impl Key {
     }
 }
 
+/// The one of these Block2 options with the smaller size. Each block of a request may have one, and
+/// the response has to do for all (RFC 7959, section 2.4).
+fn smaller(one: Option<Block>, other: Option<Block>) -> Option<Block> {
+    one.into_iter().chain(other).min_by_key(|block| block.size)
+}
+
 /// The options of the URI.
 fn resource(request: &Packet) -> Options {
     pick(request, |option| {
@@ -402,6 +421,26 @@ fn differs(one: &Packet, other: &Packet, option: CoapOption) -> bool {
 
 fn is_fetch(request: &Packet) -> bool {
     request.header.code == MessageClass::Request(RequestType::Fetch)
+}
+
+/// Whether it is a request to observe. One for a later block is not (RFC 7959, section 2.6).
+fn registers(request: &Packet) -> bool {
+    let reads = [RequestType::Get, RequestType::Fetch].map(MessageClass::Request);
+    // The size may be the reserved one.
+    let block = options::first(request, CoapOption::Block2);
+    let is_later = block.is_some_and(|value| match value.split_last() {
+        Some((last, higher)) => last >> 4 > 0 || higher.iter().any(|byte| *byte > 0),
+        None => false,
+    });
+    observe::action(request) == Some(Action::Register)
+        && reads.contains(&request.header.code)
+        && !is_later
+}
+
+/// Whether the request takes the place of a body that is still being sent to the same resource, also
+/// without a Block1 option (RFC 7959, sections 2.2 and 2.5). A GET has no body, and changes nothing.
+fn has_body(request: &Packet) -> bool {
+    request.header.code != MessageClass::Request(RequestType::Get)
 }
 
 /// Whether the code is 2.xx.
@@ -557,6 +596,17 @@ impl Outgoing {
         self.response.is_some() || sent < self.request.payload.len()
     }
 
+    /// Makes the blocks as small as they have to be for the next message.
+    fn fit(&mut self, early: bool) {
+        while let Some(message) = self.message(early)
+            && !message.payload.is_empty()
+            && !fits(&message, 0)
+            && let Some(smaller) = self.size.smaller()
+        {
+            self.size = smaller;
+        }
+    }
+
     /// The next message. `None` if the block has a number that is too large.
     fn message(&self, early: bool) -> Option<Packet> {
         if let Some(response) = &self.response {
@@ -603,11 +653,18 @@ impl Outgoing {
 
     /// `tagged` is whether blocks count only with an ETag option.
     fn receive(&mut self, response: Packet, params: &Params, tagged: bool) -> Next {
+        let Ok(block1) = Block::read(&response, CoapOption::Block1) else {
+            return Next::Fail(Failure::Invalid);
+        };
         if self.response.is_some() {
             return self.receive_block(response, params, tagged);
         }
-        let hint = Block::read(&response, CoapOption::Block1);
-        let smaller = hint.ok().flatten().map(|block| block.size);
+        // Another block than the last that was sent has not been answered here.
+        let sent = self.offset / self.size.bytes();
+        if block1.is_some_and(|block| !self.notification && block.num as usize != sent) {
+            return Next::Fail(Failure::Invalid);
+        }
+        let smaller = block1.map(|block| block.size);
         if self.midway() && succeeded(&response) {
             self.offset += self.size.bytes();
             self.size = self.size.min(smaller.unwrap_or(self.size));
@@ -644,23 +701,23 @@ impl Outgoing {
         if let Some(first) = &self.response {
             let first_block = block.is_none_or(|block| block.num == 0);
             let only_block = first_block && block.is_none_or(|block| !block.more);
-            let same_tag = first.get_first_option(CoapOption::ETag).is_some()
-                && first.get_first_option(CoapOption::ETag)
-                    == response.get_first_option(CoapOption::ETag);
-            let gone = [
-                ResponseType::BadRequest,
-                ResponseType::RequestEntityIncomplete,
-            ];
+            let tag = first.get_first_option(CoapOption::ETag);
+            // One block with a tag and one without are of two versions too (RFC 7959, section 2.4).
+            let other_tag = tag != response.get_first_option(CoapOption::ETag);
+            let same_tag = tag.is_some() && !other_tag;
+            let says = StatusCode::from(u8::from(code));
+            let is_gone = says.counts_as(StatusCode::BAD_REQUEST)
+                || says == StatusCode::REQUEST_ENTITY_INCOMPLETE;
             if !succeeded(&response) && (code != first.header.code || block.is_none()) {
                 // The request was good before, so with these it is the block that cannot be had.
                 // A later block is of a response that took the place of the first.
-                if gone.map(MessageClass::Response).contains(&code) || !first_block {
+                if is_gone || !first_block {
                     return Next::Fail(Failure::Changed);
                 }
                 // An answer of its own, not a part of the first.
                 self.response = None;
             } else if code != first.header.code
-                || differs(first, &response, CoapOption::ETag)
+                || other_tag
                 || differs(first, &response, CoapOption::ContentFormat)
                 || tagged && !same_tag
                 // What had more blocks is now one.
@@ -701,6 +758,11 @@ impl Outgoing {
         let whole_response = match self.response.take() {
             Some(mut first) => {
                 first.payload.append(&mut response.payload);
+                // Each block says anew how long the whole is fresh (RFC 7959, section 2.10).
+                first.clear_option(CoapOption::MaxAge);
+                if let Some(max_age) = response.get_option(CoapOption::MaxAge) {
+                    first.set_option(CoapOption::MaxAge, max_age.clone());
+                }
                 first
             }
             None => response,
@@ -734,6 +796,8 @@ struct Upload {
     key: Key,
     /// The first block, with all the blocks so far as its payload.
     request: Packet,
+    /// What it says of the blocks of the response.
+    block2: Option<Block>,
     /// `None` until the time is known.
     expires: Option<Duration>,
 }
@@ -907,22 +971,25 @@ impl Transfers {
         let mut request = without(&packet, &OF_REQUEST_BLOCKS);
         request.payload = body;
         let mut outgoing = Outgoing::new(request, self.params.block_size);
+        let early = self.params.negotiate_early;
+        outgoing.fit(early);
         if outgoing.uploads() {
             let last = outgoing.request.payload.len() - 1;
             if Block::at(last, false, outgoing.size).is_none() {
                 return Err(SendError::TooLarge);
             }
-            if self.is_uploading(&outgoing.resource) {
-                return Err(SendError::InProgress);
-            }
+        }
+        if has_body(&outgoing.request) && self.is_uploading(&outgoing.resource) {
+            return Err(SendError::InProgress);
+        }
+        if outgoing.uploads() {
             self.tag(&mut outgoing.request);
+            outgoing.fit(early);
         }
         if is_fetch(&outgoing.request) && self.is_fetching(&outgoing.resource) {
             return Err(SendError::InProgress);
         }
-        let message = outgoing
-            .message(self.params.negotiate_early)
-            .ok_or(SendError::TooLarge)?;
+        let message = outgoing.message(early).ok_or(SendError::TooLarge)?;
         let id = self.exchanges.send(message)?;
         self.hidden.retain(|hidden| *hidden != id);
         outgoing.id = id;
@@ -1015,7 +1082,9 @@ impl Transfers {
             _ => 0,
         };
         let (response, mut message, more) = split(response, offset, size)?;
-        if let Some(block) = block1 {
+        if let Some(mut block) = block1 {
+            // With the bit, the response is not the final one (RFC 7959, section 2.3).
+            block.more &= message.header.code == MessageClass::Response(ResponseType::Continue);
             block.write(&mut message, CoapOption::Block1);
         }
         self.skip_ids();
@@ -1130,13 +1199,15 @@ impl Transfers {
         if self.ignore_piece(request) {
             return;
         }
-        let restarted = self.uploads.iter().any(|upload| upload.key == asked.key);
+        let to = resource(request);
+        let restarted = (self.uploads.iter()).any(|upload| resource(&upload.request) == to);
         if asked.offset > 0 && !restarted && self.uploads.len() < self.params.max_transfers {
             let mut request = request.clone();
             request.payload.truncate(asked.offset);
             self.uploads.push(Upload {
                 key: asked.key,
                 request,
+                block2: asked.block2,
                 expires: None,
             });
         }
@@ -1268,16 +1339,69 @@ impl Transfers {
         self.exchanges.requests_until()
     }
 
-    /// See [`Exchanges::outstanding_until`].
+    /// See [`Exchanges::open_messages`].
     #[doc(hidden)]
-    pub fn outstanding_until(&self) -> impl Iterator<Item = Duration> {
-        self.exchanges.outstanding_until()
+    pub fn open_messages(&self) -> impl Iterator<Item = OpenMessage> {
+        self.exchanges.open_messages()
     }
 
     /// See [`Exchanges::set_elsewhere`].
     #[doc(hidden)]
-    pub fn set_elsewhere(&mut self, until: Vec<Duration>) {
-        self.exchanges.set_elsewhere(until);
+    pub fn set_elsewhere(&mut self, open: Vec<OpenMessage>) {
+        self.exchanges.set_elsewhere(open);
+    }
+
+    /// See [`Exchanges::respond_at`].
+    #[doc(hidden)]
+    pub fn respond_at(&self, request: &Packet) -> Option<Duration> {
+        self.exchanges.respond_at(request)
+    }
+
+    /// See [`Exchanges::respond_later`]. It is [notified](Self::notify) then, and what was kept of the
+    /// answer before is dropped now.
+    #[doc(hidden)]
+    pub fn respond_later(&mut self, request: &Packet) {
+        self.exchanges.respond_later(request);
+        let asked = self.asked(request);
+        let asked = asked.and_then(|index| self.asked.remove(index));
+        let key = asked.map_or_else(|| Key::of(request), |asked| asked.key);
+        self.keep(key, request.get_token(), None);
+    }
+
+    /// See [`Exchanges::drop_responses`].
+    #[doc(hidden)]
+    pub fn drop_responses(&mut self) -> Vec<u16> {
+        self.exchanges.drop_responses()
+    }
+
+    /// See [`Exchanges::notify_at`].
+    #[doc(hidden)]
+    pub fn notify_at(&self, confirmable: bool, due: Duration) -> Option<Duration> {
+        self.exchanges.notify_at(confirmable, due)
+    }
+
+    /// See [`Exchanges::supersede`].
+    #[doc(hidden)]
+    pub fn supersede(&mut self, id: u16) -> bool {
+        self.exchanges.supersede(id)
+    }
+
+    /// See [`Exchanges::unacknowledged_since`].
+    #[doc(hidden)]
+    pub fn unacknowledged_since(&self) -> Option<Duration> {
+        self.exchanges.unacknowledged_since()
+    }
+
+    /// See [`Exchanges::probing`].
+    #[doc(hidden)]
+    pub fn probing(&self) -> Probing {
+        self.exchanges.probing()
+    }
+
+    /// See [`Exchanges::set_probing`].
+    #[doc(hidden)]
+    pub fn set_probing(&mut self, probing: Probing) {
+        self.exchanges.set_probing(probing);
     }
 
     /// See [`Exchanges::free_by`].
@@ -1581,6 +1705,8 @@ impl Transfers {
         while let Some(index) = (self.requests.iter()).position(|request| is_next(self, request)) {
             self.skip_ids();
             let mut request = self.requests.remove(index);
+            // The Echo option may be a longer one now.
+            request.fit(self.params.negotiate_early);
             let sent = match request.message(self.params.negotiate_early) {
                 Some(message) => self.exchanges.send(message),
                 None => Err(SendError::TooLarge),
@@ -1637,6 +1763,7 @@ impl Transfers {
                 exchange::Event::Acknowledged(id) => self.receive_acknowledgement(id, now),
                 exchange::Event::Rejected(id) => self.end(id, Event::Rejected),
                 exchange::Event::TimedOut(id) => self.end(id, Event::TimedOut),
+                exchange::Event::Repeated(token) => self.events.push_back(Event::Repeated(token)),
             }
         }
     }
@@ -2014,7 +2141,8 @@ impl Transfers {
                 return self.reply(&packet, bare(ResponseType::ProxyingNotSupported));
             };
             let mut refusal = bare(ResponseType::BadOption);
-            refusal.payload = format!("option {option} is not understood").into_bytes();
+            // It fits in the smallest block, whatever size was asked for (RFC 7959, section 2.4).
+            refusal.payload = format!("option {option}").into_bytes();
             return match packet.header.get_type() {
                 MessageType::Confirmable => self.reply(&packet, refusal),
                 // One that is not confirmable is rejected, with no word (sections 4.3 and 5.4.1).
@@ -2041,28 +2169,31 @@ impl Transfers {
                 Admission::Ignore => return self.exchanges.ignore(&packet),
             }
         }
+        if later.is_none() && block1.map_or(has_body(&packet), |block| block.num == 0) {
+            self.end_uploads(&packet, block1.is_some());
+        }
         let key = Key::of(&packet);
+        let mut block2 = block2;
         let mut packet = match (block1, later) {
             (None, None) => packet,
             (Some(_), Some(_)) => return self.reply(&packet, bare(ResponseType::BadRequest)),
             (Some(block), None) => {
                 #[cfg(feature = "pieces")]
-                if block.num == 0 {
-                    // It starts again (RFC 7959, section 2.5).
-                    self.end_stream_like(&packet);
-                } else if self.has_stream(&packet) {
-                    return self.receive_piece(packet, block, now);
+                if self.has_stream(&packet) {
+                    return self.receive_piece(packet, block, block2, now);
                 }
                 let body = body(&packet);
                 #[cfg(feature = "pieces")]
                 if body == Body::Pieces && (block.num > 0 || block.more) {
-                    return self.receive_piece(packet, block, now);
+                    return self.receive_piece(packet, block, block2, now);
                 }
                 let limit = body.limit().min(self.params.max_request_body);
-                match self.receive_upload(packet, block, limit, now) {
-                    Some(packet) => packet,
-                    None => return,
-                }
+                let Some((packet, asked)) = self.receive_upload(packet, block, block2, limit, now)
+                else {
+                    return;
+                };
+                block2 = asked;
+                packet
             }
             (None, Some(block)) => {
                 if let Some(message) = self.next_kept(&packet, block, now) {
@@ -2133,14 +2264,29 @@ impl Transfers {
         }
     }
 
-    /// Takes a block of a request. Returns the request once it is whole.
+    /// Ends what the peer has not finished sending to this resource, for a request with a new body
+    /// (RFC 7959, section 2.5). That goes for one with another method, other options or another
+    /// Request-Tag too: most likely the peer has given up the old one.
+    fn end_uploads(&mut self, request: &Packet, in_blocks: bool) {
+        let to = resource(request);
+        self.uploads
+            .retain(|upload| resource(&upload.request) != to);
+        #[cfg(feature = "pieces")]
+        self.end_stream_like(request, in_blocks);
+        #[cfg(not(feature = "pieces"))]
+        let _ = in_blocks;
+    }
+
+    /// Takes a block of a request, with its Block2 option. Returns the request once it is whole, and
+    /// what it says of the blocks of its response.
     fn receive_upload(
         &mut self,
         packet: Packet,
         block: Block,
+        block2: Option<Block>,
         limit: usize,
         now: Duration,
-    ) -> Option<Packet> {
+    ) -> Option<(Packet, Option<Block>)> {
         let key = Key::of(&packet);
         let index = self.uploads.iter().position(|upload| upload.key == key);
         // Put back when the block is one that goes on with it.
@@ -2148,13 +2294,6 @@ impl Transfers {
         if block.more && packet.payload.len() != block.size.bytes() {
             self.reply(&packet, bare(ResponseType::BadRequest));
             return None;
-        }
-        let upload = upload.filter(|_| block.num > 0);
-        if block.num == 0 {
-            // The first block starts again whatever there was (RFC 7959, section 2.5). One with
-            // another Request-Tag was most likely given up.
-            self.uploads
-                .retain(|upload| !upload.key.differs_only_in_tag(&key));
         }
         let received = upload
             .as_ref()
@@ -2188,6 +2327,7 @@ impl Transfers {
             self.reply(&packet, answer);
         }
         let mut last = packet;
+        let block2 = smaller(upload.as_ref().and_then(|upload| upload.block2), block2);
         let request = match upload {
             Some(mut upload) => {
                 upload.request.payload.append(&mut last.payload);
@@ -2199,11 +2339,12 @@ impl Transfers {
             None => last,
         };
         if !block.more {
-            return Some(request);
+            return Some((request, block2));
         }
         self.uploads.push(Upload {
             key,
             request,
+            block2,
             expires: Some(now.saturating_add(self.params.idle_timeout)),
         });
         None
@@ -2239,8 +2380,16 @@ impl Transfers {
     fn answer(&mut self, request: &Packet, response: Packet) {
         // It fails only when too much is outstanding. The peer then asks again.
         self.skip_ids();
-        if let Ok(Some(id)) = self.exchanges.respond(request, response) {
+        let is_refused = !succeeded(&response) && registers(request);
+        let Ok(id) = self.exchanges.respond(request, response) else {
+            return;
+        };
+        if let Some(id) = id {
             self.hide(id);
+        }
+        if is_refused {
+            let token = request.get_token().to_vec();
+            self.events.push_back(Event::Refused(token));
         }
     }
 }
@@ -2271,7 +2420,7 @@ fn split(
     );
     response.payload = body;
     let length = response.payload.len();
-    if length <= size.bytes() && offset == 0 {
+    if length <= size.bytes() && offset == 0 && (length == 0 || fits(&response, OF_ANSWER)) {
         let message = response.clone();
         return Ok((response, message, false));
     }
@@ -2289,9 +2438,27 @@ fn split(
     Ok((response, message, more))
 }
 
-/// The message with the block of a response at `offset`, and whether more follow. `None` if the
-/// block has a number that is too large.
+/// What a response gets after it was cut: a token, and a Block1 option.
+const OF_ANSWER: usize = 8 + 5;
+
+/// Whether a message can be sent, with so many bytes more.
+fn fits(message: &Packet, more: usize) -> bool {
+    let limit = exchange::MAX_MESSAGE.saturating_sub(more);
+    message.to_bytes_with_limit(limit).is_ok()
+}
+
+/// The message with the block of a response at `offset`, and whether more follow. The block is
+/// smaller than `size` when the message would be too large. `None` if the block has a number that is
+/// too large.
 fn block_of(response: &Packet, offset: usize, size: BlockSize) -> Option<(Packet, bool)> {
+    let block = block_of_size(response, offset, size)?;
+    match size.smaller() {
+        Some(smaller) if !fits(&block.0, OF_ANSWER) => block_of(response, offset, smaller),
+        _ => Some(block),
+    }
+}
+
+fn block_of_size(response: &Packet, offset: usize, size: BlockSize) -> Option<(Packet, bool)> {
     let (payload, more) = cut(&response.payload, offset, size);
     let mut message = if offset == 0 {
         let mut message = without(response, &[]);
@@ -2513,6 +2680,8 @@ mod tests {
         }
 
         fn carry(&mut self, datagram: &[u8], to_server: bool) {
+            // RFC 7252, section 4.6.
+            assert!(datagram.len() <= exchange::MAX_MESSAGE);
             let lost = self.lost.contains(&self.count);
             self.count += 1;
             let text = show(&Packet::from_bytes(datagram).unwrap());
@@ -2745,6 +2914,37 @@ mod tests {
     }
 
     #[test]
+    fn a_response_has_the_smallest_blocks_that_any_block_of_the_request_asked_for() {
+        for (asked_for, expected) in [
+            ([Some(32), None, None], 32),
+            ([None, Some(16), None], 16),
+            ([Some(16), None, Some(64)], 16),
+            ([Some(64), None, Some(32)], 32),
+            ([None, None, None], 128),
+        ] {
+            let mut server = transfers(BlockSize::B128);
+            for (num, size) in asked_for.into_iter().enumerate() {
+                let part = request(RequestType::Post, "a", body(16));
+                let mut part = with(part, CoapOption::Block1, num as u32, num < 2, 16);
+                if let Some(size) = size {
+                    part = with(part, CoapOption::Block2, 0, false, size);
+                }
+                part.header.message_id = num as u16;
+                receive(&mut server, &part);
+                if num < 2 {
+                    let next = format!("2.31 1:{num}/1/16");
+                    assert_eq!(show(&only(&mut server)), next);
+                }
+            }
+            let whole = asked(&mut server);
+            let changed = response(ResponseType::Changed, body(300));
+            server.respond(&whole, changed).unwrap();
+            let expected = format!("2.04 1:2/0/16 2:0/1/{expected}");
+            assert_eq!(show(&only(&mut server)), expected, "{asked_for:?}");
+        }
+    }
+
+    #[test]
     fn early_negotiation_of_a_request_in_blocks_is_on_its_last() {
         let early = Params {
             negotiate_early: true,
@@ -2770,6 +2970,7 @@ mod tests {
         client.send(put).unwrap();
         let first = only(&mut client);
         assert_eq!(size_option(&first, CoapOption::Size1), Some(300));
+        assert_eq!(first.get_option(CoapOption::Size1).unwrap().len(), 1);
         assert!(first.get_first_option(CoapOption::IfNoneMatch).is_some());
         answer(&mut client, &first, bare(ResponseType::Continue));
         let second = only(&mut client);
@@ -2783,6 +2984,7 @@ mod tests {
         server.respond(&get, content).unwrap();
         let first = only(&mut server);
         assert_eq!(size_option(&first, CoapOption::Size2), Some(300));
+        assert_eq!(first.get_option(CoapOption::Size2).unwrap().len(), 1);
     }
 
     #[test]
@@ -2790,8 +2992,10 @@ mod tests {
         let mut pair = Pair::new(params(BlockSize::B64), params(BlockSize::B64));
         let post = request(RequestType::Post, "a", body(64));
         pair.client.send(post).unwrap();
-        pair.run(|_| response(ResponseType::Changed, body(64)));
+        let happened = pair.run(|_| response(ResponseType::Changed, body(64)));
         assert_eq!(pair.log, ["Post", "2.04"]);
+        assert_eq!(pair.requests[0].payload, body(64));
+        assert!(matches!(&happened[..], [Event::Response(r)] if r.payload == body(64)));
     }
 
     #[test]
@@ -2936,6 +3140,181 @@ mod tests {
     }
 
     #[test]
+    fn the_more_bit_of_a_request_for_a_block_is_ignored() {
+        let mut server = transfers(BlockSize::B16);
+        let get = |num| {
+            let get = request(RequestType::Get, "a", vec![]);
+            with(get, CoapOption::Block2, num, true, 16)
+        };
+        receive(&mut server, &get(0));
+        let whole = asked(&mut server);
+        let content = response(ResponseType::Content, body(40));
+        server.respond(&whole, content).unwrap();
+        assert_eq!(show(&only(&mut server)), "2.05 2:0/1/16");
+        for (num, expected) in [(1, "2.05 2:1/1/16"), (2, "2.05 2:2/0/16")] {
+            let block = ask(&mut server, get(num), num as u16);
+            assert_eq!(show(&block), expected);
+            let start = num as usize * 16;
+            assert_eq!(block.payload, body(40)[start..40.min(start + 16)]);
+        }
+    }
+
+    #[test]
+    fn a_block_that_is_not_the_last_is_answered_with_continue_and_nothing_else() {
+        let mut server = transfers(BlockSize::B16);
+        let put = request(RequestType::Put, "a", body(16));
+        let put = with(put, CoapOption::Block1, 0, true, 16);
+        // Also when the peer says how it wants the blocks of the response.
+        let answer = ask(&mut server, with(put, CoapOption::Block2, 0, false, 16), 1);
+        assert_eq!(show(&answer), "2.31 1:0/1/16");
+        assert!(answer.payload.is_empty());
+        assert_eq!(answer.options().count(), 1);
+        // Nothing is done with it yet.
+        assert!(events(&mut server).is_empty());
+    }
+
+    #[test]
+    fn a_transfer_ends_with_its_last_block_whatever_its_size_was_said_to_be() {
+        for said in [1, 40, 1000] {
+            let mut server = transfers(BlockSize::B16);
+            let put = |num: usize| {
+                let end = 40.min(num * 16 + 16);
+                let put = request(RequestType::Put, "a", body(40)[num * 16..end].to_vec());
+                let mut put = with(put, CoapOption::Block1, num as u32, num < 2, 16);
+                set_size_option(&mut put, CoapOption::Size1, said);
+                put
+            };
+            for num in [0, 1] {
+                let next = ask(&mut server, put(num), num as u16 + 1);
+                assert_eq!(next.header.get_code(), "2.31", "{said}");
+            }
+            receive(&mut server, &put(2));
+            assert_eq!(asked(&mut server).payload, body(40));
+
+            let mut client = transfers(BlockSize::B16);
+            client.send(request(RequestType::Get, "a", vec![])).unwrap();
+            for num in 0..3 {
+                assert!(events(&mut client).is_empty());
+                let get = only(&mut client);
+                let end = 40.min(num * 16 + 16);
+                let content = body(40)[num * 16..end].to_vec();
+                let content = response(ResponseType::Content, content);
+                let mut content = with(content, CoapOption::Block2, num as u32, num < 2, 16);
+                set_size_option(&mut content, CoapOption::Size2, said);
+                answer(&mut client, &get, content);
+            }
+            assert_eq!(answered(&mut client).payload, body(40));
+        }
+    }
+
+    #[test]
+    fn the_rest_of_a_response_is_asked_for_with_the_options_of_the_request() {
+        let mut client = transfers(BlockSize::B16);
+        let mut post = request(RequestType::Post, "a", body(5));
+        post.add_option(CoapOption::UriQuery, b"b=1".to_vec());
+        post.add_option(CoapOption::ContentFormat, vec![42]);
+        post.add_option(CoapOption::Accept, vec![110]);
+        client.send(post.clone()).unwrap();
+        for num in 0..2 {
+            let asks = only(&mut client);
+            for option in [
+                CoapOption::UriPath,
+                CoapOption::UriQuery,
+                CoapOption::ContentFormat,
+                CoapOption::Accept,
+            ] {
+                assert_eq!(asks.get_option(option), post.get_option(option), "{num}");
+            }
+            // The body was sent with the first (RFC 7959, section 3.3).
+            assert_eq!(asks.payload.len(), if num == 0 { 5 } else { 0 });
+            let content = response(ResponseType::Changed, body(16));
+            let content = with(content, CoapOption::Block2, num, num == 0, 16);
+            answer(&mut client, &asks, content);
+        }
+        answered(&mut client);
+    }
+
+    #[test]
+    fn each_block_says_the_format_of_the_whole() {
+        let mut client = transfers(BlockSize::B16);
+        let mut server = transfers(BlockSize::B16);
+        let mut post = request(RequestType::Post, "a", body(40));
+        post.add_option(CoapOption::ContentFormat, vec![42]);
+        client.send(post).unwrap();
+        let format = |packet: &Packet| packet.get_first_option(CoapOption::ContentFormat).cloned();
+        let mut responses = 0;
+        while responses < 3 {
+            let block = only(&mut client);
+            assert_eq!(format(&block), Some(vec![42]));
+            receive(&mut server, &block);
+            for event in events(&mut server) {
+                if let Event::Request(whole) = event {
+                    let mut content = response(ResponseType::Changed, body(40));
+                    content.add_option(CoapOption::ContentFormat, vec![60]);
+                    server.respond(&whole, content).unwrap();
+                }
+            }
+            let answer = only(&mut server);
+            if answer.header.get_code() != "2.31" {
+                assert_eq!(format(&answer), Some(vec![60]));
+                responses += 1;
+            }
+            receive(&mut client, &answer);
+        }
+        assert_eq!(answered(&mut client).payload, body(40));
+    }
+
+    #[test]
+    fn the_blocks_of_several_transfers_are_not_outstanding_together() {
+        let mut client = transfers(BlockSize::B16);
+        for path in ["a", "b"] {
+            let put = request(RequestType::Put, path, body(40));
+            client.send(put).unwrap();
+        }
+        let mut blocks = 0;
+        // Each that is sent waits for the answer to the one before.
+        while let [block] = &sent(&mut client, START)[..] {
+            blocks += 1;
+            let code = match blocks {
+                5.. => ResponseType::Changed,
+                _ => ResponseType::Continue,
+            };
+            answer(&mut client, block, bare(code));
+        }
+        assert_eq!(blocks, 6);
+        assert_eq!(events(&mut client).len(), 2);
+        assert!(client.requests.is_empty());
+    }
+
+    #[test]
+    fn blocks_to_a_peer_that_does_not_respond_wait_as_any_request() {
+        // RFC 7252, section 4.7. The peer responds to the first block, and then only acknowledges.
+        let mut client = transfers(BlockSize::B512);
+        for path in ["a", "b", "c", "d", "e", "f"] {
+            client
+                .send(request(RequestType::Put, path, body(4000)))
+                .unwrap();
+        }
+        let first = &sent(&mut client, START)[0];
+        answer(&mut client, first, bare(ResponseType::Continue));
+        let (mut now, mut bytes) = (START, 0);
+        while now <= START + Duration::from_secs(1500) {
+            for packet in sent(&mut client, now) {
+                bytes += packet.to_bytes().unwrap().len();
+                let mut acknowledgement = Packet::new();
+                let header = &mut acknowledgement.header;
+                header.set_type(MessageType::Acknowledgement);
+                header.code = MessageClass::Empty;
+                header.message_id = packet.header.message_id;
+                client.receive(&acknowledgement.to_bytes().unwrap(), now);
+            }
+            now += Duration::from_secs(1);
+            client.handle_timeout(now);
+        }
+        assert!((1000..1500 + 247 + 550).contains(&bytes), "{bytes}");
+    }
+
+    #[test]
     fn blocks_with_another_content_format_are_not_joined() {
         let mut server = transfers(BlockSize::B16);
         let put = |num, more, format| {
@@ -2946,6 +3325,31 @@ mod tests {
         ask(&mut server, put(0, true, 42), 1);
         assert_eq!(show(&ask(&mut server, put(1, false, 43), 2)), "4.08");
         assert!(server.uploads.is_empty());
+    }
+
+    #[test]
+    fn a_block_that_does_not_say_its_format_is_of_the_one_before() {
+        let mut server = transfers(BlockSize::B16);
+        let mut first = request(RequestType::Put, "a", body(16));
+        first.add_option(CoapOption::ContentFormat, vec![42]);
+        ask(&mut server, with(first, CoapOption::Block1, 0, true, 16), 1);
+        let last = request(RequestType::Put, "a", body(16));
+        receive(&mut server, &with(last, CoapOption::Block1, 1, false, 16));
+        let whole = asked(&mut server);
+        assert_eq!(whole.payload, body(16).repeat(2));
+        let format = whole.get_first_option(CoapOption::ContentFormat);
+        assert_eq!(format, Some(&vec![42]));
+
+        // When only a later one says it, the whole has none.
+        let first = request(RequestType::Put, "b", body(16));
+        ask(&mut server, with(first, CoapOption::Block1, 0, true, 16), 2);
+        let mut last = request(RequestType::Put, "b", body(16));
+        last.header.message_id = 3;
+        last.add_option(CoapOption::ContentFormat, vec![42]);
+        receive(&mut server, &with(last, CoapOption::Block1, 1, false, 16));
+        let whole = asked(&mut server);
+        assert_eq!(whole.payload, body(16).repeat(2));
+        assert_eq!(whole.get_first_option(CoapOption::ContentFormat), None);
     }
 
     #[test]
@@ -2996,9 +3400,118 @@ mod tests {
         let mut post = put(b"2", 20);
         post.header.code = MessageClass::Request(RequestType::Post);
         assert_eq!(client.send(post), Err(SendError::InProgress));
-        client.send(put(b"2", 5)).unwrap();
+        // Also a small one, as it would end the other at the peer. A GET would not.
+        assert_eq!(client.send(put(b"2", 5)), Err(SendError::InProgress));
+        let mut get = request(RequestType::Get, "a", vec![]);
+        get.set_token(b"4".to_vec());
+        client.send(get).unwrap();
         client.forget(b"1");
+        client.send(put(b"2", 5)).unwrap();
         client.send(put(b"3", 20)).unwrap();
+    }
+
+    #[test]
+    fn a_new_body_ends_one_to_the_same_resource_that_is_not_whole() {
+        let begin = || {
+            let mut server = transfers(BlockSize::B16);
+            for (num, path) in ["a", "b"].iter().enumerate() {
+                let put = with(
+                    request(RequestType::Put, path, body(16)),
+                    CoapOption::Block1,
+                    0,
+                    true,
+                    16,
+                );
+                let next = ask(&mut server, put, num as u16 + 1);
+                assert_eq!(show(&next), "2.31 1:0/1/16");
+            }
+            server
+        };
+        let last = |path| {
+            let put = request(RequestType::Put, path, body(5));
+            with(put, CoapOption::Block1, 1, false, 16)
+        };
+        let numbered = |mut packet: Packet, id| {
+            packet.header.message_id = id;
+            packet
+        };
+        let small = |method| request(method, "a", body(5));
+        let block = |packet| with(packet, CoapOption::Block1, 0, true, 16);
+        let mut other_format = request(RequestType::Put, "a", body(16));
+        other_format.add_option(CoapOption::Accept, vec![1]);
+        for new in [
+            small(RequestType::Put),
+            small(RequestType::Post),
+            small(RequestType::Delete),
+            block(request(RequestType::Post, "a", body(16))),
+            block(other_format),
+        ] {
+            let mut server = begin();
+            receive(&mut server, &numbered(new.clone(), 7));
+            events(&mut server);
+            sent(&mut server, START);
+            // What comes late of the old one does not have it done.
+            assert_eq!(show(&ask(&mut server, last("a"), 9)), "4.08", "{new:?}");
+            assert!(events(&mut server).is_empty());
+            // One to another resource goes on.
+            receive(&mut server, &numbered(last("b"), 10));
+            assert_eq!(asked(&mut server).payload.len(), 21);
+        }
+        // To read it is no new body, nor is what has another query to the same resource.
+        let mut query = small(RequestType::Put);
+        query.add_option(CoapOption::UriQuery, b"pmin=1".to_vec());
+        for other in [small(RequestType::Get), query] {
+            let mut server = begin();
+            receive(&mut server, &numbered(other, 7));
+            events(&mut server);
+            receive(&mut server, &numbered(last("a"), 8));
+            assert_eq!(asked(&mut server).payload.len(), 21);
+        }
+    }
+
+    #[test]
+    fn a_request_that_is_ignored_does_not_go_on_beside_a_newer_one_to_its_resource() {
+        let mut server = transfers(BlockSize::B16);
+        let block = |method, num, more| {
+            let part = request(method, "a", body(16));
+            with(part, CoapOption::Block1, num, more, 16)
+        };
+        ask(&mut server, block(RequestType::Put, 0, true), 1);
+        let mut last = block(RequestType::Put, 1, false);
+        last.header.message_id = 2;
+        receive(&mut server, &last);
+        let whole = asked(&mut server);
+        ask(&mut server, block(RequestType::Post, 0, true), 3);
+        server.ignore(&whole);
+        assert_eq!(server.uploads.len(), 1);
+        assert_eq!(show(&ask(&mut server, last, 2)), "4.08");
+        receive(&mut server, &block(RequestType::Post, 1, false));
+        assert_eq!(show(&asked(&mut server)), "Post");
+    }
+
+    #[test]
+    fn a_response_that_acknowledges_another_block_fails() {
+        for (num, size, is_good) in [(1, 0, true), (0, 0, false), (2, 0, false), (1, 7, false)] {
+            let mut client = transfers(BlockSize::B16);
+            let put = request(RequestType::Put, "a", body(40));
+            client.send(put).unwrap();
+            let first = only(&mut client);
+            let next = bare(ResponseType::Continue);
+            answer(
+                &mut client,
+                &first,
+                with(next, CoapOption::Block1, 0, true, 16),
+            );
+            let second = only(&mut client);
+            let mut next = bare(ResponseType::Continue);
+            next.add_option(CoapOption::Block1, vec![num << 4 | 1 << 3 | size]);
+            answer(&mut client, &second, next);
+            let failed = events(&mut client);
+            assert_eq!(failed.is_empty(), is_good, "{num} {size}: {failed:?}");
+            if !is_good {
+                assert!(matches!(failed[..], [Event::Failed(_, Failure::Invalid)]));
+            }
+        }
     }
 
     #[test]
@@ -3044,6 +3557,47 @@ mod tests {
             answer(&mut client, &get, content(1, false, tag, format));
             assert_eq!(events(&mut client), [Event::Failed(id, Failure::Changed)]);
             assert!(client.requests.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_block_with_a_tag_and_one_without_are_not_of_one_response() {
+        for (first, second) in [(Some(1), None), (None, Some(1))] {
+            let mut client = transfers(BlockSize::B16);
+            let id = client.send(request(RequestType::Get, "a", vec![])).unwrap();
+            for (num, tag) in [first, second].into_iter().enumerate() {
+                let get = only(&mut client);
+                let mut content = response(ResponseType::Content, body(16));
+                if let Some(tag) = tag {
+                    content.add_option(CoapOption::ETag, vec![tag]);
+                }
+                let content = with(content, CoapOption::Block2, num as u32, num == 0, 16);
+                answer(&mut client, &get, content);
+            }
+            assert_eq!(events(&mut client), [Event::Failed(id, Failure::Changed)]);
+        }
+    }
+
+    /// RFC 7959, section 2.10.
+    #[test]
+    fn each_block_says_anew_how_long_the_response_is_fresh() {
+        for (last, expected) in [(Some(vec![20]), Some(vec![20])), (None, None)] {
+            let mut client = transfers(BlockSize::B16);
+            client.send(request(RequestType::Get, "a", vec![])).unwrap();
+            for (num, more, max_age) in [(0, true, Some(vec![60])), (1, false, last)] {
+                let get = only(&mut client);
+                let mut content = response(ResponseType::Content, body(16));
+                if let Some(max_age) = max_age {
+                    content.add_option(CoapOption::MaxAge, max_age);
+                }
+                let content = with(content, CoapOption::Block2, num, more, 16);
+                answer(&mut client, &get, content);
+            }
+            let [Event::Response(whole)] = &events(&mut client)[..] else {
+                panic!("it is not whole");
+            };
+            let max_age = whole.get_first_option(CoapOption::MaxAge);
+            assert_eq!(max_age, expected.as_ref());
         }
     }
 
@@ -3423,11 +3977,19 @@ mod tests {
         let mut server = transfers(BlockSize::B64);
         let get = request(RequestType::Get, "a", vec![]);
         let observer = observed(&mut server, &get);
+        let mut now = START;
+        let mut next = |server: &mut Transfers| {
+            // Two that are not confirmable are 3 seconds apart (RFC 7641, section 4.5.1).
+            now += exchange::SPACING;
+            let mut sent = sent(server, now);
+            assert_eq!(sent.len(), 1);
+            sent.remove(0)
+        };
         for (length, is_kept) in [(100, true), (150, true), (64, false)] {
             let mut large = to_send(length, 1);
             large.header.set_type(MessageType::NonConfirmable);
             server.notify(&observer, large).unwrap();
-            let sent = only(&mut server);
+            let sent = next(&mut server);
             assert_eq!(sent.header.get_type(), MessageType::NonConfirmable);
             assert_eq!(sent.get_first_option(CoapOption::ETag).is_some(), is_kept);
             assert_eq!(server.is_kept(&observer), is_kept, "{length}");
@@ -3435,7 +3997,7 @@ mod tests {
         }
         // A reset of one that is not confirmable is told too.
         let id = server.notify(&observer, to_send(1, 2)).unwrap();
-        only(&mut server);
+        next(&mut server);
         receive(&mut server, &empty(MessageType::Reset, id));
         assert_eq!(events(&mut server), [Event::Rejected(id)]);
     }
@@ -3901,6 +4463,17 @@ mod tests {
             let refused = ask_with(con, CoapOption::Block1, &[&[0x08]], payload);
             assert_eq!(refused, ["4.00"]);
         }
+        // The same of a later block.
+        for payload in [0, 15, 17] {
+            let mut server = transfers(BlockSize::B16);
+            let block = |num, length| {
+                let put = request(RequestType::Put, "a", body(length));
+                with(put, CoapOption::Block1, num, true, 16)
+            };
+            assert_eq!(show(&ask(&mut server, block(0, 16), 1)), "2.31 1:0/1/16");
+            assert_eq!(show(&ask(&mut server, block(1, payload), 2)), "4.00");
+            assert!(events(&mut server).is_empty());
+        }
         // The largest number there is.
         let last = ask_with(con, CoapOption::Block1, &[&[0xFF, 0xFF, 0xF6]], 16);
         assert_eq!(last, ["4.08"]);
@@ -3921,7 +4494,19 @@ mod tests {
         receive(&mut server, &with_critical(put.clone()));
         let refusal = only(&mut server);
         assert_eq!(show(&refusal), "4.02");
-        assert_eq!(refusal.payload, b"option 65001 is not understood");
+        assert_eq!(refusal.payload, b"option 65001");
+        // Also the longest is in one block of the smallest size.
+        let mut get = with(
+            request(RequestType::Get, "a", vec![]),
+            CoapOption::Block2,
+            0,
+            false,
+            16,
+        );
+        get.add_option(CoapOption::from(u16::MAX), vec![]);
+        let refusal = ask(&mut server, get, 9);
+        assert_eq!(show(&refusal), "4.02");
+        assert!(refusal.payload.len() <= 16);
         let mut quiet = with_critical(put.clone());
         quiet.header.set_type(MessageType::NonConfirmable);
         quiet.header.message_id = 1;
@@ -4018,11 +4603,16 @@ mod tests {
             assert_eq!(events(&mut client), [Event::Failed(id, Failure::Invalid)]);
         }
 
-        // The first block again, or no block, instead of the second of the same response.
-        let mut content = response(ResponseType::Content, body(16));
-        content.add_option(CoapOption::ETag, vec![1]);
-        let first = with(content.clone(), CoapOption::Block2, 0, true, 16);
-        for second in [first.clone(), content] {
+        // The first block again, no block, or one that is not whole, instead of the second of the
+        // same response.
+        let tagged = |length| {
+            let mut content = response(ResponseType::Content, body(length));
+            content.add_option(CoapOption::ETag, vec![1]);
+            content
+        };
+        let first = with(tagged(16), CoapOption::Block2, 0, true, 16);
+        let short = with(tagged(15), CoapOption::Block2, 1, true, 16);
+        for second in [first.clone(), tagged(16), short] {
             let mut client = transfers(BlockSize::B16);
             let id = client.send(request(RequestType::Get, "a", vec![])).unwrap();
             let get = only(&mut client);
@@ -4788,6 +5378,48 @@ mod tests {
             assert_eq!(whole, body(150));
             answer(&mut client, &block, bare(ResponseType::Changed));
             assert_eq!(show(&answered(&mut client)), "2.04");
+        }
+    }
+
+    /// RFC 7252, section 4.6.
+    #[test]
+    fn a_message_with_long_options_has_smaller_blocks_and_fits_in_a_packet() {
+        // The path takes so many bytes, in segments of 100.
+        for (path, length, blocks) in [(0, 1024, 1), (300, 1024, 2), (300, 900, 2), (900, 600, 5)] {
+            let params = params(BlockSize::B1024);
+            let mut pair = Pair::new(params, params);
+            let segments = path / 100;
+            let mut put = request(RequestType::Put, "a", body(length));
+            for _ in 0..segments {
+                put.add_option(CoapOption::UriPath, vec![b'x'; 100]);
+            }
+            pair.client.send(put).unwrap();
+            let happened = pair.run(|_| {
+                let mut large = response(ResponseType::Content, body(length));
+                for _ in 0..segments {
+                    large.add_option(CoapOption::LocationPath, vec![b'y'; 100]);
+                }
+                large
+            });
+            assert_eq!(pair.requests[0].payload, body(length));
+            assert!(
+                matches!(&happened[..], [Event::Response(it)] if it.payload == body(length)),
+                "{happened:?}"
+            );
+            // Those of the request, and those of the response.
+            assert_eq!(pair.count, 2 * (2 * blocks - 1), "{path} {length}");
+        }
+    }
+
+    #[test]
+    fn a_request_in_blocks_has_room_for_its_tag_whatever_its_options_take() {
+        for length in 0..=255 {
+            let mut client = transfers(BlockSize::B1024);
+            let mut put = request(RequestType::Put, "a", body(3000));
+            put.add_option(CoapOption::UriPath, vec![b'x'; length]);
+            assert!(client.send(put).is_ok(), "{length}");
+            let first = only(&mut client).to_bytes().unwrap();
+            assert!(first.len() <= exchange::MAX_MESSAGE, "{length}");
         }
     }
 

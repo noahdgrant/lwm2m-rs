@@ -15,6 +15,7 @@ use embassy_net::{ConfigV6, Ipv6Address, Ipv6Cidr, StaticConfigV6};
 use embassy_time::Instant;
 use lwm2m_client::{Event, Failure, SendValuesError};
 use lwm2m_core::{
+    coap::{CoapOption, MessageClass, MessageType, Packet, RequestType},
     data::{DataFormat, Node, Value},
     path::Path,
     registration::Update,
@@ -43,6 +44,37 @@ fn it_registers_and_its_objects_answer_the_server() {
     assert_eq!(world.events(), [Event::Written(ON)]);
     assert!(world.client.with_objects(|(_, light, _)| light.on));
     assert_eq!(world.ask(&Request::read(ON)), Content::Nodes(vec![on]));
+}
+
+#[test]
+fn a_request_that_was_sent_to_more_than_the_device_is_not_done() {
+    let mut world = World::registered();
+    let port = world.registration().unwrap().address.port;
+    let everyone = [
+        Ipv4Address::new(224, 0, 0, 1),
+        Ipv4Address::BROADCAST,
+        Ipv4Address::new(10, 0, 0, 255),
+    ];
+    for (id, to) in everyone.into_iter().chain([DEVICE]).enumerate() {
+        world.send_as_the_server(write_on(id as u16), (to, port));
+        world.settle();
+        let is_on = world.client.with_objects(|(_, light, _)| light.on);
+        assert_eq!(is_on, to == DEVICE, "{to}");
+    }
+}
+
+/// A request to turn the light on, of which nobody waits for the answer.
+fn write_on(id: u16) -> Packet {
+    let mut request = Packet::new();
+    request.header.message_id = id;
+    request.header.set_type(MessageType::NonConfirmable);
+    request.header.code = MessageClass::Request(RequestType::Put);
+    for segment in ["3311", "0", "5850"] {
+        request.add_option(CoapOption::UriPath, segment.into());
+    }
+    request.add_option(CoapOption::ContentFormat, vec![]);
+    request.payload = b"1".to_vec();
+    request
 }
 
 #[test]

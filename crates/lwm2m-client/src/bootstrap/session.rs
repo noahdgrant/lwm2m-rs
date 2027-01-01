@@ -7,7 +7,7 @@ use core::mem;
 use lwm2m_core::{
     bootstrap::BOOTSTRAP_PATH,
     coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
-    data::{DataFormat, DecodeError, DecodeOptions, Node, Value, ValueType},
+    data::{DataFormat, DecodeOptions, Node, Value, ValueType},
     discover::{self, Link},
     links::{self, Version},
     path::Path,
@@ -26,13 +26,16 @@ use super::{
 use crate::access::Refused;
 use crate::{
     access,
-    dispatch::{self, BINDING, LINK_FORMAT, Refusal},
+    dispatch::{self, BINDING, Dispatcher, LINK_FORMAT, Refusal, wrong},
     object::{Contents, Objects, Resource, Values},
 };
 
 /// What an instance is counted as in [`Config::max_configuration_size`](super::Config), besides
 /// the payload it came in.
 const WRITTEN_INSTANCE_SIZE: usize = 64;
+
+/// Why a server cannot write more.
+const NO_ROOM: &str = "the device has no room for all that it is to keep";
 
 /// How much a bootstrap server can write: see [`Config`](super::Config).
 pub(super) struct Limits {
@@ -93,16 +96,6 @@ pub(super) enum Answer {
     Finished(Result<Outcome, Inconsistency>),
 }
 
-impl From<Refusal> for ResponseType {
-    fn from(refusal: Refusal) -> Self {
-        match refusal {
-            Refusal::Code(code) => code,
-            // Nothing that is asked of an object here has a later answer, or is held.
-            Refusal::Later(_) | Refusal::Held(_) => Self::InternalServerError,
-        }
-    }
-}
-
 impl Session {
     pub fn new(
         account: u16,
@@ -158,16 +151,13 @@ impl Session {
     /// Does what a request asks (LwM2M Transport 1.1, table 6.4.2.-1).
     pub fn handle(&mut self, request: &Packet, objects: &mut dyn Objects) -> Answer {
         let answer = self.answer(request, objects);
-        answer.unwrap_or_else(|code| Answer::Done(dispatch::response(code)))
+        answer.unwrap_or_else(|refusal| Answer::Done(Dispatcher::refuse(refusal)))
     }
 
-    fn answer(
-        &mut self,
-        request: &Packet,
-        objects: &mut dyn Objects,
-    ) -> Result<Answer, ResponseType> {
+    fn answer(&mut self, request: &Packet, objects: &mut dyn Objects) -> Result<Answer, Refusal> {
+        const NOT_ALLOWED: Refusal = Refusal::Code(ResponseType::MethodNotAllowed);
         let MessageClass::Request(method) = request.header.code else {
-            return Err(ResponseType::MethodNotAllowed);
+            return Err(NOT_ALLOWED);
         };
         let segments = request.get_option(CoapOption::UriPath).into_iter();
         let segments: Vec<&str> = segments
@@ -179,8 +169,8 @@ impl Session {
                 RequestType::Post if request.payload.is_empty() => {
                     Ok(Answer::Finished(self.finish(objects)))
                 }
-                RequestType::Post => Err(ResponseType::BadRequest),
-                _ => Err(ResponseType::MethodNotAllowed),
+                RequestType::Post => Err(wrong("a Bootstrap-Finish has no payload")),
+                _ => Err(NOT_ALLOWED),
             };
         }
         let path = Path::from_segments(segments);
@@ -206,7 +196,7 @@ impl Session {
                 self.delete(path, objects)?;
                 dispatch::response(ResponseType::Deleted)
             }
-            _ => return Err(ResponseType::MethodNotAllowed),
+            _ => return Err(NOT_ALLOWED),
         };
         Ok(Answer::Done(response))
     }
@@ -360,20 +350,25 @@ impl Session {
         path: Path,
         request: &Packet,
         objects: &mut dyn Objects,
-    ) -> Result<(), ResponseType> {
-        const BAD_REQUEST: ResponseType = ResponseType::BadRequest;
+    ) -> Result<(), Refusal> {
+        let too_large =
+            |why: &'static str| Refusal::Because(ResponseType::RequestEntityTooLarge, why.into());
         let (object, instance, id) = match path {
             Path::Object(object) => (object, None, None),
             Path::Instance(object, instance) => (object, Some(instance), None),
             Path::Resource(object, instance, id) => (object, Some(instance), Some(id)),
-            Path::Root | Path::ResourceInstance(..) => return Err(BAD_REQUEST),
+            Path::Root | Path::ResourceInstance(..) => {
+                return Err(wrong(
+                    "only an object, an instance and a resource are written",
+                ));
+            }
         };
         let only_configurable = self.only_configurable;
         let target =
             find(objects, object).filter(|found| is_open_to_bootstrap(*found, only_configurable));
         let Some(target) = target else {
             self.lost_access_rights |= object == ACCESS_CONTROL;
-            return Err(BAD_REQUEST);
+            return Err(wrong("the object is not there, or not to be configured"));
         };
         let definition = target.definition();
         let multiple = definition.multiple;
@@ -395,9 +390,7 @@ impl Session {
             .collect();
         let there = target.instances();
 
-        let format = dispatch::number(request, CoapOption::ContentFormat);
-        let format = format.ok_or(BAD_REQUEST)?;
-        let format = dispatch::known_format(format, self.version)
+        let format = dispatch::known_format(dispatch::content_format(request)?, self.version)
             .ok_or(ResponseType::UnsupportedContentFormat)?;
         let value_type = |_, id| -> Option<ValueType> {
             resources
@@ -408,13 +401,11 @@ impl Session {
         let options = DecodeOptions::default().with_max_values(self.values_left);
         let nodes = format
             .decode(path, &request.payload, options, value_type)
-            .map_err(|error| match error {
-                DecodeError::TooManyValues => ResponseType::RequestEntityTooLarge,
-                _ => BAD_REQUEST,
-            })?;
+            .map_err(dispatch::undecoded)?;
+        dispatch::check_times(&nodes)?;
         let values_left = self.values_left.saturating_sub(nodes.len());
         if size_of_nodes(&nodes) > self.max_stored {
-            return Err(ResponseType::RequestEntityTooLarge);
+            return Err(too_large(NO_ROOM));
         }
         for node in &nodes {
             if let Value::CoreLink(text) = &node.value {
@@ -433,7 +424,8 @@ impl Session {
                 is_written |= had && resource.mandatory;
             }
             if is_written {
-                return Err(BAD_REQUEST);
+                let why = alloc::format!("the resource {} cannot be written", resource.id);
+                return Err(wrong(why));
             }
         }
         if let Some(instance) = instance {
@@ -443,20 +435,20 @@ impl Session {
             {
                 let resource = resources.iter().find(|resource| resource.id == id);
                 if !resource.is_some_and(|resource| resource.multiple) {
-                    return Err(BAD_REQUEST);
+                    return Err(wrong("there is no value"));
                 }
                 values.insert(id, Contents::Multiple(BTreeMap::new()));
             }
         }
         let allowed = |instance: &u16| *instance != dispatch::RESERVED_ID;
         if !written.keys().all(allowed) || (!multiple && written.keys().any(|id| *id != 0)) {
-            return Err(BAD_REQUEST);
+            return Err(wrong("the object cannot have the instance"));
         }
         let size = written.len().saturating_mul(WRITTEN_INSTANCE_SIZE);
         let size = size.saturating_add(request.payload.len());
         let size = self.size.saturating_add(size);
         if size > self.max_size {
-            return Err(ResponseType::RequestEntityTooLarge);
+            return Err(too_large("too much is written"));
         }
         let held = self.changes.iter().map(|(path, change)| match change {
             // It is to go.
@@ -466,11 +458,11 @@ impl Session {
         });
         let new = written.values().map(size_of_values);
         if held.chain(new).fold(0, usize::saturating_add) > self.max_stored {
-            return Err(ResponseType::RequestEntityTooLarge);
+            return Err(too_large(NO_ROOM));
         }
         #[cfg(feature = "access-control")]
         if object == ACCESS_CONTROL && rights::has_too_many(&written, &self.changes, objects) {
-            return Err(ResponseType::RequestEntityTooLarge);
+            return Err(too_large("too many access rights"));
         }
         self.size = size;
         self.values_left = values_left;
@@ -510,8 +502,7 @@ impl Session {
     ///
     /// An object may still refuse to delete an instance, and says so only when it gets the changes: see
     /// [`Changes::give`]. What is not even asked is noted here. Both are for the Bootstrap-Finish to say.
-    fn delete(&mut self, path: Path, objects: &mut dyn Objects) -> Result<(), ResponseType> {
-        const BAD_REQUEST: ResponseType = ResponseType::BadRequest;
+    fn delete(&mut self, path: Path, objects: &mut dyn Objects) -> Result<(), Refusal> {
         #[cfg(feature = "access-control")]
         let accounts = rights::accounts_before(&self.changes, objects);
         let mut view = View {
@@ -542,18 +533,20 @@ impl Session {
             }
             Path::Object(object) | Path::Instance(object, _) => {
                 if !view.is_open_to_bootstrap(object, self.only_configurable) {
-                    return Err(BAD_REQUEST);
+                    return Err(wrong("the object is not there, or not to be configured"));
                 }
                 let mut instances = view.instances(object);
                 if let Path::Instance(_, instance) = path {
                     instances.retain(|there| *there == instance);
                     if instances.is_empty() || stays(object, instance) {
-                        return Err(BAD_REQUEST);
+                        return Err(wrong("the instance is not there, or has to stay"));
                     }
                 }
                 targets.extend(instances.into_iter().map(|instance| (object, instance)));
             }
-            Path::Resource(..) | Path::ResourceInstance(..) => return Err(BAD_REQUEST),
+            Path::Resource(..) | Path::ResourceInstance(..) => {
+                return Err(wrong("only an object and an instance are deleted"));
+            }
         }
         targets.retain(|(object, instance)| !stays(*object, *instance));
 

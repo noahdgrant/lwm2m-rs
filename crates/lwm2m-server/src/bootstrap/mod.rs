@@ -15,13 +15,14 @@ use core::{fmt, time::Duration};
 use lwm2m_core::bootstrap::BOOTSTRAP_PATH;
 pub use lwm2m_core::bootstrap::BootstrapRequest;
 use lwm2m_core::{
-    blockwise::{self, Admission, Body, Transfers},
+    blockwise::{self, Body, Transfers},
     coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
     data::DecodeOptions,
     fresh::Fresh,
     path::Path,
     random::Random,
     registration::ParameterError,
+    status::StatusCode,
 };
 
 pub use configuration::{
@@ -229,8 +230,9 @@ pub struct Config {
     /// ([`Provider::answered`]).
     pub max_rounds: usize,
     /// How long a client may take for each request before the session fails. The time that the first
-    /// waits for one of a session before, which the client did not acknowledge, does not count
-    /// ([`nstart`](lwm2m_core::exchange::Params::nstart)).
+    /// waits for one of a session before, which the client did not acknowledge or respond to, does not
+    /// count ([`nstart`](lwm2m_core::exchange::Params::nstart),
+    /// [`probing_rate`](lwm2m_core::exchange::Params::probing_rate)).
     pub request_timeout: Duration,
     /// Has a client show that a Bootstrap-Request is no older than this. The default is `None`: one
     /// counts whenever it arrives.
@@ -578,19 +580,9 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         }
         if let Some(peer) = self.peers.get_mut(&from) {
             let (fresh, random) = (&mut peer.fresh, &mut self.random);
-            let mut challenged = false;
-            let admit = |request: &Packet| {
-                let admission = fresh.admit(request, random, now);
-                challenged |= matches!(admission, Admission::Echo(_));
-                admission
-            };
+            let admit = |request: &Packet| fresh.admit(request, random, now);
             let body = |_: &Packet| Body::Whole(usize::MAX);
             peer.transfers.receive_as(datagram, now, admit, body);
-            // It is kept from now on, so that the client has as long to send it again as any other
-            // has to be heard.
-            if challenged && let Some(at) = peer.forget_at.take() {
-                self.idle.remove(&(at, from.clone()));
-            }
         }
         self.handle_transfers(&from, now);
     }
@@ -611,6 +603,15 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             }
         }
         while let Some(address) = take_due(&mut self.idle, now) {
+            if let Some(peer) = self.peers.get_mut(&address) {
+                // The next bootstrap from there would ask more of a device that does not respond.
+                let until = peer.transfers.probing().until();
+                if until > now {
+                    peer.forget_at = Some(until);
+                    self.idle.insert((until, address));
+                    continue;
+                }
+            }
             self.forget(&address);
         }
     }
@@ -633,7 +634,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             peer.ready = false;
             if let Some(datagram) = peer.transfers.poll_transmit(now) {
                 // Behind the others, so that none has to wait for all of another's.
-                self.schedule(&address);
+                self.settle(&address, now);
                 return Some((address, datagram));
             }
         }
@@ -671,12 +672,12 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             }
             return;
         }
-        if peer.forget_at.is_some() {
-            return;
-        }
+        // No Message ID may be used again there in that time (RFC 7252, section 4.4).
         let lifetime = self.config.transfers.exchange.exchange_lifetime();
         let at = now.saturating_add(lifetime);
-        peer.forget_at = Some(at);
+        if let Some(before) = peer.forget_at.replace(at) {
+            self.idle.remove(&(before, address.clone()));
+        }
         while self.idle.len() >= self.config.max_unregistered_addresses.max(1) {
             let Some((_, oldest)) = self.idle.pop_first() else {
                 break;
@@ -748,13 +749,14 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         let path = request.get_option(CoapOption::UriPath);
         let mut path = path.into_iter().flatten();
         let code = match (path.next(), path.next()) {
-            (Some(bs), None) if bs == BOOTSTRAP_PATH.as_bytes() => match request.header.code {
-                MessageClass::Request(RequestType::Post) => {
-                    self.handle_bootstrap(address, request, now);
-                    return;
-                }
-                _ => ResponseType::MethodNotAllowed,
-            },
+            // The only method that there is. It comes before the path (RFC 7252, section 5.8).
+            _ if request.header.code != MessageClass::Request(RequestType::Post) => {
+                ResponseType::MethodNotAllowed
+            }
+            (Some(bs), None) if bs == BOOTSTRAP_PATH.as_bytes() => {
+                self.handle_bootstrap(address, request, now);
+                return;
+            }
             _ => ResponseType::NotFound,
         };
         self.respond(address, request, response(code));
@@ -880,7 +882,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         answers.forget(step);
         let options =
             DecodeOptions::default().with_max_values(max_values.saturating_sub(answers.len()));
-        match read_answer(step, response, options) {
+        match read_answer(step, response, now, options) {
             Ok(content) => answers.add(step, content),
             Err(error) => return self.fail(address, error),
         }
@@ -989,19 +991,20 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
 fn read_answer(
     step: Step,
     mut response: Packet,
+    now: Duration,
     options: DecodeOptions<'_>,
 ) -> Result<Content, RequestError> {
-    let is = |code| response.header.code == MessageClass::Response(code);
+    let code = StatusCode::from(u8::from(response.header.code));
     let (is_missing, expected) = match step {
         // Every client has something.
         Step::Discover(Path::Root) => (false, Expected::Links),
-        Step::Discover(_) => (is(ResponseType::NotFound), Expected::Links),
-        Step::Read(path) => (is(ResponseType::NotFound), Expected::Nodes(path, None)),
+        Step::Discover(_) => (code == StatusCode::NOT_FOUND, Expected::Links),
+        Step::Read(path) => (code == StatusCode::NOT_FOUND, Expected::Nodes(path, None)),
         // Clients answer 4.00 when there is nothing to delete, the only code there is for a
         // failure of it (LwM2M Transport 1.1, table 6.4.2.-1). What it leaves shows at the
         // Bootstrap-Finish.
         Step::Delete(_) => (
-            is(ResponseType::BadRequest) || is(ResponseType::NotFound),
+            code.counts_as(StatusCode::BAD_REQUEST) || code == StatusCode::NOT_FOUND,
             Expected::Nothing(ResponseType::Deleted),
         ),
         Step::Write(_) | Step::Finish => (false, Expected::Nothing(ResponseType::Changed)),
@@ -1015,6 +1018,6 @@ fn read_answer(
         response.payload.splice(..0, *b"</>;");
     }
     // The objects that can be read are among these.
-    let Answer { content, .. } = expected.read(response, options, well_known_type)?;
+    let Answer { content, .. } = expected.read(response, now, options, well_known_type)?;
     Ok(content)
 }

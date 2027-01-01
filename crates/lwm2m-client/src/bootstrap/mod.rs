@@ -70,7 +70,7 @@ use lwm2m_core::{
     path::Path,
     random::Random,
     registration::{ParameterError, ProtocolVersion},
-    status::StatusCode,
+    status::{StatusCode, retry_after},
 };
 
 pub use changes::{Change, Changes};
@@ -79,14 +79,14 @@ pub use changes::{Change, Changes};
 use crate::access::Refused;
 use crate::{
     Retry,
-    attempts::Attempts,
+    attempts::{Attempts, with_busy},
     bootstrap::{
         session::{Answer, Limits, Session},
         view::{HOLD_OFF, OSCORE, SECURITY, View},
     },
     client::{new_transfers, retry_when_too_fast, status},
-    dispatch,
-    object::Objects,
+    dispatch, host,
+    object::{self, Objects},
 };
 
 const TOKEN_LENGTH: usize = 8;
@@ -116,6 +116,12 @@ pub struct Config {
     pub transfers: blockwise::Params,
     /// The version of LwM2M the device speaks. The default is 1.1.
     pub version: ProtocolVersion,
+    /// The Supported Binding and Modes (16) of the Device object (3), as the `b` of a Register has it:
+    /// `U`, and `UQ` for a device of LwM2M 1.0 with Queue Mode. A bootstrap server cannot write another.
+    ///
+    /// With `None`, the default, it can write any with a `U`, and the object still has the one of
+    /// its [`Client`](crate::Client). An [`Endpoint`](crate::endpoint::Endpoint) sets it.
+    pub binding: Option<String>,
     /// When to try again after a bootstrap fails, which the specification leaves open.
     pub retry: Retry,
     /// How much the bootstrap server may write in one session, in bytes: the payloads, and 64 for
@@ -235,6 +241,7 @@ impl Default for Config {
         Self {
             transfers: blockwise::Params::default(),
             version: ProtocolVersion::V1_1,
+            binding: None,
             retry: Retry::default(),
             max_configuration_size: 64 * 1024,
             max_values: 10_000,
@@ -327,6 +334,12 @@ pub enum Failure {
         /// What it answered with. 4.00 is for a name it does not know (LwM2M Transport 1.1, section
         /// 6.7).
         code: StatusCode,
+        /// With 5.03 (Service Unavailable), for how long the server wants to be left alone. It says
+        /// so in the Max-Age option, and it is 60 seconds without that (RFC 7252, sections 5.9.3.4
+        /// and 5.10.5). With any other code it is `None`.
+        ///
+        /// The client goes by it itself, for up to a day.
+        retry_after: Option<Duration>,
     },
     /// The bootstrap server did not answer the Bootstrap-Request.
     TimedOut,
@@ -651,6 +664,8 @@ pub struct Bootstrap<R> {
     attempts: Attempts,
     /// The instance of the Security object that is about the bootstrap server.
     account: u16,
+    /// The Uri-Host option for that server.
+    host: Option<String>,
     events: VecDeque<Event>,
     store_first: bool,
     /// Whether the bootstrap server may start.
@@ -691,6 +706,7 @@ impl<R: Random> Bootstrap<R> {
             state: State::Idle,
             attempts: Attempts::first(),
             account: 0,
+            host: None,
             events: VecDeque::new(),
             store_first: false,
             listens: false,
@@ -792,7 +808,8 @@ impl<R: Random> Bootstrap<R> {
     /// The Bootstrap-Request is sent once the time is over that the account of the bootstrap server
     /// says to wait (Client Hold Off Time, resource 11 of the Security object).
     pub fn start(&mut self, objects: &mut dyn Objects, now: Duration) -> Result<(), NoAccount> {
-        self.account = first_account(objects).ok_or(NoAccount)?;
+        self.tell(objects);
+        self.set_account(first_account(objects).ok_or(NoAccount)?, objects);
         let mut view = View {
             objects,
             changes: &Changes::default(),
@@ -836,9 +853,10 @@ impl<R: Random> Bootstrap<R> {
     /// [`Client`](crate::Client) for each does not give it their requests between
     /// [`Event::Started`] and the end of the bootstrap.
     pub fn listen(&mut self, objects: &mut dyn Objects) -> Result<(), NoAccount> {
+        self.tell(objects);
         let account = first_account(objects).ok_or(NoAccount)?;
         if !self.is_active() {
-            self.account = account;
+            self.set_account(account, objects);
         }
         self.listens = true;
         Ok(())
@@ -847,6 +865,20 @@ impl<R: Random> Bootstrap<R> {
     /// Does not let the server start one any more, as it is not the one of the account now.
     pub(crate) fn stop_listening(&mut self) {
         self.listens = false;
+    }
+
+    fn set_account(&mut self, account: u16, objects: &mut dyn Objects) {
+        self.account = account;
+        let mut view = View {
+            objects,
+            changes: &Changes::default(),
+        };
+        let uri = view.uri(account);
+        self.host = uri.and_then(|uri| host::option_for(host::host_of(&uri)));
+    }
+
+    fn tell(&self, objects: &mut dyn Objects) {
+        object::tell(objects, self.config.version, self.config.binding.as_deref());
     }
 
     /// Whether the bootstrap server has started what is under way.
@@ -1065,7 +1097,10 @@ impl<R: Random> Bootstrap<R> {
     /// Forgets the messages of the connection there was.
     fn drop_connection(&mut self) {
         self.first_change = None;
+        // The server is still the one that does not respond.
+        let probing = self.transfers.probing();
         self.transfers = watched(new_transfers(self.config.transfers, &mut self.random));
+        self.transfers.set_probing(probing);
         self.fresh.forget();
     }
 
@@ -1118,6 +1153,7 @@ impl<R: Random> Bootstrap<R> {
         request.header.set_type(MessageType::Confirmable);
         request.header.code = MessageClass::Request(RequestType::Post);
         request.add_option(CoapOption::UriPath, BOOTSTRAP_PATH.into());
+        host::set(&mut request, self.host.as_deref());
         // The parameters were checked.
         let _ = self.parameters.write(&mut request, self.config.version);
         let mut token = [0; TOKEN_LENGTH];
@@ -1153,7 +1189,11 @@ impl<R: Random> Bootstrap<R> {
             }
             Origin::Device => {
                 let delay = self.attempts.failed(&self.config.retry);
-                delay.map(|delay| now.saturating_add(delay))
+                let busy = match failure {
+                    Failure::Refused { retry_after, .. } => retry_after,
+                    _ => None,
+                };
+                delay.map(|delay| now.saturating_add(with_busy(delay, busy)))
             }
             Origin::Server { waited_until } => {
                 self.starts.ended(true, self.began_at, now);
@@ -1193,7 +1233,7 @@ impl<R: Random> Bootstrap<R> {
                     pending.respond_by = Some(now.saturating_add(patience));
                 }
                 blockwise::Event::Response(response) if response.get_token() == pending.token => {
-                    self.handle_response(response.header.code, now);
+                    self.handle_response(&response, now);
                 }
                 blockwise::Event::Rejected(id) if id == pending.message_id => {
                     self.failed(Failure::Reset, now);
@@ -1209,15 +1249,17 @@ impl<R: Random> Bootstrap<R> {
         }
     }
 
-    fn handle_response(&mut self, code: MessageClass, now: Duration) {
-        if code == MessageClass::Response(ResponseType::Changed) {
+    fn handle_response(&mut self, response: &Packet, now: Duration) {
+        let code = status(response.header.code);
+        if code.counts_as(StatusCode::CHANGED) {
             self.begin(self.session(), Origin::Device, now);
             return;
         }
-        if code == MessageClass::Response(ResponseType::UnsupportedContentFormat) {
+        if code == StatusCode::UNSUPPORTED_CONTENT_FORMAT {
             self.parameters.preferred_format = None;
         }
-        self.failed(Failure::Refused { code: status(code) }, now);
+        let retry_after = retry_after(response);
+        self.failed(Failure::Refused { code, retry_after }, now);
     }
 
     fn session(&self) -> Session {

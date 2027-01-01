@@ -24,7 +24,8 @@ use crate::{
 /// and a server that observes it is told. When the device does not know any more where it is, leave
 /// the last position there: its time says how old it is.
 ///
-/// A bootstrap server can write a position, and take away the one there is. The next that the
+/// A bootstrap server can write a position, and take away the one there is. A new one has nothing of
+/// the last, such as its altitude: that was for another place and time. The next that the
 /// application sets takes the place of either.
 ///
 /// It is the same in LwM2M 1.0 and 1.1.
@@ -47,9 +48,9 @@ pub struct Location {
 
 /// Where a device is, or was, in the [`Location`] object.
 ///
-/// The numbers have to be finite. JSON has no others: a server that reads the object in it gets
-/// 4.06, and one that observes it does too, which ends the observation. In the other formats a
-/// server gets them as they are.
+/// The numbers have to be finite. SenML has no others: a server that reads the object in it gets
+/// 4.06, or 5.00 when it does not say a format, and one that observes it does too, which ends the
+/// observation. In TLV a server gets them as they are.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Position {

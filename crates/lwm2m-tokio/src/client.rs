@@ -255,7 +255,10 @@ impl<O: Objects> Client<O> {
         config: Config,
     ) -> Result<(Self, ClientDriver<C, O>), RegistrationError> {
         let version = parameters.version;
-        let machine = Machine::new(parameters, &mut objects, config, OsRandom)?;
+        let mut machine = Machine::new(parameters, &mut objects, config, OsRandom)?;
+        if let Some(host) = connector.server_host() {
+            machine.set_server_host(host);
+        }
         let clock = Clock::new();
         let (commands, received) = mpsc::channel(COMMAND_CAPACITY);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);

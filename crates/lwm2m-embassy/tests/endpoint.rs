@@ -572,6 +572,24 @@ fn after_a_restart_the_account_goes_when_the_application_says() {
 }
 
 #[test]
+fn after_a_restart_the_initial_delay_is_over_when_the_application_says_so() {
+    for is_kept in [true, false] {
+        let mut world = world();
+        let mut objects = with_accounts(objects(), &[(1, PORT)]);
+        objects.1.accounts.get_mut(&1).unwrap().registration_delay = Some(60);
+        let endpoint = endpoint(objects);
+        run(&mut world, &endpoint);
+        if is_kept {
+            endpoint.keep_registered(&[1]);
+        }
+        endpoint.start().unwrap();
+        world.pass(30);
+        assert_eq!(endpoint.is_registered(1), is_kept);
+        world.until(60, |_| endpoint.is_registered(1));
+    }
+}
+
+#[test]
 fn a_run_after_one_that_was_dropped_stores_that_the_account_is_gone() {
     let mut world = world();
     let endpoint = endpoint(with_accounts(kept_for(10), &[(1, PORT)]));

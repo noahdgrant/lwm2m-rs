@@ -270,6 +270,10 @@ impl Connector for DtlsConnector {
         connection.flush().await;
         Ok(connection)
     }
+
+    fn server_host(&self) -> Option<&str> {
+        self.udp.server_host()
+    }
 }
 
 fn ended_by(alert: Alert) -> io::Error {
