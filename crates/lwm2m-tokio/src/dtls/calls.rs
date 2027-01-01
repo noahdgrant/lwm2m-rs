@@ -137,7 +137,7 @@ impl Sessions {
         // One way and no other: see `Proof`.
         let (own, endpoint) = match &device.who {
             Who::PreSharedKey(identity) => {
-                let key = trust.clients.find_key(identity).ok_or_else(none)?;
+                let key = trust.clients.find_key(identity, None).ok_or_else(none)?;
                 let claim = Claim::with_pre_shared_key(identity);
                 let name = claim.endpoint.as_deref().and_then(name);
                 let proof = Proof::PreSharedKey(identity.clone(), key);

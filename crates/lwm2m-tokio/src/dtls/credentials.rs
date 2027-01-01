@@ -13,7 +13,8 @@ use super::{
     trust::{Shown, Verifier},
 };
 
-type FindKey = dyn Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync;
+/// It gets the identity, and the name of the server that the client asks for.
+type FindKey = dyn Fn(&[u8], Option<&str>) -> Option<PreSharedKey> + Send + Sync;
 type FindEndpoint = dyn Fn(&[u8]) -> Option<String> + Send + Sync;
 type FindOwner = dyn Fn(&Certificate) -> Option<String> + Send + Sync;
 
@@ -76,6 +77,36 @@ impl DtlsCredentials {
     pub fn with_pre_shared_keys(
         self,
         keys: impl Fn(&[u8]) -> Option<PreSharedKey> + Send + Sync + 'static,
+    ) -> Self {
+        self.with_pre_shared_keys_by_name(move |identity, _| keys(identity))
+    }
+
+    /// The same for a server with several names, where a client can have another key for each (RFC 7925,
+    /// section 4.2). `keys` also gets the name of the server that the client asks for (Server Name
+    /// Indication, RFC 6066, section 3), in lower case, or `None` if it asks for none. The last of the
+    /// two functions that is given counts.
+    ///
+    /// Most clients ask for no name: LwM2M does not want it with a pre-shared key (LwM2M Transport 1.1,
+    /// section 5.2.8.1). Ours do when they are told to
+    /// ([`DtlsConnector::with_server_name`](crate::DtlsConnector::with_server_name)). Nor is there one
+    /// when the server connects to a device ([`DtlsHandle::connect`](crate::DtlsHandle::connect)).
+    ///
+    /// **The name only finds the key. It does not say who the client is**, and anyone can send any. Who it
+    /// is the [identity](DtlsIdentity) says alone: with the same one under another name it is the same
+    /// client, and its new session replaces the one before. So an identity has to be of one client under
+    /// all names.
+    ///
+    /// ```
+    /// use lwm2m_tokio::{DtlsCredentials, PreSharedKey};
+    ///
+    /// # fn example(find: impl Fn(&str, &[u8]) -> Option<PreSharedKey> + Send + Sync + 'static) {
+    /// let credentials = DtlsCredentials::new()
+    ///     .with_pre_shared_keys_by_name(move |identity, name| find(name?, identity));
+    /// # }
+    /// ```
+    pub fn with_pre_shared_keys_by_name(
+        self,
+        keys: impl Fn(&[u8], Option<&str>) -> Option<PreSharedKey> + Send + Sync + 'static,
     ) -> Self {
         Self {
             pre_shared_keys: Some(Box::new(keys)),
@@ -375,12 +406,13 @@ impl Clients {
             .or_else(|| signed.and_then(|(checks, _)| checks.revoked()))
     }
 
-    /// The key of this identity.
-    pub fn find_key(&self, identity: &[u8]) -> Option<PreSharedKey> {
+    /// The key of this identity, for the server that the client asks for.
+    pub fn find_key(&self, identity: &[u8], server_name: Option<&str>) -> Option<PreSharedKey> {
         if !(1..=MAX_IDENTITY).contains(&identity.len()) {
             return None;
         }
-        self.pre_shared_keys.as_ref()?(identity)
+        let server_name = server_name.map(str::to_ascii_lowercase);
+        self.pre_shared_keys.as_ref()?(identity, server_name.as_deref())
     }
 }
 
@@ -413,7 +445,11 @@ impl PskResolver for Clients {
     /// For an identity with no key `dtls-rs` goes on with a random one. The handshake then fails with the
     /// same alert as with a wrong key, when the time for it is over.
     fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>> {
-        self.find_key(identity).map(|key| key.to_vec())
+        self.resolve_for_server(identity, None)
+    }
+
+    fn resolve_for_server(&self, identity: &[u8], server_name: Option<&str>) -> Option<Vec<u8>> {
+        self.find_key(identity, server_name).map(|key| key.to_vec())
     }
 }
 

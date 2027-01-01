@@ -5,7 +5,7 @@ use lwm2m_core::{dtls::name_to_ask_for, registration::ProtocolVersion};
 
 use super::{
     certificates::{own, servers, with_certificates},
-    raw_public_keys::HERE,
+    raw_public_keys::{HERE, never_connects},
     *,
 };
 use crate::AccountConnector;
@@ -207,6 +207,54 @@ fn a_name_that_only_the_library_refuses_is_an_error_and_no_panic() {
         },
     );
     assert!(Session::client(&setup, None, Instant::now()).is_err());
+}
+
+/// RFC 7925, section 4.2.
+#[test]
+fn a_server_can_have_a_key_for_each_name_that_a_client_asks_for() {
+    let now = Instant::now();
+    let keys = [
+        (Some("a.example"), [1; 16]),
+        (Some("b.example"), [2; 16]),
+        (None, [3; 16]),
+    ];
+    let find = move |identity: &[u8], name: Option<&str>| {
+        let found = keys.iter().find(|(known, _)| *known == name);
+        found
+            .filter(|_| identity == b"device")
+            .map(|(_, secret)| key(secret))
+    };
+    let setup = |name: Option<&str>, secret: &[u8]| {
+        let options = ClientOptions {
+            server_name: name.map(str::to_owned),
+            keeps_session: true,
+            ..ClientOptions::default()
+        };
+        Setup::client(Proof::PreSharedKey(b"device".into(), key(secret)), options)
+    };
+    let credentials = || DtlsCredentials::new().with_pre_shared_keys_by_name(find);
+    let server = || Sessions::new(DtlsConfig::default(), credentials(), now);
+    for (name, secret) in keys {
+        let mut server = server();
+        let setup = setup(name, &secret);
+        let mut device = Device::start(HERE, &setup, now);
+        let peer = connect(&mut server, &mut device, now);
+        assert_eq!(peer.identity(), DtlsIdentity::PreSharedKey(b"device"));
+        // Also when it goes on with its session.
+        let last = device.session.kept().unwrap();
+        let again = Session::client(&setup, Some(&last), now).unwrap();
+        let mut device = Device::of(HERE, again);
+        connect(&mut server, &mut device, now);
+        assert!(device.session.is_resumed());
+    }
+    // Upper and lower case are the same in a name.
+    let mut device = Device::start(HERE, &setup(Some("B.Example"), &[2; 16]), now);
+    connect(&mut server(), &mut device, now);
+    // The key of another name, and a name that is not known.
+    for name in [Some("b.example"), None, Some("c.example")] {
+        let mut device = Device::start(HERE, &setup(name, &[1; 16]), now);
+        never_connects(&mut server(), &mut device, now);
+    }
 }
 
 /// LwM2M 1.0.2, section 7.1.6.
