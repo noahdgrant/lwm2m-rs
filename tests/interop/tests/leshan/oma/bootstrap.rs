@@ -35,15 +35,21 @@ use tokio::sync::{
 
 use super::{VERSIONS, device_object, node, path, register, server_object};
 use crate::{
-    bootstrap::{BOOTSTRAP_KEY, KEY, certificate, dtls_server, pre_shared_key, server_certificate},
-    keys::OTHER,
+    bootstrap::{BOOTSTRAP_KEY, KEY, certificate, dtls_server, pre_shared_key},
+    keys::{IP_ADDRESS, OTHER, SERVER, Template},
     ours::NAME,
 };
 use lwm2m_client::objects::{Device, Server as ServerObject};
 
 const URI: &str = "coap://127.0.0.1:5683";
-/// With the name in the certificate of the server, which a client of LwM2M 1.0 compares.
-const SECURE_URI: &str = "coaps://localhost:5684";
+/// No name, as what that stands for depends on the machine: `localhost` can be `::1` first.
+const SECURE_URI: &str = "coaps://127.0.0.1:5684";
+
+/// That of our server, with its address, which a client of LwM2M 1.0 compares with the URI.
+fn server_certificate() -> Vec<u8> {
+    let server = Template::new("localhost", &SERVER).names(&[(IP_ADDRESS, &[127, 0, 0, 1])]);
+    server.self_signed(&SERVER)
+}
 
 /// Goes through these configurations, each time the client has answered what the last one asked, and
 /// passes on the answers. Each client gets the next.
