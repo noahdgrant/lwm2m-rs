@@ -260,6 +260,8 @@ struct World {
     log: Vec<(u64, String)>,
     /// How many bytes of requests they got.
     bytes: usize,
+    /// The last of those.
+    last: Option<Packet>,
     /// The Uri-Host option of each of those.
     hosts: Vec<Option<Vec<u8>>>,
     seen: BTreeSet<(Peer, u16)>,
@@ -323,6 +325,7 @@ impl World {
             other_configuration: Vec::new(),
             log: Vec::new(),
             bytes: 0,
+            last: None,
             hosts: Vec::new(),
             seen: BTreeSet::new(),
             registers: Vec::new(),
@@ -528,6 +531,7 @@ impl World {
             return;
         };
         self.bytes += packet.to_bytes().unwrap().len();
+        self.last = Some(packet.clone());
         let path = packet.get_option(CoapOption::UriPath).unwrap();
         let path: Vec<_> = path
             .iter()
@@ -3507,6 +3511,38 @@ fn a_response_to_one_account_of_a_server_is_one_for_all() {
         world.receive(peer, &answer);
         world.settle();
         assert_eq!(world.log(), ["60 register 2"], "{uri}");
+    }
+}
+
+#[test]
+fn a_refusal_that_ends_a_bootstrap_says_that_the_server_responds() {
+    // RFC 7252, section 4.7. Nothing else remembers it, as the bootstrap is gone at once.
+    for responds in [false, true] {
+        let mut world = World::new();
+        // So that a Bootstrap-Request is large.
+        let parameters = Register::new("d".repeat(250), 300);
+        let mut config = Config::default();
+        // One that fails is over.
+        config.bootstrap.retry.count = 1;
+        world.endpoint = Endpoint::new(parameters, config, count as _).unwrap();
+        world.answers.insert(0, Acknowledge);
+        let mut world = world.start();
+        assert_eq!(world.log(), ["0 bootstrap"]);
+        if responds {
+            let peer = *world.connected.keys().next().unwrap();
+            let mut refusal = Packet::new();
+            refusal.header.set_type(MessageType::NonConfirmable);
+            refusal.header.code = MessageClass::Response(ResponseType::BadRequest);
+            refusal.set_token(world.last.as_ref().unwrap().get_token().to_vec());
+            world.receive(peer, &refusal);
+        }
+        (world.endpoint)
+            .bootstrap(&mut world.objects, world.now)
+            .unwrap();
+        world.settle();
+        // Only a server that does not respond makes the next request wait.
+        let expected: &[&str] = if responds { &["0 bootstrap"] } else { &[] };
+        assert_eq!(world.log(), expected);
     }
 }
 
