@@ -8,7 +8,7 @@ use alloc::{
 use core::time::Duration;
 
 use lwm2m_core::{
-    blockwise::{self, BlockSize, Body, Transfers},
+    blockwise::{self, Body, Transfers},
     coap::{
         CoapOption, ContentFormat, MessageClass, Packet, RequestType, ResponseType,
         option_value::{OptionValueU16, OptionValueU32},
@@ -28,7 +28,7 @@ use crate::{
     Request, RequestError, RequestId,
     observation::{Observation, Observations},
     pending::{Pending, Requests, Stage},
-    probed::{FindBlockSize, FindIdentity, Probed, with_blocks},
+    probed::{FindIdentity, FindMaxMessage, Probed, with_max_message},
     registry::Registry,
     request::succeeded,
     well_known_type,
@@ -541,7 +541,7 @@ pub struct Server<A, R, P> {
     stopped: BTreeMap<RegistrationId, VecDeque<(Vec<u8>, blockwise::Observation)>>,
     model: Box<dyn Fn(u16, u16) -> Option<ValueType> + Send + Sync>,
     identity: FindIdentity<A>,
-    block_size: FindBlockSize<A>,
+    max_message: FindMaxMessage<A>,
     probed: Probed,
     /// The peers that may have something to send.
     ready: VecDeque<A>,
@@ -568,7 +568,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
             stopped: BTreeMap::new(),
             model: Box::new(well_known_type),
             identity: Box::new(|_| None),
-            block_size: Box::new(|_| None),
+            max_message: Box::new(|_| None),
             probed: Probed::default(),
             ready: VecDeque::new(),
             events: VecDeque::new(),
@@ -603,16 +603,16 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         self.identity = Box::new(identity);
     }
 
-    /// Sets what gives the largest blocks that the peer at an address can take, if that is known, such as
-    /// where its DTLS session has small records (RFC 6066, section 4, and
-    /// [`MaxFragmentLength::block_size`](lwm2m_core::dtls::MaxFragmentLength::block_size)). Where
-    /// [`block_size`](blockwise::Params::block_size) of the [`Config`] is smaller, that counts. By default
-    /// nothing is known of any.
-    pub fn set_block_size(
+    /// Sets what gives the most bytes of a message that the peer at an address can take, if that is known,
+    /// such as where its DTLS session has small records (RFC 6066, section 4, and
+    /// [`MaxFragmentLength::bytes`](lwm2m_core::dtls::MaxFragmentLength::bytes)). The blocks are then as
+    /// small as that takes: see [`limit_messages`](blockwise::Params::limit_messages). By default nothing
+    /// is known of any.
+    pub fn set_max_message(
         &mut self,
-        block_size: impl Fn(&A) -> Option<BlockSize> + Send + Sync + 'static,
+        max_message: impl Fn(&A) -> Option<usize> + Send + Sync + 'static,
     ) {
-        self.block_size = Box::new(block_size);
+        self.max_message = Box::new(max_message);
     }
 
     /// All registrations, in no particular order.
@@ -967,7 +967,7 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
         self.random.fill(&mut seed);
         let forget_at = self.forget_at(now);
         self.forgetting.insert((forget_at, address.clone()));
-        let transfers = with_blocks(self.config.transfers, (self.block_size)(&address));
+        let transfers = with_max_message(self.config.transfers, (self.max_message)(&address));
         let peer = Peer {
             transfers: Transfers::new(transfers, u32::from_ne_bytes(seed)),
             identity: (self.identity)(&address),

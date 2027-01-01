@@ -8,7 +8,7 @@ use alloc::{
 use core::time::Duration;
 
 use lwm2m_core::{
-    blockwise::{self, BlockSize, Transfers},
+    blockwise::{self, Transfers},
     exchange::Probing,
 };
 
@@ -17,15 +17,17 @@ use crate::server::take_due;
 /// Gives who the peer at an address has proved to be, if it has.
 pub(crate) type FindIdentity<A> = Box<dyn Fn(&A) -> Option<Vec<u8>> + Send + Sync>;
 
-/// Gives the largest blocks that the peer at an address can take, if that is known.
-pub(crate) type FindBlockSize<A> = Box<dyn Fn(&A) -> Option<BlockSize> + Send + Sync>;
+/// Gives the most bytes of a message that the peer at an address can take, if that is known.
+pub(crate) type FindMaxMessage<A> = Box<dyn Fn(&A) -> Option<usize> + Send + Sync>;
 
-/// The same with blocks that are no larger than this.
-pub(crate) fn with_blocks(
+/// The same with messages that are no longer than this.
+pub(crate) fn with_max_message(
     mut params: blockwise::Params,
-    largest: Option<BlockSize>,
+    most: Option<usize>,
 ) -> blockwise::Params {
-    params.block_size = largest.map_or(params.block_size, |size| size.min(params.block_size));
+    if let Some(most) = most {
+        params.limit_messages(most);
+    }
     params
 }
 

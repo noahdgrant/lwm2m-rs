@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fmt, io, net::SocketAddr, sync::Arc, time::Duration};
 
-use lwm2m_core::{blockwise::BlockSize, dtls::MaxFragmentLength};
+use lwm2m_core::dtls::MaxFragmentLength;
 use sha2::{Digest, Sha256};
 use tokio::{
     net::ToSocketAddrs,
@@ -58,6 +58,9 @@ pub struct DtlsConfig {
     /// How long a client may send nothing before its session ends. It should be longer than the
     /// lifetime of registrations: a client whose session has ended is not told if it sleeps, and
     /// finds out when its next Update gets no answer.
+    ///
+    /// With 24 hours or more, as by default, a session that ended so cannot be gone on with, and the client
+    /// needs a full handshake: see [`max_kept_sessions`](Self::max_kept_sessions).
     pub idle_timeout: Duration,
     /// How many sessions are kept for clients that come back, so that they need no full handshake (RFC
     /// 7925, section 7). Past it the oldest goes. With 0 there are none, and every handshake is a full one.
@@ -429,9 +432,8 @@ impl ServerTransport for DtlsServer {
         Some(hash.finalize().to_vec())
     }
 
-    fn block_size(peer: &DtlsPeer) -> Option<BlockSize> {
-        peer.max_fragment_length()
-            .map(MaxFragmentLength::block_size)
+    fn max_message(peer: &DtlsPeer) -> Option<usize> {
+        peer.max_fragment_length().map(MaxFragmentLength::bytes)
     }
 
     fn is_unused(&self, peer: &DtlsPeer) -> bool {

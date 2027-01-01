@@ -116,6 +116,10 @@ pub struct Params {
     /// An option can come in one byte, and takes many times that in memory. The default is good
     /// for a small device too.
     pub max_options: usize,
+    /// The most bytes that a message may have that is sent, up to [`MAX_MESSAGE`]. A longer one is
+    /// [`SendError::TooLarge`]. Set it with
+    /// [`limit_messages`](crate::blockwise::Params::limit_messages), which sees to the blocks too.
+    pub max_message: usize,
 }
 
 impl Default for Params {
@@ -133,6 +137,7 @@ impl Default for Params {
             max_outstanding: 64,
             max_remembered: 64,
             max_options: 32,
+            max_message: MAX_MESSAGE,
         }
     }
 }
@@ -200,6 +205,11 @@ impl Params {
         Duration::from_micros(micros.div_ceil(self.probing_rate.max(1).into()))
     }
 
+    /// The most bytes that a message may have that is sent.
+    pub(crate) fn message_limit(&self) -> usize {
+        self.max_message.min(MAX_MESSAGE)
+    }
+
     fn outstanding_limit(&self) -> usize {
         self.max_outstanding.min(1 << 15)
     }
@@ -262,7 +272,8 @@ pub enum SendError {
     TokenInUse,
     /// Its token is longer than 8 bytes (RFC 7252, section 3).
     TokenLength,
-    /// It is larger than [`MAX_MESSAGE`], 1152 bytes, and what is large in it cannot go in blocks.
+    /// It is larger than [`Params::max_message`], 1152 bytes by default. Of one whose payload can go in
+    /// blocks, the rest leaves no room for the smallest.
     TooLarge,
     /// The request was already answered.
     Answered,
@@ -280,8 +291,8 @@ pub enum SendError {
     InProgress,
 }
 
-fn encode(packet: &Packet) -> Result<Vec<u8>, SendError> {
-    let datagram = packet.to_bytes_with_limit(MAX_MESSAGE);
+fn encode(packet: &Packet, params: &Params) -> Result<Vec<u8>, SendError> {
+    let datagram = packet.to_bytes_with_limit(params.message_limit());
     datagram.map_err(|_| SendError::TooLarge)
 }
 
@@ -291,7 +302,7 @@ impl fmt::Display for SendError {
             Self::Kind => "not a message that can be sent",
             Self::TokenInUse => "a request with the same token waits for its response",
             Self::TokenLength => "a token is at most 8 bytes",
-            Self::TooLarge => "too large for a datagram",
+            Self::TooLarge => "too large for a message, also in the smallest blocks",
             Self::Answered => "the request was already answered",
             Self::Full => "too many messages are outstanding",
             Self::TooFast => "too many messages were sent to the peer in a short time",
@@ -702,7 +713,7 @@ impl Exchanges {
 
         let id = self.free_id();
         packet.header.message_id = id;
-        let datagram = encode(&packet)?;
+        let datagram = encode(&packet, &self.params)?;
         if !self.reuse.allows(id) {
             return Err(SendError::TooFast);
         }
@@ -775,7 +786,7 @@ impl Exchanges {
             Some(index) if confirmable && self.received[index].reply.is_none() => {
                 response.header.set_type(MessageType::Acknowledgement);
                 response.header.message_id = request.header.message_id;
-                let datagram = encode(&response)?;
+                let datagram = encode(&response, &self.params)?;
                 self.note_newer(request.get_token());
                 let received = &mut self.received[index];
                 received.reply = Some(datagram.clone());

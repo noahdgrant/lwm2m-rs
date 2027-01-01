@@ -232,7 +232,7 @@ impl<A: Clone + Ord> Server<A> {
         };
         let mut server = lwm2m_server::Server::with_access(config, OsRandom, access);
         server.set_identity(T::identity);
-        server.set_block_size(T::block_size);
+        server.set_max_message(T::max_message);
         let driver = ServerDriver {
             server,
             transport,

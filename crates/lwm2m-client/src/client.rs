@@ -576,7 +576,8 @@ fn says(response: &Packet, code: ResponseType) -> bool {
 pub enum RegistrationError {
     /// A parameter is wrong.
     Parameter(ParameterError),
-    /// The parameters do not fit in a datagram.
+    /// The parameters do not fit in a message, also with the objects in the smallest blocks: see
+    /// [`max_message`](lwm2m_core::exchange::Params::max_message).
     TooLarge,
     /// The object with this ID is not there: the Server object (1) or the Device object (3), which
     /// have to be in each Register (LwM2M Core 1.1, section 6.2.1).
@@ -596,7 +597,7 @@ impl fmt::Display for RegistrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Parameter(error) => error.fmt(f),
-            Self::TooLarge => f.write_str("too large for a datagram"),
+            Self::TooLarge => f.write_str("too large for a message, also in the smallest blocks"),
             Self::NoObject(id) => f.write_str(no_object(*id)),
             Self::Binding => {
                 f.write_str("the Binding of the Server object (/1/x/7) says something else")
@@ -1146,9 +1147,9 @@ impl<R: Random> Client<R> {
             events: VecDeque::new(),
             last: VecDeque::new(),
         };
-        client.wanted.check()?;
+        client.wanted.check(&client.params, None)?;
         client.look_at(objects);
-        client.wanted.check()?;
+        client.wanted.check(&client.params, None)?;
         Ok(client)
     }
 
@@ -1280,7 +1281,7 @@ impl<R: Random> Client<R> {
         let mut wanted = self.wanted.clone();
         self.given.set(&mut wanted.parameters);
         wanted.parameters.apply(change);
-        wanted.check()?;
+        wanted.check(&self.params, self.host.as_deref())?;
         let given = Modes::of(&wanted.parameters);
         // A change of something else is fine while a server has it otherwise.
         if change.bindings.is_some() || change.queue_mode.is_some() {
@@ -2963,15 +2964,18 @@ impl Registration {
         Ok(request)
     }
 
-    /// Whether a Register can be sent.
-    fn check(&self) -> Result<(), RegistrationError> {
+    /// Whether a Register can be sent, to this host. The objects go in blocks if they have to.
+    fn check(
+        &self,
+        params: &blockwise::Params,
+        host: Option<&str>,
+    ) -> Result<(), RegistrationError> {
         let mut request = self.register_request()?;
+        host::set(&mut request, host);
         request.set_token([0; TOKEN_LENGTH].to_vec());
-        // The objects go in blocks if they have to.
-        request.payload.clear();
-        match request.to_bytes() {
-            Ok(_) => Ok(()),
-            Err(_) => Err(RegistrationError::TooLarge),
+        match params.check(request) {
+            Err(SendError::TooLarge) => Err(RegistrationError::TooLarge),
+            _ => Ok(()),
         }
     }
 }
@@ -4139,6 +4143,43 @@ mod tests {
         let client = Client::new(unnamed, &mut plain(""), Config::default(), random);
         let expected = RegistrationError::Parameter(ParameterError::Missing("ep"));
         assert_eq!(client.err(), Some(expected));
+    }
+
+    /// RFC 7252, section 4.6, and section 9.1 for the limit that a DTLS session may have.
+    #[test]
+    fn a_registration_with_no_room_for_the_smallest_block_is_an_error() {
+        let build = |limit| {
+            let mut config = Config::default();
+            config.transfers.limit_messages(limit);
+            let parameters = Register::new("a".repeat(200), 300);
+            let random: fn(&mut [u8]) = |_| {};
+            let objects = (100..200).fold("</1/0>,</3/0>".to_owned(), |list, id| {
+                format!("{list},</3/{id}>")
+            });
+            Client::new(parameters, &mut plain(&objects), config, random)
+        };
+        let least = (0..512).find(|limit| build(*limit).is_ok()).unwrap();
+        let error = build(least - 1).err();
+        assert_eq!(error, Some(RegistrationError::TooLarge));
+        let text = error.unwrap().to_string();
+        assert!(text.contains("smallest blocks"), "{text}");
+
+        // What the checked one sends is no longer, and is no error there.
+        let mut client = build(least).unwrap();
+        client.register(START);
+        let datagram = client.poll_transmit(START).unwrap();
+        assert_eq!(datagram.len(), least);
+        assert_eq!(client.poll_event(), None);
+
+        // The host is known only later, and has to fit too.
+        client.set_server_host("example.com");
+        let error = client.change(&Update::default(), START);
+        assert_eq!(error, Err(RegistrationError::TooLarge));
+        client.disconnected(START);
+        client.register(START);
+        let too_large = Failure::NotSent(SendError::TooLarge);
+        let failed = |event: &Event| matches!(event, Event::RegisterFailed { failure, .. } if *failure == too_large);
+        assert!(core::iter::from_fn(|| client.poll_event()).any(|event| failed(&event)));
     }
 
     #[test]

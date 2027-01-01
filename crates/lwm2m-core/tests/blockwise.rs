@@ -12,7 +12,7 @@ use std::{
 use lwm2m_core::{
     blockwise::{BlockSize, Event, Params, Transfers},
     coap::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType},
-    exchange::SendError,
+    exchange::{MAX_MESSAGE, SendError},
     observe::{self, Action},
 };
 
@@ -133,6 +133,8 @@ struct Sim {
     rng: Rng,
     link: Link,
     ends: [Transfers; 2],
+    /// The most bytes of a message that each end sends.
+    limits: [usize; 2],
     now: Duration,
     /// The datagrams on their way, by when they arrive.
     net: BTreeMap<(Duration, usize), (usize, Vec<u8>)>,
@@ -153,9 +155,11 @@ struct Sim {
 impl Sim {
     fn new(seed: u64, link: Link) -> Self {
         let mut rng = Rng::new(seed);
-        let ends = [0, 1].map(|_| {
+        let limits = [0, 1].map(|_| rng.pick(&[128, 512, MAX_MESSAGE]));
+        let ends = limits.map(|limit| {
             let mut params = Params::default();
             params.block_size = rng.pick(&SIZES);
+            params.exchange.max_message = limit;
             params.negotiate_early = rng.percent(30);
             params.exchange.max_remembered = link.remembered;
             // An end that forgets what it was asked would hold up the rest.
@@ -168,6 +172,7 @@ impl Sim {
             rng,
             link,
             ends,
+            limits,
             now: Duration::from_secs(1),
             net: BTreeMap::new(),
             datagrams: 0,
@@ -202,6 +207,7 @@ impl Sim {
             }
             for end in 0..2 {
                 while let Some(datagram) = self.ends[end].poll_transmit(self.now) {
+                    assert!(datagram.len() <= self.limits[end]);
                     self.carry(1 - end, datagram);
                 }
             }

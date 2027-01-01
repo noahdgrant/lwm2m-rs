@@ -196,7 +196,7 @@ async fn a_device_gets_a_large_configuration_with_small_records() {
     let mut config = default_bootstrap_config();
     config.retry.count = 1;
     config.retry.sequence_count = 1;
-    config.transfers.block_size = size.block_size();
+    config.transfers.limit_messages(size.bytes());
     let parameters = BootstrapRequest::new("device");
     let bootstrap = Bootstrap::with_config(connector, parameters, config).unwrap();
     let done = timeout(SOON, bootstrap.run(&mut objects)).await.unwrap();

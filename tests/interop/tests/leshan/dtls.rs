@@ -758,7 +758,7 @@ async fn leshan_reads_a_long_value_of_our_client_with_small_records() {
     device.manufacturer = Some(long.clone());
     let objects = (ServerObject::new(1, 300), device);
     let mut config = default_client_config();
-    config.transfers.block_size = size.block_size();
+    config.transfers.limit_messages(size.bytes());
     let parameters = Register::new(NAME, 300);
     let (client, driver) = Client::with_config(connector, parameters, objects, config).unwrap();
     let mut events = client.events().unwrap();

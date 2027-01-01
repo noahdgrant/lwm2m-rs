@@ -244,10 +244,10 @@ impl DtlsConnector {
     /// for a client with little memory (RFC 7925, section 15). A server that does not have the extension
     /// goes on with records of up to 16 KiB.
     ///
-    /// The messages of the client have to fit too: **set
-    /// [`block_size`](lwm2m_core::blockwise::Params::block_size) of its `transfers` to
-    /// [`MaxFragmentLength::block_size`]**, where that is smaller. A message that does not fit is an error of
-    /// [`send`](Connection::send), and is lost. Our own servers then send blocks that fit by themselves.
+    /// The messages of the client have to fit too: **give [`MaxFragmentLength::bytes`] to
+    /// [`limit_messages`](lwm2m_core::blockwise::Params::limit_messages) of its `transfers`**. A message that
+    /// does not fit into a record is an error of [`send`](Connection::send), and is lost. Our own servers
+    /// then send what fits by themselves.
     pub fn with_max_fragment_length(self, size: MaxFragmentLength) -> Self {
         Self {
             max_fragment_length: Some(size),

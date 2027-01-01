@@ -3,8 +3,6 @@
 
 use core::{fmt, net::IpAddr};
 
-use crate::blockwise::BlockSize;
-
 /// The content type of handshake messages (RFC 5246, section 6.2.1).
 pub const HANDSHAKE: u8 = 22;
 const WARNING: u8 = 1;
@@ -87,22 +85,10 @@ pub enum MaxFragmentLength {
 }
 
 impl MaxFragmentLength {
-    /// The size in bytes.
+    /// The size in bytes, which is also the most that a CoAP message can have: see
+    /// [`limit_messages`](crate::blockwise::Params::limit_messages).
     pub const fn bytes(self) -> usize {
         512 << self as usize
-    }
-
-    /// The largest blocks whose messages fit. A CoAP message is in one record, and is not split over
-    /// several (RFC 7252, section 9.1), so the options beside the block need room too.
-    ///
-    /// Both ends should have no larger one, as
-    /// [`block_size`](crate::blockwise::Params::block_size): a message that does not fit is not sent.
-    pub const fn block_size(self) -> BlockSize {
-        match self {
-            Self::Bytes512 => BlockSize::B256,
-            Self::Bytes1024 => BlockSize::B512,
-            Self::Bytes2048 | Self::Bytes4096 => BlockSize::B1024,
-        }
     }
 }
 
@@ -154,7 +140,6 @@ fn take_array<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
 
 #[cfg(test)]
 mod tests {
-    use crate::exchange::MAX_MESSAGE;
     use alloc::{format, string::String};
 
     use super::*;
@@ -239,10 +224,9 @@ mod tests {
         }
     }
 
-    /// RFC 6066, section 4, and RFC 7252, section 4.6: a message with the options that the client and the
-    /// server send has room beside the largest block.
+    /// RFC 6066, section 4.
     #[test]
-    fn a_message_with_a_block_fits_into_a_small_record() {
+    fn a_record_has_the_size_that_the_extension_says() {
         let all = [
             (MaxFragmentLength::Bytes512, 512),
             (MaxFragmentLength::Bytes1024, 1024),
@@ -251,10 +235,6 @@ mod tests {
         ];
         for (size, bytes) in all {
             assert_eq!(size.bytes(), bytes);
-            let message = size.block_size().bytes() * MAX_MESSAGE / BlockSize::B1024.bytes();
-            assert!(message <= bytes);
         }
-        assert_eq!(all[0].0.block_size(), BlockSize::B256);
-        assert_eq!(all[1].0.block_size(), BlockSize::B512);
     }
 }

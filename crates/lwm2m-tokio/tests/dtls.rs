@@ -628,7 +628,7 @@ async fn large_values_come_through_with_small_records_both_ways() {
         device.manufacturer = Some(long.clone());
         let objects = (ServerObject::new(1, 300), device);
         let mut config = default_client_config();
-        config.transfers.block_size = size.block_size();
+        config.transfers.limit_messages(size.bytes());
         let parameters = Register::new("device", 300);
         let (client, driver) = Client::with_config(connector, parameters, objects, config).unwrap();
         let mut events = client.events().unwrap();
@@ -648,6 +648,40 @@ async fn large_values_come_through_with_small_records_both_ways() {
                 if *code == StatusCode::METHOD_NOT_ALLOWED
         );
         assert!(refused, "{written:?}");
+    }
+}
+
+/// RFC 7252, section 9.1: each message is in one record. Around the lengths where a block of 256 bytes does
+/// not fit any more beside the name, and then one of 128, the Register still gets to the server.
+#[tokio::test]
+async fn a_device_with_a_long_name_registers_with_small_records() {
+    let any = |_: &[u8]| key(b"device");
+    let transport = DtlsServer::bind("127.0.0.1:0", any).await.unwrap();
+    let (server, _events, address) = serve(transport).await;
+    for length in 180..=252 {
+        let name = "a".repeat(length);
+        let key = key(b"device").unwrap();
+        let connector = DtlsConnector::new(&address.to_string(), name.as_str(), key).unwrap();
+        let size = MaxFragmentLength::Bytes512;
+        let connector = connector.with_max_fragment_length(size);
+        // Their list has more than 600 bytes.
+        let mut servers = ServerObject::new(1, 300);
+        for id in 1..80 {
+            let mut account = servers.accounts[&0].clone();
+            account.short_server_id = 100 + id;
+            servers.accounts.insert(id, account);
+        }
+        let mut config = default_client_config();
+        config.transfers.limit_messages(size.bytes());
+        let objects = (servers, Device::default());
+        let parameters = Register::new(&name, 300);
+        let (client, driver) = Client::with_config(connector, parameters, objects, config).unwrap();
+        let mut events = client.events().unwrap();
+        tokio::spawn(driver.run());
+        client.register().await.unwrap();
+        registered(&mut events).await;
+        let registration = device(&server, &name).await;
+        assert!(registration.objects.objects.len() > 80, "{length}");
     }
 }
 

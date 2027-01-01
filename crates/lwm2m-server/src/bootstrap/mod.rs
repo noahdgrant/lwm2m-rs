@@ -16,7 +16,7 @@ use core::{fmt, time::Duration};
 use lwm2m_core::bootstrap::BOOTSTRAP_PATH;
 pub use lwm2m_core::bootstrap::BootstrapRequest;
 use lwm2m_core::{
-    blockwise::{self, BlockSize, Body, Transfers},
+    blockwise::{self, Body, Transfers},
     coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
     data::DecodeOptions,
     fresh::Fresh,
@@ -32,7 +32,7 @@ pub use configuration::{
 
 use crate::{
     Answer, AnyNameFromAnywhere, Content, Refusal, RequestError,
-    probed::{FindBlockSize, FindIdentity, Probed, with_blocks},
+    probed::{FindIdentity, FindMaxMessage, Probed, with_max_message},
     request::{Expected, message},
     server::{TOKEN_LENGTH, response, take_due},
     well_known_type,
@@ -493,7 +493,7 @@ pub struct BootstrapServer<A, R, P, C> {
     provider: P,
     access: C,
     identity: FindIdentity<A>,
-    block_size: FindBlockSize<A>,
+    max_message: FindMaxMessage<A>,
     probed: Probed,
     peers: BTreeMap<A, Peer>,
     /// The peers that have a session, by the name of the endpoint.
@@ -519,7 +519,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
             provider,
             access,
             identity: Box::new(|_| None),
-            block_size: Box::new(|_| None),
+            max_message: Box::new(|_| None),
             probed: Probed::default(),
             peers: BTreeMap::new(),
             sessions: BTreeMap::new(),
@@ -548,16 +548,16 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
         self.identity = Box::new(identity);
     }
 
-    /// Sets what gives the largest blocks that the peer at an address can take, if that is known, such as
-    /// where its DTLS session has small records (RFC 6066, section 4, and
-    /// [`MaxFragmentLength::block_size`](lwm2m_core::dtls::MaxFragmentLength::block_size)). Where
-    /// [`block_size`](blockwise::Params::block_size) of the [`Config`] is smaller, that counts. By default
-    /// nothing is known of any.
-    pub fn set_block_size(
+    /// Sets what gives the most bytes of a message that the peer at an address can take, if that is known,
+    /// such as where its DTLS session has small records (RFC 6066, section 4, and
+    /// [`MaxFragmentLength::bytes`](lwm2m_core::dtls::MaxFragmentLength::bytes)). The blocks are then as
+    /// small as that takes: see [`limit_messages`](blockwise::Params::limit_messages). By default nothing
+    /// is known of any.
+    pub fn set_max_message(
         &mut self,
-        block_size: impl Fn(&A) -> Option<BlockSize> + Send + Sync + 'static,
+        max_message: impl Fn(&A) -> Option<usize> + Send + Sync + 'static,
     ) {
-        self.block_size = Box::new(block_size);
+        self.max_message = Box::new(max_message);
     }
 
     /// Configures a client that has not asked for it: the Server Initiated Bootstrap of LwM2M 1.0
@@ -701,7 +701,7 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
     fn add_peer(&mut self, address: A) {
         let mut seed = [0; 4];
         self.random.fill(&mut seed);
-        let transfers = with_blocks(self.config.transfers, (self.block_size)(&address));
+        let transfers = with_max_message(self.config.transfers, (self.max_message)(&address));
         let peer = Peer {
             transfers: Transfers::new(transfers, u32::from_ne_bytes(seed)),
             identity: (self.identity)(&address),

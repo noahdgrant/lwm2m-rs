@@ -99,9 +99,9 @@ impl PreSharedKey {
     /// than a record carries. A server that does not have the extension goes on with larger ones, and what
     /// is too long for the buffers is lost.
     ///
-    /// The messages of the client have to fit too: **set
-    /// [`block_size`](lwm2m_core::blockwise::Params::block_size) of its `transfers` to
-    /// [`MaxFragmentLength::block_size`]**, where that is smaller. A message that does not fit is not sent.
+    /// The messages of the client have to fit too: **give [`MaxFragmentLength::bytes`] to
+    /// [`limit_messages`](lwm2m_core::blockwise::Params::limit_messages) of its `transfers`**. A message that
+    /// does not fit into a record is not sent.
     pub fn with_max_fragment_length(self, size: MaxFragmentLength) -> Self {
         Self {
             max_fragment_length: Some(size),

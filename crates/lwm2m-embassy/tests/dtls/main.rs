@@ -221,12 +221,12 @@ fn a_device_with_small_records_gets_and_sends_no_long_datagram() {
     const OVERHEAD: usize = 29;
     let size = MaxFragmentLength::Bytes512;
     let mut config = default_client_config();
-    config.transfers.block_size = size.block_size();
+    config.transfers.limit_messages(size.bytes());
     let key = PreSharedKey::new(IDENTITY, KEY).unwrap();
     let key = key.with_max_fragment_length(size);
     let (mut world, front) = goes_with(World::with_config(config), key);
     // As our server does by itself, which knows what the session has.
-    (world.server.borrow_mut()).set_block_size(move |_| Some(size.block_size()));
+    (world.server.borrow_mut()).set_max_message(move |_| Some(size.bytes()));
     let longest = Rc::new(Cell::new(0));
     for way in [&front.to_server, &front.to_device] {
         let longest = Rc::clone(&longest);

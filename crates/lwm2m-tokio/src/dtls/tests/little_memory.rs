@@ -1,7 +1,6 @@
 //! What a client with little memory asks its server for.
 
 use lwm2m_core::{
-    blockwise::BlockSize,
     bootstrap::{CertificateUsage, Matching},
     dtls::MaxFragmentLength,
     registration::ProtocolVersion,
@@ -97,7 +96,7 @@ fn no_record_carries_more_than_a_client_has_asked_for() {
             assert!(longest.max().unwrap() <= size.bytes() + PROTECTION);
             assert_eq!(device.session.max_fragment_length(), Some(size));
             assert_eq!(peer.max_fragment_length(), Some(size));
-            assert_eq!(DtlsServer::block_size(&peer), Some(size.block_size()));
+            assert_eq!(DtlsServer::max_message(&peer), Some(size.bytes()));
 
             // What goes on with the session has the same (section 4).
             let last = device.session.kept();
@@ -118,7 +117,7 @@ fn records_are_as_large_as_ever_for_a_client_that_asks_for_nothing() {
     let mut device = Device::start(HERE, &asking_for(proof, None), now);
     let (peer, _) = connects(&mut server, &mut device, now);
     assert_eq!(peer.max_fragment_length(), None);
-    assert_eq!(DtlsServer::block_size(&peer), None::<BlockSize>);
+    assert_eq!(DtlsServer::max_message(&peer), None);
 }
 
 /// RFC 7924, and RFC 7925, section 4.4.

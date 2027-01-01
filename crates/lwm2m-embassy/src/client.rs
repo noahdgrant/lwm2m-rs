@@ -80,8 +80,8 @@ pub fn default_client_config() -> Config {
 /// other waits to be sent and the network takes it in one packet. A longer one is lost, each way.
 ///
 /// The default has room for a block of 1024 bytes and its options, also with the 29 bytes that DTLS
-/// adds to each datagram: with a smaller one, make
-/// [`block_size`](lwm2m_core::blockwise::Params::block_size) smaller too.
+/// adds to each datagram: with a smaller one, give what is left to
+/// [`limit_messages`](lwm2m_core::blockwise::Params::limit_messages) too.
 ///
 /// A `static` is the place for them, such as in a `ConstStaticCell` of `static_cell`. That way they
 /// are never on the stack, and as they are all zeros they take no flash.

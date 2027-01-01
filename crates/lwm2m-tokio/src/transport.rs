@@ -8,7 +8,6 @@ use std::{
 };
 
 use lwm2m_core::{
-    blockwise::BlockSize,
     bootstrap::BootstrapRequest,
     registration::{ProtocolVersion, Register},
 };
@@ -286,10 +285,10 @@ pub trait ServerTransport: Send + 'static {
         None
     }
 
-    /// The largest blocks that the client can take in this session, if that is known: see
-    /// [`lwm2m_server::Server::set_block_size`]. By default it is not, and the server has those of its
-    /// configuration.
-    fn block_size(peer: &Self::Peer) -> Option<BlockSize> {
+    /// The most bytes of a message that the client can take in this session, if that is known: see
+    /// [`lwm2m_server::Server::set_max_message`]. By default it is not, and the server has what its
+    /// configuration says.
+    fn max_message(peer: &Self::Peer) -> Option<usize> {
         let _ = peer;
         None
     }
