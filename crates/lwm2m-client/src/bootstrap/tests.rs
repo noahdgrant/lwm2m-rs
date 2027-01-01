@@ -1988,6 +1988,16 @@ fn several_instances_are_written_at_once_and_each_is_replaced() {
     assert_eq!(setup.server.accounts[&1], second);
 }
 
+/// RFC 6690, section 4.
+#[test]
+fn the_bootstrap_server_finds_the_links_at_the_well_known_path() {
+    let mut setup = Setup::new().accepted();
+    let links = setup.discover("/.well-known/core");
+    assert_eq!(links, setup.discover("/"));
+    let put = code(&setup.ask(request(RequestType::Put, "/.well-known/core")));
+    assert_eq!(put, ResponseType::MethodNotAllowed);
+}
+
 #[test]
 fn a_write_that_cannot_be_done_is_refused_and_leaves_no_trace() {
     let mut setup = Setup::only_configurable().accepted();

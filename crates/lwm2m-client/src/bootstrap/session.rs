@@ -159,6 +159,14 @@ impl Session {
         let MessageClass::Request(method) = request.header.code else {
             return Err(NOT_ALLOWED);
         };
+        if let Some(mut response) = links::well_known(request, String::new) {
+            if response.header.code == MessageClass::Response(ResponseType::Content) {
+                // What a Bootstrap-Discover of all gives.
+                let changes = &self.changes;
+                response = self.discover(Path::Root, &mut View { objects, changes })?;
+            }
+            return Ok(Answer::Done(response));
+        }
         let segments = request.get_option(CoapOption::UriPath).into_iter();
         let segments: Vec<&str> = segments
             .flatten()

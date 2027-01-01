@@ -662,6 +662,10 @@ impl Dispatcher {
                 _ => {}
             }
         }
+        // The links of the Register, which each server has already.
+        if let Some(response) = links::well_known(request, || self.links(objects).to_string()) {
+            return Ok(Done::new(response, Vec::new(), asking.server));
+        }
         let path = self.path(request)?;
         if let Some(object) = object_id(&path)
             && HIDDEN_OBJECTS.contains(&object)

@@ -10,10 +10,48 @@ use alloc::{
 };
 use core::{fmt, str::FromStr};
 
-use crate::{data::DecodeOptions, path::Path};
+use crate::{
+    coap::{
+        CoapOption, ContentFormat, MessageClass, Packet, RequestType, ResponseType,
+        option_value::OptionValueU16,
+    },
+    data::DecodeOptions,
+    path::Path,
+};
 
 /// What marks the link of the path the objects are under (LwM2M Transport 1.1, section 6.4.1).
 const RESOURCE_TYPE: &str = "oma.lwm2m";
+
+/// CoRE Link Format, as a Content-Format of CoAP.
+const LINK_FORMAT: u16 = 40;
+
+/// The answer to a request about `/.well-known/core`, which has the links of an endpoint (RFC 6690,
+/// section 4). It is `None` for a request about anything else.
+///
+/// `links` gives them, and is only called for a GET. There are no filters: a query is ignored, as section
+/// 4.1 has it for who has none. A request by multicast that has one should get no answer at all.
+pub fn well_known(request: &Packet, links: impl FnOnce() -> String) -> Option<Packet> {
+    let path = request.get_option(CoapOption::UriPath)?;
+    if !path.iter().eq([".well-known", "core"].map(str::as_bytes)) {
+        return None;
+    }
+    let mut response = Packet::new();
+    let accept = request.get_options_as::<OptionValueU16>(CoapOption::Accept);
+    let mut accept = accept.into_iter().flatten().flatten().map(|value| value.0);
+    let code = match request.header.code {
+        MessageClass::Request(RequestType::Get) if accept.any(|accept| accept != LINK_FORMAT) => {
+            ResponseType::NotAcceptable
+        }
+        MessageClass::Request(RequestType::Get) => {
+            response.set_content_format(ContentFormat::ApplicationLinkFormat);
+            response.payload = links().into_bytes();
+            ResponseType::Content
+        }
+        _ => ResponseType::MethodNotAllowed,
+    };
+    response.header.code = MessageClass::Response(code);
+    Some(response)
+}
 
 /// The payload of a Register, or of an Update that changes the objects.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

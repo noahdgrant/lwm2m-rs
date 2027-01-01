@@ -806,6 +806,30 @@ fn past_the_limit_a_client_is_told_to_come_back_and_no_session_is_lost() {
     assert_eq!(server.sessions(), 2);
 }
 
+/// RFC 6690, section 4.
+#[test]
+fn the_path_of_a_bootstrap_is_found_at_the_well_known_one() {
+    let mut server = server();
+    let mut peer = Peer::new(HOME);
+    for (method, answer, links) in [
+        (RequestType::Get, "2.05", "</bs>"),
+        (RequestType::Post, "4.05", ""),
+    ] {
+        let mut asked = message(method, None, Path::Root);
+        for segment in [".well-known", "core"] {
+            asked.add_option(CoapOption::UriPath, segment.into());
+        }
+        peer.transfers.send(asked).unwrap();
+        let events = peer.exchange(&mut server, START);
+        let [Received::Response(response)] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(response.header.get_code(), answer);
+        assert_eq!(response.payload, links.as_bytes());
+    }
+    assert_eq!(server.sessions(), 0);
+}
+
 #[test]
 fn a_datagram_that_is_no_request_does_nothing() {
     let mut server = server();

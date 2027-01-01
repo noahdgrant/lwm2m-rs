@@ -3079,6 +3079,46 @@ fn only_the_instance_of_this_server_is_about_its_registration() {
     assert_eq!(options(&update, CoapOption::UriQuery), ["lt=60"]);
 }
 
+/// RFC 6690, section 4.
+#[test]
+fn a_server_finds_what_the_device_has_at_the_well_known_path() {
+    for (root, prefix) in [(None, ""), (Some("/a"), "/a")] {
+        let mut config = Config::default();
+        config.alternate_path = root.map(|root| root.parse().unwrap());
+        let mut peer = Peer::with(objects(), Register::new("dev", 300), config);
+        // There are no filters, and then a query is ignored (section 4.1).
+        for uri in ["/.well-known/core", "/.well-known/core?href=/9*"] {
+            let links = peer.get(uri);
+            assert_eq!(
+                (code(&links).as_str(), format(&links)),
+                ("2.05", Some(LINK))
+            );
+            let links = text(&links);
+            assert!(links.contains(";rt=\"oma.lwm2m\";ct="), "{links}");
+            assert!(links.contains(&format!(",<{prefix}/3/0>,")), "{links}");
+            // As in the Register: nobody is told of the keys.
+            assert!(!links.contains(&format!("<{prefix}/0")), "{links}");
+        }
+        assert_eq!(code(&peer.get_as("/.well-known/core", LINK)), "2.05");
+        assert_eq!(code(&peer.get_as("/.well-known/core", JSON)), "4.06");
+        // Nobody is told of changes there.
+        let mut observed = request(RequestType::Get, "/.well-known/core");
+        observe::set_action(&mut observed, Action::Register);
+        let answer = peer.ask(observed);
+        assert_eq!(code(&answer), "2.05");
+        assert!(answer.get_option(CoapOption::Observe).is_none());
+        for uri in ["/.well-known", "/.well-known/core/1", "/well-known/core"] {
+            assert_ne!(code(&peer.get(uri)), "2.05", "{uri}");
+        }
+        for method in [RequestType::Put, RequestType::Post, RequestType::Delete] {
+            assert_eq!(
+                code(&peer.ask(request(method, "/.well-known/core"))),
+                "4.05"
+            );
+        }
+    }
+}
+
 #[test]
 fn everything_is_under_the_alternate_path() {
     let mut config = Config::default();

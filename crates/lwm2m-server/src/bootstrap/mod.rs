@@ -8,6 +8,7 @@ mod tests;
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet, VecDeque},
+    format,
     string::{String, ToString},
     vec::Vec,
 };
@@ -20,6 +21,7 @@ use lwm2m_core::{
     coap::{CoapOption, MessageClass, Packet, RequestType, ResponseType},
     data::DecodeOptions,
     fresh::Fresh,
+    links,
     path::Path,
     random::Random,
     registration::ParameterError,
@@ -800,6 +802,10 @@ impl<A: Clone + Ord, R: Random, P: Provider<A>, C: Access<A>> BootstrapServer<A,
     }
 
     fn handle_request(&mut self, address: &A, request: &Packet, now: Duration) {
+        if let Some(links) = links::well_known(request, || format!("</{BOOTSTRAP_PATH}>")) {
+            self.respond(address, request, links);
+            return;
+        }
         let path = request.get_option(CoapOption::UriPath);
         let mut path = path.into_iter().flatten();
         let code = match (path.next(), path.next()) {

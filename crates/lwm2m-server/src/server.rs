@@ -16,7 +16,7 @@ use lwm2m_core::{
     data::{DataFormat, DecodeError, DecodeOptions, Node, ValueType},
     exchange::{self, SendError},
     fresh::Fresh,
-    links::{ObjectId, ObjectLinks},
+    links::{self, ObjectId, ObjectLinks},
     observe::{self, Action},
     path::Path,
     random::Random,
@@ -1409,6 +1409,11 @@ impl<A: Clone + Ord, R: Random, P: Access<A>> Server<A, R, P> {
 
     /// The response to a request.
     fn handle_request(&mut self, from: &A, request: &Packet, now: Duration) -> Packet {
+        // Where a device registers and sends data is no secret: it is the same in each server of LwM2M.
+        let links = || format!("</{REGISTER_PATH}>,</{DATA_PATH}>");
+        if let Some(response) = links::well_known(request, links) {
+            return response;
+        }
         let path = request.get_option(CoapOption::UriPath);
         let path: Vec<&[u8]> = path.into_iter().flatten().map(Vec::as_slice).collect();
         let result = match (path.as_slice(), request.header.code) {
@@ -2408,6 +2413,20 @@ mod tests {
             assert_eq!(server.registrations().len(), 0);
             assert_eq!(events(&mut server), []);
         }
+    }
+
+    /// RFC 6690, section 4.
+    #[test]
+    fn the_paths_of_the_server_are_found_at_the_well_known_one() {
+        let mut server = server();
+        let links = request(CON, 1, "/.well-known/core", "");
+        let answer = exchange(&mut server, HOME, &links, START);
+        assert_eq!(answer.header.get_code(), "2.05");
+        assert_eq!(answer.payload, b"</rd>,</dp>");
+        let format = answer.get_content_format();
+        assert_eq!(format, Some(ContentFormat::ApplicationLinkFormat));
+        let post = request(CON, 2, "/.well-known/core", "");
+        assert_eq!(code(&mut server, HOME, &post, START), "4.05");
     }
 
     #[test]

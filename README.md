@@ -219,6 +219,7 @@ Much of LwM2M 1.0.2 and 1.1.1 is there, and not all of it. [Conformance](https:/
 | Register, Update, Deregister | Yes | Yes |
 | Registering again when the device gets another IP address | Yes | |
 | Read, Write, Execute, Create, Delete, Discover, Write-Attributes | Yes | Yes |
+| The links of CoRE at `/.well-known/core`, without filters | Yes | Yes |
 | Read-Composite, Write-Composite and Observe-Composite | Yes | Yes |
 | Queue Mode, which in LwM2M 1.0 the server can turn on and off | Yes | Yes |
 | Observe and Notify | Yes | Yes. It goes on when a device registers again, and says until when a value may be taken for the actual one |
