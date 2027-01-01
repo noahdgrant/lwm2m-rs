@@ -17,12 +17,9 @@ use lwm2m_client::Event;
 use lwm2m_core::registration::ProtocolVersion;
 
 #[cfg(feature = "dtls")]
-use crate::time::now;
+use crate::dtls::{DtlsFailure, DtlsKeys, Said, Session, Setup, configure};
 #[cfg(feature = "dtls")]
-use crate::{
-    PreSharedKey,
-    dtls::{DtlsFailure, Said, Session, Setup, configure},
-};
+use crate::time::now;
 
 /// The server of a socket that has none.
 const NOWHERE: IpEndpoint = {
@@ -45,7 +42,7 @@ const NOWHERE: IpEndpoint = {
 pub struct Remote {
     endpoint: IpEndpoint,
     #[cfg(feature = "dtls")]
-    key: Option<PreSharedKey>,
+    keys: Option<DtlsKeys>,
 }
 
 impl<T: Into<IpEndpoint>> From<T> for Remote {
@@ -53,19 +50,20 @@ impl<T: Into<IpEndpoint>> From<T> for Remote {
         Self {
             endpoint: endpoint.into(),
             #[cfg(feature = "dtls")]
-            key: None,
+            keys: None,
         }
     }
 }
 
 #[cfg(feature = "dtls")]
 impl Remote {
-    /// The server at this address that has this key, over CoAP with [DTLS](crate#dtls). The port of
-    /// LwM2M over DTLS is 5684.
-    pub fn secure(endpoint: impl Into<IpEndpoint>, key: PreSharedKey) -> Self {
+    /// The server at this address, over CoAP with [DTLS](crate#dtls). The key is a
+    /// [`PreSharedKey`](crate::PreSharedKey), or with the [feature](crate#features) `raw-public-keys`
+    /// those of a `RawPublicKeys`. The port of LwM2M over DTLS is 5684.
+    pub fn secure(endpoint: impl Into<IpEndpoint>, key: impl Into<DtlsKeys>) -> Self {
         Self {
             endpoint: endpoint.into(),
-            key: Some(key),
+            keys: Some(key.into()),
         }
     }
 }
@@ -239,8 +237,8 @@ impl<'a> Link<'a> {
         self.server = server.endpoint;
         #[cfg(feature = "dtls")]
         {
-            self.secure = server.key.map(|key| Secure {
-                config: configure(key, version),
+            self.secure = server.keys.map(|keys| Secure {
+                config: configure(keys, version),
                 session: None,
                 has_failed: false,
                 needs_port: false,
@@ -357,20 +355,21 @@ impl Link<'_> {
             && secure.session.is_none()
             && to.is_some()
         {
-            let config = match &secure.config {
-                Ok(config) => config.clone(),
+            let last = machine.last_session().of(self.server);
+            let session = secure.config.clone().and_then(|config| {
+                Session::new(config, |seed| machine.random(seed), last.as_ref(), now())
+            });
+            match session {
+                Ok(session) => secure.session = Some(session),
                 Err(failure) => {
                     secure.has_failed = true;
                     machine.arrived(Arrived::Failed {
                         was_connected: false,
-                        failure: *failure,
+                        failure,
                     });
                     return;
                 }
-            };
-            let last = machine.last_session().of(self.server);
-            let session = Session::new(config, |seed| machine.random(seed), last.as_ref(), now());
-            secure.session = Some(session);
+            }
             if core::mem::take(&mut secure.needs_port) {
                 self.bind();
             }

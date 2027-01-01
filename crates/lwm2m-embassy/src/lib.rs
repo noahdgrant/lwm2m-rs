@@ -52,9 +52,9 @@
 //! # DTLS
 //!
 //! With the [feature](#features) `dtls` a server can be reached over `coaps`: DTLS 1.2 with a
-//! pre-shared key. `Remote::secure` has the address and a `PreSharedKey`, and goes where an address
-//! alone would: to [`Client::run`], [`Bootstrap::run`] and [`Endpoint::run`]. `coaps_server` makes
-//! it from an account that a bootstrap server has given.
+//! pre-shared key, or with [raw public keys](#raw-public-keys). `Remote::secure` has the address and a
+//! `PreSharedKey`, and goes where an address alone would: to [`Client::run`], [`Bootstrap::run`] and
+//! [`Endpoint::run`]. `coaps_server` makes it from an account that a bootstrap server has given.
 //!
 //! ```
 //! # #[cfg(feature = "dtls")]
@@ -79,9 +79,15 @@
 //! which `coaps_server` does with what is in SNI (`/0/x/14`) of an account. Anyone on the way can read
 //! that name.
 //!
-//! The only cipher suite is `TLS_PSK_WITH_AES_128_CCM_8`, which every LwM2M server that takes such
-//! keys has to have (LwM2M Transport 1.1, section 5.2.8.1). There are no certificates, no raw public
-//! keys and no Connection ID (RFC 9146).
+//! The only cipher suite for these keys is `TLS_PSK_WITH_AES_128_CCM_8`, which every LwM2M server that
+//! takes them has to have (LwM2M Transport 1.1, section 5.2.8.1). There are no certificates and no
+//! Connection ID (RFC 9146).
+//!
+//! The device is always the client of DTLS. **Server Initiated Bootstrap of LwM2M 1.0, where the
+//! bootstrap server connects to the device (LwM2M 1.0.2, section 7.1.6), is not supported over DTLS.**
+//! It is optional, 1.1 does not have it, and the other side of the handshake would take flash and RAM
+//! that a small device does not have to spare. A bootstrap server can start a bootstrap in a session
+//! that the device has made, if the application lets it with [`listen`](lwm2m_client::endpoint::Config::listen).
 //!
 //! A session is made when there is something to send, and again when it is needed:
 //!
@@ -132,6 +138,45 @@
 //! ([`lwm2m_client::needs_credentials`]), no more often than its limits allow, and goes on trying
 //! with those that it has.
 //!
+//! ## Raw public keys
+//!
+//! With the [feature](#features) `raw-public-keys` the device can have a key pair and the public key of
+//! its server in place of a pre-shared key. CoAP has these as mandatory (RFC 7252, section 9), so a
+//! device needs the feature to have all that the specification asks for.
+//!
+//! ```
+//! # #[cfg(feature = "raw-public-keys")]
+//! # fn example(public: &[u8], private: &[u8], servers: &[u8]) -> Result<(), lwm2m_embassy::InvalidRawPublicKey> {
+//! use embassy_net::Ipv4Address;
+//! use lwm2m_embassy::{RawKeyPair, RawPublicKey, RawPublicKeys, Remote};
+//!
+//! // All in DER, from where the device keeps them.
+//! let own = RawKeyPair::new(RawPublicKey::new(public)?, private)?;
+//! let keys = RawPublicKeys::new(own, RawPublicKey::new(servers)?);
+//! let server = Remote::secure((Ipv4Address::new(192, 0, 2, 1), 5684), keys);
+//! # let _ = server;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! `dtls_server` makes it from an account with raw public keys (1 in `/0/x/2`), and from one with a
+//! pre-shared key too. All that this page says of a `PreSharedKey` and its sessions is so for
+//! `RawPublicKeys`, which has the same settings.
+//!
+//! - The cipher suite is `TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8`, and the only curve is P-256 (RFC 7252,
+//!   section 9.1.3.2). The server has to have them too.
+//! - The public key of the server has to be known in full. An account that has only a hash of it is
+//!   refused.
+//! - With a server that shows another key there is no session, and `Client::dtls_failure` has
+//!   `DtlsFailure::OtherPublicKey`.
+//! - It takes more. In the example for the DWM3001CDK that is 55 KiB of flash. In an emulated Cortex-M4F,
+//!   the session alone took 5.2 KiB of the heap at most in its handshake, and not 2.8 KiB, and 11.4 KiB of
+//!   the stack, and not 8.5 KiB.
+//! - It computes for long, and **nothing else in the same executor runs meanwhile**. With
+//!   `opt-level = "z"` that was some 160 million instructions before the first session of each `run`, where
+//!   the cryptography is tried out, and 60 million in a handshake that does not go on with an earlier
+//!   session. At 64 MHz these are 2.5 seconds and 1 second at least. A watchdog has to wait for longer.
+//!
 //! ## The randomness has to be good
 //!
 //! Each session has a ChaCha12 generator of its own, whose seed is 32 bytes of the `random` of its
@@ -151,7 +196,7 @@
 //!
 //! ## Keys stay in memory
 //!
-//! Keys are not wiped from memory after use: not the pre-shared ones, their copies in the objects
+//! Keys are not wiped from memory after use: not the pre-shared and the private ones, their copies in the objects
 //! and in each session, or those that a session makes from them. Memory that is free again can still
 //! have them.
 //!
@@ -191,6 +236,9 @@
 //! enough: the client then takes the network to be down, and sends nothing. For another medium turn
 //! it on in `embassy-net`, and `medium-ethernet` off here.
 //!
+//! `raw-public-keys` is off by default, and turns `dtls` on too: see [there](#raw-public-keys). Without it
+//! a device has nothing of elliptic curves in its flash.
+//!
 //! `dtls` is off by default, and [`coaps`](#dtls) needs it. A device without it has none of it in its
 //! flash. A dependency of it has the crate `getrandom`, which does not build for a microcontroller by
 //! itself, though nothing calls it. So the application needs this in its `.cargo/config.toml`:
@@ -214,12 +262,16 @@ mod time;
 
 #[cfg(feature = "dtls")]
 pub use bootstrap::coaps_server;
+#[cfg(feature = "raw-public-keys")]
+pub use bootstrap::dtls_server;
 pub use bootstrap::{
     Bootstrap, BootstrapError, Bootstrapped, coap_server, default_bootstrap_config,
 };
 pub use client::{Buffers, Client, default_client_config};
 #[cfg(feature = "dtls")]
-pub use dtls::{DtlsFailure, InvalidPreSharedKey, PreSharedKey};
+pub use dtls::{DtlsFailure, DtlsKeys, InvalidPreSharedKey, PreSharedKey};
+#[cfg(feature = "raw-public-keys")]
+pub use dtls::{InvalidRawPublicKey, RawKeyPair, RawPublicKey, RawPublicKeys};
 pub use endpoint::{Endpoint, EndpointBuffers, StartError, default_endpoint_config};
 pub use link::Remote;
 #[cfg(feature = "dtls")]

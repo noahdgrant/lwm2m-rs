@@ -9,6 +9,8 @@ use lwm2m_client::{
     bootstrap::{self, Changes, Config, Event, Failure, Inconsistency, ServerAccount, StoredError},
     objects::{Credentials, SecurityAccount},
 };
+#[cfg(feature = "raw-public-keys")]
+use lwm2m_core::bootstrap::{CertificateUsage, Matching};
 use lwm2m_core::{
     bootstrap::BootstrapRequest,
     random::Random,
@@ -19,6 +21,8 @@ use lwm2m_core::{
 use crate::link::Last;
 #[cfg(feature = "dtls")]
 use crate::{DtlsFailure, PreSharedKey};
+#[cfg(feature = "raw-public-keys")]
+use crate::{DtlsKeys, RawKeyPair, RawPublicKey, RawPublicKeys};
 use crate::{
     client::{Buffers, DATAGRAMS, default_client_config, own_address, until, until_changed},
     link::{Arrived, Link, Machine, Remote},
@@ -45,6 +49,10 @@ const COAPS_PORT: u16 = 5684;
 /// resource 16).
 #[cfg(feature = "dtls")]
 const PSK_AES128_CCM_8: u16 = 0xC0A8;
+
+/// The same of TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8.
+#[cfg(feature = "raw-public-keys")]
+const ECDHE_ECDSA_AES128_CCM_8: u16 = 0xC0AE;
 
 /// The specifications' values, except that the device never gives up, and keeps less than
 /// [`Config::default`] does.
@@ -617,7 +625,7 @@ impl<O: Objects, R: Random> Running<'_, O, R> {
 /// `None` when the server cannot be reached without security: the URI is malformed or not of
 /// `coap`, or there are credentials. Do not connect to it in this way then, as that would be without
 /// the security that the account asks for. With the [feature](crate#features) `dtls`, ask
-/// `coaps_server` too.
+/// `coaps_server` too, or `dtls_server` with `raw-public-keys`.
 pub fn coap_server(account: &SecurityAccount) -> Option<(&str, u16)> {
     match account.credentials {
         Credentials::None => host_and_port(&account.uri, "coap", COAP_PORT),
@@ -638,7 +646,8 @@ pub fn coap_server(account: &SecurityAccount) -> Option<(&str, u16)> {
 /// `None` when the server cannot be reached over DTLS with this crate: the URI is malformed or not
 /// of `coaps`, the credentials are not a pre-shared key, it is not one that [`PreSharedKey`] takes, SNI
 /// is neither a DNS name nor an IP address, or the account has cipher suites (`/0/x/16`) without
-/// TLS_PSK_WITH_AES_128_CCM_8, the only one here.
+/// TLS_PSK_WITH_AES_128_CCM_8, the only one here. For raw public keys there is `dtls_server`, with the
+/// [feature](crate#features) `raw-public-keys`.
 #[cfg(feature = "dtls")]
 pub fn coaps_server(account: &SecurityAccount) -> Option<(&str, u16, PreSharedKey)> {
     let Credentials::PreSharedKey { identity, key } = &account.credentials else {
@@ -654,6 +663,44 @@ pub fn coaps_server(account: &SecurityAccount) -> Option<(&str, u16, PreSharedKe
         key = key.with_server_name(name).ok()?;
     }
     Some((host, port, key))
+}
+
+/// The host, the port and the keys of a server that the device has an account of, for
+/// [`Remote::secure`]: those that [`coaps_server`] gives, and raw public keys (1 in `/0/x/2`).
+///
+/// With raw public keys it is `None` too when a key is not one that [`RawPublicKey`] and [`RawKeyPair`]
+/// take, when Matching Type (`/0/x/13`) says that the account has only a hash of the server's key and not
+/// all of it, when Certificate Usage (`/0/x/15`) is not that of the server's own key, or when the account
+/// has cipher suites (`/0/x/16`) without TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8. SNI (`/0/x/14`) is as in
+/// `coaps_server`.
+#[cfg(feature = "raw-public-keys")]
+pub fn dtls_server(account: &SecurityAccount) -> Option<(&str, u16, DtlsKeys)> {
+    let Credentials::RawPublicKey {
+        public_key,
+        private_key,
+        server_public_key,
+    } = &account.credentials
+    else {
+        return coaps_server(account).map(|(host, port, key)| (host, port, key.into()));
+    };
+    let (host, port) = host_and_port(&account.uri, "coaps", COAPS_PORT)?;
+    let options = &account.handshake;
+    // The other usages are about who has signed a certificate.
+    if options.matching != Matching::Exact
+        || options.usage != CertificateUsage::DomainIssuedCertificate
+        || !(options.cipher_suites.is_empty()
+            || options.cipher_suites.contains(&ECDHE_ECDSA_AES128_CCM_8))
+    {
+        return None;
+    }
+    let own = RawPublicKey::new(public_key.as_slice()).ok()?;
+    let own = RawKeyPair::new(own, private_key.as_slice()).ok()?;
+    let server = RawPublicKey::new(server_public_key.as_slice()).ok()?;
+    let mut keys = RawPublicKeys::new(own, server);
+    if let Some(name) = &options.server_name {
+        keys = keys.with_server_name(name).ok()?;
+    }
+    Some((host, port, keys.into()))
 }
 
 /// What the URI of a server says, if it is of this scheme.
@@ -794,5 +841,72 @@ mod tests {
         assert!(is_reached(&[]) && is_reached(&[0xC0AE, 0xC0A8]));
         // TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256.
         assert!(!is_reached(&[0xCCAC]));
+    }
+
+    /// LwM2M Core 1.1, appendix E.1, and LwM2M Transport 1.1, section 5.2.8.2.
+    #[cfg(feature = "raw-public-keys")]
+    #[test]
+    fn a_server_is_reached_with_raw_public_keys_if_the_account_has_all_of_them() {
+        use lwm2m_core::bootstrap::{CertificateUsage::*, Matching};
+        use p256::{SecretKey, pkcs8::EncodePrivateKey, pkcs8::EncodePublicKey};
+
+        let key = |number| SecretKey::from_slice(&[number; 32]).unwrap();
+        let public = |number| {
+            let der = key(number).public_key().to_public_key_der();
+            der.unwrap().into_vec()
+        };
+        let private = |number| key(number).to_pkcs8_der().unwrap().as_bytes().to_vec();
+        let account = |own, secret, server| {
+            let credentials = Credentials::RawPublicKey {
+                public_key: own,
+                private_key: secret,
+                server_public_key: server,
+            };
+            SecurityAccount::server(1, "coaps://192.0.2.1", credentials)
+        };
+        let right = account(public(1), private(1), public(2));
+        let found = |account: &SecurityAccount| {
+            dtls_server(account).map(|(host, port, keys)| {
+                assert!(matches!(keys, DtlsKeys::RawPublicKeys(_)));
+                (alloc::string::String::from(host), port)
+            })
+        };
+        let expected = Some(("192.0.2.1".into(), 5684));
+        assert_eq!(found(&right), expected);
+        assert!(coaps_server(&right).is_none());
+        assert!(coap_server(&right).is_none());
+
+        for wrong in [
+            account(public(1), private(3), public(2)),
+            account(vec![1], private(1), public(2)),
+            account(public(1), vec![1], public(2)),
+            account(public(1), private(1), vec![1]),
+        ] {
+            assert_eq!(found(&wrong), None);
+        }
+        let with = |change: &dyn Fn(&mut SecurityAccount)| {
+            let mut account = right.clone();
+            change(&mut account);
+            found(&account)
+        };
+        assert_eq!(with(&|it| it.uri = "coap://192.0.2.1".into()), None);
+        assert_eq!(with(&|it| it.handshake.matching = Matching::Sha256), None);
+        assert_eq!(with(&|it| it.handshake.usage = CaConstraint), None);
+        let suites = |suites: &[u16]| with(&|it| it.handshake.cipher_suites = suites.to_vec());
+        assert_eq!(suites(&[PSK_AES128_CCM_8]), None);
+        assert_eq!(suites(&[0xC02B, ECDHE_ECDSA_AES128_CCM_8]), expected);
+        let name = |name: &str| with(&|it| it.handshake.server_name = Some(name.into()));
+        assert_eq!(name("example.com"), expected);
+        assert_eq!(name("two words"), None);
+
+        // With a pre-shared key it is what `coaps_server` gives.
+        let mut shared = right.clone();
+        shared.credentials = Credentials::PreSharedKey {
+            identity: vec![1],
+            key: vec![2; 16],
+        };
+        let (host, port, keys) = dtls_server(&shared).unwrap();
+        assert_eq!((host, port), ("192.0.2.1", 5684));
+        assert!(matches!(keys, DtlsKeys::PreSharedKey(_)));
     }
 }

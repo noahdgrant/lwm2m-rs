@@ -1,6 +1,8 @@
-//! DTLS 1.2 with pre-shared keys: what coaps is on UDP.
+//! DTLS 1.2 with pre-shared or raw public keys: what coaps is on UDP.
 
 mod crypto;
+#[cfg(feature = "raw-public-keys")]
+mod raw;
 mod session;
 
 use alloc::{string::String, vec::Vec};
@@ -9,6 +11,8 @@ use core::fmt;
 use dtls::{Error, SecurityError};
 use lwm2m_core::dtls::{HandshakeParams, MaxFragmentLength, name_to_ask_for};
 
+#[cfg(feature = "raw-public-keys")]
+pub use raw::{InvalidRawPublicKey, RawKeyPair, RawPublicKey, RawPublicKeys};
 pub(crate) use session::{Said, Session, Setup, configure};
 
 /// The longest key that is taken, in bytes. The specification asks for 64 (LwM2M Transport 1.1,
@@ -19,6 +23,43 @@ const MAX_KEY: usize = 256;
 /// 5.2.8.1).
 const MAX_IDENTITY: usize = 1024;
 
+/// The keys for a server over DTLS, which [`Remote::secure`](crate::Remote::secure) takes.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum DtlsKeys {
+    /// The device and the server have the same key.
+    PreSharedKey(PreSharedKey),
+    /// Each has a key pair, and knows the public key of the other.
+    #[cfg(feature = "raw-public-keys")]
+    RawPublicKeys(RawPublicKeys),
+}
+
+impl From<PreSharedKey> for DtlsKeys {
+    fn from(key: PreSharedKey) -> Self {
+        Self::PreSharedKey(key)
+    }
+}
+
+/// What a session has whatever the keys are.
+#[derive(Clone)]
+struct Options {
+    server_name: Option<String>,
+    outlasts_alerts: bool,
+    worn_after: Option<u64>,
+    max_fragment_length: Option<MaxFragmentLength>,
+    handshake: HandshakeParams,
+}
+
+impl Options {
+    const DEFAULT: Self = Self {
+        server_name: None,
+        outlasts_alerts: false,
+        worn_after: None,
+        max_fragment_length: None,
+        handshake: HandshakeParams::DEFAULT,
+    };
+}
+
 /// A key that the device and one server both have, the identity that tells the server which key it is,
 /// and the name of that server if it has to be told.
 ///
@@ -27,11 +68,7 @@ const MAX_IDENTITY: usize = 1024;
 pub struct PreSharedKey {
     identity: Vec<u8>,
     key: Vec<u8>,
-    server_name: Option<String>,
-    outlasts_alerts: bool,
-    worn_after: Option<u64>,
-    max_fragment_length: Option<MaxFragmentLength>,
-    handshake: HandshakeParams,
+    options: Options,
 }
 
 impl PreSharedKey {
@@ -57,22 +94,16 @@ impl PreSharedKey {
         Ok(Self {
             identity,
             key,
-            server_name: None,
-            outlasts_alerts: false,
-            worn_after: None,
-            max_fragment_length: None,
-            handshake: HandshakeParams::DEFAULT,
+            options: Options::DEFAULT,
         })
     }
 
     /// Has each session be replaced after this many records, and not after the 2^23 that the cipher
     /// suite allows. It is for tests.
     #[doc(hidden)]
-    pub fn worn_after(self, records: u64) -> Self {
-        Self {
-            worn_after: Some(records),
-            ..self
-        }
+    pub fn worn_after(mut self, records: u64) -> Self {
+        self.options.worn_after = Some(records);
+        self
     }
 
     /// Asks the server for this name at the start of the handshake (Server Name Indication, RFC 6066,
@@ -88,12 +119,10 @@ impl PreSharedKey {
     ///
     /// It makes the first two datagrams of a handshake longer, by 9 bytes and its length, which is at
     /// most 253: they still fit in the default [`Buffers`](crate::Buffers).
-    pub fn with_server_name(self, name: &str) -> Result<Self, InvalidPreSharedKey> {
+    pub fn with_server_name(mut self, name: &str) -> Result<Self, InvalidPreSharedKey> {
         let name = name_to_ask_for(name).map_err(|_| InvalidPreSharedKey::ServerName)?;
-        Ok(Self {
-            server_name: name.map(String::from),
-            ..self
-        })
+        self.options.server_name = name.map(String::from);
+        Ok(self)
     }
 
     /// Asks the server for records that carry no more than this (max_fragment_length, RFC 6066, section 4),
@@ -104,17 +133,16 @@ impl PreSharedKey {
     /// The messages of the client have to fit too: **give [`MaxFragmentLength::bytes`] to
     /// [`limit_messages`](lwm2m_core::blockwise::Params::limit_messages) of its `transfers`**. A message that
     /// does not fit into a record is not sent.
-    pub fn with_max_fragment_length(self, size: MaxFragmentLength) -> Self {
-        Self {
-            max_fragment_length: Some(size),
-            ..self
-        }
+    pub fn with_max_fragment_length(mut self, size: MaxFragmentLength) -> Self {
+        self.options.max_fragment_length = Some(size);
+        self
     }
 
     /// How long a handshake waits for an answer before it sends again, and how large its datagrams are (RFC
     /// 7925, section 11 and appendix C). It is over after 60 seconds all the same.
-    pub fn with_handshake(self, handshake: HandshakeParams) -> Self {
-        Self { handshake, ..self }
+    pub fn with_handshake(mut self, handshake: HandshakeParams) -> Self {
+        self.options.handshake = handshake;
+        self
     }
 
     /// Has a handshake go on after an alert that ends it and is not encrypted, as all are until the
@@ -135,11 +163,9 @@ impl PreSharedKey {
     ///
     /// It changes nothing for a client of LwM2M 1.0, whose handshakes go on in any case: its text
     /// does not say what comes of an alert. Nor does it for the other alerts, which end nothing.
-    pub fn outlast_alerts(self) -> Self {
-        Self {
-            outlasts_alerts: true,
-            ..self
-        }
+    pub fn outlast_alerts(mut self) -> Self {
+        self.options.outlasts_alerts = true;
+        self
     }
 }
 
@@ -147,7 +173,7 @@ impl fmt::Debug for PreSharedKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let identity = self.identity.escape_ascii();
         write!(f, "PreSharedKey {{ identity: \"{identity}\", ")?;
-        if let Some(name) = &self.server_name {
+        if let Some(name) = &self.options.server_name {
             write!(f, "server_name: {name:?}, ")?;
         }
         f.write_str(".. }")
@@ -201,8 +227,12 @@ pub enum DtlsFailure {
     /// The server did something that is not allowed, or that the client does not support, such as to
     /// choose another cipher suite.
     Refused,
+    /// The server has shown another raw public key than the one it has to have, and was told so (LwM2M
+    /// Transport 1.1, section 5.2.8.2).
+    #[cfg(feature = "raw-public-keys")]
+    OtherPublicKey,
     /// The key, or the name of the server that goes with it, cannot be used, so nothing was sent.
-    /// [`PreSharedKey`] refuses what is known to be of no use, so this is not expected.
+    /// What makes the keys refuses what is known to be of no use, so this is not expected.
     Unusable,
 }
 
@@ -213,6 +243,8 @@ impl DtlsFailure {
             Self::Alert(alert) => Some(alert),
             Self::Closed => Some(0),
             Self::TimedOut | Self::Refused | Self::Unusable => None,
+            #[cfg(feature = "raw-public-keys")]
+            Self::OtherPublicKey => None,
         }
     }
 }
@@ -227,6 +259,8 @@ impl fmt::Display for DtlsFailure {
             ),
             Self::Closed => f.write_str("the server closed the DTLS session"),
             Self::Refused => f.write_str("the server does not do DTLS as the client needs it"),
+            #[cfg(feature = "raw-public-keys")]
+            Self::OtherPublicKey => f.write_str("the server has another public key"),
             Self::Unusable => f.write_str("the key or the name of the server cannot be used"),
         }
     }
@@ -242,6 +276,10 @@ impl From<Error> for DtlsFailure {
                 Self::Alert(description)
             }
             Error::ConnectionClosed => Self::Closed,
+            #[cfg(feature = "raw-public-keys")]
+            Error::CertificateError(dtls::CertificateError::PeerRejected(_)) => {
+                Self::OtherPublicKey
+            }
             _ => Self::Refused,
         }
     }
@@ -290,9 +328,9 @@ mod tests {
     fn a_handshake_that_is_not_answered_ends_after_its_time_and_not_before() {
         for number in 0..100 {
             let key = PreSharedKey::new("dev", "SECRET").unwrap();
-            let config = configure(key, ProtocolVersion::V1_1).unwrap();
+            let config = configure(key.into(), ProtocolVersion::V1_1).unwrap();
             let start = Duration::from_secs(5);
-            let mut session = Session::new(config, |seed| seed.fill(number), None, start);
+            let mut session = Session::new(config, |seed| seed.fill(number), None, start).unwrap();
             let mut now = start;
             let failure = loop {
                 if let Err(failure) = session.handle_timeout(&mut [0; 1280], now, |_| ()) {
@@ -313,8 +351,9 @@ mod tests {
         for (first, least) in [(1_000, 4), (9_000, 2), (100, 7)] {
             let handshake = HandshakeParams::DEFAULT.with_first_wait(Duration::from_millis(first));
             let key = PreSharedKey::new("dev", "SECRET").unwrap();
-            let config = configure(key.with_handshake(handshake), ProtocolVersion::V1_1).unwrap();
-            let mut session = Session::new(config, |seed| seed.fill(7), None, start);
+            let config =
+                configure(key.with_handshake(handshake).into(), ProtocolVersion::V1_1).unwrap();
+            let mut session = Session::new(config, |seed| seed.fill(7), None, start).unwrap();
             let (mut now, mut waits) = (start, Vec::new());
             let mut before = start;
             loop {
@@ -343,13 +382,14 @@ mod tests {
     /// What a session sends first whose source gives this.
     fn first_datagram(source: [u8; 32]) -> Vec<u8> {
         let key = PreSharedKey::new("dev", "SECRET").unwrap();
-        let config = configure(key, ProtocolVersion::V1_1).unwrap();
+        let config = configure(key.into(), ProtocolVersion::V1_1).unwrap();
         let mut session = Session::new(
             config,
             |seed| seed.copy_from_slice(&source),
             None,
             Duration::ZERO,
-        );
+        )
+        .unwrap();
         let mut sent = Vec::new();
         let said = |said: Said<'_>| {
             if let Said::Send(datagram) = said {
@@ -374,8 +414,8 @@ mod tests {
 
     /// The name in the first datagram that is sent with this key.
     fn asked(key: PreSharedKey) -> Result<Option<String>, DtlsFailure> {
-        let config = configure(key, ProtocolVersion::V1_1)?;
-        let mut session = Session::new(config, |seed| seed.fill(7), None, Duration::ZERO);
+        let config = configure(key.into(), ProtocolVersion::V1_1)?;
+        let mut session = Session::new(config, |seed| seed.fill(7), None, Duration::ZERO).unwrap();
         let mut sent = Vec::new();
         let said = |said: Said<'_>| {
             if let Said::Send(datagram) = said {
@@ -463,7 +503,7 @@ mod tests {
     #[test]
     fn a_name_that_only_the_library_refuses_is_a_failure_and_no_panic() {
         let mut key = PreSharedKey::new("dev", "SECRET").unwrap();
-        key.server_name = Some("192.0.2.1".into());
+        key.options.server_name = Some("192.0.2.1".into());
         assert_eq!(asked(key), Err(DtlsFailure::Unusable));
     }
 }

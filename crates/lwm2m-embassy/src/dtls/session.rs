@@ -2,21 +2,22 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use core::time::Duration;
 
 use dtls::{
-    Arc, Config, Error, Instant, Output, PskClient, PskResolver, crypto::Dtls12CipherSuite,
+    Arc, Config, Dtls12Client, Error, Instant, Output, PskResolver, crypto::Dtls12CipherSuite,
 };
 use lwm2m_core::{
     dtls::{FATAL, MaxFragmentLength, fails_handshake},
     registration::ProtocolVersion,
 };
 
-use super::{DtlsFailure, PreSharedKey, crypto};
+use super::{DtlsFailure, DtlsKeys, Options, crypto};
 
 /// How long a handshake may take, from the first message.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How many datagrams wait to be sent, and how many records with data are kept until the handshake is
-/// done, or until all of their datagram has been read. A flight with a pre-shared key has at most three
-/// messages, which fit in one or two datagrams.
+/// done, or until all of their datagram has been read. A flight has at most five messages, with raw public
+/// keys, which go in one or two datagrams of the usual size. They may be in more: what does not fit
+/// here goes out as soon as there is room.
 const MAX_QUEUED: usize = 5;
 
 /// How many bytes are kept of handshake messages that wait for those before them or for the rest of
@@ -28,26 +29,45 @@ const MAX_QUEUED_BYTES: usize = 4 * 1024;
 #[derive(Clone)]
 pub(crate) struct Setup {
     config: Arc<Config>,
+    /// Without it there is a pre-shared key, which the configuration has.
+    #[cfg(feature = "raw-public-keys")]
+    credentials: Option<dtls::Credentials>,
     outlasts_alerts: bool,
 }
 
-/// What a session with the server that has this key is made with. The key and the name were checked
+/// What a session with the server that has these keys is made with. The key and the name were checked
 /// before. If that let something through that the library does not take, only the session fails.
-pub(crate) fn configure(key: PreSharedKey, version: ProtocolVersion) -> Result<Setup, DtlsFailure> {
-    let PreSharedKey {
-        identity,
-        key,
+pub(crate) fn configure(keys: DtlsKeys, version: ProtocolVersion) -> Result<Setup, DtlsFailure> {
+    #[cfg(feature = "raw-public-keys")]
+    let mut credentials = None;
+    let (config, options) = match keys {
+        DtlsKeys::PreSharedKey(key) => {
+            // Where there are no atomics, this Arc cannot take a `dyn` in another way.
+            let resolver = Arc::from(Box::new(Key(key.key)) as Box<dyn PskResolver>);
+            let config = Config::builder()
+                .with_crypto_provider(crypto::provider())
+                .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
+                .with_psk_client(key.identity, resolver);
+            (config, key.options)
+        }
+        #[cfg(feature = "raw-public-keys")]
+        DtlsKeys::RawPublicKeys(keys) => {
+            let config = Config::builder()
+                .with_crypto_provider(crypto::raw::provider())
+                .dtls12_cipher_suites(&[Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8]);
+            let options = keys.options.clone();
+            credentials = Some(keys.into_credentials());
+            (config, options)
+        }
+    };
+    let Options {
         server_name,
         outlasts_alerts,
         worn_after,
         max_fragment_length,
         handshake,
-    } = key;
-    // Where there are no atomics, this Arc cannot take a `dyn` in another way.
-    let key = Arc::from(Box::new(Key(key)) as Box<dyn PskResolver>);
-    let mut config = Config::builder()
-        .with_crypto_provider(crypto::provider())
-        .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
+    } = options;
+    let mut config = config
         .handshake_timeout(HANDSHAKE_TIMEOUT)
         .flight_start_rto(handshake.first_wait())
         // So that the time above always ends a handshake. With the default the last is mostly not sent.
@@ -58,8 +78,7 @@ pub(crate) fn configure(key: PreSharedKey, version: ProtocolVersion) -> Result<S
         .max_queue_tx(MAX_QUEUED)
         .keep_session(true)
         // The session decides which of them end a handshake.
-        .ignore_unprotected_alerts(true)
-        .with_psk_client(identity, key);
+        .ignore_unprotected_alerts(true);
     if let Some(name) = server_name {
         config = config.with_server_name(name);
     }
@@ -78,6 +97,8 @@ pub(crate) fn configure(key: PreSharedKey, version: ProtocolVersion) -> Result<S
     let config = config.map(Arc::new).map_err(|_| DtlsFailure::Unusable)?;
     Ok(Setup {
         config,
+        #[cfg(feature = "raw-public-keys")]
+        credentials,
         // LwM2M 1.0 does not say what comes of an alert.
         outlasts_alerts: outlasts_alerts || version == ProtocolVersion::V1_0,
     })
@@ -106,7 +127,7 @@ pub(crate) enum Said<'a> {
 
 /// A session with a server. An error of a method is its end.
 pub(crate) struct Session {
-    dtls: PskClient,
+    dtls: Dtls12Client,
     pub is_connected: bool,
     /// Whether there should be a new session, as this one has protected as many records as its key
     /// is good for (RFC 9325, section 4.4). The library says so once.
@@ -137,15 +158,25 @@ impl Session {
         fill: impl FnOnce(&mut [u8]),
         last: Option<&dtls::Session>,
         now: Duration,
-    ) -> Box<Self> {
+    ) -> Result<Box<Self>, DtlsFailure> {
         let mut seed = [0; 32];
         fill(&mut seed);
-        let mut dtls = PskClient::with_random_seed(setup.config, seed, instant(now));
+        let start = instant(now);
+        #[cfg(feature = "raw-public-keys")]
+        let mut dtls = match setup.credentials {
+            Some(credentials) => {
+                Dtls12Client::with_credentials(setup.config, credentials, seed, start)
+                    .map_err(|_| DtlsFailure::Unusable)?
+            }
+            None => Dtls12Client::with_random_seed(setup.config, seed, start),
+        };
+        #[cfg(not(feature = "raw-public-keys"))]
+        let mut dtls = Dtls12Client::with_random_seed(setup.config, seed, start);
         if let Some(last) = last {
             // Otherwise it is a full handshake.
             dtls.resume(last);
         }
-        Box::new(Self {
+        Ok(Box::new(Self {
             dtls,
             is_connected: false,
             is_worn: false,
@@ -153,7 +184,7 @@ impl Session {
             reason: None,
             outlasts_alerts: setup.outlasts_alerts,
             timeout: now,
-        })
+        }))
     }
 
     /// What the next one can go on with, once connected.
@@ -314,6 +345,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::PreSharedKey;
 
     /// Gives the datagrams that the server sends, and the data that it has got.
     fn poll(server: &mut Dtls) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
@@ -386,9 +418,9 @@ mod tests {
         last: Option<&dtls::Session>,
         now: Duration,
     ) -> (Box<Session>, Dtls, usize) {
-        let setup = configure(key, ProtocolVersion::V1_1).unwrap();
+        let setup = configure(key.into(), ProtocolVersion::V1_1).unwrap();
         let seed = 1 + u8::from(last.is_some());
-        let mut device = Session::new(setup, |it| it.fill(seed), last, now);
+        let mut device = Session::new(setup, |it| it.fill(seed), last, now).unwrap();
         let config = Config::builder()
             .with_crypto_provider(default_provider())
             .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])

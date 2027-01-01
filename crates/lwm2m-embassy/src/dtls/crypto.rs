@@ -1,5 +1,8 @@
-//! The cryptography of TLS_PSK_WITH_AES_128_CCM_8, and nothing else: that of `dtls-rs` has all that
-//! it can do, which takes much more of the flash.
+//! The cryptography of TLS_PSK_WITH_AES_128_CCM_8, and nothing else but for raw public keys: that of
+//! `dtls-rs` has all that it can do, which takes much more of the flash.
+
+#[cfg(feature = "raw-public-keys")]
+pub mod raw;
 
 use alloc::boxed::Box;
 
@@ -27,7 +30,7 @@ pub fn provider() -> CryptoProvider {
         secure_random: &NoRandom,
         hash_provider: &Sha256Only,
         hmac_provider: &Sha256Only,
-        cipher_suites: &[&PskCcm8],
+        cipher_suites: &[&Ccm8Suite(Dtls12CipherSuite::PSK_AES128_CCM_8)],
         dtls13_cipher_suites: &[],
     }
 }
@@ -115,12 +118,13 @@ impl HmacProvider for Sha256Only {
     }
 }
 
+/// One of those with AES-128-CCM-8, which differ only in how the two agree on the keys.
 #[derive(Debug)]
-struct PskCcm8;
+struct Ccm8Suite(Dtls12CipherSuite);
 
-impl SupportedDtls12CipherSuite for PskCcm8 {
+impl SupportedDtls12CipherSuite for Ccm8Suite {
     fn suite(&self) -> Dtls12CipherSuite {
-        Dtls12CipherSuite::PSK_AES128_CCM_8
+        self.0
     }
 
     fn hash_algorithm(&self) -> HashAlgorithm {

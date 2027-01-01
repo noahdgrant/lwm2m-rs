@@ -4,6 +4,10 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+#[cfg(feature = "raw-public-keys")]
+mod raw;
+#[cfg(feature = "raw-public-keys")]
+mod raw_keys;
 mod secure;
 mod warnings;
 
@@ -303,21 +307,25 @@ fn it_registers_whichever_datagram_is_lost_repeated_or_late() {
     }
 }
 
+/// A quarter is lost, and a quarter is repeated or late.
+fn set_bad_link(front: &Front, seed: usize) {
+    let fate = |seed: usize| {
+        move |index: usize| match (seed + index).wrapping_mul(0x9E37_79B1) >> 7 & 7 {
+            0 | 1 => Fate::Lost,
+            2 => Fate::Twice,
+            3 => Fate::Late,
+            _ => Fate::Arrives,
+        }
+    };
+    front.to_server.set(fate(seed * 1000));
+    front.to_device.set(fate(seed * 1000 + 500));
+}
+
 #[test]
 fn it_registers_over_a_bad_link() {
     for seed in 0..20 {
         let (mut world, front) = with_key(KEY);
-        // A quarter is lost, and a quarter is repeated or late.
-        let fate = |seed: usize| {
-            move |index: usize| match (seed + index).wrapping_mul(0x9E37_79B1) >> 7 & 7 {
-                0 | 1 => Fate::Lost,
-                2 => Fate::Twice,
-                3 => Fate::Late,
-                _ => Fate::Arrives,
-            }
-        };
-        front.to_server.set(fate(seed * 1000));
-        front.to_device.set(fate(seed * 1000 + 500));
+        set_bad_link(&front, seed);
         world.client.register();
         world.until(600, |world| world.client.is_registered());
     }

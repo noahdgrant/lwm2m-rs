@@ -370,7 +370,7 @@ dependencies = [
 [[package]]
 name = "dtls-rs"
 version = "0.1.0"
-source = "git+https://github.com/noahdgrant/dtls-rs?rev=d1eed682e4480d28bed957653c7873daee9c7068#d1eed682e4480d28bed957653c7873daee9c7068"
+source = "git+https://github.com/noahdgrant/dtls-rs?rev=5d5b578ae3d033fda83e85e99f8bf60f674ea50d#5d5b578ae3d033fda83e85e99f8bf60f674ea50d"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -920,6 +920,7 @@ dependencies = [
  "lwm2m-client",
  "lwm2m-core",
  "lwm2m-server",
+ "p256",
  "peak_alloc",
  "sha2",
 ]

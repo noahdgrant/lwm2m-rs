@@ -9,6 +9,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "raw-public-keys")]
+use dtls::Credentials;
 use dtls::{
     Config, Dtls, MaxFragmentLength, Output, PskResolver, Session, SessionStore,
     crypto::Dtls12CipherSuite,
@@ -159,6 +161,15 @@ impl PskResolver for Keys {
     }
 }
 
+/// What a server knows its devices by.
+#[derive(Clone)]
+enum Knows {
+    Keys(Arc<Keys>),
+    /// With the longest datagram of the server.
+    #[cfg(feature = "raw-public-keys")]
+    RawPublicKeys(Credentials, usize),
+}
+
 /// The sessions that a client can go on with, by their IDs.
 #[derive(Default)]
 struct Kept(Mutex<HashMap<Vec<u8>, Session>>);
@@ -236,7 +247,7 @@ pub struct Front {
     pub names: Rc<RefCell<Vec<Option<String>>>>,
     /// The sessions that the device has ended.
     pub closed: Rc<RefCell<Vec<IpEndpoint>>>,
-    keys: Arc<Keys>,
+    knows: Knows,
 }
 
 impl Front {
@@ -251,6 +262,28 @@ impl Front {
             keys: HashMap::from([(identity.into(), key.to_vec())]),
             ..Keys::default()
         };
+        Self::start_knowing(world, port, Knows::Keys(Arc::new(keys)), machine)
+    }
+
+    /// The same with raw public keys, and with datagrams that are no longer than this.
+    #[cfg(feature = "raw-public-keys")]
+    pub fn start_with(
+        world: &mut World,
+        port: u16,
+        credentials: Credentials,
+        longest: usize,
+        machine: impl Machine + 'static,
+    ) -> Self {
+        let knows = Knows::RawPublicKeys(credentials, longest);
+        Self::start_knowing(world, port, knows, machine)
+    }
+
+    fn start_knowing(
+        world: &mut World,
+        port: u16,
+        knows: Knows,
+        machine: impl Machine + 'static,
+    ) -> Self {
         let front = Self {
             to_server: Rc::default(),
             to_device: Rc::default(),
@@ -260,7 +293,7 @@ impl Front {
             records: Rc::default(),
             names: Rc::default(),
             closed: Rc::default(),
-            keys: Arc::new(keys),
+            knows,
         };
         let (served, stack) = (front.clone(), world.server_stack);
         world.spawn(async move { served.serve(stack, port, machine).await });
@@ -282,7 +315,11 @@ impl Front {
 
     /// The identities that were asked for, each time.
     pub fn identities(&self) -> Vec<Vec<u8>> {
-        self.keys.asked.lock().unwrap().clone()
+        match &self.knows {
+            Knows::Keys(keys) => keys.asked.lock().unwrap().clone(),
+            #[cfg(feature = "raw-public-keys")]
+            Knows::RawPublicKeys(..) => Vec::new(),
+        }
     }
 
     async fn serve(self, stack: embassy_net::Stack<'static>, port: u16, mut machine: impl Machine) {
@@ -293,11 +330,25 @@ impl Front {
         let kept = Arc::<Kept>::default();
         let config = Config::builder()
             .session_store(Arc::clone(&kept) as Arc<dyn SessionStore>)
-            .with_crypto_provider(warnings::provider())
-            .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
-            .with_psk_server(None, Arc::clone(&self.keys) as Arc<dyn PskResolver>)
-            .build();
-        let config = Arc::new(config.unwrap());
+            .with_crypto_provider(warnings::provider());
+        let config = match &self.knows {
+            Knows::Keys(keys) => config
+                .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
+                .with_psk_server(None, Arc::clone(keys) as Arc<dyn PskResolver>),
+            #[cfg(feature = "raw-public-keys")]
+            Knows::RawPublicKeys(_, longest) => config
+                .dtls12_cipher_suites(&[Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8])
+                .mtu(*longest),
+        };
+        let config = Arc::new(config.build().unwrap());
+        let new_session = || match &self.knows {
+            Knows::Keys(_) => Dtls::new_12_psk(Arc::clone(&config), at_now()),
+            #[cfg(feature = "raw-public-keys")]
+            Knows::RawPublicKeys(credentials, _) => {
+                let (config, credentials) = (Arc::clone(&config), credentials.clone());
+                Dtls::new_12_with_credentials(config, credentials, at_now()).unwrap()
+            }
+        };
         let mut sessions: HashMap<IpEndpoint, Dtls> = HashMap::new();
         let mut randoms: HashMap<IpEndpoint, Vec<u8>> = HashMap::new();
         let mut buffer = [0; 2048];
@@ -339,9 +390,7 @@ impl Front {
                         {
                             sessions.remove(&from);
                         }
-                        let session = sessions
-                            .entry(from)
-                            .or_insert_with(|| Dtls::new_12_psk(Arc::clone(&config), at_now()));
+                        let session = sessions.entry(from).or_insert_with(new_session);
                         let _ = session.handle_timeout(at_now());
                         let has_failed = session.handle_packet(&datagram).is_err();
                         // What it gives before the next datagram, or the alert that says why it failed.

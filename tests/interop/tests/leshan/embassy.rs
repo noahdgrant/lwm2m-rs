@@ -31,10 +31,10 @@ use lwm2m_core::{
     registration::Register,
 };
 use lwm2m_embassy::{
-    Buffers, Client, Endpoint, EndpointBuffers, PreSharedKey, Remote, coaps_server,
-    default_client_config, default_endpoint_config,
+    Buffers, Client, DtlsKeys, Endpoint, EndpointBuffers, PreSharedKey, RawKeyPair, RawPublicKey,
+    RawPublicKeys, Remote, default_client_config, default_endpoint_config, dtls_server,
 };
-use lwm2m_interop::{ClientCredentials, LeshanBootstrapServer, LeshanServer, Network, soon};
+use lwm2m_interop::{ClientCredentials, LeshanBootstrapServer, LeshanServer, Network, file, soon};
 use lwm2m_server::{
     Config, Event,
     bootstrap::{Account, Configuration},
@@ -42,6 +42,8 @@ use lwm2m_server::{
 use lwm2m_tokio::{BootstrapServer, DtlsIdentity, DtlsServer, PreSharedKey as ServersKey, Server};
 use serde_json::json;
 use tokio::task::{LocalSet, spawn_local};
+
+use crate::keys;
 
 const NAME: &str = "my-device";
 const KEY: [u8; 16] = [0xAB; 16];
@@ -209,6 +211,12 @@ fn device(ports: &[u16]) -> Stack<'static> {
 type Registered = Rc<Client<(ServerObject, Device), Random>>;
 
 fn client(stack: Stack<'static>) -> Registered {
+    let key = PreSharedKey::new(NAME, KEY).unwrap();
+    client_with(stack, key.with_server_name("lwm2m.example.com").unwrap())
+}
+
+fn client_with(stack: Stack<'static>, keys: impl Into<DtlsKeys>) -> Registered {
+    let server = Remote::secure((GATEWAY, PORT), keys);
     let mut device = Device::default();
     device.manufacturer = Some("ACME".into());
     let objects = (ServerObject::new(1, 300), device);
@@ -220,9 +228,6 @@ fn client(stack: Stack<'static>) -> Registered {
     let runs = Rc::clone(&client);
     spawn_local(async move {
         let mut buffers = Buffers::<1280>::new();
-        let key = PreSharedKey::new(NAME, KEY).unwrap();
-        let key = key.with_server_name("lwm2m.example.com").unwrap();
-        let server = Remote::secure((GATEWAY, PORT), key);
         runs.run(stack, server, &mut buffers).await
     });
     client
@@ -282,8 +287,7 @@ async fn our_client_for_microcontrollers_talks_with_leshan_over_dtls() {
 type Objects = (Security, ServerObject, Device);
 
 /// A device that only knows its bootstrap server.
-fn endpoint(stack: Stack<'static>) -> Rc<Endpoint<Objects, Random, 2>> {
-    let credentials = credentials(BOOTSTRAP_KEY);
+fn endpoint(stack: Stack<'static>, credentials: Credentials) -> Rc<Endpoint<Objects, Random, 2>> {
     let uri = format!("coaps://{GATEWAY}:{BOOTSTRAP_PORT}");
     let account = SecurityAccount::bootstrap(uri, credentials);
     let mut device = Device::default();
@@ -298,9 +302,9 @@ fn endpoint(stack: Stack<'static>) -> Rc<Endpoint<Objects, Random, 2>> {
     spawn_local(async move {
         let mut buffers = EndpointBuffers::<2>::new();
         let address = |objects: &Objects, instance| {
-            let (host, port, key) = coaps_server(objects.0.accounts.get(&instance)?)?;
+            let (host, port, keys) = dtls_server(objects.0.accounts.get(&instance)?)?;
             let host: Ipv4Addr = host.parse().ok()?;
-            Some(Remote::secure((host, port), key))
+            Some(Remote::secure((host, port), keys))
         };
         let store = |_: &_, _: &_, _| ready(Ok::<_, ()>(()));
         runs.run(stack, &mut buffers, address, store).await
@@ -321,8 +325,8 @@ async fn our_endpoint_for_microcontrollers_gets_its_key_from_leshan() {
     let mut provisioning = LeshanBootstrapServer::start(&network).await;
     let mut leshan = LeshanServer::start(&network).await;
     allow(&leshan).await;
-    let credentials = ClientCredentials::PreSharedKey(&BOOTSTRAP_KEY);
-    provisioning.set_credentials(NAME, &credentials).await;
+    let known = ClientCredentials::PreSharedKey(&BOOTSTRAP_KEY);
+    provisioning.set_credentials(NAME, &known).await;
     let given = json!({
         "toDelete": ["/0", "/1"],
         "autoIdForSecurityObject": true,
@@ -344,7 +348,7 @@ async fn our_endpoint_for_microcontrollers_gets_its_key_from_leshan() {
     });
     provisioning.configure(NAME, &given).await;
     let test = async {
-        let endpoint = endpoint(device(&[PORT, BOOTSTRAP_PORT]));
+        let endpoint = endpoint(device(&[PORT, BOOTSTRAP_PORT]), credentials(BOOTSTRAP_KEY));
         provisioning.session_event("finished", NAME).await;
         leshan.event("REGISTRATION", NAME).await;
         let path = format!("/api/clients/{NAME}/3/0/0?timeout=50");
@@ -352,6 +356,87 @@ async fn our_endpoint_for_microcontrollers_gets_its_key_from_leshan() {
         assert_eq!((status, &read["content"]["value"]), (200, &json!("ACME")));
         assert!(endpoint.is_registered(123));
         assert_eq!(endpoint.dtls_failure(None), None);
+    };
+    LocalSet::new().run_until(test).await;
+}
+
+#[tokio::test]
+async fn our_client_for_microcontrollers_talks_with_leshan_with_raw_public_keys() {
+    let network = Network::new();
+    let mut leshan = LeshanServer::start(&network).await;
+    let public = keys::DEVICE.public();
+    let credentials = ClientCredentials::RawPublicKey(&public);
+    leshan.set_credentials(NAME, &credentials).await;
+    let own = RawPublicKey::new(public.as_slice()).unwrap();
+    let own = RawKeyPair::new(own, keys::DEVICE.private()).unwrap();
+    let leshans = RawPublicKey::new(leshan.public_key().await).unwrap();
+    let keys = RawPublicKeys::new(own, leshans);
+    let test = async {
+        let stack = device(&[PORT]);
+        let client = client_with(stack, keys);
+        leshan.event("REGISTRATION", NAME).await;
+        until(&client, Said::Registered).await;
+        let path = format!("/api/clients/{NAME}/3/0/0?timeout=50");
+        let (status, read) = leshan.request("GET", &path, None).await;
+        assert_eq!((status, &read["content"]["value"]), (200, &json!("ACME")));
+
+        // From another address, and so in another session.
+        let other = address(Ipv4Addr::new(10, 0, 0, 77));
+        stack.set_config_v4(ConfigV4::Static(other));
+        until(&client, Said::Registered).await;
+        leshan.event("REGISTRATION", NAME).await;
+
+        client.deregister();
+        leshan.event("DEREGISTRATION", NAME).await;
+        until(&client, Said::Deregistered).await;
+    };
+    LocalSet::new().run_until(test).await;
+}
+
+#[tokio::test]
+async fn our_endpoint_for_microcontrollers_gets_raw_public_keys_from_leshan() {
+    let network = Network::new();
+    let (public, private) = (keys::SERVER.public(), keys::SERVER.private());
+    let args = ["-rpubk", &file(&public), "-rprik", &file(&private)];
+    let mut provisioning = LeshanBootstrapServer::start_with(&network, &args).await;
+    let mut leshan = LeshanServer::start(&network).await;
+    let (before, given) = (keys::DEVICE.public(), keys::OTHER.public());
+    let known = ClientCredentials::RawPublicKey(&before);
+    provisioning.set_credentials(NAME, &known).await;
+    let known = ClientCredentials::RawPublicKey(&given);
+    leshan.set_credentials(NAME, &known).await;
+    let configured = json!({
+        "toDelete": ["/0", "/1"],
+        "autoIdForSecurityObject": true,
+        "servers": {
+            "0": {"shortId": 123, "lifetime": 600, "notifIfDisabled": true, "binding": "U"},
+        },
+        "security": {
+            "1": {
+                "uri": format!("coaps://{GATEWAY}:{PORT}"),
+                "bootstrapServer": false,
+                "serverId": 123,
+                "securityMode": "RPK",
+                "publicKeyOrId": given,
+                "serverPublicKey": leshan.public_key().await,
+                "secretKey": keys::OTHER.private(),
+            },
+        },
+    });
+    provisioning.configure(NAME, &configured).await;
+    let credentials = Credentials::RawPublicKey {
+        public_key: before.clone(),
+        private_key: keys::DEVICE.private(),
+        server_public_key: public,
+    };
+    let test = async {
+        let endpoint = endpoint(device(&[PORT, BOOTSTRAP_PORT]), credentials);
+        provisioning.session_event("finished", NAME).await;
+        leshan.event("REGISTRATION", NAME).await;
+        let path = format!("/api/clients/{NAME}/3/0/0?timeout=50");
+        let (status, read) = leshan.request("GET", &path, None).await;
+        assert_eq!((status, &read["content"]["value"]), (200, &json!("ACME")));
+        assert!(endpoint.is_registered(123));
     };
     LocalSet::new().run_until(test).await;
 }
@@ -407,7 +492,7 @@ async fn our_endpoint_for_microcontrollers_gets_its_key_from_our_server() {
     let provisioning = BootstrapServer::new(transport, Default::default(), provider);
     tokio::spawn(provisioning.run());
     let test = async {
-        let endpoint = endpoint(device(&[PORT, BOOTSTRAP_PORT]));
+        let endpoint = endpoint(device(&[PORT, BOOTSTRAP_PORT]), credentials(BOOTSTRAP_KEY));
         let event = soon("an event of our server", events.recv()).await;
         assert!(matches!(event.unwrap(), Event::Registered { .. }));
         let read = soon("the answer", server.read(NAME, MANUFACTURER)).await;
