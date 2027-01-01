@@ -776,7 +776,9 @@ async fn is_forgotten_after_a_day(mut told: mpsc::UnboundedReceiver<Forgotten>) 
     tokio::time::pause();
     let mut end = None;
     loop {
-        let (at, next) = told.recv().await.unwrap();
+        // That time is over at once when nothing else is to come.
+        let heard = timeout(Duration::from_secs(40 * 60 * 60), told.recv());
+        let (at, next) = heard.await.unwrap().unwrap();
         match (next, end) {
             (Some(_), _) => end = next,
             (None, None) => {}

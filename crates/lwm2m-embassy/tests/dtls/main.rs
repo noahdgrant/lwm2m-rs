@@ -1370,10 +1370,14 @@ fn a_bootstrap_over_dtls_does_not_wait_for_a_request_of_the_run_before() {
     assert_eq!(*front.resumed.borrow(), [false, true]);
 }
 
-/// RFC 5246, appendix F.1.4. The bootstrap waits for the network meanwhile.
+/// RFC 5246, appendix F.1.4. The bootstrap waits for the network meanwhile, or for its next
+/// attempt, which is two days later.
 #[test]
 fn a_bootstrap_forgets_its_last_session_after_a_day() {
-    for (seconds, is_there) in [(DAY - 60, true), (DAY, false)] {
+    let all = [true, false].map(|has_network| {
+        [(DAY - 60, true), (DAY, false)].map(|(seconds, is_there)| (has_network, seconds, is_there))
+    });
+    for (has_network, seconds, is_there) in all.into_iter().flatten() {
         let mut world = quiet_world();
         let front = provision(&mut world);
         front.to_device.set(|index| match index {
@@ -1389,21 +1393,33 @@ fn a_bootstrap_forgets_its_last_session_after_a_day() {
             let server = remote(&objects.0.accounts[&0]).unwrap();
             let mut buffers = Buffers::<1280>::new();
             let parameters = BootstrapRequest::new("device");
-            let config = default_bootstrap_config();
+            let mut config = default_bootstrap_config();
+            config.retry.count = 1;
+            config.retry.sequence_count = 2;
+            config.retry.sequence_delay = Duration::from_secs((2 * DAY).into());
             let mut device = Bootstrap::new(parameters, config, count as Random).unwrap();
             let store = async |_: &Bootstrapped, _: &Objects| Ok::<_, Infallible>(());
-            let run = device.run(stack, server, &mut buffers, &mut objects, store);
-            select(run, stops.wait()).await;
+            let attempts = async {
+                loop {
+                    let server = server.clone();
+                    let run = device.run(stack, server, &mut buffers, &mut objects, store);
+                    assert!(run.await.is_err(), "the server does not answer");
+                }
+            };
+            select(attempts, stops.wait()).await;
             to.set(Some(device.has_kept_session()));
             pending().await
         });
         world.until(5, |_| front.connected.borrow().len() == 1);
         world.pass(1);
-        world.plug(false);
-        world.skip(seconds.into());
+        world.plug(has_network);
+        // The first attempt has failed by then.
+        world.pass(300);
+        world.skip(u64::from(seconds) - 300);
         stop.signal(());
         world.settle();
-        assert_eq!(kept.get(), Some(is_there));
+        assert_eq!(kept.get(), Some(is_there), "{has_network} {seconds}");
+        assert_eq!(front.connected.borrow().len(), 1);
     }
 }
 
