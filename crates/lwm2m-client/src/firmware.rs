@@ -200,7 +200,7 @@ const VERSION: u16 = 7;
 const PROTOCOLS: u16 = 8;
 const DELIVERY_METHOD: u16 = 9;
 
-// All are fixed, so that a bootstrap server begins no update when the application wants that.
+// All but what the package is called are fixed, so that a bootstrap server begins no update when the application wants that.
 const FIRMWARE_UPDATE: Definition<'static> = Definition::new(
     5,
     &[
@@ -221,12 +221,8 @@ const FIRMWARE_UPDATE: Definition<'static> = Definition::new(
             .mandatory()
             .within(0, 9)
             .fixed(),
-        Resource::read(NAME, ValueType::String)
-            .within(0, 255)
-            .fixed(),
-        Resource::read(VERSION, ValueType::String)
-            .within(0, 255)
-            .fixed(),
+        Resource::read(NAME, ValueType::String).within(0, 255),
+        Resource::read(VERSION, ValueType::String).within(0, 255),
         Resource::read(PROTOCOLS, ValueType::Integer)
             .multiple()
             .within(0, 5)
@@ -455,7 +451,7 @@ pub struct FirmwareUpdate<F> {
     /// What the application does for it.
     pub firmware: F,
     /// The name of the package (PkgName, 6), of up to 255 bytes. The application sets it once it
-    /// knows it. It is gone when the package is.
+    /// knows it. It is gone when the package is. A bootstrap server can write it too.
     pub package_name: Option<String>,
     /// The version of the package (PkgVersion, 7), in the same way.
     pub package_version: Option<String>,
@@ -883,8 +879,7 @@ impl<F: Firmware> Object for FirmwareUpdate<F> {
                 && match change {
                     Change::Delete => true,
                     Change::Replace(values) | Change::Update(values) => {
-                        let mut packages =
-                            values.iter().filter(|(_, contents)| is_package(contents));
+                        let mut packages = values.iter().filter(is_package);
                         let package = packages.next();
                         // Nobody would know which of two it is to be.
                         packages.next().is_none()
@@ -896,7 +891,10 @@ impl<F: Firmware> Object for FirmwareUpdate<F> {
                                 matches!(
                                     value,
                                     (&PACKAGE, Contents::Single(Value::Opaque(_)))
-                                        | (&PACKAGE_URI, Contents::Single(Value::String(_)))
+                                        | (
+                                            &(PACKAGE_URI | NAME | VERSION),
+                                            Contents::Single(Value::String(_)),
+                                        )
                                 )
                             })
                     }
@@ -906,15 +904,25 @@ impl<F: Firmware> Object for FirmwareUpdate<F> {
 
     fn configure(&mut self, changes: BTreeMap<u16, Change>) {
         for change in changes.into_values() {
+            let is_deleted = change == Change::Delete;
+            let (mut values, is_kept) = match change {
+                Change::Delete => (Values::new(), false),
+                Change::Replace(values) => (values, false),
+                Change::Update(values) => {
+                    let is_package = |id| values.contains_key(id);
+                    let is_kept = ![PACKAGE, PACKAGE_URI].iter().any(is_package);
+                    (values, is_kept)
+                }
+            };
             // What is being installed nobody can take back.
-            if self.state != State::Updating {
+            if self.state != State::Updating && !is_kept {
                 self.abandon(UpdateResult::Initial);
             }
-            self.is_deleted = change == Change::Delete;
-            if let Change::Replace(values) | Change::Update(values) = change
-                && let Some((resource, contents)) = values
-                    .into_iter()
-                    .find(|(_, contents)| is_package(contents))
+            self.is_deleted = is_deleted;
+            let names = [values.remove(&NAME), values.remove(&VERSION)];
+            if let Some((resource, contents)) = values
+                .into_iter()
+                .find(|(id, contents)| is_package(&(id, contents)))
             {
                 let written = Values::from([(resource, contents)]);
                 let mut request = Request::new(BOOTSTRAP_SERVER, None);
@@ -927,6 +935,15 @@ impl<F: Firmware> Object for FirmwareUpdate<F> {
                     self.result = UpdateResult::Failed(Failure::UpdateFailed);
                 }
             }
+            let [name, version] = names;
+            for (is_called, written) in [
+                (&mut self.package_name, name),
+                (&mut self.package_version, version),
+            ] {
+                if let Some(Contents::Single(Value::String(text))) = written {
+                    *is_called = Some(text);
+                }
+            }
         }
     }
 
@@ -937,10 +954,10 @@ impl<F: Firmware> Object for FirmwareUpdate<F> {
 }
 
 /// Whether what is written to Package or Package URI is one, and not empty, which cancels an update.
-fn is_package(contents: &Contents) -> bool {
-    match contents {
-        Contents::Single(Value::Opaque(bytes)) => !matches!(bytes.as_slice(), [] | [0]),
-        Contents::Single(Value::String(uri)) => !uri.is_empty(),
+fn is_package(value: &(&u16, &Contents)) -> bool {
+    match *value {
+        (&PACKAGE, Contents::Single(Value::Opaque(bytes))) => !matches!(bytes.as_slice(), [] | [0]),
+        (&PACKAGE_URI, Contents::Single(Value::String(uri))) => !uri.is_empty(),
         _ => false,
     }
 }

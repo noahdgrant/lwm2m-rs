@@ -877,7 +877,8 @@ pub struct Device {
     ///
     /// The time is what the server says, and may be any. A bootstrap server can set it too, once the
     /// bootstrap is done, so some seconds late. **Nobody is told when that fails**: a bootstrap is done
-    /// as a whole or not at all, and this may not be undone. Without this, or without a clock, a
+    /// as a whole or not at all, and this may not be undone. Without this a write of a bootstrap server
+    /// is taken and the time stays that of the clock, as only the device can say it. Without a clock a
     /// write of the time by itself gets 4.00, and in one of the whole object the time is left out.
     /// To [apply](crate::bootstrap::Changes::apply) the changes to a copy calls this too. With
     /// [`bootstrap::Config::only_configurable`](crate::bootstrap::Config::only_configurable) a bootstrap

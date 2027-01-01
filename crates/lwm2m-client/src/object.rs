@@ -789,13 +789,15 @@ impl Resource {
     /// The same, but that is for the device to say, of an object that a bootstrap server can otherwise
     /// [configure](Definition::configurable). It changes nothing for the other servers.
     ///
-    /// When no server can write it, it is what only the device knows. A Bootstrap-Write of the resource
-    /// gets 4.00. In one of a whole instance it is left out when it is optional, as one that the object
-    /// does not have, and gets 4.00 when it is mandatory. **When a server can write it, a bootstrap server
-    /// can too**, as the specification has it (LwM2M Core 1.1, section 6.1.7.5).
+    /// When no server can write it, it is what only the device knows, such as what a sensor measures. A
+    /// Bootstrap-Write of it is taken, as the specification has it (LwM2M Core 1.1, section 6.1.7.5), and
+    /// the value there is stays that of the device: the object is not told. **When a server can write it,
+    /// a bootstrap server can too**, and the object gets the value.
     ///
     /// With [`bootstrap::Config::only_configurable`](crate::bootstrap::Config::only_configurable) a
-    /// bootstrap server can write no resource that is `fixed`, also when a server can.
+    /// bootstrap server can write no resource that is `fixed`, also when a server can. A write of the
+    /// resource gets 4.00. In one of a whole instance it is left out when it is optional, as one that the
+    /// object does not have, and gets 4.00 when it is mandatory.
     pub const fn fixed(mut self) -> Self {
         self.fixed = true;
         self

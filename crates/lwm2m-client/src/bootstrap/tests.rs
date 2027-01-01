@@ -1817,13 +1817,56 @@ mod firmware {
         setup.event();
 
         let mut setup = setup.accepted();
-        // What it does not have to have is ignored.
+        // What the package is called begins nothing.
         let name = [of(5, 6, "firmware")];
         assert_eq!(setup.write("/5/0", &name), ResponseType::Changed);
         assert_eq!(setup.finish(), ResponseType::Changed);
         assert_eq!(setup.instances(5), [0]);
         assert_eq!(setup.holds(5, 3), Some(0.into()));
-        assert_eq!(setup.holds(5, 6), None);
+        assert_eq!(setup.holds(5, 6), Some("firmware".into()));
+    }
+
+    /// LwM2M Core 1.1.1, section 6.1.7.5: what is in the payload is written. Appendix E.6 has the client
+    /// set the State, and what it implements nobody can change.
+    #[test]
+    fn a_bootstrap_server_writes_every_resource_of_the_firmware() {
+        let mut setup = Setup::new();
+        let object = FirmwareUpdate::new(Untouched).with_package();
+        setup.more = vec![Box::new(object)];
+        let mut setup = setup.accepted();
+        setup.write_server(1, 101);
+        let of_the_device = [of(5, 3, 1), of(5, 5, 8), of(5, 9, 0)];
+        for node in of_the_device.iter().chain([&of(5, 6, "one")]) {
+            let path = node.path.to_string();
+            let answer = setup.write(&path, slice::from_ref(node));
+            assert_eq!(answer, ResponseType::Changed, "{path}");
+        }
+        // It fetches nothing, so it does not have this.
+        let protocols = Node::new(Path::ResourceInstance(5, 0, 8, 0), 2.into());
+        assert_eq!(
+            setup.write("/5/0/8", &[protocols]),
+            ResponseType::BadRequest
+        );
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        setup.event();
+        // The package is still there.
+        for (id, expected) in [
+            (3, 2.into()),
+            (5, 0.into()),
+            (9, 1.into()),
+            (6, "one".into()),
+        ] {
+            assert_eq!(setup.holds(5, id), Some(expected), "{id}");
+        }
+
+        // A write of all of it leaves nothing that it does not have.
+        let mut setup = setup.accepted();
+        let whole = [&of_the_device[..], &[of(5, 7, "1.2")]].concat();
+        assert_eq!(setup.write("/5/0", &whole), ResponseType::Changed);
+        assert_eq!(setup.finish(), ResponseType::Changed);
+        for (id, expected) in [(3, Some(0.into())), (6, None), (7, Some("1.2".into()))] {
+            assert_eq!(setup.holds(5, id), expected, "{id}");
+        }
     }
 }
 
