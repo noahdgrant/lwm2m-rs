@@ -27,7 +27,7 @@ lwm2m-tokio = { version = "=0.1.0", path = "crates/lwm2m-tokio", default-feature
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 # In code it is `dtls`. crates.io takes no crate that depends on a Git repository, so this cannot be on
 # main until it is there too.
-dtls-rs = { git = "https://github.com/noahdgrant/dtls-rs", rev = "98092ec62634e3b2e376b491a876e2df2360961e", default-features = false }
+dtls-rs = { git = "https://github.com/noahdgrant/dtls-rs", rev = "d1eed682e4480d28bed957653c7873daee9c7068", default-features = false }
 # It is patched at the end of this file.
 rustls-webpki = { version = "0.103.17", default-features = false }
 coap-lite = { version = "0.13.3", default-features = false }
