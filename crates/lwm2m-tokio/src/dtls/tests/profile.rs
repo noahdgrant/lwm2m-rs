@@ -184,7 +184,7 @@ fn a_client_sends_the_url_of_its_certificate_to_a_server_that_takes_it() {
         }
     };
     let start = |url| {
-        let setup = connector(url).setup(ProtocolVersion::V1_1);
+        let setup = connector(url).setup(ProtocolVersion::V1_1, None);
         Device::start(HERE, &setup, now)
     };
     let asks = |device: &Device| {
@@ -464,7 +464,7 @@ fn a_device_that_waits_for_its_server_has_the_handshake_that_it_is_told_to() {
     let connector = connector.with_handshake(handshake);
     assert_eq!(connector.to_credentials().handshake, handshake);
     let now = Instant::now();
-    let setup = connector.setup(ProtocolVersion::V1_1);
+    let setup = connector.setup(ProtocolVersion::V1_1, None);
     let device = Device::start(HERE, &setup, now);
     assert!(device.session.timeout > now + Duration::from_secs(6));
 }

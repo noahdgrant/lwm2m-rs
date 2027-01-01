@@ -17,9 +17,10 @@ use lwm2m_core::dtls::{HandshakeParams, MaxFragmentLength};
 
 use super::{
     Certificate, CertificateKeyPair, CertificateUrl, PreSharedKey, RawKeyPair,
+    cached::Accepted,
     credentials::{Claim, Identity},
     revoked::Relied,
-    trust::{Accepted, Stored, Verifier},
+    trust::{Stored, Verifier},
 };
 use crate::Alert;
 
@@ -92,7 +93,7 @@ pub struct Setup {
     server_name: Option<String>,
     /// What a session relies on, if that can be revoked. Such a setup is for one session.
     pub relied: Option<Relied>,
-    /// The certificates that a client has accepted of its server. Such a setup is for one session too.
+    /// The certificates that the side which begins has accepted of the other. Such a setup is for one session too.
     accepted: Option<Accepted>,
 }
 
@@ -152,6 +153,16 @@ impl Proof {
         }
     }
 
+    /// The certificate of the server itself, if that is known in full, for
+    /// [`ClientOptions::cached`]. A raw public key is so short that the two hellos with its hash would be
+    /// longer than what that saves.
+    pub fn known(&self) -> Option<CachedCertificate> {
+        let Self::Certificate(_, server) = self else {
+            return None;
+        };
+        Some(CachedCertificate::x509(&[server.certificate()?.as_der()]))
+    }
+
     /// Those of the cipher suites with these numbers that go with this.
     pub fn suites(&self, numbers: &[u16]) -> Vec<Dtls12CipherSuite> {
         let possible = match self {
@@ -186,10 +197,8 @@ pub struct ClientOptions<'a> {
     pub handshake: HandshakeParams,
     /// Where a server can get its certificate. Without one the library asks no server.
     pub certificate_url: Option<CertificateUrl>,
-    /// What the server has shown last, which it need not send again.
-    pub remembered: Option<CachedCertificate>,
-    /// Whether it says nothing of the certificates of the server that it has.
-    pub hides_known: bool,
+    /// The certificates of the server that the server need not send. They are checked as what has just come.
+    pub cached: Option<CachedCertificate>,
     /// Whether the next client can go on with its session.
     pub keeps_session: bool,
 }
@@ -222,8 +231,7 @@ impl Setup {
             max_fragment_length,
             handshake,
             certificate_url,
-            remembered,
-            hides_known,
+            cached,
             keeps_session,
         } = options;
         let mut config = configure(handshake, HANDSHAKE_TIMEOUT).keep_session(keeps_session);
@@ -268,14 +276,8 @@ impl Setup {
                 };
                 config = config.with_chain_signature_algorithms(&IN_CERTIFICATES);
                 let server_name = server.name_to_ask_for().map(str::to_owned);
-                // So that the server need not send what the client has. A raw public key is so short
-                // that the two hellos with its hash would be longer than what that saves.
-                // What it has is checked as what has just come.
-                let of_account =
-                    || Some(CachedCertificate::x509(&[server.certificate()?.as_der()]));
-                let known = remembered.or_else(of_account).filter(|_| !hides_known);
-                if let Some(known) = known {
-                    config = config.cached_certificates(&[known]);
+                if let Some(cached) = cached {
+                    config = config.cached_certificates(&[cached]);
                 }
                 let server = server.of_session();
                 Self {
@@ -299,20 +301,26 @@ impl Setup {
     }
 
     /// Of a server that connects to a device, which `device` decides on. It offers these cipher suites,
-    /// or all but those with CBC, and asks for this name.
+    /// or all but those with CBC, and asks for this name. It need not send the certificates in `cached`, and those
+    /// that were accepted are in `accepted`.
     pub fn to_device(
         own: Own,
         device: Arc<dyn PeerVerifier>,
         suites: Option<&[Dtls12CipherSuite]>,
         name: Option<String>,
         handshake: HandshakeParams,
+        (cached, accepted): (Option<CachedCertificate>, Accepted),
     ) -> Self {
         let mut config = configure(handshake, HANDSHAKE_TIMEOUT);
+        if let Some(cached) = cached {
+            config = config.cached_certificates(&[cached]);
+        }
         if let Some(suites) = suites {
             config = config.dtls12_cipher_suites(suites);
         }
         Self {
             server_name: name,
+            accepted: Some(accepted),
             ..Self::new(config, Some((own, device)))
         }
     }
@@ -464,7 +472,7 @@ impl Session {
         self.dtls.session()
     }
 
-    /// The certificates of its server for the next client to remember, once connected. They are there once.
+    /// The certificates of the peer for the next session to remember, once connected. They are there once.
     pub fn take_accepted(&self) -> Option<CachedCertificate> {
         self.accepted.as_ref()?.take()
     }

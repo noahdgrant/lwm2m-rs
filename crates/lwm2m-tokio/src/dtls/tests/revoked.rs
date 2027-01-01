@@ -698,6 +698,204 @@ fn a_server_refuses_a_revoked_certificate_that_it_knows() {
     assert_eq!(refused, Err(CertificateRevoked));
 }
 
+/// It relies on what it has shown, though nobody followed that to an authority.
+#[test]
+fn the_session_of_a_client_whose_certificate_is_known_ends_when_that_is_revoked() {
+    let now = Instant::now();
+    let of_device = own(device().numbered(4), &DEVICE);
+    for revoked in both(of_device.certificate()) {
+        let list = RevokedCertificates::new();
+        let of_server = own(server().numbered(5), &SERVER);
+        let credentials = DtlsCredentials::new()
+            .with_certificates(of_server.clone(), |_| Some("known".to_owned()))
+            .with_certificate_authorities(of_server, checks(&list), |_| None);
+        let mut server = Sessions::new(DtlsConfig::default(), credentials, now);
+        let expected = ServerCertificate::signed_by(root()).unwrap();
+        let setup = setup(expected, &RevokedCertificates::new());
+        let mut client = Device::start(HERE, &setup, now);
+        let peer = connect(&mut server, &mut client, now);
+        assert_eq!(peer.endpoint(), Some("known"));
+        server.end_revoked();
+        assert!(server.is_there(&peer));
+        list.add(revoked);
+        server.end_revoked();
+        assert!(!server.is_there(&peer));
+        exchange(&mut server, &mut client, now);
+        assert!(client.closed);
+    }
+}
+
+#[test]
+fn nothing_that_a_client_has_sent_is_read_once_its_session_was_ended() {
+    let now = Instant::now();
+    let mut server = super::server(DtlsConfig::default(), now);
+    let [mut first, mut second] = [(HERE, "first"), (ELSEWHERE, "second")]
+        .map(|(from, identity)| Device::new(from, identity, now));
+    for device in [&mut first, &mut second] {
+        connect(&mut server, device, now);
+    }
+    for device in [&mut first, &mut second] {
+        device.send(b"up", now);
+        for datagram in device.take_sent() {
+            server.receive(device.address, &datagram, now);
+        }
+    }
+    assert!(server.end_session_of(DtlsIdentity::PreSharedKey(b"first").into()));
+    let (peer, _) = server.poll_received().unwrap();
+    assert_eq!(peer.endpoint(), Some("second"));
+    assert_eq!(server.poll_received(), None);
+}
+
+/// Of a handshake that the server has started, however far it is.
+#[test]
+fn a_call_to_a_device_that_may_not_come_in_any_more_is_denied() {
+    let now = Instant::now();
+    let of_device = own(device().numbered(4), &DEVICE);
+    let leaf = of_device.certificate().clone();
+    let account = move || {
+        let expected = ServerCertificate::signed_by(root()).unwrap();
+        let expected = expected.with_server_name("example.com");
+        DtlsConnector::with_certificate("localhost:5684", of_device.clone(), expected).unwrap()
+    };
+    for is_ended in [false, true] {
+        let mut denied = 0;
+        for at in 0.. {
+            let list = RevokedCertificates::new();
+            let mut server = sessions(&list, now);
+            let mut device = calls::Listening::new(account.clone(), now);
+            let to = calls::DEVICE_AT.parse().unwrap();
+            calls::call(
+                &mut server,
+                &DtlsDevice::with_certificate(to, "device"),
+                now,
+            );
+            let mut count = 0;
+            let result = loop {
+                for (_, datagram) in take_sent(&mut server) {
+                    device.receive(address(calls::SERVER_AT), &datagram, now);
+                }
+                for (_, datagram) in take_sent(&mut device.sessions) {
+                    if count == at {
+                        if is_ended {
+                            server.end_session_of(DtlsIdentity::Certificate(&leaf).into());
+                        } else {
+                            list.add(RevokedCertificate::of(&leaf).unwrap());
+                        }
+                    }
+                    count += 1;
+                    server.receive(address(calls::DEVICE_AT), &datagram, now);
+                }
+                if let Some((_, result)) = server.poll_called() {
+                    break result;
+                }
+            };
+            if count <= at {
+                assert!(result.is_ok());
+                break;
+            }
+            denied += 1;
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied,
+                "{at} {error}"
+            );
+        }
+        assert!(denied > 1);
+    }
+}
+
+/// What has come before is not read any more either.
+#[tokio::test]
+async fn a_client_reads_nothing_more_once_the_certificate_of_its_server_was_revoked() {
+    use crate::{Connection, Connector, Received, ServerTransport};
+    use lwm2m_core::registration::ProtocolVersion;
+
+    let own_server = own(server().numbered(5), &SERVER);
+    let credentials = DtlsCredentials::new().with_certificate_authorities(
+        own_server,
+        checks(&RevokedCertificates::new()),
+        Certificate::endpoint_name,
+    );
+    let server =
+        DtlsServer::bind_with_credentials("127.0.0.1:0", credentials, DtlsConfig::default());
+    let mut server = server.await.unwrap();
+    let relay = super::relay::Relay::new(server.local_addr().unwrap()).await;
+    tokio::spawn(async move {
+        let mut buffer = [0; 100];
+        while let Ok((_, from)) = server.receive(&mut buffer).await {
+            for message in [b"one", b"two"] {
+                server.send(&from, message).await.unwrap();
+            }
+        }
+    });
+    let list = RevokedCertificates::new();
+    let expected = ServerCertificate::signed_by(root()).unwrap();
+    let expected = expected.with_server_name("example.com");
+    let expected = expected.with_checks(CertificateChecks::new().with_revoked(list.clone()));
+    let of_device = own(device().numbered(4), &DEVICE);
+    let connector =
+        DtlsConnector::with_certificate(&relay.address.to_string(), of_device, expected).unwrap();
+    let connector = connector.without_resumption();
+    for with_alerts in [false, true] {
+        relay.way.send_replace(super::relay::Way::Open);
+        let mut connection = connector.connect(ProtocolVersion::V1_1).await.unwrap();
+        relay.way.send_replace(super::relay::Way::JoinsTwo);
+        connection.send(b"up").await.unwrap();
+        let mut buffer = [0; 100];
+        assert_eq!(connection.receive(&mut buffer).await.unwrap(), 3);
+        assert_eq!(&buffer[..3], b"one");
+        list.add(RevokedCertificate::of(&certificate(shown()[0].clone())).unwrap());
+        let result = match with_alerts {
+            true => connection.receive_or_alert(&mut buffer).await,
+            false => connection
+                .receive(&mut buffer)
+                .await
+                .map(Received::Datagram),
+        };
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        list.replace([]);
+    }
+}
+
+/// Also when it does not receive between the two, which is when it ends the session by itself.
+#[tokio::test]
+async fn a_server_sends_nothing_to_a_client_whose_certificate_was_revoked() {
+    use crate::{Connection, Connector, ServerTransport};
+    use lwm2m_core::registration::ProtocolVersion;
+
+    let list = RevokedCertificates::new();
+    let credentials = DtlsCredentials::new().with_certificate_authorities(
+        own(server().numbered(5), &SERVER),
+        checks(&list),
+        Certificate::endpoint_name,
+    );
+    let server =
+        DtlsServer::bind_with_credentials("127.0.0.1:0", credentials, DtlsConfig::default());
+    let mut server = server.await.unwrap();
+    let expected = ServerCertificate::signed_by(root()).unwrap();
+    let of_device = own(device().numbered(4), &DEVICE);
+    let leaf = of_device.certificate().clone();
+    let connector = DtlsConnector::with_certificate(
+        &server.local_addr().unwrap().to_string(),
+        of_device,
+        expected.with_server_name("example.com"),
+    )
+    .unwrap();
+    let mut buffer = [0; 100];
+    let client = async {
+        let mut connection = connector.connect(ProtocolVersion::V1_1).await.unwrap();
+        connection.send(b"up").await.unwrap();
+        connection
+    };
+    let (_connection, received) = tokio::join!(client, server.receive(&mut buffer));
+    let (_, peer) = received.unwrap();
+    server.send(&peer, b"down").await.unwrap();
+    list.add(RevokedCertificate::of(&leaf).unwrap());
+    let error = server.send(&peer, b"down").await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+}
+
 #[test]
 fn what_is_revoked_can_be_told_apart_in_a_log() {
     let [by_number, by_key] = both(&certificate(shown()[0].clone()));

@@ -19,6 +19,7 @@ use lwm2m_core::dtls::{HandshakeParams, records};
 
 use super::{
     DtlsConfig, DtlsCredentials, DtlsPeer,
+    cached::Devices,
     calls::Call,
     credentials::{Claim, Clients, Identity, InSession},
     revoked::{Relied, RevokedCertificates},
@@ -77,6 +78,8 @@ pub struct Sessions {
     handshakes: BTreeMap<UdpPeer, Handshake>,
     /// The handshakes that this side has started, with a device at each address.
     pub(super) calls: BTreeMap<UdpPeer, Call>,
+    /// The certificates of those devices.
+    pub(super) devices: Devices,
     /// What came of them.
     pub(super) called: VecDeque<(u64, io::Result<DtlsPeer>)>,
     /// When to look for sessions in the store that are over. It is in [`Self::timers`]. `None` when there is
@@ -292,6 +295,7 @@ impl Sessions {
             cookie_key: (cookie_key, now),
             handshakes: BTreeMap::new(),
             calls: BTreeMap::new(),
+            devices: Devices::default(),
             called: VecDeque::new(),
             forget_kept_at: None,
             by_network: BTreeMap::new(),
@@ -779,7 +783,8 @@ impl Sessions {
                     session: handshake.session,
                     claim,
                 };
-                self.establish(from, made, output, now);
+                // The client is told, and there is nobody else to tell.
+                let _ = self.establish(from, made, output, now);
             }
             return;
         }
@@ -818,15 +823,15 @@ impl Sessions {
         Some(handshake)
     }
 
-    /// Makes a session of a handshake that is done: the client has proved that it has the key. `None`
-    /// when there is no room for it.
+    /// Makes a session of a handshake that is done: the client has proved that it has the key. It is
+    /// an error when it may not come in any more, and when there is no room for it.
     pub(super) fn establish(
         &mut self,
         from: UdpPeer,
         made: Made,
         output: Output,
         now: Instant,
-    ) -> Option<DtlsPeer> {
+    ) -> io::Result<DtlsPeer> {
         let Made {
             number,
             mut session,
@@ -839,7 +844,8 @@ impl Sessions {
         if is_shut_out || session.is_revoked() {
             let send = output.send.into_iter().chain(session.close());
             self.send.extend(send.map(|sent| (from, sent)));
-            return None;
+            let error = "its certificate was revoked, or its session ended, during the handshake";
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, error));
         }
         // This one takes the place of the client's last session, and of the address's. When the
         // client has started it they are not told, as it is not there any more.
@@ -870,7 +876,8 @@ impl Sessions {
         }
         self.send.extend(send.into_iter().map(|sent| (from, sent)));
         if full {
-            return None;
+            let error = "the server has no room for another session";
+            return Err(io::Error::new(io::ErrorKind::QuotaExceeded, error));
         }
 
         let peer = DtlsPeer {
@@ -901,7 +908,7 @@ impl Sessions {
         if output.closed {
             self.end(number, false);
         }
-        Some(peer)
+        Ok(peer)
     }
 
     fn session(&mut self, from: UdpPeer, datagram: &[u8], now: Instant) {

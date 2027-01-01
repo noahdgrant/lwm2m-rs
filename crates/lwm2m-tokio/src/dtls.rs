@@ -1,5 +1,6 @@
 //! DTLS 1.2 with pre-shared keys, raw public keys and certificates: what coaps is on UDP.
 
+mod cached;
 mod calls;
 mod certificate;
 mod client;

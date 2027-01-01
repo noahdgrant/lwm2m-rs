@@ -405,6 +405,22 @@ fn the_handshakes_that_a_server_starts_have_a_limit() {
 }
 
 #[test]
+fn a_server_without_room_for_another_session_says_so_to_who_has_it_connect() {
+    let now = Instant::now();
+    let config = DtlsConfig {
+        max_sessions: 0,
+        ..DtlsConfig::default()
+    };
+    let mut server = Sessions::new(config, credentials(), now);
+    for (to, account) in accounts() {
+        let mut device = Listening::new(account, now);
+        call(&mut server, &to, now);
+        let (_, result) = outcome(&mut server, &mut device, now);
+        assert_eq!(error(result).kind(), io::ErrorKind::QuotaExceeded);
+    }
+}
+
+#[test]
 fn a_device_has_only_the_last_session_of_its_bootstrap_server() {
     let now = Instant::now();
     let mut device = Listening::new(with_key("device", KEY), now);

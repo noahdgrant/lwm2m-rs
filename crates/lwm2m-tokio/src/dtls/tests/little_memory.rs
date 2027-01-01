@@ -43,6 +43,7 @@ fn server_of_all(now: Instant) -> Sessions {
 fn asking_for(proof: Proof, size: Option<MaxFragmentLength>) -> Setup {
     let options = ClientOptions {
         max_fragment_length: size,
+        cached: proof.known(),
         keeps_session: true,
         ..ClientOptions::default()
     };
@@ -176,7 +177,7 @@ fn a_connector_is_another_with_other_records() {
     assert!(!small().is_same(&of()));
     let now = Instant::now();
     let mut server = server_of_all(now);
-    let setup = small().setup(ProtocolVersion::V1_1);
+    let setup = small().setup(ProtocolVersion::V1_1, None);
     let mut device = Device::start(HERE, &setup, now);
     let (peer, _) = connects(&mut server, &mut device, now);
     assert_eq!(

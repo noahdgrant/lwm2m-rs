@@ -14,17 +14,16 @@ use super::{
         certificate, chain, checks, device, middle, pair_with, parts, server, server_with,
         signed_by_root, trusted,
     },
+    calls::{self, DEVICE_AT, Listening, SERVER_AT},
     raw_public_keys::HERE,
+    relay::{Relay, Way},
     *,
 };
 use crate::{
     Connector, ServerTransport,
-    dtls::trust::MAX_REMEMBERED,
+    dtls::cached::MAX_REMEMBERED,
     keys::{CLIENT_AUTH, SIGNS, Template},
 };
-
-/// The number of the extension (RFC 7924, section 8.1).
-const CACHED_INFO: usize = 25;
 
 fn setup(expected: ServerCertificate, remembered: Option<&CachedCertificate>) -> Setup {
     let proof = Proof::Certificate(
@@ -32,7 +31,7 @@ fn setup(expected: ServerCertificate, remembered: Option<&CachedCertificate>) ->
         expected.verifier("example.com").unwrap(),
     );
     let options = ClientOptions {
-        remembered: remembered.cloned(),
+        cached: remembered.cloned(),
         keeps_session: true,
         ..ClientOptions::default()
     };
@@ -231,8 +230,7 @@ fn a_client_remembers_no_more_than_it_has_room_for() {
 
 /// Whether the next handshake of this connector begins with the hash of certificates.
 fn offers(connector: &DtlsConnector) -> bool {
-    let hello = Device::start(HERE, &connector.setup(V1_1), Instant::now()).take_sent();
-    extensions(&hello.concat()).contains_key(&CACHED_INFO)
+    connector.offers()
 }
 
 /// A server that takes whom the authority has signed and who is not in this list, until the test is over.
@@ -329,4 +327,195 @@ async fn a_client_can_say_nothing_of_the_certificates_that_it_has() {
         || DtlsConnector::with_certificate("192.0.2.1:5684", own(), in_full.clone()).unwrap();
     assert!(offers(&exactly()));
     assert!(!offers(&exactly().without_cached_certificates()));
+    for in_full in [true, false] {
+        let mut relay = Relay::new(address).await;
+        let silent = through(&relay, in_full).without_cached_certificates();
+        for _ in 0..2 {
+            assert_eq!(once(&silent, &mut relay).await, (false, true));
+        }
+    }
+}
+
+/// A connector that has the certificate of the server in full, or only its authority.
+fn through(relay: &Relay, in_full: bool) -> DtlsConnector {
+    let of_server = pair_with(&server(), &SERVER, 256).certificate().clone();
+    let expected = match in_full {
+        true => ServerCertificate::exactly(of_server),
+        false => signed_by_root(),
+    };
+    let expected = expected.with_server_name("example.com");
+    let own = pair_with(&device(), &DEVICE, 256);
+    let connector = DtlsConnector::with_certificate(&relay.address.to_string(), own, expected);
+    connector.unwrap().without_resumption()
+}
+
+/// Connects once, and gives whether it offered anything, and whether it got a session.
+async fn once(connector: &DtlsConnector, relay: &mut Relay) -> (bool, bool) {
+    let says = connector.offers();
+    let connected = connector.connect(V1_1).await.is_ok();
+    let offered = relay.hellos.recv().await.unwrap();
+    assert_eq!(offered, says);
+    (offered, connected)
+}
+
+/// RFC 7924, section 4: a client may offer it, and need not.
+#[tokio::test]
+async fn a_server_that_refuses_the_hash_of_certificates_gets_it_only_once() {
+    let address = serve(&RevokedCertificates::new()).await;
+    for in_full in [true, false] {
+        let mut relay = Relay::new(address).await;
+        relay.way.send_replace(Way::RefusesHash);
+        let connector = through(&relay, in_full);
+        if !in_full {
+            // Nothing is known before.
+            assert_eq!(once(&connector, &mut relay).await, (false, true));
+        }
+        assert_eq!(once(&connector, &mut relay).await, (true, false));
+        for _ in 0..3 {
+            assert_eq!(once(&connector, &mut relay).await, (false, true));
+        }
+        let mut next = through(&relay, in_full);
+        next.go_on_from(&connector);
+        for _ in 0..2 {
+            assert_eq!(once(&next, &mut relay).await, (false, true));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_has_used_the_hash_of_certificates_gets_it_again_after_one_handshake_without()
+{
+    let address = serve(&RevokedCertificates::new()).await;
+    for in_full in [true, false] {
+        let mut relay = Relay::new(address).await;
+        let connector = through(&relay, in_full);
+        // The server shows that of its authority too, which the account does not have.
+        assert_eq!(once(&connector, &mut relay).await, (in_full, true));
+        assert_eq!(once(&connector, &mut relay).await, (true, true));
+        relay.way.send_replace(Way::RefusesHash);
+        for _ in 0..2 {
+            assert_eq!(once(&connector, &mut relay).await, (true, false));
+            assert_eq!(once(&connector, &mut relay).await, (false, true));
+        }
+        relay.way.send_replace(Way::Open);
+        assert_eq!(once(&connector, &mut relay).await, (true, true));
+    }
+}
+
+#[tokio::test]
+async fn a_handshake_that_nobody_waits_for_any_more_counts_as_one_that_failed() {
+    let address = serve(&RevokedCertificates::new()).await;
+    let mut relay = Relay::new(address).await;
+    relay.way.send_replace(Way::Silent);
+    let connector = through(&relay, true);
+    tokio::select! {
+        ended = connector.connect(V1_1) => panic!("{ended:?}"),
+        offered = relay.hellos.recv() => assert_eq!(offered, Some(true)),
+    }
+    relay.way.send_replace(Way::Open);
+    for _ in 0..2 {
+        assert_eq!(once(&connector, &mut relay).await, (false, true));
+    }
+}
+
+/// A device that lets its server connect, and its certificates.
+fn listening(name: &'static str, keys: &'static Keys, now: Instant) -> (Listening, Vec<Vec<u8>>) {
+    let own = || {
+        let template = Template::new(name, keys);
+        pair_with(&template.usage(SIGNS).purpose(CLIENT_AUTH), keys, 256)
+    };
+    let account = move || {
+        let expected = signed_by_root().with_server_name("example.com");
+        DtlsConnector::with_certificate("localhost:5684", own(), expected).unwrap()
+    };
+    (Listening::new(account, now), own().chain().to_vec())
+}
+
+fn of(name: &str) -> DtlsDevice {
+    DtlsDevice::with_certificate(DEVICE_AT.parse().unwrap(), name)
+}
+
+/// Has the server connect, and gives whether it offered anything, and all that the device has sent.
+fn called(
+    server: &mut Sessions,
+    device: &mut Listening,
+    name: &str,
+    now: Instant,
+) -> (bool, io::Result<DtlsPeer>, Vec<Vec<u8>>) {
+    calls::call(server, &of(name), now);
+    let (mut offered, mut all) = (None, Vec::new());
+    loop {
+        for (_, datagram) in take_sent(server) {
+            offered.get_or_insert_with(|| extensions(&datagram).contains_key(&25));
+            device.receive(address(SERVER_AT), &datagram, now);
+        }
+        let up = take_sent(&mut device.sessions);
+        for (_, datagram) in &up {
+            server.receive(address(DEVICE_AT), datagram, now);
+        }
+        if up.is_empty() {
+            let result = server.poll_called().unwrap().1;
+            return (offered.unwrap(), result, all);
+        }
+        all.extend(up.into_iter().map(|(_, datagram)| datagram));
+    }
+}
+
+/// The server is the DTLS client here.
+#[test]
+fn a_device_that_a_server_connects_to_need_not_send_its_certificates_again() {
+    let now = Instant::now();
+    let list = RevokedCertificates::new();
+    let credentials = DtlsCredentials::new().with_certificate_authorities(
+        pair_with(&server(), &SERVER, 256),
+        checks().with_revoked(list.clone()),
+        Certificate::endpoint_name,
+    );
+    let mut server = Sessions::new(DtlsConfig::default(), credentials, now);
+    let (mut device, shown) = listening("device", &DEVICE, now);
+    let (mut other, of_other) = listening("other", &P384, now);
+    let has_all = |sent: &[Vec<u8>], shown: &[Vec<u8>]| shown.iter().all(|it| has(sent, it));
+    let has_any = |sent: &[Vec<u8>], shown: &[Vec<u8>]| shown.iter().any(|it| has(sent, it));
+
+    let (offered, first, sent) = called(&mut server, &mut device, "device", now);
+    assert!(!offered && has_all(&sent, &shown));
+    let (offered, second, sent) = called(&mut server, &mut device, "device", now);
+    assert!(offered && !has_any(&sent, &shown));
+    assert_eq!(first.unwrap().identity(), second.unwrap().identity());
+    // That of one device is for no other, also at the same address.
+    let (offered, result, sent) = called(&mut server, &mut other, "other", now);
+    assert!(!offered && has_all(&sent, &of_other));
+    assert_eq!(result.unwrap().endpoint(), Some("other"));
+
+    // It is checked as if it had just come, and is not offered after a handshake that failed.
+    list.add(RevokedCertificate::of(&certificate(shown[0].clone())).unwrap());
+    let (offered, result, sent) = called(&mut server, &mut device, "device", now);
+    assert!(offered && !has_any(&sent, &shown));
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    list.replace([]);
+    for expected in [false, true] {
+        let (offered, result, _) = called(&mut server, &mut device, "device", now);
+        assert!(result.is_ok());
+        assert_eq!(offered, expected);
+    }
+}
+
+#[test]
+fn a_device_that_never_used_the_hash_of_certificates_gets_none_after_a_call_that_failed() {
+    let now = Instant::now();
+    let mut server = server_with(pair_with(&server(), &SERVER, 256), now);
+    let (mut device, _) = listening("device", &DEVICE, now);
+    let (mut other, _) = listening("other", &P384, now);
+    assert!(called(&mut server, &mut device, "device", now).1.is_ok());
+    // Another call takes the place of this one.
+    calls::call(&mut server, &of("device"), now);
+    take_sent(&mut server);
+    calls::call(&mut server, &of("other"), now);
+    let (_, result) = server.poll_called().unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+    assert!(calls::outcome(&mut server, &mut other, now).1.is_ok());
+    for _ in 0..2 {
+        let (offered, result, _) = called(&mut server, &mut device, "device", now);
+        assert!(!offered && result.is_ok());
+    }
 }

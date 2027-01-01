@@ -153,9 +153,9 @@ impl Default for DtlsConfig {
 /// A server can also be the one that connects, to a device that lets it: see [`DtlsHandle`].
 ///
 /// A client has to support the Extended Master Secret (RFC 7627). Its ClientHello has to come in one
-/// piece, and its other messages in 5 at most, which is not reliable on a bad network. So its
-/// certificate should have 4,000 bytes at most, with those of authorities that it shows. Until it has
-/// sent data once, its datagrams can have 2048 bytes.
+/// piece, and its other messages can come in many. The server takes 16 KiB from it for one handshake, with
+/// all that it sends again on a bad network. So its certificate should have 4,000 bytes at most, with those
+/// of authorities that it shows. Until it has sent data once, its datagrams can have 2048 bytes.
 ///
 /// Dropping it ends all sessions, and tells the clients.
 pub struct DtlsServer {
@@ -224,6 +224,12 @@ impl DtlsHandle {
     /// A server that has raw public keys or certificates asks the device for its endpoint name (Server
     /// Name Indication, RFC 6066), when that is a DNS name.
     ///
+    /// The server remembers the certificates that a device has shown last, in memory, for the 256 devices it has
+    /// connected to last and up to 8 KiB of each. In the next handshake with that endpoint name it sends their
+    /// hash, so that the device need not send them again (RFC 7924). They are checked anew all the same. Anyone
+    /// on the way can read the hash, as they can the certificates when those are sent. When a handshake with it
+    /// fails it goes on as [`DtlsConnector`](crate::DtlsConnector::without_cached_certificates) does.
+    ///
     /// A handshake has 60 seconds. The error is of the kind
     ///
     /// - [`NotFound`](io::ErrorKind::NotFound) when the server does not have the credentials that the
@@ -231,7 +237,8 @@ impl DtlsHandle {
     /// - [`TimedOut`](io::ErrorKind::TimedOut) when the device does not answer, has another key, or
     ///   does not let the server connect now. It has the [`Alert`](crate::Alert) if one came,
     /// - [`PermissionDenied`](io::ErrorKind::PermissionDenied) when something else is there than the
-    ///   server expects,
+    ///   server expects, and when the certificate of the device was revoked or
+    ///   [`end_session`](Self::end_session) was called for it during the handshake,
     /// - [`QuotaExceeded`](io::ErrorKind::QuotaExceeded) when a limit is reached,
     /// - [`NotConnected`](io::ErrorKind::NotConnected) when the server is gone, and
     /// - [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) when another call for the same address

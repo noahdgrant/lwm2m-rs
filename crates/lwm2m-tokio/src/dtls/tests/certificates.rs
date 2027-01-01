@@ -96,7 +96,7 @@ fn a_client_of_lwm2m_1_0_also_compares_the_name_of_a_server_that_it_knows_in_ful
             (of("192.0.2.9:5684"), v1_1, true),
         ] {
             let mut server = server_of_certificates(now);
-            let mut device = Device::start(HERE, &connector.setup(version), now);
+            let mut device = Device::start(HERE, &connector.setup(version, None), now);
             exchange(&mut server, &mut device, now);
             assert_eq!(device.connected, connects, "{connector:?}, {version:?}");
             assert_eq!(device.failed.is_some(), !connects);

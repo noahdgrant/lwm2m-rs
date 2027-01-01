@@ -2,10 +2,12 @@
 
 use std::{io, net::SocketAddr, sync::Arc, time::Instant};
 
+use dtls::CachedCertificate;
 use lwm2m_core::dtls::FATAL;
 
 use super::{
     DtlsPeer,
+    cached::{Accepted, Attempt, Cached},
     credentials::{Claim, Expected},
     names::ServerName,
     session::{ClientOptions, Output, Own, Proof, Session, Setup, io_error},
@@ -68,6 +70,8 @@ pub struct Call {
     pub session: Session,
     /// Who it is, if that is known before: whoever has the pre-shared key.
     claim: Option<Claim>,
+    /// What was offered to a device with a certificate.
+    attempt: Option<Attempt>,
     /// The last that came and was not encrypted, so that it may be forged.
     alert: Option<Alert>,
     /// When it has something to do. It is in the timers of the [`Sessions`].
@@ -93,13 +97,16 @@ impl Sessions {
         if let Some(call) = self.calls.get(&to).filter(|call| call.device == *device) {
             return Ok(call.number);
         }
-        let (setup, claim) = self.setup_for(device)?;
+        let (cached, attempt) = self.begin_with(device).unzip();
+        let offered = attempt.as_ref().and_then(|it| it.offered.clone());
+        let (setup, claim) = self.setup_for(device, offered)?;
         self.hang_up(&to, replaced);
         if self.calls.len() >= self.limits.max_handshakes.max(1) {
             let error = "too many handshakes with devices are under way";
             return Err(io::Error::new(io::ErrorKind::QuotaExceeded, error));
         }
         let (session, output) = Session::client(&setup, None, now).map_err(io_error)?;
+        self.remember(device, cached);
         self.count += 1;
         let number = self.count;
         let timer = session.timeout;
@@ -109,6 +116,7 @@ impl Sessions {
             device: device.clone(),
             session,
             claim,
+            attempt,
             alert: None,
             timer,
         };
@@ -122,7 +130,28 @@ impl Sessions {
         self.called.pop_front()
     }
 
-    fn setup_for(&self, device: &DtlsDevice) -> io::Result<(Setup, Option<Claim>)> {
+    /// Begins a handshake with a device that has a certificate: what is known of that, and what to offer.
+    fn begin_with(&self, device: &DtlsDevice) -> Option<(Cached, Attempt)> {
+        let Who::Certificate(endpoint) = &device.who else {
+            return None;
+        };
+        let mut cached = self.devices.get(endpoint);
+        // The credentials have a certificate only for who shows it.
+        let attempt = cached.begin(None);
+        Some((cached, attempt))
+    }
+
+    fn remember(&mut self, device: &DtlsDevice, cached: Option<Cached>) {
+        if let (Who::Certificate(endpoint), Some(cached)) = (&device.who, cached) {
+            self.devices.set(endpoint, cached);
+        }
+    }
+
+    fn setup_for(
+        &self,
+        device: &DtlsDevice,
+        offered: Option<CachedCertificate>,
+    ) -> io::Result<(Setup, Option<Claim>)> {
         let none = || {
             let error = "the server has no such credentials";
             io::Error::new(io::ErrorKind::NotFound, error)
@@ -168,7 +197,9 @@ impl Sessions {
             }
         };
         let (clients, relied) = trust.in_session();
+        let accepted = Accepted::default();
         let expected = Expected {
+            accepted: accepted.clone(),
             clients,
             endpoint: endpoint.clone(),
             name: known_as(endpoint),
@@ -179,6 +210,7 @@ impl Sessions {
             suites,
             name(endpoint),
             trust.handshake,
+            (offered, accepted),
         );
         setup.relied = relied;
         Ok((setup, None))
@@ -233,15 +265,18 @@ impl Sessions {
         if let Some(mut call) = self.take_call(&to)
             && let Some(claim) = call.claim.take().or_else(|| call.session.take_peer())
         {
+            if let Some(attempt) = call.attempt.take() {
+                let (accepted, is_resumed) =
+                    (call.session.take_accepted(), call.session.is_resumed());
+                let cached = attempt.complete(accepted, is_resumed);
+                self.remember(&call.device, Some(cached));
+            }
             let made = Made {
                 number: call.number,
                 session: call.session,
                 claim,
             };
-            let peer = self.establish(to, made, output, now).ok_or_else(|| {
-                let error = "the server has no room for another session, or has ended it";
-                io::Error::new(io::ErrorKind::QuotaExceeded, error)
-            });
+            let peer = self.establish(to, made, output, now);
             self.called.push_back((call.number, peer));
         }
     }

@@ -8,6 +8,7 @@ use lwm2m_core::dtls::HandshakeParams;
 
 use super::{
     Certificate, CertificateChecks, CertificateKeyPair, MAX_IDENTITY, PreSharedKey, RawKeyPair,
+    cached::Accepted,
     names::{Forms, ServerName},
     raw::Hex,
     revoked::{Name, Relied, RevokedCertificates},
@@ -498,6 +499,7 @@ pub struct Expected {
     pub endpoint: Arc<str>,
     /// What the certificate has to have, if the endpoint name is a DNS name.
     pub name: Option<ServerName>,
+    pub accepted: Accepted,
 }
 
 impl Expected {
@@ -525,6 +527,8 @@ impl PeerVerifier for Expected {
                 return Err(PeerRejected::CertificateUnknown);
             }
         }
-        self.compare(self.clients.verify_certificate(chain)?)
+        let endpoint = self.compare(self.clients.verify_certificate(chain)?)?;
+        self.accepted.set(chain);
+        Ok(endpoint)
     }
 }
