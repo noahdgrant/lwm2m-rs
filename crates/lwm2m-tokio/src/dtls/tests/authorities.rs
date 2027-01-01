@@ -199,14 +199,14 @@ fn an_authority_of_either_curve_signs_with_sha_256_or_stronger() {
 }
 
 /// A certificate for these keys, with its authority, both signed with this hash.
-fn pair_with(leaf: &Template, keys: &Keys, bits: usize) -> CertificateKeyPair {
+pub(super) fn pair_with(leaf: &Template, keys: &Keys, bits: usize) -> CertificateKeyPair {
     let leaf = certificate(with_hash(leaf, "middle", &OTHER, bits));
     let middle = certificate(with_hash(&middle(), "root", &P384, bits));
     let pair = CertificateKeyPair::new(leaf, keys.private()).unwrap();
     pair.with_authorities([middle])
 }
 
-fn server_with(own: CertificateKeyPair, now: Instant) -> Sessions {
+pub(super) fn server_with(own: CertificateKeyPair, now: Instant) -> Sessions {
     let credentials = DtlsCredentials::new().with_certificate_authorities(
         own,
         checks(),

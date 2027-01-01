@@ -5,11 +5,11 @@ use std::{
     collections::BTreeSet,
     fmt,
     panic::AssertUnwindSafe,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use dtls::{PeerRejected, PeerVerifier};
+use dtls::{CachedCertificate, PeerRejected, PeerVerifier};
 use lwm2m_core::{
     bootstrap::{CertificateUsage, Matching},
     registration::ProtocolVersion,
@@ -499,6 +499,7 @@ impl Verifier {
         Deciding {
             verifier: self,
             relied,
+            accepted: Accepted::default(),
         }
     }
 
@@ -577,6 +578,32 @@ impl Verifier {
 pub struct Deciding {
     verifier: Verifier,
     pub relied: Option<Relied>,
+    pub accepted: Accepted,
+}
+
+/// The most bytes of certificates that a client remembers of its server.
+pub const MAX_REMEMBERED: usize = 8 * 1024;
+
+/// The certificates that were accepted in one handshake, as the server has shown them. The server has proved
+/// that it has the private key only once the handshake is done.
+#[derive(Clone, Default)]
+pub struct Accepted(Arc<Mutex<Option<CachedCertificate>>>);
+
+impl Accepted {
+    fn set(&self, chain: &[&[u8]]) {
+        let length: usize = chain.iter().map(|der| der.len()).sum();
+        let is_short = length <= MAX_REMEMBERED;
+        *self.get() = is_short.then(|| CachedCertificate::x509(chain));
+    }
+
+    pub fn take(&self) -> Option<CachedCertificate> {
+        self.get().take()
+    }
+
+    fn get(&self) -> std::sync::MutexGuard<'_, Option<CachedCertificate>> {
+        // Nothing here panics half way.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl PeerVerifier for Deciding {
@@ -585,6 +612,7 @@ impl PeerVerifier for Deciding {
         if let Some(kept) = &self.relied {
             kept.set(relied);
         }
+        self.accepted.set(chain);
         Ok(None)
     }
 }

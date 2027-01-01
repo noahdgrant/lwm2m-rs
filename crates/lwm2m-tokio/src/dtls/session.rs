@@ -19,7 +19,7 @@ use super::{
     Certificate, CertificateKeyPair, CertificateUrl, PreSharedKey, RawKeyPair,
     credentials::{Claim, Identity},
     revoked::Relied,
-    trust::{Stored, Verifier},
+    trust::{Accepted, Stored, Verifier},
 };
 use crate::Alert;
 
@@ -92,6 +92,8 @@ pub struct Setup {
     server_name: Option<String>,
     /// What a session relies on, if that can be revoked. Such a setup is for one session.
     pub relied: Option<Relied>,
+    /// The certificates that a client has accepted of its server. Such a setup is for one session too.
+    accepted: Option<Accepted>,
 }
 
 /// How a client and its server prove who they are. It is one way and no other: with a pre-shared key
@@ -184,6 +186,10 @@ pub struct ClientOptions<'a> {
     pub handshake: HandshakeParams,
     /// Where a server can get its certificate. Without one the library asks no server.
     pub certificate_url: Option<CertificateUrl>,
+    /// What the server has shown last, which it need not send again.
+    pub remembered: Option<CachedCertificate>,
+    /// Whether it says nothing of the certificates of the server that it has.
+    pub hides_known: bool,
     /// Whether the next client can go on with its session.
     pub keeps_session: bool,
 }
@@ -203,6 +209,7 @@ impl Setup {
             own,
             server_name: None,
             relied: None,
+            accepted: None,
         }
     }
 
@@ -215,6 +222,8 @@ impl Setup {
             max_fragment_length,
             handshake,
             certificate_url,
+            remembered,
+            hides_known,
             keeps_session,
         } = options;
         let mut config = configure(handshake, HANDSHAKE_TIMEOUT).keep_session(keeps_session);
@@ -261,14 +270,18 @@ impl Setup {
                 let server_name = server.name_to_ask_for().map(str::to_owned);
                 // So that the server need not send what the client has. A raw public key is so short
                 // that the two hellos with its hash would be longer than what that saves.
-                if let Some(certificate) = server.certificate() {
-                    let cached = CachedCertificate::x509(&[certificate.as_der()]);
-                    config = config.cached_certificates(&[cached]);
+                // What it has is checked as what has just come.
+                let of_account =
+                    || Some(CachedCertificate::x509(&[server.certificate()?.as_der()]));
+                let known = remembered.or_else(of_account).filter(|_| !hides_known);
+                if let Some(known) = known {
+                    config = config.cached_certificates(&[known]);
                 }
                 let server = server.of_session();
                 Self {
                     server_name,
                     relied: server.relied.clone(),
+                    accepted: Some(server.accepted.clone()),
                     ..Self::new(config, Some((own, Arc::new(server))))
                 }
             }
@@ -381,6 +394,7 @@ pub struct Session {
     /// When to call [`Self::handle_timeout`].
     pub timeout: Instant,
     relied: Option<Relied>,
+    accepted: Option<Accepted>,
 }
 
 impl Session {
@@ -391,6 +405,7 @@ impl Session {
             is_worn: false,
             timeout: now,
             relied: None,
+            accepted: None,
         }
     }
 
@@ -409,6 +424,7 @@ impl Session {
         }
         let mut session = Self::new(dtls, now);
         session.relied.clone_from(&setup.relied);
+        session.accepted.clone_from(&setup.accepted);
         let output = session.handle_timeout(now);
         Ok((session, output))
     }
@@ -446,6 +462,11 @@ impl Session {
     /// What the next client can go on with, if the server lets it.
     pub fn kept(&self) -> Option<dtls::Session> {
         self.dtls.session()
+    }
+
+    /// The certificates of its server for the next client to remember, once connected. They are there once.
+    pub fn take_accepted(&self) -> Option<CachedCertificate> {
+        self.accepted.as_ref()?.take()
     }
 
     /// The certificates that it relies on, if it does on any that can be revoked.

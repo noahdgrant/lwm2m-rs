@@ -100,6 +100,8 @@ A client with little memory asks for small records, with `with_max_fragment_leng
 
 When the device gets another IP address the client registers again, over DTLS after a new handshake. That goes on with the last session, if the server still has it, so it needs no public keys and fewer messages. A server keeps 10,000 sessions for that, in memory and for 24 hours at most: `max_kept_sessions` of `DtlsConfig` changes that, `session_tickets` has the clients keep them, and `DtlsCredentials::with_session_store` is for a store of your own. `without_resumption` of the connectors has a client do a full handshake each time, which has forward secrecy where the cipher suite has.
 
+In such a full handshake the server need not send its certificates again, if it can leave them out (RFC 7924): the client remembers those of the last one, and checks them anew. `without_cached_certificates` turns that off, as the hash that the client sends tells anyone on the way that it has been there before.
+
 The client asks the system for its address every 30 seconds, which sends nothing, and before it sends. `check_address` of the connectors changes that, such as for a device in Queue Mode, which only needs the second.
 
 A device with several servers, or a bootstrap server, uses `Endpoint` in place of `Client`. It has the accounts of the servers in its Security and Server objects, registers with each in the order that the specification sets, and bootstraps when it has to. With `listen` in its configuration its bootstrap server can also start by itself, which `BootstrapServer::handle` is for on the other side. With a `DtlsListener` too, that server need not wait for the device to connect: `DtlsServer::handle` is for that.

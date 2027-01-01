@@ -251,6 +251,16 @@ impl AccountConnector {
             Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.without_resumption())),
         })
     }
+
+    /// Has the device never tell its server which certificates of it the device has: see
+    /// [`DtlsConnector::without_cached_certificates`]. Without a certificate it changes nothing.
+    #[cfg(feature = "dtls")]
+    pub fn without_cached_certificates(self) -> Self {
+        Self(match self.0 {
+            Kind::Udp(connector) => Kind::Udp(connector),
+            Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.without_cached_certificates())),
+        })
+    }
 }
 
 #[cfg(feature = "dtls")]

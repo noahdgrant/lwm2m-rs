@@ -35,6 +35,7 @@ mod little_memory;
 mod names;
 mod profile;
 mod raw_public_keys;
+mod remembered;
 mod resumption;
 mod revoked;
 mod server_name;

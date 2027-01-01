@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use dtls::{Error, PeerRejected, ReceivedAlert, crypto::Dtls12CipherSuite};
+use dtls::{CachedCertificate, Error, PeerRejected, ReceivedAlert, crypto::Dtls12CipherSuite};
 use lwm2m_core::{
     dtls::{FATAL, HandshakeParams, MaxFragmentLength, fails_handshake, name_to_ask_for},
     registration::ProtocolVersion,
@@ -60,12 +60,19 @@ pub struct DtlsConnector {
     certificate_url: Option<CertificateUrl>,
     handshake: HandshakeParams,
     resumes: bool,
-    /// The last session with the server.
-    last: LastSession,
+    hides_known: bool,
+    last: Arc<Mutex<Last>>,
 }
 
-/// The session that the next connection can go on with. Connectors of the same server share it.
-type LastSession = Arc<Mutex<Option<dtls::Session>>>;
+/// What the next connection can use of the last one, if that was made. Connectors of the same server share
+/// it.
+#[derive(Default)]
+struct Last {
+    /// What it can go on with.
+    session: Option<dtls::Session>,
+    /// What the server has shown, and need not send again (RFC 7924).
+    certificates: Option<CachedCertificate>,
+}
 
 impl fmt::Debug for DtlsConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -129,7 +136,8 @@ impl DtlsConnector {
             certificate_url: None,
             handshake: HandshakeParams::DEFAULT,
             resumes: true,
-            last: LastSession::default(),
+            hides_known: false,
+            last: Arc::default(),
         }
     }
 
@@ -157,6 +165,27 @@ impl DtlsConnector {
         }
     }
 
+    /// Has the client never tell its server which certificates of it the client has.
+    ///
+    /// Without this the client remembers the certificates that the server has shown in the last handshake, with
+    /// certificates only, and up to 8 KiB of them. In the next one it sends their hash, so that the server need
+    /// not send them again in a handshake that does not go on with the last session (cached_info, RFC 7924, and
+    /// RFC 7925, section 4.4). Before the first it does so with the certificate that the [`ServerCertificate`]
+    /// has of the server itself, if it has that in full. What the client has is checked anew in each handshake,
+    /// as what has just come. It is in memory only, and is forgotten after a handshake that failed, so that
+    /// the next one is without it.
+    ///
+    /// **Anyone on the way can read the hash.** It is the same in each handshake with this server, and so says
+    /// that the client has been there before (RFC 7924, section 7). Mostly that is nothing new: in DTLS 1.2 the
+    /// certificate of the client itself can be read in each full handshake, and the name of the server in every
+    /// one.
+    pub fn without_cached_certificates(self) -> Self {
+        Self {
+            hides_known: true,
+            ..self
+        }
+    }
+
     /// Goes on with what this other connector has, if that is for the same server with the same
     /// credentials.
     pub(crate) fn go_on_from(&mut self, earlier: &Self) {
@@ -165,7 +194,7 @@ impl DtlsConnector {
         }
     }
 
-    fn last(&self) -> std::sync::MutexGuard<'_, Option<dtls::Session>> {
+    fn last(&self) -> std::sync::MutexGuard<'_, Last> {
         // Nothing here panics half way.
         self.last.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -297,6 +326,8 @@ impl DtlsConnector {
             max_fragment_length: self.max_fragment_length,
             handshake: self.handshake,
             certificate_url: self.certificate_url.clone(),
+            remembered: self.last().certificates.clone(),
+            hides_known: self.hides_known,
             keeps_session: self.resumes,
         };
         Setup::client(proof, options)
@@ -379,7 +410,14 @@ impl Connector for DtlsConnector {
         let udp = self.udp.connect(version).await?;
         let connected = self.handshake(udp, version).await;
         // After one that failed the next is a full one. What is dropped half way has not failed.
-        *self.last() = (connected.as_ref().ok()).and_then(|connection| connection.session.kept());
+        let session = connected
+            .as_ref()
+            .ok()
+            .map(|connection| &connection.session);
+        *self.last() = Last {
+            session: session.and_then(Session::kept),
+            certificates: (session.and_then(Session::take_accepted)).filter(|_| !self.hides_known),
+        };
         connected
     }
 
@@ -394,8 +432,9 @@ impl Connector for DtlsConnector {
     fn forget_old(&self) -> Option<Instant> {
         let now = Instant::now().into_std();
         let mut last = self.last();
-        last.take_if(|session| now >= session.ends_at().into());
-        let next = last.as_ref().map(|session| session.ends_at());
+        last.session
+            .take_if(|session| now >= session.ends_at().into());
+        let next = last.session.as_ref().map(|session| session.ends_at());
         next.map(|at| std::time::Instant::from(at).into())
     }
 }
@@ -407,7 +446,7 @@ impl DtlsConnector {
         version: ProtocolVersion,
     ) -> io::Result<DtlsConnection> {
         let now = Instant::now().into_std();
-        let last = self.last().clone().filter(|_| self.resumes);
+        let last = self.last().session.clone().filter(|_| self.resumes);
         let started = Session::client(&self.setup(version), last.as_ref(), now);
         let (session, output) = started.map_err(io_error)?;
         let mut connection = DtlsConnection {
