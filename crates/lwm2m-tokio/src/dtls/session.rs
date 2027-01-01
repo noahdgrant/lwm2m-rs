@@ -10,7 +10,7 @@ use dtls::{
     CachedCertificate, CertificateError, Config, ConfigBuilder, Credentials, Dtls, DtlsCertificate,
     Error, PeerRejected, PeerVerifier, PskResolver, ReceivedAlert, SecurityError,
     VerifiedClientHello,
-    crypto::{Dtls12CipherSuite, rust_crypto::default_provider},
+    crypto::{Dtls12CipherSuite, SignatureScheme, rust_crypto::default_provider},
 };
 
 use lwm2m_core::dtls::{HandshakeParams, MaxFragmentLength};
@@ -67,6 +67,17 @@ pub fn configure(handshake: HandshakeParams, time: Duration) -> ConfigBuilder {
         // Whoever has the session decides which of them end a handshake.
         .ignore_unprotected_alerts(true)
 }
+
+/// The signatures that a client takes in certificates: ECDSA with these hashes, as DTLS 1.2 reads them,
+/// whatever the curve is (RFC 5246, section 7.4.1.4.1). They are those of [`path`](super::path).
+///
+/// The library says the last one only in signature_algorithms_cert (RFC 8446, section 4.2.3), as it does not
+/// verify the handshake with it. A server cannot say it: a CertificateRequest has no such extension.
+const IN_CERTIFICATES: [SignatureScheme; 3] = [
+    SignatureScheme::ECDSA_SECP256R1_SHA256,
+    SignatureScheme::ECDSA_SECP384R1_SHA384,
+    SignatureScheme::ECDSA_SECP521R1_SHA512,
+];
 
 /// What sessions are made with.
 #[derive(Clone)]
@@ -246,6 +257,7 @@ impl Setup {
                     raw_public_key: None,
                     certificate: Some(own),
                 };
+                config = config.with_chain_signature_algorithms(&IN_CERTIFICATES);
                 let server_name = server.name_to_ask_for().map(str::to_owned);
                 // So that the server need not send what the client has. A raw public key is so short
                 // that the two hellos with its hash would be longer than what that saves.

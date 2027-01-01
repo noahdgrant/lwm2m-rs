@@ -145,76 +145,107 @@ fn a_certificate_is_followed_to_its_authority() {
     );
 }
 
-/// The certificate that an issuer makes of this, with the hash that is usual for the other curve.
-fn with_other_hash(template: &Template, issuer: &str, keys: &Keys) -> Vec<u8> {
+/// The certificate that an issuer makes of this, with ECDSA and the hash of this length.
+fn with_hash(template: &Template, issuer: &str, keys: &Keys, bits: usize) -> Vec<u8> {
     use p256::ecdsa::signature::hazmat::PrehashSigner;
 
+    let algorithm = match bits {
+        256 => ECDSA_SHA256,
+        384 => ECDSA_SHA384,
+        _ => ECDSA_SHA512,
+    };
     let private = keys.private();
-    if let Some(key) = scalar(&private, 32) {
-        let key = p256::ecdsa::SigningKey::from_slice(key).unwrap();
-        template.finished(issuer, ECDSA_SHA384, |data| {
-            let signature: p256::ecdsa::Signature =
-                key.sign_prehash(&Sha384::digest(data)).unwrap();
+    template.finished(issuer, algorithm, |data| {
+        let digest = match bits {
+            256 => Sha256::digest(data).to_vec(),
+            384 => Sha384::digest(data).to_vec(),
+            _ => Sha512::digest(data).to_vec(),
+        };
+        if let Some(key) = scalar(&private, 32) {
+            let key = p256::ecdsa::SigningKey::from_slice(key).unwrap();
+            let signature: p256::ecdsa::Signature = key.sign_prehash(&digest).unwrap();
             signature.to_der().as_bytes().to_vec()
-        })
-    } else {
-        let key = scalar(&private, 48).unwrap();
-        let key = p384::ecdsa::SigningKey::from_slice(key).unwrap();
-        template.finished(issuer, ECDSA_SHA256, |data| {
-            let signature: p384::ecdsa::Signature =
-                key.sign_prehash(&Sha256::digest(data)).unwrap();
+        } else {
+            let key = scalar(&private, 48).unwrap();
+            let key = p384::ecdsa::SigningKey::from_slice(key).unwrap();
+            let signature: p384::ecdsa::Signature = key.sign_prehash(&digest).unwrap();
             signature.to_der().as_bytes().to_vec()
-        })
-    }
+        }
+    })
 }
 
 /// RFC 7925, section 4.4.4: the hash is SHA-256 or a stronger one, whatever the curve is.
 #[test]
-fn an_authority_of_either_curve_signs_with_sha_256_or_sha_384() {
-    let sign = |template: &Template, issuer, keys, is_usual| match is_usual {
-        true => template.signed_by(issuer, keys),
-        false => with_other_hash(template, issuer, keys),
-    };
-    for of_leaf in [true, false] {
-        for of_middle in [true, false] {
+fn an_authority_of_either_curve_signs_with_sha_256_or_stronger() {
+    for of_leaf in [256, 384, 512] {
+        for of_middle in [256, 384, 512] {
             let chain = |leaf: Template| {
-                let leaf = sign(&leaf, "middle", &OTHER, of_leaf);
-                vec![leaf, sign(&middle(), "root", &P384, of_middle)]
+                let leaf = with_hash(&leaf, "middle", &OTHER, of_leaf);
+                vec![leaf, with_hash(&middle(), "root", &P384, of_middle)]
             };
             assert_eq!(client_says(signed_by_root(), &chain(server())), Ok(()));
             let says = server_says(checks(), &chain(device()));
             assert_eq!(says, Ok("device".into()));
         }
-    }
-    // It is looked at, and not only taken for one.
-    for (issuer, keys) in [("root", &P384), ("middle", &OTHER)] {
-        let mut leaf = with_other_hash(&server(), issuer, keys);
-        *leaf.last_mut().unwrap() ^= 1;
-        let shown = [leaf, middle().signed_by("root", &P384)];
-        let says = client_says(signed_by_root(), &shown);
-        assert_eq!(says, Err(PeerRejected::BadCertificate), "{issuer}");
+        // It is looked at, and not only taken for one.
+        for (issuer, keys) in [("root", &P384), ("middle", &OTHER)] {
+            let mut leaf = with_hash(&server(), issuer, keys, of_leaf);
+            *leaf.last_mut().unwrap() ^= 1;
+            let shown = [leaf, middle().signed_by("root", &P384)];
+            let says = client_says(signed_by_root(), &shown);
+            assert_eq!(says, Err(PeerRejected::BadCertificate), "{issuer}");
+        }
     }
 }
 
-/// Both sides say in the handshake that they take these, so that they are shown.
-#[test]
-fn certificates_with_either_hash_come_through_a_handshake() {
-    let now = Instant::now();
-    let pair = |leaf: Template, keys: &Keys| {
-        let leaf = certificate(with_other_hash(&leaf, "middle", &OTHER));
-        let middle = certificate(with_other_hash(&middle(), "root", &P384));
-        let pair = CertificateKeyPair::new(leaf, keys.private()).unwrap();
-        pair.with_authorities([middle])
-    };
+/// A certificate for these keys, with its authority, both signed with this hash.
+fn pair_with(leaf: &Template, keys: &Keys, bits: usize) -> CertificateKeyPair {
+    let leaf = certificate(with_hash(leaf, "middle", &OTHER, bits));
+    let middle = certificate(with_hash(&middle(), "root", &P384, bits));
+    let pair = CertificateKeyPair::new(leaf, keys.private()).unwrap();
+    pair.with_authorities([middle])
+}
+
+fn server_with(own: CertificateKeyPair, now: Instant) -> Sessions {
     let credentials = DtlsCredentials::new().with_certificate_authorities(
-        pair(server(), &SERVER),
+        own,
         checks(),
         Certificate::endpoint_name,
     );
-    let mut server = Sessions::new(DtlsConfig::default(), credentials, now);
+    Sessions::new(DtlsConfig::default(), credentials, now)
+}
+
+/// A side shows a certificate only if the other has said that it takes one that is signed so (RFC 5246,
+/// sections 7.4.2 and 7.4.6).
+#[test]
+fn certificates_with_each_hash_come_through_a_handshake() {
+    let now = Instant::now();
+    for (of_server, of_device) in [(256, 384), (384, 256), (512, 256)] {
+        let mut server = server_with(pair_with(&server(), &SERVER, of_server), now);
+        let verifier = signed_by_root().verifier("example.com").unwrap();
+        let own = pair_with(&device(), &DEVICE, of_device);
+        let proof = Proof::Certificate(own, verifier);
+        let mut device = Device::start(HERE, &client(proof), now);
+        let peer = connect(&mut server, &mut device, now);
+        assert_eq!(peer.endpoint(), Some("device"), "{of_server}");
+    }
+}
+
+/// A server cannot say in the handshake that it takes SHA-512, and takes it when it comes.
+#[test]
+fn a_server_takes_a_client_whose_certificate_is_signed_with_sha_512() {
+    let now = Instant::now();
+    let mut server = server_with(pair_with(&server(), &SERVER, 256), now);
+    let own = pair_with(&device(), &DEVICE, 512);
     let verifier = signed_by_root().verifier("example.com").unwrap();
-    let proof = Proof::Certificate(pair(device(), &DEVICE), verifier);
-    let mut device = Device::start(HERE, &client(proof), now);
+    // As many clients do, it does not look at what the server has said.
+    let config = configure(HandshakeParams::DEFAULT, HANDSHAKE_TIMEOUT).send_chain_not_listed(true);
+    let own = crate::dtls::session::Own {
+        raw_public_key: None,
+        certificate: Some(own),
+    };
+    let setup = Setup::new(config, Some((own, Arc::new(verifier.of_session()))));
+    let mut device = Device::start(HERE, &setup, now);
     let peer = connect(&mut server, &mut device, now);
     assert_eq!(peer.endpoint(), Some("device"));
 }
@@ -250,7 +281,6 @@ fn wrong(leaf: &Template) -> Vec<(&'static str, Vec<Vec<u8>>, PeerRejected)> {
         ]
     };
     let any_signature = |_: &[u8]| vec![0x30, 6, 2, 1, 1, 2, 1, 1];
-    let p256_with_sha512 = leaf.finished("middle", ECDSA_SHA512, any_signature);
     // SHA-1 and SHA-224 (RFC 3279, section 2.2.3, and RFC 5758, section 3.2).
     let with_sha1 = leaf.finished("root", &ECDSA_SHA1, any_signature);
     let with_sha224 = leaf.finished("root", &ECDSA_SHA224, any_signature);
@@ -307,11 +337,6 @@ fn wrong(leaf: &Template) -> Vec<(&'static str, Vec<Vec<u8>>, PeerRejected)> {
             "below the last authority there may be",
             below_the_last,
             CertificateUnknown,
-        ),
-        (
-            "signed with SHA-512",
-            vec![p256_with_sha512, middle().signed_by("root", &P384)],
-            UnsupportedCertificate,
         ),
         ("signed with SHA-1", vec![with_sha1], UnsupportedCertificate),
         (

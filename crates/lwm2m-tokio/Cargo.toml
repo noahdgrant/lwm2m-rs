@@ -19,6 +19,8 @@ default = ["dtls", "cbc"]
 # coaps: DTLS 1.2 with pre-shared keys, raw public keys and certificates.
 dtls = [
   "dep:dtls-rs",
+  "dep:p256",
+  "dep:p384",
   "dep:rustls-pki-types",
   "dep:rustls-webpki",
   "dep:sha2",
@@ -38,6 +40,9 @@ getrandom = "0.4"
 lwm2m-client.workspace = true
 lwm2m-core.workspace = true
 lwm2m-server.workspace = true
+# Verify the signatures in certificates. DTLS has the two in any case, and takes no SHA-512.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
 rustls-pki-types = { version = "1.12", default-features = false, optional = true }
 # Follows a certificate to an authority. It is given the cryptography, as what it can come with builds
 # C. Even its feature `alloc` puts that in Cargo.lock.
@@ -55,7 +60,7 @@ nix = { version = "0.32", features = ["net", "socket", "uio"] }
 
 [dev-dependencies]
 lwm2m-client = { workspace = true, features = ["access-control", "firmware-update"] }
-# For the certificates of the tests. DTLS has the two in any case.
+# For the certificates of the tests.
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 p384 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 tokio = { version = "1.44", features = ["signal", "test-util"] }

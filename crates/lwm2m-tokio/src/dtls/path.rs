@@ -6,14 +6,13 @@ use std::{
     time::Duration,
 };
 
-use dtls::{
-    PeerRejected,
-    crypto::{HashAlgorithm, SignatureAlgorithm, rust_crypto::default_provider},
-};
+use dtls::PeerRejected;
+use p256::ecdsa::signature::{self, hazmat::PrehashVerifier};
 use rustls_pki_types::{
     AlgorithmIdentifier, CertificateDer, InvalidSignature, SignatureVerificationAlgorithm,
     TrustAnchor, UnixTime, alg_id,
 };
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use webpki::{EndEntityCert, KeyUsage as Purpose, VerifiedPath, anchor_from_trusted_cert};
 use x509_cert::{
     der::{Decode, Encode, Error, asn1::AnyRef},
@@ -272,45 +271,58 @@ fn reason(error: &webpki::Error) -> PeerRejected {
 /// How a certificate can be signed: the curve of the authority's key, and the hash.
 #[derive(Debug)]
 struct Scheme {
-    public_key: AlgorithmIdentifier,
-    signature: AlgorithmIdentifier,
-    hash: HashAlgorithm,
+    curve: Curve,
+    hash: Hash,
 }
 
-const fn scheme(
-    public_key: AlgorithmIdentifier,
-    signature: AlgorithmIdentifier,
-    hash: HashAlgorithm,
-) -> Scheme {
-    Scheme {
-        public_key,
-        signature,
-        hash,
+#[derive(Clone, Copy, Debug)]
+enum Curve {
+    P256,
+    P384,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Hash {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+const fn scheme(curve: Curve, hash: Hash) -> Scheme {
+    Scheme { curve, hash }
+}
+
+/// ECDSA with SHA-256 or a stronger hash (RFC 7925, section 4.4.4, and RFC 5758, section 3.2), whatever
+/// the curve is: many tools sign with SHA-256 unless they are told otherwise.
+static SCHEMES: [Scheme; 6] = [
+    scheme(Curve::P256, Hash::Sha256),
+    scheme(Curve::P384, Hash::Sha384),
+    scheme(Curve::P384, Hash::Sha256),
+    scheme(Curve::P256, Hash::Sha384),
+    scheme(Curve::P256, Hash::Sha512),
+    scheme(Curve::P384, Hash::Sha512),
+];
+
+impl Scheme {
+    /// `public_key` is a point (RFC 5480, section 2.2).
+    fn verify(
+        &self,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), signature::Error> {
+        let hash = match self.hash {
+            Hash::Sha256 => Sha256::digest(message).to_vec(),
+            Hash::Sha384 => Sha384::digest(message).to_vec(),
+            Hash::Sha512 => Sha512::digest(message).to_vec(),
+        };
+        match self.curve {
+            Curve::P256 => p256::ecdsa::VerifyingKey::from_sec1_bytes(public_key)?
+                .verify_prehash(&hash, &p256::ecdsa::Signature::from_der(signature)?),
+            Curve::P384 => p384::ecdsa::VerifyingKey::from_sec1_bytes(public_key)?
+                .verify_prehash(&hash, &p384::ecdsa::Signature::from_der(signature)?),
+        }
     }
-}
-
-/// ECDSA with SHA-256 or a stronger hash (RFC 7925, section 4.4.4), whatever the curve is: many tools
-/// sign with SHA-256 unless they are told otherwise. SHA-512 is not offered to a peer.
-static SCHEMES: [Scheme; 4] = {
-    use alg_id::{ECDSA_P256, ECDSA_P384, ECDSA_SHA256, ECDSA_SHA384};
-    const SHA256: HashAlgorithm = HashAlgorithm::SHA256;
-    const SHA384: HashAlgorithm = HashAlgorithm::SHA384;
-    [
-        scheme(ECDSA_P256, ECDSA_SHA256, SHA256),
-        scheme(ECDSA_P384, ECDSA_SHA384, SHA384),
-        scheme(ECDSA_P384, ECDSA_SHA256, SHA256),
-        scheme(ECDSA_P256, ECDSA_SHA384, SHA384),
-    ]
-};
-
-/// The SubjectPublicKeyInfo with this algorithm and point (RFC 5480, section 2).
-fn whole(algorithm: &[u8], point: &[u8]) -> Option<Vec<u8>> {
-    // All that is right is shorter than 128 bytes, so each length has one byte.
-    let short = |length: usize| u8::try_from(length).ok().filter(|length| *length < 128);
-    let bits = [3, short(point.len() + 1)?, 0];
-    let algorithm = [&[0x30, short(algorithm.len())?], algorithm].concat();
-    let length = short(algorithm.len() + bits.len() + point.len())?;
-    Some([&[0x30, length], &algorithm[..], &bits, point].concat())
 }
 
 /// Looks at signatures, and at no more than [`MAX_SIGNATURES`]: whoever connects can send
@@ -333,27 +345,22 @@ impl SignatureVerificationAlgorithm for Counted<'_> {
         }
         #[cfg(test)]
         LOOKED_AT.set(LOOKED_AT.get() + 1);
-        let public_key = whole(&self.scheme.public_key, public_key).ok_or(InvalidSignature)?;
-        let provider = default_provider();
-        let digest = provider
-            .digest(self.scheme.hash, message)
-            .map_err(|_| InvalidSignature)?;
-        let verification = provider.signature_verification;
-        verification
-            .verify_signature_with_public_key(
-                &public_key,
-                &digest,
-                signature,
-                SignatureAlgorithm::ECDSA,
-            )
-            .map_err(|_| InvalidSignature)
+        let verified = self.scheme.verify(public_key, message, signature);
+        verified.map_err(|_| InvalidSignature)
     }
 
     fn public_key_alg_id(&self) -> AlgorithmIdentifier {
-        self.scheme.public_key
+        match self.scheme.curve {
+            Curve::P256 => alg_id::ECDSA_P256,
+            Curve::P384 => alg_id::ECDSA_P384,
+        }
     }
 
     fn signature_alg_id(&self) -> AlgorithmIdentifier {
-        self.scheme.signature
+        match self.scheme.hash {
+            Hash::Sha256 => alg_id::ECDSA_SHA256,
+            Hash::Sha384 => alg_id::ECDSA_SHA384,
+            Hash::Sha512 => alg_id::ECDSA_SHA512,
+        }
     }
 }
