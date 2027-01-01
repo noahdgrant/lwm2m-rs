@@ -311,7 +311,9 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use dtls::{Dtls, SessionStore, crypto::rust_crypto::default_provider};
+    use dtls::{
+        ConfigBuilder, Dtls, SessionStore, SessionTicketKey, crypto::rust_crypto::default_provider,
+    };
 
     use super::*;
 
@@ -351,16 +353,25 @@ mod tests {
 
     /// A device and its server, once connected.
     fn connected(now: Duration) -> (Box<Session>, Dtls) {
+        let with_store = |config: ConfigBuilder| config.session_store(Arc::new(Forgetful));
+        connected_to(with_store, None, now)
+    }
+
+    /// The same with a server that has this too. The device asks it to go on with the last session.
+    fn connected_to(
+        with: impl FnOnce(ConfigBuilder) -> ConfigBuilder,
+        last: Option<&dtls::Session>,
+        now: Duration,
+    ) -> (Box<Session>, Dtls) {
         let key = PreSharedKey::new("device", [7; 16]).unwrap();
         let setup = configure(key, ProtocolVersion::V1_1).unwrap();
-        let mut device = Session::new(setup, |seed| seed.fill(1), None, now);
+        let seed = 1 + u8::from(last.is_some());
+        let mut device = Session::new(setup, |it| it.fill(seed), last, now);
         let config = Config::builder()
             .with_crypto_provider(default_provider())
             .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
-            .with_psk_server(None, Arc::new(Key(vec![7; 16])))
-            .session_store(Arc::new(Forgetful))
-            .build();
-        let mut server = Dtls::new_12_psk(Arc::new(config.unwrap()), instant(now));
+            .with_psk_server(None, Arc::new(Key(vec![7; 16])));
+        let mut server = Dtls::new_12_psk(Arc::new(with(config).build().unwrap()), instant(now));
         server.handle_timeout(instant(now)).unwrap();
 
         let mut buffer = vec![0; 20_000];
@@ -378,7 +389,44 @@ mod tests {
                 (device.receive(datagram.len(), &mut buffer, now, said)).unwrap();
             }
         }
+        // When a session goes on, the last message is that of the device.
+        for datagram in sent {
+            server.handle_packet(&datagram).unwrap();
+        }
+        poll(&mut server);
         (device, server)
+    }
+
+    /// RFC 7925, section 7, and RFC 5077: for a server that has no room to keep a session.
+    #[test]
+    fn a_session_goes_on_with_a_ticket_when_the_server_keeps_nothing() {
+        let now = Duration::from_secs(1);
+        let key = SessionTicketKey::new(&default_provider(), instant(now)).unwrap();
+        let with_tickets =
+            |config: ConfigBuilder| config.session_ticket_keys(core::slice::from_ref(&key));
+        let (device, server) = connected_to(with_tickets, None, now);
+        assert!(!server.is_resumed());
+        let last = device.kept().unwrap();
+        let (_, server) = connected_to(with_tickets, Some(&last), now);
+        assert!(server.is_resumed());
+    }
+
+    /// RFC 7925, appendix B.
+    #[test]
+    fn the_nonce_in_a_record_is_its_epoch_and_its_number() {
+        let now = Duration::from_secs(1);
+        let (mut device, _server) = connected(now);
+        let mut buffer = vec![0; 2_000];
+        let mut sent = Vec::new();
+        for _ in 0..3 {
+            let said = |said: Said<'_>| note(&mut sent, said);
+            device.send(b"up", &mut buffer, now, said).unwrap();
+        }
+        assert_eq!(sent.len(), 3);
+        for datagram in sent {
+            assert_eq!(datagram[3..5], [0, 1]);
+            assert_eq!(datagram[13..21], datagram[3..11]);
+        }
     }
 
     /// RFC 5246, appendix F.1.4. So the session asks to be called then, and has nothing more to go on with.

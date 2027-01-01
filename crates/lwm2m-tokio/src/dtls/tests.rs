@@ -33,6 +33,7 @@ mod certificates;
 mod directory;
 mod little_memory;
 mod names;
+mod profile;
 mod raw_public_keys;
 mod resumption;
 mod revoked;

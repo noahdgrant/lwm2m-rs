@@ -26,7 +26,7 @@ An item that is in the lists of Core and of Transport counts in both. The headin
 
 ### Rules of the text
 
-The text has many more rules than these lists. Each text gets a page with a row for each of its rules, in the order of its sections. There are ten: Core of LwM2M 1.1.1, the objects of its appendix E, Transport, what only LwM2M 1.0.2 has, RFC 6690 (Link Format), RFC 7252 (CoAP), RFC 7641 (Observe), RFC 7959 (Block-Wise), RFC 8132 (FETCH and iPATCH) and RFC 8428 (SenML).
+The text has many more rules than these lists. Each text gets a page with a row for each of its rules, in the order of its sections. There are eleven: Core of LwM2M 1.1.1, the objects of its appendix E, Transport, what only LwM2M 1.0.2 has, RFC 6690 (Link Format), RFC 7252 (CoAP), RFC 7641 (Observe), RFC 7925 (the profile of DTLS for small devices), RFC 7959 (Block-Wise), RFC 8132 (FETCH and iPATCH) and RFC 8428 (SenML).
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
@@ -36,13 +36,14 @@ The text has many more rules than these lists. Each text gets a page with a row 
 | [RFC 6690](conformance/rfc6690.md) | 20 | 11 | 2 | 1 | 6 | 0 |
 | [RFC 7252](conformance/rfc7252.md) | 106 | 77 | 18 | 0 | 11 | 1 |
 | [RFC 7641](conformance/rfc7641.md) | 43 | 35 | 3 | 0 | 5 | 0 |
+| [RFC 7925](conformance/rfc7925.md) | 56 | 30 | 13 | 6 | 7 | 4 |
 | [RFC 7959](conformance/rfc7959.md) | 45 | 38 | 2 | 0 | 5 | 0 |
 | [RFC 8132](conformance/rfc8132.md) | 19 | 10 | 2 | 2 | 5 | 0 |
 | [RFC 8428](conformance/rfc8428.md) | 36 | 22 | 5 | 2 | 7 | 2 |
 | [Transport 1.1.1](conformance/transport.md) | 112 | 79 | 15 | 2 | 16 | 0 |
-| All | 804 | 615 | 98 | 8 | 83 | 3 |
+| All | 860 | 645 | 111 | 14 | 90 | 7 |
 
-- A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
+- A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". On the page of RFC 7925 each has one. What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
 - The pages of Core and Transport have the section of LwM2M 1.0.2 with the same rule beside it, and what 1.0.2 alone has is on a page of its own. `scripts/conformance.sh "LwM2M 1.0.2, section 5.3"` runs the tests of both.
 - "For" is who has to follow it. **Does not apply**: it is about something that we do not do, and need not. The last column says what.
@@ -328,21 +329,6 @@ Without a setting ours does what the text says. These settings of DTLS protect m
 |---|---|---|
 | Transport 5.2.8.1 to 5.2.8.3; 1.0.2, 7.1.7 to 7.1.9 | A server MUST support TLS_PSK_WITH_AES_128_CBC_SHA256, and TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256 with raw public keys or certificates. Ours has them, with the feature `cbc`, which is on by default. A client that has another suite gets that one (`a_client_with_a_better_cipher_suite_than_cbc_gets_that`, `leshans_clients_that_have_better_than_cbc_use_that_with_us`), and nobody on the way can change that (`nobody_on_the_way_can_make_leshans_clients_use_cbc_with_us`). When a bootstrap server starts DTLS (1.0.2, 7.1.6) it is the DTLS client, and offers a device these two after all others (`a_server_connects_to_a_device_that_has_only_cbc`, `a_server_offers_a_device_cbc_after_all_others`). The device chooses then: one that chooses CBC although it has better cannot be told from one that has nothing else, and nobody on the way can bring that about (`nobody_on_the_way_can_make_a_server_use_cbc_with_a_device`). Our clients never offer them (`our_client_never_offers_cbc`): 1.1.1 says that a client SHOULD NOT use the first | `without_cbc_cipher_suites` turns them off, and so does a build without the feature. They are open to attacks that the others are not (RFC 7457). A device that has no other then cannot connect, which the alert handshake_failure tells it (RFC 5246, section 7.4.1.3), nor be connected to (`a_server_that_was_told_not_to_does_not_offer_a_device_cbc`, `a_server_takes_a_cipher_suite_with_cbc_unless_it_is_told_not_to`, `a_client_without_a_cipher_suite_of_ours_is_told_so_and_nothing_is_kept`, `leshans_clients_that_have_only_cbc_are_told_when_we_have_turned_it_off`) |
 | Transport 5.2.9 | After the alerts that the table has as "Fail" or "Retry" the client MUST consider the handshake failed, so they end it for a client of 1.1. **Until a handshake is done anyone can forge one. Who can send datagrams to a device from the address of its server can so keep it from ever registering, with one for each handshake, and the server does not have to be away for that** (`forged_alerts_keep_an_endpoint_from_its_servers_unless_it_outlasts_them`). The device goes on trying, and may bootstrap each time that its limits allow it | With `outlast_alerts` of a connector on Tokio, and of the pre-shared key on Embassy, the handshake goes on for its 60 seconds, and the alert only says why it failed (`lwm2m-tokio::nobody_can_stop_a_handshake_that_outlasts_alerts_with_a_forged_one`, `lwm2m-embassy::nobody_can_stop_a_handshake_that_outlasts_alerts_with_a_forged_one`, `an_alert_is_why_a_handshake_failed_but_does_not_end_one_that_outlasts_it`). A device that the server does refuse then finds out later. This is against forged alerts only: other forged messages, such as a ServerHello, can still make a handshake fail, which DTLS 1.2 cannot prevent |
-
-### What RFC 7925 has, and ours does not
-
-Transport 5.2.1 says that implementations SHOULD conform to RFC 7925, the profile of DTLS for small devices. That RFC has rules of its own, also some that are a MUST. We know of these that ours do not meet, on Tokio and on Embassy. Embassy has the client only, with pre-shared keys only, so what is about servers, certificates or raw public keys is about Tokio.
-
-| Section | What it says | In the RFC | What we do |
-|---|---|---|---|
-| 4.4 | Cached information (RFC 7924), with certificates | REQUIRED | Our client has it when its account has the whole certificate of the server, and our server answers it (`a_server_need_not_send_a_certificate_that_its_client_has_in_full`). One that knows only a hash or an authority gets the certificates in each full handshake, and our client always sends its own |
-| 4.4.1 | The certificate of a server has its DNS name in the Subject Alternative Name and not in the Common Name, and has one name | MUST | Our client also takes one with several names, and the Common Name when there is no Subject Alternative Name, as Transport 5.2.8.3 lets a server have it |
-| 4.4.2 | The name in the certificate of a client is an EUI-64 | MUST | Any name will do. The application of a server says which endpoint a certificate is of |
-| 4.4.5 | A client can give a URL in place of its certificate, where the server is not constrained | MUST | It sends its certificate. LwM2M has no resource for such a URL |
-| 10 | The heartbeat of DTLS (RFC 6520), for messages that the server initiates | RECOMMENDED | There is none. A device behind a NAT can send Updates more often |
-| 11 | What is not answered in a handshake is sent again after 9 seconds at first | RECOMMENDED | After 1 second, as RFC 6347, section 4.2.4.1, has it |
-| 13 | There are only cipher suites with AEAD, and no encrypt-then-MAC | MUST | Our server also has two cipher suites with CBC, as Transport 5.2.8 says that it has to. It uses them only with a client that has no other, and offers them last to a device that it connects to, with encrypt-then-MAC when the other side has that (`a_server_uses_encrypt_then_mac_when_the_client_has_it_and_the_cipher_suite_cbc`, `a_server_connects_to_a_device_that_has_only_cbc`). `without_cbc_cipher_suites` turns them off. Our clients have only suites with AEAD |
-| 21 | A client that sends first does so before it has the end of the handshake (False Start) | RECOMMENDED | It waits for the end |
 
 ### Not tested
 
