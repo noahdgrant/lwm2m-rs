@@ -8,10 +8,10 @@ Runs a Lightweight M2M (LwM2M) client and server on Tokio: the sockets, the time
 
 ```toml
 [dependencies]
-lwm2m-client = "0.1.0"
-lwm2m-core = "0.1.0"
-lwm2m-server = "0.1.0"
-lwm2m-tokio = "0.1.0"
+lwm2m-client = "0.2.0"
+lwm2m-core = "0.2.0"
+lwm2m-server = "0.2.0"
+lwm2m-tokio = "0.2.0"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 

@@ -699,14 +699,14 @@ dependencies = [
 
 [[package]]
 name = "lwm2m-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lwm2m-core",
 ]
 
 [[package]]
 name = "lwm2m-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "coap-lite",
@@ -716,7 +716,7 @@ dependencies = [
 
 [[package]]
 name = "lwm2m-embassy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embassy-futures",
  "embassy-net",
