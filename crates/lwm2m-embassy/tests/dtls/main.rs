@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use common::{LIFETIME, Light, Random, SERVER, World, address, count, test_server};
+use common::{DEVICE, LIFETIME, Light, Random, SERVER, World, address, count, test_server};
 use embassy_futures::select::select;
 use embassy_net::{ConfigV4, IpEndpoint, Ipv4Address};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
@@ -798,6 +798,33 @@ fn a_server_that_disables_itself_has_no_session_meanwhile() {
     assert!(!world.client.is_registered());
     world.until(20, |world| world.client.is_registered());
     assert_works(&mut world, &front);
+}
+
+/// RFC 7252, section 8.1: there is no multicast over DTLS. What was sent to more than the device is not
+/// taken, also when it is of the session.
+#[test]
+fn a_request_over_dtls_that_was_sent_to_more_than_the_device_is_not_done() {
+    let (mut world, front) = registered_for_long();
+    let ways = [
+        Ipv4Address::new(224, 0, 0, 1),
+        Ipv4Address::BROADCAST,
+        Ipv4Address::new(10, 0, 0, 255),
+        DEVICE,
+    ];
+    let first = front.to_device.count.get();
+    front.to_device.set(move |index| {
+        let to = ways.get(index - first).copied();
+        to.map_or(Fate::Arrives, |to| Fate::To(to.into()))
+    });
+    // Each time that it is sent again it goes another way.
+    world.send(&Request::write(ON, vec![Node::new(ON, true.into())]));
+    front.order.signal(Order::Go);
+    for (index, to) in ways.into_iter().enumerate() {
+        world.until(60, |_| front.to_device.count.get() > first + index);
+        world.settle();
+        let is_on = world.client.with_objects(|(_, light, _)| light.on);
+        assert_eq!(is_on, to == DEVICE, "{to}");
+    }
 }
 
 /// Records and messages of all kinds, none of them from the server, and random bytes.

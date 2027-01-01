@@ -1079,6 +1079,54 @@ fn levels(level: i64) -> Vec<Node> {
     vec![Node::new(BATTERY, Value::Integer(level))]
 }
 
+/// RFC 7252, section 6.4, for the coaps of section 6.2.
+#[tokio::test]
+async fn a_request_over_dtls_names_the_host_of_its_server() {
+    // The name may have an IPv6 address too.
+    let mut server = DtlsServer::bind("[::]:0", key).await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let credentials = Credentials::PreSharedKey {
+        identity: "device".into(),
+        key: vec![1; 16],
+    };
+    let uri = format!("coaps://localhost:{port}");
+    let account = SecurityAccount::server(1, uri, credentials);
+    let connector = DtlsConnector::new(
+        &format!("LocalHost:{port}"),
+        "device",
+        key(b"device").unwrap(),
+    );
+    let objects = || (ServerObject::new(1, 300), Device::default());
+    let register = || Register::new("device", 300);
+
+    let (client, driver) = Client::new(connector.unwrap(), register(), objects()).unwrap();
+    let first = tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    assert_eq!(
+        next_host(&mut server).await.as_deref(),
+        Some(&b"localhost"[..])
+    );
+    first.abort();
+
+    let connector = AccountConnector::new(&account).unwrap();
+    let (client, driver) = Client::new(connector, register(), objects()).unwrap();
+    tokio::spawn(driver.run());
+    client.register().await.unwrap();
+    assert_eq!(
+        next_host(&mut server).await.as_deref(),
+        Some(&b"localhost"[..])
+    );
+}
+
+/// The Uri-Host option of the next request.
+async fn next_host(server: &mut DtlsServer) -> Option<Vec<u8>> {
+    let mut buffer = [0; 1500];
+    let received = timeout(SOON, server.receive(&mut buffer)).await;
+    let (length, _) = received.unwrap().unwrap();
+    let request = Packet::from_bytes(&buffer[..length]).unwrap();
+    request.get_first_option(CoapOption::UriHost).cloned()
+}
+
 /// LwM2M Transport 1.1, section 5.2.6: a name is that of one identity, and so is its registration.
 #[tokio::test]
 async fn no_identity_updates_or_ends_the_registration_of_another() {

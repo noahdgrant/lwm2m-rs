@@ -12,7 +12,7 @@ use std::{
 use dtls::{Config, Dtls, Output, PskResolver, crypto::Dtls12CipherSuite};
 use embassy_futures::select::{Either3, select3};
 use embassy_net::{
-    IpEndpoint,
+    IpAddress, IpEndpoint,
     udp::{PacketMetadata, UdpSocket},
 };
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
@@ -82,6 +82,8 @@ pub enum Fate {
     Twice,
     /// It arrives after the next one.
     Late,
+    /// It is sent to this address, and to the same port.
+    To(IpAddress),
 }
 
 type Fates = Box<dyn Fn(usize) -> Fate>;
@@ -129,6 +131,7 @@ impl Way {
             Fate::Arrives => vec![datagram],
             Fate::Twice => vec![datagram.clone(), datagram],
             Fate::Lost => vec![],
+            Fate::To(address) => vec![((address, peer.port).into(), datagram.1)],
             Fate::Late => {
                 let before = self.held.replace(Some(datagram));
                 return Vec::from_iter(before);
