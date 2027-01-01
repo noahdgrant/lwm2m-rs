@@ -6,8 +6,8 @@ use lwm2m_core::registration::ProtocolVersion;
 #[cfg(feature = "dtls")]
 use crate::{
     Certificate, CertificateChecks, CertificateKeyPair, CertificateUrl, CertificateUsage,
-    DtlsConnection, DtlsConnector, DtlsError, MaxFragmentLength, PreSharedKey, RawKeyPair,
-    RawPublicKey, ServerCertificate, dtls::Stored,
+    DtlsConnection, DtlsConnector, DtlsError, HandshakeParams, MaxFragmentLength, PreSharedKey,
+    RawKeyPair, RawPublicKey, ServerCertificate, dtls::Stored,
 };
 use crate::{Connection, Connector, Received, UdpConnection, UdpConnector};
 
@@ -219,6 +219,16 @@ impl AccountConnector {
         Self(match self.0 {
             Kind::Udp(connector) => Kind::Udp(connector),
             Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.with_max_fragment_length(size))),
+        })
+    }
+
+    /// How a DTLS handshake goes over the network: see [`DtlsConnector::with_handshake`]. Without DTLS it
+    /// changes nothing.
+    #[cfg(feature = "dtls")]
+    pub fn with_handshake(self, handshake: HandshakeParams) -> Self {
+        Self(match self.0 {
+            Kind::Udp(connector) => Kind::Udp(connector),
+            Kind::Dtls(connector) => Kind::Dtls(Box::new(connector.with_handshake(handshake))),
         })
     }
 

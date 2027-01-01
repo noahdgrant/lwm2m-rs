@@ -13,7 +13,7 @@ use dtls::{
     crypto::{Dtls12CipherSuite, rust_crypto::default_provider},
 };
 
-use lwm2m_core::dtls::MaxFragmentLength;
+use lwm2m_core::dtls::{HandshakeParams, MaxFragmentLength};
 
 use super::{
     Certificate, CertificateKeyPair, CertificateUrl, PreSharedKey, RawKeyPair,
@@ -36,11 +36,8 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// right (RFC 7925, section 6), so it is a little shorter: our own clients then still wait for it.
 pub const SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(55);
 
-/// How often a message is sent again at most: after 1 second, and then after twice as long each time.
-/// The library makes each wait up to a quarter shorter or longer, and gives up after the last. With one
-/// less the waits can be over after 47 seconds. These take 95 at least, so the time above always ends a
-/// handshake, and the last is mostly not sent.
-const RETRANSMISSIONS: usize = 6;
+/// The most bytes that wait to be sent, as far as whole datagrams go. That is more than a flight has.
+const MAX_QUEUED_TO_SEND: u16 = 11_500;
 
 /// How many records with data are kept until the handshake is done, or until all of their datagram has
 /// been read. Those after them are dropped.
@@ -52,15 +49,19 @@ const MAX_QUEUED: usize = 5;
 /// were done over a network that loses a quarter of all datagrams, and more room did not help.
 const MAX_QUEUED_BYTES: usize = 8 * 1024;
 
-/// The part of the configuration that a client and a server share.
+/// The part of the configuration that a client and a server share, for a handshake that has this time.
 ///
-/// The library's limit on the size of a datagram only holds for the handshake: 1150 bytes, which
-/// fit in every IPv6 network with room to spare.
-pub fn configure() -> ConfigBuilder {
+/// The limit on the size of a datagram only holds for the handshake.
+pub fn configure(handshake: HandshakeParams, time: Duration) -> ConfigBuilder {
+    let size = handshake.max_datagram();
     Config::builder()
         .with_crypto_provider(default_provider())
-        .handshake_timeout(HANDSHAKE_TIMEOUT)
-        .flight_retries(RETRANSMISSIONS)
+        .handshake_timeout(time)
+        .flight_start_rto(handshake.first_wait())
+        // So that the time above always ends a handshake. With the default the last is mostly not sent.
+        .flight_retries(handshake.retransmissions(time))
+        .mtu(size.into())
+        .max_queue_tx(MAX_QUEUED_TO_SEND.div_ceil(size).into())
         .max_queue_rx(MAX_QUEUED)
         .max_queue_rx_bytes(MAX_QUEUED_BYTES)
         // Whoever has the session decides which of them end a handshake.
@@ -169,6 +170,7 @@ pub struct ClientOptions<'a> {
     pub worn_after: Option<u64>,
     /// The most that a record is to carry, which the server is asked for.
     pub max_fragment_length: Option<MaxFragmentLength>,
+    pub handshake: HandshakeParams,
     /// Where a server can get its certificate. Without one the library asks no server.
     pub certificate_url: Option<CertificateUrl>,
     /// Whether the next client can go on with its session.
@@ -200,10 +202,11 @@ impl Setup {
             server_name,
             worn_after,
             max_fragment_length,
+            handshake,
             certificate_url,
             keeps_session,
         } = options;
-        let mut config = configure().keep_session(keeps_session);
+        let mut config = configure(handshake, HANDSHAKE_TIMEOUT).keep_session(keeps_session);
         if let Some(records) = worn_after {
             config = config.aead_encryption_limit(records);
         }
@@ -277,8 +280,9 @@ impl Setup {
         device: Arc<dyn PeerVerifier>,
         suites: Option<&[Dtls12CipherSuite]>,
         name: Option<String>,
+        handshake: HandshakeParams,
     ) -> Self {
-        let mut config = configure();
+        let mut config = configure(handshake, HANDSHAKE_TIMEOUT);
         if let Some(suites) = suites {
             config = config.dtls12_cipher_suites(suites);
         }

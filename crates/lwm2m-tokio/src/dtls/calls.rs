@@ -146,6 +146,7 @@ impl Sessions {
                     ClientOptions {
                         suites,
                         server_name: name,
+                        handshake: trust.handshake,
                         ..ClientOptions::default()
                     },
                 );
@@ -172,7 +173,13 @@ impl Sessions {
             endpoint: endpoint.clone(),
             name: known_as(endpoint),
         };
-        let mut setup = Setup::to_device(own, Arc::new(expected), suites, name(endpoint));
+        let mut setup = Setup::to_device(
+            own,
+            Arc::new(expected),
+            suites,
+            name(endpoint),
+            trust.handshake,
+        );
         setup.relied = relied;
         Ok((setup, None))
     }

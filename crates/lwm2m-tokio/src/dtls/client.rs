@@ -7,7 +7,7 @@ use std::{
 
 use dtls::{Error, PeerRejected, ReceivedAlert, crypto::Dtls12CipherSuite};
 use lwm2m_core::{
-    dtls::{FATAL, MaxFragmentLength, fails_handshake, name_to_ask_for},
+    dtls::{FATAL, HandshakeParams, MaxFragmentLength, fails_handshake, name_to_ask_for},
     registration::ProtocolVersion,
 };
 use tokio::time::{Instant, sleep_until};
@@ -58,6 +58,7 @@ pub struct DtlsConnector {
     worn_after: Option<u64>,
     max_fragment_length: Option<MaxFragmentLength>,
     certificate_url: Option<CertificateUrl>,
+    handshake: HandshakeParams,
     resumes: bool,
     /// The last session with the server.
     last: LastSession,
@@ -126,6 +127,7 @@ impl DtlsConnector {
             worn_after: None,
             max_fragment_length: None,
             certificate_url: None,
+            handshake: HandshakeParams::DEFAULT,
             resumes: true,
             last: LastSession::default(),
         }
@@ -258,6 +260,12 @@ impl DtlsConnector {
         }
     }
 
+    /// How long a handshake waits for an answer before it sends again, and how large its datagrams are (RFC
+    /// 7925, section 11 and appendix C). It is over after 60 seconds all the same.
+    pub fn with_handshake(self, handshake: HandshakeParams) -> Self {
+        Self { handshake, ..self }
+    }
+
     /// Lets the server get the certificate of the client from this URL, so that the client need not send
     /// it (client_certificate_url, RFC 6066, section 5, and RFC 7925, section 4.4.5). It is for a server
     /// that has room for that. One that does not take a URL, as our own, gets the certificate as without
@@ -287,6 +295,7 @@ impl DtlsConnector {
             server_name: self.server_name.clone(),
             worn_after: self.worn_after,
             max_fragment_length: self.max_fragment_length,
+            handshake: self.handshake,
             certificate_url: self.certificate_url.clone(),
             keeps_session: self.resumes,
         };
@@ -306,6 +315,7 @@ impl DtlsConnector {
             Proof::Certificate(own, server) => credentials.with_server_certificate(own, server),
         };
         credentials.suites = self.suites.clone();
+        credentials.handshake = self.handshake;
         credentials.without_cbc_cipher_suites()
     }
 

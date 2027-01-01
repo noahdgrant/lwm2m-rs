@@ -10,7 +10,7 @@ use std::{
 
 use dtls::{NamedGroup, crypto::Dtls12CipherSuite};
 use lwm2m_core::{
-    dtls::{FATAL, HANDSHAKE, records},
+    dtls::{FATAL, HANDSHAKE, HandshakeParams, records},
     exchange::MAX_MESSAGE,
 };
 
@@ -100,7 +100,8 @@ fn configuration(identity: &str, secret: &[u8], suite: Option<Dtls12CipherSuite>
     let Some(suite) = suite else {
         return client(Proof::PreSharedKey(identity.into(), key(secret)));
     };
-    let config = configure().with_psk_client(identity.into(), Arc::new(Only(key(secret))));
+    let config = configure(HandshakeParams::DEFAULT, HANDSHAKE_TIMEOUT)
+        .with_psk_client(identity.into(), Arc::new(Only(key(secret))));
     Setup::new(config.dtls12_cipher_suites(&[suite]), None)
 }
 
@@ -1333,7 +1334,7 @@ fn a_client_that_does_not_say_its_curves_gets_the_one_that_all_have() {
     // The curve in the ServerKeyExchange (RFC 8422, section 5.4).
     let curve = |groups: Option<&[NamedGroup]>| {
         let mut server = server(DtlsConfig::default(), now);
-        let config = configure()
+        let config = configure(HandshakeParams::DEFAULT, HANDSHAKE_TIMEOUT)
             .with_psk_client(b"device".to_vec(), Arc::new(Only(key(&KEY))))
             .dtls12_cipher_suites(&[suite])
             .kx_groups(groups.unwrap_or(&[x25519, p256, p384]));

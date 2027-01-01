@@ -187,7 +187,8 @@ fn whatever_an_account_has_as_a_name_a_handshake_begins_or_the_account_is_refuse
 fn the_library_takes_the_names_that_are_asked_for_and_no_others() {
     let takes = |name: &str| {
         let resolver = Arc::new(Only(key(&KEY)));
-        let config = configure().with_psk_client(b"device".to_vec(), resolver);
+        let config = configure(HandshakeParams::DEFAULT, HANDSHAKE_TIMEOUT)
+            .with_psk_client(b"device".to_vec(), resolver);
         config.with_server_name(name).build().is_ok()
     };
     for name in odd_names() {

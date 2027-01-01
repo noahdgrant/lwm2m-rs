@@ -1,7 +1,7 @@
 //! The little of a DTLS 1.2 datagram that has to be read before a session gets it, and the name that a
 //! client asks its server for. The sessions themselves are not here.
 
-use core::{fmt, net::IpAddr};
+use core::{fmt, net::IpAddr, time::Duration};
 
 /// The content type of handshake messages (RFC 5246, section 6.2.1).
 pub const HANDSHAKE: u8 = 22;
@@ -92,6 +92,89 @@ impl MaxFragmentLength {
     }
 }
 
+/// How a handshake goes over the network: how long it waits for an answer, and how large its datagrams
+/// are. The defaults are for most networks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandshakeParams {
+    /// In milliseconds.
+    first_wait: u32,
+    max_datagram: u16,
+}
+
+impl HandshakeParams {
+    /// 1 second (RFC 6347, section 4.2.4.1), and 1,150 bytes, which fit in every IPv6 network.
+    pub const DEFAULT: Self = Self {
+        first_wait: 1_000,
+        max_datagram: 1150,
+    };
+
+    /// How long to wait until what has no answer is sent again. Each wait after that is twice as long,
+    /// and each is up to a quarter shorter or longer, at random. Below 100 milliseconds it is that, and
+    /// above 60 seconds that.
+    ///
+    /// For a slow network, or a peer that computes slowly, RFC 7925, section 11, recommends 9 seconds:
+    /// fewer messages then go again without need, and after a loss it takes longer. Less than 1 second is
+    /// only for a network that is known to be fast and never full.
+    pub const fn with_first_wait(self, wait: Duration) -> Self {
+        let first_wait = match wait.as_millis() {
+            0..100 => 100,
+            millis @ 100..60_000 => millis as u32,
+            _ => 60_000,
+        };
+        Self { first_wait, ..self }
+    }
+
+    /// The most bytes of a datagram of the handshake, without the headers of UDP and IP. Give what the
+    /// path to the peer is known to carry (RFC 7925, appendix C): larger ones are cut by the network, or
+    /// lost. Below 508 it is that, which every IPv4 network carries, and above 1,472 that, which is the
+    /// most over Ethernet.
+    ///
+    /// What is sent after the handshake is not cut: see
+    /// [`limit_messages`](crate::blockwise::Params::limit_messages).
+    pub const fn with_max_datagram(self, bytes: u16) -> Self {
+        let max_datagram = match bytes {
+            0..508 => 508,
+            508..=1472 => bytes,
+            _ => 1472,
+        };
+        Self {
+            max_datagram,
+            ..self
+        }
+    }
+
+    /// See [`with_first_wait`](Self::with_first_wait).
+    pub const fn first_wait(self) -> Duration {
+        Duration::from_millis(self.first_wait as u64)
+    }
+
+    /// See [`with_max_datagram`](Self::with_max_datagram).
+    pub const fn max_datagram(self) -> u16 {
+        self.max_datagram
+    }
+
+    /// How often something has to be sent again at most for a handshake to end by its `time`, in whole
+    /// seconds, and not earlier as there is nothing more to wait for: also when each wait is the shortest.
+    pub const fn retransmissions(self, time: Duration) -> usize {
+        // At least 100 milliseconds, so this ends soon.
+        let mut wait = self.first_wait as u64;
+        let mut all = wait;
+        let mut count = 0;
+        while all * 3 < time.as_secs() * 4_000 {
+            wait *= 2;
+            all += wait;
+            count += 1;
+        }
+        count
+    }
+}
+
+impl Default for HandshakeParams {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Whether a client of LwM2M 1.1 has to consider the handshake failed after an alert of this level
 /// and description: those that the table in LwM2M Transport 1.1, section 5.2.9, has as "Fail" or
 /// "Retry".
@@ -143,6 +226,38 @@ mod tests {
     use alloc::{format, string::String};
 
     use super::*;
+
+    #[test]
+    fn a_handshake_sends_as_often_as_its_time_needs() {
+        let after =
+            |millis| HandshakeParams::DEFAULT.with_first_wait(Duration::from_millis(millis));
+        let minute = Duration::from_secs(60);
+        assert_eq!(after(1_000), HandshakeParams::DEFAULT);
+        for (first, count) in [(1_000, 6), (9_000, 3), (100, 9), (60_000, 1)] {
+            let params = after(first);
+            assert_eq!(params.first_wait(), Duration::from_millis(first));
+            assert_eq!(params.retransmissions(minute), count, "{first}");
+            // The shortest waits that there can be, with one more and one less.
+            let shortest = |count: u32| first * 3 / 4 * (2_u64.pow(count) - 1);
+            let count = u32::try_from(count).unwrap();
+            assert!(shortest(count + 1) >= 60_000 && shortest(count) < 60_000);
+        }
+        assert_eq!(HandshakeParams::DEFAULT.retransmissions(Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn a_handshake_has_no_wait_or_datagram_that_is_of_no_use() {
+        let waits = |wait| {
+            let params = HandshakeParams::DEFAULT.with_first_wait(wait);
+            params.first_wait()
+        };
+        assert_eq!(waits(Duration::ZERO), Duration::from_millis(100));
+        assert_eq!(waits(Duration::MAX), Duration::from_secs(60));
+        for (bytes, expected) in [(0, 508), (507, 508), (509, 509), (1472, 1472), (9000, 1472)] {
+            let params = HandshakeParams::DEFAULT.with_max_datagram(bytes);
+            assert_eq!(params.max_datagram(), expected);
+        }
+    }
 
     /// LwM2M Transport 1.1, section 5.2.9.
     #[test]

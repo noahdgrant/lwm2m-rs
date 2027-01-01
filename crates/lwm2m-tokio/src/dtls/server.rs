@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fmt, io, net::SocketAddr, sync::Arc, time::Duration};
 
-use lwm2m_core::dtls::MaxFragmentLength;
+use lwm2m_core::dtls::{HandshakeParams, MaxFragmentLength};
 use sha2::{Digest, Sha256};
 use tokio::{
     net::ToSocketAddrs,
@@ -93,11 +93,16 @@ pub struct DtlsConfig {
     /// A client that does not want tickets, or whose ticket would be too long, can have a session that is kept
     /// here.
     pub session_tickets: bool,
+    /// How long a handshake waits for an answer before it sends again, and how large its datagrams are (RFC
+    /// 7925, section 11 and appendix C). It is over after 55 seconds all the same, and after 60 with a
+    /// device that the server connects to.
+    pub handshake: HandshakeParams,
 }
 
 impl Default for DtlsConfig {
     /// 200 handshakes, 10,000 sessions and 25 hours, for the 24 of a registration that does not
-    /// say its lifetime. 10,000 sessions are kept, and there are no tickets.
+    /// say its lifetime. 10,000 sessions are kept, and there are no tickets. Handshakes are as
+    /// [`HandshakeParams::DEFAULT`] says.
     fn default() -> Self {
         Self {
             max_handshakes: 200,
@@ -105,6 +110,7 @@ impl Default for DtlsConfig {
             idle_timeout: Duration::from_secs(25 * 60 * 60),
             max_kept_sessions: 10_000,
             session_tickets: false,
+            handshake: HandshakeParams::DEFAULT,
         }
     }
 }

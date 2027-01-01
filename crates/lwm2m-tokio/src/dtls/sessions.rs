@@ -15,7 +15,7 @@ use dtls::{
     crypto::{Dtls12CipherSuite, rust_crypto::default_provider},
     verify_client_hello,
 };
-use lwm2m_core::dtls::records;
+use lwm2m_core::dtls::{HandshakeParams, records};
 
 use super::{
     DtlsConfig, DtlsCredentials, DtlsPeer,
@@ -106,6 +106,7 @@ pub struct Trust {
     pub own: Own,
     /// What it takes, and offers a device that it connects to. `None` is all but those with CBC.
     pub suites: Option<Vec<Dtls12CipherSuite>>,
+    pub handshake: HandshakeParams,
     has_pre_shared_keys: bool,
     /// The sessions that clients can go on with.
     store: Option<Arc<dyn Keep>>,
@@ -121,6 +122,7 @@ impl Trust {
             certificate,
             owners,
             suites,
+            handshake,
             without_cbc: _,
             store,
         } = credentials;
@@ -137,7 +139,15 @@ impl Trust {
         let in_memory = || Arc::new(MemorySessionStore::new(max_kept_sessions)) as _;
         let store =
             (store.map(|given| given as _)).or_else(|| (max_kept_sessions > 0).then(in_memory));
-        Self::with(clients, own, suites, has_pre_shared_keys, store, &[])
+        Self::with(
+            clients,
+            own,
+            suites,
+            handshake,
+            has_pre_shared_keys,
+            store,
+            &[],
+        )
     }
 
     /// The same one, which gives tickets with the first of these keys and takes those of all.
@@ -146,6 +156,7 @@ impl Trust {
             self.clients.clone(),
             self.own.clone(),
             self.suites.clone(),
+            self.handshake,
             self.has_pre_shared_keys,
             self.store.clone(),
             keys,
@@ -156,12 +167,12 @@ impl Trust {
         clients: Arc<Clients>,
         own: Own,
         suites: Option<Vec<Dtls12CipherSuite>>,
+        handshake: HandshakeParams,
         has_pre_shared_keys: bool,
         store: Option<Arc<dyn Keep>>,
         ticket_keys: &[SessionTicketKey],
     ) -> Self {
-        let mut config = configure()
-            .handshake_timeout(SERVER_HANDSHAKE_TIMEOUT)
+        let mut config = configure(handshake, SERVER_HANDSHAKE_TIMEOUT)
             .kx_groups(&GROUPS)
             .max_handshake_bytes(MAX_HANDSHAKE_BYTES)
             .session_ticket_keys(ticket_keys);
@@ -181,6 +192,7 @@ impl Trust {
             clients,
             own,
             suites,
+            handshake,
             has_pre_shared_keys,
             store,
         }
@@ -266,7 +278,8 @@ impl Sessions {
     /// # Panics
     ///
     /// When the operating system has no randomness.
-    pub fn new(limits: DtlsConfig, credentials: DtlsCredentials, now: Instant) -> Self {
+    pub fn new(limits: DtlsConfig, mut credentials: DtlsCredentials, now: Instant) -> Self {
+        credentials.handshake = limits.handshake;
         let mut cookie_key = [0; 32];
         getrandom::fill(&mut cookie_key).expect("the operating system should give randomness");
         let trust = Trust::new(credentials, limits.max_kept_sessions);
@@ -373,6 +386,8 @@ impl Sessions {
             // Each is for one bootstrap.
             max_kept_sessions: 0,
             session_tickets: false,
+            // Each handshake has that of its credentials.
+            handshake: HandshakeParams::DEFAULT,
         };
         Self {
             trust: None,

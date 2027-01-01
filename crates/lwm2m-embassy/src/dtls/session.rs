@@ -14,12 +14,6 @@ use super::{DtlsFailure, PreSharedKey, crypto};
 /// How long a handshake may take, from the first message.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How often a message is sent again at most: after 1 second, and then after twice as long each time.
-/// The library makes each wait up to a quarter shorter or longer, and gives up after the last. With one
-/// less the waits can be over after 47 seconds. These take 95 at least, so the time above always ends a
-/// handshake, and the last is mostly not sent.
-const RETRANSMISSIONS: usize = 6;
-
 /// How many datagrams wait to be sent, and how many records with data are kept until the handshake is
 /// done, or until all of their datagram has been read. A flight with a pre-shared key has at most three
 /// messages, which fit in one or two datagrams.
@@ -47,6 +41,7 @@ pub(crate) fn configure(key: PreSharedKey, version: ProtocolVersion) -> Result<S
         outlasts_alerts,
         worn_after,
         max_fragment_length,
+        handshake,
     } = key;
     // Where there are no atomics, this Arc cannot take a `dyn` in another way.
     let key = Arc::from(Box::new(Key(key)) as Box<dyn PskResolver>);
@@ -54,7 +49,10 @@ pub(crate) fn configure(key: PreSharedKey, version: ProtocolVersion) -> Result<S
         .with_crypto_provider(crypto::provider())
         .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
         .handshake_timeout(HANDSHAKE_TIMEOUT)
-        .flight_retries(RETRANSMISSIONS)
+        .flight_start_rto(handshake.first_wait())
+        // So that the time above always ends a handshake. With the default the last is mostly not sent.
+        .flight_retries(handshake.retransmissions(HANDSHAKE_TIMEOUT))
+        .mtu(handshake.max_datagram().into())
         .max_queue_rx(MAX_QUEUED)
         .max_queue_rx_bytes(MAX_QUEUED_BYTES)
         .max_queue_tx(MAX_QUEUED)
@@ -357,6 +355,19 @@ mod tests {
         connected_to(with_store, None, now)
     }
 
+    /// RFC 7925, appendix C.
+    #[test]
+    fn a_handshake_goes_in_datagrams_of_the_size_that_is_set() {
+        let now = Duration::from_secs(1);
+        for (size, expected) in [(1150, 1000..=1150), (508, 400..=508)] {
+            let handshake = lwm2m_core::dtls::HandshakeParams::DEFAULT.with_max_datagram(size);
+            let key = PreSharedKey::new([b'a'; 1024], [7; 16]).unwrap();
+            let key = key.with_handshake(handshake);
+            let (_, _, longest) = connected_as(key, |config| config, None, now);
+            assert!(expected.contains(&longest), "{longest}");
+        }
+    }
+
     /// The same with a server that has this too. The device asks it to go on with the last session.
     fn connected_to(
         with: impl FnOnce(ConfigBuilder) -> ConfigBuilder,
@@ -364,6 +375,17 @@ mod tests {
         now: Duration,
     ) -> (Box<Session>, Dtls) {
         let key = PreSharedKey::new("device", [7; 16]).unwrap();
+        let (device, server, _) = connected_as(key, with, last, now);
+        (device, server)
+    }
+
+    /// The same with this key. It also gives how long the longest datagram of the device was.
+    fn connected_as(
+        key: PreSharedKey,
+        with: impl FnOnce(ConfigBuilder) -> ConfigBuilder,
+        last: Option<&dtls::Session>,
+        now: Duration,
+    ) -> (Box<Session>, Dtls, usize) {
         let setup = configure(key, ProtocolVersion::V1_1).unwrap();
         let seed = 1 + u8::from(last.is_some());
         let mut device = Session::new(setup, |it| it.fill(seed), last, now);
@@ -378,9 +400,11 @@ mod tests {
         let mut sent = Vec::new();
         let result = device.handle_timeout(&mut buffer, now, |said| note(&mut sent, said));
         result.unwrap();
+        let mut longest = 0;
         while !device.is_connected {
             assert!(!sent.is_empty(), "the handshake has stopped");
             for datagram in core::mem::take(&mut sent) {
+                longest = longest.max(datagram.len());
                 server.handle_packet(&datagram).unwrap();
             }
             for datagram in poll(&mut server).0 {
@@ -394,7 +418,7 @@ mod tests {
             server.handle_packet(&datagram).unwrap();
         }
         poll(&mut server);
-        (device, server)
+        (device, server, longest)
     }
 
     /// RFC 7925, section 7, and RFC 5077: for a server that has no room to keep a session.

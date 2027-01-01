@@ -7,7 +7,7 @@ use alloc::{string::String, vec::Vec};
 use core::fmt;
 
 use dtls::{Error, SecurityError};
-use lwm2m_core::dtls::{MaxFragmentLength, name_to_ask_for};
+use lwm2m_core::dtls::{HandshakeParams, MaxFragmentLength, name_to_ask_for};
 
 pub(crate) use session::{Said, Session, Setup, configure};
 
@@ -31,6 +31,7 @@ pub struct PreSharedKey {
     outlasts_alerts: bool,
     worn_after: Option<u64>,
     max_fragment_length: Option<MaxFragmentLength>,
+    handshake: HandshakeParams,
 }
 
 impl PreSharedKey {
@@ -60,6 +61,7 @@ impl PreSharedKey {
             outlasts_alerts: false,
             worn_after: None,
             max_fragment_length: None,
+            handshake: HandshakeParams::DEFAULT,
         })
     }
 
@@ -107,6 +109,12 @@ impl PreSharedKey {
             max_fragment_length: Some(size),
             ..self
         }
+    }
+
+    /// How long a handshake waits for an answer before it sends again, and how large its datagrams are (RFC
+    /// 7925, section 11 and appendix C). It is over after 60 seconds all the same.
+    pub fn with_handshake(self, handshake: HandshakeParams) -> Self {
+        Self { handshake, ..self }
     }
 
     /// Has a handshake go on after an alert that ends it and is not encrypted, as all are until the
@@ -295,6 +303,40 @@ mod tests {
             };
             assert_eq!(failure, DtlsFailure::TimedOut);
             assert_eq!(now, start + Duration::from_secs(60));
+        }
+    }
+
+    /// RFC 7925, section 11.
+    #[test]
+    fn a_client_waits_as_long_as_it_is_told_before_it_sends_again() {
+        let start = Duration::from_secs(5);
+        for (first, least) in [(1_000, 4), (9_000, 2), (100, 7)] {
+            let handshake = HandshakeParams::DEFAULT.with_first_wait(Duration::from_millis(first));
+            let key = PreSharedKey::new("dev", "SECRET").unwrap();
+            let config = configure(key.with_handshake(handshake), ProtocolVersion::V1_1).unwrap();
+            let mut session = Session::new(config, |seed| seed.fill(7), None, start);
+            let (mut now, mut waits) = (start, Vec::new());
+            let mut before = start;
+            loop {
+                let mut has_sent = false;
+                let said = |said: Said<'_>| has_sent |= matches!(said, Said::Send(_));
+                if session.handle_timeout(&mut [0; 1280], now, said).is_err() {
+                    break;
+                }
+                if has_sent && now > start {
+                    waits.push(u64::try_from((now - before).as_millis()).unwrap());
+                    before = now;
+                }
+                now = session.timeout;
+            }
+            assert_eq!(now, start + Duration::from_secs(60));
+            assert!(waits.len() >= least, "{waits:?}");
+            // Each is twice the one before, and up to a quarter shorter or longer.
+            for (number, wait) in waits.iter().enumerate() {
+                let expected = first << number;
+                let is_near = (expected * 74 / 100..=expected * 126 / 100).contains(wait);
+                assert!(is_near, "{waits:?}");
+            }
         }
     }
 

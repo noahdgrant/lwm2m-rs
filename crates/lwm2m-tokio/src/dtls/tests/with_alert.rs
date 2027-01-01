@@ -95,7 +95,7 @@ fn miscounting(label: &'static [u8], now: Instant) -> Device {
     let mut provider = dtls::Config::default().crypto_provider().clone();
     let right = provider.hmac_provider;
     provider.hmac_provider = Box::leak(Box::new(Miscounts { right, label }));
-    let config = configure()
+    let config = configure(HandshakeParams::DEFAULT, HANDSHAKE_TIMEOUT)
         .with_crypto_provider(provider)
         .with_psk_client(b"device".to_vec(), Arc::new(Only(key(&KEY))));
     Device::start(HERE, &Setup::new(config, None), now)

@@ -4,6 +4,8 @@ use std::{collections::BTreeSet, fmt, panic::AssertUnwindSafe, sync::Arc};
 
 use dtls::{PeerRejected, PeerVerifier, PskResolver, crypto::Dtls12CipherSuite};
 
+use lwm2m_core::dtls::HandshakeParams;
+
 use super::{
     Certificate, CertificateChecks, CertificateKeyPair, MAX_IDENTITY, PreSharedKey, RawKeyPair,
     names::{Forms, ServerName},
@@ -49,6 +51,9 @@ pub struct DtlsCredentials {
     pub(super) owners: Owners,
     /// What is taken in place of all that go with these.
     pub(super) suites: Option<Vec<Dtls12CipherSuite>>,
+    /// Of a device that lets its server connect. That of a server is in its
+    /// [`DtlsConfig`](crate::DtlsConfig).
+    pub(super) handshake: HandshakeParams,
     /// Whether clients and devices that have nothing better than a cipher suite with CBC are refused.
     pub(super) without_cbc: bool,
     /// Where sessions are kept, if not as [`DtlsConfig`](crate::DtlsConfig) says.

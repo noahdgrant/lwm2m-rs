@@ -41,22 +41,34 @@ fn server_of_all(now: Instant) -> Sessions {
 /// Connects the two, and gives the datagrams that both have sent.
 fn connects(server: &mut Sessions, device: &mut Device, now: Instant) -> Vec<Vec<u8>> {
     let mut all = Vec::new();
+    connects_with(server, device, now, |_, datagram| {
+        all.push(datagram.to_vec());
+    });
+    all
+}
+
+/// Connects the two. `note` gets each datagram, and whether the device has sent it.
+fn connects_with(
+    server: &mut Sessions,
+    device: &mut Device,
+    now: Instant,
+    mut note: impl FnMut(bool, &[u8]),
+) {
     loop {
         let up = device.take_sent();
         for datagram in &up {
+            note(true, datagram);
             server.receive(device.address, datagram, now);
         }
-        let down = take_sent(server).into_iter().map(|(_, datagram)| datagram);
-        let down: Vec<_> = down.collect();
-        for datagram in &down {
+        let down = take_sent(server);
+        for (_, datagram) in &down {
+            note(false, datagram);
             device.receive(datagram, now);
         }
         if up.is_empty() && down.is_empty() {
             assert!(device.connected, "{:?}", device.failed);
-            return all;
+            return;
         }
-        all.extend(up);
-        all.extend(down);
     }
 }
 
@@ -284,55 +296,175 @@ fn the_nonce_in_a_record_is_its_epoch_and_its_number() {
     }
 }
 
+/// How long it waits each time until something goes again, and when it is over. `next` gives when there is
+/// something to do, and `handle` whether that sent anything, or `None` at the end.
+fn waits(
+    start: Instant,
+    mut next: impl FnMut() -> Instant,
+    mut handle: impl FnMut(Instant) -> Option<bool>,
+) -> (Vec<f64>, Duration) {
+    let (mut before, mut waits) = (start, Vec::new());
+    loop {
+        let now = next();
+        match handle(now) {
+            None => return (waits, now - start),
+            Some(true) => {
+                waits.push((now - before).as_secs_f64());
+                before = now;
+            }
+            Some(false) => {}
+        }
+    }
+}
+
+/// Each is twice the one before, and up to a quarter shorter or longer.
+fn double(waits: &[f64], first: f64) -> bool {
+    let mut expected = first;
+    waits.iter().all(|wait| {
+        let is_near = (expected * 0.74..expected * 1.26).contains(wait);
+        expected *= 2.0;
+        is_near
+    })
+}
+
+fn with_handshake(proof: Proof, handshake: HandshakeParams) -> Setup {
+    let options = ClientOptions {
+        handshake,
+        ..ClientOptions::default()
+    };
+    Setup::client(proof, options)
+}
+
 /// RFC 7925, section 11: whoever begins with less than 9 seconds keeps the network stable.
 #[test]
 fn a_client_waits_twice_as_long_each_time_that_it_sends_again() {
     let start = Instant::now();
-    let mut device = Device::new(HERE, "device", start);
-    device.take_sent();
-    let (mut now, mut before, mut waits) = (start, start, Vec::new());
-    while device.failed.is_none() {
-        now = device.session.timeout;
-        let output = device.session.handle_timeout(now);
-        device.take(output);
-        if !device.take_sent().is_empty() {
-            waits.push((now - before).as_secs_f64());
-            before = now;
-        }
+    for (millis, least) in [(1_000, 4), (9_000, 2), (100, 7)] {
+        let first = Duration::from_millis(millis);
+        let handshake = HandshakeParams::DEFAULT.with_first_wait(first);
+        let [shared, ..] = proofs();
+        let device = Device::start(HERE, &with_handshake(shared, handshake), start);
+        let device = std::cell::RefCell::new(device);
+        device.borrow_mut().take_sent();
+        let next = || device.borrow().session.timeout;
+        let (waits, end) = waits(start, next, |now| {
+            let mut device = device.borrow_mut();
+            let output = device.session.handle_timeout(now);
+            device.take(output);
+            (device.failed.is_none()).then(|| !device.take_sent().is_empty())
+        });
+        assert!(waits.len() >= least, "{waits:?}");
+        assert!(double(&waits, first.as_secs_f64()), "{waits:?}");
+        assert_eq!(end, HANDSHAKE_TIMEOUT);
     }
-    assert!(waits.len() >= 4, "{waits:?}");
-    assert_eq!(now, start + HANDSHAKE_TIMEOUT);
-    // Each is up to a quarter shorter or longer.
-    for (wait, expected) in waits.iter().zip([1.0, 2.0, 4.0, 8.0, 16.0, 32.0]) {
-        let is_near = (expected * 0.74..expected * 1.26).contains(wait);
-        assert!(is_near, "{waits:?}");
+    assert_eq!(
+        ClientOptions::default().handshake.first_wait(),
+        Duration::from_secs(1)
+    );
+}
+
+/// RFC 7925, section 11.
+#[test]
+fn a_server_waits_as_long_as_it_is_told_before_it_sends_again() {
+    let start = Instant::now();
+    let to = HERE.parse().unwrap();
+    for seconds in [1, 9] {
+        let limits = || DtlsConfig {
+            handshake: HandshakeParams::DEFAULT.with_first_wait(Duration::from_secs(seconds)),
+            ..DtlsConfig::default()
+        };
+        let first = |mut server: Sessions| {
+            assert!(!take_sent(&mut server).is_empty());
+            let server = std::cell::RefCell::new(server);
+            let mut is_over = false;
+            let next = || server.borrow_mut().poll_timeout().unwrap();
+            let (waits, _) = waits(start, next, |now| {
+                let mut server = server.borrow_mut();
+                server.handle_timeout(now);
+                let sent = !take_sent(&mut server).is_empty();
+                (!std::mem::replace(&mut is_over, sent)).then_some(sent)
+            });
+            waits[0]
+        };
+        let credentials =
+            || certificates::with_certificates(with_raw_public_keys(pre_shared_keys()));
+        // To a client that has sent its hello with the cookie, and is gone.
+        let mut server = Sessions::new(limits(), credentials(), start);
+        let mut device = Device::new(HERE, "device", start);
+        server.receive(device.address, &device.take_sent()[0], start);
+        device.receive(&take_sent(&mut server)[0].1, start);
+        server.receive(device.address, &device.take_sent()[0], start);
+        let expected = Duration::from_secs(seconds).as_secs_f64();
+        let wait = first(server);
+        assert!(double(&[wait], expected), "{wait}");
+        // To a device that it connects to.
+        for device in [
+            DtlsDevice::with_pre_shared_key(to, "device"),
+            DtlsDevice::with_certificate(to, "device"),
+        ] {
+            let mut server = Sessions::new(limits(), credentials(), start);
+            server.call(address(HERE), &device, start).unwrap();
+            let wait = first(server);
+            assert!(double(&[wait], expected), "{wait}");
+        }
     }
 }
 
-/// RFC 7925, appendices A.1 and C: each record is in one datagram, and that gets through every network
-/// with IPv6.
+/// RFC 7925, appendices A.1 and C: each record is in one datagram, and by default that gets through every
+/// network with IPv6.
 #[test]
-fn a_handshake_with_long_certificates_goes_in_short_datagrams() {
+fn a_handshake_with_long_certificates_goes_in_datagrams_of_the_size_that_is_set() {
     let now = Instant::now();
     let long = |name: &str, keys: &Keys| {
-        let der = Template::new(name, keys).padded(2500).self_signed(keys);
+        let der = Template::new(name, keys).padded(5200).self_signed(keys);
         CertificateKeyPair::new(Certificate::new(der).unwrap(), keys.private()).unwrap()
     };
-    let (own, servers) = (long("my device", &DEVICE), long("server", &SERVER));
-    // By its hash, so that the server has to send it.
-    let hash = <sha2::Sha256 as sha2::Digest>::digest(servers.certificate().as_der()).to_vec();
-    let usage = CertificateUsage::DomainIssuedCertificate;
-    let expected = ServerCertificate::new(usage, Matching::Sha256, hash).unwrap();
-    let credentials = DtlsCredentials::new().with_certificates(servers, |_| Some("device".into()));
-    let mut server = Sessions::new(DtlsConfig::default(), credentials, now);
-    let proof = Proof::Certificate(own, expected.verifier("localhost").unwrap());
-    let mut device = Device::start(HERE, &client(proof), now);
-    let all = connects(&mut server, &mut device, now);
-    assert!(all.iter().map(Vec::len).sum::<usize>() > 2 * 2500);
-    for datagram in all {
-        assert!(datagram.len() <= 1150, "{}", datagram.len());
-        // With nothing after the last whole record.
-        let whole = records(&datagram).map(|record| 13 + record.fragment.len());
-        assert_eq!(whole.sum::<usize>(), datagram.len());
+    let default = HandshakeParams::DEFAULT;
+    for (handshake, size) in [
+        (default, 1150),
+        (default.with_max_datagram(508), 508),
+        (default.with_max_datagram(1452), 1452),
+    ] {
+        let (own, servers) = (long("my device", &DEVICE), long("server", &SERVER));
+        // By its hash, so that the server has to send it.
+        let hash = <sha2::Sha256 as sha2::Digest>::digest(servers.certificate().as_der()).to_vec();
+        let usage = CertificateUsage::DomainIssuedCertificate;
+        let expected = ServerCertificate::new(usage, Matching::Sha256, hash).unwrap();
+        let credentials =
+            DtlsCredentials::new().with_certificates(servers, |_| Some("device".into()));
+        let limits = DtlsConfig {
+            handshake,
+            ..DtlsConfig::default()
+        };
+        let mut server = Sessions::new(limits, credentials, now);
+        let proof = Proof::Certificate(own, expected.verifier("localhost").unwrap());
+        let mut device = Device::start(HERE, &with_handshake(proof, handshake), now);
+        let (mut up, mut down) = (Vec::new(), Vec::new());
+        connects_with(&mut server, &mut device, now, |is_up, datagram| {
+            if is_up { &mut up } else { &mut down }.push(datagram.to_vec());
+        });
+        for all in [up, down] {
+            assert!(all.iter().map(Vec::len).sum::<usize>() > 5200);
+            let longest = all.iter().map(Vec::len).max().unwrap();
+            assert!((size - 50..=size).contains(&longest), "{longest}, {size}");
+            for datagram in all {
+                // With nothing after the last whole record.
+                let whole = records(&datagram).map(|record| 13 + record.fragment.len());
+                assert_eq!(whole.sum::<usize>(), datagram.len());
+            }
+        }
     }
+}
+
+/// What a device takes when its server connects to it has the same settings.
+#[test]
+fn a_device_that_waits_for_its_server_has_the_handshake_that_it_is_told_to() {
+    let handshake = HandshakeParams::DEFAULT.with_first_wait(Duration::from_secs(9));
+    let connector = DtlsConnector::new("localhost:5684", "device", key(&KEY)).unwrap();
+    let connector = connector.with_handshake(handshake);
+    assert_eq!(connector.to_credentials().handshake, handshake);
+    let now = Instant::now();
+    let setup = connector.setup(ProtocolVersion::V1_1);
+    let device = Device::start(HERE, &setup, now);
+    assert!(device.session.timeout > now + Duration::from_secs(6));
 }

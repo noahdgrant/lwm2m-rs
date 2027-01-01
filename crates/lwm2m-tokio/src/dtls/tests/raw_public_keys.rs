@@ -36,7 +36,7 @@ impl PeerVerifier for Anyone {
 
 /// A client that shows this, and trusts anyone.
 pub fn careless(show: impl FnOnce(Credentials) -> Credentials, now: Instant) -> Device {
-    let config = configure().send_chain_not_listed(true);
+    let config = configure(HandshakeParams::DEFAULT, HANDSHAKE_TIMEOUT).send_chain_not_listed(true);
     let config = Arc::new(config.build().unwrap());
     let credentials = show(Credentials::new(Arc::new(Anyone)));
     let dtls = Dtls::new_12_with_credentials(config, credentials, now).unwrap();
@@ -370,7 +370,11 @@ fn what_the_library_does_not_show_is_wrong_input() {
         new().with_certificate(certified(compressed)),
         new().with_certificate(certified(forbidden)),
     ] {
-        let config = Arc::new(configure().build().unwrap());
+        let config = Arc::new(
+            configure(HandshakeParams::DEFAULT, HANDSHAKE_TIMEOUT)
+                .build()
+                .unwrap(),
+        );
         let result = Dtls::new_12_with_credentials(config, credentials, Instant::now());
         let error = io_error(result.map(drop).unwrap_err());
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
