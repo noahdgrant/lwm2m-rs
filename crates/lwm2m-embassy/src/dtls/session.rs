@@ -311,7 +311,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use dtls::{Dtls, crypto::rust_crypto::default_provider};
+    use dtls::{Dtls, SessionStore, crypto::rust_crypto::default_provider};
 
     use super::*;
 
@@ -336,9 +336,21 @@ mod tests {
         }
     }
 
-    #[test]
-    fn what_is_too_long_for_a_record_is_not_sent_and_the_session_goes_on() {
-        let now = Duration::from_secs(1);
+    /// With a store a server says the ID of each session, which the device needs to go on with one.
+    struct Forgetful;
+
+    impl SessionStore for Forgetful {
+        fn insert(&self, _: dtls::Session) {}
+
+        fn get(&self, _: &[u8]) -> Option<dtls::Session> {
+            None
+        }
+
+        fn remove(&self, _: &[u8]) {}
+    }
+
+    /// A device and its server, once connected.
+    fn connected(now: Duration) -> (Box<Session>, Dtls) {
         let key = PreSharedKey::new("device", [7; 16]).unwrap();
         let setup = configure(key, ProtocolVersion::V1_1).unwrap();
         let mut device = Session::new(setup, |seed| seed.fill(1), None, now);
@@ -346,6 +358,7 @@ mod tests {
             .with_crypto_provider(default_provider())
             .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
             .with_psk_server(None, Arc::new(Key(vec![7; 16])))
+            .session_store(Arc::new(Forgetful))
             .build();
         let mut server = Dtls::new_12_psk(Arc::new(config.unwrap()), instant(now));
         server.handle_timeout(instant(now)).unwrap();
@@ -365,6 +378,35 @@ mod tests {
                 (device.receive(datagram.len(), &mut buffer, now, said)).unwrap();
             }
         }
+        (device, server)
+    }
+
+    /// RFC 5246, appendix F.1.4. So the session asks to be called then, and has nothing more to go on with.
+    #[test]
+    fn a_session_that_goes_on_for_a_day_forgets_its_secret() {
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        let start = Duration::from_secs(1);
+        let (mut device, _server) = connected(start);
+        let mut buffer = vec![0; 2_000];
+        let mut pass = |device: &mut Session, until: Duration| {
+            while device.timeout <= until {
+                let now = device.timeout;
+                (device.handle_timeout(&mut buffer, now, |_| {})).unwrap();
+                assert!(device.timeout > now);
+            }
+        };
+        pass(&mut device, start + DAY - Duration::from_millis(1));
+        assert!(device.kept().is_some());
+        assert!(device.timeout <= start + DAY);
+        pass(&mut device, start + DAY);
+        assert!(device.kept().is_none());
+    }
+
+    #[test]
+    fn what_is_too_long_for_a_record_is_not_sent_and_the_session_goes_on() {
+        let now = Duration::from_secs(1);
+        let (mut device, mut server) = connected(now);
+        let mut buffer = vec![0; 20_000];
 
         // The most is 2^14 bytes (RFC 5246, section 6.2.1).
         for (length, is_sent) in [(1 << 14, true), ((1 << 14) + 1, false), (5, true)] {
