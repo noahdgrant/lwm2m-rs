@@ -267,6 +267,19 @@ impl Front {
         front
     }
 
+    /// Whether each ClientHello from now on asks to go on with a session.
+    pub fn asks(&self) -> Rc<RefCell<Vec<bool>>> {
+        let asks = Rc::<RefCell<Vec<_>>>::default();
+        let to = Rc::clone(&asks);
+        self.to_server.with(move |datagram| {
+            if random_of_new(datagram).is_some() {
+                to.borrow_mut().push(!asked_by(datagram).is_empty());
+            }
+            datagram.to_vec()
+        });
+        asks
+    }
+
     /// The identities that were asked for, each time.
     pub fn identities(&self) -> Vec<Vec<u8>> {
         self.keys.asked.lock().unwrap().clone()
@@ -429,6 +442,12 @@ fn random_of_new(datagram: &[u8]) -> Option<&[u8]> {
         && datagram.get(13) == Some(&1)
         && datagram.get(17..19) == Some(&[0, 0]);
     datagram.get(27..59).filter(|_| is_new)
+}
+
+/// The session that the ClientHello in this datagram asks to go on with, which is empty for none.
+fn asked_by(hello: &[u8]) -> &[u8] {
+    let length = usize::from(hello[59]);
+    &hello[60..60 + length]
 }
 
 fn at_now() -> dtls::Instant {

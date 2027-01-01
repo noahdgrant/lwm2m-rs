@@ -100,8 +100,12 @@
 //! A new session goes on with the secret of the last one with that server, if the server still has it
 //! (RFC 7925, section 7). Its handshake has fewer messages, and the session has keys of its own. The
 //! secret is in memory only, for 24 hours from the full handshake at most (RFC 5246, appendix F.1.4). It
-//! goes when a handshake fails, and when the account of an [`Endpoint`] changes. Each bootstrap of an
-//! [`Endpoint`] begins with a full handshake.
+//! goes when a handshake fails, when `run` gets a server at another address or port, and when the account of
+//! an [`Endpoint`] changes. Each bootstrap of an [`Endpoint`] begins with a full handshake.
+//!
+//! **After the 24 hours it only goes while `run` is polled.** A [`Client`], a [`Bootstrap`] or an [`Endpoint`]
+//! that does not run any more, or that waits for its `store`, keeps the secret until it goes on or is dropped.
+//! So drop one that is not needed for that long.
 //!
 //! A device with smaller [`Buffers`] asks for records that fit, with
 //! `PreSharedKey::with_max_fragment_length` (RFC 7925, section 15).

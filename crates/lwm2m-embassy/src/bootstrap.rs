@@ -16,6 +16,8 @@ use lwm2m_core::{
 };
 
 #[cfg(feature = "dtls")]
+use crate::link::Last;
+#[cfg(feature = "dtls")]
 use crate::{DtlsFailure, PreSharedKey};
 use crate::{
     client::{Buffers, DATAGRAMS, default_client_config, own_address, until, until_changed},
@@ -275,7 +277,7 @@ pub struct Bootstrap<R> {
     dtls_failure: Option<DtlsFailure>,
     /// The last session with the server.
     #[cfg(feature = "dtls")]
-    last_session: Option<dtls::Session>,
+    last_session: Last,
 }
 
 /// A run, and the objects that it is for.
@@ -291,7 +293,7 @@ impl<O: Objects, R: Random> Machine for Running<'_, O, R> {
     }
 
     #[cfg(feature = "dtls")]
-    fn last_session(&mut self) -> &mut Option<dtls::Session> {
+    fn last_session(&mut self) -> &mut Last {
         &mut self.bootstrap.last_session
     }
 
@@ -357,7 +359,7 @@ impl<R: Random> Bootstrap<R> {
             #[cfg(feature = "dtls")]
             dtls_failure: None,
             #[cfg(feature = "dtls")]
-            last_session: None,
+            last_session: Last::default(),
         })
     }
 
@@ -366,6 +368,13 @@ impl<R: Random> Bootstrap<R> {
     #[cfg(feature = "dtls")]
     pub fn dtls_failure(&self) -> Option<DtlsFailure> {
         self.dtls_failure
+    }
+
+    /// Whether it has a session for the next handshake to go on with. It is for tests.
+    #[cfg(feature = "dtls")]
+    #[doc(hidden)]
+    pub fn has_kept_session(&self) -> bool {
+        self.last_session.is_there()
     }
 
     /// Makes one attempt to bootstrap with the server at this address, over CoAP without security,
@@ -497,7 +506,13 @@ impl<O: Objects, R: Random> Running<'_, O, R> {
             }
             if address.is_none() && !configuring {
                 // The time of a request that is not sent does not begin.
-                until_changed(&stack, &link.server, address).await;
+                #[cfg(feature = "dtls")]
+                let timeout = (link.handle_timeout_offline(buffer, &mut self).into_iter())
+                    .chain(self.bootstrap.last_session.forget_old(now()))
+                    .min();
+                #[cfg(not(feature = "dtls"))]
+                let timeout = None;
+                select(until_changed(&stack, &link.server, address), until(timeout)).await;
                 continue;
             }
 
@@ -541,8 +556,10 @@ impl<O: Objects, R: Random> Running<'_, O, R> {
                 }
             }
             self.transmit(link, buffer);
-            let timeout = self.bootstrap.machine.poll_timeout();
-            let timeout = timeout.into_iter().chain(link.poll_timeout()).min();
+            let timeout = self.bootstrap.machine.poll_timeout().into_iter();
+            #[cfg(feature = "dtls")]
+            let timeout = timeout.chain(self.bootstrap.last_session.forget_old(now()));
+            let timeout = timeout.chain(link.poll_timeout()).min();
             select3(
                 link.wait_receive_ready(),
                 until(timeout),

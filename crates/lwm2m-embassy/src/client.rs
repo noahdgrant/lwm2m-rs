@@ -25,6 +25,8 @@ use lwm2m_core::{
 
 #[cfg(feature = "dtls")]
 use crate::DtlsFailure;
+#[cfg(feature = "dtls")]
+use crate::link::Last;
 use crate::{
     link::{Arrived, Ending, Link, Machine, Remote},
     time::{instant, now},
@@ -205,7 +207,7 @@ struct State<O, R> {
     dtls_failure: Option<DtlsFailure>,
     /// The last session with the server.
     #[cfg(feature = "dtls")]
-    last_session: Option<dtls::Session>,
+    last_session: Last,
 }
 
 impl<O: Objects, R: Random> Machine for State<O, R> {
@@ -215,7 +217,7 @@ impl<O: Objects, R: Random> Machine for State<O, R> {
     }
 
     #[cfg(feature = "dtls")]
-    fn last_session(&mut self) -> &mut Option<dtls::Session> {
+    fn last_session(&mut self) -> &mut Last {
         &mut self.last_session
     }
 
@@ -367,7 +369,7 @@ impl<O: Objects, R: Random> Client<O, R> {
                 #[cfg(feature = "dtls")]
                 dtls_failure: None,
                 #[cfg(feature = "dtls")]
-                last_session: None,
+                last_session: Last::default(),
             }),
             changed: Signal::new(),
         })
@@ -499,8 +501,10 @@ impl<O: Objects, R: Random> Client<O, R> {
         }
         state.is_connecting = link.is_connecting();
         state.collect();
-        let timeout = state.client.poll_timeout();
-        timeout.into_iter().chain(link.poll_timeout()).min()
+        let timeout = state.client.poll_timeout().into_iter();
+        #[cfg(feature = "dtls")]
+        let timeout = timeout.chain(state.last_session.forget_old(now()));
+        timeout.chain(link.poll_timeout()).min()
     }
 
     /// Has the client do something, and the task that runs it look at what comes of that.
@@ -655,6 +659,13 @@ impl<O: Objects, R: Random> Client<O, R> {
     #[cfg(feature = "dtls")]
     pub fn dtls_failure(&self) -> Option<DtlsFailure> {
         self.state().dtls_failure
+    }
+
+    /// Whether it has a session for the next handshake to go on with. It is for tests.
+    #[cfg(feature = "dtls")]
+    #[doc(hidden)]
+    pub fn has_kept_session(&self) -> bool {
+        self.state().last_session.is_there()
     }
 
     /// Ends the client, and gives back its objects. The server is not told, but the objects are of

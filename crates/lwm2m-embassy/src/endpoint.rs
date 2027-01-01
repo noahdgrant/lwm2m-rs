@@ -26,6 +26,8 @@ use lwm2m_core::{
 
 #[cfg(feature = "dtls")]
 use crate::DtlsFailure;
+#[cfg(feature = "dtls")]
+use crate::link::Last;
 use crate::{
     bootstrap::default_bootstrap_config,
     client::{
@@ -180,7 +182,7 @@ struct State<O, R> {
     /// The last session with each server. An account whose security changes has another peer, so
     /// what was with the earlier keys goes with that (LwM2M Transport 1.1, section 5.2.1).
     #[cfg(feature = "dtls")]
-    last_sessions: Vec<(Peer, Option<dtls::Session>)>,
+    last_sessions: Vec<(Peer, Last)>,
 }
 
 /// What the link of a peer talks to.
@@ -196,11 +198,11 @@ impl<O: Objects, R: Random + Clone> Machine for Side<'_, O, R> {
     }
 
     #[cfg(feature = "dtls")]
-    fn last_session(&mut self) -> &mut Option<dtls::Session> {
+    fn last_session(&mut self) -> &mut Last {
         let sessions = &mut self.state.last_sessions;
         let known = sessions.iter().position(|(peer, _)| *peer == self.peer);
         let index = known.unwrap_or_else(|| {
-            sessions.push((self.peer, None));
+            sessions.push((self.peer, Last::default()));
             sessions.len() - 1
         });
         &mut sessions[index].1
@@ -496,6 +498,33 @@ impl<O: Objects, R: Random + Clone> State<O, R> {
         has_ended
     }
 
+    /// Forgets the last sessions that are too old, and gives when the next one will be.
+    #[cfg(feature = "dtls")]
+    fn forget_old_sessions(&mut self) -> Option<Duration> {
+        let now = now();
+        let sessions = self.last_sessions.iter_mut();
+        let next = sessions.filter_map(|(_, last)| last.forget_old(now)).min();
+        self.last_sessions.retain(|(_, last)| last.is_there());
+        next
+    }
+
+    /// Does what is due while there is no network, and gives when there is more.
+    #[cfg(feature = "dtls")]
+    fn handle_timeout_offline(
+        &mut self,
+        lines: &mut [Line<'_>],
+        buffer: &mut [u8],
+    ) -> Option<Duration> {
+        let mut next = self.forget_old_sessions();
+        for line in lines {
+            let Some(peer) = line.peer else { continue };
+            let side = &mut Side { state: self, peer };
+            let at = line.link.handle_timeout_offline(buffer, side);
+            next = next.into_iter().chain(at).min();
+        }
+        next
+    }
+
     /// Does what is due in the sessions.
     fn handle_link_timeouts(&mut self, lines: &mut [Line<'_>], buffer: &mut [u8]) {
         for line in lines {
@@ -749,7 +778,11 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
                 false => {
                     // They are told once it is back.
                     lines.iter_mut().for_each(|line| line.address = None);
-                    None
+                    #[cfg(feature = "dtls")]
+                    let timeout = (self.state()).handle_timeout_offline(&mut lines, datagram);
+                    #[cfg(not(feature = "dtls"))]
+                    let timeout = None;
+                    timeout
                 }
             };
             if !is_storing {
@@ -810,6 +843,8 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
         state.is_connecting = lines.iter().any(|line| line.link.is_connecting());
         state.collect();
         let sessions = lines.iter().filter_map(|line| line.link.poll_timeout());
+        #[cfg(feature = "dtls")]
+        let sessions = sessions.chain(state.forget_old_sessions());
         sessions.chain(state.endpoint.poll_timeout()).min()
     }
 
@@ -935,6 +970,13 @@ impl<O: Objects, R: Random + Clone, const S: usize> Endpoint<O, R, S> {
         let mut failures = state.dtls_failures.iter();
         let (_, failure) = failures.find(|(id, _)| *id == short_server_id)?;
         Some(*failure)
+    }
+
+    /// How many sessions it has for the next handshakes to go on with. It is for tests.
+    #[cfg(feature = "dtls")]
+    #[doc(hidden)]
+    pub fn kept_sessions(&self) -> usize {
+        self.state().last_sessions.len()
     }
 
     /// Says which servers the device has registered with since its last bootstrap, for a device that has

@@ -828,6 +828,52 @@ fn after_a_handshake_that_failed_the_next_one_is_a_full_one() {
     assert_eq!(*front.resumed.borrow(), [false, false]);
 }
 
+const DAY: u32 = 24 * 60 * 60;
+
+/// RFC 5246, appendix F.1.4. The client has nothing else to do by then, and its session goes on.
+#[test]
+fn it_forgets_its_last_session_after_a_day() {
+    for has_network in [true, false] {
+        let (mut world, front) = registers_with(Register::new("device", 3 * DAY));
+        assert!(!world.client.has_kept_session());
+        world.client.register();
+        assert_eq!(world.until_event(1), Event::Registered);
+        world.plug(has_network);
+        world.skip(u64::from(DAY) - 60);
+        assert!(world.client.has_kept_session());
+        world.skip(60);
+        assert!(!world.client.has_kept_session());
+        world.plug(true);
+        world.pass(5);
+        assert_works(&mut world, &front);
+        assert_eq!(front.connected.borrow().len(), 1);
+    }
+}
+
+/// What one server has given is not for another, also with the same key (RFC 5246, section 7.4.1.2).
+#[test]
+fn it_asks_no_other_server_to_go_on_with_its_session() {
+    let (mut world, first) = registered();
+    let server = Rc::new(RefCell::new(test_server()));
+    let second = Front::start(&mut world, SECOND_PORT, IDENTITY, KEY, server);
+    for (front, port, asks) in [
+        (&first, SECURE_PORT, true),
+        (&second, SECOND_PORT, false),
+        (&second, SECOND_PORT, true),
+        (&first, SECURE_PORT, false),
+    ] {
+        let asked = front.asks();
+        let handshakes = front.connected.borrow().len();
+        world.stop_client();
+        let key = PreSharedKey::new(IDENTITY, KEY).unwrap();
+        world.remote = Remote::secure((SERVER, port), key);
+        world.run_client();
+        world.client.register();
+        world.until(5, |_| front.connected.borrow().len() > handshakes);
+        assert_eq!(*asked.borrow(), [asks], "{port}");
+    }
+}
+
 /// RFC 9325, section 4.4, and LwM2M Transport 1.1, section 6.4.3.
 #[test]
 fn a_session_that_has_sent_as_much_as_its_key_is_good_for_is_replaced_once_nothing_is_under_way() {
@@ -1324,6 +1370,76 @@ fn a_bootstrap_over_dtls_does_not_wait_for_a_request_of_the_run_before() {
     assert_eq!(*front.resumed.borrow(), [false, true]);
 }
 
+/// RFC 5246, appendix F.1.4. The bootstrap waits for the network meanwhile.
+#[test]
+fn a_bootstrap_forgets_its_last_session_after_a_day() {
+    for (seconds, is_there) in [(DAY - 60, true), (DAY, false)] {
+        let mut world = quiet_world();
+        let front = provision(&mut world);
+        front.to_device.set(|index| match index {
+            // The handshake, and no answer to the request.
+            0..3 => Fate::Arrives,
+            _ => Fate::Lost,
+        });
+        let stop = Rc::new(Signal::<NoopRawMutex, ()>::new());
+        let kept = Rc::new(Cell::new(None));
+        let (stops, to, stack) = (Rc::clone(&stop), Rc::clone(&kept), world.device);
+        world.spawn(async move {
+            let mut objects = objects();
+            let server = remote(&objects.0.accounts[&0]).unwrap();
+            let mut buffers = Buffers::<1280>::new();
+            let parameters = BootstrapRequest::new("device");
+            let config = default_bootstrap_config();
+            let mut device = Bootstrap::new(parameters, config, count as Random).unwrap();
+            let store = async |_: &Bootstrapped, _: &Objects| Ok::<_, Infallible>(());
+            let run = device.run(stack, server, &mut buffers, &mut objects, store);
+            select(run, stops.wait()).await;
+            to.set(Some(device.has_kept_session()));
+            pending().await
+        });
+        world.until(5, |_| front.connected.borrow().len() == 1);
+        world.pass(1);
+        world.plug(false);
+        world.skip(seconds.into());
+        stop.signal(());
+        world.settle();
+        assert_eq!(kept.get(), Some(is_there));
+    }
+}
+
+/// What one server has given is not for another, also with the same key (RFC 5246, section 7.4.1.2).
+#[test]
+fn a_bootstrap_asks_no_other_server_to_go_on_with_its_session() {
+    let mut world = quiet_world();
+    let mut start = |port| {
+        let server = Rc::new(RefCell::new(test_server()));
+        let front = Front::start(&mut world, port, "factory", BOOTSTRAP_KEY, server);
+        front.asks()
+    };
+    let (first, second) = (start(BOOTSTRAP_PORT), start(SECOND_PORT));
+    let ended = Rc::new(Cell::new(false));
+    let (ends, stack) = (Rc::clone(&ended), world.device);
+    world.spawn(async move {
+        let mut objects = objects();
+        let mut buffers = Buffers::<1280>::new();
+        let parameters = BootstrapRequest::new("device");
+        let config = default_bootstrap_config();
+        let mut device = Bootstrap::new(parameters, config, count as Random).unwrap();
+        let store = async |_: &Bootstrapped, _: &Objects| Ok::<_, Infallible>(());
+        for port in [BOOTSTRAP_PORT, BOOTSTRAP_PORT, SECOND_PORT] {
+            let key = PreSharedKey::new("factory", BOOTSTRAP_KEY).unwrap();
+            let server = Remote::secure((SERVER, port), key);
+            let run = device.run(stack, server, &mut buffers, &mut objects, store);
+            assert!(run.await.is_err(), "it is no bootstrap server");
+        }
+        ends.set(true);
+        pending().await
+    });
+    world.until(1000, |_| ended.get());
+    assert_eq!(*first.borrow(), [false, true]);
+    assert_eq!(*second.borrow(), [false]);
+}
+
 /// A bootstrap server that says what it has seen.
 fn heard(world: &mut World) -> (Front, Rc<RefCell<Vec<Said>>>) {
     let provider = |_: &_, _: &BootstrapRequest| {
@@ -1574,6 +1690,49 @@ fn an_endpoint_begins_anew_with_a_server_whose_account_a_bootstrap_has_written()
     it.until_registered(5);
     for front in [&it.provisioning, &it.first, &it.second] {
         assert_eq!(*front.resumed.borrow(), [false, false]);
+    }
+}
+
+/// What is over is forgotten, and a device that is bootstrapped often does not keep more and more.
+#[test]
+fn an_endpoint_has_only_the_sessions_of_the_accounts_that_it_has() {
+    let mut it = Several::new();
+    it.until_registered(5);
+    it.world.pass(10);
+    let kept = it.endpoint.kept_sessions();
+    assert!((2..=3).contains(&kept), "{kept}");
+    for count in 2..5 {
+        it.endpoint.bootstrap().unwrap();
+        let first = Rc::clone(&it.first.connected);
+        it.world.until(30, |_| first.borrow().len() == count);
+        it.until_registered(5);
+        it.world.pass(10);
+        assert_eq!(it.endpoint.kept_sessions(), kept);
+    }
+}
+
+/// RFC 5246, appendix F.1.4. The endpoint has nothing else to do by then.
+#[test]
+fn an_endpoint_forgets_its_last_sessions_after_a_day() {
+    for has_network in [true, false] {
+        let mut accounts = two_accounts();
+        accounts.iter_mut().for_each(|it| it.lifetime = 3 * DAY);
+        let parameters = Register::new("device", 3 * DAY);
+        let mut it = Several::given(accounts, remote, parameters, default_endpoint_config());
+        it.until_registered(5);
+        it.world.pass(30);
+        it.world.plug(has_network);
+        it.world.skip(u64::from(DAY) - 60);
+        assert!(it.endpoint.kept_sessions() >= 2);
+        it.world.skip(60);
+        assert_eq!(it.endpoint.kept_sessions(), 0);
+        // The sessions that are open go on.
+        it.world.plug(true);
+        it.world.pass(5);
+        it.until_registered(5);
+        for front in [&it.first, &it.second] {
+            assert_eq!(front.connected.borrow().len(), 1);
+        }
     }
 }
 

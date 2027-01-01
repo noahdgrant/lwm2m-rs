@@ -89,6 +89,31 @@ pub(crate) enum Arrived<'a> {
     Alert(u8),
 }
 
+/// The last session, for the next handshake to go on with, and where its server is.
+#[cfg(feature = "dtls")]
+#[derive(Default)]
+pub(crate) struct Last(Option<(IpEndpoint, dtls::Session)>);
+
+#[cfg(feature = "dtls")]
+impl Last {
+    /// That of this server. One of another is dropped, which wipes its secret.
+    fn of(&mut self, server: IpEndpoint) -> Option<dtls::Session> {
+        self.0.take_if(|(other, _)| *other != server);
+        self.0.as_ref().map(|(_, session)| session.clone())
+    }
+
+    /// Forgets it if it is too old to go on with (RFC 5246, appendix F.1.4), and gives when it will be.
+    pub fn forget_old(&mut self, now: Duration) -> Option<Duration> {
+        let end = |session: &dtls::Session| Duration::from_nanos(session.ends_at().as_nanos());
+        self.0.take_if(|(_, session)| end(session) <= now);
+        self.0.as_ref().map(|(_, session)| end(session))
+    }
+
+    pub fn is_there(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
 /// What uses a link.
 pub(crate) trait Machine {
     /// Fills this from the application's source of randomness.
@@ -98,7 +123,7 @@ pub(crate) trait Machine {
     /// The last session with this server, which the next handshake goes on with. There is none after
     /// a handshake that failed.
     #[cfg(feature = "dtls")]
-    fn last_session(&mut self) -> &mut Option<dtls::Session>;
+    fn last_session(&mut self) -> &mut Last;
 
     fn arrived(&mut self, arrived: Arrived<'_>);
 }
@@ -128,7 +153,8 @@ pub(crate) struct Link<'a> {
 #[cfg(feature = "dtls")]
 fn step(
     socket: &UdpSocket<'_>,
-    to: Option<IpEndpoint>,
+    server: IpEndpoint,
+    has_network: bool,
     secure: &mut Secure,
     machine: &mut impl Machine,
     action: impl FnOnce(&mut Session, &mut dyn FnMut(Said<'_>)) -> Result<(), DtlsFailure>,
@@ -136,6 +162,7 @@ fn step(
     let Some(session) = &mut secure.session else {
         return false;
     };
+    let to = has_network.then_some(server);
     let mut has_left = false;
     let was_connecting = !session.is_connected;
     let has_failed = &mut secure.has_failed;
@@ -149,12 +176,12 @@ fn step(
         Said::Alert(alert) => machine.arrived(Arrived::Alert(alert)),
     });
     if was_connecting && session.is_connected {
-        *machine.last_session() = session.kept();
+        *machine.last_session() = Last(session.kept().map(|session| (server, session)));
     }
     if let Err(failure) = result {
         let was_connected = session.is_connected;
         if !was_connected {
-            *machine.last_session() = None;
+            *machine.last_session() = Last(None);
         }
         let alert = session.alert.filter(|_| failure.alert() != session.alert);
         secure.session = None;
@@ -264,11 +291,16 @@ impl<'a> Link<'a> {
         }
         #[cfg(feature = "dtls")]
         {
-            let to = self.to();
+            let (server, has_network) = (self.server, self.address.is_some());
             if let Some(secure) = &mut self.secure {
-                step(&self.socket, to, secure, machine, |session, said| {
-                    session.receive(length, buffer, now(), said)
-                });
+                step(
+                    &self.socket,
+                    server,
+                    has_network,
+                    secure,
+                    machine,
+                    |session, said| session.receive(length, buffer, now(), said),
+                );
                 return true;
             }
         }
@@ -281,15 +313,19 @@ impl<'a> Link<'a> {
     /// it then begins. The buffer is only for DTLS.
     #[cfg_attr(not(feature = "dtls"), expect(unused_variables))]
     pub fn send(&mut self, datagram: &[u8], buffer: &mut [u8], machine: &mut impl Machine) -> bool {
-        let to = self.to();
+        #[cfg(feature = "dtls")]
+        let (server, has_network) = (self.server, self.address.is_some());
         #[cfg(feature = "dtls")]
         if let Some(secure) = &mut self.secure {
             return match &secure.session {
-                Some(session) if session.is_connected => {
-                    step(&self.socket, to, secure, machine, |session, said| {
-                        session.send(datagram, buffer, now(), said)
-                    })
-                }
+                Some(session) if session.is_connected => step(
+                    &self.socket,
+                    server,
+                    has_network,
+                    secure,
+                    machine,
+                    |session, said| session.send(datagram, buffer, now(), said),
+                ),
                 Some(_) => false,
                 None => {
                     self.connect(buffer, machine);
@@ -297,7 +333,7 @@ impl<'a> Link<'a> {
                 }
             };
         }
-        transmit(&self.socket, to, datagram)
+        transmit(&self.socket, self.to(), datagram)
     }
 
     /// Whether datagrams get to the server as soon as they are sent. Otherwise there has to be a
@@ -332,7 +368,7 @@ impl Link<'_> {
                     return;
                 }
             };
-            let last = machine.last_session().clone();
+            let last = machine.last_session().of(self.server);
             let session = Session::new(config, |seed| machine.random(seed), last.as_ref(), now());
             secure.session = Some(session);
             if core::mem::take(&mut secure.needs_port) {
@@ -345,13 +381,32 @@ impl Link<'_> {
     /// Does what is due.
     pub fn handle_timeout(&mut self, buffer: &mut [u8], machine: &mut impl Machine) {
         if self.poll_timeout().is_some_and(|at| at <= now()) {
-            let to = self.to();
+            let (server, has_network) = (self.server, self.address.is_some());
             if let Some(secure) = &mut self.secure {
-                step(&self.socket, to, secure, machine, |session, said| {
-                    session.handle_timeout(buffer, now(), said)
-                });
+                step(
+                    &self.socket,
+                    server,
+                    has_network,
+                    secure,
+                    machine,
+                    |session, said| session.handle_timeout(buffer, now(), said),
+                );
             }
         }
+    }
+
+    /// Does what is due while there is no network, and gives when there is more: a session forgets its
+    /// secret when it is too old (RFC 5246, appendix F.1.4). A handshake has no time meanwhile.
+    pub fn handle_timeout_offline(
+        &mut self,
+        buffer: &mut [u8],
+        machine: &mut impl Machine,
+    ) -> Option<Duration> {
+        if !self.is_connected() {
+            return None;
+        }
+        self.handle_timeout(buffer, machine);
+        self.poll_timeout()
     }
 
     fn session(&self) -> Option<&Session> {

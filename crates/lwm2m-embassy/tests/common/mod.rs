@@ -410,6 +410,13 @@ impl World {
         }
     }
 
+    /// Lets this much time pass at once. Nothing else should be due in it, as that is late then.
+    pub fn skip(&mut self, seconds: u64) {
+        self.settle();
+        MockDriver::get().advance(Duration::from_secs(seconds));
+        self.settle();
+    }
+
     pub fn pass(&mut self, seconds: u64) {
         let end = Instant::now() + Duration::from_secs(seconds);
         self.until(seconds, |_| Instant::now() >= end);
