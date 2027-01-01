@@ -91,6 +91,7 @@ impl<'a> ServerUri<'a> {
                 host: host_option,
                 path: segments,
                 query: query.unwrap_or(Some(Vec::new()))?,
+                is_open: false,
             },
         })
     }
@@ -122,12 +123,24 @@ pub(crate) struct Destination {
     /// Where the paths of LwM2M, such as `/rd`, are below.
     path: Vec<String>,
     query: Vec<String>,
+    /// Whether it is known that there is no security.
+    is_open: bool,
 }
 
 impl Destination {
     /// Nothing for what is no URI of a server.
     pub(crate) fn of(uri: &str) -> Self {
-        ServerUri::parse(uri).map_or_else(Self::default, |parts| parts.destination)
+        let scheme = uri.split_once("://").map(|(scheme, _)| scheme);
+        Self {
+            is_open: scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("coap")),
+            ..ServerUri::parse(uri).map_or_else(Self::default, |parts| parts.destination)
+        }
+    }
+
+    /// Whether the server can know who the device is. It may leave out its name only when the security
+    /// protocol gives the server the same (LwM2M Core 1.1.1, section 7.3.1). LwM2M 1.0 always has it.
+    pub(crate) fn knows(&self, name: Option<&str>) -> bool {
+        !self.is_open || name.is_some()
     }
 
     pub(crate) fn of_host(host: &str) -> Self {

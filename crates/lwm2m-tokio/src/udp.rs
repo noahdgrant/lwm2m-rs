@@ -63,6 +63,8 @@ const TIMES_ASKED: usize = 256;
 #[derive(Debug)]
 pub struct UdpConnector {
     host: String,
+    /// That of the server, if this is not what a DTLS connector sends with.
+    uri: String,
     port: u16,
     known: Known,
     /// What the name stands for in a test.
@@ -155,6 +157,7 @@ impl UdpConnector {
             return Err(InvalidServer);
         }
         Ok(Self {
+            uri: format!("coap://{server}"),
             host: bracketed.unwrap_or(host).to_owned(),
             port,
             known: Known::default(),
@@ -251,6 +254,10 @@ impl Connector for UdpConnector {
 
     fn server_host(&self) -> Option<&str> {
         Some(&self.host)
+    }
+
+    fn server_uri(&self) -> Option<&str> {
+        Some(&self.uri)
     }
 
     fn go_on_from(&mut self, earlier: &Self) {
@@ -814,6 +821,8 @@ mod tests {
         for (server, host) in [("a.example:1", "a.example"), ("[::1]:1", "::1")] {
             let connector = UdpConnector::new(server).unwrap();
             assert_eq!(connector.server_host(), Some(host));
+            let uri = format!("coap://{server}");
+            assert_eq!(connector.server_uri(), Some(&*uri));
         }
         let account = |uri: &str| {
             let account = SecurityAccount::server(1, uri, Credentials::None);

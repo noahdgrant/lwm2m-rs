@@ -549,6 +549,9 @@ pub enum Failure {
     GivenUp,
     /// The message could not be sent.
     NotSent(SendError),
+    /// The parameters have no endpoint name, and the URI of the server is without security, so the server
+    /// could not know which device it is (LwM2M Core 1.1.1, section 7.3.1). Nothing was sent.
+    NoName,
     /// The block-wise transfer of the message, or of the response, could not go on, or
     /// the response was rejected.
     Transfer(blockwise::Failure),
@@ -1074,6 +1077,9 @@ impl<R: Random> Client<R> {
     /// [`set_server_host`](Self::set_server_host). The path, if it has one, is before those of a
     /// Register and a Send, and so `/lwm2m/rd` here (LwM2M Transport 1.1, section 6.4.3), and these
     /// have its query too. The registration is where the server says.
+    ///
+    /// When the scheme is `coap` the parameters need an [endpoint name](Register::endpoint):
+    /// [`Failure::NoName`].
     ///
     /// What [`ServerUri`](crate::ServerUri) cannot read is as an address without a path.
     pub fn set_server_uri(&mut self, uri: &str) {
@@ -2875,6 +2881,12 @@ impl<R: Random> Client<R> {
         // Nothing is answered until the client is registered.
         self.end_registration();
         self.state = State::Registering { leaving };
+        if !self
+            .destination
+            .knows(self.wanted.parameters.endpoint.as_deref())
+        {
+            return self.register_failed(Failure::NoName, leaving.is_some(), now);
+        }
         let sent = match self.wanted.register_request(&self.destination) {
             Ok(request) => self.send(request, now),
             // `wanted` was checked.
@@ -4166,6 +4178,29 @@ mod tests {
         let client = Client::new(unnamed, &mut plain(""), Config::default(), random);
         let expected = RegistrationError::Parameter(ParameterError::Missing("ep"));
         assert_eq!(client.err(), Some(expected));
+    }
+
+    /// LwM2M Core 1.1.1, section 7.3.1.
+    #[test]
+    fn a_device_without_a_name_registers_only_over_dtls() {
+        for (uri, is_sent) in [("coap://a", false), ("coaps://a", true)] {
+            let mut unnamed = Register::new("dev", 300);
+            unnamed.endpoint = None;
+            let random = |_: &mut [u8]| {};
+            let objects = &mut plain("</1/0>,</3/0>");
+            let mut client = Client::new(unnamed, objects, Config::default(), random).unwrap();
+            client.set_server_uri(uri);
+            client.register(START);
+            assert_eq!(client.poll_transmit(START).is_some(), is_sent, "{uri}");
+            let failed = matches!(
+                client.poll_event(),
+                Some(Event::RegisterFailed {
+                    failure: Failure::NoName,
+                    ..
+                })
+            );
+            assert_eq!(failed, !is_sent, "{uri}");
+        }
     }
 
     /// RFC 7252, section 4.6, and section 9.1 for the limit that a DTLS session may have.

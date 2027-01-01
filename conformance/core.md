@@ -263,7 +263,7 @@ The rules are in our own words. "1.0.2" is the section of LwM2M 1.0.2 with the s
 
 | Rule | 1.0.2 | What it says | For | Have | Shown by |
 |---|---|---|---|---|---|
-| 7.3-1 | – | The name is given when the security protocol does not have an identity for the server to go by | Client | Partly | `only_lwm2m_1_0_requires_the_endpoint_name`, `a_wrong_register_is_refused`. The application decides whether to give it. Our server refuses a client that it has no name of. In 1.0.2 (5.3.1) it always is |
+| 7.3-1 | – | The name is given when the security protocol does not have an identity for the server to go by | Client | Yes | `a_device_without_a_name_asks_only_a_bootstrap_server_over_dtls`, `a_device_without_a_name_registers_only_over_dtls`, `a_wrong_register_is_refused`. A server with a `coap` URI is not asked without a name. A `lwm2m_client::Client` or `lwm2m_embassy::Client` that runs without an `Endpoint` goes by the URI that it is told (`set_server_uri`). Over DTLS the application decides whether to give it. Our server refuses a client that it has no name of. In 1.0.2 (5.3.1) it always is |
 | 7.3-2 | 6.3 | 0 and 65535 are no Short Server ID of a server | Client | Yes | `a_configuration_that_is_not_consistent_can_be_corrected` |
 | 7.3-3 | 6.3 | 65535 is not the ID of an object, an instance, a resource or a resource instance | Both | Yes | `a_path_with_the_reserved_id_is_not_valid`, `malformed_tlv_is_refused`, `the_reserved_id_is_not_written`. 1.0.2 says it only of the ID of an instance of an object |
 | 7.3.1-1 | 5.3.1 | The name is unique at each server | Client | Does not apply | The application gives it |

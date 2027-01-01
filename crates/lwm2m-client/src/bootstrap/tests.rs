@@ -434,6 +434,30 @@ fn bootstrapped(short_server_id: u16) -> ServerInstance {
     account
 }
 
+/// LwM2M Core 1.1.1, section 7.3.1.
+#[test]
+fn a_device_without_a_name_asks_only_a_bootstrap_server_over_dtls() {
+    for (uri, is_asked) in [
+        ("coap://bootstrap.example.com", false),
+        ("CoAP://%zz", false),
+        ("coaps://bootstrap.example.com", true),
+    ] {
+        let account = SecurityAccount::bootstrap(uri, Credentials::None);
+        let mut setup = Setup::with(Config::default(), account);
+        setup.bootstrap.parameters.endpoint = None;
+        setup.start().unwrap();
+        if is_asked {
+            assert_eq!(queries(&setup.sent()), ["pct=112"]);
+            continue;
+        }
+        let Event::Failed { failure, .. } = setup.event() else {
+            panic!("no failure");
+        };
+        assert_eq!(failure, Failure::NoName);
+        assert_eq!(setup.bootstrap.poll_transmit(setup.now), None);
+    }
+}
+
 /// LwM2M Transport 1.1.1, section 6.4.2, and RFC 7252, section 6.4.
 #[test]
 fn a_bootstrap_request_has_the_path_and_the_query_of_the_uri_of_its_server() {

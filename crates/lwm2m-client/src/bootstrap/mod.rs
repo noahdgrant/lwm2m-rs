@@ -361,6 +361,9 @@ pub enum Failure {
     /// The Bootstrap-Request could not be sent. With [`SendError::TooFast`] it does not count as one
     /// of the attempts ([`Retry::count`]).
     NotSent(SendError),
+    /// The parameters have no endpoint name, and the URI of the bootstrap server is without security, so
+    /// the server could not know which device it is (LwM2M Core 1.1.1, section 7.3.1). Nothing was sent.
+    NoName,
     /// The block-wise transfer of the Bootstrap-Request, or of the response, could not go on,
     /// or the response was rejected.
     Transfer(blockwise::Failure),
@@ -1150,6 +1153,9 @@ impl<R: Random> Bootstrap<R> {
 
     fn send_request(&mut self, now: Duration) {
         self.forget_refused();
+        if !(self.destination).knows(self.parameters.endpoint.as_deref()) {
+            return self.failed(Failure::NoName, now);
+        }
         let mut request = Packet::new();
         request.header.set_type(MessageType::Confirmable);
         request.header.code = MessageClass::Request(RequestType::Post);
