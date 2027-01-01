@@ -1587,7 +1587,7 @@ fn links_may_be_to_what_is_written_later_and_have_to_be_links() {
     setup.more = vec![Box::new(Place::default())];
     let mut setup = setup.accepted();
     let links = |text: &str| of(3304, 5752, Value::CoreLink(text.into()));
-    for text in ["not a link", "</1/1>,"] {
+    for text in ["not a link", "</1/1>,", "</1/1>, </1/1>"] {
         // As a string, as it cannot be written as links.
         let answer = setup.write("/3304/0", &[of(3304, 5752, text)]);
         assert_eq!(answer, ResponseType::BadRequest, "{text}");

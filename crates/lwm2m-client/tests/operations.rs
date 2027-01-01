@@ -3557,6 +3557,10 @@ fn a_position_that_is_not_finite_cannot_be_read_in_senml() {
 fn links_that_are_none_are_not_sent() {
     let mut peer = Peer::new(objects());
     let light = peer.objects.2.lights.get_mut(&0).unwrap();
+    // The grammar of RFC 6690, section 2, has no space after a comma.
+    light.links = BTreeMap::from([(1, "</3/0>, </1/0>".into())]);
+    assert_eq!(code(&peer.get("/3311/0/9")), "5.00");
+    let light = peer.objects.2.lights.get_mut(&0).unwrap();
     light.links = BTreeMap::from([(1, "</3/0>,".into())]);
     assert_eq!(code(&peer.get("/3311/0/9")), "5.00");
     for format in [JSON, SENML_CBOR, TLV] {

@@ -640,8 +640,7 @@ fn check_finite(nodes: &[Node]) -> Result<(), EncodeError> {
 /// Refuses a Corelnk that is no list of links (RFC 6690, section 2).
 fn check_links(nodes: &[Node]) -> Result<(), EncodeError> {
     for node in nodes {
-        if matches!(&node.value, Value::CoreLink(text) if links::parse(text).any(|link| link.is_err()))
-        {
+        if matches!(&node.value, Value::CoreLink(text) if !links::is_strict(text)) {
             return Err(EncodeError::Value(node.path));
         }
     }

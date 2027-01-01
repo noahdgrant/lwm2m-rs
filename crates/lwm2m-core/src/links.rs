@@ -303,6 +303,9 @@ impl fmt::Display for ObjectLinks {
 /// recognised. When the client has an alternate path, links
 /// are read with it in front, and without. Any link counts for [`DecodeOptions::max_values`].
 /// Nothing follows an error.
+///
+/// Only what the grammar of RFC 6690, section 2, has is a list of links here, as no payload can be made
+/// of any other. What a peer lists of itself is read with less care.
 pub fn linked_instances<'a>(
     text: &'a str,
     options: DecodeOptions<'a>,
@@ -317,7 +320,7 @@ pub fn linked_instances<'a>(
         Some((number(object)?, number(instance)?))
     };
     let mut left = options.max_values;
-    let mut links = parse(text);
+    let mut links = scan(text, true);
     core::iter::from_fn(move || {
         loop {
             let link = match links.next()? {
@@ -325,7 +328,7 @@ pub fn linked_instances<'a>(
                 Err(error) => return Some(Err(error)),
             };
             let Some(fewer) = left.checked_sub(1) else {
-                links = parse("");
+                links = scan("", true);
                 return Some(Err(ParseLinksError::TooManyLinks));
             };
             left = fewer;
@@ -338,7 +341,16 @@ pub fn linked_instances<'a>(
 
 /// Reads a list of links, one at a time. Nothing follows an error.
 pub(crate) fn parse(text: &str) -> impl Iterator<Item = Result<Link<'_>, ParseLinksError>> {
-    let mut rest = Scanner(text);
+    scan(text, false)
+}
+
+/// Whether it is a list of links as the grammar has it (RFC 6690, section 2).
+pub(crate) fn is_strict(text: &str) -> bool {
+    scan(text, true).all(|link| link.is_ok())
+}
+
+fn scan(text: &str, strict: bool) -> impl Iterator<Item = Result<Link<'_>, ParseLinksError>> {
+    let mut rest = Scanner(text, strict);
     core::iter::from_fn(move || {
         if rest.0.is_empty() {
             return None;
@@ -365,7 +377,7 @@ pub(crate) struct Link<'a> {
 impl<'a> Link<'a> {
     /// The value of the attribute's first occurrence.
     pub(crate) fn attribute(&self, name: &str) -> Option<Cow<'a, str>> {
-        let mut rest = Scanner(self.attributes);
+        let mut rest = Scanner(self.attributes, false);
         while let Ok(Some((key, value))) = rest.attribute() {
             if key == name {
                 return Some(unescape(value));
@@ -384,6 +396,70 @@ impl<'a> Link<'a> {
     }
 }
 
+/// Whether a target is a URI or a reference (RFC 3986). One may have characters beyond ASCII, as the
+/// percent-encoding is decoded (RFC 6690, section 2).
+fn is_reference(target: &str) -> bool {
+    let is_allowed = |c: char| match c {
+        ' ' | '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}' => false,
+        _ => !c.is_control(),
+    };
+    let mut encoded = target.split('%').skip(1);
+    target.chars().all(is_allowed)
+        && encoded.all(|rest| {
+            let code = rest.get(..2).unwrap_or_default();
+            code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
+/// How the value of an attribute is there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    None,
+    Token,
+    Quoted,
+}
+
+/// Whether the grammar has an attribute of this name with this value (RFC 6690, section 2).
+fn is_parameter(name: &str, form: Form, value: &str) -> bool {
+    // `parmname`, which one with a language has an asterisk after (RFC 5987, section 3.2.1).
+    let is_name = |c: char| c.is_ascii_alphanumeric() || "!#$&+-.^_`|~".contains(c);
+    let is_token = |c: char| c.is_ascii_graphic() && !"\",;\\".contains(c);
+    // A reg-rel-type, or a URI.
+    let is_relation = |text: &str| {
+        let is_known = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || ".-".contains(c);
+        text.starts_with(|c: char| c.is_ascii_lowercase()) && text.chars().all(is_known)
+            || text.contains(':') && is_reference(text)
+    };
+    let bare = name.strip_suffix('*').unwrap_or(name);
+    if bare.is_empty() || !bare.chars().all(is_name) {
+        return false;
+    }
+    if form == Form::Token && (value.is_empty() || !value.chars().all(is_token)) {
+        return false;
+    }
+    match name {
+        "rel" | "rev" | "rt" | "if" if form == Form::Quoted => {
+            let mut types = value.split(' ').filter(|text| !text.is_empty());
+            !value.is_empty()
+                && !value.starts_with(' ')
+                && !value.ends_with(' ')
+                && types.all(is_relation)
+        }
+        "rel" | "rev" | "rt" | "if" => form == Form::Token && is_relation(value),
+        "anchor" => form == Form::Quoted && is_reference(value),
+        "title" => form == Form::Quoted,
+        "type" => form != Form::None && value.contains('/'),
+        "sz" => {
+            form == Form::Token
+                && value.bytes().all(|byte| byte.is_ascii_digit())
+                && (value == "0" || !value.starts_with('0'))
+        }
+        "href" => false,
+        "hreflang" | "media" => form != Form::None,
+        _ => !name.ends_with('*') || form == Form::Token,
+    }
+}
+
 /// A value without the backslashes that only a quoted one has.
 fn unescape(value: &str) -> Cow<'_, str> {
     if !value.contains('\\') {
@@ -397,8 +473,9 @@ fn unescape(value: &str) -> Cow<'_, str> {
     Cow::Owned(core::iter::from_fn(next).collect())
 }
 
-/// What is left to read of CoRE Link Format (RFC 6690, section 2).
-struct Scanner<'a>(&'a str);
+/// What is left to read of CoRE Link Format (RFC 6690, section 2), and whether it has to be as the grammar
+/// has it.
+struct Scanner<'a>(&'a str, bool);
 
 impl<'a> Scanner<'a> {
     fn eat(&mut self, expected: char) -> bool {
@@ -430,7 +507,9 @@ impl<'a> Scanner<'a> {
         if !self.0.is_empty() {
             self.expect(',')?;
             // The specification's own example has a space here, which RFC 6690 does not.
-            self.0 = self.0.trim_start_matches(' ');
+            if !self.1 {
+                self.0 = self.0.trim_start_matches(' ');
+            }
             if self.0.is_empty() {
                 return Err(ParseLinksError::Format);
             }
@@ -442,6 +521,9 @@ impl<'a> Scanner<'a> {
         self.expect('<')?;
         let target = self.until(|c| c == '>');
         self.expect('>')?;
+        if self.1 && !is_reference(target) {
+            return Err(ParseLinksError::Format);
+        }
         let start = self.0;
         while self.attribute()?.is_some() {}
         let (attributes, _) = start.split_at(start.len() - self.0.len());
@@ -458,6 +540,7 @@ impl<'a> Scanner<'a> {
         if name.is_empty() {
             return Err(ParseLinksError::Format);
         }
+        let before = self.0;
         let value = if !self.eat('=') {
             ""
         } else if self.eat('"') {
@@ -465,6 +548,14 @@ impl<'a> Scanner<'a> {
         } else {
             self.until(|c| matches!(c, ';' | ',' | '"' | '\\' | ' '))
         };
+        let form = match before.strip_prefix('=') {
+            None => Form::None,
+            Some(quoted) if quoted.starts_with('"') => Form::Quoted,
+            Some(_) => Form::Token,
+        };
+        if self.1 && !is_parameter(name, form, value) {
+            return Err(ParseLinksError::Format);
+        }
         Ok(Some((name, value)))
     }
 
@@ -697,7 +788,7 @@ mod tests {
     #[test]
     fn the_instances_that_links_are_to_are_found_among_the_others() {
         let default = DecodeOptions::default();
-        let text = "</3/0>;title=\"</4/4>, a\",</3>,</3/0/1>;gt=23,</9/9>,</3/0/11/0>,</1/2/>, \
+        let text = "</3/0>;title=\"</4/4>, a\",</3>,</3/0/1>;gt=23,</9/9>,</3/0/11/0>,</1/2/>,\
                     </65535/65535>,<coap://x/5/0>,<//5/0>,<5/0>,</5/0?a>,</a/0>,</5/65536>,</>,<>";
         let expected = [(3, 0), (9, 9), (1, 2), (65535, 65535)];
         assert_eq!(linked(text, default), Ok(expected.into()));
@@ -707,6 +798,53 @@ mod tests {
         let options = default.with_root(Some(&root));
         let text = "</lwm2m/3/0>,</9/9>,</lwm2m>,</lwm2m/3>,</lwm2m2/3>,</a/3/0>";
         assert_eq!(linked(text, options), Ok(vec![(3, 0), (9, 9)]));
+    }
+
+    /// RFC 6690, section 2.
+    #[test]
+    fn the_links_that_a_value_has_are_as_the_grammar_has_them() {
+        for text in [
+            "",
+            "</3/0>",
+            "</3303/0/5700>;gt=23",
+            "<coap://a.example/b?c=d#e>;rel=next,<>;rt=\"oma.lwm2m  core.s\"",
+            "</a%2Fb>;obs;sz=0;ct=\"0 60\";title=\"one, \\\"two\\\"\";if=urn:a:b",
+            "</\u{e4}>;anchor=\"/b\";type=text/plain;title*=UTF-8''x;media=all;sz=12",
+        ] {
+            assert!(is_strict(text), "{text}");
+        }
+        for text in [
+            "</3/0>, </1/0>",
+            "</3/0>,",
+            "</a b>",
+            "</a%2>",
+            "</a>;",
+            "</a>;n\u{e4}me=1",
+            "</a>;a@b=1",
+            "</a>;*=1",
+            "</a>;a=",
+            "</a>;a=\u{e4}",
+            "</a>;sz=x",
+            "</a>;sz=012",
+            "</a>;sz=\"1\"",
+            "</a>;rt=Upper",
+            "</a>;rt",
+            "</a>;rt=\"\"",
+            "</a>;rt=\" a\"",
+            "</a>;anchor=/b",
+            "</a>;title=one",
+            "</a>;type=text",
+            "</a>;href=/b",
+            "</a>;media",
+        ] {
+            assert!(!is_strict(text), "{text}");
+        }
+        assert_eq!(
+            linked("</3/0>, </1/0>", DecodeOptions::default()),
+            Err(ParseLinksError::Format)
+        );
+        // A list of its own resources from a peer is read all the same.
+        assert!(parse("</3/0>, </1/0>;sz=x").all(|link| link.is_ok()));
     }
 
     #[test]

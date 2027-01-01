@@ -619,6 +619,7 @@ fn a_write_is_in_a_format_the_device_has() {
 fn what_cannot_be_sent_is_refused_at_once() {
     let (mut server, mut device, id) = registered(Config::default());
     let nodes = [text(MANUFACTURER, "x")];
+    let links = Node::new(MANUFACTURER, Value::CoreLink("</3/0>, </1/0>".into()));
     let instance = Path::ResourceInstance(3, 0, 7, 0);
     let mut threshold = AttributeChanges::default();
     threshold.step = Change::Set(1.0);
@@ -654,6 +655,11 @@ fn what_cannot_be_sent_is_refused_at_once() {
         (
             Request::write(DEVICE, nodes.clone()).with_format(DataFormat::Text),
             RequestError::Encode(EncodeError::Path(MANUFACTURER)),
+        ),
+        // The grammar of RFC 6690, section 2, has no space after a comma.
+        (
+            Request::write(DEVICE, [links]),
+            RequestError::Encode(EncodeError::Value(MANUFACTURER)),
         ),
         (
             Request::create_unnumbered(3, nodes).with_format(DataFormat::SenmlJson),
