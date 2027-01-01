@@ -71,8 +71,10 @@ With the feature `dtls` a server can be reached over `coaps`, with a pre-shared 
 | For registration and for bootstrap, and a key of its own for each server | Yes |
 | A new session when the server has lost or ended it, or the device has a new address | Yes |
 | To ask for a server by its name (SNI), with `PreSharedKey::with_server_name` or by its account. Anyone on the way can read it | Yes |
+| A new session goes on with the last one (RFC 7925, section 7), from memory and for 24 hours at most | Yes |
+| Small records, for a device with little memory, with `PreSharedKey::with_max_fragment_length` | Yes |
 | Certificates and raw public keys, other cipher suites, DTLS 1.3 | No |
-| Connection ID, and to resume a session | No |
+| Connection ID | No |
 
 The randomness that the application gives has to be good enough for keys. The [documentation](https://docs.rs/lwm2m-embassy/latest/lwm2m_embassy/#dtls) says what follows if it is not, and what the application needs in its `.cargo/config.toml`.
 

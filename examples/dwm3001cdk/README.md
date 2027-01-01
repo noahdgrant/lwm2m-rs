@@ -34,7 +34,7 @@ There are three features:
 
 - `dtls`: the board reaches the server over DTLS, with a pre-shared key. See below.
 - `queue-mode`: the board registers in Queue Mode, and gives up its address for a minute when it may sleep.
-- `soak`: for a run of days. The board says over the debug probe (RTT) each minute how long it has run, what it takes of the heap and the stack, and what has happened, and after a fault which one it was. It also sends each temperature, takes another address every 20 minutes, and has an object with a value of up to 4,000 bytes. A `HardFault at 0x20000000, called from 0x20000001` right after flashing is not the program's: it is the end of the routine with which probe-rs writes the flash.
+- `soak`: for a run of days. The board says over the debug probe (RTT) each minute how long it has run, what it takes of the heap and the stack, and what has happened, and after a fault which one it was, or after a panic where in the code it was, as there is no room for its text. It also sends each temperature, takes another address every 20 minutes, and has an object with a value of up to 4,000 bytes. A `HardFault at 0x20000000, called from 0x20000001` right after flashing is not the program's: it is the end of the routine with which probe-rs writes the flash.
 
 ## With DTLS
 
@@ -62,8 +62,8 @@ What `scripts/example.sh` says, with Rust 1.100 and `opt-level = "s"`, or `"z"` 
 | | Flash | RAM that is set aside |
 |---|---|---|
 | With the client | 440 KiB | 78 KiB |
-| With the client and DTLS (`--features dtls`) | 442 KiB | 102 KiB |
-| The same for a run of days (`--features soak,dtls`) | 505 KiB | 106 KiB |
+| With the client and DTLS (`--features dtls`) | 452 KiB | 103 KiB |
+| The same for a run of days (`--features soak,dtls`) | 498 KiB | 107 KiB |
 | Only the network (`--no-default-features`) | 27 KiB | 14 KiB |
 
 Of the RAM, 56 KiB is the heap, and 80 KiB with DTLS, as a handshake can take 15 KiB of it when someone forges datagrams. The README of the [STM32 example](../stm32-nucleo#with-dtls) says what DTLS takes of the heap and the stack, in an emulator. The rest of the chip's 128 KiB is for the stack.

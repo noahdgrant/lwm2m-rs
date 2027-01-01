@@ -301,7 +301,7 @@ Where to protect more would break a MUST of LwM2M, the default is what the text 
 - Another certificate for each name that clients ask a server for. A server has one.
 - DTLS with raw public keys or certificates on a microcontroller.
 - DTLS Connection ID. A client whose address changes needs a new handshake. It does that by itself when the address is its own. One that a NAT gives it, it cannot see, and it finds out when its next Update gets no answer.
-- To resume a DTLS session, which is not there yet. Our clients do a whole handshake each time.
+- To resume a DTLS session after a restart, or where a server connects to a device. Otherwise our clients and servers do, for 24 hours from the full handshake at most.
 - DTLS with a peer that does not have the Extended Master Secret (RFC 7627). It cannot connect. Nor can our client connect to a server that does not acknowledge the extension `renegotiation_info` (RFC 5746).
 - A bootstrap at once for a client whose pre-shared key or raw public key the server refuses. Our server says so with a DTLS alert: decrypt_error for a pre-shared key, whether the identity or the key is wrong, 55 seconds after the handshake began, and handshake_failure for a raw public key. The specification has a client try again after both, so it bootstraps only once all attempts have failed. The alerts after which it would bootstrap at once are for certificates, and must not be used with raw public keys. For a wrong pre-shared key Leshan's server says nothing.
 - CoAP over TCP, SMS and non-IP transports, and OSCORE.

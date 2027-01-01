@@ -81,8 +81,7 @@
 //!
 //! The only cipher suite is `TLS_PSK_WITH_AES_128_CCM_8`, which every LwM2M server that takes such
 //! keys has to have (LwM2M Transport 1.1, section 5.2.8.1). There are no certificates, no raw public
-//! keys, no Connection ID (RFC 9146), and a session is not resumed: each begins with a whole
-//! handshake.
+//! keys and no Connection ID (RFC 9146).
 //!
 //! A session is made when there is something to send, and again when it is needed:
 //!
@@ -97,6 +96,15 @@
 //!   Until the client has one of these to send the server cannot reach it.
 //! - Once the client has deregistered, or a bootstrap is over, the server is told that the session
 //!   has ended. When the future of a `run` is dropped it is not.
+//!
+//! A new session goes on with the secret of the last one with that server, if the server still has it
+//! (RFC 7925, section 7). Its handshake has fewer messages, and the session has keys of its own. The
+//! secret is in memory only, for 24 hours from the full handshake at most (RFC 5246, appendix F.1.4). It
+//! goes when a handshake fails, and when the account of an [`Endpoint`] changes. Each bootstrap of an
+//! [`Endpoint`] begins with a full handshake.
+//!
+//! A device with smaller [`Buffers`] asks for records that fit, with
+//! `PreSharedKey::with_max_fragment_length` (RFC 7925, section 15).
 //!
 //! With a key that is not the server's there is no session, and registering fails like with a server
 //! that does not answer. `Client::dtls_failure` says more, as far as the server does: some do not
