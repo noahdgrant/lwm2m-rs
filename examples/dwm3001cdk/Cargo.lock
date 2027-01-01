@@ -344,7 +344,7 @@ dependencies = [
 [[package]]
 name = "dtls-rs"
 version = "0.1.0"
-source = "git+https://github.com/noahdgrant/dtls-rs?rev=fe05fe80dcacb46f3b96b4d41f05a3ae7ada7aae#fe05fe80dcacb46f3b96b4d41f05a3ae7ada7aae"
+source = "git+https://github.com/noahdgrant/dtls-rs?rev=98092ec62634e3b2e376b491a876e2df2360961e#98092ec62634e3b2e376b491a876e2df2360961e"
 dependencies = [
  "arrayvec",
  "chacha20",
