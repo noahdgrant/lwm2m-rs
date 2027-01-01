@@ -14,7 +14,7 @@ use ValueType::{Boolean, Float, Integer, ObjectLink, Opaque, String, Unsigned};
 
 /// An object whose instances have what was written to them.
 pub struct Table {
-    id: u16,
+    pub id: u16,
     resources: &'static [Resource],
     is_multiple: bool,
     version: Option<Version>,
@@ -132,13 +132,21 @@ pub fn portfolio() -> Table {
 }
 
 /// Instance 0 is for what the device sends, and 1 for what the server does.
-pub fn container() -> Table {
+pub fn container(version: Version) -> Table {
     const RESOURCES: &[Resource] = &[Resource::read_write(0, Opaque).multiple().mandatory()];
     let data = |bytes: &[u8]| Contents::from_iter([(0, Value::Opaque(bytes.into()))]);
-    Table::new(19, RESOURCES)
+    let mut table = Table::new(19, RESOURCES)
         .multiple()
         .with(0, [(0, data(b"46.3"))])
-        .with(1, [(0, data(b""))])
+        .with(1, [(0, data(b""))]);
+    table.version = Some(version);
+    table
+}
+
+/// OSCORE with its Sender ID, which could be read if the object was any other. No server may see it.
+pub fn oscore() -> Table {
+    const RESOURCES: &[Resource] = &[Resource::read(1, String)];
+    Table::new(21, RESOURCES).with(0, [(1, "01".into())])
 }
 
 /// Event Log. The test cases write to 4011, which the OMA registry has as one that is executed.

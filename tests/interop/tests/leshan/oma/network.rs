@@ -6,13 +6,12 @@ use lwm2m_client::Event;
 use lwm2m_core::{
     data::{DataFormat, Node, Value},
     links::Version,
-    registration::ProtocolVersion,
 };
 use lwm2m_interop::Network;
 use lwm2m_server::Config;
 use lwm2m_tokio::default_client_config;
 
-use super::{Asker, Device, Objects, bare, node, path, register};
+use super::{Asker, Device, Objects, VERSIONS, bare, node, path, register};
 
 const TLV: Option<DataFormat> = Some(DataFormat::Tlv);
 
@@ -32,15 +31,18 @@ fn cellular(version: Version) -> Vec<Node> {
     nodes
 }
 
-/// Cases 1200 to 1204.
+/// Cases 1200 to 1204. The last is for version 1.0 of the object in the document for LwM2M 1.0, and for
+/// 1.1 in the other. A client leaves out 1.0, as it may (LwM2M 1.0.2, table 19).
 #[tokio::test]
 async fn we_ask_our_client_of_its_cellular_network_as_in_the_oma_cases() {
-    for version in [Version(1, 0), Version(1, 1)] {
+    let of_objects = [Version(1, 0), Version(1, 1)];
+    let all = VERSIONS.map(|of_client| of_objects.map(|version| (of_client, version)));
+    for (of_client, version) in all.into_iter().flatten() {
         let _network = Network::new();
         let asker = Asker::ours("127.0.0.1:5683", Config::default()).await;
-        let parameters = register(ProtocolVersion::V1_1);
+        let parameters = register(of_client);
         let config = default_client_config();
-        let mut device = Device::with_cellular(asker, parameters, config, version).await;
+        let mut device = Device::with_objects(asker, parameters, config, version).await;
         let found = device.asker.discover("/10").await.unwrap();
         let (_, attributes) = &found[0];
         let said = attributes.get("ver").map(String::as_str);
@@ -64,7 +66,7 @@ async fn we_ask_our_client_of_its_cellular_network_as_in_the_oma_cases() {
             let written = device.asker.write("/10/0/14", &active, TLV).await;
             assert_eq!(written, Ok(()));
             assert_eq!(device.read("/10/0/14", TLV).await, active);
-            observed = vec!["/10/0/13", "/10/0/14"];
+            observed.extend(["/10/0/13", "/10/0/14"]);
         }
         for at in &observed {
             let written = device.asker.write_attributes(at, "pmin=1&pmax=2").await;
@@ -88,9 +90,7 @@ async fn we_ask_our_client_of_its_cellular_network_as_in_the_oma_cases() {
 }
 
 /// Cases 2000 and 2001.
-#[tokio::test]
-async fn we_use_the_event_log_of_our_client_as_in_the_oma_cases() {
-    let device = Device::of_ours().await;
+async fn uses_the_event_log(device: Device) {
     let mut expected = vec![
         node("/20/0/4010", 0),
         node("/20/0/4011", "0,100"),
@@ -106,6 +106,13 @@ async fn we_use_the_event_log_of_our_client_as_in_the_oma_cases() {
     assert_eq!(device.read("/20/0", TLV).await, expected);
 }
 
+#[tokio::test]
+async fn we_use_the_event_log_of_our_client_as_in_the_oma_cases() {
+    for version in VERSIONS {
+        uses_the_event_log(Device::of_ours(version).await).await;
+    }
+}
+
 /// Case 1250. The application of the device uses each profile that is enabled.
 async fn adds_an_access_point(device: &mut Device) {
     let profile = [
@@ -115,7 +122,7 @@ async fn adds_an_access_point(device: &mut Device) {
         node("/11/1/4", 3),
     ];
     let created = device.asker.create(11, &profile, TLV).await;
-    assert!(matches!(created, Ok(None | Some(1))), "{created:?}");
+    assert_eq!(created, Ok(Some(1)));
     device.happens(&Event::Created(path("/11/1"))).await;
     // The client has told the server by itself, and does so again when it is asked to.
     loop {
@@ -133,9 +140,8 @@ async fn adds_an_access_point(device: &mut Device) {
     device.happens(&Event::Written(path("/11/1/3"))).await;
     let uses = |objects: &mut Objects| {
         let links = [(0, Value::ObjectLink(11, 0)), (1, Value::ObjectLink(11, 1))];
-        objects
-            .5
-            .set(0, 11, lwm2m_client::Contents::from_iter(links));
+        let links = lwm2m_client::Contents::from_iter(links);
+        objects.table(10).set(0, 11, links);
     };
     device.changed("/10/0/11", uses).await;
     let used = [
@@ -154,7 +160,7 @@ async fn changes_the_bearer(device: &mut Device) {
         let preferred = [node("/13/0/0/0", bearer)];
         if is_wlan {
             let created = device.asker.create(13, &preferred, TLV).await;
-            assert!(matches!(created, Ok(None | Some(0))), "{created:?}");
+            assert_eq!(created, Ok(Some(0)));
             device.happens(&Event::Created(path("/13/0"))).await;
         } else {
             let written = device.asker.write("/13/0/0", &preferred, TLV).await;
@@ -163,8 +169,8 @@ async fn changes_the_bearer(device: &mut Device) {
         }
         // The application turns the radio on or off. It is then at another address.
         let turn = move |objects: &mut Objects| {
-            objects.7.set(0, 1, is_wlan);
-            objects.7.set(0, 3, i64::from(is_wlan));
+            objects.table(12).set(0, 1, is_wlan);
+            objects.table(12).set(0, 3, i64::from(is_wlan));
         };
         device.client.with_objects(turn).await.unwrap();
         device.client.reconnect().await.unwrap();
@@ -194,10 +200,14 @@ async fn manages_the_connectivity(mut device: Device) {
 
 #[tokio::test]
 async fn leshan_manages_the_connectivity_of_our_client_as_in_the_oma_cases() {
-    manages_the_connectivity(Device::of_leshan().await).await;
+    for version in VERSIONS {
+        manages_the_connectivity(Device::of_leshan(version).await).await;
+    }
 }
 
 #[tokio::test]
 async fn we_manage_the_connectivity_of_our_client_as_in_the_oma_cases() {
-    manages_the_connectivity(Device::of_ours().await).await;
+    for version in VERSIONS {
+        manages_the_connectivity(Device::of_ours(version).await).await;
+    }
 }

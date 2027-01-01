@@ -7,16 +7,21 @@ use lwm2m_client::{
         Server as ServerObject,
     },
 };
-use lwm2m_core::{registration::Register, status::StatusCode};
+use lwm2m_core::{registration::ProtocolVersion, status::StatusCode};
 use lwm2m_interop::Network;
 use lwm2m_server::Config;
 use lwm2m_tokio::{AccountConnector, Endpoint};
 
-use super::{Asker, device_object, server_object};
-use crate::ours::NAME;
+use super::{Asker, VERSIONS, device_object, register, server_object};
 
 #[tokio::test]
 async fn our_client_has_leshans_server_and_ours_as_in_oma_cases_950_and_951() {
+    for version in VERSIONS {
+        has_two_servers(version).await;
+    }
+}
+
+async fn has_two_servers(version: ProtocolVersion) {
     let network = Network::new();
     let mut first = Asker::leshan(&network).await;
     let mut second = Asker::ours("127.0.0.1:5693", Config::default()).await;
@@ -48,7 +53,7 @@ async fn our_client_has_leshans_server_and_ours_as_in_oma_cases_950_and_951() {
         |objects: &(Security, _, _, _), instance| {
             AccountConnector::new(&objects.0.accounts[&instance])
         },
-        Register::new(NAME, 86400),
+        register(version),
         (security, server, device_object(), rights),
         EndpointConfig::default(),
     )
@@ -57,7 +62,7 @@ async fn our_client_has_leshans_server_and_ours_as_in_oma_cases_950_and_951() {
     endpoint.start().await.unwrap();
     for asker in [&mut first, &mut second] {
         let seen = asker.registered().await;
-        assert_eq!((seen.lifetime, seen.version.as_str()), (86400, "1.1"));
+        assert_eq!((seen.lifetime, seen.version), (86400, version.to_string()));
         let objects: Vec<u16> = seen.objects.keys().copied().collect();
         assert_eq!(objects, [1, 2, 3]);
         assert_eq!(seen.objects[&1], [0, 1]);

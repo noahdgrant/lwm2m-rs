@@ -14,6 +14,7 @@ use lwm2m_core::{
     data::{DataFormat, Node},
     links::Version,
     path::Path,
+    registration::ProtocolVersion,
     status::StatusCode,
 };
 use lwm2m_interop::{LeshanClient, Network, soon};
@@ -32,7 +33,7 @@ use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
 
-use super::{device_object, node, path, server_object};
+use super::{VERSIONS, device_object, node, path, register, server_object};
 use crate::{
     bootstrap::{BOOTSTRAP_KEY, KEY, certificate, dtls_server, pre_shared_key, server_certificate},
     keys::OTHER,
@@ -41,7 +42,8 @@ use crate::{
 use lwm2m_client::objects::{Device, Server as ServerObject};
 
 const URI: &str = "coap://127.0.0.1:5683";
-const SECURE_URI: &str = "coaps://127.0.0.1:5684";
+/// With the name in the certificate of the server, which a client of LwM2M 1.0 compares.
+const SECURE_URI: &str = "coaps://localhost:5684";
 
 /// Goes through these configurations, each time the client has answered what the last one asked, and
 /// passes on the answers. Each client gets the next.
@@ -172,9 +174,20 @@ fn objects(bootstrap_uri: &str, credentials: Credentials) -> Objects {
 const BOOTSTRAP_URI: &str = "coap://127.0.0.1:5783";
 
 async fn start(objects: Objects, config: EndpointConfig) -> Endpoint<Objects> {
+    start_as(ProtocolVersion::V1_1, objects, config).await
+}
+
+async fn start_as(
+    version: ProtocolVersion,
+    objects: Objects,
+    config: EndpointConfig,
+) -> Endpoint<Objects> {
+    // The account of the server has another lifetime.
+    let mut parameters = register(version);
+    parameters.lifetime = 300;
     let (endpoint, driver) = Endpoint::new(
         |objects: &Objects, instance| AccountConnector::new(&objects.0.accounts[&instance]),
-        lwm2m_core::registration::Register::new(NAME, 300),
+        parameters,
         objects,
         config,
     )
@@ -185,15 +198,14 @@ async fn start(objects: Objects, config: EndpointConfig) -> Endpoint<Objects> {
 }
 
 /// Checks the answer to a Bootstrap-Discover of everything, once there is the account of a server in
-/// this instance. That of the bootstrap server is in another.
-fn has_the_account(answers: &Answers, instance: u16, bootstrap: u16) {
+/// this instance. That of the bootstrap server is in another. `said` is the version of LwM2M that the
+/// client has there.
+fn has_the_account_as(said: Version, answers: &Answers, instance: u16, bootstrap: u16) {
     let link = |path: Path| {
         let link = answers.links.iter().find(|link| link.path == path);
         link.unwrap_or_else(|| panic!("{path} in {answers:?}"))
     };
-    // Leshan's client has 1.0 there.
-    let versions = [Version(1, 0), Version(1, 1)].map(Some);
-    assert!(versions.contains(&link(Path::Root).enabler_version));
+    assert_eq!(link(Path::Root).enabler_version, Some(said));
     for object in [0, 1] {
         let id = link(Path::Instance(object, instance)).short_server_id;
         assert_eq!(id, Some(1), "{answers:?}");
@@ -202,32 +214,45 @@ fn has_the_account(answers: &Answers, instance: u16, bootstrap: u16) {
     link(Path::Instance(3, 0));
 }
 
+fn has_the_account(answers: &Answers, instance: u16, bootstrap: u16) {
+    has_the_account_as(Version(1, 1), answers, instance, bootstrap);
+}
+
+/// What the client of Leshan has there, though it is of LwM2M 1.1.
+const OF_LESHAN: Version = Version(1, 0);
+
+fn of_client(version: ProtocolVersion) -> Version {
+    match version {
+        ProtocolVersion::V1_0 => Version(1, 0),
+        _ => Version(1, 1),
+    }
+}
+
 fn discovered(account: &Account) -> Vec<Configuration> {
     Vec::from([Configuration::new().server(account).discover(Path::Root)])
 }
 
-/// Case 0, with our client and that of Leshan.
+/// Case 0, with our client of each version and that of Leshan.
 #[tokio::test]
 async fn we_bootstrap_our_client_and_leshans_as_in_oma_case_0() {
     let network = Network::new();
     let of = |instance| discovered(&account(instance, URI, Credentials::None));
-    let mut servers = over_udp([of(0), of(1)]).await;
+    let mut servers = over_udp([of(0), of(0), of(1)]).await;
 
-    let endpoint = start(
-        objects(BOOTSTRAP_URI, Credentials::None),
-        EndpointConfig::default(),
-    );
-    let endpoint = endpoint.await;
-    servers.begun().await;
-    has_the_account(&servers.answered().await, 0, 1);
-    servers.finished().await;
-    assert_eq!(servers.registered().await, 86400);
-    endpoint.deregister().await.unwrap();
+    for version in VERSIONS {
+        let objects = objects(BOOTSTRAP_URI, Credentials::None);
+        let endpoint = start_as(version, objects, EndpointConfig::default()).await;
+        servers.begun().await;
+        has_the_account_as(of_client(version), &servers.answered().await, 0, 1);
+        servers.finished().await;
+        assert_eq!(servers.registered().await, 86400);
+        endpoint.deregister().await.unwrap();
+    }
 
     // Here the account of the bootstrap server is the instance 0.
     let _leshan = LeshanClient::start(&network, BOOTSTRAP_URI, NAME, &["-b"]);
     servers.begun().await;
-    has_the_account(&servers.answered().await, 1, 0);
+    has_the_account_as(OF_LESHAN, &servers.answered().await, 1, 0);
     servers.finished().await;
     assert_eq!(servers.registered().await, 86400);
 }
@@ -240,21 +265,24 @@ async fn bootstraps_over_dtls(before: Credentials, given: Credentials, args: &[&
     let bootstrap = dtls_server(5784, before.clone(), &own).await;
     let server = dtls_server(5684, given.clone(), &own).await;
     let of = |instance| discovered(&account(instance, SECURE_URI, given.clone()));
-    let mut servers = Servers::start(bootstrap, server, [of(0), of(1)]);
+    let mut servers = Servers::start(bootstrap, server, [of(0), of(0), of(1)]);
     let uri = "coaps://127.0.0.1:5784";
 
-    let endpoint = start(objects(uri, before), EndpointConfig::default()).await;
-    servers.begun().await;
-    has_the_account(&servers.answered().await, 0, 1);
-    servers.finished().await;
-    assert_eq!(servers.registered().await, 86400);
-    servers.read_the_device("Example").await;
-    endpoint.deregister().await.unwrap();
+    for version in VERSIONS {
+        let objects = objects(uri, before.clone());
+        let endpoint = start_as(version, objects, EndpointConfig::default()).await;
+        servers.begun().await;
+        has_the_account_as(of_client(version), &servers.answered().await, 0, 1);
+        servers.finished().await;
+        assert_eq!(servers.registered().await, 86400);
+        servers.read_the_device("Example").await;
+        endpoint.deregister().await.unwrap();
+    }
 
     let args = [&["-b"], args].concat();
     let _leshan = LeshanClient::start(&network, uri, NAME, &args);
     servers.begun().await;
-    has_the_account(&servers.answered().await, 1, 0);
+    has_the_account_as(OF_LESHAN, &servers.answered().await, 1, 0);
     servers.finished().await;
     assert_eq!(servers.registered().await, 86400);
     servers.read_the_device("Leshan Demo Device").await;
@@ -308,10 +336,10 @@ async fn we_delete_what_our_client_and_leshans_were_given_as_in_oma_case_4() {
         ])
     };
     let mut servers = over_udp([of(0), of(1)]).await;
-    let goes = async |servers: &mut Servers<UdpPeer>, instance: u16, bootstrap| {
+    let goes = async |servers: &mut Servers<UdpPeer>, said, instance: u16, bootstrap| {
         servers.begun().await;
         let first = servers.answered().await;
-        has_the_account(&first, instance, bootstrap);
+        has_the_account_as(said, &first, instance, bootstrap);
         assert!(has_server(&first));
         let lifetime = node(&format!("/1/{instance}/1"), 86400);
         assert!(first.nodes.contains(&lifetime), "{first:?}");
@@ -322,7 +350,7 @@ async fn we_delete_what_our_client_and_leshans_were_given_as_in_oma_case_4() {
             .filter(|path| matches!(path, Path::Instance(0, _)))
             .collect();
         assert_eq!(left, [Path::Instance(0, bootstrap)]);
-        has_the_account(&servers.answered().await, instance, bootstrap);
+        has_the_account_as(said, &servers.answered().await, instance, bootstrap);
         servers.finished().await;
         assert_eq!(servers.registered().await, 86400);
     };
@@ -331,10 +359,10 @@ async fn we_delete_what_our_client_and_leshans_were_given_as_in_oma_case_4() {
         EndpointConfig::default(),
     );
     let endpoint = endpoint.await;
-    goes(&mut servers, 0, 1).await;
+    goes(&mut servers, Version(1, 1), 0, 1).await;
     endpoint.deregister().await.unwrap();
     let _leshan = LeshanClient::start(&network, BOOTSTRAP_URI, NAME, &["-b"]);
-    goes(&mut servers, 1, 0).await;
+    goes(&mut servers, OF_LESHAN, 1, 0).await;
 }
 
 /// Case 5 with our client. With Leshan's it is `leshans_client_bootstraps_again_when_we_say_so`.

@@ -13,12 +13,23 @@ use lwm2m_interop::Network;
 use lwm2m_server::{Config, Request};
 use lwm2m_tokio::default_client_config;
 
-use super::{Asker, Device, Links, SENML, bare, node, objects, path, register, table};
+use super::{
+    Asker, Device, Links, SENML, VERSIONS, bare, node, objects, of_objects, path, register, table,
+};
 use crate::ours::NAME;
 
 const TLV: Option<DataFormat> = Some(DataFormat::Tlv);
 
-/// The Server object as the configuration C.3 has it, and Mute Send, in the order of the paths.
+/// The Server object as the configuration C.3 has it, in the order of the paths. LwM2M 1.0 has no Mute
+/// Send.
+fn account_of(version: ProtocolVersion) -> Vec<Node> {
+    let mut account = account();
+    if version == ProtocolVersion::V1_0 {
+        account.pop();
+    }
+    account
+}
+
 fn account() -> Vec<Node> {
     vec![
         node("/1/0/0", 1),
@@ -91,6 +102,15 @@ impl Device {
         assert_eq!(written, Ok(()), "{at} in {format:?}");
     }
 
+    /// The Update that follows when the server has written another binding, which the cases only do with
+    /// LwM2M 1.0. Until then Leshan's server may take a device for asleep that begins or ends Queue
+    /// Mode with it.
+    async fn has_told_its_binding(&mut self) {
+        if self.version == ProtocolVersion::V1_0 {
+            self.updated_with(86400).await;
+        }
+    }
+
     /// The Update that follows when the server has written the lifetime.
     async fn updated_with(&mut self, lifetime: u32) {
         let seen = self.asker.updated().await;
@@ -100,14 +120,14 @@ impl Device {
     }
 }
 
-async fn case_101(device: &Device, version: &str) {
+async fn case_101(device: &Device) {
     let seen = &device.registration;
     assert_eq!(seen.lifetime, 86400);
-    assert_eq!(seen.version, version);
+    assert_eq!(seen.version, device.version.to_string());
     assert!(!seen.queue_mode);
     let all = [1, 3, 4, 6, 7, 10, 11, 12, 16, 19, 20];
     let objects: Vec<u16> = seen.objects.keys().copied().collect();
-    assert_eq!(objects, all, "and no Security object");
+    assert_eq!(objects, all, "and not 0 and 21, which the device has too");
     assert_eq!(seen.objects[&19], [0, 1]);
 }
 
@@ -154,8 +174,8 @@ async fn case_241(device: &mut Device) {
     device.happens(&Event::Executed(DeviceObject::REBOOT)).await;
     // The application of the device starts anew.
     let connector = lwm2m_tokio::UdpConnector::new("127.0.0.1:5683").unwrap();
-    let parameters = register(ProtocolVersion::V1_1);
-    let objects = objects(lwm2m_core::links::Version(1, 1));
+    let parameters = register(device.version);
+    let objects = objects(of_objects(device.version));
     let (client, driver) = lwm2m_tokio::Client::new(connector, parameters, objects).unwrap();
     device.events = client.events().unwrap();
     device.client = client;
@@ -168,7 +188,7 @@ async fn case_241(device: &mut Device) {
 }
 
 async fn registers_and_manages_the_registration(mut device: Device) {
-    case_101(&device, "1.1").await;
+    case_101(&device).await;
     case_102_and_107(&mut device).await;
     case_104(&mut device).await;
     case_103(&mut device).await;
@@ -177,18 +197,22 @@ async fn registers_and_manages_the_registration(mut device: Device) {
 
 #[tokio::test]
 async fn leshan_manages_the_registration_of_our_client_as_in_the_oma_cases() {
-    registers_and_manages_the_registration(Device::of_leshan().await).await;
+    for version in VERSIONS {
+        registers_and_manages_the_registration(Device::of_leshan(version).await).await;
+    }
 }
 
 #[tokio::test]
 async fn we_manage_the_registration_of_our_client_as_in_the_oma_cases() {
-    registers_and_manages_the_registration(Device::of_ours().await).await;
+    for version in VERSIONS {
+        registers_and_manages_the_registration(Device::of_ours(version).await).await;
+    }
 }
 
 /// Case 105. Leshan's server cannot forget a client.
 #[tokio::test]
 async fn our_client_registers_again_with_our_server_that_has_forgotten_it() {
-    let mut device = Device::of_ours().await;
+    let mut device = Device::of_ours(ProtocolVersion::V1_1).await;
     device.write("/1/0/1", &[node("/1/0/1", 60)], None).await;
     device.updated_with(60).await;
     let Asker::Ours { server, .. } = &device.asker else {
@@ -249,7 +273,8 @@ async fn our_server_keeps_a_read_until_our_client_in_queue_mode_is_awake() {
     assert_eq!(read, lwm2m_server::Content::Nodes(lifetime));
 }
 
-/// Cases 201, 203, 204 as TLV, 211, 222 to 225, 229, 231, 232, 235 to 237, 280, 281 and 652.
+/// Cases 201, 203, 204 and 652, which are for both versions, and then 211, 222 to 225, 229, 231, 232,
+/// 235 to 237, 280 and 281.
 async fn reads(device: Device) {
     for (at, expected) in [
         ("/3/0/0", node("/3/0/0", "Example")),
@@ -265,6 +290,12 @@ async fn reads(device: Device) {
         }
     }
     assert_eq!(device.read("/3/0", TLV).await, self::device());
+    if device.version == ProtocolVersion::V1_0 {
+        // Only this version has that JSON, and none of the rest.
+        let json = DataFormat::Json;
+        assert_eq!(device.read("/3/0", json).await, self::device());
+        return;
+    }
     for (at, expected) in [
         ("/1/0/0", node("/1/0/0", 1)),
         ("/1/0/6", node("/1/0/6", false)),
@@ -314,8 +345,8 @@ async fn reads(device: Device) {
         expected.extend([node("/3/0/11/0", 0), node("/3/0/16", "U")]);
         let read = composite(&["/3/0/16", "/3/0/11/0", "/1/0"], format).await;
         assert_eq!(read, Ok(expected));
-        // It has no such resource, nor the last two objects.
-        let read = composite(&["/1/0/1", "/1/0/7", "/1/0/10"], format).await;
+        // The Registration Update Trigger is only executed, and the last two objects are not there.
+        let read = composite(&["/1/0/1", "/1/0/7", "/1/0/8"], format).await;
         assert_eq!(read, Ok(only(all.clone(), &["/1/0/1", "/1/0/7"])));
         let missing = ["/1/0", "/3/0/11/0", "/3339/0/5522", "/3353/0/6030"];
         let mut expected = account();
@@ -323,6 +354,13 @@ async fn reads(device: Device) {
         assert_eq!(composite(&missing, format).await, Ok(expected));
     }
     if let Asker::Ours { .. } = &device.asker {
+        // Nobody gets to what the device has of these, alone or with the rest.
+        for hidden in ["/0", "/0/0", "/0/0/0", "/21", "/21/0/1"] {
+            let alone = composite(&[hidden], DataFormat::SenmlCbor).await;
+            assert_eq!(alone, Err(StatusCode::UNAUTHORIZED), "{hidden}");
+            let read = composite(&[hidden, "/1/0/1"], DataFormat::SenmlCbor).await;
+            assert_eq!(read, Ok(only(all.clone(), &["/1/0/1"])), "{hidden}");
+        }
         // A value that is at several of the paths comes for each or once, as the device wants.
         let paths = ["/3", "/1/0", "/1/0/1", "/3/0/11/0"];
         let mut read = composite(&paths, DataFormat::SenmlCbor).await.unwrap();
@@ -338,22 +376,26 @@ async fn reads(device: Device) {
         }
         for format in SENML {
             let read = composite(&["/"], format).await;
-            assert_eq!(read.as_ref(), Ok(&everything));
+            assert_eq!(read.as_ref(), Ok(&everything), "and nothing of 0 and 21");
         }
     }
 }
 
 #[tokio::test]
 async fn leshan_reads_our_client_as_in_the_oma_cases() {
-    reads(Device::of_leshan().await).await;
+    for version in VERSIONS {
+        reads(Device::of_leshan(version).await).await;
+    }
 }
 
 #[tokio::test]
 async fn we_read_our_client_as_in_the_oma_cases() {
-    reads(Device::of_ours().await).await;
+    for version in VERSIONS {
+        reads(Device::of_ours(version).await).await;
+    }
 }
 
-/// Cases 205 and 212, each resource by itself.
+/// Cases 205, and 212 in CBOR, each resource by itself.
 async fn writes_resources(device: &Device) {
     let changed = [
         node("/1/0/2", 101),
@@ -361,14 +403,19 @@ async fn writes_resources(device: &Device) {
         node("/1/0/5", 2000),
         node("/1/0/6", true),
     ];
-    for format in [DataFormat::Text, DataFormat::Cbor] {
+    let formats: &[_] = match device.version {
+        ProtocolVersion::V1_0 => &[DataFormat::Text],
+        _ => &[DataFormat::Text, DataFormat::Cbor],
+    };
+    for &format in formats {
         for node in &changed {
             let at = node.path.to_string();
             device
                 .write(&at, std::slice::from_ref(node), Some(format))
                 .await;
         }
-        let expected = with(account(), &changed);
+        let initial = account_of(device.version);
+        let expected = with(initial.clone(), &changed);
         for read in [TLV, None] {
             assert_eq!(device.read("/1/0", read).await, expected, "{format:?}");
         }
@@ -376,12 +423,16 @@ async fn writes_resources(device: &Device) {
             let at = node.path.to_string();
             device.write(&at, &[node], Some(format)).await;
         }
-        assert_eq!(device.read("/1/0", TLV).await, account(), "{format:?}");
+        assert_eq!(device.read("/1/0", TLV).await, initial, "{format:?}");
     }
 }
 
-/// Cases 215 and 651, and 220 with a client of LwM2M 1.0.
-async fn writes_instances(device: &Device, format: DataFormat, binding: &str) {
+/// Cases 215 and 651, and 220 in the JSON of LwM2M 1.0.
+async fn writes_instances(device: &mut Device, format: DataFormat) {
+    let binding = match device.version {
+        ProtocolVersion::V1_0 => "UQ",
+        _ => "U",
+    };
     let format = Some(format);
     let before = device.read("/1/0", format).await;
     let changed = [
@@ -392,10 +443,12 @@ async fn writes_instances(device: &Device, format: DataFormat, binding: &str) {
         node("/1/0/7", binding),
     ];
     device.update("/1/0", &changed, format).await;
+    device.has_told_its_binding().await;
     let expected = with(before.clone(), &changed);
     assert_eq!(device.read("/1/0", format).await, expected);
     // All but the ID, which no server can write.
     device.write("/1/0", &before[1..], format).await;
+    device.has_told_its_binding().await;
     assert_eq!(device.read("/1/0", format).await, before);
 
     let before = device.read("/3/0", format).await;
@@ -439,8 +492,10 @@ async fn writes_the_lifetime(device: &mut Device) {
         assert_eq!(read.len(), 4);
         assert_eq!(device.read("/16/0/0/0", format).await, identity);
 
-        device.update("/1/0", &account()[1..], format).await;
+        let initial = [node("/1/0/1", 86400)];
+        device.write("/1/0/1", &initial, format).await;
         device.updated_with(86400).await;
+        device.update("/1/0", &account()[1..], format).await;
         assert_eq!(device.read("/1/0", format).await, account());
     }
 }
@@ -479,7 +534,7 @@ async fn writes_several_at_once(device: &mut Device) {
     }
 }
 
-/// Cases 221, 256, 680 and 685.
+/// Cases 680 and 685, which are for both versions, and 221 and 256.
 async fn is_refused(device: &Device) {
     let asker = &device.asker;
     let unauthorized = StatusCode::UNAUTHORIZED;
@@ -501,40 +556,28 @@ async fn is_refused(device: &Device) {
 
 async fn writes(mut device: Device) {
     writes_resources(&device).await;
-    writes_instances(&device, DataFormat::Tlv, "U").await;
-    writes_the_lifetime(&mut device).await;
-    writes_several_at_once(&mut device).await;
+    writes_instances(&mut device, DataFormat::Tlv).await;
+    if device.version == ProtocolVersion::V1_0 {
+        writes_instances(&mut device, DataFormat::Json).await;
+    } else {
+        writes_the_lifetime(&mut device).await;
+        writes_several_at_once(&mut device).await;
+    }
     is_refused(&device).await;
 }
 
 #[tokio::test]
 async fn leshan_writes_to_our_client_as_in_the_oma_cases() {
-    writes(Device::of_leshan().await).await;
-}
-
-#[tokio::test]
-async fn we_write_to_our_client_as_in_the_oma_cases() {
-    writes(Device::of_ours().await).await;
-}
-
-/// Cases 101, 204, 215, 220 and 651 with a client of LwM2M 1.0, which alone has that JSON.
-async fn speaks_1_0(device: Device) {
-    case_101(&device, "1.0").await;
-    let json = DataFormat::Json;
-    assert_eq!(device.read("/3/0", json).await, self::device());
-    for format in [DataFormat::Tlv, json] {
-        writes_instances(&device, format, "UQ").await;
+    for version in VERSIONS {
+        writes(Device::of_leshan(version).await).await;
     }
 }
 
 #[tokio::test]
-async fn leshan_asks_our_client_of_1_0_as_in_the_oma_cases() {
-    speaks_1_0(Device::of_leshan_as(ProtocolVersion::V1_0).await).await;
-}
-
-#[tokio::test]
-async fn we_ask_our_client_of_1_0_as_in_the_oma_cases() {
-    speaks_1_0(Device::of_ours_as(ProtocolVersion::V1_0).await).await;
+async fn we_write_to_our_client_as_in_the_oma_cases() {
+    for version in VERSIONS {
+        writes(Device::of_ours(version).await).await;
+    }
 }
 
 /// What is set on one path of these links.
@@ -547,7 +590,9 @@ fn set<'a>(links: &'a Links, at: &str) -> Vec<(&'a str, &'a str)> {
         .collect()
 }
 
-/// Case 260.
+/// Case 260. Of a resource with instances a client of 1.1 also lists these (LwM2M Core 1.1.1, section
+/// 6.3.2), and one of 1.0 does not (LwM2M 1.0.2, section 5.4.2). Each says how many there are, of
+/// `/3/0/11` too.
 async fn discovers_the_device(device: &Device) {
     let asker = &device.asker;
     let all = asker.discover("/3").await.unwrap();
@@ -586,6 +631,14 @@ async fn discovers_the_device(device: &Device) {
         ("st", "1"),
     ];
     assert_eq!(set(&voltage, "/3/0/7"), with_periods);
+    let all: &[&str] = match device.version {
+        ProtocolVersion::V1_0 => &["/3/0/7"],
+        _ => &["/3/0/7", "/3/0/7/0", "/3/0/7/1"],
+    };
+    assert_eq!(bare(&voltage), all);
+    for instance in &all[1..] {
+        assert_eq!(set(&voltage, instance), []);
+    }
 }
 
 /// Case 261.
@@ -610,20 +663,24 @@ async fn discovers_a_resource_with_instances(device: &Device) {
 
 #[tokio::test]
 async fn leshan_discovers_our_client_as_in_the_oma_cases() {
-    discovers_a_resource_with_instances(&Device::of_leshan().await).await;
+    discovers_a_resource_with_instances(&Device::of_leshan(ProtocolVersion::V1_1).await).await;
 }
 
 #[tokio::test]
 async fn leshan_discovers_the_attributes_of_our_client_as_in_the_oma_cases() {
-    discovers_the_device(&Device::of_leshan().await).await;
+    for version in VERSIONS {
+        discovers_the_device(&Device::of_leshan(version).await).await;
+    }
 }
 
 #[tokio::test]
 async fn we_discover_our_client_as_in_the_oma_cases() {
-    discovers_a_resource_with_instances(&Device::of_ours().await).await;
+    discovers_a_resource_with_instances(&Device::of_ours(ProtocolVersion::V1_1).await).await;
 }
 
 #[tokio::test]
 async fn we_discover_the_attributes_of_our_client_as_in_the_oma_cases() {
-    discovers_the_device(&Device::of_ours().await).await;
+    for version in VERSIONS {
+        discovers_the_device(&Device::of_ours(version).await).await;
+    }
 }

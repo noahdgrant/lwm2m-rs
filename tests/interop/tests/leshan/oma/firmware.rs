@@ -14,7 +14,7 @@ use lwm2m_server::Config;
 use lwm2m_tokio::{Client, UdpConnector};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use super::{Asker, device_object, happens, node, register, server_object};
+use super::{Asker, VERSIONS, device_object, happens, node, register, server_object};
 use crate::firmware::{With, finish, image};
 
 const URI: &str = "https://example.com/firmware.img";
@@ -55,7 +55,7 @@ struct Updated {
 }
 
 impl Updated {
-    async fn start(mut asker: Asker) -> Self {
+    async fn start(mut asker: Asker, version: ProtocolVersion) -> Self {
         let (asks, asked) = unbounded_channel();
         let flash = Flash {
             held: Vec::new(),
@@ -65,7 +65,7 @@ impl Updated {
         let update = update.with_result(UpdateResult::Initial);
         let objects = (server_object(), device_object(), update);
         let connector = UdpConnector::new("127.0.0.1:5683").unwrap();
-        let parameters = register(ProtocolVersion::V1_1);
+        let parameters = register(version);
         let (client, driver) = Client::new(connector, parameters, objects).unwrap();
         let mut events = client.events().unwrap();
         tokio::spawn(driver.run());
@@ -227,42 +227,55 @@ async fn says_why_there_is_no_package(mut device: Updated) {
     }
 }
 
-async fn leshan() -> Updated {
+async fn leshan(version: ProtocolVersion) -> Updated {
     let network = Network::new();
-    Updated::start(Asker::leshan(&network).await).await
+    Updated::start(Asker::leshan(&network).await, version).await
 }
 
-async fn ours() -> Updated {
+async fn ours(version: ProtocolVersion) -> Updated {
     let _network = Network::new();
-    Updated::start(Asker::ours("127.0.0.1:5683", Config::default()).await).await
+    let asker = Asker::ours("127.0.0.1:5683", Config::default()).await;
+    Updated::start(asker, version).await
 }
 
 #[tokio::test]
 async fn leshan_loads_firmware_into_our_client_as_in_the_oma_cases() {
-    loads_packages(leshan().await).await;
+    for version in VERSIONS {
+        loads_packages(leshan(version).await).await;
+    }
 }
 
 #[tokio::test]
 async fn we_load_firmware_into_our_client_as_in_the_oma_cases() {
-    loads_packages(ours().await).await;
+    for version in VERSIONS {
+        loads_packages(ours(version).await).await;
+    }
 }
 
 #[tokio::test]
 async fn leshan_has_our_client_install_firmware_as_in_the_oma_cases() {
-    installs_packages(leshan().await).await;
+    for version in VERSIONS {
+        installs_packages(leshan(version).await).await;
+    }
 }
 
 #[tokio::test]
 async fn we_have_our_client_install_firmware_as_in_the_oma_cases() {
-    installs_packages(ours().await).await;
+    for version in VERSIONS {
+        installs_packages(ours(version).await).await;
+    }
 }
 
 #[tokio::test]
 async fn our_client_tells_leshan_why_there_is_no_firmware_as_in_the_oma_cases() {
-    says_why_there_is_no_package(leshan().await).await;
+    for version in VERSIONS {
+        says_why_there_is_no_package(leshan(version).await).await;
+    }
 }
 
 #[tokio::test]
 async fn our_client_tells_us_why_there_is_no_firmware_as_in_the_oma_cases() {
-    says_why_there_is_no_package(ours().await).await;
+    for version in VERSIONS {
+        says_why_there_is_no_package(ours(version).await).await;
+    }
 }

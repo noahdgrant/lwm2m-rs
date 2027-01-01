@@ -82,7 +82,8 @@ impl Asker {
         let path = format!("/api/clients/{NAME}{path}?{timeout}{query}");
         let (status, answer) = leshan.request(method, &path, body).await;
         assert_eq!(status, 200, "{method} {path}: {answer}");
-        let text = answer["status"].as_str().expect("it has a status");
+        let text = answer["status"].as_str();
+        let text = text.unwrap_or_else(|| panic!("{method} {path}: {answer}"));
         let digits = text.trim_end_matches(')').rsplit('(').next();
         let number: u16 = digits.and_then(|digits| digits.parse().ok()).expect(text);
         let code = StatusCode::from((number / 100 * 32 + number % 100) as u8);

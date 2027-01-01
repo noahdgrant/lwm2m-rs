@@ -735,8 +735,6 @@ async fn leshan_takes_our_client_when_it_asks_for_the_name_that_leshan_gave_it()
     }
 }
 
-/// Leshan's client has `before` for our bootstrap server, with the options for it, and gets `given`
-/// for our server.
 /// Our server on this port, which knows a device by these credentials, and shows the certificate
 /// `own`.
 pub async fn dtls_server(port: u16, known: Credentials, own: &[u8]) -> DtlsServer {
@@ -770,6 +768,8 @@ pub async fn dtls_server(port: u16, known: Credentials, own: &[u8]) -> DtlsServe
         .unwrap()
 }
 
+/// Leshan's client has `before` for our bootstrap server, with the options for it, and gets `given`
+/// for our server.
 async fn leshans_client_is_given(args: &[&str], before: Credentials, given: Credentials) {
     let usage = CertificateUsage::default();
     leshans_client_is_given_with(args, before, given, server_certificate(), usage).await;

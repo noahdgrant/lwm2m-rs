@@ -2,7 +2,8 @@
 //! has them. Each is written once, and Leshan's server and ours both put our client through it. Those
 //! that Leshan's client has the objects for, our server puts that through too.
 //!
-//! What a case asks for is in the page in our own words. The periods here are shorter.
+//! What a case asks for is in the page in our own words. The periods here are shorter. A case that both
+//! documents have runs with a client of each version.
 
 mod asker;
 mod bootstrap;
@@ -18,10 +19,10 @@ mod with_leshans_client;
 use std::cell::Cell;
 
 use lwm2m_client::{
-    Config as ClientConfig, Event,
+    Config as ClientConfig, Event, Object,
     objects::{
-        ConnectivityMonitoring, ConnectivityStatistics, Device as DeviceObject, Location,
-        NetworkBearer, Position, Server as ServerObject,
+        ConnectivityMonitoring, ConnectivityStatistics, Credentials, Device as DeviceObject,
+        Location, NetworkBearer, Position, Security, SecurityAccount, Server as ServerObject,
     },
 };
 use lwm2m_core::{
@@ -41,21 +42,41 @@ use table::Table;
 
 const SENML: [DataFormat; 2] = [DataFormat::SenmlJson, DataFormat::SenmlCbor];
 
-/// All that the cases need, but for the accounts of servers and the firmware.
-type Objects = (
-    ServerObject,
-    DeviceObject,
-    ConnectivityMonitoring,
-    Location,
-    ConnectivityStatistics,
-    Table,
-    Table,
-    Table,
-    Table,
-    Table,
-    Table,
-    Table,
-);
+const VERSIONS: [ProtocolVersion; 2] = [ProtocolVersion::V1_0, ProtocolVersion::V1_1];
+
+/// All that the cases need, but for the firmware.
+struct Objects {
+    /// With the account of the server, which no server may see.
+    security: Security,
+    server: ServerObject,
+    device: DeviceObject,
+    monitoring: ConnectivityMonitoring,
+    location: Location,
+    statistics: ConnectivityStatistics,
+    tables: [Table; 8],
+}
+
+impl Objects {
+    /// The one with this ID of those that the library does not have.
+    fn table(&mut self, id: u16) -> &mut Table {
+        let table = self.tables.iter_mut().find(|table| table.id == id);
+        table.expect("it is there")
+    }
+}
+
+impl lwm2m_client::Objects for Objects {
+    fn get(&mut self, index: usize) -> Option<&mut dyn Object> {
+        Some(match index {
+            0 => &mut self.security,
+            1 => &mut self.server,
+            2 => &mut self.device,
+            3 => &mut self.monitoring,
+            4 => &mut self.location,
+            5 => &mut self.statistics,
+            _ => self.tables.get_mut(index - 6)?,
+        })
+    }
+}
 
 thread_local! {
     /// The clock of the device. Each test has a thread of its own.
@@ -114,7 +135,17 @@ fn server_object() -> ServerObject {
     server
 }
 
-fn objects(cellular: Version) -> Objects {
+/// The version that Cellular Connectivity and Binary App Data Container have in the document for this
+/// version of LwM2M.
+fn of_objects(version: ProtocolVersion) -> Version {
+    match version {
+        ProtocolVersion::V1_0 => Version(1, 0),
+        _ => Version(1, 1),
+    }
+}
+
+/// `version` is that of Cellular Connectivity and Binary App Data Container.
+fn objects(version: Version) -> Objects {
     let mut monitoring = ConnectivityMonitoring::new(NetworkBearer::LteFdd, -97);
     monitoring.available_bearers = vec![NetworkBearer::LteFdd, NetworkBearer::Wlan];
     monitoring.link_quality = Some(3);
@@ -139,20 +170,25 @@ fn objects(cellular: Version) -> Objects {
     statistics.data_received = Some(0);
     statistics.max_message_size = Some(0);
     statistics.average_message_size = Some(0);
-    (
-        server_object(),
-        device_object(),
+    let account = SecurityAccount::server(1, "coap://127.0.0.1:5683", Credentials::None);
+    Objects {
+        security: Security::new(account),
+        server: server_object(),
+        device: device_object(),
         monitoring,
         location,
         statistics,
-        table::cellular(cellular),
-        table::apn_profile(),
-        table::wlan(),
-        table::bearer(),
-        table::portfolio(),
-        table::container(),
-        table::log(),
-    )
+        tables: [
+            table::cellular(version),
+            table::apn_profile(),
+            table::wlan(),
+            table::bearer(),
+            table::portfolio(),
+            table::container(version),
+            table::log(),
+            table::oscore(),
+        ],
+    }
 }
 
 /// Our client, registered with a server.
@@ -161,42 +197,37 @@ struct Device {
     client: Client<Objects>,
     events: Receiver<ClientEvent>,
     registration: Seen,
+    version: ProtocolVersion,
 }
 
 impl Device {
-    async fn of_leshan() -> Self {
-        Self::of_leshan_as(ProtocolVersion::V1_1).await
-    }
-
-    async fn of_leshan_as(version: ProtocolVersion) -> Self {
+    async fn of_leshan(version: ProtocolVersion) -> Self {
         let network = Network::new();
         let asker = Asker::leshan(&network).await;
         Self::start(asker, register(version), default_client_config()).await
     }
 
-    async fn of_ours() -> Self {
-        Self::of_ours_as(ProtocolVersion::V1_1).await
-    }
-
-    async fn of_ours_as(version: ProtocolVersion) -> Self {
+    async fn of_ours(version: ProtocolVersion) -> Self {
         let _network = Network::new();
         let asker = Asker::ours("127.0.0.1:5683", Config::default()).await;
         Self::start(asker, register(version), default_client_config()).await
     }
 
     async fn start(asker: Asker, parameters: Register, config: ClientConfig) -> Self {
-        Self::with_cellular(asker, parameters, config, Version(1, 1)).await
+        let version = of_objects(parameters.version);
+        Self::with_objects(asker, parameters, config, version).await
     }
 
-    /// `cellular` is the version of Cellular Connectivity.
-    async fn with_cellular(
+    /// `of_objects` is the version of Cellular Connectivity and Binary App Data Container.
+    async fn with_objects(
         mut asker: Asker,
         parameters: Register,
         config: ClientConfig,
-        cellular: Version,
+        of_objects: Version,
     ) -> Self {
+        let version = parameters.version;
         let connector = UdpConnector::new("127.0.0.1:5683").unwrap();
-        let client = Client::with_config(connector, parameters, objects(cellular), config);
+        let client = Client::with_config(connector, parameters, objects(of_objects), config);
         let (client, driver) = client.unwrap();
         let mut events = client.events().unwrap();
         tokio::spawn(driver.run());
@@ -209,6 +240,7 @@ impl Device {
             client,
             events,
             registration,
+            version,
         }
     }
 

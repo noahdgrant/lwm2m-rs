@@ -6,11 +6,13 @@ use lwm2m_client::{
 };
 use lwm2m_core::{
     data::{DataFormat, Node, Value},
+    links::Version,
+    registration::ProtocolVersion,
     status::StatusCode,
 };
 use lwm2m_tokio::ClientError;
 
-use super::{Device, SENML, node, path, table::IDENTITY};
+use super::{Device, SENML, VERSIONS, node, of_objects, path, table::IDENTITY};
 
 const VOLTAGES: &str = "/3/0/7";
 const CURRENTS: &str = "/3/0/8";
@@ -66,12 +68,16 @@ async fn observes_the_batteries(mut device: Device) {
 
 #[tokio::test]
 async fn leshan_observes_our_client_as_in_the_oma_cases() {
-    observes_the_batteries(Device::of_leshan().await).await;
+    for version in VERSIONS {
+        observes_the_batteries(Device::of_leshan(version).await).await;
+    }
 }
 
 #[tokio::test]
 async fn we_observe_our_client_as_in_the_oma_cases() {
-    observes_the_batteries(Device::of_ours().await).await;
+    for version in VERSIONS {
+        observes_the_batteries(Device::of_ours(version).await).await;
+    }
 }
 
 impl Device {
@@ -124,14 +130,14 @@ async fn observes_instances_that_come_and_go(device: &mut Device) {
     assert_eq!(device.asker.delete("/16/0").await, Ok(()));
     let first = identity(0, ["aa", "bb", "cc", "dd"]);
     let created = device.asker.create(16, &first, format).await;
-    assert!(matches!(created, Ok(None | Some(0))), "{created:?}");
+    assert_eq!(created, Ok(Some(0)));
     device.set_periods("/16/0", "pmin=1&pmax=2").await;
     assert_eq!(device.asker.observe(&BOTH, format).await, first);
     assert_eq!(device.asker.notified(&BOTH).await, first);
 
     let second = identity(1, ["11", "22", "33", "44"]);
     let created = device.asker.create(16, &second, format).await;
-    assert!(matches!(created, Ok(None | Some(1))), "{created:?}");
+    assert_eq!(created, Ok(Some(1)));
     let all = [first.clone(), second].concat();
     // One may be on its way from before.
     while device.asker.notified(&BOTH).await != all {}
@@ -176,12 +182,12 @@ async fn reports_several(mut device: Device) {
 
 #[tokio::test]
 async fn leshan_observes_several_paths_of_our_client_as_in_the_oma_cases() {
-    reports_several(Device::of_leshan().await).await;
+    reports_several(Device::of_leshan(ProtocolVersion::V1_1).await).await;
 }
 
 #[tokio::test]
 async fn we_observe_several_paths_of_our_client_as_in_the_oma_cases() {
-    reports_several(Device::of_ours().await).await;
+    reports_several(Device::of_ours(ProtocolVersion::V1_1).await).await;
 }
 
 /// Case 701 and 710.
@@ -207,7 +213,8 @@ async fn reports_the_network(device: &mut Device) {
     device.set_periods("/4/0", "pmin=1&pmax=2").await;
     assert_eq!(device.asker.observe(&["/4/0"], None).await, expected);
     for strength in [-110, -80] {
-        let change = move |objects: &mut super::Objects| objects.2.signal_strength = strength;
+        let change =
+            move |objects: &mut super::Objects| objects.monitoring.signal_strength = strength;
         let at = ConnectivityMonitoring::PATH.to_string();
         device.changed(&at, change).await;
         expected[3] = node("/4/0/2", i64::from(strength));
@@ -232,7 +239,7 @@ async fn reports_the_location(device: &mut Device) {
     assert_eq!(device.asker.observe(&["/6/0"], None).await, expected);
     for (latitude, time) in [(43.6, 1_367_491_217), (43.7, 1_367_491_219)] {
         let change = move |objects: &mut super::Objects| {
-            let position = objects.3.position.as_mut().unwrap();
+            let position = objects.location.position.as_mut().unwrap();
             (position.latitude, position.timestamp) = (latitude, time);
         };
         device.changed(&Location::PATH.to_string(), change).await;
@@ -256,7 +263,8 @@ async fn reports_the_statistics(device: &mut Device) {
             node("/7/0/8", period),
         ]
     };
-    let count = |sent| move |objects: &mut super::Objects| objects.4.data_sent = Some(sent);
+    let count =
+        |sent| move |objects: &mut super::Objects| objects.statistics.data_sent = Some(sent);
     let at = ConnectivityStatistics::PATH.to_string();
     assert_eq!(device.asker.execute("/7/0/6").await, Ok(()));
     device
@@ -302,8 +310,7 @@ async fn keeps_objects_of_the_application(device: &mut Device) {
     assert_eq!(dimension(&before, "/16/0/0").as_deref(), Some("4"));
     let second = [node("/16/1/0/0", "device 2"), node("/16/1/0/1", "model 2")];
     let created = asker.create(16, &second, Some(DataFormat::Tlv)).await;
-    // The answer names the instance only when the server left the number to the client.
-    assert!(matches!(created, Ok(None | Some(1))), "{created:?}");
+    assert_eq!(created, Ok(Some(1)));
     let after = asker.discover("/16/1").await.unwrap();
     assert_eq!(dimension(&after, "/16/1/0").as_deref(), Some("2"));
     let all = [identity(0, IDENTITY), second.to_vec()].concat();
@@ -315,6 +322,13 @@ async fn keeps_objects_of_the_application(device: &mut Device) {
     assert_eq!(super::bare(&none), ["/16"]);
 
     let found = asker.discover("/19").await.unwrap();
+    // 1.0 is left out, as a client may (LwM2M 1.0.2, table 19).
+    let (_, attributes) = &found[0];
+    let version = match of_objects(device.version) {
+        Version(1, 0) => None,
+        version => Some(version.to_string()),
+    };
+    assert_eq!(attributes.get("ver"), version.as_ref(), "{found:?}");
     for at in ["/19", "/19/0", "/19/0/0"] {
         assert!(super::bare(&found).contains(&at), "{found:?}");
     }
@@ -343,10 +357,14 @@ async fn reports_its_objects(mut device: Device) {
 
 #[tokio::test]
 async fn leshan_reads_and_observes_the_objects_of_our_client_as_in_the_oma_cases() {
-    reports_its_objects(Device::of_leshan().await).await;
+    for version in VERSIONS {
+        reports_its_objects(Device::of_leshan(version).await).await;
+    }
 }
 
 #[tokio::test]
 async fn we_read_and_observe_the_objects_of_our_client_as_in_the_oma_cases() {
-    reports_its_objects(Device::of_ours().await).await;
+    for version in VERSIONS {
+        reports_its_objects(Device::of_ours(version).await).await;
+    }
 }
