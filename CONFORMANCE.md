@@ -28,11 +28,14 @@ An item that is in the lists of Core and of Transport counts in both. The headin
 
 The text has many more rules than these lists. Each text gets a page with a row for each of its rules, in the order of its sections. There are eleven: Core of LwM2M 1.1.1, the objects of its appendix E, Transport, what only LwM2M 1.0.2 has, RFC 6690 (Link Format), RFC 7252 (CoAP), RFC 7641 (Observe), RFC 7925 (the profile of DTLS for small devices), RFC 7959 (Block-Wise), RFC 8132 (FETCH and iPATCH) and RFC 8428 (SenML).
 
+One page more, [OMA test cases](conformance/oma-tests.md), has no rules of a text. It has a row for each test case that the OMA has for LwM2M 1.0.2 and 1.1, and says which of our tests go through it. The document with those for 1.1 is a draft, and where it contradicts the specification we go by the specification. The totals count these rows like the others.
+
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
 | [Core 1.1.1, appendix E](conformance/core-objects.md) | 96 | 69 | 16 | 0 | 11 | 0 |
 | [Core 1.1.1](conformance/core.md) | 292 | 244 | 30 | 1 | 17 | 0 |
 | [LwM2M 1.0.2](conformance/lwm2m-1.0.2.md) | 35 | 30 | 5 | 0 | 0 | 0 |
+| [OMA test cases](conformance/oma-tests.md) | 144 | 99 | 10 | 0 | 35 | 0 |
 | [RFC 6690](conformance/rfc6690.md) | 20 | 11 | 2 | 1 | 6 | 0 |
 | [RFC 7252](conformance/rfc7252.md) | 106 | 77 | 18 | 0 | 11 | 1 |
 | [RFC 7641](conformance/rfc7641.md) | 43 | 35 | 3 | 0 | 5 | 0 |
@@ -41,7 +44,7 @@ The text has many more rules than these lists. Each text gets a page with a row 
 | [RFC 8132](conformance/rfc8132.md) | 19 | 10 | 2 | 2 | 5 | 0 |
 | [RFC 8428](conformance/rfc8428.md) | 36 | 22 | 5 | 2 | 7 | 2 |
 | [Transport 1.1.1](conformance/transport.md) | 112 | 79 | 15 | 2 | 16 | 0 |
-| All | 860 | 651 | 107 | 12 | 90 | 7 |
+| All | 1004 | 750 | 117 | 12 | 125 | 7 |
 
 - A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". On the page of RFC 7925 each has one. What is only allowed has none.
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 7641, section 4.5"` runs the tests of a section, and `scripts/conformance.sh "RFC 7641, section 4.5-3"` those of one rule.
