@@ -13,6 +13,7 @@ mod json_1_0;
 mod keys;
 mod notifications;
 mod observation;
+mod oma;
 mod ours;
 mod queue_mode;
 mod registration;

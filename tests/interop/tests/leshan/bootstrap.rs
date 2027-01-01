@@ -562,10 +562,10 @@ async fn leshans_client_says_what_it_has_before_and_after_it_is_configured() {
 }
 
 /// What a device has for its bootstrap server, and what it is given for its server.
-const BOOTSTRAP_KEY: [u8; 16] = [0xAB; 16];
-const KEY: [u8; 16] = [0xCD; 16];
+pub const BOOTSTRAP_KEY: [u8; 16] = [0xAB; 16];
+pub const KEY: [u8; 16] = [0xCD; 16];
 
-fn pre_shared_key(key: [u8; 16]) -> Credentials {
+pub fn pre_shared_key(key: [u8; 16]) -> Credentials {
     Credentials::PreSharedKey {
         identity: NAME.into(),
         key: key.into(),
@@ -580,7 +580,7 @@ fn raw_public_key(own: &Keys, server_public_key: Vec<u8>) -> Credentials {
     }
 }
 
-fn certificate(own: &Keys, server_certificate: Vec<u8>) -> Credentials {
+pub fn certificate(own: &Keys, server_certificate: Vec<u8>) -> Credentials {
     Credentials::Certificate {
         certificate: Template::new(NAME, own).self_signed(own),
         private_key: own.private(),
@@ -589,7 +589,7 @@ fn certificate(own: &Keys, server_certificate: Vec<u8>) -> Credentials {
 }
 
 /// That of our server, or of Leshan's bootstrap server.
-fn server_certificate() -> Vec<u8> {
+pub fn server_certificate() -> Vec<u8> {
     Template::new("localhost", &SERVER).self_signed(&SERVER)
 }
 
@@ -737,6 +737,39 @@ async fn leshan_takes_our_client_when_it_asks_for_the_name_that_leshan_gave_it()
 
 /// Leshan's client has `before` for our bootstrap server, with the options for it, and gets `given`
 /// for our server.
+/// Our server on this port, which knows a device by these credentials, and shows the certificate
+/// `own`.
+pub async fn dtls_server(port: u16, known: Credentials, own: &[u8]) -> DtlsServer {
+    let certificate = Certificate::new(own).unwrap();
+    let own = RawPublicKey::new(SERVER.public()).unwrap();
+    let own = RawKeyPair::new(own, SERVER.private()).unwrap();
+    let certified = CertificateKeyPair::new(certificate, SERVER.private()).unwrap();
+    let (shared, raw) = (known.clone(), known.clone());
+    let credentials = DtlsCredentials::new()
+        .with_pre_shared_keys(move |asked| match &shared {
+            Credentials::PreSharedKey { identity, key } if identity == asked => {
+                PreSharedKey::new(key.clone()).ok()
+            }
+            _ => None,
+        })
+        .with_raw_public_keys(own, move |asked| match &raw {
+            Credentials::RawPublicKey { public_key, .. } if public_key == asked => {
+                Some(NAME.into())
+            }
+            _ => None,
+        })
+        .with_certificates(certified, move |asked| match &known {
+            Credentials::Certificate { certificate, .. } if certificate == asked.as_der() => {
+                Some(NAME.into())
+            }
+            _ => None,
+        });
+    let config = DtlsConfig::default();
+    DtlsServer::bind_with_credentials(("127.0.0.1", port), credentials, config)
+        .await
+        .unwrap()
+}
+
 async fn leshans_client_is_given(args: &[&str], before: Credentials, given: Credentials) {
     let usage = CertificateUsage::default();
     leshans_client_is_given_with(args, before, given, server_certificate(), usage).await;
@@ -751,37 +784,10 @@ async fn leshans_client_is_given_with(
     usage: CertificateUsage,
 ) {
     let network = Network::new();
-    let bind = async |port: u16, known: Credentials| {
-        let certificate = Certificate::new(&own[..]).unwrap();
-        let own = RawPublicKey::new(SERVER.public()).unwrap();
-        let own = RawKeyPair::new(own, SERVER.private()).unwrap();
-        let certified = CertificateKeyPair::new(certificate, SERVER.private()).unwrap();
-        let (shared, raw) = (known.clone(), known.clone());
-        let credentials = DtlsCredentials::new()
-            .with_pre_shared_keys(move |asked| match &shared {
-                Credentials::PreSharedKey { identity, key } if identity == asked => {
-                    PreSharedKey::new(key.clone()).ok()
-                }
-                _ => None,
-            })
-            .with_raw_public_keys(own, move |asked| match &raw {
-                Credentials::RawPublicKey { public_key, .. } if public_key == asked => {
-                    Some(NAME.into())
-                }
-                _ => None,
-            })
-            .with_certificates(certified, move |asked| match &known {
-                Credentials::Certificate { certificate, .. } if certificate == asked.as_der() => {
-                    Some(NAME.into())
-                }
-                _ => None,
-            });
-        let config = DtlsConfig::default();
-        DtlsServer::bind_with_credentials(("127.0.0.1", port), credentials, config)
-            .await
-            .unwrap()
-    };
-    let (server, driver) = Server::new(bind(5684, given.clone()).await, ServerConfig::default());
+    let (server, driver) = Server::new(
+        dtls_server(5684, given.clone(), &own).await,
+        ServerConfig::default(),
+    );
     let mut registrations = server.events().unwrap();
     tokio::spawn(driver.run());
     let given_by_us = given.clone();
@@ -794,7 +800,7 @@ async fn leshans_client_is_given_with(
             .delete(Path::Object(1))
             .server(&account))
     };
-    let transport = bind(5784, before).await;
+    let transport = dtls_server(5784, before, &own).await;
     let bootstrap_server = BootstrapServer::new(transport, Config::default(), provider);
     let mut events = bootstrap_server.events();
     tokio::spawn(bootstrap_server.run());

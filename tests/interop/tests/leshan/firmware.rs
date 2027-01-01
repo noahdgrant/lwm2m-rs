@@ -65,11 +65,18 @@ impl Firmware for Image {
     }
 }
 
-type Objects = (ServerObject, DeviceObject, FirmwareUpdate<Image>);
+/// With the firmware.
+pub type With<F> = (ServerObject, DeviceObject, FirmwareUpdate<F>);
+
+type Objects = With<Image>;
 
 /// Tells the object what came of its work, and a server that waits or observes.
-async fn finish(client: &Client<Objects>, work: Work, result: Result<(), Failure>) {
-    let finished = move |objects: &mut Objects| objects.2.finished(work, result);
+pub async fn finish<F: Firmware + Send + 'static>(
+    client: &Client<With<F>>,
+    work: Work,
+    result: Result<(), Failure>,
+) {
+    let finished = move |objects: &mut With<F>| objects.2.finished(work, result);
     match client.with_objects(finished).await.unwrap() {
         Some((ticket, answer)) => client.answer(ticket, answer).await.unwrap(),
         None => client.values_changed(UPDATE).await.unwrap(),
@@ -182,7 +189,7 @@ impl Device {
 }
 
 /// It repeats nothing that is as long as a block.
-fn image(length: usize) -> Vec<u8> {
+pub fn image(length: usize) -> Vec<u8> {
     let words = (0u32..).flat_map(|index| index.wrapping_mul(0x9e37_79b9).to_be_bytes());
     words.take(length).collect()
 }
