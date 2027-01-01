@@ -1428,7 +1428,10 @@ impl Dispatcher {
         objects: &mut dyn Objects,
     ) -> Answer {
         let need = self.need(Right::Create, asking);
-        let target = Target::find(objects, object, None, need)?;
+        let mut target = Target::find(objects, object, None, need)?;
+        // The client gives the others their values, and ignores what the payload has for them
+        // whatever it is (LwM2M Core 1.1.1, section 8.2.3).
+        target.resources.retain(Resource::is_writable);
         let there = instances(target.object);
         let taken = |id: u16| {
             there.binary_search(&id).is_ok() || (asking.reserved)(Path::Instance(object, id))
@@ -1463,11 +1466,10 @@ impl Dispatcher {
             if taken(*instance) || !(multiple || *instance == 0) {
                 return Err(wrong("the instance is there, or the object cannot have it"));
             }
-            let writable = |id| target.resource(id).is_ok_and(|found| found.is_writable());
-            values.retain(|id, _| writable(*id));
-            let missing = target.resources.iter().find(|resource| {
-                resource.mandatory && resource.is_writable() && !values.contains_key(&resource.id)
-            });
+            let missing = target
+                .resources
+                .iter()
+                .find(|resource| resource.mandatory && !values.contains_key(&resource.id));
             if let Some(Resource { id, .. }) = missing {
                 let why = alloc::format!("the mandatory resource {id} is missing");
                 return Err(wrong(why));
@@ -1610,7 +1612,13 @@ impl Dispatcher {
             DecodeError::NoInstance => DecodeFailure::NoInstance,
             error => DecodeFailure::Refused(undecoded(error)),
         })?;
-        check_times(&nodes).map_err(DecodeFailure::Refused)?;
+        let is_known = |node: &&Node| match node.path {
+            Path::Resource(_, _, id) | Path::ResourceInstance(_, _, id, _) => {
+                resources.iter().any(|resource| resource.id == id)
+            }
+            _ => true,
+        };
+        check_times(nodes.iter().filter(is_known)).map_err(DecodeFailure::Refused)?;
         Ok(nodes)
     }
 }
@@ -1620,8 +1628,8 @@ impl Dispatcher {
 ///
 /// A time above 0 is one after now, or one since the Unix epoch (section 4.5.3). The latter may have
 /// passed, but a client need not have a clock to tell.
-pub(crate) fn check_times(nodes: &[Node]) -> Result<(), Refusal> {
-    match nodes.iter().any(|node| node.time > Some(0.0)) {
+pub(crate) fn check_times<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Result<(), Refusal> {
+    match nodes.into_iter().any(|node| node.time > Some(0.0)) {
         true => Err(wrong("a value is for a time to come")),
         false => Ok(()),
     }

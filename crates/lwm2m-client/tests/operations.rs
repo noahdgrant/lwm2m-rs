@@ -1570,6 +1570,32 @@ fn an_instance_is_created_and_the_server_told_of_it() {
     assert_eq!(peer.post("/3311", TLV, &new), "5.03");
 }
 
+/// LwM2M Core 1.1.1, section 8.2.3.
+#[test]
+fn a_create_ignores_what_it_has_for_read_only_resources_whatever_it_is() {
+    for (payload, expected) in [
+        // Of another type, there twice, with an instance, and for later.
+        (r#"{"n":"8","vs":"much"}"#, "2.01"),
+        (r#"{"n":"8","v":1},{"n":"8","v":2}"#, "2.01"),
+        (r#"{"n":"8/0","v":1}"#, "2.01"),
+        (r#"{"n":"8","v":1,"t":5}"#, "2.01"),
+        // One that can be written is checked as before, and SenML has to be right.
+        (r#"{"n":"2","vs":"much"}"#, "4.00"),
+        (r#"{"n":"2","v":1,"t":5}"#, "4.00"),
+        (r#"{"n":"8"}"#, "4.00"),
+    ] {
+        let mut peer = Peer::new(objects());
+        let json = format!(r#"[{{"bn":"/3311/7/","n":"1","vb":true}},{payload}]"#);
+        assert_eq!(peer.post("/3311", JSON, &json), expected, "{payload}");
+        let created = peer.objects.2.lights.get(&7);
+        let lamp = Lamp {
+            on: true,
+            ..Lamp::default()
+        };
+        assert_eq!(created, (expected == "2.01").then_some(&lamp), "{payload}");
+    }
+}
+
 #[test]
 fn a_create_that_is_wrong_creates_nothing() {
     let mut peer = Peer::new(objects());

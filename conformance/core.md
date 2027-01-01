@@ -339,7 +339,7 @@ These rows are about a client with the feature `access-control`. One without it 
 | 8.2.3-1 | 7.3.2.4 | A Write, an Execute or a Delete of an object is not done, and gets 4.05 | Client | Yes | `a_write_that_is_wrong_changes_nothing`, `an_execute_of_anything_but_a_resource_is_not_allowed`, `an_instance_is_deleted_and_the_server_told_of_it` |
 | 8.2.3-2 | 7.3.2.4 | A Create takes the right to it | Client | Yes | `only_a_right_of_its_own_lets_a_server_create` |
 | 8.2.3-3 | 7.3.2.4 | One without all mandatory resources gets 4.00, and nothing is made | Client | Yes | `a_create_that_is_wrong_creates_nothing`. Those that a server cannot write need not be there |
-| 8.2.3-4 | 7.3.2.4 | The client gives the resources that can only be read their values, and ignores those in the payload | Client | Yes | `an_instance_is_created_and_the_server_told_of_it`. The object gives them |
+| 8.2.3-4 | 7.3.2.4 | The client gives the resources that can only be read their values, and ignores those in the payload | Client | Yes | `an_instance_is_created_and_the_server_told_of_it`, `a_create_ignores_what_it_has_for_read_only_resources_whatever_it_is`. The object gives them |
 | 8.2.3-5 | 7.3.2.4 | One with the ID of an instance that is there gets 4.00, and nothing is made | Client | Yes | `a_create_that_is_wrong_creates_nothing` |
 | 8.2.3-6 | 7.3.2.4 | A Discover of an object takes no right | Client | Yes | `a_server_without_the_right_learns_whether_there_is_an_instance_and_no_more` |
 | 8.2.3-7 | 7.3.2.4 | A Read or an Observe of an object has the instances that the server may read, together | Client | Yes | `a_read_of_an_object_leaves_out_what_the_server_may_not_read` |
